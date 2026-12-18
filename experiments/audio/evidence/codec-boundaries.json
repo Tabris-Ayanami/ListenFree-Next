@@ -1,0 +1,298 @@
+{
+  "ffmpeg": "ffmpeg version 7.1.6-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers",
+  "ffprobe": "ffprobe version 7.1.6-0+deb13u1 Copyright (c) 2007-2026 the FFmpeg developers",
+  "scope": "CPU file decoding on Linux; no output device",
+  "note": "oracle uses known synthetic PCM; never infer trims on arbitrary audio from this search",
+  "runs": [
+    {
+      "rate": 44100,
+      "format": "flac",
+      "tracks": [
+        {
+          "input_frames": 18713,
+          "decoded_frames": 18713,
+          "duration_frames": 18713,
+          "oracle_leading_frames": 0,
+          "alignment_correlation": 1.0,
+          "oracle_trailing_frames": 0,
+          "packet_skip_samples": 0,
+          "packet_discard_padding": 0
+        },
+        {
+          "input_frames": 22457,
+          "decoded_frames": 22457,
+          "duration_frames": 22457,
+          "oracle_leading_frames": 0,
+          "alignment_correlation": 1.0,
+          "oracle_trailing_frames": 0,
+          "packet_skip_samples": 0,
+          "packet_discard_padding": 0
+        }
+      ],
+      "joined_extra_frames": 0,
+      "controlled_trim_joined_frames": null,
+      "lossless_bit_exact": true
+    },
+    {
+      "rate": 44100,
+      "format": "mp3_xing",
+      "tracks": [
+        {
+          "input_frames": 18713,
+          "decoded_frames": 18713,
+          "duration_frames": 20736,
+          "oracle_leading_frames": 0,
+          "alignment_correlation": 1.0,
+          "oracle_trailing_frames": 0,
+          "packet_skip_samples": 1105,
+          "packet_discard_padding": 918
+        },
+        {
+          "input_frames": 22457,
+          "decoded_frames": 22457,
+          "duration_frames": 24192,
+          "oracle_leading_frames": 0,
+          "alignment_correlation": 1.0,
+          "oracle_trailing_frames": 0,
+          "packet_skip_samples": 1105,
+          "packet_discard_padding": 630
+        }
+      ],
+      "joined_extra_frames": 0,
+      "controlled_trim_joined_frames": null,
+      "lossless_bit_exact": null
+    },
+    {
+      "rate": 44100,
+      "format": "mp3_no_xing",
+      "tracks": [
+        {
+          "input_frames": 18713,
+          "decoded_frames": 20736,
+          "duration_frames": null,
+          "oracle_leading_frames": 1105,
+          "alignment_correlation": 1.0,
+          "oracle_trailing_frames": 918,
+          "packet_skip_samples": 0,
+          "packet_discard_padding": 0
+        },
+        {
+          "input_frames": 22457,
+          "decoded_frames": 24192,
+          "duration_frames": null,
+          "oracle_leading_frames": 1105,
+          "alignment_correlation": 1.0,
+          "oracle_trailing_frames": 630,
+          "packet_skip_samples": 0,
+          "packet_discard_padding": 0
+        }
+      ],
+      "joined_extra_frames": 3758,
+      "controlled_trim_joined_frames": null,
+      "lossless_bit_exact": null
+    },
+    {
+      "rate": 44100,
+      "format": "aac_m4a",
+      "tracks": [
+        {
+          "input_frames": 18713,
+          "decoded_frames": 19456,
+          "duration_frames": 18713,
+          "oracle_leading_frames": 0,
+          "alignment_correlation": 0.996037,
+          "oracle_trailing_frames": 743,
+          "packet_skip_samples": 1024,
+          "packet_discard_padding": 0
+        },
+        {
+          "input_frames": 22457,
+          "decoded_frames": 22528,
+          "duration_frames": 22457,
+          "oracle_leading_frames": 0,
+          "alignment_correlation": 0.998847,
+          "oracle_trailing_frames": 71,
+          "packet_skip_samples": 1024,
+          "packet_discard_padding": 0
+        }
+      ],
+      "joined_extra_frames": 814,
+      "controlled_trim_joined_frames": 41170,
+      "lossless_bit_exact": null
+    },
+    {
+      "rate": 44100,
+      "format": "aac_adts",
+      "tracks": [
+        {
+          "input_frames": 18713,
+          "decoded_frames": 20480,
+          "duration_frames": null,
+          "oracle_leading_frames": 1024,
+          "alignment_correlation": 0.996037,
+          "oracle_trailing_frames": 743,
+          "packet_skip_samples": 0,
+          "packet_discard_padding": 0
+        },
+        {
+          "input_frames": 22457,
+          "decoded_frames": 23552,
+          "duration_frames": null,
+          "oracle_leading_frames": 1024,
+          "alignment_correlation": 0.998847,
+          "oracle_trailing_frames": 71,
+          "packet_skip_samples": 0,
+          "packet_discard_padding": 0
+        }
+      ],
+      "joined_extra_frames": 2862,
+      "controlled_trim_joined_frames": null,
+      "lossless_bit_exact": null
+    },
+    {
+      "rate": 48000,
+      "format": "flac",
+      "tracks": [
+        {
+          "input_frames": 18713,
+          "decoded_frames": 18713,
+          "duration_frames": 18713,
+          "oracle_leading_frames": 0,
+          "alignment_correlation": 1.0,
+          "oracle_trailing_frames": 0,
+          "packet_skip_samples": 0,
+          "packet_discard_padding": 0
+        },
+        {
+          "input_frames": 22457,
+          "decoded_frames": 22457,
+          "duration_frames": 22457,
+          "oracle_leading_frames": 0,
+          "alignment_correlation": 1.0,
+          "oracle_trailing_frames": 0,
+          "packet_skip_samples": 0,
+          "packet_discard_padding": 0
+        }
+      ],
+      "joined_extra_frames": 0,
+      "controlled_trim_joined_frames": null,
+      "lossless_bit_exact": true
+    },
+    {
+      "rate": 48000,
+      "format": "mp3_xing",
+      "tracks": [
+        {
+          "input_frames": 18713,
+          "decoded_frames": 18713,
+          "duration_frames": 20736,
+          "oracle_leading_frames": 0,
+          "alignment_correlation": 1.0,
+          "oracle_trailing_frames": 0,
+          "packet_skip_samples": 1105,
+          "packet_discard_padding": 918
+        },
+        {
+          "input_frames": 22457,
+          "decoded_frames": 22457,
+          "duration_frames": 24192,
+          "oracle_leading_frames": 0,
+          "alignment_correlation": 1.0,
+          "oracle_trailing_frames": 0,
+          "packet_skip_samples": 1105,
+          "packet_discard_padding": 630
+        }
+      ],
+      "joined_extra_frames": 0,
+      "controlled_trim_joined_frames": null,
+      "lossless_bit_exact": null
+    },
+    {
+      "rate": 48000,
+      "format": "mp3_no_xing",
+      "tracks": [
+        {
+          "input_frames": 18713,
+          "decoded_frames": 20736,
+          "duration_frames": 20736,
+          "oracle_leading_frames": 1105,
+          "alignment_correlation": 1.0,
+          "oracle_trailing_frames": 918,
+          "packet_skip_samples": 0,
+          "packet_discard_padding": 0
+        },
+        {
+          "input_frames": 22457,
+          "decoded_frames": 24192,
+          "duration_frames": 24192,
+          "oracle_leading_frames": 1105,
+          "alignment_correlation": 1.0,
+          "oracle_trailing_frames": 630,
+          "packet_skip_samples": 0,
+          "packet_discard_padding": 0
+        }
+      ],
+      "joined_extra_frames": 3758,
+      "controlled_trim_joined_frames": null,
+      "lossless_bit_exact": null
+    },
+    {
+      "rate": 48000,
+      "format": "aac_m4a",
+      "tracks": [
+        {
+          "input_frames": 18713,
+          "decoded_frames": 19456,
+          "duration_frames": 18713,
+          "oracle_leading_frames": 0,
+          "alignment_correlation": 0.995919,
+          "oracle_trailing_frames": 743,
+          "packet_skip_samples": 1024,
+          "packet_discard_padding": 0
+        },
+        {
+          "input_frames": 22457,
+          "decoded_frames": 22528,
+          "duration_frames": 22457,
+          "oracle_leading_frames": 0,
+          "alignment_correlation": 0.997411,
+          "oracle_trailing_frames": 71,
+          "packet_skip_samples": 1024,
+          "packet_discard_padding": 0
+        }
+      ],
+      "joined_extra_frames": 814,
+      "controlled_trim_joined_frames": 41170,
+      "lossless_bit_exact": null
+    },
+    {
+      "rate": 48000,
+      "format": "aac_adts",
+      "tracks": [
+        {
+          "input_frames": 18713,
+          "decoded_frames": 20480,
+          "duration_frames": null,
+          "oracle_leading_frames": 1024,
+          "alignment_correlation": 0.995919,
+          "oracle_trailing_frames": 743,
+          "packet_skip_samples": 0,
+          "packet_discard_padding": 0
+        },
+        {
+          "input_frames": 22457,
+          "decoded_frames": 23552,
+          "duration_frames": null,
+          "oracle_leading_frames": 1024,
+          "alignment_correlation": 0.997411,
+          "oracle_trailing_frames": 71,
+          "packet_skip_samples": 0,
+          "packet_discard_padding": 0
+        }
+      ],
+      "joined_extra_frames": 2862,
+      "controlled_trim_joined_frames": null,
+      "lossless_bit_exact": null
+    }
+  ]
+}
