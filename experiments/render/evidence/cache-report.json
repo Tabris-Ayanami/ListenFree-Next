@@ -1,0 +1,120 @@
+{
+  "browser": "158.0.8127.0",
+  "viewport_css": [
+    1280,
+    800
+  ],
+  "runs": [
+    {
+      "profile": "scroll",
+      "variant": "live",
+      "n": 90,
+      "p50_ms": 16.7,
+      "p95_ms": 16.7,
+      "max_ms": 16.8,
+      "offline_cache_setup_ms": null
+    },
+    {
+      "profile": "scroll",
+      "variant": "flat",
+      "n": 90,
+      "p50_ms": 16.7,
+      "p95_ms": 16.7,
+      "max_ms": 16.8,
+      "offline_cache_setup_ms": null
+    },
+    {
+      "profile": "expand",
+      "variant": "live",
+      "n": 90,
+      "p50_ms": 33.3,
+      "p95_ms": 66.6,
+      "max_ms": 66.7,
+      "offline_cache_setup_ms": null
+    },
+    {
+      "profile": "expand",
+      "variant": "cached",
+      "n": 90,
+      "p50_ms": 33.3,
+      "p95_ms": 50.1,
+      "max_ms": 66.7,
+      "offline_cache_setup_ms": 417.8
+    },
+    {
+      "profile": "expand",
+      "variant": "cached",
+      "n": 90,
+      "p50_ms": 33.3,
+      "p95_ms": 50,
+      "max_ms": 66.7,
+      "offline_cache_setup_ms": 398.2
+    },
+    {
+      "profile": "expand",
+      "variant": "live",
+      "n": 90,
+      "p50_ms": 33.3,
+      "p95_ms": 66.7,
+      "max_ms": 66.8,
+      "offline_cache_setup_ms": null
+    },
+    {
+      "profile": "scroll",
+      "variant": "flat",
+      "n": 90,
+      "p50_ms": 16.7,
+      "p95_ms": 16.7,
+      "max_ms": 16.8,
+      "offline_cache_setup_ms": null
+    },
+    {
+      "profile": "scroll",
+      "variant": "live",
+      "n": 90,
+      "p50_ms": 16.7,
+      "p95_ms": 16.7,
+      "max_ms": 16.7,
+      "offline_cache_setup_ms": null
+    },
+    {
+      "profile": "scroll",
+      "variant": "live",
+      "n": 90,
+      "p50_ms": 16.7,
+      "p95_ms": 16.7,
+      "max_ms": 16.8,
+      "offline_cache_setup_ms": null
+    },
+    {
+      "profile": "scroll",
+      "variant": "flat",
+      "n": 90,
+      "p50_ms": 16.7,
+      "p95_ms": 16.7,
+      "max_ms": 16.7,
+      "offline_cache_setup_ms": null
+    },
+    {
+      "profile": "expand",
+      "variant": "live",
+      "n": 90,
+      "p50_ms": 33.3,
+      "p95_ms": 66.7,
+      "max_ms": 66.7,
+      "offline_cache_setup_ms": null
+    },
+    {
+      "profile": "expand",
+      "variant": "cached",
+      "n": 90,
+      "p50_ms": 33.3,
+      "p95_ms": 66.6,
+      "max_ms": 83.4,
+      "offline_cache_setup_ms": 385.5
+    }
+  ],
+  "midpoint_percent_any_channel_over_10": 5.73,
+  "scroll_and_resize_invalidation": "pass",
+  "scope": "Linux headless rAF; cached bitmap precomputed by screenshot and Pillow, not shipping pipeline"
+}

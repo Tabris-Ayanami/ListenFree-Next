@@ -14,6 +14,8 @@ small{color:#d8c8e3} #list{position:absolute;inset:85px 0 0 210px;overflow:auto;
 #island{position:absolute;z-index:2;left:0;top:0;width:100%;height:100%;transform-origin:0 0;overflow:clip;border-radius:var(--round);
 border:1px solid #ffffff57;background:linear-gradient(148deg,#d0bbdf49,#53395752 48%,#130f226d);box-shadow:inset 0 1px 1px #fff6,0 10px 32px #0008;
 backdrop-filter:blur(18px) saturate(1.43)}
+body.cache-live #island{backdrop-filter:none}
+#cache-layer{position:absolute;z-index:2;pointer-events:none;background-repeat:no-repeat;overflow:hidden}
 body.flat #island{backdrop-filter:none;background:#302838e8}
 #controls{position:absolute;z-index:3;display:grid;grid-template-columns:1fr auto 1fr;gap:14px;align-items:center;padding:0 18px;color:#fff}
 #controls[hidden],#detail[hidden],#volume-panel[hidden]{display:none}
@@ -32,6 +34,7 @@ button:focus-visible,input:focus-visible{outline:2px solid #eac3ff;outline-offse
 <aside><strong>ListenFree Next</strong><p>发现</p><p>歌单</p><p>电台</p><p>歌曲</p><p>专辑</p><p>艺术家</p><p>我的收藏</p></aside>
 <header><h1>本地歌曲</h1><small>10,000 条合成曲目 · 渲染实验</small></header>
 <section id="list" aria-label="合成曲目"><div id="space"><div id="rows"></div></div></section>
+<div id="cache-layer" hidden></div>
 <div id="island"></div>
 <div id="detail" hidden><div class="art"></div><div id="lyric"></div></div>
 <div id="controls">
@@ -45,6 +48,10 @@ button:focus-visible,input:focus-visible{outline:2px solid #eac3ff;outline-offse
 const $=id=>document.getElementById(id), N=10000, H=72;
 const list=$('list'), rows=$('rows'), island=$('island'), controls=$('controls'), detail=$('detail');
 const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
+const cached=$('cache-layer');
+let cacheKey=null;
+const sceneKey=()=>[innerWidth,innerHeight,list.scrollTop].join(':');
+function invalidateCache(){cached.hidden=true;document.body.classList.remove('cache-live');cacheKey=null;}
 const material=new URLSearchParams(location.search).get('material');
 document.body.classList.toggle('flat',material==='flat');
 let first=-1,last=-1;
@@ -58,7 +65,7 @@ function windowRows(){
   const i=a+j;return '<div class="row"><div class="art" style="--h:'+i*43%360+'"></div><b>合成曲目 '+String(i).padStart(5,'0')+' · Synthetic long title</b><small>Test artist '+i%71+'</small></div>';
  }).join('');
 }
-list.addEventListener('scroll',windowRows,{passive:true});
+list.addEventListener('scroll',()=>{if(cacheKey!==sceneKey())invalidateCache();windowRows();},{passive:true});
 let p=0,target=0,anim=0,seekCommit=27,mode='normal',hold=0,savedVolume=62;
 const line='云端样例 · 逐字歌词随时间点亮';
 $('lyric').replaceChildren(...Array.from(line,c=>Object.assign(document.createElement('span'),{textContent:c})));
@@ -67,6 +74,12 @@ function layout(){
  const x=22,y=innerHeight-100,w=innerWidth-44,h=80;
  const sx=(w+p*(innerWidth-28-w))/innerWidth, sy=(h+p*(innerHeight-28-h))/innerHeight;
  const bx=x+(14-x)*p,by=y+(14-y)*p,ry=22+12*p;
+ if(cacheKey!==null&&cacheKey!==sceneKey())invalidateCache();
+ if(cacheKey!==null)Object.assign(cached.style,{
+  left:bx+'px',top:by+'px',width:(sx*innerWidth)+'px',height:(sy*innerHeight)+'px',
+  borderRadius:'22px / '+ry+'px',backgroundPosition:(-bx)+'px '+(-by)+'px',
+  backgroundSize:innerWidth+'px '+innerHeight+'px'
+ });
  if(material==='bounded'){
   Object.assign(island.style,{left:bx+'px',top:by+'px',width:(sx*innerWidth)+'px',height:(sy*innerHeight)+'px'});
   island.style.setProperty('--round','22px / '+ry+'px');
@@ -106,13 +119,19 @@ $('seek').addEventListener('change',()=>{seekCommit=+$('seek').value;});
 $('mode').addEventListener('pointerdown',()=>{hold=setTimeout(()=>{mode=mode==='endless'?'normal':'endless';$('mode').textContent=mode==='endless'?'无尽':'模式';},700);});
 for(const e of ['pointerup','pointercancel','pointerleave'])$('mode').addEventListener(e,()=>clearTimeout(hold));
 addEventListener('resize',()=>{layout();windowRows();});
-window.probe={progress:()=>p, mode:()=>mode, seek:()=>seekCommit, highlights,
- snapshot(q){list.scrollTop=9000;windowRows();p=q;highlights(9);layout();}, workload(n){
+window.probe={cacheActive:()=>cacheKey!==null, async installCache(data,key){
+ const image=new Image();image.src=data;await image.decode();
+ if(key!==sceneKey())return false;
+ cached.style.backgroundImage='url('+JSON.stringify(data)+')';
+ cacheKey=key;cached.hidden=false;document.body.classList.add('cache-live');layout();return true;
+}, sceneKey, progress:()=>p, mode:()=>mode, seek:()=>seekCommit, highlights,
+ snapshot(q){list.scrollTop=9000;windowRows();p=q;highlights(9);layout();}, workload(n,profile='mixed'){
  const samples=[];let prev,i=0;
  return new Promise(resolve=>{
   function frame(t){
    if(prev!==undefined)samples.push(t-prev);prev=t;
-   list.scrollTop=9000+i*28;windowRows();p=(1-Math.cos(i/27))/2;
+   list.scrollTop=profile==='expand'?9000:9000+i*28;windowRows();
+   p=profile==='scroll'?0:(1-Math.cos(i/27))/2;
    highlights(Math.floor(i/7)%line.length+1);layout();
    if(++i<=n)requestAnimationFrame(frame);else resolve(samples);
   }
