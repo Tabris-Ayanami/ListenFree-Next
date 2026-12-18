@@ -45,7 +45,8 @@ button:focus-visible,input:focus-visible{outline:2px solid #eac3ff;outline-offse
 const $=id=>document.getElementById(id), N=10000, H=72;
 const list=$('list'), rows=$('rows'), island=$('island'), controls=$('controls'), detail=$('detail');
 const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
-document.body.classList.toggle('flat',new URLSearchParams(location.search).get('material')==='flat');
+const material=new URLSearchParams(location.search).get('material');
+document.body.classList.toggle('flat',material==='flat');
 let first=-1,last=-1;
 function windowRows(){
  const a=Math.max(0,Math.floor(list.scrollTop/H)-3);
@@ -65,8 +66,14 @@ function highlights(count){Array.from($('lyric').children).forEach((c,i)=>c.clas
 function layout(){
  const x=22,y=innerHeight-100,w=innerWidth-44,h=80;
  const sx=(w+p*(innerWidth-28-w))/innerWidth, sy=(h+p*(innerHeight-28-h))/innerHeight;
- island.style.transform='translate('+(x+(14-x)*p)+'px,'+(y+(14-y)*p)+'px) scale('+sx+','+sy+')';
- island.style.setProperty('--round',(22/sx)+'px / '+((22+12*p)/sy)+'px');
+ const bx=x+(14-x)*p,by=y+(14-y)*p,ry=22+12*p;
+ if(material==='bounded'){
+  Object.assign(island.style,{left:bx+'px',top:by+'px',width:(sx*innerWidth)+'px',height:(sy*innerHeight)+'px'});
+  island.style.setProperty('--round','22px / '+ry+'px');
+ }else{
+  island.style.transform='translate('+bx+'px,'+by+'px) scale('+sx+','+sy+')';
+  island.style.setProperty('--round',(22/sx)+'px / '+(ry/sy)+'px');
+ }
  Object.assign(controls.style,{left:x+'px',top:y+'px',width:w+'px',height:h+'px'});
  Object.assign(detail.style,{inset:'32px',opacity:String(p)});
  controls.style.opacity=String(1-p*.65);
@@ -99,7 +106,8 @@ $('seek').addEventListener('change',()=>{seekCommit=+$('seek').value;});
 $('mode').addEventListener('pointerdown',()=>{hold=setTimeout(()=>{mode=mode==='endless'?'normal':'endless';$('mode').textContent=mode==='endless'?'无尽':'模式';},700);});
 for(const e of ['pointerup','pointercancel','pointerleave'])$('mode').addEventListener(e,()=>clearTimeout(hold));
 addEventListener('resize',()=>{layout();windowRows();});
-window.probe={progress:()=>p, mode:()=>mode, seek:()=>seekCommit, highlights, workload(n){
+window.probe={progress:()=>p, mode:()=>mode, seek:()=>seekCommit, highlights,
+ snapshot(q){list.scrollTop=9000;windowRows();p=q;highlights(9);layout();}, workload(n){
  const samples=[];let prev,i=0;
  return new Promise(resolve=>{
   function frame(t){
