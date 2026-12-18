@@ -1,0 +1,30 @@
+# Local test inputs and captures
+/private/
+/fixtures/private/
+/captures/
+/traces/
+/local-data/
+/artifacts/
+*.etl
+*.dmp
+*.db
+*.db-*
+*.sqlite*
+*.log
+.env
+.env.*
+!.env.example
+*.pfx
+*.key
+*.pem
+
+# Local builds and editors
+/build/
+/out/
+/dist/
+/target/
+/cmake-build-*/
+.vs/
+*.user
+*.suo
+Thumbs.db
