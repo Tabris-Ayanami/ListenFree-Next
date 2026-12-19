@@ -1,0 +1,65 @@
+v24.24.0
+TAP version 13
+# Subtest: inited is required and advertised capabilities are enforced
+ok 1 - inited is required and advertised capabilities are enforced
+  ---
+  duration_ms: 2.002384
+  type: 'test'
+  ...
+# Subtest: passes exact coordinates, nested fields and all four qualities for five platforms
+ok 2 - passes exact coordinates, nested fields and all four qualities for five platforms
+  ---
+  duration_ms: 3.227857
+  type: 'test'
+  ...
+# Subtest: synthetic request callback body, headers, options and buffer utilities
+ok 3 - synthetic request callback body, headers, options and buffer utilities
+  ---
+  duration_ms: 0.775841
+  type: 'test'
+  ...
+# Subtest: local URL quality is null and local lyric / cover retain their shapes
+ok 4 - local URL quality is null and local lyric / cover retain their shapes
+  ---
+  duration_ms: 0.646691
+  type: 'test'
+  ...
+# Subtest: invalid resolution and non-Promise results are rejected
+ok 5 - invalid resolution and non-Promise results are rejected
+  ---
+  duration_ms: 0.631449
+  type: 'test'
+  ...
+# Subtest: rejected promises and adapter status can reach the caller without downgrade
+ok 6 - rejected promises and adapter status can reach the caller without downgrade
+  ---
+  duration_ms: 0.708252
+  type: 'test'
+  ...
+# Subtest: explicit cancellation, query timeout and outer deadline abort synthetic transport
+ok 7 - explicit cancellation, query timeout and outer deadline abort synthetic transport
+  ---
+  duration_ms: 36.928663
+  type: 'test'
+  ...
+# Subtest: concurrent resolves isolate cancellation and late result cannot settle again
+ok 8 - concurrent resolves isolate cancellation and late result cannot settle again
+  ---
+  duration_ms: 1.146837
+  type: 'test'
+  ...
+# Subtest: a throwing HTTP callback fails only its own resolve
+ok 9 - a throwing HTTP callback fails only its own resolve
+  ---
+  duration_ms: 0.723774
+  type: 'test'
+  ...
+1..9
+# tests 9
+# suites 0
+# pass 9
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 180.32474
