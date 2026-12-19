@@ -1,0 +1,72 @@
+{
+  "rate": 48000,
+  "track_frames": [
+    18713,
+    22457
+  ],
+  "cases": [
+    {
+      "format": "flac",
+      "output_frames": 41170,
+      "tail_discarded": [
+        0,
+        0
+      ],
+      "callbacks": 463,
+      "crossing_callbacks": 1,
+      "short_writes": 161,
+      "underrun_frames": 0
+    },
+    {
+      "format": "mp3_xing",
+      "output_frames": 41170,
+      "tail_discarded": [
+        0,
+        0
+      ],
+      "callbacks": 463,
+      "crossing_callbacks": 1,
+      "short_writes": 161,
+      "underrun_frames": 0
+    },
+    {
+      "format": "mp3_no_xing",
+      "output_frames": 44928,
+      "tail_discarded": [
+        0,
+        0
+      ],
+      "callbacks": 505,
+      "crossing_callbacks": 1,
+      "short_writes": 175,
+      "underrun_frames": 0
+    },
+    {
+      "format": "aac_m4a",
+      "output_frames": 41170,
+      "tail_discarded": [
+        743,
+        71
+      ],
+      "callbacks": 463,
+      "crossing_callbacks": 1,
+      "short_writes": 161,
+      "underrun_frames": 0
+    },
+    {
+      "format": "aac_adts",
+      "output_frames": 44032,
+      "tail_discarded": [
+        0,
+        0
+      ],
+      "callbacks": 495,
+      "crossing_callbacks": 1,
+      "short_writes": 172,
+      "underrun_frames": 0
+    }
+  ],
+  "bad_inputs_checked": 3,
+  "ffmpeg": "ffmpeg version 7.1.6-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers",
+  "scope": "Linux offline files, no device, ready-callback simulation"
+}
