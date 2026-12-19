@@ -10,16 +10,19 @@ import stat
 import time
 import uuid
 
+from decoder import StreamTrack
+
 RATE = 48000
 FRAMES_PER_TICK = 480
 MAX_LINE = 2048
 
 
 class Core:
-    def __init__(self, paths, sink):
+    def __init__(self, paths, sink, streams=None):
         # Small synthetic-only fixture; not a decoder, cache, or real-time output.
-        self.tracks = [(f"item-{i+1}", p.read_bytes()) for i, p in enumerate(paths)]
-        if not self.tracks or any(not pcm or len(pcm)%2 for _, pcm in self.tracks):
+        inputs = streams if streams is not None else [p.read_bytes() for p in paths]
+        self.tracks = [(f"item-{i+1}", src) for i,src in enumerate(inputs)]
+        if not inputs or (streams is None and any(not pcm or len(pcm)%2 for pcm in inputs)):
             raise ValueError("expected nonempty mono s16le fixtures")
         self.sink = sink
         self.session = uuid.uuid4().hex
@@ -28,12 +31,14 @@ class Core:
         self.position = 0
         self.total = 0
         self.state = "paused"
+        self.waiting_ticks = 0
 
     def snapshot(self):
         track = self.tracks[self.index][0] if self.index < len(self.tracks) else None
         return dict(v=1, session=self.session, queue_version=1, revision=self.revision,
                     item=track, position_frames=self.position, emitted_frames=self.total,
-                    sample_rate=RATE, state=self.state, monotonic_ns=time.monotonic_ns())
+                    sample_rate=RATE, state=self.state, monotonic_ns=time.monotonic_ns(),
+                    waiting_ticks=self.waiting_ticks)
 
     def request(self, msg):
         if not isinstance(msg,dict) or type(msg.get("v")) is not int or msg["v"]!=1:
@@ -64,13 +69,22 @@ class Core:
             budget = FRAMES_PER_TICK
             while budget and self.index < len(self.tracks):
                 pcm = self.tracks[self.index][1]
-                take = min(budget,len(pcm)//2-self.position)
-                pos_bytes = self.position*2
-                self.sink.write(pcm[pos_bytes:pos_bytes+2*take])
+                if isinstance(pcm, StreamTrack):
+                    data = pcm.take(budget)
+                    ended = pcm.done
+                    if not data and not ended:
+                        self.waiting_ticks += 1
+                        break
+                else:
+                    pos_bytes = self.position*2
+                    data = pcm[pos_bytes:pos_bytes+2*budget]
+                    ended = pos_bytes+len(data)==len(pcm)
+                take = len(data)//2
+                self.sink.write(data)
                 self.position+=take
                 self.total+=take
                 budget-=take
-                if 2*self.position==len(pcm):
+                if ended:
                     self.index+=1
                     self.position=0
                     self.revision+=1
@@ -101,7 +115,7 @@ class Core:
             await asyncio.sleep(.005)
 
 
-async def serve(box, paths, output):
+async def serve(box, paths, output, stream_limits):
     mode = box.parent.stat()
     if mode.st_uid != os.getuid() or stat.S_IMODE(mode.st_mode)!=0o700:
         raise ValueError("new mailbox must be in own mode 0700 directory")
@@ -111,23 +125,36 @@ async def serve(box, paths, output):
     loop.add_signal_handler(signal.SIGTERM,stop.set)
     loop.add_signal_handler(signal.SIGINT,stop.set)
     with output.open("xb") as sink:
-        core = Core(paths,sink)
-        box.mkdir(mode=0o700)
+        streams = None
+        if stream_limits is not None:
+            if len(paths)!=2 or len(stream_limits)!=2:
+                raise ValueError("streaming experiment accepts exactly two fixture tracks")
+            streams = [StreamTrack(p,n) for p,n in zip(paths,stream_limits)]
+        core = Core(paths,sink,streams)
         async with asyncio.TaskGroup() as tasks:
+            jobs = [tasks.create_task(s.produce()) for s in streams or []]
+            for source in streams or []:
+                await asyncio.wait_for(source.prefilled.wait(),15)
+            box.mkdir(mode=0o700)
             ticker = tasks.create_task(core.tick())
             mailbox = tasks.create_task(core.mailbox(box))
             await stop.wait()
             ticker.cancel()
             mailbox.cancel()
+            for job in jobs:
+                job.cancel()
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--decode",nargs=2,metavar=("FRAMES1","FRAMES2"),
+                    help="FFmpeg local fixtures; use a verified sample count or - for unknown")
     ap.add_argument("mailbox",type=Path)
     ap.add_argument("output",type=Path)
     ap.add_argument("tracks",nargs="+",type=Path)
     a = ap.parse_args()
-    asyncio.run(serve(a.mailbox,a.tracks,a.output))
+    limits = None if a.decode is None else [None if s=="-" else int(s) for s in a.decode]
+    asyncio.run(serve(a.mailbox,a.tracks,a.output,limits))
 
 
 if __name__=="__main__":

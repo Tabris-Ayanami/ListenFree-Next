@@ -43,15 +43,18 @@ def control(op,snap):
     return {"v":1,"op":op,**{k:snap[k] for k in ("session","queue_version","revision","item")}}
 
 
-def experiment(root):
+def experiment(root, fixture=None):
     counts=(12017,57613)
     pcm=[b"".join(struct.pack("<h",(i*251+j*3)%30001-15000) for j in range(n))
          for i,n in enumerate(counts,1)]
     paths=[root/"first.raw",root/"second.raw"]
     for p,data in zip(paths,pcm):
         p.write_bytes(data)
+    opts = []
+    if fixture is not None:
+        paths, pcm, opts = fixture(root,paths,pcm,counts)
     addr,sink=root/"mailbox",root/"sink.raw"
-    with subprocess.Popen([sys.executable,str(HERE/"core.py"),addr,sink,*paths],
+    with subprocess.Popen([sys.executable,str(HERE/"core.py"),*opts,addr,sink,*paths],
                           stderr=subprocess.PIPE,text=True) as host:
         try:
             wait_until(lambda:addr.exists() or host.poll() is not None)
@@ -83,7 +86,7 @@ def experiment(root):
             return dict(verified_frames=sum(counts),reconnected_item=new["item"],
                         snapshot_clock_increased=True,stale_command_rejected=True,
                         fresh_pause_resume=True,malformed_request_rejected=True,
-                        pcm_byte_exact=True,environment="Linux simulated PCM output, not sound card")
+                        pcm_byte_exact=True,decoder_waiting_ticks=ended["waiting_ticks"],environment="Linux simulated PCM output, not sound card")
         finally:
             if host.poll() is None:
                 host.terminate()

@@ -1,0 +1,45 @@
+{
+  "formats": [
+    "FLAC",
+    "AAC/M4A"
+  ],
+  "ffmpeg": "ffmpeg version 7.1.6-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers",
+  "compressed_track_stream_buffer": "4 chunks of at most 4096 bytes per Python queue",
+  "validation": "FLAC equals source; AAC output equals independent FFmpeg decode and fixture-specific trim",
+  "runs": [
+    {
+      "verified_frames": 69630,
+      "reconnected_item": "item-2",
+      "snapshot_clock_increased": true,
+      "stale_command_rejected": true,
+      "fresh_pause_resume": true,
+      "malformed_request_rejected": true,
+      "pcm_byte_exact": true,
+      "decoder_waiting_ticks": 0,
+      "environment": "Linux simulated PCM output, not sound card"
+    },
+    {
+      "verified_frames": 69630,
+      "reconnected_item": "item-2",
+      "snapshot_clock_increased": true,
+      "stale_command_rejected": true,
+      "fresh_pause_resume": true,
+      "malformed_request_rejected": true,
+      "pcm_byte_exact": true,
+      "decoder_waiting_ticks": 0,
+      "environment": "Linux simulated PCM output, not sound card"
+    },
+    {
+      "verified_frames": 69630,
+      "reconnected_item": "item-2",
+      "snapshot_clock_increased": true,
+      "stale_command_rejected": true,
+      "fresh_pause_resume": true,
+      "malformed_request_rejected": true,
+      "pcm_byte_exact": true,
+      "decoder_waiting_ticks": 0,
+      "environment": "Linux simulated PCM output, not sound card"
+    }
+  ],
+  "invalid_fixture_cases_passed": 2
+}
