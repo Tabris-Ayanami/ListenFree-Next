@@ -1,0 +1,32 @@
+[
+  {
+    "verified_frames": 69630,
+    "reconnected_item": "item-2",
+    "snapshot_clock_increased": true,
+    "stale_command_rejected": true,
+    "fresh_pause_resume": true,
+    "malformed_request_rejected": true,
+    "pcm_byte_exact": true,
+    "environment": "Linux simulated PCM output, not sound card"
+  },
+  {
+    "verified_frames": 69630,
+    "reconnected_item": "item-2",
+    "snapshot_clock_increased": true,
+    "stale_command_rejected": true,
+    "fresh_pause_resume": true,
+    "malformed_request_rejected": true,
+    "pcm_byte_exact": true,
+    "environment": "Linux simulated PCM output, not sound card"
+  },
+  {
+    "verified_frames": 69630,
+    "reconnected_item": "item-2",
+    "snapshot_clock_increased": true,
+    "stale_command_rejected": true,
+    "fresh_pause_resume": true,
+    "malformed_request_rejected": true,
+    "pcm_byte_exact": true,
+    "environment": "Linux simulated PCM output, not sound card"
+  }
+]
