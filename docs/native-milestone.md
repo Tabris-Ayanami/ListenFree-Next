@@ -104,6 +104,8 @@ cmake --build build-win
 - Cloud cross-compilation and Linux ring tests do not verify actual audio,
   GPU presentation, 165 Hz, performance, power or visual fidelity.
 
+The headless decoder host is described in [native-core.md](native-core.md).
+
 ### Local seek policy
 
 A file must declare seek support and duration. The UI seeks on pointer release

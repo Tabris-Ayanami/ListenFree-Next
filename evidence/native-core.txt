@@ -1,0 +1,5 @@
+Release cross-build: Debian 13, CMake 4.5.1, MinGW 14-posix; native GUI, audio check, and ListenFreeNextCore linked.
+Linux CTest 3/3: PCM, timeline, versioned protocol (stale IDs, strict framing, numeric bounds and truncated input).
+Host imports Media Foundation and system libraries only; no D3D/DComp/renderer link.
+Windows host launch, real playback and GUI attachment have not been tested. GUI attachment is not implemented.
+417648e147ec6e7d9a6390bc0b47b17d4191af57538e6f62609500774424ec0a  ListenFreeNextCore.exe

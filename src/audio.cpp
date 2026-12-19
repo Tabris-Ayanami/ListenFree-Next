@@ -307,10 +307,13 @@ bool Audio::seek(double fraction) {
     session_=std::make_unique<Session>(std::move(file),volume_,static_cast<std::int64_t>(request),paused);
     return true;
 }
-void Audio::toggle_pause() noexcept {
+bool Audio::pause_requested() const noexcept {
+    return session_ && session_->halted.load();
+}
+void Audio::toggle_pause() noexcept { set_paused(!pause_requested()); }
+void Audio::set_paused(bool pause) noexcept {
     if (!session_) return;
-    session_->halted.store(!session_->halted.load());
-    SetEvent(session_->command.get());
+    if (session_->halted.exchange(pause)!=pause) SetEvent(session_->command.get());
 }
 void Audio::set_volume(float volume) noexcept {
     volume_=std::clamp(volume,0.f,1.f);

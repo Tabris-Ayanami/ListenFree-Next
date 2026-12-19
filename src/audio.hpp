@@ -36,6 +36,8 @@ public:
     void stop() noexcept;
     bool seek(double fraction);
     void toggle_pause() noexcept;
+    void set_paused(bool pause) noexcept;
+    [[nodiscard]] bool pause_requested() const noexcept;
     void set_volume(float value) noexcept;
     [[nodiscard]] PlaybackStatus status() const noexcept;
 };
