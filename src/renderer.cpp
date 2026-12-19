@@ -220,10 +220,10 @@ struct Renderer::Gpu {
             label(state,{l.title.x,l.title.y+24,l.title.r,l.title.b},small.Get(),muted);
             rounded(l.progress,4,{.65f,.69f,.80f,.22f});
             auto fraction=ui.audio.duration_frames ?
-                std::clamp(double(ui.audio.submitted)/double(ui.audio.duration_frames),0.,1.) : 0.;
+                std::clamp(double(ui.audio.rendered_estimate)/double(ui.audio.duration_frames),0.,1.) : 0.;
             if (fraction>0) rounded({l.progress.x,l.progress.y,l.progress.x+
                 static_cast<float>(fraction)*(l.progress.r-l.progress.x),l.progress.b},4,accent);
-            label(clock(ui.audio.submitted,ui.audio.sample_rate),{29,l.progress.y,80,l.progress.b},small.Get(),muted);
+            label(clock(ui.audio.rendered_estimate,ui.audio.sample_rate),{29,l.progress.y,80,l.progress.b},small.Get(),muted);
             label(clock(ui.audio.duration_frames,ui.audio.sample_rate),{width-80,l.progress.y,width-24,l.progress.b},small.Get(),muted);
             label(ui.active_favorite?L"♥":L"♡",l.fav,center.Get(),ui.active_favorite?accent:normal);
             label(L"↻",l.mode,center.Get(),ui.shuffle?accent:normal);

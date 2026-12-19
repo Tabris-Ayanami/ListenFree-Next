@@ -12,6 +12,8 @@ struct PlaybackStatus {
     const wchar_t* operation{};
     unsigned sample_rate{};
     std::uint64_t submitted{}, duration_frames{}, missing_frames{};
+    std::uint64_t decoded{}, rendered_estimate{};
+    unsigned channels{}, bits{};
     float volume{1};
 };
 // This target has no renderer/window dependency. A subsequent host process can

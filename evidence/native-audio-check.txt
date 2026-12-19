@@ -1,0 +1,7 @@
+Debian 13 x86-64 / MinGW-w64 14-posix / CMake 4.5.1, Release.
+Verified build and link: GUI, same-core audio-only diagnostic, and Windows PCM unit-test executable.
+Linux host CTest: PCM ring 1/1 passed (2, 6, and 8-byte frames; 250000 threaded frames in order).
+Windows binaries were inspected as x64 PE32+; diagnostic imports exclude D3D11 and DComp.
+No Windows execution, sound, GPU, or power measurement was performed.
+dd2f8d9855c261445769b1ca4a747da46b90ec9e8e7a6ffd46f9de0e9e4b9beb  ListenFreeNext.exe
+6f4f38f92b36b8c546e54b3b7c00bd03333ee4d3a649e22107dfedba889a4985  ListenFreeNextCheck.exe

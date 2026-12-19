@@ -53,7 +53,20 @@ cmake --build build-win
    control and slider, and check that the end does not stall. Select two local
    files to check row selection and previous/next. Do not share the files; a
    short result and the HRESULT if shown are sufficient.
-4. Resize and scroll a list of files behind the floating island. Check that
+4. Optional audio-only check, without initializing D3D11. From the unpacked
+   directory in PowerShell:
+   ```powershell
+   $wav = .\New-SmokeWave.ps1 -Path (Join-Path $env:TEMP ("lf-smoke-" + [guid]::NewGuid() + ".wav"))
+   .\ListenFreeNextCheck.exe $wav 120000
+   $LASTEXITCODE
+   ```
+   It uses the same audio object as the GUI, plays at 20% stream gain, and
+   outputs no file paths. Expect exit 0 and `result=wasapi_drained` with
+   120,000 decoded/submitted/drained frames and zero inserted frames. A
+   successful result confirms that frames were accepted and no longer queued
+   in WASAPI, not that speakers/headphones were audible. Run it only on a
+   short local file. Audio-stage failures print an HRESULT.
+5. Resize and scroll a list of files behind the floating island. Check that
    text on the island does not blur with the background. Treat display
    scaling, material quality, and target refresh as unverified until observed.
 
@@ -67,7 +80,12 @@ cmake --build build-win
 - Media Foundation PCM decoding on the producer thread; preallocated
   frame-aligned SPSC ring; event-driven shared WASAPI on its own thread.
   WASAPI may convert to the default device format. No bit-perfect or gapless
-  claim. The progress display counts submitted samples, not hardware output.
+  claim. The progress display estimates a conservative lower bound from
+  submitted frames minus [WASAPI endpoint padding](https://learn.microsoft.com/windows/win32/api/audioclient/nf-audioclient-iaudioclient-getcurrentpadding).
+  This is not acoustic output time or a device-clock measurement.
+- The producer now sleeps on a buffer-space event rather than polling a full
+  ring, and the render thread wakes it after a successful transfer. Power and
+  scheduling overhead have not been benchmarked.
 - Wave/MP3/FLAC/AAC decode availability depends on installed Windows
   codecs; exact format coverage is unverified. Audio is currently a separate
   library and threads, not a persistent process. File switching waits for the

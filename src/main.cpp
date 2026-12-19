@@ -146,7 +146,7 @@ struct App {
         }
         if (a.state==Playback::paused || a.state==Playback::ended || a.state==Playback::error)
             KillTimer(hwnd,tick_id);
-        auto seconds=a.sample_rate ? a.submitted/a.sample_rate : 0;
+        auto seconds=a.sample_rate ? a.rendered_estimate/a.sample_rate : 0;
         if (last!=a.state || last_second!=seconds) {
             last=a.state;last_second=seconds;
             if (!IsIconic(hwnd)) dirty();
