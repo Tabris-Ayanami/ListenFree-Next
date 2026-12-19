@@ -1,0 +1,6 @@
+Windows x64 Release cross-build: GUI, core, diagnostic and isolated reconnect smoke executable linked.
+Linux CTest 3/3 for PCM, timeline and protocol. Windows named-pipe reconnect and audible continuity not executed.
+795b9d89ded4d5be3ca73d4a12fa67cc9cc07bc6d58090c6247d2eb25dbbfa6e  ListenFreeNext.exe
+3579793d8bbcf2c53b66b0a352aa726fec200bdce2612d89835f8ac201b679e9  ListenFreeNextCore.exe
+cccc82c692bc514fd3f2c7f02f9a4dd517960770cfa9afc0f4c7d43f9302f1df  ListenFreeNextCheck.exe
+3c2c1528dc60f1df182f47afb2a823b04f5e8501cbc609e35bb5d270c6a4c4ad  core_client_smoke.exe

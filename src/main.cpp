@@ -35,6 +35,7 @@ struct App {
     std::wstring search,title;
     Playback last{Playback::idle};
     std::uint64_t last_second{};
+    unsigned initial_polls{};
     std::mt19937 random{std::random_device{}()};
 
     float scale() const { return static_cast<float>(GetDpiForWindow(hwnd))/96.f; }
@@ -148,7 +149,9 @@ struct App {
             step(1);
             return;
         }
-        if (a.state==Playback::paused || a.state==Playback::ended || a.state==Playback::error)
+        if (a.state==Playback::idle && current<0 && audio.acknowledged_revision()>=1) title.clear();
+        if (a.state==Playback::paused || a.state==Playback::ended || a.state==Playback::error ||
+            (a.state==Playback::idle && (++initial_polls>=36 || last!=Playback::idle)))
             KillTimer(hwnd,tick_id);
         auto seconds=a.sample_rate ? a.position()/a.sample_rate : 0;
         if (last!=a.state || last_second!=seconds) {
@@ -163,6 +166,8 @@ struct App {
         int selection=active==indices.end() ? -1 : static_cast<int>(active-indices.begin());
         View v{visible,scroll,selection,volume_hover,show_queue,collapsed,shuffle,
                favorites.contains(current),title,search,audio.status(),seek_preview};
+        if (current<0 && (v.audio.state==Playback::playing || v.audio.state==Playback::paused))
+            v.detail=L"后台播放";
         render->paint(static_cast<unsigned>(r.right),static_cast<unsigned>(r.bottom),scale(),v);
     }
     Box volume_slider(Layout l) const {
@@ -299,6 +304,14 @@ LRESULT CALLBACK window_proc(HWND w,UINT message,WPARAM wp,LPARAM lp) {
                 return 0;
             }
             case WM_KEYDOWN:
+                if (GetKeyState(VK_CONTROL)<0 && GetKeyState(VK_SHIFT)<0 && wp=='Q') {
+                    app->audio.stop();
+                    app->current=-1; app->title.clear();
+                    app->last=Playback::opening;
+                    SetTimer(w,tick_id,150,nullptr);
+                    app->dirty();
+                    return 0;
+                }
                 if (GetKeyState(VK_CONTROL)<0 && wp=='O') { app->dialog(); return 0; }
                 if (GetKeyState(VK_CONTROL)<0 && wp=='F') { app->searching=true; return 0; }
                 if (wp==VK_SPACE && !app->searching && !(lp&(1L<<30))) { app->play(); return 0; }
@@ -342,6 +355,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
         app.render=std::make_unique<Renderer>(w);
         DragAcceptFiles(w,TRUE);
         ShowWindow(w,show);
+        SetTimer(w,tick_id,150,nullptr);
         int argc=0;
         struct LocalFreeArgs { void operator()(wchar_t** args) const noexcept {LocalFree(args);} };
         std::unique_ptr<wchar_t*,LocalFreeArgs> args(CommandLineToArgvW(GetCommandLineW(),&argc));

@@ -1,5 +1,6 @@
 #include "core_client.hpp"
 #include "core_protocol.hpp"
+#include "local_pipe.hpp"
 #include <array>
 #include <bit>
 #include <cmath>
@@ -11,37 +12,12 @@
 
 namespace lf {
 namespace {
-struct Attributes {
-    std::vector<std::byte> storage;
-    LPPROC_THREAD_ATTRIBUTE_LIST list{};
-    Attributes() {
-        SIZE_T size=0;
-        InitializeProcThreadAttributeList(nullptr,1,0,&size);
-        if (!size) throw WinError{win_error(),L"Size child handle list"};
-        storage.resize(size);
-        auto p=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
-        if (!InitializeProcThreadAttributeList(p,1,0,&size))
-            throw WinError{win_error(),L"Initialize child handle list"};
-        list=p;
-    }
-    ~Attributes() { DeleteProcThreadAttributeList(list); }
-};
 std::filesystem::path sibling() {
     std::wstring image(32768,L'\0');
     const auto n=GetModuleFileNameW(nullptr,image.data(),static_cast<DWORD>(image.size()));
     if (!n || n>=image.size()) throw WinError{win_error(),L"Find player directory"};
     image.resize(n);
     return std::filesystem::path(image).parent_path()/L"ListenFreeNextCore.exe";
-}
-void pipe_pair(Event& receive,Event& send) {
-    SECURITY_ATTRIBUTES attr{sizeof(attr),nullptr,TRUE};
-    HANDLE r{},w{};
-    if (!CreatePipe(&r,&w,&attr,65536)) throw WinError{win_error(),L"Create core control pipe"};
-    receive.reset(r); send.reset(w);
-}
-void private_handle(HANDLE handle) {
-    if (!SetHandleInformation(handle,HANDLE_FLAG_INHERIT,0))
-        throw WinError{win_error(),L"Protect parent pipe handle"};
 }
 std::string utf8(std::wstring_view path) {
     if (path.empty() || path.size()>core::max_line-32) throw WinError{E_INVALIDARG,L"Local file path"};
@@ -67,7 +43,8 @@ Playback read_state(std::string_view s) {
 
 struct CoreClient::Connection {
     struct Command { core::Op op; std::string text; };
-    Event process,output,input, wake=event(), quit=event(true), done=event(true);
+    Event pipe,wake=event(),quit=event(true);
+    std::wstring isolated;
     mutable std::mutex lock;
     std::deque<Command> pending;
     PlaybackStatus snapshot{};
@@ -75,48 +52,60 @@ struct CoreClient::Connection {
     std::uint64_t acknowledged{};
     std::jthread worker;
 
-    Connection() {
-        Event child_in,child_out;
-        pipe_pair(child_in,input);
-        pipe_pair(output,child_out);
-        private_handle(input.get());
-        private_handle(output.get());
-        SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};
-        auto nul=CreateFileW(L"NUL",GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,&sa,
-                             OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
-        if (nul==INVALID_HANDLE_VALUE) throw WinError{win_error(),L"Prepare child diagnostics handle"};
-        Event child_err(nul);
-        HANDLE handles[]{child_in.get(),child_out.get(),child_err.get()};
-        Attributes attrs;
-        if (!UpdateProcThreadAttribute(attrs.list,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                       handles,sizeof(handles),nullptr,nullptr))
-            throw WinError{win_error(),L"Restrict child handle inheritance"};
-        STARTUPINFOEXW start{};
-        start.StartupInfo.cb=sizeof(start);
-        start.StartupInfo.dwFlags=STARTF_USESTDHANDLES;
-        start.StartupInfo.hStdInput=child_in.get();
-        start.StartupInfo.hStdOutput=child_out.get();
-        start.StartupInfo.hStdError=child_err.get();
-        start.lpAttributeList=attrs.list;
-        auto exe=sibling();
-        PROCESS_INFORMATION pi{};
-        if (!CreateProcessW(exe.c_str(),nullptr,nullptr,nullptr,TRUE,
-            EXTENDED_STARTUPINFO_PRESENT|CREATE_NO_WINDOW,nullptr,nullptr,&start.StartupInfo,&pi))
-            throw WinError{win_error(),L"Start ListenFreeNextCore.exe next to the player"};
-        process.reset(pi.hProcess);
-        CloseHandle(pi.hThread);
-        child_in.reset(); child_out.reset(); child_err.reset();
-        try { worker=std::jthread([this]{ run(); }); }
-        catch (...) { TerminateProcess(process.get(),1); throw; }
+    explicit Connection(std::wstring tag):isolated(std::move(tag)) {
+        worker=std::jthread([this]{ run(); });
     }
     ~Connection() {
         SetEvent(quit.get());
-        if (WaitForSingleObject(done.get(),800)!=WAIT_OBJECT_0)
-            TerminateProcess(process.get(),1);
-        worker.join(); // Terminating the child breaks the pipe if the broker is blocked.
-        input.reset();
-        if (WaitForSingleObject(process.get(),800)!=WAIT_OBJECT_0)
-            TerminateProcess(process.get(),1);
+        worker.join();
+        pipe.reset(); // Disconnect only; the background core is not killed.
+    }
+    void connect() {
+        LocalPipe identity(isolated);
+        auto exe=sibling();
+        bool started=false;
+        const auto end=GetTickCount64()+2500;
+        while (!exiting() && GetTickCount64()<end) {
+            auto raw=CreateFileW(identity.name.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,
+                      FILE_FLAG_OVERLAPPED|SECURITY_SQOS_PRESENT|SECURITY_IDENTIFICATION,nullptr);
+            if (raw!=INVALID_HANDLE_VALUE) {
+                Event connected(raw);
+                ULONG pid=0;
+                DWORD session=0;
+                if (!GetNamedPipeServerProcessId(raw,&pid) || !ProcessIdToSessionId(pid,&session) ||
+                    session!=identity.session) throw WinError{E_ACCESSDENIED,L"Unrecognized playback server session"};
+                Event server(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid));
+                std::wstring image(32768,L'\0');
+                DWORD length=static_cast<DWORD>(image.size());
+                if (!server || user_sid(server.get())!=identity.sid ||
+                    !QueryFullProcessImageNameW(server.get(),0,image.data(),&length) ||
+                    CompareStringOrdinal(image.data(),static_cast<int>(length),exe.c_str(),static_cast<int>(exe.native().size()),TRUE)!=CSTR_EQUAL)
+                    throw WinError{E_ACCESSDENIED,L"Unrecognized playback server executable"};
+                DWORD mode=PIPE_READMODE_MESSAGE;
+                if (!SetNamedPipeHandleState(raw,&mode,nullptr,nullptr))
+                    throw WinError{win_error(),L"Set playback message mode"};
+                pipe=std::move(connected);
+                return;
+            }
+            auto error=GetLastError();
+            if (error!=ERROR_FILE_NOT_FOUND && error!=ERROR_PIPE_BUSY)
+                throw WinError{HRESULT_FROM_WIN32(error),L"Open local playback pipe"};
+            if (error==ERROR_FILE_NOT_FOUND && !started) {
+                auto command=L"\""+exe.native()+L"\" --serve";
+                if (!isolated.empty()) command+=L" "+isolated;
+                STARTUPINFOW start{};
+                start.cb=sizeof(start);
+                PROCESS_INFORMATION pi{};
+                if (!CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,FALSE,
+                                    CREATE_NO_WINDOW,nullptr,nullptr,&start,&pi))
+                    throw WinError{win_error(),L"Start ListenFreeNextCore.exe next to the player"};
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                started=true;
+            }
+            WaitForSingleObject(quit.get(),20);
+        }
+        if (!exiting()) throw WinError{HRESULT_FROM_WIN32(ERROR_TIMEOUT),L"Connect to playback core (another window may be connected)"};
     }
 
     void enqueue(core::Op op,std::string text) { // Caller holds lock.
@@ -132,37 +121,26 @@ struct CoreClient::Connection {
     bool exiting() const { return WaitForSingleObject(quit.get(),0)==WAIT_OBJECT_0; }
     std::string transaction(std::string_view cmd,std::uint64_t id) {
         const auto request="LF1\t"+std::to_string(id)+"\t"+std::string(cmd)+"\n";
-        DWORD sent=0;
-        if (!WriteFile(input.get(),request.data(),static_cast<DWORD>(request.size()),&sent,nullptr) ||
-            sent!=request.size()) throw WinError{HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE),L"Send playback command"};
-        std::string response;
-        std::array<char,512> buf{};
         const auto end=GetTickCount64()+5000;
-        while (!exiting()) {
-            if (GetTickCount64()>=end) throw WinError{HRESULT_FROM_WIN32(ERROR_TIMEOUT),L"Playback core response timeout"};
-            DWORD ready=0;
-            if (!PeekNamedPipe(output.get(),nullptr,0,nullptr,&ready,nullptr))
-                throw WinError{win_error(),L"Read playback core pipe"};
-            if (!ready) {
-                WaitForSingleObject(quit.get(),10);
-                continue;
-            }
-            DWORD read=0;
-            if (!ReadFile(output.get(),buf.data(),std::min<DWORD>(ready,512),&read,nullptr) || !read)
-                throw WinError{win_error(),L"Read playback core reply"};
-            response.append(buf.data(),read);
-            auto newline=response.find('\n');
-            if (response.size()>512 || (newline!=response.npos && newline+1!=response.size()))
-                throw WinError{E_FAIL,L"Invalid playback core reply framing"};
-            if (newline!=response.npos) { response.pop_back(); return response; }
-        }
-        return {};
+        auto waiting=[&] {return !exiting() && GetTickCount64()<end;};
+        OverlappedPipe async(pipe.get());
+        DWORD sent=0;
+        if ((!WriteFile(pipe.get(),request.data(),static_cast<DWORD>(request.size()),&sent,async.prepare()) &&
+             !async.finish(GetLastError(),sent,waiting)) || sent!=request.size())
+            throw WinError{HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE),L"Send playback command"};
+        std::array<char,512> reply{};
+        DWORD size=0;
+        if ((!ReadFile(pipe.get(),reply.data(),static_cast<DWORD>(reply.size()),&size,async.prepare()) &&
+             !async.finish(GetLastError(),size,waiting)) || !size || reply[size-1]!='\n')
+            throw WinError{HRESULT_FROM_WIN32(ERROR_TIMEOUT),L"Read playback reply"};
+        return {reply.data(),size-1};
     }
     void run() noexcept {
         try {
+            connect();
             bool active=true; // first status also verifies the protocol.
             std::uint64_t id=0;
-            HANDLE events[]{quit.get(),wake.get(),process.get()};
+            HANDLE events[]{quit.get(),wake.get()};
             while (!exiting()) {
                 Command command{core::Op::status,"status"};
                 {
@@ -199,13 +177,12 @@ struct CoreClient::Connection {
                     acknowledged=response.revision;
                     desired_pause=response.paused!=0;
                 }
-                auto wait=WaitForMultipleObjects(3,events,FALSE,active?120:INFINITE);
-                if (wait==WAIT_OBJECT_0+2) throw WinError{HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE),L"Playback core exited"};
+                auto wait=WaitForMultipleObjects(2,events,FALSE,active?120:INFINITE);
                 if (wait==WAIT_FAILED) throw WinError{win_error(),L"Wait for playback command"};
             }
         } catch (const WinError& e) { fail(e.code,e.operation); }
         catch (...) { fail(E_FAIL,L"Playback connection failed"); }
-        SetEvent(done.get());
+        pipe.reset();
     }
     void fail(HRESULT hr,const wchar_t* action) noexcept {
         std::lock_guard g(lock);
@@ -215,7 +192,7 @@ struct CoreClient::Connection {
         snapshot.operation=action;
     }
 };
-CoreClient::CoreClient():conn_(std::make_unique<Connection>()) {}
+CoreClient::CoreClient(std::wstring tag):conn_(std::make_unique<Connection>(std::move(tag))) {}
 CoreClient::~CoreClient()=default;
 PlaybackStatus CoreClient::status() const {
     std::lock_guard g(conn_->lock);
@@ -245,6 +222,10 @@ void CoreClient::set_volume(float gain) {
     std::lock_guard g(conn_->lock);
     conn_->enqueue(core::Op::volume,"volume\t"+std::to_string(std::lround(v*10000)));
     conn_->snapshot.volume=v;
+}
+void CoreClient::stop() {
+    std::lock_guard g(conn_->lock);
+    conn_->enqueue(core::Op::stop,"stop");
 }
 void CoreClient::toggle_pause() {
     std::lock_guard g(conn_->lock);

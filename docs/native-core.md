@@ -5,16 +5,21 @@ Foundation decoder, PCM ring and event-driven WASAPI device in the same
 `listenfree_audio` library as the GUI. No network listeners, service
 installation, other-machine access or PCM transport are involved.
 
-The GUI now starts the adjacent core executable with only its three standard
-handles listed for inheritance. A broker thread owns pipe I/O; the GUI submits
-bounded commands and reads a cached snapshot. PCM never crosses the pipe.
-The GUI quits the core by closing its private input after stopping the broker.
-Closing the window still stops playback; reconnect and persistent background
-lifetime remain separate milestones. A disconnected core is not restarted
-automatically.
+The GUI connects on its broker thread via a per-user, per-Windows-session
+named pipe. The pipe rejects remote connections, and access is limited by the
+current user's SID. The client also checks the server process session, SID
+and executable path. There is one connected UI at a time. The child is
+launched with handle inheritance disabled, resolving its path beside the GUI.
 
-The executable location is resolved from the GUI image path, not PATH or the
-working directory. See Microsoft's [handle inheritance guidance](https://learn.microsoft.com/en-us/windows/win32/procthread/creating-processes).
+Closing the GUI drops the connection but does not stop the audio object.
+A new GUI can attach to the current position, gain and playback state. This
+phase does not restore the old queue, metadata, title or previous page.
+Without a GUI, the currently playing file finishes, then the idle core exits
+after about 15 seconds. Paused playback is retained; reopen the GUI and press
+Ctrl+Shift+Q to stop. The core does not persist across logoff or restart.
+
+The server uses overlapped I/O and local-only access. See Microsoft's
+[CreateNamedPipeW documentation](https://learn.microsoft.com/windows/win32/api/namedpipeapi/nf-namedpipeapi-createnamedpipew).
 
 ## LF1 local protocol
 
@@ -24,8 +29,9 @@ or extra fields. Syntax: `LF1<TAB>id<TAB>operation[<TAB>argument]<LF>`.
 Request IDs are strictly increasing positive uint64 values per process;
 duplicate and out-of-order valid commands do not mutate playback. A malformed
 request does not consume an ID. A well-formed request that fails execution
-does consume its ID. A truncated final line is discarded. Closing stdin
-stops playback and closes the process.
+does consume its ID. A truncated final line is discarded. Closing stdin stops playback and closes the diagnostic process. When serving
+the private pipe instead, disconnect resets request IDs but leaves the core
+revision and playback state intact.
 
 | Operation | Argument |
 |---|---|
@@ -58,6 +64,9 @@ denotes a stream/framing failure, 3 a setup or output failure.
 Cross-compilation and Linux parser tests do not run the Windows process.
 
 
-The Windows CTest `core_client_smoke` launches a real child and waits for a
-volume control acknowledgement without needing a sound device. It is compiled
-but not executed by the Linux cross-build.
+The Windows CTest `core_client_smoke` uses an isolated endpoint, sets a volume,
+disconnects, and checks the same volume and revision after reconnecting. It
+requires no sound device and is compiled but not executed by the Linux
+cross-build. To verify actual background sound, play a longer local WAV, close
+the GUI, hear uninterrupted playback and reopen it at the advanced position.
+Press Ctrl+Shift+Q to stop playback.

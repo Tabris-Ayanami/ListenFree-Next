@@ -96,7 +96,8 @@ cmake --build build-win
 - Wave/MP3/FLAC/AAC decode availability depends on installed Windows
   codecs; exact format coverage is unverified. Audio now runs in a child
   Windows process. The GUI submits commands asynchronously. Closing the GUI
-  still retires the child. Device changes require reopening the track.
+  leaves the current track playing; reopening reconnects to the playhead.
+  Ctrl+Shift+Q stops playback. Device changes require reopening the track.
 - Search and in-memory queue are intentionally local. Other sidebar pages,
   real metadata/cover rendering, persistent playback
   identity/queue and source adapters are not yet implemented. This is a

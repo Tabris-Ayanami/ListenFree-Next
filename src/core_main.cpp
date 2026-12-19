@@ -1,7 +1,9 @@
 // Independent local process owning the real decoder, PCM ring and WASAPI.
-// Only anonymous parent-provided stdin/stdout are intended for UI integration.
+// StdIO remains available for diagnostics; the GUI uses a private local pipe.
 #include "audio.hpp"
 #include "core_protocol.hpp"
+#include "local_pipe.hpp"
+#include <sstream>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -44,37 +46,25 @@ std::filesystem::path local_path(std::string_view bytes) {
     return std::filesystem::path(path);
 }
 
-void reply(std::uint64_t id,std::string_view result,PlaybackStatus status,
-           std::uint64_t revision,bool paused) {
-    // Numeric snapshot only; never echo local paths or media metadata.
-    std::cout<<"LF1\t"<<id<<'\t'<<result<<'\t'<<state_name(status.state)
-             <<'\t'<<revision<<'\t'<<status.sample_rate<<'\t'<<status.position()
-             <<'\t'<<status.duration_frames<<'\t'<<status.missing_frames
-             <<'\t'<<std::lround(status.volume*10000)
-             <<'\t'<<(status.seekable?1:0)<<'\t'<<(paused?1:0)
-             <<'\t'<<std::hex<<static_cast<std::uint32_t>(status.error)
-             <<std::dec<<'\n'<<std::flush;
+std::string reply(std::uint64_t id,std::string_view result,PlaybackStatus status,
+                  std::uint64_t revision,bool paused) {
+    std::ostringstream out;
+    out<<"LF1\t"<<id<<'\t'<<result<<'\t'<<state_name(status.state)
+       <<'\t'<<revision<<'\t'<<status.sample_rate<<'\t'<<status.position()
+       <<'\t'<<status.duration_frames<<'\t'<<status.missing_frames
+       <<'\t'<<std::lround(status.volume*10000)
+       <<'\t'<<(status.seekable?1:0)<<'\t'<<(paused?1:0)
+       <<'\t'<<std::hex<<static_cast<std::uint32_t>(status.error)<<'\n';
+    return std::move(out).str();
 }
 
-int run() {
-    std::ios::sync_with_stdio(false);
-    Audio audio;
-    core::Gate gate;
-    std::uint64_t revision=0;
-    core::LineReader input;
-    std::string_view line;
-    for (;;) {
-        auto read=input.next(std::cin,line);
-        if (read!=core::Read::line) return read==core::Read::closed ? 0 : 2;
-        const auto r=gate.accept(line);
-        auto status=audio.status();
-        if (r.error!=core::Error::none) {
-            reply(r.id,core::name(r.error),status,revision,audio.pause_requested());
-            if (!std::cout) return 3;
-            continue;
-        }
-        std::string_view result="ok";
-        bool exiting=false;
+std::string dispatch(Audio& audio,std::uint64_t& revision,core::Gate& gate,
+                     std::string_view line,bool& exiting) {
+    const auto r=gate.accept(line);
+    auto status=audio.status();
+    if (r.error!=core::Error::none)
+        return reply(r.id,core::name(r.error),status,revision,audio.pause_requested());
+    std::string_view result="ok";
         try {
             switch(r.op) {
                 case Op::status: break;
@@ -109,13 +99,74 @@ int run() {
             status.error=E_FAIL;
             result="command_failed";
         }
-        reply(r.id,result,status,revision,audio.pause_requested());
+    return reply(r.id,result,status,revision,audio.pause_requested());
+}
+
+int run_stdio() {
+    std::ios::sync_with_stdio(false);
+    Audio audio;
+    core::Gate gate;
+    std::uint64_t revision=0;
+    core::LineReader input;
+    std::string_view line;
+    bool exiting=false;
+    while (!exiting) {
+        auto read=input.next(std::cin,line);
+        if (read!=core::Read::line) return read==core::Read::closed ? 0 : 2;
+        std::cout<<dispatch(audio,revision,gate,line,exiting)<<std::flush;
         if (!std::cout) return 3;
-        if (exiting) return 0;
     }
+    return 0;
+}
+
+int serve(std::wstring_view isolated={}) {
+    auto pipe=LocalPipe(isolated).create();
+    OverlappedPipe async(pipe.get());
+    Audio audio;
+    std::uint64_t revision=0;
+    bool exiting=false;
+    std::array<char,core::max_line+2> input{};
+    while (!exiting) {
+        auto idle_since=GetTickCount64();
+        auto waiting=[&] {
+            auto s=audio.status().state;
+            auto now=GetTickCount64();
+            if (s==Playback::playing || s==Playback::paused || s==Playback::opening)
+                idle_since=now;
+            return now-idle_since<15000;
+        };
+        if (!ConnectNamedPipe(pipe.get(),async.prepare())) {
+            auto e=GetLastError();
+            DWORD ignored=0;
+            if (e!=ERROR_PIPE_CONNECTED && !async.finish(e,ignored,waiting)) break;
+        }
+        core::Gate gate;  // IDs belong to this connection, not the audio session.
+        while (!exiting) {
+            DWORD size=0;
+            if (!ReadFile(pipe.get(),input.data(),static_cast<DWORD>(input.size()),&size,async.prepare()) &&
+                !async.finish(GetLastError(),size,[]{return true;})) break;
+            if (!size || input[size-1]!='\n') break;
+            auto response=dispatch(audio,revision,gate,{input.data(),size-1},exiting);
+            DWORD sent=0;
+            auto end=GetTickCount64()+3000;
+            if ((!WriteFile(pipe.get(),response.data(),static_cast<DWORD>(response.size()),&sent,async.prepare()) &&
+                 !async.finish(GetLastError(),sent,[&]{return GetTickCount64()<end;})) ||
+                sent!=response.size()) break;
+        }
+        DisconnectNamedPipe(pipe.get());
+    }
+    return 0;
 }
 }
 
-int main() {
-    try { return run(); } catch (...) { return 3; }
+int main(int argc,char** argv) {
+    try {
+        if (argc==1) return run_stdio();
+        if (argc>=2 && argc<=3 && std::string_view(argv[1])=="--serve") {
+            std::wstring tag;
+            if (argc==3) for (unsigned char c:std::string_view(argv[2])) tag+=wchar_t(c);
+            return serve(tag);
+        }
+        return 2;
+    } catch (...) { return 3; }
 }

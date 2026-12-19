@@ -4,19 +4,31 @@
 #include <thread>
 
 using namespace std::chrono_literals;
+bool expect_gain(lf::CoreClient& connection) {
+    const auto deadline=std::chrono::steady_clock::now()+4s;
+    while (std::chrono::steady_clock::now()<deadline) {
+        auto s=connection.status();
+        if (s.state==lf::Playback::error) return false;
+        if (connection.acknowledged_revision()>=1)
+            return s.state==lf::Playback::idle && std::abs(s.volume-.37f)<.0001f &&
+                !connection.seek(.5);
+        std::this_thread::sleep_for(10ms);
+    }
+    return false;
+}
 int main() {
     try {
-        lf::CoreClient client;
-        client.set_volume(.37f);
-        const auto deadline=std::chrono::steady_clock::now()+4s;
-        while (std::chrono::steady_clock::now()<deadline) {
-            auto s=client.status();
-            if (s.state==lf::Playback::error) return 2;
-            if (client.acknowledged_revision()>=1)
-                return s.state==lf::Playback::idle && std::abs(s.volume-.37f)<.0001f &&
-                    !client.seek(.5) ? 0 : 3;
-            std::this_thread::sleep_for(10ms);
+        // This endpoint is distinct from the user's live application.
+        auto tag=std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
+        {
+            lf::CoreClient first(tag);
+            first.set_volume(.37f);
+            if (!expect_gain(first)) return 2;
         }
+        {
+            lf::CoreClient second(tag);
+            if (!expect_gain(second)) return 3; // no new volume command
+        }
+        return 0;
     } catch (...) { return 4; }
-    return 5;
 }
