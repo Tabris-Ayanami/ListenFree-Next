@@ -1,5 +1,6 @@
 #pragma once
 #include "win.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -15,6 +16,12 @@ struct PlaybackStatus {
     std::uint64_t decoded{}, rendered_estimate{};
     unsigned channels{}, bits{};
     float volume{1};
+    std::uint64_t timeline_origin{};
+    bool seekable{};
+    [[nodiscard]] std::uint64_t position() const noexcept {
+        auto p=timeline_origin+rendered_estimate;
+        return duration_frames ? std::min(p,duration_frames) : p;
+    }
 };
 // This target has no renderer/window dependency. A subsequent host process can
 // own Audio and expose its controls/status without moving any PCM through IPC.
@@ -27,6 +34,7 @@ public:
     ~Audio();
     void open(std::filesystem::path local);
     void stop() noexcept;
+    bool seek(double fraction);
     void toggle_pause() noexcept;
     void set_volume(float value) noexcept;
     [[nodiscard]] PlaybackStatus status() const noexcept;

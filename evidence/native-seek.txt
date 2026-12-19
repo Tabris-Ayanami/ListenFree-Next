@@ -1,0 +1,5 @@
+Windows x64 GUI, audio-only diagnostic and two unit test executables: Release cross-build completed (Debian MinGW-w64 14-posix).
+Linux CTest: pcm_ring and timeline passed. Timeline exercises exact/sub-frame cuts, negative preroll, and saturation.
+No Windows Media Foundation, WASAPI, mouse behavior, seek accuracy or latency was executed/measured in the cloud.
+e9cb4288fb8a865c9cb6bec7cd8467ab07713973465ff76d04fdf7ffc9d06e4d  ListenFreeNext.exe
+3ab6ddf7ee97c55b05f256bdd7696fa83d9b59122d3194448076a17deefaa8d4  ListenFreeNextCheck.exe

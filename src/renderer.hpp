@@ -21,6 +21,7 @@ struct View {
     bool volume_open{}, show_queue{}, island_small{}, shuffle{}, active_favorite{};
     std::wstring_view detail, query;
     PlaybackStatus audio;
+    double seek_preview{-1};
 };
 class Renderer {
     struct Gpu;

@@ -1,5 +1,7 @@
 #include "audio.hpp"
 #include "pcm_ring.hpp"
+#include "timeline.hpp"
+#include <cmath>
 #include <audioclient.h>
 #include <avrt.h>
 #include <ksmedia.h>
@@ -39,7 +41,10 @@ constexpr DWORD media_source=static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE);
 struct Audio::Session {
     Event quit=event(true), command=event(), writable=event();
     std::atomic<Playback> state{Playback::opening};
-    std::atomic<bool> halted{false}, eof{false};
+    std::atomic<bool> halted, eof{false}, seekable{false};
+    std::atomic<std::uint64_t> duration_ticks{0}, origin{0};
+    const std::filesystem::path file;
+    const std::int64_t target;
     std::atomic<float> wanted_volume;
     std::atomic<unsigned> rate{0}, channel_count{0}, bit_depth{0};
     std::atomic<std::uint64_t> submitted{0}, duration{0}, missing{0}, decoded{0}, rendered{0};
@@ -48,8 +53,9 @@ struct Audio::Session {
     std::atomic<const wchar_t*> operation{nullptr};
     std::jthread decoder;
 
-    explicit Session(const std::filesystem::path& file,float gain):wanted_volume(gain) {
-        decoder=std::jthread([this,file] {
+    explicit Session(std::filesystem::path path,float gain,std::int64_t start=0,bool paused=false)
+        :halted(paused),file(std::move(path)),target(start),wanted_volume(gain) {
+        decoder=std::jthread([this] {
             try { decode(file); }
             catch (const WinError& e) {
                 if (!cancelled()) fail(e);
@@ -98,10 +104,25 @@ struct Audio::Session {
         if (SUCCEEDED(reader->GetPresentationAttribute(media_source,MF_PD_DURATION,&len)) &&
             len.vt==VT_UI8) {
             auto time=len.uhVal.QuadPart;
-            duration.store((time/10'000'000)*wave->nSamplesPerSec+
-                           (time%10'000'000)*wave->nSamplesPerSec/10'000'000);
+            if (time<=INT64_MAX) {
+                duration_ticks.store(time);
+                duration.store(time_frames(time,wave->nSamplesPerSec));
+            }
         }
         PropVariantClear(&len);
+        PROPVARIANT characteristics{};
+        if (SUCCEEDED(reader->GetPresentationAttribute(media_source,MF_SOURCE_READER_MEDIASOURCE_CHARACTERISTICS,
+                                                       &characteristics)) && characteristics.vt==VT_UI4)
+            seekable.store((characteristics.ulVal&MFMEDIASOURCE_CAN_SEEK) && duration.load()>1);
+        PropVariantClear(&characteristics);
+        if (target>0) {
+            PROPVARIANT from{};
+            from.vt=VT_I8;
+            from.hVal.QuadPart=target;
+            check(reader->SetCurrentPosition(GUID_NULL,from),L"Seek in local audio");
+            origin.store(time_frames(target,wave->nSamplesPerSec));
+        }
+        bool preroll=target>0;
         PcmRing ring(wave->nBlockAlign,32768);
         std::jthread output;
         HANDLE write_wakes[]{quit.get(),writable.get()};
@@ -117,7 +138,8 @@ struct Audio::Session {
             while (!cancelled()) {
                 DWORD flags=0;
                 ComPtr<IMFSample> sample;
-                check(reader->ReadSample(format_stream,0,nullptr,&flags,nullptr,sample.GetAddressOf()),
+                LONGLONG timestamp=0;
+                check(reader->ReadSample(format_stream,0,nullptr,&flags,&timestamp,sample.GetAddressOf()),
                       L"Decode local audio");
                 if (flags & (MF_SOURCE_READERF_ERROR|MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED))
                     throw WinError{E_FAIL,L"PCM stream changed or failed"};
@@ -129,6 +151,15 @@ struct Audio::Session {
                     ReleaseBuffer unlock{data.Get()};
                     if (bytes%wave->nBlockAlign) throw WinError{E_FAIL,L"Truncated PCM frame"};
                     std::span<const std::byte> input(reinterpret_cast<const std::byte*>(pointer),bytes);
+                    if (preroll && !input.empty()) {
+                        auto drop=trim_to_time(timestamp,target,wave->nSamplesPerSec,bytes/wave->nBlockAlign);
+                        input=input.subspan(drop*wave->nBlockAlign);
+                        if (!input.empty()) {
+                            origin.store(time_frames(static_cast<std::uint64_t>(std::max(timestamp,target)),
+                                                     wave->nSamplesPerSec));
+                            preroll=false;
+                        }
+                    }
                     while (!input.empty() && !cancelled()) {
                         auto written=ring.push(input);
                         input=input.subspan(written*wave->nBlockAlign);
@@ -260,6 +291,22 @@ void Audio::open(std::filesystem::path local) {
     session_=std::make_unique<Session>(local,volume_);
 }
 void Audio::stop() noexcept { session_.reset(); }
+bool Audio::seek(double fraction) {
+    if (!session_ || !session_->seekable.load() || !std::isfinite(fraction)) return false;
+    const auto status_now=status().state;
+    if (status_now!=Playback::paused && status_now!=Playback::playing && status_now!=Playback::ended) return false;
+    const auto total=session_->duration_ticks.load();
+    const auto hz=session_->rate.load();
+    const auto safe_end=total-std::min(total,(timebase+hz-1)/hz);
+    const auto fraction_clamped=std::clamp(fraction,0.,1.);
+    const auto request=fraction_clamped>=1. ? safe_end :
+        std::min(safe_end,static_cast<std::uint64_t>(fraction_clamped*static_cast<double>(total)));
+    auto file=session_->file;
+    const bool paused=status_now==Playback::ended || session_->halted.load();
+    stop();  // Retire and join old device/decoder before opening a new PCM ring.
+    session_=std::make_unique<Session>(std::move(file),volume_,static_cast<std::int64_t>(request),paused);
+    return true;
+}
 void Audio::toggle_pause() noexcept {
     if (!session_) return;
     session_->halted.store(!session_->halted.load());
@@ -279,6 +326,7 @@ PlaybackStatus Audio::status() const noexcept {
     auto failure=s.failure.load(std::memory_order_acquire);
     return {FAILED(failure)?Playback::error:state,failure,s.operation.load(std::memory_order_relaxed),
             s.rate.load(),s.submitted.load(),s.duration.load(),s.missing.load(),
-            s.decoded.load(),s.rendered.load(),s.channel_count.load(),s.bit_depth.load(),volume_};
+            s.decoded.load(),s.rendered.load(),s.channel_count.load(),s.bit_depth.load(),volume_,
+            s.origin.load(),s.seekable.load()};
 }
 }

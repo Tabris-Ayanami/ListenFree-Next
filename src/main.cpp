@@ -29,6 +29,8 @@ struct App {
     int current{-1}, scroll{};
     bool show_queue{}, collapsed{}, shuffle{}, volume_hover{}, grabbing{}, searching{};
     float saved_gain{1};
+    bool seeking{};
+    double seek_preview{-1};
     std::wstring search,title;
     Playback last{Playback::idle};
     std::uint64_t last_second{};
@@ -139,6 +141,7 @@ struct App {
             alert(hwnd,L"播放失败",WinError{a.error,a.operation?a.operation:L"Audio playback"});
             return;
         }
+        if (a.state==Playback::ended && seeking) return;
         if (a.state==Playback::ended && last!=Playback::ended && current>=0 &&
             (current+1<static_cast<int>(files.size()) || (shuffle && files.size()>1))) {
             step(1);
@@ -146,7 +149,7 @@ struct App {
         }
         if (a.state==Playback::paused || a.state==Playback::ended || a.state==Playback::error)
             KillTimer(hwnd,tick_id);
-        auto seconds=a.sample_rate ? a.rendered_estimate/a.sample_rate : 0;
+        auto seconds=a.sample_rate ? a.position()/a.sample_rate : 0;
         if (last!=a.state || last_second!=seconds) {
             last=a.state;last_second=seconds;
             if (!IsIconic(hwnd)) dirty();
@@ -158,7 +161,7 @@ struct App {
         auto active=std::find(indices.begin(),indices.end(),current);
         int selection=active==indices.end() ? -1 : static_cast<int>(active-indices.begin());
         View v{visible,scroll,selection,volume_hover,show_queue,collapsed,shuffle,
-               favorites.contains(current),title,search,audio.status()};
+               favorites.contains(current),title,search,audio.status(),seek_preview};
         render->paint(static_cast<unsigned>(r.right),static_cast<unsigned>(r.bottom),scale(),v);
     }
     Box volume_slider(Layout l) const {
@@ -168,12 +171,45 @@ struct App {
         audio.set_volume(1.f-(y-(l.volume.y-110))/101.f);
         dirty();
     }
+    double seek_fraction(Layout l,float x) const {
+        return std::clamp(static_cast<double>((x-l.progress.x)/(l.progress.r-l.progress.x)),0.,1.);
+    }
+    void release_pointer(float x) {
+        if (seeking) {
+            const auto fraction=seek_fraction(layout(),x);
+            seeking=false;
+            seek_preview=-1;
+            ReleaseCapture();
+            if (audio.seek(fraction)) {
+                last=Playback::opening;
+                last_second=0;
+                SetTimer(hwnd,tick_id,150,nullptr);
+            }
+            dirty();
+        } else if (grabbing) {
+            grabbing=false;
+            ReleaseCapture();
+        }
+    }
+    void cancel_pointer() {
+        grabbing=false;
+        if (seeking) {
+            seeking=false;
+            seek_preview=-1;
+            dirty();
+        }
+    }
     void click(float x,float y) {
         auto l=layout();
         searching=l.search.has(x,y);
         if (searching) return;
         if (l.open.has(x,y)) dialog();
-        else if (l.play.has(x,y)) play();
+        else if (!collapsed && audio.status().seekable &&
+                 Box{l.progress.x,l.progress.y-5,l.progress.r,l.progress.b+5}.has(x,y)) {
+            seeking=true;
+            seek_preview=seek_fraction(l,x);
+            SetCapture(hwnd);
+        } else if (l.play.has(x,y)) play();
         else if (l.back.has(x,y)) step(-1);
         else if (l.next.has(x,y)) step(1);
         else if (collapsed && x>l.collapse.x && y>=l.island.y) collapsed=false;
@@ -196,6 +232,7 @@ struct App {
     }
     void mouse(float x,float y) {
         auto l=layout();
+        if (seeking) { seek_preview=seek_fraction(l,x); dirty(); return; }
         if (grabbing) { slider(l,y); return; }
         bool on=!collapsed && (l.volume.has(x,y) || (volume_hover && volume_slider(l).has(x,y)));
         if (on!=volume_hover) { volume_hover=on; dirty(); }
@@ -248,8 +285,8 @@ LRESULT CALLBACK window_proc(HWND w,UINT message,WPARAM wp,LPARAM lp) {
             case WM_LBUTTONDOWN:
                 app->click(static_cast<float>(GET_X_LPARAM(lp))/app->scale(),static_cast<float>(GET_Y_LPARAM(lp))/app->scale()); return 0;
             case WM_LBUTTONUP:
-                if (app->grabbing) { app->grabbing=false; ReleaseCapture(); } return 0;
-            case WM_CAPTURECHANGED: app->grabbing=false; return 0;
+                app->release_pointer(static_cast<float>(GET_X_LPARAM(lp))/app->scale()); return 0;
+            case WM_CAPTURECHANGED: app->cancel_pointer(); return 0;
             case WM_MOUSEMOVE:
                 app->mouse(static_cast<float>(GET_X_LPARAM(lp))/app->scale(),static_cast<float>(GET_Y_LPARAM(lp))/app->scale()); return 0;
             case WM_MOUSELEAVE:

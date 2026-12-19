@@ -66,6 +66,13 @@ cmake --build build-win
    successful result confirms that frames were accepted and no longer queued
    in WASAPI, not that speakers/headphones were audible. Run it only on a
    short local file. Audio-stage failures print an HRESULT.
+   To also check midpoint seek on the 2.5 s, 48 kHz fixture, run
+   `.\ListenFreeNextCheck.exe $wav 60000 --seek-half`. Expected: an origin
+   of 60,000 frames and 60,000 drained after the seek.
+   These are Windows acceptance expectations, not cloud measurements.
+   In the GUI, drag the progress bar while paused, then release: only the
+   preview moves until release, and playback stays paused at the new position.
+   Repeat while playing and at both ends of the bar.
 5. Resize and scroll a list of files behind the floating island. Check that
    text on the island does not blur with the background. Treat display
    scaling, material quality, and target refresh as unverified until observed.
@@ -91,8 +98,18 @@ cmake --build build-win
   library and threads, not a persistent process. File switching waits for the
   previous local decode to exit. Device changes require reopening the track.
 - Search and in-memory queue are intentionally local. Other sidebar pages,
-  real metadata/cover rendering, accurate seeking, persistent playback
+  real metadata/cover rendering, persistent playback
   identity/queue and source adapters are not yet implemented. This is a
   Windows smoke build, not the final player or a visual tradeoff decision.
 - Cloud cross-compilation and Linux ring tests do not verify actual audio,
   GPU presentation, 165 Hz, performance, power or visual fidelity.
+
+### Local seek policy
+
+A file must declare seek support and duration. The UI seeks on pointer release
+and cancels the preview on lost capture. Each seek retires the old output
+stream and creates a fresh decoder, ring and output, preserving paused/playing
+intent. [Media Foundation seeking](https://learn.microsoft.com/windows/win32/api/mfreadwrite/nf-mfreadwrite-imfsourcereader-setcurrentposition)
+may start early; the player discards complete PCM frames before the target.
+If the first usable sample starts later, the timeline anchors to that sample.
+Codec-level seek accuracy, endpoint latency, and glitches need Windows tests.
