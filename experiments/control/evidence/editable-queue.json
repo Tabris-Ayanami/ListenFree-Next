@@ -1,0 +1,47 @@
+{
+  "runs": [
+    {
+      "order": [
+        "A",
+        "C",
+        "B"
+      ],
+      "frames": 33791,
+      "stale_results": 1,
+      "queue_version": 3,
+      "waiting_ticks": 10,
+      "pcm_byte_exact": true,
+      "stale_control_rejected": true,
+      "duplicate_id_tail_rejected": true
+    },
+    {
+      "order": [
+        "A",
+        "C",
+        "B"
+      ],
+      "frames": 33791,
+      "stale_results": 1,
+      "queue_version": 3,
+      "waiting_ticks": 10,
+      "pcm_byte_exact": true,
+      "stale_control_rejected": true,
+      "duplicate_id_tail_rejected": true
+    },
+    {
+      "order": [
+        "A",
+        "C",
+        "B"
+      ],
+      "frames": 33791,
+      "stale_results": 1,
+      "queue_version": 3,
+      "waiting_ticks": 9,
+      "pcm_byte_exact": true,
+      "stale_control_rejected": true,
+      "duplicate_id_tail_rejected": true
+    }
+  ],
+  "scope": "real mailbox and offline core, synthetic resolvers; no device"
+}

@@ -17,14 +17,18 @@ class NextResult:
         self.ready = None
         self.dropped = 0
 
-    def request(self, item):
+    def invalidate(self):
         self.generation += 1
+        self.current = None
         self.ready = None
+
+    def request(self, item):
+        self.invalidate()
         self.current = Ticket(self.session,self.generation,item)
         return self.current
 
     def resolve(self, ticket, synthetic_data):
-        if ticket!=self.current or self.ready is not None:
+        if ticket is None or ticket!=self.current or self.ready is not None:
             self.dropped += 1
             return False
         self.ready = synthetic_data

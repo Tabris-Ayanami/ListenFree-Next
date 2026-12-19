@@ -27,6 +27,7 @@ class Core:
         self.sink = sink
         self.session = uuid.uuid4().hex
         self.revision = 0
+        self.queue_version = 1
         self.index = 0
         self.position = 0
         self.total = 0
@@ -37,7 +38,7 @@ class Core:
 
     def snapshot(self):
         track = self.tracks[self.index][0] if self.index < len(self.tracks) else None
-        return dict(v=1, session=self.session, queue_version=1, revision=self.revision,
+        return dict(v=1, session=self.session, queue_version=self.queue_version, revision=self.revision,
                     item=track, position_frames=self.position, emitted_frames=self.total,
                     sample_rate=RATE, state=self.state, monotonic_ns=time.monotonic_ns(),
                     waiting_ticks=self.waiting_ticks, buffering=self.buffering, failure=self.failure)
@@ -50,10 +51,7 @@ class Core:
             return dict(ok=True,snapshot=self.snapshot())
         if cmd not in ("play","pause"):
             return {"ok":False,"error":"unknown_command"}
-        if (msg.get("session")!=self.session or
-                type(msg.get("queue_version")) is not int or msg["queue_version"]!=1 or
-                type(msg.get("revision")) is not int or msg["revision"]!=self.revision or
-                msg.get("item")!=self.snapshot()["item"]):
+        if not self.matches(msg):
             return dict(ok=False,error="stale",snapshot=self.snapshot())
         if self.state in ("ended","error"):
             return dict(ok=False,error=self.state,snapshot=self.snapshot())
@@ -65,13 +63,27 @@ class Core:
             self.revision+=1
         return dict(ok=True,snapshot=self.snapshot())
 
+    def matches(self,msg):
+        return (msg.get("session")==self.session and
+                type(msg.get("queue_version")) is int and msg["queue_version"]==self.queue_version and
+                type(msg.get("revision")) is int and msg["revision"]==self.revision and
+                msg.get("item")==self.snapshot()["item"])
+
+    def refill(self, waiting_tick=True):
+        """At the end of loaded items, wait or end if no next item exists."""
+        self.state = "ended"
+        self.buffering = False
+        return False
+
     async def tick(self):
         while True:
             await asyncio.sleep(.01)
             if self.state!="playing":
                 continue
             budget = FRAMES_PER_TICK
-            while budget and self.index < len(self.tracks):
+            while budget:
+                if self.index == len(self.tracks) and not self.refill():
+                    break
                 pcm = self.tracks[self.index][1]
                 if isinstance(pcm, StreamTrack):
                     if pcm.error is not None:
@@ -100,8 +112,8 @@ class Core:
                     self.index+=1
                     self.position=0
                     self.revision+=1
-            if self.index==len(self.tracks):
-                self.state="ended"
+            if self.index==len(self.tracks) and not budget and self.state=="playing":
+                self.refill(False)
             self.sink.flush()
 
     async def mailbox(self, directory):
