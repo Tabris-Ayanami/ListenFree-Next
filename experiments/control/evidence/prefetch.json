@@ -1,0 +1,61 @@
+{
+  "core_trials": [
+    {
+      "next_failure": false,
+      "first_started_without_next": true,
+      "waiting_ticks": 3,
+      "frames": 3904,
+      "state": "ended",
+      "pcm_byte_exact": true
+    },
+    {
+      "next_failure": false,
+      "first_started_without_next": true,
+      "waiting_ticks": 3,
+      "frames": 3904,
+      "state": "ended",
+      "pcm_byte_exact": true
+    },
+    {
+      "next_failure": false,
+      "first_started_without_next": true,
+      "waiting_ticks": 3,
+      "frames": 3904,
+      "state": "ended",
+      "pcm_byte_exact": true
+    },
+    {
+      "next_failure": true,
+      "first_started_without_next": true,
+      "waiting_ticks": 0,
+      "frames": 2401,
+      "state": "error",
+      "pcm_byte_exact": true
+    },
+    {
+      "next_failure": true,
+      "first_started_without_next": true,
+      "waiting_ticks": 0,
+      "frames": 2401,
+      "state": "error",
+      "pcm_byte_exact": true
+    },
+    {
+      "next_failure": true,
+      "first_started_without_next": true,
+      "waiting_ticks": 0,
+      "frames": 2401,
+      "state": "error",
+      "pcm_byte_exact": true
+    }
+  ],
+  "reference_gate": {
+    "same_item_old_generation_rejected": true,
+    "valid_sequence": [
+      "C",
+      "new B"
+    ],
+    "dropped": 2
+  },
+  "scope": "event-gated synthetic decoders; Linux core; no device/online data"
+}

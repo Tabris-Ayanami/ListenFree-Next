@@ -18,6 +18,7 @@ class StreamTrack:
         self.prefilled = asyncio.Event()
         self.fragment = b""
         self.done = False
+        self.error = None
         self.discarded_frames = 0
 
     def take(self, frames):

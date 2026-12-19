@@ -32,13 +32,15 @@ class Core:
         self.total = 0
         self.state = "paused"
         self.waiting_ticks = 0
+        self.buffering = False
+        self.failure = None
 
     def snapshot(self):
         track = self.tracks[self.index][0] if self.index < len(self.tracks) else None
         return dict(v=1, session=self.session, queue_version=1, revision=self.revision,
                     item=track, position_frames=self.position, emitted_frames=self.total,
                     sample_rate=RATE, state=self.state, monotonic_ns=time.monotonic_ns(),
-                    waiting_ticks=self.waiting_ticks)
+                    waiting_ticks=self.waiting_ticks, buffering=self.buffering, failure=self.failure)
 
     def request(self, msg):
         if not isinstance(msg,dict) or type(msg.get("v")) is not int or msg["v"]!=1:
@@ -53,11 +55,13 @@ class Core:
                 type(msg.get("revision")) is not int or msg["revision"]!=self.revision or
                 msg.get("item")!=self.snapshot()["item"]):
             return dict(ok=False,error="stale",snapshot=self.snapshot())
-        if self.state=="ended":
-            return dict(ok=False,error="ended",snapshot=self.snapshot())
+        if self.state in ("ended","error"):
+            return dict(ok=False,error=self.state,snapshot=self.snapshot())
         desired = "playing" if cmd=="play" else "paused"
         if desired!=self.state:
             self.state=desired
+            if desired=="paused":
+                self.buffering=False
             self.revision+=1
         return dict(ok=True,snapshot=self.snapshot())
 
@@ -70,15 +74,23 @@ class Core:
             while budget and self.index < len(self.tracks):
                 pcm = self.tracks[self.index][1]
                 if isinstance(pcm, StreamTrack):
+                    if pcm.error is not None:
+                        self.state="error"
+                        self.failure=pcm.error
+                        self.buffering=False
+                        self.revision+=1
+                        break
                     data = pcm.take(budget)
                     ended = pcm.done
                     if not data and not ended:
                         self.waiting_ticks += 1
+                        self.buffering=True
                         break
                 else:
                     pos_bytes = self.position*2
                     data = pcm[pos_bytes:pos_bytes+2*budget]
                     ended = pos_bytes+len(data)==len(pcm)
+                self.buffering=False
                 take = len(data)//2
                 self.sink.write(data)
                 self.position+=take
@@ -131,18 +143,28 @@ async def serve(box, paths, output, stream_limits):
                 raise ValueError("streaming experiment accepts exactly two fixture tracks")
             streams = [StreamTrack(p,n) for p,n in zip(paths,stream_limits)]
         core = Core(paths,sink,streams)
-        async with asyncio.TaskGroup() as tasks:
-            jobs = [tasks.create_task(s.produce()) for s in streams or []]
-            for source in streams or []:
-                await asyncio.wait_for(source.prefilled.wait(),15)
-            box.mkdir(mode=0o700)
-            ticker = tasks.create_task(core.tick())
-            mailbox = tasks.create_task(core.mailbox(box))
-            await stop.wait()
-            ticker.cancel()
-            mailbox.cancel()
-            for job in jobs:
-                job.cancel()
+        await run_core(core,box,stop,streams or [])
+
+
+async def load_track(stream, initial):
+    try:
+        await stream.produce()
+    except (ValueError,OSError,TimeoutError):
+        if initial and not stream.prefilled.is_set():
+            raise
+        stream.error="decode_failed"
+
+
+async def run_core(core, box, stop, streams):
+    async with asyncio.TaskGroup() as tasks:
+        jobs = [tasks.create_task(load_track(s,i==0)) for i,s in enumerate(streams)]
+        if streams:
+            await asyncio.wait_for(streams[0].prefilled.wait(),15)
+        box.mkdir(mode=0o700)
+        running = (tasks.create_task(core.tick()),tasks.create_task(core.mailbox(box)),*jobs)
+        await stop.wait()
+        for job in running:
+            job.cancel()
 
 
 def main():
