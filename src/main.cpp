@@ -1,4 +1,5 @@
 #include "renderer.hpp"
+#include "core_client.hpp"
 #include <commdlg.h>
 #include <shellapi.h>
 #include <windowsx.h>
@@ -21,7 +22,7 @@ void alert(HWND window,const wchar_t* kind,WinError error) {
 }
 struct App {
     HWND hwnd{};
-    Audio audio;
+    CoreClient audio;
     std::unique_ptr<Renderer> render;
     std::vector<std::filesystem::path> files,visible;
     std::vector<int> indices;

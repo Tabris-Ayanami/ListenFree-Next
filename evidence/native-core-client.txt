@@ -1,0 +1,7 @@
+Debian 13 MinGW-w64 Windows x64 Release: GUI, core, diagnostic and Windows IPC smoke executable linked.
+Linux CTest 3/3: PCM, timeline, LF1 request and reply parsing.
+GUI PE import inspection: no Media Foundation libraries; core owns its audio dependencies.
+Windows GUI launch, actual IPC roundtrip, audio output, and window-close behavior are not runtime-verified.
+61b93a7521edd963e81896e43c07d42d7dffeb8f1d976310128f291da688d887  ListenFreeNext.exe
+67f13f9fd66ac0d9d26fccffe30ba3c28505a008f053be0ccbd2a7b7a38fcacd  ListenFreeNextCore.exe
+461da4d59b8a2896efee03dfe9c884b52955b207af5cb39ee3dc549e36bcff16  ListenFreeNextCheck.exe

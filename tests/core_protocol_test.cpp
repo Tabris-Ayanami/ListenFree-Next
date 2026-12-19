@@ -32,4 +32,12 @@ int main() {
     if (reader.next(oversize,line)!=Read::bad_stream) return 5;
     std::istringstream empty("\n");
     if (reader.next(empty,line)!=Read::line || !line.empty()) return 6;
+    Reply reply;
+    constexpr std::string_view sample="LF1\t7\tok\tplaying\t3\t48000\t480\t120000\t0\t2000\t1\t0\t80004005\r";
+    if (!response(sample,7,reply) || reply.position!=480 || reply.gain!=2000 ||
+        reply.hr!=0x80004005 || reply.state!="playing" || response(sample,8,reply) ||
+        response("LF2\t7\tok\tplaying\t3\t48000\t480\t120000\t0\t2000\t1\t0\t0",7,reply) ||
+        response("LF1\t7\tok\tplaying\t3\t48000\t480\t120000\t0\t2000\t1\t2\t0",7,reply) ||
+        response("LF1\t7\tok\tplaying\t3\t48000\t480\t120000\t0\t2000\t1\t0\t0\tx",7,reply))
+        return 7;
 }

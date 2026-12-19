@@ -5,11 +5,16 @@ Foundation decoder, PCM ring and event-driven WASAPI device in the same
 `listenfree_audio` library as the GUI. No network listeners, service
 installation, other-machine access or PCM transport are involved.
 
-This is the host side of the split. The GUI executable still uses its
-in-process audio object. Next, replace that binding with a Win32 child client
-using explicitly inherited standard handles, asynchronous command delivery
-and snapshot caching. EOF currently retires the host; background playback
-surviving GUI exit and reconnect are separate milestones.
+The GUI now starts the adjacent core executable with only its three standard
+handles listed for inheritance. A broker thread owns pipe I/O; the GUI submits
+bounded commands and reads a cached snapshot. PCM never crosses the pipe.
+The GUI quits the core by closing its private input after stopping the broker.
+Closing the window still stops playback; reconnect and persistent background
+lifetime remain separate milestones. A disconnected core is not restarted
+automatically.
+
+The executable location is resolved from the GUI image path, not PATH or the
+working directory. See Microsoft's [handle inheritance guidance](https://learn.microsoft.com/en-us/windows/win32/procthread/creating-processes).
 
 ## LF1 local protocol
 
@@ -51,3 +56,8 @@ To exercise native audio interactively, launch the executable and send
 `pause`, `resume`, and `quit`. Start with the volume low. Exit code 2
 denotes a stream/framing failure, 3 a setup or output failure.
 Cross-compilation and Linux parser tests do not run the Windows process.
+
+
+The Windows CTest `core_client_smoke` launches a real child and waits for a
+volume control acknowledgement without needing a sound device. It is compiled
+but not executed by the Linux cross-build.

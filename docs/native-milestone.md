@@ -39,7 +39,7 @@ cmake --build build-win
 ## Windows smoke test
 
 1. Extract the build ZIP and start `ListenFreeNext.exe` as a standard user.
-   No installer or administrator rights are needed. Windows N requires Media
+   Keep `ListenFreeNextCore.exe` beside it. No installer or administrator rights are needed. Windows N requires Media
    Feature Pack for Media Foundation; the app requires a working D3D11 graphics
    driver and a default WASAPI playback endpoint.
 2. Click **打开音乐** (Ctrl+O), select a known-good PCM WAV from local storage,
@@ -94,9 +94,9 @@ cmake --build build-win
   ring, and the render thread wakes it after a successful transfer. Power and
   scheduling overhead have not been benchmarked.
 - Wave/MP3/FLAC/AAC decode availability depends on installed Windows
-  codecs; exact format coverage is unverified. Audio is currently a separate
-  library and threads, not a persistent process. File switching waits for the
-  previous local decode to exit. Device changes require reopening the track.
+  codecs; exact format coverage is unverified. Audio now runs in a child
+  Windows process. The GUI submits commands asynchronously. Closing the GUI
+  still retires the child. Device changes require reopening the track.
 - Search and in-memory queue are intentionally local. Other sidebar pages,
   real metadata/cover rendering, persistent playback
   identity/queue and source adapters are not yet implemented. This is a

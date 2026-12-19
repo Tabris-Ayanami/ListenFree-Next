@@ -100,3 +100,38 @@ public:
     }
 };
 }
+
+namespace lf::core {
+struct Reply {
+    std::uint64_t revision{}, position{}, duration{}, missing{};
+    unsigned rate{}, gain{}, seekable{}, paused{};
+    std::uint32_t hr{};
+    std::string_view result,state;
+};
+inline bool response(std::string_view line,std::uint64_t expected,Reply& out) {
+    if (!line.empty() && line.back()=='\r') line.remove_suffix(1);
+    std::array<std::string_view,13> fields;
+    for (std::size_t i=0;i<fields.size();++i) {
+        auto sep=line.find('\t');
+        if ((sep==line.npos)!=(i+1==fields.size())) return false;
+        fields[i]=line.substr(0,sep);
+        if (sep!=line.npos) line.remove_prefix(sep+1);
+    }
+    std::uint64_t id=0;
+    Reply r;
+    if (fields[0]!="LF1" || !number(fields[1],id) || id!=expected || fields[2].empty() ||
+        !number(fields[4],r.revision) || !number(fields[5],r.rate) || r.rate>768000 ||
+        !number(fields[6],r.position) || !number(fields[7],r.duration) ||
+        !number(fields[8],r.missing) || !number(fields[9],r.gain) || r.gain>10000 ||
+        !number(fields[10],r.seekable) || r.seekable>1 ||
+        !number(fields[11],r.paused) || r.paused>1 || fields[12].empty()) return false;
+    auto h=fields[12];
+    auto p=std::from_chars(h.data(),h.data()+h.size(),r.hr,16);
+    if (p.ec!=std::errc{} || p.ptr!=h.data()+h.size()) return false;
+    r.result=fields[2]; r.state=fields[3];
+    if (r.state!="idle" && r.state!="opening" && r.state!="playing" &&
+        r.state!="paused" && r.state!="ended" && r.state!="error") return false;
+    out=r;
+    return true;
+}
+}
