@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ListenFree Next · Render probe</title>
+<style>
+*{box-sizing:border-box} body{margin:0;background:#171923;color:#f5f1fa;font:15px system-ui,sans-serif}
+aside{position:absolute;inset:0 auto 0 0;width:210px;padding:30px;background:#20212d;border-right:1px solid #ffffff16}
+aside p{margin:24px 0;color:#cbc2d3} header{position:absolute;left:210px;right:0;top:0;height:85px;padding:20px 40px;background:#22222e;z-index:1} h1{margin:0;font-size:24px}
+small{color:#d8c8e3} #list{position:absolute;inset:85px 0 0 210px;overflow:auto;background:linear-gradient(145deg,#4c2d62,#232a4b 65%,#46344b)}
+#space{height:720000px;position:relative} #rows{position:absolute;inset:0 40px auto}
+.row{height:72px;border-bottom:1px solid #ffffff24;display:grid;grid-template-columns:54px 1fr 35%;gap:16px;align-items:center}
+.art{width:48px;height:48px;border-radius:8px;background:linear-gradient(125deg,hsl(var(--h) 80% 72%),hsl(calc(var(--h) + 65) 52% 26%))}
+#island{position:absolute;z-index:2;left:0;top:0;width:100%;height:100%;transform-origin:0 0;overflow:clip;border-radius:var(--round);
+border:1px solid #ffffff57;background:linear-gradient(148deg,#d0bbdf49,#53395752 48%,#130f226d);box-shadow:inset 0 1px 1px #fff6,0 10px 32px #0008;
+backdrop-filter:blur(18px) saturate(1.43)}
+body.cache-live #island{backdrop-filter:none}
+#cache-layer{position:absolute;z-index:2;pointer-events:none;background-repeat:no-repeat;overflow:hidden}
+body.flat #island{backdrop-filter:none;background:#302838e8}
+#controls{position:absolute;z-index:3;display:grid;grid-template-columns:1fr auto 1fr;gap:14px;align-items:center;padding:0 18px;color:#fff}
+#controls[hidden],#detail[hidden],#volume-panel[hidden]{display:none}
+.group{display:flex;align-items:center;gap:7px}.right{justify-content:flex-end}
+button,input{font:inherit}button{color:inherit;border:0;border-radius:9px;background:#ffffff14;padding:7px 10px;cursor:pointer;white-space:nowrap}
+button:focus-visible,input:focus-visible{outline:2px solid #eac3ff;outline-offset:2px}
+#cover{display:flex;align-items:center;min-width:0;text-align:left;gap:8px;background:transparent;padding:0}
+#cover .art{flex:none;width:42px;height:42px;--h:316} #cover span+span{overflow:hidden;text-overflow:ellipsis}
+#seek{position:absolute;inset:auto 18px 4px;width:calc(100% - 36px);height:7px;accent-color:#efd3f9}
+#volume-host{position:relative;padding:8px 0} #volume-panel{position:absolute;bottom:90%;left:50%;transform:translateX(-50%);padding:12px 7px;background:#44374df5;border-radius:24px;box-shadow:0 6px 20px #0006}
+#volume-panel input{writing-mode:vertical-lr;direction:rtl;height:128px;accent-color:#e9c2f9}
+#detail{z-index:3;position:absolute;display:grid;grid-template-columns:1fr 1fr;gap:7%;align-items:center;padding:6%;pointer-events:none}
+#detail .art{width:100%;height:auto;aspect-ratio:1;--h:316;border-radius:7%;box-shadow:0 20px 55px #0008}
+#lyric{font-size:clamp(18px,3vw,48px);font-weight:700;line-height:1.45;color:#fcf1ff} #lyric span{opacity:.34} #lyric span.on{opacity:1}
+</style>
+<aside><strong>ListenFree Next</strong><p>发现</p><p>歌单</p><p>电台</p><p>歌曲</p><p>专辑</p><p>艺术家</p><p>我的收藏</p></aside>
+<header><h1>本地歌曲</h1><small>10,000 条合成曲目 · 渲染实验</small></header>
+<section id="list" aria-label="合成曲目"><div id="space"><div id="rows"></div></div></section>
+<div id="cache-layer" hidden></div>
+<div id="island"></div>
+<div id="detail" hidden><div class="art"></div><div id="lyric"></div></div>
+<div id="controls">
+ <button id="cover" aria-label="切换播放详情" aria-expanded="false"><span class="art"></span><span>合成曲目 00042<br><small>Test artist / Synthetic Album</small></span></button>
+ <div class="group"><button data-key="previous">上一首</button><button data-key="play">播放</button><button data-key="next">下一首</button></div>
+ <div class="group right"><button data-key="favorite">收藏</button><button id="mode">模式</button><button data-key="queue">队列</button><div id="volume-host"><button id="volume-button" aria-label="静音">音量</button><div id="volume-panel" hidden><input id="volume" type="range" aria-label="音量" value="62"></div></div><button id="collapse">收起</button></div>
+ <input id="seek" type="range" aria-label="进度" value="27">
+</div>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), N=10000, H=72;
+const list=$('list'), rows=$('rows'), island=$('island'), controls=$('controls'), detail=$('detail');
+const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
+const cached=$('cache-layer');
+let cacheKey=null;
+const sceneKey=()=>[innerWidth,innerHeight,list.scrollTop].join(':');
+function invalidateCache(){cached.hidden=true;document.body.classList.remove('cache-live');cacheKey=null;}
+const material=new URLSearchParams(location.search).get('material');
+document.body.classList.toggle('flat',material==='flat');
+let first=-1,last=-1;
+function windowRows(){
+ const a=Math.max(0,Math.floor(list.scrollTop/H)-3);
+ const b=Math.min(N,Math.ceil((list.scrollTop+list.clientHeight)/H)+3);
+ if(a===first&&b===last) return;
+ first=a;last=b;
+ rows.style.transform='translateY('+a*H+'px)';
+ rows.innerHTML=Array.from({length:b-a},(_,j)=>{
+  const i=a+j;return '<div class="row"><div class="art" style="--h:'+i*43%360+'"></div><b>合成曲目 '+String(i).padStart(5,'0')+' · Synthetic long title</b><small>Test artist '+i%71+'</small></div>';
+ }).join('');
+}
+list.addEventListener('scroll',()=>{if(cacheKey!==sceneKey())invalidateCache();windowRows();},{passive:true});
+let p=0,target=0,anim=0,seekCommit=27,mode='normal',hold=0,savedVolume=62;
+const line='云端样例 · 逐字歌词随时间点亮';
+$('lyric').replaceChildren(...Array.from(line,c=>Object.assign(document.createElement('span'),{textContent:c})));
+function highlights(count){Array.from($('lyric').children).forEach((c,i)=>c.classList.toggle('on',i<count));}
+function layout(){
+ const x=22,y=innerHeight-100,w=innerWidth-44,h=80;
+ const sx=(w+p*(innerWidth-28-w))/innerWidth, sy=(h+p*(innerHeight-28-h))/innerHeight;
+ const bx=x+(14-x)*p,by=y+(14-y)*p,ry=22+12*p;
+ if(cacheKey!==null&&cacheKey!==sceneKey())invalidateCache();
+ if(cacheKey!==null)Object.assign(cached.style,{
+  left:bx+'px',top:by+'px',width:(sx*innerWidth)+'px',height:(sy*innerHeight)+'px',
+  borderRadius:'22px / '+ry+'px',backgroundPosition:(-bx)+'px '+(-by)+'px',
+  backgroundSize:innerWidth+'px '+innerHeight+'px'
+ });
+ if(material==='bounded'){
+  Object.assign(island.style,{left:bx+'px',top:by+'px',width:(sx*innerWidth)+'px',height:(sy*innerHeight)+'px'});
+  island.style.setProperty('--round','22px / '+ry+'px');
+ }else{
+  island.style.transform='translate('+bx+'px,'+by+'px) scale('+sx+','+sy+')';
+  island.style.setProperty('--round',(22/sx)+'px / '+(ry/sy)+'px');
+ }
+ Object.assign(controls.style,{left:x+'px',top:y+'px',width:w+'px',height:h+'px'});
+ Object.assign(detail.style,{inset:'32px',opacity:String(p)});
+ controls.style.opacity=String(1-p*.65);
+ detail.hidden=p===0;
+}
+function move(t){
+ cancelAnimationFrame(anim);
+ target=t;
+ $('cover').setAttribute('aria-expanded',String(Boolean(target)));
+ const start=p, at=performance.now(), duration=reduced?0:720*Math.abs(t-start);
+ function tick(now){
+  const q=duration?Math.min(1,(now-at)/duration):1;
+  p=start+(t-start)*(q*q*(3-2*q));layout();
+  if(q<1)anim=requestAnimationFrame(tick);
+ }
+ tick(at);
+}
+$('cover').onclick=()=>move(1-target);
+$('collapse').onclick=()=>move(0);
+const host=$('volume-host'), panel=$('volume-panel'), volume=$('volume');
+function hover(show){panel.hidden=!show;}
+host.addEventListener('pointerenter',()=>hover(true));host.addEventListener('pointerleave',()=>{if(!drag)hover(false);});
+host.addEventListener('focusin',()=>hover(true));host.addEventListener('focusout',e=>{if(!host.contains(e.relatedTarget)&&!drag)hover(false);});
+let drag=false;
+volume.addEventListener('pointerdown',e=>{drag=true;volume.setPointerCapture(e.pointerId);});
+volume.addEventListener('lostpointercapture',()=>{drag=false;if(!host.matches(':hover')&&!host.contains(document.activeElement))hover(false);});
+$('volume-button').onclick=()=>{if(+volume.value){savedVolume=volume.value;volume.value=0;}else volume.value=savedVolume;};
+host.addEventListener('wheel',e=>{e.preventDefault();volume.value=+volume.value+(e.deltaY<0?3:-3);},{passive:false});
+$('seek').addEventListener('change',()=>{seekCommit=+$('seek').value;});
+$('mode').addEventListener('pointerdown',()=>{hold=setTimeout(()=>{mode=mode==='endless'?'normal':'endless';$('mode').textContent=mode==='endless'?'无尽':'模式';},700);});
+for(const e of ['pointerup','pointercancel','pointerleave'])$('mode').addEventListener(e,()=>clearTimeout(hold));
+addEventListener('resize',()=>{layout();windowRows();});
+window.probe={cacheActive:()=>cacheKey!==null, async installCache(data,key){
+ const image=new Image();image.src=data;await image.decode();
+ if(key!==sceneKey())return false;
+ cached.style.backgroundImage='url('+JSON.stringify(data)+')';
+ cacheKey=key;cached.hidden=false;document.body.classList.add('cache-live');layout();return true;
+}, sceneKey, progress:()=>p, mode:()=>mode, seek:()=>seekCommit, highlights,
+ snapshot(q){list.scrollTop=9000;windowRows();p=q;highlights(9);layout();}, workload(n,profile='mixed'){
+ const samples=[];let prev,i=0;
+ return new Promise(resolve=>{
+  function frame(t){
+   if(prev!==undefined)samples.push(t-prev);prev=t;
+   list.scrollTop=profile==='expand'?9000:9000+i*28;windowRows();
+   p=profile==='scroll'?0:(1-Math.cos(i/27))/2;
+   highlights(Math.floor(i/7)%line.length+1);layout();
+   if(++i<=n)requestAnimationFrame(frame);else resolve(samples);
+  }
+  requestAnimationFrame(frame);
+ });
+}};
+layout();windowRows();highlights(6);
+</script>
+</html>

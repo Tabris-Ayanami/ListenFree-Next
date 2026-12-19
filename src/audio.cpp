@@ -1,0 +1,261 @@
+#include "audio.hpp"
+#include "pcm_ring.hpp"
+#include <audioclient.h>
+#include <avrt.h>
+#include <ksmedia.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <mmdeviceapi.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <thread>
+
+namespace lf {
+namespace {
+struct Mf {
+    Mf() { check(MFStartup(MF_VERSION,MFSTARTUP_LITE),L"Media Foundation startup"); }
+    ~Mf() { MFShutdown(); }
+};
+struct CoFree { void operator()(void* p) const noexcept { CoTaskMemFree(p); } };
+struct AudioPriority {
+    DWORD index{};
+    HANDLE token=AvSetMmThreadCharacteristicsW(L"Audio",&index);
+    ~AudioPriority() { if (token) AvRevertMmThreadCharacteristics(token); }
+};
+struct ReleaseBuffer {
+    IMFMediaBuffer* buffer;
+    ~ReleaseBuffer() { buffer->Unlock(); }
+};
+
+constexpr DWORD format_stream=static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM);
+constexpr DWORD all_streams=static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS);
+constexpr DWORD media_source=static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE);
+}
+
+struct Audio::Session {
+    Event quit=event(true), command=event();
+    std::atomic<Playback> state{Playback::opening};
+    std::atomic<bool> halted{false}, eof{false};
+    std::atomic<float> wanted_volume;
+    std::atomic<unsigned> rate{0};
+    std::atomic<std::uint64_t> submitted{0}, duration{0}, missing{0};
+    std::atomic<HRESULT> failure{S_OK};
+    std::atomic<const wchar_t*> operation{nullptr};
+    std::jthread decoder;
+
+    explicit Session(const std::filesystem::path& file,float gain):wanted_volume(gain) {
+        decoder=std::jthread([this,file] {
+            try { decode(file); }
+            catch (const WinError& e) {
+                if (!cancelled()) fail(e);
+            } catch (...) {
+                if (!cancelled()) fail({E_FAIL,L"Decoder exception"});
+            }
+        });
+    }
+    ~Session() { SetEvent(quit.get()); }
+    bool cancelled() const noexcept { return WaitForSingleObject(quit.get(),0)==WAIT_OBJECT_0; }
+    void fail(WinError e) noexcept {
+        failure.store(e.code,std::memory_order_relaxed);
+        operation.store(e.operation,std::memory_order_relaxed);
+        state.store(Playback::error,std::memory_order_release);
+    }
+
+    void decode(const std::filesystem::path& file) {
+        Apartment co(COINIT_MULTITHREADED);
+        Mf foundation;
+        ComPtr<IMFSourceReader> reader;
+        check(MFCreateSourceReaderFromURL(file.c_str(),nullptr,reader.GetAddressOf()),L"Open local audio");
+        check(reader->SetStreamSelection(all_streams,FALSE),L"Disable non-audio streams");
+        check(reader->SetStreamSelection(format_stream,TRUE),L"Select first audio stream");
+        ComPtr<IMFMediaType> type;
+        check(MFCreateMediaType(type.GetAddressOf()),L"Create PCM media type");
+        check(type->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Audio),L"PCM major type");
+        check(type->SetGUID(MF_MT_SUBTYPE,MFAudioFormat_PCM),L"PCM subtype");
+        check(reader->SetCurrentMediaType(format_stream,nullptr,type.Get()),L"Negotiate decoded PCM");
+        type.Reset();
+        check(reader->GetCurrentMediaType(format_stream,type.GetAddressOf()),L"Read decoded PCM format");
+        WAVEFORMATEX* wave=nullptr;
+        UINT32 size=0;
+        check(MFCreateWaveFormatExFromMFMediaType(type.Get(),&wave,&size,MFWaveFormatExConvertFlag_Normal),
+              L"Convert decoded format for WASAPI");
+        std::unique_ptr<WAVEFORMATEX,CoFree> wave_owner(wave);
+        if (!wave || size<sizeof(WAVEFORMATEX) || !wave->nSamplesPerSec ||
+            !wave->nChannels || wave->nChannels>16 || !wave->nBlockAlign || wave->nBlockAlign>64)
+            throw WinError{E_INVALIDARG,L"Unsupported PCM format"};
+        rate.store(wave->nSamplesPerSec);
+        PROPVARIANT len{};
+        if (SUCCEEDED(reader->GetPresentationAttribute(media_source,MF_PD_DURATION,&len)) &&
+            len.vt==VT_UI8) {
+            auto time=len.uhVal.QuadPart;
+            duration.store((time/10'000'000)*wave->nSamplesPerSec+
+                           (time%10'000'000)*wave->nSamplesPerSec/10'000'000);
+        }
+        PropVariantClear(&len);
+        PcmRing ring(wave->nBlockAlign,32768);
+        std::jthread output;
+        auto start_output=[&] {
+            output=std::jthread([&] {
+                try { render(*wave,ring); }
+                catch (const WinError& e) { if (!cancelled()) fail(e); }
+                catch (...) { if (!cancelled()) fail({E_FAIL,L"WASAPI exception"}); }
+                SetEvent(quit.get());
+            });
+        };
+        try {
+            while (!cancelled()) {
+                DWORD flags=0;
+                ComPtr<IMFSample> sample;
+                check(reader->ReadSample(format_stream,0,nullptr,&flags,nullptr,sample.GetAddressOf()),
+                      L"Decode local audio");
+                if (flags & (MF_SOURCE_READERF_ERROR|MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED))
+                    throw WinError{E_FAIL,L"PCM stream changed or failed"};
+                if (sample) {
+                    ComPtr<IMFMediaBuffer> data;
+                    check(sample->ConvertToContiguousBuffer(data.GetAddressOf()),L"Read decoded buffer");
+                    BYTE* pointer=nullptr; DWORD bytes=0;
+                    check(data->Lock(&pointer,nullptr,&bytes),L"Lock decoded buffer");
+                    ReleaseBuffer unlock{data.Get()};
+                    if (bytes%wave->nBlockAlign) throw WinError{E_FAIL,L"Truncated PCM frame"};
+                    std::span<const std::byte> input(reinterpret_cast<const std::byte*>(pointer),bytes);
+                    while (!input.empty() && !cancelled()) {
+                        auto written=ring.push(input);
+                        input=input.subspan(written*wave->nBlockAlign);
+                        if (!output.joinable() && ring.available()>=std::min<DWORD>(8192,wave->nSamplesPerSec/12))
+                            start_output();
+                        if (!written) WaitForSingleObject(quit.get(),2);
+                    }
+                }
+                if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+                    eof.store(true,std::memory_order_release);
+                    if (!output.joinable() && !cancelled()) start_output();
+                    break;
+                }
+            }
+        } catch (const WinError& e) {
+            if (!cancelled()) fail(e);
+            SetEvent(quit.get());
+        } catch (...) {
+            if (!cancelled()) fail({E_FAIL,L"Decode loop exception"});
+            SetEvent(quit.get());
+        }
+        // output joins before ring, wave format and Media Foundation go away.
+    }
+
+    void render(const WAVEFORMATEX& wave,PcmRing& ring) {
+        Apartment co(COINIT_MULTITHREADED);
+        auto ready=event();
+        ComPtr<IMMDeviceEnumerator> enumeration;
+        check(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_INPROC_SERVER,
+              IID_PPV_ARGS(enumeration.GetAddressOf())),L"Enumerate WASAPI devices");
+        ComPtr<IMMDevice> endpoint;
+        check(enumeration->GetDefaultAudioEndpoint(eRender,eMultimedia,endpoint.GetAddressOf()),
+              L"Find default audio output");
+        ComPtr<IAudioClient> client;
+        check(endpoint->Activate(__uuidof(IAudioClient),CLSCTX_ALL,nullptr,
+              reinterpret_cast<void**>(client.GetAddressOf())),L"Activate audio endpoint");
+        constexpr DWORD flags=AUDCLNT_STREAMFLAGS_EVENTCALLBACK|0x80000000u|0x08000000u;
+        // AUTOCONVERTPCM and SRC_DEFAULT_QUALITY are missing in some older
+        // MinGW headers; their documented Win32 values are used above.
+        check(client->Initialize(AUDCLNT_SHAREMODE_SHARED,flags,0,0,&wave,nullptr),
+              L"Initialize WASAPI shared PCM");
+        check(client->SetEventHandle(ready.get()),L"Set WASAPI wake event");
+        UINT32 capacity=0;
+        check(client->GetBufferSize(&capacity),L"Get device buffer size");
+        ComPtr<IAudioRenderClient> render_client;
+        check(client->GetService(IID_PPV_ARGS(render_client.GetAddressOf())),L"Get WASAPI renderer");
+        ComPtr<IAudioStreamVolume> gain;
+        check(client->GetService(IID_PPV_ARGS(gain.GetAddressOf())),L"Get stream volume");
+        UINT32 channels=0;
+        check(gain->GetChannelCount(&channels),L"Get volume channels");
+        if (!channels || channels>16) throw WinError{E_INVALIDARG,L"Volume channel count"};
+        float last_volume=-1;
+        auto apply_volume=[&] {
+            float v=wanted_volume.load();
+            if (last_volume==v) return;
+            std::array<float,16> values;
+            values.fill(v);
+            check(gain->SetAllVolumes(channels,values.data()),L"Set stream volume");
+            last_volume=v;
+        };
+        auto pump=[&](UINT32 padding) {
+            if (padding>capacity) throw WinError{E_FAIL,L"WASAPI padding exceeds capacity"};
+            auto frames=capacity-padding;
+            bool done=eof.load(std::memory_order_acquire);
+            if (done) frames=static_cast<UINT32>(std::min<std::size_t>(frames,ring.available()));
+            if (!frames) return;
+            BYTE* data=nullptr;
+            check(render_client->GetBuffer(frames,&data),L"Acquire WASAPI buffer");
+            const auto frame=wave.nBlockAlign;
+            const auto copied=ring.pop({reinterpret_cast<std::byte*>(data),static_cast<std::size_t>(frames)*frame});
+            if (copied && copied<frames) std::memset(data+copied*frame,0,(frames-copied)*frame);
+            check(render_client->ReleaseBuffer(frames,copied ? 0u : static_cast<DWORD>(AUDCLNT_BUFFERFLAGS_SILENT)),
+                  L"Submit WASAPI buffer");
+            submitted.fetch_add(copied,std::memory_order_relaxed);
+            if (!done) missing.fetch_add(frames-copied,std::memory_order_relaxed);
+        };
+        AudioPriority priority;
+        bool running=false, primed=false;
+        HANDLE wakes[]{quit.get(),command.get(),ready.get()};
+        try {
+            while (!cancelled()) {
+                apply_volume();
+                if (halted.load()) {
+                    if (running) { check(client->Stop(),L"Pause audio"); running=false; }
+                    state.store(Playback::paused,std::memory_order_release);
+                } else {
+                    UINT32 padding=0;
+                    check(client->GetCurrentPadding(&padding),L"Read WASAPI padding");
+                    if (!padding && eof.load(std::memory_order_acquire) && !ring.available()) {
+                        state.store(Playback::ended,std::memory_order_release);
+                        break;
+                    }
+                    if (running || !primed) { pump(padding); primed=true; }
+                    if (!running) {
+                        check(client->Start(),L"Start audio output");
+                        running=true;
+                        state.store(Playback::playing,std::memory_order_release);
+                    }
+                }
+                auto result=WaitForMultipleObjects(3,wakes,FALSE,running ? 2500 : INFINITE);
+                if (result==WAIT_TIMEOUT) throw WinError{HRESULT_FROM_WIN32(ERROR_TIMEOUT),L"WASAPI wake timeout"};
+                if (result==WAIT_FAILED) throw WinError{win_error(),L"WASAPI wait"};
+            }
+        } catch (...) {
+            if (running) client->Stop();
+            throw;
+        }
+        if (running) client->Stop();
+    }
+};
+
+Audio::Audio()=default;
+Audio::~Audio()=default;
+void Audio::open(std::filesystem::path local) {
+    stop();
+    session_=std::make_unique<Session>(local,volume_);
+}
+void Audio::stop() noexcept { session_.reset(); }
+void Audio::toggle_pause() noexcept {
+    if (!session_) return;
+    session_->halted.store(!session_->halted.load());
+    SetEvent(session_->command.get());
+}
+void Audio::set_volume(float volume) noexcept {
+    volume_=std::clamp(volume,0.f,1.f);
+    if (session_) {
+        session_->wanted_volume.store(volume_);
+        SetEvent(session_->command.get());
+    }
+}
+PlaybackStatus Audio::status() const noexcept {
+    if (!session_) return {.volume=volume_};
+    const auto& s=*session_;
+    return {s.state.load(std::memory_order_acquire),s.failure.load(),s.operation.load(),
+            s.rate.load(),s.submitted.load(),s.duration.load(),s.missing.load(),volume_};
+}
+}

@@ -1,0 +1,73 @@
+{
+  "browser": "158.0.8127.0",
+  "viewport_css": [
+    1280,
+    800
+  ],
+  "tick": "Linux headless requestAnimationFrame (not GPU/display)",
+  "runs": [
+    {
+      "variant": "glass",
+      "n": 120,
+      "p50_ms": 33.3,
+      "p95_ms": 66.6,
+      "max_ms": 66.7
+    },
+    {
+      "variant": "bounded",
+      "n": 120,
+      "p50_ms": 49.9,
+      "p95_ms": 66.8,
+      "max_ms": 116.7
+    },
+    {
+      "variant": "bounded",
+      "n": 120,
+      "p50_ms": 33.4,
+      "p95_ms": 66.7,
+      "max_ms": 83.4
+    },
+    {
+      "variant": "glass",
+      "n": 120,
+      "p50_ms": 33.4,
+      "p95_ms": 66.7,
+      "max_ms": 83.3
+    },
+    {
+      "variant": "glass",
+      "n": 120,
+      "p50_ms": 33.3,
+      "p95_ms": 66.7,
+      "max_ms": 83.4
+    },
+    {
+      "variant": "bounded",
+      "n": 120,
+      "p50_ms": 33.3,
+      "p95_ms": 50.1,
+      "max_ms": 83.3
+    }
+  ],
+  "pixel_differences": [
+    {
+      "expansion": 0,
+      "max_bounds_delta_css_px": 0,
+      "mean_abs_rgb": 1.411,
+      "pixel_fraction_any_channel_gt10": 0.06175
+    },
+    {
+      "expansion": 0.5,
+      "max_bounds_delta_css_px": 0,
+      "mean_abs_rgb": 2.147,
+      "pixel_fraction_any_channel_gt10": 0.05754
+    },
+    {
+      "expansion": 1,
+      "max_bounds_delta_css_px": 0,
+      "mean_abs_rgb": 0.679,
+      "pixel_fraction_any_channel_gt10": 0.01455
+    }
+  ],
+  "reverse_continuity": "pass"
+}

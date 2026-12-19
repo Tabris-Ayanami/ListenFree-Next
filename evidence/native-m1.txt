@@ -1,0 +1,13 @@
+Cloud build: Debian 13 x86-64, CMake 4.5.1, Debian GCC/MinGW-w64 14-posix.
+CMake Release configured, built, and linked a Windows PE32+ x86-64 GUI binary.
+ListenFreeNext.exe SHA-256: c519a2997c30a0d7443ceb5a55ea837f95c3851fafebc67c6404151c7f63f0cf
+Static import inspection: Windows system DLLs only; no bundled C++ runtime DLL.
+Host test: CTest PCM ring 1/1 passed; 2/6/8 byte frame wrap/backpressure and
+250000 frames emitted in order across producer/consumer threads.
+Shader compile: Linux DXC VS vs_6_0 and PS ps_6_0, -WX, both passed.
+Compiler version: libdxcompiler.so: 1.10(5607-b6a4228f)(1.10.2611.19).
+This does not verify the Windows runtime's D3DCompile vs_4_0/ps_4_0 path.
+A Wine process could not initialize in the cloud, so no launch or playback
+result is inferred. Windows default-device sound, D3D11/DirectComposition
+presentation, screenshots, hardware performance and old-version comparison
+have not been measured.

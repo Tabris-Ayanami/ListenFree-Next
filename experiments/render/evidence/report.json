@@ -1,0 +1,52 @@
+{
+  "browser": "158.0.8127.0",
+  "viewport_css": [
+    1280,
+    800
+  ],
+  "test": "headless Linux rAF, not GPU or display timing",
+  "runs": [
+    {
+      "variant": "glass",
+      "n": 120,
+      "p50_ms": 33.3,
+      "p95_ms": 66.7,
+      "max_ms": 99.9
+    },
+    {
+      "variant": "flat",
+      "n": 120,
+      "p50_ms": 16.7,
+      "p95_ms": 16.7,
+      "max_ms": 16.8
+    },
+    {
+      "variant": "flat",
+      "n": 120,
+      "p50_ms": 16.7,
+      "p95_ms": 33.3,
+      "max_ms": 50
+    },
+    {
+      "variant": "glass",
+      "n": 120,
+      "p50_ms": 33.4,
+      "p95_ms": 66.7,
+      "max_ms": 133.4
+    },
+    {
+      "variant": "glass",
+      "n": 120,
+      "p50_ms": 33.4,
+      "p95_ms": 50.1,
+      "max_ms": 66.7
+    },
+    {
+      "variant": "flat",
+      "n": 120,
+      "p50_ms": 16.7,
+      "p95_ms": 16.7,
+      "max_ms": 16.8
+    }
+  ]
+}

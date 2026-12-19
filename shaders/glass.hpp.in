@@ -1,0 +1,4 @@
+#pragma once
+inline constexpr char shader_source[]=R"LF_SHADER(
+@GLASS_HLSL@
+)LF_SHADER";

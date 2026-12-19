@@ -1,8 +1,10 @@
 # ListenFree Next
 
+**Windows 原生工程**：根目录 CMake 生成 `ListenFreeNext.exe`。参见[构建、打开本地音乐和实机验收](docs/native-milestone.md)。旧实验保留在 `experiments/`，不参与正式构建。
+
 面向 Windows 11 x64 的独立音乐播放器。保留 ListenFree 熟悉的操作和布局，把 Apple Music 在 Mac 和 iPad 上的材质、光影和运动带到这些控件上。后台播放、前台高刷和音质同等重要。
 
-当前仓库从设计与验收规范起步。实现、基准数据和可运行版本均待交付。以下文档是同一份委托的不同部分。
+设计与验收规范如下。阶段一原生构建可供试跑，Windows 实机和性能验收仍待完成。
 
 | 入口 | 用途 |
 | --- | --- |
