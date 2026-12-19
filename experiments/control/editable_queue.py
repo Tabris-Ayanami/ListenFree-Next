@@ -46,16 +46,20 @@ class EditableCore(Core):
         self.start_next()
         return dict(ok=True,snapshot=self.snapshot())
 
+    def bind_resolver(self, ticket):
+        return lambda: self.resolve(ticket)
+
     def start_next(self):
         if not self.tail or self.gate.current is not None:
             return
         if len(self.jobs)>=self.MAX_PENDING_JOBS:
             return
         ticket = self.gate.request(self.tail[0])
+        resolve = self.bind_resolver(ticket)
 
         async def job():
             try:
-                data = await asyncio.wait_for(self.resolve(ticket),5)
+                data = await asyncio.wait_for(resolve(),5)
                 if type(data) is not bytes or not data or len(data)%2 or len(data)>self.MAX_PCM_BYTES:
                     raise ValueError("invalid PCM fixture")
                 self.gate.resolve(ticket,("ok",data))
