@@ -32,15 +32,19 @@ class Audio {
     struct Session;
     struct Output;
     Event completion_=event(); // outlives both decoder sessions
-    std::unique_ptr<Session> session_, staged_;
+    std::unique_ptr<Session> session_, staged_, chained_;
     std::unique_ptr<Output> output_; // joins before the borrowed session dies
     void bind(std::unique_ptr<Session> track);
+    PlaybackStatus snapshot(const Session* track) const noexcept;
     float volume_{1};
     bool collect_timing_{};
 public:
     explicit Audio(bool collect_timing=false);
     ~Audio();
     void open(std::filesystem::path local);
+    // Opt-in two-file output diagnostic; the normal queue never calls this.
+    void open_pair(const std::filesystem::path& first,const std::filesystem::path& next);
+    [[nodiscard]] PlaybackStatus continuation_status() const noexcept;
     void stop() noexcept;
     void prepare(const std::filesystem::path& local);
     void discard_prepared() noexcept;

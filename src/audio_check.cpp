@@ -89,8 +89,56 @@ int transitions(int argc,wchar_t** argv) {
     return 0;
 }
 
+int reuse_pair(int argc,wchar_t** argv) {
+    std::uint64_t frames_a{},frames_b{};
+    if (argc!=6 || !number(argv[4],frames_a) || !number(argv[5],frames_b)) return 2;
+    const auto a=std::filesystem::absolute(argv[2]), b=std::filesystem::absolute(argv[3]);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(a,ec) || !std::filesystem::is_regular_file(b,ec)) return 2;
+    lf::Audio audio(true);
+    audio.set_volume(.20f);
+    audio.open_pair(a,b);
+    const auto deadline=std::chrono::steady_clock::now()+45s;
+    do {
+        const auto left=audio.status(), right=audio.continuation_status();
+        if (left.state==lf::Playback::error) { report(left,L"source_error"); return 3; }
+        if (right.state==lf::Playback::ended) {
+            const bool pass=left.state==lf::Playback::ended && left.decoded==frames_a &&
+                left.submitted==frames_a && !left.missing_frames && left.endpoint_start_qpc &&
+                !left.drain_qpc && complete(right) && right.submitted==frames_b &&
+                right.first_submit_qpc && !right.endpoint_start_qpc;
+            report(left,L"seam_a");
+            report(right,pass?L"one_stream_pass":L"one_stream_frame_check_failed");
+            return pass ? 0 : 4;
+        }
+        if (right.state==lf::Playback::error && right.submitted) {
+            report(right,L"continuation_error");
+            return 3;
+        }
+        if (left.state==lf::Playback::ended && left.drain_qpc) {
+            // Not ready, incompatible format, or the endpoint already drained.
+            // Exercise the normal reopen path, but never report a reuse pass.
+            if (!complete(left) || left.submitted!=frames_a) { report(left,L"fallback_a_failed"); return 4; }
+            audio.open(b);
+            const auto fallback=wait_end(audio);
+            const bool ok=complete(fallback) && fallback.submitted==frames_b && fallback.endpoint_start_qpc;
+            report(fallback,ok?L"fallback_reopened":L"fallback_failed");
+            return ok ? 6 : 4;
+        }
+        std::this_thread::sleep_for(2ms);
+    } while (std::chrono::steady_clock::now()<deadline);
+    report(audio.continuation_status(),L"reuse_timeout");
+    return 5;
+}
+
 }
 int wmain(int argc,wchar_t** argv) {
+    if (argc>1 && std::wcscmp(argv[1],L"--reuse-pair")==0) {
+        try { return reuse_pair(argc,argv); }
+        catch(const lf::WinError& e) { report({.state=lf::Playback::error,.error=e.code,.operation=e.operation},L"reuse_error"); }
+        catch(...) { std::fwprintf(stderr,L"Reuse diagnostic could not start.\n"); }
+        return 3;
+    }
     if (argc>1 && std::wcscmp(argv[1],L"--transition")==0) {
         try { return transitions(argc,argv); }
         catch(const lf::WinError& e) { report({.state=lf::Playback::error,.error=e.code,.operation=e.operation},L"transition_error"); }
@@ -100,6 +148,7 @@ int wmain(int argc,wchar_t** argv) {
     if (argc==2 && std::wcscmp(argv[1],L"--help")==0) {
         std::wprintf(L"ListenFreeNextCheck.exe <local audio file> [expected frames] [--seek-half]\n"
                      L"ListenFreeNextCheck.exe --transition <short A> <short B> [pairs 1-10]\n"
+                     L"ListenFreeNextCheck.exe --reuse-pair <short WAV A> <short WAV B> <frames A> <frames B>\n"
                      L"Plays at 20%% stream volume on the default WASAPI endpoint. "
                      L"Use a file shorter than 25 seconds. No file path is printed.\n");
         return 0;

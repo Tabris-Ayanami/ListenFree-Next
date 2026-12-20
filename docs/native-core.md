@@ -190,3 +190,18 @@ between threads. See [IAudioClient::GetService](https://learn.microsoft.com/en-u
 
 This is a lifetime boundary, not cross-track reuse. The current queue
 still uses the existing drain/reopen route, including for equal formats.
+
+### Opt-in same-stream diagnostic
+
+`ListenFreeNextCheck.exe --reuse-pair A.wav B.wav framesA framesB` is the
+first Windows path that can write two matching real files into one WASAPI
+stream. It tries the handoff only before zero padding and only when the first
+decoder reached EOF and the second PCM data is ready with the same strict
+layout. It may split one WASAPI packet between the files. It does not fade,
+resample for matching, or insert silence at the splice. It checks per-file
+decoded/submitted frame counts and requires B to have no additional Start.
+If the handoff cannot be made and A drains cleanly, it exercises ordinary
+reopen (exit code 6 when successful); an endpoint error is a failed test.
+The GUI/background queue still uses drain and reopen. Linux CTest exercises
+the production splice copy against the exact unsplit byte sequence. No
+Windows playback or device loopback has yet verified the new path.

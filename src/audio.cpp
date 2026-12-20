@@ -1,5 +1,6 @@
 #include "audio.hpp"
 #include "pcm_ring.hpp"
+#include "pcm_seam.hpp"
 #include "timeline.hpp"
 #include <cmath>
 #include <audioclient.h>
@@ -290,83 +291,118 @@ struct Audio::Session {
 
 struct Audio::Output {
     Session& source;
+    Session* const successor;
     const HANDLE completion;
-    // The worker is destroyed first and only borrows from source.
     std::jthread worker;
 
-    Output(Session& track,HANDLE notify):source(track),completion(notify),worker([this] {
+    Output(Session& track,Session* next,HANDLE notify)
+        :source(track),successor(next),completion(notify),worker([this] {
+        auto* active=&source;
         try {
             const HANDLE waits[]{source.quit.get(),source.ready.get()};
             auto result=WaitForMultipleObjects(2,waits,FALSE,INFINITE);
             if (result==WAIT_FAILED) throw WinError{win_error(),L"Await decoded PCM"};
             if (result==WAIT_OBJECT_0+1 && source.prefill_ready.load(std::memory_order_acquire) &&
-                !source.cancelled()) render();
+                !source.cancelled()) render(active);
         } catch (const WinError& e) {
-            if (!source.cancelled()) source.fail(e);
+            if (!source.cancelled() && !active->cancelled()) active->fail(e);
         } catch (...) {
-            if (!source.cancelled()) source.fail({E_FAIL,L"WASAPI exception"});
+            if (!source.cancelled() && !active->cancelled()) active->fail({E_FAIL,L"WASAPI exception"});
         }
-        SetEvent(source.quit.get());
+        SetEvent(active->quit.get());
     }) {}
     ~Output() { SetEvent(source.quit.get()); }
 
-    void render() {
+    static void submit(Session& track,std::size_t frames) noexcept {
+        const auto previous=track.submitted.fetch_add(frames,std::memory_order_relaxed);
+        if (track.collect_timing && frames && !previous)
+            track.first_submit.store(performance_counter(),std::memory_order_relaxed);
+        if (frames) SetEvent(track.writable.get());
+    }
+
+    void render(Session*& active) {
         const auto& wave=*source.wave_storage;
-        auto& ring=*source.pcm_storage;
+        const auto frame=wave.nBlockAlign;
         Apartment co(COINIT_MULTITHREADED);
         WasapiStream stream(wave);
         const auto capacity=stream.capacity;
-        auto pump=[&](UINT32 padding) {
-            if (padding>capacity) throw WinError{E_FAIL,L"WASAPI padding exceeds capacity"};
-            auto frames=capacity-padding;
-            bool done=source.eof.load(std::memory_order_acquire);
-            if (done) frames=static_cast<UINT32>(std::min<std::size_t>(frames,ring.available()));
-            if (!frames) return;
-            BYTE* data=nullptr;
-            check(stream.render_client->GetBuffer(frames,&data),L"Acquire WASAPI buffer");
-            const auto frame=wave.nBlockAlign;
-            const auto copied=ring.pop({reinterpret_cast<std::byte*>(data),static_cast<std::size_t>(frames)*frame});
-            if (copied && copied<frames)
-                std::memset(data+copied*frame,wave.wBitsPerSample==8 ? 0x80 : 0,(frames-copied)*frame);
-            check(stream.render_client->ReleaseBuffer(frames,copied ? 0u : static_cast<DWORD>(AUDCLNT_BUFFERFLAGS_SILENT)),
-                  L"Submit WASAPI buffer");
-            auto previous=source.submitted.fetch_add(copied,std::memory_order_relaxed);
-            if (source.collect_timing && copied && !previous)
-                source.first_submit.store(performance_counter(),std::memory_order_relaxed);
-            if (copied) SetEvent(source.writable.get());
-            if (!done) source.missing.fetch_add(frames-copied,std::memory_order_relaxed);
-        };
         bool primed=false;
-        HANDLE wakes[]{source.quit.get(),source.command.get(),stream.ready.get()};
-        while (!source.cancelled()) {
-            stream.volume(source.wanted_volume.load());
-            if (source.halted.load()) {
+        while (!source.cancelled() && !active->cancelled()) {
+            auto& track=*active;
+            auto& ring=*track.pcm_storage;
+            stream.volume(track.wanted_volume.load());
+            if (track.halted.load()) {
                 if (stream.running) stream.pause();
-                source.state.store(Playback::paused,std::memory_order_release);
+                track.state.store(Playback::paused,std::memory_order_release);
             } else {
                 UINT32 padding=0;
                 check(stream.client->GetCurrentPadding(&padding),L"Read WASAPI padding");
-                // Padding can contain inserted silence; this is a lower
-                // bound, not a device-clock or hardware loopback measure.
-                const auto sent=source.submitted.load(std::memory_order_relaxed);
+                if (padding>capacity) throw WinError{E_FAIL,L"WASAPI padding exceeds capacity"};
+                const auto sent=track.submitted.load(std::memory_order_relaxed);
                 const auto lower=sent-std::min<std::uint64_t>(sent,padding);
-                if (lower>source.rendered.load(std::memory_order_relaxed))
-                    source.rendered.store(lower,std::memory_order_relaxed);
-                if (!padding && source.eof.load(std::memory_order_acquire) && !ring.available()) {
-                    if (source.collect_timing) source.drained_at.store(performance_counter(),std::memory_order_relaxed);
-                    source.state.store(Playback::ended,std::memory_order_release);
+                if (lower>track.rendered.load(std::memory_order_relaxed))
+                    track.rendered.store(lower,std::memory_order_relaxed);
+                const auto done=track.eof.load(std::memory_order_acquire);
+                const auto tail=done ? ring.available() : 0;
+                if (done && !tail && !padding) {
+                    if (track.collect_timing) track.drained_at.store(performance_counter(),std::memory_order_relaxed);
+                    track.state.store(Playback::ended,std::memory_order_release);
                     SetEvent(completion);
                     break;
                 }
-                if (stream.running || !primed) { pump(padding); primed=true; }
+                if (stream.running || !primed) {
+                    primed=true;
+                    auto frames=capacity-padding;
+                    SeamPacket seam{};
+                    if (done && tail<frames && stream.running && padding && active==&source &&
+                        successor && successor->prefill_ready.load(std::memory_order_acquire) &&
+                        !successor->cancelled() && SUCCEEDED(successor->failure.load(std::memory_order_acquire)) &&
+                        same_pcm_layout(track.pcm,successor->pcm)) {
+                        seam=plan_seam(frames,tail,successor->pcm_storage->available());
+                    }
+                    if (done) frames=static_cast<UINT32>(seam.next ? seam.first+seam.next :
+                        std::min<std::size_t>(frames,tail));
+                    if (frames) {
+                        BYTE* data=nullptr;
+                        check(stream.render_client->GetBuffer(frames,&data),L"Acquire WASAPI buffer");
+                        std::span<std::byte> packet{reinterpret_cast<std::byte*>(data),
+                                                   static_cast<std::size_t>(frames)*frame};
+                        if (seam.next) {
+                            auto count=copy_seam(packet,frame,ring,*successor->pcm_storage,seam);
+                            if (count.first!=seam.first || count.next!=seam.next) {
+                                stream.render_client->ReleaseBuffer(0,0);
+                                throw WinError{E_FAIL,L"PCM seam changed after reservation"};
+                            }
+                            check(stream.render_client->ReleaseBuffer(frames,0),L"Submit WASAPI seam");
+                            submit(track,count.first);
+                            submit(*successor,count.next);
+                            active=successor;
+                            SetEvent(successor->activation.get());
+                            successor->state.store(Playback::playing,std::memory_order_release);
+                            // All of A was submitted, but its samples may
+                            // still be queued. Do not publish A as drained.
+                            track.state.store(Playback::ended,std::memory_order_release);
+                        } else {
+                            const auto copied=ring.pop(packet);
+                            if (copied && copied<frames)
+                                std::memset(data+copied*frame,wave.wBitsPerSample==8 ? 0x80 : 0,
+                                            (frames-copied)*frame);
+                            check(stream.render_client->ReleaseBuffer(frames,copied ? 0u :
+                                  static_cast<DWORD>(AUDCLNT_BUFFERFLAGS_SILENT)),L"Submit WASAPI buffer");
+                            submit(track,copied);
+                            if (!done) track.missing.fetch_add(frames-copied,std::memory_order_relaxed);
+                        }
+                    }
+                }
                 if (!stream.running) {
                     stream.start();
-                    if (source.collect_timing && !source.endpoint_start.load(std::memory_order_relaxed))
-                        source.endpoint_start.store(performance_counter(),std::memory_order_relaxed);
-                    source.state.store(Playback::playing,std::memory_order_release);
+                    if (track.collect_timing && !track.endpoint_start.load(std::memory_order_relaxed))
+                        track.endpoint_start.store(performance_counter(),std::memory_order_relaxed);
+                    track.state.store(Playback::playing,std::memory_order_release);
                 }
             }
-            auto result=WaitForMultipleObjects(3,wakes,FALSE,stream.running ? 2500 : INFINITE);
+            HANDLE wakes[]{source.quit.get(),source.command.get(),stream.ready.get(),active->quit.get()};
+            auto result=WaitForMultipleObjects(active==&source ? 3u : 4u,wakes,FALSE,stream.running ? 2500 : INFINITE);
             if (result==WAIT_TIMEOUT) throw WinError{HRESULT_FROM_WIN32(ERROR_TIMEOUT),L"WASAPI wake timeout"};
             if (result==WAIT_FAILED) throw WinError{win_error(),L"WASAPI wait"};
         }
@@ -377,7 +413,7 @@ Audio::Audio(bool timing):collect_timing_(timing) {}
 Audio::~Audio()=default;
 void Audio::bind(std::unique_ptr<Session> track) {
     // Start with a valid borrowed track; ownership moves without throwing.
-    auto output=std::make_unique<Output>(*track,completion_.get());
+    auto output=std::make_unique<Output>(*track,chained_.get(),completion_.get());
     session_=std::move(track);
     output_=std::move(output);
     SetEvent(session_->activation.get());
@@ -386,10 +422,18 @@ void Audio::open(std::filesystem::path local) {
     stop();
     bind(std::make_unique<Session>(std::move(local),volume_,0,false,false,collect_timing_));
 }
+void Audio::open_pair(const std::filesystem::path& first,const std::filesystem::path& next) {
+    stop();
+    auto a=std::make_unique<Session>(first,volume_,0,false,false,collect_timing_);
+    chained_=std::make_unique<Session>(next,volume_,0,false,true,collect_timing_);
+    try { bind(std::move(a)); }
+    catch (...) { stop(); throw; }
+}
 void Audio::stop() noexcept {
     output_.reset(); // release the endpoint before joining a blocked decoder
     session_.reset();
     staged_.reset();
+    chained_.reset();
 }
 void Audio::prepare(const std::filesystem::path& local) {
     discard_prepared();
@@ -404,6 +448,7 @@ bool Audio::activate_prepared(const std::filesystem::path& local) {
     if (!prepared(local)) return false;
     output_.reset();
     session_.reset();
+    chained_.reset();
     staged_->wanted_volume.store(volume_);
     bind(std::move(staged_));
     return true;
@@ -430,18 +475,22 @@ bool Audio::pause_requested() const noexcept {
 void Audio::toggle_pause() noexcept { set_paused(!pause_requested()); }
 void Audio::set_paused(bool pause) noexcept {
     if (!session_) return;
+    if (chained_) chained_->halted.store(pause);
     if (session_->halted.exchange(pause)!=pause) SetEvent(session_->command.get());
 }
 void Audio::set_volume(float volume) noexcept {
     volume_=std::clamp(volume,0.f,1.f);
+    if (chained_) chained_->wanted_volume.store(volume_);
     if (session_) {
         session_->wanted_volume.store(volume_);
         SetEvent(session_->command.get());
     }
 }
-PlaybackStatus Audio::status() const noexcept {
-    if (!session_) return {.volume=volume_};
-    const auto& s=*session_;
+PlaybackStatus Audio::status() const noexcept { return snapshot(session_.get()); }
+PlaybackStatus Audio::continuation_status() const noexcept { return snapshot(chained_.get()); }
+PlaybackStatus Audio::snapshot(const Session* track) const noexcept {
+    if (!track) return {.volume=volume_};
+    const auto& s=*track;
     auto state=s.state.load(std::memory_order_acquire);
     auto failure=s.failure.load(std::memory_order_acquire);
     return {FAILED(failure)?Playback::error:state,failure,s.operation.load(std::memory_order_relaxed),
