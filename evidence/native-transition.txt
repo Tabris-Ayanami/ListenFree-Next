@@ -1,0 +1,6 @@
+Windows x64 Release cross-build: GUI, core, transition diagnostic, and Windows smoke binaries linked.
+Linux CTest 6/6, including exact PCM layout and timing-counter checks.
+Windows transition diagnostic was not executed. No WASAPI timing, acoustic gap, CPU/GPU or power values collected.
+fbb570980050857b30843626ee2910e6c18067a346dd21926dab093ca22ea54c  ListenFreeNext.exe
+398a41e825851eb71f608f3f0a5259f6e989401378197bef43d2965ae901cc2f  ListenFreeNextCore.exe
+cff8fd9fe12c8f842fe8d399e7c943cc440304e8b53d12a7d0faf282f689f1e3  ListenFreeNextCheck.exe

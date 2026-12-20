@@ -1,5 +1,6 @@
 #pragma once
 #include "win.hpp"
+#include "transition_metrics.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
@@ -18,6 +19,8 @@ struct PlaybackStatus {
     float volume{1};
     std::uint64_t timeline_origin{};
     bool seekable{};
+    PcmFormat pcm{};
+    std::uint64_t first_submit_qpc{}, drain_qpc{}, endpoint_start_qpc{};
     [[nodiscard]] std::uint64_t position() const noexcept {
         auto p=timeline_origin+rendered_estimate;
         return duration_frames ? std::min(p,duration_frames) : p;
@@ -29,8 +32,9 @@ class Audio {
     struct Session;
     std::unique_ptr<Session> session_, staged_;
     float volume_{1};
+    bool collect_timing_{};
 public:
-    Audio();
+    explicit Audio(bool collect_timing=false);
     ~Audio();
     void open(std::filesystem::path local);
     void stop() noexcept;

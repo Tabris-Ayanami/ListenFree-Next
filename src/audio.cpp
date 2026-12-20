@@ -33,6 +33,28 @@ struct ReleaseBuffer {
     ~ReleaseBuffer() { buffer->Unlock(); }
 };
 
+std::uint64_t performance_counter() noexcept {
+    LARGE_INTEGER value{};
+    return QueryPerformanceCounter(&value) && value.QuadPart>0 ?
+        static_cast<std::uint64_t>(value.QuadPart) : 0;
+}
+
+PcmFormat layout(const WAVEFORMATEX& wave,UINT32 size) noexcept {
+    PcmFormat p{PcmKind::unknown,wave.nSamplesPerSec,wave.nChannels,wave.wBitsPerSample,
+                wave.wBitsPerSample,wave.nBlockAlign,0};
+    if (wave.wFormatTag==WAVE_FORMAT_PCM) p.kind=PcmKind::pcm;
+    if (wave.wFormatTag==WAVE_FORMAT_EXTENSIBLE && size>=sizeof(WAVEFORMATEXTENSIBLE) &&
+        wave.cbSize>=sizeof(WAVEFORMATEXTENSIBLE)-sizeof(WAVEFORMATEX)) {
+        const auto& ext=reinterpret_cast<const WAVEFORMATEXTENSIBLE&>(wave);
+        if (IsEqualGUID(ext.SubFormat,MFAudioFormat_PCM)) {
+            p.kind=PcmKind::extensible_pcm;
+            p.speaker_mask=ext.dwChannelMask;
+            p.valid_bits=ext.Samples.wValidBitsPerSample;
+        }
+    }
+    return p;
+}
+
 constexpr DWORD format_stream=static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM);
 constexpr DWORD all_streams=static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS);
 constexpr DWORD media_source=static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE);
@@ -45,7 +67,10 @@ struct Audio::Session {
     std::atomic<std::uint64_t> duration_ticks{0}, origin{0};
     const std::filesystem::path file;
     const std::int64_t target;
-    const bool staged;
+    const bool staged, collect_timing;
+    PcmFormat pcm;
+    std::atomic<bool> has_pcm{false};
+    std::atomic<std::uint64_t> first_submit{0}, drained_at{0}, endpoint_start{0};
     std::atomic<float> wanted_volume;
     std::atomic<unsigned> rate{0}, channel_count{0}, bit_depth{0};
     std::atomic<std::uint64_t> submitted{0}, duration{0}, missing{0}, decoded{0}, rendered{0};
@@ -54,8 +79,8 @@ struct Audio::Session {
     std::atomic<const wchar_t*> operation{nullptr};
     std::jthread decoder;
 
-    explicit Session(std::filesystem::path path,float gain,std::int64_t start=0,bool paused=false,bool prepare_only=false)
-        :halted(paused),file(std::move(path)),target(start),staged(prepare_only),wanted_volume(gain) {
+    explicit Session(std::filesystem::path path,float gain,std::int64_t start=0,bool paused=false,bool prepare_only=false,bool timing=false)
+        :halted(paused),file(std::move(path)),target(start),staged(prepare_only),collect_timing(timing),wanted_volume(gain) {
         decoder=std::jthread([this] {
             try { decode(file); }
             catch (const WinError& e) {
@@ -98,6 +123,8 @@ struct Audio::Session {
              wave->wBitsPerSample!=24 && wave->wBitsPerSample!=32) ||
             wave->nBlockAlign!=wave->nChannels*(wave->wBitsPerSample/8))
             throw WinError{E_INVALIDARG,L"Unsupported PCM format"};
+        pcm=layout(*wave,size);
+        has_pcm.store(true,std::memory_order_release);
         rate.store(wave->nSamplesPerSec);
         channel_count.store(wave->nChannels);
         bit_depth.store(wave->wBitsPerSample);
@@ -248,7 +275,9 @@ struct Audio::Session {
                 std::memset(data+copied*frame,wave.wBitsPerSample==8 ? 0x80 : 0,(frames-copied)*frame);
             check(render_client->ReleaseBuffer(frames,copied ? 0u : static_cast<DWORD>(AUDCLNT_BUFFERFLAGS_SILENT)),
                   L"Submit WASAPI buffer");
-            submitted.fetch_add(copied,std::memory_order_relaxed);
+            auto previous=submitted.fetch_add(copied,std::memory_order_relaxed);
+            if (collect_timing && copied && !previous)
+                first_submit.store(performance_counter(),std::memory_order_relaxed);
             if (copied) SetEvent(writable.get());
             if (!done) missing.fetch_add(frames-copied,std::memory_order_relaxed);
         };
@@ -271,12 +300,15 @@ struct Audio::Session {
                     if (lower>rendered.load(std::memory_order_relaxed))
                         rendered.store(lower,std::memory_order_relaxed);
                     if (!padding && eof.load(std::memory_order_acquire) && !ring.available()) {
+                        if (collect_timing) drained_at.store(performance_counter(),std::memory_order_relaxed);
                         state.store(Playback::ended,std::memory_order_release);
                         break;
                     }
                     if (running || !primed) { pump(padding); primed=true; }
                     if (!running) {
                         check(client->Start(),L"Start audio output");
+                        if (collect_timing && !endpoint_start.load(std::memory_order_relaxed))
+                            endpoint_start.store(performance_counter(),std::memory_order_relaxed);
                         running=true;
                         state.store(Playback::playing,std::memory_order_release);
                     }
@@ -293,11 +325,11 @@ struct Audio::Session {
     }
 };
 
-Audio::Audio()=default;
+Audio::Audio(bool timing):collect_timing_(timing) {}
 Audio::~Audio()=default;
 void Audio::open(std::filesystem::path local) {
     stop();
-    session_=std::make_unique<Session>(std::move(local),volume_);
+    session_=std::make_unique<Session>(std::move(local),volume_,0,false,false,collect_timing_);
 }
 void Audio::stop() noexcept {
     session_.reset();
@@ -305,7 +337,7 @@ void Audio::stop() noexcept {
 }
 void Audio::prepare(const std::filesystem::path& local) {
     discard_prepared();
-    staged_=std::make_unique<Session>(local,volume_,0,false,true);
+    staged_=std::make_unique<Session>(local,volume_,0,false,true,collect_timing_);
 }
 void Audio::discard_prepared() noexcept { staged_.reset(); }
 bool Audio::prepared(const std::filesystem::path& local) const noexcept {
@@ -333,7 +365,7 @@ bool Audio::seek(double fraction) {
     auto file=session_->file;
     const bool paused=status_now==Playback::ended || session_->halted.load();
     stop();  // Retire and join old device/decoder before opening a new PCM ring.
-    session_=std::make_unique<Session>(std::move(file),volume_,static_cast<std::int64_t>(request),paused);
+    session_=std::make_unique<Session>(std::move(file),volume_,static_cast<std::int64_t>(request),paused,false,collect_timing_);
     return true;
 }
 bool Audio::pause_requested() const noexcept {
@@ -359,6 +391,7 @@ PlaybackStatus Audio::status() const noexcept {
     return {FAILED(failure)?Playback::error:state,failure,s.operation.load(std::memory_order_relaxed),
             s.rate.load(),s.submitted.load(),s.duration.load(),s.missing.load(),
             s.decoded.load(),s.rendered.load(),s.channel_count.load(),s.bit_depth.load(),volume_,
-            s.origin.load(),s.seekable.load()};
+            s.origin.load(),s.seekable.load(),s.has_pcm.load(std::memory_order_acquire)?s.pcm:PcmFormat{},
+            s.first_submit.load(std::memory_order_relaxed),s.drained_at.load(std::memory_order_relaxed),s.endpoint_start.load(std::memory_order_relaxed)};
 }
 }

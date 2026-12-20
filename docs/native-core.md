@@ -127,3 +127,33 @@ Compare the two locally generated WAVs via device loopback before claiming a
 latency change. The Windows CTest `predecode_native_smoke` produces a temporary
 WAV and checks Media Foundation can prefill and cancel without an active
 WASAPI stream; it has only been cross-compiled on the cloud.
+
+## Measure the two existing transition paths
+
+Use short, generated clips in a quiet local Windows session. This plays both
+clips at 20% stream volume; it does not record or upload any sound. The CSV
+contains no paths. Example:
+
+```powershell
+$dir = Join-Path $env:TEMP ("lf-transition-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $dir | Out-Null
+$a = .\New-SmokeWave.ps1 -Path (Join-Path $dir "A.wav") -Seconds 4 -Hz 330
+$b = .\New-SmokeWave.ps1 -Path (Join-Path $dir "B.wav") -Seconds 2 -Hz 660
+.\ListenFreeNextCheck.exe --transition $a $b 3
+```
+
+Each pair alternates normal open and staged promotion. The check uses the real
+decoder and output code and rejects a failed preparation, unexpected silence
+fill, or inconsistent frame counts. It writes QPC-based software times for
+the interval from A's zero-padding observation to B's first PCM submission and
+to B's successful WASAPI Start. These include controller scheduling, and do
+not locate the last/first *audible* samples. Both paths still reopen the device.
+Use the same physical output and settings; do not compare these numbers to
+loopback or acoustic measurements. Use synthetic signal markers and device
+loopback separately to claim an audible gap.
+
+The diagnostic records whether the decoded client-side PCM descriptions
+match exactly (PCM tag, rate, channels, frame size, container/valid bits and
+speaker mask). It does not assume such a match means that the device is
+unchanged or that output reuse is implemented. Windows timing is still
+unmeasured. See [Microsoft's QPC timing guidance](https://learn.microsoft.com/windows/win32/sysinfo/acquiring-high-resolution-time-stamps).

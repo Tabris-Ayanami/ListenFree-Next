@@ -32,10 +32,74 @@ void report(const lf::PlaybackStatus& status,const wchar_t* result) {
     if (status.operation && FAILED(status.error))
         std::fwprintf(stderr,L"Audio stage: %ls\n",status.operation);
 }
+bool complete(const lf::PlaybackStatus& s) noexcept {
+    return s.state==lf::Playback::ended && s.decoded && s.decoded==s.submitted &&
+           s.submitted==s.rendered_estimate && !s.missing_frames;
+}
+lf::PlaybackStatus wait_end(lf::Audio& audio,const std::filesystem::path* prepare=nullptr) {
+    const auto deadline=std::chrono::steady_clock::now()+30s;
+    bool requested=false;
+    do {
+        auto s=audio.status();
+        if (s.state==lf::Playback::ended || s.state==lf::Playback::error) return s;
+        if (prepare && !requested && s.state==lf::Playback::playing) {
+            audio.prepare(*prepare);
+            requested=true;
+        }
+        std::this_thread::sleep_for(2ms);
+    } while (std::chrono::steady_clock::now()<deadline);
+    throw lf::WinError{HRESULT_FROM_WIN32(ERROR_TIMEOUT),L"Transition diagnostic timed out"};
+}
+int transitions(int argc,wchar_t** argv) {
+    std::uint64_t pairs=3;
+    if ((argc!=4 && argc!=5) || (argc==5 && (!number(argv[4],pairs) || pairs>10))) return 2;
+    auto a=std::filesystem::absolute(argv[2]), b=std::filesystem::absolute(argv[3]);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(a,ec) || !std::filesystem::is_regular_file(b,ec)) return 2;
+    LARGE_INTEGER hz{};
+    if (!QueryPerformanceFrequency(&hz) || hz.QuadPart<=0) return 3;
+    std::uint64_t count_a=0,count_b=0;
+    std::wprintf(L"pair,mode,drain_to_submit_ms,drain_to_start_ms,a_frames,b_frames,exact_layout\n");
+    for (std::uint64_t i=0;i<pairs;++i) for (unsigned leg=0;leg<2;++leg) {
+        const bool warm=((i+leg)%2)==1;
+        lf::Audio audio(true);
+        audio.set_volume(.20f);
+        audio.open(a);
+        auto left=wait_end(audio,warm ? &b : nullptr);
+        if (!complete(left)) { report(left,L"source_not_drained"); return 4; }
+        if (warm) {
+            if (!audio.activate_prepared(b)) {
+                std::fwprintf(stderr,L"Prepared decoder was not ready at the boundary; do not count as an A/B pair.\n");
+                return 4;
+            }
+        } else audio.open(b);
+        auto right=wait_end(audio);
+        auto interval=lf::elapsed_ms(left.drain_qpc,right.first_submit_qpc,static_cast<std::uint64_t>(hz.QuadPart));
+        auto started=lf::elapsed_ms(left.drain_qpc,right.endpoint_start_qpc,static_cast<std::uint64_t>(hz.QuadPart));
+        if (!complete(right) || !interval || !started || (count_a && left.submitted!=count_a) ||
+            (count_b && right.submitted!=count_b)) { report(right,L"transition_not_comparable"); return 4; }
+        count_a=left.submitted;
+        count_b=right.submitted;
+        std::wprintf(L"%llu,%ls,%.3f,%.3f,%llu,%llu,%u\n",
+            static_cast<unsigned long long>(i+1),warm?L"prepared":L"normal",*interval,*started,
+            static_cast<unsigned long long>(count_a),static_cast<unsigned long long>(count_b),
+            lf::same_pcm_layout(left.pcm,right.pcm)?1u:0u);
+        std::fflush(stdout);
+    }
+    return 0;
+}
+
 }
 int wmain(int argc,wchar_t** argv) {
+    if (argc>1 && std::wcscmp(argv[1],L"--transition")==0) {
+        try { return transitions(argc,argv); }
+        catch(const lf::WinError& e) { report({.state=lf::Playback::error,.error=e.code,.operation=e.operation},L"transition_error"); }
+        catch(...) { std::fwprintf(stderr,L"Transition diagnostic could not start.\n"); }
+        return 3;
+    }
     if (argc==2 && std::wcscmp(argv[1],L"--help")==0) {
         std::wprintf(L"ListenFreeNextCheck.exe <local audio file> [expected frames] [--seek-half]\n"
+                     L"ListenFreeNextCheck.exe --transition <short A> <short B> [pairs 1-10]\n"
                      L"Plays at 20%% stream volume on the default WASAPI endpoint. "
                      L"Use a file shorter than 25 seconds. No file path is printed.\n");
         return 0;
