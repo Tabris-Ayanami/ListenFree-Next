@@ -22,6 +22,7 @@ struct View {
     std::wstring_view detail, query;
     PlaybackStatus audio;
     double seek_preview{-1};
+    std::span<const std::wstring> queue_titles;
 };
 class Renderer {
     struct Gpu;

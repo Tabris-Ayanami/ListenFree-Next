@@ -38,7 +38,9 @@ struct App {
     unsigned initial_polls{};
     bool stopping{}, close_after_stop{};
     ULONGLONG stop_deadline{};
-    std::uint64_t shown_track{};
+    std::uint64_t shown_track{}, drawn_queue_version{}, last_queue_version{};
+    std::size_t drawn_queue_size{};
+    int queue_scroll{};
     std::mt19937 random{std::random_device{}()};
 
     float scale() const { return static_cast<float>(GetDpiForWindow(hwnd))/96.f; }
@@ -160,8 +162,13 @@ struct App {
         }
         const auto a=audio.status();
         const auto track=audio.track();
+        const auto queue=audio.queue_view();
+        if (queue.version!=last_queue_version) {
+            last_queue_version=queue.version; queue_scroll=0; dirty();
+        }
         if (track.identity && track.identity!=shown_track) {
             shown_track=track.identity;
+            if (files.empty()) show_queue=true;
             title=track.title;
             if (!files.empty() && track.slot && track.slot<=files.size())
                 current=static_cast<int>(track.slot)-1;
@@ -189,8 +196,13 @@ struct App {
         if (!render || IsIconic(hwnd) || r.right<=0 || r.bottom<=0) return;
         auto active=std::find(indices.begin(),indices.end(),current);
         int selection=active==indices.end() ? -1 : static_cast<int>(active-indices.begin());
-        View v{visible,scroll,selection,volume_hover,show_queue,collapsed,shuffle,
-               favorites.contains(current),title,search,audio.status(),seek_preview};
+        auto queue=audio.queue_view();
+        auto titles=queue.titles ? std::span<const std::wstring>(*queue.titles) : std::span<const std::wstring>{};
+        drawn_queue_version=queue.version;
+        drawn_queue_size=titles.size();
+        View v{visible,show_queue?queue_scroll:scroll,show_queue?static_cast<int>(queue.slot)-1:selection,
+               volume_hover,show_queue,collapsed,shuffle,
+               favorites.contains(current),title,search,audio.status(),seek_preview,titles};
         if (title.empty() && (v.audio.state==Playback::playing || v.audio.state==Playback::paused))
             v.detail=L"后台播放";
         render->paint(static_cast<unsigned>(r.right),static_cast<unsigned>(r.bottom),scale(),v);
@@ -256,8 +268,13 @@ struct App {
         } else if (!collapsed && volume_hover && volume_slider(l).has(x,y)) {
             grabbing=true; SetCapture(hwnd); slider(l,y);
         } else if (!l.island.has(x,y) && l.list.has(x,y)) {
-            auto idx=scroll+static_cast<int>((y-l.list.y)/Layout::row);
-            if (idx>=0 && idx<static_cast<int>(indices.size())) begin(indices[idx]);
+            auto idx=(show_queue?queue_scroll:scroll)+static_cast<int>((y-l.list.y)/Layout::row);
+            if (show_queue) {
+                if (!stopping && idx>=0 && static_cast<std::size_t>(idx)<drawn_queue_size) {
+                    audio.choose(drawn_queue_version,static_cast<unsigned>(idx));
+                    SetTimer(hwnd,tick_id,150,nullptr);
+                }
+            } else if (idx>=0 && idx<static_cast<int>(indices.size())) begin(indices[idx]);
         }
         dirty();
     }
@@ -275,7 +292,9 @@ struct App {
             audio.set_volume(audio.status().volume+static_cast<float>(delta)/WHEEL_DELTA*.05f);
         else if (l.list.has(x,y)) {
             auto rows=std::max(1,static_cast<int>((l.island.y-l.list.y)/Layout::row));
-            scroll=std::clamp(scroll-(delta>0?3:-3),0,std::max(0,static_cast<int>(indices.size())-rows));
+            auto& offset=show_queue?queue_scroll:scroll;
+            auto count=show_queue?drawn_queue_size:indices.size();
+            offset=std::clamp(offset-(delta>0?3:-3),0,std::max(0,static_cast<int>(count)-rows));
         }
         dirty();
     }

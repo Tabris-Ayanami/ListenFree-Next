@@ -42,6 +42,15 @@ int main() {
         return 7;
     if (parse("LF1\t8\tqueue\t0|C:/A.wav|C:/B.wav").op!=Op::queue ||
         parse("LF1\t9\tshuffle\t2").error!=Error::bad_argument ||
-        !response("LF1\t9\tok\tplaying\t4\t48000\t0\t120000\t0\t2000\t1\t0\t0\t12\t2\tB",9,reply) ||
-        reply.track!=12 || reply.slot!=2 || reply.title!="B") return 8;
+        !response("LF1\t9\tok\tplaying\t4\t48000\t0\t120000\t0\t2000\t1\t0\t0\t12\t2\t4\tB",9,reply) ||
+        reply.track!=12 || reply.slot!=2 || reply.queue_version!=4 || reply.title!="B") return 8;
+    std::vector<std::string_view> names;
+    std::uint64_t version;
+    unsigned slot;
+    if (!queue_names("LFQ1\t4\t17\t2\tA\tB",4,17,names) || names.size()!=2 || names[1]!="B" ||
+        queue_names("LFQ1\t4\t16\t1\told",4,17,names) ||
+        queue_names("LFQ1\t4\t17\t1\tA\t",4,17,names) ||
+        queue_names("LFQ1\t4\t17\t2\tA",4,17,names) ||
+        !queue_names("LFQ1\t5\t18\t0",5,18,names) || !names.empty() ||
+        !selection("17|1",version,slot) || version!=17 || slot!=1 || selection("17|256",version,slot)) return 9;
 }

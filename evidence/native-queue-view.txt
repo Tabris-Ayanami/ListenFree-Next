@@ -1,0 +1,7 @@
+Windows x64 Release cross-build completed for GUI, core, diagnostic, and isolated smoke check.
+Linux CTest 4/4: PCM, timeline, versioned queue protocol, and queue state.
+Windows restored queue rendering, audible continuity and performance were not measured.
+0f5cb47e8fdde135d5695ea125367814e00dc7a9a8ee4526560883e765014721  ListenFreeNext.exe
+d088a1602473948ca6943bee75fefa3218341a2c9c8a90509c751f7f1821fea1  ListenFreeNextCore.exe
+978036229418c958f97a50584d4e84c4e55ac3a309d9af77ac58544afdf9b08b  ListenFreeNextCheck.exe
+cc7f4b61bf217a0770c55bff080795a004cbf28819a8889cf052d0b35d9404ee  core_client_smoke.exe

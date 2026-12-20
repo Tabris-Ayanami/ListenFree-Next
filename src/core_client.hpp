@@ -1,6 +1,7 @@
 #pragma once
 #include "audio.hpp"
 #include <span>
+#include <vector>
 namespace lf {
 class CoreClient {
     struct Connection;
@@ -16,6 +17,13 @@ public:
     [[nodiscard]] Stop stop_state() const;
     struct Track { std::uint64_t identity{}; unsigned slot{}; std::wstring title; };
     [[nodiscard]] Track track() const;
+    struct QueueView {
+        std::uint64_t version{};
+        unsigned slot{};
+        std::shared_ptr<const std::vector<std::wstring>> titles;
+    };
+    [[nodiscard]] QueueView queue_view() const;
+    void choose(std::uint64_t version,unsigned index);
     bool seek(double fraction);
     void toggle_pause();
     void set_volume(float gain);

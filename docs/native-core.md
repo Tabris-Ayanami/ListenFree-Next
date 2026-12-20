@@ -14,7 +14,8 @@ launched with handle inheritance disabled, resolving its path beside the GUI.
 Closing the GUI drops the connection but does not stop the audio object.
 The core owns the ordered local queue and starts the next track at EOF,
 even with no connected window. A new GUI can attach to the current progress,
-volume, and UTF-8 track title. It does not reconstruct the full library list,
+volume, and UTF-8 track title, then restores the ordered queue view with
+the current row highlighted. It does not reconstruct the full library list,
 metadata, or previous page. These local transitions restart the output
 session and are not gapless. The queue is memory-only. This revision uses
 a new local pipe name; stop an earlier build before testing this one.
@@ -45,7 +46,8 @@ revision and playback state intact.
 | status, pause, resume, stop, quit | none |
 | open | one absolute drive-qualified file path (UTF-8) |
 | queue | zero-based initial index and up to 256 absolute paths, separated by vertical bars (subject to the 16 KiB message limit) |
-| next, previous, restart | none |
+| next, previous, restart, queue_view | none |
+| select | queue version, a vertical bar, and a zero-based row |
 | shuffle | 0 or 1 |
 | seek | position, 0 to 10,000 basis points of duration |
 | volume | gain, 0 to 10,000 basis points |
@@ -53,8 +55,11 @@ revision and playback state intact.
 Pause and resume set an explicit intent. Opening acknowledges the request;
 a later status shows playing or the decoder/device error. Replies are
 tab-delimited:
-`LF1 id result state control_revision rate position duration missing gain seekable pause_requested hresult_hex track_id slot title`.
-Only the active display filename stem is sent on the private pipe; no file paths are returned. The control revision increments
+`LF1 id result state control_revision rate position duration missing gain seekable pause_requested hresult_hex track_id slot queue_version title`.
+The status and queue-view replies send display filename stems on the private pipe, not paths.
+Queue snapshots use `LFQ1 id queue_version count title...`. The GUI downloads
+the list when the version changes and includes the displayed version in a
+selection. A replaced list cannot make a stale click choose a different file. The control revision increments
 on accepted control changes, not on every audio frame. Path validation is
 not a sandbox; the process has only the current user's normal access.
 
@@ -88,7 +93,7 @@ Press Ctrl+Shift+Q to stop playback.
    names, and are created only on the local system.
 2. Multi-select A and B, start A, then close the GUI during A. Keep it closed
    across the transition. Reopen during B; the floating island should show B,
-   and B's playhead should have advanced.
+   and B's playhead should have advanced. The queue view should show A and B in order, with B highlighted. Click A to confirm selection still works.
 3. Separately, start A with B queued. Press Ctrl+Shift+Q and immediately close.
    Reopen and verify idle, not B. Repeat with a plain close to make sure it
    still continues. A Windows smoke binary checks idle Stop acknowledgement;

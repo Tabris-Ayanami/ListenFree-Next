@@ -2,6 +2,7 @@
 #include <array>
 #include <charconv>
 #include <istream>
+#include <vector>
 #include <cstdint>
 #include <string_view>
 
@@ -21,7 +22,7 @@ public:
         return Read::line;
     }
 };
-enum class Op { status, open, queue, next, previous, restart, shuffle, pause, resume, stop, seek, volume, quit };
+enum class Op { status, open, queue, queue_view, select, next, previous, restart, shuffle, pause, resume, stop, seek, volume, quit };
 enum class Error { none, malformed, bad_version, unknown_op, bad_argument, stale_id };
 struct Request {
     std::uint64_t id{};
@@ -67,8 +68,8 @@ inline Request parse(std::string_view line) {
     const auto arg=sep==line.npos ? std::string_view{} : line.substr(sep+1);
     if (arg.find('\t')!=arg.npos) return r;
     r.error=Error::bad_argument;
-    if (command=="open" || command=="queue") {
-        r.op=command=="open"?Op::open:Op::queue;
+    if (command=="open" || command=="queue" || command=="select") {
+        r.op=command=="open"?Op::open:command=="queue"?Op::queue:Op::select;
         if (arg.empty()) return r;
         r.path=arg;
     } else if (command=="seek" || command=="volume" || command=="shuffle") {
@@ -76,6 +77,7 @@ inline Request parse(std::string_view line) {
         if (!number(arg,r.value) || r.value>(r.op==Op::shuffle?1u:10000u)) return r;
     } else {
         if      (command=="status") r.op=Op::status;
+        else if (command=="queue_view") r.op=Op::queue_view;
         else if (command=="next") r.op=Op::next;
         else if (command=="previous") r.op=Op::previous;
         else if (command=="restart") r.op=Op::restart;
@@ -110,7 +112,7 @@ struct Reply {
     unsigned rate{}, gain{}, seekable{}, paused{};
     std::uint32_t hr{};
     std::string_view result,state,title;
-    std::uint64_t track{};
+    std::uint64_t track{}, queue_version{};
     unsigned slot{};
 };
 inline bool response(std::string_view line,std::uint64_t expected,Reply& out) {
@@ -142,10 +144,43 @@ inline bool response(std::string_view line,std::uint64_t expected,Reply& out) {
         auto a=extra.find('\t'), b=a==extra.npos?extra.npos:extra.find('\t',a+1);
         if (b==extra.npos || !number(extra.substr(0,a),r.track) ||
             !number(extra.substr(a+1,b-a-1),r.slot)) return false;
-        r.title=extra.substr(b+1);
+        auto c=extra.find('\t',b+1);
+        if (c==extra.npos || !number(extra.substr(b+1,c-b-1),r.queue_version)) return false;
+        r.title=extra.substr(c+1);
         if (r.title.find('\t')!=r.title.npos || r.title.size()>1024) return false;
     }
     out=r;
+    return true;
+}
+inline bool selection(std::string_view text,std::uint64_t& version,unsigned& index) {
+    auto split=text.find('|');
+    return split!=text.npos && number(text.substr(0,split),version) &&
+           number(text.substr(split+1),index) && index<256;
+}
+
+inline bool queue_names(std::string_view line,std::uint64_t expected,std::uint64_t version,
+                        std::vector<std::string_view>& names) {
+    if (line.empty() || line.size()>max_line || line.back()=='\t') return false;
+    auto field=[&] {
+        auto pos=line.find('\t');
+        auto value=line.substr(0,pos);
+        if (pos==line.npos) line={};
+        else line.remove_prefix(pos+1);
+        return value;
+    };
+    std::uint64_t id=0, v=0;
+    unsigned count=0;
+    if (field()!="LFQ1" || !number(field(),id) || id!=expected ||
+        !number(field(),v) || v!=version || !number(field(),count) || count>256) return false;
+    std::vector<std::string_view> parsed;
+    for (unsigned i=0;i<count;++i) {
+        auto t=field();
+        if (t.empty() || t.size()>1024) return false;
+        for (unsigned char c:t) if (c<32 || c==127) return false;
+        parsed.push_back(t);
+    }
+    if (!line.empty()) return false;
+    names=std::move(parsed);
     return true;
 }
 }

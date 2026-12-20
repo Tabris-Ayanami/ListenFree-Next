@@ -48,9 +48,8 @@ std::filesystem::path local_path(std::string_view bytes) {
     return std::filesystem::path(path);
 }
 
-std::string title(const PlayQueue& queue) {
-    if (!queue.current()) return {};
-    auto name=queue.current()->stem().wstring();
+std::string title(const std::filesystem::path& path) {
+    auto name=path.stem().wstring();
     if (name.empty() || name.size()>255) return {};
     const auto len=static_cast<int>(name.size());
     const auto n=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,name.data(),len,nullptr,0,nullptr,nullptr);
@@ -105,7 +104,7 @@ std::string reply(std::uint64_t id,std::string_view result,PlaybackStatus status
        <<'\t'<<status.duration_frames<<'\t'<<status.missing_frames
        <<'\t'<<std::lround(status.volume*10000)
        <<'\t'<<(status.seekable?1:0)<<'\t'<<(paused?1:0)
-       <<'\t'<<std::hex<<static_cast<std::uint32_t>(status.error)<<std::dec<<'\t'<<queue.identity()<<'\t'<<queue.slot()<<'\t'<<title(queue)<<'\n';
+       <<'\t'<<std::hex<<static_cast<std::uint32_t>(status.error)<<std::dec<<'\t'<<queue.identity()<<'\t'<<queue.slot()<<'\t'<<queue.version()<<'\t'<<(queue.current()?title(*queue.current()):std::string{})<<'\n';
     return std::move(out).str();
 }
 
@@ -135,6 +134,28 @@ std::string dispatch(Session& session,core::Gate& gate,
                     audio.open(files[index]);
                     queue.replace(std::move(files),index);
                     ++revision; break;
+                }
+                case Op::queue_view: {
+                    std::ostringstream out;
+                    out<<"LFQ1\t"<<r.id<<'\t'<<queue.version()<<'\t'<<queue.size();
+                    for (const auto& item:queue.entries()) {
+                        auto name=title(item);
+                        out<<'\t'<<(name.empty()?"(Track)":name);
+                    }
+                    out<<'\n';
+                    return std::move(out).str();
+                }
+                case Op::select: {
+                    std::uint64_t version=0;
+                    unsigned index=0;
+                    if (!core::selection(r.path,version,index) || !queue.matches(version,index)) {
+                        result="stale_queue";
+                        break;
+                    }
+                    audio.open(queue.entries()[index]);
+                    queue.select(index);
+                    ++revision;
+                    break;
                 }
                 case Op::next: case Op::previous:
                     if (!session.move(r.op==Op::next?1:-1,true)) result="queue_empty";

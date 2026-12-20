@@ -174,16 +174,17 @@ struct Renderer::Gpu {
         }
         label(ui.show_queue ? L"播放队列" : L"本地歌曲",{l.list.x,70,l.list.r,112},heading.Get());
         draw->PushAxisAlignedClip(d2d(l.list),D2D1_ANTIALIAS_MODE_ALIASED);
-        for (int i=ui.first;i>=0 && i<static_cast<int>(ui.paths.size());++i) {
+        auto count=ui.show_queue?ui.queue_titles.size():ui.paths.size();
+        for (int i=ui.first;i>=0 && i<static_cast<int>(count);++i) {
             float y=l.list.y+static_cast<float>(i-ui.first)*Layout::row;
             if (y>=l.list.b) break;
             if (i==ui.active) rounded({l.list.x,y+1,l.list.r,y+49},9,{.25f,.22f,.31f,.8f});
             float tint=static_cast<float>(i%5)*.064f;
             rounded({l.list.x+6,y+6,l.list.x+44,y+44},7,{.25f+tint,.29f,.42f,1.f});
-            auto name=ui.paths[i].stem().wstring();
+            auto name=ui.show_queue?ui.queue_titles[i]:ui.paths[i].stem().wstring();
             label(name,{l.list.x+56,y,l.list.r-4,y+50},body.Get());
         }
-        if (ui.paths.empty()) label(L"打开本地文件，或拖入音乐后点击歌曲播放。",
+        if (!count) label(ui.show_queue?L"播放队列为空":L"打开本地文件，或拖入音乐后点击歌曲播放。",
                                    {l.list.x,136,l.list.r,187},body.Get(),muted);
         draw->PopAxisAlignedClip();
     }

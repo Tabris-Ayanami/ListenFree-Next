@@ -34,7 +34,7 @@ struct LocalPipe {
     explicit LocalPipe(std::wstring_view isolated_test={}) {
         if (!ProcessIdToSessionId(GetCurrentProcessId(),&session))
             throw WinError{win_error(),L"Get interactive Windows session"};
-        name=L"\\\\.\\pipe\\ListenFreeNext.native.dev.v2."+std::to_wstring(session)+L"."+sid;
+        name=L"\\\\.\\pipe\\ListenFreeNext.native.dev.v3."+std::to_wstring(session)+L"."+sid;
         if (!isolated_test.empty()) {
             if (isolated_test.size()>40 || isolated_test.find_first_not_of(L"0123456789-")!=isolated_test.npos)
                 throw WinError{E_INVALIDARG,L"Invalid test pipe namespace"};

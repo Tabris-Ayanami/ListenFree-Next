@@ -59,6 +59,7 @@ struct CoreClient::Connection {
     std::deque<Command> pending;
     PlaybackStatus snapshot{};
     Track track_info{};
+    QueueView current_queue{};
     Stop stop_status{Stop::none};
     bool desired_pause{}, dead{};
     std::uint64_t acknowledged{};
@@ -140,7 +141,7 @@ struct CoreClient::Connection {
         if ((!WriteFile(pipe.get(),request.data(),static_cast<DWORD>(request.size()),&sent,async.prepare()) &&
              !async.finish(GetLastError(),sent,waiting)) || sent!=request.size())
             throw WinError{HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE),L"Send playback command"};
-        std::array<char,2048> reply{};
+        std::array<char,core::max_line+1> reply;
         DWORD size=0;
         if ((!ReadFile(pipe.get(),reply.data(),static_cast<DWORD>(reply.size()),&size,async.prepare()) &&
              !async.finish(GetLastError(),size,waiting)) || !size || reply[size-1]!='\n')
@@ -151,7 +152,8 @@ struct CoreClient::Connection {
         try {
             connect();
             bool active=true; // first status also verifies the protocol.
-            std::uint64_t id=0;
+            std::uint64_t id=0, queue_version=0;
+            auto titles=std::make_shared<const std::vector<std::wstring>>();
             HANDLE events[]{quit.get(),wake.get()};
             while (!exiting()) {
                 Command command{core::Op::status,"status"};
@@ -163,6 +165,20 @@ struct CoreClient::Connection {
                 if (exiting()) break;
                 core::Reply response;
                 if (!core::response(raw,id,response)) throw WinError{E_FAIL,L"Invalid playback core protocol reply"};
+                if (response.queue_version!=queue_version) {
+                    auto listing=transaction("queue_view",++id);
+                    if (exiting()) break;
+                    std::vector<std::string_view> names;
+                    if (!core::queue_names(listing,id,response.queue_version,names))
+                        throw WinError{E_FAIL,L"Invalid playback queue snapshot"};
+                    auto parsed=std::make_shared<std::vector<std::wstring>>();
+                    parsed->reserve(names.size());
+                    for (auto name:names) parsed->push_back(wide(name));
+                    titles=std::move(parsed);
+                    queue_version=response.queue_version;
+                }
+                if (response.slot>titles->size())
+                    throw WinError{E_FAIL,L"Invalid active queue slot"};
                 PlaybackStatus s{};
                 s.state=read_state(response.state);
                 s.error=static_cast<HRESULT>(std::bit_cast<std::int32_t>(response.hr));
@@ -176,7 +192,7 @@ struct CoreClient::Connection {
                 active=s.state==Playback::opening || s.state==Playback::playing ||
                        (s.state==Playback::paused && !response.paused);
                 if (response.result!="ok" && response.result!="not_playing" &&
-                    response.result!="seek_unavailable" && response.result!="queue_empty") {
+                    response.result!="seek_unavailable" && response.result!="queue_empty" && response.result!="stale_queue") {
                     s.state=Playback::error;
                     s.operation=response.result=="invalid_local_file" ? L"Local file is missing or unsupported by the playback core" :
                                                                          L"Playback core rejected the command";
@@ -190,6 +206,7 @@ struct CoreClient::Connection {
                     if (!pending.empty()) continue; // Don't displace newer UI intent.
                     snapshot=s;
                     track_info={response.track,response.slot,wide(response.title)};
+                    current_queue={queue_version,response.slot,titles};
                     acknowledged=response.revision;
                     desired_pause=response.paused!=0;
                 }
@@ -222,6 +239,15 @@ std::uint64_t CoreClient::acknowledged_revision() const {
 CoreClient::Track CoreClient::track() const {
     std::lock_guard g(conn_->lock);
     return conn_->track_info;
+}
+CoreClient::QueueView CoreClient::queue_view() const {
+    std::lock_guard g(conn_->lock);
+    return conn_->current_queue;
+}
+void CoreClient::choose(std::uint64_t version,unsigned index) {
+    std::lock_guard g(conn_->lock);
+    if (conn_->stop_status==Stop::pending) return;
+    conn_->enqueue(core::Op::select,"select\t"+std::to_string(version)+"|"+std::to_string(index));
 }
 CoreClient::Stop CoreClient::stop_state() const {
     std::lock_guard g(conn_->lock);
