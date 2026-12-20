@@ -23,6 +23,8 @@ void alert(HWND window,const wchar_t* kind,WinError error) {
 struct App {
     HWND hwnd{};
     CoreClient audio;
+    TrackArtReader track_art;
+    std::filesystem::path art_path;
     std::unique_ptr<Renderer> render;
     std::vector<std::filesystem::path> files,visible;
     std::vector<int> indices;
@@ -72,12 +74,18 @@ struct App {
         files.push_back(p);
         return static_cast<int>(files.size()-1);
     }
+    void load_art(const std::filesystem::path& path) {
+        if (art_path==path) return;
+        art_path=path;
+        track_art.request(hwnd,art_path);
+    }
     void begin(int index) {
         if (index<0 || index>=static_cast<int>(files.size())) return;
         if (stopping) return;
         audio.open_queue(files,static_cast<unsigned>(index));
         current=index;
         title=files[index].stem().wstring();
+        load_art({});
         last=Playback::opening;
         last_second=0;
         SetTimer(hwnd,tick_id,150,nullptr);
@@ -150,6 +158,7 @@ struct App {
             auto reply=audio.stop_state();
             if (reply==CoreClient::Stop::acknowledged) {
                 stopping=false; current=-1; title.clear(); shown_track=0;
+                load_art({});
                 if (close_after_stop) { DestroyWindow(hwnd); return; }
                 close_after_stop=false;
                 last=Playback::opening;
@@ -170,8 +179,11 @@ struct App {
             shown_track=track.identity;
             if (files.empty()) show_queue=true;
             title=track.title;
-            if (!files.empty() && track.slot && track.slot<=files.size())
+            if (!files.empty() && track.slot && track.slot<=files.size() &&
+                files[track.slot-1].stem().wstring()==track.title) {
                 current=static_cast<int>(track.slot)-1;
+                load_art(files[track.slot-1]);
+            } else load_art({});
             dirty();
         }
         if (a.state==Playback::error && last!=Playback::error) {
@@ -202,7 +214,7 @@ struct App {
         drawn_queue_size=titles.size();
         View v{visible,show_queue?queue_scroll:scroll,show_queue?static_cast<int>(queue.slot)-1:selection,
                volume_hover,show_queue,collapsed,shuffle,
-               favorites.contains(current),title,search,audio.status(),seek_preview,titles};
+               favorites.contains(current),title,search,audio.status(),seek_preview,titles,track_art.current()};
         if (title.empty() && (v.audio.state==Playback::playing || v.audio.state==Playback::paused))
             v.detail=L"后台播放";
         render->paint(static_cast<unsigned>(r.right),static_cast<unsigned>(r.bottom),scale(),v);
@@ -330,6 +342,7 @@ LRESULT CALLBACK window_proc(HWND w,UINT message,WPARAM wp,LPARAM lp) {
                 EndPaint(w,&paint);
                 return 0;
             }
+            case TrackArtReader::ready: app->dirty(); return 0;
             case WM_TIMER: if (wp==tick_id) app->timer(); return 0;
             case WM_DROPFILES: app->drop(reinterpret_cast<HDROP>(wp)); return 0;
             case WM_LBUTTONDOWN:

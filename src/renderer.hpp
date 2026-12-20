@@ -1,5 +1,6 @@
 #pragma once
 #include "audio.hpp"
+#include "track_art.hpp"
 #include <filesystem>
 #include <memory>
 #include <span>
@@ -23,6 +24,7 @@ struct View {
     PlaybackStatus audio;
     double seek_preview{-1};
     std::span<const std::wstring> queue_titles;
+    std::shared_ptr<const TrackArt> art;
 };
 class Renderer {
     struct Gpu;

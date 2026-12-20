@@ -62,7 +62,8 @@ struct Renderer::Gpu {
     ComPtr<ID3D11Texture2D> texture, back, static_glass;
     ComPtr<ID3D11ShaderResourceView> scene;
     ComPtr<ID3D11RenderTargetView> static_target;
-    ComPtr<ID2D1Bitmap1> scene_bitmap, display_bitmap;
+    ComPtr<ID2D1Bitmap1> scene_bitmap, display_bitmap, artwork;
+    std::shared_ptr<const TrackArt> artwork_data;
     unsigned w{},h{};
     float cached_dpi{};
 
@@ -292,6 +293,16 @@ struct Renderer::Gpu {
         else draw->DrawGeometry(icon.geometry.Get(),brush.Get(),icon.stroke,island_stroke.Get());
         draw->SetTransform(&before);
     }
+    void update_artwork(const std::shared_ptr<const TrackArt>& next) {
+        if (artwork_data==next) return;
+        artwork.Reset();
+        artwork_data=next;
+        if (!next||next->bgra.empty()) return;
+        const auto pixel=D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED);
+        const auto props=D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE,pixel,96.f,96.f);
+        if (FAILED(draw->CreateBitmap(D2D1::SizeU(next->width,next->height),next->bgra.data(),
+                       next->width*4,&props,artwork.GetAddressOf()))) artwork.Reset();
+    }
     void foreground(const Layout& l,const View& ui,float width,float height) {
         label(L"ListenFree",{32,26,187,69},heading.Get());
         constexpr std::array nav{L"发现",L"歌单",L"电台",L"歌曲",L"专辑",L"艺术家",L"我的收藏"};
@@ -306,8 +317,17 @@ struct Renderer::Gpu {
         label(ui.query.empty()?L"搜索本地歌曲":ui.query,{l.search.x+10,l.search.y,l.search.r-10,l.search.b},body.Get(),muted);
         if (!ui.island_small) {
             rounded(l.cover,8,{.47f,.29f,.54f,1});
-            label(L"♪",l.cover,center.Get());
-            label(ui.detail.empty()?L"尚未播放":ui.detail,{l.title.x,l.title.y,l.title.r,l.title.y+27},body.Get());
+            update_artwork(ui.art);
+            if (artwork) {
+                const auto source=artwork->GetSize();
+                const float size=std::min(source.width,source.height);
+                const float x=(source.width-size)*.5f,y=(source.height-size)*.5f;
+                const auto crop=D2D1::RectF(x,y,x+size,y+size);
+                const auto dest=d2d(l.cover);
+                draw->DrawBitmap(artwork.Get(),&dest,1.f,D2D1_INTERPOLATION_MODE_LINEAR,&crop,nullptr);
+            } else label(L"♪",l.cover,center.Get());
+            const auto title=ui.art&&!ui.art->title.empty()?std::wstring_view(ui.art->title):ui.detail;
+            label(title.empty()?L"尚未播放":title,{l.title.x,l.title.y,l.title.r,l.title.y+27},body.Get());
             const wchar_t* state=L"本地播放";
             switch(ui.audio.state) {
                 case Playback::opening: state=L"正在打开文件"; break;
@@ -316,7 +336,16 @@ struct Renderer::Gpu {
                 case Playback::error: state=L"播放失败"; break;
                 default: break;
             }
-            label(state,{l.title.x,l.title.y+24,l.title.r,l.title.b},small.Get(),muted);
+            const bool special=ui.audio.state==Playback::opening||ui.audio.state==Playback::error;
+            std::wstring credits;
+            if (!special&&ui.art) {
+                credits=ui.art->artist;
+                if (!ui.art->album.empty()) {
+                    if (!credits.empty()) credits+=L" · ";
+                    credits+=ui.art->album;
+                }
+            }
+            label(credits.empty()?state:credits,{l.title.x,l.title.y+24,l.title.r,l.title.b},body.Get(),muted);
             rounded(l.progress,4,{.65f,.69f,.80f,.22f});
             auto fraction=ui.audio.duration_frames ?
                 std::clamp(double(ui.audio.position())/double(ui.audio.duration_frames),0.,1.) : 0.;
