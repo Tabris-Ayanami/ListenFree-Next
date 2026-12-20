@@ -5,13 +5,12 @@
 #include <thread>
 using namespace std::chrono_literals;
 
-int main() {
+int verify_prepare(unsigned frames) {
     try {
         std::array<wchar_t,MAX_PATH> dir{},name{};
         auto size=GetTempPathW(static_cast<DWORD>(dir.size()),dir.data());
         if (!size || size>=dir.size() || !GetTempFileNameW(dir.data(),L"lfn",0,name.data())) return 2;
         struct Remove { const wchar_t* path; ~Remove(){ DeleteFileW(path); } } temp{name.data()};
-        constexpr unsigned frames=4800;
         {
             std::ofstream out(std::filesystem::path(name.data()),std::ios::binary|std::ios::trunc);
             auto u16=[&](unsigned i) { out.put(static_cast<char>(i)); out.put(static_cast<char>(i>>8)); };
@@ -35,6 +34,16 @@ int main() {
         if (!audio.prepared(wave) || audio.status().state!=lf::Playback::idle ||
             audio.status().submitted || audio.prepared(std::filesystem::path(name.data()))) return 5;
         audio.discard_prepared();
-        if (audio.prepared(wave)) return 6;
+        if (audio.prepared(wave) || WaitForSingleObject(audio.completion_event(),0)!=WAIT_TIMEOUT) return 6;
+        return 0;
     } catch (...) { return 7; }
+}
+
+
+// Below the prefill threshold, the decoder reaches EOF before it parks;
+// above ring capacity it must also be cancellable with unread source data.
+// Neither preparation may start or signal completion on a WASAPI endpoint.
+int main() {
+    if (auto result=verify_prepare(1200)) return result;
+    if (auto result=verify_prepare(69600)) return result+10;
 }

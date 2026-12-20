@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <optional>
 #include <thread>
 
 namespace lf {
@@ -55,6 +56,60 @@ PcmFormat layout(const WAVEFORMATEX& wave,UINT32 size) noexcept {
     return p;
 }
 
+
+// The render thread owns this stream and all of its COM interfaces. A track
+// supplies PCM; it is not responsible for the lifetime of the endpoint.
+struct WasapiStream {
+    Event ready=event();
+    ComPtr<IAudioClient> client;
+    ComPtr<IAudioRenderClient> render_client;
+    ComPtr<IAudioStreamVolume> gain;
+    UINT32 capacity{},channels{};
+    float last_volume=-1;
+    bool running=false;
+    std::optional<AudioPriority> priority;
+
+    explicit WasapiStream(const WAVEFORMATEX& wave) {
+        ComPtr<IMMDeviceEnumerator> enumeration;
+        check(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_INPROC_SERVER,
+              IID_PPV_ARGS(enumeration.GetAddressOf())),L"Enumerate WASAPI devices");
+        ComPtr<IMMDevice> endpoint;
+        check(enumeration->GetDefaultAudioEndpoint(eRender,eMultimedia,endpoint.GetAddressOf()),
+              L"Find default audio output");
+        check(endpoint->Activate(__uuidof(IAudioClient),CLSCTX_ALL,nullptr,
+              reinterpret_cast<void**>(client.GetAddressOf())),L"Activate audio endpoint");
+        constexpr DWORD flags=AUDCLNT_STREAMFLAGS_EVENTCALLBACK|0x80000000u|0x08000000u;
+        // AUTOCONVERTPCM and SRC_DEFAULT_QUALITY are missing in some older
+        // MinGW headers; their documented Win32 values are used above.
+        check(client->Initialize(AUDCLNT_SHAREMODE_SHARED,flags,0,0,&wave,nullptr),
+              L"Initialize WASAPI shared PCM");
+        check(client->SetEventHandle(ready.get()),L"Set WASAPI wake event");
+        check(client->GetBufferSize(&capacity),L"Get device buffer size");
+        check(client->GetService(IID_PPV_ARGS(render_client.GetAddressOf())),L"Get WASAPI renderer");
+        check(client->GetService(IID_PPV_ARGS(gain.GetAddressOf())),L"Get stream volume");
+        check(gain->GetChannelCount(&channels),L"Get volume channels");
+        if (!channels || channels>16) throw WinError{E_INVALIDARG,L"Volume channel count"};
+        priority.emplace();
+    }
+    ~WasapiStream() { if (running) client->Stop(); }
+    WasapiStream(const WasapiStream&)=delete;
+    void volume(float value) {
+        if (last_volume==value) return;
+        std::array<float,16> values;
+        values.fill(value);
+        check(gain->SetAllVolumes(channels,values.data()),L"Set stream volume");
+        last_volume=value;
+    }
+    void start() {
+        check(client->Start(),L"Start audio output");
+        running=true;
+    }
+    void pause() {
+        check(client->Stop(),L"Pause audio");
+        running=false;
+    }
+};
+
 constexpr DWORD format_stream=static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM);
 constexpr DWORD all_streams=static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS);
 constexpr DWORD media_source=static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE);
@@ -78,6 +133,11 @@ struct Audio::Session {
     std::atomic_flag failure_claimed{};
     std::atomic<HRESULT> failure{S_OK};
     std::atomic<const wchar_t*> operation{nullptr};
+    // PCM and events outlive both workers. In reverse declaration order,
+    // first join the only writer of output, then the output thread itself.
+    std::unique_ptr<WAVEFORMATEX,CoFree> wave_storage;
+    std::unique_ptr<PcmRing> pcm_storage;
+    std::jthread output;
     std::jthread decoder;
 
     explicit Session(HANDLE notify,std::filesystem::path path,float gain,std::int64_t start=0,
@@ -119,7 +179,7 @@ struct Audio::Session {
         UINT32 size=0;
         check(MFCreateWaveFormatExFromMFMediaType(type.Get(),&wave,&size,MFWaveFormatExConvertFlag_Normal),
               L"Convert decoded format for WASAPI");
-        std::unique_ptr<WAVEFORMATEX,CoFree> wave_owner(wave);
+        wave_storage.reset(wave);
         if (!wave || size<sizeof(WAVEFORMATEX) || size-sizeof(WAVEFORMATEX)<wave->cbSize ||
             !wave->nSamplesPerSec || wave->nSamplesPerSec>768000 || !wave->nChannels || wave->nChannels>16 ||
             (wave->wBitsPerSample!=8 && wave->wBitsPerSample!=16 &&
@@ -154,8 +214,8 @@ struct Audio::Session {
             origin.store(time_frames(target,wave->nSamplesPerSec));
         }
         bool preroll=target>0;
-        PcmRing ring(wave->nBlockAlign,32768);
-        std::jthread output;
+        pcm_storage=std::make_unique<PcmRing>(wave->nBlockAlign,32768);
+        auto& ring=*pcm_storage;
         HANDLE write_wakes[]{quit.get(),writable.get()};
         auto start_output=[&] {
             if (staged) {
@@ -166,8 +226,8 @@ struct Audio::Session {
                 if (wait==WAIT_FAILED) throw WinError{win_error(),L"Await staged audio activation"};
                 if (wait!=WAIT_OBJECT_0+1) return;
             }
-            output=std::jthread([&] {
-                try { render(*wave,ring); }
+            output=std::jthread([this] {
+                try { render(*wave_storage,*pcm_storage); }
                 catch (const WinError& e) { if (!cancelled()) fail(e); }
                 catch (...) { if (!cancelled()) fail({E_FAIL,L"WASAPI exception"}); }
                 SetEvent(quit.get());
@@ -225,45 +285,14 @@ struct Audio::Session {
             if (!cancelled()) fail({E_FAIL,L"Decode loop exception"});
             SetEvent(quit.get());
         }
-        // output joins before ring, wave format and Media Foundation go away.
+        // PCM is copied into session-owned storage; MF can shut down here,
+        // including when the renderer is still draining the tail.
     }
 
     void render(const WAVEFORMATEX& wave,PcmRing& ring) {
         Apartment co(COINIT_MULTITHREADED);
-        auto ready=event();
-        ComPtr<IMMDeviceEnumerator> enumeration;
-        check(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_INPROC_SERVER,
-              IID_PPV_ARGS(enumeration.GetAddressOf())),L"Enumerate WASAPI devices");
-        ComPtr<IMMDevice> endpoint;
-        check(enumeration->GetDefaultAudioEndpoint(eRender,eMultimedia,endpoint.GetAddressOf()),
-              L"Find default audio output");
-        ComPtr<IAudioClient> client;
-        check(endpoint->Activate(__uuidof(IAudioClient),CLSCTX_ALL,nullptr,
-              reinterpret_cast<void**>(client.GetAddressOf())),L"Activate audio endpoint");
-        constexpr DWORD flags=AUDCLNT_STREAMFLAGS_EVENTCALLBACK|0x80000000u|0x08000000u;
-        // AUTOCONVERTPCM and SRC_DEFAULT_QUALITY are missing in some older
-        // MinGW headers; their documented Win32 values are used above.
-        check(client->Initialize(AUDCLNT_SHAREMODE_SHARED,flags,0,0,&wave,nullptr),
-              L"Initialize WASAPI shared PCM");
-        check(client->SetEventHandle(ready.get()),L"Set WASAPI wake event");
-        UINT32 capacity=0;
-        check(client->GetBufferSize(&capacity),L"Get device buffer size");
-        ComPtr<IAudioRenderClient> render_client;
-        check(client->GetService(IID_PPV_ARGS(render_client.GetAddressOf())),L"Get WASAPI renderer");
-        ComPtr<IAudioStreamVolume> gain;
-        check(client->GetService(IID_PPV_ARGS(gain.GetAddressOf())),L"Get stream volume");
-        UINT32 channels=0;
-        check(gain->GetChannelCount(&channels),L"Get volume channels");
-        if (!channels || channels>16) throw WinError{E_INVALIDARG,L"Volume channel count"};
-        float last_volume=-1;
-        auto apply_volume=[&] {
-            float v=wanted_volume.load();
-            if (last_volume==v) return;
-            std::array<float,16> values;
-            values.fill(v);
-            check(gain->SetAllVolumes(channels,values.data()),L"Set stream volume");
-            last_volume=v;
-        };
+        WasapiStream stream(wave);
+        const auto capacity=stream.capacity;
         auto pump=[&](UINT32 padding) {
             if (padding>capacity) throw WinError{E_FAIL,L"WASAPI padding exceeds capacity"};
             auto frames=capacity-padding;
@@ -271,12 +300,12 @@ struct Audio::Session {
             if (done) frames=static_cast<UINT32>(std::min<std::size_t>(frames,ring.available()));
             if (!frames) return;
             BYTE* data=nullptr;
-            check(render_client->GetBuffer(frames,&data),L"Acquire WASAPI buffer");
+            check(stream.render_client->GetBuffer(frames,&data),L"Acquire WASAPI buffer");
             const auto frame=wave.nBlockAlign;
             const auto copied=ring.pop({reinterpret_cast<std::byte*>(data),static_cast<std::size_t>(frames)*frame});
             if (copied && copied<frames)
                 std::memset(data+copied*frame,wave.wBitsPerSample==8 ? 0x80 : 0,(frames-copied)*frame);
-            check(render_client->ReleaseBuffer(frames,copied ? 0u : static_cast<DWORD>(AUDCLNT_BUFFERFLAGS_SILENT)),
+            check(stream.render_client->ReleaseBuffer(frames,copied ? 0u : static_cast<DWORD>(AUDCLNT_BUFFERFLAGS_SILENT)),
                   L"Submit WASAPI buffer");
             auto previous=submitted.fetch_add(copied,std::memory_order_relaxed);
             if (collect_timing && copied && !previous)
@@ -284,48 +313,40 @@ struct Audio::Session {
             if (copied) SetEvent(writable.get());
             if (!done) missing.fetch_add(frames-copied,std::memory_order_relaxed);
         };
-        AudioPriority priority;
-        bool running=false, primed=false;
-        HANDLE wakes[]{quit.get(),command.get(),ready.get()};
-        try {
-            while (!cancelled()) {
-                apply_volume();
-                if (halted.load()) {
-                    if (running) { check(client->Stop(),L"Pause audio"); running=false; }
-                    state.store(Playback::paused,std::memory_order_release);
-                } else {
-                    UINT32 padding=0;
-                    check(client->GetCurrentPadding(&padding),L"Read WASAPI padding");
-                    // Padding can contain inserted silence; this is a lower
-                    // bound, not a device-clock or hardware loopback measure.
-                    const auto sent=submitted.load(std::memory_order_relaxed);
-                    const auto lower=sent-std::min<std::uint64_t>(sent,padding);
-                    if (lower>rendered.load(std::memory_order_relaxed))
-                        rendered.store(lower,std::memory_order_relaxed);
-                    if (!padding && eof.load(std::memory_order_acquire) && !ring.available()) {
-                        if (collect_timing) drained_at.store(performance_counter(),std::memory_order_relaxed);
-                        state.store(Playback::ended,std::memory_order_release);
-                        SetEvent(completion);
-                        break;
-                    }
-                    if (running || !primed) { pump(padding); primed=true; }
-                    if (!running) {
-                        check(client->Start(),L"Start audio output");
-                        if (collect_timing && !endpoint_start.load(std::memory_order_relaxed))
-                            endpoint_start.store(performance_counter(),std::memory_order_relaxed);
-                        running=true;
-                        state.store(Playback::playing,std::memory_order_release);
-                    }
+        bool primed=false;
+        HANDLE wakes[]{quit.get(),command.get(),stream.ready.get()};
+        while (!cancelled()) {
+            stream.volume(wanted_volume.load());
+            if (halted.load()) {
+                if (stream.running) stream.pause();
+                state.store(Playback::paused,std::memory_order_release);
+            } else {
+                UINT32 padding=0;
+                check(stream.client->GetCurrentPadding(&padding),L"Read WASAPI padding");
+                // Padding can contain inserted silence; this is a lower
+                // bound, not a device-clock or hardware loopback measure.
+                const auto sent=submitted.load(std::memory_order_relaxed);
+                const auto lower=sent-std::min<std::uint64_t>(sent,padding);
+                if (lower>rendered.load(std::memory_order_relaxed))
+                    rendered.store(lower,std::memory_order_relaxed);
+                if (!padding && eof.load(std::memory_order_acquire) && !ring.available()) {
+                    if (collect_timing) drained_at.store(performance_counter(),std::memory_order_relaxed);
+                    state.store(Playback::ended,std::memory_order_release);
+                    SetEvent(completion);
+                    break;
                 }
-                auto result=WaitForMultipleObjects(3,wakes,FALSE,running ? 2500 : INFINITE);
-                if (result==WAIT_TIMEOUT) throw WinError{HRESULT_FROM_WIN32(ERROR_TIMEOUT),L"WASAPI wake timeout"};
-                if (result==WAIT_FAILED) throw WinError{win_error(),L"WASAPI wait"};
+                if (stream.running || !primed) { pump(padding); primed=true; }
+                if (!stream.running) {
+                    stream.start();
+                    if (collect_timing && !endpoint_start.load(std::memory_order_relaxed))
+                        endpoint_start.store(performance_counter(),std::memory_order_relaxed);
+                    state.store(Playback::playing,std::memory_order_release);
+                }
             }
-        } catch (...) {
-            if (running) client->Stop();
-            throw;
+            auto result=WaitForMultipleObjects(3,wakes,FALSE,stream.running ? 2500 : INFINITE);
+            if (result==WAIT_TIMEOUT) throw WinError{HRESULT_FROM_WIN32(ERROR_TIMEOUT),L"WASAPI wake timeout"};
+            if (result==WAIT_FAILED) throw WinError{win_error(),L"WASAPI wait"};
         }
-        if (running) client->Stop();
     }
 };
 

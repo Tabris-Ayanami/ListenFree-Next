@@ -175,3 +175,16 @@ when asked. This test is for pipe scheduling, not audio continuity. The path
 still drains and reopens WASAPI; neither a latency reduction nor an audible
 gap is measured here. The two-tone fixture fades at file boundaries and is
 for identification only, not sample-exact gap detection.
+
+### Output lifetime
+
+Decoded PCM storage and the negotiated wave description are owned by the
+track session, not the Media Foundation reader stack. Each decoder can
+release the reader at EOF while WASAPI drains the copied frames. Cancellation
+signals both workers and joins the decoder before joining the renderer and
+releasing PCM storage. The render thread owns the WASAPI stream, including
+its event, services, and stop/release sequence. No COM interfaces move
+between threads. See [IAudioClient::GetService](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-getservice).
+
+This is a lifetime boundary, not cross-track reuse. The current queue
+still uses the existing drain/reopen route, including for equal formats.
