@@ -18,7 +18,7 @@ Layout::Layout(float w,float h) noexcept {
     island={16,y,w-16,h-16};
     open={w-122,27,w-29,59};
     search={w-393,27,w-132,59};
-    list={235,124,w-24,h-21};
+    list={235,124,w-24,std::max(124.f,y-10.f)};
     cover={29,y+11,68,y+50}; title={80,y+7,cx-103,y+52};
     back={cx-92,y+8,cx-44,y+50}; play={cx-27,y+6,cx+27,y+51}; next={cx+44,y+8,cx+92,y+50};
     fav={w-229,y+9,w-194,y+51}; mode={w-190,y+9,w-155,y+51}; queue={w-151,y+9,w-116,y+51};
@@ -46,15 +46,17 @@ struct Renderer::Gpu {
     ComPtr<IDWriteTextFormat> body, heading, center, small;
     ComPtr<IDWriteInlineObject> ellipsis;
     ComPtr<ID2D1SolidColorBrush> brush;
+    ComPtr<ID2D1PathGeometry> transport_triangle;
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps;
     ComPtr<ID3D11Buffer> layout;
     ComPtr<ID3D11SamplerState> sampler;
-    ComPtr<ID3D11Texture2D> texture;
+    ComPtr<ID3D11Texture2D> texture, back, static_glass;
     ComPtr<ID3D11ShaderResourceView> scene;
-    ComPtr<ID3D11RenderTargetView> display;
+    ComPtr<ID3D11RenderTargetView> static_target;
     ComPtr<ID2D1Bitmap1> scene_bitmap, display_bitmap;
     unsigned w{},h{};
+    float cached_dpi{};
 
     Gpu(HWND hwnd) {
         check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -94,6 +96,14 @@ struct Renderer::Gpu {
         check(body->SetTrimming(&trim,ellipsis.Get()),L"Trim long titles");
         check(draw->CreateSolidColorBrush(normal,brush.GetAddressOf()),L"Create drawing brush");
 
+        check(factory2d->CreatePathGeometry(transport_triangle.GetAddressOf()),L"Create transport icon");
+        ComPtr<ID2D1GeometrySink> triangle_sink;
+        check(transport_triangle->Open(triangle_sink.GetAddressOf()),L"Open transport icon");
+        triangle_sink->BeginFigure(D2D1::Point2F(-5,-7),D2D1_FIGURE_BEGIN_FILLED);
+        triangle_sink->AddLine(D2D1::Point2F(6,0));
+        triangle_sink->AddLine(D2D1::Point2F(-5,7));
+        triangle_sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        check(triangle_sink->Close(),L"Close transport icon");
         auto compile=[&](const char* entry,const char* profile) {
             ComPtr<ID3DBlob> object, errors;
             auto hr=D3DCompile(shader_source,sizeof(shader_source)-1,"glass.hlsl",nullptr,nullptr,
@@ -138,20 +148,19 @@ struct Renderer::Gpu {
         draw->SetTarget(nullptr);
         context->ClearState();
         display_bitmap.Reset(); scene_bitmap.Reset();
-        display.Reset(); scene.Reset(); texture.Reset();
+        static_target.Reset(); static_glass.Reset(); back.Reset(); scene.Reset(); texture.Reset();
+        cached_dpi=0;
         context->Flush();
         check(swap->ResizeBuffers(0,width,height,DXGI_FORMAT_UNKNOWN,0),L"Resize composition swap chain");
-        ComPtr<ID3D11Texture2D> back;
         check(swap->GetBuffer(0,IID_PPV_ARGS(back.GetAddressOf())),L"Get back buffer");
-        check(device->CreateRenderTargetView(back.Get(),nullptr,display.GetAddressOf()),L"Create back-buffer view");
         display_bitmap=bitmap(back.Get());
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width=width; desc.Height=height; desc.ArraySize=desc.MipLevels=1;
         desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM; desc.SampleDesc.Count=1;
-        desc.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;
-        check(device->CreateTexture2D(&desc,nullptr,texture.GetAddressOf()),L"Create glass scene texture");
-        check(device->CreateShaderResourceView(texture.Get(),nullptr,scene.GetAddressOf()),L"Create scene texture view");
-        scene_bitmap=bitmap(texture.Get()); w=width; h=height;
+        desc.BindFlags=D3D11_BIND_RENDER_TARGET;
+        check(device->CreateTexture2D(&desc,nullptr,static_glass.GetAddressOf()),L"Create cached glass surface");
+        check(device->CreateRenderTargetView(static_glass.Get(),nullptr,static_target.GetAddressOf()),L"Create cached glass target");
+        w=width; h=height;
     }
     void label(std::wstring_view str,Box rect,IDWriteTextFormat* format,D2D1_COLOR_F color=normal) {
         if (str.empty() || rect.r<=rect.x || rect.b<=rect.y) return;
@@ -162,7 +171,7 @@ struct Renderer::Gpu {
         brush->SetColor(color);
         draw->FillRoundedRectangle(D2D1::RoundedRect(d2d(b),radius,radius),brush.Get());
     }
-    void backdrop(const Layout& l,const View& ui,float width,float height) {
+    void background(float width,float height) {
         draw->Clear(clear);
         // Procedural, original cover-like color fields; not borrowed artwork.
         for (int i=22;i>0;--i) {
@@ -172,7 +181,10 @@ struct Renderer::Gpu {
             brush->SetColor(D2D1_COLOR_F{.14f,.29f,.61f,.013f});
             draw->FillEllipse(D2D1::Ellipse(D2D1::Point2F(width*.18f,height*.85f),width*.46f*f,height*.49f*f),brush.Get());
         }
+    }
+    void song_list(const Layout& l,const View& ui) {
         label(ui.show_queue ? L"播放队列" : L"本地歌曲",{l.list.x,70,l.list.r,112},heading.Get());
+        if (l.list.r<=l.list.x || l.list.b<=l.list.y) return;
         draw->PushAxisAlignedClip(d2d(l.list),D2D1_ANTIALIAS_MODE_ALIASED);
         auto count=ui.show_queue?ui.queue_titles.size():ui.paths.size();
         for (int i=ui.first;i>=0 && i<static_cast<int>(count);++i) {
@@ -193,6 +205,25 @@ struct Renderer::Gpu {
         wchar_t output[24]{};
         std::swprintf(output,24,L"%llu:%02llu",static_cast<unsigned long long>(s/60),static_cast<unsigned long long>(s%60));
         return output;
+    }
+    void transport(Box b,int direction,bool pause=false) {
+        const float x=(b.x+b.r)*.5f,y=(b.y+b.b)*.5f;
+        if (pause) {
+            rounded({x-6,y-7,x-2,y+7},1,normal);
+            rounded({x+2,y-7,x+6,y+7},1,normal);
+            return;
+        }
+        const float sign=direction<0 ? -1.f : 1.f;
+        const float shift=direction ? 2.f*sign : 1.f;
+        brush->SetColor(normal);
+        draw->SetTransform(D2D1::Matrix3x2F::Scale(sign,1.f) *
+                           D2D1::Matrix3x2F::Translation(x-shift,y));
+        draw->FillGeometry(transport_triangle.Get(),brush.Get());
+        draw->SetTransform(D2D1::Matrix3x2F::Identity());
+        if (direction) {
+            const float edge=x+6.f*sign;
+            rounded({edge-1.25f,y-7,edge+1.25f,y+7},.7f,normal);
+        }
     }
     void foreground(const Layout& l,const View& ui,float width,float height) {
         label(L"ListenFree",{32,26,187,69},heading.Get());
@@ -242,29 +273,31 @@ struct Renderer::Gpu {
                     rounded({track.x,track.b-(track.b-track.y)*ui.audio.volume,track.r,track.b},6,accent);
             }
         } else label(L"⌃",{width-85,height-58,width-40,height-19},center.Get());
-        label(L"◀",l.back,center.Get()); label(L"▶",l.next,center.Get());
+        transport(l.back,-1); transport(l.next,1);
         rounded(l.play,14,{.95f,.66f,.75f,.17f});
-        label(ui.audio.state==Playback::playing ? L"Ⅱ" : L"▶",l.play,center.Get());
+        transport(l.play,0,ui.audio.state==Playback::playing);
     }
-    void paint(unsigned width,unsigned height,float dpi,const View& ui) {
-        if (!width || !height) return;
-        if (w!=width || h!=height) resize(width,height);
-        float dw=static_cast<float>(width)/dpi,dh=static_cast<float>(height)/dpi;
-        Layout l(dw,dh);
-        draw->SetDpi(96*dpi,96*dpi);
+    void rebuild_glass(const Layout& l,float dpi,float dw,float dh) {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width=w; desc.Height=h; desc.ArraySize=desc.MipLevels=1;
+        desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM; desc.SampleDesc.Count=1;
+        desc.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;
+        check(device->CreateTexture2D(&desc,nullptr,texture.GetAddressOf()),L"Create glass build texture");
+        check(device->CreateShaderResourceView(texture.Get(),nullptr,scene.GetAddressOf()),L"Create glass build view");
+        scene_bitmap=bitmap(texture.Get());
         draw->SetTarget(scene_bitmap.Get());
         draw->BeginDraw();
-        backdrop(l,ui,dw,dh);
+        background(dw,dh);
         check(draw->EndDraw(),L"Draw scene");
         draw->SetTarget(nullptr);
         auto scale=[&](Box b) { return Box{b.x*dpi,b.y*dpi,b.r*dpi,b.b*dpi}; };
         struct Constants { float w,h,dpi,unused; Box side,island; };
         static_assert(sizeof(Constants)==48);
-        Constants c{static_cast<float>(width),static_cast<float>(height),dpi,0,scale(l.side),scale(l.island)};
+        Constants c{static_cast<float>(w),static_cast<float>(h),dpi,0,scale(l.side),scale(l.island)};
         context->UpdateSubresource(layout.Get(),0,nullptr,&c,0,0);
         D3D11_VIEWPORT vp{0,0,c.w,c.h,0,1};
         context->RSSetViewports(1,&vp);
-        context->OMSetRenderTargets(1,display.GetAddressOf(),nullptr);
+        context->OMSetRenderTargets(1,static_target.GetAddressOf(),nullptr);
         context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         context->VSSetShader(vs.Get(),nullptr,0);
         context->PSSetShader(ps.Get(),nullptr,0);
@@ -275,8 +308,22 @@ struct Renderer::Gpu {
         ID3D11ShaderResourceView* unbound=nullptr;
         context->PSSetShaderResources(0,1,&unbound);
         context->OMSetRenderTargets(0,nullptr,nullptr);
+        scene_bitmap.Reset(); scene.Reset(); texture.Reset();
+        cached_dpi=dpi;
+    }
+    void paint(unsigned width,unsigned height,float dpi,const View& ui) {
+        if (!width || !height) return;
+        if (w!=width || h!=height) resize(width,height);
+        const auto dw=static_cast<float>(width)/dpi,dh=static_cast<float>(height)/dpi;
+        const Layout l(dw,dh);
+        draw->SetDpi(96*dpi,96*dpi);
+        if (cached_dpi!=dpi) rebuild_glass(l,dpi,dw,dh);
+        // No refraction of UI glyphs. The stable backdrop is shaded only
+        // on resize/DPI changes; list and controls remain pixel sharp.
+        context->CopyResource(back.Get(),static_glass.Get());
         draw->SetTarget(display_bitmap.Get());
         draw->BeginDraw();
+        song_list(l,ui);
         foreground(l,ui,dw,dh);
         check(draw->EndDraw(),L"Draw player controls");
         draw->SetTarget(nullptr);

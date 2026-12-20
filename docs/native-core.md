@@ -205,3 +205,10 @@ reopen (exit code 6 when successful); an endpoint error is a failed test.
 The GUI/background queue still uses drain and reopen. Linux CTest exercises
 the production splice copy against the exact unsplit byte sequence. No
 Windows playback or device loopback has yet verified the new path.
+
+The owner reported testing f43e4d6f on Windows: the same-stream diagnostic
+passed five consecutive runs; the ordinary and prepared output-restart
+paths had medians of 254.94 ms and 255.28 ms, respectively. These are the
+owner's measurements from that revision, not cloud timing or a production
+queue/loopback test. Preparation alone did not remove endpoint restart in
+that comparison. The cloud work continues without accessing the owner's PC.

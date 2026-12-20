@@ -3,12 +3,13 @@
 #include "pcm_seam.hpp"
 #include "timeline.hpp"
 #include <cmath>
-#include <audioclient.h>
-#include <avrt.h>
-#include <ksmedia.h>
+// MF headers must precede KS/WASAPI on MinGW 13.1.
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
+#include <audioclient.h>
+#include <avrt.h>
+#include <ksmedia.h>
 #include <mmdeviceapi.h>
 #include <algorithm>
 #include <array>
