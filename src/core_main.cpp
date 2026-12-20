@@ -3,6 +3,8 @@
 #include "audio.hpp"
 #include "core_protocol.hpp"
 #include "local_pipe.hpp"
+#include "play_queue.hpp"
+#include <random>
 #include <sstream>
 #include <cmath>
 #include <iomanip>
@@ -46,24 +48,76 @@ std::filesystem::path local_path(std::string_view bytes) {
     return std::filesystem::path(path);
 }
 
+std::string title(const PlayQueue& queue) {
+    if (!queue.current()) return {};
+    auto name=queue.current()->stem().wstring();
+    if (name.empty() || name.size()>255) return {};
+    const auto len=static_cast<int>(name.size());
+    const auto n=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,name.data(),len,nullptr,0,nullptr,nullptr);
+    if (!n) return {};
+    std::string text(static_cast<std::size_t>(n),'\0');
+    if (!WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,name.data(),len,text.data(),n,nullptr,nullptr)) return {};
+    return text;
+}
+struct Session {
+    Audio audio;
+    PlayQueue queue;
+    std::uint64_t revision=0;
+    bool shuffle{};
+    std::mt19937 rng{std::random_device{}()};
+    bool move(int direction,bool wrap) {
+        if (shuffle && direction>0 && queue.size()>1) {
+            const auto old=queue.slot()-1;
+            auto i=std::uniform_int_distribution<std::size_t>(0,queue.size()-2)(rng);
+            queue.select(i+(i>=old));
+        } else if (!queue.advance(direction,wrap)) return false;
+        audio.open(*queue.current()); ++revision; return true;
+    }
+    void tick() {
+        if (audio.status().state==Playback::ended) {
+            try { move(1,false); }
+            catch (...) { queue.clear(); }
+        }
+    }
+};
+std::vector<std::filesystem::path> parse_queue(std::string_view payload,unsigned& index) {
+    auto sep=payload.find('|');
+    if (sep==payload.npos || !core::number(payload.substr(0,sep),index)) return {};
+    payload.remove_prefix(sep+1);
+    std::vector<std::filesystem::path> files;
+    for (;;) {
+        auto split=payload.find('|');
+        auto item=local_path(payload.substr(0,split));
+        if (item.empty() || files.size()>=256) return {};
+        files.push_back(std::move(item));
+        if (split==payload.npos) break;
+        payload.remove_prefix(split+1);
+    }
+    if (index>=files.size()) return {};
+    return files;
+}
+
 std::string reply(std::uint64_t id,std::string_view result,PlaybackStatus status,
-                  std::uint64_t revision,bool paused) {
+                  std::uint64_t revision,bool paused,const PlayQueue& queue) {
     std::ostringstream out;
     out<<"LF1\t"<<id<<'\t'<<result<<'\t'<<state_name(status.state)
        <<'\t'<<revision<<'\t'<<status.sample_rate<<'\t'<<status.position()
        <<'\t'<<status.duration_frames<<'\t'<<status.missing_frames
        <<'\t'<<std::lround(status.volume*10000)
        <<'\t'<<(status.seekable?1:0)<<'\t'<<(paused?1:0)
-       <<'\t'<<std::hex<<static_cast<std::uint32_t>(status.error)<<'\n';
+       <<'\t'<<std::hex<<static_cast<std::uint32_t>(status.error)<<std::dec<<'\t'<<queue.identity()<<'\t'<<queue.slot()<<'\t'<<title(queue)<<'\n';
     return std::move(out).str();
 }
 
-std::string dispatch(Audio& audio,std::uint64_t& revision,core::Gate& gate,
+std::string dispatch(Session& session,core::Gate& gate,
                      std::string_view line,bool& exiting) {
+    auto& audio=session.audio;
+    auto& revision=session.revision;
+    auto& queue=session.queue;
     const auto r=gate.accept(line);
     auto status=audio.status();
     if (r.error!=core::Error::none)
-        return reply(r.id,core::name(r.error),status,revision,audio.pause_requested());
+        return reply(r.id,core::name(r.error),status,revision,audio.pause_requested(),queue);
     std::string_view result="ok";
         try {
             switch(r.op) {
@@ -71,8 +125,26 @@ std::string dispatch(Audio& audio,std::uint64_t& revision,core::Gate& gate,
                 case Op::open: {
                     auto path=local_path(r.path);
                     if (path.empty()) { result="invalid_local_file"; break; }
-                    audio.open(std::move(path)); ++revision; break;
+                    audio.open(path);
+                    queue.replace({std::move(path)},0); ++revision; break;
                 }
+                case Op::queue: {
+                    unsigned index=0;
+                    auto files=parse_queue(r.path,index);
+                    if (files.empty()) { result="invalid_local_file"; break; }
+                    audio.open(files[index]);
+                    queue.replace(std::move(files),index);
+                    ++revision; break;
+                }
+                case Op::next: case Op::previous:
+                    if (!session.move(r.op==Op::next?1:-1,true)) result="queue_empty";
+                    break;
+                case Op::restart:
+                    if (auto file=queue.current()) {
+                        audio.open(*file); queue.select(queue.slot()-1); ++revision;
+                    } else result="queue_empty";
+                    break;
+                case Op::shuffle: session.shuffle=r.value!=0; ++revision; break;
                 case Op::pause:
                 case Op::resume: {
                     if (status.state!=Playback::playing && status.state!=Playback::opening &&
@@ -81,13 +153,13 @@ std::string dispatch(Audio& audio,std::uint64_t& revision,core::Gate& gate,
                     if (audio.pause_requested()!=desired) { audio.set_paused(desired); ++revision; }
                     break;
                 }
-                case Op::stop: audio.stop(); ++revision; break;
+                case Op::stop: audio.stop(); queue.clear(); ++revision; break;
                 case Op::seek:
                     if (audio.seek(r.value/10000.0)) ++revision;
                     else result="seek_unavailable";
                     break;
                 case Op::volume: audio.set_volume(static_cast<float>(r.value)/10000); ++revision; break;
-                case Op::quit: audio.stop(); ++revision; exiting=true; break;
+                case Op::quit: audio.stop(); queue.clear(); ++revision; exiting=true; break;
             }
             status=audio.status();
         } catch(const WinError& e) {
@@ -99,21 +171,24 @@ std::string dispatch(Audio& audio,std::uint64_t& revision,core::Gate& gate,
             status.error=E_FAIL;
             result="command_failed";
         }
-    return reply(r.id,result,status,revision,audio.pause_requested());
+    if (r.op==Op::status && status.state==Playback::ended) {
+        session.tick();
+        status=audio.status();
+    }
+    return reply(r.id,result,status,revision,audio.pause_requested(),queue);
 }
 
 int run_stdio() {
     std::ios::sync_with_stdio(false);
-    Audio audio;
+    Session session;
     core::Gate gate;
-    std::uint64_t revision=0;
     core::LineReader input;
     std::string_view line;
     bool exiting=false;
     while (!exiting) {
         auto read=input.next(std::cin,line);
         if (read!=core::Read::line) return read==core::Read::closed ? 0 : 2;
-        std::cout<<dispatch(audio,revision,gate,line,exiting)<<std::flush;
+        std::cout<<dispatch(session,gate,line,exiting)<<std::flush;
         if (!std::cout) return 3;
     }
     return 0;
@@ -122,14 +197,14 @@ int run_stdio() {
 int serve(std::wstring_view isolated={}) {
     auto pipe=LocalPipe(isolated).create();
     OverlappedPipe async(pipe.get());
-    Audio audio;
-    std::uint64_t revision=0;
+    Session session;
     bool exiting=false;
     std::array<char,core::max_line+2> input{};
     while (!exiting) {
         auto idle_since=GetTickCount64();
         auto waiting=[&] {
-            auto s=audio.status().state;
+            session.tick();
+            auto s=session.audio.status().state;
             auto now=GetTickCount64();
             if (s==Playback::playing || s==Playback::paused || s==Playback::opening)
                 idle_since=now;
@@ -142,11 +217,12 @@ int serve(std::wstring_view isolated={}) {
         }
         core::Gate gate;  // IDs belong to this connection, not the audio session.
         while (!exiting) {
+            session.tick();
             DWORD size=0;
             if (!ReadFile(pipe.get(),input.data(),static_cast<DWORD>(input.size()),&size,async.prepare()) &&
-                !async.finish(GetLastError(),size,[]{return true;})) break;
+                !async.finish(GetLastError(),size,[&]{session.tick(); return true;})) break;
             if (!size || input[size-1]!='\n') break;
-            auto response=dispatch(audio,revision,gate,{input.data(),size-1},exiting);
+            auto response=dispatch(session,gate,{input.data(),size-1},exiting);
             DWORD sent=0;
             auto end=GetTickCount64()+3000;
             if ((!WriteFile(pipe.get(),response.data(),static_cast<DWORD>(response.size()),&sent,async.prepare()) &&

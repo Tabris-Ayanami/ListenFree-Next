@@ -21,7 +21,7 @@ public:
         return Read::line;
     }
 };
-enum class Op { status, open, pause, resume, stop, seek, volume, quit };
+enum class Op { status, open, queue, next, previous, restart, shuffle, pause, resume, stop, seek, volume, quit };
 enum class Error { none, malformed, bad_version, unknown_op, bad_argument, stale_id };
 struct Request {
     std::uint64_t id{};
@@ -67,15 +67,18 @@ inline Request parse(std::string_view line) {
     const auto arg=sep==line.npos ? std::string_view{} : line.substr(sep+1);
     if (arg.find('\t')!=arg.npos) return r;
     r.error=Error::bad_argument;
-    if (command=="open") {
-        r.op=Op::open;
+    if (command=="open" || command=="queue") {
+        r.op=command=="open"?Op::open:Op::queue;
         if (arg.empty()) return r;
         r.path=arg;
-    } else if (command=="seek" || command=="volume") {
-        r.op=command=="seek" ? Op::seek : Op::volume;
-        if (!number(arg,r.value) || r.value>10000) return r;
+    } else if (command=="seek" || command=="volume" || command=="shuffle") {
+        r.op=command=="seek" ? Op::seek : command=="volume" ? Op::volume : Op::shuffle;
+        if (!number(arg,r.value) || r.value>(r.op==Op::shuffle?1u:10000u)) return r;
     } else {
         if      (command=="status") r.op=Op::status;
+        else if (command=="next") r.op=Op::next;
+        else if (command=="previous") r.op=Op::previous;
+        else if (command=="restart") r.op=Op::restart;
         else if (command=="pause")  r.op=Op::pause;
         else if (command=="resume") r.op=Op::resume;
         else if (command=="stop")   r.op=Op::stop;
@@ -106,16 +109,20 @@ struct Reply {
     std::uint64_t revision{}, position{}, duration{}, missing{};
     unsigned rate{}, gain{}, seekable{}, paused{};
     std::uint32_t hr{};
-    std::string_view result,state;
+    std::string_view result,state,title;
+    std::uint64_t track{};
+    unsigned slot{};
 };
 inline bool response(std::string_view line,std::uint64_t expected,Reply& out) {
     if (!line.empty() && line.back()=='\r') line.remove_suffix(1);
     std::array<std::string_view,13> fields;
+    std::string_view extra;
     for (std::size_t i=0;i<fields.size();++i) {
         auto sep=line.find('\t');
-        if ((sep==line.npos)!=(i+1==fields.size())) return false;
+        if (sep==line.npos && i+1!=fields.size()) return false;
         fields[i]=line.substr(0,sep);
         if (sep!=line.npos) line.remove_prefix(sep+1);
+        if (i+1==fields.size() && sep!=line.npos) { if (line.empty()) return false; extra=line; }
     }
     std::uint64_t id=0;
     Reply r;
@@ -131,6 +138,13 @@ inline bool response(std::string_view line,std::uint64_t expected,Reply& out) {
     r.result=fields[2]; r.state=fields[3];
     if (r.state!="idle" && r.state!="opening" && r.state!="playing" &&
         r.state!="paused" && r.state!="ended" && r.state!="error") return false;
+    if (!extra.empty()) {
+        auto a=extra.find('\t'), b=a==extra.npos?extra.npos:extra.find('\t',a+1);
+        if (b==extra.npos || !number(extra.substr(0,a),r.track) ||
+            !number(extra.substr(a+1,b-a-1),r.slot)) return false;
+        r.title=extra.substr(b+1);
+        if (r.title.find('\t')!=r.title.npos || r.title.size()>1024) return false;
+    }
     out=r;
     return true;
 }

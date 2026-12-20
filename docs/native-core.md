@@ -12,11 +12,18 @@ and executable path. There is one connected UI at a time. The child is
 launched with handle inheritance disabled, resolving its path beside the GUI.
 
 Closing the GUI drops the connection but does not stop the audio object.
-A new GUI can attach to the current position, gain and playback state. This
-phase does not restore the old queue, metadata, title or previous page.
-Without a GUI, the currently playing file finishes, then the idle core exits
-after about 15 seconds. Paused playback is retained; reopen the GUI and press
-Ctrl+Shift+Q to stop. The core does not persist across logoff or restart.
+The core owns the ordered local queue and starts the next track at EOF,
+even with no connected window. A new GUI can attach to the current progress,
+volume, and UTF-8 track title. It does not reconstruct the full library list,
+metadata, or previous page. These local transitions restart the output
+session and are not gapless. The queue is memory-only. This revision uses
+a new local pipe name; stop an earlier build before testing this one.
+
+Ctrl+Shift+Q explicitly stops audio and clears the successor. If the user
+closes immediately, the UI keeps processing messages until it sees an idle
+acknowledgement or reports a bounded failure. Plain close still disconnects
+without sending Stop. Idle cores retire about 15 seconds after disconnect.
+Paused sessions are retained until stopped or resumed and drained.
 
 The server uses overlapped I/O and local-only access. See Microsoft's
 [CreateNamedPipeW documentation](https://learn.microsoft.com/windows/win32/api/namedpipeapi/nf-namedpipeapi-createnamedpipew).
@@ -36,15 +43,18 @@ revision and playback state intact.
 | Operation | Argument |
 |---|---|
 | status, pause, resume, stop, quit | none |
-| open | absolute drive-qualified file path (UTF-8) |
+| open | one absolute drive-qualified file path (UTF-8) |
+| queue | zero-based initial index and up to 256 absolute paths, separated by vertical bars (subject to the 16 KiB message limit) |
+| next, previous, restart | none |
+| shuffle | 0 or 1 |
 | seek | position, 0 to 10,000 basis points of duration |
 | volume | gain, 0 to 10,000 basis points |
 
 Pause and resume set an explicit intent. Opening acknowledges the request;
 a later status shows playing or the decoder/device error. Replies are
 tab-delimited:
-`LF1 id result state control_revision rate position duration missing gain seekable pause_requested hresult_hex`.
-No file paths or media metadata are returned. The control revision increments
+`LF1 id result state control_revision rate position duration missing gain seekable pause_requested hresult_hex track_id slot title`.
+Only the active display filename stem is sent on the private pipe; no file paths are returned. The control revision increments
 on accepted control changes, not on every audio frame. Path validation is
 not a sandbox; the process has only the current user's normal access.
 
@@ -70,3 +80,24 @@ requires no sound device and is compiled but not executed by the Linux
 cross-build. To verify actual background sound, play a longer local WAV, close
 the GUI, hear uninterrupted playback and reopen it at the advanced position.
 Press Ctrl+Shift+Q to stop playback.
+
+
+## Queue acceptance on Windows (not yet measured)
+
+1. Use both generated synthetic files below. They have distinct pitches and
+   names, and are created only on the local system.
+2. Multi-select A and B, start A, then close the GUI during A. Keep it closed
+   across the transition. Reopen during B; the floating island should show B,
+   and B's playhead should have advanced.
+3. Separately, start A with B queued. Press Ctrl+Shift+Q and immediately close.
+   Reopen and verify idle, not B. Repeat with a plain close to make sure it
+   still continues. A Windows smoke binary checks idle Stop acknowledgement;
+   the acoustic and GUI timing cases are hands-on checks.
+
+```powershell
+$dir = Join-Path $env:TEMP ("lf-queue-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $dir | Out-Null
+$a = .\New-SmokeWave.ps1 -Path (Join-Path $dir "A-低音.wav") -Seconds 25 -Hz 330
+$b = .\New-SmokeWave.ps1 -Path (Join-Path $dir "B-高音.wav") -Seconds 15 -Hz 660
+.\ListenFreeNext.exe $a $b
+```

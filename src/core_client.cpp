@@ -31,6 +31,16 @@ std::string utf8(std::wstring_view path) {
         if (c<32 || c==127) throw WinError{E_INVALIDARG,L"Invalid local file path"};
     return result;
 }
+std::wstring wide(std::string_view text) {
+    if (text.empty()) return {};
+    auto len=static_cast<int>(text.size());
+    auto n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,text.data(),len,nullptr,0);
+    if (!n) throw WinError{E_FAIL,L"Read playback track title"};
+    std::wstring result(static_cast<std::size_t>(n),L'\0');
+    if (MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,text.data(),len,result.data(),n)!=n)
+        throw WinError{E_FAIL,L"Decode playback track title"};
+    return result;
+}
 Playback read_state(std::string_view s) {
     if (s=="opening") return Playback::opening;
     if (s=="playing") return Playback::playing;
@@ -48,6 +58,8 @@ struct CoreClient::Connection {
     mutable std::mutex lock;
     std::deque<Command> pending;
     PlaybackStatus snapshot{};
+    Track track_info{};
+    Stop stop_status{Stop::none};
     bool desired_pause{}, dead{};
     std::uint64_t acknowledged{};
     std::jthread worker;
@@ -128,7 +140,7 @@ struct CoreClient::Connection {
         if ((!WriteFile(pipe.get(),request.data(),static_cast<DWORD>(request.size()),&sent,async.prepare()) &&
              !async.finish(GetLastError(),sent,waiting)) || sent!=request.size())
             throw WinError{HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE),L"Send playback command"};
-        std::array<char,512> reply{};
+        std::array<char,2048> reply{};
         DWORD size=0;
         if ((!ReadFile(pipe.get(),reply.data(),static_cast<DWORD>(reply.size()),&size,async.prepare()) &&
              !async.finish(GetLastError(),size,waiting)) || !size || reply[size-1]!='\n')
@@ -164,7 +176,7 @@ struct CoreClient::Connection {
                 active=s.state==Playback::opening || s.state==Playback::playing ||
                        (s.state==Playback::paused && !response.paused);
                 if (response.result!="ok" && response.result!="not_playing" &&
-                    response.result!="seek_unavailable") {
+                    response.result!="seek_unavailable" && response.result!="queue_empty") {
                     s.state=Playback::error;
                     s.operation=response.result=="invalid_local_file" ? L"Local file is missing or unsupported by the playback core" :
                                                                          L"Playback core rejected the command";
@@ -172,8 +184,12 @@ struct CoreClient::Connection {
                 }
                 {
                     std::lock_guard g(lock);
+                    if (command.op==core::Op::stop)
+                        stop_status=response.result=="ok" && s.state==Playback::idle && !response.track ?
+                                    Stop::acknowledged : Stop::failed;
                     if (!pending.empty()) continue; // Don't displace newer UI intent.
                     snapshot=s;
+                    track_info={response.track,response.slot,wide(response.title)};
                     acknowledged=response.revision;
                     desired_pause=response.paused!=0;
                 }
@@ -187,6 +203,7 @@ struct CoreClient::Connection {
     void fail(HRESULT hr,const wchar_t* action) noexcept {
         std::lock_guard g(lock);
         dead=true; pending.clear();
+        if (stop_status==Stop::pending) stop_status=Stop::failed;
         snapshot.state=Playback::error;
         snapshot.error=hr;
         snapshot.operation=action;
@@ -202,17 +219,48 @@ std::uint64_t CoreClient::acknowledged_revision() const {
     std::lock_guard g(conn_->lock);
     return conn_->acknowledged;
 }
-void CoreClient::open(const std::filesystem::path& path) {
-    auto command="open\t"+utf8(path.native());
+CoreClient::Track CoreClient::track() const {
     std::lock_guard g(conn_->lock);
-    conn_->enqueue(core::Op::open,std::move(command));
+    return conn_->track_info;
+}
+CoreClient::Stop CoreClient::stop_state() const {
+    std::lock_guard g(conn_->lock);
+    return conn_->stop_status;
+}
+void CoreClient::open_queue(std::span<const std::filesystem::path> files,unsigned index) {
+    if (index>=files.size() || files.size()>256) throw WinError{E_INVALIDARG,L"Local playback queue supports up to 256 tracks"};
+    auto command="queue\t"+std::to_string(index);
+    for (const auto& file:files) {
+        auto name=utf8(file.native());
+        if (name.find('|')!=name.npos || command.size()+name.size()+1>core::max_line-32)
+            throw WinError{E_INVALIDARG,L"Local playback queue is too large"};
+        command+='|'; command+=name;
+    }
+    std::lock_guard g(conn_->lock);
+    if (conn_->stop_status==Stop::pending) return;
+    conn_->enqueue(core::Op::queue,std::move(command));
     auto gain=conn_->snapshot.volume;
     conn_->snapshot={.state=Playback::opening,.volume=gain};
+    conn_->track_info={};
     conn_->desired_pause=false;
+}
+void CoreClient::step(int direction) {
+    std::lock_guard g(conn_->lock);
+    if (conn_->stop_status!=Stop::pending)
+        conn_->enqueue(direction>0?core::Op::next:core::Op::previous,direction>0?"next":"previous");
+}
+void CoreClient::restart() {
+    std::lock_guard g(conn_->lock);
+    if (conn_->stop_status!=Stop::pending) conn_->enqueue(core::Op::restart,"restart");
+}
+void CoreClient::shuffle(bool enabled) {
+    std::lock_guard g(conn_->lock);
+    if (conn_->stop_status!=Stop::pending)
+        conn_->enqueue(core::Op::shuffle,enabled?"shuffle\t1":"shuffle\t0");
 }
 bool CoreClient::seek(double fraction) {
     std::lock_guard g(conn_->lock);
-    if (!conn_->snapshot.seekable || !std::isfinite(fraction)) return false;
+    if (conn_->stop_status==Stop::pending || !conn_->snapshot.seekable || !std::isfinite(fraction)) return false;
     conn_->enqueue(core::Op::seek,"seek\t"+std::to_string(std::lround(std::clamp(fraction,0.,1.)*10000)));
     conn_->snapshot.state=Playback::opening;
     return true;
@@ -225,10 +273,13 @@ void CoreClient::set_volume(float gain) {
 }
 void CoreClient::stop() {
     std::lock_guard g(conn_->lock);
+    conn_->pending.clear();
     conn_->enqueue(core::Op::stop,"stop");
+    conn_->stop_status=Stop::pending;
 }
 void CoreClient::toggle_pause() {
     std::lock_guard g(conn_->lock);
+    if (conn_->stop_status==Stop::pending) return;
     bool pause=!conn_->desired_pause;
     conn_->enqueue(pause?core::Op::pause:core::Op::resume,pause?"pause":"resume");
     conn_->desired_pause=pause;

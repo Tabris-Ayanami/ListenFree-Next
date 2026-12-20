@@ -40,4 +40,8 @@ int main() {
         response("LF1\t7\tok\tplaying\t3\t48000\t480\t120000\t0\t2000\t1\t2\t0",7,reply) ||
         response("LF1\t7\tok\tplaying\t3\t48000\t480\t120000\t0\t2000\t1\t0\t0\tx",7,reply))
         return 7;
+    if (parse("LF1\t8\tqueue\t0|C:/A.wav|C:/B.wav").op!=Op::queue ||
+        parse("LF1\t9\tshuffle\t2").error!=Error::bad_argument ||
+        !response("LF1\t9\tok\tplaying\t4\t48000\t0\t120000\t0\t2000\t1\t0\t0\t12\t2\tB",9,reply) ||
+        reply.track!=12 || reply.slot!=2 || reply.title!="B") return 8;
 }

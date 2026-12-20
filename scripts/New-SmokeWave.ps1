@@ -1,8 +1,11 @@
-param([string]$Path = (Join-Path $env:TEMP "ListenFreeNext-Smoke.wav"))
+param(
+    [string]$Path = (Join-Path $env:TEMP "ListenFreeNext-Smoke.wav"),
+    [ValidateRange(0.25,60)][double]$Seconds = 2.5,
+    [ValidateRange(120,1200)][int]$Hz = 440
+)
 $ErrorActionPreference = "Stop"
-$millis = 2500
 $rate = 48000
-$frames = [int]($rate * $millis / 1000)
+$frames = [int]($rate * $Seconds)
 $bytes = [int]($frames * 4)
 # CreateNew avoids overwriting the user's files.
 $file = [IO.File]::Open($Path, [IO.FileMode]::CreateNew)
@@ -17,7 +20,7 @@ try {
     $writer.Write($ascii.GetBytes("data")); $writer.Write([int]$bytes)
     for ($i = 0; $i -lt $frames; $i++) {
         $fade = [Math]::Min(1, [Math]::Min($i, $frames-1-$i)/480)
-        $sample = [int16]([Math]::Round(2300 * $fade * [Math]::Sin(2 * [Math]::PI * 440 * $i / $rate)))
+        $sample = [int16]([Math]::Round(2300 * $fade * [Math]::Sin(2 * [Math]::PI * $Hz * $i / $rate)))
         $writer.Write($sample)
         $writer.Write($sample)
     }

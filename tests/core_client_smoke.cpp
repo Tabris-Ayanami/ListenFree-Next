@@ -28,6 +28,12 @@ int main() {
         {
             lf::CoreClient second(tag);
             if (!expect_gain(second)) return 3; // no new volume command
+            second.stop();
+            const auto deadline=std::chrono::steady_clock::now()+3s;
+            while (second.stop_state()==lf::CoreClient::Stop::pending &&
+                   std::chrono::steady_clock::now()<deadline) std::this_thread::sleep_for(10ms);
+            if (second.stop_state()!=lf::CoreClient::Stop::acknowledged ||
+                second.track().identity || second.status().state!=lf::Playback::idle) return 5;
         }
         return 0;
     } catch (...) { return 4; }

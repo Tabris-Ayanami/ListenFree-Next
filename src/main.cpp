@@ -36,6 +36,9 @@ struct App {
     Playback last{Playback::idle};
     std::uint64_t last_second{};
     unsigned initial_polls{};
+    bool stopping{}, close_after_stop{};
+    ULONGLONG stop_deadline{};
+    std::uint64_t shown_track{};
     std::mt19937 random{std::random_device{}()};
 
     float scale() const { return static_cast<float>(GetDpiForWindow(hwnd))/96.f; }
@@ -69,9 +72,10 @@ struct App {
     }
     void begin(int index) {
         if (index<0 || index>=static_cast<int>(files.size())) return;
+        if (stopping) return;
+        audio.open_queue(files,static_cast<unsigned>(index));
         current=index;
         title=files[index].stem().wstring();
-        audio.open(files[index]);
         last=Playback::opening;
         last_second=0;
         SetTimer(hwnd,tick_id,150,nullptr);
@@ -114,39 +118,60 @@ struct App {
         if (first>=0) begin(first);
     }
     void step(int direction) {
-        if (files.empty()) return;
-        int size=static_cast<int>(files.size());
-        if (current<0) begin(0);
-        else if (shuffle && size>1 && direction>0) {
-            std::uniform_int_distribution<int> pick(0,size-2);
-            auto index=pick(random);
-            begin(index+(index>=current));
-        } else begin((current+direction+size)%size);
+        if (stopping) return;
+        if (!audio.track().identity && current<0 && !files.empty()) {begin(0); return;}
+        audio.step(direction);
+        SetTimer(hwnd,tick_id,150,nullptr);
+    }
+    void request_stop() {
+        if (stopping) return;
+        audio.stop();
+        stopping=true;
+        stop_deadline=GetTickCount64()+11000;
+        SetTimer(hwnd,tick_id,150,nullptr);
     }
     void play() {
+        if (stopping) return;
         switch(audio.status().state) {
             case Playback::opening: case Playback::playing: case Playback::paused:
                 audio.toggle_pause();
                 SetTimer(hwnd,tick_id,150,nullptr);
                 break;
             default:
-                if (!files.empty()) begin(current>=0 ? current : 0);
+                if (audio.track().identity) { audio.restart(); SetTimer(hwnd,tick_id,150,nullptr); }
+                else if (!files.empty()) begin(current>=0 ? current : 0);
                 else dialog();
         }
     }
     void timer() {
+        if (stopping) {
+            auto reply=audio.stop_state();
+            if (reply==CoreClient::Stop::acknowledged) {
+                stopping=false; current=-1; title.clear(); shown_track=0;
+                if (close_after_stop) { DestroyWindow(hwnd); return; }
+                close_after_stop=false;
+                last=Playback::opening;
+                dirty();
+            } else if (reply==CoreClient::Stop::failed || GetTickCount64()>=stop_deadline) {
+                stopping=false; close_after_stop=false;
+                last=Playback::error; // do not repeat the generic IPC alert
+                alert(hwnd,L"停止播放未确认",{E_FAIL,L"Could not confirm the background player stopped"});
+            } else return;
+        }
         const auto a=audio.status();
+        const auto track=audio.track();
+        if (track.identity && track.identity!=shown_track) {
+            shown_track=track.identity;
+            title=track.title;
+            if (!files.empty() && track.slot && track.slot<=files.size())
+                current=static_cast<int>(track.slot)-1;
+            dirty();
+        }
         if (a.state==Playback::error && last!=Playback::error) {
             last=a.state;
             KillTimer(hwnd,tick_id);
             dirty();
             alert(hwnd,L"播放失败",WinError{a.error,a.operation?a.operation:L"Audio playback"});
-            return;
-        }
-        if (a.state==Playback::ended && seeking) return;
-        if (a.state==Playback::ended && last!=Playback::ended && current>=0 &&
-            (current+1<static_cast<int>(files.size()) || (shuffle && files.size()>1))) {
-            step(1);
             return;
         }
         if (a.state==Playback::idle && current<0 && audio.acknowledged_revision()>=1) title.clear();
@@ -166,7 +191,7 @@ struct App {
         int selection=active==indices.end() ? -1 : static_cast<int>(active-indices.begin());
         View v{visible,scroll,selection,volume_hover,show_queue,collapsed,shuffle,
                favorites.contains(current),title,search,audio.status(),seek_preview};
-        if (current<0 && (v.audio.state==Playback::playing || v.audio.state==Playback::paused))
+        if (title.empty() && (v.audio.state==Playback::playing || v.audio.state==Playback::paused))
             v.detail=L"后台播放";
         render->paint(static_cast<unsigned>(r.right),static_cast<unsigned>(r.bottom),scale(),v);
     }
@@ -222,7 +247,7 @@ struct App {
         else if (!collapsed && l.collapse.has(x,y)) { collapsed=true; volume_hover=false; }
         else if (!collapsed && l.fav.has(x,y) && current>=0) {
             if (!favorites.erase(current)) favorites.insert(current);
-        } else if (!collapsed && l.mode.has(x,y)) shuffle=!shuffle;
+        } else if (!collapsed && l.mode.has(x,y)) { audio.shuffle(!shuffle); shuffle=!shuffle; }
         else if (!collapsed && l.queue.has(x,y)) show_queue=!show_queue;
         else if (!collapsed && l.volume.has(x,y)) {
             auto gain=audio.status().volume;
@@ -305,11 +330,7 @@ LRESULT CALLBACK window_proc(HWND w,UINT message,WPARAM wp,LPARAM lp) {
             }
             case WM_KEYDOWN:
                 if (GetKeyState(VK_CONTROL)<0 && GetKeyState(VK_SHIFT)<0 && wp=='Q') {
-                    app->audio.stop();
-                    app->current=-1; app->title.clear();
-                    app->last=Playback::opening;
-                    SetTimer(w,tick_id,150,nullptr);
-                    app->dirty();
+                    app->request_stop();
                     return 0;
                 }
                 if (GetKeyState(VK_CONTROL)<0 && wp=='O') { app->dialog(); return 0; }
@@ -324,6 +345,9 @@ LRESULT CALLBACK window_proc(HWND w,UINT message,WPARAM wp,LPARAM lp) {
                     else return 0;
                     app->rebuild(); return 0;
                 }
+                break;
+            case WM_CLOSE:
+                if (app->stopping) { app->close_after_stop=true; return 0; }
                 break;
             case WM_DESTROY: PostQuitMessage(0); return 0;
         }

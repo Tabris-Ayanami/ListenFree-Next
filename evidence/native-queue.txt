@@ -1,0 +1,7 @@
+Windows x64 Release cross-build: GUI, audio core, audio check and reconnect/idle Stop smoke all linked.
+Linux CTest 4/4: PCM ring, timeline, wire framing including track identity, and queue advancement/clear.
+Not executed on Windows: disconnected EOF to B, explicit Stop immediately followed by window close, or audible continuity.
+9711b4c479e98116c799810dcc2bfe7bf94f19c177ce2ac2a0c01c81af76edc9  ListenFreeNext.exe
+3c75d90086da3c4e1b75443f3ad5aaa05aff8cc71f13b417a4382e1ad31f706e  ListenFreeNextCore.exe
+cfe9a61d3f17e9fc25d2aa40d25e08c23a9a0210211660fb75b8d1d24cac6ffa  ListenFreeNextCheck.exe
+c3e2e8155d94e641d34cf426e5233b30cf569163bfa7449057f35e2ed40fd4fb  core_client_smoke.exe
