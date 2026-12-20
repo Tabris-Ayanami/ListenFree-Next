@@ -1,5 +1,5 @@
 #include "track_art.hpp"
-#include "id3_art.hpp"
+#include "flac_tags.hpp"
 #include <fstream>
 #include <wincodec.h>
 
@@ -64,7 +64,7 @@ void TrackArtReader::run(std::stop_token stop) {
         if (request.file.empty()) continue;
         try {
             std::ifstream in(request.file,std::ios::binary);
-            auto tag=id3::read(in);
+            auto tag=flac::read_local(in);
             auto value=std::make_shared<TrackArt>();
             value->title.assign(tag.title.begin(),tag.title.end());
             value->artist.assign(tag.artist.begin(),tag.artist.end());

@@ -23,10 +23,8 @@ inline bool syncsafe(Bytes b,std::size_t& n) {
     }
     return true;
 }
-inline std::u16string text(Bytes b) {
-    if (b.empty() || b.size()>8192) return {};
-    const auto encoding=b.front();
-    b=b.subspan(1);
+inline std::u16string text_payload(Bytes b,unsigned encoding) {
+    if (b.empty() || b.size()>8191) return {};
     std::u16string s;
     auto append=[&](std::uint32_t c) {
         if (c<32 || (c>=127 && c<=159)) c=32;
@@ -72,6 +70,9 @@ inline std::u16string text(Bytes b) {
         }
     }
     return s;
+}
+inline std::u16string text(Bytes b) {
+    return b.empty()?std::u16string{}:text_payload(b.subspan(1),b.front());
 }
 inline bool matches(Bytes b,std::string_view s) {
     return b.size()>=s.size()&&std::equal(s.begin(),s.end(),b.begin());
