@@ -240,6 +240,7 @@ int serve(std::wstring_view isolated={}) {
     auto pipe=LocalPipe(isolated).create();
     OverlappedPipe async(pipe.get());
     Session session;
+    const auto audio_completed=session.audio.completion_event();
     bool exiting=false;
     std::array<char,core::max_line+2> input{};
     while (!exiting) {
@@ -255,20 +256,20 @@ int serve(std::wstring_view isolated={}) {
         if (!ConnectNamedPipe(pipe.get(),async.prepare())) {
             auto e=GetLastError();
             DWORD ignored=0;
-            if (e!=ERROR_PIPE_CONNECTED && !async.finish(e,ignored,waiting)) break;
+            if (e!=ERROR_PIPE_CONNECTED && !async.finish(e,ignored,waiting,audio_completed)) break;
         }
         core::Gate gate;  // IDs belong to this connection, not the audio session.
         while (!exiting) {
             session.tick();
             DWORD size=0;
             if (!ReadFile(pipe.get(),input.data(),static_cast<DWORD>(input.size()),&size,async.prepare()) &&
-                !async.finish(GetLastError(),size,[&]{session.tick(); return true;})) break;
+                !async.finish(GetLastError(),size,[&]{session.tick(); return true;},audio_completed)) break;
             if (!size || input[size-1]!='\n') break;
             auto response=dispatch(session,gate,{input.data(),size-1},exiting);
             DWORD sent=0;
             auto end=GetTickCount64()+3000;
             if ((!WriteFile(pipe.get(),response.data(),static_cast<DWORD>(response.size()),&sent,async.prepare()) &&
-                 !async.finish(GetLastError(),sent,[&]{return GetTickCount64()<end;})) ||
+                 !async.finish(GetLastError(),sent,[&]{session.tick(); return GetTickCount64()<end;},audio_completed)) ||
                 sent!=response.size()) break;
         }
         DisconnectNamedPipe(pipe.get());

@@ -157,3 +157,21 @@ match exactly (PCM tag, rate, channels, frame size, container/valid bits and
 speaker mask). It does not assume such a match means that the device is
 unchanged or that output reuse is implemented. Windows timing is still
 unmeasured. See [Microsoft's QPC timing guidance](https://learn.microsoft.com/windows/win32/sysinfo/acquiring-high-resolution-time-stamps).
+
+### Background queue wake
+
+The production pipe server now also waits for a WASAPI track-completion
+event during pending connect, read, and write operations. The event is
+published after the renderer observes an empty ring and zero device padding.
+It wakes the existing queue controller even with no GUI connected. The
+200 ms timeout remains for periodic preparation and idle housekeeping, not as
+a prerequisite for handling natural EOF. An audio notification does not
+cancel the pending pipe operation. The standard I/O diagnostic and the
+`--transition` A/B probe retain their own independent scheduling.
+
+`pipe_wake_smoke` verifies the production wait consumes the notification
+without breaking a pending connection and still cancels a pending operation
+when asked. This test is for pipe scheduling, not audio continuity. The path
+still drains and reopens WASAPI; neither a latency reduction nor an audible
+gap is measured here. The two-tone fixture fades at file boundaries and is
+for identification only, not sample-exact gap detection.

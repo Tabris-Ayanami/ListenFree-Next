@@ -30,6 +30,7 @@ struct PlaybackStatus {
 // own Audio and expose its controls/status without moving any PCM through IPC.
 class Audio {
     struct Session;
+    Event completion_=event(); // outlives both decoder sessions
     std::unique_ptr<Session> session_, staged_;
     float volume_{1};
     bool collect_timing_{};
@@ -48,5 +49,7 @@ public:
     [[nodiscard]] bool pause_requested() const noexcept;
     void set_volume(float value) noexcept;
     [[nodiscard]] PlaybackStatus status() const noexcept;
+    // Borrowed auto-reset notification. Always re-read status; signals may coalesce.
+    [[nodiscard]] HANDLE completion_event() const noexcept { return completion_.get(); }
 };
 }

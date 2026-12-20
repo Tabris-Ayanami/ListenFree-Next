@@ -70,13 +70,17 @@ public:
         return &op_;
     }
     // A canceled operation is drained before the stack buffer/OVERLAPPED dies.
-    template<class Continue> bool finish(DWORD error,DWORD& count,Continue keep_waiting) {
+    template<class Continue> bool finish(DWORD error,DWORD& count,Continue keep_waiting,
+                                         HANDLE wake=nullptr) {
         if (error!=ERROR_IO_PENDING) return false;
+        const HANDLE waits[]{signal_.get(),wake};
         while (keep_waiting()) {
-            auto wait=WaitForSingleObject(signal_.get(),200);
+            // Pipe completion has priority when both handles are signaled.
+            // An audio wake runs housekeeping, not cancellation or a new I/O.
+            auto wait=WaitForMultipleObjects(wake ? 2u : 1u,waits,FALSE,200);
             if (wait==WAIT_OBJECT_0)
                 return GetOverlappedResult(pipe_,&op_,&count,FALSE)!=FALSE;
-            if (wait!=WAIT_TIMEOUT) break;
+            if (wait!=WAIT_TIMEOUT && !(wake && wait==WAIT_OBJECT_0+1)) break;
         }
         CancelIoEx(pipe_,&op_);
         GetOverlappedResult(pipe_,&op_,&count,TRUE);

@@ -68,6 +68,7 @@ struct Audio::Session {
     const std::filesystem::path file;
     const std::int64_t target;
     const bool staged, collect_timing;
+    const HANDLE completion;
     PcmFormat pcm;
     std::atomic<bool> has_pcm{false};
     std::atomic<std::uint64_t> first_submit{0}, drained_at{0}, endpoint_start{0};
@@ -79,8 +80,10 @@ struct Audio::Session {
     std::atomic<const wchar_t*> operation{nullptr};
     std::jthread decoder;
 
-    explicit Session(std::filesystem::path path,float gain,std::int64_t start=0,bool paused=false,bool prepare_only=false,bool timing=false)
-        :halted(paused),file(std::move(path)),target(start),staged(prepare_only),collect_timing(timing),wanted_volume(gain) {
+    explicit Session(HANDLE notify,std::filesystem::path path,float gain,std::int64_t start=0,
+                     bool paused=false,bool prepare_only=false,bool timing=false)
+        :halted(paused),file(std::move(path)),target(start),staged(prepare_only),collect_timing(timing),
+         completion(notify),wanted_volume(gain) {
         decoder=std::jthread([this] {
             try { decode(file); }
             catch (const WinError& e) {
@@ -302,6 +305,7 @@ struct Audio::Session {
                     if (!padding && eof.load(std::memory_order_acquire) && !ring.available()) {
                         if (collect_timing) drained_at.store(performance_counter(),std::memory_order_relaxed);
                         state.store(Playback::ended,std::memory_order_release);
+                        SetEvent(completion);
                         break;
                     }
                     if (running || !primed) { pump(padding); primed=true; }
@@ -329,7 +333,7 @@ Audio::Audio(bool timing):collect_timing_(timing) {}
 Audio::~Audio()=default;
 void Audio::open(std::filesystem::path local) {
     stop();
-    session_=std::make_unique<Session>(std::move(local),volume_,0,false,false,collect_timing_);
+    session_=std::make_unique<Session>(completion_.get(),std::move(local),volume_,0,false,false,collect_timing_);
 }
 void Audio::stop() noexcept {
     session_.reset();
@@ -337,7 +341,7 @@ void Audio::stop() noexcept {
 }
 void Audio::prepare(const std::filesystem::path& local) {
     discard_prepared();
-    staged_=std::make_unique<Session>(local,volume_,0,false,true,collect_timing_);
+    staged_=std::make_unique<Session>(completion_.get(),local,volume_,0,false,true,collect_timing_);
 }
 void Audio::discard_prepared() noexcept { staged_.reset(); }
 bool Audio::prepared(const std::filesystem::path& local) const noexcept {
@@ -365,7 +369,7 @@ bool Audio::seek(double fraction) {
     auto file=session_->file;
     const bool paused=status_now==Playback::ended || session_->halted.load();
     stop();  // Retire and join old device/decoder before opening a new PCM ring.
-    session_=std::make_unique<Session>(std::move(file),volume_,static_cast<std::int64_t>(request),paused,false,collect_timing_);
+    session_=std::make_unique<Session>(completion_.get(),std::move(file),volume_,static_cast<std::int64_t>(request),paused,false,collect_timing_);
     return true;
 }
 bool Audio::pause_requested() const noexcept {
