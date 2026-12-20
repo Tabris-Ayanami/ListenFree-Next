@@ -122,7 +122,7 @@ preparation. An unready or failed candidate falls back to a normal open.
 Shuffle is not speculatively prepared. The standby remains parked once its
 prefill threshold is met; the current track does not wait for standby readiness.
 
-This does not preserve an open endpoint across tracks and is not gapless.
+Preparation alone does not preserve an open endpoint across tracks.
 Compare the two locally generated WAVs via device loopback before claiming a
 latency change. The Windows CTest `predecode_native_smoke` produces a temporary
 WAV and checks Media Foundation can prefill and cancel without an active
@@ -188,8 +188,7 @@ The render thread owns the WASAPI stream, including
 its event, services, and stop/release sequence. No COM interfaces move
 between threads. See [IAudioClient::GetService](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-getservice).
 
-This is a lifetime boundary, not cross-track reuse. The current queue
-still uses the existing drain/reopen route, including for equal formats.
+The lifetime boundary is used by the production queue handoff below.
 
 ### Opt-in same-stream diagnostic
 
@@ -202,7 +201,7 @@ resample for matching, or insert silence at the splice. It checks per-file
 decoded/submitted frame counts and requires B to have no additional Start.
 If the handoff cannot be made and A drains cleanly, it exercises ordinary
 reopen (exit code 6 when successful); an endpoint error is a failed test.
-The GUI/background queue still uses drain and reopen. Linux CTest exercises
+The diagnostic leaves the queue out of the test. Linux CTest exercises
 the production splice copy against the exact unsplit byte sequence. No
 Windows playback or device loopback has yet verified the new path.
 
@@ -212,3 +211,31 @@ paths had medians of 254.94 ms and 255.28 ms, respectively. These are the
 owner's measurements from that revision, not cloud timing or a production
 queue/loopback test. Preparation alone did not remove endpoint restart in
 that comparison. The cloud work continues without accessing the owner's PC.
+
+### Production same-stream queue
+
+Sequential, matching prepared local tracks may now use the same running
+WASAPI stream, including multiple consecutive boundaries while the window is
+closed. The render worker tries (never waits for) a short offer claim at EOF,
+and borrows the successor only before drain. It publishes adoption only after
+the seam is submitted. The controller checks queue generation/identity/slot,
+advances the queue, and retires the previous decoder away from the render
+worker. Seek, manual selection/skip, shuffle and queue replacement withdraw
+pending offers or reconcile an already submitted seam first. Stop closes
+the worker before freeing any borrowed tracks.
+
+An unavailable/mismatched successor drains and reopens as before. If a
+reused stream is invalidated after adoption, the core attempts one normal
+reopen of the current track, using its estimated position when seekable.
+This is not an acoustic continuity guarantee. The output can stay on the
+original device until it is invalidated or reopened; default-device change
+notification is not included. Synchronous Media Foundation may still delay
+cancellation acknowledgment even after an endpoint is closed.
+
+Optional audible Windows test: pass three generated same-format 4-second
+WAVs to `multitrack_native_smoke.exe A.wav B.wav C.wav`. Exit 0 and
+`two_same_stream_handoffs` require two adopted seams and no second Start on
+either successor. For the actual queue, open the same three files in the GUI,
+close during A, reopen during C to check identity/position, and then try seek,
+manual skip, Stop, and a different-rate successor. These native paths were
+cross-built but have not been executed in Windows by the cloud assistant.

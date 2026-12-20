@@ -21,6 +21,7 @@ struct PlaybackStatus {
     bool seekable{};
     PcmFormat pcm{};
     std::uint64_t first_submit_qpc{}, drain_qpc{}, endpoint_start_qpc{};
+    bool reused_endpoint{};
     [[nodiscard]] std::uint64_t position() const noexcept {
         auto p=timeline_origin+rendered_estimate;
         return duration_frames ? std::min(p,duration_frames) : p;
@@ -46,7 +47,10 @@ public:
     void open_pair(const std::filesystem::path& first,const std::filesystem::path& next);
     [[nodiscard]] PlaybackStatus continuation_status() const noexcept;
     void stop() noexcept;
-    void prepare(const std::filesystem::path& local);
+    void prepare(const std::filesystem::path& local,bool offer_for_reuse=false);
+    void withdraw_handoff();
+    bool take_handoff();
+    bool recover_endpoint();
     void discard_prepared() noexcept;
     [[nodiscard]] bool prepared(const std::filesystem::path& local) const noexcept;
     bool activate_prepared(const std::filesystem::path& local);

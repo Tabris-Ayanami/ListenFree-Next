@@ -66,7 +66,27 @@ struct Session {
     bool shuffle{};
     PrefetchPolicy prep;
     std::mt19937 rng{std::random_device{}()};
+    bool accept_handoff() {
+        if (!audio.take_handoff()) return false;
+        const PrefetchKey expected{queue.version(),queue.identity(),queue.slot()+1};
+        if (shuffle || !prep.take(expected) || !queue.advance(1,false)) {
+            // Controller invariants failed. Do not continue a track under
+            // the wrong queue identity.
+            audio.stop();
+            queue.clear();
+            prep.invalidate();
+        }
+        ++revision;
+        return true;
+    }
+    void fence_handoff() {
+        // Atomically withdraw the old offer, or reconcile a completed seam
+        // before a command changes queue identity or its playback mode.
+        audio.withdraw_handoff();
+        accept_handoff();
+    }
     void invalidate_prefetch() {
+        fence_handoff();
         prep.invalidate();
         audio.discard_prepared();
     }
@@ -85,16 +105,29 @@ struct Session {
         return true;
     }
     void tick() {
+        accept_handoff();
         auto state=audio.status();
         if (state.state==Playback::ended) {
-            try { move(1,false,true); }
-            catch (...) { queue.clear(); invalidate_prefetch(); }
-        } else if (!shuffle && state.state==Playback::playing && queue.slot() && queue.slot()<queue.size()) {
-            // slot is 1-based; entries[slot] is the next item.
+            // If the end snapshot raced the first check, distinguish a
+            // submitted seam from a true endpoint drain.
+            if (accept_handoff()) state=audio.status();
+            else {
+                try { move(1,false,true); }
+                catch (...) { audio.stop(); queue.clear(); invalidate_prefetch(); }
+                return;
+            }
+        }
+        if (state.state==Playback::error && state.reused_endpoint) {
+            try {
+                if (audio.recover_endpoint()) { prep.invalidate(); ++revision; }
+            } catch (...) { audio.stop(); queue.clear(); prep.invalidate(); ++revision; }
+            return;
+        }
+        if (!shuffle && state.state==Playback::playing && queue.slot() && queue.slot()<queue.size()) {
             const auto slot=queue.slot();
             if (prep.schedule({queue.version(),queue.identity(),slot+1},
                               state.sample_rate,state.duration_frames,state.position())) {
-                try { audio.prepare(queue.entries()[slot]); }
+                try { audio.prepare(queue.entries()[slot],true); }
                 catch (...) {} // current playback must not depend on preparation.
             }
         }
@@ -135,6 +168,7 @@ std::string dispatch(Session& session,core::Gate& gate,
     auto& revision=session.revision;
     auto& queue=session.queue;
     const auto r=gate.accept(line);
+    session.accept_handoff();
     auto status=audio.status();
     if (r.error!=core::Error::none)
         return reply(r.id,core::name(r.error),status,revision,audio.pause_requested(),queue);
@@ -179,11 +213,13 @@ std::string dispatch(Session& session,core::Gate& gate,
                     break;
                 }
                 case Op::next: case Op::previous:
+                    session.invalidate_prefetch();
                     if (!session.move(r.op==Op::next?1:-1,true)) result="queue_empty";
                     break;
                 case Op::restart:
+                    session.invalidate_prefetch();
                     if (auto file=queue.current()) {
-                        session.invalidate_prefetch(); audio.open(*file); queue.select(queue.slot()-1); ++revision;
+                        audio.open(*file); queue.select(queue.slot()-1); ++revision;
                     } else result="queue_empty";
                     break;
                 case Op::shuffle: session.invalidate_prefetch(); session.shuffle=r.value!=0; ++revision; break;
@@ -197,12 +233,14 @@ std::string dispatch(Session& session,core::Gate& gate,
                 }
                 case Op::stop: audio.stop(); session.prep.invalidate(); queue.clear(); ++revision; break;
                 case Op::seek:
-                    if (audio.seek(r.value/10000.0)) { session.invalidate_prefetch(); ++revision; }
+                    session.invalidate_prefetch();
+                    if (audio.seek(r.value/10000.0)) ++revision;
                     else result="seek_unavailable";
                     break;
                 case Op::volume: audio.set_volume(static_cast<float>(r.value)/10000); ++revision; break;
                 case Op::quit: audio.stop(); session.prep.invalidate(); queue.clear(); ++revision; exiting=true; break;
             }
+            session.accept_handoff();
             status=audio.status();
         } catch(const WinError& e) {
             status=audio.status();
