@@ -106,3 +106,24 @@ $a = .\New-SmokeWave.ps1 -Path (Join-Path $dir "A-低音.wav") -Seconds 25 -Hz 3
 $b = .\New-SmokeWave.ps1 -Path (Join-Path $dir "B-高音.wav") -Seconds 15 -Hz 660
 .\ListenFreeNext.exe $a $b
 ```
+
+## Local preparation
+
+For sequential playback with a known duration, the core starts one preparation
+attempt during the last 10 seconds. The next file is opened with Media
+Foundation and decoded into its own bounded PCM ring (32,768 frames; at most
+2 MiB of ring storage). No WASAPI output thread is started for the prepared file.
+The ring limit is not a bound on Media Foundation's own transient memory.
+
+The queue version, current track identity, and next slot identify a preparation.
+Only a matching, ready decoder is promoted on a natural transition. Manual
+navigation, seek, mode change, queue replacement, and Stop retire the old
+preparation. An unready or failed candidate falls back to a normal open.
+Shuffle is not speculatively prepared. The standby remains parked once its
+prefill threshold is met; the current track does not wait for standby readiness.
+
+This does not preserve an open endpoint across tracks and is not gapless.
+Compare the two locally generated WAVs via device loopback before claiming a
+latency change. The Windows CTest `predecode_native_smoke` produces a temporary
+WAV and checks Media Foundation can prefill and cancel without an active
+WASAPI stream; it has only been cross-compiled on the cloud.

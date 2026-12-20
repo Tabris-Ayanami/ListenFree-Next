@@ -27,13 +27,17 @@ struct PlaybackStatus {
 // own Audio and expose its controls/status without moving any PCM through IPC.
 class Audio {
     struct Session;
-    std::unique_ptr<Session> session_;
+    std::unique_ptr<Session> session_, staged_;
     float volume_{1};
 public:
     Audio();
     ~Audio();
     void open(std::filesystem::path local);
     void stop() noexcept;
+    void prepare(const std::filesystem::path& local);
+    void discard_prepared() noexcept;
+    [[nodiscard]] bool prepared(const std::filesystem::path& local) const noexcept;
+    bool activate_prepared(const std::filesystem::path& local);
     bool seek(double fraction);
     void toggle_pause() noexcept;
     void set_paused(bool pause) noexcept;

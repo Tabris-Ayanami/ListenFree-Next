@@ -4,6 +4,7 @@
 #include "core_protocol.hpp"
 #include "local_pipe.hpp"
 #include "play_queue.hpp"
+#include "prefetch_policy.hpp"
 #include <random>
 #include <sstream>
 #include <cmath>
@@ -63,19 +64,39 @@ struct Session {
     PlayQueue queue;
     std::uint64_t revision=0;
     bool shuffle{};
+    PrefetchPolicy prep;
     std::mt19937 rng{std::random_device{}()};
-    bool move(int direction,bool wrap) {
+    void invalidate_prefetch() {
+        prep.invalidate();
+        audio.discard_prepared();
+    }
+    bool move(int direction,bool wrap,bool natural=false) {
+        const auto previous=queue.identity();
         if (shuffle && direction>0 && queue.size()>1) {
             const auto old=queue.slot()-1;
             auto i=std::uniform_int_distribution<std::size_t>(0,queue.size()-2)(rng);
             queue.select(i+(i>=old));
         } else if (!queue.advance(direction,wrap)) return false;
-        audio.open(*queue.current()); ++revision; return true;
+        const auto& file=*queue.current();
+        const auto match=prep.take({queue.version(),previous,queue.slot()});
+        if (!(natural && !shuffle && match && audio.activate_prepared(file)))
+            audio.open(file);
+        ++revision;
+        return true;
     }
     void tick() {
-        if (audio.status().state==Playback::ended) {
-            try { move(1,false); }
-            catch (...) { queue.clear(); }
+        auto state=audio.status();
+        if (state.state==Playback::ended) {
+            try { move(1,false,true); }
+            catch (...) { queue.clear(); invalidate_prefetch(); }
+        } else if (!shuffle && state.state==Playback::playing && queue.slot() && queue.slot()<queue.size()) {
+            // slot is 1-based; entries[slot] is the next item.
+            const auto slot=queue.slot();
+            if (prep.schedule({queue.version(),queue.identity(),slot+1},
+                              state.sample_rate,state.duration_frames,state.position())) {
+                try { audio.prepare(queue.entries()[slot]); }
+                catch (...) {} // current playback must not depend on preparation.
+            }
         }
     }
 };
@@ -124,14 +145,14 @@ std::string dispatch(Session& session,core::Gate& gate,
                 case Op::open: {
                     auto path=local_path(r.path);
                     if (path.empty()) { result="invalid_local_file"; break; }
-                    audio.open(path);
+                    session.invalidate_prefetch(); audio.open(path);
                     queue.replace({std::move(path)},0); ++revision; break;
                 }
                 case Op::queue: {
                     unsigned index=0;
                     auto files=parse_queue(r.path,index);
                     if (files.empty()) { result="invalid_local_file"; break; }
-                    audio.open(files[index]);
+                    session.invalidate_prefetch(); audio.open(files[index]);
                     queue.replace(std::move(files),index);
                     ++revision; break;
                 }
@@ -152,7 +173,7 @@ std::string dispatch(Session& session,core::Gate& gate,
                         result="stale_queue";
                         break;
                     }
-                    audio.open(queue.entries()[index]);
+                    session.invalidate_prefetch(); audio.open(queue.entries()[index]);
                     queue.select(index);
                     ++revision;
                     break;
@@ -162,10 +183,10 @@ std::string dispatch(Session& session,core::Gate& gate,
                     break;
                 case Op::restart:
                     if (auto file=queue.current()) {
-                        audio.open(*file); queue.select(queue.slot()-1); ++revision;
+                        session.invalidate_prefetch(); audio.open(*file); queue.select(queue.slot()-1); ++revision;
                     } else result="queue_empty";
                     break;
-                case Op::shuffle: session.shuffle=r.value!=0; ++revision; break;
+                case Op::shuffle: session.invalidate_prefetch(); session.shuffle=r.value!=0; ++revision; break;
                 case Op::pause:
                 case Op::resume: {
                     if (status.state!=Playback::playing && status.state!=Playback::opening &&
@@ -174,13 +195,13 @@ std::string dispatch(Session& session,core::Gate& gate,
                     if (audio.pause_requested()!=desired) { audio.set_paused(desired); ++revision; }
                     break;
                 }
-                case Op::stop: audio.stop(); queue.clear(); ++revision; break;
+                case Op::stop: audio.stop(); session.prep.invalidate(); queue.clear(); ++revision; break;
                 case Op::seek:
-                    if (audio.seek(r.value/10000.0)) ++revision;
+                    if (audio.seek(r.value/10000.0)) { session.invalidate_prefetch(); ++revision; }
                     else result="seek_unavailable";
                     break;
                 case Op::volume: audio.set_volume(static_cast<float>(r.value)/10000); ++revision; break;
-                case Op::quit: audio.stop(); queue.clear(); ++revision; exiting=true; break;
+                case Op::quit: audio.stop(); session.prep.invalidate(); queue.clear(); ++revision; exiting=true; break;
             }
             status=audio.status();
         } catch(const WinError& e) {

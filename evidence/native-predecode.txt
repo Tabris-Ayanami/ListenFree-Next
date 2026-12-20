@@ -1,0 +1,7 @@
+Windows x64 Release cross-build completed, including predecode_native_smoke.exe.
+Linux CTest 5/5: PCM, timeline, queue protocol/state, predecode timing and stale-ticket selection.
+Native Media Foundation prefill, audible transition, objective latency and power were not measured.
+90c341c1e91661ceb2ad6defecf22feb409d948ff479750b9924ef95a951f946  ListenFreeNext.exe
+43089f9b6350bb1ef7843017ce40e006b3dfc806d56fdbe6a3ee5d6c0ea2041d  ListenFreeNextCore.exe
+1659f6df32b331ef37e9e937fbbbb0525cc3c2db47d2232c29fef9145dbe4a26  ListenFreeNextCheck.exe
+1c85f3b83232e51b3024255b9385daa081d7ace251422068a777307cb6710b0c  predecode_native_smoke.exe

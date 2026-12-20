@@ -1,0 +1,40 @@
+#include "audio.hpp"
+#include <array>
+#include <chrono>
+#include <fstream>
+#include <thread>
+using namespace std::chrono_literals;
+
+int main() {
+    try {
+        std::array<wchar_t,MAX_PATH> dir{},name{};
+        auto size=GetTempPathW(static_cast<DWORD>(dir.size()),dir.data());
+        if (!size || size>=dir.size() || !GetTempFileNameW(dir.data(),L"lfn",0,name.data())) return 2;
+        struct Remove { const wchar_t* path; ~Remove(){ DeleteFileW(path); } } temp{name.data()};
+        constexpr unsigned frames=4800;
+        {
+            std::ofstream out(std::filesystem::path(name.data()),std::ios::binary|std::ios::trunc);
+            auto u16=[&](unsigned i) { out.put(static_cast<char>(i)); out.put(static_cast<char>(i>>8)); };
+            auto u32=[&](unsigned i) { u16(i); u16(i>>16); };
+            out.write("RIFF",4); u32(36+frames*2);
+            out.write("WAVEfmt ",8); u32(16); u16(1); u16(1); u32(48000);
+            u32(96000); u16(2); u16(16);
+            out.write("data",4); u32(frames*2);
+            for (unsigned i=0;i<frames;++i) u16(i%31);
+            if (!out) return 3;
+        }
+        // MF determines the source container via the extension.
+        auto wave=std::filesystem::path(name.data()); wave+=L".wav";
+        if (!MoveFileW(name.data(),wave.c_str())) return 4;
+        Remove wave_cleanup{wave.c_str()};
+        lf::Audio audio;
+        audio.prepare(wave);
+        const auto deadline=std::chrono::steady_clock::now()+5s;
+        while (!audio.prepared(wave) && std::chrono::steady_clock::now()<deadline)
+            std::this_thread::sleep_for(10ms);
+        if (!audio.prepared(wave) || audio.status().state!=lf::Playback::idle ||
+            audio.status().submitted || audio.prepared(std::filesystem::path(name.data()))) return 5;
+        audio.discard_prepared();
+        if (audio.prepared(wave)) return 6;
+    } catch (...) { return 7; }
+}

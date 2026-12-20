@@ -39,12 +39,13 @@ constexpr DWORD media_source=static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE);
 }
 
 struct Audio::Session {
-    Event quit=event(true), command=event(), writable=event();
+    Event quit=event(true), command=event(), writable=event(), activation=event(true);
     std::atomic<Playback> state{Playback::opening};
-    std::atomic<bool> halted, eof{false}, seekable{false};
+    std::atomic<bool> halted, eof{false}, seekable{false}, prefill_ready{false};
     std::atomic<std::uint64_t> duration_ticks{0}, origin{0};
     const std::filesystem::path file;
     const std::int64_t target;
+    const bool staged;
     std::atomic<float> wanted_volume;
     std::atomic<unsigned> rate{0}, channel_count{0}, bit_depth{0};
     std::atomic<std::uint64_t> submitted{0}, duration{0}, missing{0}, decoded{0}, rendered{0};
@@ -53,8 +54,8 @@ struct Audio::Session {
     std::atomic<const wchar_t*> operation{nullptr};
     std::jthread decoder;
 
-    explicit Session(std::filesystem::path path,float gain,std::int64_t start=0,bool paused=false)
-        :halted(paused),file(std::move(path)),target(start),wanted_volume(gain) {
+    explicit Session(std::filesystem::path path,float gain,std::int64_t start=0,bool paused=false,bool prepare_only=false)
+        :halted(paused),file(std::move(path)),target(start),staged(prepare_only),wanted_volume(gain) {
         decoder=std::jthread([this] {
             try { decode(file); }
             catch (const WinError& e) {
@@ -127,6 +128,14 @@ struct Audio::Session {
         std::jthread output;
         HANDLE write_wakes[]{quit.get(),writable.get()};
         auto start_output=[&] {
+            if (staged) {
+                // No device or render thread is opened while this PCM is staged.
+                prefill_ready.store(true,std::memory_order_release);
+                HANDLE waits[]{quit.get(),activation.get()};
+                auto wait=WaitForMultipleObjects(2,waits,FALSE,INFINITE);
+                if (wait==WAIT_FAILED) throw WinError{win_error(),L"Await staged audio activation"};
+                if (wait!=WAIT_OBJECT_0+1) return;
+            }
             output=std::jthread([&] {
                 try { render(*wave,ring); }
                 catch (const WinError& e) { if (!cancelled()) fail(e); }
@@ -288,9 +297,29 @@ Audio::Audio()=default;
 Audio::~Audio()=default;
 void Audio::open(std::filesystem::path local) {
     stop();
-    session_=std::make_unique<Session>(local,volume_);
+    session_=std::make_unique<Session>(std::move(local),volume_);
 }
-void Audio::stop() noexcept { session_.reset(); }
+void Audio::stop() noexcept {
+    session_.reset();
+    staged_.reset();
+}
+void Audio::prepare(const std::filesystem::path& local) {
+    discard_prepared();
+    staged_=std::make_unique<Session>(local,volume_,0,false,true);
+}
+void Audio::discard_prepared() noexcept { staged_.reset(); }
+bool Audio::prepared(const std::filesystem::path& local) const noexcept {
+    return staged_ && staged_->file==local && staged_->prefill_ready.load(std::memory_order_acquire) &&
+        SUCCEEDED(staged_->failure.load(std::memory_order_acquire)) && !staged_->cancelled();
+}
+bool Audio::activate_prepared(const std::filesystem::path& local) {
+    if (!prepared(local)) return false;
+    session_.reset();
+    session_=std::move(staged_);
+    session_->wanted_volume.store(volume_);
+    SetEvent(session_->activation.get());
+    return true;
+}
 bool Audio::seek(double fraction) {
     if (!session_ || !session_->seekable.load() || !std::isfinite(fraction)) return false;
     const auto status_now=status().state;
