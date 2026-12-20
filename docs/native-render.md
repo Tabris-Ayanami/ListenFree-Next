@@ -39,3 +39,14 @@ need their own acceptance passes.
 Previous/play/pause/next are now drawn as fixed vector shapes rather than
 font symbols, retaining hit rectangles. Actual Windows appearance and DPI
 alignment still need review.
+
+## Floating-island vector controls
+
+The five tail controls now use the paths from PR #6; Direct2D path geometry
+and its shared round stroke are created once for the renderer. Drawing
+selects a cached variant for favorite, existing list/shuffle mode, queue,
+volume and collapsed state; it does not create paths per frame or change
+hit rectangles, keyboard routes or playback behavior. The icon model also
+provides variants for playback modes not exposed by this wiring. Linux
+Release CTest 9/9 and Windows x64 MinGW cross-build passed; Windows DPI,
+actual appearance and GPU cost remain unmeasured.

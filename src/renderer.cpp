@@ -1,5 +1,6 @@
 #include "renderer.hpp"
 #include "glass.hpp"
+#include "ui/icons/island_icons.hpp"
 #include <d2d1_1.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -47,6 +48,13 @@ struct Renderer::Gpu {
     ComPtr<IDWriteInlineObject> ellipsis;
     ComPtr<ID2D1SolidColorBrush> brush;
     ComPtr<ID2D1PathGeometry> transport_triangle;
+    struct IslandIcon {
+        ComPtr<ID2D1PathGeometry> geometry;
+        bool fill{};
+        float stroke{};
+    };
+    std::array<std::array<IslandIcon,ui::kAllIconVariants.size()>,ui::kAllIconIds.size()> island_icons{};
+    ComPtr<ID2D1StrokeStyle> island_stroke;
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps;
     ComPtr<ID3D11Buffer> layout;
@@ -104,6 +112,7 @@ struct Renderer::Gpu {
         triangle_sink->AddLine(D2D1::Point2F(-5,7));
         triangle_sink->EndFigure(D2D1_FIGURE_END_CLOSED);
         check(triangle_sink->Close(),L"Close transport icon");
+        build_island_icons();
         auto compile=[&](const char* entry,const char* profile) {
             ComPtr<ID3DBlob> object, errors;
             auto hr=D3DCompile(shader_source,sizeof(shader_source)-1,"glass.hlsl",nullptr,nullptr,
@@ -225,6 +234,64 @@ struct Renderer::Gpu {
             rounded({edge-1.25f,y-7,edge+1.25f,y+7},.7f,normal);
         }
     }
+    void build_island_icons() {
+        auto props=D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND,D2D1_CAP_STYLE_ROUND,
+              D2D1_CAP_STYLE_ROUND,D2D1_LINE_JOIN_ROUND);
+        check(static_cast<ID2D1Factory*>(factory2d.Get())->CreateStrokeStyle(
+            &props,nullptr,0,island_stroke.GetAddressOf()),L"Create island icon stroke");
+        for (auto id:ui::kAllIconIds) for (auto variant:ui::kAllIconVariants) {
+            const auto meta=ui::icon_meta(id,variant);
+            if (meta.fallback_applied || meta.resolved_variant!=variant) continue;
+            auto& entry=island_icons[static_cast<unsigned>(id)][static_cast<unsigned>(variant)];
+            entry.fill=meta.paint_mode==ui::PaintMode::fill;
+            entry.stroke=meta.stroke_width_dip;
+            check(factory2d->CreatePathGeometry(entry.geometry.GetAddressOf()),L"Create island icon path");
+            ComPtr<ID2D1GeometrySink> sink;
+            check(entry.geometry->Open(sink.GetAddressOf()),L"Open island icon path");
+            bool open=false;
+            const auto point=[](ui::Point2f p) { return D2D1::Point2F(p.x,p.y); };
+            for (const auto& step:ui::icon_path(id,variant)) {
+                switch (step.verb) {
+                    case ui::PathVerb::move:
+                        if (open) sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                        sink->BeginFigure(point(step.p1),entry.fill?D2D1_FIGURE_BEGIN_FILLED:D2D1_FIGURE_BEGIN_HOLLOW);
+                        open=true;
+                        break;
+                    case ui::PathVerb::line:
+                        sink->AddLine(point(step.p1));
+                        break;
+                    case ui::PathVerb::quadratic: {
+                        const D2D1_QUADRATIC_BEZIER_SEGMENT b{point(step.p1),point(step.p2)};
+                        sink->AddQuadraticBezier(&b);
+                        break;
+                    }
+                    case ui::PathVerb::cubic: {
+                        const D2D1_BEZIER_SEGMENT b{point(step.p1),point(step.p2),point(step.p3)};
+                        sink->AddBezier(&b);
+                        break;
+                    }
+                    case ui::PathVerb::close:
+                        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                        open=false;
+                        break;
+                }
+            }
+            if (open) sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            check(sink->Close(),L"Close island icon path");
+        }
+    }
+    void island_icon(Box b,ui::IconId id,ui::IconVariant canonical,D2D1_COLOR_F color=normal) {
+        const auto& icon=island_icons[static_cast<unsigned>(id)][static_cast<unsigned>(canonical)];
+        if (!icon.geometry) return;
+        const float d=ui::kIconGridSize;
+        D2D1_MATRIX_3X2_F before{};
+        draw->GetTransform(&before);
+        draw->SetTransform(D2D1::Matrix3x2F::Translation((b.x+b.r-d)*.5f,(b.y+b.b-d)*.5f));
+        brush->SetColor(color);
+        if (icon.fill) draw->FillGeometry(icon.geometry.Get(),brush.Get());
+        else draw->DrawGeometry(icon.geometry.Get(),brush.Get(),icon.stroke,island_stroke.Get());
+        draw->SetTransform(&before);
+    }
     void foreground(const Layout& l,const View& ui,float width,float height) {
         label(L"ListenFree",{32,26,187,69},heading.Get());
         constexpr std::array nav{L"发现",L"歌单",L"电台",L"歌曲",L"专辑",L"艺术家",L"我的收藏"};
@@ -260,11 +327,17 @@ struct Renderer::Gpu {
                 static_cast<float>(fraction)*(l.progress.r-l.progress.x),l.progress.b},4,accent);
             label(clock(position,ui.audio.sample_rate),{29,l.progress.y,80,l.progress.b},small.Get(),muted);
             label(clock(ui.audio.duration_frames,ui.audio.sample_rate),{width-80,l.progress.y,width-24,l.progress.b},small.Get(),muted);
-            label(ui.active_favorite?L"♥":L"♡",l.fav,center.Get(),ui.active_favorite?accent:normal);
-            label(L"↻",l.mode,center.Get(),ui.shuffle?accent:normal);
-            label(L"≡",l.queue,center.Get(),ui.show_queue?accent:normal);
-            label(ui.audio.volume==0?L"×":L"♫",l.volume,center.Get());
-            label(L"⌄",l.collapse,center.Get());
+            using Id=lf::ui::IconId;
+            using Variant=lf::ui::IconVariant;
+            island_icon(l.fav,Id::favorite,ui.active_favorite?Variant::active:Variant::default_state,
+                        ui.active_favorite?accent:normal);
+            island_icon(l.mode,Id::mode,ui.shuffle?Variant::shuffle:Variant::list_loop,ui.shuffle?accent:normal);
+            island_icon(l.queue,Id::queue,ui.show_queue?Variant::active:Variant::default_state,
+                        ui.show_queue?accent:normal);
+            const float v=ui.audio.volume;
+            island_icon(l.volume,Id::volume,v<=0.f?Variant::muted:
+                        v<.34f?Variant::volume_low:v<.67f?Variant::volume_medium:Variant::volume_high);
+            island_icon(l.collapse,Id::collapse,Variant::default_state);
             if (ui.volume_open) {
                 Box track{l.volume.x+10,l.volume.y-110,l.volume.r-10,l.volume.y-9};
                 rounded({track.x-9,track.y-9,track.r+9,track.b+9},13,{.10f,.13f,.23f,.96f});
@@ -272,7 +345,7 @@ struct Renderer::Gpu {
                 if (ui.audio.volume>0)
                     rounded({track.x,track.b-(track.b-track.y)*ui.audio.volume,track.r,track.b},6,accent);
             }
-        } else label(L"⌃",{width-85,height-58,width-40,height-19},center.Get());
+        } else island_icon({width-85,height-58,width-40,height-19},lf::ui::IconId::collapse,lf::ui::IconVariant::collapsed);
         transport(l.back,-1); transport(l.next,1);
         rounded(l.play,14,{.95f,.66f,.75f,.17f});
         transport(l.play,0,ui.audio.state==Playback::playing);
