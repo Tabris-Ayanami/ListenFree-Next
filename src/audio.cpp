@@ -116,14 +116,13 @@ constexpr DWORD media_source=static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE);
 }
 
 struct Audio::Session {
-    Event quit=event(true), command=event(), writable=event(), activation=event(true);
+    Event quit=event(true), command=event(), writable=event(), activation=event(true), ready=event(true);
     std::atomic<Playback> state{Playback::opening};
     std::atomic<bool> halted, eof{false}, seekable{false}, prefill_ready{false};
     std::atomic<std::uint64_t> duration_ticks{0}, origin{0};
     const std::filesystem::path file;
     const std::int64_t target;
     const bool staged, collect_timing;
-    const HANDLE completion;
     PcmFormat pcm;
     std::atomic<bool> has_pcm{false};
     std::atomic<std::uint64_t> first_submit{0}, drained_at{0}, endpoint_start{0};
@@ -133,23 +132,24 @@ struct Audio::Session {
     std::atomic_flag failure_claimed{};
     std::atomic<HRESULT> failure{S_OK};
     std::atomic<const wchar_t*> operation{nullptr};
-    // PCM and events outlive both workers. In reverse declaration order,
-    // first join the only writer of output, then the output thread itself.
+    // The decoder owns production; Audio keeps the session alive until
+    // the output worker has stopped consuming these buffers.
     std::unique_ptr<WAVEFORMATEX,CoFree> wave_storage;
     std::unique_ptr<PcmRing> pcm_storage;
-    std::jthread output;
     std::jthread decoder;
 
-    explicit Session(HANDLE notify,std::filesystem::path path,float gain,std::int64_t start=0,
+    explicit Session(std::filesystem::path path,float gain,std::int64_t start=0,
                      bool paused=false,bool prepare_only=false,bool timing=false)
         :halted(paused),file(std::move(path)),target(start),staged(prepare_only),collect_timing(timing),
-         completion(notify),wanted_volume(gain) {
+         wanted_volume(gain) {
         decoder=std::jthread([this] {
             try { decode(file); }
             catch (const WinError& e) {
                 if (!cancelled()) fail(e);
+                SetEvent(quit.get());
             } catch (...) {
                 if (!cancelled()) fail({E_FAIL,L"Decoder exception"});
+                SetEvent(quit.get());
             }
         });
     }
@@ -217,21 +217,15 @@ struct Audio::Session {
         pcm_storage=std::make_unique<PcmRing>(wave->nBlockAlign,32768);
         auto& ring=*pcm_storage;
         HANDLE write_wakes[]{quit.get(),writable.get()};
-        auto start_output=[&] {
-            if (staged) {
-                // No device or render thread is opened while this PCM is staged.
-                prefill_ready.store(true,std::memory_order_release);
-                HANDLE waits[]{quit.get(),activation.get()};
-                auto wait=WaitForMultipleObjects(2,waits,FALSE,INFINITE);
-                if (wait==WAIT_FAILED) throw WinError{win_error(),L"Await staged audio activation"};
-                if (wait!=WAIT_OBJECT_0+1) return;
-            }
-            output=std::jthread([this] {
-                try { render(*wave_storage,*pcm_storage); }
-                catch (const WinError& e) { if (!cancelled()) fail(e); }
-                catch (...) { if (!cancelled()) fail({E_FAIL,L"WASAPI exception"}); }
-                SetEvent(quit.get());
-            });
+        auto publish_ready=[&] {
+            prefill_ready.store(true,std::memory_order_release);
+            SetEvent(ready.get());
+        };
+        auto wait_activation=[&] {
+            if (!staged) return;
+            HANDLE waits[]{quit.get(),activation.get()};
+            const auto wait=WaitForMultipleObjects(2,waits,FALSE,INFINITE);
+            if (wait==WAIT_FAILED) throw WinError{win_error(),L"Await staged audio activation"};
         };
         try {
             while (!cancelled()) {
@@ -263,8 +257,11 @@ struct Audio::Session {
                         auto written=ring.push(input);
                         input=input.subspan(written*wave->nBlockAlign);
                         decoded.fetch_add(written,std::memory_order_relaxed);
-                        if (!output.joinable() && ring.available()>=std::min<DWORD>(8192,wave->nSamplesPerSec/12))
-                            start_output();
+                        if (!prefill_ready.load(std::memory_order_relaxed) &&
+                            ring.available()>=std::min<DWORD>(8192,wave->nSamplesPerSec/12)) {
+                            publish_ready();
+                            wait_activation();
+                        }
                         // The consumer signals after each successful read. An
                         // auto-reset event retains a signal sent before this wait.
                         if (!written && WaitForMultipleObjects(2,write_wakes,FALSE,INFINITE)==WAIT_FAILED)
@@ -274,7 +271,7 @@ struct Audio::Session {
                 if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
                     if (!decoded.load(std::memory_order_relaxed)) throw WinError{E_FAIL,L"Media file contains no decoded audio frames"};
                     eof.store(true,std::memory_order_release);
-                    if (!output.joinable() && !cancelled()) start_output();
+                    if (!prefill_ready.load(std::memory_order_relaxed) && !cancelled()) publish_ready();
                     break;
                 }
             }
@@ -289,14 +286,40 @@ struct Audio::Session {
         // including when the renderer is still draining the tail.
     }
 
-    void render(const WAVEFORMATEX& wave,PcmRing& ring) {
+};
+
+struct Audio::Output {
+    Session& source;
+    const HANDLE completion;
+    // The worker is destroyed first and only borrows from source.
+    std::jthread worker;
+
+    Output(Session& track,HANDLE notify):source(track),completion(notify),worker([this] {
+        try {
+            const HANDLE waits[]{source.quit.get(),source.ready.get()};
+            auto result=WaitForMultipleObjects(2,waits,FALSE,INFINITE);
+            if (result==WAIT_FAILED) throw WinError{win_error(),L"Await decoded PCM"};
+            if (result==WAIT_OBJECT_0+1 && source.prefill_ready.load(std::memory_order_acquire) &&
+                !source.cancelled()) render();
+        } catch (const WinError& e) {
+            if (!source.cancelled()) source.fail(e);
+        } catch (...) {
+            if (!source.cancelled()) source.fail({E_FAIL,L"WASAPI exception"});
+        }
+        SetEvent(source.quit.get());
+    }) {}
+    ~Output() { SetEvent(source.quit.get()); }
+
+    void render() {
+        const auto& wave=*source.wave_storage;
+        auto& ring=*source.pcm_storage;
         Apartment co(COINIT_MULTITHREADED);
         WasapiStream stream(wave);
         const auto capacity=stream.capacity;
         auto pump=[&](UINT32 padding) {
             if (padding>capacity) throw WinError{E_FAIL,L"WASAPI padding exceeds capacity"};
             auto frames=capacity-padding;
-            bool done=eof.load(std::memory_order_acquire);
+            bool done=source.eof.load(std::memory_order_acquire);
             if (done) frames=static_cast<UINT32>(std::min<std::size_t>(frames,ring.available()));
             if (!frames) return;
             BYTE* data=nullptr;
@@ -307,40 +330,40 @@ struct Audio::Session {
                 std::memset(data+copied*frame,wave.wBitsPerSample==8 ? 0x80 : 0,(frames-copied)*frame);
             check(stream.render_client->ReleaseBuffer(frames,copied ? 0u : static_cast<DWORD>(AUDCLNT_BUFFERFLAGS_SILENT)),
                   L"Submit WASAPI buffer");
-            auto previous=submitted.fetch_add(copied,std::memory_order_relaxed);
-            if (collect_timing && copied && !previous)
-                first_submit.store(performance_counter(),std::memory_order_relaxed);
-            if (copied) SetEvent(writable.get());
-            if (!done) missing.fetch_add(frames-copied,std::memory_order_relaxed);
+            auto previous=source.submitted.fetch_add(copied,std::memory_order_relaxed);
+            if (source.collect_timing && copied && !previous)
+                source.first_submit.store(performance_counter(),std::memory_order_relaxed);
+            if (copied) SetEvent(source.writable.get());
+            if (!done) source.missing.fetch_add(frames-copied,std::memory_order_relaxed);
         };
         bool primed=false;
-        HANDLE wakes[]{quit.get(),command.get(),stream.ready.get()};
-        while (!cancelled()) {
-            stream.volume(wanted_volume.load());
-            if (halted.load()) {
+        HANDLE wakes[]{source.quit.get(),source.command.get(),stream.ready.get()};
+        while (!source.cancelled()) {
+            stream.volume(source.wanted_volume.load());
+            if (source.halted.load()) {
                 if (stream.running) stream.pause();
-                state.store(Playback::paused,std::memory_order_release);
+                source.state.store(Playback::paused,std::memory_order_release);
             } else {
                 UINT32 padding=0;
                 check(stream.client->GetCurrentPadding(&padding),L"Read WASAPI padding");
                 // Padding can contain inserted silence; this is a lower
                 // bound, not a device-clock or hardware loopback measure.
-                const auto sent=submitted.load(std::memory_order_relaxed);
+                const auto sent=source.submitted.load(std::memory_order_relaxed);
                 const auto lower=sent-std::min<std::uint64_t>(sent,padding);
-                if (lower>rendered.load(std::memory_order_relaxed))
-                    rendered.store(lower,std::memory_order_relaxed);
-                if (!padding && eof.load(std::memory_order_acquire) && !ring.available()) {
-                    if (collect_timing) drained_at.store(performance_counter(),std::memory_order_relaxed);
-                    state.store(Playback::ended,std::memory_order_release);
+                if (lower>source.rendered.load(std::memory_order_relaxed))
+                    source.rendered.store(lower,std::memory_order_relaxed);
+                if (!padding && source.eof.load(std::memory_order_acquire) && !ring.available()) {
+                    if (source.collect_timing) source.drained_at.store(performance_counter(),std::memory_order_relaxed);
+                    source.state.store(Playback::ended,std::memory_order_release);
                     SetEvent(completion);
                     break;
                 }
                 if (stream.running || !primed) { pump(padding); primed=true; }
                 if (!stream.running) {
                     stream.start();
-                    if (collect_timing && !endpoint_start.load(std::memory_order_relaxed))
-                        endpoint_start.store(performance_counter(),std::memory_order_relaxed);
-                    state.store(Playback::playing,std::memory_order_release);
+                    if (source.collect_timing && !source.endpoint_start.load(std::memory_order_relaxed))
+                        source.endpoint_start.store(performance_counter(),std::memory_order_relaxed);
+                    source.state.store(Playback::playing,std::memory_order_release);
                 }
             }
             auto result=WaitForMultipleObjects(3,wakes,FALSE,stream.running ? 2500 : INFINITE);
@@ -352,17 +375,25 @@ struct Audio::Session {
 
 Audio::Audio(bool timing):collect_timing_(timing) {}
 Audio::~Audio()=default;
+void Audio::bind(std::unique_ptr<Session> track) {
+    // Start with a valid borrowed track; ownership moves without throwing.
+    auto output=std::make_unique<Output>(*track,completion_.get());
+    session_=std::move(track);
+    output_=std::move(output);
+    SetEvent(session_->activation.get());
+}
 void Audio::open(std::filesystem::path local) {
     stop();
-    session_=std::make_unique<Session>(completion_.get(),std::move(local),volume_,0,false,false,collect_timing_);
+    bind(std::make_unique<Session>(std::move(local),volume_,0,false,false,collect_timing_));
 }
 void Audio::stop() noexcept {
+    output_.reset(); // release the endpoint before joining a blocked decoder
     session_.reset();
     staged_.reset();
 }
 void Audio::prepare(const std::filesystem::path& local) {
     discard_prepared();
-    staged_=std::make_unique<Session>(completion_.get(),local,volume_,0,false,true,collect_timing_);
+    staged_=std::make_unique<Session>(local,volume_,0,false,true,collect_timing_);
 }
 void Audio::discard_prepared() noexcept { staged_.reset(); }
 bool Audio::prepared(const std::filesystem::path& local) const noexcept {
@@ -371,10 +402,10 @@ bool Audio::prepared(const std::filesystem::path& local) const noexcept {
 }
 bool Audio::activate_prepared(const std::filesystem::path& local) {
     if (!prepared(local)) return false;
+    output_.reset();
     session_.reset();
-    session_=std::move(staged_);
-    session_->wanted_volume.store(volume_);
-    SetEvent(session_->activation.get());
+    staged_->wanted_volume.store(volume_);
+    bind(std::move(staged_));
     return true;
 }
 bool Audio::seek(double fraction) {
@@ -390,7 +421,7 @@ bool Audio::seek(double fraction) {
     auto file=session_->file;
     const bool paused=status_now==Playback::ended || session_->halted.load();
     stop();  // Retire and join old device/decoder before opening a new PCM ring.
-    session_=std::make_unique<Session>(completion_.get(),std::move(file),volume_,static_cast<std::int64_t>(request),paused,false,collect_timing_);
+    bind(std::make_unique<Session>(std::move(file),volume_,static_cast<std::int64_t>(request),paused,false,collect_timing_));
     return true;
 }
 bool Audio::pause_requested() const noexcept {

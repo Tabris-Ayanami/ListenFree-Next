@@ -30,8 +30,11 @@ struct PlaybackStatus {
 // own Audio and expose its controls/status without moving any PCM through IPC.
 class Audio {
     struct Session;
+    struct Output;
     Event completion_=event(); // outlives both decoder sessions
     std::unique_ptr<Session> session_, staged_;
+    std::unique_ptr<Output> output_; // joins before the borrowed session dies
+    void bind(std::unique_ptr<Session> track);
     float volume_{1};
     bool collect_timing_{};
 public:

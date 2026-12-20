@@ -126,7 +126,8 @@ This does not preserve an open endpoint across tracks and is not gapless.
 Compare the two locally generated WAVs via device loopback before claiming a
 latency change. The Windows CTest `predecode_native_smoke` produces a temporary
 WAV and checks Media Foundation can prefill and cancel without an active
-WASAPI stream; it has only been cross-compiled on the cloud.
+WASAPI stream, plus cleanup after a bad path fails before PCM readiness. It
+has only been cross-compiled on the cloud.
 
 ## Measure the two existing transition paths
 
@@ -181,8 +182,9 @@ for identification only, not sample-exact gap detection.
 Decoded PCM storage and the negotiated wave description are owned by the
 track session, not the Media Foundation reader stack. Each decoder can
 release the reader at EOF while WASAPI drains the copied frames. Cancellation
-signals both workers and joins the decoder before joining the renderer and
-releasing PCM storage. The render thread owns the WASAPI stream, including
+signals both workers; Audio joins the output worker before the borrowed
+track session is destroyed. An unbound prepared track has no output worker.
+The render thread owns the WASAPI stream, including
 its event, services, and stop/release sequence. No COM interfaces move
 between threads. See [IAudioClient::GetService](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-getservice).
 

@@ -35,6 +35,19 @@ int verify_prepare(unsigned frames) {
             audio.status().submitted || audio.prepared(std::filesystem::path(name.data()))) return 5;
         audio.discard_prepared();
         if (audio.prepared(wave) || WaitForSingleObject(audio.completion_event(),0)!=WAIT_TIMEOUT) return 6;
+        if (frames==1200) {
+            // The original temporary filename no longer exists after MoveFileW.
+            // A decoder failure before readiness must not leave an output wait
+            // hanging during Stop or accidentally signal natural completion.
+            audio.open(std::filesystem::path(name.data()));
+            const auto fail_by=std::chrono::steady_clock::now()+3s;
+            while (audio.status().state==lf::Playback::opening &&
+                   std::chrono::steady_clock::now()<fail_by) std::this_thread::sleep_for(10ms);
+            if (audio.status().state!=lf::Playback::error || audio.status().submitted) return 8;
+            audio.stop();
+            if (audio.status().state!=lf::Playback::idle ||
+                WaitForSingleObject(audio.completion_event(),0)!=WAIT_TIMEOUT) return 9;
+        }
         return 0;
     } catch (...) { return 7; }
 }
