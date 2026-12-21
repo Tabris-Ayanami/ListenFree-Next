@@ -1,5 +1,6 @@
 #include "renderer.hpp"
 #include "glass.hpp"
+#include "progress_damage.hpp"
 #include "ui/icons/island_icons.hpp"
 #include <d2d1_1.h>
 #include <d3d11.h>
@@ -66,6 +67,7 @@ struct Renderer::Gpu {
     std::shared_ptr<const TrackArt> artwork_data;
     unsigned w{},h{};
     float cached_dpi{};
+    bool strip_enabled{true}, frame_valid{};
 
     Gpu(HWND hwnd) {
         check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -160,6 +162,7 @@ struct Renderer::Gpu {
         display_bitmap.Reset(); scene_bitmap.Reset();
         static_target.Reset(); static_glass.Reset(); back.Reset(); scene.Reset(); texture.Reset();
         cached_dpi=0;
+        frame_valid=false;
         context->Flush();
         check(swap->ResizeBuffers(0,width,height,DXGI_FORMAT_UNKNOWN,0),L"Resize composition swap chain");
         check(swap->GetBuffer(0,IID_PPV_ARGS(back.GetAddressOf())),L"Get back buffer");
@@ -303,6 +306,18 @@ struct Renderer::Gpu {
         if (FAILED(draw->CreateBitmap(D2D1::SizeU(next->width,next->height),next->bgra.data(),
                        next->width*4,&props,artwork.GetAddressOf()))) artwork.Reset();
     }
+    void progress_strip(const Layout& l,const View& ui,float width) {
+        rounded(l.progress,4,{.65f,.69f,.80f,.22f});
+        auto fraction=ui.audio.duration_frames ?
+            std::clamp(double(ui.audio.position())/double(ui.audio.duration_frames),0.,1.) : 0.;
+        if (ui.seek_preview>=0) fraction=ui.seek_preview;
+        const auto position=ui.seek_preview>=0 ?
+            static_cast<std::uint64_t>(fraction*static_cast<double>(ui.audio.duration_frames)) : ui.audio.position();
+        if (fraction>0) rounded({l.progress.x,l.progress.y,l.progress.x+
+            static_cast<float>(fraction)*(l.progress.r-l.progress.x),l.progress.b},4,accent);
+        label(clock(position,ui.audio.sample_rate),{29,l.progress.y,80,l.progress.b},small.Get(),muted);
+        label(clock(ui.audio.duration_frames,ui.audio.sample_rate),{width-80,l.progress.y,width-24,l.progress.b},small.Get(),muted);
+    }
     void foreground(const Layout& l,const View& ui,float width,float height) {
         label(L"ListenFree",{32,26,187,69},heading.Get());
         constexpr std::array nav{L"发现",L"歌单",L"电台",L"歌曲",L"专辑",L"艺术家",L"我的收藏"};
@@ -346,16 +361,6 @@ struct Renderer::Gpu {
                 }
             }
             label(credits.empty()?state:credits,{l.title.x,l.title.y+24,l.title.r,l.title.b},body.Get(),muted);
-            rounded(l.progress,4,{.65f,.69f,.80f,.22f});
-            auto fraction=ui.audio.duration_frames ?
-                std::clamp(double(ui.audio.position())/double(ui.audio.duration_frames),0.,1.) : 0.;
-            if (ui.seek_preview>=0) fraction=ui.seek_preview;
-            const auto position=ui.seek_preview>=0 ?
-                static_cast<std::uint64_t>(fraction*static_cast<double>(ui.audio.duration_frames)) : ui.audio.position();
-            if (fraction>0) rounded({l.progress.x,l.progress.y,l.progress.x+
-                static_cast<float>(fraction)*(l.progress.r-l.progress.x),l.progress.b},4,accent);
-            label(clock(position,ui.audio.sample_rate),{29,l.progress.y,80,l.progress.b},small.Get(),muted);
-            label(clock(ui.audio.duration_frames,ui.audio.sample_rate),{width-80,l.progress.y,width-24,l.progress.b},small.Get(),muted);
             using Id=lf::ui::IconId;
             using Variant=lf::ui::IconVariant;
             island_icon(l.fav,Id::favorite,ui.active_favorite?Variant::active:Variant::default_state,
@@ -413,13 +418,43 @@ struct Renderer::Gpu {
         scene_bitmap.Reset(); scene.Reset(); texture.Reset();
         cached_dpi=dpi;
     }
-    void paint(unsigned width,unsigned height,float dpi,const View& ui) {
+    bool paint_progress(const Layout& l,const View& ui,float dw,float dpi) {
+        const auto rows=progress_damage(h,dpi,l.progress.y,l.progress.b);
+        if (!rows) return false;
+        const D3D11_BOX bounds{0,rows.top,0,w,rows.bottom,1};
+        context->CopySubresourceRegion(back.Get(),0,0,rows.top,0,static_glass.Get(),0,&bounds);
+        draw->SetTarget(display_bitmap.Get());
+        draw->BeginDraw();
+        draw->PushAxisAlignedClip(D2D1::RectF(0,static_cast<float>(rows.top)/dpi,dw,
+                         static_cast<float>(rows.bottom)/dpi),D2D1_ANTIALIAS_MODE_ALIASED);
+        progress_strip(l,ui,dw);
+        draw->PopAxisAlignedClip();
+        check(draw->EndDraw(),L"Draw playback progress");
+        draw->SetTarget(nullptr);
+        RECT r{0,static_cast<LONG>(rows.top),static_cast<LONG>(w),static_cast<LONG>(rows.bottom)};
+        DXGI_PRESENT_PARAMETERS parameters{1,&r,nullptr,nullptr};
+        auto hr=swap->Present1(1,0,&parameters);
+        if (hr==DXGI_ERROR_INVALID_CALL || hr==DXGI_ERROR_UNSUPPORTED || hr==E_INVALIDARG) {
+            strip_enabled=false;
+            frame_valid=false;
+            return false;
+        }
+        check(hr,L"Present playback progress");
+        frame_valid=hr==S_OK;
+        return true;
+    }
+    void paint(unsigned width,unsigned height,float dpi,const View& ui,bool progress_only) {
         if (!width || !height) return;
         if (w!=width || h!=height) resize(width,height);
         const auto dw=static_cast<float>(width)/dpi,dh=static_cast<float>(height)/dpi;
         const Layout l(dw,dh);
         draw->SetDpi(96*dpi,96*dpi);
-        if (cached_dpi!=dpi) rebuild_glass(l,dpi,dw,dh);
+        if (cached_dpi!=dpi) {
+            frame_valid=false;
+            rebuild_glass(l,dpi,dw,dh);
+        }
+        if (progress_only&&strip_enabled&&frame_valid&&!ui.island_small&&paint_progress(l,ui,dw,dpi))
+            return;
         // No refraction of UI glyphs. The stable backdrop is shaded only
         // on resize/DPI changes; list and controls remain pixel sharp.
         context->CopyResource(back.Get(),static_glass.Get());
@@ -427,15 +462,18 @@ struct Renderer::Gpu {
         draw->BeginDraw();
         song_list(l,ui);
         foreground(l,ui,dw,dh);
+        if (!ui.island_small) progress_strip(l,ui,dw);
         check(draw->EndDraw(),L"Draw player controls");
         draw->SetTarget(nullptr);
-        check(swap->Present(1,0),L"Present player");
+        const auto hr=swap->Present(1,0);
+        check(hr,L"Present player");
+        frame_valid=hr==S_OK;
     }
 };
 
 Renderer::Renderer(HWND hwnd):gpu_(std::make_unique<Gpu>(hwnd)) {}
 Renderer::~Renderer()=default;
-void Renderer::paint(unsigned w,unsigned h,float dpi,const View& view) {
-    gpu_->paint(w,h,dpi,view);
+void Renderer::paint(unsigned w,unsigned h,float dpi,const View& view,bool progress_only) {
+    gpu_->paint(w,h,dpi,view,progress_only);
 }
 }

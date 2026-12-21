@@ -32,6 +32,6 @@ class Renderer {
 public:
     explicit Renderer(HWND);
     ~Renderer();
-    void paint(unsigned width,unsigned height,float dpi,const View&);
+    void paint(unsigned width,unsigned height,float dpi,const View&,bool progress_only=false);
 };
 }

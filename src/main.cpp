@@ -43,6 +43,7 @@ struct App {
     std::uint64_t shown_track{}, drawn_queue_version{}, last_queue_version{};
     std::size_t drawn_queue_size{};
     int queue_scroll{};
+    bool full_paint{true}, progress_paint{};
     std::mt19937 random{std::random_device{}()};
 
     float scale() const { return static_cast<float>(GetDpiForWindow(hwnd))/96.f; }
@@ -50,7 +51,14 @@ struct App {
         RECT r{}; GetClientRect(hwnd,&r);
         return Layout(static_cast<float>(r.right)/scale(),static_cast<float>(r.bottom)/scale());
     }
-    void dirty() const { InvalidateRect(hwnd,nullptr,FALSE); }
+    void dirty() {
+        full_paint=true;
+        InvalidateRect(hwnd,nullptr,FALSE);
+    }
+    void dirty_progress() {
+        progress_paint=true;
+        InvalidateRect(hwnd,nullptr,FALSE);
+    }
     void rebuild() {
         auto lower=[](std::wstring s) {
             for (auto& c:s) c=static_cast<wchar_t>(std::towlower(c));
@@ -205,9 +213,12 @@ struct App {
             (a.state==Playback::idle && (++initial_polls>=36 || last!=Playback::idle)))
             KillTimer(hwnd,tick_id);
         auto seconds=a.sample_rate ? a.position()/a.sample_rate : 0;
-        if (last!=a.state || last_second!=seconds) {
-            last=a.state;last_second=seconds;
-            if (!IsIconic(hwnd)) dirty();
+        const bool state_changed=last!=a.state;
+        const bool second_changed=last_second!=seconds;
+        last=a.state; last_second=seconds;
+        if (!IsIconic(hwnd)) {
+            if (state_changed) dirty();
+            else if (second_changed&&!collapsed&&!seeking) dirty_progress();
         }
     }
     void draw() {
@@ -224,7 +235,8 @@ struct App {
                favorites.contains(current),title,search,audio.status(),seek_preview,titles,track_art.current()};
         if (title.empty() && (v.audio.state==Playback::playing || v.audio.state==Playback::paused))
             v.detail=L"后台播放";
-        render->paint(static_cast<unsigned>(r.right),static_cast<unsigned>(r.bottom),scale(),v);
+        render->paint(static_cast<unsigned>(r.right),static_cast<unsigned>(r.bottom),scale(),v,progress_paint&&!full_paint);
+        full_paint=false; progress_paint=false;
     }
     Box volume_slider(Layout l) const {
         return {l.volume.x-3,l.volume.y-119,l.volume.r+3,l.volume.y};

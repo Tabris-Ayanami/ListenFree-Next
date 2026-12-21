@@ -50,3 +50,23 @@ hit rectangles, keyboard routes or playback behavior. The icon model also
 provides variants for playback modes not exposed by this wiring. Linux
 Release CTest 9/9 and Windows x64 MinGW cross-build passed; Windows DPI,
 actual appearance and GPU cost remain unmeasured.
+
+## Playback progress dirty strip
+
+For a pure clock tick, the renderer restores only the full-width progress
+strip from the immutable glass cache, redraws the progress fill and times,
+and submits the strip as a DXGI dirty rectangle. Every pixel in the
+reported region is repainted (including overlap with previous strip
+updates), following [DXGI flip-model guidance](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/dxgi-1-2-presentation-improvements).
+No new persistent viewport-sized surface is introduced. A collapsed island
+does not repaint for clock ticks. Layout/size/DPI, track, controls, scroll,
+seek dragging and ordinary paints continue using the old full path. A
+rejected dirty-present call disables that path for the current renderer.
+
+At 2560 × 1600 and 100% DPI the application copy rectangle is 2560 × 17
+pixels instead of 2560 × 1600 for a progress tick. This is code-derived
+geometry, not measured graphics work, power or present latency. Windows
+visual checks should compare alternating complete/strip updates, resize,
+100/125/150% DPI, and list/cover/volume state before recording GPU timings.
+The palette component is merged and CTest-registered, not yet bound to
+the live glass background.
