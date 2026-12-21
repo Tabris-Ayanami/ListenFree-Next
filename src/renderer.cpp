@@ -1,5 +1,6 @@
 #include "renderer.hpp"
 #include "glass.hpp"
+#include "ui/theme/glass_text.hpp"
 #include "progress_damage.hpp"
 #include "ui/icons/island_icons.hpp"
 #include <d2d1_1.h>
@@ -32,6 +33,9 @@ D2D1_RECT_F d2d(Box b) { return D2D1::RectF(b.x,b.y,b.r,b.b); }
 constexpr auto clear=D2D1_COLOR_F{0.037f,0.043f,0.064f,1.f};
 constexpr auto normal=D2D1_COLOR_F{0.94f,0.96f,1.f,1.f};
 constexpr auto muted=D2D1_COLOR_F{0.62f,0.68f,0.78f,1.f};
+D2D1_COLOR_F ink(ui::Srgb c) {
+    return {c.r/255.f,c.g/255.f,c.b/255.f,1.f};
+}
 constexpr auto accent=D2D1_COLOR_F{0.99f,0.50f,0.61f,1.f};
 }
 struct Renderer::Gpu {
@@ -45,7 +49,9 @@ struct Renderer::Gpu {
     ComPtr<ID2D1Device> device2d;
     ComPtr<ID2D1DeviceContext> draw;
     ComPtr<IDWriteFactory> write;
-    ComPtr<IDWriteTextFormat> body, heading, center, small;
+    ComPtr<IDWriteTextFormat> body, heading, center, small, island_title, island_credits;
+    const ui::Palette island_theme=ui::theme_tokens(ui::ThemeMode::dark);
+    const float island_text_limit=ui::dark_text_background_limit(island_theme);
     ComPtr<IDWriteInlineObject> ellipsis;
     ComPtr<ID2D1SolidColorBrush> brush;
     ComPtr<ID2D1PathGeometry> transport_triangle;
@@ -100,11 +106,15 @@ struct Renderer::Gpu {
         body=font(14,DWRITE_FONT_WEIGHT_NORMAL);
         heading=font(26,DWRITE_FONT_WEIGHT_SEMI_BOLD);
         center=font(16,DWRITE_FONT_WEIGHT_SEMI_BOLD);
-        small=font(11,DWRITE_FONT_WEIGHT_NORMAL);
+        small=font(island_theme.fonts.caption.size_dip,DWRITE_FONT_WEIGHT_NORMAL);
+        island_title=font(island_theme.fonts.island_title.size_dip,DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        island_credits=font(island_theme.fonts.secondary.size_dip,DWRITE_FONT_WEIGHT_NORMAL);
         check(center->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER),L"Set text alignment");
         check(write->CreateEllipsisTrimmingSign(body.Get(),ellipsis.GetAddressOf()),L"Create ellipsis");
         DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER,0,0};
         check(body->SetTrimming(&trim,ellipsis.Get()),L"Trim long titles");
+        check(island_title->SetTrimming(&trim,ellipsis.Get()),L"Trim island title");
+        check(island_credits->SetTrimming(&trim,ellipsis.Get()),L"Trim island credits");
         check(draw->CreateSolidColorBrush(normal,brush.GetAddressOf()),L"Create drawing brush");
 
         check(factory2d->CreatePathGeometry(transport_triangle.GetAddressOf()),L"Create transport icon");
@@ -129,7 +139,7 @@ struct Renderer::Gpu {
         check(device->CreateVertexShader(v->GetBufferPointer(),v->GetBufferSize(),nullptr,vs.GetAddressOf()),L"Create vertex shader");
         check(device->CreatePixelShader(p->GetBufferPointer(),p->GetBufferSize(),nullptr,ps.GetAddressOf()),L"Create glass pixel shader");
         D3D11_BUFFER_DESC buffer{};
-        buffer.ByteWidth=48; buffer.Usage=D3D11_USAGE_DEFAULT; buffer.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+        buffer.ByteWidth=80; buffer.Usage=D3D11_USAGE_DEFAULT; buffer.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
         check(device->CreateBuffer(&buffer,nullptr,layout.GetAddressOf()),L"Create glass layout buffer");
         D3D11_SAMPLER_DESC sd{};
         sd.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR; sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -307,16 +317,16 @@ struct Renderer::Gpu {
                        next->width*4,&props,artwork.GetAddressOf()))) artwork.Reset();
     }
     void progress_strip(const Layout& l,const View& ui,float width) {
-        rounded(l.progress,4,{.65f,.69f,.80f,.22f});
+        rounded(l.progress,4,ink(island_theme.progress_track));
         auto fraction=ui.audio.duration_frames ?
             std::clamp(double(ui.audio.position())/double(ui.audio.duration_frames),0.,1.) : 0.;
         if (ui.seek_preview>=0) fraction=ui.seek_preview;
         const auto position=ui.seek_preview>=0 ?
             static_cast<std::uint64_t>(fraction*static_cast<double>(ui.audio.duration_frames)) : ui.audio.position();
         if (fraction>0) rounded({l.progress.x,l.progress.y,l.progress.x+
-            static_cast<float>(fraction)*(l.progress.r-l.progress.x),l.progress.b},4,accent);
-        label(clock(position,ui.audio.sample_rate),{29,l.progress.y,80,l.progress.b},small.Get(),muted);
-        label(clock(ui.audio.duration_frames,ui.audio.sample_rate),{width-80,l.progress.y,width-24,l.progress.b},small.Get(),muted);
+            static_cast<float>(fraction)*(l.progress.r-l.progress.x),l.progress.b},4,ink(island_theme.progress_fill));
+        label(clock(position,ui.audio.sample_rate),{29,l.progress.y,80,l.progress.b},small.Get(),ink(island_theme.secondary_text));
+        label(clock(ui.audio.duration_frames,ui.audio.sample_rate),{width-80,l.progress.y,width-24,l.progress.b},small.Get(),ink(island_theme.secondary_text));
     }
     void foreground(const Layout& l,const View& ui,float width,float height) {
         label(L"ListenFree",{32,26,187,69},heading.Get());
@@ -342,7 +352,7 @@ struct Renderer::Gpu {
                 draw->DrawBitmap(artwork.Get(),&dest,1.f,D2D1_INTERPOLATION_MODE_LINEAR,&crop,nullptr);
             } else label(L"♪",l.cover,center.Get());
             const auto title=ui.art&&!ui.art->title.empty()?std::wstring_view(ui.art->title):ui.detail;
-            label(title.empty()?L"尚未播放":title,{l.title.x,l.title.y,l.title.r,l.title.y+27},body.Get());
+            label(title.empty()?L"尚未播放":title,{l.title.x,l.title.y,l.title.r,l.title.y+27},island_title.Get(),ink(island_theme.primary_text));
             const wchar_t* state=L"本地播放";
             switch(ui.audio.state) {
                 case Playback::opening: state=L"正在打开文件"; break;
@@ -360,7 +370,7 @@ struct Renderer::Gpu {
                     credits+=ui.art->album;
                 }
             }
-            label(credits.empty()?state:credits,{l.title.x,l.title.y+24,l.title.r,l.title.b},body.Get(),muted);
+            label(credits.empty()?state:credits,{l.title.x,l.title.y+24,l.title.r,l.title.b},island_credits.Get(),ink(island_theme.secondary_text));
             using Id=lf::ui::IconId;
             using Variant=lf::ui::IconVariant;
             island_icon(l.fav,Id::favorite,ui.active_favorite?Variant::active:Variant::default_state,
@@ -398,9 +408,11 @@ struct Renderer::Gpu {
         check(draw->EndDraw(),L"Draw scene");
         draw->SetTarget(nullptr);
         auto scale=[&](Box b) { return Box{b.x*dpi,b.y*dpi,b.r*dpi,b.b*dpi}; };
-        struct Constants { float w,h,dpi,unused; Box side,island; };
-        static_assert(sizeof(Constants)==48);
-        Constants c{static_cast<float>(w),static_cast<float>(h),dpi,0,scale(l.side),scale(l.island)};
+        struct Constants { float w,h,dpi,text_limit; Box side,island,title,time; };
+        static_assert(sizeof(Constants)==80);
+        Constants c{static_cast<float>(w),static_cast<float>(h),dpi,island_text_limit,
+                    scale(l.side),scale(l.island),scale(l.title),
+                    scale({29,l.progress.y,dw-24,l.progress.b})};
         context->UpdateSubresource(layout.Get(),0,nullptr,&c,0,0);
         D3D11_VIEWPORT vp{0,0,c.w,c.h,0,1};
         context->RSSetViewports(1,&vp);

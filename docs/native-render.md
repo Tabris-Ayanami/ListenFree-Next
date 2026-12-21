@@ -68,5 +68,27 @@ pixels instead of 2560 × 1600 for a progress tick. This is code-derived
 geometry, not measured graphics work, power or present latency. Windows
 visual checks should compare alternating complete/strip updates, resize,
 100/125/150% DPI, and list/cover/volume state before recording GPU timings.
-The palette component is merged and CTest-registered, not yet bound to
-the live glass background.
+
+
+## Island foreground and protected text
+
+The dark theme roles now set the island title, artist/album, clocks and
+progress track colors/sizes in the native renderer. No new assets, font
+downloads, layouts, or control-order changes. Light and system high
+contrast themes remain future work.
+
+The cached glass shader limits **composited** relative luminance only
+under the island text and clock strip, fading the correction outside
+those areas. It does not guess from average album art, darken the whole
+window, or run the CPU adaptive solver on draw. Outside the protected
+areas and below the luminance cap the material is unchanged. No new
+texture or readback; work occurs when rebuilding the existing glass cache.
+An 8-bit software regression checks the opaque text and progress roles
+against their modeled backgrounds. This is not a Windows rendering,
+Liquid Glass fidelity or accessibility conformance result.
+
+Windows acceptance still needs actual screenshot comparisons during
+scroll and resize and at 100/125/150% scale, including very bright
+background, narrow window and progress-only presentation. In the
+current shell the backdrop is procedural; actual scrolling album art is
+not sampled by the shader.

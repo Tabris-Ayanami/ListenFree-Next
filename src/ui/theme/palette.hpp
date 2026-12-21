@@ -259,6 +259,15 @@ inline constexpr float kNumericalSafetyMargin = 1e-5f;
 
 } // namespace detail
 
+// Fixed color/type roles, independent of any assumed background sample.
+[[nodiscard]] inline Palette theme_tokens(ThemeMode mode) noexcept {
+    switch (mode) {
+        case ThemeMode::light: return detail::make_light_base();
+        case ThemeMode::high_contrast: return detail::make_high_contrast_base();
+        default: return detail::make_dark_base();
+    }
+}
+ 
 // IEC 61966-2-1 / WCAG 2.1 sRGB transfer functions.
 [[nodiscard]] inline float srgb_channel_to_linear(float channel) noexcept {
     if (!std::isfinite(channel)) return 0.0f;
