@@ -65,3 +65,13 @@ CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test --locked --no-default-f
 - 播放 crate：**147 通过、0 失败、2 个默认忽略的基准未运行**。其中背压用例验证两段共 80,000 帧/声道都到达软件测试设备；接缝不断音、不同采样率的尾帧、S16/F32 样本一致性用例通过。
 - 设置 crate：**32 通过、0 失败**，含缺失/部分配置不选默认音乐库，以及保留显式选择的路径和监视设置。
 - 这些检查运行了实码与软件输出端，**没有**执行 Windows UI、WASAPI 回环、硬件切换延迟或 165Hz 测量，也未验证本页完整产品试播流程。
+
+## Linux 图形与软件音频端到端试播（2026-12-22，北京时间）
+
+本次测试隔离补丁 `0001` 加**未合并**的浮岛 [PR #11](https://github.com/Tabris-Ayanami/ListenFree-Next/pull/11) 精确提交 `c90b611e50fd6ff31eab1f66b11589b99b6d8089`；不改 Meliora v0.0.9 固定上游或 `Cargo.lock`。Debian 13 x64 / Rust 1.100.1，`CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo build --offline --locked --no-default-features --bin meliora --target x86_64-unknown-linux-gnu -j 4` 完整链接通过，ELF SHA-256 `8dd323d7472c6b85379ff62d845c913093913c5d86ab7747b2e49ef46b94cc93`。最小 Debian 环境需安装齐 XKB、XCB、FreeType 的运行库和开发包，否则动态链接无效或回落静态链接。
+
+- **首启**：隔离 HOME/XDG、未预建配置；在 Xvfb 内观察到真实 GPUI 界面，日志确认 llvmpipe/Vulkan 软件渲染。SQLite 曲目表为 0，两套旧数据目录与 Music 内的三个合成哨兵内容及路径均未变。关闭后显式设置仅扫描合成 `library`，重启后 SQLite 恰好两首且不含同级参考 WAV。
+- **试播**：通过真实曲库界面点播，播放与暂停、收起后恢复播放、重新展开、LRC 按时间换行、800px 窗宽下从 ⋯ 打开 ReplayGain 二级菜单均有实际界面截图。CPAL/ALSA 连接到独立 PulseAudio 17 定时虚拟输出，录制 monitor 的 48 kHz 双声道 S16 PCM，并与夹具逐声道检查周期和相位；109 / 137 样本周期的波形相关系数分别为 1.00000 / 1.00000（五位小数）。日志显示播放实际用上预打开的第二首；没有做样本级接缝比对。直接用 ALSA null 不按实时节奏消耗数据，不可拿那轮统计掉音或切歌性能。
+- **新缺陷**：竖向音量拖动时，若第一次移动落在 33 ms 节流窗口且随后停住，滑块到约 36%、数字仍是 87%，松手才更新。复现和修订要求见 [PR 审查](https://github.com/Tabris-Ayanami/ListenFree-Next/pull/11#issuecomment-7925057615)；草稿未合并。
+
+这些结果不覆盖真实声卡、Windows/WASAPI、长曲库滚动、逐字歌词、正式视觉、165 Hz、CPU/GPU/内存/功耗。不要用软件端或调试构建推断这些指标。
