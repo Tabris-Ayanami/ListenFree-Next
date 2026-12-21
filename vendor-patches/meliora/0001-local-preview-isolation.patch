@@ -1,0 +1,259 @@
+diff --git a/crates/meliora-core/src/paths.rs b/crates/meliora-core/src/paths.rs
+index 777ba1bee4b645366bf94abc245997f7a17171b2..4da55f91610f417534ae587d7a830ae372d4599a 100644
+--- a/crates/meliora-core/src/paths.rs
++++ b/crates/meliora-core/src/paths.rs
+@@ -13,7 +13,7 @@ fn dirs_for(org: &str, app: &str) -> ProjectDirs {
+ }
+ 
+ pub fn project_dirs() -> &'static ProjectDirs {
+-    PROJECT_DIRS.get_or_init(|| dirs_for("", "meliora"))
++    PROJECT_DIRS.get_or_init(|| dirs_for("", "ListenFreeNextPreview"))
+ }
+ 
+ pub fn data_dir() -> PathBuf {
+@@ -23,7 +23,7 @@ pub fn data_dir() -> PathBuf {
+ pub fn log_dir() -> PathBuf {
+     log_dir_in(
+         project_dirs(),
+-        std::env::var_os("MELIORA_LOG_DIR").as_deref(),
++        std::env::var_os("LISTENFREE_PREVIEW_LOG_DIR").as_deref(),
+     )
+ }
+ 
+diff --git a/crates/meliora-settings/src/scan.rs b/crates/meliora-settings/src/scan.rs
+index f3aebc7e7a45b7dc08e144769632ee2abf993342..54725bbfe860028ddb2f10884012d986c384b11d 100644
+--- a/crates/meliora-settings/src/scan.rs
++++ b/crates/meliora-settings/src/scan.rs
+@@ -1,8 +1,5 @@
+-use std::fs::exists;
+-
+ use camino::Utf8PathBuf;
+ use serde::{Deserialize, Serialize};
+-use tracing::warn;
+ 
+ #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
+ #[serde(rename_all = "snake_case")]
+@@ -15,130 +12,51 @@ pub enum MissingFolderPolicy {
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+ pub struct ScanSettings {
+-    // 默认值刻意是纯函数之外的：缺 `paths` 键的 settings.json 会在这里向 OS 探测
+-    // 标准音乐文件夹（WinRT StorageLibrary + canonicalize，见
+-    // `retrieve_default_paths`）。只有该键缺失时才运行，失败时返回空表也无害。
+-    #[serde(default = "retrieve_default_paths")]
++    // An absent or incomplete config must not index a user's Music folders.
++    #[serde(default)]
+     pub paths: Vec<Utf8PathBuf>,
+     #[serde(default, deserialize_with = "crate::deserialize_lenient")]
+     pub missing_folder_policy: MissingFolderPolicy,
+     #[serde(default)]
+     pub slow_disk_mode: bool,
+-    #[serde(default = "default_watch_for_changes")]
++    #[serde(default)]
+     pub watch_for_changes: bool,
+ }
+ 
+-fn default_watch_for_changes() -> bool {
+-    true
+-}
+-
+ impl Default for ScanSettings {
+     fn default() -> Self {
+         Self {
+-            paths: retrieve_default_paths(),
++            paths: Vec::new(),
+             missing_folder_policy: MissingFolderPolicy::default(),
+             slow_disk_mode: false,
+-            watch_for_changes: true,
++            watch_for_changes: false,
+         }
+     }
+ }
+ 
+-fn retrieve_default_paths() -> Vec<Utf8PathBuf> {
+-    #[cfg(target_os = "windows")]
+-    {
+-        use windows::{
+-            Storage::{KnownLibraryId, StorageLibrary},
+-            Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+-        };
+-
+-        // WinRT 要求当前线程有套间，而本函数跑在 tokio blocking 线程上（全仓没有
+-        // 其它初始化点）：不初始化会返回 CO_E_NOTINITIALIZED，首启的默认扫描
+-        // 目录直接为空。用 MTA 而不是 STA——`join()` 阻塞等异步完成，STA 没有
+-        // 消息泵会死锁。`S_FALSE`（已是 MTA）也算成功、同样需要配对反初始化；
+-        // `RPC_E_CHANGED_MODE`（线程已是 STA）初始化失败，此时不配对。
+-        let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+-
+-        let folders = StorageLibrary::GetLibraryAsync(KnownLibraryId::Music)
+-            .and_then(|operation| operation.join())
+-            .and_then(|library| library.Folders());
+-
+-        let mut paths: Vec<Utf8PathBuf> = match folders {
+-            Ok(folders) => folders
+-                .into_iter()
+-                .filter_map(|folder| match folder.Path() {
+-                    Ok(path) if !path.is_empty() => Some(Utf8PathBuf::from(path.to_string())),
+-                    Ok(_) => {
+-                        warn!("A Music library folder has no filesystem path: skipping it.");
+-                        None
+-                    }
+-                    Err(e) => {
+-                        warn!(
+-                            "Couldn't get the path of a Music library folder ({e}): skipping it."
+-                        );
+-                        None
+-                    }
+-                })
+-                .filter_map(|path| match path.canonicalize_utf8() {
+-                    Ok(path) => Some(path),
+-                    Err(e) => {
+-                        warn!(
+-                            "Couldn't canonicalize a Music library folder path ({e}): skipping it."
+-                        );
+-                        None
+-                    }
+-                })
+-                .collect(),
+-            Err(e) => {
+-                warn!(
+-                    "Couldn't retrieve the Music library ({e}): falling back to the user audio directory."
+-                );
+-                Vec::new()
+-            }
+-        };
+-
+-        if initialized {
+-            unsafe { RoUninitialize() };
++#[cfg(test)]
++mod preview_tests {
++    use super::*;
++
++    #[test]
++    fn absent_or_partial_settings_do_not_select_music() {
++        let defaults = ScanSettings::default();
++        assert!(defaults.paths.is_empty());
++        assert!(!defaults.watch_for_changes);
++        for json in ["{}", r#"{"paths":[]}"#, r#"{"slow_disk_mode":true}"#] {
++            let scan: ScanSettings = serde_json::from_str(json).unwrap();
++            assert!(scan.paths.is_empty());
++            assert!(!scan.watch_for_changes);
+         }
+-
+-        // 首启绝不空表：WinRT 不可用（权限/服务异常）时退回用户音频目录
+-        if paths.is_empty() {
+-            paths = user_audio_dir_paths();
+-        }
+-        paths
+     }
+ 
+-    #[cfg(not(target_os = "windows"))]
+-    {
+-        user_audio_dir_paths()
++    #[test]
++    fn selected_paths_and_watching_are_preserved() {
++        let scan: ScanSettings = serde_json::from_str(
++            r#"{"paths":["C:/synthetic/library"],"watch_for_changes":true}"#,
++        )
++        .unwrap();
++        assert_eq!(scan.paths, [Utf8PathBuf::from("C:/synthetic/library")]);
++        assert!(scan.watch_for_changes);
+     }
+ }
+-
+-/// 用户音频目录探测（非 Windows 的主路径，也是 Windows 上 WinRT 不可用时的回退）。
+-fn user_audio_dir_paths() -> Vec<Utf8PathBuf> {
+-    let Some(user_directories) = directories::UserDirs::new() else {
+-        return default_paths_failure("couldn't find your home directory");
+-    };
+-
+-    let dir = user_directories
+-        .audio_dir()
+-        .map(ToOwned::to_owned)
+-        .or_else(|| {
+-            warn!("Music directory couldn't be discovered normally, using $HOME/Music.");
+-            Some(user_directories.home_dir().join("Music"))
+-        });
+-    let Some(dir) = dir.filter(|dir| exists(dir).unwrap_or(false)) else {
+-        return default_paths_failure("the Music directory doesn't exist");
+-    };
+-
+-    match Utf8PathBuf::from_path_buf(dir) {
+-        Ok(path) => vec![path],
+-        Err(_) => default_paths_failure("the Music directory path isn't valid UTF-8"),
+-    }
+-}
+-
+-fn default_paths_failure(reason: &str) -> Vec<Utf8PathBuf> {
+-    warn!(
+-        "Could not find a usable Music directory ({reason}); nothing will be scanned by default."
+-    );
+-    Vec::new()
+-}
+diff --git a/src/main.rs b/src/main.rs
+index 5c36866b5c50b1297ad528927ad7c5d722a03039..5f51db885548e99f1aff3056dbfdc1c55a913268 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -38,7 +38,7 @@ const VERSION_STRING: &str = env!("MELIORA_VERSION_STRING");
+ /// （gpui 给 quit handler 最多 200ms，外加析构函数），否则子进程会看到单实例互斥量
+ /// 仍被占用、激活那个垂死的窗口然后退出——即"重启以应用"反而把应用关掉。带此标记
+ /// 时，子进程会等待旧实例释放互斥量。
+-pub(crate) const RESTART_HANDOFF_ENV: &str = "MELIORA_RESTART_HANDOFF";
++pub(crate) const RESTART_HANDOFF_ENV: &str = "LISTENFREE_PREVIEW_RESTART_HANDOFF";
+ 
+ // 测试期统计分配次数：播放管线的分配行为测试需要它
+ #[cfg(test)]
+@@ -1076,7 +1076,7 @@ fn enforce_single_instance() -> anyhow::Result<Option<std::time::Duration>> {
+     let wait_started = std::time::Instant::now();
+     let deadline = wait_started + std::time::Duration::from_secs(5);
+     loop {
+-        let mutex = unsafe { CreateMutexW(None, false, w!("Local\\MelioraSingleInstance"))? };
++        let mutex = unsafe { CreateMutexW(None, false, w!("Local\\ListenFreeNextPreviewSingleInstance"))? };
+         if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+             // `HANDLE` 没有 Drop 实现：丢弃这个绑定会让内核句柄保持打开，于是
+             // 互斥量在整个进程生命周期内一直被持有。内核会在退出时回收它
+@@ -1110,6 +1110,10 @@ fn enforce_single_instance() -> anyhow::Result<Option<std::time::Duration>> {
+     }
+ }
+ 
++// This local-only bring-up must not acquire upstream's updater or online accounts.
++#[cfg(any(feature = "online", feature = "online_sources", feature = "kugou"))]
++compile_error!("ListenFree preview baseline must be built without upstream online features");
++
+ fn main() -> anyhow::Result<()> {
+     // 启动期快照可执行文件路径（spawn_replacement 用）：必须在任何
+     // swap_install 之前完成，见 spawn_replacement 的文档注释（第四轮 B4-1）。
+@@ -1168,19 +1172,10 @@ fn main_inner() -> anyhow::Result<()> {
+     #[cfg(not(test))]
+     tune_mimalloc_page_reset();
+ 
+-    // 把遗留在旧名 `li-ming1/meliora` 与 `mailliw/hummingbird` 下的数据/日志目录
+-    // 迁移过来，让登录态和缓存在改名后仍然存活。必须跑在 logging::init 之前，
+-    // 因为后续每次初始化都读这些路径；失败项先收集在这里，logger 起来后立刻记录。
+-    let mut migration_failures = meliora_core::paths::migrate_legacy_li_ming1_dirs();
+-    migration_failures.extend(meliora_core::paths::migrate_legacy_dirs());
+-
++    // The preview starts fresh. Never migrate upstream data or login state.
+     I18N_MANAGER.load_source(tr_load!());
+     crate::logging::init()?;
+ 
+-    for err in migration_failures {
+-        tracing::warn!(%err, "failed to migrate legacy data dir");
+-    }
+-
+     #[cfg(target_os = "windows")]
+     if let Some(error) = restart_registration_error {
+         tracing::warn!(%error, "failed to register application restart; continuing");
+diff --git a/src/tray/windows.rs b/src/tray/windows.rs
+index bbd34a0c6067f27b151f9979895c0f68ad2789ab..509b2c0957b5a43540025c9ebe3d1833dd2b8a71 100644
+--- a/src/tray/windows.rs
++++ b/src/tray/windows.rs
+@@ -164,7 +164,7 @@ fn arm_reregister() {
+     }
+ }
+ 
+-const TRAY_CLASS: windows::core::PCWSTR = w!("MelioraTrayHost");
++const TRAY_CLASS: windows::core::PCWSTR = w!("ListenFreeNextPreviewTrayHost");
+ const TRAY_ID: u32 = 1;
+ /// 托盘回调消息（`NOTIFYICONDATAW::uCallbackMessage`）与二次启动激活消息。
+ const WM_APP_CALLBACK: u32 = 0x8000 + 1;
