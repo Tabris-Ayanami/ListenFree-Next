@@ -17,7 +17,7 @@
 | `hummingbird/gpui-unofficial-shim`（vendored） | `74c47fc`（注释记载） | Meliora `vendor/gpui-unofficial-shim/Cargo.toml`，将 `gpui-ce` 包装为 `gpui-unofficial 0.231.2` |
 | `cradiy/gpui-apple-music-demo` | `2f725099259115becf93afaed816239737f0f045` | 调用方式技术参考；`Cargo.toml` / `Cargo.lock` |
 | `cradiy/gpui-fusion`（Demo 锁定） | `d6c84124af8775db003b17c6393c3e38e1097ac5` | Demo `Cargo.lock` 实际锁定的 `gpui` / `gpui_effects` / `gpui_render` / `gpui_windows` / `gpui_wgpu` |
-| `cradiy/gpui-fusion`（评估文档引用） | `343388927459765a6b91b33f4e01b792150aaf18` | 比 `d6c84124` **领先 41 commits**，含 `224edaa5e005`（破坏性统一玻璃材质 API）、`a7da7610b1f0`（复用嵌套捕获）、`b5b0e74b9738`（空闲内存回收）、`343388927459`（透明背景保留） |
+| `cradiy/gpui-fusion`（评估文档引用） | `343388927459765a6b91b33f4e01b792150aaf18` | 比 `d6c84124` **领先 41 commits**，含 `224edaa5e005`（破坏性统一玻璃材质 API）、`a7da7610b1f0`（复用嵌套捕获）、`b5b0e74b9738`（空闲内存回收）、`343388927459`（透明背景保留）；另于 `wgpu_renderer.rs:4843-4858` 改为按起止端点分别映射半分辨率 scissor |
 | `cradiy/scap`（`gpui-scap 0.0.9-gpui`） | `c94020e8542415fe676e4cfb804f4b5edcb1fe3d` | 可选 `screen-capture` 特性依赖；**窗口内玻璃折射不依赖它** |
 
 > [!WARNING]
@@ -86,6 +86,8 @@ ListenFree 浮岛严格保留 [`docs/product.md`](../product.md) 的三组左→
 
 > [!NOTE]
 > 在 `2560×1600` 下，底部高 `151 px` 的浮岛（含 `padding=22×2+2=46 px` 与 `dilation=13 px`）裁剪拷贝仅占屏高约 `9.4%`（`2560×151`）；而 D3D11 回退的 `CopyResource` 每个玻璃实例都会拷贝整张 `2560×1600`（`15.625 MiB`），若同时存在侧栏 + 浮岛 + 音量胶囊将放大 3 倍带宽压力。
+>
+> **上游已知裁剪缺陷（未做 GPU 实机验证）**：固定的 `gpui-fusion` `d6c84124`（`wgpu_renderer.rs:4770-4781`）把起点 `floor(left * 0.5)` 向下取整，却用 `ceil((right - left) * 0.5)` 计算宽高；在奇数起点 + 奇数终点组合（例如全分辨率半开区间 `[3, 13)`）下会得出 `[1, 6)`，少覆盖 1 列/行（应为 `[1, 7)`）。本仓库 `spikes/gpui-glass` 参考算法已修正为分别映射 `floor(left * 0.5)` 与 `ceil(right * 0.5)` 后相减；上游 `34338892`（`wgpu_renderer.rs:4843-4858`）也已改用分别映射起止端点（乘 `blur_scale_x/y = blur_size / viewport_size`）的写法。
 
 ---
 
@@ -138,14 +140,14 @@ ListenFree 浮岛严格保留 [`docs/product.md`](../product.md) 的三组左→
 
 运行环境：`Linux devbox 6.18.65 x86_64`、`rustc 1.100.0`、`cargo 1.100.0`（零外部依赖，`#![forbid(unsafe_code)]`，`#![deny(warnings)]`）。
 
-实际命令输出摘要（`cargo test --offline --locked`：**6 passed, 0 failed**）：
+实际命令输出摘要（`cargo test --offline --locked` 与 `cargo test --release --offline --locked`：**8 passed, 0 failed**）：
 
 | 验证项 | 实测 CPU 输出 | 证据等级 |
 |---|---|---|
 | ListenFree 浮岛顺序（10 控件 + 进度条/时间） | `2560×1600 @ 100%/125%/150%` 与 `960×640 @ 100%` 均通过（无重叠、左→右严格单调、在视口内） | CPU 逻辑已测 |
 | 连续圆角接缝曲率（`r=24`, `x=0.01r`） | L2 (`n=2`) = `0.04167`（阶跃）vs 超椭圆 (`n=4`) = `0.00001`（平滑趋零） | CPU 解析/数学已测 |
 | 外裁剪差值 | 超椭圆(`n=4`) − 圆形 L2 在 `(106,20)` 差 `-2.844 px` | CPU 数学已测 |
-| 局部采样 & 半分辨率 scissor | `2560×1600` 浮岛 `copy=(0,1449 2560×151)`、`half-scissor=(0,724 1280×76)`、`dilation=13.00 px`；离屏返回 `None` | CPU 逻辑已测 |
+| 局部采样 & 半分辨率 scissor | `2560×1600` 浮岛 `copy=(0,1449 2560×151)`、`half-scissor=(0,724 1280×76)`、`dilation=13.00 px`；奇数起止复现 `[3,13)×[3,13)` → `[1,7)×[1,7)`（`d6c84124` 旧公式给出 `[1,6)`）；4 种起止奇偶性与奇偶视口（`64`/`65`/`1281×721`）边缘全覆盖；离屏返回 `None` | CPU 逻辑已测 |
 | 前景无重影（纯白/纯黑/条纹/棋盘格） | 正确时序（先快照后画前景）：halo 误差 **`0`（0 px）**；错误时序负对照：halo 误差 **`55`（3960 px）** | CPU 软件光栅已测 |
 | 暗色文本对比度（叠加 `dark_text_background_limit`） | 玻璃内最差文本对比度 **`4.62:1`（≥ 4.5）**、图标 **`6.08:1`（≥ 3.0）** | CPU 软件光栅已测 |
 | GPU 渲染 / HLSL 编译 / 165 Hz / VRAM / 功耗 | — | **未测** |
@@ -188,9 +190,9 @@ cargo run --offline --locked
 | `gpui-unofficial-shim`（`74c47fc`） | Apache-2.0（上游标注） | 保留作者 `mailliw` 声明 |
 | `cradiy/gpui-apple-music-demo`（`2f725099`） | MIT（`Copyright (c) 2026 cradiy`） | 仅作调用参考，不复制页面/SVG/截图 |
 | `cradiy/gpui-fusion`（`d6c84124` / `34338892`） | **分包双许可**（`LICENSES.md`）：Zed 衍生包（`gpui`、`gpui_windows`、`gpui_wgpu` 等）为 **Apache-2.0**；`cradiy` 原创包（`gpui_effects`、`gpui_render`、`uic` 等）为 **MIT** | 若移植具体包，须同时保留对应 `LICENSE-APACHE` / `LICENSE` 与 `LICENSES.md` 归属 |
-| Liquid Glass Studio（见 `34338892` `crates/gpui_effects/src/surface/shaders/LICENSE-liquid-glass-studio`） | MIT（`Copyright (c) 2024 Charles Yin`） | 若采用超椭圆/LCH 折射着色器源码，须保留 Charles Yin 版权与 MIT 全文 |
+| Liquid Glass Studio（见 `34338892` `crates/gpui_effects/src/surface/shaders/LICENSE-liquid-glass-studio`） | MIT（`Copyright (c) 2024 Charles Yin`） | 若采用超椭圆/LCH 折射着色器源码，须保留 Charles Yin 版权与 MIT 全文；`spikes/gpui-glass` 移植了 `glass_superellipse_distance`，完整 MIT 原文已保留于 [`spikes/gpui-glass/README.md`](../../spikes/gpui-glass/README.md) |
 | `cradiy/scap`（`gpui-scap`，`c94020e8`） | 未纳入产品（未详审其全量传递依赖） | 仅在 `screen-capture` 特性下启用，**产品禁止启用桌面捕获做折射** |
-| `spikes/gpui-glass`（本轮新增） | 原创合成测试夹具，无第三方资产 | 独立 `[workspace]`，可整目录删除 |
+| `spikes/gpui-glass`（本轮新增） | 含实质移植片段与原创合成夹具（见 README 分类表） | 移植自 `gpui_effects` 的 `glass_distance` / `glass_superellipse_distance` 均受 MIT 约束，适用许可全文已保留于 [`spikes/gpui-glass/README.md`](../../spikes/gpui-glass/README.md)；独立 `[workspace]`，可整目录删除 |
 
 ---
 
@@ -199,6 +201,6 @@ cargo run --offline --locked
 - **已确认（源码审计 + CPU 契约核验）**：
   1. `gpui-ce` 与 `gpui-fusion` 不可直接混装（两套 `gpui` fork + `wgpu 29` vs `30`）。
   2. 如果最终坚持保留 Meliora 的 `gpui-ce` 底座（当前主方案），获得 ListenFree 所需的折射/高光/连续圆角玻璃有两条现实路径（均需 Dot 决策，本任务不改选型）：
-     - **路径 A**：在 `gpui-ce` 的 D3D11/WGPU 上最小化移植 `BackdropBlur` + `BackdropEffect` 原语（裁剪拷贝、共享背景层、超椭圆 SDF、去 `create_bind_group` 热路径），同时把 `BlurResources` 改为惰性分配 + 空闲回收，节省 `54.69 MiB` 常驻解析显存。
-     - **路径 B**：整体切换到固定 SHA 的 `gpui-fusion`（主路 WGPU/DX12），但需单独评估 `gpui-fusion` 上游维护风险、D3D11 回退的 `CopyResource`/运行时 `D3DCompile`/半径上限差异、以及将 Meliora UI/core 迁移至 `gpui-fusion` 的成本。
+     - **路径 A**：在 `gpui-ce` 的 D3D11/WGPU 上最小化移植 `BackdropBlur` + `BackdropEffect` 原语（裁剪拷贝、独立端点半分辨率 scissor、共享背景层、超椭圆 SDF、去 `create_bind_group` 热路径），同时把 `BlurResources` 改为惰性分配 + 空闲回收。在**未使用模糊且已完成空闲回收**时，可避免 `54.69 MiB`（`57,344,000 B`）纹理载荷估算的常驻占用（**仅解析估算，不是开启玻璃后的实际节省，也不是实测 GPU VRAM**）。
+     - **路径 B**：整体切换到固定 SHA 的 `gpui-fusion`（主路 WGPU/DX12），但需单独评估 `gpui-fusion` 上游维护风险、D3D11 回退的 `CopyResource`/运行时 `D3DCompile`/半径上限差异、若停留在 `d6c84124` 时的半分辨率裁剪缺陷、以及将 Meliora UI/core 迁移至 `gpui-fusion` 的成本。
 - **仍待 Windows 实机验证（未测）**：DX12 vs D3D11 在 Intel UHD + RTX 4060 Laptop、`2560×1600 @ 165 Hz` 下的真实 GPU 帧时间（目标 p95 < 3 ms）、首帧着色器编译耗时、同深度多玻璃共享采样优化收益与停绘 0 帧提交。

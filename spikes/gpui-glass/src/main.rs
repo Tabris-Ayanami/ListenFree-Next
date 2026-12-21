@@ -4,9 +4,21 @@
 //! IMPORTANT:
 //! - This is NOT a GPU/GPUI render screenshot and NOT a Windows runtime measurement.
 //! - It uses zero external dependencies and synthetic geometry/color blocks only.
-//! - The superellipse SDF math follows the standard normalized Lp rounded-box formulation
-//!   also used by `gpui-fusion` @ `343388927459765a6b91b33f4e01b792150aaf18`
-//!   (`glass_superellipse_distance`, MIT; see `docs/ui/gpui-glass-port.md`).
+//! - Provenance (full MIT license texts preserved in `spikes/gpui-glass/README.md`):
+//!   - Direct Rust ports from `cradiy/gpui-fusion` (`gpui_effects`, MIT):
+//!     - `circular_rounded_rect_sdf` <- `glass_distance`
+//!       (`d6c84124af8775db003b17c6393c3e38e1097ac5` / `343388927459765a6b91b33f4e01b792150aaf18`)
+//!     - `superellipse_rounded_rect_sdf` <- `glass_superellipse_distance`
+//!       (`343388927459765a6b91b33f4e01b792150aaf18`; portions copyright (c) 2024 Charles Yin,
+//!       MIT `LICENSE-liquid-glass-studio`, plus `Copyright (c) 2026 cradiy`, MIT `LICENSE-MIT`)
+//!   - Direct Rust port from this repository's frozen baseline:
+//!     - `dark_text_background_limit` <- `src/ui/theme/glass_text.hpp`
+//!   - Algorithm/data references only (not ported verbatim):
+//!     - `plan_local_capture` references `dilation_px`/`padding` from `gpui-fusion` `d6c84124`
+//!       (`paint_glass_shader` and `wgpu_renderer.rs`, Apache-2.0); half-res scissor uses a
+//!       corrected independent endpoint mapping (`floor(start/2)`..`ceil(end/2)`).
+//!     - `separable_half_res_blur` references bilinear-paired Gaussian taps from `backdrop_blur.wgsl`.
+//!     - All other layout, synthetic backdrop, compositor, and test harness code is original.
 
 #![forbid(unsafe_code)]
 #![deny(warnings)]
@@ -303,8 +315,11 @@ impl IslandLayout {
 // 3. Rounded-rect SDFs: circular L2 vs continuous superellipse corner
 // ---------------------------------------------------------------------------
 
-/// Circular L2 rounded-rect SDF matching `gpui-fusion` `d6c84124` (`glass_distance`)
-/// and `backdrop.wgsl` (`backdrop_rounded_rect_distance`).
+/// Direct Rust port of `glass_distance` from `cradiy/gpui-fusion`
+/// (`crates/gpui_effects/src/surface/shaders/liquid_glass_shape.wgsl`, lines 1-11)
+/// @ `d6c84124af8775db003b17c6393c3e38e1097ac5` / `343388927459765a6b91b33f4e01b792150aaf18`
+/// (MIT, `Copyright (c) 2026 cradiy`; full license text in `spikes/gpui-glass/README.md`).
+/// Equivalent circular L2 SDF is also used in `backdrop.wgsl` (`backdrop_rounded_rect_distance`).
 fn circular_rounded_rect_sdf(px: f32, py: f32, w: f32, h: f32, radii: [f32; 4]) -> f32 {
     let mut r = if py < 0.0 { radii[0] } else { radii[3] };
     if px >= 0.0 {
@@ -320,8 +335,15 @@ fn circular_rounded_rect_sdf(px: f32, py: f32, w: f32, h: f32, radii: [f32; 4]) 
     (ox * ox + oy * oy).sqrt() + cx.max(cy).min(0.0) - r
 }
 
-/// Normalized Lp superellipse corner SDF matching the mathematical formulation in
-/// `gpui-fusion` @ `34338892` (`glass_superellipse_distance`, MIT).
+/// Direct Rust port of `glass_superellipse_distance` from `cradiy/gpui-fusion`
+/// @ `343388927459765a6b91b33f4e01b792150aaf18`
+/// (`crates/gpui_effects/src/surface/shaders/liquid_glass_shape.wgsl`, lines 43-57).
+///
+/// Upstream attribution:
+/// - Portions copyright (c) 2024 Charles Yin (MIT, `LICENSE-liquid-glass-studio`)
+/// - `gpui_effects` package copyright (c) 2026 cradiy (MIT, `LICENSE-MIT`)
+/// - Full license texts are preserved in `spikes/gpui-glass/README.md`.
+///
 /// Clamps exponent `n` to `[2.0, 7.0]` and normalizes by `max(corner.x, corner.y)`
 /// to prevent float overflow at large window sizes (e.g., 2560x1600).
 fn superellipse_rounded_rect_sdf(
@@ -375,9 +397,14 @@ struct LocalCapturePlan {
     dilation_px: f32,
 }
 
-/// Mirrors `gpui-fusion` `d6c84124`:
+/// Algorithm reference for `dilation_px` and `padding` from `gpui-fusion` `d6c84124`:
 /// - `paint_glass_shader` dilation: `bulge.abs() + ripple.abs() + edge_sample_distance * 1.5 + 1.0 / scale`
 /// - `wgpu_renderer.rs::draw_backdrop_blurs` padding: `blur_radius.abs() * 2.0 + 2.0`
+///
+/// Half-res scissor correction: maps `floor(left * 0.5)` and `ceil(right * 0.5)` independently
+/// before subtracting so odd-start/odd-end intervals (e.g. `[3, 13)` -> `[1, 7)`) do not drop
+/// the trailing half-res column or row. Upstream `d6c84124` (`wgpu_renderer.rs:4770-4781`) used
+/// `ceil((right - left) * 0.5)`, which yields `[1, 6)`.
 fn plan_local_capture(
     bounds: Rect,
     viewport_w: u32,
@@ -424,12 +451,10 @@ fn plan_local_capture(
     let blur_h = viewport_h.div_ceil(2);
     let scissor_x = ((left * 0.5).floor() as u32).min(blur_w.saturating_sub(1));
     let scissor_y = ((top * 0.5).floor() as u32).min(blur_h.saturating_sub(1));
-    let scissor_w = (((right - left) * 0.5).ceil() as u32)
-        .min(blur_w - scissor_x)
-        .max(1);
-    let scissor_h = (((bottom - top) * 0.5).ceil() as u32)
-        .min(blur_h - scissor_y)
-        .max(1);
+    let scissor_right = ((right * 0.5).ceil() as u32).min(blur_w);
+    let scissor_bottom = ((bottom * 0.5).ceil() as u32).min(blur_h);
+    let scissor_w = scissor_right.saturating_sub(scissor_x).max(1);
+    let scissor_h = scissor_bottom.saturating_sub(scissor_y).max(1);
 
     Some(LocalCapturePlan {
         copy_rect,
@@ -476,7 +501,8 @@ fn contrast_ratio(l1: f32, l2: f32) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
-/// Exact formula from `src/ui/theme/glass_text.hpp` (`dark_text_background_limit`).
+/// Direct Rust port of `dark_text_background_limit` from this repository's frozen baseline
+/// (`src/ui/theme/glass_text.hpp`).
 fn dark_text_background_limit(primary_text: [u8; 3], secondary_text: [u8; 3]) -> f32 {
     const MIN_TEXT_CONTRAST: f32 = 4.5;
     let max_bg = |fg: [u8; 3]| (relative_luminance_u8(fg) + 0.05) / MIN_TEXT_CONTRAST - 0.05;
@@ -579,7 +605,8 @@ fn build_synthetic_backdrop(w: usize, h: usize) -> Framebuffer {
     fb
 }
 
-/// Half-res separable Gaussian blur using bilinear-paired taps (mirrors `backdrop_blur.wgsl`).
+/// Algorithm reference only (rewritten in scalar CPU Rust): half-res separable Gaussian blur
+/// using bilinear-paired taps inspired by `backdrop_blur.wgsl`.
 fn separable_half_res_blur(src: &Framebuffer, radius_px: f32) -> Vec<[f32; 3]> {
     let bw = src.w.div_ceil(2);
     let bh = src.h.div_ceil(2);
@@ -1018,6 +1045,21 @@ fn main() {
         plan.blur_scissor.h,
         plan.dilation_px
     );
+    let odd_plan = plan_local_capture(Rect::new(6.0, 6.0, 4.0, 4.0), 64, 64, 1.0, 0.0, 0.0, 0.0, 0.0)
+        .expect("odd-endpoint capture plan must exist");
+    assert_eq!(odd_plan.copy_rect, PixelRect { x: 3, y: 3, w: 10, h: 10 });
+    assert_eq!(odd_plan.blur_scissor, PixelRect { x: 1, y: 1, w: 6, h: 6 });
+    println!(
+        "[PASS] Half-res scissor odd endpoints: full=[{},{})x[{},{}), half=[{},{})x[{},{}) (d6c84124 formula would give [1,6))",
+        odd_plan.copy_rect.x,
+        odd_plan.copy_rect.right(),
+        odd_plan.copy_rect.y,
+        odd_plan.copy_rect.bottom(),
+        odd_plan.blur_scissor.x,
+        odd_plan.blur_scissor.right(),
+        odd_plan.blur_scissor.y,
+        odd_plan.blur_scissor.bottom()
+    );
 
     // 4. Foreground no-ghosting & worst-case contrast proof.
     let ghost = run_ghosting_and_contrast_check();
@@ -1137,6 +1179,95 @@ mod tests {
             0.0
         )
         .is_none());
+    }
+
+    #[test]
+    fn local_capture_covers_odd_endpoints_and_all_parities() {
+        // Exact repro from PR #9 review: full-res [3, 13) x [3, 13) must map to half-res [1, 7) x [1, 7),
+        // not [1, 6) x [1, 6).
+        let repro = plan_local_capture(Rect::new(6.0, 6.0, 4.0, 4.0), 64, 64, 1.0, 0.0, 0.0, 0.0, 0.0)
+            .expect("repro capture plan must exist");
+        assert_eq!(repro.copy_rect, PixelRect { x: 3, y: 3, w: 10, h: 10 });
+        assert_eq!(repro.blur_scissor, PixelRect { x: 1, y: 1, w: 6, h: 6 });
+
+        // Exhaustively verify all four (start % 2, end % 2) parities across interior and edges.
+        let mut seen_parities = [false; 4];
+        for vp in [64u32, 65u32] {
+            let blur_dim = vp.div_ceil(2);
+            for start in -5i32..=(vp as i32 + 2) {
+                for size in [1.0f32, 2.0, 3.0, 4.0, 5.0] {
+                    let plan = match plan_local_capture(
+                        Rect::new(start as f32, start as f32, size, size),
+                        vp,
+                        vp,
+                        1.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ) {
+                        Some(p) => p,
+                        None => continue,
+                    };
+                    let parity = ((plan.copy_rect.x % 2) * 2 + (plan.copy_rect.right() % 2)) as usize;
+                    seen_parities[parity] = true;
+
+                    assert!(plan.copy_rect.right() <= vp && plan.copy_rect.bottom() <= vp);
+                    assert!(
+                        plan.blur_scissor.right() <= blur_dim
+                            && plan.blur_scissor.bottom() <= blur_dim
+                    );
+                    assert_eq!(plan.blur_scissor.x, plan.copy_rect.x / 2);
+                    assert_eq!(plan.blur_scissor.y, plan.copy_rect.y / 2);
+                    assert_eq!(plan.blur_scissor.right(), plan.copy_rect.right().div_ceil(2));
+                    assert_eq!(plan.blur_scissor.bottom(), plan.copy_rect.bottom().div_ceil(2));
+
+                    // Every covered full-res pixel must map inside the half-res scissor.
+                    for p in plan.copy_rect.x..plan.copy_rect.right() {
+                        let hp = p / 2;
+                        assert!(hp >= plan.blur_scissor.x && hp < plan.blur_scissor.right());
+                    }
+                    for p in plan.copy_rect.y..plan.copy_rect.bottom() {
+                        let hp = p / 2;
+                        assert!(hp >= plan.blur_scissor.y && hp < plan.blur_scissor.bottom());
+                    }
+                }
+            }
+        }
+        assert!(seen_parities.into_iter().all(|seen| seen));
+    }
+
+    #[test]
+    fn local_capture_handles_odd_viewport_edges() {
+        // On a 65x65 viewport (half-res 33x33), a single-pixel edge strip at [64, 65) maps to [32, 33).
+        let right_bottom_1px =
+            plan_local_capture(Rect::new(67.0, 67.0, 1.0, 1.0), 65, 65, 1.0, 0.0, 0.0, 0.0, 0.0)
+                .expect("1px right-bottom edge must be captured");
+        assert_eq!(right_bottom_1px.copy_rect, PixelRect { x: 64, y: 64, w: 1, h: 1 });
+        assert_eq!(right_bottom_1px.blur_scissor, PixelRect { x: 32, y: 32, w: 1, h: 1 });
+
+        // Odd-start/odd-end edge strip [63, 65) maps to [31, 33) (old formula drops col/row 32).
+        let odd_edge =
+            plan_local_capture(Rect::new(66.0, 66.0, 1.0, 1.0), 65, 65, 1.0, 0.0, 0.0, 0.0, 0.0)
+                .expect("2px odd-start edge must be captured");
+        assert_eq!(odd_edge.copy_rect, PixelRect { x: 63, y: 63, w: 2, h: 2 });
+        assert_eq!(odd_edge.blur_scissor, PixelRect { x: 31, y: 31, w: 2, h: 2 });
+
+        // Single-pixel top-left edge strip [0, 1) maps to [0, 1).
+        let top_left_1px =
+            plan_local_capture(Rect::new(-3.0, -3.0, 1.0, 1.0), 65, 65, 1.0, 0.0, 0.0, 0.0, 0.0)
+                .expect("1px top-left edge must be captured");
+        assert_eq!(top_left_1px.copy_rect, PixelRect { x: 0, y: 0, w: 1, h: 1 });
+        assert_eq!(top_left_1px.blur_scissor, PixelRect { x: 0, y: 0, w: 1, h: 1 });
+
+        // Odd-size 1281x721 bottom-right island stays within 641x361 half-res target.
+        let large_odd =
+            plan_local_capture(Rect::new(1240.0, 680.0, 50.0, 50.0), 1281, 721, 1.0, 22.0, 8.0, 0.0, 0.0)
+                .expect("island touching odd viewport edge must be captured");
+        assert_eq!(large_odd.copy_rect.right(), 1281);
+        assert_eq!(large_odd.copy_rect.bottom(), 721);
+        assert_eq!(large_odd.blur_scissor.right(), 641);
+        assert_eq!(large_odd.blur_scissor.bottom(), 361);
     }
 
     #[test]

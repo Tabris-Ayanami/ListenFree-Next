@@ -21,7 +21,7 @@
 - **已测（Linux CPU 软件参考核验）**：
   - ListenFree 浮岛 10 个控件与进度条在 `2560×1600 @ 100%/125%/150%` 及窄窗 `960×640` 下的左→右顺序、非重叠与视口边界。
   - 连续圆角（归一化 Lp 超椭圆 `n=4.0`，`[2.0, 7.0]` 钳制）对比圆形 L2 圆角在直边-圆角接缝处的曲率平滑性，以及 `backdrop.wgsl` 圆形外裁剪差值（`> 1 px`）。
-  - 局部采样矩形与半分辨率模糊 scissor 边界（对照 `gpui-fusion` `d6c84124` 的 `paint_glass_shader` 外扩与 `wgpu_renderer.rs::draw_backdrop_blurs` padding 公式）。
+  - 局部采样矩形与半分辨率模糊 scissor 边界（`dilation_px`/`padding` 参考 `gpui-fusion` `d6c84124` 的 `paint_glass_shader` 与 `wgpu_renderer.rs::draw_backdrop_blurs`；半分辨率裁剪已修正为分别映射 `floor(left/2)` 与 `ceil(right/2)` 后相减，修复 `d6c84124` 旧公式在奇数起止组合漏 1 列/行的缺陷，并覆盖奇数起点/终点及奇偶视口边缘）。
   - 前景无重影与暗色文本对比度：在纯白/纯黑/彩色条纹/高频棋盘格合成背景上，验证“先快照背景 → 半分辨率可分离高斯模糊与折射 → 再画全分辨率前景”产生 **0 px** 前景溢出重影，且负对照（错误绘制顺序）会被检测到；叠加 `dark_text_background_limit` 钳制后文本/图标满足 `≥ 4.5:1` / `≥ 3.0:1`。
   - `2560×1600 BGRA8` 纹理字节数解析计算（明确标记为解析估算，非 GPU 显存实测）。
 - **未测**：
@@ -43,5 +43,83 @@ cargo run --offline --locked
 
 ## 许可与归属
 
-- 本原型代码均为原创合成几何与测试夹具，无任何第三方素材、Apple 资产、歌词、字体或私人音频。
-- 超椭圆圆角距离公式为标准归一化 Lp 圆角盒数学形式，与 `gpui-fusion` @ `343388927459765a6b91b33f4e01b792150aaf18` 中的 `glass_superellipse_distance`（衍生自 Liquid Glass Studio，`Copyright (c) 2024 Charles Yin`，MIT 许可）一致；`dark_text_background_limit` 公式来自本仓库 `src/ui/theme/glass_text.hpp`。完整许可证清单见 [`docs/ui/gpui-glass-port.md`](../../docs/ui/gpui-glass-port.md)。
+本原型无任何第三方图片、Apple 资产、歌词、字体或私人音频。以下按**实质移植**、**仅参考的算法/数据**与**原创合成夹具**分开标注：
+
+### 1. 实质移植片段（Direct Ports）
+
+| 符号（`src/main.rs`） | 上游来源与精确 SHA | 许可与版权归属 |
+|---|---|---|
+| `superellipse_rounded_rect_sdf` | 逐项对应移植自 `cradiy/gpui-fusion` @ `343388927459765a6b91b33f4e01b792150aaf18`：`crates/gpui_effects/src/surface/shaders/liquid_glass_shape.wgsl`（`glass_superellipse_distance`，第 43–57 行） | Liquid Glass Studio **MIT**（`Portions copyright (c) 2024 Charles Yin`，`LICENSE-liquid-glass-studio`）+ `gpui_effects` **MIT**（`Copyright (c) 2026 cradiy`，`LICENSE-MIT`） |
+| `circular_rounded_rect_sdf` | 逐项对应移植自 `cradiy/gpui-fusion` @ `d6c84124af8775db003b17c6393c3e38e1097ac5` / `343388927459765a6b91b33f4e01b792150aaf18`：`crates/gpui_effects/src/surface/shaders/liquid_glass_shape.wgsl`（`glass_distance`，第 1–11 行） | `gpui_effects` **MIT**（`Copyright (c) 2026 cradiy`，`LICENSE-MIT`） |
+| `dark_text_background_limit` | 移植自本仓库冻结基线 `src/ui/theme/glass_text.hpp` | 本仓库内部代码 |
+
+### 2. 仅参考的算法与数据（未逐项移植源码）
+
+- `plan_local_capture`：`dilation_px` 与 `padding = blur_radius.abs() * 2.0 + 2.0` 公式参考 `cradiy/gpui-fusion` @ `d6c84124` 的 `paint_glass_shader` 与 `crates/gpui_wgpu/src/wgpu_renderer.rs`（`draw_backdrop_blurs`，Apache-2.0）。半分辨率裁剪已由本原型改为独立映射起止端点（`floor(left/2)` 与 `ceil(right/2)` 相减）；该端点映射方向亦见 `34338892` 的 `wgpu_renderer.rs:4843-4858`（使用 `blur_scale_x/y`）。
+- `separable_half_res_blur`：仅参考 `backdrop_blur.wgsl` 的双线性配对可分离高斯采样思路，以纯 CPU 标量代码独立重写。
+- `analytical_backdrop_vram_bgra8`：基于源码审计得到的纹理尺寸与数量公式作解析估算，非 GPU 实测。
+- 浮岛布局顺序与示例配色：依据本仓库 `docs/product.md` 与 `src/ui/theme/palette.hpp`；`srgb_to_linear` / `linear_to_srgb` / `relative_luminance_u8` / `contrast_ratio` 为 IEC 61966-2-1 与 WCAG 2.x 标准数学定义。
+
+### 3. 原创合成测试夹具
+
+- `IslandLayout`、`corner_curvature_at_fraction`、`Framebuffer`、`build_synthetic_backdrop`、`paint_synthetic_foreground`、`composite_glass_island`（不含上述已归属 SDF 函数）、`run_ghosting_and_contrast_check`、`main` 与 `tests`。
+
+### 适用上游许可全文
+
+#### Liquid Glass Studio — `LICENSE-liquid-glass-studio`
+
+取自 `cradiy/gpui-fusion` @ `343388927459765a6b91b33f4e01b792150aaf18`（`crates/gpui_effects/src/surface/shaders/LICENSE-liquid-glass-studio`）：
+
+```text
+MIT License
+
+Copyright (c) 2024 Charles Yin
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+#### `cradiy/gpui-fusion`（`gpui_effects`）— `LICENSE-MIT`
+
+取自 `cradiy/gpui-fusion` @ `343388927459765a6b91b33f4e01b792150aaf18`（`LICENSE-MIT`）：
+
+```text
+MIT License
+
+Copyright (c) 2026 cradiy
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+完整项目级许可证清单见 [`docs/ui/gpui-glass-port.md`](../../docs/ui/gpui-glass-port.md)。
