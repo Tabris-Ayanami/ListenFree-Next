@@ -1,0 +1,15 @@
+[package]
+name = "gpui-glass-spike"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0 OR MIT"
+description = "Isolated offline verification harness for ListenFree floating-island glass contracts (Issue #8)"
+
+# Keep strictly decoupled from any parent workspace so this spike is trivially deletable.
+[workspace]
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
