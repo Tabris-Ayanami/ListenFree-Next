@@ -36,3 +36,11 @@ cargo build --locked --release --no-default-features --target x86_64-pc-windows-
 - **Windows GNU x64 复测通过（仅类型检查）**：在隔离的 Cargo 缓存中，保留已存在的 `FIXP_SGL` 重载，仅去掉 `common_fix.h` 中 `!defined(_MSC_VER) && defined(__x86_64__)` 条件下重复的两条 `SHORT` 重载；未替换算法、编解码器或架构宏。原头文件 SHA-256 为 `e75f74edd8f03aee2a35986faa8c4ad7c0f18ac667559632c452a8586b3be8e6`。用同一命令追加 `--offline` 复测通过，测试后恢复原头文件并逐字节核对。该兼容性验证未写进产品补丁、未分发改过的第三方代码，也没有链接、执行或试听 Windows 应用。
 
 后续先保留解码能力并验证完整链接；Windows MSVC 是上游支持的发行构建路线，仍须构建和运行本隔离版，随后执行首启哨兵、曲库、歌词与 WASAPI 试播。
+
+## Windows GNU 可执行文件交叉链接（2026-12-21）
+
+在 Debian 13 云端从干净 checkout 复用 `0001`，沿用上节固定 Meliora/GPUI 提交与锁文件、同一临时 AAC 重载修正；未应用浮岛 PR #11。MinGW-w64 GCC 14.2 POSIX + Rust 1.100.1，使用 `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo build --offline --locked --no-default-features --bin meliora --target x86_64-pc-windows-gnu -j 1`。此前 `-j 4` 在编译 `windows 0.61.3` 时遇到 SIGKILL；已用单任务完整链接成功。离线前需按原锁准备 Windows 目标和 Linux 宿主两侧的依赖。构建后恢复临时修改的 AAC 头文件并用 `cmp` 核对。
+
+- 输出为 **x86-64 PE32+ Windows 控制台子系统**（dev，非优化版本），`232430281` 字节，SHA-256 `a213197a59775f16a07c7a3c2dad6ce869691b6228d1f09f038d00d00c94facb`。
+- `objdump -p` 核对了包括 D3D11、DirectComposition、DirectWrite 和 MMDevice 在内的导入表；仅为静态检查，不证明能启动或真实输出音频。无实机帧率、内存或功耗数据，文件大小不代表运行占用。
+- 该文件是云端验证产物，未上传或发布。AAC NOTICE 还需核对源码提供、修改声明、独立专利条款和分发范围。下一道门槛：Windows 干净环境首启、仅索引合成曲库、连续播放与 WASAPI 实听，并验证正式 MSVC 路线；本轮没有可供分发的安装包。
