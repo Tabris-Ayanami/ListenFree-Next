@@ -7,11 +7,11 @@
 - 开发分支：`dot/rust-gpui`（基线提交 `255cf2f`）
 - 上游基线：Meliora `d536f5d405ef69b8b800bfb32e76700fbb10d9e4`（v0.0.9）+ 隔离补丁 `0001-local-preview-isolation.patch`（Git blob `b52b83fa6a95b5529ae182284c91cb75b2a83b09`，未改动）
 - 补丁文件：`vendor-patches/meliora/0002-listenfree-playback-island.patch`
-  - Git blob：`c8bbd51aea752936baa4260099170d5a7de2cdf5`
-  - SHA-256：`238e540b16711918e342b29c38819dbd0dfc96b73d95c28b677539d6ccf4a889`
+  - Git blob：`0f95e3de6b7ade35b8d8b4cbe3f0e63df59f604e`
+  - SHA-256：`d79b3015facf37c36a337111332607b8266bd0be849cba253f560722c38b5db3`
 - 补丁修改范围（严格限 Issue #10 白名单 3 条路径）：
   - `src/ui/app.rs`（62 行变更）
-  - `src/ui/controls.rs`（2242 行变更，含 `rustfmt` 重排、响应式断点函数与单元测试、竖向音量胶囊、模式循环与右键菜单、折叠胶囊及 `ExtrasControls`）
+  - `src/ui/controls.rs`（2245 行变更，含 `rustfmt` 重排、响应式断点函数与单元测试、竖向音量胶囊、模式循环与右键菜单、折叠胶囊及 `ExtrasControls`）
   - `src/ui/controls/info_section.rs`（664 行变更，新增 `album_name` 后台查询与展示、拆分封面与文本槽位、暴露 `favorite_state`/`toggle_current_like`、修正封面悬停预览锚点）
 - 未修改：`Cargo.toml`、`Cargo.lock`、`0001` 补丁、控制器、音频、渲染底层、CI 工作流、`crates/`、`assets/`、`translations/`。
 - 复用既有公开接口：`Controls::new(cx, show_queue, show_lyrics)`、`InfoSection::new(cx)`、`PlaybackSection::new(cx)`、`SecondaryControls::new(cx, show_queue, show_lyrics)`、`observe_notify`、`playback_toggle_button`（供 `replaygain.rs` 使用）、`VolumeTooltip` / `build_volume_tooltip` 及 `RenderedView` 渲染计数打点均保留原签名。
@@ -83,9 +83,12 @@ cargo test --locked --no-default-features --bin meliora controls::tests --target
   1. `bash scripts/prepare-meliora-preview.sh` 在全新隔离目录重放 `0002`：`git apply --check`、`git apply`、`git diff --check`、`git apply --reverse --check` 全部退出码 `0`；3 个改动文件与工作副本逐字节一致（`cmp` 通过）；`diff --name-only` 确认仅含 `0001` 原有 4 个文件 + 白名单 3 个文件。
   2. `RUSTUP_TOOLCHAIN=stable-x86_64-unknown-linux-gnu rustfmt --edition 2024 --check src/ui/app.rs src/ui/controls.rs src/ui/controls/info_section.rs` 退出码 `0`（AST 语法与格式校验通过）。
   3. 从 `src/ui/controls.rs` 原样提取纯逻辑函数与 `#[cfg(test)] mod tests`，以 `RUSTUP_TOOLCHAIN=stable-x86_64-unknown-linux-gnu rustc --edition=2024 --test -D warnings` 编译运行：**6/6 通过**（`responsive_breakpoints_classify_expected_tiers`、`layout_never_overlaps_across_viewport_widths`、`layout_sanitizes_invalid_viewport_width`、`playback_mode_cycle_covers_all_states_and_respects_always_repeat`、`vertical_volume_clamps_and_rejects_degenerate_bounds`、`wheel_volume_delta_matches_existing_scale`）。
-  4. 对照已拉取的 `gpui-ce`（`ae7c411`）及 Meliora 各 crate 源码静态复核交叉 API 签名（期间实际捕获并修复了 `volume-control` 缺少 `.id()` 导致 `on_hover` 不可用，以及 `DBString` 未实现 `Display` 需改用 `.title.0.clone()` 两个潜在编译错误）。
+  4. 对照已拉取的 `gpui-ce`（`ae7c411`）及 Meliora 各 crate 源码静态复核交叉 API 签名（首轮捕获并修复了 `volume-control` 缺少 `.id()` 与 `DBString` 需用 `.title.0.clone()` 两个问题）。
+  5. **PR #11 首轮审查修订**：
+     - 根据 Dot 审查反馈，将 `VerticalVolumeSlider::paint` 中 `MouseMoveEvent` 监听闭包参数 `_window` 改为 `window`，避免把外层 `paint` 的 `&mut Window` 借用捕获进 `'static` 监听器；
+     - 独立最小化复现（`rustc --edition=2024 -D warnings`）进一步发现 `VerticalVolumeSlider` 构造处 3 个 `Rc::new(RefCell::new(...))` 闭包在未显式标注参数类型时触发 `implementation of FnMut is not general enough`（HRTB 生命周期推断失败），已补齐显式类型标注（`|v: f32, _: &mut Window, cx: &mut App|`、`|_: &mut Window, cx: &mut App|`、`move |dragging: bool, cx: &mut App|`）并复测通过（`-D warnings` 零警告）。
 - **未完成 / 阻塞（不得视为已通过）**：
-  - `RUSTUP_TOOLCHAIN=stable-x86_64-unknown-linux-gnu cargo check --locked --no-default-features --bin meliora --target x86_64-unknown-linux-gnu`：**受本云端 VM 网络策略阻塞**——`github.com` 依赖 `gpui-ce` 已拉取，但 `index.crates.io` 无法解析（`[6] Could not resolve host: index.crates.io`），本地 Cargo registry 缓存为空，已主动终止后台命令。需由 Dot 在具备 `crates.io` / 离线缓存的环境复跑完整类型检查与单元测试。
+  - `RUSTUP_TOOLCHAIN=stable-x86_64-unknown-linux-gnu cargo check --locked --no-default-features --bin meliora --target x86_64-unknown-linux-gnu`：**受本云端 VM 网络策略阻塞**——`index.crates.io` 无法解析（`curl: (6) Could not resolve host: index.crates.io`），本地 Cargo registry 缓存为空，未完成完整应用编译校验。需由 Dot 在具备 `crates.io` / 离线缓存的环境复跑完整类型检查、单元测试与 Windows x64 构建验证。
 - **未测**：
   - Windows x64 MSVC 编译链接、启动、音频试播、音量胶囊真实悬停/跨界拖动、长 CJK 标题渲染与字体回退、合成截图、100%/125%/150% DPI、165Hz 帧时间、内存与功耗。
   - **已知视觉/功能差异（留待后续任务）**：未接入液态玻璃 shader / 边缘高光；收起/展开暂无补间动画与旋转唱片动画；单击封面尚不触发 NowPlaying 连续转场（保留 Meliora 原双击进入沉浸视图）；无“无尽模式”后端与直播波形；`ReplayGainButton` 在 `Compact` 窄窗下的 `⋯` 弹层内嵌二级 popover 需实机确认定位与点击穿透表现。

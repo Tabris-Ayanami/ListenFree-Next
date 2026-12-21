@@ -85,7 +85,7 @@ index 4c86165..f8555d2 100644
                      )
                      .child(self.header.clone())
 diff --git a/src/ui/controls.rs b/src/ui/controls.rs
-index 4f5413c..376e638 100644
+index 4f5413c..b9495d1 100644
 --- a/src/ui/controls.rs
 +++ b/src/ui/controls.rs
 @@ -3,16 +3,22 @@ mod replaygain;
@@ -1172,7 +1172,7 @@ index 4f5413c..376e638 100644
          let (position_text, duration_text, remaining_text) = self.time_labels.resolve(
              position_secs,
              duration_secs,
-@@ -516,295 +864,1042 @@ impl Render for Scrubber {
+@@ -516,295 +864,1047 @@ impl Render for Scrubber {
              },
          );
  
@@ -1386,7 +1386,6 @@ index 4f5413c..376e638 100644
 +    }
  
 -impl SecondaryControls {
--    pub fn new(cx: &mut App, show_queue: Entity<bool>, show_lyrics: Entity<bool>) -> Entity<Self> {
 +    fn request_layout(
 +        &mut self,
 +        _: Option<&GlobalElementId>,
@@ -1546,7 +1545,7 @@ index 4f5413c..376e638 100644
 +        let on_drag_move = self.on_drag_state.clone();
 +        let drag_move = drag_entity.clone();
 +
-+        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
++        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
 +            if phase != DispatchPhase::Bubble {
 +                return;
 +            }
@@ -1622,7 +1621,7 @@ index 4f5413c..376e638 100644
 +}
 +
 +impl SecondaryControls {
-+    pub fn new(cx: &mut App, show_queue: Entity<bool>, show_lyrics: Entity<bool>) -> Entity<Self> {
+     pub fn new(cx: &mut App, show_queue: Entity<bool>, show_lyrics: Entity<bool>) -> Entity<Self> {
 +        let info_section = InfoSection::new(cx);
 +        let collapsed = cx.new(|_| false);
 +        Self::new_with_controls(cx, show_queue, show_lyrics, info_section, collapsed)
@@ -2119,14 +2118,19 @@ index 4f5413c..376e638 100644
 +                                        id: "volume-vertical-slider".into(),
 +                                        style: StyleRefinement::default(),
 +                                        value: volume as f32,
-+                                        on_change: Rc::new(RefCell::new(|v: f32, _, cx| {
-+                                            cx.global::<PlaybackInterface>().set_volume(v as f64);
-+                                        })),
-+                                        on_double_click: Rc::new(RefCell::new(|_, cx| {
-+                                            cx.global::<PlaybackInterface>().set_volume(1.0);
-+                                        })),
++                                        on_change: Rc::new(RefCell::new(
++                                            |v: f32, _: &mut Window, cx: &mut App| {
++                                                cx.global::<PlaybackInterface>()
++                                                    .set_volume(v as f64);
++                                            },
++                                        )),
++                                        on_double_click: Rc::new(RefCell::new(
++                                            |_: &mut Window, cx: &mut App| {
++                                                cx.global::<PlaybackInterface>().set_volume(1.0);
++                                            },
++                                        )),
 +                                        on_drag_state: Rc::new(RefCell::new(
-+                                            move |dragging, cx| {
++                                            move |dragging: bool, cx: &mut App| {
 +                                                let _ = weak_for_drag.update(cx, |this, cx| {
 +                                                    this.volume_dragging = dragging;
 +                                                    if dragging {
@@ -2430,7 +2434,7 @@ index 4f5413c..376e638 100644
      }
  }
  
-@@ -837,3 +1932,118 @@ pub fn build_volume_tooltip(
+@@ -837,3 +1937,118 @@ pub fn build_volume_tooltip(
  ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
      move |_window, cx| cx.new(|cx| VolumeTooltip::new(volume.clone(), cx)).into()
  }
