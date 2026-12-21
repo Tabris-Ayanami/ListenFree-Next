@@ -1,8 +1,27 @@
 diff --git a/src/ui/app.rs b/src/ui/app.rs
-index 4c86165..f8555d2 100644
+index 4c86165..cc103a4 100644
 --- a/src/ui/app.rs
 +++ b/src/ui/app.rs
-@@ -140,7 +140,16 @@ impl Render for MainWindow {
+@@ -119,6 +119,18 @@ impl Render for MainWindow {
+             .image_cache(self.image_cache.clone())
+             .key_context("app")
+             .size_full()
++            .capture_action({
++                let controls = self.controls.clone();
++                move |_: &super::library::EscapeBack, window, cx| {
++                    let window_id = window.window_handle().window_id();
++                    let dismissed = controls.update(cx, |controls, cx| {
++                        controls.dismiss_volume_capsule_for_window(window_id, cx)
++                    });
++                    if dismissed {
++                        cx.stop_propagation();
++                    }
++                }
++            })
+             .child(window_chrome(
+                 div()
+                     .cursor(CursorStyle::Arrow)
+@@ -140,7 +152,16 @@ impl Render for MainWindow {
                      .max_w_full()
                      .max_h_full()
                      .child(
@@ -20,7 +39,7 @@ index 4c86165..f8555d2 100644
                          div()
                              .flex()
                              .flex_grow(1.0)
-@@ -149,44 +158,31 @@ impl Render for MainWindow {
+@@ -149,44 +170,31 @@ impl Render for MainWindow {
                              .child(self.sidebar.clone())
                              .child(
                                  div()
@@ -85,10 +104,10 @@ index 4c86165..f8555d2 100644
                      )
                      .child(self.header.clone())
 diff --git a/src/ui/controls.rs b/src/ui/controls.rs
-index 4f5413c..a580bc8 100644
+index 4f5413c..f0195a6 100644
 --- a/src/ui/controls.rs
 +++ b/src/ui/controls.rs
-@@ -3,16 +3,22 @@ mod replaygain;
+@@ -3,16 +3,23 @@ mod replaygain;
  
  pub use info_section::InfoSection;
  
@@ -111,11 +130,12 @@ index 4f5413c..a580bc8 100644
          },
          menu::{menu, menu_check_item, menu_item},
 -        resizable::{ResizeEdge, resizable},
++        modal::ModalActive,
 +        popover::ClosePopover,
          slider::{SLIDER_CHANGE_INTERVAL, slider},
          tooltip::{build_tooltip, tooltip_container},
          transition::{HoverTransition, TransitionExt},
-@@ -26,10 +32,219 @@ use crate::ui::{
+@@ -26,10 +33,250 @@ use crate::ui::{
  use cntp_i18n::tr;
  use gpui::{InteractiveElement, prelude::FluentBuilder, *};
  use meliora_playback::{events::RepeatState, interface::PlaybackInterface, thread::PlaybackState};
@@ -333,10 +353,41 @@ index 4f5413c..a580bc8 100644
 +    }
 +}
 +
++const VOLUME_ESCAPE_BLOCKED_CONTEXTS: &[&str] = &[
++    "SettingsWindow",
++    "EqualizerView",
++    "Immersive",
++    "Dropdown",
++    "TextInput",
++];
++
++fn is_plain_escape_key(key: &str, has_modifiers: bool) -> bool {
++    !has_modifiers && key == "escape"
++}
++
++fn should_dismiss_volume_on_observed_escape(
++    key: &str,
++    has_modifiers: bool,
++    action_resolved: bool,
++    blocked_context: bool,
++) -> bool {
++    is_plain_escape_key(key, has_modifiers) && !action_resolved && !blocked_context
++}
++
++fn can_dismiss_volume_capsule(
++    same_window: bool,
++    volume_visible: bool,
++    collapsed: bool,
++    immersive_active: bool,
++    modal_active: bool,
++) -> bool {
++    same_window && volume_visible && !collapsed && !immersive_active && !modal_active
++}
++
  /// `entity` 变化时重新渲染；这是那些自身不带额外状态的全局模型镜像的默认接线。
  pub(crate) fn observe_notify<O: 'static, T: 'static>(cx: &mut Context<O>, entity: &Entity<T>) {
      cx.observe(entity, |_, _, cx| {
-@@ -44,6 +259,33 @@ fn swallow_press(_: &MouseDownEvent, window: &mut Window, cx: &mut App) {
+@@ -44,6 +291,33 @@ fn swallow_press(_: &MouseDownEvent, window: &mut Window, cx: &mut App) {
      window.prevent_default();
  }
  
@@ -370,7 +421,7 @@ index 4f5413c..a580bc8 100644
  /// 上/下一曲按钮各自派发哪种走带动作。
  #[derive(Clone, Copy)]
  enum TransportAction {
-@@ -60,35 +302,70 @@ impl TransportAction {
+@@ -60,35 +334,70 @@ impl TransportAction {
      }
  }
  
@@ -449,7 +500,7 @@ index 4f5413c..a580bc8 100644
  fn playback_toggle_button<D>(button: D, theme: &Theme) -> D
  where
      D: Styled + StatefulInteractiveElement,
-@@ -108,11 +385,35 @@ where
+@@ -108,11 +417,35 @@ where
          .active(|this| this.bg(theme.playback_button_active))
  }
  
@@ -485,7 +536,7 @@ index 4f5413c..a580bc8 100644
      right_width: Entity<Pixels>,
  }
  
-@@ -121,70 +422,290 @@ impl Controls {
+@@ -121,70 +454,303 @@ impl Controls {
          let models = cx.global::<Models>();
          let left_width = models.controls_left_width.clone();
          let right_width = models.controls_right_width.clone();
@@ -526,6 +577,19 @@ index 4f5413c..a580bc8 100644
 +                left_width,
 +                right_width,
 +            }
++        })
++    }
++
++    pub(crate) fn dismiss_volume_capsule_for_window(
++        &mut self,
++        window_id: WindowId,
++        cx: &mut Context<Self>,
++    ) -> bool {
++        if *self.collapsed.read(cx) {
++            return false;
++        }
++        self.secondary_controls.update(cx, |secondary, cx| {
++            secondary.dismiss_volume_capsule_for_window(window_id, cx)
          })
      }
 +
@@ -828,7 +892,7 @@ index 4f5413c..a580bc8 100644
              )
      }
  }
-@@ -198,8 +719,6 @@ impl PlaybackSection {
+@@ -198,8 +764,6 @@ impl PlaybackSection {
          cx.new(|cx| {
              let info = cx.global::<PlaybackInfo>().clone();
              observe_notify(cx, &info.playback_state);
@@ -837,7 +901,7 @@ index 4f5413c..a580bc8 100644
              observe_notify(cx, &info.stop_after_current);
  
              Self { info }
-@@ -208,251 +727,108 @@ impl PlaybackSection {
+@@ -208,251 +772,108 @@ impl PlaybackSection {
  }
  
  impl Render for PlaybackSection {
@@ -1174,7 +1238,7 @@ index 4f5413c..a580bc8 100644
      drawn_position_quantum: u64,
  }
  
-@@ -461,10 +837,7 @@ impl Scrubber {
+@@ -461,10 +882,7 @@ impl Scrubber {
          cx.new(|cx| {
              let position_model = cx.global::<PlaybackInfo>().position.clone();
              let duration_model = cx.global::<PlaybackInfo>().duration.clone();
@@ -1186,7 +1250,7 @@ index 4f5413c..a580bc8 100644
              cx.observe(&position_model, |this: &mut Self, pos, cx| {
                  if *cx.global::<crate::ui::models::Models>().immersive.read(cx) {
                      return;
-@@ -481,7 +854,6 @@ impl Scrubber {
+@@ -481,7 +899,6 @@ impl Scrubber {
              Self {
                  position: position_model,
                  duration: duration_model,
@@ -1194,7 +1258,7 @@ index 4f5413c..a580bc8 100644
                  // 整秒键缓存：u64::MAX 种子永不匹配真实秒数，强制首建。
                  time_labels: CachedTimeText::unseeded(),
                  drawn_position_quantum: 0,
-@@ -499,7 +871,6 @@ impl Render for Scrubber {
+@@ -499,7 +916,6 @@ impl Render for Scrubber {
          let position_secs = position_ms / 1_000;
          let duration_secs = duration_ms / 1_000;
  
@@ -1202,7 +1266,7 @@ index 4f5413c..a580bc8 100644
          let (position_text, duration_text, remaining_text) = self.time_labels.resolve(
              position_secs,
              duration_secs,
-@@ -516,295 +887,1324 @@ impl Render for Scrubber {
+@@ -516,295 +932,1408 @@ impl Render for Scrubber {
              },
          );
  
@@ -1360,9 +1424,6 @@ index 4f5413c..a580bc8 100644
 -        let theme = cx.global::<Theme>();
 -        let icon_color = if self.active {
 -            theme.playback_button_toggled
--        } else {
--            theme.text
--        };
 +#[derive(Clone, Copy, Debug, PartialEq)]
 +enum VolumeThrottleAction {
 +    /// 无需动作（无变化、已合并到现有尾沿定时或已取消）。
@@ -1376,27 +1437,14 @@ index 4f5413c..a580bc8 100644
 +    /// 取消既有尾沿定时，不提交任何值。
 +    CancelTimer,
 +}
- 
--        playback_toggle_button(self.div, theme)
--            .child(icon(self.icon_path).size(ICON_SM).text_color(icon_color))
--    }
++
 +#[derive(Clone, Copy, Debug, PartialEq)]
 +enum VolumeTimerOutcome {
 +    Emit(f32),
 +    WaitRemaining(Duration),
 +    Cancel,
- }
- 
--fn sidebar_toggle_button(
--    id: impl Into<ElementId>,
--    icon_path: &'static str,
--    active: bool,
--) -> SidebarToggleButton {
--    SidebarToggleButton {
--        div: div().id(id.into()),
--        icon_path,
--        active,
--    }
++}
++
 +/// 竖向音量滑杆的 33ms 节流 + 单次可取消尾沿提交状态机。
 +///
 +/// 窗口内多次快移只更新 `pending_value` 并复用同一个尾沿定时（最多 1 个活动任务）；
@@ -1411,9 +1459,8 @@ index 4f5413c..a580bc8 100644
 +    pending_value: Option<f32>,
 +    timer_armed: bool,
 +    generation: u64,
- }
- 
--pub struct SecondaryControls {
++}
++
 +impl VolumeCommitThrottle {
 +    fn new(interval: Duration) -> Self {
 +        Self {
@@ -1489,7 +1536,8 @@ index 4f5413c..a580bc8 100644
 +            VolumeThrottleAction::CoalesceTrailing {
 +                schedule_after: None,
 +            }
-+        } else {
+         } else {
+-            theme.text
 +            self.timer_armed = true;
 +            self.generation = self.generation.wrapping_add(1);
 +            VolumeThrottleAction::CoalesceTrailing {
@@ -1537,8 +1585,10 @@ index 4f5413c..a580bc8 100644
 +            } else {
 +                VolumeThrottleAction::None
 +            };
-+        };
-+
+         };
+ 
+-        playback_toggle_button(self.div, theme)
+-            .child(icon(self.icon_path).size(ICON_SM).text_color(icon_color))
 +        let needs_emit = pending.is_some() || self.last_emitted_value != Some(target);
 +        if needs_emit {
 +            self.last_emit = Some(now);
@@ -1558,9 +1608,18 @@ index 4f5413c..a580bc8 100644
 +        self.dragging = false;
 +        self.pending_value = None;
 +        self.disarm_timer()
-+    }
-+}
-+
+     }
+ }
+ 
+-fn sidebar_toggle_button(
+-    id: impl Into<ElementId>,
+-    icon_path: &'static str,
+-    active: bool,
+-) -> SidebarToggleButton {
+-    SidebarToggleButton {
+-        div: div().id(id.into()),
+-        icon_path,
+-        active,
 +type VolumeEventHandler = dyn FnMut(VerticalVolumeEvent, &mut App);
 +
 +/// 竖向音量滑杆（用于向上展开的浮岛音量胶囊）：
@@ -1570,6 +1629,7 @@ index 4f5413c..a580bc8 100644
 +    id: ElementId,
 +    style: StyleRefinement,
 +    value: f32,
++    drag_state: Entity<VerticalVolumeDragState>,
 +    on_event: Rc<RefCell<VolumeEventHandler>>,
 +}
 +
@@ -1648,8 +1708,7 @@ index 4f5413c..a580bc8 100644
 +        let track_radius = Corners::all(track_w / 2.0);
 +        let prop_value = self.value.clamp(0.0, 1.0);
 +
-+        let drag_entity =
-+            window.use_keyed_state(self.id.clone(), cx, |_, _| VerticalVolumeDragState::new());
++        let drag_entity = self.drag_state.clone();
 +        let display_value = {
 +            let state = drag_entity.read(cx);
 +            let echo_pending = state.released_at.is_some_and(|at| {
@@ -1803,18 +1862,19 @@ index 4f5413c..a580bc8 100644
 +                (on_event_up.borrow_mut())(event, cx);
 +            }
 +        });
-+    }
-+}
-+
+     }
+ }
+ 
 +/// ListenFree 浮岛右侧固定 5 键组：收藏 / 模式 / 队列 / 音量（向上展开胶囊）/ 收起。
-+pub struct SecondaryControls {
+ pub struct SecondaryControls {
      info: PlaybackInfo,
 +    info_section: Entity<InfoSection>,
      show_queue: Entity<bool>,
      show_lyrics: Entity<bool>,
--    immersive: Entity<bool>,
--    replaygain_button: Entity<ReplayGainButton>,
 +    collapsed: Entity<bool>,
+     immersive: Entity<bool>,
+-    replaygain_button: Entity<ReplayGainButton>,
++    owner_window_id: Option<WindowId>,
 +    always_repeat_cached: bool,
 +    volume_button_hovered: bool,
 +    volume_capsule_hovered: bool,
@@ -1822,6 +1882,8 @@ index 4f5413c..a580bc8 100644
 +    volume_close_task: Option<Task<()>>,
 +    volume_throttle: VolumeCommitThrottle,
 +    volume_trailing_task: Option<Task<()>>,
++    volume_drag_state: Entity<VerticalVolumeDragState>,
++    _escape_observer: Subscription,
  }
  
  impl SecondaryControls {
@@ -1840,6 +1902,8 @@ index 4f5413c..a580bc8 100644
 +    ) -> Entity<Self> {
          cx.new(|cx| {
              let info = cx.global::<PlaybackInfo>().clone();
++            let immersive = cx.global::<Models>().immersive.clone();
++            let volume_drag_state = cx.new(|_| VerticalVolumeDragState::new());
              observe_notify(cx, &info.volume);
 +            observe_notify(cx, &info.playback_state);
 +            observe_notify(cx, &info.shuffling);
@@ -1848,6 +1912,7 @@ index 4f5413c..a580bc8 100644
 +            observe_notify(cx, &info_section);
 +            observe_notify(cx, &show_queue);
 +            observe_notify(cx, &show_lyrics);
++            observe_notify(cx, &volume_drag_state);
 +            cx.observe(&collapsed, |this: &mut Self, model, cx| {
 +                if *model.read(cx) {
 +                    this.dismiss_volume_capsule(cx);
@@ -1857,6 +1922,27 @@ index 4f5413c..a580bc8 100644
  
 -            let immersive = cx.global::<Models>().immersive.clone();
 -            cx.observe(&immersive, |_, _, cx| cx.notify()).detach();
++            let weak_for_escape = cx.entity().downgrade();
++            let escape_observer = cx.observe_keystrokes(move |event, window, cx| {
++                let blocked_context = event.context_stack.iter().any(|ctx| {
++                    VOLUME_ESCAPE_BLOCKED_CONTEXTS
++                        .iter()
++                        .any(|name| ctx.contains(name))
++                });
++                if !should_dismiss_volume_on_observed_escape(
++                    &event.keystroke.key,
++                    event.keystroke.modifiers.modified(),
++                    event.action.is_some(),
++                    blocked_context,
++                ) {
++                    return;
++                }
++                let window_id = window.window_handle().window_id();
++                let _ = weak_for_escape.update(cx, |this, cx| {
++                    this.dismiss_volume_capsule_for_window(window_id, cx);
++                });
++            });
++
 +            let settings = cx.global::<SettingsGlobal>().model.clone();
 +            let always_repeat_cached = settings.read(cx).playback.always_repeat;
 +            cx.observe(&settings, |this: &mut Self, model, cx| {
@@ -1873,9 +1959,10 @@ index 4f5413c..a580bc8 100644
 +                info_section,
                  show_queue,
                  show_lyrics,
--                immersive,
--                replaygain_button: ReplayGainButton::new(cx),
 +                collapsed,
+                 immersive,
+-                replaygain_button: ReplayGainButton::new(cx),
++                owner_window_id: None,
 +                always_repeat_cached,
 +                volume_button_hovered: false,
 +                volume_capsule_hovered: false,
@@ -1883,6 +1970,8 @@ index 4f5413c..a580bc8 100644
 +                volume_close_task: None,
 +                volume_throttle: VolumeCommitThrottle::new(SLIDER_CHANGE_INTERVAL),
 +                volume_trailing_task: None,
++                volume_drag_state,
++                _escape_observer: escape_observer,
              }
          })
      }
@@ -1891,13 +1980,23 @@ index 4f5413c..a580bc8 100644
 +        self.volume_button_hovered || self.volume_capsule_hovered || self.volume_dragging
 +    }
 +
++    fn is_volume_capsule_visible(&self) -> bool {
++        self.volume_capsule_expanded() || self.volume_close_task.is_some()
++    }
++
 +    fn cancel_volume_close(&mut self) {
 +        drop(self.volume_close_task.take());
 +    }
 +
-+    fn cancel_volume_drag(&mut self) {
++    fn cancel_volume_drag(&mut self, cx: &mut Context<Self>) {
 +        self.volume_throttle.cancel();
 +        drop(self.volume_trailing_task.take());
++        self.volume_drag_state.update(cx, |state, _| {
++            if state.dragging || state.released_at.is_some() {
++                state.dragging = false;
++                state.released_at = None;
++            }
++        });
 +    }
 +
 +    fn schedule_volume_trailing_task(
@@ -1991,12 +2090,12 @@ index 4f5413c..a580bc8 100644
 +                self.schedule_volume_close_if_idle(cx);
 +            }
 +            VerticalVolumeEvent::DragCancel => {
-+                self.cancel_volume_drag();
++                self.cancel_volume_drag(cx);
 +                self.volume_dragging = false;
 +                self.schedule_volume_close_if_idle(cx);
 +            }
 +            VerticalVolumeEvent::DoubleClickReset => {
-+                self.cancel_volume_drag();
++                self.cancel_volume_drag(cx);
 +                self.volume_dragging = false;
 +                cx.global::<PlaybackInterface>().set_volume(1.0);
 +                self.schedule_volume_close_if_idle(cx);
@@ -2024,21 +2123,46 @@ index 4f5413c..a580bc8 100644
 +        }));
 +    }
 +
-+    fn dismiss_volume_capsule(&mut self, cx: &mut Context<Self>) {
++    fn dismiss_volume_capsule(&mut self, cx: &mut Context<Self>) -> bool {
++        let was_visible = self.is_volume_capsule_visible();
 +        self.cancel_volume_close();
-+        self.cancel_volume_drag();
++        self.cancel_volume_drag(cx);
 +        if self.volume_button_hovered || self.volume_capsule_hovered || self.volume_dragging {
 +            self.volume_button_hovered = false;
 +            self.volume_capsule_hovered = false;
 +            self.volume_dragging = false;
++        }
++        if was_visible {
 +            cx.notify();
 +        }
++        was_visible
++    }
++
++    pub(crate) fn dismiss_volume_capsule_for_window(
++        &mut self,
++        window_id: WindowId,
++        cx: &mut Context<Self>,
++    ) -> bool {
++        let modal_active = cx
++            .try_global::<ModalActive>()
++            .is_some_and(|modal| modal.active_in(window_id));
++        if !can_dismiss_volume_capsule(
++            self.owner_window_id == Some(window_id),
++            self.is_volume_capsule_visible(),
++            *self.collapsed.read(cx),
++            *self.immersive.read(cx),
++            modal_active,
++        ) {
++            return false;
++        }
++        self.dismiss_volume_capsule(cx)
 +    }
  }
  
  impl Render for SecondaryControls {
 -    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
 +    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        self.owner_window_id = Some(window.window_handle().window_id());
          let theme = cx.global::<Theme>();
 +        let layout = compute_island_layout(window.viewport_size().width.into());
 +        let icon_size = if layout.button_size <= 28.0 {
@@ -2058,7 +2182,7 @@ index 4f5413c..a580bc8 100644
 -        // 静音切换的判定（图标 + 目标音量）与沉浸播放卡共用；下面的 tooltip
 -        // 仍留在本地。
          let (volume_target, volume_icon) = volume_toggle_target(volume, prev_volume);
-+        let volume_expanded = self.volume_capsule_expanded() || self.volume_close_task.is_some();
++        let volume_expanded = self.is_volume_capsule_visible();
 +
 +        let queue_active = *self.show_queue.read(cx);
          let show_queue = self.show_queue.clone();
@@ -2275,8 +2399,16 @@ index 4f5413c..a580bc8 100644
 +            .relative()
 +            .flex_shrink_0()
 +            .size(px(layout.button_size))
-+            .on_action(move |_: &ClosePopover, _, cx| {
-+                let _ = weak_for_esc.update(cx, |this, cx| this.dismiss_volume_capsule(cx));
++            .on_action(move |_: &ClosePopover, window, cx| {
++                let window_id = window.window_handle().window_id();
++                let dismissed = weak_for_esc
++                    .update(cx, |this, cx| {
++                        this.dismiss_volume_capsule_for_window(window_id, cx)
++                    })
++                    .unwrap_or(false);
++                if !dismissed {
++                    cx.propagate();
++                }
 +            })
 +            .on_hover(move |hovered: &bool, _, cx| {
 +                let hovered = *hovered;
@@ -2293,7 +2425,7 @@ index 4f5413c..a580bc8 100644
 +                });
 +            })
 +            .on_scroll_wheel(move |ev, _, cx| {
-+                let _ = weak_for_button_wheel.update(cx, |this, _| this.cancel_volume_drag());
++                let _ = weak_for_button_wheel.update(cx, |this, cx| this.cancel_volume_drag(cx));
 +                let delta = volume_scroll_delta(ev);
 +                cx.global::<PlaybackInterface>()
 +                    .set_volume(f64::clamp(volume + delta, 0.0, 1.0));
@@ -2303,7 +2435,7 @@ index 4f5413c..a580bc8 100644
 +                    .child(icon(volume_icon).size(icon_size))
 +                    .on_click(move |_, _, cx| {
 +                        let _ =
-+                            weak_for_button_mute.update(cx, |this, _| this.cancel_volume_drag());
++                            weak_for_button_mute.update(cx, |this, cx| this.cancel_volume_drag(cx));
 +                        cx.global::<PlaybackInterface>().set_volume(volume_target);
 +                    })
 +                    .tooltip(build_tooltip(volume_mute_tooltip(volume <= 0.0))),
@@ -2377,7 +2509,7 @@ index 4f5413c..a580bc8 100644
 -                                ev.delta.pixel_delta(px(0.01666666)).y.into()
 -                            };
 +                            let _ = weak_for_capsule_wheel
-+                                .update(cx, |this, _| this.cancel_volume_drag());
++                                .update(cx, |this, cx| this.cancel_volume_drag(cx));
 +                            let delta = volume_scroll_delta(ev);
                              cx.global::<PlaybackInterface>().set_volume(f64::clamp(
                                  volume + delta,
@@ -2443,6 +2575,7 @@ index 4f5413c..a580bc8 100644
 +                                        id: "volume-vertical-slider".into(),
 +                                        style: StyleRefinement::default(),
 +                                        value: volume as f32,
++                                        drag_state: self.volume_drag_state.clone(),
 +                                        on_event: Rc::new(RefCell::new(
 +                                            move |event: VerticalVolumeEvent, cx: &mut App| {
 +                                                let _ = weak_for_slider.update(cx, |this, cx| {
@@ -2470,7 +2603,7 @@ index 4f5413c..a580bc8 100644
 +                                .on_mouse_down(MouseButton::Left, swallow_press)
 +                                .on_click(move |_, _, cx| {
 +                                    let _ = weak_for_capsule_mute
-+                                        .update(cx, |this, _| this.cancel_volume_drag());
++                                        .update(cx, |this, cx| this.cancel_volume_drag(cx));
 +                                    cx.global::<PlaybackInterface>().set_volume(volume_target);
 +                                })
 +                                .tooltip(build_tooltip(volume_mute_tooltip(volume <= 0.0)))
@@ -2683,12 +2816,20 @@ index 4f5413c..a580bc8 100644
 +            .items_center()
 +            .gap(px(6.0))
 +            .on_action(move |_: &ClosePopover, _, cx| {
-+                let _ = weak_esc.update(cx, |this, cx| {
-+                    if this.extras_open {
-+                        this.extras_open = false;
-+                        cx.notify();
-+                    }
-+                });
++                let closed = weak_esc
++                    .update(cx, |this, cx| {
++                        if this.extras_open {
++                            this.extras_open = false;
++                            cx.notify();
++                            true
++                        } else {
++                            false
++                        }
++                    })
++                    .unwrap_or(false);
++                if !closed {
++                    cx.propagate();
++                }
 +            })
 +            .child(div().h(px(14.0)).w(px(1.0)).bg(theme.border_color))
 +            .child(
@@ -2739,7 +2880,7 @@ index 4f5413c..a580bc8 100644
      }
  }
  
-@@ -837,3 +2237,368 @@ pub fn build_volume_tooltip(
+@@ -837,3 +2366,420 @@ pub fn build_volume_tooltip(
  ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
      move |_window, cx| cx.new(|cx| VolumeTooltip::new(volume.clone(), cx)).into()
  }
@@ -3106,6 +3247,58 @@ index 4f5413c..a580bc8 100644
 +            throttle.on_trailing_timer(generation, t0 + Duration::from_millis(33)),
 +            VolumeTimerOutcome::Emit(0.0)
 +        );
++    }
++
++    #[test]
++    fn volume_escape_observer_only_accepts_plain_unhandled_escape_in_allowed_context() {
++        assert!(is_plain_escape_key("escape", false));
++        assert!(!is_plain_escape_key("escape", true));
++        assert!(!is_plain_escape_key("enter", false));
++
++        assert!(should_dismiss_volume_on_observed_escape(
++            "escape", false, false, false
++        ));
++        assert!(!should_dismiss_volume_on_observed_escape(
++            "escape", true, false, false
++        ));
++        assert!(!should_dismiss_volume_on_observed_escape(
++            "escape", false, true, false
++        ));
++        assert!(!should_dismiss_volume_on_observed_escape(
++            "escape", false, false, true
++        ));
++        assert!(!should_dismiss_volume_on_observed_escape(
++            "space", false, false, false
++        ));
++
++        for blocked in [
++            "SettingsWindow",
++            "EqualizerView",
++            "Immersive",
++            "Dropdown",
++            "TextInput",
++        ] {
++            assert!(
++                VOLUME_ESCAPE_BLOCKED_CONTEXTS.contains(&blocked),
++                "expected {blocked} to block volume Escape"
++            );
++        }
++        assert!(!VOLUME_ESCAPE_BLOCKED_CONTEXTS.contains(&"app"));
++        assert!(!VOLUME_ESCAPE_BLOCKED_CONTEXTS.contains(&"Library"));
++    }
++
++    #[test]
++    fn volume_escape_guard_checks_window_visibility_collapse_immersive_and_modal() {
++        assert!(can_dismiss_volume_capsule(true, true, false, false, false));
++        assert!(!can_dismiss_volume_capsule(
++            false, true, false, false, false
++        ));
++        assert!(!can_dismiss_volume_capsule(
++            true, false, false, false, false
++        ));
++        assert!(!can_dismiss_volume_capsule(true, true, true, false, false));
++        assert!(!can_dismiss_volume_capsule(true, true, false, true, false));
++        assert!(!can_dismiss_volume_capsule(true, true, false, false, true));
 +    }
 +}
 diff --git a/src/ui/controls/info_section.rs b/src/ui/controls/info_section.rs
