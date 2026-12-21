@@ -7,3 +7,4 @@
 - [产品与视觉](docs/product.md) · [验收标准](docs/validation.md) · [当前架构](docs/architecture.md)
 - [候选底座与验证记录](docs/rust-gpui-evaluation.md) · [协作规范](docs/collaboration.md)
 - [冻结的 C++ 工程与构建证据](../../tree/dot/native-dev)。本分支保留其历史文件；根 CMake 只能构建旧原型，不是新路线入口。
+- [Windows 预览验收与合成播放夹具](docs/rust-gpui-smoke.md)
