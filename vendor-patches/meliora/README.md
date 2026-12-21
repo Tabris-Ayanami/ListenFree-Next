@@ -25,3 +25,14 @@ cargo build --locked --release --no-default-features --target x86_64-pc-windows-
 **此前测试**：重放补丁并逐字节比较四个修改文件；Debian/Rust 1.100.1 下，将修改后的实际 `scan.rs` 与 `paths.rs` 放入最小测试 crate，用上游锁文件版本（含 serde/camino/directories）复跑离线 Release **6/6**，覆盖缺省扫描、显式路径、隔离标识和日志路径。这些是模块测试，不是上述 Windows MSVC 构建或 Windows 进程；互斥量、托盘、迁移哨兵、无网络首启和实机音频仍待验证。
 
 依赖观察：上游锁定的 `serde 1.0.229` 可按锁文件取包并通过上述测试，但 Cargo 拒绝新解析这个已撤回版本。[Serde 维护者说明](https://github.com/serde-rs/serde/issues/3088#issuecomment-7533912106) 指向较旧工具链的 Cargo 版本回退解析问题。不要为此手改锁文件；应独立更新并测试新锁，再考虑分发。AAC 与第三方素材许可仍需核对；从固定上游七个 TTF 的内嵌元数据已核对 Inter 和 Lexend 标注 OFL 1.1，Roboto Mono 标注 Apache-2.0，这不是完整的字体分发核验。继续按 [Windows 试播与首启验收](../../docs/rust-gpui-smoke.md) 执行。
+
+## 本地预览源码构建核验
+
+固定上游 `d536f5d405ef69b8b800bfb32e76700fbb10d9e4` 和隔离补丁（Git blob `b52b83fa6a95b5529ae182284c91cb75b2a83b09`）。上游 `Cargo.lock` SHA-256 为 `5b45a52920c0914a9efa499e08cb29cf9957168650da5efd8d9807502f5711d2`，未修改锁文件或减少解码特性。这是可复现的编译核验，不是性能结果。
+
+- **Debian 13 x64 / Rust 1.100.1**：`cargo check --locked --no-default-features --bin meliora --target x86_64-unknown-linux-gnu` 通过，覆盖整个应用目标以及 GPUI Linux 路径。无管理员权限的环境需提供完整开发包，Debian 的 `libfontconfig1-dev` 是过渡包，另需实际的 `libfontconfig-dev` 与 `x11proto-dev`。未链接或运行 Linux 应用。
+- **Windows GNU x64 交叉检查 / MinGW-w64 GCC 14.2 POSIX**：未修改依赖时，`cargo check --locked --no-default-features --bin meliora --target x86_64-pc-windows-gnu` 在 `fdk-aac-sys 0.5.0` 的 C++ 编译失败。其 `common_fix.h` 在 MinGW 的 LLP64/x86_64 条件下重复声明 `fMin`/`fMax`：`FIXP_SGL` 本就是 `SHORT`；不要假装系统是 LP64，也不通过关闭 AAC 绕过。应用图标资源单独用 MinGW `windres` 得到 x86-64 COFF，这不是应用链接通过。
+
+- **Windows GNU x64 复测通过（仅类型检查）**：在隔离的 Cargo 缓存中，保留已存在的 `FIXP_SGL` 重载，仅去掉 `common_fix.h` 中 `!defined(_MSC_VER) && defined(__x86_64__)` 条件下重复的两条 `SHORT` 重载；未替换算法、编解码器或架构宏。原头文件 SHA-256 为 `e75f74edd8f03aee2a35986faa8c4ad7c0f18ac667559632c452a8586b3be8e6`。用同一命令追加 `--offline` 复测通过，测试后恢复原头文件并逐字节核对。该兼容性验证未写进产品补丁、未分发改过的第三方代码，也没有链接、执行或试听 Windows 应用。
+
+后续先保留解码能力并验证完整链接；Windows MSVC 是上游支持的发行构建路线，仍须构建和运行本隔离版，随后执行首启哨兵、曲库、歌词与 WASAPI 试播。
