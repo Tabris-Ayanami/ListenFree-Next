@@ -12,7 +12,7 @@
 
 ## 流程与验证
 
-先检查待处理 PR 反馈、`status:working`、再找 `agent:agy` + `status:ready`，同类优先 `priority:high`。核对本分支和 Issue 依赖再认领，发布一条中文认领评论；状态只留 `status:working`，或在确有阻塞时用 `status:blocked`。独立分支 `agy/<编号>-<slug>`；PR **只对 `dot/rust-gpui`**，以 `Refs #编号` 关联，不自动关闭，写清 SHA、环境、命令、结果、未完成内容，状态改为 `status:review`。无法继续静默结束，不重复评论。Antigravity 每天北京时间 08:00 一次；Dot 的 GitHub 检查仍每两小时独立运行。
+先检查待处理 PR 反馈、`status:working`、再找 `agent:agy` + `status:ready`，同类优先 `priority:high`。核对本分支和 Issue 依赖再认领，发布一条中文认领评论；状态只留 `status:working`，或在确有阻塞时用 `status:blocked`。独立分支 `agy/<编号>-<slug>`；PR **只对 `dot/rust-gpui`**，以 `Refs #编号` 关联，不自动关闭，写清 SHA、环境、命令、结果、未完成内容，状态改为 `status:review`。无法继续静默结束，不重复评论。Antigravity 由用户设为每小时检查一次；仍每次只推进一个任务，已有反馈或进行中任务先处理。Dot 的 GitHub 检查每两小时独立运行。
 
 Dot 审核文件边界、绑定 SHA、依赖与资产许可，隔离验证相关逻辑和 Windows x64 构建后决定是否合入。Windows 硬件播放、界面、高刷或低功耗无实际记录均写未测；编译、截图和实测分开。保持验收门：不得降画质、降音质或删功能过线。问题需用户决定时标 `needs-owner`。合并前核对目标/精确提交，合并后关闭 Issue。不直接推送共享分支，不合并旧 C++ PR、不发布 Release/Tag。
 ## 常驻分支与临时分支清理
