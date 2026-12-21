@@ -85,7 +85,7 @@ index 4c86165..f8555d2 100644
                      )
                      .child(self.header.clone())
 diff --git a/src/ui/controls.rs b/src/ui/controls.rs
-index 4f5413c..102a01e 100644
+index 4f5413c..a580bc8 100644
 --- a/src/ui/controls.rs
 +++ b/src/ui/controls.rs
 @@ -3,16 +3,22 @@ mod replaygain;
@@ -1202,7 +1202,7 @@ index 4f5413c..102a01e 100644
          let (position_text, duration_text, remaining_text) = self.time_labels.resolve(
              position_secs,
              duration_secs,
-@@ -516,295 +887,1037 @@ impl Render for Scrubber {
+@@ -516,295 +887,1324 @@ impl Render for Scrubber {
              },
          );
  
@@ -1323,7 +1323,6 @@ index 4f5413c..102a01e 100644
 +#[derive(Clone)]
 +struct VerticalVolumeDragState {
 +    dragging: bool,
-+    last_emit: Instant,
 +    drag_value: f32,
 +    released_at: Option<Instant>,
  }
@@ -1337,7 +1336,6 @@ index 4f5413c..102a01e 100644
 +    fn new() -> Self {
 +        Self {
 +            dragging: false,
-+            last_emit: Instant::now(),
 +            drag_value: 0.0,
 +            released_at: None,
 +        }
@@ -1345,27 +1343,16 @@ index 4f5413c..102a01e 100644
  }
  
 -impl Styled for SidebarToggleButton {
-+type VolumeChangeHandler = dyn FnMut(f32, &mut Window, &mut App);
-+type VolumeDoubleClickHandler = dyn FnMut(&mut Window, &mut App);
-+type VolumeDragStateHandler = dyn FnMut(bool, &mut App);
-+
-+/// 竖向音量滑杆（用于向上展开的浮岛音量胶囊）：
-+/// 复用与横向 `Slider` 相同的 `SLIDER_CHANGE_INTERVAL` 节流、松手补发、
-+/// `ECHO_GRACE` 回显宽限与 `pressed_button.is_none()` 防粘滞保护。
-+struct VerticalVolumeSlider {
-+    id: ElementId,
-+    style: StyleRefinement,
-+    value: f32,
-+    on_change: Rc<RefCell<VolumeChangeHandler>>,
-+    on_double_click: Rc<RefCell<VolumeDoubleClickHandler>>,
-+    on_drag_state: Rc<RefCell<VolumeDragStateHandler>>,
-+}
-+
-+impl Styled for VerticalVolumeSlider {
-     fn style(&mut self) -> &mut StyleRefinement {
+-    fn style(&mut self) -> &mut StyleRefinement {
 -        self.div.style()
-+        &mut self.style
-     }
+-    }
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum VerticalVolumeEvent {
++    DragStart(f32),
++    DragMove(f32),
++    DragEnd(f32),
++    DragCancel,
++    DoubleClickReset,
  }
  
 -impl RenderOnce for SidebarToggleButton {
@@ -1376,14 +1363,28 @@ index 4f5413c..102a01e 100644
 -        } else {
 -            theme.text
 -        };
-+impl IntoElement for VerticalVolumeSlider {
-+    type Element = Self;
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum VolumeThrottleAction {
++    /// 无需动作（无变化、已合并到现有尾沿定时或已取消）。
++    None,
++    /// 立即向后端提交 `value`，并在 `cancel_timer` 为真时取消旧尾沿任务。
++    EmitNow { value: f32, cancel_timer: bool },
++    /// 将最新值合并进单次尾沿定时；仅在需要新建任务时携带 `(generation, delay)`。
++    CoalesceTrailing {
++        schedule_after: Option<(u64, Duration)>,
++    },
++    /// 取消既有尾沿定时，不提交任何值。
++    CancelTimer,
++}
  
 -        playback_toggle_button(self.div, theme)
 -            .child(icon(self.icon_path).size(ICON_SM).text_color(icon_color))
-+    fn into_element(self) -> Self::Element {
-+        self
-     }
+-    }
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum VolumeTimerOutcome {
++    Emit(f32),
++    WaitRemaining(Duration),
++    Cancel,
  }
  
 -fn sidebar_toggle_button(
@@ -1395,16 +1396,205 @@ index 4f5413c..102a01e 100644
 -        div: div().id(id.into()),
 -        icon_path,
 -        active,
+-    }
++/// 竖向音量滑杆的 33ms 节流 + 单次可取消尾沿提交状态机。
++///
++/// 窗口内多次快移只更新 `pending_value` 并复用同一个尾沿定时（最多 1 个活动任务）；
++/// 尾沿到期时仅在拖动仍有效且代号匹配时提交最新值。松手（`finish_drag`）取消定时并在
++/// 仍有未提交值时补发一次，已由尾沿提交相同值时不重复回放。`cancel`（丢失按键状态、
++/// Escape、折叠、静音、滚轮、双击复位或销毁）丢弃 `pending_value` 并递增代号，避免旧值回放。
++struct VolumeCommitThrottle {
++    interval: Duration,
++    dragging: bool,
++    last_emit: Option<Instant>,
++    last_emitted_value: Option<f32>,
++    pending_value: Option<f32>,
++    timer_armed: bool,
++    generation: u64,
+ }
+ 
+-pub struct SecondaryControls {
++impl VolumeCommitThrottle {
++    fn new(interval: Duration) -> Self {
++        Self {
++            interval,
++            dragging: false,
++            last_emit: None,
++            last_emitted_value: None,
++            pending_value: None,
++            timer_armed: false,
++            generation: 0,
++        }
++    }
++
++    fn generation(&self) -> u64 {
++        self.generation
++    }
++
++    fn disarm_timer(&mut self) -> bool {
++        let had_timer = self.timer_armed;
++        if had_timer {
++            self.timer_armed = false;
++            self.generation = self.generation.wrapping_add(1);
++        }
++        had_timer
++    }
++
++    fn begin_drag(&mut self, raw_value: f32, now: Instant) -> VolumeThrottleAction {
++        if !raw_value.is_finite() {
++            return VolumeThrottleAction::None;
++        }
++        let value = raw_value.clamp(0.0, 1.0);
++        let cancel_timer = self.disarm_timer();
++        self.pending_value = None;
++        self.dragging = true;
++        self.last_emit = Some(now);
++        self.last_emitted_value = Some(value);
++        VolumeThrottleAction::EmitNow {
++            value,
++            cancel_timer,
++        }
++    }
++
++    fn on_drag_move(&mut self, raw_value: f32, now: Instant) -> VolumeThrottleAction {
++        if !self.dragging || !raw_value.is_finite() {
++            return VolumeThrottleAction::None;
++        }
++        let value = raw_value.clamp(0.0, 1.0);
++        if self.last_emitted_value == Some(value) {
++            self.pending_value = None;
++            return if self.disarm_timer() {
++                VolumeThrottleAction::CancelTimer
++            } else {
++                VolumeThrottleAction::None
++            };
++        }
++
++        let elapsed = self
++            .last_emit
++            .map_or(self.interval, |last| now.saturating_duration_since(last));
++        if elapsed >= self.interval {
++            let cancel_timer = self.disarm_timer();
++            self.pending_value = None;
++            self.last_emit = Some(now);
++            self.last_emitted_value = Some(value);
++            return VolumeThrottleAction::EmitNow {
++                value,
++                cancel_timer,
++            };
++        }
++
++        self.pending_value = Some(value);
++        if self.timer_armed {
++            VolumeThrottleAction::CoalesceTrailing {
++                schedule_after: None,
++            }
++        } else {
++            self.timer_armed = true;
++            self.generation = self.generation.wrapping_add(1);
++            VolumeThrottleAction::CoalesceTrailing {
++                schedule_after: Some((self.generation, self.interval - elapsed)),
++            }
++        }
++    }
++
++    fn on_trailing_timer(&mut self, generation: u64, now: Instant) -> VolumeTimerOutcome {
++        if !self.dragging || !self.timer_armed || self.generation != generation {
++            return VolumeTimerOutcome::Cancel;
++        }
++        if let Some(last_emit) = self.last_emit {
++            let elapsed = now.saturating_duration_since(last_emit);
++            if elapsed < self.interval {
++                return VolumeTimerOutcome::WaitRemaining(self.interval - elapsed);
++            }
++        }
++        self.timer_armed = false;
++        let Some(value) = self.pending_value.take() else {
++            return VolumeTimerOutcome::Cancel;
++        };
++        if self.last_emitted_value == Some(value) {
++            return VolumeTimerOutcome::Cancel;
++        }
++        self.last_emit = Some(now);
++        self.last_emitted_value = Some(value);
++        VolumeTimerOutcome::Emit(value)
++    }
++
++    fn finish_drag(&mut self, raw_value: f32, now: Instant) -> VolumeThrottleAction {
++        if !self.dragging {
++            return VolumeThrottleAction::None;
++        }
++        self.dragging = false;
++        let cancel_timer = self.disarm_timer();
++        let pending = self.pending_value.take();
++        let target = if raw_value.is_finite() {
++            raw_value.clamp(0.0, 1.0)
++        } else if let Some(value) = pending {
++            value
++        } else {
++            return if cancel_timer {
++                VolumeThrottleAction::CancelTimer
++            } else {
++                VolumeThrottleAction::None
++            };
++        };
++
++        let needs_emit = pending.is_some() || self.last_emitted_value != Some(target);
++        if needs_emit {
++            self.last_emit = Some(now);
++            self.last_emitted_value = Some(target);
++            VolumeThrottleAction::EmitNow {
++                value: target,
++                cancel_timer,
++            }
++        } else if cancel_timer {
++            VolumeThrottleAction::CancelTimer
++        } else {
++            VolumeThrottleAction::None
++        }
++    }
++
++    fn cancel(&mut self) -> bool {
++        self.dragging = false;
++        self.pending_value = None;
++        self.disarm_timer()
++    }
++}
++
++type VolumeEventHandler = dyn FnMut(VerticalVolumeEvent, &mut App);
++
++/// 竖向音量滑杆（用于向上展开的浮岛音量胶囊）：
++/// 由宿主 `SecondaryControls` 的 `VolumeCommitThrottle` 执行 33ms 节流、单次可取消尾沿提交
++/// 与松手去重；本元素负责绘制、`VOLUME_ECHO_GRACE` 回显宽限与 `pressed_button.is_none()` 防粘滞保护。
++struct VerticalVolumeSlider {
++    id: ElementId,
++    style: StyleRefinement,
++    value: f32,
++    on_event: Rc<RefCell<VolumeEventHandler>>,
++}
++
++impl Styled for VerticalVolumeSlider {
++    fn style(&mut self) -> &mut StyleRefinement {
++        &mut self.style
++    }
++}
++
++impl IntoElement for VerticalVolumeSlider {
++    type Element = Self;
++
++    fn into_element(self) -> Self::Element {
++        self
++    }
++}
++
 +impl Element for VerticalVolumeSlider {
 +    type RequestLayoutState = ();
 +    type PrepaintState = Hitbox;
 +
 +    fn id(&self) -> Option<ElementId> {
 +        Some(self.id.clone())
-     }
--}
- 
--pub struct SecondaryControls {
++    }
++
 +    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
 +        None
 +    }
@@ -1526,9 +1716,7 @@ index 4f5413c..102a01e 100644
 +
 +        let top_y: f32 = bounds.origin.y.into();
 +        let height: f32 = bounds.size.height.into();
-+        let on_change_down = self.on_change.clone();
-+        let on_double_click = self.on_double_click.clone();
-+        let on_drag_down = self.on_drag_state.clone();
++        let on_event_down = self.on_event.clone();
 +        let drag_down = drag_entity.clone();
 +        let hitbox_down = hitbox.clone();
 +
@@ -1543,88 +1731,76 @@ index 4f5413c..102a01e 100644
 +            cx.stop_propagation();
 +
 +            if ev.click_count == 2 {
-+                (on_double_click.borrow_mut())(window, cx);
 +                drag_down.update(cx, |state, cx_state| {
 +                    state.dragging = false;
++                    state.released_at = None;
 +                    cx_state.notify();
 +                });
-+                (on_drag_down.borrow_mut())(false, cx);
++                (on_event_down.borrow_mut())(VerticalVolumeEvent::DoubleClickReset, cx);
 +                return;
 +            }
 +
 +            let y: f32 = ev.position.y.into();
 +            let value = normalized_vertical_volume(y, top_y, height);
-+            (on_change_down.borrow_mut())(value, window, cx);
 +            drag_down.update(cx, |state, cx_state| {
 +                state.dragging = true;
 +                state.released_at = None;
-+                state.last_emit = Instant::now();
 +                state.drag_value = value;
 +                cx_state.notify();
 +            });
-+            (on_drag_down.borrow_mut())(true, cx);
++            (on_event_down.borrow_mut())(VerticalVolumeEvent::DragStart(value), cx);
 +        });
 +
-+        let on_change_move = self.on_change.clone();
-+        let on_drag_move = self.on_drag_state.clone();
++        let on_event_move = self.on_event.clone();
 +        let drag_move = drag_entity.clone();
 +
-+        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
++        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _: &mut Window, cx| {
 +            if phase != DispatchPhase::Bubble {
 +                return;
 +            }
-+            let (emit_val, ended_drag) = drag_move.update(cx, |state, cx_state| {
++            let event = drag_move.update(cx, |state, cx_state| {
 +                if !state.dragging {
-+                    return (None, false);
++                    return None;
 +                }
 +                if ev.pressed_button.is_none() {
 +                    state.dragging = false;
-+                    state.released_at = Some(Instant::now());
++                    state.released_at = None;
 +                    cx_state.notify();
-+                    return (None, true);
++                    return Some(VerticalVolumeEvent::DragCancel);
 +                }
 +                let y: f32 = ev.position.y.into();
 +                let value = normalized_vertical_volume(y, top_y, height);
-+                let changed = state.drag_value != value;
-+                state.drag_value = value;
-+                let now = Instant::now();
-+                let due = now.duration_since(state.last_emit) >= SLIDER_CHANGE_INTERVAL;
-+                if due {
-+                    state.last_emit = now;
-+                }
-+                if changed {
++                if state.drag_value != value {
++                    state.drag_value = value;
 +                    cx_state.notify();
++                    Some(VerticalVolumeEvent::DragMove(value))
++                } else {
++                    None
 +                }
-+                (due.then_some(value), false)
 +            });
-+            if let Some(value) = emit_val {
-+                (on_change_move.borrow_mut())(value, window, cx);
-+            }
-+            if ended_drag {
-+                (on_drag_move.borrow_mut())(false, cx);
++            if let Some(event) = event {
++                (on_event_move.borrow_mut())(event, cx);
 +            }
 +        });
 +
-+        let on_change_up = self.on_change.clone();
-+        let on_drag_up = self.on_drag_state.clone();
++        let on_event_up = self.on_event.clone();
 +        let drag_up = drag_entity;
 +
-+        window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
++        window.on_mouse_event(move |ev: &MouseUpEvent, phase, _: &mut Window, cx| {
 +            if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
 +                return;
 +            }
-+            let flushed = drag_up.update(cx, |state, cx_state| {
++            let event = drag_up.update(cx, |state, cx_state| {
 +                if !state.dragging {
 +                    return None;
 +                }
 +                state.dragging = false;
 +                state.released_at = Some(Instant::now());
 +                cx_state.notify();
-+                Some(state.drag_value)
++                Some(VerticalVolumeEvent::DragEnd(state.drag_value))
 +            });
-+            if let Some(value) = flushed {
-+                (on_change_up.borrow_mut())(value, window, cx);
-+                (on_drag_up.borrow_mut())(false, cx);
++            if let Some(event) = event {
++                (on_event_up.borrow_mut())(event, cx);
 +            }
 +        });
 +    }
@@ -1644,6 +1820,8 @@ index 4f5413c..102a01e 100644
 +    volume_capsule_hovered: bool,
 +    volume_dragging: bool,
 +    volume_close_task: Option<Task<()>>,
++    volume_throttle: VolumeCommitThrottle,
++    volume_trailing_task: Option<Task<()>>,
  }
  
  impl SecondaryControls {
@@ -1670,6 +1848,12 @@ index 4f5413c..102a01e 100644
 +            observe_notify(cx, &info_section);
 +            observe_notify(cx, &show_queue);
 +            observe_notify(cx, &show_lyrics);
++            cx.observe(&collapsed, |this: &mut Self, model, cx| {
++                if *model.read(cx) {
++                    this.dismiss_volume_capsule(cx);
++                }
++            })
++            .detach();
  
 -            let immersive = cx.global::<Models>().immersive.clone();
 -            cx.observe(&immersive, |_, _, cx| cx.notify()).detach();
@@ -1697,6 +1881,8 @@ index 4f5413c..102a01e 100644
 +                volume_capsule_hovered: false,
 +                volume_dragging: false,
 +                volume_close_task: None,
++                volume_throttle: VolumeCommitThrottle::new(SLIDER_CHANGE_INTERVAL),
++                volume_trailing_task: None,
              }
          })
      }
@@ -1707,6 +1893,115 @@ index 4f5413c..102a01e 100644
 +
 +    fn cancel_volume_close(&mut self) {
 +        drop(self.volume_close_task.take());
++    }
++
++    fn cancel_volume_drag(&mut self) {
++        self.volume_throttle.cancel();
++        drop(self.volume_trailing_task.take());
++    }
++
++    fn schedule_volume_trailing_task(
++        &mut self,
++        generation: u64,
++        initial_delay: Duration,
++        cx: &mut Context<Self>,
++    ) {
++        drop(self.volume_trailing_task.take());
++        self.volume_trailing_task = Some(cx.spawn(async move |this, cx| {
++            let mut delay = initial_delay;
++            loop {
++                cx.background_executor().timer(delay).await;
++                let next_wait = this.update(cx, |this, cx| {
++                    match this
++                        .volume_throttle
++                        .on_trailing_timer(generation, Instant::now())
++                    {
++                        VolumeTimerOutcome::Emit(value) => {
++                            this.volume_trailing_task = None;
++                            cx.global::<PlaybackInterface>().set_volume(value as f64);
++                            None
++                        }
++                        VolumeTimerOutcome::WaitRemaining(remaining) => {
++                            Some(remaining.max(Duration::from_millis(1)))
++                        }
++                        VolumeTimerOutcome::Cancel => {
++                            if this.volume_throttle.generation() == generation {
++                                this.volume_trailing_task = None;
++                            }
++                            None
++                        }
++                    }
++                });
++                match next_wait {
++                    Ok(Some(remaining)) => delay = remaining,
++                    Ok(None) | Err(_) => break,
++                }
++            }
++        }));
++    }
++
++    fn apply_volume_throttle_action(
++        &mut self,
++        action: VolumeThrottleAction,
++        cx: &mut Context<Self>,
++    ) {
++        match action {
++            VolumeThrottleAction::None => {}
++            VolumeThrottleAction::EmitNow {
++                value,
++                cancel_timer,
++            } => {
++                if cancel_timer {
++                    drop(self.volume_trailing_task.take());
++                }
++                cx.global::<PlaybackInterface>().set_volume(value as f64);
++            }
++            VolumeThrottleAction::CoalesceTrailing {
++                schedule_after: Some((generation, delay)),
++            } => {
++                self.schedule_volume_trailing_task(generation, delay, cx);
++            }
++            VolumeThrottleAction::CoalesceTrailing {
++                schedule_after: None,
++            } => {}
++            VolumeThrottleAction::CancelTimer => {
++                drop(self.volume_trailing_task.take());
++            }
++        }
++    }
++
++    fn handle_volume_slider_event(&mut self, event: VerticalVolumeEvent, cx: &mut Context<Self>) {
++        let now = Instant::now();
++        match event {
++            VerticalVolumeEvent::DragStart(value) => {
++                self.volume_dragging = true;
++                self.cancel_volume_close();
++                let action = self.volume_throttle.begin_drag(value, now);
++                self.apply_volume_throttle_action(action, cx);
++                cx.notify();
++            }
++            VerticalVolumeEvent::DragMove(value) => {
++                let action = self.volume_throttle.on_drag_move(value, now);
++                self.apply_volume_throttle_action(action, cx);
++            }
++            VerticalVolumeEvent::DragEnd(value) => {
++                self.volume_dragging = false;
++                let action = self.volume_throttle.finish_drag(value, now);
++                self.apply_volume_throttle_action(action, cx);
++                self.schedule_volume_close_if_idle(cx);
++            }
++            VerticalVolumeEvent::DragCancel => {
++                self.cancel_volume_drag();
++                self.volume_dragging = false;
++                self.schedule_volume_close_if_idle(cx);
++            }
++            VerticalVolumeEvent::DoubleClickReset => {
++                self.cancel_volume_drag();
++                self.volume_dragging = false;
++                cx.global::<PlaybackInterface>().set_volume(1.0);
++                self.schedule_volume_close_if_idle(cx);
++            }
++        }
 +    }
 +
 +    fn schedule_volume_close_if_idle(&mut self, cx: &mut Context<Self>) {
@@ -1731,6 +2026,7 @@ index 4f5413c..102a01e 100644
 +
 +    fn dismiss_volume_capsule(&mut self, cx: &mut Context<Self>) {
 +        self.cancel_volume_close();
++        self.cancel_volume_drag();
 +        if self.volume_button_hovered || self.volume_capsule_hovered || self.volume_dragging {
 +            self.volume_button_hovered = false;
 +            self.volume_capsule_hovered = false;
@@ -1965,9 +2261,13 @@ index 4f5413c..102a01e 100644
 +
 +        // 4. 音量按钮 + 悬停向上展开竖向胶囊（拖动中移出热区仍保持展开）
 +        let volume_pct = (volume * 100.0).round() as i32;
-+        let weak_for_drag = cx.entity().downgrade();
++        let weak_for_slider = cx.entity().downgrade();
 +        let weak_for_capsule_hover = cx.entity().downgrade();
 +        let weak_for_button_hover = cx.entity().downgrade();
++        let weak_for_button_wheel = cx.entity().downgrade();
++        let weak_for_button_mute = cx.entity().downgrade();
++        let weak_for_capsule_wheel = cx.entity().downgrade();
++        let weak_for_capsule_mute = cx.entity().downgrade();
 +        let weak_for_esc = cx.entity().downgrade();
 +
 +        let volume_control = div()
@@ -1993,6 +2293,7 @@ index 4f5413c..102a01e 100644
 +                });
 +            })
 +            .on_scroll_wheel(move |ev, _, cx| {
++                let _ = weak_for_button_wheel.update(cx, |this, _| this.cancel_volume_drag());
 +                let delta = volume_scroll_delta(ev);
 +                cx.global::<PlaybackInterface>()
 +                    .set_volume(f64::clamp(volume + delta, 0.0, 1.0));
@@ -2001,6 +2302,8 @@ index 4f5413c..102a01e 100644
 +                island_round_button("volume-button", layout.button_size, true, theme)
 +                    .child(icon(volume_icon).size(icon_size))
 +                    .on_click(move |_, _, cx| {
++                        let _ =
++                            weak_for_button_mute.update(cx, |this, _| this.cancel_volume_drag());
 +                        cx.global::<PlaybackInterface>().set_volume(volume_target);
 +                    })
 +                    .tooltip(build_tooltip(volume_mute_tooltip(volume <= 0.0))),
@@ -2073,6 +2376,8 @@ index 4f5413c..102a01e 100644
 -                            } else {
 -                                ev.delta.pixel_delta(px(0.01666666)).y.into()
 -                            };
++                            let _ = weak_for_capsule_wheel
++                                .update(cx, |this, _| this.cancel_volume_drag());
 +                            let delta = volume_scroll_delta(ev);
                              cx.global::<PlaybackInterface>().set_volume(f64::clamp(
                                  volume + delta,
@@ -2138,27 +2443,10 @@ index 4f5413c..102a01e 100644
 +                                        id: "volume-vertical-slider".into(),
 +                                        style: StyleRefinement::default(),
 +                                        value: volume as f32,
-+                                        on_change: Rc::new(RefCell::new(
-+                                            |v: f32, _: &mut Window, cx: &mut App| {
-+                                                cx.global::<PlaybackInterface>()
-+                                                    .set_volume(v as f64);
-+                                            },
-+                                        )),
-+                                        on_double_click: Rc::new(RefCell::new(
-+                                            |_: &mut Window, cx: &mut App| {
-+                                                cx.global::<PlaybackInterface>().set_volume(1.0);
-+                                            },
-+                                        )),
-+                                        on_drag_state: Rc::new(RefCell::new(
-+                                            move |dragging: bool, cx: &mut App| {
-+                                                let _ = weak_for_drag.update(cx, |this, cx| {
-+                                                    this.volume_dragging = dragging;
-+                                                    if dragging {
-+                                                        this.cancel_volume_close();
-+                                                        cx.notify();
-+                                                    } else {
-+                                                        this.schedule_volume_close_if_idle(cx);
-+                                                    }
++                                        on_event: Rc::new(RefCell::new(
++                                            move |event: VerticalVolumeEvent, cx: &mut App| {
++                                                let _ = weak_for_slider.update(cx, |this, cx| {
++                                                    this.handle_volume_slider_event(event, cx);
 +                                                });
 +                                            },
 +                                        )),
@@ -2181,6 +2469,8 @@ index 4f5413c..102a01e 100644
 +                                .active(|style| style.bg(theme.playback_button_active))
 +                                .on_mouse_down(MouseButton::Left, swallow_press)
 +                                .on_click(move |_, _, cx| {
++                                    let _ = weak_for_capsule_mute
++                                        .update(cx, |this, _| this.cancel_volume_drag());
 +                                    cx.global::<PlaybackInterface>().set_volume(volume_target);
 +                                })
 +                                .tooltip(build_tooltip(volume_mute_tooltip(volume <= 0.0)))
@@ -2449,7 +2739,7 @@ index 4f5413c..102a01e 100644
      }
  }
  
-@@ -837,3 +1950,118 @@ pub fn build_volume_tooltip(
+@@ -837,3 +2237,368 @@ pub fn build_volume_tooltip(
  ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
      move |_window, cx| cx.new(|cx| VolumeTooltip::new(volume.clone(), cx)).into()
  }
@@ -2566,6 +2856,256 @@ index 4f5413c..102a01e 100644
 +    fn wheel_volume_delta_matches_existing_scale() {
 +        assert!((wheel_volume_delta(1.0) - VOLUME_WHEEL_SCALE).abs() < 1e-12);
 +        assert!((wheel_volume_delta(-3.0) + 3.0 * VOLUME_WHEEL_SCALE).abs() < 1e-12);
++    }
++
++    #[test]
++    fn fast_move_coalesces_to_single_trailing_commit_without_release_replay() {
++        let interval = Duration::from_millis(33);
++        let t0 = Instant::now();
++        let mut throttle = VolumeCommitThrottle::new(interval);
++
++        assert_eq!(
++            throttle.begin_drag(0.87, t0),
++            VolumeThrottleAction::EmitNow {
++                value: 0.87,
++                cancel_timer: false,
++            }
++        );
++
++        let (generation, delay) = match throttle.on_drag_move(0.60, t0 + Duration::from_millis(5)) {
++            VolumeThrottleAction::CoalesceTrailing {
++                schedule_after: Some(scheduled),
++            } => scheduled,
++            other => panic!("expected first fast move to arm trailing timer, got {other:?}"),
++        };
++        assert_eq!(delay, Duration::from_millis(28));
++
++        // 同一节流窗口内后续快移只合并最新值，不新建任务。
++        assert_eq!(
++            throttle.on_drag_move(0.45, t0 + Duration::from_millis(10)),
++            VolumeThrottleAction::CoalesceTrailing {
++                schedule_after: None,
++            }
++        );
++        assert_eq!(
++            throttle.on_drag_move(0.36, t0 + Duration::from_millis(15)),
++            VolumeThrottleAction::CoalesceTrailing {
++                schedule_after: None,
++            }
++        );
++        assert_eq!(throttle.generation(), generation);
++
++        // 定时器提前唤醒时继续等待剩余窗口。
++        assert_eq!(
++            throttle.on_trailing_timer(generation, t0 + Duration::from_millis(30)),
++            VolumeTimerOutcome::WaitRemaining(Duration::from_millis(3))
++        );
++        // 到期时提交合并后的最新值 0.36（远早于 400ms 松手）。
++        assert_eq!(
++            throttle.on_trailing_timer(generation, t0 + Duration::from_millis(33)),
++            VolumeTimerOutcome::Emit(0.36)
++        );
++        // 停住 400ms 后松手不再重复回放 0.36，旧代号唤醒也不再发射。
++        assert_eq!(
++            throttle.finish_drag(0.36, t0 + Duration::from_millis(400)),
++            VolumeThrottleAction::None
++        );
++        assert_eq!(
++            throttle.on_trailing_timer(generation, t0 + Duration::from_millis(410)),
++            VolumeTimerOutcome::Cancel
++        );
++    }
++
++    #[test]
++    fn release_before_trailing_deadline_flushes_once_and_invalidates_timer() {
++        let t0 = Instant::now();
++        let mut throttle = VolumeCommitThrottle::new(Duration::from_millis(33));
++
++        assert_eq!(
++            throttle.begin_drag(0.87, t0),
++            VolumeThrottleAction::EmitNow {
++                value: 0.87,
++                cancel_timer: false,
++            }
++        );
++        let generation = match throttle.on_drag_move(0.36, t0 + Duration::from_millis(5)) {
++            VolumeThrottleAction::CoalesceTrailing {
++                schedule_after: Some((generation, _)),
++            } => generation,
++            other => panic!("expected armed timer, got {other:?}"),
++        };
++
++        assert_eq!(
++            throttle.finish_drag(0.36, t0 + Duration::from_millis(15)),
++            VolumeThrottleAction::EmitNow {
++                value: 0.36,
++                cancel_timer: true,
++            }
++        );
++        assert_eq!(
++            throttle.on_trailing_timer(generation, t0 + Duration::from_millis(33)),
++            VolumeTimerOutcome::Cancel
++        );
++        assert_eq!(
++            throttle.finish_drag(0.36, t0 + Duration::from_millis(50)),
++            VolumeThrottleAction::None
++        );
++    }
++
++    #[test]
++    fn cancel_discards_pending_value_and_blocks_stale_timer_and_release() {
++        let t0 = Instant::now();
++        let mut throttle = VolumeCommitThrottle::new(Duration::from_millis(33));
++
++        throttle.begin_drag(0.87, t0);
++        let generation = match throttle.on_drag_move(0.36, t0 + Duration::from_millis(5)) {
++            VolumeThrottleAction::CoalesceTrailing {
++                schedule_after: Some((generation, _)),
++            } => generation,
++            other => panic!("expected armed timer, got {other:?}"),
++        };
++
++        assert!(throttle.cancel());
++        assert_eq!(
++            throttle.on_trailing_timer(generation, t0 + Duration::from_millis(40)),
++            VolumeTimerOutcome::Cancel
++        );
++        assert_eq!(
++            throttle.finish_drag(0.36, t0 + Duration::from_millis(50)),
++            VolumeThrottleAction::None
++        );
++    }
++
++    #[test]
++    fn drag_back_to_last_emitted_cancels_pending_timer() {
++        let t0 = Instant::now();
++        let mut throttle = VolumeCommitThrottle::new(Duration::from_millis(33));
++
++        throttle.begin_drag(0.87, t0);
++        let generation = match throttle.on_drag_move(0.36, t0 + Duration::from_millis(5)) {
++            VolumeThrottleAction::CoalesceTrailing {
++                schedule_after: Some((generation, _)),
++            } => generation,
++            other => panic!("expected armed timer, got {other:?}"),
++        };
++
++        assert_eq!(
++            throttle.on_drag_move(0.87, t0 + Duration::from_millis(12)),
++            VolumeThrottleAction::CancelTimer
++        );
++        assert_eq!(
++            throttle.on_trailing_timer(generation, t0 + Duration::from_millis(33)),
++            VolumeTimerOutcome::Cancel
++        );
++        assert_eq!(
++            throttle.finish_drag(0.87, t0 + Duration::from_millis(40)),
++            VolumeThrottleAction::None
++        );
++    }
++
++    #[test]
++    fn move_past_interval_emits_immediately_and_replaces_stale_timer() {
++        let t0 = Instant::now();
++        let mut throttle = VolumeCommitThrottle::new(Duration::from_millis(33));
++
++        throttle.begin_drag(0.87, t0);
++        let gen1 = match throttle.on_drag_move(0.36, t0 + Duration::from_millis(5)) {
++            VolumeThrottleAction::CoalesceTrailing {
++                schedule_after: Some((generation, _)),
++            } => generation,
++            other => panic!("expected armed timer, got {other:?}"),
++        };
++
++        assert_eq!(
++            throttle.on_drag_move(0.50, t0 + Duration::from_millis(40)),
++            VolumeThrottleAction::EmitNow {
++                value: 0.50,
++                cancel_timer: true,
++            }
++        );
++        assert_eq!(
++            throttle.on_trailing_timer(gen1, t0 + Duration::from_millis(45)),
++            VolumeTimerOutcome::Cancel
++        );
++
++        let (gen2, delay) = match throttle.on_drag_move(0.20, t0 + Duration::from_millis(50)) {
++            VolumeThrottleAction::CoalesceTrailing {
++                schedule_after: Some(scheduled),
++            } => scheduled,
++            other => panic!("expected new trailing timer, got {other:?}"),
++        };
++        assert_ne!(gen2, gen1);
++        assert_eq!(delay, Duration::from_millis(23));
++        assert_eq!(
++            throttle.on_trailing_timer(gen2, t0 + Duration::from_millis(73)),
++            VolumeTimerOutcome::Emit(0.20)
++        );
++    }
++
++    #[test]
++    fn click_without_move_does_not_replay_and_new_drag_ignores_old_generation() {
++        let t0 = Instant::now();
++        let mut throttle = VolumeCommitThrottle::new(Duration::from_millis(33));
++
++        assert_eq!(
++            throttle.begin_drag(0.87, t0),
++            VolumeThrottleAction::EmitNow {
++                value: 0.87,
++                cancel_timer: false,
++            }
++        );
++        assert_eq!(
++            throttle.finish_drag(0.87, t0 + Duration::from_millis(10)),
++            VolumeThrottleAction::None
++        );
++
++        throttle.begin_drag(0.87, t0 + Duration::from_millis(20));
++        let stale_gen = match throttle.on_drag_move(0.36, t0 + Duration::from_millis(25)) {
++            VolumeThrottleAction::CoalesceTrailing {
++                schedule_after: Some((generation, _)),
++            } => generation,
++            other => panic!("expected armed timer, got {other:?}"),
++        };
++        assert!(throttle.cancel());
++        assert_eq!(
++            throttle.begin_drag(0.50, t0 + Duration::from_millis(30)),
++            VolumeThrottleAction::EmitNow {
++                value: 0.50,
++                cancel_timer: false,
++            }
++        );
++        assert_eq!(
++            throttle.on_trailing_timer(stale_gen, t0 + Duration::from_millis(70)),
++            VolumeTimerOutcome::Cancel
++        );
++    }
++
++    #[test]
++    fn throttle_sanitizes_non_finite_and_out_of_range_values() {
++        let t0 = Instant::now();
++        let mut throttle = VolumeCommitThrottle::new(Duration::from_millis(33));
++
++        assert_eq!(
++            throttle.begin_drag(1.5, t0),
++            VolumeThrottleAction::EmitNow {
++                value: 1.0,
++                cancel_timer: false,
++            }
++        );
++        assert_eq!(
++            throttle.on_drag_move(f32::NAN, t0 + Duration::from_millis(5)),
++            VolumeThrottleAction::None
++        );
++        let generation = match throttle.on_drag_move(-0.2, t0 + Duration::from_millis(5)) {
++            VolumeThrottleAction::CoalesceTrailing {
++                schedule_after: Some((generation, _)),
++            } => generation,
++            other => panic!("expected clamped trailing timer, got {other:?}"),
++        };
++        assert_eq!(
++            throttle.on_trailing_timer(generation, t0 + Duration::from_millis(33)),
++            VolumeTimerOutcome::Emit(0.0)
++        );
 +    }
 +}
 diff --git a/src/ui/controls/info_section.rs b/src/ui/controls/info_section.rs
