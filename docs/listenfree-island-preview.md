@@ -7,12 +7,12 @@
 - 开发分支：`dot/rust-gpui`（基线提交 `255cf2f`）
 - 上游基线：Meliora `d536f5d405ef69b8b800bfb32e76700fbb10d9e4`（v0.0.9）+ 隔离补丁 `0001-local-preview-isolation.patch`（Git blob `b52b83fa6a95b5529ae182284c91cb75b2a83b09`，未改动）
 - 补丁文件：`vendor-patches/meliora/0002-listenfree-playback-island.patch`
-  - Git blob：`0f95e3de6b7ade35b8d8b4cbe3f0e63df59f604e`
-  - SHA-256：`d79b3015facf37c36a337111332607b8266bd0be849cba253f560722c38b5db3`
+  - Git blob：`88b59194765a9c9407266473d1fe56463d26b308`
+  - SHA-256：`a62aa5691aa07f91d4c569c116c54d6aed3a097379dc226fc4b9eb9d1e8a2c99`
 - 补丁修改范围（严格限 Issue #10 白名单 3 条路径）：
   - `src/ui/app.rs`（62 行变更）
-  - `src/ui/controls.rs`（2245 行变更，含 `rustfmt` 重排、响应式断点函数与单元测试、竖向音量胶囊、模式循环与右键菜单、折叠胶囊及 `ExtrasControls`）
-  - `src/ui/controls/info_section.rs`（664 行变更，新增 `album_name` 后台查询与展示、拆分封面与文本槽位、暴露 `favorite_state`/`toggle_current_like`、修正封面悬停预览锚点）
+  - `src/ui/controls.rs`（2248 行变更，含 `rustfmt` 重排、响应式断点函数与单元测试、竖向音量胶囊、模式循环与右键菜单、折叠胶囊、`ExtrasControls` 及 `play_pause_tooltip` / `stop_after_current_tooltip` / `volume_mute_tooltip` 单一定义复用函数）
+  - `src/ui/controls/info_section.rs`（680 行变更，新增 `album_name` 后台查询与展示、拆分封面与文本槽位、暴露 `favorite_state`/`toggle_current_like`/`like_action_label`、修正封面悬停预览锚点）
 - 未修改：`Cargo.toml`、`Cargo.lock`、`0001` 补丁、控制器、音频、渲染底层、CI 工作流、`crates/`、`assets/`、`translations/`。
 - 复用既有公开接口：`Controls::new(cx, show_queue, show_lyrics)`、`InfoSection::new(cx)`、`PlaybackSection::new(cx)`、`SecondaryControls::new(cx, show_queue, show_lyrics)`、`observe_notify`、`playback_toggle_button`（供 `replaygain.rs` 使用）、`VolumeTooltip` / `build_volume_tooltip` 及 `RenderedView` 渲染计数打点均保留原签名。
 - 依赖与素材许可：未新增依赖或资产；所用图标（`HEART` / `HEART_FILLED`、`REPEAT` / `REPEAT_ONCE` / `REPEAT_OFF` / `SHUFFLE`、`PLAYLIST`、`VOLUME` / `VOLUME_OFF`、`CHEVRON_DOWN` / `CHEVRON_UP`、`DOTS_VERTICAL`、`LYRICS`、`MICROPHONE`、`MAXIMIZE`、`PREV_TRACK` / `PLAY` / `PAUSE` / `NEXT_TRACK`）全部来自 Meliora 已随附的 Tabler Icons（见上游 `assets/icons/LICENSE`）。
@@ -87,8 +87,14 @@ cargo test --locked --no-default-features --bin meliora controls::tests --target
   5. **PR #11 首轮审查修订**：
      - 根据 Dot 审查反馈，将 `VerticalVolumeSlider::paint` 中 `MouseMoveEvent` 监听闭包参数 `_window` 改为 `window`，避免把外层 `paint` 的 `&mut Window` 借用捕获进 `'static` 监听器；
      - 独立最小化复现（`rustc --edition=2024 -D warnings`）进一步发现 `VerticalVolumeSlider` 构造处 3 个 `Rc::new(RefCell::new(...))` 闭包在未显式标注参数类型时触发 `implementation of FnMut is not general enough`（HRTB 生命周期推断失败），已补齐显式类型标注（`|v: f32, _: &mut Window, cx: &mut App|`、`|_: &mut Window, cx: &mut App|`、`move |dragging: bool, cx: &mut App|`）并复测通过（`-D warnings` 零警告）。
+  6. **PR #11 次轮审查修订（回应 Dot Debian 13 / Rust 1.100.1 `cargo check` 反馈）**：
+     - 修复 `E0502`：将 `VerticalVolumeSlider::paint` 中 `let theme = cx.global::<Theme>();` 移至 `window.use_keyed_state(...)` 与 `drag_entity.read(cx)` 计算 `display_value` 之后、`window.set_cursor_style` / `window.paint_quad` 绘制前；用独立借用模型复现旧位置确报 `E0502`，新位置与 4 个文案辅助函数在 `rustc --edition=2024 -D warnings` 下通过；
+     - 消除 7 个重复翻译定义（`PAUSE`、`PLAY`、`STOP_AFTER_CURRENT_TOOLTIP`、`UNMUTE`、`MUTE`、`UNLIKE`、`LIKE`），未改任何既有 key，未提交生成翻译文件：
+       - `src/ui/controls.rs` 新增 `play_pause_tooltip`（复用 `PAUSE` / `PLAY`）、`stop_after_current_tooltip`（复用 `STOP_AFTER_CURRENT_TOOLTIP`）、`volume_mute_tooltip`（复用 `UNMUTE` / `MUTE`）；
+       - `src/ui/controls/info_section.rs` 新增 `pub(super) fn like_action_label`（保留 `UNLIKE` / `LIKE` 原文件单一定义），并在 `InfoSection::like_button` 与 `SecondaryControls::render` 中共用。
+       - 静态扫描 `src/**/*.rs` 确认上述 7 个 key 的带默认串定义数均为 `1`（仅剩上游未触碰的 `CREATE_PLAYLIST`、`KUGOU_LIKE_FAILED`、`RELEASED_DATE`）。
 - **未完成 / 阻塞（不得视为已通过）**：
-  - `RUSTUP_TOOLCHAIN=stable-x86_64-unknown-linux-gnu cargo check --locked --no-default-features --bin meliora --target x86_64-unknown-linux-gnu`：**受本云端 VM 网络策略阻塞**——`index.crates.io` 无法解析（`curl: (6) Could not resolve host: index.crates.io`），本地 Cargo registry 缓存为空，未完成完整应用编译校验。需由 Dot 在具备 `crates.io` / 离线缓存的环境复跑完整类型检查、单元测试与 Windows x64 构建验证。
+  - `RUSTUP_TOOLCHAIN=stable-x86_64-unknown-linux-gnu cargo check --locked --no-default-features --bin meliora --target x86_64-unknown-linux-gnu`：Dot 在 Debian 13 x64 / Rust 1.100.1 对上一版（`9dbcff3c`）在本地移走 `Theme` 借用后已报通过，但**本修订版尚未完成完整应用 `cargo check` 复跑**；本远程 VM 仍无法解析 `index.crates.io` 且本地 Cargo registry 缓存为空，请 Dot 复跑完整 `cargo check`（确认无 `E0502` 且上述 7 条重复定义告警消失）与 `controls::tests`。
 - **未测**：
   - Windows x64 MSVC 编译链接、启动、音频试播、音量胶囊真实悬停/跨界拖动、长 CJK 标题渲染与字体回退、合成截图、100%/125%/150% DPI、165Hz 帧时间、内存与功耗。
   - **已知视觉/功能差异（留待后续任务）**：未接入液态玻璃 shader / 边缘高光；收起/展开暂无补间动画与旋转唱片动画；单击封面尚不触发 NowPlaying 连续转场（保留 Meliora 原双击进入沉浸视图）；无“无尽模式”后端与直播波形；`ReplayGainButton` 在 `Compact` 窄窗下的 `⋯` 弹层内嵌二级 popover 需实机确认定位与点击穿透表现。

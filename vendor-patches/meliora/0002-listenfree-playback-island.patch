@@ -85,7 +85,7 @@ index 4c86165..f8555d2 100644
                      )
                      .child(self.header.clone())
 diff --git a/src/ui/controls.rs b/src/ui/controls.rs
-index 4f5413c..b9495d1 100644
+index 4f5413c..102a01e 100644
 --- a/src/ui/controls.rs
 +++ b/src/ui/controls.rs
 @@ -3,16 +3,22 @@ mod replaygain;
@@ -336,7 +336,41 @@ index 4f5413c..b9495d1 100644
  /// `entity` 变化时重新渲染；这是那些自身不带额外状态的全局模型镜像的默认接线。
  pub(crate) fn observe_notify<O: 'static, T: 'static>(cx: &mut Context<O>, entity: &Entity<T>) {
      cx.observe(entity, |_, _, cx| {
-@@ -60,35 +275,70 @@ impl TransportAction {
+@@ -44,6 +259,33 @@ fn swallow_press(_: &MouseDownEvent, window: &mut Window, cx: &mut App) {
+     window.prevent_default();
+ }
+ 
++/// 播放/暂停按钮文案；保持 `PAUSE` / `PLAY` 的单一定义。
++fn play_pause_tooltip(is_playing: bool) -> SharedString {
++    if is_playing {
++        tr!("PAUSE", "Pause").into()
++    } else {
++        tr!("PLAY", "Play").into()
++    }
++}
++
++/// 播完当前曲停止提示文案；保持 `STOP_AFTER_CURRENT_TOOLTIP` 的单一定义。
++fn stop_after_current_tooltip() -> SharedString {
++    tr!(
++        "STOP_AFTER_CURRENT_TOOLTIP",
++        "Will stop after current track"
++    )
++    .into()
++}
++
++/// 静音/取消静音按钮文案；保持 `UNMUTE` / `MUTE` 的单一定义。
++fn volume_mute_tooltip(is_muted: bool) -> SharedString {
++    if is_muted {
++        tr!("UNMUTE", "Unmute").into()
++    } else {
++        tr!("MUTE", "Mute").into()
++    }
++}
++
+ /// 上/下一曲按钮各自派发哪种走带动作。
+ #[derive(Clone, Copy)]
+ enum TransportAction {
+@@ -60,35 +302,70 @@ impl TransportAction {
      }
  }
  
@@ -415,7 +449,7 @@ index 4f5413c..b9495d1 100644
  fn playback_toggle_button<D>(button: D, theme: &Theme) -> D
  where
      D: Styled + StatefulInteractiveElement,
-@@ -108,11 +358,35 @@ where
+@@ -108,11 +385,35 @@ where
          .active(|this| this.bg(theme.playback_button_active))
  }
  
@@ -451,7 +485,7 @@ index 4f5413c..b9495d1 100644
      right_width: Entity<Pixels>,
  }
  
-@@ -121,70 +395,292 @@ impl Controls {
+@@ -121,70 +422,290 @@ impl Controls {
          let models = cx.global::<Models>();
          let left_width = models.controls_left_width.clone();
          let right_width = models.controls_right_width.clone();
@@ -537,7 +571,6 @@ index 4f5413c..b9495d1 100644
 +                                .size(ICON_MD)
 +                                .text_color(theme.button_primary_text),
 +                        )
-+                        .tooltip(build_tooltip(tr!("PAUSE", "Pause")))
 +                    })
 +                    .when(state != PlaybackState::Playing, |div| {
 +                        div.child(
@@ -545,8 +578,10 @@ index 4f5413c..b9495d1 100644
 +                                .size(ICON_MD)
 +                                .text_color(theme.button_primary_text),
 +                        )
-+                        .tooltip(build_tooltip(tr!("PLAY", "Play")))
 +                    })
++                    .tooltip(build_tooltip(play_pause_tooltip(
++                        state == PlaybackState::Playing,
++                    )))
 +                    .when(stop_after_current, |this| {
 +                        this.child(
 +                            div()
@@ -557,10 +592,7 @@ index 4f5413c..b9495d1 100644
 +                                .size(px(6.0))
 +                                .rounded_full()
 +                                .bg(theme.stop_after_current_indicator)
-+                                .tooltip(build_tooltip(tr!(
-+                                    "STOP_AFTER_CURRENT_TOOLTIP",
-+                                    "Will stop after current track"
-+                                ))),
++                                .tooltip(build_tooltip(stop_after_current_tooltip())),
 +                        )
 +                    }),
 +            )
@@ -796,7 +828,7 @@ index 4f5413c..b9495d1 100644
              )
      }
  }
-@@ -198,8 +694,6 @@ impl PlaybackSection {
+@@ -198,8 +719,6 @@ impl PlaybackSection {
          cx.new(|cx| {
              let info = cx.global::<PlaybackInfo>().clone();
              observe_notify(cx, &info.playback_state);
@@ -805,7 +837,7 @@ index 4f5413c..b9495d1 100644
              observe_notify(cx, &info.stop_after_current);
  
              Self { info }
-@@ -208,251 +702,110 @@ impl PlaybackSection {
+@@ -208,251 +727,108 @@ impl PlaybackSection {
  }
  
  impl Render for PlaybackSection {
@@ -984,7 +1016,6 @@ index 4f5413c..b9495d1 100644
 +                                        .size(icon_size)
 +                                        .text_color(theme.button_primary_text),
 +                                )
-+                                .tooltip(build_tooltip(tr!("PAUSE", "Pause")))
 +                            })
 +                            .when(state != PlaybackState::Playing, |div| {
 +                                div.child(
@@ -992,8 +1023,10 @@ index 4f5413c..b9495d1 100644
 +                                        .size(icon_size)
 +                                        .text_color(theme.button_primary_text),
 +                                )
-+                                .tooltip(build_tooltip(tr!("PLAY", "Play")))
 +                            })
++                            .tooltip(build_tooltip(play_pause_tooltip(
++                                state == PlaybackState::Playing,
++                            )))
 +                            .when(stop_after_current, |this| {
 +                                this.child(
 +                                    div()
@@ -1004,10 +1037,7 @@ index 4f5413c..b9495d1 100644
 +                                        .size(px(6.0))
 +                                        .rounded_full()
 +                                        .bg(theme.stop_after_current_indicator)
-+                                        .tooltip(build_tooltip(tr!(
-+                                            "STOP_AFTER_CURRENT_TOOLTIP",
-+                                            "Will stop after current track"
-+                                        ))),
++                                        .tooltip(build_tooltip(stop_after_current_tooltip())),
 +                                )
 +                            }),
                      )
@@ -1144,7 +1174,7 @@ index 4f5413c..b9495d1 100644
      drawn_position_quantum: u64,
  }
  
-@@ -461,10 +814,7 @@ impl Scrubber {
+@@ -461,10 +837,7 @@ impl Scrubber {
          cx.new(|cx| {
              let position_model = cx.global::<PlaybackInfo>().position.clone();
              let duration_model = cx.global::<PlaybackInfo>().duration.clone();
@@ -1156,7 +1186,7 @@ index 4f5413c..b9495d1 100644
              cx.observe(&position_model, |this: &mut Self, pos, cx| {
                  if *cx.global::<crate::ui::models::Models>().immersive.read(cx) {
                      return;
-@@ -481,7 +831,6 @@ impl Scrubber {
+@@ -481,7 +854,6 @@ impl Scrubber {
              Self {
                  position: position_model,
                  duration: duration_model,
@@ -1164,7 +1194,7 @@ index 4f5413c..b9495d1 100644
                  // 整秒键缓存：u64::MAX 种子永不匹配真实秒数，强制首建。
                  time_labels: CachedTimeText::unseeded(),
                  drawn_position_quantum: 0,
-@@ -499,7 +848,6 @@ impl Render for Scrubber {
+@@ -499,7 +871,6 @@ impl Render for Scrubber {
          let position_secs = position_ms / 1_000;
          let duration_secs = duration_ms / 1_000;
  
@@ -1172,7 +1202,7 @@ index 4f5413c..b9495d1 100644
          let (position_text, duration_text, remaining_text) = self.time_labels.resolve(
              position_secs,
              duration_secs,
-@@ -516,295 +864,1047 @@ impl Render for Scrubber {
+@@ -516,295 +887,1037 @@ impl Render for Scrubber {
              },
          );
  
@@ -1375,17 +1405,10 @@ index 4f5413c..b9495d1 100644
 -}
  
 -pub struct SecondaryControls {
--    info: PlaybackInfo,
--    show_queue: Entity<bool>,
--    show_lyrics: Entity<bool>,
--    immersive: Entity<bool>,
--    replaygain_button: Entity<ReplayGainButton>,
--}
 +    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
 +        None
 +    }
- 
--impl SecondaryControls {
++
 +    fn request_layout(
 +        &mut self,
 +        _: Option<&GlobalElementId>,
@@ -1426,7 +1449,6 @@ index 4f5413c..b9495d1 100644
 +        window: &mut Window,
 +        cx: &mut App,
 +    ) {
-+        let theme = cx.global::<Theme>();
 +        let track_w = px(4.0);
 +        let track_x = bounds.origin.x + (bounds.size.width - track_w) / 2.0;
 +        let track_bounds = Bounds {
@@ -1451,6 +1473,8 @@ index 4f5413c..b9495d1 100644
 +            }
 +        }
 +        .clamp(0.0, 1.0);
++
++        let theme = cx.global::<Theme>();
 +
 +        window.set_cursor_style(CursorStyle::PointingHand, hitbox);
 +
@@ -1608,19 +1632,21 @@ index 4f5413c..b9495d1 100644
 +
 +/// ListenFree 浮岛右侧固定 5 键组：收藏 / 模式 / 队列 / 音量（向上展开胶囊）/ 收起。
 +pub struct SecondaryControls {
-+    info: PlaybackInfo,
+     info: PlaybackInfo,
 +    info_section: Entity<InfoSection>,
-+    show_queue: Entity<bool>,
-+    show_lyrics: Entity<bool>,
+     show_queue: Entity<bool>,
+     show_lyrics: Entity<bool>,
+-    immersive: Entity<bool>,
+-    replaygain_button: Entity<ReplayGainButton>,
 +    collapsed: Entity<bool>,
 +    always_repeat_cached: bool,
 +    volume_button_hovered: bool,
 +    volume_capsule_hovered: bool,
 +    volume_dragging: bool,
 +    volume_close_task: Option<Task<()>>,
-+}
-+
-+impl SecondaryControls {
+ }
+ 
+ impl SecondaryControls {
      pub fn new(cx: &mut App, show_queue: Entity<bool>, show_lyrics: Entity<bool>) -> Entity<Self> {
 +        let info_section = InfoSection::new(cx);
 +        let collapsed = cx.new(|_| false);
@@ -1790,11 +1816,10 @@ index 4f5413c..b9495d1 100644
 +                .when(!has_track, |this| {
 +                    this.tooltip(build_tooltip(tr!("LIKE_UNAVAILABLE", "No library track")))
 +                })
-+                .when(has_track && is_liked_filled, |this| {
-+                    this.tooltip(build_tooltip(tr!("UNLIKE", "Unlike")))
-+                })
-+                .when(has_track && !is_liked_filled, |this| {
-+                    this.tooltip(build_tooltip(tr!("LIKE", "Like")))
++                .when(has_track, |this| {
++                    this.tooltip(build_tooltip(info_section::like_action_label(
++                        is_liked_filled,
++                    )))
 +                })
 +                .when(has_track, |this| {
 +                    this.on_click(move |_, _, cx| {
@@ -1978,12 +2003,7 @@ index 4f5413c..b9495d1 100644
 +                    .on_click(move |_, _, cx| {
 +                        cx.global::<PlaybackInterface>().set_volume(volume_target);
 +                    })
-+                    .when(volume <= 0.0, |div| {
-+                        div.tooltip(build_tooltip(tr!("UNMUTE", "Unmute")))
-+                    })
-+                    .when(volume > 0.0, |div| {
-+                        div.tooltip(build_tooltip(tr!("MUTE", "Mute")))
-+                    }),
++                    .tooltip(build_tooltip(volume_mute_tooltip(volume <= 0.0))),
 +            )
 +            .when(volume_expanded, |this| {
 +                let capsule_w = layout.button_size;
@@ -2163,12 +2183,7 @@ index 4f5413c..b9495d1 100644
 +                                .on_click(move |_, _, cx| {
 +                                    cx.global::<PlaybackInterface>().set_volume(volume_target);
 +                                })
-+                                .when(volume <= 0.0, |div| {
-+                                    div.tooltip(build_tooltip(tr!("UNMUTE", "Unmute")))
-+                                })
-+                                .when(volume > 0.0, |div| {
-+                                    div.tooltip(build_tooltip(tr!("MUTE", "Mute")))
-+                                })
++                                .tooltip(build_tooltip(volume_mute_tooltip(volume <= 0.0)))
 +                                .child(icon(volume_icon).size(icon_size)),
 +                        ),
 +                ))
@@ -2434,7 +2449,7 @@ index 4f5413c..b9495d1 100644
      }
  }
  
-@@ -837,3 +1937,118 @@ pub fn build_volume_tooltip(
+@@ -837,3 +1950,118 @@ pub fn build_volume_tooltip(
  ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
      move |_window, cx| cx.new(|cx| VolumeTooltip::new(volume.clone(), cx)).into()
  }
@@ -2554,10 +2569,26 @@ index 4f5413c..b9495d1 100644
 +    }
 +}
 diff --git a/src/ui/controls/info_section.rs b/src/ui/controls/info_section.rs
-index fe697d8..68e955e 100644
+index fe697d8..4228027 100644
 --- a/src/ui/controls/info_section.rs
 +++ b/src/ui/controls/info_section.rs
-@@ -56,6 +56,7 @@ impl OnlinePlayingTrack {
+@@ -32,6 +32,15 @@ use std::{path::PathBuf, rc::Rc};
+ 
+ use super::observe_notify;
+ 
++/// 返回收藏按钮文案；保留 `LIKE` / `UNLIKE` 的单一定义，供 `SecondaryControls` 复用。
++pub(super) fn like_action_label(is_liked: bool) -> SharedString {
++    if is_liked {
++        tr!("UNLIKE", "Unlike").into()
++    } else {
++        tr!("LIKE", "Like").into()
++    }
++}
++
+ /// 当前正在播放的在线曲目（若有）：用运行中的流 URL 经逐音源的注册表反查回它的来源。
+ #[cfg(feature = "kugou")]
+ #[derive(Clone, Debug, PartialEq)]
+@@ -56,6 +65,7 @@ impl OnlinePlayingTrack {
  pub struct InfoSection {
      track_name: Option<SharedString>,
      artist_name: Option<SharedString>,
@@ -2565,7 +2596,7 @@ index fe697d8..68e955e 100644
      playback_info: PlaybackInfo,
      is_hovering_art: bool,
      current_track_path: Option<PathBuf>,
-@@ -135,6 +136,7 @@ impl InfoSection {
+@@ -135,6 +145,7 @@ impl InfoSection {
              let mut info_section = Self {
                  artist_name: None,
                  track_name: None,
@@ -2573,7 +2604,7 @@ index fe697d8..68e955e 100644
                  playback_info,
                  is_hovering_art: false,
                  current_track_path,
-@@ -179,6 +181,9 @@ impl InfoSection {
+@@ -179,6 +190,9 @@ impl InfoSection {
          {
              self.artist_name = Some(SharedString::from(artist));
          }
@@ -2583,7 +2614,7 @@ index fe697d8..68e955e 100644
      }
  
      /// 只在本区没有名字的地方采用队列条目的展示名：已由流元数据提供的名字不得被覆盖。
-@@ -299,6 +304,50 @@ impl InfoSection {
+@@ -299,6 +313,50 @@ impl InfoSection {
          .detach();
      }
  
@@ -2634,11 +2665,18 @@ index fe697d8..68e955e 100644
      /// 本区右端的星标按钮：曲目被喜欢时（音乐库行或在线音源）填充，切换适用于当前
      /// 曲目的那套喜欢状态。
      fn like_button(&self, cx: &Context<Self>, is_liked_filled: bool, track_id: Option<i64>) -> Div {
-@@ -328,33 +377,17 @@ impl InfoSection {
-                 .when(!is_liked_filled, |this| {
-                     this.tooltip(build_tooltip(tr!("LIKE", "Like")))
-                 })
+@@ -322,39 +380,18 @@ impl InfoSection {
+                             theme.text_secondary
+                         }),
+                 )
+-                .when(is_liked_filled, |this| {
+-                    this.tooltip(build_tooltip(tr!("UNLIKE", "Unlike")))
+-                })
+-                .when(!is_liked_filled, |this| {
+-                    this.tooltip(build_tooltip(tr!("LIKE", "Like")))
+-                })
 -                .on_click(cx.listener(move |_this, _, _, cx| {
++                .tooltip(build_tooltip(like_action_label(is_liked_filled)))
 +                .on_click(cx.listener(move |this, _, _, cx| {
                      if let Some(track_id) = track_id {
                          toggle_like(track_id, cx.entity(), cx);
@@ -2671,7 +2709,7 @@ index fe697d8..68e955e 100644
      /// 或队列条目；DB 派生的状态在后台解析完成时落地。
      fn update_current_track_state(
          &mut self,
-@@ -364,6 +397,7 @@ impl InfoSection {
+@@ -364,6 +401,7 @@ impl InfoSection {
          self.current_track_path = current_track.map(|track| track.get_path().clone());
          self.track_name = None;
          self.artist_name = None;
@@ -2679,7 +2717,7 @@ index fe697d8..68e955e 100644
          self.current_library_track = None;
          self.can_navigate_to_album = false;
          self.can_navigate_to_artist = false;
-@@ -373,9 +407,9 @@ impl InfoSection {
+@@ -373,9 +411,9 @@ impl InfoSection {
          self.spawn_library_resolve(cx);
      }
  
@@ -2692,7 +2730,7 @@ index fe697d8..68e955e 100644
      fn spawn_library_resolve(&mut self, cx: &mut Context<Self>) {
          let Some(track_path) = self.current_track_path.clone() else {
              return;
-@@ -397,6 +431,14 @@ impl InfoSection {
+@@ -397,6 +435,14 @@ impl InfoSection {
                              .await
                              .map(|v| !v.is_empty())
                              .unwrap_or(false);
@@ -2707,7 +2745,7 @@ index fe697d8..68e955e 100644
                      let is_liked = meliora_library::db::playlist_has_track(
                          &pool,
                          LIKED_SONGS_PLAYLIST_ID,
-@@ -406,7 +448,12 @@ impl InfoSection {
+@@ -406,7 +452,12 @@ impl InfoSection {
                      .ok()
                      .flatten();
  
@@ -2721,7 +2759,7 @@ index fe697d8..68e955e 100644
                  })
                  .await;
  
-@@ -416,13 +463,16 @@ impl InfoSection {
+@@ -416,13 +467,16 @@ impl InfoSection {
                  }
                  // 查询出错或非音乐库（在线）路径就让已清空的状态原地保留——与同步路径
                  // 得到 None 的结果一样。
@@ -2739,7 +2777,7 @@ index fe697d8..68e955e 100644
                      this.is_liked = is_liked;
                      cx.notify();
                  }
-@@ -431,12 +481,8 @@ impl InfoSection {
+@@ -431,12 +485,8 @@ impl InfoSection {
          })
          .detach();
      }
@@ -2753,7 +2791,7 @@ index fe697d8..68e955e 100644
          // 在线曲目没有音乐库曲目；复用当前队列条目存好的 cover_url，与队列
          // 缩略图的做法完全一致。默认集无在线源，本地曲目键直接短路。
          #[cfg(feature = "online_sources")]
-@@ -448,10 +494,12 @@ impl Render for InfoSection {
+@@ -448,10 +498,12 @@ impl Render for InfoSection {
              })
          });
          #[cfg(not(feature = "online_sources"))]
@@ -2769,7 +2807,7 @@ index fe697d8..68e955e 100644
              .as_ref()
              .map(|track| ManagedImageKey::Track(track.id))
              .or(online_cover_key)
-@@ -459,228 +507,15 @@ impl Render for InfoSection {
+@@ -459,228 +511,15 @@ impl Render for InfoSection {
                  self.current_track_path
                      .as_ref()
                      .map(|p| ManagedImageKey::track_file(p))
@@ -3006,7 +3044,7 @@ index fe697d8..68e955e 100644
          // 没匹配到身份的在线曲目会让菜单只剩 0 项（艺术家/专辑/喜欢/加入全都以音乐库
          // 曲目为键，而"显示位置"对流是隐藏的）——干脆不要挂这个弹层。
          #[cfg(feature = "kugou")]
-@@ -691,6 +526,7 @@ impl Render for InfoSection {
+@@ -691,6 +530,7 @@ impl Render for InfoSection {
          if menu_has_items
              && (self.current_track_path.is_some() || self.current_library_track.is_some())
          {
@@ -3014,7 +3052,7 @@ index fe697d8..68e955e 100644
              // 在线曲目：把"在文件管理器中显示"换成下载动作
              #[cfg(feature = "kugou")]
              let online_download = self.online_track.clone().map(|track| match track {
-@@ -702,13 +538,14 @@ impl Render for InfoSection {
+@@ -702,13 +542,14 @@ impl Render for InfoSection {
                  ),
              });
              #[cfg(not(feature = "kugou"))]
@@ -3033,7 +3071,7 @@ index fe697d8..68e955e 100644
                  .child(
                      div()
                          .bg(theme.elevated_background)
-@@ -722,7 +559,318 @@ impl Render for InfoSection {
+@@ -722,7 +563,318 @@ impl Render for InfoSection {
                  )
                  .into_any_element()
          } else {
