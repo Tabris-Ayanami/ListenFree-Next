@@ -17,3 +17,9 @@
 - **依赖放行**：固定 Cargo.lock；核对 CPAL/GPUI 的平台依赖、AAC/Opus 的原生链接与许可证、字体/图标及更新器。派生版不应从 Meliora 更新源自动更新。保留上游许可证、修改声明及第三方归属；未核准资产不打包。
 - **Windows 预览放行**：本地合成 WAV/FLAC/MP3 打开、出声、进度、拖动、暂停、连续切歌；1 万曲目曲库滚动；自制 LRC 跟随与点击定位；浮岛完成 ListenFree 框架和次序，采集真实截图及构建标识。165 Hz、帧时间、低功耗、正确的音频连续性等仍按 [原验收口径](validation.md) 实测。
 - **取舍**：先保留一套 Meliora 的 GPUI CE 进行底座复现。独立核验 Fusion 样本后，才比较移植所需最小效果能力和替换整套 GPUI 的维护/性能代价。不以演示帧率或上游 README 宣称选型成功。
+
+## 云端依赖清点补充
+
+Debian 13 / Rust 1.100.1 上完成 `cargo fetch --locked --target x86_64-pc-windows-msvc` 与该目标默认特性的 `cargo tree --locked --target x86_64-pc-windows-msvc --edges normal,build --prefix none --format '{p} {l}'`。这是解析/取包，不是独立 Windows 编译。当前图 GPUI CE `ae7c41157feb180ce096cd1afdb2d6b48850b539`（GPUI 0.2.2）、CPAL 0.18.2、Symphonia 0.6.1、SQLx 0.9.0。Symphonia 报 MPL-2.0；`fdk-aac-sys` 的 MIT 元数据只看到了包装层，下载包还含 `aac/NOTICE` 和 `aac/MODULE_LICENSE_FRAUNHOFER`。不能按整个工程 Apache-2.0 一键发包；须逐项处理 notices、适用源码义务和 AAC 后端的分发条件。上游当前 ZIP 只是核验样本，不重打包分发。
+
+当前倾向：先评估保留 Meliora 的播放器/曲库骨架，建立隔离数据目录并撤掉继承的上游自动更新路径，再接 ListenFree UI；不要先换 GPUI fork。需通过首个真实音频/曲库/歌词验证后再锁正式底座与分发方案。[Windows 样本证据及合成试播](rust-gpui-smoke.md)。
