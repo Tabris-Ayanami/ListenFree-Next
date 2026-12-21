@@ -9,6 +9,32 @@ Windows 实机打开与出声仍未验证。下面是执行方法和证据边界
 - 源码确认 CPAL 输出、播放器工作线程、相邻曲目后台预打开、独立曲库 SQLite、HTTP Range (Read/Seek) 及窗口/系统媒体接口。预打开的首次阻塞连接不可即时中止，取消只防止之后的工作被采用或重试；需量化其成本。托盘并不等于退出 UI 进程后继续播放。
 - 首次 Windows 实测记录：EXE 哈希、Windows 版本、设备与驱动、显示模式、声卡端点、配置与操作。不能用 Linux、Wine 或上游工作流代替 Windows 真实端点、高刷、功耗。
 
+## 首启隔离：运行上游 Meliora 样本之前
+
+**不要在日常 Windows 账号上首次运行未经修改的 Meliora ZIP。** 用一次性本地账号或 Windows VM，不连接个人音乐库、不挂载个人文件夹、不登录在线音源；测试本地播放时保持离线。下面是针对固定上游提交的源码核验，不是 Windows 实测。
+
+- 上游在建窗前尝试[迁移旧 Meliora / Hummingbird 数据与日志](https://github.com/li-ming1/meliora/blob/d536f5d405ef69b8b800bfb32e76700fbb10d9e4/crates/meliora-core/src/paths.rs#L34-L82)，包含跨盘复制后删除原目录的回退。不要用现有目录测试迁移，也不要把重命名 EXE 当隔离。一次性账号内确认旧 `li-ming1\meliora`、`mailliw\hummingbird` 数据不存在。
+- 在**首次进程启动前**，用 UTF-8 无 BOM 在一次性账号的 `%APPDATA%\meliora\data\settings.json` 新建以下配置（已有配置或既有库则更换一次性账号，不覆盖）。替换示例路径为合成夹具 `library` 子目录的真实绝对路径，保持 JSON 转义；不要导入含 `reference.wav` 的父目录。已核对[读取路径](https://github.com/li-ming1/meliora/blob/d536f5d405ef69b8b800bfb32e76700fbb10d9e4/src/ui/app.rs#L610-L641)和锁定 `directories 6.0.0` 的 Windows 数据目录实现。
+  
+```json
+{
+  "scanning": {
+    "paths": ["C:\\Temp\\lf-smoke\\library"],
+    "watch_for_changes": false
+  },
+  "update": {
+    "auto_check": false,
+    "auto_download": false
+  }
+}
+```
+
+- `scanning.paths` 缺失时会落到 [Windows 音乐库/用户音乐文件夹](https://github.com/li-ming1/meliora/blob/d536f5d405ef69b8b800bfb32e76700fbb10d9e4/crates/meliora-settings/src/scan.rs#L17-L111)；启动后约一秒调起扫描。若要单测空库冷启动，显式用 `"paths": []`，另跑合成库的扫描耗时，不把两者混为冷启动数据。上游发行包启用了更新器；两个 false 避免检查或自动下载。测量时核对配置和来源，不能假设禁网替代了设置核验。
+
+## 派生版的首启回归门
+
+ListenFree 预览必须有自己独立的数据/日志位置、应用标识和 Windows 单实例锁，不调用上游旧目录迁移，不检查或下载 Meliora 发行版。本地预览仍能在没有网络时启动和播放。测试在一次性系统用户中分别为 Meliora、Hummingbird 和常规 Music 目录放置**合成**标记：启动前后比对它们的路径、文件内容和库记录，只有指定夹具出现在曲库，标记保持原样；验证上游与 ListenFree 能同时运行、两次启动 ListenFree 仍符合单实例约定。锁定执行文件 SHA、工作目录、配置和实际时序，先记录可用窗口，再单列首次扫描。此门目前待实现和验证，不是已经达标的功能。
+
 ## 合成夹具与操作
 
 从根目录执行，输出目录必须不存在。Rust 1.100.1 在云端以 `--edition=2024 -D warnings -O` 编译验证。另用 Python wave 校验两段 PCM 与整轨逐字节相等，ffprobe 核实为 stereo 48 kHz PCM，复用目录会拒绝。未在播放器加载它。
@@ -19,6 +45,6 @@ $out = Join-Path $env:TEMP ("lf-smoke-" + [Guid]::NewGuid().ToString("N"))
 & "$env:TEMP\lf-smoke-fixtures.exe" $out
 ```
 
-1. 导入 `library`，确认 Unicode 文件名、滚动选择和两个文件能分别播放；用 `reference.wav` 对照连播波形。保持默认同一输出、无交叉淡入/淡出等处理；用回环检验额外静音、丢样或重样，而非凭听感宣称无缝。确认预加载日志及切歌耗时。
+1. 依上述设置指向 `library`，确认 Unicode 文件名、滚动选择和两个文件能分别播放；用 `reference.wav` 对照连播波形。保持默认同一输出、无交叉淡入/淡出等处理；用回环检验额外静音、丢样或重样，而非凭听感宣称无缝。确认预加载日志及切歌耗时。
 2. 播放、暂停、拖进度再放开、上一首/下一首、调音量、切后台再恢复、切音频设备。确认同名 LRC 正常跳行和拖动后同步；手工逐字与滚动验收仍须专用夹具和截图。基本阶段中仍记录未实现能力，后续按 [产品](product.md) 和 [验证](validation.md) 补齐。
 3. 源码自行重编使用原生 Windows MSVC C++ 构建工具/SDK（含 `rc.exe`）、CMake 与 Rust；在固定 Meliora SHA 下先跑 `cargo build --release --locked --target x86_64-pc-windows-msvc`，再对照上游 job 的 feature 组合。标记命令实际结果，而不是假定本流程已经运行。
