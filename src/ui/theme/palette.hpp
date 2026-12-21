@@ -162,6 +162,12 @@ inline constexpr std::wstring_view kFallbackCjkSystemFont = L"Microsoft YaHei UI
 
 namespace detail {
 
+inline constexpr float kSrgbToeLinear = 0.0031308f;
+inline constexpr float kSrgbToeEncoded = 0.04045f;
+// Worst-case rounding error of 8-bit UNORM sRGB compositing (+/- 0.5 LSB) plus float32 margin.
+inline constexpr float kUnormQuantMargin = 0.501f / 255.0f;
+inline constexpr float kNumericalSafetyMargin = 1e-5f;
+
 [[nodiscard]] inline constexpr float luma_weight_r() noexcept { return 0.2126f; }
 [[nodiscard]] inline constexpr float luma_weight_g() noexcept { return 0.7152f; }
 [[nodiscard]] inline constexpr float luma_weight_b() noexcept { return 0.0722f; }
@@ -308,10 +314,16 @@ namespace detail {
     return (1.0f - a) * l + a * relative_luminance(overlay);
 }
 
-// Conservative worst-case post-scrim relative luminance for any RGB cover color
-// (including maximally saturated primaries) with linear luminance `bg_luma`.
-// Evaluates both linear-light compositing and gamma-encoded sRGB-UNORM compositing
-// across neutral gray and all feasible vertices of the linear-RGB luminance slice.
+// Conservative worst-case post-scrim relative luminance for any 8-bit RGB cover color
+// (including maximally saturated colors) with linear luminance `bg_luma`.
+// Bounds BOTH linear-light compositing and 8-bit UNORM gamma-encoded sRGB compositing
+// (including +/- 0.5 LSB integer rounding in blend_srgb_unorm):
+//   - maximize == true  (dark/high-contrast): Minkowski p=2.4 analytical upper bound
+//     over all linear RGB triples on dot(w, lin) == bg_luma, plus interval-bounded
+//     IEC 61966-2-1 linear toe residual.
+//   - maximize == false (light): exact vertex minimum of the globally concave power
+//     surrogate h_i(x) = (inv * x^(1/2.4) + c_i)^2.4 on the luminance slice, minus
+//     interval-bounded non-negative residual max_x max(0, h_i(x) - F_i(x)).
 [[nodiscard]] inline float blend_srgb_worst_case_luminance(float bg_luma,
                                                            Srgb overlay,
                                                            float alpha,
@@ -319,7 +331,14 @@ namespace detail {
     if (!std::isfinite(bg_luma)) return maximize ? 1.0f : 0.0f;
     const float l = std::clamp(bg_luma, 0.0f, 1.0f);
     const float a = std::isfinite(alpha) ? std::clamp(alpha, 0.0f, 1.0f) : 1.0f;
+    // Exact endpoints incur zero UNORM rounding error in blend_srgb_unorm.
+    if (a <= 0.0f) return l;
+    const float ov_luma = relative_luminance(overlay);
+    if (a >= 1.0f) return ov_luma;
+
     const float inv = 1.0f - a;
+    constexpr float kInvGamma = 1.0f / 2.4f;
+    constexpr int kToeSteps = 32;
     const std::array<float, 3> sr{
         static_cast<float>(overlay.r) / 255.0f,
         static_cast<float>(overlay.g) / 255.0f,
@@ -331,17 +350,86 @@ namespace detail {
         detail::luma_weight_b(),
     };
 
-    float worst = (inv * l) + (a * relative_luminance(overlay));
-    auto consider = [&](const std::array<float, 3>& bg_srgb) noexcept {
-        float blended_luma = 0.0f;
-        for (std::size_t i = 0; i < 3; ++i) {
-            blended_luma += w[i] * srgb_channel_to_linear(inv * bg_srgb[i] + a * sr[i]);
-        }
-        worst = maximize ? std::max(worst, blended_luma) : std::min(worst, blended_luma);
-    };
+    float worst = (inv * l) + (a * ov_luma);
 
-    const float gray = linear_channel_to_srgb(l);
-    consider({gray, gray, gray});
+    if (maximize) {
+        // For x >= kSrgbToeLinear and y >= kSrgbToeEncoded,
+        //   F_i(x) = s2l(inv * l2s(x) + u_i) <= (inv * x^(1/2.4) + c_i)^2.4,
+        // where u_i = a * sr[i] + kUnormQuantMargin and c_i = (u_i + 0.055 * a) / 1.055.
+        // By Minkowski's inequality (p = 2.4 >= 1):
+        //   sum w_i * (inv * x_i^(1/2.4) + c_i)^2.4 <= (inv * l^(1/2.4) + ||c||_{2.4,w})^2.4.
+        float c_norm_24 = 0.0f;
+        float toe_residual = 0.0f;
+        for (std::size_t i = 0; i < 3; ++i) {
+            const float u = a * sr[i] + detail::kUnormQuantMargin;
+            const float c = (u + 0.055f * a) / 1.055f;
+            c_norm_24 += w[i] * std::pow(c, 2.4f);
+
+            // Both F_i and g_i are non-decreasing; bound max(0, F_i - g_i) on each subinterval
+            // over [0, kSrgbToeLinear] by F_i(x1) - g_i(x0).
+            float max_eps = 0.0f;
+            for (int k = 0; k < kToeSteps; ++k) {
+                const float x0 = detail::kSrgbToeLinear * (static_cast<float>(k) / static_cast<float>(kToeSteps));
+                const float x1 = detail::kSrgbToeLinear * (static_cast<float>(k + 1) / static_cast<float>(kToeSteps));
+                const float f_hi = srgb_channel_to_linear(inv * (12.92f * x1) + u);
+                const float g_lo = std::pow(inv * std::pow(x0, kInvGamma) + c, 2.4f);
+                max_eps = std::max(max_eps, f_hi - g_lo);
+            }
+            // When y <= kSrgbToeEncoded for x >= kSrgbToeLinear, y/12.92 exceeds
+            // ((y+0.055)/1.055)^2.4 by at most ~2.2e-6, bounded inside kNumericalSafetyMargin.
+            toe_residual += w[i] * max_eps;
+        }
+        const float minkowski =
+            std::pow(inv * std::pow(l, kInvGamma) + std::pow(c_norm_24, kInvGamma), 2.4f);
+        worst = std::max(worst, minkowski + toe_residual + detail::kNumericalSafetyMargin);
+        return std::clamp(worst, 0.0f, 1.0f);
+    }
+
+    // Light mode (minimize): h_i(x) = (inv * x^(1/2.4) + c_i)^2.4 with c_i >= 0 is
+    // globally concave on [0, 1], so its minimum on the slice polytope is achieved at a vertex.
+    std::array<float, 3> c_arr{};
+    float neg_residual = 0.0f;
+    for (std::size_t i = 0; i < 3; ++i) {
+        const float u = a * sr[i] - detail::kUnormQuantMargin;
+        const float c_raw = (u + 0.055f * a) / 1.055f;
+        const float c = std::max(0.0f, c_raw);
+        c_arr[i] = c;
+
+        float max_diff = 0.0f;
+        auto bound_interval = [&](float a_x, float b_x, int steps) noexcept {
+            if (b_x <= a_x) return;
+            for (int k = 0; k < steps; ++k) {
+                const float t0 = static_cast<float>(k) / static_cast<float>(steps);
+                const float t1 = static_cast<float>(k + 1) / static_cast<float>(steps);
+                const float x0 = a_x + (b_x - a_x) * t0;
+                const float x1 = a_x + (b_x - a_x) * t1;
+                const float h_hi = std::pow(inv * std::pow(x1, kInvGamma) + c, 2.4f);
+                const float f_lo = srgb_channel_to_linear(inv * linear_channel_to_srgb(x0) + u);
+                max_diff = std::max(max_diff, h_hi - f_lo);
+            }
+        };
+
+        bound_interval(0.0f, detail::kSrgbToeLinear, kToeSteps);
+        if (c_raw < 0.0f) {
+            bound_interval(detail::kSrgbToeLinear, 1.0f, kToeSteps);
+        } else if (inv * detail::kSrgbToeEncoded + u < detail::kSrgbToeEncoded) {
+            const float s_cross = std::clamp((detail::kSrgbToeEncoded - u) / inv,
+                                             detail::kSrgbToeEncoded,
+                                             1.0f);
+            const float x_cross = srgb_channel_to_linear(s_cross);
+            bound_interval(detail::kSrgbToeLinear, x_cross, kToeSteps);
+        }
+        neg_residual += w[i] * max_diff;
+    }
+
+    float lower_h = 2.0f;
+    auto consider_vertex = [&](const std::array<float, 3>& lin) noexcept {
+        float sum = 0.0f;
+        for (std::size_t i = 0; i < 3; ++i) {
+            sum += w[i] * std::pow(inv * std::pow(lin[i], kInvGamma) + c_arr[i], 2.4f);
+        }
+        lower_h = std::min(lower_h, sum);
+    };
 
     // Enumerate vertices of [0, 1]^3 intersected with dot(w, lin) == l.
     for (std::size_t free_idx = 0; free_idx < 3; ++free_idx) {
@@ -356,14 +444,14 @@ namespace detail {
                     lin[free_idx] = std::clamp(vf, 0.0f, 1.0f);
                     lin[idx_a] = va;
                     lin[idx_b] = vb;
-                    consider({
-                        linear_channel_to_srgb(lin[0]),
-                        linear_channel_to_srgb(lin[1]),
-                        linear_channel_to_srgb(lin[2]),
-                    });
+                    consider_vertex(lin);
                 }
             }
         }
+    }
+
+    if (lower_h <= 1.0f) {
+        worst = std::min(worst, std::max(0.0f, lower_h - neg_residual - detail::kNumericalSafetyMargin));
     }
     return std::clamp(worst, 0.0f, 1.0f);
 }
@@ -371,7 +459,13 @@ namespace detail {
 // Resolves opaque foreground colors, system font roles, crisp border stroke, and
 // explicit backing scrim recommendation for a normalized linear RGB background luminance.
 // Guarantees active text >= 4.5:1 and key icons/borders >= 3.0:1 against the worst-case
-// effective background luminance (both linear and gamma-encoded sRGB-UNORM blending).
+// effective background luminance (both linear and 8-bit UNORM sRGB compositing).
+//
+// Integration contract:
+// - Run ONLY when ThemeMode or the sampled background luminance statistic changes, and cache
+//   the returned Palette in the adapter. Do NOT call this function per frame or per pixel.
+// - `background_luminance` MUST represent the protected text/icon region directly behind
+//   the foreground glyphs, NOT an arbitrary album-cover average color.
 [[nodiscard]] inline Palette resolve_palette(ThemeMode mode, float background_luminance) noexcept {
     bool sanitized = false;
     bool valid_mode = true;
@@ -396,7 +490,7 @@ namespace detail {
     const bool finite_input = std::isfinite(background_luminance);
     float raw_luma = 0.0f;
     if (!finite_input) {
-        // Unknown background luminance: use safe mid-point record and enforce opaque backing.
+        // Unknown background luminance: use safe polarity endpoint record and enforce opaque backing.
         raw_luma = (p.mode == ThemeMode::light) ? 1.0f : 0.0f;
         sanitized = true;
     } else {
@@ -480,22 +574,24 @@ namespace detail {
         return min_text_cr(eff) >= kMinActiveTextContrast && min_icon_cr(eff) >= kMinIconBorderContrast;
     };
 
-    float lo = 0.0f;
-    float hi = 1.0f;
-    for (int iter = 0; iter < 28; ++iter) {
-        const float mid = 0.5f * (lo + hi);
-        if (meets(mid)) {
+    // Search discrete 0.01 coverage steps directly so the returned alpha matches
+    // the exact value passed into blend_srgb_unorm without floating-point accumulation drift.
+    int lo = 1;
+    int hi = 100;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo) / 2;
+        if (meets(static_cast<float>(mid) / 100.0f)) {
             hi = mid;
         } else {
-            lo = mid;
+            lo = mid + 1;
         }
     }
-
-    float alpha = std::min(1.0f, std::ceil(hi * 100.0f) / 100.0f);
-    while (alpha < 1.0f && !meets(alpha)) {
-        alpha = std::min(1.0f, alpha + 0.01f);
+    int step = hi;
+    while (step < 100 && !meets(static_cast<float>(step) / 100.0f)) {
+        ++step;
     }
 
+    const float alpha = static_cast<float>(step) / 100.0f;
     const float eff = blend_srgb_worst_case_luminance(raw_luma, p.scrim.color, alpha, maximize_worst_case);
     p.scrim.required = true;
     p.scrim.alpha = alpha;

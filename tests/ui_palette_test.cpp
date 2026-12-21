@@ -39,20 +39,20 @@ bool verify_palette_invariants(const lf::ui::Palette& p,
     const float eff = p.scrim.effective_background_luminance;
     for (TextRole role : {TextRole::primary, TextRole::secondary, TextRole::selected}) {
         const float cr = contrast_ratio(relative_luminance(p.text(role)), eff);
-        if (cr + 1e-4f < kMinActiveTextContrast) {
+        if (cr < kMinActiveTextContrast) {
             return fail(base_code + 7, "active text contrast below 4.5:1"), false;
         }
     }
     for (Srgb icon : {p.icon_primary, p.icon_active, p.stroke.color, p.progress_fill}) {
         const float cr = contrast_ratio(relative_luminance(icon), eff);
-        if (cr + 1e-4f < kMinIconBorderContrast) {
+        if (cr < kMinIconBorderContrast) {
             return fail(base_code + 8, "icon/border/progress contrast below 3.0:1"), false;
         }
     }
-    if (p.min_active_text_contrast + 1e-4f < kMinActiveTextContrast) {
+    if (p.min_active_text_contrast < kMinActiveTextContrast) {
         return fail(base_code + 9, "reported min_active_text_contrast below 4.5:1"), false;
     }
-    if (p.min_icon_border_contrast + 1e-4f < kMinIconBorderContrast) {
+    if (p.min_icon_border_contrast < kMinIconBorderContrast) {
         return fail(base_code + 10, "reported min_icon_border_contrast below 3.0:1"), false;
     }
     if (!p.stroke.required || p.stroke.width_dip < 1.0f || p.stroke.alpha != 1.0f) {
@@ -95,7 +95,7 @@ bool verify_concrete_cover(lf::ui::ThemeMode mode,
     const float bg_luma = relative_luminance(cover);
     const Palette p = resolve_palette(mode, bg_luma);
     if (!verify_palette_invariants(p, mode, base_code)) {
-        std::fprintf(stderr, "  cover=%s luma=%.4f\n", label, bg_luma);
+        std::fprintf(stderr, "  cover=%s luma=%.6f\n", label, bg_luma);
         return false;
     }
 
@@ -105,26 +105,44 @@ bool verify_concrete_cover(lf::ui::ThemeMode mode,
     // Real linear-light composite check.
     const float linear_luma = blend_linear_luminance(bg_luma, p.scrim.color, p.scrim.alpha);
 
+    // Reported worst-case effective luminance must conservatively bound actual quantized output.
+    const float eff = p.scrim.effective_background_luminance;
+    if (mode == ThemeMode::light && unorm_luma < eff) {
+        std::fprintf(stderr, "  bound light cover=%s alpha=%.2f unorm_luma=%.6f < eff=%.6f\n",
+                     label, p.scrim.alpha, unorm_luma, eff);
+        return fail(base_code + 19, "light worst-case luminance bound violated by UNORM output"), false;
+    }
+    if (mode != ThemeMode::light && unorm_luma > eff) {
+        std::fprintf(stderr, "  bound dark/hc cover=%s alpha=%.2f unorm_luma=%.6f > eff=%.6f\n",
+                     label, p.scrim.alpha, unorm_luma, eff);
+        return fail(base_code + 19, "dark/hc worst-case luminance bound violated by UNORM output"), false;
+    }
+
     for (TextRole role : {TextRole::primary, TextRole::secondary, TextRole::selected}) {
         const float text_l = relative_luminance(p.text(role));
-        // Allow tiny rounding slack from 8-bit integer rounding in blend_srgb_unorm (<= 0.05).
-        if (contrast_ratio(text_l, unorm_luma) < kMinActiveTextContrast - 0.05f) {
-            std::fprintf(stderr, "  unorm cover=%s alpha=%.2f text_cr=%.3f\n",
-                         label, p.scrim.alpha, contrast_ratio(text_l, unorm_luma));
+        // Enforce exact product target on quantized 8-bit UNORM output (no masking slack).
+        if (contrast_ratio(text_l, unorm_luma) < kMinActiveTextContrast) {
+            std::fprintf(stderr, "  unorm cover=%s alpha=%.2f comp=#%02X%02X%02X text_cr=%.6f\n",
+                         label, p.scrim.alpha, composited_unorm.r, composited_unorm.g,
+                         composited_unorm.b, contrast_ratio(text_l, unorm_luma));
             return fail(base_code + 20, "sRGB-UNORM composited active text below 4.5:1"), false;
         }
-        if (contrast_ratio(text_l, linear_luma) + 1e-3f < kMinActiveTextContrast) {
-            std::fprintf(stderr, "  linear cover=%s alpha=%.2f text_cr=%.3f\n",
+        if (contrast_ratio(text_l, linear_luma) < kMinActiveTextContrast) {
+            std::fprintf(stderr, "  linear cover=%s alpha=%.2f text_cr=%.6f\n",
                          label, p.scrim.alpha, contrast_ratio(text_l, linear_luma));
             return fail(base_code + 21, "linear composited active text below 4.5:1"), false;
         }
     }
     for (Srgb icon : {p.icon_primary, p.icon_active, p.stroke.color, p.progress_fill}) {
         const float icon_l = relative_luminance(icon);
-        if (contrast_ratio(icon_l, unorm_luma) < kMinIconBorderContrast - 0.05f) {
+        if (contrast_ratio(icon_l, unorm_luma) < kMinIconBorderContrast) {
+            std::fprintf(stderr, "  unorm cover=%s alpha=%.2f icon_cr=%.6f\n",
+                         label, p.scrim.alpha, contrast_ratio(icon_l, unorm_luma));
             return fail(base_code + 22, "sRGB-UNORM composited icon/border below 3.0:1"), false;
         }
-        if (contrast_ratio(icon_l, linear_luma) + 1e-3f < kMinIconBorderContrast) {
+        if (contrast_ratio(icon_l, linear_luma) < kMinIconBorderContrast) {
+            std::fprintf(stderr, "  linear cover=%s alpha=%.2f icon_cr=%.6f\n",
+                         label, p.scrim.alpha, contrast_ratio(icon_l, linear_luma));
             return fail(base_code + 23, "linear composited icon/border below 3.0:1"), false;
         }
     }
@@ -213,6 +231,73 @@ int main() {
         }
     }
 
+    // 3b. Deterministic quantized-rounding regressions from PR #5 review and boundary scan.
+    {
+        constexpr std::array<NamedCover, 4> kRegressions{{
+            {"repro_light_00E1B4", {0x00, 0xE1, 0xB4}},
+            {"repro_dark_323CAA", {0x32, 0x3C, 0xAA}},
+            {"boundary_light_6CDAC5", {0x6C, 0xDA, 0xC5}},
+            {"boundary_dark_741F92", {0x74, 0x1F, 0x92}},
+        }};
+        for (ThemeMode mode : {ThemeMode::light, ThemeMode::dark}) {
+            int code = 560 + static_cast<int>(mode) * 40;
+            for (const auto& c : kRegressions) {
+                if (!verify_concrete_cover(mode, c.color, c.name, code)) return code;
+                code += 4;
+            }
+        }
+    }
+
+    // 3c. Exhaustive RGB step-5 scan (0, 5, ..., 255) for light and dark modes (281,216 checks):
+    //     asserts actual 8-bit UNORM composited output meets exact 4.5:1 / 3.0:1 targets.
+    {
+        std::array<float, 256> lut{};
+        for (std::size_t i = 0; i < lut.size(); ++i) {
+            lut[i] = srgb_channel_to_linear(static_cast<float>(i) / 255.0f);
+        }
+        auto fast_luma = [&](Srgb c) noexcept {
+            return 0.2126f * lut[c.r] + 0.7152f * lut[c.g] + 0.0722f * lut[c.b];
+        };
+        for (ThemeMode mode : {ThemeMode::light, ThemeMode::dark}) {
+            for (int r = 0; r <= 255; r += 5) {
+                for (int g = 0; g <= 255; g += 5) {
+                    for (int b = 0; b <= 255; b += 5) {
+                        const Srgb bg{
+                            static_cast<std::uint8_t>(r),
+                            static_cast<std::uint8_t>(g),
+                            static_cast<std::uint8_t>(b),
+                        };
+                        const float bg_l = fast_luma(bg);
+                        const Palette p = resolve_palette(mode, bg_l);
+                        const Srgb comp = blend_srgb_unorm(bg, p.scrim.color, p.scrim.alpha);
+                        const float unorm_l = fast_luma(comp);
+                        const float eff = p.scrim.effective_background_luminance;
+                        if ((mode == ThemeMode::light && unorm_l < eff) ||
+                            (mode == ThemeMode::dark && unorm_l > eff)) {
+                            std::fprintf(stderr, "  scan bound mode=%d bg=#%02X%02X%02X a=%.2f unorm=%.6f eff=%.6f\n",
+                                         static_cast<int>(mode), bg.r, bg.g, bg.b, p.scrim.alpha, unorm_l, eff);
+                            return fail(590, "step-5 RGB scan violated worst-case luminance bound");
+                        }
+                        for (TextRole role : {TextRole::primary, TextRole::secondary, TextRole::selected}) {
+                            const float text_l = fast_luma(p.text(role));
+                            if (contrast_ratio(text_l, unorm_l) < kMinActiveTextContrast) {
+                                std::fprintf(stderr, "  scan text mode=%d bg=#%02X%02X%02X a=%.2f comp=#%02X%02X%02X cr=%.6f\n",
+                                             static_cast<int>(mode), bg.r, bg.g, bg.b, p.scrim.alpha,
+                                             comp.r, comp.g, comp.b, contrast_ratio(text_l, unorm_l));
+                                return fail(591, "step-5 RGB scan UNORM text contrast below 4.5:1");
+                            }
+                        }
+                        for (Srgb icon : {p.icon_primary, p.icon_active, p.stroke.color, p.progress_fill}) {
+                            if (contrast_ratio(fast_luma(icon), unorm_l) < kMinIconBorderContrast) {
+                                return fail(592, "step-5 RGB scan UNORM icon/border contrast below 3.0:1");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 4. Dense luminance sweep [0, 1] at 0.005 step (201 samples per mode).
     for (ThemeMode mode : {ThemeMode::light, ThemeMode::dark, ThemeMode::high_contrast}) {
         for (int i = 0; i <= 200; ++i) {
@@ -222,20 +307,54 @@ int main() {
         }
     }
 
-    // 5. Monotonicity check: light mode scrim decreases as background gets brighter;
-    //    dark mode scrim increases as background gets brighter.
+    // 5. Monotonicity check across 1,001 steps: light mode scrim is non-increasing and
+    //    dark mode scrim is non-decreasing as background luminance rises.
     {
-        const float l_dark = resolve_palette(ThemeMode::light, 0.0f).scrim.alpha;
-        const float l_mid = resolve_palette(ThemeMode::light, 0.5f).scrim.alpha;
-        const float l_bright = resolve_palette(ThemeMode::light, 1.0f).scrim.alpha;
-        if (!(l_dark >= l_mid && l_mid >= l_bright)) {
-            return fail(700, "light mode scrim alpha must be non-increasing with luminance");
+        float prev_light = 1.0f;
+        float prev_dark = 0.0f;
+        for (int i = 0; i <= 1000; ++i) {
+            const float luma = static_cast<float>(i) / 1000.0f;
+            const float l_alpha = resolve_palette(ThemeMode::light, luma).scrim.alpha;
+            const float d_alpha = resolve_palette(ThemeMode::dark, luma).scrim.alpha;
+            if (l_alpha > prev_light) {
+                return fail(700, "light mode scrim alpha must be non-increasing with luminance");
+            }
+            if (d_alpha < prev_dark) {
+                return fail(701, "dark mode scrim alpha must be non-decreasing with luminance");
+            }
+            prev_light = l_alpha;
+            prev_dark = d_alpha;
         }
-        const float d_dark = resolve_palette(ThemeMode::dark, 0.0f).scrim.alpha;
-        const float d_mid = resolve_palette(ThemeMode::dark, 0.5f).scrim.alpha;
-        const float d_bright = resolve_palette(ThemeMode::dark, 1.0f).scrim.alpha;
-        if (!(d_dark <= d_mid && d_mid <= d_bright)) {
-            return fail(701, "dark mode scrim alpha must be non-decreasing with luminance");
+    }
+
+    // 5b. Direct soundness check for blend_srgb_worst_case_luminance across extreme overlays
+    //     (including pure black/white/primaries exercising dark-overlay c_raw < 0 and endpoints).
+    {
+        constexpr std::array<Srgb, 7> kOverlays{{
+            {0, 0, 0}, {255, 255, 255}, {255, 0, 0}, {0, 255, 0}, {0, 0, 255},
+            {0xF6, 0xF8, 0xFC}, {0x0B, 0x0E, 0x14},
+        }};
+        for (Srgb ov : kOverlays) {
+            for (float a : {0.0f, 0.01f, 0.02f, 0.1f, 0.5f, 0.99f, 1.0f}) {
+                for (int r = 0; r <= 255; r += 51) {
+                    for (int g = 0; g <= 255; g += 51) {
+                        for (int b = 0; b <= 255; b += 51) {
+                            const Srgb bg{
+                                static_cast<std::uint8_t>(r),
+                                static_cast<std::uint8_t>(g),
+                                static_cast<std::uint8_t>(b),
+                            };
+                            const float bg_l = relative_luminance(bg);
+                            const float act = relative_luminance(blend_srgb_unorm(bg, ov, a));
+                            const float lo = blend_srgb_worst_case_luminance(bg_l, ov, a, false);
+                            const float hi = blend_srgb_worst_case_luminance(bg_l, ov, a, true);
+                            if (act < lo || act > hi) {
+                                return fail(705, "blend_srgb_worst_case_luminance failed to bound UNORM output");
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -328,6 +447,7 @@ int main() {
     }
 
     std::puts("OK: ui_palette_test passed (all endpoints, 11 synthetic covers x 3 modes, "
-              "201-step sweep x 3 modes, monotonicity, NaN/Inf/clamp/enum safety, high contrast)");
+              "quantized UNORM regressions, step-5 RGB scan x 2 modes, 201-step sweep x 3 modes, "
+              "1001-step monotonicity, extreme-overlay bounds, NaN/Inf/clamp/enum safety, high contrast)");
     return 0;
 }

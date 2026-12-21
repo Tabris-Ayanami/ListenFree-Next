@@ -15,17 +15,25 @@
 
 ## 合成背景假设与对比度口径
 
-1. **输入定义**：`resolve_palette(ThemeMode, float background_luminance) noexcept` 接收**归一化线性 RGB 相对亮度** `background_luminance ∈ [0.0, 1.0]`（IEC 61966-2-1 / WCAG 2.1 权重 `0.2126 R + 0.7152 G + 0.0722 B`）。
-2. **禁止降低文字不透明度伪造达标**：所有文本角色 `primary`、`secondary`、`selected`、`disabled` 均输出不透明 8-bit `Srgb`。对比度不足时，显式返回 `scrim.required = true`、底衬色 `scrim.color`、建议覆盖度 `scrim.alpha` 与触发原因 `scrim.reason`。
-3. **双合成路径最坏情况包络**：
-   - `src/renderer.cpp` 当前使用 `DXGI_FORMAT_B8G8R8A8_UNORM`（非 `_SRGB` 视图）进行 Direct2D / D3D11 合成，即**伽马编码 sRGB 空间 alpha 混合**。
-   - 在高饱和封面（例如纯红 `#FF0000`、纯蓝 `#0000FF`、纯青 `#00FFFF`）上，伽马编码空间叠加半透明底衬后的有效亮度可能明显偏离线性空间混合。
-   - 因此 `blend_srgb_worst_case_luminance()` 同时评估**线性光混合**与**sRGB-UNORM 混合在中性灰及线性 RGB 亮度切片全部可行顶点**下的最坏亮度（深色/高对比模式取最亮上界，浅色模式取最暗下界），再按 `0.01` 步长向上取整求解 `scrim.alpha`。
-4. **验收阈值**：
-   - 活动文本（`primary` / `secondary` / `selected`）：相对 `effective_background_luminance` ≥ **4.5:1**（`high_contrast` 下实测 ≥ 16.11:1，超过 WCAG AAA 7:1）。
-   - 关键图标 / 边界描边 / 进度条已播段（`icon_primary` / `icon_active` / `stroke` / `progress_fill`）：相对 `effective_background_luminance` ≥ **3.0:1**。
+1. **输入定义与采样区域契约**：
+   - `resolve_palette(ThemeMode, float background_luminance) noexcept` 接收**归一化线性 RGB 相对亮度** `background_luminance ∈ [0.0, 1.0]`（IEC 61966-2-1 / WCAG 2.1 权重 `0.2126 R + 0.7152 G + 0.0722 B`）。
+   - **采样区域要求**：将来接入渲染器时，亮度输入**必须对应受保护文字/图标区域背后的实际背景亮度统计**，**不得**直接使用任意整张封面的平均色。
+2. **调用频率与缓存契约**：
+   - 本求解器包含保守包络计算与 `0.01` 步长离散二分，**仅在 `ThemeMode` 或受保护区域背景亮度统计发生变化后运行，并由适配器缓存返回的 `Palette`**。
+   - **严禁在每帧绘制热路径或每像素着色器中调用**。
+3. **禁止降低文字不透明度伪造达标**：所有文本角色 `primary`、`secondary`、`selected`、`disabled` 均输出不透明 8-bit `Srgb`。对比度不足时，显式返回 `scrim.required = true`、底衬色 `scrim.color`、建议覆盖度 `scrim.alpha` 与触发原因 `scrim.reason`。
+4. **双合成路径与 8-bit UNORM 量化保守包络**：
+   - `src/renderer.cpp` 当前使用 `DXGI_FORMAT_B8G8R8A8_UNORM`（非 `_SRGB` 视图）进行 Direct2D / D3D11 合成，即**伽马编码 sRGB 空间 alpha 混合**并在输出时四舍五入至 8-bit 整数。
+   - 对任意 `0 < alpha < 1`，`blend_srgb_unorm()` 的单通道舍入误差最高达 `±0.5 LSB`（取 `kUnormQuantMargin = 0.501 / 255.0` 覆盖半步舍入与 float32 误差）；`alpha == 0` 或 `alpha == 1` 无量化误差，直接返回精确端点亮度。
+   - `blend_srgb_worst_case_luminance()` 同时包络**线性光混合**与**含 `±0.5 LSB` 量化误差的 8-bit sRGB-UNORM 混合**：
+     - 深色 / 高对比模式（`maximize == true`，取最亮上界）：对线性 RGB 亮度切片使用 `p = 2.4` 的 Minkowski 解析上界，并叠加 IEC 61966-2-1 线性趾部的区间算术残差上界（同时包含 `kNumericalSafetyMargin = 1e-5` 覆盖 `y <= 0.04045` 与 `std::pow` 浮点误差）。
+     - 浅色模式（`maximize == false`，取最暗下界）：构造全局凹代理函数 `h_i(x) = (inv * x^(1/2.4) + c_i)^2.4`（其最小值精确落在亮度切片多胞形顶点），再减去 `max(0, h_i - F_i)` 的区间算术残差上界。
+   - `resolve_palette()` 直接对整数步长 `1..100`（对应 `alpha = 0.01..1.00`）二分求解，避免 `+= 0.01f` 浮点累积漂移。
+5. **验收阈值（零容差掩盖）**：
+   - 活动文本（`primary` / `secondary` / `selected`）：相对 `effective_background_luminance`、线性混合输出及 `blend_srgb_unorm()` 量化输出均严格 ≥ **4.5:1**（**不再**使用 `-0.05` 之类的负容差掩盖；`high_contrast` 下实测 ≥ `16.11:1`，超过 WCAG AAA 7:1）。
+   - 关键图标 / 边界描边 / 进度条已播段（`icon_primary` / `icon_active` / `stroke` / `progress_fill`）：上述三处口径均严格 ≥ **3.0:1**。
    - `disabled_text`：保持不透明 RGB 且在浅色（`#6C7585`）和深色（`#8892A6`）中与 `secondary_text` 明确拉开层次（按 WCAG 2.1 对非活动控件豁免 4.5:1 要求；`high_contrast` 下仍达 **9.71:1**）。
-5. **异常输入与高对比退化**：
+6. **异常输入与高对比退化**：
    - 有限越界输入（`< 0.0f` 或 `> 1.0f`）裁剪至 `[0.0f, 1.0f]`，`-0.0f` 归一化为 `+0.0f`，置位 `input_was_sanitized = true`。
    - `NaN`、`+Inf`、`-Inf` 或非法 `ThemeMode` 枚举值视为未知背景亮度，安全回退至 `scrim.required = true`、`scrim.alpha = 1.0f`（不透明底衬）、`reason = BackingReason::invalid_input`、`reduce_transparency_recommended = true`。
    - `ThemeMode::high_contrast` 始终返回不透明纯黑底衬（`alpha = 1.0f`）、`prefers_solid_surface = true`、`reduce_transparency_recommended = true` 与 `1.5 DIP` 实色 `#FFFFFF` 边界描边，避免切换高饱和/纯白/纯黑封面时大面积闪烁。
@@ -81,43 +89,50 @@
 
 ## 合成色卡对照（同一组 11 张合成封面）
 
-以下数据由 `lf::ui::resolve_palette`（Linux GCC 13.3.0，`-std=c++23 -O2`）直接输出。`comp` 为 `blend_srgb_unorm(封面, scrim.color, scrim.alpha)` 模拟 `DXGI_FORMAT_B8G8R8A8_UNORM` 混合后的合成色；`txt` / `ico` 为相对于最坏情况有效亮度 `effL` 的最小对比度。**仅几何/色值计算预览，非 Windows 渲染截图。**
+以下数据由修正量化保守界后的 `lf::ui::resolve_palette`（Linux GCC 13.3.0，`-std=c++23 -O2`）直接输出。`comp` 为 `blend_srgb_unorm(封面, scrim.color, scrim.alpha)` 模拟 `DXGI_FORMAT_B8G8R8A8_UNORM` 混合后的合成色；`txt(界)` 为相对于保守最坏有效亮度 `effL` 的最小文本对比度，`txt(UNORM)` 为 `comp` 的实测最小文本对比度，`ico(界)` 为相对于 `effL` 的最小图标/描边对比度。**仅几何/色值计算预览，非 Windows 渲染截图。**
 
 ### 浅色模式 (`ThemeMode::light`，`scrim.color = #F6F8FC`)
 
-| 合成封面 | RGB | `L` | `scrim.required` | `alpha` | `reason` | `effL` | `comp` | `txt` 最小 | `ico` 最小 | 建议减透明 |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `pure_black` | `#000000` | `0.0000` | `true` | `0.81` | `low_contrast_text` | `0.5826` | `#C7C9CC` | `4.56:1` | `3.38:1` | `false` |
-| `deep_indigo` | `#1C008C` | `0.0214` | `true` | `0.80` | `low_contrast_text` | `0.5820` | `#CAC6E6` | `4.56:1` | `3.38:1` | `false` |
-| `sat_blue` | `#0000FF` | `0.0722` | `true` | `0.79` | `low_contrast_text` | `0.5803` | `#C2C4FD` | `4.55:1` | `3.37:1` | `false` |
-| `sat_red` | `#FF0000` | `0.2126` | `true` | `0.74` | `low_contrast_text` | `0.5767` | `#F8B8BA` | `4.52:1` | `3.35:1` | `false` |
-| `mid_gray` | `#808080` | `0.2159` | `true` | `0.74` | `low_contrast_text` | `0.5837` | `#D7D9DC` | `4.57:1` | `3.39:1` | `false` |
-| `sat_magenta` | `#FF00FF` | `0.2848` | `true` | `0.71` | `low_contrast_text` | `0.5823` | `#F9B0FD` | `4.56:1` | `3.38:1` | `false` |
-| `neon_orange` | `#FF7000` | `0.3285` | `true` | `0.59` | `low_contrast_text` | `0.5803` | `#FAC095` | `4.55:1` | `3.37:1` | `false` |
-| `sat_green` | `#00FF00` | `0.7152` | `false` | `0.00` | `none` | `0.7152` | `#00FF00` | `5.52:1` | `4.09:1` | `false` |
-| `sat_cyan` | `#00FFFF` | `0.7874` | `false` | `0.00` | `none` | `0.7874` | `#00FFFF` | `6.04:1` | `4.48:1` | `false` |
-| `sat_yellow` | `#FFFF00` | `0.9278` | `false` | `0.00` | `none` | `0.9278` | `#FFFF00` | `7.06:1` | `5.23:1` | `false` |
-| `pure_white` | `#FFFFFF` | `1.0000` | `false` | `0.00` | `none` | `1.0000` | `#FFFFFF` | `7.58:1` | `5.61:1` | `false` |
+| 合成封面 | RGB | `L` | `scrim.required` | `alpha` | `reason` | `effL` | `comp` | `txt(界)` | `txt(UNORM)` | `ico(界)` | 建议减透明 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `pure_black` | `#000000` | `0.0000` | `true` | `0.82` | `low_contrast_text` | `0.5787` | `#CACBCF` | `4.54:1` | `4.67:1` | `3.36:1` | `false` |
+| `deep_indigo` | `#1C008C` | `0.0214` | `true` | `0.81` | `low_contrast_text` | `0.5778` | `#CDC9E7` | `4.53:1` | `4.73:1` | `3.36:1` | `false` |
+| `sat_blue` | `#0000FF` | `0.0722` | `true` | `0.80` | `low_contrast_text` | `0.5747` | `#C5C6FD` | `4.51:1` | `4.64:1` | `3.34:1` | `false` |
+| `sat_red` | `#FF0000` | `0.2126` | `true` | `0.76` | `low_contrast_text` | `0.5800` | `#F8BCC0` | `4.55:1` | `4.67:1` | `3.37:1` | `false` |
+| `mid_gray` | `#808080` | `0.2159` | `true` | `0.75` | `low_contrast_text` | `0.5765` | `#D9DADD` | `4.52:1` | `5.42:1` | `3.35:1` | `false` |
+| `sat_magenta` | `#FF00FF` | `0.2848` | `true` | `0.73` | `low_contrast_text` | `0.5829` | `#F8B5FD` | `4.57:1` | `4.70:1` | `3.38:1` | `false` |
+| `neon_orange` | `#FF7000` | `0.3285` | `true` | `0.59` | `low_contrast_text` | `0.5765` | `#FAC095` | `4.52:1` | `4.70:1` | `3.35:1` | `false` |
+| `sat_green` | `#00FF00` | `0.7152` | `false` | `0.00` | `none` | `0.7152` | `#00FF00` | `5.52:1` | `5.52:1` | `4.09:1` | `false` |
+| `sat_cyan` | `#00FFFF` | `0.7874` | `false` | `0.00` | `none` | `0.7874` | `#00FFFF` | `6.04:1` | `6.04:1` | `4.48:1` | `false` |
+| `sat_yellow` | `#FFFF00` | `0.9278` | `false` | `0.00` | `none` | `0.9278` | `#FFFF00` | `7.06:1` | `7.06:1` | `5.23:1` | `false` |
+| `pure_white` | `#FFFFFF` | `1.0000` | `false` | `0.00` | `none` | `1.0000` | `#FFFFFF` | `7.58:1` | `7.58:1` | `5.61:1` | `false` |
 
 ### 深色模式 (`ThemeMode::dark`，`scrim.color = #0B0E14`)
 
-| 合成封面 | RGB | `L` | `scrim.required` | `alpha` | `reason` | `effL` | `comp` | `txt` 最小 | `ico` 最小 | 建议减透明 |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `pure_black` | `#000000` | `0.0000` | `false` | `0.00` | `none` | `0.0000` | `#000000` | `10.59:1` | `8.71:1` | `false` |
-| `deep_indigo` | `#1C008C` | `0.0214` | `false` | `0.00` | `none` | `0.0214` | `#1C008C` | `7.42:1` | `6.10:1` | `false` |
-| `sat_blue` | `#0000FF` | `0.0722` | `true` | `0.07` | `low_contrast_text` | `0.0675` | `#0101EF` | `4.51:1` | `3.71:1` | `false` |
-| `sat_red` | `#FF0000` | `0.2126` | `true` | `0.70` | `low_contrast_text` | `0.0668` | `#540A0E` | `4.53:1` | `3.73:1` | `false` |
-| `mid_gray` | `#808080` | `0.2159` | `true` | `0.71` | `low_contrast_text` | `0.0657` | `#2D2F33` | `4.58:1` | `3.76:1` | `false` |
-| `sat_magenta` | `#FF00FF` | `0.2848` | `true` | `0.78` | `low_contrast_text` | `0.0661` | `#410B48` | `4.56:1` | `3.75:1` | `false` |
-| `neon_orange` | `#FF7000` | `0.3285` | `true` | `0.81` | `low_contrast_text` | `0.0659` | `#392110` | `4.57:1` | `3.75:1` | `false` |
-| `sat_green` | `#00FF00` | `0.7152` | `true` | `0.92` | `low_contrast_text` | `0.0612` | `#0A2112` | `4.76:1` | `3.91:1` | `true` |
-| `sat_cyan` | `#00FFFF` | `0.7874` | `true` | `0.92` | `low_contrast_text` | `0.0670` | `#0A2127` | `4.53:1` | `3.72:1` | `true` |
-| `sat_yellow` | `#FFFF00` | `0.9278` | `true` | `0.94` | `low_contrast_text` | `0.0598` | `#1A1C13` | `4.82:1` | `3.97:1` | `true` |
-| `pure_white` | `#FFFFFF` | `1.0000` | `true` | `0.94` | `low_contrast_text` | `0.0641` | `#1A1C22` | `4.64:1` | `3.82:1` | `true` |
+| 合成封面 | RGB | `L` | `scrim.required` | `alpha` | `reason` | `effL` | `comp` | `txt(界)` | `txt(UNORM)` | `ico(界)` | 建议减透明 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `pure_black` | `#000000` | `0.0000` | `false` | `0.00` | `none` | `0.0000` | `#000000` | `10.59:1` | `10.59:1` | `8.71:1` | `false` |
+| `deep_indigo` | `#1C008C` | `0.0214` | `false` | `0.00` | `none` | `0.0214` | `#1C008C` | `7.42:1` | `7.42:1` | `6.10:1` | `false` |
+| `sat_blue` | `#0000FF` | `0.0722` | `true` | `0.07` | `low_contrast_text` | `0.0675` | `#0101EF` | `4.51:1` | `4.70:1` | `3.71:1` | `false` |
+| `sat_red` | `#FF0000` | `0.2126` | `true` | `0.70` | `low_contrast_text` | `0.0668` | `#540A0E` | `4.53:1` | `7.42:1` | `3.73:1` | `false` |
+| `mid_gray` | `#808080` | `0.2159` | `true` | `0.71` | `low_contrast_text` | `0.0657` | `#2D2F33` | `4.58:1` | `6.76:1` | `3.76:1` | `false` |
+| `sat_magenta` | `#FF00FF` | `0.2848` | `true` | `0.78` | `low_contrast_text` | `0.0661` | `#410B48` | `4.56:1` | `7.75:1` | `3.75:1` | `false` |
+| `neon_orange` | `#FF7000` | `0.3285` | `true` | `0.81` | `low_contrast_text` | `0.0659` | `#392110` | `4.57:1` | `7.57:1` | `3.75:1` | `false` |
+| `sat_green` | `#00FF00` | `0.7152` | `true` | `0.92` | `low_contrast_text` | `0.0612` | `#0A2112` | `4.76:1` | `8.55:1` | `3.91:1` | `true` |
+| `sat_cyan` | `#00FFFF` | `0.7874` | `true` | `0.92` | `low_contrast_text` | `0.0670` | `#0A2127` | `4.53:1` | `8.41:1` | `3.72:1` | `true` |
+| `sat_yellow` | `#FFFF00` | `0.9278` | `true` | `0.94` | `low_contrast_text` | `0.0598` | `#1A1C13` | `4.82:1` | `8.69:1` | `3.97:1` | `true` |
+| `pure_white` | `#FFFFFF` | `1.0000` | `true` | `0.94` | `low_contrast_text` | `0.0641` | `#1A1C22` | `4.64:1` | `8.59:1` | `3.82:1` | `true` |
 
 ### 高对比模式 (`ThemeMode::high_contrast`，`scrim.color = #000000`)
 
 以上全部 11 张合成封面均返回：`scrim.required = true`、`alpha = 1.00`、`reason = high_contrast_mode`、`effL = 0.0000`、`comp = #000000`、`txt 最小 = 16.11:1`（`primary = 21.00:1`、`secondary = 17.71:1`、`selected = 16.11:1`）、`ico 最小 = 16.11:1`、`stroke.width_dip = 1.5`、`reduce_transparency_recommended = true`。
+
+### PR #5 量化舍入回归样例（修正前后对照）
+
+| 模式与背景 | `L` | 修正前 `alpha` / `comp` / 实测 `selected` | 修正后 `alpha` / `effL` / `comp` / `txt(界)` / 实测 `selected` |
+| --- | --- | --- | --- |
+| `light` `#00E1B4` | `0.5715` | `0.02` / `#05E1B5` / `4.489661:1`（未达标） | `0.06` / `0.5745` / `#0FE2B8` / `4.506150:1` / `4.542776:1` |
+| `dark` `#323CAA` | `0.0681` | `0.01` / `#323CA9` / `4.497670:1`（未达标） | `0.02` / `0.0672` / `#313BA7` / `4.519744:1` / `4.576764:1` |
 
 ## 层次关系示意图（仅几何/分层说明）
 
@@ -132,11 +147,15 @@ flowchart LR
 ## 与 `shaders/glass.hlsl` 后续接入说明
 
 当前 `shaders/glass.hlsl` 将玻璃区域固定向深色 `{0.065, 0.077, 0.105}` 混合；若 Dot 后续接入 `lf::ui::resolve_palette`：
-- 传入局部采样背景（或封面缩略图降采样）的归一化线性 RGB 相对亮度，注意区别已混色玻璃表面亮度与原封面亮度，避免重复叠加 `scrim`。
+- **缓存要求**：仅在主题切换或受保护区域亮度统计变化时调用一次 `resolve_palette()` 并缓存结果，**不在每帧绘制或每像素着色器中调用**。
+- **采样区域**：传入**受保护文字/图标区域背后**局部背景（已混色玻璃表面或实际底层合成区域）的归一化线性 RGB 相对亮度，**不要**使用任意整张封面的平均色，也避免对已叠加 `scrim` 的区域重复叠加。
 - 当 `scrim.required == true` 时，可在玻璃着色器或 Direct2D 文本下层绘制 `scrim.color` + `scrim.alpha`；若 `reduce_transparency_recommended == true`，可进一步收敛折射强度。
 - `stroke` 可与边缘高光叠加，确保深底深玻璃或亮底浅玻璃时仍保留 ≥ 3:1 的几何边界。
 
 ## 验收与待验证边界
 
-- **已在云端 Linux 验证**：纯 C++23 头文件零警告编译（`-std=c++23 -O2 -Wall -Wextra -Werror` 及 `-Wpedantic` / `-Wconversion -Wsign-conversion`）、端点/饱和封面/201 步全亮度扫描/单调性/NaN/Inf/越界/非法枚举/高对比测试、仓库现有 8 项 portable CTest。
-- **待 Dot 在 Windows x64 验收**：MSVC / MinGW-w64 编译链接、DirectWrite 实际渲染与中英混排字形回退、`100% / 125% / 150%` DPI 清晰度、窄窗与最大化裁切、`shaders/glass.hlsl` 实机叠层观感、系统高对比主题切换与 `2560×1600 / 165 Hz` 实机表现。
+- **已在云端 Linux 验证（软件色彩模型，非 Windows 渲染结果）**：
+  - 纯 C++23 头文件零警告编译（`-std=c++23 -O2 -Wall -Wextra -Werror` 及 `-Wpedantic -Wconversion -Wsign-conversion`）。
+  - `tests/ui_palette_test.cpp`（移除 `-0.05` 负容差，直接检验量化输出 ≥ `4.5:1` / `3.0:1`）：端点、11 张合成封面 × 3 模式、`#00E1B4` / `#323CAA` 与边界样例、RGB 步长 `5` 全量扫描 × 2 模式（`281,216` 点，零失败）、201 步全亮度扫描 × 3 模式、1,001 步单调性、极端覆盖色 `blend_srgb_worst_case_luminance` 包络、NaN/Inf/越界/非法枚举/高对比测试。
+  - 独立全量 `256³` 8-bit RGB × 浅/深模式软件扫描（`33,554,432` 次组合）：`light` 实测最小活动文字 `4.500000:1`（`#6CDAC5`, `alpha = 0.00`）、最小图标/描边 `3.333424:1`；`dark` 实测最小活动文字 `4.500001:1`（`#741F92`, `alpha = 0.00`）、最小图标/描边 `3.699268:1`；`UNORM` 与线性光均零失败，10,001 步单调性零违例。
+- **待 Dot 在 Windows x64 验收**：MSVC / MinGW-w64 编译链接与 CTest 注册、DirectWrite 实际渲染与中英混排字形回退、`100% / 125% / 150%` DPI 清晰度、窄窗与最大化裁切、`shaders/glass.hlsl` 实机叠层观感、系统高对比主题切换与 `2560×1600 / 165 Hz` 实机表现。
