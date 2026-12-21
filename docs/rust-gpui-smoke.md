@@ -75,3 +75,22 @@ CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test --locked --no-default-f
 - **新缺陷**：竖向音量拖动时，若第一次移动落在 33 ms 节流窗口且随后停住，滑块到约 36%、数字仍是 87%，松手才更新。复现和修订要求见 [PR 审查](https://github.com/Tabris-Ayanami/ListenFree-Next/pull/11#issuecomment-7925057615)；草稿未合并。
 
 这些结果不覆盖真实声卡、Windows/WASAPI、长曲库滚动、逐字歌词、正式视觉、165 Hz、CPU/GPU/内存/功耗。不要用软件端或调试构建推断这些指标。
+
+### 浮岛音量拖动回归
+
+编译好隔离版 Linux 应用并重放待测 `0002` 后，可用 [图形回归脚本](../scripts/smoke-gpui-volume-linux.sh) 对真实 GPUI 窗口重放鼠标拖动，不需要任何曲库：
+
+```sh
+bash scripts/smoke-gpui-volume-linux.sh /absolute/path/to/meliora ./new-volume-result
+```
+
+需要 Xvfb、X11/XTest、xdotool、xwininfo、xauth、openssl、Python 3、ImageMagick 与 Tesseract。脚本新建结果目录和隔离 HOME，拒绝复用已有目录；在 800×620、默认缩放下先确认初始胶囊，再把按下和移动放进同一批 X11 事件。在松手之前截图记录保留 400 ms 时的读数，松手后再截图对照；运行环境无法打开虚拟图形时应标作未测。数字由截图裁剪后识别，结果目录保留原图、裁剪图、日志和数值，OCR 若识别失败不要当作应用失败。仅使用 ALSA null，不用于音频节奏或性能测量。
+
+实测对照（Debian 13、软件 Vulkan，2026-12-22 北京时间）：
+
+| PR #11 精确版本 | 开始 | 保持按下 | 松手后 |
+|---|---:|---:|---:|
+| `c90b611e50fd6ff31eab1f66b11589b99b6d8089` | 100 | 87 | 36 |
+| `048fa03e34b001dc56fe333e93e75d805eae894b`，3 次独立启动 | 100 | 36 | 36 |
+
+修订版完整 Linux 应用已链接并运行，ELF SHA-256 `ab929af4179368b45920a975b9330af6e7704a825864b7549ae5ae1b5a2b0591`，提取的 13 项逻辑测试通过。不声称量得 33 ms 端到端延迟、Windows 音量/视觉或音频硬件结果。
