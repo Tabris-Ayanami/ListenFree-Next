@@ -15,7 +15,7 @@ public:
     void shuffle(bool enabled);
     enum class Stop { none, pending, acknowledged, failed };
     [[nodiscard]] Stop stop_state() const;
-    struct Track { std::uint64_t identity{}; unsigned slot{}; std::wstring title; };
+    struct Track { std::uint64_t identity{}; unsigned slot{}; std::wstring title; std::shared_ptr<const std::filesystem::path> local_file; };
     [[nodiscard]] Track track() const;
     struct QueueView {
         std::uint64_t version{};

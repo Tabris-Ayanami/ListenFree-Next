@@ -22,13 +22,14 @@ public:
         return Read::line;
     }
 };
-enum class Op { status, open, queue, queue_view, select, next, previous, restart, shuffle, pause, resume, stop, seek, volume, quit };
+enum class Op { status, track_file, open, queue, queue_view, select, next, previous, restart, shuffle, pause, resume, stop, seek, volume, quit };
 enum class Error { none, malformed, bad_version, unknown_op, bad_argument, stale_id };
 struct Request {
     std::uint64_t id{};
     Op op{};
     std::string_view path;
     unsigned value{};
+    std::uint64_t identity{};
     Error error{Error::malformed};
 };
 
@@ -72,6 +73,9 @@ inline Request parse(std::string_view line) {
         r.op=command=="open"?Op::open:command=="queue"?Op::queue:Op::select;
         if (arg.empty()) return r;
         r.path=arg;
+    } else if (command=="track_file") {
+        r.op=Op::track_file;
+        if (!number(arg,r.identity) || !r.identity) return r;
     } else if (command=="seek" || command=="volume" || command=="shuffle") {
         r.op=command=="seek" ? Op::seek : command=="volume" ? Op::volume : Op::shuffle;
         if (!number(arg,r.value) || r.value>(r.op==Op::shuffle?1u:10000u)) return r;
@@ -158,6 +162,28 @@ inline bool selection(std::string_view text,std::uint64_t& version,unsigned& ind
            number(text.substr(split+1),index) && index<256;
 }
 
+// A reply for the current local path, independently versioned so existing LF1
+// status fields and old clients stay compatible.
+inline bool track_file(std::string_view line,std::uint64_t expected,std::uint64_t& identity,
+                       std::string_view& path) {
+    identity=0; path={};
+    if (line.size()>=max_line || !line.starts_with("LFP1\t")) return false;
+    line.remove_prefix(5);
+    const auto a=line.find('\t');
+    const auto b=a==line.npos?line.npos:line.find('\t',a+1);
+    std::uint64_t id{}, track{};
+    if (b==line.npos||!number(line.substr(0,a),id)||id!=expected||
+        !number(line.substr(a+1,b-a-1),track)) return false;
+    line.remove_prefix(b+1);
+    if (!line.empty()) {
+        if (!track||line.size()<4||
+            !((line[0]>='A'&&line[0]<='Z')||(line[0]>='a'&&line[0]<='z'))||
+            line[1]!=':'||(line[2]!='\\'&&line[2]!='/')||line.find(':',2)!=line.npos) return false;
+        for (unsigned char c:line) if (c<32||c==127) return false;
+    }
+    identity=track; path=line;
+    return true;
+}
 inline bool queue_names(std::string_view line,std::uint64_t expected,std::uint64_t version,
                         std::vector<std::string_view>& names) {
     if (line.empty() || line.size()>max_line || line.back()=='\t') return false;

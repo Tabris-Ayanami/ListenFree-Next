@@ -49,15 +49,19 @@ std::filesystem::path local_path(std::string_view bytes) {
     return std::filesystem::path(path);
 }
 
-std::string title(const std::filesystem::path& path) {
-    auto name=path.stem().wstring();
-    if (name.empty() || name.size()>255) return {};
+std::string path_text(std::wstring_view name,std::size_t limit) {
+    if (name.empty() || name.size()>limit) return {};
     const auto len=static_cast<int>(name.size());
     const auto n=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,name.data(),len,nullptr,0,nullptr,nullptr);
-    if (!n) return {};
+    if (!n || static_cast<std::size_t>(n)>limit) return {};
     std::string text(static_cast<std::size_t>(n),'\0');
     if (!WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,name.data(),len,text.data(),n,nullptr,nullptr)) return {};
+    for (unsigned char c:text) if (c<32||c==127) return {};
     return text;
+}
+std::string title(const std::filesystem::path& path) {
+    auto name=path.stem().wstring();
+    return name.size()<=255?path_text(name,1020):std::string{};
 }
 struct Session {
     Audio audio;
@@ -176,6 +180,15 @@ std::string dispatch(Session& session,core::Gate& gate,
         try {
             switch(r.op) {
                 case Op::status: break;
+                case Op::track_file: {
+                    const auto current=queue.identity();
+                    std::ostringstream out;
+                    out<<"LFP1\t"<<r.id<<'\t'<<current<<'\t';
+                    if (current==r.identity && queue.current())
+                        out<<path_text(queue.current()->native(),core::max_line-64);
+                    out<<'\n';
+                    return std::move(out).str();
+                }
                 case Op::open: {
                     auto path=local_path(r.path);
                     if (path.empty()) { result="invalid_local_file"; break; }

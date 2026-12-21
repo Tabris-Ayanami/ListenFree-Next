@@ -153,6 +153,9 @@ struct CoreClient::Connection {
             connect();
             bool active=true; // first status also verifies the protocol.
             std::uint64_t id=0, queue_version=0;
+            std::uint64_t file_track=0;
+            bool supports_track_file=true;
+            std::shared_ptr<const std::filesystem::path> file;
             auto titles=std::make_shared<const std::vector<std::wstring>>();
             HANDLE events[]{quit.get(),wake.get()};
             while (!exiting()) {
@@ -179,6 +182,27 @@ struct CoreClient::Connection {
                 }
                 if (response.slot>titles->size())
                     throw WinError{E_FAIL,L"Invalid active queue slot"};
+                if (response.track!=file_track) {
+                    file.reset();
+                    if (response.track && supports_track_file) {
+                        const auto loc=transaction("track_file\t"+std::to_string(response.track),++id);
+                        if (exiting()) break;
+                        std::uint64_t verified{};
+                        std::string_view bytes;
+                        if (core::track_file(loc,id,verified,bytes)) {
+                            if (verified!=response.track) continue; // track changed during the round trip
+                            if (!bytes.empty()) {
+                                try { file=std::make_shared<const std::filesystem::path>(wide(bytes)); }
+                                catch (const WinError&) { /* metadata is optional */ }
+                            }
+                        } else {
+                            core::Reply legacy;
+                            if (core::response(loc,id,legacy)&&legacy.result=="unknown_op")
+                                supports_track_file=false;
+                        }
+                    }
+                    file_track=response.track;
+                }
                 PlaybackStatus s{};
                 s.state=read_state(response.state);
                 s.error=static_cast<HRESULT>(std::bit_cast<std::int32_t>(response.hr));
@@ -205,7 +229,7 @@ struct CoreClient::Connection {
                                     Stop::acknowledged : Stop::failed;
                     if (!pending.empty()) continue; // Don't displace newer UI intent.
                     snapshot=s;
-                    track_info={response.track,response.slot,wide(response.title)};
+                    track_info={response.track,response.slot,wide(response.title),file};
                     current_queue={queue_version,response.slot,titles};
                     acknowledged=response.revision;
                     desired_pause=response.paused!=0;

@@ -179,11 +179,18 @@ struct App {
             shown_track=track.identity;
             if (files.empty()) show_queue=true;
             title=track.title;
-            if (!files.empty() && track.slot && track.slot<=files.size() &&
-                files[track.slot-1].stem().wstring()==track.title) {
+            if (track.local_file) {
+                const auto item=std::find(files.begin(),files.end(),*track.local_file);
+                current=item==files.end()?-1:static_cast<int>(item-files.begin());
+                load_art(*track.local_file);
+            } else if (track.slot && track.slot<=files.size() &&
+                       files[track.slot-1].stem().wstring()==track.title) {
                 current=static_cast<int>(track.slot)-1;
                 load_art(files[track.slot-1]);
-            } else load_art({});
+            } else {
+                current=-1;
+                load_art({});
+            }
             dirty();
         }
         if (a.state==Playback::error && last!=Playback::error) {

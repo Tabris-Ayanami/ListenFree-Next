@@ -53,4 +53,20 @@ int main() {
         queue_names("LFQ1\t4\t17\t2\tA",4,17,names) ||
         !queue_names("LFQ1\t5\t18\t0",5,18,names) || !names.empty() ||
         !selection("17|1",version,slot) || version!=17 || slot!=1 || selection("17|256",version,slot)) return 9;
+    auto request=parse("LF1\t10\ttrack_file\t42");
+    if(request.op!=Op::track_file||request.error!=Error::none||request.identity!=42||
+       parse("LF1\t10\ttrack_file\t0").error!=Error::bad_argument||
+       parse("LF1\t10\ttrack_file\t18446744073709551616").error!=Error::bad_argument||
+       parse("LF1\t10\ttrack_file\t42\tC:/wrong.wav").error!=Error::malformed) return 10;
+    std::uint64_t track=0;
+    std::string_view path;
+    if(!track_file("LFP1\t8\t42\tC:\\Music\\x.wav",8,track,path)||track!=42||
+       path!="C:\\Music\\x.wav"||
+       !track_file("LFP1\t8\t43\t",8,track,path)||track!=43||!path.empty()||
+       track_file("LFP1\t7\t42\tC:/x",8,track,path)||
+       track_file("LFP1\t8\t0\tC:/x",8,track,path)||
+       track_file("LFP1\t8\t42\t\\\\server\\x",8,track,path)||
+       track_file("LFP1\t8\t42\tC:/x:alternate",8,track,path)||
+       track_file("LFP1\t8\t42\tC:/x\tfake",8,track,path)||
+       track_file("LFP1\t8\t42\tC:/"+std::string(max_line,'X'),8,track,path)) return 11;
 }
