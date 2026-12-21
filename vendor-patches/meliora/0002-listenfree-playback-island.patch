@@ -1,0 +1,3351 @@
+diff --git a/src/ui/app.rs b/src/ui/app.rs
+index 4c86165..f8555d2 100644
+--- a/src/ui/app.rs
++++ b/src/ui/app.rs
+@@ -140,7 +140,16 @@ impl Render for MainWindow {
+                     .max_w_full()
+                     .max_h_full()
+                     .child(
+-                        // 侧边栏占满全高（贴到窗口最底部），播放栏只在其右侧
++                        // ListenFree 浮岛 dock：跨越左侧栏与内容区，底部独立悬浮且不遮挡侧栏底部按钮。
++                        // 不固定 68px 且不包 cached，以便展开(80+margin)/收起(62+margin)高度变化即时生效。
++                        div()
++                            .flex()
++                            .w_full()
++                            .flex_shrink_0()
++                            .child(self.controls.clone()),
++                    )
++                    .child(
++                        // 侧边栏与主内容区共享浮岛上方全部高度
+                         div()
+                             .flex()
+                             .flex_grow(1.0)
+@@ -149,44 +158,31 @@ impl Render for MainWindow {
+                             .child(self.sidebar.clone())
+                             .child(
+                                 div()
+-                                    .flex()
+-                                    .flex_col()
++                                    .w_full()
+                                     .flex_1()
+                                     .min_w(px(0.0))
+                                     .min_h(px(0.0))
++                                    .flex()
++                                    .max_w_full()
++                                    .max_h_full()
+                                     .overflow_hidden()
+                                     .child(
+-                                        div()
+-                                            .w_full()
+-                                            .flex_grow(1.0)
+-                                            .min_h(px(0.0))
+-                                            .flex()
+-                                            .max_w_full()
+-                                            .max_h_full()
+-                                            .overflow_hidden()
+-                                            .child(
+-                                                AnyView::from(self.library.clone()).cached(
+-                                                    StyleRefinement::default()
+-                                                        .flex_1()
+-                                                        .min_w(px(0.0))
+-                                                        .h_full()
+-                                                        .max_w_full()
+-                                                        .max_h_full(),
+-                                                ),
+-                                            )
+-                                            .when(show_sidebar, |this| {
+-                                                this.child(self.right_sidebar.render(
+-                                                    cx,
+-                                                    show_queue,
+-                                                    show_lyrics,
+-                                                ))
+-                                            }),
+-                                    )
+-                                    .child(div().flex().w_full().h(px(68.0)).child(
+-                                        AnyView::from(self.controls.clone()).cached(
+-                                            StyleRefinement::default().flex_1().w_full().h_full(),
++                                        AnyView::from(self.library.clone()).cached(
++                                            StyleRefinement::default()
++                                                .flex_1()
++                                                .min_w(px(0.0))
++                                                .h_full()
++                                                .max_w_full()
++                                                .max_h_full(),
+                                         ),
+-                                    )),
++                                    )
++                                    .when(show_sidebar, |this| {
++                                        this.child(self.right_sidebar.render(
++                                            cx,
++                                            show_queue,
++                                            show_lyrics,
++                                        ))
++                                    }),
+                             ),
+                     )
+                     .child(self.header.clone())
+diff --git a/src/ui/controls.rs b/src/ui/controls.rs
+index 4f5413c..376e638 100644
+--- a/src/ui/controls.rs
++++ b/src/ui/controls.rs
+@@ -3,16 +3,22 @@ mod replaygain;
+ 
+ pub use info_section::InfoSection;
+ 
+-use crate::ui::storage::{DEFAULT_CONTROLS_LEFT_WIDTH, DEFAULT_CONTROLS_RIGHT_WIDTH};
++use std::{
++    cell::RefCell,
++    rc::Rc,
++    time::{Duration, Instant},
++};
++
+ use crate::ui::{
+     components::{
+         context::context,
+         icons::{
+-            LYRICS, MAXIMIZE, MENU, MICROPHONE, NEXT_TRACK, PAUSE, PLAY, PREV_TRACK, REPEAT,
+-            REPEAT_OFF, REPEAT_ONCE, SHUFFLE, icon,
++            CHEVRON_DOWN, CHEVRON_UP, DOTS_VERTICAL, HEART, HEART_FILLED, LYRICS, MAXIMIZE,
++            MICROPHONE, NEXT_TRACK, PAUSE, PLAY, PLAYLIST, PREV_TRACK, REPEAT, REPEAT_OFF,
++            REPEAT_ONCE, SHUFFLE, icon,
+         },
+         menu::{menu, menu_check_item, menu_item},
+-        resizable::{ResizeEdge, resizable},
++        popover::ClosePopover,
+         slider::{SLIDER_CHANGE_INTERVAL, slider},
+         tooltip::{build_tooltip, tooltip_container},
+         transition::{HoverTransition, TransitionExt},
+@@ -26,10 +32,219 @@ use crate::ui::{
+ use cntp_i18n::tr;
+ use gpui::{InteractiveElement, prelude::FluentBuilder, *};
+ use meliora_playback::{events::RepeatState, interface::PlaybackInterface, thread::PlaybackState};
+-use meliora_settings::SettingsGlobal;
++use meliora_settings::{SettingsGlobal, replaygain::ReplayGainMode};
+ 
+ use self::replaygain::ReplayGainButton;
+ 
++// ListenFree FloatingPlayer.qml 尺寸基准（逻辑 px）。
++const ISLAND_HEIGHT_EXPANDED: f32 = 80.0;
++const ISLAND_HEIGHT_COLLAPSED: f32 = 62.0;
++const ISLAND_COLLAPSED_WIDTH: f32 = 166.0;
++const ISLAND_RADIUS_EXPANDED: f32 = 18.0;
++const ISLAND_RADIUS_COLLAPSED: f32 = 31.0;
++const ISLAND_COVER_COLLAPSED: f32 = 46.0;
++const ISLAND_VOLUME_CAPSULE_HEIGHT: f32 = 144.0;
++const VOLUME_CLOSE_GRACE: Duration = Duration::from_millis(140);
++const VOLUME_ECHO_GRACE: Duration = Duration::from_millis(600);
++const VOLUME_ECHO_EPSILON: f32 = 0.005;
++const VOLUME_WHEEL_SCALE: f64 = 0.01666666;
++const VOLUME_HITBOX_PAD_X: Pixels = px(7.0);
++const MIN_INFO_WIDTH: f32 = 120.0;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum IslandTier {
++    Wide,
++    Medium,
++    Compact,
++    UltraCompact,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) struct IslandLayout {
++    pub tier: IslandTier,
++    pub edge_margin: f32,
++    pub inner_pad_x: f32,
++    pub cover_size: f32,
++    pub cover_gap: f32,
++    pub button_size: f32,
++    pub transport_gap: f32,
++    pub right_gap: f32,
++    pub section_gap: f32,
++    pub center_group_w: f32,
++    pub right_group_w: f32,
++    pub symmetric_center: bool,
++    pub show_duration_label: bool,
++    pub inline_extras: bool,
++    pub show_sample_rate_badge: bool,
++}
++
++impl IslandLayout {
++    pub(crate) fn cover_slot_w(self) -> f32 {
++        self.cover_size + self.cover_gap
++    }
++
++    pub(crate) fn island_width(self, viewport_width: f32) -> f32 {
++        (viewport_width - 2.0 * self.edge_margin).max(0.0)
++    }
++
++    pub(crate) fn inner_width(self, viewport_width: f32) -> f32 {
++        (self.island_width(viewport_width) - 2.0 * self.inner_pad_x).max(0.0)
++    }
++}
++
++/// 根据当前窗口宽度计算浮岛断点与几何参数。
++/// 纯函数，可在无 GUI 环境下用单元测试核验各宽度零重叠。
++pub(crate) fn compute_island_layout(viewport_width: f32) -> IslandLayout {
++    let viewport_width = if viewport_width.is_finite() {
++        viewport_width.max(0.0)
++    } else {
++        800.0
++    };
++
++    let (
++        tier,
++        edge_margin,
++        inner_pad_x,
++        cover_size,
++        cover_gap,
++        button_size,
++        transport_gap,
++        right_gap,
++        section_gap,
++        show_duration_label,
++        inline_extras,
++        show_sample_rate_badge,
++    ) = if viewport_width >= 1040.0 {
++        (
++            IslandTier::Wide,
++            14.0,
++            14.0,
++            52.0,
++            12.0,
++            34.0,
++            12.0,
++            10.0,
++            16.0,
++            true,
++            true,
++            true,
++        )
++    } else if viewport_width >= 880.0 {
++        (
++            IslandTier::Medium,
++            14.0,
++            14.0,
++            52.0,
++            12.0,
++            34.0,
++            10.0,
++            8.0,
++            12.0,
++            false,
++            true,
++            true,
++        )
++    } else if viewport_width >= 640.0 {
++        (
++            IslandTier::Compact,
++            12.0,
++            12.0,
++            48.0,
++            10.0,
++            32.0,
++            8.0,
++            6.0,
++            10.0,
++            false,
++            false,
++            true,
++        )
++    } else {
++        (
++            IslandTier::UltraCompact,
++            8.0,
++            10.0,
++            44.0,
++            8.0,
++            28.0,
++            4.0,
++            4.0,
++            6.0,
++            false,
++            false,
++            false,
++        )
++    };
++
++    let center_group_w = 3.0 * button_size + 2.0 * transport_gap;
++    let right_group_w = 5.0 * button_size + 4.0 * right_gap;
++    let inner_w = (viewport_width - 2.0 * edge_margin - 2.0 * inner_pad_x).max(0.0);
++    let side_w = (inner_w - center_group_w) / 2.0 - section_gap;
++    let symmetric_center =
++        side_w >= right_group_w && side_w >= cover_size + cover_gap + MIN_INFO_WIDTH;
++
++    IslandLayout {
++        tier,
++        edge_margin,
++        inner_pad_x,
++        cover_size,
++        cover_gap,
++        button_size,
++        transport_gap,
++        right_gap,
++        section_gap,
++        center_group_w,
++        right_group_w,
++        symmetric_center,
++        show_duration_label,
++        inline_extras,
++        show_sample_rate_badge,
++    }
++}
++
++/// 播放模式按钮左键循环状态机：
++/// 列表循环 → 单曲循环 → 随机 → 关闭（若 always_repeat 则回到列表循环）。
++/// 返回目标 `(next_shuffling, next_repeating)`；所有 Meliora 原生状态均可达且可逆。
++fn next_playback_mode(
++    shuffling: bool,
++    repeating: RepeatState,
++    always_repeat: bool,
++) -> (bool, RepeatState) {
++    if shuffling {
++        let next_repeat = if always_repeat {
++            RepeatState::Repeating
++        } else {
++            RepeatState::NotRepeating
++        };
++        return (false, next_repeat);
++    }
++
++    match repeating {
++        RepeatState::NotRepeating => (false, RepeatState::Repeating),
++        RepeatState::Repeating => (false, RepeatState::RepeatingOne),
++        RepeatState::RepeatingOne => (true, RepeatState::Repeating),
++    }
++}
++
++fn normalized_vertical_volume(y: f32, top_y: f32, height: f32) -> f32 {
++    if !y.is_finite() || !top_y.is_finite() || !height.is_finite() || height <= 0.0 {
++        return 0.0;
++    }
++    (1.0 - (y - top_y) / height).clamp(0.0, 1.0)
++}
++
++fn wheel_volume_delta(pixel_y: f32) -> f64 {
++    f64::from(pixel_y) * VOLUME_WHEEL_SCALE
++}
++
++fn volume_scroll_delta(ev: &ScrollWheelEvent) -> f64 {
++    if ev.delta.precise() {
++        wheel_volume_delta(ev.delta.pixel_delta(px(1.0)).y.into())
++    } else {
++        ev.delta.pixel_delta(px(VOLUME_WHEEL_SCALE as f32)).y.into()
++    }
++}
++
+ /// `entity` 变化时重新渲染；这是那些自身不带额外状态的全局模型镜像的默认接线。
+ pub(crate) fn observe_notify<O: 'static, T: 'static>(cx: &mut Context<O>, entity: &Entity<T>) {
+     cx.observe(entity, |_, _, cx| {
+@@ -60,35 +275,70 @@ impl TransportAction {
+     }
+ }
+ 
+-/// 「上一曲 / 播放 / 下一曲」这组按钮的一个端头：30×28 的按钮，点击时派发自己的
+-/// 动作、吞掉按下事件、悬停时淡入背景。外侧圆角由调用方加。
++/// 浮岛圆形图标按钮（ListenFree 风格）：上/下一首及尾部 5 键统一采用圆形轻抬起按钮外观。
+ fn transport_button(
+     id: &'static str,
+     icon_path: &'static str,
+     tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
+     action: TransportAction,
++    button_size: f32,
+     theme: &Theme,
+ ) -> HoverTransition {
++    let icon_size = if button_size <= 28.0 {
++        px(15.0)
++    } else {
++        ICON_MD
++    };
+     div()
+-        .w(px(30.0))
+-        .h(px(28.0))
++        .size(px(button_size))
++        .rounded_full()
++        .border_1()
++        .border_color(theme.playback_button_border)
+         .bg(theme.playback_button)
+         .flex()
+         .items_center()
+         .justify_center()
++        .flex_shrink_0()
+         .cursor_pointer()
+         .id(id)
+         .active(|style| style.bg(theme.playback_button_active))
+         .on_mouse_down(MouseButton::Left, swallow_press)
+         .on_click(move |_, window, cx| action.dispatch(window, cx))
+-        .child(icon(icon_path).size(ICON_MD))
++        .child(icon(icon_path).size(icon_size))
+         .tooltip(tooltip)
+         .into_transition(theme.playback_button, theme.playback_button_hover)
+ }
+ 
+-/// 播放栏 25×25 方形开关（音量、队列、歌词、ReplayGain）共用的外观：圆角方形，
+-/// 带标准播放按钮的背景、悬停与激活着色。调用方传入一个有状态的 div，
+-/// 在其上叠加图标、tooltip 与处理器。
++fn island_round_button(
++    id: &'static str,
++    diameter: f32,
++    enabled: bool,
++    theme: &Theme,
++) -> Stateful<Div> {
++    div()
++        .id(id)
++        .size(px(diameter))
++        .rounded_full()
++        .border_1()
++        .border_color(theme.playback_button_border)
++        .bg(theme.playback_button)
++        .flex()
++        .items_center()
++        .justify_center()
++        .flex_shrink_0()
++        .when(enabled, |this| {
++            this.cursor_pointer()
++                .hover(|style| style.bg(theme.playback_button_hover))
++                .active(|style| style.bg(theme.playback_button_active))
++                .on_mouse_down(MouseButton::Left, swallow_press)
++        })
++        .when(!enabled, |this| {
++            this.cursor_default()
++                .on_mouse_down(MouseButton::Left, swallow_press)
++        })
++}
++
++/// 播放栏 25×25 方形开关（ReplayGain 等共用外观）；保留签名以兼容 `replaygain.rs`。
+ fn playback_toggle_button<D>(button: D, theme: &Theme) -> D
+ where
+     D: Styled + StatefulInteractiveElement,
+@@ -108,11 +358,35 @@ where
+         .active(|this| this.bg(theme.playback_button_active))
+ }
+ 
++fn compact_extra_button<D>(button: D, theme: &Theme) -> D
++where
++    D: Styled + StatefulInteractiveElement,
++{
++    button
++        .rounded(px(theme.radius_sm))
++        .size(px(22.0))
++        .flex()
++        .items_center()
++        .justify_center()
++        .flex_shrink_0()
++        .border_color(theme.playback_button_border)
++        .bg(theme.playback_button)
++        .cursor_pointer()
++        .hover(|this| this.bg(theme.playback_button_hover))
++        .active(|this| this.bg(theme.playback_button_active))
++}
++
+ pub struct Controls {
+     info_section: Entity<InfoSection>,
++    playback_section: Entity<PlaybackSection>,
+     scrubber: Entity<Scrubber>,
+     secondary_controls: Entity<SecondaryControls>,
++    extras_controls: Entity<ExtrasControls>,
++    collapsed: Entity<bool>,
++    playback_info: PlaybackInfo,
++    #[allow(dead_code)]
+     left_width: Entity<Pixels>,
++    #[allow(dead_code)]
+     right_width: Entity<Pixels>,
+ }
+ 
+@@ -121,70 +395,292 @@ impl Controls {
+         let models = cx.global::<Models>();
+         let left_width = models.controls_left_width.clone();
+         let right_width = models.controls_right_width.clone();
+-        cx.new(|cx| Self {
+-            info_section: InfoSection::new(cx),
+-            scrubber: Scrubber::new(cx),
+-            secondary_controls: SecondaryControls::new(cx, show_queue, show_lyrics),
+-            left_width,
+-            right_width,
++        let info_section = InfoSection::new(cx);
++        let playback_section = PlaybackSection::new(cx);
++        let scrubber = Scrubber::new(cx);
++        let collapsed = cx.new(|_| false);
++        let secondary_controls = SecondaryControls::new_with_controls(
++            cx,
++            show_queue.clone(),
++            show_lyrics.clone(),
++            info_section.clone(),
++            collapsed.clone(),
++        );
++        let extras_controls = ExtrasControls::new(cx, show_queue, show_lyrics);
++        let playback_info = cx.global::<PlaybackInfo>().clone();
++
++        cx.new(|cx| {
++            observe_notify(cx, &collapsed);
++            observe_notify(cx, &info_section);
++            observe_notify(cx, &playback_info.playback_state);
++            observe_notify(cx, &playback_info.stop_after_current);
++
++            Self {
++                info_section,
++                playback_section,
++                scrubber,
++                secondary_controls,
++                extras_controls,
++                collapsed,
++                playback_info,
++                left_width,
++                right_width,
++            }
+         })
+     }
++
++    fn render_collapsed_pill(&self, layout: IslandLayout, cx: &mut Context<Self>) -> Div {
++        let theme = cx.global::<Theme>();
++        let state = *self.playback_info.playback_state.read(cx);
++        let stop_after_current = *self.playback_info.stop_after_current.read(cx);
++        let collapsed = self.collapsed.clone();
++        let cover_top = (ISLAND_HEIGHT_COLLAPSED - ISLAND_COVER_COLLAPSED) / 2.0;
++
++        let cover = self.info_section.read(cx).render_cover_slot(
++            self.info_section.downgrade(),
++            ISLAND_COVER_COLLAPSED,
++            ISLAND_COVER_COLLAPSED / 2.0,
++            true,
++            cx,
++        );
++
++        let play_pause = context("collapsed-play-button-context")
++            .with(
++                div()
++                    .size(px(42.0))
++                    .rounded_full()
++                    .bg(theme.button_primary)
++                    .text_color(theme.button_primary_text)
++                    .shadow_sm()
++                    .relative()
++                    .flex()
++                    .items_center()
++                    .justify_center()
++                    .flex_shrink_0()
++                    .cursor_pointer()
++                    .id("collapsed-play-button")
++                    .hover(|style| style.bg(theme.button_primary_hover))
++                    .active(|style| style.bg(theme.button_primary_active))
++                    .on_mouse_down(MouseButton::Left, swallow_press)
++                    .on_click(|_, window, cx| {
++                        window.dispatch_action(Box::new(PlayPause), cx);
++                    })
++                    .when(state == PlaybackState::Playing, |div| {
++                        div.child(
++                            icon(PAUSE)
++                                .size(ICON_MD)
++                                .text_color(theme.button_primary_text),
++                        )
++                        .tooltip(build_tooltip(tr!("PAUSE", "Pause")))
++                    })
++                    .when(state != PlaybackState::Playing, |div| {
++                        div.child(
++                            icon(PLAY)
++                                .size(ICON_MD)
++                                .text_color(theme.button_primary_text),
++                        )
++                        .tooltip(build_tooltip(tr!("PLAY", "Play")))
++                    })
++                    .when(stop_after_current, |this| {
++                        this.child(
++                            div()
++                                .id("collapsed-stop-after-current-indicator")
++                                .absolute()
++                                .top(px(3.0))
++                                .right(px(3.0))
++                                .size(px(6.0))
++                                .rounded_full()
++                                .bg(theme.stop_after_current_indicator)
++                                .tooltip(build_tooltip(tr!(
++                                    "STOP_AFTER_CURRENT_TOOLTIP",
++                                    "Will stop after current track"
++                                ))),
++                        )
++                    }),
++            )
++            .child(menu().item(menu_check_item(
++                "collapsed-stop-after-current-menu-item",
++                stop_after_current,
++                tr!("ACTION_STOP_AFTER_CURRENT"),
++                |_, window, cx| {
++                    window.dispatch_action(Box::new(StopAfterCurrent), cx);
++                },
++            )));
++
++        let expand_button = island_round_button("floating-expand-button", 36.0, true, theme)
++            .child(icon(CHEVRON_UP).size(ICON_SM))
++            .tooltip(build_tooltip(tr!("EXPAND_PLAYER", "Expand Player")))
++            .on_click(move |_, _, cx| {
++                collapsed.update(cx, |v, cx| {
++                    *v = false;
++                    cx.notify();
++                });
++            });
++
++        div()
++            .w_full()
++            .px(px(layout.edge_margin))
++            .pt(px(2.0))
++            .pb(px(layout.edge_margin))
++            .flex()
++            .items_center()
++            .child(
++                div()
++                    .id("floating-player-collapsed")
++                    .relative()
++                    .w(px(ISLAND_COLLAPSED_WIDTH))
++                    .h(px(ISLAND_HEIGHT_COLLAPSED))
++                    .rounded(px(ISLAND_RADIUS_COLLAPSED))
++                    .bg(theme.background_secondary)
++                    .border_1()
++                    .border_color(theme.elevated_border_color)
++                    .shadow_md()
++                    .flex()
++                    .items_center()
++                    .on_any_mouse_down(|_, _, cx| {
++                        cx.stop_propagation();
++                    })
++                    .child(
++                        div()
++                            .absolute()
++                            .left(px(10.0))
++                            .top(px(cover_top))
++                            .child(cover),
++                    )
++                    .child(
++                        div()
++                            .absolute()
++                            .left(px(66.0))
++                            .top(px(10.0))
++                            .child(play_pause),
++                    )
++                    .child(
++                        div()
++                            .absolute()
++                            .left(px(120.0))
++                            .top(px(13.0))
++                            .child(expand_button),
++                    ),
++            )
++    }
+ }
+ 
+ impl Render for Controls {
+     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+         let _render = crate::tally_render(crate::RenderedView::Controls);
+-        let decorations = window.window_decorations();
++        let viewport_width: f32 = window.viewport_size().width.into();
++        let layout = compute_island_layout(viewport_width);
++
++        if *self.collapsed.read(cx) {
++            return self.render_collapsed_pill(layout, cx);
++        }
++
+         let theme = cx.global::<Theme>();
++        let cover_top = (ISLAND_HEIGHT_EXPANDED - layout.cover_size) / 2.0;
++        let cover = self.info_section.read(cx).render_cover_slot(
++            self.info_section.downgrade(),
++            layout.cover_size,
++            11.0,
++            true,
++            cx,
++        );
++        let track_info = self
++            .info_section
++            .read(cx)
++            .render_track_info_slot(layout.show_sample_rate_badge, cx);
+ 
+         div()
+-            .flex()
+-            .h(px(68.0))
+             .w_full()
+-            .bg(theme.background_secondary)
+-            .border_t_1()
+-            .border_color(theme.border_color)
+-            .map(|div| match decorations {
+-                Decorations::Server => div,
+-                Decorations::Client { tiling } => div
+-                    .when(!(tiling.bottom || tiling.left), |div| {
+-                        div.rounded_bl(px(theme.radius_md))
+-                    })
+-                    .when(!(tiling.bottom || tiling.right), |div| {
+-                        div.rounded_br(px(theme.radius_md))
+-                    }),
+-            })
+-            .on_any_mouse_down(|_, _, cx| {
+-                cx.stop_propagation();
+-            })
+-            .child(
+-                resizable(
+-                    "controls-left-resizable",
+-                    self.left_width.clone(),
+-                    ResizeEdge::Right,
+-                )
+-                .min_size(px(150.0))
+-                .max_size(px(500.0))
+-                .default_size(DEFAULT_CONTROLS_LEFT_WIDTH)
+-                .border_width(px(0.0))
+-                // 刻意不加缓存：外壳重构后这个子树会失效（缓存重放会嫁接旧框架）
+-                .child(self.info_section.clone()),
+-            )
+-            .child(self.scrubber.clone())
++            .px(px(layout.edge_margin))
++            .pt(px(2.0))
++            .pb(px(layout.edge_margin))
++            .flex()
+             .child(
+-                resizable(
+-                    "controls-right-resizable",
+-                    self.right_width.clone(),
+-                    ResizeEdge::Left,
+-                )
+-                .min_size(px(180.0))
+-                .max_size(px(500.0))
+-                .default_size(DEFAULT_CONTROLS_RIGHT_WIDTH)
+-                .border_width(px(0.0))
+-                .child(
+-                    AnyView::from(self.secondary_controls.clone())
+-                        .cached(StyleRefinement::default().flex().w_full().h_full()),
+-                ),
++                div()
++                    .id("floating-player-island")
++                    .relative()
++                    .w_full()
++                    .h(px(ISLAND_HEIGHT_EXPANDED))
++                    .rounded(px(ISLAND_RADIUS_EXPANDED))
++                    .bg(theme.background_secondary)
++                    .border_1()
++                    .border_color(theme.elevated_border_color)
++                    .shadow_md()
++                    .on_any_mouse_down(|_, _, cx| {
++                        cx.stop_propagation();
++                    })
++                    .child(
++                        div()
++                            .w_full()
++                            .h_full()
++                            .px(px(layout.inner_pad_x))
++                            .flex()
++                            .flex_col()
++                            .justify_center()
++                            .gap(px(2.0))
++                            // 第一行严格保持 ListenFree 顺序：左侧曲目信息 → 中间上首/播放暂停/下首 → 右侧收藏/模式/队列/音量/收起
++                            .child(
++                                div()
++                                    .w_full()
++                                    .h(px(40.0))
++                                    .flex()
++                                    .items_center()
++                                    .gap(px(layout.section_gap))
++                                    .child(
++                                        div()
++                                            .flex()
++                                            .items_center()
++                                            .min_w(px(0.0))
++                                            .overflow_x_hidden()
++                                            .pl(px(layout.cover_slot_w()))
++                                            .flex_1()
++                                            .child(track_info),
++                                    )
++                                    .child(
++                                        div()
++                                            .flex_shrink_0()
++                                            .flex()
++                                            .items_center()
++                                            .justify_center()
++                                            .child(self.playback_section.clone()),
++                                    )
++                                    .child(
++                                        div()
++                                            .flex()
++                                            .items_center()
++                                            .justify_end()
++                                            .when(layout.symmetric_center, |this| {
++                                                this.flex_1().min_w(px(0.0))
++                                            })
++                                            .when(!layout.symmetric_center, |this| {
++                                                this.flex_shrink_0()
++                                            })
++                                            .child(self.secondary_controls.clone()),
++                                    ),
++                            )
++                            // 第二行对齐封面右侧：时间 + 进度条 + 剩余时间 + 既有 Meliora 扩展入口（窄窗收进 ⋯ 弹层）
++                            .child(
++                                div()
++                                    .w_full()
++                                    .h(px(22.0))
++                                    .pl(px(layout.cover_slot_w()))
++                                    .flex()
++                                    .items_center()
++                                    .gap(px(8.0))
++                                    .child(
++                                        div().flex_1().min_w(px(0.0)).child(self.scrubber.clone()),
++                                    )
++                                    .child(self.extras_controls.clone()),
++                            ),
++                    )
++                    // 封面独立锚定在浮岛左侧垂直居中，保证位于行左内边距之上并正常接收悬停/双击/右键。
++                    .child(
++                        div()
++                            .absolute()
++                            .left(px(layout.inner_pad_x))
++                            .top(px(cover_top))
++                            .child(cover),
++                    ),
+             )
+     }
+ }
+@@ -198,8 +694,6 @@ impl PlaybackSection {
+         cx.new(|cx| {
+             let info = cx.global::<PlaybackInfo>().clone();
+             observe_notify(cx, &info.playback_state);
+-            observe_notify(cx, &info.shuffling);
+-            observe_notify(cx, &info.repeating);
+             observe_notify(cx, &info.stop_after_current);
+ 
+             Self { info }
+@@ -208,251 +702,110 @@ impl PlaybackSection {
+ }
+ 
+ impl Render for PlaybackSection {
+-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+         let _render = crate::tally_render(crate::RenderedView::PlaybackSection);
+-        let state = self.info.playback_state.read(cx);
+-        let shuffling = self.info.shuffling.read(cx);
+-        let repeating = *self.info.repeating.read(cx);
++        let state = *self.info.playback_state.read(cx);
+         let stop_after_current = *self.info.stop_after_current.read(cx);
+         let theme = cx.global::<Theme>();
+-        let always_repeat = cx
+-            .global::<SettingsGlobal>()
+-            .model
+-            .read(cx)
+-            .playback
+-            .always_repeat;
+-        let repeat_icon_color = match repeating {
+-            RepeatState::NotRepeating => theme.text,
+-            RepeatState::Repeating => theme.playback_button_toggled,
+-            RepeatState::RepeatingOne => theme.playback_button_repeat_one,
++        let layout = compute_island_layout(window.viewport_size().width.into());
++        let icon_size = if layout.button_size <= 28.0 {
++            px(13.0)
++        } else {
++            ICON_SM
+         };
+ 
+         div()
+-            .mr(auto())
+-            .ml(auto())
+-            .mt(px(5.0))
+             .flex()
+-            .w_full()
+-            .absolute()
+-            .child(
+-                div()
+-                    .rounded(px(theme.radius_sm))
+-                    .w(px(28.0))
+-                    .h(px(25.0))
+-                    .mt(px(3.0))
+-                    .mr(px(6.0))
+-                    .ml_auto()
+-                    .border_color(theme.playback_button_border)
+-                    .flex()
+-                    .items_center()
+-                    .justify_center()
+-                    .hover(|style| style.bg(theme.playback_button_hover).cursor_pointer())
+-                    .id("header-shuffle-button")
+-                    .active(|style| style.bg(theme.playback_button_active))
+-                    .on_mouse_down(MouseButton::Left, swallow_press)
+-                    .on_click(|_, _, cx| {
+-                        cx.global::<PlaybackInterface>().toggle_shuffle();
+-                    })
+-                    .child(icon(SHUFFLE).size(ICON_SM).when(*shuffling, |this| {
+-                        this.text_color(theme.playback_button_toggled)
+-                    }))
+-                    .when_else(
+-                        *shuffling,
+-                        |this| this.tooltip(build_tooltip(tr!("STOP_SHUFFLING", "Stop Shuffling"))),
+-                        |this| this.tooltip(build_tooltip(tr!("SHUFFLE", "Shuffle"))),
+-                    ),
+-            )
++            .items_center()
++            .gap(px(layout.transport_gap))
++            .child(transport_button(
++                "header-prev-button",
++                PREV_TRACK,
++                build_tooltip(tr!("PREVIOUS_TRACK", "Previous Track")),
++                TransportAction::Previous,
++                layout.button_size,
++                theme,
++            ))
+             .child(
+-                div()
+-                    .flex()
+-                    .items_center()
+-                    .gap(px(4.0))
+-                    .child(
+-                        transport_button(
+-                            "header-prev-button",
+-                            PREV_TRACK,
+-                            build_tooltip(tr!("PREVIOUS_TRACK", "Previous Track")),
+-                            TransportAction::Previous,
+-                            theme,
+-                        )
+-                        .rounded_full(),
+-                    )
+-                    .child(
+-                        context("header-play-button-context")
+-                            .with(
+-                                div()
+-                                    .size(px(32.0))
+-                                    .rounded_full()
+-                                    .bg(theme.button_primary)
+-                                    .text_color(theme.button_primary_text)
+-                                    .shadow_sm()
+-                                    .relative()
+-                                    .flex()
+-                                    .items_center()
+-                                    .justify_center()
+-                                    .cursor_pointer()
+-                                    .id("header-play-button")
+-                                    .hover(|style| style.bg(theme.button_primary_hover))
+-                                    .active(|style| style.bg(theme.button_primary_active))
+-                                    .on_mouse_down(MouseButton::Left, swallow_press)
+-                                    .on_click(|_, window, cx| {
+-                                        window.dispatch_action(Box::new(PlayPause), cx);
+-                                    })
+-                                    .when(*state == PlaybackState::Playing, |div| {
+-                                        div.child(
+-                                            icon(PAUSE)
+-                                                .size(ICON_SM)
+-                                                .text_color(theme.button_primary_text),
+-                                        )
+-                                        .tooltip(build_tooltip(tr!("PAUSE", "Pause")))
+-                                    })
+-                                    .when(*state != PlaybackState::Playing, |div| {
+-                                        div.child(
+-                                            icon(PLAY)
+-                                                .size(ICON_SM)
+-                                                .text_color(theme.button_primary_text),
+-                                        )
+-                                        .tooltip(build_tooltip(tr!("PLAY", "Play")))
+-                                    })
+-                                    .when(stop_after_current, |this| {
+-                                        this.child(
+-                                            div()
+-                                                .id("stop-after-current-indicator")
+-                                                .absolute()
+-                                                .top(px(2.0))
+-                                                .right(px(2.0))
+-                                                .size(px(6.0))
+-                                                .rounded_full()
+-                                                .bg(theme.stop_after_current_indicator)
+-                                                .tooltip(build_tooltip(tr!(
+-                                                    "STOP_AFTER_CURRENT_TOOLTIP",
+-                                                    "Will stop after current track"
+-                                                ))),
+-                                        )
+-                                    }),
+-                            )
+-                            .child(menu().item(menu_check_item(
+-                                "stop-after-current-menu-item",
+-                                stop_after_current,
+-                                tr!("ACTION_STOP_AFTER_CURRENT"),
+-                                |_, window, cx| {
+-                                    window.dispatch_action(Box::new(StopAfterCurrent), cx);
+-                                },
+-                            ))),
++                context("header-play-button-context")
++                    .with(
++                        div()
++                            .size(px(layout.button_size))
++                            .rounded_full()
++                            .bg(theme.button_primary)
++                            .text_color(theme.button_primary_text)
++                            .shadow_sm()
++                            .relative()
++                            .flex()
++                            .items_center()
++                            .justify_center()
++                            .flex_shrink_0()
++                            .cursor_pointer()
++                            .id("header-play-button")
++                            .hover(|style| style.bg(theme.button_primary_hover))
++                            .active(|style| style.bg(theme.button_primary_active))
++                            .on_mouse_down(MouseButton::Left, swallow_press)
++                            .on_click(|_, window, cx| {
++                                window.dispatch_action(Box::new(PlayPause), cx);
++                            })
++                            .when(state == PlaybackState::Playing, |div| {
++                                div.child(
++                                    icon(PAUSE)
++                                        .size(icon_size)
++                                        .text_color(theme.button_primary_text),
++                                )
++                                .tooltip(build_tooltip(tr!("PAUSE", "Pause")))
++                            })
++                            .when(state != PlaybackState::Playing, |div| {
++                                div.child(
++                                    icon(PLAY)
++                                        .size(icon_size)
++                                        .text_color(theme.button_primary_text),
++                                )
++                                .tooltip(build_tooltip(tr!("PLAY", "Play")))
++                            })
++                            .when(stop_after_current, |this| {
++                                this.child(
++                                    div()
++                                        .id("stop-after-current-indicator")
++                                        .absolute()
++                                        .top(px(2.0))
++                                        .right(px(2.0))
++                                        .size(px(6.0))
++                                        .rounded_full()
++                                        .bg(theme.stop_after_current_indicator)
++                                        .tooltip(build_tooltip(tr!(
++                                            "STOP_AFTER_CURRENT_TOOLTIP",
++                                            "Will stop after current track"
++                                        ))),
++                                )
++                            }),
+                     )
+-                    .child(
+-                        transport_button(
+-                            "header-next-button",
+-                            NEXT_TRACK,
+-                            build_tooltip(tr!("NEXT_TRACK", "Next Track")),
+-                            TransportAction::Next,
+-                            theme,
+-                        )
+-                        .rounded_full(),
+-                    ),
+-            )
+-            .child(
+-                div().mr_auto().child(
+-                    context("repeat-context")
+-                        .with(
+-                            div()
+-                                .rounded(px(theme.radius_sm))
+-                                .w(px(28.0))
+-                                .h(px(25.0))
+-                                .mt(px(3.0))
+-                                .ml(px(6.0))
+-                                .border_color(theme.playback_button_border)
+-                                .flex()
+-                                .items_center()
+-                                .justify_center()
+-                                .hover(|style| {
+-                                    style.bg(theme.playback_button_hover).cursor_pointer()
+-                                })
+-                                .id("header-repeat-button")
+-                                .active(|style| style.bg(theme.playback_button_active))
+-                                .on_mouse_down(MouseButton::Left, swallow_press)
+-                                .on_click(move |_, _, cx| match repeating {
+-                                    RepeatState::NotRepeating => cx
+-                                        .global::<PlaybackInterface>()
+-                                        .set_repeat(RepeatState::Repeating),
+-                                    RepeatState::Repeating => cx
+-                                        .global::<PlaybackInterface>()
+-                                        .set_repeat(RepeatState::RepeatingOne),
+-                                    RepeatState::RepeatingOne => cx
+-                                        .global::<PlaybackInterface>()
+-                                        .set_repeat(RepeatState::NotRepeating),
+-                                })
+-                                .tooltip(build_tooltip(match repeating {
+-                                    RepeatState::NotRepeating => {
+-                                        tr!("REPEAT")
+-                                    }
+-                                    RepeatState::Repeating => tr!("REPEAT_ONE"),
+-                                    RepeatState::RepeatingOne => {
+-                                        if always_repeat {
+-                                            tr!("REPEAT")
+-                                        } else {
+-                                            tr!("STOP_REPEATING", "Stop Repeating")
+-                                        }
+-                                    }
+-                                }))
+-                                .child(
+-                                    icon(match repeating {
+-                                        RepeatState::NotRepeating | RepeatState::Repeating => {
+-                                            REPEAT
+-                                        }
+-                                        RepeatState::RepeatingOne => REPEAT_ONCE,
+-                                    })
+-                                    .size(ICON_SM)
+-                                    .text_color(repeat_icon_color),
+-                                ),
+-                        )
+-                        .child(
+-                            div().bg(theme.elevated_background).child(
+-                                menu()
+-                                    .when(!always_repeat, |menu| {
+-                                        menu.item(menu_item(
+-                                            "repeat-not-repeat",
+-                                            Some(REPEAT_OFF),
+-                                            tr!("REPEAT_OFF", "Off"),
+-                                            move |_, _, cx| {
+-                                                cx.global::<PlaybackInterface>()
+-                                                    .set_repeat(RepeatState::NotRepeating);
+-                                            },
+-                                        ))
+-                                    })
+-                                    .item(menu_item(
+-                                        "repeat-repeat",
+-                                        Some(REPEAT),
+-                                        tr!("REPEAT", "Repeat"),
+-                                        move |_, _, cx| {
+-                                            cx.global::<PlaybackInterface>()
+-                                                .set_repeat(RepeatState::Repeating);
+-                                        },
+-                                    ))
+-                                    .item(menu_item(
+-                                        "repeat-repeat-one",
+-                                        Some(REPEAT_ONCE),
+-                                        tr!("REPEAT_ONE", "Repeat One"),
+-                                        move |_, _, cx| {
+-                                            cx.global::<PlaybackInterface>()
+-                                                .set_repeat(RepeatState::RepeatingOne);
+-                                        },
+-                                    )),
+-                            ),
+-                        ),
+-                ),
++                    .child(menu().item(menu_check_item(
++                        "stop-after-current-menu-item",
++                        stop_after_current,
++                        tr!("ACTION_STOP_AFTER_CURRENT"),
++                        |_, window, cx| {
++                            window.dispatch_action(Box::new(StopAfterCurrent), cx);
++                        },
++                    ))),
+             )
++            .child(transport_button(
++                "header-next-button",
++                NEXT_TRACK,
++                build_tooltip(tr!("NEXT_TRACK", "Next Track")),
++                TransportAction::Next,
++                layout.button_size,
++                theme,
++            ))
+     }
+ }
+ 
+ pub struct Scrubber {
+     position: Entity<u64>,
+     duration: Entity<u64>,
+-    playback_section: Entity<PlaybackSection>,
+     time_labels: CachedTimeText<(SharedString, SharedString, SharedString)>,
+-    /// 上次触发重绘的 position 量化值（`POSITION_DISPLAY_QUANTUM_MS`
+-    /// 粒度）：存原始位置做跨档比较，暂停中的亚档位 seek（如
+-    /// 500→400ms）跨档时仍即时重绘，同档内偏差 ≤1 档、视觉不可见。
++    /// 上次触发重绘的 position 量化值（`POSITION_DISPLAY_QUANTUM_MS` 粒度）。
+     drawn_position_quantum: u64,
+ }
+ 
+@@ -461,10 +814,7 @@ impl Scrubber {
+         cx.new(|cx| {
+             let position_model = cx.global::<PlaybackInfo>().position.clone();
+             let duration_model = cx.global::<PlaybackInfo>().duration.clone();
+-            // 进度条每拍实际移动亚像素、时间标签整秒缓存——按 250ms 档
+-            // 量化 notify，压掉"播放中主窗口 30fps 持续重绘"泵；
+-            // 沉浸全屏模式下底层控制栏完全不可见（沉浸页自带全屏底栏进度），
+-            // 直接短路早退，避免看不见的常规进度条持续唤醒主窗口重绘。
++            // 进度条按 250ms 档量化 notify；沉浸全屏模式下直接短路早退。
+             cx.observe(&position_model, |this: &mut Self, pos, cx| {
+                 if *cx.global::<crate::ui::models::Models>().immersive.read(cx) {
+                     return;
+@@ -481,7 +831,6 @@ impl Scrubber {
+             Self {
+                 position: position_model,
+                 duration: duration_model,
+-                playback_section: PlaybackSection::new(cx),
+                 // 整秒键缓存：u64::MAX 种子永不匹配真实秒数，强制首建。
+                 time_labels: CachedTimeText::unseeded(),
+                 drawn_position_quantum: 0,
+@@ -499,7 +848,6 @@ impl Render for Scrubber {
+         let position_secs = position_ms / 1_000;
+         let duration_secs = duration_ms / 1_000;
+ 
+-        // 整秒键没变时复用已格式化的标签
+         let (position_text, duration_text, remaining_text) = self.time_labels.resolve(
+             position_secs,
+             duration_secs,
+@@ -516,295 +864,1042 @@ impl Render for Scrubber {
+             },
+         );
+ 
+-        let window_width = window.viewport_size().width;
++        let layout = compute_island_layout(window.viewport_size().width.into());
+ 
+         div()
+-            .pl(px(16.0))
+-            .pr(px(16.0))
+-            .flex_grow(1.0)
++            .w_full()
++            .min_w(px(0.0))
+             .flex()
+-            .flex_col()
+-            .text_size(px(15.0))
+-            .font_weight(FontWeight::SEMIBOLD)
+-            .relative()
++            .items_center()
++            .gap(px(8.0))
++            .text_size(px(11.0))
++            .font_weight(FontWeight::MEDIUM)
+             .child(
+                 div()
+-                    .w_full()
++                    .flex_shrink_0()
+                     .flex()
+-                    .relative()
+-                    .items_end()
+-                    .mt(px(6.0))
+-                    .mb(px(6.0))
+-                    .child(
+-                        div()
+-                            .mr(px(8.0))
+-                            .line_height(rems(1.0))
+-                            .text_color(theme.text)
+-                            .child(position_text),
+-                    )
+-                    .when(window_width > px(900.0), |this| {
++                    .items_center()
++                    .gap(px(6.0))
++                    .line_height(px(14.0))
++                    .child(div().text_color(theme.text).child(position_text))
++                    .when(layout.show_duration_label, |this| {
+                         this.child(
+                             div()
+-                                .line_height(rems(1.0))
+-                                .pl(px(8.0))
+-                                .border_l(px(1.0))
++                                .pl(px(6.0))
++                                .border_l_1()
+                                 .border_color(theme.border_color)
+                                 .text_color(theme.text_secondary)
+                                 .child(duration_text),
+                         )
+-                    })
+-                    .child(self.playback_section.clone())
+-                    .child(div().h(px(30.0)))
+-                    .child(
+-                        div()
+-                            .ml(auto())
+-                            .line_height(rems(1.0))
+-                            .child(remaining_text),
+-                    ),
++                    }),
+             )
+             .child(
+-                slider()
+-                    .w_full()
+-                    .h(px(6.0))
+-                    .rounded(px(theme.radius_sm))
+-                    .id("scrubber-back")
+-                    .time_preview(duration_ms)
+-                    .change_interval(SLIDER_CHANGE_INTERVAL)
+-                    .value(if duration_ms > 0 {
+-                        position_ms as f32 / duration_ms as f32
+-                    } else {
+-                        0.0
+-                    })
+-                    .on_change(move |v, _, cx| {
+-                        // 门控 + seek 共享实现（immersive 沉浸页进度条同款）：
+-                        // duration_ms > 0 且非 Stopped 才 seek。
+-                        seek_to_fraction(v as f64, duration_ms, cx);
+-                    }),
++                div().flex_1().min_w(px(48.0)).flex().items_center().child(
++                    slider()
++                        .w_full()
++                        .h(px(6.0))
++                        .rounded(px(theme.radius_sm))
++                        .id("scrubber-back")
++                        .time_preview(duration_ms)
++                        .change_interval(SLIDER_CHANGE_INTERVAL)
++                        .value(if duration_ms > 0 {
++                            position_ms as f32 / duration_ms as f32
++                        } else {
++                            0.0
++                        })
++                        .on_change(move |v, _, cx| {
++                            // 保留既有门控与拖动预览/提交行为：duration_ms > 0 且非 Stopped 才 seek。
++                            seek_to_fraction(v as f64, duration_ms, cx);
++                        }),
++                ),
++            )
++            .child(
++                div()
++                    .flex_shrink_0()
++                    .line_height(px(14.0))
++                    .text_color(theme.text_secondary)
++                    .child(remaining_text),
+             )
+     }
+ }
+ 
+-#[derive(IntoElement)]
+-struct SidebarToggleButton {
+-    div: Stateful<Div>,
+-    icon_path: &'static str,
+-    active: bool,
++#[derive(Clone)]
++struct VerticalVolumeDragState {
++    dragging: bool,
++    last_emit: Instant,
++    drag_value: f32,
++    released_at: Option<Instant>,
+ }
+ 
+-impl StatefulInteractiveElement for SidebarToggleButton {}
+-
+-impl InteractiveElement for SidebarToggleButton {
+-    fn interactivity(&mut self) -> &mut gpui::Interactivity {
+-        self.div.interactivity()
++impl VerticalVolumeDragState {
++    fn new() -> Self {
++        Self {
++            dragging: false,
++            last_emit: Instant::now(),
++            drag_value: 0.0,
++            released_at: None,
++        }
+     }
+ }
+ 
+-impl Styled for SidebarToggleButton {
++type VolumeChangeHandler = dyn FnMut(f32, &mut Window, &mut App);
++type VolumeDoubleClickHandler = dyn FnMut(&mut Window, &mut App);
++type VolumeDragStateHandler = dyn FnMut(bool, &mut App);
++
++/// 竖向音量滑杆（用于向上展开的浮岛音量胶囊）：
++/// 复用与横向 `Slider` 相同的 `SLIDER_CHANGE_INTERVAL` 节流、松手补发、
++/// `ECHO_GRACE` 回显宽限与 `pressed_button.is_none()` 防粘滞保护。
++struct VerticalVolumeSlider {
++    id: ElementId,
++    style: StyleRefinement,
++    value: f32,
++    on_change: Rc<RefCell<VolumeChangeHandler>>,
++    on_double_click: Rc<RefCell<VolumeDoubleClickHandler>>,
++    on_drag_state: Rc<RefCell<VolumeDragStateHandler>>,
++}
++
++impl Styled for VerticalVolumeSlider {
+     fn style(&mut self) -> &mut StyleRefinement {
+-        self.div.style()
++        &mut self.style
+     }
+ }
+ 
+-impl RenderOnce for SidebarToggleButton {
+-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+-        let theme = cx.global::<Theme>();
+-        let icon_color = if self.active {
+-            theme.playback_button_toggled
+-        } else {
+-            theme.text
+-        };
++impl IntoElement for VerticalVolumeSlider {
++    type Element = Self;
+ 
+-        playback_toggle_button(self.div, theme)
+-            .child(icon(self.icon_path).size(ICON_SM).text_color(icon_color))
++    fn into_element(self) -> Self::Element {
++        self
+     }
+ }
+ 
+-fn sidebar_toggle_button(
+-    id: impl Into<ElementId>,
+-    icon_path: &'static str,
+-    active: bool,
+-) -> SidebarToggleButton {
+-    SidebarToggleButton {
+-        div: div().id(id.into()),
+-        icon_path,
+-        active,
++impl Element for VerticalVolumeSlider {
++    type RequestLayoutState = ();
++    type PrepaintState = Hitbox;
++
++    fn id(&self) -> Option<ElementId> {
++        Some(self.id.clone())
+     }
+-}
+ 
+-pub struct SecondaryControls {
+-    info: PlaybackInfo,
+-    show_queue: Entity<bool>,
+-    show_lyrics: Entity<bool>,
+-    immersive: Entity<bool>,
+-    replaygain_button: Entity<ReplayGainButton>,
+-}
++    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
++        None
++    }
+ 
+-impl SecondaryControls {
+-    pub fn new(cx: &mut App, show_queue: Entity<bool>, show_lyrics: Entity<bool>) -> Entity<Self> {
++    fn request_layout(
++        &mut self,
++        _: Option<&GlobalElementId>,
++        _: Option<&InspectorElementId>,
++        window: &mut Window,
++        cx: &mut App,
++    ) -> (LayoutId, Self::RequestLayoutState) {
++        let mut style = Style::default();
++        style.refine(&self.style);
++        (window.request_layout(style, [], cx), ())
++    }
++
++    fn prepaint(
++        &mut self,
++        _: Option<&GlobalElementId>,
++        _: Option<&InspectorElementId>,
++        bounds: Bounds<Pixels>,
++        _: &mut Self::RequestLayoutState,
++        window: &mut Window,
++        _: &mut App,
++    ) -> Self::PrepaintState {
++        let hitbox_bounds = bounds.extend(Edges {
++            left: VOLUME_HITBOX_PAD_X,
++            right: VOLUME_HITBOX_PAD_X,
++            top: px(4.0),
++            bottom: px(4.0),
++        });
++        window.insert_hitbox(hitbox_bounds, HitboxBehavior::Normal)
++    }
++
++    fn paint(
++        &mut self,
++        _: Option<&GlobalElementId>,
++        _: Option<&InspectorElementId>,
++        bounds: Bounds<Pixels>,
++        _: &mut Self::RequestLayoutState,
++        hitbox: &mut Self::PrepaintState,
++        window: &mut Window,
++        cx: &mut App,
++    ) {
++        let theme = cx.global::<Theme>();
++        let track_w = px(4.0);
++        let track_x = bounds.origin.x + (bounds.size.width - track_w) / 2.0;
++        let track_bounds = Bounds {
++            origin: point(track_x, bounds.origin.y),
++            size: size(track_w, bounds.size.height),
++        };
++        let track_radius = Corners::all(track_w / 2.0);
++        let prop_value = self.value.clamp(0.0, 1.0);
++
++        let drag_entity =
++            window.use_keyed_state(self.id.clone(), cx, |_, _| VerticalVolumeDragState::new());
++        let display_value = {
++            let state = drag_entity.read(cx);
++            let echo_pending = state.released_at.is_some_and(|at| {
++                at.elapsed() < VOLUME_ECHO_GRACE
++                    && (prop_value - state.drag_value).abs() > VOLUME_ECHO_EPSILON
++            });
++            if state.dragging || echo_pending {
++                state.drag_value
++            } else {
++                prop_value
++            }
++        }
++        .clamp(0.0, 1.0);
++
++        window.set_cursor_style(CursorStyle::PointingHand, hitbox);
++
++        // 轨道底色
++        window.paint_quad(quad(
++            track_bounds,
++            track_radius,
++            theme.slider_background,
++            Edges::all(px(0.0)),
++            rgb(0x000000),
++            BorderStyle::Solid,
++        ));
++
++        // 自底向上填充
++        let fill_h = bounds.size.height * display_value;
++        let fill_bounds = Bounds {
++            origin: point(track_x, bounds.origin.y + bounds.size.height - fill_h),
++            size: size(track_w, fill_h),
++        };
++        if fill_h > px(0.0) {
++            window.paint_quad(quad(
++                fill_bounds,
++                track_radius.clamp_radii_for_quad_size(fill_bounds.size),
++                theme.slider_foreground,
++                Edges::all(px(0.0)),
++                rgb(0x000000),
++                BorderStyle::Solid,
++            ));
++        }
++
++        // 圆形滑块圆点
++        let knob_size = px(12.0);
++        let knob_center_y = bounds.origin.y + bounds.size.height * (1.0 - display_value);
++        let knob_y = (knob_center_y - knob_size / 2.0)
++            .max(bounds.origin.y - knob_size / 2.0)
++            .min(bounds.origin.y + bounds.size.height - knob_size / 2.0);
++        let knob_x = bounds.origin.x + (bounds.size.width - knob_size) / 2.0;
++        window.paint_quad(quad(
++            Bounds {
++                origin: point(knob_x, knob_y),
++                size: size(knob_size, knob_size),
++            },
++            Corners::all(knob_size / 2.0),
++            theme.text,
++            Edges::all(px(1.0)),
++            theme.elevated_border_color,
++            BorderStyle::Solid,
++        ));
++
++        let top_y: f32 = bounds.origin.y.into();
++        let height: f32 = bounds.size.height.into();
++        let on_change_down = self.on_change.clone();
++        let on_double_click = self.on_double_click.clone();
++        let on_drag_down = self.on_drag_state.clone();
++        let drag_down = drag_entity.clone();
++        let hitbox_down = hitbox.clone();
++
++        window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
++            if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
++                return;
++            }
++            if !hitbox_down.is_hovered(window) {
++                return;
++            }
++            window.prevent_default();
++            cx.stop_propagation();
++
++            if ev.click_count == 2 {
++                (on_double_click.borrow_mut())(window, cx);
++                drag_down.update(cx, |state, cx_state| {
++                    state.dragging = false;
++                    cx_state.notify();
++                });
++                (on_drag_down.borrow_mut())(false, cx);
++                return;
++            }
++
++            let y: f32 = ev.position.y.into();
++            let value = normalized_vertical_volume(y, top_y, height);
++            (on_change_down.borrow_mut())(value, window, cx);
++            drag_down.update(cx, |state, cx_state| {
++                state.dragging = true;
++                state.released_at = None;
++                state.last_emit = Instant::now();
++                state.drag_value = value;
++                cx_state.notify();
++            });
++            (on_drag_down.borrow_mut())(true, cx);
++        });
++
++        let on_change_move = self.on_change.clone();
++        let on_drag_move = self.on_drag_state.clone();
++        let drag_move = drag_entity.clone();
++
++        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
++            if phase != DispatchPhase::Bubble {
++                return;
++            }
++            let (emit_val, ended_drag) = drag_move.update(cx, |state, cx_state| {
++                if !state.dragging {
++                    return (None, false);
++                }
++                if ev.pressed_button.is_none() {
++                    state.dragging = false;
++                    state.released_at = Some(Instant::now());
++                    cx_state.notify();
++                    return (None, true);
++                }
++                let y: f32 = ev.position.y.into();
++                let value = normalized_vertical_volume(y, top_y, height);
++                let changed = state.drag_value != value;
++                state.drag_value = value;
++                let now = Instant::now();
++                let due = now.duration_since(state.last_emit) >= SLIDER_CHANGE_INTERVAL;
++                if due {
++                    state.last_emit = now;
++                }
++                if changed {
++                    cx_state.notify();
++                }
++                (due.then_some(value), false)
++            });
++            if let Some(value) = emit_val {
++                (on_change_move.borrow_mut())(value, window, cx);
++            }
++            if ended_drag {
++                (on_drag_move.borrow_mut())(false, cx);
++            }
++        });
++
++        let on_change_up = self.on_change.clone();
++        let on_drag_up = self.on_drag_state.clone();
++        let drag_up = drag_entity;
++
++        window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
++            if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
++                return;
++            }
++            let flushed = drag_up.update(cx, |state, cx_state| {
++                if !state.dragging {
++                    return None;
++                }
++                state.dragging = false;
++                state.released_at = Some(Instant::now());
++                cx_state.notify();
++                Some(state.drag_value)
++            });
++            if let Some(value) = flushed {
++                (on_change_up.borrow_mut())(value, window, cx);
++                (on_drag_up.borrow_mut())(false, cx);
++            }
++        });
++    }
++}
++
++/// ListenFree 浮岛右侧固定 5 键组：收藏 / 模式 / 队列 / 音量（向上展开胶囊）/ 收起。
++pub struct SecondaryControls {
++    info: PlaybackInfo,
++    info_section: Entity<InfoSection>,
++    show_queue: Entity<bool>,
++    show_lyrics: Entity<bool>,
++    collapsed: Entity<bool>,
++    always_repeat_cached: bool,
++    volume_button_hovered: bool,
++    volume_capsule_hovered: bool,
++    volume_dragging: bool,
++    volume_close_task: Option<Task<()>>,
++}
++
++impl SecondaryControls {
++    pub fn new(cx: &mut App, show_queue: Entity<bool>, show_lyrics: Entity<bool>) -> Entity<Self> {
++        let info_section = InfoSection::new(cx);
++        let collapsed = cx.new(|_| false);
++        Self::new_with_controls(cx, show_queue, show_lyrics, info_section, collapsed)
++    }
++
++    pub(crate) fn new_with_controls(
++        cx: &mut App,
++        show_queue: Entity<bool>,
++        show_lyrics: Entity<bool>,
++        info_section: Entity<InfoSection>,
++        collapsed: Entity<bool>,
++    ) -> Entity<Self> {
+         cx.new(|cx| {
+             let info = cx.global::<PlaybackInfo>().clone();
+             observe_notify(cx, &info.volume);
++            observe_notify(cx, &info.playback_state);
++            observe_notify(cx, &info.shuffling);
++            observe_notify(cx, &info.repeating);
++            observe_notify(cx, &info.stop_after_current);
++            observe_notify(cx, &info_section);
++            observe_notify(cx, &show_queue);
++            observe_notify(cx, &show_lyrics);
+ 
+-            let immersive = cx.global::<Models>().immersive.clone();
+-            cx.observe(&immersive, |_, _, cx| cx.notify()).detach();
++            let settings = cx.global::<SettingsGlobal>().model.clone();
++            let always_repeat_cached = settings.read(cx).playback.always_repeat;
++            cx.observe(&settings, |this: &mut Self, model, cx| {
++                let next = model.read(cx).playback.always_repeat;
++                if next != this.always_repeat_cached {
++                    this.always_repeat_cached = next;
++                    cx.notify();
++                }
++            })
++            .detach();
+ 
+             Self {
+                 info,
++                info_section,
+                 show_queue,
+                 show_lyrics,
+-                immersive,
+-                replaygain_button: ReplayGainButton::new(cx),
++                collapsed,
++                always_repeat_cached,
++                volume_button_hovered: false,
++                volume_capsule_hovered: false,
++                volume_dragging: false,
++                volume_close_task: None,
+             }
+         })
+     }
++
++    fn volume_capsule_expanded(&self) -> bool {
++        self.volume_button_hovered || self.volume_capsule_hovered || self.volume_dragging
++    }
++
++    fn cancel_volume_close(&mut self) {
++        drop(self.volume_close_task.take());
++    }
++
++    fn schedule_volume_close_if_idle(&mut self, cx: &mut Context<Self>) {
++        if self.volume_dragging || self.volume_button_hovered || self.volume_capsule_hovered {
++            self.cancel_volume_close();
++            return;
++        }
++        drop(self.volume_close_task.take());
++        self.volume_close_task = Some(cx.spawn(async move |this, cx| {
++            cx.background_executor().timer(VOLUME_CLOSE_GRACE).await;
++            let _ = this.update(cx, |this, cx| {
++                if !this.volume_dragging
++                    && !this.volume_button_hovered
++                    && !this.volume_capsule_hovered
++                {
++                    this.volume_close_task = None;
++                    cx.notify();
++                }
++            });
++        }));
++    }
++
++    fn dismiss_volume_capsule(&mut self, cx: &mut Context<Self>) {
++        self.cancel_volume_close();
++        if self.volume_button_hovered || self.volume_capsule_hovered || self.volume_dragging {
++            self.volume_button_hovered = false;
++            self.volume_capsule_hovered = false;
++            self.volume_dragging = false;
++            cx.notify();
++        }
++    }
+ }
+ 
+ impl Render for SecondaryControls {
+-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+         let theme = cx.global::<Theme>();
++        let layout = compute_island_layout(window.viewport_size().width.into());
++        let icon_size = if layout.button_size <= 28.0 {
++            px(13.0)
++        } else {
++            ICON_SM
++        };
++
++        let (has_track, is_liked_filled) = self.info_section.read(cx).favorite_state(cx);
++        let shuffling = *self.info.shuffling.read(cx);
++        let repeating = *self.info.repeating.read(cx);
++        let stop_after_current = *self.info.stop_after_current.read(cx);
++        let always_repeat = self.always_repeat_cached;
++
+         let volume = *self.info.volume.read(cx);
+         let prev_volume = *self.info.prev_volume.read(cx);
+-        // 静音切换的判定（图标 + 目标音量）与沉浸播放卡共用；下面的 tooltip
+-        // 仍留在本地。
+         let (volume_target, volume_icon) = volume_toggle_target(volume, prev_volume);
++        let volume_expanded = self.volume_capsule_expanded() || self.volume_close_task.is_some();
++
++        let queue_active = *self.show_queue.read(cx);
+         let show_queue = self.show_queue.clone();
+         let show_lyrics = self.show_lyrics.clone();
+-        let lyrics_active = *self.show_lyrics.read(cx);
+-        let queue_active = *self.show_queue.read(cx);
+-        let immersive_active = *self.immersive.read(cx);
+-        // 桌面歌词开关态来自 interface settings 实体（读取即注册渲染依赖，
+-        // toggle 的 set_enabled notify 会驱动本按钮重绘）。
+-        let desktop_lyrics_active = cx
+-            .global::<SettingsGlobal>()
+-            .model
+-            .read(cx)
+-            .interface
+-            .desktop_lyrics;
++        let info_section_for_like = self.info_section.clone();
++        let collapsed = self.collapsed.clone();
+ 
+-        div().flex().w_full().h_full().child(
+-            div()
+-                .px(px(18.0))
+-                .flex()
+-                .w_full()
+-                .my_auto()
+-                .pb(px(2.0))
++        // 1. 收藏按钮（ListenFree 首位）
++        let favorite_button =
++            island_round_button("info-like", layout.button_size, has_track, theme)
+                 .child(
+-                    playback_toggle_button(div().id("volume-button"), theme)
+-                        .child(icon(volume_icon).size(ICON_SM))
+-                        .on_click(move |_, _, cx| {
+-                            cx.global::<PlaybackInterface>().set_volume(volume_target);
+-                        })
+-                        .when(volume <= 0.0, |div| {
+-                            div.tooltip(build_tooltip(tr!("UNMUTE", "Unmute")))
+-                        })
+-                        .when(volume > 0.0, |div| {
+-                            div.tooltip(build_tooltip(tr!("MUTE", "Mute")))
++                    icon(if is_liked_filled { HEART_FILLED } else { HEART })
++                        .size(icon_size)
++                        .text_color(if !has_track {
++                            theme.text_disabled
++                        } else if is_liked_filled {
++                            theme.liked_song
++                        } else {
++                            theme.text
+                         }),
+                 )
+-                .child(
++                .when(!has_track, |this| {
++                    this.tooltip(build_tooltip(tr!("LIKE_UNAVAILABLE", "No library track")))
++                })
++                .when(has_track && is_liked_filled, |this| {
++                    this.tooltip(build_tooltip(tr!("UNLIKE", "Unlike")))
++                })
++                .when(has_track && !is_liked_filled, |this| {
++                    this.tooltip(build_tooltip(tr!("LIKE", "Like")))
++                })
++                .when(has_track, |this| {
++                    this.on_click(move |_, _, cx| {
++                        info_section_for_like.update(cx, |section, cx| {
++                            section.toggle_current_like(cx);
++                        });
++                    })
++                });
++
++        // 2. 播放模式按钮（左键循环，右键保留 Meliora 完整模式与播完停止选项）
++        let (mode_icon, mode_color, mode_tooltip): (&'static str, Rgba, SharedString) = if shuffling
++        {
++            let tip = match repeating {
++                RepeatState::RepeatingOne => "Shuffle + Repeat One (right-click for options)",
++                RepeatState::Repeating => "Shuffle + Repeat (right-click for options)",
++                RepeatState::NotRepeating => "Shuffle (right-click for options)",
++            };
++            (SHUFFLE, theme.playback_button_toggled, tip.into())
++        } else {
++            match repeating {
++                RepeatState::RepeatingOne => (
++                    REPEAT_ONCE,
++                    theme.playback_button_repeat_one,
++                    "Repeat One (right-click for options)".into(),
++                ),
++                RepeatState::Repeating => (
++                    REPEAT,
++                    theme.playback_button_toggled,
++                    "Repeat All (right-click for options)".into(),
++                ),
++                RepeatState::NotRepeating => (
++                    REPEAT_OFF,
++                    theme.text,
++                    "Repeat Off (right-click for options)".into(),
++                ),
++            }
++        };
++
++        let mode_button = context("mode-context")
++            .with(
++                island_round_button("floating-mode-button", layout.button_size, true, theme)
++                    .relative()
++                    .child(icon(mode_icon).size(icon_size).text_color(mode_color))
++                    .when(
++                        shuffling && repeating == RepeatState::RepeatingOne,
++                        |this| {
++                            this.child(
++                                div()
++                                    .absolute()
++                                    .top(px(4.0))
++                                    .right(px(4.0))
++                                    .size(px(5.0))
++                                    .rounded_full()
++                                    .bg(theme.playback_button_repeat_one),
++                            )
++                        },
++                    )
++                    .tooltip(build_tooltip(mode_tooltip))
++                    .on_click(move |_, _, cx| {
++                        let (next_shuffle, next_repeat) =
++                            next_playback_mode(shuffling, repeating, always_repeat);
++                        let interface = cx.global::<PlaybackInterface>();
++                        if next_shuffle != shuffling {
++                            interface.toggle_shuffle();
++                        }
++                        if next_repeat != repeating {
++                            interface.set_repeat(next_repeat);
++                        }
++                    }),
++            )
++            .child(
++                div().bg(theme.elevated_background).child(
++                    menu()
++                        .item(menu_check_item(
++                            "mode-shuffle-item",
++                            shuffling,
++                            tr!("SHUFFLE", "Shuffle"),
++                            |_, _, cx| {
++                                cx.global::<PlaybackInterface>().toggle_shuffle();
++                            },
++                        ))
++                        .when(!always_repeat, |menu| {
++                            menu.item(menu_item(
++                                "repeat-not-repeat",
++                                Some(REPEAT_OFF),
++                                tr!("REPEAT_OFF", "Off"),
++                                |_, _, cx| {
++                                    cx.global::<PlaybackInterface>()
++                                        .set_repeat(RepeatState::NotRepeating);
++                                },
++                            ))
++                        })
++                        .item(menu_item(
++                            "repeat-repeat",
++                            Some(REPEAT),
++                            tr!("REPEAT", "Repeat"),
++                            |_, _, cx| {
++                                cx.global::<PlaybackInterface>()
++                                    .set_repeat(RepeatState::Repeating);
++                            },
++                        ))
++                        .item(menu_item(
++                            "repeat-repeat-one",
++                            Some(REPEAT_ONCE),
++                            tr!("REPEAT_ONE", "Repeat One"),
++                            |_, _, cx| {
++                                cx.global::<PlaybackInterface>()
++                                    .set_repeat(RepeatState::RepeatingOne);
++                            },
++                        ))
++                        .item(menu_check_item(
++                            "mode-stop-after-current-item",
++                            stop_after_current,
++                            tr!("ACTION_STOP_AFTER_CURRENT"),
++                            |_, window, cx| {
++                                window.dispatch_action(Box::new(StopAfterCurrent), cx);
++                            },
++                        )),
++                ),
++            );
++
++        // 3. 队列按钮（保持与右侧歌词面板互斥）
++        let queue_button = island_round_button("queue-button", layout.button_size, true, theme)
++            .child(icon(PLAYLIST).size(icon_size).text_color(if queue_active {
++                theme.playback_button_toggled
++            } else {
++                theme.text
++            }))
++            .tooltip(build_tooltip(tr!("QUEUE_TITLE")))
++            .on_click(move |_, _, cx| {
++                let next = !*show_queue.read(cx);
++                show_queue.update(cx, |m, cx| {
++                    *m = next;
++                    cx.notify();
++                });
++                if next {
++                    show_lyrics.update(cx, |m, cx| {
++                        *m = false;
++                        cx.notify();
++                    });
++                }
++            });
++
++        // 4. 音量按钮 + 悬停向上展开竖向胶囊（拖动中移出热区仍保持展开）
++        let volume_pct = (volume * 100.0).round() as i32;
++        let weak_for_drag = cx.entity().downgrade();
++        let weak_for_capsule_hover = cx.entity().downgrade();
++        let weak_for_button_hover = cx.entity().downgrade();
++        let weak_for_esc = cx.entity().downgrade();
++
++        let volume_control = div()
++            .id("volume-control")
++            .relative()
++            .flex_shrink_0()
++            .size(px(layout.button_size))
++            .on_action(move |_: &ClosePopover, _, cx| {
++                let _ = weak_for_esc.update(cx, |this, cx| this.dismiss_volume_capsule(cx));
++            })
++            .on_hover(move |hovered: &bool, _, cx| {
++                let hovered = *hovered;
++                let _ = weak_for_button_hover.update(cx, |this, cx| {
++                    if this.volume_button_hovered != hovered {
++                        this.volume_button_hovered = hovered;
++                        if hovered {
++                            this.cancel_volume_close();
++                            cx.notify();
++                        } else {
++                            this.schedule_volume_close_if_idle(cx);
++                        }
++                    }
++                });
++            })
++            .on_scroll_wheel(move |ev, _, cx| {
++                let delta = volume_scroll_delta(ev);
++                cx.global::<PlaybackInterface>()
++                    .set_volume(f64::clamp(volume + delta, 0.0, 1.0));
++            })
++            .child(
++                island_round_button("volume-button", layout.button_size, true, theme)
++                    .child(icon(volume_icon).size(icon_size))
++                    .on_click(move |_, _, cx| {
++                        cx.global::<PlaybackInterface>().set_volume(volume_target);
++                    })
++                    .when(volume <= 0.0, |div| {
++                        div.tooltip(build_tooltip(tr!("UNMUTE", "Unmute")))
++                    })
++                    .when(volume > 0.0, |div| {
++                        div.tooltip(build_tooltip(tr!("MUTE", "Mute")))
++                    }),
++            )
++            .when(volume_expanded, |this| {
++                let capsule_w = layout.button_size;
++                let capsule_radius = capsule_w / 2.0;
++                this.child(deferred(
+                     div()
+-                        .id("volume-container")
+-                        .mx(px(4.0))
+-                        .flex_1()
+-                        .min_w(px(50.0))
+-                        .hoverable_tooltip(build_volume_tooltip(self.info.volume.clone()))
+-                        .child(
+-                            slider()
+-                                .w_full()
+-                                .h(px(6.0))
+-                                .mt(px(11.0))
+-                                .rounded(px(theme.radius_sm))
+-                                .id("volume")
+-                                .change_interval(SLIDER_CHANGE_INTERVAL)
+-                                .value(volume as f32)
+-                                .on_double_click(|_, cx| {
+-                                    cx.global::<PlaybackInterface>().set_volume(1.0);
+-                                })
+-                                .on_change(move |v, _, cx| {
+-                                    cx.global::<PlaybackInterface>().set_volume(v as f64);
+-                                }),
+-                        )
++                        .id("volume-capsule")
++                        .absolute()
++                        .right(px(0.0))
++                        .bottom(px(0.0))
++                        .w(px(capsule_w))
++                        .h(px(ISLAND_VOLUME_CAPSULE_HEIGHT))
++                        .rounded(px(capsule_radius))
++                        .bg(theme.elevated_background)
++                        .border_1()
++                        .border_color(theme.elevated_border_color)
++                        .shadow_lg()
++                        .occlude()
++                        .flex()
++                        .flex_col()
++                        .items_center()
++                        .pt(px(8.0))
++                        .on_any_mouse_down(|_, _, cx| {
++                            cx.stop_propagation();
++                        })
++                        .on_hover(move |hovered: &bool, _, cx| {
++                            let hovered = *hovered;
++                            let _ = weak_for_capsule_hover.update(cx, |this, cx| {
++                                if this.volume_capsule_hovered != hovered {
++                                    this.volume_capsule_hovered = hovered;
++                                    if hovered {
++                                        this.cancel_volume_close();
++                                        cx.notify();
++                                    } else {
++                                        this.schedule_volume_close_if_idle(cx);
++                                    }
++                                }
++                            });
++                        })
+                         .on_scroll_wheel(move |ev, _, cx| {
+-                            // 两个分支都化归到同一个缩放系数（0.01666666 ≈ 满音量的
+-                            // 每滚轮行 1/60）：精确增量以像素送达并直接相乘，
+-                            // 行增量则把一行当作 0.01666666 px 来换算。
+-                            let delta: f64 = if ev.delta.precise() {
+-                                f64::from(ev.delta.pixel_delta(px(1.0)).y) * 0.01666666
+-                            } else {
+-                                ev.delta.pixel_delta(px(0.01666666)).y.into()
+-                            };
++                            let delta = volume_scroll_delta(ev);
+                             cx.global::<PlaybackInterface>().set_volume(f64::clamp(
+                                 volume + delta,
+-                                0_f64,
+-                                1_f64,
++                                0.0,
++                                1.0,
+                             ));
+-                        }),
+-                )
+-                .child(self.replaygain_button.clone())
+-                .child(
+-                    div()
+-                        .h(px(20.0))
+-                        .w(px(1.0))
+-                        .mt(px(4.0))
+-                        .mx(px(6.0))
+-                        .bg(theme.border_color),
+-                )
+-                .child({
+-                    let show_queue_for_lyrics = self.show_queue.clone();
+-                    sidebar_toggle_button("lyrics-button", LYRICS, lyrics_active)
+-                        .on_click(move |_, _, cx| {
+-                            let next = !*show_lyrics.read(cx);
+-                            show_lyrics.update(cx, |m, cx| {
+-                                *m = next;
+-                                cx.notify();
+-                            });
+-                            if next {
+-                                show_queue_for_lyrics.update(cx, |m, cx| {
+-                                    *m = false;
+-                                    cx.notify();
+-                                });
+-                            }
+                         })
+-                        .tooltip(build_tooltip(tr!("LYRICS")))
+-                })
+-                .child({
+-                    let show_lyrics_for_queue = self.show_lyrics.clone();
+-                    sidebar_toggle_button("queue-button", MENU, queue_active)
+-                        .on_click(move |_, _, cx| {
+-                            let next = !*show_queue.read(cx);
++                        .child(
++                            div()
++                                .id("volume-capsule-value")
++                                .flex_shrink_0()
++                                .text_size(px(10.0))
++                                .line_height(px(12.0))
++                                .font_weight(FontWeight::SEMIBOLD)
++                                .text_color(theme.text)
++                                .child(format!("{volume_pct}")),
++                        )
++                        .child(
++                            div()
++                                .flex_1()
++                                .w_full()
++                                .py(px(6.0))
++                                .flex()
++                                .items_center()
++                                .justify_center()
++                                .child(
++                                    VerticalVolumeSlider {
++                                        id: "volume-vertical-slider".into(),
++                                        style: StyleRefinement::default(),
++                                        value: volume as f32,
++                                        on_change: Rc::new(RefCell::new(|v: f32, _, cx| {
++                                            cx.global::<PlaybackInterface>().set_volume(v as f64);
++                                        })),
++                                        on_double_click: Rc::new(RefCell::new(|_, cx| {
++                                            cx.global::<PlaybackInterface>().set_volume(1.0);
++                                        })),
++                                        on_drag_state: Rc::new(RefCell::new(
++                                            move |dragging, cx| {
++                                                let _ = weak_for_drag.update(cx, |this, cx| {
++                                                    this.volume_dragging = dragging;
++                                                    if dragging {
++                                                        this.cancel_volume_close();
++                                                        cx.notify();
++                                                    } else {
++                                                        this.schedule_volume_close_if_idle(cx);
++                                                    }
++                                                });
++                                            },
++                                        )),
++                                    }
++                                    .w(px(18.0))
++                                    .h_full(),
++                                ),
++                        )
++                        .child(
++                            div()
++                                .id("volume-capsule-mute-button")
++                                .flex_shrink_0()
++                                .size(px(capsule_w))
++                                .rounded_full()
++                                .flex()
++                                .items_center()
++                                .justify_center()
++                                .cursor_pointer()
++                                .hover(|style| style.bg(theme.playback_button_hover))
++                                .active(|style| style.bg(theme.playback_button_active))
++                                .on_mouse_down(MouseButton::Left, swallow_press)
++                                .on_click(move |_, _, cx| {
++                                    cx.global::<PlaybackInterface>().set_volume(volume_target);
++                                })
++                                .when(volume <= 0.0, |div| {
++                                    div.tooltip(build_tooltip(tr!("UNMUTE", "Unmute")))
++                                })
++                                .when(volume > 0.0, |div| {
++                                    div.tooltip(build_tooltip(tr!("MUTE", "Mute")))
++                                })
++                                .child(icon(volume_icon).size(icon_size)),
++                        ),
++                ))
++            });
++
++        // 5. 收起按钮（ListenFree 末位：仅 UI 层收起为 166×62 胶囊，不停播）
++        let collapse_button =
++            island_round_button("floating-collapse-button", layout.button_size, true, theme)
++                .child(icon(CHEVRON_DOWN).size(icon_size))
++                .tooltip(build_tooltip(tr!("COLLAPSE_PLAYER", "Collapse Player")))
++                .on_click(move |_, _, cx| {
++                    collapsed.update(cx, |v, cx| {
++                        *v = true;
++                        cx.notify();
++                    });
++                });
++
++        div()
++            .flex()
++            .items_center()
++            .flex_shrink_0()
++            .gap(px(layout.right_gap))
++            .child(favorite_button)
++            .child(mode_button)
++            .child(queue_button)
++            .child(volume_control)
++            .child(collapse_button)
++    }
++}
++
++/// 保留 Meliora 既有扩展入口（歌词面板 / 桌面歌词 / 沉浸模式 / ReplayGain）。
++/// 宽/中屏平铺在进度行尾端；窄窗自动收进 `⋯` 弹层，避免挤占进度条或丢入口。
++struct ExtrasControls {
++    show_queue: Entity<bool>,
++    show_lyrics: Entity<bool>,
++    immersive: Entity<bool>,
++    desktop_lyrics_cached: bool,
++    rg_active_cached: bool,
++    extras_open: bool,
++    replaygain_button: Entity<ReplayGainButton>,
++}
++
++impl ExtrasControls {
++    fn new(cx: &mut App, show_queue: Entity<bool>, show_lyrics: Entity<bool>) -> Entity<Self> {
++        cx.new(|cx| {
++            let immersive = cx.global::<Models>().immersive.clone();
++            let settings = cx.global::<SettingsGlobal>().model.clone();
++            let snapshot = settings.read(cx);
++            let desktop_lyrics_cached = snapshot.interface.desktop_lyrics;
++            let rg_active_cached = snapshot.playback.replaygain.mode != ReplayGainMode::Off;
++
++            observe_notify(cx, &show_lyrics);
++            observe_notify(cx, &immersive);
++            cx.observe(&settings, |this: &mut Self, model, cx| {
++                let s = model.read(cx);
++                let next_desktop = s.interface.desktop_lyrics;
++                let next_rg = s.playback.replaygain.mode != ReplayGainMode::Off;
++                if next_desktop != this.desktop_lyrics_cached || next_rg != this.rg_active_cached {
++                    this.desktop_lyrics_cached = next_desktop;
++                    this.rg_active_cached = next_rg;
++                    cx.notify();
++                }
++            })
++            .detach();
++
++            Self {
++                show_queue,
++                show_lyrics,
++                immersive,
++                desktop_lyrics_cached,
++                rg_active_cached,
++                extras_open: false,
++                replaygain_button: ReplayGainButton::new(cx),
++            }
++        })
++    }
++
++    fn render_buttons(&self, cx: &Context<Self>) -> Div {
++        let theme = cx.global::<Theme>();
++        let lyrics_active = *self.show_lyrics.read(cx);
++        let immersive_active = *self.immersive.read(cx);
++        let desktop_lyrics_active = self.desktop_lyrics_cached;
++        let show_lyrics = self.show_lyrics.clone();
++        let show_queue = self.show_queue.clone();
++
++        div()
++            .flex()
++            .items_center()
++            .gap(px(4.0))
++            .child(
++                compact_extra_button(div().id("lyrics-button"), theme)
++                    .child(icon(LYRICS).size(px(13.0)).text_color(if lyrics_active {
++                        theme.playback_button_toggled
++                    } else {
++                        theme.text
++                    }))
++                    .on_mouse_down(MouseButton::Left, swallow_press)
++                    .on_click(move |_, _, cx| {
++                        let next = !*show_lyrics.read(cx);
++                        show_lyrics.update(cx, |m, cx| {
++                            *m = next;
++                            cx.notify();
++                        });
++                        if next {
+                             show_queue.update(cx, |m, cx| {
+-                                *m = next;
++                                *m = false;
+                                 cx.notify();
+                             });
+-                            if next {
+-                                show_lyrics_for_queue.update(cx, |m, cx| {
+-                                    *m = false;
+-                                    cx.notify();
+-                                });
+-                            }
+-                        })
+-                        .tooltip(build_tooltip(tr!("QUEUE_TITLE")))
+-                })
+-                .child(
+-                    sidebar_toggle_button(
+-                        "desktop-lyrics-button",
+-                        MICROPHONE,
+-                        desktop_lyrics_active,
++                        }
++                    })
++                    .tooltip(build_tooltip(tr!("LYRICS"))),
++            )
++            .child(
++                compact_extra_button(div().id("desktop-lyrics-button"), theme)
++                    .child(
++                        icon(MICROPHONE)
++                            .size(px(13.0))
++                            .text_color(if desktop_lyrics_active {
++                                theme.playback_button_toggled
++                            } else {
++                                theme.text
++                            }),
+                     )
++                    .on_mouse_down(MouseButton::Left, swallow_press)
+                     .on_click(|_, _, cx| {
+                         crate::ui::desktop_lyrics::toggle(cx);
+                     })
+                     .tooltip(build_tooltip(tr!("DESKTOP_LYRICS", "Desktop Lyrics"))),
+-                )
+-                .child(
+-                    sidebar_toggle_button("immersive-button", MAXIMIZE, immersive_active)
+-                        .on_click(|_, _, cx| {
+-                            let entering = !*cx.global::<Models>().immersive.read(cx);
+-                            crate::ui::immersive::set_immersive(entering, cx);
++            )
++            .child(
++                compact_extra_button(div().id("immersive-button"), theme)
++                    .child(
++                        icon(MAXIMIZE)
++                            .size(px(13.0))
++                            .text_color(if immersive_active {
++                                theme.playback_button_toggled
++                            } else {
++                                theme.text
++                            }),
++                    )
++                    .on_mouse_down(MouseButton::Left, swallow_press)
++                    .on_click(|_, _, cx| {
++                        let entering = !*cx.global::<Models>().immersive.read(cx);
++                        crate::ui::immersive::set_immersive(entering, cx);
++                    })
++                    .tooltip(build_tooltip(tr!("IMMERSIVE_ENTER", "Immersive Mode"))),
++            )
++            .child(
++                div()
++                    .flex_shrink_0()
++                    .flex()
++                    .items_center()
++                    .child(self.replaygain_button.clone()),
++            )
++    }
++}
++
++impl Render for ExtrasControls {
++    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        let theme = cx.global::<Theme>();
++        let layout = compute_island_layout(window.viewport_size().width.into());
++
++        if layout.inline_extras {
++            self.extras_open = false;
++            return div()
++                .flex_shrink_0()
++                .flex()
++                .items_center()
++                .gap(px(6.0))
++                .child(div().h(px(14.0)).w(px(1.0)).bg(theme.border_color))
++                .child(self.render_buttons(cx));
++        }
++
++        let any_active = *self.show_lyrics.read(cx)
++            || *self.immersive.read(cx)
++            || self.desktop_lyrics_cached
++            || self.rg_active_cached;
++        let weak_toggle = cx.entity().downgrade();
++        let weak_esc = cx.entity().downgrade();
++        let extras_open = self.extras_open;
++
++        div()
++            .relative()
++            .flex_shrink_0()
++            .flex()
++            .items_center()
++            .gap(px(6.0))
++            .on_action(move |_: &ClosePopover, _, cx| {
++                let _ = weak_esc.update(cx, |this, cx| {
++                    if this.extras_open {
++                        this.extras_open = false;
++                        cx.notify();
++                    }
++                });
++            })
++            .child(div().h(px(14.0)).w(px(1.0)).bg(theme.border_color))
++            .child(
++                compact_extra_button(div().id("island-extras-button"), theme)
++                    .child(icon(DOTS_VERTICAL).size(px(13.0)).text_color(
++                        if any_active || extras_open {
++                            theme.playback_button_toggled
++                        } else {
++                            theme.text
++                        },
++                    ))
++                    .tooltip(build_tooltip(tr!(
++                        "MORE_CONTROLS",
++                        "Lyrics, Immersive & ReplayGain"
++                    )))
++                    .on_mouse_down(MouseButton::Left, swallow_press)
++                    .on_click(move |_, _, cx| {
++                        let _ = weak_toggle.update(cx, |this, cx| {
++                            this.extras_open = !this.extras_open;
++                            cx.notify();
++                        });
++                    }),
++            )
++            .when(extras_open, |this| {
++                this.child(deferred(
++                    div()
++                        .id("island-extras-popover")
++                        .absolute()
++                        .right(px(0.0))
++                        .bottom(px(28.0))
++                        .px(px(8.0))
++                        .py(px(6.0))
++                        .rounded(px(theme.radius_md))
++                        .bg(theme.elevated_background)
++                        .border_1()
++                        .border_color(theme.elevated_border_color)
++                        .shadow_lg()
++                        .occlude()
++                        .on_any_mouse_down(|_, _, cx| {
++                            cx.stop_propagation();
+                         })
+-                        .tooltip(build_tooltip(tr!("IMMERSIVE_ENTER", "Immersive Mode"))),
+-                ),
+-        )
++                        .child(self.render_buttons(cx)),
++                ))
++            })
+     }
+ }
+ 
+@@ -837,3 +1932,118 @@ pub fn build_volume_tooltip(
+ ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+     move |_window, cx| cx.new(|cx| VolumeTooltip::new(volume.clone(), cx)).into()
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn responsive_breakpoints_classify_expected_tiers() {
++        assert_eq!(compute_island_layout(2560.0).tier, IslandTier::Wide);
++        assert_eq!(compute_island_layout(1040.0).tier, IslandTier::Wide);
++        assert_eq!(compute_island_layout(1039.0).tier, IslandTier::Medium);
++        assert_eq!(compute_island_layout(880.0).tier, IslandTier::Medium);
++        assert_eq!(compute_island_layout(879.0).tier, IslandTier::Compact);
++        assert_eq!(compute_island_layout(800.0).tier, IslandTier::Compact);
++        assert_eq!(compute_island_layout(640.0).tier, IslandTier::Compact);
++        assert_eq!(compute_island_layout(639.0).tier, IslandTier::UltraCompact);
++        assert_eq!(compute_island_layout(480.0).tier, IslandTier::UltraCompact);
++    }
++
++    #[test]
++    fn layout_never_overlaps_across_viewport_widths() {
++        for width in [
++            480.0_f32, 560.0, 639.0, 640.0, 720.0, 800.0, 879.0, 880.0, 960.0, 1040.0, 1280.0,
++            1600.0, 2560.0,
++        ] {
++            let layout = compute_island_layout(width);
++            let inner = layout.inner_width(width);
++            let min_required = layout.cover_slot_w()
++                + MIN_INFO_WIDTH
++                + layout.section_gap
++                + layout.center_group_w
++                + layout.section_gap
++                + layout.right_group_w;
++            assert!(
++                inner >= min_required,
++                "width={width}: inner={inner} < min_required={min_required} ({layout:?})"
++            );
++            if layout.symmetric_center {
++                let side = (inner - layout.center_group_w) / 2.0 - layout.section_gap;
++                assert!(
++                    side >= layout.right_group_w,
++                    "width={width}: right overflows side={side}"
++                );
++                assert!(
++                    side >= layout.cover_slot_w() + MIN_INFO_WIDTH,
++                    "width={width}: left overflows side={side}"
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn layout_sanitizes_invalid_viewport_width() {
++        let nan_layout = compute_island_layout(f32::NAN);
++        assert_eq!(nan_layout.tier, IslandTier::Compact);
++        let neg_layout = compute_island_layout(-100.0);
++        assert_eq!(neg_layout.tier, IslandTier::UltraCompact);
++        assert_eq!(neg_layout.island_width(-100.0), 0.0);
++    }
++
++    #[test]
++    fn playback_mode_cycle_covers_all_states_and_respects_always_repeat() {
++        // always_repeat = false: Off -> Repeat -> RepeatOne -> Shuffle -> Off
++        assert_eq!(
++            next_playback_mode(false, RepeatState::NotRepeating, false),
++            (false, RepeatState::Repeating)
++        );
++        assert_eq!(
++            next_playback_mode(false, RepeatState::Repeating, false),
++            (false, RepeatState::RepeatingOne)
++        );
++        assert_eq!(
++            next_playback_mode(false, RepeatState::RepeatingOne, false),
++            (true, RepeatState::Repeating)
++        );
++        assert_eq!(
++            next_playback_mode(true, RepeatState::Repeating, false),
++            (false, RepeatState::NotRepeating)
++        );
++        assert_eq!(
++            next_playback_mode(true, RepeatState::RepeatingOne, false),
++            (false, RepeatState::NotRepeating)
++        );
++
++        // always_repeat = true: never returns NotRepeating when exiting Shuffle
++        assert_eq!(
++            next_playback_mode(true, RepeatState::Repeating, true),
++            (false, RepeatState::Repeating)
++        );
++        assert_eq!(
++            next_playback_mode(false, RepeatState::Repeating, true),
++            (false, RepeatState::RepeatingOne)
++        );
++        assert_eq!(
++            next_playback_mode(false, RepeatState::RepeatingOne, true),
++            (true, RepeatState::Repeating)
++        );
++    }
++
++    #[test]
++    fn vertical_volume_clamps_and_rejects_degenerate_bounds() {
++        assert_eq!(normalized_vertical_volume(10.0, 10.0, 100.0), 1.0);
++        assert_eq!(normalized_vertical_volume(60.0, 10.0, 100.0), 0.5);
++        assert_eq!(normalized_vertical_volume(110.0, 10.0, 100.0), 0.0);
++        assert_eq!(normalized_vertical_volume(-50.0, 10.0, 100.0), 1.0);
++        assert_eq!(normalized_vertical_volume(200.0, 10.0, 100.0), 0.0);
++        assert_eq!(normalized_vertical_volume(10.0, 10.0, 0.0), 0.0);
++        assert_eq!(normalized_vertical_volume(f32::NAN, 10.0, 100.0), 0.0);
++    }
++
++    #[test]
++    fn wheel_volume_delta_matches_existing_scale() {
++        assert!((wheel_volume_delta(1.0) - VOLUME_WHEEL_SCALE).abs() < 1e-12);
++        assert!((wheel_volume_delta(-3.0) + 3.0 * VOLUME_WHEEL_SCALE).abs() < 1e-12);
++    }
++}
+diff --git a/src/ui/controls/info_section.rs b/src/ui/controls/info_section.rs
+index fe697d8..68e955e 100644
+--- a/src/ui/controls/info_section.rs
++++ b/src/ui/controls/info_section.rs
+@@ -56,6 +56,7 @@ impl OnlinePlayingTrack {
+ pub struct InfoSection {
+     track_name: Option<SharedString>,
+     artist_name: Option<SharedString>,
++    album_name: Option<SharedString>,
+     playback_info: PlaybackInfo,
+     is_hovering_art: bool,
+     current_track_path: Option<PathBuf>,
+@@ -135,6 +136,7 @@ impl InfoSection {
+             let mut info_section = Self {
+                 artist_name: None,
+                 track_name: None,
++                album_name: None,
+                 playback_info,
+                 is_hovering_art: false,
+                 current_track_path,
+@@ -179,6 +181,9 @@ impl InfoSection {
+         {
+             self.artist_name = Some(SharedString::from(artist));
+         }
++        if let Some(album) = metadata.album.clone().filter(|a| !a.trim().is_empty()) {
++            self.album_name = Some(SharedString::from(album));
++        }
+     }
+ 
+     /// 只在本区没有名字的地方采用队列条目的展示名：已由流元数据提供的名字不得被覆盖。
+@@ -299,6 +304,50 @@ impl InfoSection {
+         .detach();
+     }
+ 
++    /// 供右侧浮岛控件组（ListenFree 顺序：收藏/模式/队列/音量/收起）复用本区的喜欢状态，
++    /// 避免重复查询数据库或丢失 subscribe_liked_updates 同步。返回 `(has_track, is_liked_filled)`。
++    pub(crate) fn favorite_state(&self, cx: &App) -> (bool, bool) {
++        if *self.playback_info.playback_state.read(cx) == PlaybackState::Stopped {
++            return (false, false);
++        }
++        let track_id = self.current_library_track.as_ref().map(|t| t.id);
++        #[cfg(feature = "kugou")]
++        let is_liked_filled = (track_id.is_some() && self.is_liked.is_some())
++            || (self.online_track.is_some() && self.is_online_liked);
++        #[cfg(not(feature = "kugou"))]
++        let is_liked_filled = track_id.is_some() && self.is_liked.is_some();
++        #[cfg(feature = "kugou")]
++        let has_track = track_id.is_some() || self.online_track.is_some();
++        #[cfg(not(feature = "kugou"))]
++        let has_track = track_id.is_some();
++        (has_track, is_liked_filled)
++    }
++
++    /// 切换当前曲目的喜欢状态（复用既有本地库 `toggle_like` 与在线曲目分支）。
++    pub(crate) fn toggle_current_like(&mut self, cx: &mut Context<Self>) {
++        let track_id = self.current_library_track.as_ref().map(|t| t.id);
++        if let Some(track_id) = track_id {
++            toggle_like(track_id, cx.entity(), cx);
++        } else {
++            #[cfg(feature = "kugou")]
++            {
++                if let Some(online) = self.online_track.clone() {
++                    match &online {
++                        OnlinePlayingTrack::Kugou(track) => {
++                            if self.is_online_liked {
++                                kugou_unlike_track(cx, track);
++                            } else {
++                                kugou_like_track(cx, track);
++                            }
++                        }
++                    }
++                    self.is_online_liked = !self.is_online_liked;
++                    cx.notify();
++                }
++            }
++        }
++    }
++
+     /// 本区右端的星标按钮：曲目被喜欢时（音乐库行或在线音源）填充，切换适用于当前
+     /// 曲目的那套喜欢状态。
+     fn like_button(&self, cx: &Context<Self>, is_liked_filled: bool, track_id: Option<i64>) -> Div {
+@@ -328,33 +377,17 @@ impl InfoSection {
+                 .when(!is_liked_filled, |this| {
+                     this.tooltip(build_tooltip(tr!("LIKE", "Like")))
+                 })
+-                .on_click(cx.listener(move |_this, _, _, cx| {
++                .on_click(cx.listener(move |this, _, _, cx| {
+                     if let Some(track_id) = track_id {
+                         toggle_like(track_id, cx.entity(), cx);
+                     } else {
+-                        #[cfg(feature = "kugou")]
+-                        {
+-                            let this = _this;
+-                            if let Some(online) = this.online_track.clone() {
+-                                match &online {
+-                                    OnlinePlayingTrack::Kugou(track) => {
+-                                        if this.is_online_liked {
+-                                            kugou_unlike_track(cx, track);
+-                                        } else {
+-                                            kugou_like_track(cx, track);
+-                                        }
+-                                    }
+-                                }
+-                                this.is_online_liked = !this.is_online_liked;
+-                                cx.notify();
+-                            }
+-                        }
++                        this.toggle_current_like(cx);
+                     }
+                 })),
+         )
+     }
+ 
+-    /// 清掉所有由曲目派生的状态并启动一次全新的音乐库解析。名称/艺术家来自元数据模型
++    /// 清掉所有由曲目派生的状态并启动一次全新的音乐库解析。名称/艺术家/专辑来自元数据模型
+     /// 或队列条目；DB 派生的状态在后台解析完成时落地。
+     fn update_current_track_state(
+         &mut self,
+@@ -364,6 +397,7 @@ impl InfoSection {
+         self.current_track_path = current_track.map(|track| track.get_path().clone());
+         self.track_name = None;
+         self.artist_name = None;
++        self.album_name = None;
+         self.current_library_track = None;
+         self.can_navigate_to_album = false;
+         self.can_navigate_to_artist = false;
+@@ -373,9 +407,9 @@ impl InfoSection {
+         self.spawn_library_resolve(cx);
+     }
+ 
+-    /// 在 runtime 上解析当前曲目的音乐库行、艺术家可否导航与喜欢状态——每次解析三个
+-    /// DB 查询，过去这些会把 UI 线程堵住。代号守卫会丢弃来自已经切走的曲目的结果；
+-    /// 落地之前本区继续显示已知的元数据（名称/艺术家/封面），只是没有音乐库动作。
++    /// 在 runtime 上解析当前曲目的音乐库行、艺术家可否导航、专辑名与喜欢状态——每次解析
++    /// 后台 DB 查询，不阻塞 UI 线程。代号守卫会丢弃来自已经切走的曲目的结果；
++    /// 落地之前本区继续显示已知的元数据（名称/艺术家/专辑/封面），只是没有音乐库动作。
+     fn spawn_library_resolve(&mut self, cx: &mut Context<Self>) {
+         let Some(track_path) = self.current_track_path.clone() else {
+             return;
+@@ -397,6 +431,14 @@ impl InfoSection {
+                             .await
+                             .map(|v| !v.is_empty())
+                             .unwrap_or(false);
++                    let album_title = match track.album_id {
++                        Some(album_id) => meliora_library::db::get_album_by_id(&pool, album_id)
++                            .await
++                            .ok()
++                            .map(|album| album.title.0.clone())
++                            .filter(|title| !title.trim().is_empty()),
++                        None => None,
++                    };
+                     let is_liked = meliora_library::db::playlist_has_track(
+                         &pool,
+                         LIKED_SONGS_PLAYLIST_ID,
+@@ -406,7 +448,12 @@ impl InfoSection {
+                     .ok()
+                     .flatten();
+ 
+-                    Some(((*track).clone(), can_navigate_to_artist, is_liked))
++                    Some((
++                        (*track).clone(),
++                        can_navigate_to_artist,
++                        album_title,
++                        is_liked,
++                    ))
+                 })
+                 .await;
+ 
+@@ -416,13 +463,16 @@ impl InfoSection {
+                 }
+                 // 查询出错或非音乐库（在线）路径就让已清空的状态原地保留——与同步路径
+                 // 得到 None 的结果一样。
+-                if let Ok(Some((track, can_navigate_to_artist, is_liked))) = resolved {
++                if let Ok(Some((track, can_navigate_to_artist, album_title, is_liked))) = resolved {
+                     this.current_library_track = Some(Rc::new(track));
+                     this.can_navigate_to_album = this
+                         .current_library_track
+                         .as_ref()
+                         .is_some_and(|t| t.album_id.is_some());
+                     this.can_navigate_to_artist = can_navigate_to_artist;
++                    if this.album_name.is_none() {
++                        this.album_name = album_title;
++                    }
+                     this.is_liked = is_liked;
+                     cx.notify();
+                 }
+@@ -431,12 +481,8 @@ impl InfoSection {
+         })
+         .detach();
+     }
+-}
+-
+-impl Render for InfoSection {
+-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+-        let _render = crate::tally_render(crate::RenderedView::InfoSection);
+ 
++    fn current_image_key(&self, cx: &App) -> Option<ManagedImageKey> {
+         // 在线曲目没有音乐库曲目；复用当前队列条目存好的 cover_url，与队列
+         // 缩略图的做法完全一致。默认集无在线源，本地曲目键直接短路。
+         #[cfg(feature = "online_sources")]
+@@ -448,10 +494,12 @@ impl Render for InfoSection {
+             })
+         });
+         #[cfg(not(feature = "online_sources"))]
+-        let online_cover_key: Option<ManagedImageKey> = None;
++        let online_cover_key: Option<ManagedImageKey> = {
++            let _ = cx;
++            None
++        };
+ 
+-        let image_key = self
+-            .current_library_track
++        self.current_library_track
+             .as_ref()
+             .map(|track| ManagedImageKey::Track(track.id))
+             .or(online_cover_key)
+@@ -459,228 +507,15 @@ impl Render for InfoSection {
+                 self.current_track_path
+                     .as_ref()
+                     .map(|p| ManagedImageKey::track_file(p))
+-            });
+-        let image_element_key = self.image_element_key;
+-        let theme = cx.global::<Theme>();
+-        let state = self.playback_info.playback_state.read(cx);
+-        let sample_rate = *self.playback_info.sample_rate.read(cx);
+-        let album_navigation_track = self
+-            .can_navigate_to_album
+-            .then(|| self.current_library_track.clone())
+-            .flatten();
+-        let artist_navigation_track = self
+-            .can_navigate_to_artist
+-            .then(|| self.current_library_track.clone())
+-            .flatten();
+-        let content = div()
+-            .id("info-section")
+-            .flex()
+-            .w_full()
+-            .h_full()
+-            .overflow_x_hidden()
+-            .flex_shrink_0()
+-            .child(
+-                div()
+-                    .mx(px(12.0))
+-                    .mt(px(12.0))
+-                    .mb(px(6.0))
+-                    .gap(px(10.0))
+-                    .flex()
+-                    .w_full()
+-                    .overflow_x_hidden()
+-                    .child(
+-                        div()
+-                            .id("album-art")
+-                            .rounded(px(theme.radius_sm))
+-                            .bg(theme.album_art_background)
+-                            .shadow_sm()
+-                            .when(*state == PlaybackState::Playing, |s| {
+-                                s.shadow_md()
+-                                    .border_1()
+-                                    .border_color(Rgba::new(1.0, 1.0, 1.0, 0.12))
+-                            })
+-                            .w(px(36.0))
+-                            .h(px(36.0))
+-                            .mb(px(6.0))
+-                            .flex_shrink_0()
+-                            .on_hover(cx.listener(|this, is_hovering: &bool, _, cx| {
+-                                if this.is_hovering_art != *is_hovering {
+-                                    this.is_hovering_art = *is_hovering;
+-                                    cx.notify();
+-                                }
+-                            }))
+-                            // 双击进入沉浸视图；单击路径保持空闲（hover 显示大图预览）。
+-                            .on_click(|event: &ClickEvent, _, cx| {
+-                                if event.click_count() == 2 {
+-                                    crate::ui::immersive::set_immersive(true, cx);
+-                                }
+-                            })
+-                            .when_some(image_key, |this: Stateful<Div>, key| {
+-                                this.when(self.is_hovering_art, |this: Stateful<Div>| {
+-                                    this.child(
+-                                        anchored().anchor(Anchor::BottomRight).child(deferred(
+-                                            div()
+-                                                .id("album-art-preview")
+-                                                .occlude()
+-                                                .pb(px(26.0))
+-                                                .child(
+-                                                    managed_image(
+-                                                        (
+-                                                            "album-art-preview-img",
+-                                                            image_element_key,
+-                                                        ),
+-                                                        key.clone(),
+-                                                    )
+-                                                    .thumb_max(256)
+-                                                    .uncached()
+-                                                    .w(px(256.0))
+-                                                    .h(px(256.0))
+-                                                    .rounded(px(theme.radius_lg))
+-                                                    .shadow_md(),
+-                                                ),
+-                                        )),
+-                                    )
+-                                })
+-                                .child(
+-                                    managed_image(("album-art-thumb", image_element_key), key)
+-                                        .w(px(36.0))
+-                                        .h(px(36.0))
+-                                        .object_fit(ObjectFit::Fill)
+-                                        .rounded(px(theme.radius_sm))
+-                                        .thumb()
+-                                        .uncached(),
+-                                )
+-                            }),
+-                    )
+-                    .when(*state == PlaybackState::Stopped, |e| {
+-                        e.child(
+-                            div()
+-                                .line_height(rems(1.0))
+-                                .font_weight(FontWeight::EXTRA_BOLD)
+-                                .text_size(px(15.0))
+-                                .flex()
+-                                .h_full()
+-                                .items_center()
+-                                .pb(px(6.0))
+-                                .child(tr!(
+-                                    "APP_NAME",
+-                                    "Meliora",
+-                                    #description="Use the english name everywhere unless this \
+-                                        is strictly disagreeable.
+-                                ")),
+-                        )
+-                    })
+-                    .when(*state != PlaybackState::Stopped, |e| {
+-                        let is_liked = self.is_liked;
+-                        let track_id = self.current_library_track.as_ref().map(|t| t.id);
+-                        #[cfg(feature = "kugou")]
+-                        let is_liked_filled = (track_id.is_some() && is_liked.is_some())
+-                            || (self.online_track.is_some() && self.is_online_liked);
+-                        #[cfg(not(feature = "kugou"))]
+-                        let is_liked_filled = is_liked.is_some();
+-                        #[cfg(feature = "kugou")]
+-                        let has_track = track_id.is_some() || self.online_track.is_some();
+-                        #[cfg(not(feature = "kugou"))]
+-                        let has_track = track_id.is_some();
+-
+-                        e.child(
+-                            div()
+-                                .flex()
+-                                .flex_col()
+-                                .line_height(rems(1.0))
+-                                .text_size(px(15.0))
+-                                .gap_1()
+-                                .w_full()
+-                                .overflow_x_hidden()
+-                                .child(
+-                                    div()
+-                                        .id("info-section-track-name")
+-                                        .font_weight(FontWeight::EXTRA_BOLD)
+-                                        .text_ellipsis()
+-                                        .w_full()
+-                                        .when_some(album_navigation_track, |this, track| {
+-                                            this.cursor_pointer().on_click(move |_, _, cx| {
+-                                                navigate_to_track_album_and_reveal(cx, &track);
+-                                            })
+-                                        })
+-                                        .child(self.track_name.clone().unwrap_or_else(|| {
+-                                            tr!("UNKNOWN_TRACK", "Unknown Track").into()
+-                                        })),
+-                                )
+-                                .child(
+-                                    div()
+-                                        .flex()
+-                                        .items_center()
+-                                        .gap(px(6.0))
+-                                        .w_full()
+-                                        .overflow_x_hidden()
+-                                        .child(
+-                                            div()
+-                                                .id("info-section-artist-name")
+-                                                .text_ellipsis()
+-                                                .flex_shrink(1.0)
+-                                                .when_some(
+-                                                    artist_navigation_track,
+-                                                    |this, track| {
+-                                                        this.cursor_pointer().on_click(
+-                                                            move |ev, _, cx| {
+-                                                                navigate_to_track_artist(
+-                                                                    cx,
+-                                                                    &track,
+-                                                                    ev.position(),
+-                                                                );
+-                                                            },
+-                                                        )
+-                                                    },
+-                                                )
+-                                                .child(self.artist_name.clone().unwrap_or_else(
+-                                                    || {
+-                                                        tr!("UNKNOWN_ARTIST", "Unknown Artist")
+-                                                            .into()
+-                                                    },
+-                                                )),
+-                                        )
+-                                        .when(sample_rate > 0, |container| {
+-                                            let is_hires = sample_rate >= 88_200;
+-                                            let badge_text = sample_rate_badge_text(sample_rate);
+-                                            let (badge_bg, badge_border, badge_text_col) =
+-                                                if is_hires {
+-                                                    (
+-                                                        Rgba::new(0.95, 0.75, 0.30, 0.14),
+-                                                        Rgba::new(0.95, 0.75, 0.30, 0.32),
+-                                                        Rgba::new(0.98, 0.82, 0.38, 1.0),
+-                                                    )
+-                                                } else {
+-                                                    (
+-                                                        theme.elevated_background,
+-                                                        theme.elevated_border_color,
+-                                                        theme.text_secondary,
+-                                                    )
+-                                                };
+-                                            container.child(
+-                                                div()
+-                                                    .flex_shrink_0()
+-                                                    .px(px(5.0))
+-                                                    .py(px(1.0))
+-                                                    .rounded(px(4.0))
+-                                                    .bg(badge_bg)
+-                                                    .border_1()
+-                                                    .border_color(badge_border)
+-                                                    .shadow_sm()
+-                                                    .text_size(px(10.0))
+-                                                    .font_weight(FontWeight::BOLD)
+-                                                    .text_color(badge_text_col)
+-                                                    .child(badge_text),
+-                                            )
+-                                        }),
+-                                ),
+-                        )
+-                        .when(has_track, |e| {
+-                            e.child(self.like_button(cx, is_liked_filled, track_id))
+-                        })
+-                    }),
+-            );
++            })
++    }
+ 
++    fn wrap_with_context_menu(
++        &self,
++        menu_id: &'static str,
++        target: impl IntoElement + 'static,
++        cx: &App,
++    ) -> AnyElement {
+         // 没匹配到身份的在线曲目会让菜单只剩 0 项（艺术家/专辑/喜欢/加入全都以音乐库
+         // 曲目为键，而"显示位置"对流是隐藏的）——干脆不要挂这个弹层。
+         #[cfg(feature = "kugou")]
+@@ -691,6 +526,7 @@ impl Render for InfoSection {
+         if menu_has_items
+             && (self.current_track_path.is_some() || self.current_library_track.is_some())
+         {
++            let theme = cx.global::<Theme>();
+             // 在线曲目：把"在文件管理器中显示"换成下载动作
+             #[cfg(feature = "kugou")]
+             let online_download = self.online_track.clone().map(|track| match track {
+@@ -702,13 +538,14 @@ impl Render for InfoSection {
+                 ),
+             });
+             #[cfg(not(feature = "kugou"))]
+-            // kugou 侧的同名绑定是真实元组；默认集的影子绑定只需同型
+-            //（cfg 影子绑定先例，见 4fdab1f0）
+             #[allow(clippy::type_complexity)]
+             let online_download: Option<(SharedString, Rc<dyn Fn(&mut App)>)> = None;
+ 
+-            context("info-section-context")
+-                .with(content)
++            context(menu_id)
++                .when(menu_id == "info-section-context", |c| {
++                    c.w_full().min_w(px(0.0)).overflow_x_hidden()
++                })
++                .with(target)
+                 .child(
+                     div()
+                         .bg(theme.elevated_background)
+@@ -722,7 +559,318 @@ impl Render for InfoSection {
+                 )
+                 .into_any_element()
+         } else {
+-            content.into_any_element()
++            target.into_any_element()
+         }
+     }
++
++    pub(crate) fn render_cover_slot(
++        &self,
++        entity: WeakEntity<Self>,
++        cover_size: f32,
++        corner_radius: f32,
++        show_hover_preview: bool,
++        cx: &App,
++    ) -> AnyElement {
++        let image_key = self.current_image_key(cx);
++        let image_element_key = self.image_element_key;
++        let theme = cx.global::<Theme>();
++        let state = self.playback_info.playback_state.read(cx);
++
++        let cover = div()
++            .id("album-art")
++            .rounded(px(corner_radius))
++            .bg(theme.album_art_background)
++            .shadow_sm()
++            .when(*state == PlaybackState::Playing, |s| {
++                s.shadow_md()
++                    .border_1()
++                    .border_color(Rgba::new(1.0, 1.0, 1.0, 0.14))
++            })
++            .w(px(cover_size))
++            .h(px(cover_size))
++            .flex_shrink_0()
++            .overflow_hidden()
++            .cursor_pointer()
++            .on_hover(move |is_hovering: &bool, _, cx| {
++                let is_hovering = *is_hovering;
++                let _ = entity.update(cx, |this, cx| {
++                    if this.is_hovering_art != is_hovering {
++                        this.is_hovering_art = is_hovering;
++                        cx.notify();
++                    }
++                });
++            })
++            // 双击进入沉浸视图；单击路径保持空闲（hover 显示大图预览）。
++            .on_click(|event: &ClickEvent, _, cx| {
++                if event.click_count() == 2 {
++                    crate::ui::immersive::set_immersive(true, cx);
++                }
++            })
++            .when_some(image_key, |this: Stateful<Div>, key| {
++                this.when(show_hover_preview && self.is_hovering_art, |this| {
++                    this.child(
++                        // 浮岛贴左边缘，改用 BottomLeft + snap_to_window 防止 256px 预览被左边缘裁切。
++                        anchored()
++                            .anchor(Anchor::BottomLeft)
++                            .snap_to_window_with_margin(px(8.0))
++                            .child(deferred(
++                                div().id("album-art-preview").occlude().pb(px(16.0)).child(
++                                    managed_image(
++                                        ("album-art-preview-img", image_element_key),
++                                        key.clone(),
++                                    )
++                                    .thumb_max(256)
++                                    .uncached()
++                                    .w(px(256.0))
++                                    .h(px(256.0))
++                                    .rounded(px(theme.radius_lg))
++                                    .shadow_md(),
++                                ),
++                            )),
++                    )
++                })
++                .child(
++                    managed_image(("album-art-thumb", image_element_key), key)
++                        .w(px(cover_size))
++                        .h(px(cover_size))
++                        .object_fit(ObjectFit::Cover)
++                        .rounded(px(corner_radius))
++                        .thumb()
++                        .uncached(),
++                )
++            });
++
++        self.wrap_with_context_menu("info-section-cover-context", cover, cx)
++    }
++
++    pub(crate) fn render_track_info_slot(
++        &self,
++        show_sample_rate_badge: bool,
++        cx: &App,
++    ) -> AnyElement {
++        let theme = cx.global::<Theme>();
++        let state = *self.playback_info.playback_state.read(cx);
++        let sample_rate = *self.playback_info.sample_rate.read(cx);
++        let album_navigation_track = self
++            .can_navigate_to_album
++            .then(|| self.current_library_track.clone())
++            .flatten();
++        let artist_navigation_track = self
++            .can_navigate_to_artist
++            .then(|| self.current_library_track.clone())
++            .flatten();
++        let album_for_subtitle = album_navigation_track.clone();
++
++        let text_block = if state == PlaybackState::Stopped {
++            div()
++                .id("info-section")
++                .flex()
++                .flex_col()
++                .justify_center()
++                .gap(px(2.0))
++                .w_full()
++                .min_w(px(0.0))
++                .overflow_x_hidden()
++                .child(
++                    div()
++                        .id("info-section-track-name")
++                        .line_height(px(18.0))
++                        .font_weight(FontWeight::SEMIBOLD)
++                        .text_size(px(14.0))
++                        .text_color(theme.text)
++                        .text_ellipsis()
++                        .w_full()
++                        .min_w(px(0.0))
++                        .child(tr!(
++                            "APP_NAME",
++                            "Meliora",
++                            #description="Use the english name everywhere unless this \
++                                is strictly disagreeable."
++                        )),
++                )
++                .child(
++                    div()
++                        .id("info-section-subtitle")
++                        .line_height(px(14.0))
++                        .text_size(px(11.0))
++                        .text_color(theme.text_secondary)
++                        .text_ellipsis()
++                        .w_full()
++                        .min_w(px(0.0))
++                        .child(tr!("NO_TRACK", "Nothing playing")),
++                )
++        } else {
++            let title_text = self
++                .track_name
++                .clone()
++                .unwrap_or_else(|| tr!("UNKNOWN_TRACK", "Unknown Track").into());
++            let artist_text = self
++                .artist_name
++                .clone()
++                .unwrap_or_else(|| tr!("UNKNOWN_ARTIST", "Unknown Artist").into());
++            let album_text = self
++                .album_name
++                .clone()
++                .filter(|album| !album.trim().is_empty());
++            let subtitle_tooltip = match &album_text {
++                Some(album) => SharedString::from(format!("{artist_text} / {album}")),
++                None => artist_text.clone(),
++            };
++            let title_tooltip = match (sample_rate > 0 && !show_sample_rate_badge) {
++                true => SharedString::from(format!(
++                    "{title_text} ({})",
++                    sample_rate_badge_text(sample_rate)
++                )),
++                false => title_text.clone(),
++            };
++
++            div()
++                .id("info-section")
++                .flex()
++                .flex_col()
++                .justify_center()
++                .gap(px(2.0))
++                .w_full()
++                .min_w(px(0.0))
++                .overflow_x_hidden()
++                .child(
++                    div()
++                        .id("info-section-track-name")
++                        .line_height(px(18.0))
++                        .font_weight(FontWeight::SEMIBOLD)
++                        .text_size(px(14.0))
++                        .text_color(theme.text)
++                        .text_ellipsis()
++                        .w_full()
++                        .min_w(px(0.0))
++                        .tooltip(build_tooltip(title_tooltip))
++                        .when_some(album_navigation_track, |this, track| {
++                            this.cursor_pointer().on_click(move |_, _, cx| {
++                                navigate_to_track_album_and_reveal(cx, &track);
++                            })
++                        })
++                        .child(title_text),
++                )
++                .child(
++                    div()
++                        .flex()
++                        .items_center()
++                        .gap(px(5.0))
++                        .w_full()
++                        .min_w(px(0.0))
++                        .overflow_x_hidden()
++                        .child(
++                            div()
++                                .id("info-section-subtitle")
++                                .flex()
++                                .items_center()
++                                .flex_1()
++                                .min_w(px(0.0))
++                                .overflow_x_hidden()
++                                .line_height(px(14.0))
++                                .text_size(px(11.0))
++                                .text_color(theme.text_secondary)
++                                .tooltip(build_tooltip(subtitle_tooltip))
++                                .child(
++                                    div()
++                                        .id("info-section-artist-name")
++                                        .text_ellipsis()
++                                        .min_w(px(0.0))
++                                        .flex_shrink(1.0)
++                                        .when_some(artist_navigation_track, |this, track| {
++                                            this.cursor_pointer().on_click(move |ev, _, cx| {
++                                                navigate_to_track_artist(cx, &track, ev.position());
++                                            })
++                                        })
++                                        .child(artist_text),
++                                )
++                                .when_some(album_text, |row, album| {
++                                    row.child(
++                                        div()
++                                            .flex_shrink_0()
++                                            .px(px(3.0))
++                                            .text_color(theme.text_disabled)
++                                            .child("/"),
++                                    )
++                                    .child(
++                                        div()
++                                            .id("info-section-album-name")
++                                            .text_ellipsis()
++                                            .min_w(px(0.0))
++                                            .flex_shrink(1.0)
++                                            .when_some(album_for_subtitle, |this, track| {
++                                                this.cursor_pointer().on_click(move |_, _, cx| {
++                                                    navigate_to_track_album_and_reveal(cx, &track);
++                                                })
++                                            })
++                                            .child(album),
++                                    )
++                                }),
++                        )
++                        .when(show_sample_rate_badge && sample_rate > 0, |container| {
++                            let is_hires = sample_rate >= 88_200;
++                            let badge_text = sample_rate_badge_text(sample_rate);
++                            let (badge_bg, badge_border, badge_text_col) = if is_hires {
++                                (
++                                    Rgba::new(0.95, 0.75, 0.30, 0.14),
++                                    Rgba::new(0.95, 0.75, 0.30, 0.32),
++                                    Rgba::new(0.98, 0.82, 0.38, 1.0),
++                                )
++                            } else {
++                                (
++                                    theme.elevated_background,
++                                    theme.elevated_border_color,
++                                    theme.text_secondary,
++                                )
++                            };
++                            container.child(
++                                div()
++                                    .flex_shrink_0()
++                                    .px(px(4.0))
++                                    .py(px(1.0))
++                                    .rounded(px(4.0))
++                                    .bg(badge_bg)
++                                    .border_1()
++                                    .border_color(badge_border)
++                                    .text_size(px(9.5))
++                                    .line_height(px(11.0))
++                                    .font_weight(FontWeight::BOLD)
++                                    .text_color(badge_text_col)
++                                    .child(badge_text),
++                            )
++                        }),
++                )
++        };
++
++        self.wrap_with_context_menu("info-section-context", text_block, cx)
++    }
++}
++
++impl Render for InfoSection {
++    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        let _render = crate::tally_render(crate::RenderedView::InfoSection);
++        let theme = cx.global::<Theme>();
++        let state = *self.playback_info.playback_state.read(cx);
++        let (has_track, is_liked_filled) = self.favorite_state(cx);
++        let track_id = self.current_library_track.as_ref().map(|t| t.id);
++
++        div()
++            .flex()
++            .items_center()
++            .w_full()
++            .h_full()
++            .px(px(12.0))
++            .gap(px(10.0))
++            .overflow_x_hidden()
++            .child(self.render_cover_slot(cx.entity().downgrade(), 36.0, theme.radius_sm, true, cx))
++            .child(
++                div()
++                    .flex_1()
++                    .min_w(px(0.0))
++                    .child(self.render_track_info_slot(true, cx)),
++            )
++            .when(state != PlaybackState::Stopped && has_track, |row| {
++                row.child(self.like_button(cx, is_liked_filled, track_id))
++            })
++    }
+ }
