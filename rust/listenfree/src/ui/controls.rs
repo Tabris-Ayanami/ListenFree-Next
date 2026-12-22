@@ -1,4 +1,5 @@
 mod info_section;
+mod listenfree_island_geometry;
 mod replaygain;
 
 pub use info_section::InfoSection;
@@ -24,7 +25,6 @@ use crate::ui::{
         tooltip::{build_tooltip, tooltip_container},
         transition::{HoverTransition, TransitionExt},
     },
-    design::{ICON_MD, ICON_SM},
     global_actions::{Next, PlayPause, Previous, StopAfterCurrent},
     models::{Models, POSITION_DISPLAY_QUANTUM_MS, PlaybackInfo},
     theme::Theme,
@@ -35,173 +35,17 @@ use gpui::{InteractiveElement, prelude::FluentBuilder, *};
 use meliora_playback::{events::RepeatState, interface::PlaybackInterface, thread::PlaybackState};
 use meliora_settings::{SettingsGlobal, replaygain::ReplayGainMode};
 
+use self::listenfree_island_geometry::{
+    IslandCollapsedGeometry, IslandExtrasPlacement, IslandExtrasPolicy, compute_collapsed_geometry,
+    compute_expanded_geometry,
+};
 use self::replaygain::ReplayGainButton;
 
-// ListenFree FloatingPlayer.qml 尺寸基准（逻辑 px）。
-const ISLAND_HEIGHT_EXPANDED: f32 = 80.0;
-const ISLAND_HEIGHT_COLLAPSED: f32 = 62.0;
-const ISLAND_COLLAPSED_WIDTH: f32 = 166.0;
-const ISLAND_RADIUS_EXPANDED: f32 = 18.0;
-const ISLAND_RADIUS_COLLAPSED: f32 = 31.0;
-const ISLAND_COVER_COLLAPSED: f32 = 46.0;
-const ISLAND_VOLUME_CAPSULE_HEIGHT: f32 = 144.0;
 const VOLUME_CLOSE_GRACE: Duration = Duration::from_millis(140);
 const VOLUME_ECHO_GRACE: Duration = Duration::from_millis(600);
 const VOLUME_ECHO_EPSILON: f32 = 0.005;
 const VOLUME_WHEEL_SCALE: f64 = 0.01666666;
 const VOLUME_HITBOX_PAD_X: Pixels = px(7.0);
-const MIN_INFO_WIDTH: f32 = 120.0;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum IslandTier {
-    Wide,
-    Medium,
-    Compact,
-    UltraCompact,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct IslandLayout {
-    pub tier: IslandTier,
-    pub edge_margin: f32,
-    pub inner_pad_x: f32,
-    pub cover_size: f32,
-    pub cover_gap: f32,
-    pub button_size: f32,
-    pub transport_gap: f32,
-    pub right_gap: f32,
-    pub section_gap: f32,
-    pub center_group_w: f32,
-    pub right_group_w: f32,
-    pub symmetric_center: bool,
-    pub show_duration_label: bool,
-    pub inline_extras: bool,
-    pub show_sample_rate_badge: bool,
-}
-
-impl IslandLayout {
-    pub(crate) fn cover_slot_w(self) -> f32 {
-        self.cover_size + self.cover_gap
-    }
-
-    pub(crate) fn island_width(self, viewport_width: f32) -> f32 {
-        (viewport_width - 2.0 * self.edge_margin).max(0.0)
-    }
-
-    pub(crate) fn inner_width(self, viewport_width: f32) -> f32 {
-        (self.island_width(viewport_width) - 2.0 * self.inner_pad_x).max(0.0)
-    }
-}
-
-/// 根据当前窗口宽度计算浮岛断点与几何参数。
-/// 纯函数，可在无 GUI 环境下用单元测试核验各宽度零重叠。
-pub(crate) fn compute_island_layout(viewport_width: f32) -> IslandLayout {
-    let viewport_width = if viewport_width.is_finite() {
-        viewport_width.max(0.0)
-    } else {
-        800.0
-    };
-
-    let (
-        tier,
-        edge_margin,
-        inner_pad_x,
-        cover_size,
-        cover_gap,
-        button_size,
-        transport_gap,
-        right_gap,
-        section_gap,
-        show_duration_label,
-        inline_extras,
-        show_sample_rate_badge,
-    ) = if viewport_width >= 1040.0 {
-        (
-            IslandTier::Wide,
-            14.0,
-            14.0,
-            52.0,
-            12.0,
-            34.0,
-            12.0,
-            10.0,
-            16.0,
-            true,
-            true,
-            true,
-        )
-    } else if viewport_width >= 880.0 {
-        (
-            IslandTier::Medium,
-            14.0,
-            14.0,
-            52.0,
-            12.0,
-            34.0,
-            10.0,
-            8.0,
-            12.0,
-            false,
-            true,
-            true,
-        )
-    } else if viewport_width >= 640.0 {
-        (
-            IslandTier::Compact,
-            12.0,
-            12.0,
-            48.0,
-            10.0,
-            32.0,
-            8.0,
-            6.0,
-            10.0,
-            false,
-            false,
-            true,
-        )
-    } else {
-        (
-            IslandTier::UltraCompact,
-            8.0,
-            10.0,
-            44.0,
-            8.0,
-            28.0,
-            4.0,
-            4.0,
-            6.0,
-            false,
-            false,
-            false,
-        )
-    };
-
-    let center_group_w = 3.0 * button_size + 2.0 * transport_gap;
-    let right_group_w = 5.0 * button_size + 4.0 * right_gap;
-    let inner_w = (viewport_width - 2.0 * edge_margin - 2.0 * inner_pad_x).max(0.0);
-    let side_w = (inner_w - center_group_w) / 2.0 - section_gap;
-    let symmetric_center =
-        side_w >= right_group_w && side_w >= cover_size + cover_gap + MIN_INFO_WIDTH;
-
-    IslandLayout {
-        tier,
-        edge_margin,
-        inner_pad_x,
-        cover_size,
-        cover_gap,
-        button_size,
-        transport_gap,
-        right_gap,
-        section_gap,
-        center_group_w,
-        right_group_w,
-        symmetric_center,
-        show_duration_label,
-        inline_extras,
-        show_sample_rate_badge,
-    }
-}
 
 /// 播放模式按钮左键循环状态机：
 /// 列表循环 → 单曲循环 → 随机 → 关闭（若 always_repeat 则回到列表循环）。
@@ -341,13 +185,9 @@ fn transport_button(
     tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
     action: TransportAction,
     button_size: f32,
+    glyph_size: f32,
     theme: &Theme,
 ) -> HoverTransition {
-    let icon_size = if button_size <= 28.0 {
-        px(15.0)
-    } else {
-        ICON_MD
-    };
     div()
         .size(px(button_size))
         .rounded_full()
@@ -363,7 +203,7 @@ fn transport_button(
         .active(|style| style.bg(theme.playback_button_active))
         .on_mouse_down(MouseButton::Left, swallow_press)
         .on_click(move |_, window, cx| action.dispatch(window, cx))
-        .child(icon(icon_path).size(icon_size))
+        .child(icon(icon_path).size(px(glyph_size)))
         .tooltip(tooltip)
         .into_transition(theme.playback_button, theme.playback_button_hover)
 }
@@ -501,17 +341,16 @@ impl Controls {
         })
     }
 
-    fn render_collapsed_pill(&self, layout: IslandLayout, cx: &mut Context<Self>) -> Div {
+    fn render_collapsed_pill(&self, pill: IslandCollapsedGeometry, cx: &mut Context<Self>) -> Div {
         let theme = cx.global::<Theme>();
         let state = *self.playback_info.playback_state.read(cx);
         let stop_after_current = *self.playback_info.stop_after_current.read(cx);
         let collapsed = self.collapsed.clone();
-        let cover_top = (ISLAND_HEIGHT_COLLAPSED - ISLAND_COVER_COLLAPSED) / 2.0;
 
         let cover = self.info_section.read(cx).render_cover_slot(
             self.info_section.downgrade(),
-            ISLAND_COVER_COLLAPSED,
-            ISLAND_COVER_COLLAPSED / 2.0,
+            pill.cover.width,
+            pill.cover_corner_radius,
             true,
             cx,
         );
@@ -519,7 +358,7 @@ impl Controls {
         let play_pause = context("collapsed-play-button-context")
             .with(
                 div()
-                    .size(px(42.0))
+                    .size(px(pill.play_pause.width))
                     .rounded_full()
                     .bg(theme.button_primary)
                     .text_color(theme.button_primary_text)
@@ -540,14 +379,14 @@ impl Controls {
                     .when(state == PlaybackState::Playing, |div| {
                         div.child(
                             icon(PAUSE)
-                                .size(ICON_MD)
+                                .size(px(pill.play_pause_glyph_size))
                                 .text_color(theme.button_primary_text),
                         )
                     })
                     .when(state != PlaybackState::Playing, |div| {
                         div.child(
                             icon(PLAY)
-                                .size(ICON_MD)
+                                .size(px(pill.play_pause_glyph_size))
                                 .text_color(theme.button_primary_text),
                         )
                     })
@@ -577,30 +416,31 @@ impl Controls {
                 },
             )));
 
-        let expand_button = island_round_button("floating-expand-button", 36.0, true, theme)
-            .child(icon(CHEVRON_UP).size(ICON_SM))
-            .tooltip(build_tooltip(tr!("EXPAND_PLAYER", "Expand Player")))
-            .on_click(move |_, _, cx| {
-                collapsed.update(cx, |v, cx| {
-                    *v = false;
-                    cx.notify();
+        let expand_button =
+            island_round_button("floating-expand-button", pill.expand.width, true, theme)
+                .child(icon(CHEVRON_UP).size(px(pill.expand_glyph_size)))
+                .tooltip(build_tooltip(tr!("EXPAND_PLAYER", "Expand Player")))
+                .on_click(move |_, _, cx| {
+                    collapsed.update(cx, |v, cx| {
+                        *v = false;
+                        cx.notify();
+                    });
                 });
-            });
 
         div()
             .w_full()
-            .px(px(layout.edge_margin))
+            .px(px(pill.edge_margin))
             .pt(px(2.0))
-            .pb(px(layout.edge_margin))
+            .pb(px(pill.edge_margin))
             .flex()
             .items_center()
             .child(
                 div()
                     .id("floating-player-collapsed")
                     .relative()
-                    .w(px(ISLAND_COLLAPSED_WIDTH))
-                    .h(px(ISLAND_HEIGHT_COLLAPSED))
-                    .rounded(px(ISLAND_RADIUS_COLLAPSED))
+                    .w(px(pill.width))
+                    .h(px(pill.height))
+                    .rounded(px(pill.corner_radius))
                     .bg(theme.background_secondary)
                     .border_1()
                     .border_color(theme.elevated_border_color)
@@ -613,22 +453,22 @@ impl Controls {
                     .child(
                         div()
                             .absolute()
-                            .left(px(10.0))
-                            .top(px(cover_top))
+                            .left(px(pill.cover.x))
+                            .top(px(pill.cover.y))
                             .child(cover),
                     )
                     .child(
                         div()
                             .absolute()
-                            .left(px(66.0))
-                            .top(px(10.0))
+                            .left(px(pill.play_pause.x))
+                            .top(px(pill.play_pause.y))
                             .child(play_pause),
                     )
                     .child(
                         div()
                             .absolute()
-                            .left(px(120.0))
-                            .top(px(13.0))
+                            .left(px(pill.expand.x))
+                            .top(px(pill.expand.y))
                             .child(expand_button),
                     ),
             )
@@ -638,40 +478,39 @@ impl Controls {
 impl Render for Controls {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render = crate::tally_render(crate::RenderedView::Controls);
-        let viewport_width: f32 = window.viewport_size().width.into();
-        let layout = compute_island_layout(viewport_width);
-
         if *self.collapsed.read(cx) {
-            return self.render_collapsed_pill(layout, cx);
+            return self.render_collapsed_pill(compute_collapsed_geometry(), cx);
         }
 
+        let viewport_width: f32 = window.viewport_size().width.into();
+        let geom = compute_expanded_geometry(viewport_width, IslandExtrasPolicy::MelioraRetained);
+
         let theme = cx.global::<Theme>();
-        let cover_top = (ISLAND_HEIGHT_EXPANDED - layout.cover_size) / 2.0;
         let cover = self.info_section.read(cx).render_cover_slot(
             self.info_section.downgrade(),
-            layout.cover_size,
-            11.0,
+            geom.cover.width,
+            geom.cover_corner_radius,
             true,
             cx,
         );
         let track_info = self
             .info_section
             .read(cx)
-            .render_track_info_slot(layout.show_sample_rate_badge, cx);
+            .render_track_info_slot(geom.show_sample_rate_badge, cx);
 
         div()
             .w_full()
-            .px(px(layout.edge_margin))
+            .px(px(geom.edge_margin))
             .pt(px(2.0))
-            .pb(px(layout.edge_margin))
+            .pb(px(geom.edge_margin))
             .flex()
             .child(
                 div()
                     .id("floating-player-island")
                     .relative()
                     .w_full()
-                    .h(px(ISLAND_HEIGHT_EXPANDED))
-                    .rounded(px(ISLAND_RADIUS_EXPANDED))
+                    .h(px(geom.island_height))
+                    .rounded(px(geom.corner_radius))
                     .bg(theme.background_secondary)
                     .border_1()
                     .border_color(theme.elevated_border_color)
@@ -679,76 +518,77 @@ impl Render for Controls {
                     .on_any_mouse_down(|_, _, cx| {
                         cx.stop_propagation();
                     })
-                    .child(
-                        div()
-                            .w_full()
-                            .h_full()
-                            .px(px(layout.inner_pad_x))
-                            .flex()
-                            .flex_col()
-                            .justify_center()
-                            .gap(px(2.0))
-                            // 第一行严格保持 ListenFree 顺序：左侧曲目信息 → 中间上首/播放暂停/下首 → 右侧收藏/模式/队列/音量/收起
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(40.0))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(layout.section_gap))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .min_w(px(0.0))
-                                            .overflow_x_hidden()
-                                            .pl(px(layout.cover_slot_w()))
-                                            .flex_1()
-                                            .child(track_info),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(self.playback_section.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_end()
-                                            .when(layout.symmetric_center, |this| {
-                                                this.flex_1().min_w(px(0.0))
-                                            })
-                                            .when(!layout.symmetric_center, |this| {
-                                                this.flex_shrink_0()
-                                            })
-                                            .child(self.secondary_controls.clone()),
-                                    ),
-                            )
-                            // 第二行对齐封面右侧：时间 + 进度条 + 剩余时间 + 既有 Meliora 扩展入口（窄窗收进 ⋯ 弹层）
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(22.0))
-                                    .pl(px(layout.cover_slot_w()))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div().flex_1().min_w(px(0.0)).child(self.scrubber.clone()),
-                                    )
-                                    .child(self.extras_controls.clone()),
-                            ),
-                    )
-                    // 封面独立锚定在浮岛左侧垂直居中，保证位于行左内边距之上并正常接收悬停/双击/右键。
+                    // 第一行严格保持 ListenFree FloatingPlayer.qml 坐标与顺序：
+                    // 封面(14,14,52×52) → 歌曲信息(94,15,min(270,root.w/2-190)) → 走带居中(y=10) → 右侧5键(right=18,y=10)
                     .child(
                         div()
                             .absolute()
-                            .left(px(layout.inner_pad_x))
-                            .top(px(cover_top))
+                            .left(px(geom.track_info.x))
+                            .top(px(geom.track_info.y))
+                            .w(px(geom.track_info.width))
+                            .h(px(geom.track_info.height))
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .child(track_info),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(geom.transport.x))
+                            .top(px(geom.transport.y))
+                            .w(px(geom.transport.width))
+                            .h(px(geom.transport.height))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(self.playback_section.clone()),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(geom.right_group.x))
+                            .top(px(geom.right_group.y))
+                            .w(px(geom.right_group.width))
+                            .h(px(geom.right_group.height))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .child(self.secondary_controls.clone()),
+                    )
+                    // 第二行：时间(94,60,42×18) + 进度条(144,64,h=14) + 剩余时间(48×18)，
+                    // 并在右端保留既有 Meliora 扩展入口（宽/中屏平铺，窄窗收进 ⋯ 弹层）。
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(geom.active_scrubber_row.x))
+                            .top(px(geom.active_scrubber_row.y))
+                            .w(px(geom.active_scrubber_row.width))
+                            .h(px(geom.active_scrubber_row.height))
+                            .flex()
+                            .items_start()
+                            .child(self.scrubber.clone()),
+                    )
+                    .when_some(geom.extras_slot, |this, slot| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .left(px(slot.x))
+                                .top(px(slot.y))
+                                .w(px(slot.width))
+                                .h(px(slot.height))
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .child(self.extras_controls.clone()),
+                        )
+                    })
+                    // 封面独立锚定在浮岛左侧 (14,14)，保持单击打开播放详情及右键菜单不受行容器遮挡。
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(geom.cover.x))
+                            .top(px(geom.cover.y))
                             .child(cover),
                     ),
             )
@@ -777,30 +617,30 @@ impl Render for PlaybackSection {
         let state = *self.info.playback_state.read(cx);
         let stop_after_current = *self.info.stop_after_current.read(cx);
         let theme = cx.global::<Theme>();
-        let layout = compute_island_layout(window.viewport_size().width.into());
-        let icon_size = if layout.button_size <= 28.0 {
-            px(13.0)
-        } else {
-            ICON_SM
-        };
+        let geom = compute_expanded_geometry(
+            window.viewport_size().width.into(),
+            IslandExtrasPolicy::MelioraRetained,
+        );
+        let icon_size = px(geom.button_glyph_size);
 
         div()
             .flex()
             .items_center()
-            .gap(px(layout.transport_gap))
+            .gap(px(geom.transport_gap))
             .child(transport_button(
                 "header-prev-button",
                 PREV_TRACK,
                 build_tooltip(tr!("PREVIOUS_TRACK", "Previous Track")),
                 TransportAction::Previous,
-                layout.button_size,
+                geom.button_size,
+                geom.button_glyph_size,
                 theme,
             ))
             .child(
                 context("header-play-button-context")
                     .with(
                         div()
-                            .size(px(layout.button_size))
+                            .size(px(geom.button_size))
                             .rounded_full()
                             .bg(theme.button_primary)
                             .text_color(theme.button_primary_text)
@@ -863,7 +703,8 @@ impl Render for PlaybackSection {
                 NEXT_TRACK,
                 build_tooltip(tr!("NEXT_TRACK", "Next Track")),
                 TransportAction::Next,
-                layout.button_size,
+                geom.button_size,
+                geom.button_glyph_size,
                 theme,
             ))
     }
@@ -872,7 +713,7 @@ impl Render for PlaybackSection {
 pub struct Scrubber {
     position: Entity<u64>,
     duration: Entity<u64>,
-    time_labels: CachedTimeText<(SharedString, SharedString, SharedString)>,
+    time_labels: CachedTimeText<(SharedString, SharedString)>,
     /// 上次触发重绘的 position 量化值（`POSITION_DISPLAY_QUANTUM_MS` 粒度）。
     drawn_position_quantum: u64,
     track_epoch: u64,
@@ -924,14 +765,13 @@ impl Render for Scrubber {
         let position_secs = position_ms / 1_000;
         let duration_secs = duration_ms / 1_000;
 
-        let (position_text, duration_text, remaining_text) = self.time_labels.resolve(
+        let (position_text, remaining_text) = self.time_labels.resolve(
             position_secs,
             duration_secs,
             |position_secs, duration_secs| {
                 let remaining_secs = duration_secs.saturating_sub(position_secs);
                 (
                     SharedString::from(format_duration(position_secs as i64, true)),
-                    SharedString::from(format_duration(duration_secs as i64, true)),
                     SharedString::from(format!(
                         "-{}",
                         format_duration(remaining_secs as i64, true)
@@ -940,68 +780,77 @@ impl Render for Scrubber {
             },
         );
 
-        let layout = compute_island_layout(window.viewport_size().width.into());
+        let geom = compute_expanded_geometry(
+            window.viewport_size().width.into(),
+            IslandExtrasPolicy::MelioraRetained,
+        );
         let track_epoch = self.track_epoch;
         let scrubber = cx.entity().downgrade();
 
         div()
             .w_full()
+            .h_full()
             .min_w(px(0.0))
             .flex()
-            .items_center()
-            .gap(px(8.0))
-            .text_size(px(11.0))
-            .font_weight(FontWeight::MEDIUM)
+            .items_start()
+            .gap(px(geom.progress_gap))
+            .text_size(px(geom.time_label_px))
+            .font_weight(FontWeight::NORMAL)
             .child(
                 div()
                     .flex_shrink_0()
+                    .w(px(geom.active_current_time.width))
+                    .h(px(geom.active_current_time.height))
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .line_height(px(14.0))
-                    .child(div().text_color(theme.text).child(position_text))
-                    .when(layout.show_duration_label, |this| {
-                        this.child(
-                            div()
-                                .pl(px(6.0))
-                                .border_l_1()
-                                .border_color(theme.border_color)
-                                .text_color(theme.text_secondary)
-                                .child(duration_text),
-                        )
-                    }),
+                    .justify_start()
+                    .line_height(px(12.0))
+                    .text_color(theme.text_secondary)
+                    .child(position_text),
             )
             .child(
-                div().flex_1().min_w(px(48.0)).flex().items_center().child(
-                    slider()
-                        .w_full()
-                        .h(px(6.0))
-                        .rounded(px(theme.radius_sm))
-                        .id(("scrubber-back", self.track_epoch))
-                        .time_preview(duration_ms)
-                        .commit_on_release()
-                        .value(if duration_ms > 0 {
-                            position_ms as f32 / duration_ms as f32
-                        } else {
-                            0.0
-                        })
-                        .on_change(move |v, _, cx| {
-                            // 保留既有门控；ListenFree 拖动期间仅预览，松手才 seek。
-                            // A queued track change can precede the next layout/paint.
-                            // Do not apply a gesture from the previous track to its successor.
-                            if scrubber
-                                .read_with(cx, |this, _| this.track_epoch == track_epoch)
-                                .unwrap_or(false)
-                            {
-                                seek_to_fraction(v as f64, duration_ms, cx);
-                            }
-                        }),
-                ),
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .mt(px(geom.active_progress_bar.y - geom.active_scrubber_row.y))
+                    .h(px(geom.active_progress_bar.height))
+                    .flex()
+                    .items_center()
+                    .child(
+                        slider()
+                            .w_full()
+                            .h(px(geom.progress_track_thickness))
+                            .rounded(px(geom.progress_track_radius))
+                            .id(("scrubber-back", self.track_epoch))
+                            .time_preview(duration_ms)
+                            .commit_on_release()
+                            .value(if duration_ms > 0 {
+                                position_ms as f32 / duration_ms as f32
+                            } else {
+                                0.0
+                            })
+                            .on_change(move |v, _, cx| {
+                                // 保留既有门控；ListenFree 拖动期间仅预览，松手才 seek。
+                                // A queued track change can precede the next layout/paint.
+                                // Do not apply a gesture from the previous track to its successor.
+                                if scrubber
+                                    .read_with(cx, |this, _| this.track_epoch == track_epoch)
+                                    .unwrap_or(false)
+                                {
+                                    seek_to_fraction(v as f64, duration_ms, cx);
+                                }
+                            }),
+                    ),
             )
             .child(
                 div()
                     .flex_shrink_0()
-                    .line_height(px(14.0))
+                    .w(px(geom.active_remaining_time.width))
+                    .h(px(geom.active_remaining_time.height))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .line_height(px(12.0))
                     .text_color(theme.text_secondary)
                     .child(remaining_text),
             )
@@ -1754,12 +1603,11 @@ impl Render for SecondaryControls {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.owner_window_id = Some(window.window_handle().window_id());
         let theme = cx.global::<Theme>();
-        let layout = compute_island_layout(window.viewport_size().width.into());
-        let icon_size = if layout.button_size <= 28.0 {
-            px(13.0)
-        } else {
-            ICON_SM
-        };
+        let geom = compute_expanded_geometry(
+            window.viewport_size().width.into(),
+            IslandExtrasPolicy::MelioraRetained,
+        );
+        let icon_size = px(geom.button_glyph_size);
 
         let (has_track, is_liked_filled) = self.info_section.read(cx).favorite_state(cx);
         let shuffling = *self.info.shuffling.read(cx);
@@ -1779,34 +1627,33 @@ impl Render for SecondaryControls {
         let collapsed = self.collapsed.clone();
 
         // 1. 收藏按钮（ListenFree 首位）
-        let favorite_button =
-            island_round_button("info-like", layout.button_size, has_track, theme)
-                .child(
-                    icon(if is_liked_filled { HEART_FILLED } else { HEART })
-                        .size(icon_size)
-                        .text_color(if !has_track {
-                            theme.text_disabled
-                        } else if is_liked_filled {
-                            theme.liked_song
-                        } else {
-                            theme.text
-                        }),
-                )
-                .when(!has_track, |this| {
-                    this.tooltip(build_tooltip(tr!("LIKE_UNAVAILABLE", "No library track")))
+        let favorite_button = island_round_button("info-like", geom.button_size, has_track, theme)
+            .child(
+                icon(if is_liked_filled { HEART_FILLED } else { HEART })
+                    .size(icon_size)
+                    .text_color(if !has_track {
+                        theme.text_disabled
+                    } else if is_liked_filled {
+                        theme.liked_song
+                    } else {
+                        theme.text
+                    }),
+            )
+            .when(!has_track, |this| {
+                this.tooltip(build_tooltip(tr!("LIKE_UNAVAILABLE", "No library track")))
+            })
+            .when(has_track, |this| {
+                this.tooltip(build_tooltip(info_section::like_action_label(
+                    is_liked_filled,
+                )))
+            })
+            .when(has_track, |this| {
+                this.on_click(move |_, _, cx| {
+                    info_section_for_like.update(cx, |section, cx| {
+                        section.toggle_current_like(cx);
+                    });
                 })
-                .when(has_track, |this| {
-                    this.tooltip(build_tooltip(info_section::like_action_label(
-                        is_liked_filled,
-                    )))
-                })
-                .when(has_track, |this| {
-                    this.on_click(move |_, _, cx| {
-                        info_section_for_like.update(cx, |section, cx| {
-                            section.toggle_current_like(cx);
-                        });
-                    })
-                });
+            });
 
         // 2. 播放模式按钮（左键循环，右键保留 Meliora 完整模式与播完停止选项）
         let (mode_icon, mode_color, mode_tooltip): (&'static str, Rgba, SharedString) = if shuffling
@@ -1839,7 +1686,7 @@ impl Render for SecondaryControls {
 
         let mode_button = context("mode-context")
             .with(
-                island_round_button("floating-mode-button", layout.button_size, true, theme)
+                island_round_button("floating-mode-button", geom.button_size, true, theme)
                     .relative()
                     .child(icon(mode_icon).size(icon_size).text_color(mode_color))
                     .when(
@@ -1921,7 +1768,7 @@ impl Render for SecondaryControls {
             );
 
         // 3. 队列按钮（保持与右侧歌词面板互斥）
-        let queue_button = island_round_button("queue-button", layout.button_size, true, theme)
+        let queue_button = island_round_button("queue-button", geom.button_size, true, theme)
             .child(icon(PLAYLIST).size(icon_size).text_color(if queue_active {
                 theme.playback_button_toggled
             } else {
@@ -1957,7 +1804,7 @@ impl Render for SecondaryControls {
             .id("volume-control")
             .relative()
             .flex_shrink_0()
-            .size(px(layout.button_size))
+            .size(px(geom.button_size))
             .on_action(move |_: &ClosePopover, window, cx| {
                 let window_id = window.window_handle().window_id();
                 let dismissed = weak_for_esc
@@ -1990,7 +1837,7 @@ impl Render for SecondaryControls {
                     .set_volume(f64::clamp(volume + delta, 0.0, 1.0));
             })
             .child(
-                island_round_button("volume-button", layout.button_size, true, theme)
+                island_round_button("volume-button", geom.button_size, true, theme)
                     .child(icon(volume_icon).size(icon_size))
                     .on_click(move |_, _, cx| {
                         let _ =
@@ -2000,8 +1847,8 @@ impl Render for SecondaryControls {
                     .tooltip(build_tooltip(volume_mute_tooltip(volume <= 0.0))),
             )
             .when(volume_expanded, |this| {
-                let capsule_w = layout.button_size;
-                let capsule_radius = capsule_w / 2.0;
+                let capsule = geom.volume_capsule;
+                let capsule_w = capsule.width;
                 this.child(deferred(
                     div()
                         .id("volume-capsule")
@@ -2009,8 +1856,8 @@ impl Render for SecondaryControls {
                         .right(px(0.0))
                         .bottom(px(0.0))
                         .w(px(capsule_w))
-                        .h(px(ISLAND_VOLUME_CAPSULE_HEIGHT))
-                        .rounded(px(capsule_radius))
+                        .h(px(capsule.expanded_height))
+                        .rounded(px(capsule.corner_radius))
                         .bg(theme.elevated_background)
                         .border_1()
                         .border_color(theme.elevated_border_color)
@@ -2019,7 +1866,7 @@ impl Render for SecondaryControls {
                         .flex()
                         .flex_col()
                         .items_center()
-                        .pt(px(8.0))
+                        .pt(px(capsule.value_y))
                         .on_any_mouse_down(|_, _, cx| {
                             cx.stop_propagation();
                         })
@@ -2051,17 +1898,21 @@ impl Render for SecondaryControls {
                             div()
                                 .id("volume-capsule-value")
                                 .flex_shrink_0()
-                                .text_size(px(10.0))
-                                .line_height(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .h(px(capsule.slider_y - capsule.value_y))
+                                .flex()
+                                .items_start()
+                                .justify_center()
+                                .text_size(px(capsule.value_px))
+                                .line_height(px(13.0))
+                                .font_weight(FontWeight::NORMAL)
                                 .text_color(theme.text)
                                 .child(format!("{volume_pct}")),
                         )
                         .child(
                             div()
-                                .flex_1()
+                                .flex_shrink_0()
                                 .w_full()
-                                .py(px(6.0))
+                                .h(px(capsule.slider_height))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -2079,10 +1930,11 @@ impl Render for SecondaryControls {
                                             },
                                         )),
                                     }
-                                    .w(px(18.0))
+                                    .w(px(capsule.slider_width))
                                     .h_full(),
                                 ),
                         )
+                        .child(div().flex_1())
                         .child(
                             div()
                                 .id("volume-capsule-mute-button")
@@ -2109,7 +1961,7 @@ impl Render for SecondaryControls {
 
         // 5. 收起按钮（ListenFree 末位：仅 UI 层收起为 166×62 胶囊，不停播）
         let collapse_button =
-            island_round_button("floating-collapse-button", layout.button_size, true, theme)
+            island_round_button("floating-collapse-button", geom.button_size, true, theme)
                 .child(icon(CHEVRON_DOWN).size(icon_size))
                 .tooltip(build_tooltip(tr!("COLLAPSE_PLAYER", "Collapse Player")))
                 .on_click(move |_, _, cx| {
@@ -2123,7 +1975,7 @@ impl Render for SecondaryControls {
             .flex()
             .items_center()
             .flex_shrink_0()
-            .gap(px(layout.right_gap))
+            .gap(px(geom.right_gap))
             .child(favorite_button)
             .child(mode_button)
             .child(queue_button)
@@ -2262,9 +2114,12 @@ impl ExtrasControls {
 impl Render for ExtrasControls {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<Theme>();
-        let layout = compute_island_layout(window.viewport_size().width.into());
+        let geom = compute_expanded_geometry(
+            window.viewport_size().width.into(),
+            IslandExtrasPolicy::MelioraRetained,
+        );
 
-        if layout.inline_extras {
+        if geom.extras_placement == IslandExtrasPlacement::Inline {
             self.extras_open = false;
             return div()
                 .flex_shrink_0()
@@ -2383,60 +2238,78 @@ pub fn build_volume_tooltip(
 
 #[cfg(test)]
 mod tests {
+    use super::listenfree_island_geometry::IslandLayoutTier;
     use super::*;
 
     #[::core::prelude::v1::test]
-    fn responsive_breakpoints_classify_expected_tiers() {
-        assert_eq!(compute_island_layout(2560.0).tier, IslandTier::Wide);
-        assert_eq!(compute_island_layout(1040.0).tier, IslandTier::Wide);
-        assert_eq!(compute_island_layout(1039.0).tier, IslandTier::Medium);
-        assert_eq!(compute_island_layout(880.0).tier, IslandTier::Medium);
-        assert_eq!(compute_island_layout(879.0).tier, IslandTier::Compact);
-        assert_eq!(compute_island_layout(800.0).tier, IslandTier::Compact);
-        assert_eq!(compute_island_layout(640.0).tier, IslandTier::Compact);
-        assert_eq!(compute_island_layout(639.0).tier, IslandTier::UltraCompact);
-        assert_eq!(compute_island_layout(480.0).tier, IslandTier::UltraCompact);
+    fn responsive_breakpoints_follow_qml_feasibility_bounds() {
+        assert_eq!(
+            compute_expanded_geometry(2560.0, IslandExtrasPolicy::None).tier,
+            IslandLayoutTier::QmlExact
+        );
+        assert_eq!(
+            compute_expanded_geometry(1040.0, IslandExtrasPolicy::None).tier,
+            IslandLayoutTier::QmlExact
+        );
+        assert_eq!(
+            compute_expanded_geometry(1039.0, IslandExtrasPolicy::None).tier,
+            IslandLayoutTier::QmlNarrow
+        );
+        assert_eq!(
+            compute_expanded_geometry(800.0, IslandExtrasPolicy::None).tier,
+            IslandLayoutTier::QmlNarrow
+        );
+        assert_eq!(
+            compute_expanded_geometry(626.0, IslandExtrasPolicy::None).tier,
+            IslandLayoutTier::QmlNarrow
+        );
+        assert_eq!(
+            compute_expanded_geometry(625.0, IslandExtrasPolicy::None).tier,
+            IslandLayoutTier::FallbackCompact
+        );
+        assert_eq!(
+            compute_expanded_geometry(480.0, IslandExtrasPolicy::None).tier,
+            IslandLayoutTier::FallbackCompact
+        );
     }
 
     #[::core::prelude::v1::test]
     fn layout_never_overlaps_across_viewport_widths() {
         for width in [
-            480.0_f32, 560.0, 639.0, 640.0, 720.0, 800.0, 879.0, 880.0, 960.0, 1040.0, 1280.0,
-            1600.0, 2560.0,
+            480.0_f32, 560.0, 625.0, 626.0, 640.0, 720.0, 800.0, 879.0, 880.0, 1000.0, 1040.0,
+            1200.0, 1600.0, 2560.0,
         ] {
-            let layout = compute_island_layout(width);
-            let inner = layout.inner_width(width);
-            let min_required = layout.cover_slot_w()
-                + MIN_INFO_WIDTH
-                + layout.section_gap
-                + layout.center_group_w
-                + layout.section_gap
-                + layout.right_group_w;
+            let geom = compute_expanded_geometry(width, IslandExtrasPolicy::MelioraRetained);
+            assert!(geom.cover.right() <= geom.track_info.x, "width={width}");
+            assert!(geom.track_info.right() <= geom.transport.x, "width={width}");
             assert!(
-                inner >= min_required,
-                "width={width}: inner={inner} < min_required={min_required} ({layout:?})"
+                geom.transport.right() <= geom.right_group.x,
+                "width={width}"
             );
-            if layout.symmetric_center {
-                let side = (inner - layout.center_group_w) / 2.0 - layout.section_gap;
+            assert!(
+                geom.right_group.right() <= geom.island_width,
+                "width={width}"
+            );
+            assert!(geom.show_remaining_time, "width={width}");
+            assert!(!geom.show_duration_label, "width={width}");
+            if let Some(slot) = geom.extras_slot {
                 assert!(
-                    side >= layout.right_group_w,
-                    "width={width}: right overflows side={side}"
+                    geom.active_remaining_time.right() <= slot.x,
+                    "width={width}"
                 );
-                assert!(
-                    side >= layout.cover_slot_w() + MIN_INFO_WIDTH,
-                    "width={width}: left overflows side={side}"
-                );
+                assert!(slot.right() <= geom.island_width, "width={width}");
             }
         }
     }
 
     #[::core::prelude::v1::test]
     fn layout_sanitizes_invalid_viewport_width() {
-        let nan_layout = compute_island_layout(f32::NAN);
-        assert_eq!(nan_layout.tier, IslandTier::Compact);
-        let neg_layout = compute_island_layout(-100.0);
-        assert_eq!(neg_layout.tier, IslandTier::UltraCompact);
-        assert_eq!(neg_layout.island_width(-100.0), 0.0);
+        let nan_geom = compute_expanded_geometry(f32::NAN, IslandExtrasPolicy::None);
+        assert_eq!(nan_geom.tier, IslandLayoutTier::QmlExact);
+        assert_eq!(nan_geom.island_width, 1012.0);
+        let neg_geom = compute_expanded_geometry(-100.0, IslandExtrasPolicy::None);
+        assert_eq!(neg_geom.tier, IslandLayoutTier::FallbackCompact);
+        assert_eq!(neg_geom.island_width, 0.0);
     }
 
     #[::core::prelude::v1::test]
