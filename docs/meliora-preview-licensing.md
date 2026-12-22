@@ -55,3 +55,12 @@ cargo tree --locked --offline --target x86_64-pc-windows-gnu \
 | RobotoMono-Regular.ttf | 999 | 524 | `8d9a1fa4dfe5a5deea780f6513996141425ef782d7cc5665d4d459146fd3a71c` | `6eb0cc099ca9bbb52be5cad1ae3943a4870dfcc9b3393555919dae6ed429cf31` |
 
 本轮没有替换或继续子集化字体，没有降低现有功能或画质；真实字体许可随发行物保存与完整分发放行仍须完成。
+
+
+## 2026-12-22：可复核的 FDK 源码伴随包（仍未放行分发）
+
+新增 `python3 scripts/prepare-fdk-source-companion.py LOCKED_FDK_CRATE NEW_DIRECTORY`。仅接受 Cargo.lock 精确 `fdk-aac-sys 0.5.0` 原始 crate（SHA-256 `24516d2611506d5cb1833555adc75f6baf9fe2706b9c13e6fc33a6b22c51ca83`），核对原头文件和完整 AAC NOTICE，不读取项目其他文件或用户资料。输出原始 crate、完整修改后源码 tar.gz、原 NOTICE 及显著第三方修改版本标识/日期、变更说明和文件指纹；源码内亦含修改标识。与 Windows GNU 构建脚本使用完全相同的两条重复 SHORT 重载删除，不改变解码算法或支持格式。
+
+实际 Debian 13 / Python 3：从锁定 crate 生成两次，输出目录逐文件相同，归档 SHA-256 `32b473179702e1618d7fd98d6dc01daa2f79399456eff5976ab89bdb8e012a8f`；原始 423 文件有 422 个逐字节相同，只有 `aac/libFDK/include/common_fix.h` 修改为 SHA-256 `456aa9066d277ecf39eaf97cce6bba6ea6c845a1bed2081adfa7802738d8ca24`，添加一份显著修改声明，原完整 NOTICE SHA 不变。冲突目录拒绝覆盖、坏 crate 拒绝且不产生输出。仅脚本及记录纳入私库，源码归档留在开发环境，未上传或发布。
+
+该伴随包减少源码交付准备缺口，但不代表 FDK 专利条件、Rust FFI MIT 许可文本或最终发行物其他依赖/素材已确认；不得据此分发 Windows PE。无付费、无禁用 AAC、无修改其他依赖。后续实际构建时将 PE、精确源指纹、伴随包和完整依赖声明绑定，再逐项完成许可门与实机验收。
