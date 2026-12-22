@@ -21,6 +21,7 @@ if [[ $baseline_only == false ]]; then
   patches+=("$root/vendor-patches/meliora/0005-portable-preview-profile.patch")
   patches+=("$root/vendor-patches/meliora/0006-listenfree-local-songs.patch")
   patches+=("$root/vendor-patches/meliora/0007-now-playing-backdrop-fallback.patch")
+  patches+=("$root/vendor-patches/meliora/0008-listenfree-queue-panel.patch")
   patches+=("$root/vendor-patches/meliora/0010-http-range-live-regression.patch")
   patches+=("$root/vendor-patches/meliora/0011-listenfree-clear-queue.patch")
   patches+=("$root/vendor-patches/meliora/0012-root-test-entry.patch")
