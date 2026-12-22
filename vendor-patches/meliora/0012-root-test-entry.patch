@@ -1,0 +1,243 @@
+--- a/src/ui/controls.rs
++++ b/src/ui/controls.rs
+@@ -2385,7 +2385,7 @@
+ mod tests {
+     use super::*;
+ 
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn responsive_breakpoints_classify_expected_tiers() {
+         assert_eq!(compute_island_layout(2560.0).tier, IslandTier::Wide);
+         assert_eq!(compute_island_layout(1040.0).tier, IslandTier::Wide);
+@@ -2398,7 +2398,7 @@
+         assert_eq!(compute_island_layout(480.0).tier, IslandTier::UltraCompact);
+     }
+ 
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn layout_never_overlaps_across_viewport_widths() {
+         for width in [
+             480.0_f32, 560.0, 639.0, 640.0, 720.0, 800.0, 879.0, 880.0, 960.0, 1040.0, 1280.0,
+@@ -2430,7 +2430,7 @@
+         }
+     }
+ 
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn layout_sanitizes_invalid_viewport_width() {
+         let nan_layout = compute_island_layout(f32::NAN);
+         assert_eq!(nan_layout.tier, IslandTier::Compact);
+@@ -2439,7 +2439,7 @@
+         assert_eq!(neg_layout.island_width(-100.0), 0.0);
+     }
+ 
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn playback_mode_cycle_covers_all_states_and_respects_always_repeat() {
+         // always_repeat = false: Off -> Repeat -> RepeatOne -> Shuffle -> Off
+         assert_eq!(
+@@ -2478,7 +2478,7 @@
+         );
+     }
+ 
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn vertical_volume_clamps_and_rejects_degenerate_bounds() {
+         assert_eq!(normalized_vertical_volume(10.0, 10.0, 100.0), 1.0);
+         assert_eq!(normalized_vertical_volume(60.0, 10.0, 100.0), 0.5);
+@@ -2489,13 +2489,13 @@
+         assert_eq!(normalized_vertical_volume(f32::NAN, 10.0, 100.0), 0.0);
+     }
+ 
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn wheel_volume_delta_matches_existing_scale() {
+         assert!((wheel_volume_delta(1.0) - VOLUME_WHEEL_SCALE).abs() < 1e-12);
+         assert!((wheel_volume_delta(-3.0) + 3.0 * VOLUME_WHEEL_SCALE).abs() < 1e-12);
+     }
+ 
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn fast_move_coalesces_to_single_trailing_commit_without_release_replay() {
+         let interval = Duration::from_millis(33);
+         let t0 = Instant::now();
+@@ -2553,7 +2553,7 @@
+         );
+     }
+ 
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn release_before_trailing_deadline_flushes_once_and_invalidates_timer() {
+         let t0 = Instant::now();
+         let mut throttle = VolumeCommitThrottle::new(Duration::from_millis(33));
+@@ -2589,7 +2589,7 @@
+         );
+     }
+ 
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn cancel_discards_pending_value_and_blocks_stale_timer_and_release() {
+         let t0 = Instant::now();
+         let mut throttle = VolumeCommitThrottle::new(Duration::from_millis(33));
+@@ -2613,7 +2613,7 @@
+         );
+     }
+ 
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn drag_back_to_last_emitted_cancels_pending_timer() {
+         let t0 = Instant::now();
+         let mut throttle = VolumeCommitThrottle::new(Duration::from_millis(33));
+@@ -2640,7 +2640,7 @@
+         );
+     }
+ 
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn move_past_interval_emits_immediately_and_replaces_stale_timer() {
+         let t0 = Instant::now();
+         let mut throttle = VolumeCommitThrottle::new(Duration::from_millis(33));
+@@ -2679,7 +2679,7 @@
+         );
+     }
+ 
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn click_without_move_does_not_replay_and_new_drag_ignores_old_generation() {
+         let t0 = Instant::now();
+         let mut throttle = VolumeCommitThrottle::new(Duration::from_millis(33));
+@@ -2717,7 +2717,7 @@
+         );
+     }
+ 
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn throttle_sanitizes_non_finite_and_out_of_range_values() {
+         let t0 = Instant::now();
+         let mut throttle = VolumeCommitThrottle::new(Duration::from_millis(33));
+@@ -2745,7 +2745,7 @@
+         );
+     }
+ 
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn volume_escape_observer_only_accepts_plain_unhandled_escape_in_allowed_context() {
+         assert!(is_plain_escape_key("escape", false));
+         assert!(!is_plain_escape_key("escape", true));
+@@ -2783,7 +2783,7 @@
+         assert!(!VOLUME_ESCAPE_BLOCKED_CONTEXTS.contains(&"Library"));
+     }
+ 
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn volume_escape_guard_checks_window_visibility_collapse_immersive_and_modal() {
+         assert!(can_dismiss_volume_capsule(true, true, false, false, false));
+         assert!(!can_dismiss_volume_capsule(
+--- a/src/ui/immersive.rs
++++ b/src/ui/immersive.rs
+@@ -4506,7 +4506,7 @@
+ 
+     /// 卡片解码尺寸跟随实际设备像素宽度：1080p 用 320（而不是旧的固定 512），
+     /// 4K 仍封顶 512，低分辨率不低于缩略图下限 256。
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn poster_thumb_tracks_card_device_width() {
+         assert_eq!(poster_thumb_size(1920.0), 320);
+         assert_eq!(poster_thumb_size(1280.0), 256);
+@@ -4516,7 +4516,7 @@
+     /// 越界偏移必须被钳到内容底部，且钳位后视口内不出现"没被实体化的空白带"……
+     /// 这正是 2026-11-10 截图里顶部约 225px 空洞的成因（句柄偏移越界 ~865px，
+     /// render 按越界值算窗口，而 gpui 到 layout 才钳、实际绘制在钳位后的位置）。
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn poster_scroll_clamp_keeps_viewport_covered() {
+         const LEN: usize = 60;
+         const VIEWPORT: f32 = 1080.0;
+@@ -4577,7 +4577,7 @@
+     /// 海报墙窗口化的三条不变量：任意滚动位置只实体化近邻卡片（内存上界）、
+     /// 每列总高与整队列渲染一致（滚动范围不变）、所有下标都能在某个滚动位置
+     /// 进入窗口（不会永久隐形）。
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn poster_wall_window_materializes_bounded_slots() {
+         const LEN: usize = 600;
+         const VIEWPORT: f32 = 1080.0;
+@@ -4614,7 +4614,7 @@
+         );
+     }
+ 
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn poster_overscan_reduces_initial_materialized_cards() {
+         const LEN: usize = 120;
+         const VIEWPORT: f32 = 1080.0;
+@@ -4644,7 +4644,7 @@
+         );
+     }
+ 
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn compass_canvas_optimized_steps_reduce_path_builder_vertices() {
+         use gpui::PathBuilder;
+ 
+@@ -4734,7 +4734,7 @@
+         );
+     }
+ 
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn kinetic_char_text_paired_allocation_bench() {
+         use meliora_test_support::alloc_guard::count_allocations;
+ 
+@@ -4758,7 +4758,7 @@
+         assert_eq!(inline_allocations, 0);
+     }
+ 
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn stage_labels_and_spectrum_buffer_paired_allocation_bench() {
+         use meliora_test_support::alloc_guard::count_allocations;
+ 
+@@ -4834,7 +4834,7 @@
+         assert_eq!(reuse_allocations, 0);
+     }
+ 
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn kinetic_element_vectors_paired_allocation_bench() {
+         use meliora_test_support::alloc_guard::count_allocations;
+ 
+@@ -4862,7 +4862,7 @@
+         assert_eq!(inline_allocations, 0);
+     }
+ 
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn kinetic_animation_stops_during_gaps_and_plain_text() {
+         use crate::ui::lyrics::lrc::{LrcLine, LrcWord};
+ 
+@@ -4924,12 +4924,12 @@
+ mod backdrop_absence_tests {
+     use super::*;
+ 
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn local_no_image_is_terminal_without_retries() {
+         assert!(!retry_missing_backdrop(true, 1));
+     }
+ 
+-    #[test]
++    #[::core::prelude::v1::test]
+     fn transient_errors_retry_finitely_then_fade_to_neutral() {
+         for misses in 1..=BACKDROP_MAX_RETRIES {
+             assert!(retry_missing_backdrop(false, misses));
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1224,6 +1224,7 @@
+     /// "meliora"）才肯服务它们。拆分前的单 crate 时代 lookup_crate 天然一致，
+     /// 这个维度从未被测过——过滤器一旦把 member 键挡掉，运行时回退显示的是
+     /// 裸键名（不是 tr! 的内联默认串），故断言解析结果 ≠ 键名本身。
++    #[cfg(feature = "kugou")]
+     #[test]
+     fn member_i18n_keys_resolve_through_shared_source() {
+         use cntp_i18n::{I18N_MANAGER, tr_load};
