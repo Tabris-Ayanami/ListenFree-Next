@@ -1,12 +1,14 @@
+-- Count unique track IDs per artist while retaining both credit paths.
+WITH credits(artist_id, track_id) AS (
+    SELECT aa.artist_id, t.id
+    FROM album_artist aa JOIN track t ON t.album_id = aa.album_id
+    UNION
+    SELECT ta.artist_id, ta.track_id FROM track_artist ta
+),
+counts AS (
+    SELECT artist_id, COUNT(*) AS n FROM credits GROUP BY artist_id
+)
 SELECT a.id FROM artist a
-LEFT JOIN (SELECT aa.artist_id AS id, COUNT(DISTINCT t.id) AS n
-           FROM album_artist aa
-           JOIN track t ON t.album_id = aa.album_id
-           GROUP BY aa.artist_id) at ON at.id = a.id
-LEFT JOIN (SELECT ta.artist_id AS id, COUNT(DISTINCT ta.track_id) AS n
-           FROM track_artist ta
-           GROUP BY ta.artist_id) tc ON tc.id = a.id
-GROUP BY a.id
-ORDER BY COALESCE(at.n, 0) + COALESCE(tc.n, 0) DESC,
-         a.name_sortable COLLATE NOCASE ASC,
-    a.id ASC;
+LEFT JOIN counts c ON c.artist_id = a.id
+ORDER BY COALESCE(c.n, 0) DESC,
+         a.name_sortable COLLATE NOCASE ASC, a.id ASC;

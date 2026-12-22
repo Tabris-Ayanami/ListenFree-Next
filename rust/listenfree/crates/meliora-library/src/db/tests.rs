@@ -704,3 +704,77 @@ async fn move_and_remove_playlist_items_keep_positions_contiguous() {
     .unwrap();
     assert_eq!(positions, vec![0, 1, 2]);
 }
+
+/// A track can be credited at both album and track level. The same artist
+/// sees one media ID in playback, counts and liked tracks, while another
+/// co-performer and standalone tracks remain visible.
+#[tokio::test]
+async fn artist_credit_union_deduplicates_playback_likes_counts_and_sort() {
+    let (_dir, pool) = crate::testing::create_test_pool("artist-credit-union").await;
+    crate::testing::seed_library(&pool, 2, 2, 4).await;
+
+    // Artist 0: album 0 tracks 0/1, both explicitly credited too.
+    // Artist 1: album 1 tracks 2/3, plus collaboration track 0.
+    sqlx::query("INSERT INTO track_artist(track_id,artist_id) VALUES(0,1)")
+        .execute(&pool).await.unwrap();
+    // An album-only performer (artist 2) is also credited on album 1.
+    sqlx::query("INSERT INTO album_artist(album_id,artist_id) VALUES(1,2)")
+        .execute(&pool).await.unwrap();
+    // A standalone media ID belongs to artist 1 only.
+    sqlx::query("INSERT INTO track(id,title,title_sortable,duration,location) VALUES(4,'solo','solo',10,'standalone.flac')")
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO track_artist(track_id,artist_id) VALUES(4,1)")
+        .execute(&pool).await.unwrap();
+    // A second file with same title is a distinct media ID, not a duplicate credit.
+    sqlx::query("UPDATE track SET title='same', title_sortable='same' WHERE id IN (0,1)")
+        .execute(&pool).await.unwrap();
+    for id in 0..=4i64 {
+        sqlx::query("INSERT INTO playlist_item(playlist_id,track_id,position) VALUES(1,?,?)")
+            .bind(id).bind(id).execute(&pool).await.unwrap();
+    }
+
+    let expected: [(i64, &[i64], i64);4] = [
+        (0,&[0,1],1),
+        (1,&[0,2,3,4],1),
+        (2,&[2,3],1),
+        (3,&[],0),
+    ];
+    let mut credits = list_track_artist_credits(&pool).await.unwrap();
+    credits.sort_unstable();
+    assert_eq!(credits,vec![(0,0),(0,1),(1,0),(2,1),(2,2),(3,1),(3,2),(4,1)]);
+    for (artist, ids, albums) in expected {
+        let counts = get_artist_with_counts(&pool,artist).await.unwrap();
+        assert_eq!(counts.track_count,ids.len() as i64);
+        assert_eq!(counts.album_count,albums);
+        let all = list_all_tracks_by_artist(&pool,artist).await.unwrap();
+        let mut got: Vec<i64> = all.iter().map(|t|t.id).collect();
+        got.sort_unstable();
+        assert_eq!(got,ids);
+        // Album members retain the primary release/disc order ahead of direct-only tracks.
+        if artist==1 {
+            assert_eq!(all.iter().take(2).map(|t|t.id).collect::<Vec<_>>(),vec![2,3]);
+        }
+        for sort in [
+            LikedTrackSortMethod::TitleAsc, LikedTrackSortMethod::TitleDesc,
+            LikedTrackSortMethod::ReleaseOrder, LikedTrackSortMethod::ReleaseOrderDesc,
+            LikedTrackSortMethod::RecentlyAdded, LikedTrackSortMethod::RecentlyAddedAsc,
+        ] {
+            let liked = list_liked_tracks_by_artist(&pool,artist,sort).await.unwrap();
+            let mut got: Vec<i64> = liked.iter().map(|t|t.id).collect();
+            if artist == 1 && matches!(sort, LikedTrackSortMethod::ReleaseOrder) {
+                assert_eq!(&got[..2], &[2,3]);
+            }
+            if artist == 0 && matches!(sort, LikedTrackSortMethod::TitleDesc) {
+                assert_eq!(got, vec![0,1]);
+            }
+            got.sort_unstable();
+            assert_eq!(got,ids,"artist={artist}, sort={sort:?}");
+        }
+    }
+    let asc = list_artists(&pool,ArtistSortMethod::TracksAsc).await.unwrap();
+    let desc = list_artists(&pool,ArtistSortMethod::TracksDesc).await.unwrap();
+    assert_eq!(asc,vec![3,0,2,1]); // zero first; name breaks 2-track tie
+    assert_eq!(desc,vec![1,0,2,3]);
+    let standalone = list_standalone_tracks_by_artist(&pool,1,LikedTrackSortMethod::TitleAsc).await.unwrap();
+    assert_eq!(standalone.iter().map(|t|t.id).collect::<Vec<_>>(),vec![4]);
+}
