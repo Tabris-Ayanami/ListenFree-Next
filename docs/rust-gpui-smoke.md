@@ -228,3 +228,13 @@ Debian 13 / Rust 1.100.1 原样完整 Linux 应用链接（无本地修正）ELF
 仅包含第一项 E0505 最小修正的诊断副本，完整 Linux dev 链接通过，ELF SHA-256 `7605e89f0e77d26a28b124ba44f08f9346d8e986d542b9c7282b967056ea93a4`。实际 Xvfb/llvmpipe 运行 1000×660，便携模式首次扫描 0 曲，显式导入 512 合成短 FLAC + 3 带封面/歌词测试 FLAC，实际 515 曲入库，普通及外部标记保持，坏 marker 拒绝；截图显示歌曲数量、封面及两行元数据。随后实际单击第一首不播放、按 Enter 触发 GPUI 双重实体租约 panic（`Table::handle_song_key_down → TrackView on_select → table.read(cx)`）。该崩溃已由实际进程栈独立确认并向 AGY 提出第 3 项阻断修复；未合并，未以诊断修订替代精确 PR。未测 Windows 实机或运行性能。
 
 进一步只在诊断副本把 Enter 的回调克隆稳定 ID 后通过 `cx.defer` 执行，完整 Linux dev 链接通过（ELF SHA-256 `162036840210165820d24d99a062a377115d124c56531842433d8c164f57ec56`）。同一实际 515 曲库、1000×660、llvmpipe/隔离 Pulse 虚拟端，真实操作单击选中无播放、Enter 播放首首合成有封面 FLAC（音频线程实际打开、提交样本、下一首预开）、暂停后 End 到第 515 行、Home 回到 1 行而曲目保持，连续滚动至约 79 行、队列关掉后常规宽度专辑列出现，正常退出且无 panic。验证所建议重入修复成立；不是 AGY 精确新提交、未验证时长调整，仍**禁止合入**当前 PR #15。未在 Windows 上执行，未声称实机帧时或功耗。
+
+## 2026-12-22：PR #15 精确修订复测（Linux 已通过）
+
+精确 head `cdf2e21d3198e5ea89481afc2c0f4d69056eedea`，0006 blob `30e8587e3fc2492d08bab38b1b0fc45acbc7aea8` / SHA-256 `64f8cfd42bf66069fc9310c207eb75e65f5e51e9dad72a85d185eb993f4e0b49`。仓库和上游文件白名单符合；固定基线 0001–0005/0007 后重放 0006，apply/check/reverse/diff 通过；按数字 0001–0007 在含空格的新目录重放，18 个实际构建源文件指纹匹配，原锁文件不变。简中预览文档的 immersive SHA 抄录多一位，实际值 `5bbc715592736a960be4a5b139322416804c0b40911444e3fd847c70a3a3916b`。Debian13/Rust1.100.1，7 文件 rustfmt 通过，实际逻辑 9/9，完整 Linux 原样 dev 链接通过，ELF SHA-256 `6069465dd3cf8e8fcb0e4bcb0087dabce92a35d4a94b92d539fe9fec005a1fa9`（新增 1 个未使用常量警告，不是错误）。无 E0505 编译错误及 Enter 双重租约 panic。
+
+实际 GPUI Xvfb/llvmpipe（1000×660 与 1280×800），Pulse 虚拟输出，512 首合成短曲 + 3 首带真封面/歌词的合成曲，便携冷启动 0→显式导入 515 首，真实空歌曲页、封面/占位、CJK 标签、哨兵不变（SHA `3671478fdee87973f0c2eaafef45aa710757926160ed0ed9932ff70fd809a24d`），坏 marker 拒绝。
+- 单击只选中，Enter 实际打开 `03-no-lyrics.flac` 并提交 PCM、预开下一首；暂停后 End 515→Home 1 原播放曲目不变。60 次滚轮事件真实滚动，关闭队列跨断点正常显示专辑；标题排序两次后 Enter 仍播原选中的曲目，双击 `01-karaoke.flac`、独立 hover 播放 `02-lines.flac`，收藏 1 首并与侧栏/浮岛同步。下一首真实插入 A，队列 515→516，右键菜单仍可用。
+- 实际将 Length 从末列拖到 Album 前，拖宽 74→171.00146；表头与行位置同步；退出后 app_data.json 保存 `column_order=[title,length,album]`、Length=171.00146 和标题降序，重启后紧凑与常规布局保持。缩至最小宽度的既知钳制保留；没有用拖动改变旧播放状态或误播。
+- 实际 515 歌曲页滚动探针（同一 Linux dev、软件渲染且同时在进行 Windows 编译，不作延迟/功耗对比）：60s 时窗帧探针为 0，静止至约96s 后发送60次滚轮；120s 汇总 37 次窗口 draw，table-item render 289 次，约 7.8 次/窗口 draw。这是实际绘制归属计数，证明没有每次 draw 重建515首的列表；不是 Windows 165Hz、GPU/CPU 性能或帧时结论。
+- 简中 locale 实际运行显示新增 count 和组合表头仍为英文 fallback，后续 Dot 补齐。Core/在线服务、最终材质及 Windows 实机尚未验证。
