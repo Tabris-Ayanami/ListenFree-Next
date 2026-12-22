@@ -48,3 +48,7 @@ cargo build --locked --release --no-default-features --target x86_64-pc-windows-
 ## 已集成播放浮岛（2026-12-22）
 
 PR #11 的精确 head `a27735a705731d2dafc2979abbe7c7606a2dc37c` 已 squash 合入 `476214a44555e4aedea28c388e6ae2c13861359f`。默认源码准备脚本同时应用 0001 和 0002；不需再次手工应用 0002。实际验证两个含空格的新目录：默认生成七个修改文件且完整 diff 等于审查副本；`--baseline-only` 生成四个修改文件；既存目录拒绝覆盖。Windows Git Bash 未实测。最新测试与限制见 [验收记录](../../docs/rust-gpui-smoke.md)。
+
+## 共享滑杆交互补丁 0004
+
+Dot 独立修订浮岛进度及共享组件，`0004-shared-slider-interaction.patch` 仅涉及 `crates/meliora-ui-core/src/components/slider.rs` 与 `src/ui/controls.rs`，不更改 AGY #12 的详情页文件。源码准备默认按 0001 → 0002 → 0004；0003 仍在 PR 审核。历史基线仍为 `--baseline-only`。详情页使用 `.commit_on_release()`（仅预览，放开一次提交）及 `.live_change()`（仅不同指针值、即时提交），旧节流调用默认不变。实际 Linux 交互及编译核验见 [验收记录](../../docs/rust-gpui-smoke.md)。
