@@ -93,13 +93,26 @@ where
             self.grid_context,
             is_available,
         );
-        let theme = cx.global::<Theme>();
-
         let drag_data = if is_available {
             self.drag_data.clone()
         } else {
             None
         };
+
+        if self.grid_context == GridContext::Table && T::fixed_grid_layout().is_some() {
+            if let Some(cell) = T::render_fixed_grid_item(
+                &self.row,
+                self.on_select.clone(),
+                context_menu.clone(),
+                drag_data.clone(),
+                is_available,
+                window,
+                cx,
+            ) {
+                return cell;
+            }
+        }
+        let theme = cx.global::<Theme>();
 
         let container = div()
             .w_full()

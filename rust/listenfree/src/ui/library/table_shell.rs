@@ -2,7 +2,7 @@ use gpui::{prelude::FluentBuilder, *};
 
 use crate::ui::{
     components::table::{
-        OnSelectHandler, Table,
+        OnSelectHandler, Table, TableViewMode,
         table_data::{Column, TableData, capped_table_width},
     },
     library::table_view_header::TableViewHeader,
@@ -52,6 +52,9 @@ where
             );
 
             super::observe_scan_for_table(cx, &state, table.clone());
+            if T::fixed_grid_layout().is_some() {
+                cx.observe(&table, |_, _, cx| cx.notify()).detach();
+            }
 
             Self {
                 header: TableViewHeader::new(cx, table.clone()),
@@ -82,7 +85,9 @@ where
     C: Column + 'static,
 {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let full_width = crate::ui::util::full_width_enabled(cx);
+        let full_width = crate::ui::util::full_width_enabled(cx)
+            || (T::fixed_grid_layout().is_some()
+                && self.table.read(cx).get_view_mode(cx) == TableViewMode::Grid);
 
         div()
             .flex()

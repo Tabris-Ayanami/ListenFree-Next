@@ -8,7 +8,7 @@ use crate::ui::{
         table::{Table, TableViewMode},
         tooltip::build_tooltip,
     },
-    library::view_header::view_header,
+    library::{artist_view::listenfree_grid_geometry as artwork_layout, view_header::view_header},
     library_table::listenfree_song_layout,
     theme::Theme,
 };
@@ -31,7 +31,7 @@ where
 {
     pub fn new(cx: &mut App, table: Entity<Table<T, C>>) -> Entity<Self> {
         cx.new(|cx| {
-            if T::song_row_layout(false).is_some() {
+            if T::song_row_layout(false).is_some() || T::fixed_grid_layout().is_some() {
                 cx.observe(&table, |_, _, cx| {
                     cx.notify();
                 })
@@ -128,6 +128,7 @@ where
                 .into_any_element();
         }
 
+        let count = self.table.read(cx).row_count();
         let theme = cx.global::<Theme>();
 
         let table_ref = self.table.clone();
@@ -169,6 +170,57 @@ where
         } else {
             None
         };
+
+        // Fixed album grid follows original LibraryPage's header and y=100 grid start.
+        // The existing mode switch stays available until cover-flow/mosaic settings migrate.
+        if T::fixed_grid_layout().is_some()
+            && table_ref.read(cx).get_view_mode(cx) == TableViewMode::Grid
+        {
+            let count_label = count.map(|n| {
+                trn!(
+                    "ARTIST_GRID_ALBUMS",
+                    "{{count}} album",
+                    "{{count}} albums",
+                    count = n as i64
+                )
+            });
+            return div()
+                .relative()
+                .w_full()
+                .h(px(artwork_layout::GRID_Y))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(artwork_layout::HEADER_TITLE_X))
+                        .top(px(artwork_layout::HEADER_TITLE_Y))
+                        .text_size(px(artwork_layout::HEADER_TITLE_FONT_SIZE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child(Table::<T, C>::get_table_name()),
+                )
+                .when_some(count_label, |this, label| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .left(px(artwork_layout::HEADER_TITLE_X))
+                            .top(px(artwork_layout::header_subtitle_y(32.0)))
+                            .text_size(px(artwork_layout::HEADER_SUBTITLE_FONT_SIZE))
+                            .text_color(theme.text_secondary)
+                            .child(label),
+                    )
+                })
+                .when_some(right, |this, controls| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .right(px(24.0))
+                            .top(px(18.0))
+                            .child(controls),
+                    )
+                })
+                .into_any_element();
+        }
 
         // 视图模式切换挂在共享的页面头部上，让每个顶层视图的头部在观感上完全一致。
         view_header(Table::<T, C>::get_table_name())

@@ -5,7 +5,7 @@ use cntp_i18n::{tr, trn};
 use crate::ui::{
     app::Pool,
     components::{
-        icons::{MUSIC, icon},
+        icons::{LISTENFREE_MUSIC, icon},
         managed_image::{ManagedImageKey, managed_image},
         uniform_grid::uniform_grid,
     },
@@ -148,7 +148,7 @@ fn artist_tile(row: &ArtistGridRow, navigation: &Entity<NavigationHistory>, them
         .bg(rgb(0x8597a5))
         .overflow_hidden()
         .relative().flex().items_center().justify_center()
-        .child(icon(MUSIC).size(px(layout::PLACEHOLDER_GLYPH_MAX_SIZE*scale)).text_color(rgba(0xffffffe0)))
+        .child(icon(LISTENFREE_MUSIC).size(px(layout::PLACEHOLDER_GLYPH_MAX_SIZE*scale)).text_color(rgba(0xffffffe0)))
         .when_some(key, |this, key| {
             this.child(div().absolute().top_0().left_0().size(px(side))
                 .child(managed_image(("artist-art", id as u64), key)

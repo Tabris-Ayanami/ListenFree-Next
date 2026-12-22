@@ -8,7 +8,6 @@ use meliora_library::types::Album;
 
 use super::ViewSwitchMessage;
 
-#[allow(dead_code)]
 pub(crate) mod listenfree_album_tile;
 
 #[derive(Clone)]

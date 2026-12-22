@@ -219,6 +219,15 @@ pub enum GridContext {
     Standalone,
 }
 
+/// Optional fixed grid geometry supplied by a product-specific TableData implementation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FixedGridLayout {
+    pub min_cell_width: f32,
+    pub cell_height: f32,
+    pub horizontal_margin: f32,
+    pub bottom_margin: f32,
+}
+
 /// Opt-in layout metrics for a ListenFree-style song row table.
 /// Tables returning `None` from [`TableData::song_row_layout`] keep the classic 36px layout.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -401,6 +410,25 @@ where
     /// 返回该表是否支持以网格视图渲染。
     fn supports_grid_view() -> bool {
         false
+    }
+
+    /// Fixed tile layout for the top-level grid; other tables retain the adaptive default.
+    fn fixed_grid_layout() -> Option<FixedGridLayout> {
+        None
+    }
+
+    /// Optional product grid cell. Receives the same stable row, navigation, availability,
+    /// lazy menu, and drag data as the default GridItem; never issues its own database query.
+    fn render_fixed_grid_item(
+        _row: &Arc<Self>,
+        _on_select: Option<OnSelectHandler<Self, C>>,
+        _context_menu: Option<ContextMenuBuilder>,
+        _drag_data: Option<TableDragData>,
+        _is_available: bool,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<AnyElement> {
+        None
     }
 
     /// 相对表格数据取网格项内容。返回 `(主文本, 可选次文本)` 二元组。

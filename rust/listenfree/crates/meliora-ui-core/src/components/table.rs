@@ -1342,7 +1342,10 @@ where
                         let settings = cx.global::<SettingsGlobal>().model.read(cx);
                         clamp_grid_min_item_width(settings.interface.grid_min_item_width)
                     };
-                    let grid_padding = 10.0;
+                    let fixed = T::fixed_grid_layout();
+                    let grid_padding = fixed.map_or(10.0, |layout| layout.horizontal_margin);
+                    let grid_min_item_width =
+                        fixed.map_or(grid_min_item_width, |layout| layout.min_cell_width);
 
                     // 每次窗口重建只 prune 一次（首格触发；闭包随渲染每帧重建，
                     // Cell 天然逐帧复位），render_counter 仍逐格推进，band 演化
@@ -1358,8 +1361,8 @@ where
                         .overflow_y_hidden()
                         .when_some(items, |this, items| {
                             let items_len = items.len();
-                            this.child(
-                                uniform_grid(
+                            this.child({
+                                let grid = uniform_grid(
                                     "grid-list",
                                     items_len,
                                     grid_scroll_handle.clone(),
@@ -1422,9 +1425,14 @@ where
                                     },
                                 )
                                 .min_item_width(px(grid_min_item_width))
-                                .gap(px(0.0))
-                                .py(px(grid_padding)),
-                            )
+                                .gap(px(0.0));
+                                if let Some(layout) = fixed {
+                                    grid.fixed_item_height(px(layout.cell_height))
+                                        .bottom_padding(px(layout.bottom_margin))
+                                } else {
+                                    grid.py(px(grid_padding))
+                                }
+                            })
                             .child(
                                 floating_scrollbar("grid-scrollbar", grid_scroll_handle)
                                     .right(px(4.0)),
