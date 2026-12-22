@@ -23,6 +23,7 @@ if [[ $baseline_only == false ]]; then
   patches+=("$root/vendor-patches/meliora/0007-now-playing-backdrop-fallback.patch")
   patches+=("$root/vendor-patches/meliora/0010-http-range-live-regression.patch")
   patches+=("$root/vendor-patches/meliora/0011-listenfree-clear-queue.patch")
+  patches+=("$root/vendor-patches/meliora/0012-root-test-entry.patch")
 fi
 upstream=https://github.com/li-ming1/meliora.git
 revision=d536f5d405ef69b8b800bfb32e76700fbb10d9e4
