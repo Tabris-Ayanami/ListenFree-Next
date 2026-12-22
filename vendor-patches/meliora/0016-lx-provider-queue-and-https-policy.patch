@@ -1,0 +1,887 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 8c8abd4..58732d6 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -28,6 +28,7 @@ atlas-probe = []
+ online_sources = ["dep:zed-reqwest", "meliora-core/online_sources", "meliora-settings/online_sources", "meliora-playback/online_sources", "meliora-ui-core/online_sources"]
+ # kugou 的协议本体（md-5/num-bigint-dig/zed-reqwest）已随 kugou/session_io
+ # 迁入 meliora-core，根侧只剩 qrcode（ui/online_common 的登录二维码渲染）。
++listenfree_source_smoke = ["online_sources", "meliora-core/listenfree_source_smoke"]
+ kugou = ["online", "online_sources", "dep:qrcode", "meliora-core/kugou", "meliora-settings/kugou", "meliora-playback/kugou", "meliora-ui-core/kugou"]
+ # 测试分配守卫（playback/tests/alloc_guard 的两个零分配不变量测试 + symphonia
+ # 豁免钩子）随本 feature 编译；不带它的测试轮自动跳过这两条，生产/CI 零足迹。
+diff --git a/crates/meliora-core/Cargo.toml b/crates/meliora-core/Cargo.toml
+index 4ce87a5..7b80bf4 100644
+--- a/crates/meliora-core/Cargo.toml
++++ b/crates/meliora-core/Cargo.toml
+@@ -15,6 +15,8 @@ alloc-guard = ["dep:meliora-test-support"]
+ # async-trait 由本 feature 拉入：OnlineSourceProvider trait 与 KugouSource impl 的
+ # #[async_trait] 都在本门控模块树内，裸构建不编译它（cargo 1.100 unused-dep 检查点名）。
+ online_sources = ["dep:zed-reqwest", "dep:async-trait", "tokio/process"]
++# Developer-only trusted loopback fixture. Never enables third-party scripts.
++listenfree_source_smoke = ["online_sources"]
+ # toasts 的 with_duration 门控（无自有依赖，由根 online 转发）。
+ online = []
+ 
+diff --git a/crates/meliora-core/src/media/audio_cache.rs b/crates/meliora-core/src/media/audio_cache.rs
+index f813d8a..e0d2f2d 100644
+--- a/crates/meliora-core/src/media/audio_cache.rs
++++ b/crates/meliora-core/src/media/audio_cache.rs
+@@ -132,6 +132,16 @@ pub fn audio_cache_key_for_path(path: &Path) -> Option<String> {
+                     path.to_str().and_then(kugou_quality_in_url),
+                 ));
+             }
++            crate::online_sources::OnlineIdentity::ListenFreeSource {
++                ref script_id,
++                ref source,
++                ref track_id,
++                ref quality,
++            } => {
++                let mut hasher = DefaultHasher::new();
++                (script_id, source, track_id, quality).hash(&mut hasher);
++                return Some(format!("lx_{:016x}", hasher.finish()));
++            }
+             _ => {}
+         }
+     }
+diff --git a/crates/meliora-core/src/online_sources/lx_fixture.rs b/crates/meliora-core/src/online_sources/lx_fixture.rs
+new file mode 100644
+index 0000000..dca0d77
+--- /dev/null
++++ b/crates/meliora-core/src/online_sources/lx_fixture.rs
+@@ -0,0 +1,119 @@
++//! Developer-only fixture adapter using the actual OnlineSourceProvider seam.
++//! Fixed synthetic script/identity, exact loopback origin; it is not a real
++//! provider or a sandbox for untrusted scripts. Never enabled by default.
++use super::lx_host::{FixtureBroker, Session, SourceHostTransport};
++use super::{OnlineIdentity, OnlineSourceProvider, OnlineTrackMatch, RefreshContext};
++use crate::sync::RecoveredMutex;
++use serde_json::json;
++use std::{
++    path::{Path, PathBuf},
++    sync::{Arc, Mutex, OnceLock},
++};
++
++const TITLE: &str = "ListenFree synthetic online track";
++const ARTIST: &str = "Synthetic resolver";
++const ALBUM: &str = "Synthetic fixture";
++
++struct FixtureConfig {
++    executable: PathBuf,
++    origin: String,
++    broker: Arc<FixtureBroker>,
++}
++static CONFIG: OnceLock<FixtureConfig> = OnceLock::new();
++// The fixture intentionally exposes only two possible transient paths for one
++// title; the stable mapping is derived, not persisted as signed URL data.
++static PATHS: Mutex<Vec<String>> = Mutex::new(Vec::new());
++
++pub fn fixture_identity() -> OnlineIdentity {
++    OnlineIdentity::ListenFreeSource {
++        script_id: "listenfree-fixed-fixture-v1".into(),
++        source: "kw".into(),
++        track_id: "synthetic-track-1".into(),
++        quality: "flac".into(),
++    }
++}
++
++pub fn display() -> (&'static str, &'static str, &'static str) {
++    (TITLE, ARTIST, ALBUM)
++}
++
++/// Called only by the explicit developer CLI smoke mode. No personal script,
++/// arbitrary origin, address search or user credentials are loaded.
++pub fn install_fixture(executable: PathBuf, origin: &str) -> Result<(), &'static str> {
++    let executable = std::fs::canonicalize(executable).map_err(|_| "fixture child unavailable")?;
++    let broker = FixtureBroker::new(origin).map_err(|_| "invalid fixture origin")?;
++    let origin = origin.trim_end_matches('/').to_owned();
++    CONFIG
++        .set(FixtureConfig {
++            executable,
++            origin,
++            broker: Arc::new(broker),
++        })
++        .map_err(|_| "fixture already installed")
++}
++
++pub async fn resolve_fixture() -> Option<String> {
++    let config = CONFIG.get()?;
++    let resolver = format!("{}/resolve", config.origin);
++    let script = format!(
++        r#"lx.on('request', e => new Promise((resolve,reject)=>{{
++        if(e.source!=='kw'||e.action!=='musicUrl'||e.info.type!=='flac'||e.info.musicInfo.id!=='synthetic-track-1') return reject(Error('identity mismatch'));
++        lx.request({},{{}},(err,resp,body)=>err||resp.statusCode!==200?reject(Error('resolver rejected')):resolve(body.url));
++    }}));lx.send('inited',{{sources:{{kw:{{name:'Fixed synthetic source',type:'music',actions:['musicUrl'],qualitys:['flac']}}}}}});"#,
++        json!(resolver)
++    );
++    let event = json!({"source":"kw","action":"musicUrl","info":{"type":"flac","musicInfo":{"id":"synthetic-track-1"}}});
++    let response =
++        Session::run_trusted_fixture(&config.executable, config.broker.clone(), &script, event)
++            .await
++            .ok()?;
++    let url = response.as_str()?;
++    config.broker.validate_result_url(url).ok()?;
++    // The decoder currently treats media URLs separately from resolver requests.
++    // Keep the developer fixture constrained to the two exact expected URLs.
++    if url != format!("{}/expired.flac", config.origin)
++        && url != format!("{}/fresh.flac", config.origin)
++    {
++        return None;
++    }
++    {
++        let mut paths = PATHS.lock_recovered();
++        if !paths.iter().any(|p| p == url) {
++            if paths.len() >= 2 {
++                return None;
++            }
++            paths.push(url.to_owned());
++        }
++    }
++    Some(url.to_owned())
++}
++
++pub struct FixtureSource;
++#[async_trait::async_trait]
++impl OnlineSourceProvider for FixtureSource {
++    fn handles(&self, identity: &OnlineIdentity) -> bool {
++        CONFIG.get().is_some() && *identity == fixture_identity()
++    }
++    fn identify_path(&self, path: &Path) -> Option<OnlineTrackMatch> {
++        let url = path.to_str()?;
++        if !PATHS.lock_recovered().iter().any(|p| p == url) {
++            return None;
++        }
++        Some(OnlineTrackMatch {
++            identity: fixture_identity(),
++            title: TITLE.into(),
++            artist: ARTIST.into(),
++            album: ALBUM.into(),
++        })
++    }
++    async fn refresh_url(
++        &self,
++        identity: &OnlineIdentity,
++        _: &RefreshContext<'_>,
++    ) -> Option<String> {
++        if !self.handles(identity) {
++            return None;
++        }
++        resolve_fixture().await
++    }
++}
+diff --git a/crates/meliora-core/src/online_sources/lx_host.rs b/crates/meliora-core/src/online_sources/lx_host.rs
+index 6c0d2d2..f1d9fa5 100644
+--- a/crates/meliora-core/src/online_sources/lx_host.rs
++++ b/crates/meliora-core/src/online_sources/lx_host.rs
+@@ -9,7 +9,7 @@ use std::{
+     time::Duration,
+ };
+ 
+-#[cfg(test)]
++#[cfg(any(test, feature = "listenfree_source_smoke"))]
+ use base64::{Engine, engine::general_purpose::STANDARD};
+ use serde_json::{Value, json};
+ use tokio::{
+@@ -18,16 +18,16 @@ use tokio::{
+     task::{AbortHandle, JoinSet},
+     time::{Instant, timeout_at},
+ };
+-#[cfg(test)]
++#[cfg(any(test, feature = "listenfree_source_smoke"))]
+ use url::Url;
+-#[cfg(test)]
++#[cfg(any(test, feature = "listenfree_source_smoke"))]
+ use zed_reqwest::{
+     Client, Method,
+     header::{HeaderName, HeaderValue},
+ };
+ 
+ const MAX_FRAME: usize = 2 * 1024 * 1024;
+-#[cfg(test)]
++#[cfg(any(test, feature = "listenfree_source_smoke"))]
+ const MAX_REPLY: usize = 512 * 1024;
+ const MAX_EVENTS: usize = 512;
+ const MAX_PENDING: usize = 16;
+@@ -60,14 +60,14 @@ pub trait SourceHostTransport: Send + Sync {
+ /// Exact fixture-only endpoint. Do not turn this into a general localhost
+ /// allow-list. Real script transport requires approval, DNS pinning, and a
+ /// policy that also protects the separate media and image clients.
+-#[cfg(test)]
++#[cfg(any(test, feature = "listenfree_source_smoke"))]
+ #[derive(Clone)]
+ pub(crate) struct FixtureBroker {
+     client: Client,
+     origin: Url,
+ }
+ 
+-#[cfg(test)]
++#[cfg(any(test, feature = "listenfree_source_smoke"))]
+ impl FixtureBroker {
+     pub(crate) fn new(origin: &str) -> Result<Self> {
+         let origin = Url::parse(origin).map_err(|_| HostError::NetworkPolicy)?;
+@@ -106,7 +106,7 @@ impl FixtureBroker {
+         Ok(url)
+     }
+ }
+-#[cfg(test)]
++#[cfg(any(test, feature = "listenfree_source_smoke"))]
+ #[async_trait::async_trait]
+ impl SourceHostTransport for FixtureBroker {
+     fn validate_result_url(&self, url: &str) -> Result<()> {
+diff --git a/crates/meliora-core/src/online_sources/lx_https.rs b/crates/meliora-core/src/online_sources/lx_https.rs
+new file mode 100644
+index 0000000..114ca91
+--- /dev/null
++++ b/crates/meliora-core/src/online_sources/lx_https.rs
+@@ -0,0 +1,428 @@
++//! Parent-controlled HTTPS transport for the LX child protocol.
++//!
++//! This is not a script loader, an approval UI, or a media-stream policy.
++//! Callers must obtain an explicit per-origin user approval and enforce OS
++//! process isolation before allowing actual third-party scripts. A returned
++//! URL is only lexically checked here: the actual media/image client must
++//! independently pin/validate its own connection before real use.
++use super::lx_host::{HostError, Result, SourceHostTransport};
++use base64::{Engine, engine::general_purpose::STANDARD};
++use serde_json::{Value, json};
++use std::{
++    collections::HashSet,
++    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
++    time::Duration,
++};
++use url::{Host, Url};
++use zed_reqwest::{
++    Client, Method,
++    header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
++};
++
++const MAX_ORIGINS: usize = 32;
++const MAX_URL: usize = 8192;
++const MAX_BODY: usize = 256 * 1024;
++const MAX_REPLY: usize = 512 * 1024;
++const MAX_DNS_ANSWERS: usize = 16;
++const MAX_REQUEST: Duration = Duration::from_secs(4);
++
++/// Conservative public unicast gate. Reject private/special-use ranges rather
++/// than allowing unrecognized IP classes to silently bypass origin approval.
++fn public_ipv4(addr: Ipv4Addr) -> bool {
++    let [a, b, c, _] = addr.octets();
++    !addr.is_private()
++        && !addr.is_loopback()
++        && !addr.is_link_local()
++        && !addr.is_documentation()
++        && !addr.is_multicast()
++        && !addr.is_broadcast()
++        && !addr.is_unspecified()
++        && a != 0
++        && a < 224
++        && !(a == 100 && (64..=127).contains(&b))
++        && !(a == 192 && b == 0 && c == 0)
++        && !(a == 192 && b == 88 && c == 99)
++        && !(a == 198 && (b == 18 || b == 19))
++}
++fn public_ipv6(addr: Ipv6Addr) -> bool {
++    // Global unicast 2000::/3, excluding special-purpose/documentation and
++    // transition ranges. IPv4-mapped, ULA, NAT64 and link-local excluded by
++    // prefix. Do not permit an address simply because it isn't is_loopback.
++    let [a, b, _, _, _, _, _, _] = addr.segments();
++    (a & 0xe000) == 0x2000
++        && !(a == 0x2001 && (b < 0x0200 || b == 0x0db8))
++        && a != 0x2002
++        && a != 0x3fff
++}
++fn public_address(addr: IpAddr) -> bool {
++    match addr {
++        IpAddr::V4(v) => public_ipv4(v),
++        IpAddr::V6(v) => public_ipv6(v),
++    }
++}
++
++fn checked_https(raw: &str) -> Result<Url> {
++    if raw.is_empty()
++        || raw.len() > MAX_URL
++        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
++    {
++        return Err(HostError::NetworkPolicy);
++    }
++    let u = Url::parse(raw).map_err(|_| HostError::NetworkPolicy)?;
++    if u.scheme() != "https"
++        || u.port_or_known_default() != Some(443)
++        || !matches!(u.host(), Some(Host::Domain(_)))
++        || !u.username().is_empty()
++        || u.password().is_some()
++        || u.fragment().is_some()
++    {
++        return Err(HostError::NetworkPolicy);
++    }
++    let domain = u.host_str().ok_or(HostError::NetworkPolicy)?;
++    // Reject local search suffixes, single labels, trailing dots and
++    // non-canonical/ambiguous URL hosts. IDNA is normalized by Url.
++    if !domain.contains('.')
++        || domain.ends_with('.')
++        || domain.ends_with(".local")
++        || domain.ends_with(".localhost")
++        || domain.ends_with(".internal")
++        || domain.ends_with(".home.arpa")
++        || domain.split('.').any(|label| {
++            label.is_empty()
++                || label.len() > 63
++                || label.starts_with('-')
++                || label.ends_with('-')
++                || !label
++                    .bytes()
++                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
++        })
++    {
++        return Err(HostError::NetworkPolicy);
++    }
++    Ok(u)
++}
++
++pub struct ApprovedHttpsBroker {
++    hosts: HashSet<String>,
++}
++impl ApprovedHttpsBroker {
++    /// The list contains origins, not request paths or a wildcard. The caller
++    /// must already have approval for those origins; there is no implicit
++    /// approval via the script itself or a returned URL.
++    pub fn new(approved_origins: &[String]) -> Result<Self> {
++        if approved_origins.is_empty() || approved_origins.len() > MAX_ORIGINS {
++            return Err(HostError::Limit);
++        }
++        let mut hosts = HashSet::new();
++        for raw in approved_origins {
++            let u = checked_https(raw)?;
++            if u.path() != "/" || u.query().is_some() {
++                return Err(HostError::NetworkPolicy);
++            }
++            hosts.insert(u.host_str().ok_or(HostError::NetworkPolicy)?.to_owned());
++        }
++        Ok(Self { hosts })
++    }
++    fn url(&self, raw: &str) -> Result<Url> {
++        let u = checked_https(raw)?;
++        if !self
++            .hosts
++            .contains(u.host_str().ok_or(HostError::NetworkPolicy)?)
++        {
++            return Err(HostError::NetworkPolicy);
++        }
++        Ok(u)
++    }
++    async fn client(&self, u: &Url) -> Result<Client> {
++        let host = u.host_str().ok_or(HostError::NetworkPolicy)?;
++        // Resolve once, validate each answer, then pin that exact validated
++        // set to the HTTP client. No second DNS or proxy resolution.
++        let answers = tokio::time::timeout(MAX_REQUEST, tokio::net::lookup_host((host, 443)))
++            .await
++            .map_err(|_| HostError::Timeout)?
++            .map_err(|_| HostError::NetworkPolicy)?;
++        let answers: Vec<SocketAddr> = answers.take(MAX_DNS_ANSWERS + 1).collect();
++        if answers.is_empty()
++            || answers.len() > MAX_DNS_ANSWERS
++            || answers
++                .iter()
++                .any(|a| !public_address(a.ip()) || a.port() != 443)
++        {
++            return Err(HostError::NetworkPolicy);
++        }
++        Client::builder()
++            .no_proxy()
++            .redirect_policy(zed_reqwest::redirect::Policy::none())
++            .https_only(true)
++            .resolve_to_addrs(host, &answers)
++            .timeout(MAX_REQUEST)
++            .build()
++            .map_err(|_| HostError::NetworkPolicy)
++    }
++}
++
++fn encode_body(
++    opts: &serde_json::Map<String, Value>,
++) -> Result<(Option<Vec<u8>>, Option<&'static str>)> {
++    let body = opts.get("body").filter(|v| !v.is_null());
++    let form = opts.get("form").filter(|v| !v.is_null());
++    if (body.is_some() && form.is_some()) || opts.get("formData").is_some_and(|v| !v.is_null()) {
++        return Err(HostError::NetworkPolicy);
++    }
++    let (data, mime) = if let Some(v) = body {
++        if let Some(s) = v.as_str() {
++            (s.as_bytes().to_vec(), None)
++        } else if let Some(b64) = v.get("__lf_base64").and_then(Value::as_str) {
++            if v.as_object().is_none_or(|m| m.len() != 1) || b64.len() > (MAX_BODY * 4 / 3 + 4) {
++                return Err(HostError::Limit);
++            }
++            (
++                STANDARD.decode(b64).map_err(|_| HostError::Protocol)?,
++                Some("application/octet-stream"),
++            )
++        } else {
++            (
++                serde_json::to_vec(v).map_err(|_| HostError::Protocol)?,
++                Some("application/json"),
++            )
++        }
++    } else if let Some(v) = form {
++        let fields = v.as_object().ok_or(HostError::Protocol)?;
++        if fields.len() > 128 {
++            return Err(HostError::Limit);
++        }
++        let mut encoded = url::form_urlencoded::Serializer::new(String::new());
++        for (k, v) in fields {
++            let value = match v {
++                Value::String(s) => s.clone(),
++                Value::Number(_) | Value::Bool(_) => v.to_string(),
++                Value::Null => String::new(),
++                _ => return Err(HostError::Protocol),
++            };
++            encoded.append_pair(k, &value);
++        }
++        (
++            encoded.finish().into_bytes(),
++            Some("application/x-www-form-urlencoded"),
++        )
++    } else {
++        return Ok((None, None));
++    };
++    if data.len() > MAX_BODY {
++        return Err(HostError::Limit);
++    }
++    Ok((Some(data), mime))
++}
++
++#[async_trait::async_trait]
++impl SourceHostTransport for ApprovedHttpsBroker {
++    fn validate_result_url(&self, url: &str) -> Result<()> {
++        self.url(url).map(|_| ())
++    }
++    async fn request(&self, packet: Value) -> Result<Value> {
++        let u = self.url(packet["url"].as_str().ok_or(HostError::Protocol)?)?;
++        let opts = packet["options"].as_object().ok_or(HostError::Protocol)?;
++        if opts.keys().any(|k| {
++            !matches!(
++                k.as_str(),
++                "method" | "headers" | "body" | "form" | "formData" | "timeout"
++            )
++        }) {
++            return Err(HostError::Protocol);
++        }
++        let method = match opts.get("method").map(Value::as_str) {
++            None | Some(Some("GET")) => Method::GET,
++            Some(Some("HEAD")) => Method::HEAD,
++            Some(Some("POST")) => Method::POST,
++            _ => return Err(HostError::NetworkPolicy),
++        };
++        let (body, mime) = encode_body(opts)?;
++        if body.is_some() && method != Method::POST {
++            return Err(HostError::Protocol);
++        }
++        let timeout = match opts.get("timeout") {
++            None => MAX_REQUEST,
++            Some(v) => {
++                Duration::from_millis(v.as_u64().ok_or(HostError::Protocol)?.clamp(100, 4000))
++            }
++        };
++        let mut headers = HeaderMap::new();
++        if let Some(v) = opts.get("headers") {
++            let supplied = v.as_object().ok_or(HostError::Protocol)?;
++            if supplied.len() > 24 {
++                return Err(HostError::Limit);
++            }
++            for (k, v) in supplied {
++                let name =
++                    HeaderName::from_bytes(k.as_bytes()).map_err(|_| HostError::NetworkPolicy)?;
++                // Credentials, proxy/forwarding and Host are denied until a
++                // dedicated explicit account authorization mechanism exists.
++                if !matches!(
++                    name.as_str(),
++                    "accept"
++                        | "accept-language"
++                        | "content-type"
++                        | "user-agent"
++                        | "origin"
++                        | "referer"
++                ) || headers.contains_key(&name)
++                {
++                    return Err(HostError::NetworkPolicy);
++                }
++                let value = v
++                    .as_str()
++                    .filter(|v| v.len() <= 4096)
++                    .ok_or(HostError::Limit)?;
++                if matches!(name.as_str(), "origin" | "referer") {
++                    self.url(value)?;
++                }
++                headers.insert(
++                    name,
++                    HeaderValue::from_str(value).map_err(|_| HostError::NetworkPolicy)?,
++                );
++            }
++        }
++        if let Some(mime) = mime {
++            if !headers.contains_key(CONTENT_TYPE) {
++                headers.insert(CONTENT_TYPE, HeaderValue::from_static(mime));
++            }
++        }
++        // One total request deadline including DNS and all body chunks.
++        tokio::time::timeout(timeout,async {
++            let client=self.client(&u).await?;
++            let mut req=client.request(method,u).headers(headers);
++            if let Some(body)=body {req=req.body(body);}
++            let mut resp=req.send().await.map_err(|_|HostError::Rejected)?;
++            if resp.status().is_redirection(){return Err(HostError::NetworkPolicy);}
++            let status=resp.status().as_u16();
++            if resp.content_length().is_some_and(|n|n>MAX_REPLY as u64){return Err(HostError::Limit);}
++            let mut headers=serde_json::Map::new();
++            for key in ["content-type","content-length","retry-after"] {
++                if let Some(value)=resp.headers().get(key).and_then(|v|v.to_str().ok()){headers.insert(key.into(),json!(value));}
++            }
++            let mut raw=Vec::new();
++            while let Some(bytes)=resp.chunk().await.map_err(|_|HostError::Rejected)? {
++                if raw.len().saturating_add(bytes.len())>MAX_REPLY{return Err(HostError::Limit);}
++                raw.extend_from_slice(&bytes);
++            }
++            let body=serde_json::from_slice::<Value>(&raw).unwrap_or_else(|_|json!(String::from_utf8_lossy(&raw)));
++            Ok(json!({"response":{"statusCode":status,"headers":headers,"rawBase64":STANDARD.encode(raw)},"body":body}))
++        }).await.map_err(|_|HostError::Timeout)?
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn blocks_local_and_ambiguous_destinations() {
++        let b = ApprovedHttpsBroker::new(&["https://example.com".into()]).unwrap();
++        assert!(
++            b.validate_result_url("https://example.com/resolve?q=1")
++                .is_ok()
++        );
++        for url in [
++            "http://example.com/",
++            "https://example.com:444/",
++            "https://evil.example.com/",
++            "https://example.com.evil.test/",
++            "https://user@example.com/",
++            "https://example.com./",
++            "https://example.com/#x",
++            "https://127.0.0.1/",
++            "https://2130706433/",
++            "https://[::ffff:127.0.0.1]/",
++            "file:///dev/null",
++            "https://example.com/\n",
++        ] {
++            assert!(b.validate_result_url(url).is_err(), "{url}");
++        }
++        for origin in [
++            "https://localhost/",
++            "https://host.local/",
++            "https://x.internal/",
++            "https://x.home.arpa/",
++            "https://example.com/path",
++        ] {
++            assert!(
++                ApprovedHttpsBroker::new(&[origin.into()]).is_err(),
++                "{origin}"
++            );
++        }
++    }
++    #[test]
++    fn blocks_reserved_ip_space_and_transition_networks() {
++        for ip in [
++            "0.1.2.3",
++            "127.0.0.1",
++            "10.0.0.1",
++            "100.64.0.1",
++            "169.254.169.254",
++            "172.16.0.1",
++            "192.168.0.1",
++            "192.0.0.1",
++            "198.18.1.1",
++            "192.0.2.2",
++            "224.0.0.1",
++            "240.1.2.3",
++            "::1",
++            "::ffff:10.0.0.1",
++            "fd00::1",
++            "fe80::1",
++            "64:ff9b::c000:201",
++            "2001:db8::1",
++            "2002:7f00:1::1",
++            "3fff::1",
++        ] {
++            assert!(!public_address(ip.parse().unwrap()), "{ip}");
++        }
++        assert!(public_address("1.1.1.1".parse().unwrap()));
++        assert!(public_address("2606:4700:4700::1111".parse().unwrap()));
++    }
++    #[tokio::test]
++    async fn denied_requests_fail_before_any_network() {
++        let broker = ApprovedHttpsBroker::new(&["https://example.com/".into()]).unwrap();
++        for opts in [
++            json!({"headers":{"Cookie":"not-a-real-cookie"}}),
++            json!({"headers":{"Authorization":"not-a-real-token"}}),
++            json!({"headers":{"Host":"localhost"}}),
++            json!({"headers":{"Referer":"https://other.example/"}}),
++            json!({"method":"DELETE"}),
++        ] {
++            assert_eq!(
++                broker
++                    .request(json!({"url":"https://example.com/","options":opts}))
++                    .await,
++                Err(HostError::NetworkPolicy)
++            );
++        }
++        assert_eq!(
++            broker
++                .request(json!({"url":"https://localhost/","options":{}}))
++                .await,
++            Err(HostError::NetworkPolicy)
++        );
++    }
++
++    #[test]
++    fn explicit_body_contract_is_bounded() {
++        let j = json!({"form":{"a":"星 海","b":12}});
++        let (body, mime) = encode_body(j.as_object().unwrap()).unwrap();
++        assert_eq!(mime, Some("application/x-www-form-urlencoded"));
++        assert_eq!(
++            String::from_utf8(body.unwrap()).unwrap(),
++            "a=%E6%98%9F+%E6%B5%B7&b=12"
++        );
++        let j = json!({"body":{"__lf_base64":"AAEC"}});
++        assert_eq!(
++            encode_body(j.as_object().unwrap()).unwrap().0.unwrap(),
++            vec![0, 1, 2]
++        );
++        let j = json!({"body":"x","form":{"a":"1"}});
++        assert!(encode_body(j.as_object().unwrap()).is_err());
++        let j = json!({"formData":{"a":"b"}});
++        assert!(encode_body(j.as_object().unwrap()).is_err());
++        let j = json!({"body":"x".repeat(MAX_BODY+1)});
++        assert_eq!(encode_body(j.as_object().unwrap()), Err(HostError::Limit));
++    }
++}
+diff --git a/crates/meliora-core/src/online_sources/mod.rs b/crates/meliora-core/src/online_sources/mod.rs
+index fa3744e..a8109e1 100644
+--- a/crates/meliora-core/src/online_sources/mod.rs
++++ b/crates/meliora-core/src/online_sources/mod.rs
+@@ -15,6 +15,13 @@ use std::path::Path;
+ /// 建键：字段全为 String/i64，派生与手写 PartialEq 同语义，无行为变化。
+ #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+ pub enum OnlineIdentity {
++    /// Stable identity, independent of transient signed media URLs.
++    ListenFreeSource {
++        script_id: String,
++        source: String,
++        track_id: String,
++        quality: String,
++    },
+     /// 酷狗：`song_url(hash, mix_song_id, album_id, quality, free_part)`。
+     Kugou {
+         hash: String,
+@@ -69,6 +76,8 @@ pub fn providers() -> &'static [&'static dyn OnlineSourceProvider] {
+     &[
+         #[cfg(feature = "kugou")]
+         &kugou::KugouSource,
++        #[cfg(feature = "listenfree_source_smoke")]
++        &lx_fixture::FixtureSource,
+     ]
+ }
+ 
+@@ -89,4 +98,8 @@ pub mod stream_registry;
+ pub use refresh::{OnlineDisplay, refresh_online_url};
+ 
+ // Independent SourceHost child lifecycle and trusted transport interface.
++#[cfg(feature = "listenfree_source_smoke")]
++pub mod lx_fixture;
+ pub mod lx_host;
++
++pub mod lx_https;
+diff --git a/crates/meliora-playback/src/thread.rs b/crates/meliora-playback/src/thread.rs
+index eb9bc1a..24bdfb2 100644
+--- a/crates/meliora-playback/src/thread.rs
++++ b/crates/meliora-playback/src/thread.rs
+@@ -189,6 +189,32 @@ fn backfill_stream_display(meta: &mut Metadata, display: Option<PersistedDisplay
+     }
+ }
+ 
++/// An explicitly resolved LX track has authoritative source display metadata.
++/// Embedded CDN tags may name a different recording or generic file. Keep the
++/// source display stable across URL replacement; retain actual decoder/audio
++/// metadata, and use embedded values only for missing source fields.
++#[cfg(feature = "online_sources")]
++fn prefer_lx_stream_display(
++    meta: &mut Metadata,
++    display: Option<PersistedDisplay>,
++    album: Option<String>,
++) {
++    let present = |v: &String| !v.trim().is_empty();
++    if let Some((name, artist, _, _)) = display {
++        if let Some(name) = name.filter(present) {
++            meta.name = Some(name);
++        }
++        if let Some(artist) = artist.filter(present) {
++            meta.artists.clear();
++            meta.artists.push(artist.clone());
++            meta.artist = Some(artist);
++        }
++    }
++    if let Some(album) = album.filter(present) {
++        meta.album = Some(album);
++    }
++}
++
+ #[cfg(test)]
+ mod collapse_bench {
+     use super::*;
+@@ -855,7 +881,23 @@ impl PlaybackThread {
+             #[cfg(feature = "online_sources")]
+             let mut metadata = metadata;
+             #[cfg(feature = "online_sources")]
+-            backfill_stream_display(&mut metadata.metadata, self.queue.current_display());
++            {
++                use meliora_core::online_sources::{OnlineIdentity, identify_path};
++                let display = self.queue.current_display();
++                if let Some(identity @ OnlineIdentity::ListenFreeSource { .. }) =
++                    self.queue.current_online_identity()
++                {
++                    let album = self
++                        .queue
++                        .current_path()
++                        .and_then(|p| identify_path(&p))
++                        .filter(|matched| matched.identity == identity)
++                        .map(|matched| matched.album);
++                    prefer_lx_stream_display(&mut metadata.metadata, display, album);
++                } else {
++                    backfill_stream_display(&mut metadata.metadata, display);
++                }
++            }
+ 
+             self.send_event(PlaybackEvent::MetadataUpdate(metadata.metadata));
+             self.send_event(PlaybackEvent::AlbumArtUpdate(metadata.album_art));
+@@ -2056,6 +2098,31 @@ mod tests {
+         assert_eq!(meta.artist, None);
+     }
+ 
++    #[cfg(feature = "online_sources")]
++    #[test]
++    fn lx_prefers_stable_display_over_transient_container_tags() {
++        let mut meta = Metadata {
++            name: Some("CDN tag".into()),
++            artist: Some("CDN artist".into()),
++            album: Some("CDN album".into()),
++            replaygain_track_gain: Some(-3.0),
++            ..Default::default()
++        };
++        meta.artists.push("CDN artist".into());
++        prefer_lx_stream_display(
++            &mut meta,
++            display("Resolved song", "Resolved artist"),
++            Some("Resolved album".into()),
++        );
++        assert_eq!(meta.name.as_deref(), Some("Resolved song"));
++        assert_eq!(meta.artist.as_deref(), Some("Resolved artist"));
++        assert_eq!(meta.artists.as_slice(), &["Resolved artist"]);
++        assert_eq!(meta.album.as_deref(), Some("Resolved album"));
++        assert_eq!(meta.replaygain_track_gain, Some(-3.0));
++        prefer_lx_stream_display(&mut meta, display("", " "), None);
++        assert_eq!(meta.name.as_deref(), Some("Resolved song"));
++    }
++
+     #[cfg(feature = "online_sources")]
+     #[test]
+     fn no_queue_display_leaves_metadata_untouched() {
+diff --git a/src/main.rs b/src/main.rs
+index 6c94816..3166c69 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1116,6 +1116,9 @@ fn enforce_single_instance() -> anyhow::Result<Option<std::time::Duration>> {
+ #[cfg(any(feature = "online", feature = "kugou"))]
+ compile_error!("ListenFree preview must not enable upstream updater or account features");
+ 
++#[cfg(all(feature = "listenfree_source_smoke", not(debug_assertions)))]
++compile_error!("ListenFree synthetic SourceHost smoke is developer-only");
++
+ fn main() -> anyhow::Result<()> {
+     // 启动期快照可执行文件路径（spawn_replacement 用）：必须在任何
+     // swap_install 之前完成，见 spawn_replacement 的文档注释（第四轮 B4-1）。
+diff --git a/src/stats/mod.rs b/src/stats/mod.rs
+index 554d811..b96b53a 100644
+--- a/src/stats/mod.rs
++++ b/src/stats/mod.rs
+@@ -144,6 +144,17 @@ pub fn song_info(
+         // 统计侧改键会制造历史孤儿行，维持现状。
+         let key = match identity {
+             Some(OnlineIdentity::Kugou { mix_song_id, .. }) => format!("kugou:{mix_song_id}"),
++            Some(OnlineIdentity::ListenFreeSource {
++                script_id,
++                source,
++                track_id,
++                ..
++            }) => format!(
++                "lx:{}:{}:{}",
++                script_id.len(),
++                script_id,
++                serde_json::json!([source, track_id])
++            ),
+             None => return (format!("hash:{}", url_hash(path)), None),
+         };
+ 
+diff --git a/src/ui/app.rs b/src/ui/app.rs
+index bfcc563..8a47beb 100644
+--- a/src/ui/app.rs
++++ b/src/ui/app.rs
+@@ -1273,6 +1273,52 @@ fn apply_settings_side_effects(
+ /// 退出码 2 终止；`-` 视为路径值；非 UTF-8 参数原样进 PathBuf
+ /// （args_os，不做 lossy 转换）。
+ fn parse_args_and_prepare(interface: &PlaybackInterface) -> bool {
++    #[cfg(feature = "listenfree_source_smoke")]
++    {
++        let mut args = std::env::args_os().skip(1);
++        if args.next().as_deref() == Some(std::ffi::OsStr::new("--listenfree-source-fixture")) {
++            use meliora_core::online_sources::lx_fixture;
++            use meliora_playback::queue::{DataSource, QueueItemUIData};
++            let Some(exe) = args.next() else {
++                eprintln!("missing fixture child");
++                std::process::exit(2)
++            };
++            let Some(origin) = args.next().and_then(|v| v.into_string().ok()) else {
++                eprintln!("missing fixture origin");
++                std::process::exit(2)
++            };
++            let Some(local) = args.next().map(PathBuf::from) else {
++                eprintln!("missing synthetic local file");
++                std::process::exit(2)
++            };
++            if args.next().is_some()
++                || !local.is_file()
++                || lx_fixture::install_fixture(PathBuf::from(exe), &origin).is_err()
++            {
++                eprintln!("invalid fixture arguments");
++                std::process::exit(2);
++            }
++            let Some(url) = meliora_core::RUNTIME.block_on(lx_fixture::resolve_fixture()) else {
++                eprintln!("fixture resolve failed");
++                std::process::exit(2)
++            };
++            let (title, artist, _) = lx_fixture::display();
++            let online = QueueItemData::with_ui_data(
++                PathBuf::from(url),
++                QueueItemUIData {
++                    album_id: None,
++                    name: Some(title.into()),
++                    artist_name: Some(artist.into()),
++                    source: DataSource::Metadata,
++                    duration: None,
++                    cover_url: None,
++                },
++            )
++            .with_online_identity(lx_fixture::fixture_identity());
++            interface.queue_list(vec![online, QueueItemData::new(local, None, None)]);
++            return true;
++        }
++    }
+     let mut files: Vec<PathBuf> = Vec::new();
+     for arg in std::env::args_os().skip(1) {
+         match arg.to_str() {

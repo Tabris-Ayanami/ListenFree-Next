@@ -25,6 +25,9 @@ if [[ $baseline_only == false ]]; then
   patches+=("$root/vendor-patches/meliora/0010-http-range-live-regression.patch")
   patches+=("$root/vendor-patches/meliora/0011-listenfree-clear-queue.patch")
   patches+=("$root/vendor-patches/meliora/0012-root-test-entry.patch")
+  patches+=("$root/vendor-patches/meliora/0013-sourcehost-parent-broker.patch")
+  patches+=("$root/vendor-patches/meliora/0014-lx-word-lyrics.patch")
+  patches+=("$root/vendor-patches/meliora/0016-lx-provider-queue-and-https-policy.patch")
 fi
 upstream=https://github.com/li-ming1/meliora.git
 revision=d536f5d405ef69b8b800bfb32e76700fbb10d9e4

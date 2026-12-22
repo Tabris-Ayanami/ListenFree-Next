@@ -3,7 +3,7 @@
 set -euo pipefail
 
 usage() {
-  printf 'Usage: CARGO_HOME=ISOLATED_CACHE bash %s PREPARED_SOURCE NEW_OUTPUT [dev|release] [local|http]\n' "${0##*/}" >&2
+  printf 'Usage: CARGO_HOME=ISOLATED_CACHE bash %s PREPARED_SOURCE NEW_OUTPUT [dev|release] [local|http|source-smoke]\n' "${0##*/}" >&2
   printf 'Requires Rust 1.100.1, x86_64-pc-windows-gnu target, MinGW-w64 POSIX, Git, CMake, Python, flock. Fetch locked dependencies independently first.\n' >&2
 }
 if [[ $# -lt 2 || $# -gt 4 ]]; then usage; exit 2; fi
@@ -14,6 +14,7 @@ feature_args=(--no-default-features)
 case "$mode" in
   local) ;;
   http) feature_args+=(--features online_sources) ;;
+  source-smoke) [[ "$profile" == dev ]] || { echo "SourceHost fixture is dev only." >&2; exit 2; }; feature_args+=(--features listenfree_source_smoke) ;;
   *) usage; exit 2 ;;
 esac
 for tool in git rustc cargo python3 sha256sum flock file cmake realpath; do
@@ -23,6 +24,9 @@ source_dir=$(cd -- "$1" && pwd -P)
 output_dir=$(realpath -m -- "$2")
 upstream=d536f5d405ef69b8b800bfb32e76700fbb10d9e4
 lock_sha=5b45a52920c0914a9efa499e08cb29cf9957168650da5efd8d9807502f5711d2
+if [[ -f "$source_dir/crates/meliora-core/src/online_sources/lx_host.rs" ]]; then
+  lock_sha=9e6bb38b6cc8a39dd4ad046134ff779fc39b7a72c65968b3efa5c12623cbff0d
+fi
 header_sha=e75f74edd8f03aee2a35986faa8c4ad7c0f18ac667559632c452a8586b3be8e6
 target=x86_64-pc-windows-gnu
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || { echo 'Linux x64 required.' >&2; exit 2; }
@@ -39,7 +43,7 @@ git -C "$source_dir" diff --check
 git -C "$source_dir" diff --cached --quiet || { echo 'Refusing staged changes in prepared source.' >&2; exit 2; }
 # Generated translations are not valid inputs to an evidence build. Restore the
 # pinned versions in the isolated source and keep generated products out of Git.
-git -C "$source_dir" diff --quiet -- translations || { echo 'Generated translations changed; restore pinned files in the isolated checkout before evidence build.' >&2; exit 2; }
+git -C "$source_dir" diff --quiet -- translations/en.json translations/meta.json || { echo 'Generated translations changed; restore pinned files in the isolated checkout before evidence build.' >&2; exit 2; }
 
 export RUSTUP_TOOLCHAIN=1.100.1
 [[ $(rustc --version) == 'rustc 1.100.1 '* ]] || { echo 'Unexpected Rust toolchain.' >&2; exit 2; }
