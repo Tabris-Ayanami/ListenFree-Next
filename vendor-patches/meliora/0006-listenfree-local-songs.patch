@@ -1,5 +1,5 @@
 diff --git a/crates/meliora-ui-core/src/components/table.rs b/crates/meliora-ui-core/src/components/table.rs
-index abfd1a6..3e2bed3 100644
+index abfd1a6..7285d17 100644
 --- a/crates/meliora-ui-core/src/components/table.rs
 +++ b/crates/meliora-ui-core/src/components/table.rs
 @@ -4,7 +4,11 @@ pub mod table_data;
@@ -323,7 +323,7 @@ index abfd1a6..3e2bed3 100644
          let column_count = columns_read.len();
          let default_columns = &self.default_columns;
  
-@@ -600,114 +819,289 @@ where
+@@ -600,114 +819,291 @@ where
              .id("table-header-inner")
              .group(SharedString::from(TABLE_HEADER_GROUP));
  
@@ -423,10 +423,12 @@ index abfd1a6..3e2bed3 100644
 +                        .min_w(px(layout.album_min_width))
 +                        .px(px(8.0));
 +                } else if is_duration {
++                    let duration_width = T::song_duration_column_width(base_width, &layout);
 +                    col_div = col_div
-+                        .min_w(px(layout.time_width))
++                        .w(px(duration_width))
++                        .min_w(px(duration_width))
 +                        .flex_shrink_0()
-+                        .pl(px(8.0))
++                        .pl(px(layout.time_pad_left))
 +                        .pr(px(layout.right_pad))
 +                        .justify_end();
 +                } else {
@@ -708,7 +710,7 @@ index abfd1a6..3e2bed3 100644
              }
          }
  
-@@ -715,7 +1109,6 @@ where
+@@ -715,7 +1111,6 @@ where
          // 会每帧分配并丢弃一整棵菜单树（拖列宽按指针上报率重绘），
          // 而这棵菜单通常根本不会
          // 被打开。
@@ -716,7 +718,7 @@ index abfd1a6..3e2bed3 100644
          let header_with_context =
              context("table-header-context")
                  .with(header)
-@@ -750,11 +1143,16 @@ where
+@@ -750,11 +1145,16 @@ where
  
          div()
              .id(T::get_table_name())
@@ -733,7 +735,7 @@ index abfd1a6..3e2bed3 100644
              .child(match view_mode {
                  TableViewMode::List => {
                      let views_model = self.views.clone();
-@@ -765,6 +1163,10 @@ where
+@@ -765,6 +1165,10 @@ where
                      let list_vertical_scroll_handle = self.list_vertical_scroll_handle.clone();
                      let list_horizontal_scroll_handle = self.list_horizontal_scroll_handle.clone();
                      let prefetch_state = self.prefetch_state.clone();
@@ -744,7 +746,7 @@ index abfd1a6..3e2bed3 100644
  
                      let mut horizontal_viewport = div()
                          .id(self.horizontal_scroll_id.clone())
-@@ -798,6 +1200,27 @@ where
+@@ -798,6 +1202,27 @@ where
                          .flex_col()
                          .child(header_with_context)
                          .when_some(items, |this, items| {
@@ -772,7 +774,7 @@ index abfd1a6..3e2bed3 100644
                              let items_len = items.len();
                              this.child(
                                  div()
-@@ -844,6 +1267,18 @@ where
+@@ -844,6 +1269,18 @@ where
                                                      .enumerate()
                                                      .map(|(idx, item)| {
                                                          let idx = idx + start;
@@ -791,7 +793,7 @@ index abfd1a6..3e2bed3 100644
  
                                                          // 缓存行视图：行的全部动态输入都有
                                                          // notify 契约（列宽由行自身观察、
-@@ -864,6 +1299,7 @@ where
+@@ -864,6 +1301,7 @@ where
                                                                      list_handler.clone(),
                                                                      list_context_menu_context
                                                                          .clone(),
@@ -799,7 +801,7 @@ index abfd1a6..3e2bed3 100644
                                                                  )
                                                              },
                                                              cx,
-@@ -871,7 +1307,7 @@ where
+@@ -871,7 +1309,7 @@ where
                                                          .cached(
                                                              StyleRefinement::default()
                                                                  .w_full()
@@ -808,7 +810,7 @@ index abfd1a6..3e2bed3 100644
                                                          )
                                                          .into_any_element()
                                                      })
-@@ -999,7 +1435,7 @@ where
+@@ -999,7 +1437,7 @@ where
                          "list-vertical-scrollbar",
                          self.list_vertical_scroll_handle.clone(),
                      )
@@ -818,10 +820,10 @@ index abfd1a6..3e2bed3 100644
                      .bottom(px(14.0)),
                  )
 diff --git a/crates/meliora-ui-core/src/components/table/table_data.rs b/crates/meliora-ui-core/src/components/table/table_data.rs
-index 55414cf..21d9baf 100644
+index 55414cf..4cb78ec 100644
 --- a/crates/meliora-ui-core/src/components/table/table_data.rs
 +++ b/crates/meliora-ui-core/src/components/table/table_data.rs
-@@ -219,6 +219,63 @@ pub enum GridContext {
+@@ -219,6 +219,64 @@ pub enum GridContext {
      Standalone,
  }
  
@@ -840,6 +842,7 @@ index 55414cf..21d9baf 100644
 +    pub title_gap_left: f32,
 +    pub action_width: f32,
 +    pub time_width: f32,
++    pub time_pad_left: f32,
 +    pub right_pad: f32,
 +    pub album_min_width: f32,
 +    pub title_font_size: f32,
@@ -885,7 +888,7 @@ index 55414cf..21d9baf 100644
  /// TableData trait 定义表格数据获取、排序与列举的接口。实现它即可让表格以结构化方式展示数据。
  pub trait TableData<C>: Sized
  where
-@@ -279,6 +336,12 @@ where
+@@ -279,6 +337,12 @@ where
      /// 取表格的默认列宽映射。
      fn default_columns() -> IndexMap<C, f32, FxBuildHasher>;
  
@@ -898,7 +901,7 @@ index 55414cf..21d9baf 100644
      /// 返回给定列是否应使用等宽字体绘制。
      ///
      /// 主要由数字构成的列（日期、时长）应为 true。
-@@ -353,4 +416,80 @@ where
+@@ -353,4 +417,106 @@ where
      ) -> Option<(SharedString, Option<SharedString>)> {
          self.get_grid_content(cx)
      }
@@ -939,9 +942,35 @@ index 55414cf..21d9baf 100644
 +        false
 +    }
 +
-+    /// Identifies the right-aligned fixed-width duration column.
++    /// Identifies the right-aligned duration column.
 +    fn is_song_duration_column(_column: C) -> bool {
 +        false
++    }
++
++    /// Computes the border-box width of the duration column in opt-in song layout
++    /// so header, rows, and persisted resize widths stay aligned with a safe minimum floor.
++    fn song_duration_column_width(saved_width: f32, layout: &SongRowLayoutMetrics) -> f32 {
++        let base_time = if layout.time_width.is_finite() && layout.time_width > 0.0 {
++            layout.time_width
++        } else {
++            0.0
++        };
++        let pad_left = if layout.time_pad_left.is_finite() && layout.time_pad_left >= 0.0 {
++            layout.time_pad_left
++        } else {
++            0.0
++        };
++        let pad_right = if layout.right_pad.is_finite() && layout.right_pad >= 0.0 {
++            layout.right_pad
++        } else {
++            0.0
++        };
++        let min_box_width = base_time + pad_left + pad_right;
++        if saved_width.is_finite() && saved_width > 0.0 {
++            saved_width.max(min_box_width)
++        } else {
++            min_box_width
++        }
 +    }
 +
 +    /// Stable numeric key for row selection persistence across re-sorts and reloads.
@@ -980,7 +1009,7 @@ index 55414cf..21d9baf 100644
 +    fn song_play_next(&self, _cx: &mut App) {}
  }
 diff --git a/crates/meliora-ui-core/src/components/table/table_item.rs b/crates/meliora-ui-core/src/components/table/table_item.rs
-index b1ec9e3..b648e99 100644
+index b1ec9e3..33c7ec6 100644
 --- a/crates/meliora-ui-core/src/components/table/table_item.rs
 +++ b/crates/meliora-ui-core/src/components/table/table_item.rs
 @@ -1,4 +1,4 @@
@@ -1268,7 +1297,7 @@ index b1ec9e3..b648e99 100644
              }
          })
      }
-@@ -108,6 +326,436 @@ where
+@@ -108,6 +326,439 @@ where
              .map(|column| row.get_column(cx, *column))
              .collect()
      }
@@ -1660,12 +1689,15 @@ index b1ec9e3..b648e99 100644
 +                            .child(display.album.clone()),
 +                    );
 +                } else if T::is_song_duration_column(*column) {
++                    let duration_width = T::song_duration_column_width(*width, &layout);
 +                    row = row.child(
 +                        div()
-+                            .min_w(px(layout.time_width))
++                            .w(px(duration_width))
++                            .min_w(px(duration_width))
 +                            .flex_shrink_0()
-+                            .pl(px(8.0))
++                            .pl(px(layout.time_pad_left))
 +                            .pr(px(layout.right_pad))
++                            .overflow_hidden()
 +                            .text_size(px(layout.time_font_size))
 +                            .text_color(secondary_color)
 +                            .text_align(TextAlign::Right)
@@ -1705,7 +1737,7 @@ index b1ec9e3..b648e99 100644
  }
  
  impl<T, C> Render for TableItem<T, C>
-@@ -119,6 +767,12 @@ where
+@@ -119,6 +770,12 @@ where
          let _render = meliora_core::render_tally::tally_render(
              meliora_core::render_tally::RenderedView::TableItem,
          );
@@ -1720,10 +1752,10 @@ index b1ec9e3..b648e99 100644
          let context_menu = self.row.as_ref().and_then(|row| {
 diff --git a/src/ui/library/listenfree_song_layout.rs b/src/ui/library/listenfree_song_layout.rs
 new file mode 100644
-index 0000000..4e6e4c5
+index 0000000..9af6d84
 --- /dev/null
 +++ b/src/ui/library/listenfree_song_layout.rs
-@@ -0,0 +1,407 @@
+@@ -0,0 +1,518 @@
 +//! Pure layout, responsive breakpoint, keyboard navigation, and row-key
 +//! helpers for the ListenFree-style local Songs page.
 +//!
@@ -1777,8 +1809,16 @@ index 0000000..4e6e4c5
 +pub(crate) const NORMAL_TIME_WIDTH: f32 = 58.0;
 +/// Compact duration column width (`SongRow.qml`: `38`).
 +pub(crate) const COMPACT_TIME_WIDTH: f32 = 38.0;
++/// Left padding inside the duration column matching header/row cell spacing.
++pub(crate) const TIME_PADDING_LEFT: f32 = 8.0;
 +/// Trailing horizontal inset (`SongRow.qml`: `width - timeWidth - 8`).
 +pub(crate) const RIGHT_PAD: f32 = 8.0;
++/// Default border-box width for the duration column in normal mode (`58 + 8 + 8 = 74`).
++pub(crate) const NORMAL_DURATION_COLUMN_WIDTH: f32 =
++    NORMAL_TIME_WIDTH + TIME_PADDING_LEFT + RIGHT_PAD;
++/// Minimum border-box width for the duration column in compact mode (`38 + 8 + 8 = 54`).
++pub(crate) const COMPACT_DURATION_MIN_WIDTH: f32 =
++    COMPACT_TIME_WIDTH + TIME_PADDING_LEFT + RIGHT_PAD;
 +/// Minimum album column width in standard mode (`SongTable.qml`: `Math.max(115, width * 0.23)`).
 +pub(crate) const ALBUM_MIN_WIDTH: f32 = 115.0;
 +/// Fallback PageUp/PageDown row count before the list viewport has measured height.
@@ -1798,6 +1838,7 @@ index 0000000..4e6e4c5
 +    pub(crate) title_gap_left: f32,
 +    pub(crate) action_width: f32,
 +    pub(crate) time_width: f32,
++    pub(crate) time_pad_left: f32,
 +    pub(crate) right_pad: f32,
 +    pub(crate) album_min_width: f32,
 +    pub(crate) title_font_size: f32,
@@ -1835,6 +1876,7 @@ index 0000000..4e6e4c5
 +            title_gap_left: TITLE_GAP_LEFT,
 +            action_width: COMPACT_ACTION_WIDTH,
 +            time_width: COMPACT_TIME_WIDTH,
++            time_pad_left: TIME_PADDING_LEFT,
 +            right_pad: RIGHT_PAD,
 +            album_min_width: 0.0,
 +            title_font_size: 12.0,
@@ -1856,6 +1898,7 @@ index 0000000..4e6e4c5
 +            title_gap_left: TITLE_GAP_LEFT,
 +            action_width: NORMAL_ACTION_WIDTH,
 +            time_width: NORMAL_TIME_WIDTH,
++            time_pad_left: TIME_PADDING_LEFT,
 +            right_pad: RIGHT_PAD,
 +            album_min_width: ALBUM_MIN_WIDTH,
 +            title_font_size: 14.0,
@@ -1864,6 +1907,37 @@ index 0000000..4e6e4c5
 +            time_font_size: 11.0,
 +            number_font_size: 12.0,
 +        }
++    }
++}
++
++/// Computes the rendered border-box width of the duration column so header, rows, and
++/// persisted resize widths stay aligned while preserving the minimum content floor.
++pub(crate) fn duration_column_width(
++    saved_width: f32,
++    time_width: f32,
++    time_pad_left: f32,
++    right_pad: f32,
++) -> f32 {
++    let base_time = if time_width.is_finite() && time_width > 0.0 {
++        time_width
++    } else {
++        NORMAL_TIME_WIDTH
++    };
++    let pad_left = if time_pad_left.is_finite() && time_pad_left >= 0.0 {
++        time_pad_left
++    } else {
++        TIME_PADDING_LEFT
++    };
++    let pad_right = if right_pad.is_finite() && right_pad >= 0.0 {
++        right_pad
++    } else {
++        RIGHT_PAD
++    };
++    let min_box_width = base_time + pad_left + pad_right;
++    if saved_width.is_finite() && saved_width > 0.0 {
++        saved_width.max(min_box_width)
++    } else {
++        min_box_width
 +    }
 +}
 +
@@ -1974,6 +2048,7 @@ index 0000000..4e6e4c5
 +        assert_eq!(normal.number_width, 38.0);
 +        assert_eq!(normal.action_width, 102.0);
 +        assert_eq!(normal.time_width, 58.0);
++        assert_eq!(normal.time_pad_left, 8.0);
 +        assert_eq!(normal.album_min_width, 115.0);
 +        assert_eq!(normal.title_font_size, 14.0);
 +        assert_eq!(title_start(&normal), 94.0);
@@ -1987,9 +2062,77 @@ index 0000000..4e6e4c5
 +        assert_eq!(compact.number_width, 28.0);
 +        assert_eq!(compact.action_width, 84.0);
 +        assert_eq!(compact.time_width, 38.0);
++        assert_eq!(compact.time_pad_left, 8.0);
 +        assert_eq!(compact.album_min_width, 0.0);
 +        assert_eq!(compact.title_font_size, 12.0);
 +        assert_eq!(title_start(&compact), 78.0);
++    }
++
++    #[test]
++    fn duration_column_width_tracks_persisted_width_and_enforces_floor() {
++        let normal = compute_song_metrics(false);
++        let compact = compute_song_metrics(true);
++
++        // Default border-box widths match time_width + left/right padding.
++        assert_eq!(NORMAL_DURATION_COLUMN_WIDTH, 74.0);
++        assert_eq!(COMPACT_DURATION_MIN_WIDTH, 54.0);
++        assert_eq!(
++            duration_column_width(
++                NORMAL_DURATION_COLUMN_WIDTH,
++                normal.time_width,
++                normal.time_pad_left,
++                normal.right_pad,
++            ),
++            74.0
++        );
++
++        // Reordered & widened duration persists consistently across restart and compact mode.
++        assert_eq!(
++            duration_column_width(
++                180.0,
++                normal.time_width,
++                normal.time_pad_left,
++                normal.right_pad
++            ),
++            180.0
++        );
++        assert_eq!(
++            duration_column_width(
++                180.0,
++                compact.time_width,
++                compact.time_pad_left,
++                compact.right_pad,
++            ),
++            180.0
++        );
++
++        // Shrinking below the floor (e.g. COLUMN_MIN_WIDTH=50) or invalid saved values clamp safely.
++        for low in [50.0, 0.0, -10.0, f32::NAN, f32::INFINITY] {
++            assert_eq!(
++                duration_column_width(
++                    low,
++                    normal.time_width,
++                    normal.time_pad_left,
++                    normal.right_pad,
++                ),
++                74.0
++            );
++            assert_eq!(
++                duration_column_width(
++                    low,
++                    compact.time_width,
++                    compact.time_pad_left,
++                    compact.right_pad,
++                ),
++                54.0
++            );
++        }
++
++        // Invalid layout padding/time inputs fall back cleanly to positive defaults.
++        assert_eq!(
++            duration_column_width(0.0, f32::NAN, -1.0, f32::INFINITY),
++            74.0
++        );
 +    }
 +
 +    #[test]
@@ -2287,7 +2430,7 @@ index 800c3db..29fa3ba 100644
                      .child(table),
              )
 diff --git a/src/ui/library_table.rs b/src/ui/library_table.rs
-index 9f6658e..d7fe17b 100644
+index 9f6658e..d4534a4 100644
 --- a/src/ui/library_table.rs
 +++ b/src/ui/library_table.rs
 @@ -15,7 +15,8 @@ use crate::ui::{
@@ -2314,7 +2457,19 @@ index 9f6658e..d7fe17b 100644
  use meliora_core::sync::{RecoveredMutex, RecoveredRwLock};
  use meliora_library::db::{self, AlbumSortMethod, ArtistSortMethod, TrackSortMethod};
  use meliora_library::types::{
-@@ -904,6 +908,175 @@ impl TableData<TrackColumn> for Track {
+@@ -821,7 +825,10 @@ impl TableData<TrackColumn> for Track {
+             (TrackColumn::Title, 350.0),
+             (TrackColumn::Album, 250.0),
+             (TrackColumn::Artist, 225.0),
+-            (TrackColumn::Length, 100.0),
++            (
++                TrackColumn::Length,
++                listenfree_song_layout::NORMAL_DURATION_COLUMN_WIDTH,
++            ),
+         ])
+     }
+ 
+@@ -904,6 +911,185 @@ impl TableData<TrackColumn> for Track {
      ) {
          play_track_next(cx, self);
      }
@@ -2337,6 +2492,7 @@ index 9f6658e..d7fe17b 100644
 +            title_gap_left: m.title_gap_left,
 +            action_width: m.action_width,
 +            time_width: m.time_width,
++            time_pad_left: m.time_pad_left,
 +            right_pad: m.right_pad,
 +            album_min_width: m.album_min_width,
 +            title_font_size: m.title_font_size,
@@ -2386,6 +2542,15 @@ index 9f6658e..d7fe17b 100644
 +
 +    fn is_song_duration_column(column: TrackColumn) -> bool {
 +        matches!(column, TrackColumn::Length)
++    }
++
++    fn song_duration_column_width(saved_width: f32, layout: &SongRowLayoutMetrics) -> f32 {
++        listenfree_song_layout::duration_column_width(
++            saved_width,
++            layout.time_width,
++            layout.time_pad_left,
++            layout.right_pad,
++        )
 +    }
 +
 +    fn selection_key(id: &Self::Identifier) -> Option<i64> {
@@ -2449,9 +2614,6 @@ index 9f6658e..d7fe17b 100644
 +            .as_deref()
 +            .filter(|s| !s.trim().is_empty())
 +            .unwrap_or("");
-+        let album: SharedString = album_raw
-+            .filter(|s| !s.trim().is_empty())
-+            .unwrap_or_else(|| tr!("UNKNOWN_ALBUM", "Unknown Album").into());
 +        let subtitle_normal = listenfree_song_layout::format_song_subtitle(
 +            artist.as_ref(),
 +            album_compact_source,
@@ -2464,6 +2626,9 @@ index 9f6658e..d7fe17b 100644
 +            true,
 +        )
 +        .into();
++        let album: SharedString = album_raw
++            .filter(|s| !s.trim().is_empty())
++            .unwrap_or_else(|| tr!("UNKNOWN_ALBUM", "Unknown Album").into());
 +        let duration: SharedString = format_duration(self.duration, false).into();
 +        let is_local = !is_online_path(&self.location);
 +
