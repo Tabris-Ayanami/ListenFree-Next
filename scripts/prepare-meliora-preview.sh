@@ -19,6 +19,7 @@ if [[ $baseline_only == false ]]; then
   patches+=("$root/vendor-patches/meliora/0003-listenfree-now-playing.patch")
   patches+=("$root/vendor-patches/meliora/0004-shared-slider-interaction.patch")
   patches+=("$root/vendor-patches/meliora/0005-portable-preview-profile.patch")
+  patches+=("$root/vendor-patches/meliora/0006-listenfree-local-songs.patch")
   patches+=("$root/vendor-patches/meliora/0007-now-playing-backdrop-fallback.patch")
 fi
 upstream=https://github.com/li-ming1/meliora.git
