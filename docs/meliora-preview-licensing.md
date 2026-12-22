@@ -26,3 +26,12 @@ cargo tree --locked --offline --target x86_64-pc-windows-gnu \
 1. 对最终实际 feature/target 重新冻结依赖图；补全 build 依赖、子模块/静态库、嵌入图标/字体/资源的来源和文本，核查全部 vendored 及含修改的许可。
 2. 将最终构建的精确源与必要的第三方源、修改通知和完整许可伴随包保存；确认 AAC 软件与专利条件或经验证的替代后端能力，未满足不能说已正式可分发。
 3. Windows 实机启动、试播、隔离性和界面是独立验收项。不改变仓库可见性、权限、workflow，不创建 Release/Tag、不上传个人歌曲/脚本或凭据，不使用付费额度。已生成的交叉编译文件仅用于云端开发核验，不据此宣称可以交付 Windows 产品。
+
+## 2026-12-22：实际许可文本收集与缺项追溯
+
+新增 `python3 scripts/collect-meliora-notices.py PREPARED_SOURCE NEW_DIRECTORY`（Rust 1.100.1、已缓存锁定依赖、Python 3）。固定上游与锁文件 SHA 检验，运行 `cargo metadata --offline --locked --no-default-features --filter-platform`；分别遍历 Windows x64 GNU 与 Linux host 的 normal/build 边，不遍历 dev-only 边。取两图保守并集，**不能解读为最终静态链接的所有/仅有依赖**。脚本收集实际已存在的许可/NOTICE/COPYING 等文本，包括 root/ancestor 的继承候选、FDK 的内嵌 AAC NOTICE 与两个图标许可；不会读取用户个人资料或覆盖既有目录。
+
+- Windows 图 533 项、Linux 图 663 项，保守并集 712 项；原包实际发现 1,182 份文本文件（含继承及重复），41 项找不到对应文本，其中 Windows 图 28 项，1 项缺 Cargo 声明（gpui-unofficial shim）。Manifest + 完整文件目录双次生成逐字节一致；既存目录拒绝覆盖。Manifest SHA-256 `6504ffb2fb22f7f9e39601306380c4c49390cf6eaa2e53d5d13b721d0ad8b91e`。这不是此前 467 个 normal-only 声明条目的替代统计。
+- 对 Windows 28 个原包缺项，根据各包 `.cargo_vcs_info.json` 与仓库元数据（Contemporary i18n 的 README 指向其源码仓库），从其**精确公开 Git commit** 实际提取了 25 个包所对应的 29 份独立许可文本（132,789 字节，逐份 SHA-256/字节数核对）。[恢复清单](meliora-notice-recovery.json) 保存每个包、版本、repo、commit 与文件指纹。清单 SHA-256 `060cfd4a195da36ef7315f39ba853ee23e3f9ee6d51e3171cfa8f60ac5e7bc50`。以后可按固定出处重新取文件并验证，不依赖当前缓存。
+- 尚有三个 Windows 原包缺项：realfft 3.5.0 与 seahash 4.1.0 在精确提交中也无完整独立 NOTICE/许可文本（Cargo 声明 MIT，不能编造 copyright；realfft README 亦声明 MIT）；winapi-x86_64-pc-windows-gnu 0.4.0 无确切 VCS SHA，但源码头声明 2016 winapi-rs 开发者版权与 Apache/MIT；同一项目 winapi 0.3.9 包携两份许可，仍需核对可用性及导入库来源。FDK 的 C 许可证已收集，但 Rust wrapper MIT 声明与 AAC 软件/专利/源码交付条件仍要单独核对，不能以一个 NOTICE 推断全部完成。
+- 继续补齐字体实际版本的许可、GPUI shim、其他资源与 Windows 专属构建/发布范围；禁止把自动搜集器的“发现文本”视为许可审核放行。当前 Windows 二进制仍限云端开发核验，未分发、不新增购买。
