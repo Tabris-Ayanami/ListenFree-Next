@@ -1,6 +1,6 @@
 # 产品与视觉验收
 
-用户要的是在原有操作位置上获得 Apple Music 的质感。先描出 ListenFree 的页面、控件、分组、展开方向和热区，再对照真实 Apple Music 处理材质和运动。使用现有版本和 Apple 官方实景，省去概念图环节。
+**原版 ListenFree QML 源码是 UI 实现的第一设计基准。** 逐组件语义翻译原版 QML、AppTheme、AppShell、相关控制器及 Shader 至直接维护的 Rust/GPUI 源码；先按代码参数、条件和计算公式做多尺寸自动化对照，截图仅用于最终视觉回归。保持原页面结构、所有控件顺序、布局、字体与交互行为，合格部分不重写。Apple Music 仅供材质与动效升级参考，不能替换原版布局。详见 AGENTS.md。
 
 ## 布局以 ListenFree 为准
 
