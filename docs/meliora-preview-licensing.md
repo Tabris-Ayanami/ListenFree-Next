@@ -64,3 +64,9 @@ cargo tree --locked --offline --target x86_64-pc-windows-gnu \
 实际 Debian 13 / Python 3：从锁定 crate 生成两次，输出目录逐文件相同，归档 SHA-256 `32b473179702e1618d7fd98d6dc01daa2f79399456eff5976ab89bdb8e012a8f`；原始 423 文件有 422 个逐字节相同，只有 `aac/libFDK/include/common_fix.h` 修改为 SHA-256 `456aa9066d277ecf39eaf97cce6bba6ea6c845a1bed2081adfa7802738d8ca24`，添加一份显著修改声明，原完整 NOTICE SHA 不变。冲突目录拒绝覆盖、坏 crate 拒绝且不产生输出。仅脚本及记录纳入私库，源码归档留在开发环境，未上传或发布。
 
 该伴随包减少源码交付准备缺口，但不代表 FDK 专利条件、Rust FFI MIT 许可文本或最终发行物其他依赖/素材已确认；不得据此分发 Windows PE。无付费、无禁用 AAC、无修改其他依赖。后续实际构建时将 PE、精确源指纹、伴随包和完整依赖声明绑定，再逐项完成许可门与实机验收。
+
+### 2018 WinAPI 导入库来源复核（2026-12-22）
+
+此前 28 个 Windows 缺项中的 `winapi-x86_64-pc-windows-gnu 0.4.0` 已找到与实际包内容完全对应的上游提交：[9497609](https://github.com/retep998/winapi-rs/commit/9497609ef44cc9bcd16cd2411c0ee6ccaf5483aa)（2018-02-05）。实际对锁定 crate 的 **1416 个 .a 导入库 + Cargo.toml.orig、src/lib.rs、build.rs 共 1419 个文件**计算 Git blob ID，全部与该提交 `x86_64/` 对应条目一致；原包无 VCS 声明，但此为精确内容匹配，不靠猜版本号。后续 [fa4e2c5](https://github.com/retep998/winapi-rs/commit/fa4e2c5a6dc495c71e6031bdde2e52870ebf6fdf) 专门为导入库 crate 增加两份许可证并更新 MIT 版权年份，1416 个库和 Rust 源仍完全一致，仅 manifest 改 include 列表。
+
+采用实际匹配提交的根 `LICENSE-MIT`（1,068 字节，SHA-256 `5b19674a1db628a475850a131956ed49521b744e3dda8f5a94141f9aba681219`）与 `LICENSE-APACHE`（11,357 字节，SHA-256 `b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1`）作可核对出处。恢复清单更新后 SHA-256 `f4a7b026538e380b2fe8a26e0cb276f9209a156933f902816558d6f864dccf61`。历史缺项中现在 26/28 有已核对上游内容的文本恢复记录；仍余 realfft 与 seahash 的完整独立 MIT 文本缺项，其他许可证、FDK 专利及最终发行门不变。
