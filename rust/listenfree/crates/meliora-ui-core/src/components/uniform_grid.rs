@@ -25,6 +25,7 @@ fn grid_metrics(
     min_item_width: Pixels,
     gap: Pixels,
     item_extra_height: Pixels,
+    fixed_item_height: Option<Pixels>,
 ) -> GridMetrics {
     let width = viewport_width.max(px(0.0));
     let gap = gap.max(px(0.0));
@@ -38,7 +39,7 @@ fn grid_metrics(
     }
     .max(px(0.0));
 
-    let item_height = item_width + item_extra_height;
+    let item_height = fixed_item_height.unwrap_or(item_width + item_extra_height);
     GridMetrics {
         columns,
         item_width,
@@ -77,6 +78,7 @@ pub struct UniformGrid {
     top_padding: Pixels,
     bottom_padding: Pixels,
     item_extra_height: Pixels,
+    fixed_item_height: Option<Pixels>,
     overscan_rows: usize,
     auto_height: bool,
     interactivity: Interactivity,
@@ -115,6 +117,7 @@ impl UniformGrid {
             top_padding: px(0.0),
             bottom_padding: px(0.0),
             item_extra_height: px(DEFAULT_ITEM_EXTRA_HEIGHT),
+            fixed_item_height: None,
             overscan_rows: DEFAULT_OVERSCAN_ROWS,
             auto_height: false,
             interactivity,
@@ -146,6 +149,18 @@ impl UniformGrid {
         self
     }
 
+    /// Fixed row height for pages whose tile size does not scale with cell width.
+    pub fn fixed_item_height(mut self, height: Pixels) -> Self {
+        self.fixed_item_height = Some(height.max(px(1.0)));
+        self
+    }
+
+    /// Independent bottom padding (e.g. QML GridView.bottomMargin).
+    pub fn bottom_padding(mut self, padding: Pixels) -> Self {
+        self.bottom_padding = padding.max(px(0.0));
+        self
+    }
+
     /// 启用时网格按内容自适应尺寸，而不是填满父容器并内部滚动。
     pub fn auto_height(mut self) -> Self {
         self.auto_height = true;
@@ -160,6 +175,7 @@ impl UniformGrid {
             self.min_item_width,
             self.gap,
             self.item_extra_height,
+            self.fixed_item_height,
         )
     }
 
@@ -208,6 +224,7 @@ impl Element for UniformGrid {
         let min_item_width = self.min_item_width;
         let gap = self.gap;
         let item_extra_height = self.item_extra_height;
+        let fixed_item_height = self.fixed_item_height;
         let top_padding = self.top_padding;
         let bottom_padding = self.bottom_padding;
 
@@ -230,7 +247,7 @@ impl Element for UniformGrid {
                         };
                         let width = width.max(px(0.0));
                         let metrics =
-                            grid_metrics(width, item_count, min_item_width, gap, item_extra_height);
+                            grid_metrics(width, item_count, min_item_width, gap, item_extra_height, fixed_item_height);
                         size(
                             width,
                             metrics.row_stride * metrics.row_count + top_padding + bottom_padding,

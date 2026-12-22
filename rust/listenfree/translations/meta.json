@@ -293,6 +293,36 @@
     "plural": false,
     "description": null
   },
+  "ARTIST_GRID_ALBUMS": {
+    "context": "artist_view.rs",
+    "definedIn": "src/ui/library/artist_view.rs:127",
+    "plural": true,
+    "description": null
+  },
+  "ARTIST_GRID_COUNT": {
+    "context": "artist_view.rs",
+    "definedIn": "src/ui/library/artist_view.rs:229",
+    "plural": true,
+    "description": null
+  },
+  "ARTIST_GRID_READ_FAILED": {
+    "context": "artist_view.rs",
+    "definedIn": "src/ui/library/artist_view.rs:231",
+    "plural": false,
+    "description": null
+  },
+  "ARTIST_GRID_TRACKS": {
+    "context": "artist_view.rs",
+    "definedIn": "src/ui/library/artist_view.rs:126",
+    "plural": true,
+    "description": null
+  },
+  "ARTIST_GRID_UNKNOWN": {
+    "context": "artist_view.rs",
+    "definedIn": "src/ui/library/artist_view.rs:125",
+    "plural": false,
+    "description": null
+  },
   "ARTIST_LIKED_TRACKS": {
     "context": "artist_detail_view.rs",
     "definedIn": "src/ui/library/artist_detail_view.rs:626",
