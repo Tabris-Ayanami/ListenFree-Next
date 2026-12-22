@@ -1,0 +1,2326 @@
+diff --git a/src/ui/header.rs b/src/ui/header.rs
+index 227db3b..2332015 100644
+--- a/src/ui/header.rs
++++ b/src/ui/header.rs
+@@ -1,42 +1,97 @@
++#[cfg(target_os = "macos")]
++use super::library::sidebar::listenfree_navigation::MACOS_TRAFFIC_LIGHT_SPACER;
++#[cfg(not(target_os = "macos"))]
++use super::library::sidebar::listenfree_navigation::{
++    TRAFFIC_BUTTON_GAP, TRAFFIC_DOT_SIZE, TRAFFIC_HIT_WIDTH,
++};
+ use super::{
+-    library::{NavigationHistory, ViewSwitchMessage},
++    library::{
++        NavigationHistory, ViewSwitchMessage,
++        sidebar::{
++            collapse_sidebar_label, expand_sidebar_label,
++            listenfree_navigation::{
++                HEADER_PADDING_X, HEADER_RIGHT_GAP, SIDEBAR_CONTENT_MARGIN, SIDEBAR_ICON_SIZE,
++                TOOLBAR_CONTROL_HEIGHT, TOOLBAR_HEIGHT, compute_header_search_metrics,
++                compute_sidebar_visuals,
++            },
++        },
++    },
+     models::Models,
+-    theme::Theme,
++    theme::{LIGHT_THEME_ID, Theme},
+ };
+-use crate::ui::design::ICON_SM;
++#[cfg(not(target_os = "macos"))]
++use crate::ui::components::icons::{CROSS, MAXIMIZE, MINIMIZE, MINUS, SIDEBAR, SIDEBAR_INACTIVE};
++use crate::ui::design::{ICON_MD, ICON_SM};
+ use crate::ui::{
+     components::{
+-        icons::{ARROW_LEFT, ARROW_RIGHT, FOLDER_BOLT, FOLDER_SEARCH, SEARCH, icon},
+-        nav_button::{NavButton, nav_button},
+-        tooltip::build_complex_tooltip,
+-        window_header::header,
++        icons::{
++            ARROW_LEFT, ARROW_RIGHT, FOLDER_BOLT, FOLDER_SEARCH, MOON, SEARCH, SETTINGS, SUN, icon,
++        },
++        tooltip::{build_complex_tooltip, build_tooltip},
+     },
+-    constants::{TITLEBAR_LEFT_PAD_BOTTOM, TITLEBAR_LEFT_PAD_TOP, TITLEBAR_LEFT_PAD_X},
+     global_actions::Search,
+ };
+ use cntp_i18n::tr;
+ use gpui::{prelude::FluentBuilder, *};
+ use meliora_library::scan::ScanEvent;
++use meliora_settings::{Settings, SettingsGlobal, save_settings};
++
++/// Stop left-press from bubbling to the draggable titlebar while preserving
++/// the control's own `on_click` handler.
++fn swallow_titlebar_drag(_: &MouseDownEvent, _: &mut Window, cx: &mut App) {
++    cx.stop_propagation();
++}
++
++/// ListenFree `RoundIconButton` / `TopGlyph` circular 32×32 top-bar icon button.
++fn header_round_button(
++    id: &'static str,
++    icon_path: &'static str,
++    tooltip: SharedString,
++    enabled: bool,
++    theme: &Theme,
++) -> Stateful<Div> {
++    div()
++        .id(id)
++        .size(px(TOOLBAR_CONTROL_HEIGHT))
++        .rounded_full()
++        .flex()
++        .items_center()
++        .justify_center()
++        .flex_shrink_0()
++        .occlude()
++        .tooltip(build_tooltip(tooltip))
++        .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
++        .when(enabled, |this| {
++            this.cursor_pointer()
++                .hover(|el| el.bg(theme.nav_button_hover))
++                .active(|el| el.bg(theme.nav_button_active))
++        })
++        .when(!enabled, |this| this.opacity(0.35).cursor_default())
++        .child(icon(icon_path).size(ICON_MD).text_color(theme.text))
++}
+ 
+ // ─── 导航按钮（后退/前进） ───────────────────────────────────────────────
+ 
+ /// 一个前进/后退箭头，接线为把它的消息发进导航历史。
+ fn nav_switch_button(
+     id: &'static str,
+-    icon: &'static str,
++    icon_path: &'static str,
+     message: ViewSwitchMessage,
++    tooltip: SharedString,
+     can_go: bool,
+     vsm: &Entity<NavigationHistory>,
+-) -> NavButton {
+-    nav_button(id, icon)
+-        .disabled(!can_go)
+-        .when(!can_go, |btn| btn.opacity(0.35))
+-        .on_click({
+-            let vsm = vsm.clone();
+-            move |_, _, cx| {
+-                vsm.update(cx, |_, cx| cx.emit(message));
+-            }
++    theme: &Theme,
++) -> impl IntoElement {
++    let btn = header_round_button(id, icon_path, tooltip, can_go, theme);
++    if can_go {
++        let vsm = vsm.clone();
++        btn.on_click(move |_, _, cx| {
++            vsm.update(cx, |_, cx| cx.emit(message));
+         })
++        .into_any_element()
++    } else {
++        btn.into_any_element()
++    }
+ }
+ 
+ #[derive(IntoElement)]
+@@ -44,29 +99,34 @@ pub struct NavButtons {}
+ 
+ impl RenderOnce for NavButtons {
+     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
++        let theme = cx.global::<Theme>();
+         let vsm = cx.global::<Models>().switcher_model.clone();
+         let can_go_back = vsm.read(cx).can_go_back();
+         let can_go_forward = vsm.read(cx).can_go_forward();
+ 
+         div()
+             .flex()
++            .items_center()
+             .occlude()
+-            .mt(px(1.0))
+-            .mr(px(6.0))
++            .flex_shrink_0()
+             .gap(px(2.0))
+             .child(nav_switch_button(
+                 "back",
+                 ARROW_LEFT,
+                 ViewSwitchMessage::Back,
++                tr!("ACTION_GO_BACK").into(),
+                 can_go_back,
+                 &vsm,
++                theme,
+             ))
+             .child(nav_switch_button(
+                 "forward",
+                 ARROW_RIGHT,
+                 ViewSwitchMessage::Forward,
++                tr!("ACTION_GO_FORWARD").into(),
+                 can_go_forward,
+                 &vsm,
++                theme,
+             ))
+     }
+ }
+@@ -75,19 +135,134 @@ pub fn nav_buttons() -> impl IntoElement {
+     NavButtons {}
+ }
+ 
++#[cfg(not(target_os = "macos"))]
++#[derive(Clone, Copy)]
++enum TrafficAction {
++    Minimize,
++    Maximize,
++    Close,
++}
++
++#[cfg(not(target_os = "macos"))]
++fn traffic_button(action: TrafficAction, reveal_glyph: bool, window: &Window) -> impl IntoElement {
++    let is_maximized = window.is_maximized();
++    let (id, control_area, glyph, fill, border, tooltip_text) = match action {
++        TrafficAction::Minimize => (
++            "win-minimize",
++            WindowControlArea::Min,
++            MINUS,
++            rgb(0x2fc866),
++            rgb(0x259c50),
++            SharedString::from(tr!("WINDOW_MINIMIZE", "Minimize")),
++        ),
++        TrafficAction::Maximize => {
++            let glyph = if is_maximized { MINIMIZE } else { MAXIMIZE };
++            let tip = if is_maximized {
++                tr!("WINDOW_RESTORE", "Restore")
++            } else {
++                tr!("WINDOW_MAXIMIZE", "Maximize")
++            };
++            (
++                "win-maximize",
++                WindowControlArea::Max,
++                glyph,
++                rgb(0xffbf18),
++                rgb(0xc79513),
++                SharedString::from(tip),
++            )
++        }
++        TrafficAction::Close => (
++            "win-close",
++            WindowControlArea::Close,
++            CROSS,
++            rgb(0xff5f57),
++            rgb(0xc74a44),
++            SharedString::from(tr!("CLOSE")),
++        ),
++    };
++
++    div()
++        .id(id)
++        .w(px(TRAFFIC_HIT_WIDTH))
++        .h(px(TOOLBAR_CONTROL_HEIGHT))
++        .flex()
++        .items_center()
++        .justify_center()
++        .cursor_pointer()
++        .occlude()
++        .window_control_area(control_area)
++        .tooltip(build_tooltip(tooltip_text))
++        .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
++        .on_click(move |_, window, cx| match action {
++            TrafficAction::Minimize => {
++                if !cfg!(target_os = "windows") {
++                    window.minimize_window();
++                }
++            }
++            TrafficAction::Maximize => {
++                if !cfg!(target_os = "windows") {
++                    window.zoom_window();
++                }
++            }
++            TrafficAction::Close => {
++                meliora_ui_core::request_tray_close(window, cx);
++            }
++        })
++        .child(
++            div()
++                .size(px(TRAFFIC_DOT_SIZE))
++                .rounded_full()
++                .bg(fill)
++                .border_1()
++                .border_color(border)
++                .flex()
++                .items_center()
++                .justify_center()
++                .when(reveal_glyph, |dot| {
++                    dot.child(icon(glyph).size(px(9.0)).text_color(rgba(0x000000b8)))
++                }),
++        )
++}
++
++#[cfg(not(target_os = "macos"))]
++fn traffic_cluster(window: &mut Window, cx: &mut App) -> impl IntoElement {
++    let traffic_hover = window.use_keyed_state("top-traffic-hover", cx, |_, _| false);
++    let reveal_glyph = *traffic_hover.read(cx);
++
++    div()
++        .id("top-traffic-cluster")
++        .flex()
++        .items_center()
++        .flex_shrink_0()
++        .gap(px(TRAFFIC_BUTTON_GAP))
++        .occlude()
++        .on_hover(move |hover, _, cx| {
++            if *traffic_hover.read(cx) != *hover {
++                traffic_hover.write(cx, *hover);
++            }
++        })
++        // ListenFree WindowTrafficButton order: Minimize → Maximize → Close.
++        .child(traffic_button(
++            TrafficAction::Minimize,
++            reveal_glyph,
++            window,
++        ))
++        .child(traffic_button(
++            TrafficAction::Maximize,
++            reveal_glyph,
++            window,
++        ))
++        .child(traffic_button(TrafficAction::Close, reveal_glyph, window))
++}
++
+ pub struct Header {
+     scan_status: Entity<ScanStatus>,
++    settings: Entity<Settings>,
+ }
+ 
+ impl Header {
+     pub fn new(cx: &mut App) -> Entity<Self> {
+         cx.new(|cx| {
+-            // 只观察 render 真正读的两个宽度：拖拽期 sidebar_width 的变化由
+-            // Sidebar 自己的逐帧同步（`sidebar.rs` 里带 `!=` 守卫的那处）搬进
+-            // animated_sidebar_width 后再传到这里，settings 变更由 app.rs 的
+-            // `run()` 里那段对 settings 模型的内容级 diff → refresh_windows
+-            // 兜底，两个旧观察者只会让整条
+-            // 标题栏（~40 元素 + tr! + logo 资源查找）在拖拽/改设置时白重建。
+             let animated_sidebar_width = cx.global::<Models>().animated_sidebar_width.clone();
+             cx.observe(&animated_sidebar_width, |_, _, cx| cx.notify())
+                 .detach();
+@@ -96,77 +271,213 @@ impl Header {
+             cx.observe(&sidebar_collapsed, |_, _, cx| cx.notify())
+                 .detach();
+ 
++            // Observe navigation history so Back/Forward disabled states stay fresh.
++            let nav_model = cx.global::<Models>().switcher_model.clone();
++            cx.observe(&nav_model, |_, _, cx| cx.notify()).detach();
++
++            // Observe settings so the top-right Theme button flips MOON/SUN immediately.
++            let settings = cx.global::<SettingsGlobal>().model.clone();
++            cx.observe(&settings, |_, _, cx| cx.notify()).detach();
++
+             Self {
+                 scan_status: ScanStatus::new(cx),
++                settings,
+             }
+         })
+     }
+ }
+ 
+ impl Render for Header {
+-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+         let _render = crate::tally_render(crate::RenderedView::Header);
+-        let mut header = header().main_window(true);
++        let theme = cx.global::<Theme>().clone();
++        let decorations = window.window_decorations();
++        let is_light = self.settings.read(cx).interface.theme.as_deref() == Some(LIGHT_THEME_ID);
++        let collapsed = *cx.global::<Models>().sidebar_collapsed.read(cx);
++        let sidebar_width = *cx.global::<Models>().animated_sidebar_width.read(cx);
++        let viewport_width = f32::from(window.viewport_size().width);
++
++        #[cfg(not(target_os = "macos"))]
++        let search_metrics =
++            compute_header_search_metrics(viewport_width, f32::from(sidebar_width), true);
++        #[cfg(target_os = "macos")]
++        let search_metrics =
++            compute_header_search_metrics(viewport_width, MACOS_TRAFFIC_LIGHT_SPACER, false);
++
++        let settings_button = header_round_button(
++            "open-settings",
++            SETTINGS,
++            tr!("SETTINGS").into(),
++            true,
++            &theme,
++        )
++        .on_click(|_, _, cx| {
++            crate::ui::settings::open_settings_window(cx);
++        });
++
++        let theme_button = {
++            let settings = self.settings.clone();
++            header_round_button(
++                "toggle-theme",
++                if is_light { MOON } else { SUN },
++                tr!("INTERFACE_THEME").into(),
++                true,
++                &theme,
++            )
++            .on_click(move |_, _, cx| {
++                settings.update(cx, |s, cx| {
++                    s.interface.theme = if s.interface.theme.as_deref() == Some(LIGHT_THEME_ID) {
++                        None
++                    } else {
++                        Some(LIGHT_THEME_ID.to_string())
++                    };
++                    save_settings(cx, s);
++                    cx.notify();
++                });
++            })
++        };
++
++        let mut bar = div()
++            .id("titlebar")
++            .w_full()
++            .min_h(px(TOOLBAR_HEIGHT))
++            .max_h(px(TOOLBAR_HEIGHT))
++            .bg(theme.background_primary)
++            .flex()
++            .items_center()
++            .flex_shrink_0()
++            .window_control_area(WindowControlArea::Drag)
++            .when(cfg!(not(target_os = "windows")), |this| {
++                this.on_mouse_down(MouseButton::Left, move |ev, window, _| {
++                    if ev.click_count != 2 {
++                        window.start_window_move();
++                    }
++                })
++                .on_click(|ev, window, _| {
++                    if ev.click_count() == 2 {
++                        window.zoom_window();
++                    }
++                })
++            })
++            .map(|el| match decorations {
++                Decorations::Server => el,
++                Decorations::Client { tiling } => el
++                    .when(!(tiling.top || tiling.left), |d| {
++                        d.rounded_tl(px(theme.radius_md))
++                    })
++                    .when(!(tiling.top || tiling.right), |d| {
++                        d.rounded_tr(px(theme.radius_md))
++                    }),
++            });
+ 
+-        // 侧边栏视觉延伸块：与侧边栏同宽同背景，占满顶栏左侧高度，
+-        // 使侧边栏看起来一直延伸到顶栏。左右箭头随后放在其右侧。
+-        // macOS 顶栏由系统的应用菜单占位，不参与此视觉延伸。
++        // Windows / Linux: sidebar-matched top-left brand collapse toggle.
+         #[cfg(not(target_os = "macos"))]
+         {
+-            let collapsed = *cx.global::<Models>().sidebar_collapsed.read(cx);
+-            let sidebar_width = *cx.global::<Models>().animated_sidebar_width.read(cx);
+-            let theme = cx.global::<Theme>();
+-            header = header.left(
++            let visuals = compute_sidebar_visuals(f32::from(sidebar_width), collapsed);
++            let sidebar_collapsed_entity = cx.global::<Models>().sidebar_collapsed.clone();
++            let toggle_tip = if collapsed {
++                expand_sidebar_label()
++            } else {
++                collapse_sidebar_label()
++            };
++
++            bar = bar.child(
+                 div()
+                     .w(sidebar_width)
+-                    .h(px(37.0))
+-                    .ml(-TITLEBAR_LEFT_PAD_X)
+-                    .mt(-TITLEBAR_LEFT_PAD_TOP)
+-                    .mb(-TITLEBAR_LEFT_PAD_BOTTOM)
++                    .h_full()
++                    .px(px(SIDEBAR_CONTENT_MARGIN))
+                     .flex_shrink_0()
+                     .bg(theme.background_primary)
++                    .border_r_1()
++                    .border_color(theme.border_color)
+                     .flex()
+                     .items_center()
+-                    .justify_center()
+-                    .when(collapsed, |this| this.pl(px(8.0)))
+-                    // 不是图标：品牌标识，尺寸独立于 ICON_*。
+-                    .child(img("!bundled:images/logo.png").size(px(20.0)).rounded_sm())
+-                    .when(!collapsed, |this| {
+-                        this.gap(px(8.0)).pl(px(14.0)).child(
+-                            div()
+-                                .text_color(theme.text)
+-                                .font_weight(FontWeight::BOLD)
+-                                .text_size(px(15.0))
+-                                .child("Meliora"),
+-                        )
+-                    }),
++                    .when(visuals.show_collapsed_pill, |this| this.justify_center())
++                    .child(
++                        div()
++                            .id("header-sidebar-toggle")
++                            .h(px(TOOLBAR_CONTROL_HEIGHT))
++                            .rounded(px(10.0))
++                            .flex()
++                            .items_center()
++                            .cursor_pointer()
++                            .occlude()
++                            .overflow_x_hidden()
++                            .when(visuals.show_collapsed_pill, |this| {
++                                this.w(px(42.0)).justify_center()
++                            })
++                            .when(!visuals.show_collapsed_pill, |this| {
++                                this.w_full().px(px(11.0)).gap(px(10.0))
++                            })
++                            .hover(|el| el.bg(theme.nav_button_hover))
++                            .active(|el| el.bg(theme.nav_button_active))
++                            .tooltip(build_tooltip(toggle_tip))
++                            .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
++                            .on_click(move |_, _, cx| {
++                                sidebar_collapsed_entity.update(cx, |v, cx| {
++                                    *v = !*v;
++                                    cx.notify();
++                                });
++                            })
++                            .child(
++                                icon(if collapsed { SIDEBAR } else { SIDEBAR_INACTIVE })
++                                    .size(px(SIDEBAR_ICON_SIZE))
++                                    .flex_shrink_0()
++                                    .text_color(theme.text),
++                            )
++                            .when(!visuals.show_collapsed_pill, |this| {
++                                this.child(
++                                    div()
++                                        .text_color(theme.text)
++                                        .font_weight(FontWeight::SEMIBOLD)
++                                        .text_size(px(16.0))
++                                        .opacity(visuals.label_opacity)
++                                        .whitespace_nowrap()
++                                        .child("ListenFree"),
++                                )
++                            }),
++                    ),
+             );
+         }
+ 
+-        // macOS 顶栏由系统应用菜单占位，补一个等宽占位保持搜索框居中
++        // macOS reserves the top-left corner for native traffic lights.
+         #[cfg(target_os = "macos")]
+         {
+-            header = header.left(div().w(px(200.0)));
++            bar = bar.child(div().w(px(MACOS_TRAFFIC_LIGHT_SPACER)).flex_shrink_0());
+         }
+ 
+-        // 三区顶栏：左=品牌；中=弹性定位的居中搜索框；右=箭头+扫描状态。
+-        // 空菜单栏已移除（命令已迁移到设置页与命令面板），顶栏只留高频项。
+-        header = header.left(div().flex_1().min_w(px(8.0)));
+-
+-        header = header.left(search_bar(cx));
++        let mut right_cluster = div()
++            .flex()
++            .items_center()
++            .flex_shrink_0()
++            .gap(px(HEADER_RIGHT_GAP))
++            .child(self.scan_status.clone())
++            .child(theme_button)
++            .child(settings_button);
+ 
+-        header = header.left(div().flex_1().min_w(px(8.0)));
++        #[cfg(not(target_os = "macos"))]
++        {
++            right_cluster = right_cluster.child(traffic_cluster(window, cx));
++        }
+ 
+-        header = header.left(
+-            div()
+-                .flex()
+-                .items_center()
+-                .gap(px(4.0))
+-                .child(nav_buttons())
+-                .child(self.scan_status.clone()),
+-        );
++        let top_content = div()
++            .flex_1()
++            .min_w(px(0.0))
++            .h_full()
++            .px(px(HEADER_PADDING_X))
++            .flex()
++            .items_center()
++            .gap(px(HEADER_RIGHT_GAP))
++            .child(nav_buttons())
++            .child(search_bar_sized(
++                cx,
++                search_metrics.search_width,
++                search_metrics.show_shortcut_hint,
++            ))
++            .child(div().flex_1().min_w(px(8.0)))
++            .child(right_cluster);
+ 
+-        header
++        bar.child(top_content)
+     }
+ }
+ 
+@@ -193,7 +504,6 @@ impl Render for ScanStatus {
+     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+         let theme = cx.global::<Theme>();
+         let status = self.scan_model.read(cx);
+-        // 空闲时大致为 None，这样只有扫描真在干活时图标才渲染
+         let scan_icon = match status {
+             ScanEvent::Cleaning
+             | ScanEvent::PlaylistsUpdated(_)
+@@ -206,13 +516,14 @@ impl Render for ScanStatus {
+         div()
+             .id("scan-status")
+             .flex()
++            .items_center()
+             .text_sm()
+             .when_some(scan_icon, |this, scan_icon| {
+                 this.child(
+                     div()
+-                        .mr(px(8.0))
+-                        .pt(px(5.0))
+-                        .h_full()
++                        .mr(px(4.0))
++                        .flex()
++                        .items_center()
+                         .child(icon(scan_icon).size(ICON_SM)),
+                 )
+             })
+@@ -229,7 +540,7 @@ impl Render for ScanStatus {
+                     )
+                     .child(div().child(tr!(
+                         "SCAN_WATCHING_TOOLTIP_BODY",
+-                        "Meliora is watching your files for updates and will automatically \
++                        "ListenFree is watching your files for updates and will automatically \
+                         update the library when changes are made."
+                     )))
+                     .child(
+@@ -252,12 +563,6 @@ impl Render for ScanStatus {
+                 | ScanEvent::PlaylistsUpdated(_) => SharedString::from(""),
+                 ScanEvent::ScanProgress { current, total } => {
+                     if *total == u64::MAX {
+-                        // Total unknown (discovery still ongoing). 变量取值
+-                        // 参与 i18n 缓存键：每个新值一次 cache miss，且
+-                        // KEY_HASHES 每个新值永久 +8B（cntp_i18n
+-                        // lookup_cached 只在 locale 重载时清空）。发现期的
+-                        // current 单调递增，按 100 个文件取整显示——进度
+-                        // 粒度不可感知，海量扫描不再每进度值一个键。
+                         let quantized = current / 100 * 100;
+                         tr!(
+                             "SCAN_PROGRESS_DISCOVERING",
+@@ -266,7 +571,6 @@ impl Render for ScanStatus {
+                         )
+                         .into()
+                     } else {
+-                        // 已知总数（发现阶段完成）
+                         tr!(
+                             "SCAN_PROGRESS_SCANNING",
+                             "Scanning {{percentage}}%",
+@@ -282,9 +586,7 @@ impl Render for ScanStatus {
+     }
+ }
+ 
+-/// 顶栏搜索框：样式与常规搜索框一致，点击后打开搜索调色板
+-/// （复用原侧边栏搜索按钮的 Search action）。
+-pub fn search_bar(cx: &App) -> impl IntoElement {
++fn search_bar_sized(cx: &App, width: f32, show_shortcut_hint: bool) -> impl IntoElement {
+     let theme = cx.global::<Theme>();
+ 
+     div()
+@@ -293,10 +595,12 @@ pub fn search_bar(cx: &App) -> impl IntoElement {
+         .flex()
+         .items_center()
+         .justify_between()
+-        .w(px(310.0))
+-        .h(px(32.0))
++        .flex_shrink(1.0)
++        .w(px(width))
++        .min_w(px(0.0))
++        .h(px(TOOLBAR_CONTROL_HEIGHT))
+         .px(px(12.0))
+-        .rounded_full()
++        .rounded(px(10.0))
+         .border_1()
+         .border_color(theme.border_color)
+         .bg(theme.background_secondary)
+@@ -306,33 +610,53 @@ pub fn search_bar(cx: &App) -> impl IntoElement {
+                 .bg(theme.elevated_background)
+                 .border_color(theme.button_primary_border)
+         })
++        .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
+         .on_click(|_, window, cx| {
+             window.dispatch_action(Box::new(Search), cx);
+         })
+         .child(
+             div()
+                 .flex()
++                .flex_1()
++                .min_w(px(0.0))
+                 .items_center()
+                 .gap(px(8.0))
+-                .child(icon(SEARCH).size(ICON_SM).text_color(theme.text_secondary))
++                .child(
++                    icon(SEARCH)
++                        .size(ICON_SM)
++                        .flex_shrink_0()
++                        .text_color(theme.text_secondary),
++                )
+                 .child(
+                     div()
++                        .flex_1()
++                        .min_w(px(0.0))
++                        .truncate()
+                         .text_xs()
+                         .text_color(theme.text_secondary)
+                         .child(tr!("SEARCH_PLACEHOLDER", "Search songs, artists or lyrics")),
+                 ),
+         )
+-        .child(
+-            div()
+-                .px(px(6.0))
+-                .py(px(1.5))
+-                .rounded_sm()
+-                .border_1()
+-                .border_color(theme.border_color)
+-                .bg(theme.background_primary)
+-                .text_color(theme.text_secondary)
+-                .text_size(px(10.0))
+-                .font_weight(FontWeight::MEDIUM)
+-                .child("Ctrl+F"),
+-        )
++        .when(show_shortcut_hint, |this| {
++            this.child(
++                div()
++                    .flex_shrink_0()
++                    .ml(px(6.0))
++                    .px(px(6.0))
++                    .py(px(1.5))
++                    .rounded_sm()
++                    .border_1()
++                    .border_color(theme.border_color)
++                    .bg(theme.background_primary)
++                    .text_color(theme.text_secondary)
++                    .text_size(px(10.0))
++                    .font_weight(FontWeight::MEDIUM)
++                    .child("Ctrl+F"),
++            )
++        })
++}
++
++/// 顶栏搜索框：保留现有公开签名，点击后打开搜索调色板。
++pub fn search_bar(cx: &App) -> impl IntoElement {
++    search_bar_sized(cx, 260.0, true)
+ }
+diff --git a/src/ui/library/sidebar.rs b/src/ui/library/sidebar.rs
+index 8ace7a2..ee2c3bb 100644
+--- a/src/ui/library/sidebar.rs
++++ b/src/ui/library/sidebar.rs
+@@ -1,61 +1,96 @@
+ use cntp_i18n::tr;
+ use gpui::{
+-    App, AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString,
+-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
++    App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
++    Render, SharedString, StatefulInteractiveElement, Styled, Window, deferred, div,
++    prelude::FluentBuilder, px,
+ };
+-// 在线音源的账号头像它们是这些唯一的用处
+ #[cfg(feature = "kugou")]
+-use gpui::InteractiveElement;
+-use std::time::{Duration, Instant};
+-
+-use meliora_settings::{Settings, SettingsGlobal, save_settings};
+-
+-use crate::ui::constants::COLLAPSED_SIDEBAR_WIDTH;
+-use crate::ui::scroll_follow::ease_out_cubic;
+-use crate::ui::storage::DEFAULT_SIDEBAR_WIDTH;
+-use crate::ui::theme::LIGHT_THEME_ID;
+-use crate::ui::util::two_column_enabled;
++use gpui::{ClickEvent, Div, Stateful};
++use std::time::Instant;
+ 
+ #[cfg(feature = "kugou")]
+ use crate::ui::components::icons::KUGOU;
+-#[cfg(feature = "kugou")]
+-use crate::ui::components::icons::RANKING;
+-#[cfg(feature = "kugou")]
+-use crate::ui::components::icons::icon;
+-use crate::ui::components::icons::{FOLDER, MOON, MUSIC, SETTINGS, SIDEBAR, SIDEBAR_INACTIVE, SUN};
++use crate::ui::components::icons::{
++    DISC, FOLDER, HEART, MICROPHONE, MUSIC, PLAYLIST, USERS, WORLD, icon,
++};
++#[cfg(target_os = "macos")]
++use crate::ui::components::icons::{SIDEBAR, SIDEBAR_INACTIVE};
+ use crate::ui::components::tooltip::build_tooltip;
+ #[cfg(feature = "kugou")]
+-use meliora_core::kugou::shared_client;
+-// ICON_SM 的唯二使用点在 account_pill（在线账号药丸）内。
+-#[cfg(feature = "kugou")]
+ use crate::ui::design::ICON_SM;
++use crate::ui::models::LIKED_SONGS_PLAYLIST_ID;
++use crate::ui::storage::DEFAULT_SIDEBAR_WIDTH;
++use crate::ui::util::{reduced_motion_enabled, two_column_enabled};
+ use crate::ui::{
+     components::{
+-        icons::{DISC, USERS},
+-        nav_button::nav_button,
+         resizable::{ResizeEdge, resizable},
+-        sidebar::{SidebarItem, sidebar, sidebar_item, sidebar_separator},
++        sidebar::sidebar,
+     },
+     library::{NavigationHistory, ViewSwitchMessage, sidebar::playlists::PlaylistList},
+     models::Models,
+     theme::Theme,
+ };
+ #[cfg(feature = "kugou")]
+-use gpui::{ClickEvent, Div, FontWeight, Stateful};
++use meliora_core::kugou::shared_client;
+ 
++pub(crate) mod listenfree_navigation;
+ mod playlists;
+ 
+-/// 侧边栏分组标题：仅展开时显示，折叠时隐藏以节省宽度。
+-fn section_label(label: impl Into<SharedString>, theme: &Theme) -> impl IntoElement {
++use listenfree_navigation::{
++    PRIMARY_NAV_ORDER, PrimaryNavKey, SIDEBAR_COLLAPSED_PILL_HEIGHT, SIDEBAR_COLLAPSED_PILL_WIDTH,
++    SIDEBAR_CONTENT_MARGIN, SIDEBAR_DISABLED_OPACITY, SIDEBAR_EXPANDED_WIDTH, SIDEBAR_ICON_SIZE,
++    SIDEBAR_ITEM_GAP, SIDEBAR_ITEM_HEIGHT, SIDEBAR_ITEM_RADIUS, SIDEBAR_MAX_WIDTH,
++    SIDEBAR_MIN_WIDTH, SIDEBAR_SECTION_HEIGHT, compute_sidebar_target_width,
++    compute_sidebar_visuals, compute_tween_duration_ms, interpolate_sidebar_width,
++    primary_nav_enabled, resolve_initial_sidebar_width,
++};
++
++/// Single definition point for `EXPAND_SIDEBAR`, shared by `header.rs` and macOS `sidebar.rs`.
++pub(crate) fn expand_sidebar_label() -> SharedString {
++    tr!("EXPAND_SIDEBAR", "Expand Sidebar").into()
++}
++
++/// Single definition point for `COLLAPSE_SIDEBAR`, shared by `header.rs` and macOS `sidebar.rs`.
++pub(crate) fn collapse_sidebar_label() -> SharedString {
++    tr!("COLLAPSE_SIDEBAR", "Collapse Sidebar").into()
++}
++
++/// Auxiliary section header matching ListenFree `AppShell.qml` (`SectionLabel`):
++/// text when expanded, centered `30×2px` capsule when collapsed.
++fn section_label(
++    label: impl Into<SharedString>,
++    show_collapsed_pill: bool,
++    label_opacity: f32,
++    theme: &Theme,
++) -> impl IntoElement {
++    let label = label.into();
+     div()
+-        .px(px(8.0))
+-        .pb(px(2.0))
+-        .pt(px(10.0))
++        .w_full()
++        .h(px(SIDEBAR_SECTION_HEIGHT))
+         .flex_shrink_0()
+-        .overflow_hidden()
+-        .text_xs()
+-        .text_color(theme.text_secondary)
+-        .child(label.into())
++        .flex()
++        .items_center()
++        .when(show_collapsed_pill, |this| {
++            this.justify_center().child(
++                div()
++                    .w(px(SIDEBAR_COLLAPSED_PILL_WIDTH))
++                    .h(px(SIDEBAR_COLLAPSED_PILL_HEIGHT))
++                    .rounded_full()
++                    .bg(theme.text_secondary)
++                    .opacity(0.65),
++            )
++        })
++        .when(!show_collapsed_pill, |this| {
++            this.px(px(11.0)).overflow_hidden().child(
++                div()
++                    .text_xs()
++                    .font_weight(FontWeight::SEMIBOLD)
++                    .text_color(theme.text_secondary)
++                    .opacity(0.82 * label_opacity)
++                    .truncate()
++                    .child(label),
++            )
++        })
+ }
+ 
+ /// SIDEBAR_LOGIN 的唯一定义点：酷狗账号药丸使用，避免 i18n 重复定义。
+@@ -64,11 +99,9 @@ fn login_label() -> SharedString {
+     tr!("SIDEBAR_LOGIN", "Log In").into()
+ }
+ 
+-/// 在线音源账号入口。展开时是「品牌图标 + 昵称/登录」药丸——恒用品牌图标而
+-/// 不是头像照片：导航语境里品牌可识别性优先，照片只会变成一张突兀的随机图；
+-/// 折叠时退化为 28px 图标圆钮，与折叠态其他条目的形态一致。
++/// 在线音源账号入口。展开时是「品牌图标 + 昵称/登录」药丸——折叠时退化为圆钮。
+ #[cfg(feature = "kugou")]
+-#[allow(clippy::too_many_arguments)] // 药丸的样式分项；调用方传入由主题派生的值
++#[allow(clippy::too_many_arguments)]
+ fn account_pill(
+     id: &'static str,
+     brand_icon: &'static str,
+@@ -79,7 +112,6 @@ fn account_pill(
+     theme: &Theme,
+     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+ ) -> Stateful<Div> {
+-    // 登录态用主文字色，未登录退到次要色，一眼可辨。
+     let tint = if logged_in {
+         theme.text
+     } else {
+@@ -88,7 +120,7 @@ fn account_pill(
+ 
+     let pill = div()
+         .id(id)
+-        .h(px(28.0))
++        .h(px(34.0))
+         .rounded_full()
+         .border_1()
+         // load-bearing color，同 sidebar_item：不设边框色 hover 就不生效
+@@ -104,13 +136,13 @@ fn account_pill(
+         .on_click(on_click);
+ 
+     if collapsed {
+-        pill.size(px(34.0))
++        pill.size(px(36.0))
+             .justify_center()
+             .child(icon(brand_icon).size(ICON_SM).text_color(tint))
+     } else {
+         pill.w_full()
+-            .px(px(9.0))
+-            .gap(px(6.0))
++            .px(px(11.0))
++            .gap(px(8.0))
+             .child(
+                 icon(brand_icon)
+                     .size(ICON_SM)
+@@ -134,15 +166,24 @@ fn account_pill(
+ struct WidthTween {
+     from: f32,
+     to: f32,
++    duration_ms: u64,
+     started_at: Instant,
+ }
+ 
+-const SIDEBAR_TWEEN_DURATION: Duration = Duration::from_millis(180);
++struct NavEntrySpec {
++    id: &'static str,
++    icon_path: &'static str,
++    label: SharedString,
++    tooltip: Option<SharedString>,
++    message: Option<ViewSwitchMessage>,
++    active: bool,
++    enabled: bool,
++}
+ 
+ pub struct Sidebar {
+     playlists: Entity<PlaylistList>,
+     nav_model: Entity<NavigationHistory>,
+-    settings: Entity<Settings>,
++    last_collapsed: bool,
+     width_tween: Option<WidthTween>,
+ }
+ 
+@@ -151,9 +192,6 @@ impl Sidebar {
+         cx.new(|cx| {
+             cx.observe(&nav_model, |_, _, cx| cx.notify()).detach();
+ 
+-            let settings = cx.global::<SettingsGlobal>().model.clone();
+-            cx.observe(&settings, |_, _, cx| cx.notify()).detach();
+-
+             let sidebar_width = cx.global::<Models>().sidebar_width.clone();
+             cx.observe(&sidebar_width, |_, _, cx| cx.notify()).detach();
+ 
+@@ -165,45 +203,322 @@ impl Sidebar {
+             cx.observe(&animated_sidebar_width, |_, _, cx| cx.notify())
+                 .detach();
+ 
+-            // 酷狗账号药丸以登录用户为键（kugou_pill 读 cached_user_profile）：
+-            // 登录/登出不写 Settings 实体，只递增 KugouAccountEpoch——按
+-            // 2026-10-31 契约第 5 条挂载视图必须 observe（同 kugou_ranks/
+-            // kugou_playlists）。代纪只在账号事件递增，变更即 notify。
++            let current_w = f32::from(*sidebar_width.read(cx));
++            let normalized_w =
++                resolve_initial_sidebar_width(current_w, f32::from(DEFAULT_SIDEBAR_WIDTH));
++            if (current_w - normalized_w).abs() > 0.01 {
++                sidebar_width.update(cx, |v, _| *v = px(normalized_w));
++            }
++            let initial_collapsed = *sidebar_collapsed.read(cx);
++            let initial_animated = compute_sidebar_target_width(initial_collapsed, normalized_w);
++            if (f32::from(*animated_sidebar_width.read(cx)) - initial_animated).abs() > 0.01 {
++                animated_sidebar_width.update(cx, |v, _| *v = px(initial_animated));
++            }
++
+             #[cfg(feature = "kugou")]
+             cx.observe_global::<crate::ui::library::KugouAccountEpoch>(
+                 |_: &mut Self, cx: &mut Context<Self>| cx.notify(),
+             )
+             .detach();
+ 
++            let playlists = PlaylistList::new(cx, nav_model.clone());
++            cx.observe(&playlists, |_, _, cx| cx.notify()).detach();
++
+             Self {
+-                playlists: PlaylistList::new(cx, nav_model.clone()),
++                playlists,
+                 nav_model,
+-                settings,
++                last_collapsed: initial_collapsed,
+                 width_tween: None,
+             }
+         })
+     }
+ 
+-    /// 一个主导航条目：展开时显示文字、折叠时退化短标签；点击切换到对应
+-    /// 视图，`active` 时高亮（如 Albums 同时覆盖唱片详情页）。
+     fn nav_entry(
++        window: &mut Window,
+         cx: &mut Context<Self>,
+-        collapsed: bool,
+-        id: &'static str,
+-        icon: &'static str,
+-        label: impl Into<SharedString>,
+-        message: ViewSwitchMessage,
+-        active: bool,
+-    ) -> SidebarItem {
+-        let label = label.into();
+-        sidebar_item(id)
+-            .icon(icon)
+-            .when(!collapsed, |this| this.child(label.clone()))
+-            .when(collapsed, |this| this.collapsed().collapsed_label(label))
+-            .on_click(cx.listener(move |this, _, _, cx| {
++        show_collapsed_pill: bool,
++        label_opacity: f32,
++        theme: &Theme,
++        spec: NavEntrySpec,
++    ) -> impl IntoElement {
++        let state_id = (spec.id, "collapsed-hover");
++        let label_for_tooltip = spec.tooltip.clone().unwrap_or_else(|| spec.label.clone());
++        let icon_color = if !spec.enabled {
++            theme.text_disabled
++        } else if spec.active {
++            theme.button_primary
++        } else {
++            theme.text
++        };
++        let text_color = if !spec.enabled {
++            theme.text_disabled
++        } else if spec.active {
++            theme.button_primary
++        } else {
++            theme.text
++        };
++
++        let mut item = div()
++            .id(spec.id)
++            .relative()
++            .flex()
++            .items_center()
++            .flex_shrink_0()
++            .h(px(SIDEBAR_ITEM_HEIGHT))
++            .rounded(px(SIDEBAR_ITEM_RADIUS))
++            .overflow_x_hidden()
++            .border_1()
++            .when(show_collapsed_pill, |this| {
++                this.w(px(SIDEBAR_ITEM_HEIGHT)).justify_center()
++            })
++            .when(!show_collapsed_pill, |this| {
++                this.w_full().px(px(11.0)).gap(px(10.0))
++            })
++            .when(spec.active && spec.enabled, |this| {
++                this.bg(theme.nav_button_active)
++                    .border_color(theme.nav_button_active_border)
++                    .shadow_sm()
++                    .when(!show_collapsed_pill, |el| {
++                        el.child(
++                            div()
++                                .absolute()
++                                .left(px(3.0))
++                                .top(px(10.0))
++                                .bottom(px(10.0))
++                                .w(px(3.0))
++                                .rounded_full()
++                                .bg(theme.button_primary),
++                        )
++                    })
++            })
++            .when(!spec.active && spec.enabled, |this| {
++                // load-bearing color，同 sidebar_item：不设边框色 hover 就不生效
++                this.bg(theme.background_primary)
++                    .border_color(theme.background_primary)
++                    .cursor_pointer()
++                    .hover(|el| {
++                        el.bg(theme.nav_button_hover)
++                            .border_color(theme.nav_button_hover_border)
++                    })
++                    .active(|el| {
++                        el.bg(theme.nav_button_active)
++                            .border_color(theme.nav_button_active_border)
++                    })
++            })
++            .when(!spec.enabled, |this| {
++                this.bg(theme.background_primary)
++                    .border_color(theme.background_primary)
++                    .opacity(SIDEBAR_DISABLED_OPACITY)
++                    .cursor_default()
++            })
++            .child(
++                icon(spec.icon_path)
++                    .size(px(SIDEBAR_ICON_SIZE))
++                    .flex_shrink_0()
++                    .text_color(icon_color),
++            )
++            .when(!show_collapsed_pill, |this| {
++                this.child(
++                    div()
++                        .flex_1()
++                        .min_w(px(0.0))
++                        .truncate()
++                        .text_size(px(14.0))
++                        .line_height(px(20.0))
++                        .font_weight(if spec.active {
++                            FontWeight::SEMIBOLD
++                        } else {
++                            FontWeight::NORMAL
++                        })
++                        .text_color(text_color)
++                        .opacity(label_opacity)
++                        .child(spec.label.clone()),
++                )
++            });
++
++        if let (true, Some(message)) = (spec.enabled, spec.message) {
++            item = item.on_click(cx.listener(move |this, _, _, cx| {
+                 this.nav_model.update(cx, |_, cx| cx.emit(message));
+-            }))
+-            .when(active, |this| this.active())
++            }));
++        }
++
++        if show_collapsed_pill {
++            let hover_state = window.use_keyed_state(state_id, cx, |_, _| false);
++            let is_hovered = *hover_state.read(cx);
++            let tooltip_text = label_for_tooltip;
++            div()
++                .relative()
++                .w_full()
++                .flex()
++                .justify_center()
++                .id((spec.id, "hover-wrap"))
++                .on_hover(move |hover, _, cx| {
++                    if *hover_state.read(cx) != *hover {
++                        hover_state.write(cx, *hover);
++                    }
++                })
++                .child(item)
++                .when(is_hovered, |this| {
++                    this.child(deferred(
++                        div()
++                            .absolute()
++                            .left_full()
++                            .top(px(4.0))
++                            .ml(px(8.0))
++                            .bg(theme.elevated_background)
++                            .border_1()
++                            .border_color(theme.elevated_border_color)
++                            .rounded(px(theme.radius_md))
++                            .shadow_md()
++                            .px(px(12.0))
++                            .py(px(6.0))
++                            .text_sm()
++                            .font_weight(FontWeight::MEDIUM)
++                            .text_color(theme.text)
++                            .whitespace_nowrap()
++                            .child(tooltip_text),
++                    ))
++                })
++                .into_any_element()
++        } else {
++            if let Some(tooltip_text) = spec.tooltip {
++                item = item.tooltip(build_tooltip(tooltip_text));
++            }
++            item.into_any_element()
++        }
++    }
++
++    fn build_primary_spec(
++        key: PrimaryNavKey,
++        sidebar_view: ViewSwitchMessage,
++        liked_playlist_id: i64,
++    ) -> NavEntrySpec {
++        let enabled = primary_nav_enabled(key, cfg!(feature = "kugou"));
++        match key {
++            PrimaryNavKey::Discover => {
++                let label: SharedString = tr!("NAV_DISCOVER", "Discover").into();
++                #[cfg(feature = "kugou")]
++                {
++                    NavEntrySpec {
++                        id: "nav-discover",
++                        icon_path: WORLD,
++                        label,
++                        tooltip: Some(tr!("KUGOU_RANKS", "Rankings").into()),
++                        message: Some(ViewSwitchMessage::KugouRanks),
++                        active: matches!(sidebar_view, ViewSwitchMessage::KugouRanks),
++                        enabled,
++                    }
++                }
++                #[cfg(not(feature = "kugou"))]
++                {
++                    NavEntrySpec {
++                        id: "nav-discover",
++                        icon_path: WORLD,
++                        label,
++                        tooltip: Some(
++                            tr!(
++                                "NAV_UNAVAILABLE_DISCOVER",
++                                "Discover is not yet connected (requires online source #16)"
++                            )
++                            .into(),
++                        ),
++                        message: None,
++                        active: false,
++                        enabled,
++                    }
++                }
++            }
++            PrimaryNavKey::Playlists => {
++                let label: SharedString = tr!("NAV_PLAYLISTS", "Playlists").into();
++                #[cfg(feature = "kugou")]
++                {
++                    NavEntrySpec {
++                        id: "nav-playlists",
++                        icon_path: PLAYLIST,
++                        label,
++                        tooltip: Some(tr!("KUGOU_PLAYLISTS", "KuGou Playlists").into()),
++                        message: Some(ViewSwitchMessage::KugouPlaylists),
++                        active: matches!(sidebar_view, ViewSwitchMessage::KugouPlaylists),
++                        enabled,
++                    }
++                }
++                #[cfg(not(feature = "kugou"))]
++                {
++                    NavEntrySpec {
++                        id: "nav-playlists",
++                        icon_path: PLAYLIST,
++                        label,
++                        tooltip: Some(
++                            tr!(
++                                "NAV_UNAVAILABLE_PLAYLISTS",
++                                "Online playlists are not yet connected (#16); local playlists are listed below"
++                            )
++                            .into(),
++                        ),
++                        message: None,
++                        active: false,
++                        enabled,
++                    }
++                }
++            }
++            PrimaryNavKey::Radio => NavEntrySpec {
++                id: "nav-radio",
++                icon_path: MICROPHONE,
++                label: tr!("NAV_RADIO", "Radio").into(),
++                tooltip: Some(
++                    tr!(
++                        "NAV_UNAVAILABLE_RADIO",
++                        "Radio is not yet connected (requires online source #16)"
++                    )
++                    .into(),
++                ),
++                message: None,
++                active: false,
++                enabled,
++            },
++            PrimaryNavKey::Songs => NavEntrySpec {
++                id: "nav-tracks",
++                icon_path: MUSIC,
++                label: tr!("TRACKS", "Tracks").into(),
++                tooltip: None,
++                message: Some(ViewSwitchMessage::Tracks),
++                active: matches!(sidebar_view, ViewSwitchMessage::Tracks),
++                enabled,
++            },
++            PrimaryNavKey::Albums => NavEntrySpec {
++                id: "nav-albums",
++                icon_path: DISC,
++                label: tr!("ALBUMS", "Albums").into(),
++                tooltip: None,
++                message: Some(ViewSwitchMessage::Albums),
++                active: matches!(
++                    sidebar_view,
++                    ViewSwitchMessage::Albums | ViewSwitchMessage::Release(_, _)
++                ),
++                enabled,
++            },
++            PrimaryNavKey::Artists => NavEntrySpec {
++                id: "nav-artists",
++                icon_path: USERS,
++                label: tr!("ARTISTS", "Artists").into(),
++                tooltip: None,
++                message: Some(ViewSwitchMessage::Artists),
++                active: matches!(
++                    sidebar_view,
++                    ViewSwitchMessage::Artists | ViewSwitchMessage::Artist(_)
++                ),
++                enabled,
++            },
++            PrimaryNavKey::MyFavorites => NavEntrySpec {
++                id: "nav-favorites",
++                icon_path: HEART,
++                label: tr!("NAV_MY_FAVORITES", "My Favorites").into(),
++                tooltip: None,
++                message: Some(ViewSwitchMessage::Playlist(liked_playlist_id)),
++                active: sidebar_view == ViewSwitchMessage::Playlist(liked_playlist_id),
++                enabled,
++            },
++        }
+     }
+ }
+ 
+@@ -214,8 +529,6 @@ impl Render for Sidebar {
+         let current_view = self.nav_model.read(cx).current();
+         let two_column = two_column_enabled(cx);
+ 
+-        // 两栏模式下侧栏应反映*左*栏而不是右栏（详情栏）。按 Library 的同样方式来
+-        // 推导有效视图。
+         let sidebar_view = if two_column && current_view.is_detail_page() {
+             self.nav_model
+                 .read(cx)
+@@ -224,249 +537,198 @@ impl Render for Sidebar {
+         } else {
+             current_view
+         };
++
++        let liked_playlist_id = self
++            .playlists
++            .read(cx)
++            .liked_playlist_id()
++            .unwrap_or(LIKED_SONGS_PLAYLIST_ID);
++
+         let sidebar_width = cx.global::<Models>().sidebar_width.clone();
+         let sidebar_collapsed_entity = cx.global::<Models>().sidebar_collapsed.clone();
+         let animated_sidebar_width = cx.global::<Models>().animated_sidebar_width.clone();
+         let collapsed = *sidebar_collapsed_entity.read(cx);
+-
+-        // 驱动开/合补间，并让渲染宽度与权威来源保持一致。
+-        let target_width = if collapsed {
+-            f32::from(COLLAPSED_SIDEBAR_WIDTH)
+-        } else {
+-            f32::from(*sidebar_width.read(cx))
+-        };
+-        if let Some(tween) = &mut self.width_tween {
+-            let progress = (tween.started_at.elapsed().as_secs_f32()
+-                / SIDEBAR_TWEEN_DURATION.as_secs_f32())
+-            .clamp(0.0, 1.0);
+-            let width = tween.from + (tween.to - tween.from) * ease_out_cubic(progress);
+-            animated_sidebar_width.update(cx, |v, cx| {
+-                *v = px(width);
+-                cx.notify();
+-            });
+-            if progress >= 1.0 {
++        let target_width =
++            compute_sidebar_target_width(collapsed, f32::from(*sidebar_width.read(cx)));
++
++        if self.last_collapsed != collapsed {
++            self.last_collapsed = collapsed;
++            let from = f32::from(*animated_sidebar_width.read(cx));
++            let duration_ms =
++                compute_tween_duration_ms(from, target_width, reduced_motion_enabled(cx));
++            if duration_ms == 0 {
+                 self.width_tween = None;
+-                animated_sidebar_width.update(cx, |v, cx| {
+-                    *v = px(target_width);
+-                    cx.notify();
++            } else {
++                self.width_tween = Some(WidthTween {
++                    from,
++                    to: target_width,
++                    duration_ms,
++                    started_at: Instant::now(),
+                 });
++            }
++        }
++
++        if let Some(tween) = &self.width_tween {
++            let elapsed_ms = tween.started_at.elapsed().as_secs_f32() * 1000.0;
++            let (next_width, done) = interpolate_sidebar_width(
++                tween.from,
++                tween.to,
++                elapsed_ms,
++                tween.duration_ms as f32,
++            );
++            if done {
++                self.width_tween = None;
++                let cur = f32::from(*animated_sidebar_width.read(cx));
++                if (cur - target_width).abs() > 0.01 {
++                    animated_sidebar_width.update(cx, |v, cx| {
++                        *v = px(target_width);
++                        cx.notify();
++                    });
++                }
+             } else {
++                let cur = f32::from(*animated_sidebar_width.read(cx));
++                if (cur - next_width).abs() > 0.01 {
++                    animated_sidebar_width.update(cx, |v, cx| {
++                        *v = px(next_width);
++                        cx.notify();
++                    });
++                }
+                 window.request_animation_frame();
+             }
+         } else {
+-            animated_sidebar_width.update(cx, |v, cx| {
+-                if f32::from(*v) != target_width {
++            let cur = f32::from(*animated_sidebar_width.read(cx));
++            if (cur - target_width).abs() > 0.01 {
++                animated_sidebar_width.update(cx, |v, cx| {
+                     *v = px(target_width);
+                     cx.notify();
+-                }
+-            });
++                });
++            }
+         }
++
+         let animated_width = *animated_sidebar_width.read(cx);
++        let visuals = compute_sidebar_visuals(f32::from(animated_width), collapsed);
+ 
+-        let sidebar_content = sidebar()
++        let mut sidebar_content = sidebar()
+             .width(animated_width)
+             .id("main-sidebar")
+             .h_full()
+             .max_h_full()
++            .bg(theme.background_primary)
+             .pt(px(8.0))
+-            .pb(px(4.0))
+-            .when(!collapsed, |this| {
+-                this.pl(px(7.0)).pr(px(8.0)).overflow_hidden()
+-            })
+-            .when(collapsed, |this| this.px(px(8.0)).items_center())
++            .pb(px(8.0))
++            .px(px(SIDEBAR_CONTENT_MARGIN))
++            .overflow_x_hidden()
++            .when(visuals.show_collapsed_pill, |this| this.items_center());
++
++        let mut nav_group = div()
++            .w_full()
+             .flex()
+             .flex_col()
+-            // 分组一：音乐库
+-            .when(!collapsed, |this| {
+-                this.child(section_label(
+-                    tr!("SIDEBAR_LIBRARY", "Music Library"),
+-                    &theme,
+-                ))
+-            })
+-            .child(Self::nav_entry(
+-                cx,
+-                collapsed,
+-                "albums",
+-                DISC,
+-                tr!("ALBUMS", "Albums"),
+-                ViewSwitchMessage::Albums,
+-                matches!(
+-                    sidebar_view,
+-                    ViewSwitchMessage::Albums | ViewSwitchMessage::Release(_, _)
+-                ),
+-            ))
+-            .child(Self::nav_entry(
+-                cx,
+-                collapsed,
+-                "artists",
+-                USERS,
+-                tr!("ARTISTS", "Artists"),
+-                ViewSwitchMessage::Artists,
+-                matches!(
+-                    sidebar_view,
+-                    ViewSwitchMessage::Artists | ViewSwitchMessage::Artist(_)
+-                ),
+-            ))
+-            .child(Self::nav_entry(
+-                cx,
+-                collapsed,
+-                "tracks",
+-                MUSIC,
+-                tr!("TRACKS", "Tracks"),
+-                ViewSwitchMessage::Tracks,
+-                matches!(sidebar_view, ViewSwitchMessage::Tracks),
+-            ))
+-            .child(Self::nav_entry(
+-                cx,
+-                collapsed,
+-                "files",
+-                FOLDER,
+-                tr!("FILES", "Files"),
+-                ViewSwitchMessage::Files,
+-                matches!(sidebar_view, ViewSwitchMessage::Files),
+-            ))
+-            // 分组二：播放列表
+-            .child(sidebar_separator())
+-            .when(!collapsed, |this| {
+-                this.child(section_label(tr!("SIDEBAR_PLAYLISTS", "Playlists"), &theme))
+-            })
+-            .child(self.playlists.clone());
+-
+-        // 分组三：酷狗音乐（顺序在播放列表之后）
+-        #[cfg(feature = "kugou")]
+-        let sidebar_content = sidebar_content
+-            .child(sidebar_separator())
+-            .when(!collapsed, |this| {
+-                this.child(section_label(tr!("KUGOU_SECTION"), &theme))
+-            })
+-            .child(
++            .flex_shrink_0()
++            .gap(px(SIDEBAR_ITEM_GAP))
++            .when(visuals.show_collapsed_pill, |this| this.items_center());
++
++        // On macOS the system traffic lights occupy the top bar left edge, so
++        // keep the brand collapse toggle at the top of the sidebar itself.
++        #[cfg(target_os = "macos")]
++        {
++            let toggle_tip = if collapsed {
++                expand_sidebar_label()
++            } else {
++                collapse_sidebar_label()
++            };
++            let sidebar_collapsed_for_click = sidebar_collapsed_entity.clone();
++            nav_group = nav_group.child(
+                 div()
++                    .id("sidebar-toggle")
+                     .flex()
+-                    .flex_col()
+-                    .child(Self::nav_entry(
+-                        cx,
+-                        collapsed,
+-                        "kugou-playlists",
+-                        KUGOU,
+-                        tr!("KUGOU_PLAYLISTS", "KuGou Playlists"),
+-                        ViewSwitchMessage::KugouPlaylists,
+-                        matches!(sidebar_view, ViewSwitchMessage::KugouPlaylists),
+-                    ))
+-                    .child(Self::nav_entry(
+-                        cx,
+-                        collapsed,
+-                        "kugou-ranks",
+-                        RANKING,
+-                        tr!("KUGOU_RANKS", "Rankings"),
+-                        ViewSwitchMessage::KugouRanks,
+-                        matches!(sidebar_view, ViewSwitchMessage::KugouRanks),
+-                    )),
++                    .items_center()
++                    .flex_shrink_0()
++                    .h(px(SIDEBAR_ITEM_HEIGHT))
++                    .rounded(px(SIDEBAR_ITEM_RADIUS))
++                    .cursor_pointer()
++                    .when(visuals.show_collapsed_pill, |this| {
++                        this.w(px(SIDEBAR_ITEM_HEIGHT)).justify_center()
++                    })
++                    .when(!visuals.show_collapsed_pill, |this| {
++                        this.w_full().px(px(11.0)).gap(px(10.0))
++                    })
++                    .hover(|el| el.bg(theme.nav_button_hover))
++                    .active(|el| el.bg(theme.nav_button_active))
++                    .tooltip(build_tooltip(toggle_tip))
++                    .on_click(move |_, _, cx| {
++                        sidebar_collapsed_for_click.update(cx, |v, cx| {
++                            *v = !*v;
++                            cx.notify();
++                        });
++                    })
++                    .child(
++                        icon(if collapsed { SIDEBAR } else { SIDEBAR_INACTIVE })
++                            .size(px(SIDEBAR_ICON_SIZE))
++                            .flex_shrink_0()
++                            .text_color(theme.text),
++                    )
++                    .when(!visuals.show_collapsed_pill, |this| {
++                        this.child(
++                            div()
++                                .text_size(px(16.0))
++                                .font_weight(FontWeight::SEMIBOLD)
++                                .text_color(theme.text)
++                                .opacity(visuals.label_opacity)
++                                .whitespace_nowrap()
++                                .child("ListenFree"),
++                        )
++                    }),
+             );
++        }
+ 
+-        // 底部固定：酷狗账号卡片 + 设置 / 主题 / 折叠
+-        let settings_button = nav_button("open-settings", SETTINGS)
+-            .tooltip(build_tooltip(tr!("SETTINGS")))
+-            .w(px(36.0))
+-            .h(px(34.0))
+-            .on_click(|_, _, cx| {
+-                crate::ui::settings::open_settings_window(cx);
+-            });
+-        let theme_button = {
+-            let settings = self.settings.clone();
+-            let is_light =
+-                self.settings.read(cx).interface.theme.as_deref() == Some(LIGHT_THEME_ID);
+-            nav_button("toggle-theme", if is_light { MOON } else { SUN })
+-                .tooltip(build_tooltip(tr!("INTERFACE_THEME")))
+-                .w(px(36.0))
+-                .h(px(34.0))
+-                .on_click(move |_, _, cx| {
+-                    settings.update(cx, |s, cx| {
+-                        s.interface.theme = if s.interface.theme.as_deref() == Some(LIGHT_THEME_ID)
+-                        {
+-                            None
+-                        } else {
+-                            Some(LIGHT_THEME_ID.to_string())
+-                        };
+-                        save_settings(cx, s);
+-                        cx.notify();
+-                    });
+-                })
+-        };
+-        let collapse_button = {
+-            nav_button(
+-                "sidebar-toggle",
+-                if collapsed { SIDEBAR } else { SIDEBAR_INACTIVE },
+-            )
+-            .tooltip(build_tooltip(if collapsed {
+-                tr!("EXPAND_SIDEBAR", "Expand Sidebar")
+-            } else {
+-                tr!("COLLAPSE_SIDEBAR", "Collapse Sidebar")
+-            }))
+-            .w(px(36.0))
+-            .h(px(34.0))
+-            .on_click({
+-                let sidebar_width = sidebar_width.clone();
+-                let animated_sidebar_width = animated_sidebar_width.clone();
+-                cx.listener(move |this, _, _window, cx| {
+-                    let target_collapsed = !*sidebar_collapsed_entity.read(cx);
+-                    sidebar_collapsed_entity.update(cx, |v, cx| {
+-                        *v = target_collapsed;
+-                        cx.notify();
+-                    });
+-                    let from = f32::from(*animated_sidebar_width.read(cx));
+-                    let to = if target_collapsed {
+-                        f32::from(COLLAPSED_SIDEBAR_WIDTH)
+-                    } else {
+-                        f32::from(*sidebar_width.read(cx))
+-                    };
+-                    this.width_tween = Some(WidthTween {
+-                        from,
+-                        to,
+-                        started_at: Instant::now(),
+-                    });
+-                })
+-            })
+-        };
+-
+-        // 展开时设置/主题靠左，折叠键（侧边栏自身操作）靠右；折叠时竖排居中
+-        let utility_row = if collapsed {
+-            div()
+-                .w_full()
+-                .flex()
+-                .flex_col()
+-                .items_center()
+-                .gap(px(4.0))
+-                .child(settings_button)
+-                .child(theme_button)
+-                .child(collapse_button)
+-        } else {
+-            div()
+-                .w_full()
+-                .flex()
+-                .items_center()
+-                .px(px(5.0))
+-                .gap(px(2.0))
+-                .child(settings_button)
+-                .child(theme_button)
+-                .child(div().flex_1())
+-                .child(collapse_button)
+-        };
++        // ListenFree primary navigation order: 发现 / 歌单 / 电台 / 歌曲 / 专辑 / 艺术家 / 我的收藏.
++        for key in PRIMARY_NAV_ORDER {
++            let spec = Self::build_primary_spec(key, sidebar_view, liked_playlist_id);
++            nav_group = nav_group.child(Self::nav_entry(
++                window,
++                cx,
++                visuals.show_collapsed_pill,
++                visuals.label_opacity,
++                &theme,
++                spec,
++            ));
++        }
+ 
+-        let bottom = div()
+-            .mt_auto()
+-            .w_full()
+-            .flex()
+-            .flex_col()
+-            .pt(px(6.0))
+-            .child(sidebar_separator())
+-            .child(div().h(px(4.0)));
++        // Auxiliary section: Files + real SQLite playlists / New Playlist.
++        nav_group = nav_group
++            .child(div().h(px(2.0)).flex_shrink_0())
++            .child(section_label(
++                tr!("SIDEBAR_LIST_SECTION", "List"),
++                visuals.show_collapsed_pill,
++                visuals.label_opacity,
++                &theme,
++            ))
++            .child(Self::nav_entry(
++                window,
++                cx,
++                visuals.show_collapsed_pill,
++                visuals.label_opacity,
++                &theme,
++                NavEntrySpec {
++                    id: "files",
++                    icon_path: FOLDER,
++                    label: tr!("FILES", "Files").into(),
++                    tooltip: None,
++                    message: Some(ViewSwitchMessage::Files),
++                    active: matches!(sidebar_view, ViewSwitchMessage::Files),
++                    enabled: true,
++                },
++            ));
++
++        sidebar_content = sidebar_content
++            .child(nav_group)
++            .child(self.playlists.clone());
+ 
+-        // 酷狗账号药丸：点击深链到设置页酷狗分区（账户卡含登录/救赎等操作）
++        // Preserve KuGou account entry when built with `--features kugou`.
+         #[cfg(feature = "kugou")]
+-        let kugou_pill = {
++        {
+             let profile = shared_client().cached_user_profile();
+-            // 登录态 = 非空昵称：filter+map 直取 Option<SharedString>，不走
+-            // then+flatten 的 Option<Option<T>> 绕行。
+             let nickname = profile
+                 .as_ref()
+                 .filter(|p| !p.nickname.is_empty())
+@@ -475,65 +737,50 @@ impl Render for Sidebar {
+             let label: SharedString = nickname.clone().unwrap_or_else(login_label);
+             let tooltip_text = nickname.unwrap_or_else(|| tr!("KUGOU_LOGIN").into());
+ 
+-            account_pill(
++            let kugou_pill = account_pill(
+                 "kugou-account",
+                 KUGOU,
+                 label,
+                 tooltip_text,
+                 logged_in,
+-                collapsed,
++                visuals.show_collapsed_pill,
+                 &theme,
+                 cx.listener(|_, _, _, cx| {
+-                    // 统一深链到设置页的酷狗分区（登录/救赎等账户操作都在那里）
+                     crate::ui::settings::open_settings_window_with_section(
+                         cx,
+                         crate::ui::settings::SettingsSectionKind::Kugou,
+                     );
+                 }),
+-            )
+-        };
++            );
+ 
+-        // 账号行：展开时药丸平分一行（内缩与导航条目对齐）；折叠时竖排圆钮
+-        #[cfg(feature = "kugou")]
+-        let bottom = {
+-            let account_row = if collapsed {
++            let account_row = if visuals.show_collapsed_pill {
+                 div()
+                     .w_full()
+                     .flex()
+-                    .flex_col()
+-                    .items_center()
+-                    .gap(px(4.0))
++                    .justify_center()
++                    .pt(px(4.0))
+                     .child(kugou_pill)
+             } else {
+-                div()
+-                    .w_full()
+-                    .flex()
+-                    .gap(px(6.0))
+-                    .px(px(9.0))
+-                    .child(kugou_pill)
++                div().w_full().flex().pt(px(4.0)).child(kugou_pill)
+             };
+-            bottom.child(account_row).child(div().h(px(4.0)))
+-        };
+-
+-        let bottom = bottom.child(utility_row);
+-
+-        let sidebar_content = sidebar_content.child(bottom);
++            sidebar_content = sidebar_content.child(account_row);
++        }
+ 
+         if collapsed || self.width_tween.is_some() {
+-            // 开/合补间进行中（或已折叠）时，按动画宽度渲染。
+             div()
+                 .w(animated_width)
+                 .h_full()
+                 .flex_shrink_0()
++                .bg(theme.background_primary)
+                 .border_r_1()
+                 .border_color(theme.border_color)
+                 .child(sidebar_content)
+                 .into_any_element()
+         } else {
+             resizable("main-sidebar-resizable", sidebar_width, ResizeEdge::Right)
+-                .min_size(px(175.0))
+-                .max_size(px(350.0))
+-                .default_size(DEFAULT_SIDEBAR_WIDTH)
++                .min_size(px(SIDEBAR_MIN_WIDTH))
++                .max_size(px(SIDEBAR_MAX_WIDTH))
++                .default_size(px(SIDEBAR_EXPANDED_WIDTH))
+                 .h_full()
+                 .child(sidebar_content)
+                 .into_any_element()
+diff --git a/src/ui/library/sidebar/listenfree_navigation.rs b/src/ui/library/sidebar/listenfree_navigation.rs
+new file mode 100644
+index 0000000..5a9575a
+--- /dev/null
++++ b/src/ui/library/sidebar/listenfree_navigation.rs
+@@ -0,0 +1,406 @@
++//! Pure layout, navigation-order, animation, and header-spacing helpers for
++//! the ListenFree-style main shell sidebar and header.
++//!
++//! Kept free of `gpui`, `meliora_*`, and `cntp_i18n` imports so it can be
++//! unit-tested directly with `rustc --edition=2024 --test -D warnings`.
++
++/// Expanded sidebar width from ListenFree `AppShell.qml` (`sidebarWidth: 216`).
++pub(crate) const SIDEBAR_EXPANDED_WIDTH: f32 = 216.0;
++/// Collapsed sidebar width from ListenFree `AppShell.qml` (`sidebarWidth: 76`).
++pub(crate) const SIDEBAR_COLLAPSED_WIDTH: f32 = 76.0;
++/// Resizable minimum width preserved from upstream Meliora (`min_size(175.0)`).
++pub(crate) const SIDEBAR_MIN_WIDTH: f32 = 175.0;
++/// Resizable maximum width preserved from upstream Meliora (`max_size(350.0)`).
++pub(crate) const SIDEBAR_MAX_WIDTH: f32 = 350.0;
++/// Outer horizontal margin inside the sidebar (`AppShell.qml`: `x: 12`, `width - 24`).
++pub(crate) const SIDEBAR_CONTENT_MARGIN: f32 = 12.0;
++/// Navigation button height (`AppShell.qml`: `height: 42`).
++pub(crate) const SIDEBAR_ITEM_HEIGHT: f32 = 42.0;
++/// Navigation button corner radius (`AppShell.qml`: `radius: 12`).
++pub(crate) const SIDEBAR_ITEM_RADIUS: f32 = 12.0;
++/// Vertical gap between navigation items (`AppShell.qml`: `spacing: 6`).
++pub(crate) const SIDEBAR_ITEM_GAP: f32 = 6.0;
++/// Primary navigation icon size (`AppShell.qml`: `IconGlyph { width: 20; height: 20 }`).
++pub(crate) const SIDEBAR_ICON_SIZE: f32 = 20.0;
++/// Section label row height (`AppShell.qml`: `SectionLabel { height: 18 }`).
++pub(crate) const SIDEBAR_SECTION_HEIGHT: f32 = 18.0;
++/// Horizontal pill divider dimensions shown when the sidebar is collapsed.
++pub(crate) const SIDEBAR_COLLAPSED_PILL_WIDTH: f32 = 30.0;
++pub(crate) const SIDEBAR_COLLAPSED_PILL_HEIGHT: f32 = 2.0;
++/// Sidebar collapse/expand tween duration (`AppShell.qml`: `220ms`).
++pub(crate) const SIDEBAR_TWEEN_DURATION_MS: f32 = 220.0;
++/// Interpolated widths where expanded text labels fade in/out cleanly.
++const SIDEBAR_LABEL_FADE_START: f32 = 128.0;
++const SIDEBAR_LABEL_FADE_END: f32 = 184.0;
++/// Disabled navigation item opacity matching ListenFree / queue conventions.
++pub(crate) const SIDEBAR_DISABLED_OPACITY: f32 = 0.48;
++
++/// Top bar height from ListenFree `AppTheme.qml` (`toolbarHeight: 58`).
++pub(crate) const TOOLBAR_HEIGHT: f32 = 58.0;
++/// Top bar control height from ListenFree `AppTheme.qml` (`toolbarControlHeight: 32`).
++pub(crate) const TOOLBAR_CONTROL_HEIGHT: f32 = 32.0;
++/// Top bar horizontal padding inside the area right of the sidebar extension.
++pub(crate) const HEADER_PADDING_X: f32 = 16.0;
++/// Spacing between controls in the top bar right cluster (`AppShell.qml`: `spacing: 10`).
++pub(crate) const HEADER_RIGHT_GAP: f32 = 10.0;
++/// Spacing between traffic-light window controls (`WindowTrafficButton.qml` + `AppShell.qml`).
++pub(crate) const TRAFFIC_HIT_WIDTH: f32 = 22.0;
++#[cfg_attr(any(target_os = "macos"), allow(dead_code))]
++pub(crate) const TRAFFIC_DOT_SIZE: f32 = 18.0;
++pub(crate) const TRAFFIC_BUTTON_GAP: f32 = 10.0;
++/// macOS left traffic-light spacer preserved from upstream `window_header.rs`.
++#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
++pub(crate) const MACOS_TRAFFIC_LIGHT_SPACER: f32 = 72.0;
++
++/// Primary navigation order matching ListenFree `AppShell.qml` lines 892–898.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum PrimaryNavKey {
++    Discover,
++    Playlists,
++    Radio,
++    Songs,
++    Albums,
++    Artists,
++    MyFavorites,
++}
++
++/// Fixed top-level navigation order required by ListenFree product spec.
++pub(crate) const PRIMARY_NAV_ORDER: [PrimaryNavKey; 7] = [
++    PrimaryNavKey::Discover,
++    PrimaryNavKey::Playlists,
++    PrimaryNavKey::Radio,
++    PrimaryNavKey::Songs,
++    PrimaryNavKey::Albums,
++    PrimaryNavKey::Artists,
++    PrimaryNavKey::MyFavorites,
++];
++
++/// Returns whether a primary navigation item has a real wired route in the
++/// current feature configuration. Unwired online-only entries stay visible and
++/// honestly disabled instead of presenting placeholder content.
++pub(crate) const fn primary_nav_enabled(key: PrimaryNavKey, has_kugou_feature: bool) -> bool {
++    match key {
++        PrimaryNavKey::Discover | PrimaryNavKey::Playlists => has_kugou_feature,
++        PrimaryNavKey::Radio => false,
++        PrimaryNavKey::Songs
++        | PrimaryNavKey::Albums
++        | PrimaryNavKey::Artists
++        | PrimaryNavKey::MyFavorites => true,
++    }
++}
++
++/// Normalizes a stored sidebar width against the untouched upstream default
++/// (`225px`) so fresh sessions open at ListenFree's `216px` without clobbering
++/// a width the user explicitly dragged to.
++pub(crate) fn resolve_initial_sidebar_width(stored_width: f32, upstream_default: f32) -> f32 {
++    if !stored_width.is_finite() || (stored_width - upstream_default).abs() < 0.01 {
++        SIDEBAR_EXPANDED_WIDTH
++    } else {
++        stored_width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
++    }
++}
++
++/// Returns the authoritative target width for the current collapsed state.
++pub(crate) fn compute_sidebar_target_width(collapsed: bool, expanded_width: f32) -> f32 {
++    if collapsed {
++        SIDEBAR_COLLAPSED_WIDTH
++    } else if expanded_width.is_finite() {
++        expanded_width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
++    } else {
++        SIDEBAR_EXPANDED_WIDTH
++    }
++}
++
++/// Cubic ease-in-out curve matching `AppShell.qml` (`Easing.InOutCubic`).
++pub(crate) fn ease_in_out_cubic(progress: f32) -> f32 {
++    let t = if progress.is_finite() {
++        progress.clamp(0.0, 1.0)
++    } else {
++        1.0
++    };
++    if t < 0.5 {
++        4.0 * t * t * t
++    } else {
++        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
++    }
++}
++
++/// Computes remaining tween duration in milliseconds, scaling proportionally
++/// for mid-animation reversals and returning `0` when reduced motion is active
++/// or the delta is already negligible.
++pub(crate) fn compute_tween_duration_ms(from: f32, to: f32, reduced_motion: bool) -> u64 {
++    if reduced_motion || !from.is_finite() || !to.is_finite() {
++        return 0;
++    }
++    let delta = (to - from).abs();
++    if delta <= 0.1 {
++        return 0;
++    }
++    let full_span = (SIDEBAR_EXPANDED_WIDTH - SIDEBAR_COLLAPSED_WIDTH).max(1.0);
++    let fraction = (delta / full_span).clamp(0.0, 1.0);
++    (SIDEBAR_TWEEN_DURATION_MS * fraction).round() as u64
++}
++
++/// Advances a sidebar width tween and reports `(next_width, finished)`.
++pub(crate) fn interpolate_sidebar_width(
++    from: f32,
++    to: f32,
++    elapsed_ms: f32,
++    duration_ms: f32,
++) -> (f32, bool) {
++    if !from.is_finite()
++        || !to.is_finite()
++        || !elapsed_ms.is_finite()
++        || !duration_ms.is_finite()
++        || duration_ms <= 0.0
++        || elapsed_ms >= duration_ms
++    {
++        return (to, true);
++    }
++    let progress = (elapsed_ms.max(0.0) / duration_ms).clamp(0.0, 1.0);
++    let eased = ease_in_out_cubic(progress);
++    let next = from + (to - from) * eased;
++    if progress >= 1.0 || (next - to).abs() <= 0.05 {
++        (to, true)
++    } else {
++        (next, false)
++    }
++}
++
++/// Derived visual metrics for the sidebar at a given interpolated width.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) struct SidebarVisuals {
++    pub(crate) show_labels: bool,
++    pub(crate) label_opacity: f32,
++    pub(crate) show_collapsed_pill: bool,
++    pub(crate) item_width: f32,
++}
++
++pub(crate) fn compute_sidebar_visuals(current_width: f32, collapsed: bool) -> SidebarVisuals {
++    let width = if current_width.is_finite() {
++        current_width.max(SIDEBAR_COLLAPSED_WIDTH)
++    } else if collapsed {
++        SIDEBAR_COLLAPSED_WIDTH
++    } else {
++        SIDEBAR_EXPANDED_WIDTH
++    };
++    let inner_width = (width - 2.0 * SIDEBAR_CONTENT_MARGIN).max(SIDEBAR_ITEM_HEIGHT);
++    let raw_opacity = ((width - SIDEBAR_LABEL_FADE_START)
++        / (SIDEBAR_LABEL_FADE_END - SIDEBAR_LABEL_FADE_START))
++        .clamp(0.0, 1.0);
++    let label_opacity = if collapsed && width <= SIDEBAR_LABEL_FADE_START {
++        0.0
++    } else {
++        raw_opacity
++    };
++    let show_labels = label_opacity > 0.01;
++    let show_collapsed_pill = !show_labels;
++    let item_width = if collapsed && width <= SIDEBAR_COLLAPSED_WIDTH + 1.0 {
++        SIDEBAR_ITEM_HEIGHT
++    } else if show_collapsed_pill {
++        SIDEBAR_ITEM_HEIGHT
++    } else {
++        inner_width
++    };
++    SidebarVisuals {
++        show_labels,
++        label_opacity,
++        show_collapsed_pill,
++        item_width,
++    }
++}
++
++/// Responsive layout metrics for the top bar search capsule so controls never
++/// overlap at the `800px` minimum window width or on `2560px` ultrawide displays.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) struct HeaderSearchMetrics {
++    pub(crate) search_width: f32,
++    pub(crate) show_shortcut_hint: bool,
++}
++
++pub(crate) fn compute_header_search_metrics(
++    window_width: f32,
++    sidebar_width: f32,
++    has_traffic_controls: bool,
++) -> HeaderSearchMetrics {
++    let window_w = if window_width.is_finite() {
++        window_width.max(0.0)
++    } else {
++        1024.0
++    };
++    let sidebar_w = if sidebar_width.is_finite() {
++        sidebar_width.clamp(0.0, SIDEBAR_MAX_WIDTH)
++    } else {
++        SIDEBAR_EXPANDED_WIDTH
++    };
++
++    // Space left after sidebar extension, horizontal padding, back+forward
++    // buttons (2*32 + 2), theme+settings (2*32 + 10), traffic cluster (3*22 + 2*10),
++    // and section gaps.
++    let nav_arrows_w = 2.0 * TOOLBAR_CONTROL_HEIGHT + 2.0;
++    let utility_w = 2.0 * TOOLBAR_CONTROL_HEIGHT + HEADER_RIGHT_GAP;
++    let traffic_w = if has_traffic_controls {
++        3.0 * TRAFFIC_HIT_WIDTH + 2.0 * TRAFFIC_BUTTON_GAP + HEADER_RIGHT_GAP
++    } else {
++        0.0
++    };
++    let inter_group_gaps = 2.0 * HEADER_RIGHT_GAP + 8.0;
++    let available = (window_w
++        - sidebar_w
++        - 2.0 * HEADER_PADDING_X
++        - nav_arrows_w
++        - utility_w
++        - traffic_w
++        - inter_group_gaps)
++        .max(0.0);
++
++    let preferred = if window_w >= 1200.0 { 260.0 } else { 216.0 };
++    let search_width = available.min(preferred).max(available.min(112.0));
++    let show_shortcut_hint = search_width >= 188.0;
++    HeaderSearchMetrics {
++        search_width,
++        show_shortcut_hint,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn primary_navigation_matches_listenfree_order() {
++        assert_eq!(
++            PRIMARY_NAV_ORDER,
++            [
++                PrimaryNavKey::Discover,
++                PrimaryNavKey::Playlists,
++                PrimaryNavKey::Radio,
++                PrimaryNavKey::Songs,
++                PrimaryNavKey::Albums,
++                PrimaryNavKey::Artists,
++                PrimaryNavKey::MyFavorites,
++            ]
++        );
++    }
++
++    #[test]
++    fn online_entries_stay_disabled_without_kugou_feature() {
++        assert!(!primary_nav_enabled(PrimaryNavKey::Discover, false));
++        assert!(!primary_nav_enabled(PrimaryNavKey::Playlists, false));
++        assert!(!primary_nav_enabled(PrimaryNavKey::Radio, false));
++        assert!(primary_nav_enabled(PrimaryNavKey::Songs, false));
++        assert!(primary_nav_enabled(PrimaryNavKey::Albums, false));
++        assert!(primary_nav_enabled(PrimaryNavKey::Artists, false));
++        assert!(primary_nav_enabled(PrimaryNavKey::MyFavorites, false));
++
++        assert!(primary_nav_enabled(PrimaryNavKey::Discover, true));
++        assert!(primary_nav_enabled(PrimaryNavKey::Playlists, true));
++        assert!(!primary_nav_enabled(PrimaryNavKey::Radio, true));
++    }
++
++    #[test]
++    fn initial_width_adopts_listenfree_default_and_preserves_custom_size() {
++        assert_eq!(resolve_initial_sidebar_width(225.0, 225.0), 216.0);
++        assert_eq!(resolve_initial_sidebar_width(f32::NAN, 225.0), 216.0);
++        assert_eq!(resolve_initial_sidebar_width(264.0, 225.0), 264.0);
++        assert_eq!(resolve_initial_sidebar_width(120.0, 225.0), 175.0);
++        assert_eq!(resolve_initial_sidebar_width(500.0, 225.0), 350.0);
++    }
++
++    #[test]
++    fn target_width_handles_collapsed_expanded_and_invalid_values() {
++        assert_eq!(compute_sidebar_target_width(true, 216.0), 76.0);
++        assert_eq!(compute_sidebar_target_width(true, 300.0), 76.0);
++        assert_eq!(compute_sidebar_target_width(false, 216.0), 216.0);
++        assert_eq!(compute_sidebar_target_width(false, 280.0), 280.0);
++        assert_eq!(compute_sidebar_target_width(false, f32::INFINITY), 216.0);
++    }
++
++    #[test]
++    fn tween_scales_for_reversal_and_snaps_on_reduced_motion() {
++        assert_eq!(compute_tween_duration_ms(216.0, 76.0, false), 220);
++        assert_eq!(compute_tween_duration_ms(76.0, 216.0, false), 220);
++        assert_eq!(compute_tween_duration_ms(146.0, 216.0, false), 110);
++        assert_eq!(compute_tween_duration_ms(216.0, 76.0, true), 0);
++        assert_eq!(compute_tween_duration_ms(216.0, 216.05, false), 0);
++    }
++
++    #[test]
++    fn tween_interpolation_converges_and_stops_at_endpoint() {
++        assert_eq!(ease_in_out_cubic(0.0), 0.0);
++        assert_eq!(ease_in_out_cubic(0.5), 0.5);
++        assert_eq!(ease_in_out_cubic(1.0), 1.0);
++        assert_eq!(ease_in_out_cubic(f32::NAN), 1.0);
++
++        let (start, done_start) = interpolate_sidebar_width(216.0, 76.0, 0.0, 220.0);
++        assert!(!done_start);
++        assert!((start - 216.0).abs() < 0.01);
++
++        let (mid, done_mid) = interpolate_sidebar_width(216.0, 76.0, 110.0, 220.0);
++        assert!(!done_mid);
++        assert!((mid - 146.0).abs() < 0.5);
++
++        let (end, done_end) = interpolate_sidebar_width(216.0, 76.0, 220.0, 220.0);
++        assert!(done_end);
++        assert_eq!(end, 76.0);
++
++        let (snap, done_snap) = interpolate_sidebar_width(216.0, 76.0, 10.0, 0.0);
++        assert!(done_snap);
++        assert_eq!(snap, 76.0);
++    }
++
++    #[test]
++    fn visuals_center_icons_when_collapsed_and_fade_labels_smoothly() {
++        let collapsed = compute_sidebar_visuals(76.0, true);
++        assert!(!collapsed.show_labels);
++        assert_eq!(collapsed.label_opacity, 0.0);
++        assert!(collapsed.show_collapsed_pill);
++        assert_eq!(collapsed.item_width, 42.0);
++        // Verify exact center alignment inside 76px sidebar.
++        let inner_x = SIDEBAR_CONTENT_MARGIN;
++        let inner_w = SIDEBAR_COLLAPSED_WIDTH - 2.0 * SIDEBAR_CONTENT_MARGIN;
++        let item_center =
++            inner_x + (inner_w - collapsed.item_width) / 2.0 + collapsed.item_width / 2.0;
++        assert_eq!(item_center, 38.0);
++        let pill_center = inner_x
++            + (inner_w - SIDEBAR_COLLAPSED_PILL_WIDTH) / 2.0
++            + SIDEBAR_COLLAPSED_PILL_WIDTH / 2.0;
++        assert_eq!(pill_center, 38.0);
++
++        let mid = compute_sidebar_visuals(156.0, false);
++        assert!(mid.show_labels);
++        assert!(mid.label_opacity > 0.45 && mid.label_opacity < 0.55);
++        assert!(!mid.show_collapsed_pill);
++
++        let expanded = compute_sidebar_visuals(216.0, false);
++        assert!(expanded.show_labels);
++        assert_eq!(expanded.label_opacity, 1.0);
++        assert!(!expanded.show_collapsed_pill);
++        assert_eq!(expanded.item_width, 192.0);
++        assert_eq!(SIDEBAR_ICON_SIZE, 20.0);
++        assert_eq!(SIDEBAR_ITEM_RADIUS, 12.0);
++        assert_eq!(SIDEBAR_ITEM_GAP, 6.0);
++        assert_eq!(SIDEBAR_SECTION_HEIGHT, 18.0);
++        assert_eq!(SIDEBAR_COLLAPSED_PILL_HEIGHT, 2.0);
++        assert!(SIDEBAR_DISABLED_OPACITY > 0.4 && SIDEBAR_DISABLED_OPACITY < 0.6);
++    }
++
++    #[test]
++    fn header_search_fits_without_overlap_from_800px_to_2560px() {
++        let min_win_expanded = compute_header_search_metrics(800.0, 216.0, true);
++        assert!(min_win_expanded.search_width >= 188.0);
++        assert!(min_win_expanded.show_shortcut_hint);
++
++        let min_win_collapsed = compute_header_search_metrics(800.0, 76.0, true);
++        assert_eq!(min_win_collapsed.search_width, 216.0);
++
++        let ultra_wide = compute_header_search_metrics(2560.0, 216.0, true);
++        assert_eq!(ultra_wide.search_width, 260.0);
++        assert!(ultra_wide.show_shortcut_hint);
++
++        let mac_narrow = compute_header_search_metrics(800.0, MACOS_TRAFFIC_LIGHT_SPACER, false);
++        assert!(mac_narrow.search_width >= 216.0);
++        assert_eq!(TOOLBAR_HEIGHT, 58.0);
++        assert_eq!(TRAFFIC_DOT_SIZE, 18.0);
++    }
++}
+diff --git a/src/ui/library/sidebar/playlists.rs b/src/ui/library/sidebar/playlists.rs
+index 5ba66e5..c6ca69c 100644
+--- a/src/ui/library/sidebar/playlists.rs
++++ b/src/ui/library/sidebar/playlists.rs
+@@ -128,6 +128,13 @@ impl PlaylistList {
+         })
+     }
+ 
++    pub(super) fn liked_playlist_id(&self) -> Option<i64> {
++        self.playlists
++            .iter()
++            .find(|playlist| playlist.is_liked_songs())
++            .map(|playlist| playlist.id)
++    }
++
+     /// 在后台运行时上重载歌单列表（一条 GROUP BY/SUM 聚合）：构造时以及每一次
+     /// 点赞/取消赞过去都在 UI 线程上同步跑它。新列表落地前侧栏继续显示原有条目。
+     /// 世代守卫丢弃被更新一次重载取代的结果；途中到达的事件合并为一次后续加载，
+@@ -313,10 +320,14 @@ impl Render for PlaylistList {
+         let mut main = div()
+             .pt(px(6.0))
+             .id("sidebar-playlist")
++            .w_full()
++            .flex()
++            .flex_col()
+             .flex_grow(1.0)
+             .min_h(px(0.0))
+             .overflow_y_scroll()
+             .track_scroll(&scroll_handle)
++            .when(collapsed, |this| this.items_center())
+             .when(allow_reorder, |this| {
+                 this.on_drag_move::<DragData>(cx.listener(
+                     move |this: &mut PlaylistList, event: &DragMoveEvent<DragData>, _, cx| {
+@@ -535,6 +546,7 @@ impl Render for PlaylistList {
+             main = main.child(
+                 div()
+                     .relative()
++                    .when(!collapsed, |this| this.w_full())
+                     .when(item_state.is_being_dragged, |this| this.opacity(0.5))
+                     .child(
+                         context(("playlist", pl_id as usize))
+@@ -787,6 +799,7 @@ impl Render for PlaylistList {
+         main = main.child(
+             div()
+                 .relative()
++                .when(!collapsed, |this| this.w_full())
+                 .child(
+                     sidebar_item("new-playlist-btn")
+                         .icon(PLUS)
+diff --git a/translations/zh-CN.json b/translations/zh-CN.json
+index cc60187..4e7445e 100644
+--- a/translations/zh-CN.json
++++ b/translations/zh-CN.json
+@@ -53,11 +53,11 @@
+   "ADD_TO_SELECTED_PLAYLIST": "添加到 {{name}}",
+   "ALBUMS": "专辑",
+   "APP_NAME": "Meliora",
+-  "ARTISTS": "艺人",
++  "ARTISTS": "艺术家",
+   "ARTIST_ALBUMS": "专辑",
+   "ARTIST_LIKED_TRACKS": "喜欢的曲目",
+   "CANCEL": "取消",
+-  "CLEAR_QUEUE": "清空",
++  "CLEAR_QUEUE": "清空列表",
+   "CLOSE": "关闭",
+   "CLOSE_RELEASE_DETAIL": "关闭",
+   "CODEBERG_ISSUES": "报告问题",
+@@ -130,7 +130,7 @@
+   "LIBRARY_SHUFFLE_ALL_SUBTEXT": "以随机顺序播放音频库中的所有曲目。",
+   "SIDEBAR_LIBRARY": "音乐库",
+   "SIDEBAR_LOGIN": "登录",
+-  "SIDEBAR_PLAYLISTS": "播放列表",
++  "SIDEBAR_PLAYLISTS": "歌单",
+   "LIKE": "收藏",
+   "LIKED_SONGS": "喜欢的歌曲",
+   "LIKE_ALBUM": "收藏专辑",
+@@ -253,7 +253,7 @@
+   "SEARCH_EMPTY_HINT_SECONDARY": "支持拼音首字母搜索与在线即时匹配",
+   "SEARCH_NO_RESULTS_FOR_QUERY": "未找到 \"{{query}}\" 的结果",
+   "SEARCH_NO_RESULTS_HINT": "试试更短的关键词，或检查有无拼写错误",
+-  "SEARCH_PLACEHOLDER": "搜索歌曲、艺人或者歌词",
++  "SEARCH_PLACEHOLDER": "搜索歌曲、艺术家或歌词",
+   "SELECT_M3U": "选择一个 M3U 文件……",
+   "SETTINGS": "设置",
+   "SETTINGS_CORRUPT_DIALOG_BODY": "设置文件存在，但无法读取。扫描器已暂停，以保护你的音乐库。请编辑文件进行修复，应用会自动重新加载；或者退出应用进行排查。",
+@@ -313,7 +313,7 @@
+   "TEST_TOAST_SUCCESS": "成功提示 #{{n}}",
+   "TEST_TOAST_WARNING": "警告提示 #{{n}}",
+   "THEME_DEFAULT": "默认",
+-  "TRACKS": "曲目",
++  "TRACKS": "歌曲",
+   "TRAY_NEXT": "下一首",
+   "TRAY_PLAY_PAUSE": "播放/暂停",
+   "TRAY_PREVIOUS": "上一首",
+@@ -384,7 +384,7 @@
+   "SCANNING_WATCH_CHANGES": "监视文件变化",
+   "SCANNING_WATCH_CHANGES_SUBTEXT": "磁盘文件变化时自动更新音乐库。",
+   "SCAN_WATCHING_TOOLTIP_HEADER": "正在监视变化",
+-  "SCAN_WATCHING_TOOLTIP_BODY": "Meliora 正在监视文件变化，并在文件被修改时自动更新音乐库。",
++  "SCAN_WATCHING_TOOLTIP_BODY": "ListenFree 正在监视文件变化，并在文件被修改时自动更新音乐库。",
+   "SCAN_WATCHING_TOOLTIP_DISABLE_HINT": "你可以在音乐库设置中禁用此功能。",
+   "KUGOU_SECTION": "酷狗音乐",
+   "KUGOU_SETTINGS_INTRO": "使用酷狗音乐 App 扫码登录，即可在线播放歌曲并访问云端歌单。",
+@@ -465,5 +465,37 @@
+   "KUGOU_VIP_STATUS_FETCH_FAILED": "无法获取会员状态",
+   "KUGOU_VIP_CLAIMED": "今日会员已领取",
+   "KUGOU_VIP_CLAIM_FAILED": "每日会员领取失败",
+-  "KUGOU_VIP_TILL": "会员 · 有效期至 {{end}}"
++  "KUGOU_VIP_TILL": "会员 · 有效期至 {{end}}",
++  "CLASSIC_GO_TO_ALBUM": "前往专辑",
++  "CLASSIC_KINETIC_STAGE": "动态歌词",
++  "CLASSIC_MEDIA_INFO": "媒体信息",
++  "CLASSIC_ONLINE_STREAM": "在线音频",
++  "CLASSIC_SHOW_IN_FOLDER": "在文件夹中显示",
++  "CLASSIC_STAGE_MODE": "经典播放页",
++  "COLLAPSE_PLAYER": "收起播放器",
++  "EMPTY_TRACKS_TITLE": "曲库中暂无歌曲",
++  "EXPAND_PLAYER": "展开播放器",
++  "LIKE_UNAVAILABLE": "暂无曲库曲目",
++  "LOCAL_DOWNLOAD_UNAVAILABLE": "本地曲目无需下载",
++  "MORE_CONTROLS": "歌词、沉浸与 ReplayGain",
++  "NO_TRACK": "暂无播放",
++  "PLAY_NOW": "立即播放",
++  "QUEUE_DURATION_LOADING_TOOLTIP": "总时长仍在加载（{{resolved}}/{{total}}）",
++  "QUEUE_LOCATE_CURRENT": "定位当前歌曲",
++  "SONGS_COUNT": {
++    "other": "{{count}} 首歌曲"
++  },
++  "SONG_COL_TITLE_ARTIST": "歌曲 / 艺术家",
++  "UNKNOWN_ALBUM": "未知专辑",
++  "NAV_DISCOVER": "发现",
++  "NAV_MY_FAVORITES": "我的收藏",
++  "NAV_PLAYLISTS": "歌单",
++  "NAV_RADIO": "电台",
++  "NAV_UNAVAILABLE_DISCOVER": "发现暂未接入（依赖在线音源 #16）",
++  "NAV_UNAVAILABLE_PLAYLISTS": "在线歌单暂未接入（#16），本地歌单见下方列表",
++  "NAV_UNAVAILABLE_RADIO": "电台暂未接入（依赖在线音源 #16）",
++  "SIDEBAR_LIST_SECTION": "列表",
++  "WINDOW_MAXIMIZE": "最大化",
++  "WINDOW_MINIMIZE": "最小化",
++  "WINDOW_RESTORE": "还原"
+ }
