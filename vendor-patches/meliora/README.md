@@ -6,7 +6,7 @@
 - 采用预览专用数据/日志根、重启交接名、Windows 互斥量及托盘激活窗口类。启动路径不调用上游旧目录迁移。
 - 本补丁只用于本地播放原型；编译时阻止打开上游在线特性和更新器。本项目后续的授权音源验收不变。
 
-从仓库根目录用 Bash（Windows 可用 Git Bash）将源码准备到一个**不存在**的独立目录。脚本只获取固定上游 commit、检验并应用隔离补丁；不会覆盖现有目录、读取个人 `.env`、构建或启动程序。后续构建也不要复制旧 `.env`，上游 `build.rs` 会读取它并向编译环境传变量。
+从仓库根目录用 Bash（Windows 可用 Git Bash）将源码准备到一个**不存在**的独立目录。脚本只获取固定上游 commit、检验并按顺序应用隔离补丁与已合入的浮岛补丁 0002（`--baseline-only` 仅重放 0001）；不会覆盖现有目录、读取个人 `.env`、构建或启动程序。后续构建也不要复制旧 `.env`，上游 `build.rs` 会读取它并向编译环境传变量。
 
 ```sh
 bash scripts/prepare-meliora-preview.sh ../meliora-local-preview
@@ -44,3 +44,7 @@ cargo build --locked --release --no-default-features --target x86_64-pc-windows-
 - 输出为 **x86-64 PE32+ Windows 控制台子系统**（dev，非优化版本），`232430281` 字节，SHA-256 `a213197a59775f16a07c7a3c2dad6ce869691b6228d1f09f038d00d00c94facb`。
 - `objdump -p` 核对了包括 D3D11、DirectComposition、DirectWrite 和 MMDevice 在内的导入表；仅为静态检查，不证明能启动或真实输出音频。无实机帧率、内存或功耗数据，文件大小不代表运行占用。
 - 该文件是云端验证产物，未上传或发布。AAC NOTICE 还需核对源码提供、修改声明、独立专利条款和分发范围。下一道门槛：Windows 干净环境首启、仅索引合成曲库、连续播放与 WASAPI 实听，并验证正式 MSVC 路线；本轮没有可供分发的安装包。
+
+## 已集成播放浮岛（2026-12-22）
+
+PR #11 的精确 head `a27735a705731d2dafc2979abbe7c7606a2dc37c` 已 squash 合入 `476214a44555e4aedea28c388e6ae2c13861359f`。默认源码准备脚本同时应用 0001 和 0002；不需再次手工应用 0002。实际验证两个含空格的新目录：默认生成七个修改文件且完整 diff 等于审查副本；`--baseline-only` 生成四个修改文件；既存目录拒绝覆盖。Windows Git Bash 未实测。最新测试与限制见 [验收记录](../../docs/rust-gpui-smoke.md)。
