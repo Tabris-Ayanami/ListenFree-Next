@@ -8,6 +8,11 @@ use meliora_library::types::ArtistWithCounts;
 
 use super::{NavigationHistory, ViewSwitchMessage};
 
+// 纯标准库 QML 网格几何/虚拟化/交互动效 helper；在依赖不可达环境暂不提交大型未编译 GPUI 重写，
+// 保留现有可用 TableShell 实现与公开接口，供 Dot 接续接入。
+#[allow(dead_code)]
+pub(crate) mod listenfree_grid_geometry;
+
 #[derive(Clone)]
 pub struct ArtistView {
     shell: Entity<TableShell<ArtistWithCounts, ArtistColumn>>,
