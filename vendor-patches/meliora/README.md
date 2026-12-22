@@ -1,12 +1,12 @@
 # Meliora 底座候选：本地预览隔离补丁
 
-上游 [Meliora v0.0.9](https://github.com/li-ming1/meliora/tree/d536f5d405ef69b8b800bfb32e76700fbb10d9e4)，固定提交 `d536f5d405ef69b8b800bfb32e76700fbb10d9e4`。此补丁修改四个源码文件而非引入整份上游工程。保留[上游 Apache-2.0 许可](LICENSE-APACHE.txt)。这不是最终底座决定，不是产品发布包，也不包含上游字体等资产。
+上游 [Meliora v0.0.9](https://github.com/li-ming1/meliora/tree/d536f5d405ef69b8b800bfb32e76700fbb10d9e4)，固定提交 `d536f5d405ef69b8b800bfb32e76700fbb10d9e4`。初始 0001 补丁修改四个源码文件；后续增量补丁仍复用上游工程而非提交整份上游源码。保留[上游 Apache-2.0 许可](LICENSE-APACHE.txt)。这不是最终底座决定，不是产品发布包，也不包含上游字体等资产。
 
 - 首启或配置缺项时不自动索引 Windows 音乐库；文件监视默认关闭。明确选择的目录和监视偏好仍可使用。
 - 采用预览专用数据/日志根、重启交接名、Windows 互斥量及托盘激活窗口类。启动路径不调用上游旧目录迁移。
-- 本补丁只用于本地播放原型；编译时阻止打开上游在线特性和更新器。本项目后续的授权音源验收不变。
+- 初始 0001 只用于本地播放原型；当前 0010 允许显式 `online_sources` 公共传输，仍禁止上游更新器和 `kugou` 账号特性，默认本地模式不变。本项目后续的授权音源验收不变。
 
-从仓库根目录用 Bash（Windows 可用 Git Bash）将源码准备到一个**不存在**的独立目录。脚本只获取固定上游 commit、检验并按顺序应用隔离补丁与已合入的浮岛补丁 0002（`--baseline-only` 仅重放 0001）；不会覆盖现有目录、读取个人 `.env`、构建或启动程序。后续构建也不要复制旧 `.env`，上游 `build.rs` 会读取它并向编译环境传变量。
+从仓库根目录用 Bash（Windows 可用 Git Bash）将源码准备到一个**不存在**的独立目录。脚本只获取固定上游 commit、检验并按顺序应用 0001–0007、0010（`--baseline-only` 仅重放 0001）；不会覆盖现有目录、读取个人 `.env`、构建或启动程序。后续构建也不要复制旧 `.env`，上游 `build.rs` 会读取它并向编译环境传变量。
 
 ```sh
 bash scripts/prepare-meliora-preview.sh ../meliora-local-preview
@@ -70,3 +70,7 @@ PR #13 已验证并合入 `933b67d57737485bcf9df3e73b91af64a6eaf461`。默认准
 ## 已集成本地歌曲页 0006（2026-12-22）
 
 PR #15 精确 head `cdf2e21d3198e5ea89481afc2c0f4d69056eedea`、blob `30e8587e3fc2492d08bab38b1b0fc45acbc7aea8` 已经独立审核并合入 `3b5aba3d7d4cbed5feeb06252567b964f271b9ab`。默认准备脚本现在顺序 0001–0007；含空格目录重放并核对 18 个实际构建源文件全部一致，原锁不变。Linux 实际 515 曲库、输入交互、重启持久化回归和 Windows x64 完整交叉链接已通过；Windows 实机、许可和最终视觉仍待验收。[实测记录](../../docs/rust-gpui-smoke.md)。
+
+## 公共 HTTP 传输补丁 0010（2026-12-22）
+
+PR #18 已合入 `67f2926d488b1f7a4a7b523ab038b318bc450c3b`，默认源码准备顺序 0001–0007、0010；无需手工重复应用。保留无 feature 的默认本地预览，独立开发验证时用 `bash scripts/build-meliora-preview-gnu.sh PREPARED_SOURCE NEW_OUTPUT dev http` 显式启用 `online_sources`。100/100 media 测试、两个实际 Linux 回环 HTTP→本地队列运行、默认本地 Linux 完整重编译、Windows GNU x64 HTTP 完整交叉链接通过。无真实 provider 或 Windows 硬件验收，不发布构建。详细见 [HTTP 验收](../../docs/online-http-preview.md)。
