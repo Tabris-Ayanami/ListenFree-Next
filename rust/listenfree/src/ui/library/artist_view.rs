@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Instant};
 
 use gpui::{prelude::FluentBuilder, *};
-use cntp_i18n::tr;
+use cntp_i18n::{tr, trn};
 use crate::ui::{
     app::Pool,
     components::{
@@ -121,8 +121,11 @@ impl TileMotion {
 fn artist_tile(row: &ArtistGridRow, navigation: &Entity<NavigationHistory>, theme: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
     let id = row.id;
     let navigation = navigation.clone();
-    let name = layout::display_artist_name(row.name.as_deref()).to_owned();
-    let subtitle = layout::format_artist_subtitle(row.track_count, row.album_count);
+    let name: SharedString = row.name.as_deref().filter(|name| !name.is_empty())
+        .map(SharedString::from).unwrap_or_else(|| tr!("ARTIST_GRID_UNKNOWN", "Unknown Artist").into());
+    let tracks = trn!("ARTIST_GRID_TRACKS", "{{count}} track", "{{count}} tracks", count = row.track_count);
+    let albums = trn!("ARTIST_GRID_ALBUMS", "{{count}} album", "{{count}} albums", count = row.album_count);
+    let subtitle = format!("{tracks} · {albums}");
     let key = row.cover_album_id.map(ManagedImageKey::Album)
         .or_else(|| row.cover_track_id.map(ManagedImageKey::Track));
     let motion = window.use_keyed_state(("artist-motion", id as u64), cx, |_, _| TileMotion::default());
@@ -223,9 +226,9 @@ impl Render for ArtistView {
                     .text_color(theme.text).child(tr!("TABLE_ARTISTS")))
                 .child(div().absolute().left(px(layout::HEADER_TITLE_X)).top(px(layout::header_subtitle_y(32.0)))
                     .text_size(px(layout::HEADER_SUBTITLE_FONT_SIZE)).text_color(theme.text_secondary)
-                    .child(layout::format_artist_count(count))))
+                    .child(trn!("ARTIST_GRID_COUNT", "{{count}} artist", "{{count}} artists", count = count))))
             .when(self.load_failed, |this| this.child(div().px(px(layout::GRID_X)).text_color(theme.text_secondary)
-                .child("无法读取艺术家曲库")))
+                .child(tr!("ARTIST_GRID_READ_FAILED", "Could not load artists"))))
             .child(div().flex_1().min_h(px(0.0)).w_full().px(px(layout::GRID_X)).child(
                 uniform_grid("listenfree-artists-grid", count, Some(scroll),
                     move |idx, window, cx| artist_tile(&rows[idx], &nav, &tile_theme, window, cx))

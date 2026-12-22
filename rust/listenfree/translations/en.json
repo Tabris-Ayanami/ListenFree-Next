@@ -51,6 +51,20 @@
   "APP_NAME": "ListenFree Next",
   "ARTISTS": "Artists",
   "ARTIST_ALBUMS": "Albums",
+  "ARTIST_GRID_ALBUMS": {
+    "one": "{{count}} album",
+    "other": "{{count}} albums"
+  },
+  "ARTIST_GRID_COUNT": {
+    "one": "{{count}} artist",
+    "other": "{{count}} artists"
+  },
+  "ARTIST_GRID_READ_FAILED": "Could not load artists",
+  "ARTIST_GRID_TRACKS": {
+    "one": "{{count}} track",
+    "other": "{{count}} tracks"
+  },
+  "ARTIST_GRID_UNKNOWN": "Unknown Artist",
   "ARTIST_LIKED_TRACKS": "Liked Tracks",
   "CANCEL": "Cancel",
   "CLASSIC_GO_TO_ALBUM": "Go to Album",
