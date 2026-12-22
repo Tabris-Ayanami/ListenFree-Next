@@ -190,3 +190,5 @@ LF_X_TCP=1 bash scripts/smoke-portable-preview-linux.sh LINKED_LINUX_APP SYNTHET
 - 便携目录无配置首启记录扫描路径为空，SQLite 0 曲目；在可执行文件旁产生 `ListenFreeNextPreview-data/data/library.db`、`.../logs/meliora.log`。
 - 测试退出后只显式导入三首合成 FLAC，同目录重启读取真实标签与两张封面，SQLite 3 曲目；普通 ListenFree 预览配置、旧 Meliora/Hummingbird 标记、Music 标记和外部日志标记的目录/文件摘要全部逐字节不变（快照 SHA `3671478fdee87973f0c2eaafef45aa710757926160ed0ed9932ff70fd809a24d`）。坏 marker 实际启动失败、不回落普通配置，标记仍保持。
 - 未验证 Windows 实机、WASAPI、DPI、性能或分发。实际 Windows GNU x64 交叉链接通过，PE 232,861,625 字节，SHA-256 `15bf40aa57a7147c43167c95b599de2d9c81a296c938f7154eff5a7011048b86`，MinGW GCC14 POSIX，Rust 1.100.1，FDK 源恢复原 SHA。无降画质、禁用格式或修改旧用户数据。
+
+构建工具最终复测（带 0005）成功生成 PE（232,861,625 字节，SHA-256 `9a791dfb787693737556c2365e0fc8695e3c6bd9cd72d8963e317ef5a9bcf5af`）及同目录精确 `ListenFreeNext.portable` marker（SHA-256 `e7dc399639ac0ff7a3720762b4e84ac8b78c7fd8d1fca65a8bb5b23545e7de60`，跟真实 Linux 便携测试的标记逐字节一致）；FDK 头原样恢复。构建脚本没有预创建数据目录，普通安装无 marker 路径仍保持。未执行 Windows 二进制、未分发、未发布。
