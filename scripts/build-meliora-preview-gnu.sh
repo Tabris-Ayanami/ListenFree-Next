@@ -126,4 +126,14 @@ printf '%s\n' "$desc" > "$output_dir/executable.txt"
 stat -c '%s' "$output_dir/meliora.exe" > "$output_dir/executable.bytes"
 "$objdump" -p "$output_dir/meliora.exe" | grep 'DLL Name' > "$output_dir/imports.txt"
 [[ $(sha256sum Cargo.lock | cut -d' ' -f1) == "$lock_sha" ]]
+# Newer source includes the marker-gated portable profile. Emit exactly the
+# tested LF-terminated marker only for source with this entry point, not the
+# historical isolation-only build. No data directory is pre-created.
+if grep -Fq 'pub const PORTABLE_MARKER_FILE: &str = "ListenFreeNext.portable";' crates/meliora-core/src/paths.rs \
+  && grep -Fq 'initialize_preview_paths(&std::env::current_exe()?)?' src/main.rs; then
+  printf 'ListenFree Next Preview portable v1\n' > "$output_dir/ListenFreeNext.portable"
+  printf 'portable-marker=present\n' >> "$output_dir/toolchain.txt"
+else
+  printf 'portable-marker=absent (historical source)\n' >> "$output_dir/toolchain.txt"
+fi
 echo 'Windows GNU x64 PE linked: developer verification only; not executed or cleared for distribution.'
