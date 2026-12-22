@@ -164,3 +164,29 @@ Debian 13 / Rust 1.100.1、Linux 完整链接（仅 0001/0002/0004）ELF SHA-256
 测试为真实应用的 UI 与软件端播放交互，不是音频接缝、Windows 实机、GPU 性能数据。共享进度滑杆采用曲目世代 id 与提交校验；旧默认节流行为不变。Windows 交叉链接在进行，详情 PR 保持草稿，不分发构建。
 
 **共享滑杆 Windows GNU x64 交叉链接补验通过。** 仅重放 0001/0002/0004，不含 0003；Debian 13、Rust 1.100.1、MinGW GCC 14 POSIX，`cargo build --offline --locked --no-default-features --bin meliora --target x86_64-pc-windows-gnu -j1` 实际完整链接，12m54s。PE32+ AMD64，232,841,948 字节，SHA-256 `fa628df6deb59b694ee8b43ba7bd92f6ca55ec519566de02dbbcfc8ab53b8fdf`；静态导入含 D3D11、DirectComposition、DirectWrite、MMDevice、ICU 等系统 DLL，无 MinGW 运行库 DLL 导入。临时 FDK 冲突修正恢复并核对原头 SHA-256 `e75f74edd8f03aee2a35986faa8c4ad7c0f18ac667559632c452a8586b3be8e6`；Cargo.lock 未改，未减少编解码支持。未执行 Windows 程序，未分发；没有 GPU/CPU/内存/功耗或实际播放结论。上述已合入共享组件的交叉链接不能转用于仍待修改的 0003。
+
+## 2026-12-22 · Windows GNU 构建工具与免安装便携模式
+
+新增 [构建脚本](../scripts/build-meliora-preview-gnu.sh)，Linux x64 + 独立 `CARGO_HOME`、Rust 1.100.1 / MinGW POSIX、Windows Rust target、CMake。先按原锁文件准备两侧依赖，再运行：
+
+```sh
+cargo fetch --locked --target x86_64-unknown-linux-gnu --target x86_64-pc-windows-gnu
+CARGO_HOME=/path/to/isolated-cache bash scripts/build-meliora-preview-gnu.sh /path/to/prepared-source NEW_OUTPUT dev
+```
+
+`release` 使用上游现有 opt-level/LTO/strip 配置；尚无该配置的链接或实机测量。本脚本硬核对上游 SHA、锁文件、拒绝 .env、现有输出目录、默认共享 Cargo 缓存和修改过的 FDK 头文件；以独立缓存锁、精确原始头 SHA、临时修改/退出恢复管理兼容性，不更改依赖算法。输出二进制哈希/体积/导入表/工具链/相对输入指纹/构建日志/FDK 恢复指纹；只用于开发核验、不自动上传。实际已完成构建脚本 dev 复测（0001/0002/0004，PE 232,841,948 字节，SHA-256 `8dcd801b029c2a43ce4214a1f17e775ef839e154d463be5c2978f59f28037d8a`）。真实误用测试：存在 .env 拒绝，目标既有哨兵保留；**故意模拟 Cargo 失败**（退出 42，非真实应用构建）验证独立缓存头恢复为原 SHA、无 PE 输出。哈希不声称逐字节可复现，不以文件体积推断运行内存。
+
+### 便携配置 0005
+
+`0005-portable-preview-profile.patch` 的 Git blob `295b724b033caebf49b1ed32c1d2c64a21f765ed`，SHA-256 `0ed0276efc56c1060a8cac66caafdb9573716d4df5ac590250ba372f2c8a60e9`。仅修改 `crates/meliora-core/src/paths.rs`（SHA `51412222d41c4e7a3fae1af13a2f4b52ae0729d37b38c7a423405166a0a1993c`）与 `src/main.rs`（SHA `f477289b87adbc550a3bba72df9d2e819f058b0a0b56a4cc8410061e222150be`）；锁文件不变，0003 未合入。新目录默认重放 0001/0002/0004/0005 的八条修改路径通过。便携 marker、独立目录、失效拒绝、普通路径不变的 [说明](../vendor-patches/meliora/README.md#便携配置补丁-00052026-12-22)；先保留老项目只读。
+
+实际测试 Debian 13 / Rust 1.100.1：`cargo test --offline --locked --no-default-features -p meliora-core --lib paths::tests -j4` **8/8 通过**（新增 5，原 3）；完整应用 Linux 链接 ELF SHA-256 `d5b503b09524a14d1c34fd7832ebb0e7f3655ee2a90a5c9f32d6c4e8a11e1356`。
+
+```sh
+LF_X_TCP=1 bash scripts/smoke-portable-preview-linux.sh LINKED_LINUX_APP SYNTHETIC_LIBRARY NEW_RESULTS_DIRECTORY
+```
+
+（TCP 仅隔离云端测试环境，使用独立认证 cookie；常规 Linux 不需 LF_X_TCP。）实测 GPUI 1000×660、Xvfb/llvmpipe，ALSA null（仅路径和 UI 测试）：
+- 便携目录无配置首启记录扫描路径为空，SQLite 0 曲目；在可执行文件旁产生 `ListenFreeNextPreview-data/data/library.db`、`.../logs/meliora.log`。
+- 测试退出后只显式导入三首合成 FLAC，同目录重启读取真实标签与两张封面，SQLite 3 曲目；普通 ListenFree 预览配置、旧 Meliora/Hummingbird 标记、Music 标记和外部日志标记的目录/文件摘要全部逐字节不变（快照 SHA `3671478fdee87973f0c2eaafef45aa710757926160ed0ed9932ff70fd809a24d`）。坏 marker 实际启动失败、不回落普通配置，标记仍保持。
+- 未验证 Windows 实机、WASAPI、DPI、性能或分发。实际 Windows GNU x64 交叉链接通过，PE 232,861,625 字节，SHA-256 `15bf40aa57a7147c43167c95b599de2d9c81a296c938f7154eff5a7011048b86`，MinGW GCC14 POSIX，Rust 1.100.1，FDK 源恢复原 SHA。无降画质、禁用格式或修改旧用户数据。
