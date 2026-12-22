@@ -1,0 +1,84 @@
+# Run from Windows x64 Developer PowerShell for Visual Studio 2026 (or a compatible MSVC toolchain).
+# No installation, elevated rights, user music scanning, account access, automatic launch, or publication.
+[CmdletBinding()]
+param(
+    [string]$OutputDirectory = '',
+    [ValidateSet('release','dev')][string]$Profile = 'release',
+    [ValidateRange(1,16)][int]$Jobs = 2,
+    [switch]$Offline,
+    [switch]$RunTests
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+function Run-Native([string]$Exe, [string[]]$Arguments) {
+    & $Exe @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "$Exe failed (exit $LASTEXITCODE)." }
+}
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or -not [Environment]::Is64BitOperatingSystem) {
+    throw 'This script requires Windows x64.'
+}
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$source = Join-Path $root 'rust/listenfree'
+if (-not (Test-Path -LiteralPath (Join-Path $source 'Cargo.toml') -PathType Leaf)) { throw 'Formal Rust workspace missing; check out dot/rust-gpui after source migration.' }
+if (Test-Path -LiteralPath (Join-Path $source '.env')) { throw 'Refusing to build with a .env file in the source workspace.' }
+foreach ($program in @('git.exe','rustup.exe','cargo.exe','cl.exe','rc.exe','cmake.exe')) {
+    if (-not (Get-Command $program -ErrorAction SilentlyContinue)) { throw "Missing $program. Use x64 Developer PowerShell with MSVC, Windows SDK, CMake, Git and Rustup installed." }
+}
+if ($env:VSCMD_ARG_TGT_ARCH -and $env:VSCMD_ARG_TGT_ARCH -ne 'x64') { throw 'Use an x64 developer shell, not x86/ARM64.' }
+$target = 'x86_64-pc-windows-msvc'
+$toolchain = '1.100.1-x86_64-pc-windows-msvc'
+$installed = & rustup.exe toolchain list
+if ($LASTEXITCODE -ne 0 -or -not ($installed -match "^$([regex]::Escape($toolchain))(\s|$)")) { throw "Install the explicit toolchain first: rustup toolchain install $toolchain --profile minimal" }
+$targets = & rustup.exe target list --installed --toolchain $toolchain
+if ($LASTEXITCODE -ne 0 -or $targets -notcontains $target) { throw "Install target: rustup target add $target --toolchain $toolchain" }
+if (-not $OutputDirectory) { $OutputDirectory = Join-Path $root ('artifacts/windows-x64-local-' + [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')) }
+$out = [IO.Path]::GetFullPath($OutputDirectory)
+if (Test-Path -LiteralPath $out) { throw 'Output directory must not already exist; choose a fresh directory.' }
+# Use a dedicated worktree-relative target directory; Cargo resumes its dependency cache.
+$targetDir = Join-Path $source 'target'
+$env:CARGO_TARGET_DIR = $targetDir
+$sha = (& git.exe -C $root rev-parse HEAD).Trim()
+if ($LASTEXITCODE -ne 0 -or $sha -notmatch '^[0-9a-f]{40}$') { throw 'Unable to identify source checkout.' }
+# Avoid upstream build.rs requiring its own .git directory; use this source revision.
+$env:MELIORA_RELEASE_CHANNEL = 'dev'
+$env:MELIORA_VERSION_ID = $sha.Substring(0, 12)
+$common = @("+$toolchain", '--locked', '--no-default-features', '--target', $target, '-j', [string]$Jobs)
+if ($Offline) { $common += '--offline' }
+Push-Location -LiteralPath $source
+try {
+    if ($RunTests) {
+        Run-Native 'cargo.exe' (@($common[0], 'test') + $common[1..($common.Length-1)] + @('--workspace','--lib'))
+        Run-Native 'cargo.exe' (@($common[0], 'test') + $common[1..($common.Length-1)] + @('--bin','meliora'))
+    }
+    $build = @($common[0], 'build') + $common[1..($common.Length-1)] + @('--bin','meliora')
+    if ($Profile -eq 'release') { $build += '--release'; $profileFolder = 'release' } else { $profileFolder = 'debug' }
+    Run-Native 'cargo.exe' $build
+    $exe = Join-Path $targetDir "$target/$profileFolder/meliora.exe"
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'No executable generated.' }
+    $stream = [IO.File]::OpenRead($exe)
+    try {
+        $reader = New-Object IO.BinaryReader($stream)
+        if ($reader.ReadUInt16() -ne 0x5a4d) { throw 'Not a PE file.' }
+        $stream.Position = 0x3c
+        $peOffset = $reader.ReadInt32()
+        if ($peOffset -lt 0x40 -or $peOffset -gt ($stream.Length - 26)) { throw 'Invalid PE header.' }
+        $stream.Position = $peOffset
+        if ($reader.ReadUInt32() -ne 0x00004550 -or $reader.ReadUInt16() -ne 0x8664) { throw 'Expected Windows AMD64 PE executable.' }
+    } finally { $stream.Dispose() }
+    # Only create the user-facing directory after successful build. Do not replace an existing one.
+    if (Test-Path -LiteralPath $out) { throw 'Output directory appeared during build; preserving it.' }
+    New-Item -ItemType Directory -Path $out | Out-Null
+    $destination = Join-Path $out 'ListenFreeNext.exe'
+    Copy-Item -LiteralPath $exe -Destination $destination
+    [IO.File]::WriteAllText((Join-Path $out 'ListenFreeNext.portable'), "ListenFree Next Preview portable v1`n", (New-Object Text.UTF8Encoding($false)))
+    Copy-Item -LiteralPath (Join-Path $source 'LICENSE') -Destination (Join-Path $out 'LICENSE-Meliora.txt')
+    Copy-Item -LiteralPath (Join-Path $source 'UPSTREAM.md') -Destination $out
+    $notices = Join-Path $out 'third-party-notices'
+    New-Item -ItemType Directory -Path $notices | Out-Null
+    foreach ($file in @('assets/fonts/ATTRIBUTION.md','assets/fonts/LICENSE-Inter-OFL.txt','assets/fonts/LICENSE-Lexend-OFL.txt','assets/fonts/LICENSE-RobotoMono-APACHE.txt','assets/icons/LICENSE','assets/icons/LICENSE-meliora-icons','vendor/ATTRIBUTION.md','vendor/image-trim/LICENSE-APACHE','vendor/image-trim/LICENSE-MIT','vendor/gpui-unofficial-shim/LICENSE-APACHE')) {
+        $noticeName = $file.Replace('/','-')
+        Copy-Item -LiteralPath (Join-Path $source $file) -Destination (Join-Path $notices $noticeName)
+    }
+    [IO.File]::WriteAllText((Join-Path $out 'BUILD.txt'), "Source: $sha`nTarget: $target`nProfile: $Profile`nSHA256: $((Get-FileHash -Algorithm SHA256 -LiteralPath $destination).Hash)`nPrivate developer build; no redistribution clearance.`n", (New-Object Text.UTF8Encoding($false)))
+    Write-Host "Built $destination. No application was launched. See docs/windows-local-acceptance.md."
+} finally { Pop-Location }

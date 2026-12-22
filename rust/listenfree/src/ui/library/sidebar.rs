@@ -1,0 +1,789 @@
+use cntp_i18n::tr;
+use gpui::{
+    App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Render, SharedString, StatefulInteractiveElement, Styled, Window, deferred, div,
+    prelude::FluentBuilder, px,
+};
+#[cfg(feature = "kugou")]
+use gpui::{ClickEvent, Div, Stateful};
+use std::time::Instant;
+
+#[cfg(feature = "kugou")]
+use crate::ui::components::icons::KUGOU;
+use crate::ui::components::icons::{
+    DISC, FOLDER, HEART, MICROPHONE, MUSIC, PLAYLIST, USERS, WORLD, icon,
+};
+#[cfg(target_os = "macos")]
+use crate::ui::components::icons::{SIDEBAR, SIDEBAR_INACTIVE};
+use crate::ui::components::tooltip::build_tooltip;
+#[cfg(feature = "kugou")]
+use crate::ui::design::ICON_SM;
+use crate::ui::models::LIKED_SONGS_PLAYLIST_ID;
+use crate::ui::storage::DEFAULT_SIDEBAR_WIDTH;
+use crate::ui::util::{reduced_motion_enabled, two_column_enabled};
+use crate::ui::{
+    components::{
+        resizable::{ResizeEdge, resizable},
+        sidebar::sidebar,
+    },
+    library::{NavigationHistory, ViewSwitchMessage, sidebar::playlists::PlaylistList},
+    models::Models,
+    theme::Theme,
+};
+#[cfg(feature = "kugou")]
+use meliora_core::kugou::shared_client;
+
+pub(crate) mod listenfree_navigation;
+mod playlists;
+
+use listenfree_navigation::{
+    PRIMARY_NAV_ORDER, PrimaryNavKey, SIDEBAR_COLLAPSED_PILL_HEIGHT, SIDEBAR_COLLAPSED_PILL_WIDTH,
+    SIDEBAR_CONTENT_MARGIN, SIDEBAR_DISABLED_OPACITY, SIDEBAR_EXPANDED_WIDTH, SIDEBAR_ICON_SIZE,
+    SIDEBAR_ITEM_GAP, SIDEBAR_ITEM_HEIGHT, SIDEBAR_ITEM_RADIUS, SIDEBAR_MAX_WIDTH,
+    SIDEBAR_MIN_WIDTH, SIDEBAR_SECTION_HEIGHT, compute_sidebar_target_width,
+    compute_sidebar_visuals, compute_tween_duration_ms, interpolate_sidebar_width,
+    primary_nav_enabled, resolve_initial_sidebar_width,
+};
+
+/// Single definition point for `EXPAND_SIDEBAR`, shared by `header.rs` and macOS `sidebar.rs`.
+pub(crate) fn expand_sidebar_label() -> SharedString {
+    tr!("EXPAND_SIDEBAR", "Expand Sidebar").into()
+}
+
+/// Single definition point for `COLLAPSE_SIDEBAR`, shared by `header.rs` and macOS `sidebar.rs`.
+pub(crate) fn collapse_sidebar_label() -> SharedString {
+    tr!("COLLAPSE_SIDEBAR", "Collapse Sidebar").into()
+}
+
+/// Auxiliary section header matching ListenFree `AppShell.qml` (`SectionLabel`):
+/// text when expanded, centered `30×2px` capsule when collapsed.
+fn section_label(
+    label: impl Into<SharedString>,
+    show_collapsed_pill: bool,
+    label_opacity: f32,
+    theme: &Theme,
+) -> impl IntoElement {
+    let label = label.into();
+    div()
+        .w_full()
+        .h(px(SIDEBAR_SECTION_HEIGHT))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .when(show_collapsed_pill, |this| {
+            this.justify_center().child(
+                div()
+                    .w(px(SIDEBAR_COLLAPSED_PILL_WIDTH))
+                    .h(px(SIDEBAR_COLLAPSED_PILL_HEIGHT))
+                    .rounded_full()
+                    .bg(theme.text_secondary)
+                    .opacity(0.65),
+            )
+        })
+        .when(!show_collapsed_pill, |this| {
+            this.px(px(11.0)).overflow_hidden().child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_secondary)
+                    .opacity(0.82 * label_opacity)
+                    .truncate()
+                    .child(label),
+            )
+        })
+}
+
+/// SIDEBAR_LOGIN 的唯一定义点：酷狗账号药丸使用，避免 i18n 重复定义。
+#[cfg(feature = "kugou")]
+fn login_label() -> SharedString {
+    tr!("SIDEBAR_LOGIN", "Log In").into()
+}
+
+/// 在线音源账号入口。展开时是「品牌图标 + 昵称/登录」药丸——折叠时退化为圆钮。
+#[cfg(feature = "kugou")]
+#[allow(clippy::too_many_arguments)]
+fn account_pill(
+    id: &'static str,
+    brand_icon: &'static str,
+    label: SharedString,
+    tooltip_text: SharedString,
+    logged_in: bool,
+    collapsed: bool,
+    theme: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let tint = if logged_in {
+        theme.text
+    } else {
+        theme.text_secondary
+    };
+
+    let pill = div()
+        .id(id)
+        .h(px(34.0))
+        .rounded_full()
+        .border_1()
+        // load-bearing color，同 sidebar_item：不设边框色 hover 就不生效
+        .border_color(theme.background_primary)
+        .bg(theme.background_primary)
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .overflow_hidden()
+        .hover(|this| this.bg(theme.nav_button_hover))
+        .active(|this| this.bg(theme.nav_button_active))
+        .tooltip(build_tooltip(tooltip_text))
+        .on_click(on_click);
+
+    if collapsed {
+        pill.size(px(36.0))
+            .justify_center()
+            .child(icon(brand_icon).size(ICON_SM).text_color(tint))
+    } else {
+        pill.w_full()
+            .px(px(11.0))
+            .gap(px(8.0))
+            .child(
+                icon(brand_icon)
+                    .size(ICON_SM)
+                    .flex_shrink_0()
+                    .text_color(tint),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tint)
+                    .child(label),
+            )
+    }
+}
+
+/// 挂在侧栏视图上驱动的宽度动画：折叠/展开 `animated_sidebar_width`。
+struct WidthTween {
+    from: f32,
+    to: f32,
+    duration_ms: u64,
+    started_at: Instant,
+}
+
+struct NavEntrySpec {
+    id: &'static str,
+    icon_path: &'static str,
+    label: SharedString,
+    tooltip: Option<SharedString>,
+    message: Option<ViewSwitchMessage>,
+    active: bool,
+    enabled: bool,
+}
+
+pub struct Sidebar {
+    playlists: Entity<PlaylistList>,
+    nav_model: Entity<NavigationHistory>,
+    last_collapsed: bool,
+    width_tween: Option<WidthTween>,
+}
+
+impl Sidebar {
+    pub fn new(cx: &mut App, nav_model: Entity<NavigationHistory>) -> Entity<Self> {
+        cx.new(|cx| {
+            cx.observe(&nav_model, |_, _, cx| cx.notify()).detach();
+
+            let sidebar_width = cx.global::<Models>().sidebar_width.clone();
+            cx.observe(&sidebar_width, |_, _, cx| cx.notify()).detach();
+
+            let sidebar_collapsed = cx.global::<Models>().sidebar_collapsed.clone();
+            cx.observe(&sidebar_collapsed, |_, _, cx| cx.notify())
+                .detach();
+
+            let animated_sidebar_width = cx.global::<Models>().animated_sidebar_width.clone();
+            cx.observe(&animated_sidebar_width, |_, _, cx| cx.notify())
+                .detach();
+
+            let current_w = f32::from(*sidebar_width.read(cx));
+            let normalized_w =
+                resolve_initial_sidebar_width(current_w, f32::from(DEFAULT_SIDEBAR_WIDTH));
+            if (current_w - normalized_w).abs() > 0.01 {
+                sidebar_width.update(cx, |v, _| *v = px(normalized_w));
+            }
+            let initial_collapsed = *sidebar_collapsed.read(cx);
+            let initial_animated = compute_sidebar_target_width(initial_collapsed, normalized_w);
+            if (f32::from(*animated_sidebar_width.read(cx)) - initial_animated).abs() > 0.01 {
+                animated_sidebar_width.update(cx, |v, _| *v = px(initial_animated));
+            }
+
+            #[cfg(feature = "kugou")]
+            cx.observe_global::<crate::ui::library::KugouAccountEpoch>(
+                |_: &mut Self, cx: &mut Context<Self>| cx.notify(),
+            )
+            .detach();
+
+            let playlists = PlaylistList::new(cx, nav_model.clone());
+            cx.observe(&playlists, |_, _, cx| cx.notify()).detach();
+
+            Self {
+                playlists,
+                nav_model,
+                last_collapsed: initial_collapsed,
+                width_tween: None,
+            }
+        })
+    }
+
+    fn nav_entry(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        show_collapsed_pill: bool,
+        label_opacity: f32,
+        theme: &Theme,
+        spec: NavEntrySpec,
+    ) -> impl IntoElement {
+        let state_id = (spec.id, 0u32);
+        let label_for_tooltip = spec.tooltip.clone().unwrap_or_else(|| spec.label.clone());
+        let icon_color = if !spec.enabled {
+            theme.text_secondary
+        } else if spec.active {
+            theme.button_primary
+        } else {
+            theme.text
+        };
+        let text_color = if !spec.enabled {
+            theme.text_secondary
+        } else if spec.active {
+            theme.button_primary
+        } else {
+            theme.text
+        };
+
+        let mut item = div()
+            .id(spec.id)
+            .relative()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .h(px(SIDEBAR_ITEM_HEIGHT))
+            .rounded(px(SIDEBAR_ITEM_RADIUS))
+            .overflow_x_hidden()
+            .border_1()
+            .when(show_collapsed_pill, |this| {
+                this.w(px(SIDEBAR_ITEM_HEIGHT)).justify_center()
+            })
+            .when(!show_collapsed_pill, |this| {
+                this.w_full().px(px(11.0)).gap(px(10.0))
+            })
+            .when(spec.active && spec.enabled, |this| {
+                this.bg(theme.nav_button_active)
+                    .border_color(theme.nav_button_active_border)
+                    .shadow_sm()
+                    .when(!show_collapsed_pill, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left(px(3.0))
+                                .top(px(10.0))
+                                .bottom(px(10.0))
+                                .w(px(3.0))
+                                .rounded_full()
+                                .bg(theme.button_primary),
+                        )
+                    })
+            })
+            .when(!spec.active && spec.enabled, |this| {
+                // load-bearing color，同 sidebar_item：不设边框色 hover 就不生效
+                this.bg(theme.background_primary)
+                    .border_color(theme.background_primary)
+                    .cursor_pointer()
+                    .hover(|el| {
+                        el.bg(theme.nav_button_hover)
+                            .border_color(theme.nav_button_hover_border)
+                    })
+                    .active(|el| {
+                        el.bg(theme.nav_button_active)
+                            .border_color(theme.nav_button_active_border)
+                    })
+            })
+            .when(!spec.enabled, |this| {
+                this.bg(theme.background_primary)
+                    .border_color(theme.background_primary)
+                    .opacity(SIDEBAR_DISABLED_OPACITY)
+                    .cursor_default()
+            })
+            .child(
+                icon(spec.icon_path)
+                    .size(px(SIDEBAR_ICON_SIZE))
+                    .flex_shrink_0()
+                    .text_color(icon_color),
+            )
+            .when(!show_collapsed_pill, |this| {
+                this.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(14.0))
+                        .line_height(px(20.0))
+                        .font_weight(if spec.active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(text_color)
+                        .opacity(label_opacity)
+                        .child(spec.label.clone()),
+                )
+            });
+
+        if let (true, Some(message)) = (spec.enabled, spec.message) {
+            item = item.on_click(cx.listener(move |this, _, _, cx| {
+                this.nav_model.update(cx, |_, cx| cx.emit(message));
+            }));
+        }
+
+        if show_collapsed_pill {
+            let hover_state = window.use_keyed_state(state_id, cx, |_, _| false);
+            let is_hovered = *hover_state.read(cx);
+            let tooltip_text = label_for_tooltip;
+            div()
+                .relative()
+                .w_full()
+                .flex()
+                .justify_center()
+                .id((spec.id, 1u32))
+                .on_hover(move |hover, _, cx| {
+                    if *hover_state.read(cx) != *hover {
+                        hover_state.write(cx, *hover);
+                    }
+                })
+                .child(item)
+                .when(is_hovered, |this| {
+                    this.child(deferred(
+                        div()
+                            .absolute()
+                            .left_full()
+                            .top(px(4.0))
+                            .ml(px(8.0))
+                            .bg(theme.elevated_background)
+                            .border_1()
+                            .border_color(theme.elevated_border_color)
+                            .rounded(px(theme.radius_md))
+                            .shadow_md()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .whitespace_nowrap()
+                            .child(tooltip_text),
+                    ))
+                })
+                .into_any_element()
+        } else {
+            if let Some(tooltip_text) = spec.tooltip {
+                item = item.tooltip(build_tooltip(tooltip_text));
+            }
+            item.into_any_element()
+        }
+    }
+
+    fn build_primary_spec(
+        key: PrimaryNavKey,
+        sidebar_view: ViewSwitchMessage,
+        liked_playlist_id: i64,
+    ) -> NavEntrySpec {
+        let enabled = primary_nav_enabled(key, cfg!(feature = "kugou"));
+        match key {
+            PrimaryNavKey::Discover => {
+                let label: SharedString = tr!("NAV_DISCOVER", "Discover").into();
+                #[cfg(feature = "kugou")]
+                {
+                    NavEntrySpec {
+                        id: "nav-discover",
+                        icon_path: WORLD,
+                        label,
+                        tooltip: Some(tr!("KUGOU_RANKS", "Rankings").into()),
+                        message: Some(ViewSwitchMessage::KugouRanks),
+                        active: matches!(sidebar_view, ViewSwitchMessage::KugouRanks),
+                        enabled,
+                    }
+                }
+                #[cfg(not(feature = "kugou"))]
+                {
+                    NavEntrySpec {
+                        id: "nav-discover",
+                        icon_path: WORLD,
+                        label,
+                        tooltip: Some(
+                            tr!(
+                                "NAV_UNAVAILABLE_DISCOVER",
+                                "Discover is not yet connected (requires online source #16)"
+                            )
+                            .into(),
+                        ),
+                        message: None,
+                        active: false,
+                        enabled,
+                    }
+                }
+            }
+            PrimaryNavKey::Playlists => {
+                let label: SharedString = tr!("NAV_PLAYLISTS", "Playlists").into();
+                #[cfg(feature = "kugou")]
+                {
+                    NavEntrySpec {
+                        id: "nav-playlists",
+                        icon_path: PLAYLIST,
+                        label,
+                        tooltip: Some(tr!("KUGOU_PLAYLISTS", "KuGou Playlists").into()),
+                        message: Some(ViewSwitchMessage::KugouPlaylists),
+                        active: matches!(sidebar_view, ViewSwitchMessage::KugouPlaylists),
+                        enabled,
+                    }
+                }
+                #[cfg(not(feature = "kugou"))]
+                {
+                    NavEntrySpec {
+                        id: "nav-playlists",
+                        icon_path: PLAYLIST,
+                        label,
+                        tooltip: Some(
+                            tr!(
+                                "NAV_UNAVAILABLE_PLAYLISTS",
+                                "Online playlists are not yet connected (#16); local playlists are listed below"
+                            )
+                            .into(),
+                        ),
+                        message: None,
+                        active: false,
+                        enabled,
+                    }
+                }
+            }
+            PrimaryNavKey::Radio => NavEntrySpec {
+                id: "nav-radio",
+                icon_path: MICROPHONE,
+                label: tr!("NAV_RADIO", "Radio").into(),
+                tooltip: Some(
+                    tr!(
+                        "NAV_UNAVAILABLE_RADIO",
+                        "Radio is not yet connected (requires online source #16)"
+                    )
+                    .into(),
+                ),
+                message: None,
+                active: false,
+                enabled,
+            },
+            PrimaryNavKey::Songs => NavEntrySpec {
+                id: "nav-tracks",
+                icon_path: MUSIC,
+                label: tr!("TRACKS", "Tracks").into(),
+                tooltip: None,
+                message: Some(ViewSwitchMessage::Tracks),
+                active: matches!(sidebar_view, ViewSwitchMessage::Tracks),
+                enabled,
+            },
+            PrimaryNavKey::Albums => NavEntrySpec {
+                id: "nav-albums",
+                icon_path: DISC,
+                label: tr!("ALBUMS", "Albums").into(),
+                tooltip: None,
+                message: Some(ViewSwitchMessage::Albums),
+                active: matches!(
+                    sidebar_view,
+                    ViewSwitchMessage::Albums | ViewSwitchMessage::Release(_, _)
+                ),
+                enabled,
+            },
+            PrimaryNavKey::Artists => NavEntrySpec {
+                id: "nav-artists",
+                icon_path: USERS,
+                label: tr!("ARTISTS", "Artists").into(),
+                tooltip: None,
+                message: Some(ViewSwitchMessage::Artists),
+                active: matches!(
+                    sidebar_view,
+                    ViewSwitchMessage::Artists | ViewSwitchMessage::Artist(_)
+                ),
+                enabled,
+            },
+            PrimaryNavKey::MyFavorites => NavEntrySpec {
+                id: "nav-favorites",
+                icon_path: HEART,
+                label: tr!("NAV_MY_FAVORITES", "My Favorites").into(),
+                tooltip: None,
+                message: Some(ViewSwitchMessage::Playlist(liked_playlist_id)),
+                active: sidebar_view == ViewSwitchMessage::Playlist(liked_playlist_id),
+                enabled,
+            },
+        }
+    }
+}
+
+impl Render for Sidebar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _render = crate::tally_render(crate::RenderedView::Sidebar);
+        let theme = cx.global::<Theme>().clone();
+        let current_view = self.nav_model.read(cx).current();
+        let two_column = two_column_enabled(cx);
+
+        let sidebar_view = if two_column && current_view.is_detail_page() {
+            self.nav_model
+                .read(cx)
+                .last_matching(ViewSwitchMessage::is_key_page)
+                .unwrap_or(current_view)
+        } else {
+            current_view
+        };
+
+        let liked_playlist_id = self
+            .playlists
+            .read(cx)
+            .liked_playlist_id()
+            .unwrap_or(LIKED_SONGS_PLAYLIST_ID);
+
+        let sidebar_width = cx.global::<Models>().sidebar_width.clone();
+        let sidebar_collapsed_entity = cx.global::<Models>().sidebar_collapsed.clone();
+        let animated_sidebar_width = cx.global::<Models>().animated_sidebar_width.clone();
+        let collapsed = *sidebar_collapsed_entity.read(cx);
+        let target_width =
+            compute_sidebar_target_width(collapsed, f32::from(*sidebar_width.read(cx)));
+
+        if self.last_collapsed != collapsed {
+            self.last_collapsed = collapsed;
+            let from = f32::from(*animated_sidebar_width.read(cx));
+            let duration_ms =
+                compute_tween_duration_ms(from, target_width, reduced_motion_enabled(cx));
+            if duration_ms == 0 {
+                self.width_tween = None;
+            } else {
+                self.width_tween = Some(WidthTween {
+                    from,
+                    to: target_width,
+                    duration_ms,
+                    started_at: Instant::now(),
+                });
+            }
+        }
+
+        if let Some(tween) = &self.width_tween {
+            let elapsed_ms = tween.started_at.elapsed().as_secs_f32() * 1000.0;
+            let (next_width, done) = interpolate_sidebar_width(
+                tween.from,
+                tween.to,
+                elapsed_ms,
+                tween.duration_ms as f32,
+            );
+            if done {
+                self.width_tween = None;
+                let cur = f32::from(*animated_sidebar_width.read(cx));
+                if (cur - target_width).abs() > 0.01 {
+                    animated_sidebar_width.update(cx, |v, cx| {
+                        *v = px(target_width);
+                        cx.notify();
+                    });
+                }
+            } else {
+                let cur = f32::from(*animated_sidebar_width.read(cx));
+                if (cur - next_width).abs() > 0.01 {
+                    animated_sidebar_width.update(cx, |v, cx| {
+                        *v = px(next_width);
+                        cx.notify();
+                    });
+                }
+                window.request_animation_frame();
+            }
+        } else {
+            let cur = f32::from(*animated_sidebar_width.read(cx));
+            if (cur - target_width).abs() > 0.01 {
+                animated_sidebar_width.update(cx, |v, cx| {
+                    *v = px(target_width);
+                    cx.notify();
+                });
+            }
+        }
+
+        let animated_width = *animated_sidebar_width.read(cx);
+        let visuals = compute_sidebar_visuals(f32::from(animated_width), collapsed);
+
+        let mut sidebar_content = sidebar()
+            .width(animated_width)
+            .id("main-sidebar")
+            .h_full()
+            .max_h_full()
+            .bg(theme.background_primary)
+            .pt(px(8.0))
+            .pb(px(8.0))
+            .px(px(SIDEBAR_CONTENT_MARGIN))
+            .overflow_x_hidden()
+            .when(visuals.show_collapsed_pill, |this| this.items_center());
+
+        let mut nav_group = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap(px(SIDEBAR_ITEM_GAP))
+            .when(visuals.show_collapsed_pill, |this| this.items_center());
+
+        // On macOS the system traffic lights occupy the top bar left edge, so
+        // keep the brand collapse toggle at the top of the sidebar itself.
+        #[cfg(target_os = "macos")]
+        {
+            let toggle_tip = if collapsed {
+                expand_sidebar_label()
+            } else {
+                collapse_sidebar_label()
+            };
+            let sidebar_collapsed_for_click = sidebar_collapsed_entity.clone();
+            nav_group = nav_group.child(
+                div()
+                    .id("sidebar-toggle")
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .h(px(SIDEBAR_ITEM_HEIGHT))
+                    .rounded(px(SIDEBAR_ITEM_RADIUS))
+                    .cursor_pointer()
+                    .when(visuals.show_collapsed_pill, |this| {
+                        this.w(px(SIDEBAR_ITEM_HEIGHT)).justify_center()
+                    })
+                    .when(!visuals.show_collapsed_pill, |this| {
+                        this.w_full().px(px(11.0)).gap(px(10.0))
+                    })
+                    .hover(|el| el.bg(theme.nav_button_hover))
+                    .active(|el| el.bg(theme.nav_button_active))
+                    .tooltip(build_tooltip(toggle_tip))
+                    .on_click(move |_, _, cx| {
+                        sidebar_collapsed_for_click.update(cx, |v, cx| {
+                            *v = !*v;
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        icon(if collapsed { SIDEBAR } else { SIDEBAR_INACTIVE })
+                            .size(px(SIDEBAR_ICON_SIZE))
+                            .flex_shrink_0()
+                            .text_color(theme.text),
+                    )
+                    .when(!visuals.show_collapsed_pill, |this| {
+                        this.child(
+                            div()
+                                .text_size(px(16.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .opacity(visuals.label_opacity)
+                                .whitespace_nowrap()
+                                .child("ListenFree"),
+                        )
+                    }),
+            );
+        }
+
+        // ListenFree primary navigation order: 发现 / 歌单 / 电台 / 歌曲 / 专辑 / 艺术家 / 我的收藏.
+        for key in PRIMARY_NAV_ORDER {
+            let spec = Self::build_primary_spec(key, sidebar_view, liked_playlist_id);
+            nav_group = nav_group.child(Self::nav_entry(
+                window,
+                cx,
+                visuals.show_collapsed_pill,
+                visuals.label_opacity,
+                &theme,
+                spec,
+            ));
+        }
+
+        // Auxiliary section: Files + real SQLite playlists / New Playlist.
+        nav_group = nav_group
+            .child(div().h(px(2.0)).flex_shrink_0())
+            .child(section_label(
+                tr!("SIDEBAR_LIST_SECTION", "List"),
+                visuals.show_collapsed_pill,
+                visuals.label_opacity,
+                &theme,
+            ))
+            .child(Self::nav_entry(
+                window,
+                cx,
+                visuals.show_collapsed_pill,
+                visuals.label_opacity,
+                &theme,
+                NavEntrySpec {
+                    id: "files",
+                    icon_path: FOLDER,
+                    label: tr!("FILES", "Files").into(),
+                    tooltip: None,
+                    message: Some(ViewSwitchMessage::Files),
+                    active: matches!(sidebar_view, ViewSwitchMessage::Files),
+                    enabled: true,
+                },
+            ));
+
+        sidebar_content = sidebar_content
+            .child(nav_group)
+            .child(self.playlists.clone());
+
+        // Preserve KuGou account entry when built with `--features kugou`.
+        #[cfg(feature = "kugou")]
+        {
+            let profile = shared_client().cached_user_profile();
+            let nickname = profile
+                .as_ref()
+                .filter(|p| !p.nickname.is_empty())
+                .map(|p| SharedString::from(p.nickname.clone()));
+            let logged_in = nickname.is_some();
+            let label: SharedString = nickname.clone().unwrap_or_else(login_label);
+            let tooltip_text = nickname.unwrap_or_else(|| tr!("KUGOU_LOGIN").into());
+
+            let kugou_pill = account_pill(
+                "kugou-account",
+                KUGOU,
+                label,
+                tooltip_text,
+                logged_in,
+                visuals.show_collapsed_pill,
+                &theme,
+                cx.listener(|_, _, _, cx| {
+                    crate::ui::settings::open_settings_window_with_section(
+                        cx,
+                        crate::ui::settings::SettingsSectionKind::Kugou,
+                    );
+                }),
+            );
+
+            let account_row = if visuals.show_collapsed_pill {
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .pt(px(4.0))
+                    .child(kugou_pill)
+            } else {
+                div().w_full().flex().pt(px(4.0)).child(kugou_pill)
+            };
+            sidebar_content = sidebar_content.child(account_row);
+        }
+
+        if collapsed || self.width_tween.is_some() {
+            div()
+                .w(animated_width)
+                .h_full()
+                .flex_shrink_0()
+                .bg(theme.background_primary)
+                .border_r_1()
+                .border_color(theme.border_color)
+                .child(sidebar_content)
+                .into_any_element()
+        } else {
+            resizable("main-sidebar-resizable", sidebar_width, ResizeEdge::Right)
+                .min_size(px(SIDEBAR_MIN_WIDTH))
+                .max_size(px(SIDEBAR_MAX_WIDTH))
+                .default_size(px(SIDEBAR_EXPANDED_WIDTH))
+                .h_full()
+                .child(sidebar_content)
+                .into_any_element()
+        }
+    }
+}

@@ -1,0 +1,26 @@
+# Windows x64 本地播放器 · 独立构建与初次验收
+
+当前目标是完整本地播放器，不等待真实在线源、全量后续页面、液态玻璃深度优化或 165Hz 才交付首版。最终质量与性能目标不降低。本文件用于王璞在自己的 Windows 电脑上独立验收；Dot 不接入用户电脑。
+
+## 构建（MSVC 首选）
+
+1. 在 Windows x64 安装 Git、Rustup、CMake、Visual Studio 2026 或兼容的 MSVC C++ 生成工具（含 x64 工具及 Windows SDK）。已有环境无需重装。在 x64 Developer PowerShell 执行 `rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal` 和 `rustup target add x86_64-pc-windows-msvc --toolchain 1.100.1-x86_64-pc-windows-msvc`。这些是用户自行执行的先决条件，不由 Dot 安装或改权限。
+2. 克隆私有仓库的 `dot/rust-gpui`（正式源码迁移合并后；候选期间可以单独 checkout #25 任务分支），不要修改旧 ListenFree 或 main。工作区 `rust/listenfree`，不需要重放 patch。不要复制旧 `.env`。
+3. 在仓库根运行 `./scripts/build-listenfree-windows.ps1 -Profile release -Jobs 2`（在 x64 Developer PowerShell 中，不改变系统执行策略）。如已缓存依赖可加 `-Offline`；若需要冷缓存先 `cd rust/listenfree; cargo +1.100.1-x86_64-pc-windows-msvc fetch --locked --target x86_64-pc-windows-msvc`。低内存可 `-Jobs 1`；快速开发版 `-Profile dev`；需要单元测试加 `-RunTests`。
+4. 脚本在成功链接后才生成全新便携目录、`ListenFreeNext.exe` 与精确 `ListenFreeNext.portable` 标记；不自动运行、不自动扫音乐、不上传、不发布。开发构建不得重新分发，依赖和 AAC 等许可核对仍需完成。可自行双击可执行文件。
+
+## 实机首版验收清单
+
+- 空配置首次启动，不索引默认 Music 目录，不访问旧 ListenFree/Meliora 数据；在 EXE 旁形成专属数据目录。若程序没有启动，保留错误及 logs，不删除旧数据。
+- 用用户明确选中的独立测试文件夹导入 WAV、FLAC、MP3（AAC/Opus 同样核验）。首启 0 首 → 导入正确数量，曲名/艺术家/专辑/封面显示，真实曲库滚动、搜索排序、选中/双击/Enter 播放。
+- Windows 默认实际音频端点发声；播放、暂停、拖动定位松手提交、实时音量、上首/下首、至少三首连续播放、设备切换后恢复。记录实际输出配置、采样率及异常；不要把虚拟 PCM 记录当 Windows 声卡验证。
+- 侧栏展开/收起、中文导航、顶栏搜索/前进后退/主题/设置、浮岛控件顺序、详情展开收回、真实封面/无图回退、普通 LRC 与逐字 KRC/LX 时间、队列定位当前/插队/清空；改变设置与窗口后退出重启，核对持久化和播放时钟。
+- 窄/宽窗、Windows 11 2560×1600 165Hz、明暗主题截图；以 ListenFree 的布局及交互核对。记录失败和构建 SHA。性能测量在功能闭环稳定后按 validation.md 单独测，不以 Linux 软件渲染替代。
+
+所有实际 Windows 运行、MSVC 首次构建、端点发声和硬件高刷验证尚待用户实机。已验证的早期 Linux 真应用和 Windows GNU x64 链接只能作为先前代码的证据，正式源码和新版 UI 另做回归。
+
+## 2026-12-22 云端实际回归
+
+正式源码首次完整 Linux 构建已通过；真实便携启动空库、明确导入 3 首合成 FLAC、原资料哨兵保持、坏 marker 拒绝。实际 GPUI 中文侧栏、歌曲列表、队列、播放控制和重启设置已运行；使用独立 PulseAudio 虚拟端点捕获非零 PCM，切换上一首；照片为软件渲染实际应用。按旧版 FloatingPlayer.qml:151–159 与 AppShell.qml:627、1353 纠正封面默认双击和悬停预览的差异：浮岛单击进入详情，Escape 返回，实际复测真封面与逐字歌词显示。其他 compact 行保留既有行为。没有重写已合格部分。QML 其余几何/响应差异由 #27 核对修正。此为云端功能回归，不是 Windows 声卡、硬件高刷或最终材质。正式源码 Windows GNU x64 dev 完整交叉链接已通过；与实际 Linux 回归的 694 源码/资源路径逐字节一致，生成 AMD64 PE 与便携标记，未禁用 AAC（FDK 临时兼容头已恢复原始 SHA）。MSVC 与本机实测待验收。此为开发构建验证，不是 Windows 已运行或公开分发许可。
+
+交叉构建开发证据：PE SHA-256 `3395841ada16317ab671bc93ca870202203e06a8722ae838fc1620f22621070f`，237,065,236 bytes，MinGW GNU x64 dev。FDK 原始恢复 SHA-256 `e75f74edd8f03aee2a35986faa8c4ad7c0f18ac667559632c452a8586b3be8e6`。无本机听音、GPU、功耗或真实 165Hz 数据。

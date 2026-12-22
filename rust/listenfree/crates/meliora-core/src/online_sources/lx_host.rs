@@ -1,0 +1,508 @@
+//! Trusted parent side of the ListenFree SourceHost v1 protocol.
+//! This is intentionally not registered as an online provider yet. An approved,
+//! sandboxed child and a separately enforced media-fetch policy must precede
+//! enabling third-party scripts in the application.
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    process::Stdio,
+    time::Duration,
+};
+
+#[cfg(any(test, feature = "listenfree_source_smoke"))]
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    task::{AbortHandle, JoinSet},
+    time::{Instant, timeout_at},
+};
+#[cfg(any(test, feature = "listenfree_source_smoke"))]
+use url::Url;
+#[cfg(any(test, feature = "listenfree_source_smoke"))]
+use zed_reqwest::{
+    Client, Method,
+    header::{HeaderName, HeaderValue},
+};
+
+const MAX_FRAME: usize = 2 * 1024 * 1024;
+#[cfg(any(test, feature = "listenfree_source_smoke"))]
+const MAX_REPLY: usize = 512 * 1024;
+const MAX_EVENTS: usize = 512;
+const MAX_PENDING: usize = 16;
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(12);
+static HOST_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostError {
+    Launch,
+    Protocol,
+    Limit,
+    Timeout,
+    Rejected,
+    NetworkPolicy,
+}
+
+pub type Result<T> = std::result::Result<T, HostError>;
+
+/// A transport implementation is trusted parent code. It must reject
+/// unapproved origins, addresses, redirects and headers, enforce resource
+/// budgets, and validate returned URLs independently. No production script
+/// loader or provider registers this interface until its OS isolation and
+/// media-fetch policy are implemented.
+#[async_trait::async_trait]
+pub trait SourceHostTransport: Send + Sync {
+    async fn request(&self, packet: Value) -> Result<Value>;
+    fn validate_result_url(&self, url: &str) -> Result<()>;
+}
+
+/// Exact fixture-only endpoint. Do not turn this into a general localhost
+/// allow-list. Real script transport requires approval, DNS pinning, and a
+/// policy that also protects the separate media and image clients.
+#[cfg(any(test, feature = "listenfree_source_smoke"))]
+#[derive(Clone)]
+pub(crate) struct FixtureBroker {
+    client: Client,
+    origin: Url,
+}
+
+#[cfg(any(test, feature = "listenfree_source_smoke"))]
+impl FixtureBroker {
+    pub(crate) fn new(origin: &str) -> Result<Self> {
+        let origin = Url::parse(origin).map_err(|_| HostError::NetworkPolicy)?;
+        if origin.scheme() != "http"
+            || origin.host_str() != Some("127.0.0.1")
+            || origin.port().is_none()
+            || origin.path() != "/"
+            || origin.query().is_some()
+            || origin.fragment().is_some()
+            || !origin.username().is_empty()
+            || origin.password().is_some()
+        {
+            return Err(HostError::NetworkPolicy);
+        }
+        let client = Client::builder()
+            .no_proxy()
+            .redirect_policy(zed_reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(4))
+            .build()
+            .map_err(|_| HostError::NetworkPolicy)?;
+        Ok(Self { client, origin })
+    }
+
+    fn url(&self, raw: &str) -> Result<Url> {
+        if raw.len() > 8192 || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(HostError::NetworkPolicy);
+        }
+        let url = Url::parse(raw).map_err(|_| HostError::NetworkPolicy)?;
+        if url.origin() != self.origin.origin()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(HostError::NetworkPolicy);
+        }
+        Ok(url)
+    }
+}
+#[cfg(any(test, feature = "listenfree_source_smoke"))]
+#[async_trait::async_trait]
+impl SourceHostTransport for FixtureBroker {
+    fn validate_result_url(&self, url: &str) -> Result<()> {
+        self.url(url).map(|_| ())
+    }
+    async fn request(&self, packet: Value) -> Result<Value> {
+        let url = self.url(packet["url"].as_str().ok_or(HostError::Protocol)?)?;
+        let opts = packet["options"].as_object().ok_or(HostError::Protocol)?;
+        // The first actual broker supports GET only. Reject unsupported options
+        // rather than silently sending a semantically different request.
+        if opts
+            .keys()
+            .any(|k| !matches!(k.as_str(), "method" | "headers"))
+            || opts
+                .get("method")
+                .is_some_and(|m| m.as_str() != Some("GET"))
+        {
+            return Err(HostError::NetworkPolicy);
+        }
+        let mut req = self.client.request(Method::GET, url);
+        if let Some(headers) = opts.get("headers") {
+            let headers = headers.as_object().ok_or(HostError::Protocol)?;
+            if headers.len() > 16 {
+                return Err(HostError::Limit);
+            }
+            for (k, v) in headers {
+                let key =
+                    HeaderName::from_bytes(k.as_bytes()).map_err(|_| HostError::NetworkPolicy)?;
+                // No cookies, auth, Host override, proxy/forwarding, or credentials.
+                if !matches!(key.as_str(), "accept" | "x-lf-test") {
+                    return Err(HostError::NetworkPolicy);
+                }
+                let value = v
+                    .as_str()
+                    .filter(|s| s.len() <= 1024)
+                    .ok_or(HostError::Limit)?;
+                req = req.header(
+                    key,
+                    HeaderValue::from_str(value).map_err(|_| HostError::NetworkPolicy)?,
+                );
+            }
+        }
+        let mut response = req.send().await.map_err(|_| HostError::Rejected)?;
+        if response.status().is_redirection() {
+            return Err(HostError::NetworkPolicy);
+        }
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_REPLY as u64)
+        {
+            return Err(HostError::Limit);
+        }
+        let status = response.status().as_u16();
+        let mut headers = serde_json::Map::new();
+        for key in ["content-type", "content-length"] {
+            if let Some(value) = response.headers().get(key).and_then(|v| v.to_str().ok()) {
+                headers.insert(key.into(), json!(value));
+            }
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| HostError::Rejected)? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_REPLY {
+                return Err(HostError::Limit);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let body = serde_json::from_slice::<Value>(&bytes)
+            .unwrap_or_else(|_| json!(String::from_utf8_lossy(&bytes)));
+        let result = json!({"response":{"statusCode":status,"headers":headers,"rawBase64":STANDARD.encode(&bytes)},"body":body});
+        Ok(result)
+    }
+}
+
+/// Owned single-operation child: a timed-out, cancelled, or failed operation
+/// can never reuse an old JS context. Dropping the future kills the child and
+/// aborts every pending broker task. stderr is never captured or logged.
+pub struct Session {
+    _child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    broker: std::sync::Arc<dyn SourceHostTransport>,
+    deadline: Instant,
+    jobs: JoinSet<(String, Value)>,
+    live: HashMap<String, AbortHandle>,
+    events: usize,
+    seen: HashSet<String>,
+}
+
+impl Session {
+    async fn next(&mut self) -> Result<Value> {
+        let mut frame = Vec::new();
+        let n = timeout_at(
+            self.deadline,
+            (&mut self.output)
+                .take((MAX_FRAME + 1) as u64)
+                .read_until(b'\n', &mut frame),
+        )
+        .await
+        .map_err(|_| HostError::Timeout)?
+        .map_err(|_| HostError::Protocol)?;
+        if n == 0 || n > MAX_FRAME || frame.last() != Some(&b'\n') {
+            return Err(HostError::Protocol);
+        }
+        self.events += 1;
+        if self.events > MAX_EVENTS {
+            return Err(HostError::Limit);
+        }
+        serde_json::from_slice(&frame).map_err(|_| HostError::Protocol)
+    }
+
+    async fn send(&mut self, packet: Value) -> Result<()> {
+        let mut bytes = serde_json::to_vec(&packet).map_err(|_| HostError::Protocol)?;
+        if bytes.len() >= MAX_FRAME {
+            return Err(HostError::Limit);
+        }
+        bytes.push(b'\n');
+        timeout_at(self.deadline, self.input.write_all(&bytes))
+            .await
+            .map_err(|_| HostError::Timeout)?
+            .map_err(|_| HostError::Protocol)
+    }
+
+    pub async fn run_trusted_fixture(
+        exe: &Path,
+        broker: std::sync::Arc<dyn SourceHostTransport>,
+        script: &str,
+        event: Value,
+    ) -> Result<Value> {
+        // This is a trusted synthetic-script entry point only; no automatic
+        // script discovery. OS sandboxing must gate any real user input.
+        if !exe.is_absolute() || script.len() > 1024 * 1024 {
+            return Err(HostError::Limit);
+        }
+        let action = match event["action"].as_str() {
+            Some("musicUrl") => "musicUrl",
+            Some("pic") => "pic",
+            Some("lyric") => "lyric",
+            _ => return Err(HostError::Protocol),
+        };
+        let deadline = Instant::now() + TOTAL_TIMEOUT;
+        let _permit = timeout_at(deadline, HOST_SLOTS.acquire())
+            .await
+            .map_err(|_| HostError::Timeout)?
+            .map_err(|_| HostError::Launch)?;
+        let mut child = Command::new(exe)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| HostError::Launch)?;
+        let input = child.stdin.take().ok_or(HostError::Launch)?;
+        let output = BufReader::new(child.stdout.take().ok_or(HostError::Launch)?);
+        let mut s = Self {
+            _child: child,
+            input,
+            output,
+            broker,
+            deadline,
+            jobs: JoinSet::new(),
+            live: HashMap::new(),
+            events: 0,
+            seen: HashSet::new(),
+        };
+        let hello = s.next().await?;
+        if hello["type"] != "hello" || hello["protocol"] != 1 {
+            return Err(HostError::Protocol);
+        }
+        s.send(json!({"type":"load","script":script})).await?;
+        s.drive(true).await?;
+        s.send(json!({"type":"call","id":"resolve-1","event":event}))
+            .await?;
+        let result = s.drive(false).await?;
+        // This is a distinct result, not trust inherited from the child.
+        match action {
+            "musicUrl" | "pic" => s
+                .broker
+                .validate_result_url(result.as_str().ok_or(HostError::Protocol)?)?,
+            "lyric" if result["lyric"].is_string() => {}
+            _ => return Err(HostError::Protocol),
+        }
+        s.jobs.abort_all();
+        s.live.clear();
+        s.send(json!({"type":"shutdown"})).await?;
+        let status = timeout_at(s.deadline, s._child.wait())
+            .await
+            .map_err(|_| HostError::Timeout)?
+            .map_err(|_| HostError::Protocol)?;
+        if !status.success() {
+            return Err(HostError::Protocol);
+        }
+        Ok(result)
+    }
+
+    async fn drive(&mut self, initializing: bool) -> Result<Value> {
+        let mut terminal = None;
+        loop {
+            let packet = self.next().await?;
+            match packet["type"].as_str() {
+                Some("idle") => {
+                    if let Some(result) = terminal.take() {
+                        return Ok(result);
+                    }
+                    // At idle the child awaits a parent response. Await a
+                    // real HTTP/timer completion, ignoring cancelled jobs.
+                    loop {
+                        let done = timeout_at(self.deadline, self.jobs.join_next())
+                            .await
+                            .map_err(|_| HostError::Timeout)?
+                            .ok_or(HostError::Rejected)?;
+                        if let Ok((id, response)) = done {
+                            if self.live.remove(&id).is_some() {
+                                self.send(response).await?;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Some("initialized") if initializing && terminal.is_none() => {
+                    terminal = Some(packet["data"].clone())
+                }
+                Some("result")
+                    if !initializing && packet["id"] == "resolve-1" && terminal.is_none() =>
+                {
+                    terminal = Some(packet["value"].clone())
+                }
+                Some("error" | "fatal") => return Err(HostError::Rejected),
+                Some("update_available") => {}
+                Some("http_cancel" | "timer_cancel") => {
+                    let id = packet["id"].as_str().ok_or(HostError::Protocol)?;
+                    if let Some(job) = self.live.remove(id) {
+                        job.abort();
+                    }
+                }
+                Some("http_request" | "timer_set") => {
+                    if terminal.is_some() || self.live.len() >= MAX_PENDING {
+                        return Err(HostError::Limit);
+                    }
+                    let id = packet["id"]
+                        .as_str()
+                        .filter(|s| {
+                            !s.is_empty()
+                                && s.len() <= 128
+                                && s.bytes().all(|b| b.is_ascii_alphanumeric())
+                        })
+                        .ok_or(HostError::Protocol)?
+                        .to_owned();
+                    if !self.seen.insert(id.clone()) {
+                        return Err(HostError::Protocol);
+                    }
+                    let job_id = id.clone();
+                    let broker = self.broker.clone();
+                    let task = self.jobs.spawn(async move {
+                        let reply = if packet["type"] == "timer_set" {
+                            let millis = packet["delay_ms"].as_u64().unwrap_or(60_000).min(60_000);
+                            tokio::time::sleep(Duration::from_millis(millis)).await;
+                            json!({"type":"timer_fire","id":job_id})
+                        } else {
+                            match broker.request(packet).await {
+                                Ok(packet) => {
+                                    json!({"type":"http_response","id":job_id,"packet":packet})
+                                }
+                                Err(_) => json!({"type":"http_response","id":job_id,"error":true}),
+                            }
+                        };
+                        (job_id, reply)
+                    });
+                    self.live.insert(id, task);
+                }
+                _ => return Err(HostError::Protocol),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn endpoint_policy_uses_exact_loopback_origin() {
+        let broker = FixtureBroker::new("http://127.0.0.1:34117/").unwrap();
+        assert!(broker.url("http://127.0.0.1:34117/resolve").is_ok());
+        for bad in [
+            "https://127.0.0.1:34117/a",
+            "http://127.0.0.1:34118/a",
+            "http://user@127.0.0.1:34117/a",
+            "http://localhost:34117/a",
+            "file:///etc/passwd",
+            "http://127.0.0.1:34117/a#fragment",
+        ] {
+            assert_eq!(broker.url(bad), Err(HostError::NetworkPolicy));
+        }
+    }
+
+    #[tokio::test]
+    async fn actual_child_resolves_real_http_and_rejects_other_origins() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, AtomicUsize, Ordering},
+            },
+            thread,
+        };
+        let exe =
+            std::env::var_os("LISTENFREE_TEST_SOURCEHOST").expect("build the pinned child first");
+        let exe = std::fs::canonicalize(exe).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let (hits, stop, base) = (hits.clone(), stop.clone(), base.clone());
+            thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut c, _)) => {
+                            c.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                            let mut head = Vec::new();
+                            let mut tmp = [0; 512];
+                            while !head.ends_with(b"\r\n\r\n") && head.len() < 8192 {
+                                let n = c.read(&mut tmp).unwrap_or(0);
+                                if n == 0 {
+                                    break;
+                                }
+                                head.extend_from_slice(&tmp[..n]);
+                            }
+                            let text = String::from_utf8_lossy(&head);
+                            if text.starts_with("GET /resolve ") {
+                                hits.fetch_add(1, Ordering::AcqRel);
+                                let body = json!({"url":format!("{base}/track.flac")}).to_string();
+                                let _ = write!(
+                                    c,
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                            } else {
+                                let _ = write!(
+                                    c,
+                                    "HTTP/1.1 302 Found\r\nLocation: {base}/resolve\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2))
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+        struct Guard(Arc<AtomicBool>, Option<thread::JoinHandle<()>>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+                self.1.take().unwrap().join().unwrap();
+            }
+        }
+        let _guard = Guard(stop, Some(server));
+        let broker = FixtureBroker::new(&format!("{base}/")).unwrap();
+        let event = json!({"source":"kw","action":"musicUrl","info":{"type":"flac","musicInfo":{"id":"synthetic-1"}}});
+        let script = |path: &str| {
+            format!(
+                r#"lx.on('request',()=>new Promise((resolve,reject)=>{{setTimeout(()=>lx.request({},{{headers:{{'X-LF-Test':'flac'}}}},(e,r,b)=>{{if(e)reject(e);else if(r.statusCode!==200||!Buffer.isBuffer(r.raw))reject(Error('bad response'));else resolve(b.url)}}),4)}}));lx.send('inited',{{sources:{{kw:{{name:'Synthetic',type:'music',actions:['musicUrl'],qualitys:['flac']}}}}}});"#,
+                json!(format!("{base}{path}"))
+            )
+        };
+        assert_eq!(
+            Session::run_trusted_fixture(
+                &exe,
+                std::sync::Arc::new(broker.clone()),
+                &script("/resolve"),
+                event.clone()
+            )
+            .await
+            .unwrap(),
+            json!(format!("{base}/track.flac"))
+        );
+        assert_eq!(
+            Session::run_trusted_fixture(
+                &exe,
+                std::sync::Arc::new(broker.clone()),
+                &script("/redirect"),
+                event.clone()
+            )
+            .await,
+            Err(HostError::Rejected)
+        );
+        let denied = script("/resolve").replace(&base, "http://127.0.0.1:1");
+        assert_eq!(
+            Session::run_trusted_fixture(&exe, std::sync::Arc::new(broker), &denied, event).await,
+            Err(HostError::Rejected)
+        );
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+    }
+}

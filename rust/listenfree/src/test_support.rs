@@ -1,0 +1,650 @@
+use meliora_library::db;
+pub(crate) use meliora_test_support::alloc_guard;
+
+/// 计时前的免计时预热轮次；把首次调用的开销（页缓存填充、lazy static）挡在样本
+/// 之外。
+/// 手工运行的微基准，不隶属于某个单一模块。运行方式：
+/// `cargo test --release --features kugou -- bench_image_cache --ignored --nocapture`
+///
+/// 实测数字只在真实跑过之后才写进各测试的文档注释
+/// （GPUI HARDCORE §1：没有数据就没有结论——绝不预填）。
+mod benches {
+    use std::collections::VecDeque;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    use rustc_hash::{FxBuildHasher, FxHashMap};
+
+    /// 量化 `MelioraImageCache::load`（src/ui/caching.rs）LRU 队首快路径的收益：
+    /// 命中已经在 `usage_list` 队首的条目可以跳过 O(depth) 的 `position` 扫描 +
+    /// `remove` + `push_front` 重排；其他每次命中都要付。200 条对应封面表的
+    /// `meliora_cache(..., 200)` 调用点（table.rs）。
+    ///
+    /// 下面的结构精确复刻命中分支。刻意排除的项（冷热路径完全一致，会互相抵消）：
+    /// resource 的 `gpui::hash` 与 `ImageCacheItem::get()`。
+    ///
+    /// 测量有效性说明（这里用朴素做法会静默量到零）：
+    /// - 命中键逐次操作都过 `black_box`，否则 LLVM 会把整个循环不变的热门命中
+    ///   （map 查找 + 队首检查都不改动状态）提升出计时循环；
+    /// - 中/冷批次重放一个"自维持循环"：反复命中当前正好位于 `depth` 的那个条目，
+    ///   会把前 depth+1 个条目转回它们的起始状态，于是*每次*计时操作都是货真价实的
+    ///   depth-`d` 命中。若反复命中同一个键，它首次操作后就到了队首，量到的反而是
+    ///   快路径。
+    struct LruMirror {
+        usage_list: VecDeque<u64>,
+        // 用 32 字节替身模拟 `(ImageCacheItem, Resource)` 的 map 负载
+        cache: FxHashMap<u64, [u64; 4]>,
+    }
+
+    const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
+
+    impl LruMirror {
+        fn new(items: usize) -> Self {
+            let mut usage_list = VecDeque::with_capacity(items);
+            let mut cache = FxHashMap::with_capacity_and_hasher(items, FxBuildHasher);
+            for i in 0..items as u64 {
+                let hash = i.wrapping_mul(SPREAD);
+                usage_list.push_back(hash);
+                cache.insert(hash, [i; 4]);
+            }
+            Self { usage_list, cache }
+        }
+
+        /// 返回该条目被找到时的深度（0 = 队首 / 热）。
+        fn hit(&mut self, hash: u64) -> usize {
+            if let Some(_item) = self.cache.get_mut(&hash) {
+                if self.usage_list.front() != Some(&hash) {
+                    let idx = self
+                        .usage_list
+                        .iter()
+                        .position(|item| *item == hash)
+                        .expect("cache has an item usage_list doesn't");
+                    self.usage_list.remove(idx);
+                    self.usage_list.push_front(hash);
+                    return idx;
+                }
+                return 0;
+            }
+            panic!("hit on missing item");
+        }
+
+        /// 每条命中路径都要付的下界：只做 map 查找、不含 LRU 记账。
+        fn lookup_only(&self, hash: u64) -> bool {
+            self.cache.contains_key(&hash)
+        }
+
+        /// 预计算出一条操作序列，让每次命中都正好落在 `depth`，且序列跑完后 LRU
+        /// 回到起始状态（逐次操作断言）。
+        fn depth_cycle(&mut self, depth: usize) -> Vec<u64> {
+            let initial: Vec<u64> = self.usage_list.iter().copied().collect();
+            let mut cycle = Vec::new();
+            loop {
+                let target = self.usage_list[depth];
+                assert_eq!(
+                    self.hit(target),
+                    depth,
+                    "cycle construction hit at an unexpected depth"
+                );
+                cycle.push(target);
+                if self.usage_list.iter().copied().eq(initial.iter().copied()) {
+                    return cycle;
+                }
+            }
+        }
+    }
+
+    const ITEMS: usize = 200;
+    const OPS_PER_BATCH: usize = 200;
+    const WARMUP_BATCHES: usize = 2;
+    const BATCHES: usize = 20;
+
+    fn median(mut v: Vec<f64>) -> f64 {
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[v.len() / 2]
+    }
+
+    /// 实测于 2026-09-12（release，20 批 x 200 次操作取中位数，200 条）：裸 map
+    /// 查找 2.0 ns，热/队首命中 3.5 ns，depth-100 命中 64.0 ns（+60.5 ns），
+    /// depth-199 命中 90.0 ns（+86.5 ns）。队首检查让 LRU-热的命中与裸查找下界
+    /// 只差约 1.5 ns，而链表尾部的命中要付热路径约 26 倍的成本——快路径为热条目
+    /// 消除了约 96% 的命中成本，而真实命中绝大多数都落在热区（可见网格），所以
+    /// caching.rs 里那层守卫是有据的。
+    #[test]
+    #[ignore = "benchmark: run with --ignored"]
+    fn bench_image_cache_lru_fast_path() {
+        // usage_list 深度 = 条目下标（队首 = 0）。深度档位对齐任务书：热（队首 /
+        // 快路径）、缓存中部、链表尾部冷。
+        let cases: [(&str, usize); 3] = [
+            ("hot  (front, fast path)", 0),
+            ("warm (depth 100)        ", 100),
+            ("cold (depth 199)        ", 199),
+        ];
+
+        let mut lru = LruMirror::new(ITEMS);
+        let mut results = Vec::new();
+
+        // 仅查找的下界，用同一结构测（键对外不透明）
+        let hash = 100u64.wrapping_mul(SPREAD);
+        let mut floor_samples = Vec::new();
+        for batch in 0..WARMUP_BATCHES + BATCHES {
+            let start = Instant::now();
+            for _ in 0..OPS_PER_BATCH {
+                black_box(lru.lookup_only(black_box(hash)));
+            }
+            if batch >= WARMUP_BATCHES {
+                floor_samples.push(start.elapsed().as_secs_f64() * 1e9 / OPS_PER_BATCH as f64);
+            }
+        }
+        results.push(("map lookup only (floor)  ", median(floor_samples)));
+
+        for (label, depth) in cases {
+            let cycle = lru.depth_cycle(depth);
+            let mut samples = Vec::new();
+            // 跨批次累计的下标：它必须与 LRU 的轮转状态保持一致
+            let mut op = 0usize;
+            for batch in 0..WARMUP_BATCHES + BATCHES {
+                let start = Instant::now();
+                for _ in 0..OPS_PER_BATCH {
+                    black_box(lru.hit(black_box(cycle[op % cycle.len()])));
+                    op += 1;
+                }
+                if batch >= WARMUP_BATCHES {
+                    samples.push(start.elapsed().as_secs_f64() * 1e9 / OPS_PER_BATCH as f64);
+                }
+            }
+            results.push((label, median(samples)));
+        }
+
+        let hot = results[1].1;
+        println!(
+            "MelioraImageCache LRU hit path, {ITEMS} entries, ns/op (median of {BATCHES} batches x {OPS_PER_BATCH} ops):"
+        );
+        for (label, ns) in &results {
+            let delta = if label.starts_with("warm") || label.starts_with("cold") {
+                format!("  ({:+.1} ns vs hot)", ns - hot)
+            } else {
+                String::new()
+            };
+            println!("  {label} {ns:8.1} ns{delta}");
+        }
+    }
+}
+
+/// 大库规模实测：设计目标（搜索索引"数秒"、可用性快照全表查询、单专辑
+/// 取曲）全部按 10 万曲设计，但从未在本机验证过——真实库只有 53 张
+/// 专辑。默认 #[ignore]（灌库约 1 分钟，不拖常规测试轮），显式运行：
+/// `cargo test --release --features kugou scale_probe -- --ignored --nocapture`
+/// 灌库走真实写入路径（update_metadata + artist flush，单事务）。
+#[cfg(test)]
+mod scale_probe {
+    use super::*;
+    use crate::ui::availability::compute_availability_from_tracks;
+    use sqlx::Acquire;
+    use sqlx::SqlitePool;
+    use std::time::Instant;
+
+    const TRACKS: usize = 100_000;
+    const ALBUMS: usize = 10_000;
+
+    #[tokio::test]
+    #[ignore = "scale probe: ~1-2 min, explicit run only"]
+    async fn hot_read_paths_at_100k_tracks() {
+        let (dir, pool) = meliora_library::testing::create_test_pool("meliora-scale-probe").await;
+
+        // ---- 灌库：单事务 + 真实写入路径 ----
+        let fill_started = Instant::now();
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            let mut tx = conn.begin().await.unwrap();
+            for i in 0..TRACKS {
+                let album_idx = i % ALBUMS;
+                let path = dir.utf8_join(&format!("t{i:05}.flac"));
+                meliora_library::testing::insert_metadata(
+                    &mut tx,
+                    &meliora_library::testing::track_metadata(
+                        &format!("Album {album_idx:05}"),
+                        &format!("Artist {}", album_idx % 1_000),
+                        &format!("Track {i:05}"),
+                        (i % 20) as u64 + 1,
+                    ),
+                    &path,
+                )
+                .await
+                .unwrap();
+            }
+            tx.commit().await.unwrap();
+        }
+        let fill = fill_started.elapsed();
+        let (tracks_n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM track")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let (albums_n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM album")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        println!(
+            "灌库: {tracks_n} 曲 / {albums_n} 专辑，耗时 {:.2}s",
+            fill.as_secs_f64()
+        );
+
+        // ---- 1) 可用性快照基查询 ----
+        let t = Instant::now();
+        let track_rows = db::list_all_tracks(&pool).await.unwrap();
+        println!(
+            "1) list_all_tracks（{} 行）: {:?}",
+            track_rows.len(),
+            t.elapsed()
+        );
+
+        // ---- 2) 可用性 stat pass（10 万去重路径 exists）----
+        let credits = db::list_track_artist_credits(&pool).await.unwrap();
+        let credits_n = credits.len();
+        let t = Instant::now();
+        let (albums, artists, tracks) =
+            compute_availability_from_tracks(track_rows.clone(), credits);
+        println!(
+            "2) 可用性 stat pass（{credits_n} credits）: {:?} → albums {} / artists {} / tracks {}",
+            t.elapsed(),
+            albums.len(),
+            artists.len(),
+            tracks.len()
+        );
+
+        // ---- 3) 搜索索引四查询 ----
+        let t = Instant::now();
+        let avail = db::list_album_availability(&pool).await.unwrap();
+        let albums_q = db::list_albums_search(&pool).await.unwrap();
+        let artists_q = db::list_artists_search(&pool).await.unwrap();
+        let tracks_q = db::list_tracks_search(&pool).await.unwrap();
+        println!(
+            "3) 搜索索引四查询: {:?}（avail {} / albums {} / artists {} / tracks {}）",
+            t.elapsed(),
+            avail.len(),
+            albums_q.len(),
+            artists_q.len(),
+            tracks_q.len()
+        );
+
+        // ---- 4) 单专辑取曲（详情页热路径）----
+        let t = Instant::now();
+        let (album_id,): (i64,) = sqlx::query_as("SELECT id FROM album LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let in_album = db::list_tracks_in_album(&pool, album_id).await.unwrap();
+        println!(
+            "4) list_tracks_in_album（{} 行）: {:?}",
+            in_album.len(),
+            t.elapsed()
+        );
+
+        // 结构健全性：灌库比率符合设计（10 曲/专辑，专辑/艺术家去重生效）。
+        assert_eq!(tracks_n as usize, TRACKS);
+        assert_eq!(albums_n as usize, ALBUMS);
+    }
+
+    /// 排序路径 100k 实测 + 候选索引对照实验。先量现状（第十二轮的 SQL 审计显示
+    /// 这批查询的计划是 `SCAN` + `USE TEMP B-TREE FOR ORDER BY`），再在**同一个库**
+    /// 里建候选索引复量，并打印建索引本身的耗时（它就是将来迁移的成本）。
+    /// 索引要不要进 migrations，只由这张前后对照表决定（§1/§37/§38）。
+    /// 执行计划由 python 侧对同一批 SQL 跑 EXPLAIN 复核，不在此处重复。
+    #[tokio::test]
+    #[ignore = "scale probe: ~10 min fill + sort A/B, explicit run only"]
+    async fn sort_paths_at_100k_with_index_experiment() {
+        const SORTS: &[(&str, &str)] = &[
+            (
+                "track title asc",
+                include_str!("../queries/library/find_tracks_title_asc.sql"),
+            ),
+            (
+                "track title desc",
+                include_str!("../queries/library/find_tracks_title_desc.sql"),
+            ),
+            (
+                "track length asc",
+                include_str!("../queries/library/find_tracks_length_asc.sql"),
+            ),
+            (
+                "track number asc",
+                include_str!("../queries/library/find_tracks_number_asc.sql"),
+            ),
+            (
+                "track album asc",
+                include_str!("../queries/library/find_tracks_album_asc.sql"),
+            ),
+            (
+                "track artist asc (已判定接受)",
+                include_str!("../queries/library/find_tracks_artist_asc.sql"),
+            ),
+            (
+                "album title asc (已是有序索引扫描)",
+                include_str!("../queries/library/find_albums_title_asc.sql"),
+            ),
+            (
+                "album release asc",
+                include_str!("../queries/library/find_albums_release_asc.sql"),
+            ),
+            (
+                "album label asc",
+                include_str!("../queries/library/find_albums_label_asc.sql"),
+            ),
+            (
+                "album catnum asc",
+                include_str!("../queries/library/find_albums_catnum_asc.sql"),
+            ),
+            (
+                "album artist asc",
+                include_str!("../queries/library/find_albums_artist_asc.sql"),
+            ),
+            (
+                "artist name asc",
+                include_str!("../queries/library/find_artists_name_asc.sql"),
+            ),
+        ];
+
+        // 候选索引：与第十二轮 SQL 审计里"排序键全在本表内"的 6 组一一对应。
+        const CANDIDATES: &[(&str, &str)] = &[
+            (
+                "bench_track_title",
+                "CREATE INDEX bench_track_title ON track(title_sortable, album_id, location COLLATE NOCASE)",
+            ),
+            (
+                "bench_track_duration",
+                "CREATE INDEX bench_track_duration ON track(duration)",
+            ),
+            (
+                "bench_track_discnum",
+                "CREATE INDEX bench_track_discnum ON track(disc_number, track_number)",
+            ),
+            (
+                "bench_album_release_title",
+                "CREATE INDEX bench_album_release_title ON album(release_date, title_sortable COLLATE NOCASE)",
+            ),
+            (
+                "bench_album_label",
+                "CREATE INDEX bench_album_label ON album(label COLLATE NOCASE, catalog_number, release_date)",
+            ),
+            (
+                "bench_album_catnum",
+                "CREATE INDEX bench_album_catnum ON album(catalog_number COLLATE NOCASE, release_date)",
+            ),
+        ];
+
+        async fn time_sorts(pool: &SqlitePool, phase: &str) -> Vec<(String, u128, usize)> {
+            let mut out = Vec::new();
+            for &(label, sql) in SORTS {
+                let mut best = u128::MAX;
+                let mut rows = 0usize;
+                for _ in 0..3 {
+                    let t = Instant::now();
+                    let fetched = sqlx::query(sql).fetch_all(pool).await.unwrap();
+                    best = best.min(t.elapsed().as_millis());
+                    rows = fetched.len();
+                }
+                println!("  [{phase}] {label:34} min={best:5} ms  rows={rows}");
+                out.push((label.to_string(), best, rows));
+            }
+            out
+        }
+
+        let (dir, pool) = meliora_library::testing::create_test_pool("meliora-sort-probe").await;
+
+        let fill_started = Instant::now();
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            let mut tx = conn.begin().await.unwrap();
+            for i in 0..TRACKS {
+                let album_idx = i % ALBUMS;
+                let path = dir.utf8_join(&format!("t{i:05}.flac"));
+                meliora_library::testing::insert_metadata(
+                    &mut tx,
+                    &meliora_library::testing::track_metadata(
+                        &format!("Album {album_idx:05}"),
+                        &format!("Artist {}", album_idx % 1_000),
+                        &format!("Track {i:05}"),
+                        (i % 20) as u64 + 1,
+                    ),
+                    &path,
+                )
+                .await
+                .unwrap();
+            }
+            tx.commit().await.unwrap();
+        }
+        println!(
+            "灌库: {TRACKS} 曲 / {ALBUMS} 专辑，耗时 {:.1}s",
+            fill_started.elapsed().as_secs_f64()
+        );
+
+        println!("== 现状（无候选索引）==");
+        let before = time_sorts(&pool, "before").await;
+
+        println!("== 建候选索引的耗时（= 将来迁移成本）==");
+        for &(name, ddl) in CANDIDATES {
+            let t = Instant::now();
+            sqlx::query(ddl).execute(&pool).await.unwrap();
+            println!("  {name:26} {:6}.0 ms", t.elapsed().as_millis().max(1));
+        }
+
+        println!("== 建索引后 ==");
+        let after = time_sorts(&pool, "after").await;
+
+        println!("== 对照（正数=建索引后省下的 ms）==");
+        for ((label, b, _), (_, a, _)) in before.iter().zip(after.iter()) {
+            println!("  {label:34} {b:5} → {a:5} ms  Δ={}", *b as i64 - *a as i64);
+        }
+    }
+
+    /// 播放歌单点击的主线程成本曲线。`find_playlist_tracks`
+    /// （`ui/library/playlist_view.rs`）在一次点击里做两件事，都在主线程：
+    /// ① `list_playlist_tracks` 的 `block_on` 取行（JOIN + ORDER BY position），
+    /// ② 逐行 `QueueItemData::new`（每行一次 String→PathBuf 加一次
+    /// `Arc<AtomicI64>` 分配）。日志侧的 `[db] slow ui-thread query`（阈值 2ms）
+    /// 只证过"本机小库从未越线"，这条给出规模曲线：歌单/库长大时主线程
+    /// 会被这次点击堵住多久。默认 #[ignore]：灌 10k 曲并建歌单要 1-2 分钟。
+    /// `cargo test --release --features kugou report_playlist_click_costs -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "cost probe: playlist play-click on the main thread, explicit run only"]
+    async fn report_playlist_click_costs_at_scale() {
+        use meliora_playback::queue::QueueItemData;
+
+        let (dir, pool) =
+            meliora_library::testing::create_test_pool("meliora-playlist-click").await;
+        for size in [500usize, 2000, 5000, 10000] {
+            {
+                let mut conn = pool.acquire().await.unwrap();
+                let mut tx = conn.begin().await.unwrap();
+                for i in 0..size {
+                    let path = dir.utf8_join(&format!("p{i:05}.flac"));
+                    meliora_library::testing::insert_metadata(
+                        &mut tx,
+                        &meliora_library::testing::track_metadata(
+                            "Click Album",
+                            "Click Artist",
+                            &format!("Click {i:05}"),
+                            (i % 20) as u64 + 1,
+                        ),
+                        &path,
+                    )
+                    .await
+                    .unwrap();
+                }
+                tx.commit().await.unwrap();
+            }
+
+            // 歌单名有唯一约束，每档各建一个
+            let playlist_id = db::create_playlist(&pool, &format!("click-probe-{size}"))
+                .await
+                .unwrap();
+            let seed_started = Instant::now();
+            {
+                // 批量单事务 + 显式 checkpoint：旧写法每行一个事务，测出来的
+                // "查询耗时"里混进了未 checkpoint 的 WAL 索引构建（同一探针曾把
+                // 5k 行报成 20ms、10k 行报成 102ms，而干净口径的真值是 6ms/12ms）。
+                let track_ids: Vec<(i64,)> = sqlx::query_as("SELECT id FROM track ORDER BY id")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+                let mut conn = pool.acquire().await.unwrap();
+                let mut tx = conn.begin().await.unwrap();
+                for (rank, (track_id,)) in track_ids.iter().enumerate() {
+                    sqlx::query(
+                        "INSERT INTO playlist_item (playlist_id, track_id, position) \
+                         VALUES ($1, $2, $3)",
+                    )
+                    .bind(playlist_id)
+                    .bind(*track_id)
+                    .bind(rank as i64)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                }
+                tx.commit().await.unwrap();
+                sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            let seeding = seed_started.elapsed();
+
+            // min-of-3：本机 run-to-run ±20%（见记忆 bench-noise-and-paired-ab）。
+            let mut query = std::time::Duration::MAX;
+            let mut build = std::time::Duration::MAX;
+            let mut item_count = 0usize;
+            for _ in 0..3 {
+                let started = Instant::now();
+                let rows = db::list_playlist_tracks(&pool, playlist_id).await.unwrap();
+                query = query.min(started.elapsed());
+
+                let started = Instant::now();
+                let items: Vec<QueueItemData> = rows
+                    .iter()
+                    .map(|row| {
+                        QueueItemData::new(
+                            row.location.clone().into(),
+                            Some(row.track_id),
+                            Some(row.album_id),
+                        )
+                    })
+                    .collect();
+                build = build.min(started.elapsed());
+                item_count = items.len();
+            }
+
+            println!(
+                "playlist_click size={size} query_ms={:.2} build_ms={:.2} click_total_ms={:.2} us_per_row={:.2} items={} (seeding {:.1}s)",
+                query.as_secs_f64() * 1000.0,
+                build.as_secs_f64() * 1000.0,
+                (query.as_secs_f64() + build.as_secs_f64()) * 1000.0,
+                (query.as_micros() + build.as_micros()) as f64 / size as f64,
+                item_count,
+                seeding.as_secs_f64(),
+            );
+
+            // 分离变量看超线性来自哪里：①去掉 ORDER BY（有序输出 => 随机回查
+            // track 行 的形态消失）；②只取索引内的列（覆盖索引，零行回查）。
+            // 'static 常量字符串让 EXPLAIN 与计时共用同一条 SQL，不引借用期问题。
+            const NO_SORT: &str = "SELECT pl.id, pl.track_id, t.album_id, t.location \
+                 FROM playlist_item as pl JOIN track t on pl.track_id = t.id \
+                 WHERE pl.playlist_id = $1";
+            const COVERING: &str = "SELECT pl.id, pl.track_id, pl.position FROM playlist_item pl \
+                 WHERE pl.playlist_id = $1 ORDER BY pl.position ASC";
+
+            if size >= 5000 {
+                let started = Instant::now();
+                let rows4: Vec<(i64, i64, i64, String)> = sqlx::query_as(NO_SORT)
+                    .bind(playlist_id)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+                println!(
+                    "  variant no_order_by      size={size} ms={:.2} rows={}",
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    rows4.len()
+                );
+                let started = Instant::now();
+                let rows3: Vec<(i64, i64, i64)> = sqlx::query_as(COVERING)
+                    .bind(playlist_id)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+                println!(
+                    "  variant covering_no_join size={size} ms={:.2} rows={}",
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    rows3.len()
+                );
+
+                const EXPLAIN_SHIPPED: &str = concat!(
+                    "EXPLAIN QUERY PLAN ",
+                    include_str!("../queries/playlist/get_track_listing.sql")
+                );
+                const EXPLAIN_NO_SORT: &str = concat!(
+                    "EXPLAIN QUERY PLAN SELECT pl.id, pl.track_id, t.album_id, t.location ",
+                    "FROM playlist_item as pl JOIN track t on pl.track_id = t.id ",
+                    "WHERE pl.playlist_id = $1"
+                );
+                const EXPLAIN_COVERING: &str = concat!(
+                    "EXPLAIN QUERY PLAN SELECT pl.id, pl.track_id, pl.position ",
+                    "FROM playlist_item pl WHERE pl.playlist_id = $1 ORDER BY pl.position ASC"
+                );
+                for (label, sql) in [
+                    ("as_shipped", EXPLAIN_SHIPPED),
+                    ("no_order_by", EXPLAIN_NO_SORT),
+                    ("covering_no_join", EXPLAIN_COVERING),
+                ] {
+                    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sql)
+                        .bind(playlist_id)
+                        .fetch_all(&pool)
+                        .await
+                        .unwrap();
+                    for row in plan {
+                        println!("  plan[{label}] {}", row.3);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 会话快照的真实单价：`send_session_with_queue` 每次**深拷贝整条队列**
+    /// 再序列化落盘（`queue_manager/session.rs` 顶部那条注释承认这点，并用
+    /// 500ms 前缘防抖把突发压成"每窗口一次快照"）。本机歌单只有 20 项，
+    /// 所以"随机播放全部 10 万曲"那档从来没人量过：一次快照 = 一次
+    /// O(队列) 深拷贝（发生在喂音频环的那条线程上）+ 一次几十 MB 序列化。
+    /// 这条给出 clone / serialize / bytes 三个数，用来判那个极端场景是否
+    /// 会吃掉 250ms 的环余量。默认 #[ignore]（100k 档要分配几十 MB）。
+    /// `cargo test --release --features kugou report_session_snapshot -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "cost probe: session snapshot clone + serialize at queue scale, explicit run only"]
+    async fn report_session_snapshot_costs() {
+        use meliora_playback::queue::QueueItemData;
+
+        for n in [20usize, 1_000, 25_000, 100_000] {
+            let queue: Vec<QueueItemData> = (0..n)
+                .map(|i| {
+                    QueueItemData::new(
+                        format!("D:/probe/artist {}/album y/track_{i:05}.flac", i % 400).into(),
+                        Some(i as i64),
+                        Some((i % 50) as i64),
+                    )
+                })
+                .collect();
+
+            let started = Instant::now();
+            let cloned = queue.clone();
+            let clone = started.elapsed();
+
+            let started = Instant::now();
+            let json = serde_json::to_vec(&cloned).unwrap_or_default();
+            let serialize = started.elapsed();
+
+            println!(
+                "session_snapshot n={n} clone_ms={:.2} serialize_ms={:.2} bytes={} B_per_item={:.0} note=per-window-worst-2-clones(queue+original)",
+                clone.as_secs_f64() * 1000.0,
+                serialize.as_secs_f64() * 1000.0,
+                json.len(),
+                json.len() as f64 / n as f64,
+            );
+        }
+    }
+}

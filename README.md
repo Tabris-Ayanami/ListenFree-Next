@@ -1,15 +1,28 @@
 # ListenFree Next
 
-当前路线：**Rust + GPUI + Meliora，Windows x64**（已确定，不再进行大规模选型）。开发分支为 `dot/rust-gpui`。Meliora v0.0.9 已作为隔离预览底座，初版 ListenFree 浮岛、经典播放详情、真实歌词联动、本地歌曲页与真实播放队列面板已合入；实际 Linux 515 首合成曲库导入、播放、虚拟滚动及输入/设置持久化回归、Windows GNU x64 完整交叉链接已验证，Windows 实机及分发许可仍待验证。公共 HTTP 传输与本地队列接续回归已通过（实际 Linux 回环播放、100/100 media 测试、HTTP 模式 Windows x64 完整交叉链接），真实音源与 Windows 驱动仍未验收。当前不提供可分发 Windows 安装包。2026-12-22 已转向正式源码迁移，下一步优先 Windows 本地完整播放、中文导航、ListenFree 页面直接维护及本机构建脚本，保留上游许可和归属。历史补丁仅供迁移复现，不再创建新的 UI patch。
+**Rust + GPUI + Meliora，Windows x64**。唯一开发主线 `dot/rust-gpui`；`main` 稳定、`dot/native-dev` 冻结。正式源码维护工作区为 [rust/listenfree](rust/listenfree/README.md)，固定上游 Meliora v0.0.9；不再叠加 UI patch。最终视觉、控件顺序和交互以 ListenFree 为准，Apple Music 仅供材质和动效参考。
 
-从本分支根目录运行 `bash scripts/prepare-meliora-preview.sh ../meliora-local-preview`（目标目录必须不存在），默认按 0001–0008、0010–0014、0016 顺序重放隔离、浮岛、播放详情、共享滑杆、便携配置、本地歌曲页、背景回退、队列面板、公共 HTTP、清空队列和测试入口补丁；`--baseline-only` 仅重放 0001 用于历史对照。详见[源码准备](vendor-patches/meliora/README.md)。
+## 本地播放器构建
 
-最终 UI 以 **ListenFree** 为基准：保留页面、布局、控件顺序和交互；Apple Music 只参考材质与动效；GPUI 示例与其他播放器只参考工程实现。第一阶段交付本地播放、曲库滚动、歌词和浮岛。当前真实在线 provider 与队列浮层 AppShell 集成继续开发；后续仍须满足后台独立播放、洛雪 JS/网易云/B站、低功耗、极限性能模式和 2560×1600 165 Hz 验收；不牺牲画质、音质或功能。
+Windows x64 Developer PowerShell（MSVC C++、Windows SDK、CMake、Rustup、Git）：
 
-- [产品与视觉](docs/product.md) · [验收标准](docs/validation.md) · [当前架构](docs/architecture.md)
-- [候选底座与验证记录](docs/rust-gpui-evaluation.md) · [协作规范](docs/collaboration.md)
-- [冻结的 C++ 工程与构建证据](https://github.com/Tabris-Ayanami/ListenFree-Next/tree/dot/native-dev)。本分支保留其历史文件；根 CMake 只能构建旧原型，不是新路线入口。
-- [Windows 预览验收与合成播放夹具](docs/rust-gpui-smoke.md)
-- [在线 HTTP 传输与回归验收](docs/online-http-preview.md)
-- [真实 Rust / QuickJS SourceHost](rust/sourcehost/README.md)：独立进程执行、回环 broker 及 Windows x64 交叉链接已验证，受信开发合成 provider 已实际接入；真实源及 OS 权限隔离仍待完成。
-- [真实播放队列面板](docs/listenfree-queue-panel-preview.md)：根测试 158 通过，实际 Linux 515 曲库与 Windows GNU x64 链接通过，Windows 实机待验收。
+```powershell
+rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+rustup target add x86_64-pc-windows-msvc --toolchain 1.100.1-x86_64-pc-windows-msvc
+./scripts/build-listenfree-windows.ps1 -Profile release -Jobs 2
+```
+
+已缓存依赖时可用 `-Offline`；开发编译可用 `-Profile dev`；`-RunTests` 添加测试。构建成功后在全新目录生成 ListenFreeNext.exe 与便携标记，不自动启动扫描、接入私人资料或分发。查看 [Windows 本机验收](docs/windows-local-acceptance.md) 与 [上游来源、许可证及归属](rust/listenfree/UPSTREAM.md)。实际 MSVC 首次构建、Windows 声卡输出与交互需独立验收。当前不发布安装包。
+
+## 当前重点
+
+1. 完整本地播放器：曲库导入、侧栏、浮岛、详情、歌词、队列、播放控制、持久化与实际音频输出。以前的 Linux 真应用和 Windows GNU x64 链接可作为对应提交的证据，正式源码迁移及改动须增量复验。新导航来自 #24 的独立提交及 Dot 集成修正。
+2. 真实洛雪 JS、网易云、B站搜索/点播/歌词与本地在线混合队列（已有受控合成 SourceHost HTTP/PCM 测试，真实服务与 OS 隔离仍待完成）。
+3. ListenFree 全部页面、真实液态玻璃、动画、后台分离、165Hz 和测量驱动性能优化。不得降低功能、画质或音质，不因第三阶段阻塞第一阶段。
+
+旧补丁重放 `scripts/prepare-meliora-preview.sh` 只供历史复现，新的产品代码直接修改 Rust 工作区，且保留此前的 PR 与验收证据。此前 C++ 代码仍可查看但不是新播放器入口。
+
+- [产品](docs/product.md) · [架构](docs/architecture.md) · [验收](docs/validation.md) · [协作](docs/collaboration.md)
+- [Windows 本地验收](docs/windows-local-acceptance.md) · [上游底座核验](docs/rust-gpui-evaluation.md) · [历史真实播放/交互证据](docs/rust-gpui-smoke.md)
+- [SourceHost](rust/sourcehost/README.md) · [合成在线队列与安全边界](docs/sourcehost-parent-broker.md)
+- [旧 C++ 归档](https://github.com/Tabris-Ayanami/ListenFree-Next/tree/dot/native-dev)
