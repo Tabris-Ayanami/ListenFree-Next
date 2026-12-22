@@ -87,3 +87,7 @@ rustc --edition=2024 --test -D warnings "$REPLAY/src/ui/queue/listenfree_queue_l
 - **翻译待补**：新增键 `QUEUE_LOCATE_CURRENT` 与 `QUEUE_DURATION_LOADING_TOOLTIP` 按白名单约束未改动 `translations/zh-CN.json`，在简体中文界面下会暂回退英文默认文案，待 Dot 后续统一补译。
 - **AppShell 浮层未接入**：本补丁不包含旧版 `AppShell.qml` 中的 `58px` 顶边浮层位置、详情模式 `<=520px` 遮罩及滑入/滑出动画，亦未修改 `queue_select_on_click` 设置项定义（当前队列面板普通点击按旧版 `QueuePanel.qml` 语义直接播放）。
 - **无可用性重扫**：沿用 `QueueItem` 既有策略，仅在构造时做一次 `is_track_path_available` 判定；未在 `render` 中引入逐帧文件 stat。
+
+## Dot 集成验收（2026-12-22）
+
+PR #19 精确修订 head `54e4a1872cff2cd87428593f9fadcc2709472fcc`，已合并 `2e87f1dac18bd34e822e4dc0fdbc52ac2e20eb8c`；默认重放按编号 0008 后 0010–0012。独立实际 Linux root 158 passed / 0 failed / 7 ignored，其中队列 23/23；真实 Linux GPUI 515 首合成曲库，275/390/660px 真实封面与无图/播放遮罩正确，暂停定位、移除、清空持久化通过。完整 Windows GNU x64 dev PE 236993881 bytes，SHA-256 `759d55bbccf5c1633f4e17a6e33351017b3497f6e7a3657980dc806a05b1af20`，FDK 原头恢复，portable marker 存在。未执行 Windows 实机、未许可分发；UI 最终材质、AppShell 浮层与高刷功耗仍待验收。
