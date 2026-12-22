@@ -14,5 +14,11 @@ FROM track t
 JOIN track_artist ta ON ta.track_id = t.id
 JOIN playlist_item pi ON pi.track_id = t.id
 WHERE ta.artist_id = $1 AND pi.playlist_id = 1
+-- The album-credit branch already contributes this media ID for the same
+-- artist; keep its release/disc ordering and suppress only that overlap.
+AND NOT EXISTS (
+    SELECT 1 FROM album_artist aa
+    WHERE aa.album_id = t.album_id AND aa.artist_id = $1
+)
 ORDER BY track_sort_key ASC,
     t.id ASC;
