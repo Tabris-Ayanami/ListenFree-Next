@@ -3,12 +3,19 @@
 set -euo pipefail
 
 usage() {
-  printf 'Usage: CARGO_HOME=ISOLATED_CACHE bash %s PREPARED_SOURCE NEW_OUTPUT [dev|release]\n' "${0##*/}" >&2
+  printf 'Usage: CARGO_HOME=ISOLATED_CACHE bash %s PREPARED_SOURCE NEW_OUTPUT [dev|release] [local|http]\n' "${0##*/}" >&2
   printf 'Requires Rust 1.100.1, x86_64-pc-windows-gnu target, MinGW-w64 POSIX, Git, CMake, Python, flock. Fetch locked dependencies independently first.\n' >&2
 }
-if [[ $# -lt 2 || $# -gt 3 ]]; then usage; exit 2; fi
+if [[ $# -lt 2 || $# -gt 4 ]]; then usage; exit 2; fi
 profile=${3:-dev}
 case "$profile" in dev|release) ;; *) usage; exit 2;; esac
+mode=${4:-local}
+feature_args=(--no-default-features)
+case "$mode" in
+  local) ;;
+  http) feature_args+=(--features online_sources) ;;
+  *) usage; exit 2 ;;
+esac
 for tool in git rustc cargo python3 sha256sum flock file cmake realpath; do
   command -v "$tool" >/dev/null || { printf 'Missing tool: %s\n' "$tool" >&2; exit 2; }
 done
@@ -79,7 +86,7 @@ PY
   rustc --version
   cargo --version
   "$CC_x86_64_pc_windows_gnu" --version | head -1
-  printf 'upstream=%s\nlock_sha256=%s\nprofile=%s\ntarget=%s\nfeatures=--no-default-features\nverification-only=true\n' "$upstream" "$lock_sha" "$profile" "$target"
+  printf 'upstream=%s\nlock_sha256=%s\nprofile=%s\ntarget=%s\nfeatures=%s\nverification-only=true\n' "$upstream" "$lock_sha" "$profile" "$target" "${feature_args[*]}"
 } > "$output_dir/toolchain.txt"
 
 # Scope the LLP64 compatibility patch to the exact known header and restore it on every
@@ -113,7 +120,7 @@ PY
 printf 'Removed only the duplicate two SHORT overloads from original header %s (temporary; no decoder feature changes).\n' "$header_sha" > "$output_dir/fdk-modification.txt"
 cd -- "$source_dir"
 # One job: earlier higher parallelism was killed while compiling Windows bindings.
-cargo build --offline --locked --no-default-features --bin meliora --target "$target" --profile "$profile" -j1 2>&1 | tee "$output_dir/build.log"
+cargo build --offline --locked "${feature_args[@]}" --bin meliora --target "$target" --profile "$profile" -j1 2>&1 | tee "$output_dir/build.log"
 directory=$profile
 [[ $profile == dev ]] && directory=debug
 exe="$CARGO_TARGET_DIR/$target/$directory/meliora.exe"
