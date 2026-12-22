@@ -214,3 +214,9 @@ Debian 13 / Rust 1.100.1 原样完整 Linux 应用链接（无本地修正）ELF
 - 从实际源码抽取纯回退判定的独立 Rust 测试 2/2；Debian 13/Rust 1.100.1 完整 Linux 应用链接通过（`cargo build --offline --locked --no-default-features --bin meliora --target x86_64-unknown-linux-gnu -j4`，ELF SHA-256 `972b8541c277f106e3d8f3679ef365a61916a54c2555f2a7db8ba615c0cb161f`）。
 - 实际 GPUI 1100×710、Xvfb/llvmpipe、隔离 Pulse 虚拟音频输出；用合成 FLAC A（有图）→B（无图）→C（另一图）→快速 B→A。修复前 B 停留两秒后背景裁剪 (470,275)–(700,500) RGB 均值 (40.60,31.96,14.18) 与 A 相同；修复后 B (1.00,1.00,1.56)，C (14.18,40.60,31.96)，快速返回 A 恢复 (40.60,31.96,14.18)。实际截图证明旧背景清除及有图恢复；这些不是性能/颜色质量分数。
 - Windows GNU x64 dev 完整交叉链接通过（PE 234,113,934 字节，SHA-256 `3533cfab1927d2256f697ec8a81d1fb8c427e9acd22c9f0703cd33590136075c`），FDK 头恢复原 SHA，锁文件未改；新目录含空格重放 0001–0005、0007，实际构建的 11 个修改文件指纹全匹配。0006 为尚待审核的独立曲库任务 #14，不属于本轮源码。Windows 运行、实际声卡、165Hz 和功耗未验证；未分发。
+
+## 2026-12-22：本地歌曲页 PR #15 首轮独立审查（尚未合入）
+
+精确 head `bbe9bf348ad23377d6daf15415a9e5f6661d2d92`、0006 blob `fb7b441b078cbbd0e71c917a69eee522061e2c02` 与 SHA-256 `6c72be8526d90e6da532a4c1f8449f97c469c8545765e69bde9124ef1316d177` 核对；补丁白名单满足，0001–0005/0007 后重放 0006、正反向检查、diff check 通过，Cargo.lock 未改。Debian 13 / Rust1.100.1 直接测试实际 `listenfree_song_layout.rs` 8/8 通过。云端重启后恢复隔离工具链和依赖，精确未修改候选 `cargo check --locked --offline --no-default-features --bin meliora --target x86_64-unknown-linux-gnu -j4` **失败**（实际 E0505，`library_table.rs:1042:35`）。仅在隔离诊断副本中将 album Option 的移动延后、保留所有文本逻辑后，完整 check 成功；该诊断不是 AGY 精确 head，**不据此合并**。另有时长列重排后 resize 设置未参与实际尺寸的源码问题。[审查意见](https://github.com/Tabris-Ayanami/ListenFree-Next/pull/15#issuecomment-7939095733)。
+
+新增可用于真实曲库滚动验收的 `python3 scripts/smoke-local-songs-fixtures.py NEW_DIRECTORY --count 512`（FFmpeg / FFprobe）：生成 512 首独立文件名和标题/歌手/专辑标签的真实 FLAC，合成一秒 48kHz 正弦波音频，长中文标题与英文混排；按首/中/尾实测 FFprobe 原始标签及 FFmpeg 实际解码均 48,000 样本。两轮所有输出逐文件一致，manifest SHA-256 `5aa3c07720c4fdcd1267c12d867aa6b54abdf8004d90dbd0dae0105440cc2af3`；既有目录拒绝覆盖。仅用于后续实际曲库与虚拟列表测试，原样本未提交仓库。该结果不是已经实现界面滚动或 Windows 性能数据。
