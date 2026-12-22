@@ -94,3 +94,24 @@ bash scripts/smoke-gpui-volume-linux.sh /absolute/path/to/meliora ./new-volume-r
 | `048fa03e34b001dc56fe333e93e75d805eae894b`，3 次独立启动 | 100 | 36 | 36 |
 
 修订版完整 Linux 应用已链接并运行，ELF SHA-256 `ab929af4179368b45920a975b9330af6e7704a825864b7549ae5ae1b5a2b0591`，提取的 13 项逻辑测试通过。不声称量得 33 ms 端到端延迟、Windows 音量/视觉或音频硬件结果。
+
+### Escape 焦点与取消回归（本地验证修正，非已合入代码）
+
+2026-12-22 北京时间：PR #11 `f3e45108b574e5d729ddd7e4499d68e9a0b68ee5` 本身完整应用构建报 E0593。15/15 提取逻辑测试通过，但 GPUI 的 `Context<T>::observe_keystrokes` 需要四参数并已经借出实体。只在未推送的本地副本修正了签名，且不再对已借出的实体执行二次更新（[审查中记录的三处精确改动](https://github.com/Tabris-Ayanami/ListenFree-Next/pull/11#issuecomment-7931179040)）。**以下成功结果属于上述最小修正后的本地副本，不属于仍编译失败的原提交**。
+
+- Debian 13 x64 / Rust 1.100.1：Linux 完整链接，ELF SHA-256 `c574078bd0ef928f2662933fbdd7a708d0a87ba0e2a5a70e4f4456455e3c86ca`；既有音量回归 `100 → 按住 36 → 松手 36` 两次通过。新增测试 `LF_SMOKE_SCENARIO=escape bash scripts/smoke-gpui-volume-linux.sh /absolute/path/to/meliora NEW_RESULT_DIR` 两次通过无子焦点悬停、切到 Tracks 后悬停、移出再进入。命令面板打开时 Escape 关闭面板而非抢走焦点（截图人工核对）；按下、快移、Escape 同一 XTest 批次，保持 400 ms 后胶囊关闭，放手重开仍为 87%，待发 36% 未重放。
+- Windows GNU x64 / MinGW 14 POSIX：完整交叉链接，仍保留 AAC；临时 FDK 修正构建后恢复原头文件哈希。PE 232,782,759 字节 SHA-256 `2acc6fed61217f8b82d2b562bfe948c143f76b4b181ce88f1f75d2e5f7502a53`；导入 D3D11、DirectComposition、DirectWrite、MMDevice 等，未看到额外 MinGW 动态运行库导入。未实际启动 Windows、试播或分发。
+- 为下一轮复核节省重复构建：从干净的固定上游 `d536f5d405ef69b8b800bfb32e76700fbb10d9e4` 重放原 `0001` 和候选 `0002`，核对所有变化文件只能为以下七条，且**完整逐字节匹配**。若源文件或依赖锁有任何差异，不能把本轮构建或运行证据移给新提交。编译生成的 translations 文件不是输入修改，不提交。此记录不改变 PR 草稿或最终验收门。
+
+```text
+95b6f76e2c542de7d1555442040ba57fa15404e80ea65623957567b92870f774  crates/meliora-core/src/paths.rs
+5250e21dcfa3f1c0e50ea13c79d9c708bbf3641d66d4a7fc853de943a9874f83  crates/meliora-settings/src/scan.rs
+e50cd58a7678092491641a0d0db44a3718e7f9a6c5ecc6712a72fc4a00dbcc5e  src/main.rs
+86b380699eda99fc18af1593ba827e763575abb479e7235e3dfa17de49b11f11  src/tray/windows.rs
+9aa3303476e129371dc636bc87522474800c8f5e6483848ca2a391b89b904883  src/ui/app.rs
+cc39fcb249647ed1fedf99a2e908f5aee45ea5ceba2a0f569c3e94cde1a4da91  src/ui/controls.rs
+f82a070bab56706a0311e3e53b90dc9c869a43bfe5e6c9e99d3bb23a10098ea9  src/ui/controls/info_section.rs
+5b45a52920c0914a9efa499e08cb29cf9957168650da5efd8d9807502f5711d2  Cargo.lock
+```
+
+另有 [Windows 依赖许可初始清点](meliora-preview-licensing.md)，供拟交付便携包核对。当前 Windows 硬件验证和分发许可门仍独立未完成。
