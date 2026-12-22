@@ -138,3 +138,20 @@ pub const LISTENFREE_NAV_ALBUMS: &str = "!bundled:icons/listenfree-navAlbums.svg
 pub const LISTENFREE_NAV_ARTISTS: &str = "!bundled:icons/listenfree-navArtists.svg";
 pub const LISTENFREE_NAV_FAVORITES: &str = "!bundled:icons/listenfree-heart.svg";
 pub const LISTENFREE_SIDEBAR: &str = "!bundled:icons/listenfree-sidebar.svg";
+
+// Original ListenFree QML FloatingPlayer IconGlyph assets, byte-identical to the owner repository.
+pub const LISTENFREE_PREVIOUS: &str = "!bundled:icons/listenfree-previous.svg";
+pub const LISTENFREE_PLAY: &str = "!bundled:icons/listenfree-play.svg";
+pub const LISTENFREE_PAUSE: &str = "!bundled:icons/listenfree-pause.svg";
+pub const LISTENFREE_NEXT: &str = "!bundled:icons/listenfree-next.svg";
+pub const LISTENFREE_HEART: &str = LISTENFREE_NAV_FAVORITES;
+pub const LISTENFREE_HEART_FILLED: &str = "!bundled:icons/listenfree-heartFilled.svg";
+pub const LISTENFREE_SEQUENTIAL: &str = "!bundled:icons/listenfree-sequential.svg";
+pub const LISTENFREE_REPEAT: &str = "!bundled:icons/listenfree-repeat.svg";
+pub const LISTENFREE_REPEAT_ONE: &str = "!bundled:icons/listenfree-repeatOne.svg";
+pub const LISTENFREE_SHUFFLE: &str = "!bundled:icons/listenfree-shuffle.svg";
+pub const LISTENFREE_QUEUE: &str = "!bundled:icons/listenfree-queue.svg";
+pub const LISTENFREE_VOLUME_0: &str = "!bundled:icons/listenfree-volume0.svg";
+pub const LISTENFREE_VOLUME_1: &str = "!bundled:icons/listenfree-volume1.svg";
+pub const LISTENFREE_VOLUME_2: &str = "!bundled:icons/listenfree-volume2.svg";
+pub const LISTENFREE_CHEVRON_DOWN: &str = "!bundled:icons/listenfree-chevronDown.svg";
