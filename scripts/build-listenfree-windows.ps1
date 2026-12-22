@@ -75,7 +75,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $source 'UPSTREAM.md') -Destination $out
     $notices = Join-Path $out 'third-party-notices'
     New-Item -ItemType Directory -Path $notices | Out-Null
-    foreach ($file in @('assets/fonts/ATTRIBUTION.md','assets/fonts/LICENSE-Inter-OFL.txt','assets/fonts/LICENSE-Lexend-OFL.txt','assets/fonts/LICENSE-RobotoMono-APACHE.txt','assets/icons/LICENSE','assets/icons/LICENSE-meliora-icons','vendor/ATTRIBUTION.md','vendor/image-trim/LICENSE-APACHE','vendor/image-trim/LICENSE-MIT','vendor/gpui-unofficial-shim/LICENSE-APACHE')) {
+    foreach ($file in @('assets/fonts/ATTRIBUTION.md','assets/fonts/LICENSE-Inter-OFL.txt','assets/fonts/LICENSE-Lexend-OFL.txt','assets/fonts/LICENSE-RobotoMono-APACHE.txt','assets/icons/LICENSE','assets/icons/LICENSE-meliora-icons','assets/icons/ATTRIBUTION-ListenFree.md','vendor/ATTRIBUTION.md','vendor/image-trim/LICENSE-APACHE','vendor/image-trim/LICENSE-MIT','vendor/gpui-unofficial-shim/LICENSE-APACHE')) {
         $noticeName = $file.Replace('/','-')
         Copy-Item -LiteralPath (Join-Path $source $file) -Destination (Join-Path $notices $noticeName)
     }

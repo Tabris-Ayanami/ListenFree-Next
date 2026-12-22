@@ -10,11 +10,14 @@ use std::time::Instant;
 
 #[cfg(feature = "kugou")]
 use crate::ui::components::icons::KUGOU;
+use crate::ui::components::icons::{FOLDER, icon};
 use crate::ui::components::icons::{
-    DISC, FOLDER, HEART, MICROPHONE, MUSIC, PLAYLIST, USERS, WORLD, icon,
+    LISTENFREE_NAV_ALBUMS, LISTENFREE_NAV_ARTISTS, LISTENFREE_NAV_DISCOVER,
+    LISTENFREE_NAV_FAVORITES, LISTENFREE_NAV_PLAYLISTS, LISTENFREE_NAV_RADIO,
+    LISTENFREE_NAV_SONGS,
 };
 #[cfg(target_os = "macos")]
-use crate::ui::components::icons::{SIDEBAR, SIDEBAR_INACTIVE};
+use crate::ui::components::icons::LISTENFREE_SIDEBAR;
 use crate::ui::components::tooltip::build_tooltip;
 #[cfg(feature = "kugou")]
 use crate::ui::design::ICON_SM;
@@ -40,6 +43,7 @@ use listenfree_navigation::{
     PRIMARY_NAV_ORDER, PrimaryNavKey, SIDEBAR_COLLAPSED_PILL_HEIGHT, SIDEBAR_COLLAPSED_PILL_WIDTH,
     SIDEBAR_CONTENT_MARGIN, SIDEBAR_DISABLED_OPACITY, SIDEBAR_EXPANDED_WIDTH, SIDEBAR_ICON_SIZE,
     SIDEBAR_ITEM_GAP, SIDEBAR_ITEM_HEIGHT, SIDEBAR_ITEM_RADIUS, SIDEBAR_MAX_WIDTH,
+    SIDEBAR_ICON_LEFT, SIDEBAR_LABEL_GAP, SIDEBAR_LABEL_RIGHT, SIDEBAR_LIST_SPACER_HEIGHT,
     SIDEBAR_MIN_WIDTH, SIDEBAR_SECTION_HEIGHT, compute_sidebar_target_width,
     compute_sidebar_visuals, compute_tween_duration_ms, interpolate_sidebar_width,
     primary_nav_enabled, resolve_initial_sidebar_width,
@@ -77,13 +81,13 @@ fn section_label(
                     .h(px(SIDEBAR_COLLAPSED_PILL_HEIGHT))
                     .rounded_full()
                     .bg(theme.text_secondary)
-                    .opacity(0.65),
+                    .opacity(0.82),
             )
         })
         .when(!show_collapsed_pill, |this| {
-            this.px(px(11.0)).overflow_hidden().child(
+            this.pl(px(4.0)).overflow_hidden().child(
                 div()
-                    .text_xs()
+                    .text_size(px(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text_secondary)
                     .opacity(0.82 * label_opacity)
@@ -245,15 +249,11 @@ impl Sidebar {
         let label_for_tooltip = spec.tooltip.clone().unwrap_or_else(|| spec.label.clone());
         let icon_color = if !spec.enabled {
             theme.text_secondary
-        } else if spec.active {
-            theme.button_primary
         } else {
             theme.text
         };
         let text_color = if !spec.enabled {
             theme.text_secondary
-        } else if spec.active {
-            theme.button_primary
         } else {
             theme.text
         };
@@ -267,49 +267,30 @@ impl Sidebar {
             .h(px(SIDEBAR_ITEM_HEIGHT))
             .rounded(px(SIDEBAR_ITEM_RADIUS))
             .overflow_x_hidden()
-            .border_1()
+            // AppShell.qml SidebarButton: 42×42 collapsed; otherwise
+            // width = sidebarWidth−24, icon x = 14−4 = 10, text x = 47−4 = 43.
+            // Only selected collapsed buttons have a one-device-pixel border.
             .when(show_collapsed_pill, |this| {
                 this.w(px(SIDEBAR_ITEM_HEIGHT)).justify_center()
             })
             .when(!show_collapsed_pill, |this| {
-                this.w_full().px(px(11.0)).gap(px(10.0))
+                this.w_full().pl(px(SIDEBAR_ICON_LEFT)).pr(px(SIDEBAR_LABEL_RIGHT)).gap(px(SIDEBAR_LABEL_GAP))
             })
             .when(spec.active && spec.enabled, |this| {
                 this.bg(theme.nav_button_active)
-                    .border_color(theme.nav_button_active_border)
-                    .shadow_sm()
-                    .when(!show_collapsed_pill, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .left(px(3.0))
-                                .top(px(10.0))
-                                .bottom(px(10.0))
-                                .w(px(3.0))
-                                .rounded_full()
-                                .bg(theme.button_primary),
-                        )
-                    })
-            })
-            .when(!spec.active && spec.enabled, |this| {
-                // load-bearing color，同 sidebar_item：不设边框色 hover 就不生效
-                this.bg(theme.background_primary)
-                    .border_color(theme.background_primary)
                     .cursor_pointer()
-                    .hover(|el| {
-                        el.bg(theme.nav_button_hover)
-                            .border_color(theme.nav_button_hover_border)
-                    })
-                    .active(|el| {
-                        el.bg(theme.nav_button_active)
+                    .when(show_collapsed_pill, |el| {
+                        el.border(px(1.0 / window.scale_factor().max(1.0)))
                             .border_color(theme.nav_button_active_border)
                     })
             })
+            .when(!spec.active && spec.enabled, |this| {
+                this.cursor_pointer()
+                    .hover(|el| el.bg(theme.nav_button_hover))
+                    .active(|el| el.bg(theme.nav_button_active))
+            })
             .when(!spec.enabled, |this| {
-                this.bg(theme.background_primary)
-                    .border_color(theme.background_primary)
-                    .opacity(SIDEBAR_DISABLED_OPACITY)
-                    .cursor_default()
+                this.opacity(SIDEBAR_DISABLED_OPACITY).cursor_default()
             })
             .child(
                 icon(spec.icon_path)
@@ -401,7 +382,7 @@ impl Sidebar {
                 {
                     NavEntrySpec {
                         id: "nav-discover",
-                        icon_path: WORLD,
+                        icon_path: LISTENFREE_NAV_DISCOVER,
                         label,
                         tooltip: Some(tr!("KUGOU_RANKS", "Rankings").into()),
                         message: Some(ViewSwitchMessage::KugouRanks),
@@ -413,7 +394,7 @@ impl Sidebar {
                 {
                     NavEntrySpec {
                         id: "nav-discover",
-                        icon_path: WORLD,
+                        icon_path: LISTENFREE_NAV_DISCOVER,
                         label,
                         tooltip: Some(
                             tr!(
@@ -434,7 +415,7 @@ impl Sidebar {
                 {
                     NavEntrySpec {
                         id: "nav-playlists",
-                        icon_path: PLAYLIST,
+                        icon_path: LISTENFREE_NAV_PLAYLISTS,
                         label,
                         tooltip: Some(tr!("KUGOU_PLAYLISTS", "KuGou Playlists").into()),
                         message: Some(ViewSwitchMessage::KugouPlaylists),
@@ -446,7 +427,7 @@ impl Sidebar {
                 {
                     NavEntrySpec {
                         id: "nav-playlists",
-                        icon_path: PLAYLIST,
+                        icon_path: LISTENFREE_NAV_PLAYLISTS,
                         label,
                         tooltip: Some(
                             tr!(
@@ -463,7 +444,7 @@ impl Sidebar {
             }
             PrimaryNavKey::Radio => NavEntrySpec {
                 id: "nav-radio",
-                icon_path: MICROPHONE,
+                icon_path: LISTENFREE_NAV_RADIO,
                 label: tr!("NAV_RADIO", "Radio").into(),
                 tooltip: Some(
                     tr!(
@@ -478,7 +459,7 @@ impl Sidebar {
             },
             PrimaryNavKey::Songs => NavEntrySpec {
                 id: "nav-tracks",
-                icon_path: MUSIC,
+                icon_path: LISTENFREE_NAV_SONGS,
                 label: tr!("TRACKS", "Tracks").into(),
                 tooltip: None,
                 message: Some(ViewSwitchMessage::Tracks),
@@ -487,7 +468,7 @@ impl Sidebar {
             },
             PrimaryNavKey::Albums => NavEntrySpec {
                 id: "nav-albums",
-                icon_path: DISC,
+                icon_path: LISTENFREE_NAV_ALBUMS,
                 label: tr!("ALBUMS", "Albums").into(),
                 tooltip: None,
                 message: Some(ViewSwitchMessage::Albums),
@@ -499,7 +480,7 @@ impl Sidebar {
             },
             PrimaryNavKey::Artists => NavEntrySpec {
                 id: "nav-artists",
-                icon_path: USERS,
+                icon_path: LISTENFREE_NAV_ARTISTS,
                 label: tr!("ARTISTS", "Artists").into(),
                 tooltip: None,
                 message: Some(ViewSwitchMessage::Artists),
@@ -511,7 +492,7 @@ impl Sidebar {
             },
             PrimaryNavKey::MyFavorites => NavEntrySpec {
                 id: "nav-favorites",
-                icon_path: HEART,
+                icon_path: LISTENFREE_NAV_FAVORITES,
                 label: tr!("NAV_MY_FAVORITES", "My Favorites").into(),
                 tooltip: None,
                 message: Some(ViewSwitchMessage::Playlist(liked_playlist_id)),
@@ -614,7 +595,7 @@ impl Render for Sidebar {
             .h_full()
             .max_h_full()
             .bg(theme.background_primary)
-            .pt(px(8.0))
+            .pt(px(if cfg!(target_os = "macos") { 8.0 } else { listenfree_navigation::SIDEBAR_BODY_TOP_INSET }))
             .pb(px(8.0))
             .px(px(SIDEBAR_CONTENT_MARGIN))
             .overflow_x_hidden()
@@ -651,7 +632,7 @@ impl Render for Sidebar {
                         this.w(px(SIDEBAR_ITEM_HEIGHT)).justify_center()
                     })
                     .when(!visuals.show_collapsed_pill, |this| {
-                        this.w_full().px(px(11.0)).gap(px(10.0))
+                        this.w_full().pl(px(SIDEBAR_ICON_LEFT)).pr(px(SIDEBAR_LABEL_RIGHT)).gap(px(listenfree_navigation::SIDEBAR_BRAND_LABEL_GAP))
                     })
                     .hover(|el| el.bg(theme.nav_button_hover))
                     .active(|el| el.bg(theme.nav_button_active))
@@ -663,8 +644,8 @@ impl Render for Sidebar {
                         });
                     })
                     .child(
-                        icon(if collapsed { SIDEBAR } else { SIDEBAR_INACTIVE })
-                            .size(px(SIDEBAR_ICON_SIZE))
+                        icon(LISTENFREE_SIDEBAR)
+                            .size(px(listenfree_navigation::SIDEBAR_BRAND_ICON_SIZE))
                             .flex_shrink_0()
                             .text_color(theme.text),
                     )
@@ -697,7 +678,7 @@ impl Render for Sidebar {
 
         // Auxiliary section: Files + real SQLite playlists / New Playlist.
         nav_group = nav_group
-            .child(div().h(px(2.0)).flex_shrink_0())
+            .child(div().h(px(SIDEBAR_LIST_SPACER_HEIGHT)).flex_shrink_0())
             .child(section_label(
                 tr!("SIDEBAR_LIST_SECTION", "List"),
                 visuals.show_collapsed_pill,

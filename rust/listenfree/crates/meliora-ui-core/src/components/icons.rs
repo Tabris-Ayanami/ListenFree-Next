@@ -128,3 +128,13 @@ pub const FILTER_NOTCH: &str = "!bundled:icons/filter-notch.svg";
 pub const SETTINGS: &str = "!bundled:icons/settings.svg";
 pub const SUN: &str = "!bundled:icons/sun.svg";
 pub const MOON: &str = "!bundled:icons/moon.svg";
+
+// Original ListenFree QML IconGlyph assets, byte-identical to the owner repository.
+pub const LISTENFREE_NAV_DISCOVER: &str = "!bundled:icons/listenfree-navDiscover.svg";
+pub const LISTENFREE_NAV_PLAYLISTS: &str = "!bundled:icons/listenfree-navPlaylists.svg";
+pub const LISTENFREE_NAV_RADIO: &str = "!bundled:icons/listenfree-radio.svg";
+pub const LISTENFREE_NAV_SONGS: &str = "!bundled:icons/listenfree-navSongs.svg";
+pub const LISTENFREE_NAV_ALBUMS: &str = "!bundled:icons/listenfree-navAlbums.svg";
+pub const LISTENFREE_NAV_ARTISTS: &str = "!bundled:icons/listenfree-navArtists.svg";
+pub const LISTENFREE_NAV_FAVORITES: &str = "!bundled:icons/listenfree-heart.svg";
+pub const LISTENFREE_SIDEBAR: &str = "!bundled:icons/listenfree-sidebar.svg";
