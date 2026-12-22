@@ -17,6 +17,7 @@ patches=("$root/vendor-patches/meliora/0001-local-preview-isolation.patch")
 if [[ $baseline_only == false ]]; then
   patches+=("$root/vendor-patches/meliora/0002-listenfree-playback-island.patch")
   patches+=("$root/vendor-patches/meliora/0004-shared-slider-interaction.patch")
+  patches+=("$root/vendor-patches/meliora/0005-portable-preview-profile.patch")
 fi
 upstream=https://github.com/li-ming1/meliora.git
 revision=d536f5d405ef69b8b800bfb32e76700fbb10d9e4
