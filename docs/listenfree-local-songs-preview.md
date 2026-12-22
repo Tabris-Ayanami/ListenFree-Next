@@ -110,7 +110,7 @@ cargo check --locked --no-default-features --bin meliora --target x86_64-pc-wind
      - `9aa3303476e129371dc636bc87522474800c8f5e6483848ca2a391b89b904883  src/ui/app.rs`
      - `dedc444b1f90414625064b01d1512c6b7e5f37dc948e3b5cd93ce1d06b6921d9  src/ui/controls.rs`
      - `f82a070bab56706a0311e3e53b90dc9c869a43bfe5e6c9e99d3bb23a10098ea9  src/ui/controls/info_section.rs`
-     - `5bbc715592736a960be4a5b1393224416804c0b40911444e3fd847c70a3a3916b  src/ui/immersive.rs`
+     - `5bbc715592736a960be4a5b139322416804c0b40911444e3fd847c70a3a3916b  src/ui/immersive.rs`
      - `068ea0e4038641a6088990c5bf1d63fe96591c82af2b294603685f9d1fbbdcb1  src/ui/immersive/listenfree_layout.rs`
      - `f7ace03908672af313dc6bf012e14486a99561ed1331323953715c84d5c11494  src/ui/library/listenfree_song_layout.rs`
      - `b756fbcfdf1cfb0223fd1294877b0ecf149243d3f29d32429311957155a3f85a  src/ui/library/table_view_header.rs`
@@ -127,3 +127,6 @@ cargo check --locked --no-default-features --bin meliora --target x86_64-pc-wind
   - `TrackContextMenu` 原样保留（上游未内置“复制”菜单项）；在线音源下载、侧栏重排、搜索过滤页、滚动位置持久化与液态玻璃材质属其他模块，不在本补丁范围。
   - 若 `column_resize_handle` 后续需精确 34px 高度或按列下限可由 Dot 另行微调（当前文件不在白名单）。
   - Windows 实机启动、WASAPI 音频、100%/125%/150% DPI、2560×1600 / 165Hz 帧时间、GPU/CPU/内存/功耗与分发许可放行门均**未测**。
+
+
+> [DOT] 2026-12-22：精确修订已通过 Dot 独立 Linux 实际 515 曲库回归、9/9 逻辑测试、完整 Windows GNU x64 交叉链接，合入 `3b5aba3d7d4cbed5feeb06252567b964f271b9ab`。详见 [独立验收](rust-gpui-smoke.md)。Windows 实机未执行。
