@@ -91,6 +91,48 @@ for i in {1..6}; do
 done
 printf 'before=%s\n' "$before" | tee "$out/values.txt"
 [[ $before == 100 ]] || { printf 'Inconclusive: initial capsule did not render at the test coordinates.\n' >&2; exit 2; }
+if [[ ${LF_SMOKE_SCENARIO:-drag} == escape ]]; then
+    xdotool key Escape
+    sleep .50
+    import -window "$win" "$out/escape.png"
+    value=$(read_pct escape)
+    printf 'after-escape=%s\n' "$value" | tee -a "$out/values.txt"
+    [[ -z $value ]]
+    # Reopen after moving away. Next test uses a focusable library section.
+    xdotool mousemove --window "$win" 600 420
+    sleep .25
+    xdotool mousemove --window "$win" 721 556
+    sleep .45
+    import -window "$win" "$out/reopened.png"
+    [[ $(read_pct reopened) == 100 ]]
+    xdotool mousemove --window "$win" 65 166 click 1
+    sleep .4
+    xdotool mousemove --window "$win" 721 556
+    sleep .45
+    import -window "$win" "$out/library-before.png"
+    [[ $(read_pct library-before) == 100 ]]
+    xdotool key Escape
+    sleep .50
+    import -window "$win" "$out/library-escape.png"
+    value=$(read_pct library-escape)
+    printf 'library-after-escape=%s\n' "$value" | tee -a "$out/values.txt"
+    [[ -z $value ]]
+    # Modal must win: use the application command palette, originally bound to Ctrl+Shift+P.
+    xdotool mousemove --window "$win" 600 420
+    sleep .25
+    xdotool mousemove --window "$win" 721 556
+    sleep .45
+    import -window "$win" "$out/modal-volume-before.png"
+    [[ $(read_pct modal-volume-before) == 100 ]]
+    xdotool key ctrl+shift+p
+    sleep .50
+    import -window "$win" "$out/modal-open.png"
+    xdotool key Escape
+    sleep .50
+    import -window "$win" "$out/modal-after.png"
+    exit 0
+fi
+[[ ${LF_SMOKE_SCENARIO:-drag} == drag ]] || { printf 'Unknown LF_SMOKE_SCENARIO.\n' >&2; exit 2; }
 xdotool mousemove --window "$win" 721 465
 sleep .10
 # Enqueue press and move in the same X11 batch, then keep holding without further motion.
