@@ -1,0 +1,17 @@
+# ListenFree Next — directly maintained Rust workspace
+
+This is a private development derivative of [Meliora v0.0.9](https://github.com/li-ming1/meliora/tree/d536f5d405ef69b8b800bfb32e76700fbb10d9e4), upstream commit `d536f5d405ef69b8b800bfb32e76700fbb10d9e4` (source tree `16ea9c52b2257b8b63d60cc634d52686afedfba5`). Upstream full history is available at https://github.com/li-ming1/meliora/commits/d536f5d405ef69b8b800bfb32e76700fbb10d9e4; upstream authors and original source notices are retained. The original Apache-2.0 license is in `LICENSE`. The original README files are kept as `UPSTREAM-README*.md`; they describe upstream, not this product. The imported source is modified by ListenFree Next contributors; it is not an upstream Meliora release or endorsed by upstream.
+
+## Migration
+
+The complete upstream Cargo workspace (engine, playback, library, settings, GPUI UI, translations, SQL, vendor and required build assets) is directly maintained here. `Cargo.lock` is retained with the validated source-host Tokio process dependency edge, GPUI CE revision ae7c41157feb180ce096cd1afdb2d6b48850b539, and unchanged codec capabilities. Existing ListenFree patch history in `../../vendor-patches/meliora/` is **historical only**. No consumer must clone upstream or apply patches to build this workspace. Previous contributions are preserved by the original repository PRs and commits (floating island #11, detail #13, library #15, HTTP #18, queue #19, source host #22, navigation candidate #24 with direct fixes). History of upstream remains separately linked at the precise original commit; no upstream workflow, release credentials, or screenshots included in this workspace.
+
+UI directly maintained as Rust/GPUI source. Meliora engine, model, queue and validated behavior remain. ListenFree is the final UI/interaction reference. Original application branding is not reused: new neutral project-owned development icon and ListenFree Next labels; attribution remains in About and this document. The legacy ListenFree and frozen C++ sources remain read-only. The product's eventual design/appearance is not yet complete.
+
+## Third-party material
+
+Original `assets/icons/LICENSE` and `LICENSE-meliora-icons` retained; see `assets/fonts/ATTRIBUTION.md` and `vendor/ATTRIBUTION.md`. No personal music or private sources/credentials. Direct source import and private developer build are distinct from permission to distribute a binary: dependency notices, FDK AAC source and patent conditions and unresolved precise upstream MIT notice are distribution gates. No release, public publication or binary distribution is authorized by this migration.
+
+## Building
+
+From this directory use the pinned Rust toolchain, `cargo build --locked --no-default-features --bin meliora`; this produces the internal executable name `meliora` (public branding and release packaging evolved separately). Use repository `scripts/build-listenfree-windows.ps1` in Windows x64 Developer PowerShell for reproducible local MSVC build and isolated portable marker. No upstream updater, no inherited music/profile migration, no script/online fixture feature in the local-player build. Keep user music separate from repo. Windows startup, actual audio and graphics remain separate required validation. See repository `docs/windows-local-acceptance.md`.

@@ -1,3 +1,5 @@
+> **历史归档（2026-12-22）**：直接维护的正式 Rust 工作区位于 `rust/listenfree/`；以下为迁移及早期测试历史，不再使用新增 UI 补丁来开发产品。历史准备脚本只供复现对照。请以根 README、AGENTS.md 和正式源码为当前入口。
+
 # Meliora 底座候选：本地预览隔离补丁
 
 上游 [Meliora v0.0.9](https://github.com/li-ming1/meliora/tree/d536f5d405ef69b8b800bfb32e76700fbb10d9e4)，固定提交 `d536f5d405ef69b8b800bfb32e76700fbb10d9e4`。初始 0001 补丁修改四个源码文件；后续增量补丁仍复用上游工程而非提交整份上游源码。保留[上游 Apache-2.0 许可](LICENSE-APACHE.txt)。这不是最终底座决定，不是产品发布包，也不包含上游字体等资产。

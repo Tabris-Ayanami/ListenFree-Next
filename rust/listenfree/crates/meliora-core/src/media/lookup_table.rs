@@ -1,0 +1,72 @@
+use std::{fs::File, path::Path, sync::OnceLock};
+
+use tracing::info;
+
+use crate::media::traits::{MediaProvider, MediaProviderFeatures, MediaStream};
+
+static PROVIDERS: OnceLock<Vec<Box<dyn MediaProvider>>> = OnceLock::new();
+
+/// 注册媒体 provider。启动时调用一次，早于任何读取。
+pub fn register_providers(providers: Vec<Box<dyn MediaProvider>>) {
+    info!("Registering {} media provider(s)", providers.len());
+    if PROVIDERS.set(providers).is_err() {
+        panic!("media providers registered twice");
+    }
+}
+
+fn providers() -> &'static [Box<dyn MediaProvider>] {
+    PROVIDERS.get().expect("media providers not registered")
+}
+
+#[allow(clippy::borrowed_box)]
+fn provider_can_read(
+    path: &Path,
+    required_features: MediaProviderFeatures,
+    provider: &Box<dyn MediaProvider>,
+) -> anyhow::Result<bool> {
+    // mime-type 更可靠，但 Windows 上取 mime-type 太慢，
+    // 所以现在只看扩展名
+    if let Some(ext) = path.extension().and_then(|v| v.to_str())
+        && provider
+            .supported_extensions()
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case(ext))
+    {
+        return Ok(provider.supported_features().contains(required_features));
+    }
+
+    Ok(false)
+}
+
+pub fn can_be_read(path: &Path, required_features: MediaProviderFeatures) -> anyhow::Result<bool> {
+    for provider in providers() {
+        if provider_can_read(path, required_features, provider)? {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+pub fn try_open_media(
+    path: &Path,
+    required_features: MediaProviderFeatures,
+) -> anyhow::Result<Option<Box<dyn MediaStream>>> {
+    let mut last_error = None;
+
+    for provider in providers() {
+        if provider_can_read(path, required_features, provider)? {
+            let file = File::open(path)?;
+            match provider.open(file, path.extension()) {
+                Ok(stream) => return Ok(Some(stream)),
+                Err(e) => last_error = Some(e),
+            }
+        }
+    }
+
+    if let Some(e) = last_error {
+        Err(e.into())
+    } else {
+        Ok(None)
+    }
+}
