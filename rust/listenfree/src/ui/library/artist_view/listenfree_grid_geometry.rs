@@ -173,8 +173,10 @@ fn finite_non_negative(value: f32) -> f32 {
     }
 }
 
-/// Computes the `LibraryPage` content width from window width, left sidebar
-/// width (`216` expanded / `76` collapsed), and right queue width (`0` closed).
+/// Models the current GPUI split-pane content width (queue can reserve space).
+/// In the original AppShell.qml contentLoader width is shell.width-sidebarWidth;
+/// its queue overlays the page with a scrim. The UI uses measured content width
+/// until the shared queue presentation is migrated, not this estimate.
 pub(crate) fn compute_content_page_width(
     window_width: f32,
     sidebar_width: f32,
@@ -570,7 +572,10 @@ pub(crate) fn empty_search_message(filter_text: &str) -> Option<String> {
 }
 
 /// Selects a representative album ID (suitable for `ManagedImageKey::Album(id)`)
-/// from the output of `db::list_albums_by_artist` (`release_date ASC, id ASC`).
+/// from the current DB order (`release_date ASC, id ASC`). The legacy catalog
+/// collected actual track artwork candidates in reverse encounter order; this
+/// is a real-cover fallback using the existing Meliora album model, not an
+/// assertion of identical source-selection order.
 /// Returns `None` when the artist has no albums with real cover art so the UI
 /// falls back cleanly to the `#8597a5` placeholder without fabricating images.
 pub(crate) fn select_representative_album_id(
