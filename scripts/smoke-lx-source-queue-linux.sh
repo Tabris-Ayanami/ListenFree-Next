@@ -57,8 +57,14 @@ for i in {1..100}; do
 done
 [[ -n $win ]]
 xdotool windowmove "$win" 0 0 windowsize "$win" 1200 740 windowfocus "$win"
-sleep 1
+for i in {1..30}; do
+ kill -0 "$app"
+ if grep -Fq "table rows loaded table=Tracks" "$D/app.log" && grep -Fq "first samples submitted" "$D/app.log"; then break; fi
+ sleep .2
+done
+sleep .8
 import -window "$win" "$D/online.png"
+[[ $(stat -c %s "$D/online.png") -gt 5000 ]] || { echo "Online screenshot was blank" >&2; exit 1; }
 for i in {1..100}; do
  kill -0 "$app"
  if grep -Fq "Opening next file in queue at index 1" "$D/app.log"; then break; fi
@@ -71,6 +77,7 @@ xdotool windowfocus "$win" key ctrl+q
 for i in {1..40}; do if ! kill -0 "$app" 2>/dev/null; then break; fi; sleep .2; done
 if kill -0 "$app" 2>/dev/null; then echo 'App did not quit' >&2; exit 1; fi
 wait "$app"; app=
+wait "$capture"; capture=
 # File/null has no hardware clock; paced FIFO makes actual PCM drain at
 # approximately 48k stereo float32. No real sound-card timing conclusions.
 python3 - "$D" <<'PY'
