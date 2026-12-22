@@ -572,7 +572,7 @@ impl InfoSection {
         entity: WeakEntity<Self>,
         cover_size: f32,
         corner_radius: f32,
-        show_hover_preview: bool,
+        floating_island: bool,
         cx: &App,
     ) -> AnyElement {
         let image_key = self.current_image_key(cx);
@@ -596,6 +596,7 @@ impl InfoSection {
             .overflow_hidden()
             .cursor_pointer()
             .on_hover(move |is_hovering: &bool, _, cx| {
+                if floating_island { return; }
                 let is_hovering = *is_hovering;
                 let _ = entity.update(cx, |this, cx| {
                     if this.is_hovering_art != is_hovering {
@@ -604,14 +605,16 @@ impl InfoSection {
                     }
                 });
             })
-            // 双击进入沉浸视图；单击路径保持空闲（hover 显示大图预览）。
-            .on_click(|event: &ClickEvent, _, cx| {
-                if event.click_count() == 2 {
+            // ListenFree FloatingPlayer.qml:151–159, AppShell.qml:1353:
+            // single click on the floating artwork activates Now Playing; no hover popup.
+            // Preserve the upstream double-click/hover policy for the separate compact row.
+            .on_click(move |event: &ClickEvent, _, cx| {
+                if floating_island || event.click_count() == 2 {
                     crate::ui::immersive::set_immersive(true, cx);
                 }
             })
             .when_some(image_key, |this: Stateful<Div>, key| {
-                this.when(show_hover_preview && self.is_hovering_art, |this| {
+                this.when(!floating_island && self.is_hovering_art, |this| {
                     this.child(
                         // 浮岛贴左边缘，改用 BottomLeft + snap_to_window 防止 256px 预览被左边缘裁切。
                         anchored()
@@ -866,7 +869,7 @@ impl Render for InfoSection {
             .px(px(12.0))
             .gap(px(10.0))
             .overflow_x_hidden()
-            .child(self.render_cover_slot(cx.entity().downgrade(), 36.0, theme.radius_sm, true, cx))
+            .child(self.render_cover_slot(cx.entity().downgrade(), 36.0, theme.radius_sm, false, cx))
             .child(
                 div()
                     .flex_1()
