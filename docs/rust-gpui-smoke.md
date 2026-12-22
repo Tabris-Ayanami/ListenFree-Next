@@ -115,3 +115,9 @@ f82a070bab56706a0311e3e53b90dc9c869a43bfe5e6c9e99d3bb23a10098ea9  src/ui/control
 ```
 
 另有 [Windows 依赖许可初始清点](meliora-preview-licensing.md)，供拟交付便携包核对。当前 Windows 硬件验证和分发许可门仍独立未完成。
+
+## 2026-12-22 10:00 北京时间：浮岛正式合入开发主线
+
+PR #11 head `a27735a705731d2dafc2979abbe7c7606a2dc37c` 的 0002 blob `701307d90e8ad77f1a297624d082b0b5cb29993a`、SHA-256 `08a8c38cd5b2b67c8e936bf2e14f31ce72a4c0ae986e419a3ecb7625323a3611`，配合原 0001，在 Dot 云端新目录独立重放、diff 检查和反向检查。恰好七个修改文件、无额外文件，以上八项指纹全部一致。因此上一轮最小修正副本的 Linux 完整链接、实际 GPUI 音量拖动/Escape 和 Windows GNU 完整交叉链接证据适用于此精确源码。非再次编译或 Windows 实机试播。无失败 CI 状态、无审查线程、白名单一致且无冲突；已合并 `476214a44555e4aedea28c388e6ae2c13861359f` 至 dot/rust-gpui。
+
+`prepare-meliora-preview.sh NEW_DIRECTORY` 默认重放已验证的两个补丁；若要复现实验中“0001 only”的历史基线，用 `--baseline-only NEW_DIRECTORY`。默认生成源码 diff 与上述独立检验一致；基线仅四个修改文件，既存目录哨兵保留。实际 Windows 启动、音频、DPI、性能与许可分发门仍待验证。
