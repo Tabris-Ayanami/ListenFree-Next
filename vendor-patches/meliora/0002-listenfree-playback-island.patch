@@ -104,7 +104,7 @@ index 4c86165..cc103a4 100644
                      )
                      .child(self.header.clone())
 diff --git a/src/ui/controls.rs b/src/ui/controls.rs
-index 4f5413c..f0195a6 100644
+index 4f5413c..d06ded3 100644
 --- a/src/ui/controls.rs
 +++ b/src/ui/controls.rs
 @@ -3,16 +3,23 @@ mod replaygain;
@@ -1266,7 +1266,7 @@ index 4f5413c..f0195a6 100644
          let (position_text, duration_text, remaining_text) = self.time_labels.resolve(
              position_secs,
              duration_secs,
-@@ -516,295 +932,1408 @@ impl Render for Scrubber {
+@@ -516,295 +932,1405 @@ impl Render for Scrubber {
              },
          );
  
@@ -1922,8 +1922,7 @@ index 4f5413c..f0195a6 100644
  
 -            let immersive = cx.global::<Models>().immersive.clone();
 -            cx.observe(&immersive, |_, _, cx| cx.notify()).detach();
-+            let weak_for_escape = cx.entity().downgrade();
-+            let escape_observer = cx.observe_keystrokes(move |event, window, cx| {
++            let escape_observer = cx.observe_keystrokes(move |this, event, window, cx| {
 +                let blocked_context = event.context_stack.iter().any(|ctx| {
 +                    VOLUME_ESCAPE_BLOCKED_CONTEXTS
 +                        .iter()
@@ -1938,9 +1937,7 @@ index 4f5413c..f0195a6 100644
 +                    return;
 +                }
 +                let window_id = window.window_handle().window_id();
-+                let _ = weak_for_escape.update(cx, |this, cx| {
-+                    this.dismiss_volume_capsule_for_window(window_id, cx);
-+                });
++                this.dismiss_volume_capsule_for_window(window_id, cx);
 +            });
 +
 +            let settings = cx.global::<SettingsGlobal>().model.clone();
@@ -2880,7 +2877,7 @@ index 4f5413c..f0195a6 100644
      }
  }
  
-@@ -837,3 +2366,420 @@ pub fn build_volume_tooltip(
+@@ -837,3 +2363,420 @@ pub fn build_volume_tooltip(
  ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
      move |_window, cx| cx.new(|cx| VolumeTooltip::new(volume.clone(), cx)).into()
  }

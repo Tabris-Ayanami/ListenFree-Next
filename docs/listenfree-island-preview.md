@@ -1,18 +1,18 @@
 # ListenFree 播放浮岛预览补丁（Meliora `0002`）
 
-> **状态声明**：本补丁（`vendor-patches/meliora/0002-listenfree-playback-island.patch`）仅改动隔离预览源码的 3 个 UI 白名单文件。上一版（`048fa03`）已由 Dot 完成 Debian 13 完整链接与 Xvfb 同输入音量回归（3 次启动均为 `100 → 按住 36 → 松手 36`）及 Windows GNU x64 交叉链接（PE SHA-256 `22c412b54cd906e2bad07e54bfbc7244de6be209feb1373f57e501cc88860ce4`，未在 Windows 启动/出声）；**本修订版（补入音量胶囊悬停/无子控件焦点下的 Escape 关闭）尚未完成完整 `cargo check` / Xvfb 实机复测 / Windows MSVC 编译 / 视觉或性能验收**。原因见第 6 节。最终视觉基准仍以原版 ListenFree 为准；本轮优先实现可用、顺序正确、窄窗不重叠的浮岛骨架，未引入液态玻璃 shader 或任何新依赖/素材。
+> **状态声明**：本补丁（`vendor-patches/meliora/0002-listenfree-playback-island.patch`）仅改动隔离预览源码的 3 个 UI 白名单文件。本修订版已原样同步 Dot 在 PR #11 第五轮审查（`35b9ca1f`）中给出的 `Context<T>::observe_keystrokes` 最小 E0593 修复；全新隔离目录重放后的全部 7 个修改文件及 `Cargo.lock` 与 `docs/rust-gpui-smoke.md` 记录的验证副本**逐字节 SHA-256 一致**（可直接复用 Dot 在该指纹副本上的 Linux 完整链接、Xvfb `100 → 36 → 36` / `escape` 回归与 Windows GNU x64 交叉链接证据）。本远程 VM 因无法访问 `index.crates.io` 未重跑 `cargo check`；**Windows 实机启动/出声/MSVC 构建、视觉截图、DPI、165Hz、内存与功耗仍为未测**。最终视觉基准仍以原版 ListenFree 为准；本轮未引入液态玻璃 shader 或任何新依赖/素材。
 
 ## 1. 基线与白名单边界
 
-- 开发分支：`dot/rust-gpui`（原建基线 `255cf2f`；Dot 复核参照 `a720b15`）
+- 开发分支：`dot/rust-gpui`（原建基线 `255cf2f`；Dot 最新验证记录 `35b9ca1f22e321636affccb45d892982961ae0b2`）
 - 上游基线：Meliora `d536f5d405ef69b8b800bfb32e76700fbb10d9e4`（v0.0.9）+ 隔离补丁 `0001-local-preview-isolation.patch`（Git blob `b52b83fa6a95b5529ae182284c91cb75b2a83b09`，未改动）
-- 补丁文件：`vendor-patches/meliora/0002-listenfree-playback-island.patch`
-  - Git blob：`3193ffbd2500dec760b1459dcf49fe717c735b13`
-  - SHA-256：`4c7813f80e65a80ea0a7bcbf7d368b9e26d2cceb36a30814ef1f53c5c5f3c4ee`
+- 补丁文件：`vendor-patches/meliora/0002-listenfree-playback-island.patch`（4123 行）
+  - Git blob：`701307d90e8ad77f1a297624d082b0b5cb29993a`
+  - SHA-256：`08a8c38cd5b2b67c8e936bf2e14f31ce72a4c0ae986e419a3ecb7625323a3611`
 - 补丁修改范围（严格限 Issue #10 白名单 3 条路径）：
-  - `src/ui/app.rs`（74 行变更，含浮岛 dock 挂载及 `MainWindow` 根节点的 `EscapeBack` 捕获守卫）
-  - `src/ui/controls.rs`（2958 行变更，含 `rustfmt` 重排、响应式断点函数与单元测试、竖向音量胶囊、`VolumeCommitThrottle` 单次可取消尾沿提交状态机、宿主托管 `volume_drag_state`、`observe_keystrokes` 音量胶囊 Escape 关闭及 `ClosePopover` 未处理透传、模式循环与右键菜单、折叠胶囊、`ExtrasControls` 及 `play_pause_tooltip` / `stop_after_current_tooltip` / `volume_mute_tooltip` 单一定义复用函数）
-  - `src/ui/controls/info_section.rs`（680 行变更，新增 `album_name` 后台查询与展示、拆分封面与文本槽位、暴露 `favorite_state`/`toggle_current_like`/`like_action_label`、修正封面悬停预览锚点）
+  - `src/ui/app.rs`（74 行变更：41+ / 33-，含浮岛 dock 挂载及 `MainWindow` 根节点的 `EscapeBack` 捕获守卫）
+  - `src/ui/controls.rs`（2955 行变更：2449+ / 506-，含 `rustfmt` 重排、响应式断点函数与单元测试、竖向音量胶囊、`VolumeCommitThrottle` 单次可取消尾沿提交状态机、宿主托管 `volume_drag_state`、四参数 `Context<T>::observe_keystrokes` 音量胶囊 Escape 关闭及 `ClosePopover` 未处理透传、模式循环与右键菜单、折叠胶囊、`ExtrasControls` 及 `play_pause_tooltip` / `stop_after_current_tooltip` / `volume_mute_tooltip` 单一定义复用函数）
+  - `src/ui/controls/info_section.rs`（680 行变更：416+ / 264-，新增 `album_name` 后台查询与展示、拆分封面与文本槽位、暴露 `favorite_state`/`toggle_current_like`/`like_action_label`、修正封面悬停预览锚点）
 - 未修改：`Cargo.toml`、`Cargo.lock`、`0001` 补丁、控制器、音频、渲染底层、CI 工作流、`crates/`、`assets/`、`translations/`。
 - 复用既有公开接口：`Controls::new(cx, show_queue, show_lyrics)`、`InfoSection::new(cx)`、`PlaybackSection::new(cx)`、`SecondaryControls::new(cx, show_queue, show_lyrics)`、`observe_notify`、`playback_toggle_button`（供 `replaygain.rs` 使用）、`VolumeTooltip` / `build_volume_tooltip` 及 `RenderedView` 渲染计数打点均保留原签名。
 - 依赖与素材许可：未新增依赖或资产；所用图标（`HEART` / `HEART_FILLED`、`REPEAT` / `REPEAT_ONCE` / `REPEAT_OFF` / `SHUFFLE`、`PLAYLIST`、`VOLUME` / `VOLUME_OFF`、`CHEVRON_DOWN` / `CHEVRON_UP`、`DOTS_VERTICAL`、`LYRICS`、`MICROPHONE`、`MAXIMIZE`、`PREV_TRACK` / `PLAY` / `PAUSE` / `NEXT_TRACK`）全部来自 Meliora 已随附的 Tabler Icons（见上游 `assets/icons/LICENSE`）。
@@ -78,33 +78,31 @@ cargo test --locked --no-default-features --bin meliora controls::tests --target
 
 ## 6. 本轮实际验证结果与环境限制
 
-- **运行环境**：远程 Linux VM（Ubuntu 24.04 x64），`rustc 1.100.0 (0ef1bc386 2026-11-09)`，`cargo 1.100.0 (3acc79c0c 2026-11-05)`，已安装 target：`x86_64-unknown-linux-gnu`。
-- **已通过**：
-  1. `bash scripts/prepare-meliora-preview.sh` 在全新隔离目录重放 `0002`：`git apply --check`、`git apply`、`git diff --check`、`git apply --reverse --check` 全部退出码 `0`；3 个改动文件与工作副本逐字节一致（`cmp` 通过）；`diff --name-only` 确认仅含 `0001` 原有 4 个文件 + 白名单 3 个文件。
-  2. `RUSTUP_TOOLCHAIN=stable-x86_64-unknown-linux-gnu rustfmt --edition 2024 --check src/ui/app.rs src/ui/controls.rs src/ui/controls/info_section.rs` 退出码 `0`（AST 语法与格式校验通过；同步捕获并修复了新增单测中使用 Rust 2024 保留字 `gen` 的语法问题）。
-  3. 从 `src/ui/controls.rs` 原样提取纯逻辑函数、`VolumeCommitThrottle`、Escape 守卫谓词与 `#[cfg(test)] mod tests`，以 `RUSTUP_TOOLCHAIN=stable-x86_64-unknown-linux-gnu rustc --edition=2024 --test -D warnings` 编译运行：**15/15 通过**（原 6 项布局/模式/音量换算 + 7 项尾沿节流与取消/去重/越界单测 + 新增 2 项 Escape 按键/上下文/窗口/模态/沉浸守卫单测）。
-  4. 对照已拉取的 `gpui-ce`（`ae7c411`）源码核对 API 与分发路径：`element.rs:403`（`AnyView` 占 `DispatchNodeId(0)`，`MainWindow` 根 `div()` 为 `DispatchNodeId(1)`）、`window.rs`（`dispatch_key_event`、`dispatch_action_on_node_inner`、`dispatch_keystroke_observers`、`use_keyed_state`）、`div.rs`（`on_hover` 的 `was_hovered` 去重保证 Escape 关掉胶囊后指针不动不会立刻重开、`capture_action` / `on_action`）、`keymap/context.rs`（`KeyContext::contains`）、`platform/keystroke.rs`（`Modifiers::modified`）、`app.rs`（`KeystrokeEvent`）。
-  5. **PR #11 首轮审查修订（`9dbcff3`）**：
-     - 将 `VerticalVolumeSlider::paint` 中 `MouseMoveEvent` 监听闭包参数 `_window` 改为 `window`，避免捕获外层 `&mut Window`；
-     - 为 3 个 `Rc<RefCell<...>>` 闭包补充显式类型标注，消除 `rustc --edition=2024` 下的 HRTB 推断错误。
-  6. **PR #11 次轮审查修订（`c90b611`）**：
-     - 修复 `E0502`（将 `cx.global::<Theme>()` 移至 `use_keyed_state` 与 `drag_entity.read(cx)` 之后）；
-     - 消除 7 个重复翻译定义（`play_pause_tooltip`、`stop_after_current_tooltip`、`volume_mute_tooltip`、`info_section::like_action_label`）；
-     - Dot 在 Debian 13 / Rust 1.100.1 完成 `c90b611` 的 `cargo check`、Windows GNU 交叉链接与 Linux Xvfb/llvmpipe + PulseAudio 软件音频试播（发现 33ms 快移停住无尾沿提交的音量问题）。
-  7. **PR #11 第三轮审查修订（`048fa03`，Dot 已独立复核）**：
-     - 新增 `VolumeCommitThrottle` 与宿主 `volume_trailing_task: Option<Task<()>>`，实现 33ms 节流下的单次可取消尾沿提交与松手去重；
-     - Dot 独立复核结论：全新重放与白名单通过、提取测试 13/13、Linux 完整链接并运行 `smoke-gpui-volume-linux.sh`（800×620 三次启动均为 `100 → 按住 36 → 松手 36`，对照旧提交 `100 → 按住 87 → 松手 36`）、71 首合成夹具曲库滚动正常且长中文曲名截断未压住控件、Windows GNU x64 交叉链接通过（PE SHA-256 `22c412b54cd906e2bad07e54bfbc7244de6be209feb1373f57e501cc88860ce4`，未在 Windows 启动/出声）；同时指出悬停展开音量胶囊且无子控件焦点时按 `Escape` 无法关闭。
-  8. **PR #11 第四轮审查修订（本修订：修复悬停/无子控件焦点 `Escape` 关闭音量胶囊）**：
-     - **根因**：`volume-control` 仅挂载了焦点路径上的 `.on_action(ClosePopover)`。悬停或拖动音量胶囊不会抢夺焦点（`window.focus` 为 `None` 或位于 `Library`），因此 `Escape` 不会沿 `volume-control` 冒泡；且 `AnyView(MainWindow)` 占 `DispatchNodeId(0)`、`MainWindow` 根 `div` 为 `DispatchNodeId(1)`，故仅靠根 `div` 的 `.on_action(ClosePopover)` 在 `window.focus == None` 时也收不到事件；在 `Library` 聚焦时 `library::EscapeBack`（上下文深度 1）还会先于 `ClosePopover`（深度 0）被匹配。
-     - **修复（仅改白名单 `src/ui/controls.rs` 与 `src/ui/app.rs`，不修改任何 33ms 尾沿节流逻辑）**：
-       - `SecondaryControls` 注册 `cx.observe_keystrokes`（`_escape_observer: Subscription` 随实体自动退订），在 `render` 记录 `owner_window_id`。仅当纯 `Escape`（无修饰键）、`event.action.is_none()`、不在 `VOLUME_ESCAPE_BLOCKED_CONTEXTS`（`SettingsWindow` / `EqualizerView` / `Immersive` / `Dropdown` / `TextInput`）内、且同窗口/胶囊可见（含 `140ms` 关闭宽限期）/未折叠/非沉浸/无 `ModalActive` 时，调用 `dismiss_volume_capsule(cx)` 关闭并取消待发尾沿任务；不抢焦点，也不拦截右键菜单（`CloseContextMenu`）、艺人选择器（`CloseContextMenu`）、下拉（`dropdown::Close`）、模态框（`CloseModal` / `ModalActive`）。
-       - `MainWindow` 根 `div`（`src/ui/app.rs`）追加 `.capture_action(EscapeBack)`：仅当 `controls.dismiss_volume_capsule_for_window(window_id, cx)` 返回 `true` 时调用 `cx.stop_propagation()`，避免 `Library` 聚焦状态下悬停/拖动音量按 `Escape` 既关不掉胶囊又误退回上级页面。
-       - `volume-control` 与 `ExtrasControls` 的 `.on_action(ClosePopover)` 在未消费时显式调用 `cx.propagate()`。
-       - `VerticalVolumeSlider` 改为接收宿主 `SecondaryControls` 托管的 `volume_drag_state: Entity<VerticalVolumeDragState>`（并 `observe_notify` 以保持与 `use_keyed_state` 相同的重绘语义），`cancel_volume_drag(cx)` 同步清空 `dragging` / `released_at`，防止拖动中按 `Escape`/折叠/静音/滚轮后重开仍残留旧滑块态。
-     - **独立模拟校验**：`rustc --edition=2024 -D warnings` 编译运行 `observe_keystrokes` + `dismiss_volume_capsule_for_window` 模拟（覆盖跨窗不关、已解析 action 不关、阻断上下文不关、`ModalActive` 不关、同窗悬停+拖动关闭且 drop 尾沿与关闭任务并清 `drag_state`、二次 Escape 无多余 notify、`140ms` 宽限期内立即关闭）：全部断言通过（`ESCAPE_SIM_OK`）。
-     - **全 `src/**/*.rs` 静态扫描 `tr!("KEY", ...)`**：未新增任何重复翻译定义（仅剩上游既有的 `CREATE_PLAYLIST`、`KUGOU_LIKE_FAILED`、`RELEASED_DATE`）。
-- **未完成 / 阻塞（不得视为已通过）**：
-  - `RUSTUP_TOOLCHAIN=stable-x86_64-unknown-linux-gnu cargo check --locked --no-default-features --bin meliora --target x86_64-unknown-linux-gnu`、`controls::tests` 及 Xvfb 实机复测（**本修订版**）：本远程 VM 的 `/opt/cargo/registry` 为空且 `curl: (6) Could not resolve host: index.crates.io`，离线模式报 `no matching package named 'anyhow' found`。请 Dot 在具备离线缓存的环境复跑完整构建、`controls::tests`、`scripts/smoke-gpui-volume-linux.sh`（确认 33ms 尾沿回归仍为 `100 → 36 → 36`），以及「窗口有焦点无子控件焦点 / `Library` 聚焦 / 右键菜单与模态框打开」各场景的 `Escape` 实机复测。
-- **未测**：
-  - Windows x64 MSVC 编译链接、启动、音频试播、音量胶囊实机悬停/跨界拖动与 `Escape`、长 CJK 标题渲染与字体回退、合成截图、100%/125%/150% DPI、165Hz 帧时间、内存与功耗。
+- **运行环境**：远程 Linux VM（Ubuntu 24.04.5 LTS x86_64），`rustc 1.100.0 (0ef1bc386 2026-11-09)`，`cargo 1.100.0 (3acc79c0c 2026-11-05)`，已安装 target：`x86_64-unknown-linux-gnu`。
+- **已通过（AGY 本轮实测）**：
+  1. `bash scripts/prepare-meliora-preview.sh` 在全新隔离目录重放 `0002`：`git apply --check`、`git apply`、`git diff --check`、`git apply --reverse --check` 全部退出码 `0`；`git diff --name-only` 确认仅含 `0001` 原有 4 个文件 + 白名单 3 个文件，`0001`（blob `b52b83fa6a95b5529ae182284c91cb75b2a83b09`）未改动。
+  2. **全部 8 项 SHA-256 指纹与 `docs/rust-gpui-smoke.md`（提交 `35b9ca1f`）逐字节一致（`sha256sum -c` 全 `OK`）**：
+     - `95b6f76e2c542de7d1555442040ba57fa15404e80ea65623957567b92870f774  crates/meliora-core/src/paths.rs`
+     - `5250e21dcfa3f1c0e50ea13c79d9c708bbf3641d66d4a7fc853de943a9874f83  crates/meliora-settings/src/scan.rs`
+     - `e50cd58a7678092491641a0d0db44a3718e7f9a6c5ecc6712a72fc4a00dbcc5e  src/main.rs`
+     - `86b380699eda99fc18af1593ba827e763575abb479e7235e3dfa17de49b11f11  src/tray/windows.rs`
+     - `9aa3303476e129371dc636bc87522474800c8f5e6483848ca2a391b89b904883  src/ui/app.rs`
+     - `cc39fcb249647ed1fedf99a2e908f5aee45ea5ceba2a0f569c3e94cde1a4da91  src/ui/controls.rs`
+     - `f82a070bab56706a0311e3e53b90dc9c869a43bfe5e6c9e99d3bb23a10098ea9  src/ui/controls/info_section.rs`
+     - `5b45a52920c0914a9efa499e08cb29cf9957168650da5efd8d9807502f5711d2  Cargo.lock`
+  3. `rustfmt --edition 2024 --check src/ui/app.rs src/ui/controls.rs src/ui/controls/info_section.rs` 退出码 `0`（`RUSTFMT_OK`）。
+  4. 从重放后的 `src/ui/controls.rs` 原样提取纯逻辑函数、`VolumeCommitThrottle`、Escape 守卫谓词与 `#[cfg(test)] mod tests`，以 `rustc --edition=2024 --test -D warnings` 编译运行：**15/15 通过**（0 警告、0 失败，耗时 `0.00s`）。
+  5. 历史审查轮次：
+     - **首轮（`9dbcff3`）**：修复 `VerticalVolumeSlider::paint` 中 `MouseMoveEvent` 闭包参数捕获及 3 个 `Rc<RefCell<...>>` 闭包 HRTB 推断。
+     - **次轮（`c90b611`）**：修复 `E0502` 并消除 7 个重复翻译定义；Dot 完成编译、Windows GNU 链接与 Xvfb 软件音频试播（发现快移停住无尾沿提交）。
+     - **第三轮（`048fa03`）**：新增 `VolumeCommitThrottle` 单次可取消尾沿提交；Dot 独立复核 13/13 与三次启动 `100 → 按住 36 → 松手 36`、71 首滚动与 800px 长中文截断，Windows GNU x64 交叉链接通过（PE SHA-256 `22c412b54cd906e2bad07e54bfbc7244de6be209feb1373f57e501cc88860ce4`）；另指出悬停/无子控件焦点时 `Escape` 无法关闭胶囊。
+     - **第四轮（`f3e4510`）**：引入 `SecondaryControls` 的 `observe_keystrokes`、`MainWindow` 根 `capture_action(EscapeBack)`、`ClosePopover` 未处理透传及宿主托管 `volume_drag_state`；Dot 复核提取测试 15/15，但全应用编译在 `src/ui/controls.rs:1504` 报 `E0593`（误用 3 参数 `App` 观察者签名且在已借出 `this` 上再次 `weak.update`）。
+     - **第五轮（本修订）**：按 Dot 审查评论原样同步 3 处最小修复（删除 `weak_for_escape`；将 `cx.observe_keystrokes(move |event, window, cx| {` 改为四参数 `cx.observe_keystrokes(move |this, event, window, cx| {`；将 `weak_for_escape.update(...)` 整块替换为直接调用 `this.dismiss_volume_capsule_for_window(window_id, cx);`），其余源码与 `33ms` 尾沿逻辑零改动。
+- **Dot 已在逐字节相同指纹副本（`35b9ca1f`）上验证的证据**：
+  - Debian 13 x64 / Rust 1.100.1：Linux 完整链接（ELF SHA-256 `c574078bd0ef928f2662933fbdd7a708d0a87ba0e2a5a70e4f4456455e3c86ca`）；既有音量回归 `100 → 按住 36 → 松手 36` 两次通过；`LF_SMOKE_SCENARIO=escape bash scripts/smoke-gpui-volume-linux.sh` 两次通过（无子焦点悬停、切到 Tracks 后悬停、移出再移入可重开、命令面板打开时 `Escape` 正常关闭面板不抢占、快移与 `Escape` 同批次 400ms 后关闭且重开读数 `87%` 未回放 `36%`）。
+  - Windows GNU x64 / MinGW 14 POSIX：完整交叉链接（PE `232,782,759` 字节，SHA-256 `2acc6fed61217f8b82d2b562bfe948c143f76b4b181ce88f1f75d2e5f7502a53`，临时 FDK 修正已恢复；导入 D3D11/DirectComposition/DirectWrite/MMDevice 等，无额外 MinGW 动态运行库导入）。
+- **AGY 本地环境限制**：
+  - 本远程 VM 无法解析 `index.crates.io`（`curl: (6) Could not resolve host: index.crates.io`），且 `/opt/cargo` 无 `gpui-ce` git 离线缓存；`cargo check --offline --locked --no-default-features --bin meliora --target x86_64-unknown-linux-gnu` 报 `can't checkout from 'https://github.com/gpui-ce/gpui-ce': you are in the offline mode (--offline)`，因此 AGY 未在本地完成全应用编译。因重放后的全部 7 个改动文件与 `Cargo.lock` 同 `35b9ca1f` 逐字节一致，请 Dot 核对指纹后复用既有完整链接与回归证据决定是否合并。
+- **未测与已知边界**：
+  - Windows x64 MSVC 编译链接、Windows 实机启动、音频试播、音量胶囊实机悬停/跨界拖动与 `Escape`、长 CJK 标题渲染与字体回退、合成截图、100%/125%/150% DPI、165Hz 帧时间、内存、功耗及依赖分发许可放行门仍为未测/未完成。
   - **已知上游边界 / 视觉与功能差异**：`ReplayGainButton`（不在白名单）与 `context.rs`（不在白名单）未修改；其中 `context.rs` 未设置独立 `key_context`，因此 `Library` 内部打开的曲目右键菜单在现有 Meliora 中仍会被 `library::EscapeBack` 先于 `CloseContextMenu` 匹配；`ReplayGainButton` 弹层本身不抢焦点且未接入 `ModalActive`，不在本次跨文件修改范围内。其余差异同前：未接入液态玻璃 shader / 边缘高光；收起/展开暂无补间动画与旋转唱片动画；单击封面尚不触发 NowPlaying 连续转场（保留 Meliora 原双击进入沉浸视图）；无“无尽模式”后端与直播波形；`ReplayGainButton` 在 `Compact` 窄窗下的 `⋯` 弹层内嵌二级 popover 仍待 Windows 实机确认定位与点击穿透表现。
