@@ -52,3 +52,9 @@ PR #11 的精确 head `a27735a705731d2dafc2979abbe7c7606a2dc37c` 已 squash 合�
 ## 共享滑杆交互补丁 0004
 
 Dot 独立修订浮岛进度及共享组件，`0004-shared-slider-interaction.patch` 仅涉及 `crates/meliora-ui-core/src/components/slider.rs` 与 `src/ui/controls.rs`，不更改 AGY #12 的详情页文件。源码准备默认按 0001 → 0002 → 0004；0003 仍在 PR 审核。历史基线仍为 `--baseline-only`。详情页使用 `.commit_on_release()`（仅预览，放开一次提交）及 `.live_change()`（仅不同指针值、即时提交），旧节流调用默认不变。实际 Linux 交互及编译核验见 [验收记录](../../docs/rust-gpui-smoke.md)。
+
+## 便携配置补丁 0005（2026-12-22）
+
+`0005-portable-preview-profile.patch` 只改路径管理和启动入口。默认准备脚本顺序 0001 → 0002 → 0004 → 0005（0003 仍待审核）。普通启动保留现有 `ListenFreeNextPreview` 标准数据路径；若可执行文件旁存在精确标记文件 `ListenFreeNext.portable`（内容为单行 `ListenFree Next Preview portable v1` 加 LF），自动使用旁边专属 `ListenFreeNextPreview-data/data` 与 `.../logs`。内部重启和 Windows OS 重启均通过同一旁置标记选择路径，无需环境变量。无 marker 不产生便携目录；marker 不合法、既存根无本应用专属标记、根/入口被 symlink 或 Windows reparse point 重定向，一律退出，不悄悄回退或覆盖其他数据。只检查根和直接路径，不递归扫描缓存；本特性不改变曲库记录原有路径语义或系统音频驱动管理。
+
+Windows 可执行文件尚未实际运行。Linux 上实际空库和显式合成导入通过，Windows GNU x64 完整交叉链接通过。便携标记并不等于分发许可，更不包含个人音乐或源脚本。详见 [操作和验收](../../docs/rust-gpui-smoke.md)。
