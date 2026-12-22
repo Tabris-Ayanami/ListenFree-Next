@@ -6,7 +6,7 @@
 - 采用预览专用数据/日志根、重启交接名、Windows 互斥量及托盘激活窗口类。启动路径不调用上游旧目录迁移。
 - 初始 0001 只用于本地播放原型；当前 0010 允许显式 `online_sources` 公共传输，仍禁止上游更新器和 `kugou` 账号特性，默认本地模式不变。本项目后续的授权音源验收不变。
 
-从仓库根目录用 Bash（Windows 可用 Git Bash）将源码准备到一个**不存在**的独立目录。脚本只获取固定上游 commit、检验并按顺序应用 0001–0007、0010（`--baseline-only` 仅重放 0001）；不会覆盖现有目录、读取个人 `.env`、构建或启动程序。后续构建也不要复制旧 `.env`，上游 `build.rs` 会读取它并向编译环境传变量。
+从仓库根目录用 Bash（Windows 可用 Git Bash）将源码准备到一个**不存在**的独立目录。脚本只获取固定上游 commit、检验并按顺序应用 0001–0007、0010、0011（`--baseline-only` 仅重放 0001）；不会覆盖现有目录、读取个人 `.env`、构建或启动程序。后续构建也不要复制旧 `.env`，上游 `build.rs` 会读取它并向编译环境传变量。
 
 ```sh
 bash scripts/prepare-meliora-preview.sh ../meliora-local-preview
@@ -74,3 +74,9 @@ PR #15 精确 head `cdf2e21d3198e5ea89481afc2c0f4d69056eedea`、blob `30e8587e3f
 ## 公共 HTTP 传输补丁 0010（2026-12-22）
 
 PR #18 已合入 `67f2926d488b1f7a4a7b523ab038b318bc450c3b`，默认源码准备顺序 0001–0007、0010；无需手工重复应用。保留无 feature 的默认本地预览，独立开发验证时用 `bash scripts/build-meliora-preview-gnu.sh PREPARED_SOURCE NEW_OUTPUT dev http` 显式启用 `online_sources`。100/100 media 测试、两个实际 Linux 回环 HTTP→本地队列运行、默认本地 Linux 完整重编译、Windows GNU x64 HTTP 完整交叉链接通过。无真实 provider 或 Windows 硬件验收，不发布构建。详细见 [HTTP 验收](../../docs/online-http-preview.md)。
+
+## 清空队列与停止进度补丁 0011（2026-12-22）
+
+按旧 ListenFree `PortableSession::clearQueue` 还原「清空列表」默认移除全部歌曲并停止播放；仍保留用户显式选择“保留当前曲目”。停止事件同时清零 UI 播放时间镜像，暂停行为不变。补丁只涉及 `crates/meliora-settings/src/playback.rs` 与 `src/ui/playback_bridge.rs`，不修改 AGY #17 队列面板白名单。精确补丁 blob `5b8f45f9fed22712724e696f8d9b6a33887c4bdc`，SHA-256 `9d6f46d10196b9ba5229a393501bdffe0e70ad4995d47720e5a64aafe47b6636`，数字顺序重放 26 个源指纹与构建完全一致。
+
+实际 Debian13/Rust1.100.1 settings 34/34（含缺省和显式保留偏好两项）、Linux 完整 dev 链接（ELF SHA-256 `6e08aa90a2125e27e8e0b554c0b4104cd43abf004a329236b1e557a2a04fb095`）；实际 GPUI Xvfb+虚拟 PulseAudio，初始 515 曲库/516 队列且设置没有该键，播放提交 PCM 后点击原始 Clear，持久化成为 0 首、position=null、playing=false、界面底栏 00:00/00:00。Windows GNU x64 完整交叉链接（237 MB dev，PE SHA-256 `adac1c819fe808ed50f0e17702638af5d4bf0f2fd191c6a7f3a2ede7c50882e4`，FDK 头恢复），未执行或分发。#17 新面板本身仍待 AGY 视觉修复，未合入，不混淆两项成果。
