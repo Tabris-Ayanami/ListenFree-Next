@@ -26,3 +26,32 @@ cargo tree --locked --offline --target x86_64-pc-windows-gnu \
 1. 对最终实际 feature/target 重新冻结依赖图；补全 build 依赖、子模块/静态库、嵌入图标/字体/资源的来源和文本，核查全部 vendored 及含修改的许可。
 2. 将最终构建的精确源与必要的第三方源、修改通知和完整许可伴随包保存；确认 AAC 软件与专利条件或经验证的替代后端能力，未满足不能说已正式可分发。
 3. Windows 实机启动、试播、隔离性和界面是独立验收项。不改变仓库可见性、权限、workflow，不创建 Release/Tag、不上传个人歌曲/脚本或凭据，不使用付费额度。已生成的交叉编译文件仅用于云端开发核验，不据此宣称可以交付 Windows 产品。
+
+## 2026-12-22：实际许可文本收集与缺项追溯
+
+新增 `python3 scripts/collect-meliora-notices.py PREPARED_SOURCE NEW_DIRECTORY`（Rust 1.100.1、已缓存锁定依赖、Python 3）。固定上游与锁文件 SHA 检验，运行 `cargo metadata --offline --locked --no-default-features --filter-platform`；分别遍历 Windows x64 GNU 与 Linux host 的 normal/build 边，不遍历 dev-only 边。取两图保守并集，**不能解读为最终静态链接的所有/仅有依赖**。脚本收集实际已存在的许可/NOTICE/COPYING 等文本，包括 root/ancestor 的继承候选、FDK 的内嵌 AAC NOTICE 与两个图标许可；不会读取用户个人资料或覆盖既有目录。
+
+- Windows 图 533 项、Linux 图 663 项，保守并集 712 项；原包实际发现 1,182 份文本文件（含继承及重复），41 项找不到对应文本，其中 Windows 图 28 项，1 项缺 Cargo 声明（gpui-unofficial shim）。Manifest + 完整文件目录双次生成逐字节一致；既存目录拒绝覆盖。Manifest SHA-256 `6504ffb2fb22f7f9e39601306380c4c49390cf6eaa2e53d5d13b721d0ad8b91e`。这不是此前 467 个 normal-only 声明条目的替代统计。
+- 对 Windows 28 个原包缺项，根据各包 `.cargo_vcs_info.json` 与仓库元数据（Contemporary i18n 的 README 指向其源码仓库），从其**精确公开 Git commit** 实际提取了 25 个包所对应的 29 份独立许可文本（132,789 字节，逐份 SHA-256/字节数核对）。[恢复清单](meliora-notice-recovery.json) 保存每个包、版本、repo、commit 与文件指纹。清单 SHA-256 `060cfd4a195da36ef7315f39ba853ee23e3f9ee6d51e3171cfa8f60ac5e7bc50`。以后可按固定出处重新取文件并验证，不依赖当前缓存。
+- 尚有三个 Windows 原包缺项：realfft 3.5.0 与 seahash 4.1.0 在精确提交中也无完整独立 NOTICE/许可文本（Cargo 声明 MIT，不能编造 copyright；realfft README 亦声明 MIT）；winapi-x86_64-pc-windows-gnu 0.4.0 无确切 VCS SHA，但源码头声明 2016 winapi-rs 开发者版权与 Apache/MIT；同一项目 winapi 0.3.9 包携两份许可，仍需核对可用性及导入库来源。FDK 的 C 许可证已收集，但 Rust wrapper MIT 声明与 AAC 软件/专利/源码交付条件仍要单独核对，不能以一个 NOTICE 推断全部完成。
+- 继续补齐字体实际版本的许可、GPUI shim、其他资源与 Windows 专属构建/发布范围；禁止把自动搜集器的“发现文本”视为许可审核放行。当前 Windows 二进制仍限云端开发核验，未分发、不新增购买。
+
+### 内嵌字体的实际历史追溯
+
+已从 Meliora 首次导入的精确 commit [0a5373b](https://github.com/li-ming1/meliora/tree/0a5373b2171472eb1c4be4bd1269d1b0a8b6511c/assets/fonts) 提取七份原 TTF，核对固定当前源码中的实际字体。上游 [e15da5d](https://github.com/li-ming1/meliora/commit/e15da5d868552ef449a0254c09a6a80f0ac277c6) 以字体子集方式减小文件，派生脚本在固定源 `tools/subset_bundled_fonts.py`（SHA-256 `9bc2f87ed74b0fa4807df840ed22d98a37661c43c37d58bde0bfd6a65d1136e3`）。故不能拿当前文件与原版全字体二进制不同视为错误，亦不能把上游体积目标当成 ListenFree 的实测性能。
+
+- **Inter 4.0**：[官方 v4.0 发布包](https://github.com/rsms/inter/releases/tag/v4.0)，ZIP SHA-256 `ff970a5d4561a04f102a7cb781adbd6ac4e9b6c460914c7a101f15acb7f7d1a4`；五个未子集化 Meliora 原文件与官方 `extras/ttf/` 全部字节相同，许可 `LICENSE.txt` SHA-256 `262481e844521b326f5ecd053e59b98c8b2da78c8ee1bdbb6e8174305e54935a` 实际提取。后续保留完整文本、原始版权、注明子集化和核查保留名称条款。
+- **Lexend 1.007**：官方 [6b228315](https://github.com/googlefonts/lexend/tree/6b228315aaa312f4631fdeac5da7a26135f68078) 版本日期一致；其静态 TTF 有 ttfautohint、850 字形，Meliora 未子集化版 845 字形，无 hinting 版本后缀，**并非字节相同**。实际提取该历史提交的 OFL.txt，SHA-256 `5da8505887d0fa7fe963445fd58852707fda34adfeb65af25c99d152bab285bd`；字体内版权/版本及 OFL1.1 声明一致，仍要保留差异来源说明。
+- **Roboto Mono 3.000**：实际字体铭文及 [Google Fonts 2020 v3.000 版本](https://github.com/google/fonts/commit/4df0b673c9b316ad5e8de8fa70b0768ab66c87d6) 对应 Apache-2.0；官方静态文件不与 Meliora 原字体逐字节相同，历史完整 `apache/robotomono/LICENSE.txt` SHA-256 `cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30` 已提取。不要将 [RobotoMono 2025 的 OFL 改许可](https://github.com/googlefonts/RobotoMono/commit/086dca623163602ee5f75b8d8ae5534a1863a40f) 套到旧版字体上。
+
+| 字体 | 原字形数 | 当前字形数 | 原始 SHA-256（Meliora 0a5373） | 当前 SHA-256 |
+|---|---:|---:|---|---|
+| Inter-Bold.ttf | 2926 | 1040 | `0cb1bc1335372d9e3a0cf6f5311c7cce87af90d2a777fdeec18be605a2a70bc1` | `f023643d0d53dc0fbd15f779da21285025fb1e96a187eba8c835d6e344eae00d` |
+| Inter-ExtraBold.ttf | 2926 | 1040 | `3c13487b8f2eba0a78cad4cefd19272b0f4e53d61c223e6b266ddf0b332e9f1c` | `2955dee8ba7ca199700c34877b987fea02f60e5d65fc1894b2e9d59203d26a87` |
+| Inter-Medium.ttf | 2926 | 1040 | `1bda81124d6ae26ed16a7201e2bd93766af5a3b14faf79eea14d191ebbd41146` | `c060572e9b6df553c583052def634efdebef7346b653497d170e597c1a60397b` |
+| Inter-Regular.ttf | 2926 | 1040 | `64f8be6e55c37e32ef03da99714bf3aa58b8f2099bfe4f759a7578e3b8291123` | `54ae2622d789d169178c39cdbe28d74e5c490332a07a9c116e4d169b9b74ddef` |
+| Inter-SemiBold.ttf | 2926 | 1040 | `0dc98e8aa59585394880f25ab89e6d915ad5134522e961b046ca51fad3a18255` | `b4be2d4e6fbcfafb473b3c6958ec3dc544a6ca00873f32bc20ddc73ce6f33c65` |
+| Lexend-Bold.ttf | 845 | 535 | `7770405802303463dba20d8163b9117ade2a1f960fd9ce7a7ec5b480a449d449` | `f08d804061085a54e817d31f2cf310f9cb72eb8ddedd5f5216510cf2ee5864eb` |
+| RobotoMono-Regular.ttf | 999 | 524 | `8d9a1fa4dfe5a5deea780f6513996141425ef782d7cc5665d4d459146fd3a71c` | `6eb0cc099ca9bbb52be5cad1ae3943a4870dfcc9b3393555919dae6ed429cf31` |
+
+本轮没有替换或继续子集化字体，没有降低现有功能或画质；真实字体许可随发行物保存与完整分发放行仍须完成。

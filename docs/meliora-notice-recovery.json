@@ -1,0 +1,488 @@
+[
+  {
+    "package": "accesskit",
+    "version": "0.24.1",
+    "repo": "https://github.com/AccessKit/accesskit",
+    "sha": "a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969",
+    "path_in_vcs": "common",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+        "bytes": 9723
+      },
+      {
+        "path": "LICENSE-MIT",
+        "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+        "bytes": 1023
+      },
+      {
+        "path": "LICENSE.chromium",
+        "sha256": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308",
+        "bytes": 1559
+      }
+    ]
+  },
+  {
+    "package": "accesskit_consumer",
+    "version": "0.35.0",
+    "repo": "https://github.com/AccessKit/accesskit",
+    "sha": "1bbcf100942bac96c2c3a4a91cb67b0b20201a24",
+    "path_in_vcs": "consumer",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+        "bytes": 9723
+      },
+      {
+        "path": "LICENSE-MIT",
+        "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+        "bytes": 1023
+      },
+      {
+        "path": "LICENSE.chromium",
+        "sha256": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308",
+        "bytes": 1559
+      }
+    ]
+  },
+  {
+    "package": "accesskit_windows",
+    "version": "0.32.1",
+    "repo": "https://github.com/AccessKit/accesskit",
+    "sha": "1bbcf100942bac96c2c3a4a91cb67b0b20201a24",
+    "path_in_vcs": "platforms/windows",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+        "bytes": 9723
+      },
+      {
+        "path": "LICENSE-MIT",
+        "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+        "bytes": 1023
+      },
+      {
+        "path": "LICENSE.chromium",
+        "sha256": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308",
+        "bytes": 1559
+      }
+    ]
+  },
+  {
+    "package": "cntp_i18n",
+    "version": "0.3.0",
+    "repo": "https://github.com/vicr123/contemporary-rs",
+    "sha": "af24c903a12fa4469723f860d922b6716fad1089",
+    "path_in_vcs": "i18n/cntp_i18n",
+    "files": [
+      {
+        "path": "LICENSE",
+        "sha256": "8b1ba204bb69a0ade2bfcf65ef294a920f6bb361b317dba43c7ef29d96332b9b",
+        "bytes": 35148
+      },
+      {
+        "path": "i18n/LICENSE",
+        "sha256": "907293429017ba62382c3b351682fa43f1ddc52881cf380362e37e555b43b091",
+        "bytes": 1089
+      }
+    ]
+  },
+  {
+    "package": "cntp_i18n_build_core",
+    "version": "0.3.0",
+    "repo": "https://github.com/vicr123/contemporary-rs",
+    "sha": "af24c903a12fa4469723f860d922b6716fad1089",
+    "path_in_vcs": "i18n/cntp_i18n_build_core",
+    "files": [
+      {
+        "path": "LICENSE",
+        "sha256": "8b1ba204bb69a0ade2bfcf65ef294a920f6bb361b317dba43c7ef29d96332b9b",
+        "bytes": 35148
+      },
+      {
+        "path": "i18n/LICENSE",
+        "sha256": "907293429017ba62382c3b351682fa43f1ddc52881cf380362e37e555b43b091",
+        "bytes": 1089
+      }
+    ]
+  },
+  {
+    "package": "cntp_i18n_core",
+    "version": "0.3.0",
+    "repo": "https://github.com/vicr123/contemporary-rs",
+    "sha": "af24c903a12fa4469723f860d922b6716fad1089",
+    "path_in_vcs": "i18n/cntp_i18n_core",
+    "files": [
+      {
+        "path": "LICENSE",
+        "sha256": "8b1ba204bb69a0ade2bfcf65ef294a920f6bb361b317dba43c7ef29d96332b9b",
+        "bytes": 35148
+      },
+      {
+        "path": "i18n/LICENSE",
+        "sha256": "907293429017ba62382c3b351682fa43f1ddc52881cf380362e37e555b43b091",
+        "bytes": 1089
+      }
+    ]
+  },
+  {
+    "package": "cntp_i18n_gen",
+    "version": "0.3.0",
+    "repo": "https://github.com/vicr123/contemporary-rs",
+    "sha": "af24c903a12fa4469723f860d922b6716fad1089",
+    "path_in_vcs": "i18n/cntp_i18n_gen",
+    "files": [
+      {
+        "path": "LICENSE",
+        "sha256": "8b1ba204bb69a0ade2bfcf65ef294a920f6bb361b317dba43c7ef29d96332b9b",
+        "bytes": 35148
+      },
+      {
+        "path": "i18n/LICENSE",
+        "sha256": "907293429017ba62382c3b351682fa43f1ddc52881cf380362e37e555b43b091",
+        "bytes": 1089
+      }
+    ]
+  },
+  {
+    "package": "cntp_i18n_parse",
+    "version": "0.3.0",
+    "repo": "https://github.com/vicr123/contemporary-rs",
+    "sha": "af24c903a12fa4469723f860d922b6716fad1089",
+    "path_in_vcs": "i18n/cntp_i18n_parse",
+    "files": [
+      {
+        "path": "LICENSE",
+        "sha256": "8b1ba204bb69a0ade2bfcf65ef294a920f6bb361b317dba43c7ef29d96332b9b",
+        "bytes": 35148
+      },
+      {
+        "path": "i18n/LICENSE",
+        "sha256": "907293429017ba62382c3b351682fa43f1ddc52881cf380362e37e555b43b091",
+        "bytes": 1089
+      }
+    ]
+  },
+  {
+    "package": "cntp_localesupport",
+    "version": "0.3.0",
+    "repo": "https://github.com/vicr123/contemporary-rs",
+    "sha": "af24c903a12fa4469723f860d922b6716fad1089",
+    "path_in_vcs": "localesupport/cntp_localesupport",
+    "files": [
+      {
+        "path": "LICENSE",
+        "sha256": "8b1ba204bb69a0ade2bfcf65ef294a920f6bb361b317dba43c7ef29d96332b9b",
+        "bytes": 35148
+      },
+      {
+        "path": "localesupport/LICENSE",
+        "sha256": "907293429017ba62382c3b351682fa43f1ddc52881cf380362e37e555b43b091",
+        "bytes": 1089
+      }
+    ]
+  },
+  {
+    "package": "dasp_sample",
+    "version": "0.11.0",
+    "repo": "https://github.com/rustaudio/sample.git",
+    "sha": "97c3bb9b2363c0b46ac1633858bf1054fd02a980",
+    "path_in_vcs": "",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "sha256": "756c8d2ab2dc24f256e1455b5f03937f4933d83d7bc9f2d55009fc962377d512",
+        "bytes": 561
+      },
+      {
+        "path": "LICENSE-MIT",
+        "sha256": "b1d6df41ed3aa96806e74c729444d7c121d90e6660a6aed01d298e03fde475a0",
+        "bytes": 1087
+      }
+    ]
+  },
+  {
+    "package": "dateparser",
+    "version": "0.3.1",
+    "repo": "https://github.com/waltzofpearls/dateparser",
+    "sha": "e163b379a4180949474a4209377c32acd4b55165",
+    "path_in_vcs": "dateparser",
+    "files": [
+      {
+        "path": "LICENSE",
+        "sha256": "30d78298e3c358c4c707ba00200d3715c2450c0296a8142ba56233f9bbacb2bf",
+        "bytes": 1066
+      }
+    ]
+  },
+  {
+    "package": "lofty",
+    "version": "0.25.1",
+    "repo": "https://github.com/Serial-ATA/lofty-rs",
+    "sha": "5c6565e36d35b9ea7de049daa67acc0be0fd3b01",
+    "path_in_vcs": "lofty",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "sha256": "33ee463a651c2dd0417e68e97d97c811c7bb19280c2116bff9906fe8d2718551",
+        "bytes": 11383
+      },
+      {
+        "path": "LICENSE-MIT",
+        "sha256": "0884e92e74c08412d08bb7cbd121e3c09cbf2ae357972440b06f81b3305b0176",
+        "bytes": 1110
+      }
+    ]
+  },
+  {
+    "package": "lofty_attr",
+    "version": "0.13.0",
+    "repo": "https://github.com/Serial-ATA/lofty-rs",
+    "sha": "5affdd9aea68e7b06d5e1a651bec7814882f44c7",
+    "path_in_vcs": "lofty_attr",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "sha256": "33ee463a651c2dd0417e68e97d97c811c7bb19280c2116bff9906fe8d2718551",
+        "bytes": 11383
+      },
+      {
+        "path": "LICENSE-MIT",
+        "sha256": "0884e92e74c08412d08bb7cbd121e3c09cbf2ae357972440b06f81b3305b0176",
+        "bytes": 1110
+      }
+    ]
+  },
+  {
+    "package": "lyon",
+    "version": "1.0.19",
+    "repo": "https://github.com/nical/lyon",
+    "sha": "56219c95c658d4f39de7b190d98e57d5773ba241",
+    "path_in_vcs": "crates/lyon",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06",
+        "bytes": 554
+      },
+      {
+        "path": "LICENSE-MIT",
+        "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
+        "bytes": 1080
+      }
+    ]
+  },
+  {
+    "package": "lyon_algorithms",
+    "version": "1.0.20",
+    "repo": "https://github.com/nical/lyon",
+    "sha": "66b9ea7f4ab935763970e828781d8fd5e9305542",
+    "path_in_vcs": "crates/algorithms",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06",
+        "bytes": 554
+      },
+      {
+        "path": "LICENSE-MIT",
+        "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
+        "bytes": 1080
+      }
+    ]
+  },
+  {
+    "package": "lyon_geom",
+    "version": "1.0.19",
+    "repo": "https://github.com/nical/lyon",
+    "sha": "56219c95c658d4f39de7b190d98e57d5773ba241",
+    "path_in_vcs": "crates/geom",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06",
+        "bytes": 554
+      },
+      {
+        "path": "LICENSE-MIT",
+        "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
+        "bytes": 1080
+      }
+    ]
+  },
+  {
+    "package": "lyon_path",
+    "version": "1.0.19",
+    "repo": "https://github.com/nical/lyon",
+    "sha": "56219c95c658d4f39de7b190d98e57d5773ba241",
+    "path_in_vcs": "crates/path",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06",
+        "bytes": 554
+      },
+      {
+        "path": "LICENSE-MIT",
+        "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
+        "bytes": 1080
+      }
+    ]
+  },
+  {
+    "package": "lyon_tessellation",
+    "version": "1.0.20",
+    "repo": "https://github.com/nical/lyon",
+    "sha": "7fa75ea8eea36255cae2abcf709900b0c7a5c309",
+    "path_in_vcs": "crates/tessellation",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06",
+        "bytes": 554
+      },
+      {
+        "path": "LICENSE-MIT",
+        "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
+        "bytes": 1080
+      }
+    ]
+  },
+  {
+    "package": "ogg_pager",
+    "version": "0.7.2",
+    "repo": "https://github.com/Serial-ATA/lofty-rs",
+    "sha": "76ff7093a1f6a98c60297de4695709d04c8c1f47",
+    "path_in_vcs": "ogg_pager",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "sha256": "33ee463a651c2dd0417e68e97d97c811c7bb19280c2116bff9906fe8d2718551",
+        "bytes": 11383
+      },
+      {
+        "path": "LICENSE-MIT",
+        "sha256": "0884e92e74c08412d08bb7cbd121e3c09cbf2ae357972440b06f81b3305b0176",
+        "bytes": 1110
+      }
+    ]
+  },
+  {
+    "package": "profiling",
+    "version": "1.0.18",
+    "repo": "https://github.com/aclysma/profiling",
+    "sha": "8271551172eb6fa4cba47369aedd93790c623df9",
+    "path_in_vcs": "profiling",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "sha256": "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551",
+        "bytes": 10818
+      },
+      {
+        "path": "LICENSE-MIT",
+        "sha256": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333",
+        "bytes": 1093
+      }
+    ]
+  },
+  {
+    "package": "profiling-procmacros",
+    "version": "1.0.18",
+    "repo": "https://github.com/aclysma/profiling",
+    "sha": "8271551172eb6fa4cba47369aedd93790c623df9",
+    "path_in_vcs": "profiling-procmacros",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "sha256": "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551",
+        "bytes": 10818
+      },
+      {
+        "path": "LICENSE-MIT",
+        "sha256": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333",
+        "bytes": 1093
+      }
+    ]
+  },
+  {
+    "package": "realfft",
+    "version": "3.5.0",
+    "repo": "https://github.com/HEnquist/realfft",
+    "sha": "d0d4eee0525fd27c96c8a046d6d107acd5ed84a6",
+    "path_in_vcs": "",
+    "files": []
+  },
+  {
+    "package": "seahash",
+    "version": "4.1.0",
+    "repo": "https://gitlab.redox-os.org/redox-os/seahash",
+    "sha": "94b632aeac099031c373599313d5b5f0acbbaec0",
+    "path_in_vcs": "",
+    "files": []
+  },
+  {
+    "package": "stacksafe",
+    "version": "1.0.3",
+    "repo": "https://github.com/fast/stacksafe",
+    "sha": "2e7d9e4191d2f707d389a87cc6773ca0fad0df84",
+    "path_in_vcs": "stacksafe",
+    "files": [
+      {
+        "path": "LICENSE",
+        "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+        "bytes": 11357
+      }
+    ]
+  },
+  {
+    "package": "stacksafe-macro",
+    "version": "1.0.3",
+    "repo": "https://github.com/fast/stacksafe",
+    "sha": "2e7d9e4191d2f707d389a87cc6773ca0fad0df84",
+    "path_in_vcs": "stacksafe-macro",
+    "files": [
+      {
+        "path": "LICENSE",
+        "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+        "bytes": 11357
+      }
+    ]
+  },
+  {
+    "package": "svg_fmt",
+    "version": "0.4.5",
+    "repo": "https://github.com/nical/rust_debug",
+    "sha": "93f414cd572b5c2781df93dbdc068ed13443d05a",
+    "path_in_vcs": "svg_fmt",
+    "files": [
+      {
+        "path": "LICENSE",
+        "sha256": "7e98bed7f100747aaae7d82ab94fbe6b76fd6b84b09a3aaa413bff8196d0fbb1",
+        "bytes": 1070
+      }
+    ]
+  },
+  {
+    "package": "taffy",
+    "version": "0.12.2",
+    "repo": "https://github.com/DioxusLabs/taffy",
+    "sha": "bb351fcc056c93dbb967292acc4242a5d1c46b3c",
+    "path_in_vcs": "",
+    "files": [
+      {
+        "path": "LICENSE.md",
+        "sha256": "a7083ef3dd41a65eeb2162c2c091b0082e2724fb4c6ed029b363c7840d244ecd",
+        "bytes": 1420
+      }
+    ]
+  },
+  {
+    "package": "winapi-x86_64-pc-windows-gnu",
+    "version": "0.4.0",
+    "reason": "no exact vcs revision in published crate"
+  }
+]
