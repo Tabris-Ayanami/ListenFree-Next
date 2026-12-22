@@ -19,3 +19,9 @@ cargo test --locked --offline -p meliora-core --features online_sources --target
 - 实际 core 148 passed / 0 failed / 1 ignored（额外明确运行的真实子进程 PCM 刷新测试 1/1 passed，0.44 秒，不是性能基准）。包含独立的真实子进程请求、跳转拒绝、跨 origin 拒绝和既有 HTTP Range/PCM。
 - 当前只是实际 core 解码链路，**不是整个 UI 队列稳定身份、下一首本地接续、WASAPI、Windows 实机或网易云/B站/洛雪完整兼容已通过**。后续正式 provider、权限安全门、实际 app 队列和实机、许可证分发门必须继续完成。
 - 该候选补丁尚未加入默认 replay；合并之前独立重放最新主线，并验证 Windows GNU x64 真实链接；不发布或分发。
+
+## LX 逐字歌词到现有 GPUI 界面（补丁 0014）
+
+官方 [洛雪自定义源接口](https://lxmusic.toside.cn/desktop/custom-source) 的 lxlyric 每个字组采用相对行起点的偏移和时长，不是 KRC。对自己的现有 LrcLine/LrcWord 归一化，保留重叠及 0ms 标点、组合字符、普通行，不推断缺失时间；非法或缺失 lxlyric 时使用来源单独返回的普通 lyric。实际本地 LRC 入口也支持合法 LX 字组，未增加第二套歌词渲染器。补丁 blob f314b13b10dcf24ea9f586c528b70e9b5fac55ea，SHA-256 d1e4bbac0fa1cc845265a9a1928f32e4fd390a8f06bc22682ec9eb41bc8ae527。
+
+独立重放 PR #19 的修订队列 + 最新默认补丁后应用 0014，Linux root `cargo test --locked --offline --no-default-features --bin meliora --target x86_64-unknown-linux-gnu ui::lyrics -- --test-threads=1` 19/19 通过（新 3 项含精确 1350/1500/1600ms 时间、重叠、UTF-8、混合普通行、非法时间与独立普通歌词回退）。真实完整 Linux 应用构建通过。Xvfb/llvmpipe 实际载入合成 FLAC 及 LX .lrc，打开 Now Playing，跳至 5s 后恢复播放，到 6s 界面“合成歌词”的“合”字已亮而余字仍灰，未显示原始角括号；普通行没有捏造字时间。未验证 Windows 视觉或实际服务返回的歌词、翻译/罗马音仍待 provider 接入。
