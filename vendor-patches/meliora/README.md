@@ -6,7 +6,7 @@
 - 采用预览专用数据/日志根、重启交接名、Windows 互斥量及托盘激活窗口类。启动路径不调用上游旧目录迁移。
 - 初始 0001 只用于本地播放原型；当前 0010 允许显式 `online_sources` 公共传输，仍禁止上游更新器和 `kugou` 账号特性，默认本地模式不变。本项目后续的授权音源验收不变。
 
-从仓库根目录用 Bash（Windows 可用 Git Bash）将源码准备到一个**不存在**的独立目录。脚本只获取固定上游 commit、检验并按顺序应用 0001–0007、0010、0011（`--baseline-only` 仅重放 0001）；不会覆盖现有目录、读取个人 `.env`、构建或启动程序。后续构建也不要复制旧 `.env`，上游 `build.rs` 会读取它并向编译环境传变量。
+从仓库根目录用 Bash（Windows 可用 Git Bash）将源码准备到一个**不存在**的独立目录。脚本只获取固定上游 commit、检验并按顺序应用 0001–0007、0010–0012（`--baseline-only` 仅重放 0001）；不会覆盖现有目录、读取个人 `.env`、构建或启动程序。后续构建也不要复制旧 `.env`，上游 `build.rs` 会读取它并向编译环境传变量。
 
 ```sh
 bash scripts/prepare-meliora-preview.sh ../meliora-local-preview
@@ -80,3 +80,9 @@ PR #18 已合入 `67f2926d488b1f7a4a7b523ab038b318bc450c3b`，默认源码准备
 按旧 ListenFree `PortableSession::clearQueue` 还原「清空列表」默认移除全部歌曲并停止播放；仍保留用户显式选择“保留当前曲目”。停止事件同时清零 UI 播放时间镜像，暂停行为不变。补丁只涉及 `crates/meliora-settings/src/playback.rs` 与 `src/ui/playback_bridge.rs`，不修改 AGY #17 队列面板白名单。精确补丁 blob `5b8f45f9fed22712724e696f8d9b6a33887c4bdc`，SHA-256 `9d6f46d10196b9ba5229a393501bdffe0e70ad4995d47720e5a64aafe47b6636`，数字顺序重放 26 个源指纹与构建完全一致。
 
 实际 Debian13/Rust1.100.1 settings 34/34（含缺省和显式保留偏好两项）、Linux 完整 dev 链接（ELF SHA-256 `6e08aa90a2125e27e8e0b554c0b4104cd43abf004a329236b1e557a2a04fb095`）；实际 GPUI Xvfb+虚拟 PulseAudio，初始 515 曲库/516 队列且设置没有该键，播放提交 PCM 后点击原始 Clear，持久化成为 0 首、position=null、playing=false、界面底栏 00:00/00:00。Windows GNU x64 完整交叉链接（237 MB dev，PE SHA-256 `adac1c819fe808ed50f0e17702638af5d4bf0f2fd191c6a7f3a2ede7c50882e4`，FDK 头恢复），未执行或分发。#17 新面板本身仍待 AGY 视觉修复，未合入，不混淆两项成果。
+
+## Root 测试入口修复 0012（2026-12-22）
+
+仅测试代码：GPUI wildcard import 遮蔽 Rust 内建 test 属性导致递归展开（并非增加 recursion_limit 就能解决）；改用显式内建 `#[::core::prelude::v1::test]`。上游 Kugou 专属 i18n 测试使用 `#[cfg(feature = "kugou")]`，本隔离预览继续禁用该功能，不开启账号服务。无运行时代码变化。补丁 blob `36c7d2e5b895af0fff4ed07cbacec09a4c7310d9`，SHA-256 `782d82a70a91cbb3fda500a11ab13c160dd507e01ccf439d58c8c2f5e6a930ce`。
+
+实际 Debian13/Rust1.100.1：默认主线 `cargo test --locked --offline --no-default-features --bin meliora -- --test-threads=1`，148 passed、0 failed、7 ignored（既有明确标记的 benchmark/scale probes，未改变忽略规则）。另外隔离候选 0008 + 0011 + 0012 的 `ui::queue` 23/23 通过（旧 13 + 新 10），不构成 0008 封面视觉验收，PR #19 仍待修订。Windows 应用运行态不变，交叉链接证据沿用 0011，Windows 测试二进制未执行。
