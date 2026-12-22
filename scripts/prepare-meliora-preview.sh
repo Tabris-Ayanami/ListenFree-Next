@@ -16,6 +16,7 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 patches=("$root/vendor-patches/meliora/0001-local-preview-isolation.patch")
 if [[ $baseline_only == false ]]; then
   patches+=("$root/vendor-patches/meliora/0002-listenfree-playback-island.patch")
+  patches+=("$root/vendor-patches/meliora/0003-listenfree-now-playing.patch")
   patches+=("$root/vendor-patches/meliora/0004-shared-slider-interaction.patch")
   patches+=("$root/vendor-patches/meliora/0005-portable-preview-profile.patch")
 fi
