@@ -1,0 +1,2659 @@
+diff --git a/crates/meliora-ui-core/src/components/table.rs b/crates/meliora-ui-core/src/components/table.rs
+index abfd1a6..5c8ffde 100644
+--- a/crates/meliora-ui-core/src/components/table.rs
++++ b/crates/meliora-ui-core/src/components/table.rs
+@@ -4,7 +4,11 @@ pub mod table_data;
+ 
+ mod table_item;
+ 
+-use std::{cell::Cell, rc::Rc, sync::Arc};
++use std::{
++    cell::{Cell, RefCell},
++    rc::Rc,
++    sync::Arc,
++};
+ 
+ use crate::design::ICON_SM;
+ use crate::storage_data::{TableSettings, TableSortSetting, TableViewModeSetting};
+@@ -13,7 +17,7 @@ use crate::{
+     components::{
+         context::context,
+         drag_drop::DragPreview,
+-        icons::{CHEVRON_DOWN, CHEVRON_UP, icon},
++        icons::{CHEVRON_DOWN, CHEVRON_UP, MUSIC, icon},
+         menu::{menu, menu_check_item},
+         scrollbar::{ScrollbarAxis, floating_scrollbar},
+         table::table_data::TABLE_HEADER_HEIGHT,
+@@ -30,10 +34,10 @@ use meliora_library::Pool;
+ use meliora_settings::{SettingsGlobal, interface::clamp_grid_min_item_width};
+ use rustc_hash::{FxBuildHasher, FxHashMap};
+ use table_data::{
+-    Column, ColumnReorderDrag, DEFAULT_COLUMN_WIDTH, GridContext, MIN_COLUMN_WIDTH,
++    Column, ColumnReorderDrag, DEFAULT_COLUMN_WIDTH, GridContext, MIN_COLUMN_WIDTH, SongNavAction,
+     TABLE_HEADER_GROUP, TABLE_IMAGE_COLUMN_WIDTH, TableData, TableSort,
+ };
+-use table_item::{ROW_HEIGHT, TableItem};
++use table_item::{ROW_HEIGHT, SongItemState, TableItem};
+ 
+ type RowMap<T, C> = FxHashMap<usize, Entity<TableItem<T, C>>>;
+ 
+@@ -127,6 +131,13 @@ where
+     list_horizontal_scroll_handle: ScrollHandle,
+     /// 预先算好一次，而不是每帧用 `format!` 生成元素 id。
+     horizontal_scroll_id: SharedString,
++    focus_handle: FocusHandle,
++    selected_id: Entity<Option<i64>>,
++    list_focused: Entity<bool>,
++    /// Wrapped in Rc<RefCell<...>> so Table keeps `#[derive(Clone)]`.
++    focus_subscriptions: Rc<RefCell<Vec<Subscription>>>,
++    song_layout_compact: bool,
++    pending_compact: Rc<Cell<bool>>,
+ }
+ 
+ pub enum TableEvent {
+@@ -178,6 +189,15 @@ where
+                             elapsed_ms,
+                             "table rows loaded"
+                         );
++                        if T::song_row_layout(false).is_some()
++                            && let Some(sel) = *this.selected_id.read(cx)
++                            && !items.iter().any(|id| T::selection_key(id) == Some(sel))
++                        {
++                            this.selected_id.update(cx, |slot, cx| {
++                                *slot = None;
++                                cx.notify();
++                            });
++                        }
+                         this.items = Some(Arc::new(items));
+                         this.clear_row_views(cx);
+                     }
+@@ -315,6 +335,12 @@ where
+                 list_vertical_scroll_handle,
+                 list_horizontal_scroll_handle,
+                 horizontal_scroll_id,
++                focus_handle: cx.focus_handle(),
++                selected_id: cx.new(|_| None),
++                list_focused: cx.new(|_| false),
++                focus_subscriptions: Rc::new(RefCell::new(Vec::new())),
++                song_layout_compact: false,
++                pending_compact: Rc::new(Cell::new(false)),
+             };
+ 
+             this.reload_rows(cx);
+@@ -322,6 +348,106 @@ where
+         })
+     }
+ 
++    pub fn row_count(&self) -> Option<usize> {
++        self.items.as_ref().map(|items| items.len())
++    }
++
++    fn set_song_layout_compact(&mut self, compact: bool, cx: &mut Context<Self>) {
++        if self.song_layout_compact == compact {
++            return;
++        }
++        self.song_layout_compact = compact;
++        self.pending_compact.set(compact);
++        self.list_horizontal_scroll_handle.set_offset(gpui::Point {
++            x: px(0.0),
++            y: px(0.0),
++        });
++        self.clear_row_views(cx);
++        cx.notify();
++    }
++
++    fn handle_song_key_down(
++        &mut self,
++        ev: &KeyDownEvent,
++        _window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        let Some(layout) = T::song_row_layout(self.song_layout_compact) else {
++            return;
++        };
++        let Some(items) = self.items.as_ref().cloned() else {
++            return;
++        };
++
++        let current = (*self.selected_id.read(cx)).and_then(|sel| {
++            items
++                .iter()
++                .position(|id| T::selection_key(id) == Some(sel))
++        });
++        let viewport_h: f32 = self
++            .list_vertical_scroll_handle
++            .0
++            .borrow()
++            .base_handle
++            .bounds()
++            .size
++            .height
++            .into();
++
++        let Some(action) = T::resolve_song_nav_action(
++            &ev.keystroke.key,
++            ev.keystroke.modifiers.modified(),
++            current,
++            items.len(),
++            viewport_h,
++            layout.row_height,
++        ) else {
++            return;
++        };
++
++        match action {
++            SongNavAction::MoveTo(next_idx) => {
++                if let Some(target_id) = items.get(next_idx) {
++                    let next_key = T::selection_key(target_id);
++                    self.selected_id.update(cx, |slot, cx| {
++                        if *slot != next_key {
++                            *slot = next_key;
++                            cx.notify();
++                        }
++                    });
++                    self.list_vertical_scroll_handle
++                        .scroll_to_item(next_idx, ScrollStrategy::Nearest);
++                }
++            }
++            SongNavAction::ActivateSelected => {
++                let Some(idx) = current else {
++                    self.selected_id.update(cx, |slot, cx| {
++                        if slot.is_some() {
++                            *slot = None;
++                            cx.notify();
++                        }
++                    });
++                    return;
++                };
++                if let Some(target_id) = items.get(idx)
++                    && let Some(on_select) = self.on_select.as_ref().cloned()
++                {
++                    let is_available = T::get_row(cx, target_id.clone())
++                        .ok()
++                        .flatten()
++                        .is_some_and(|row| row.is_available(cx));
++                    if is_available {
++                        // Defer out of `Table`'s update lease: `on_select` reads `Table` items.
++                        let target_id = target_id.clone();
++                        cx.defer(move |cx| on_select(cx, &target_id));
++                    }
++                }
++            }
++        }
++
++        cx.stop_propagation();
++    }
++
+     pub fn get_scroll_offset(&self, cx: &App) -> f32 {
+         let offset = match *self.view_mode.read(cx) {
+             TableViewMode::List => self
+@@ -442,13 +568,40 @@ where
+         });
+     }
+ 
++    fn initial_columns_from_defaults(
++        default_columns: IndexMap<C, f32, FxBuildHasher>,
++    ) -> (IndexMap<C, f32, FxBuildHasher>, FxHashMap<C, f32>) {
++        let Some(visible) = T::default_visible_columns() else {
++            return (default_columns, FxHashMap::default());
++        };
++
++        let mut visible_columns = IndexMap::with_hasher(FxBuildHasher);
++        let mut hidden_widths = FxHashMap::default();
++        for &col in visible {
++            if let Some(&width) = default_columns.get(&col) {
++                visible_columns.insert(col, width);
++            }
++        }
++        for (col, default_width) in default_columns {
++            if visible_columns.contains_key(&col) {
++                continue;
++            }
++            if col.is_hideable() {
++                hidden_widths.insert(col, default_width);
++            } else {
++                visible_columns.insert(col, default_width);
++            }
++        }
++        (visible_columns, hidden_widths)
++    }
++
+     fn build_columns_from_settings(
+         settings: Option<&TableSettings>,
+     ) -> (IndexMap<C, f32, FxBuildHasher>, FxHashMap<C, f32>) {
+         let default_columns = T::default_columns();
+ 
+         let Some(settings) = settings else {
+-            return (default_columns, FxHashMap::default());
++            return Self::initial_columns_from_defaults(default_columns);
+         };
+ 
+         let legacy_order: Vec<String>;
+@@ -468,7 +621,7 @@ where
+                 .collect();
+             &legacy_order
+         } else {
+-            return (default_columns, FxHashMap::default());
++            return Self::initial_columns_from_defaults(default_columns);
+         };
+ 
+         let mut visible_columns = IndexMap::with_hasher(FxBuildHasher);
+@@ -583,14 +736,82 @@ where
+     T: TableData<C> + 'static,
+     C: Column + 'static,
+ {
+-    fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+-        let theme = cx.global::<Theme>();
+-        let sort_method = self.sort_method.read(cx);
++    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
++        let song_layout = T::song_row_layout(self.song_layout_compact);
++        let is_song_layout = song_layout.is_some();
++        let header_height = song_layout.map_or(TABLE_HEADER_HEIGHT, |l| l.header_height);
++        let row_height = song_layout.map_or(ROW_HEIGHT, |l| l.row_height);
++
++        if is_song_layout && self.focus_subscriptions.borrow().is_empty() {
++            let focused_entity = self.list_focused.clone();
++            let on_focus = cx.on_focus(&self.focus_handle, window, move |_, _, cx| {
++                focused_entity.update(cx, |v, cx| {
++                    if !*v {
++                        *v = true;
++                        cx.notify();
++                    }
++                });
++            });
++            let focused_entity = self.list_focused.clone();
++            let on_blur = cx.on_blur(&self.focus_handle, window, move |_, _, cx| {
++                focused_entity.update(cx, |v, cx| {
++                    if *v {
++                        *v = false;
++                        cx.notify();
++                    }
++                });
++            });
++            let mut subs = self.focus_subscriptions.borrow_mut();
++            subs.push(on_focus);
++            subs.push(on_blur);
++        }
++
++        let sort_method = *self.sort_method.read(cx);
+         let items = self.items.clone();
+         let view_mode = *self.view_mode.read(cx);
+         let rows_generation = self.rows_generation;
++        let columns_read = self.columns.read(cx).clone();
++        let table = cx.entity();
++        let table_weak = table.downgrade();
++        let theme = cx.global::<Theme>();
++        let border_color = theme.border_color;
++        let text_secondary = theme.text_secondary;
++        let text_disabled = theme.text_disabled;
++        let drop_background_color = theme.background_tertiary;
++
++        let width_probe = if is_song_layout && view_mode == TableViewMode::List {
++            let pending_compact = self.pending_compact.clone();
++            Some(
++                div().w_full().h(px(0.0)).flex_shrink_0().child(
++                    canvas(
++                        |bounds, _, _| {
++                            let width: f32 = bounds.size.width.into();
++                            width
++                        },
++                        move |_bounds, width, _, cx| {
++                            if width <= 0.0 {
++                                return;
++                            }
++                            let next_compact = T::is_song_layout_compact(width);
++                            if pending_compact.get() != next_compact {
++                                pending_compact.set(next_compact);
++                                let table_weak = table_weak.clone();
++                                cx.defer(move |cx| {
++                                    let _ = table_weak.update(cx, |this, cx| {
++                                        this.set_song_layout_compact(next_compact, cx);
++                                    });
++                                });
++                            }
++                        },
++                    )
++                    .w_full()
++                    .h(px(0.0)),
++                ),
++            )
++        } else {
++            None
++        };
+ 
+-        let columns_read = self.columns.read(cx);
+         let column_count = columns_read.len();
+         let default_columns = &self.default_columns;
+ 
+@@ -600,114 +821,291 @@ where
+             .id("table-header-inner")
+             .group(SharedString::from(TABLE_HEADER_GROUP));
+ 
+-        if T::has_images() {
+-            header = header.child(
+-                div()
+-                    .w(px(TABLE_IMAGE_COLUMN_WIDTH))
+-                    .h(px(TABLE_HEADER_HEIGHT))
+-                    .pl(px(18.0))
+-                    .pr(px(10.0))
+-                    .py(px(2.0))
+-                    .text_sm()
+-                    .flex_shrink_0()
+-                    .text_ellipsis()
++        if let Some(layout) = song_layout {
++            header = header
++                .pl(px(1.0))
++                .pr(px(1.0))
++                .child(
++                    div()
++                        .w(px(layout.number_width))
++                        .h(px(header_height))
++                        .flex_shrink_0()
++                        .flex()
++                        .items_center()
++                        .justify_center()
++                        .text_xs()
++                        .text_color(text_secondary)
++                        .border_b_1()
++                        .border_color(border_color)
++                        .child("#"),
++                )
++                .child(
++                    div()
++                        .w(px(layout.cover_gap_left
++                            + layout.cover_size
++                            + layout.title_gap_left))
++                        .h(px(header_height))
++                        .flex_shrink_0()
++                        .border_b_1()
++                        .border_color(border_color),
++                );
++
++            let visible_indices: Vec<usize> = columns_read
++                .iter()
++                .enumerate()
++                .filter_map(|(i, (col, _))| {
++                    if layout.compact && T::is_song_album_column(*col) {
++                        None
++                    } else {
++                        Some(i)
++                    }
++                })
++                .collect();
++            let last_visible_idx = visible_indices.last().copied();
++
++            for i in visible_indices {
++                let Some((column_id_ref, base_width_ref)) = columns_read.get_index(i) else {
++                    continue;
++                };
++                let column_id = *column_id_ref;
++                let base_width = *base_width_ref;
++                let is_last = Some(i) == last_visible_idx;
++                let default_width = default_columns
++                    .get(&column_id)
++                    .copied()
++                    .unwrap_or(base_width);
++                let header_label = T::column_header_label(column_id, layout.compact)
++                    .unwrap_or_else(|| column_id.get_column_name());
++                let is_primary = T::is_song_primary_column(column_id);
++                let is_album = T::is_song_album_column(column_id);
++                let is_duration = T::is_song_duration_column(column_id);
++
++                let mut col_div = div()
++                    .overflow_hidden()
++                    .flex()
++                    .items_center()
++                    .h(px(header_height))
++                    .text_xs()
++                    .text_color(text_secondary)
+                     .border_b_1()
+-                    .border_color(theme.border_color),
+-            );
+-        }
++                    .border_color(border_color);
++
++                if is_primary {
++                    col_div = col_div
++                        .flex_grow(base_width.max(1.0))
++                        .flex_basis(px(0.0))
++                        .min_w(px(36.0))
++                        .pr(px(8.0));
++                } else if is_album {
++                    col_div = col_div
++                        .flex_grow(base_width.max(1.0))
++                        .flex_basis(px(0.0))
++                        .min_w(px(layout.album_min_width))
++                        .px(px(8.0));
++                } else if is_duration {
++                    let duration_width = T::song_duration_column_width(base_width, &layout);
++                    col_div = col_div
++                        .w(px(duration_width))
++                        .min_w(px(duration_width))
++                        .flex_shrink_0()
++                        .pl(px(layout.time_pad_left))
++                        .pr(px(layout.right_pad))
++                        .justify_end();
++                } else {
++                    col_div = col_div
++                        .flex_grow(base_width.max(1.0))
++                        .flex_basis(px(0.0))
++                        .min_w(px(MIN_COLUMN_WIDTH))
++                        .px(px(8.0));
++                }
+ 
+-        let drop_background_color = theme.background_tertiary;
++                header = header.child(
++                    col_div
++                        .cursor_pointer()
++                        .child(
++                            div()
++                                .flex_shrink(1.0)
++                                .overflow_hidden()
++                                .whitespace_nowrap()
++                                .text_ellipsis()
++                                .child(header_label),
++                        )
++                        .when_some(sort_method.as_ref(), |this, method| {
++                            this.when(method.column == column_id, |this| {
++                                this.child(
++                                    icon(if method.ascending {
++                                        CHEVRON_UP
++                                    } else {
++                                        CHEVRON_DOWN
++                                    })
++                                    .size(ICON_SM)
++                                    .ml(px(4.0))
++                                    .flex_shrink_0(),
++                                )
++                            })
++                        })
++                        .id(i)
++                        .on_click(cx.listener(move |this, _, _, cx| {
++                            this.sort_method.update(cx, move |this, cx| {
++                                if let Some(method) = this.as_mut() {
++                                    if method.column == column_id {
++                                        method.ascending = !method.ascending;
++                                    } else {
++                                        *this = Some(TableSort {
++                                            column: column_id,
++                                            ascending: true,
++                                        });
++                                    }
++                                } else {
++                                    *this = Some(TableSort {
++                                        column: column_id,
++                                        ascending: true,
++                                    });
++                                }
+ 
+-        for (i, column) in columns_read.iter().enumerate() {
+-            let is_last = i == column_count - 1;
+-            let base_width = *column.1;
+-            let column_id = *column.0;
+-            let default_width = default_columns
+-                .get(&column_id)
+-                .copied()
+-                .unwrap_or(base_width);
++                                cx.notify();
++                            });
++                            this.persist_settings(cx);
++                        }))
++                        .on_drag(ColumnReorderDrag { source_index: i }, move |_, _, _, cx| {
++                            DragPreview::new(cx, column_id.get_column_name())
++                        })
++                        .drag_over::<ColumnReorderDrag>(move |style, _, _, _| {
++                            style.bg(drop_background_color)
++                        })
++                        .on_drop(cx.listener(move |this, drag: &ColumnReorderDrag, _, cx| {
++                            this.reorder_column(drag.source_index, i, cx);
++                        })),
++                );
+ 
+-            header = header.child(
+-                div()
+-                    .overflow_hidden()
+-                    .flex()
+-                    // 流动列：保存的宽度是 grow 权重，所以表格在任意宽度下都恰好铺满面板
+-                    // （窄时压缩、宽时伸展）
+-                    .flex_grow(base_width.max(1.0))
+-                    .flex_basis(px(0.0))
+-                    .min_w(px(MIN_COLUMN_WIDTH))
+-                    .h(px(TABLE_HEADER_HEIGHT))
+-                    .px(px(12.0))
+-                    .py(px(6.0))
+-                    .when(!T::has_images() && i == 0, |div| div.pl(px(18.0)))
+-                    .text_sm()
+-                    .border_b_1()
+-                    .border_color(theme.border_color)
+-                    .font_weight(FontWeight::BOLD)
+-                    .child(
++                if is_primary {
++                    header = header.child(
+                         div()
+-                            .flex_shrink(1.0)
+-                            .overflow_hidden()
+-                            .text_ellipsis()
+-                            .child(column_id.get_column_name()),
+-                    )
+-                    .when_some(sort_method.as_ref(), |this, method| {
+-                        this.when(method.column == column_id, |this| {
+-                            this.child(
+-                                icon(if method.ascending {
+-                                    CHEVRON_UP
+-                                } else {
+-                                    CHEVRON_DOWN
+-                                })
+-                                .size(ICON_SM)
+-                                .ml(px(4.0))
+-                                .flex_shrink_0()
+-                                .my_auto(),
+-                            )
++                            .w(px(layout.action_width))
++                            .h(px(header_height))
++                            .flex_shrink_0()
++                            .border_b_1()
++                            .border_color(border_color),
++                    );
++                }
++
++                if column_id.is_resizable() && !is_last {
++                    header = header.child(column_resize_handle(
++                        i,
++                        self.columns.clone(),
++                        default_width,
++                        self.persist_on_resize_end.clone(),
++                    ));
++                }
++            }
++        } else {
++            if T::has_images() {
++                header = header.child(
++                    div()
++                        .w(px(TABLE_IMAGE_COLUMN_WIDTH))
++                        .h(px(TABLE_HEADER_HEIGHT))
++                        .pl(px(18.0))
++                        .pr(px(10.0))
++                        .py(px(2.0))
++                        .text_sm()
++                        .flex_shrink_0()
++                        .text_ellipsis()
++                        .border_b_1()
++                        .border_color(border_color),
++                );
++            }
++
++            for (i, column) in columns_read.iter().enumerate() {
++                let is_last = i == column_count - 1;
++                let base_width = *column.1;
++                let column_id = *column.0;
++                let default_width = default_columns
++                    .get(&column_id)
++                    .copied()
++                    .unwrap_or(base_width);
++
++                header = header.child(
++                    div()
++                        .overflow_hidden()
++                        .flex()
++                        // 流动列：保存的宽度是 grow 权重，所以表格在任意宽度下都恰好铺满面板
++                        // （窄时压缩、宽时伸展）
++                        .flex_grow(base_width.max(1.0))
++                        .flex_basis(px(0.0))
++                        .min_w(px(MIN_COLUMN_WIDTH))
++                        .h(px(TABLE_HEADER_HEIGHT))
++                        .px(px(12.0))
++                        .py(px(6.0))
++                        .when(!T::has_images() && i == 0, |div| div.pl(px(18.0)))
++                        .text_sm()
++                        .border_b_1()
++                        .border_color(border_color)
++                        .font_weight(FontWeight::BOLD)
++                        .child(
++                            div()
++                                .flex_shrink(1.0)
++                                .overflow_hidden()
++                                .text_ellipsis()
++                                .child(column_id.get_column_name()),
++                        )
++                        .when_some(sort_method.as_ref(), |this, method| {
++                            this.when(method.column == column_id, |this| {
++                                this.child(
++                                    icon(if method.ascending {
++                                        CHEVRON_UP
++                                    } else {
++                                        CHEVRON_DOWN
++                                    })
++                                    .size(ICON_SM)
++                                    .ml(px(4.0))
++                                    .flex_shrink_0()
++                                    .my_auto(),
++                                )
++                            })
+                         })
+-                    })
+-                    .id(i)
+-                    .on_click(cx.listener(move |this, _, _, cx| {
+-                        this.sort_method.update(cx, move |this, cx| {
+-                            if let Some(method) = this.as_mut() {
+-                                if method.column == column_id {
+-                                    method.ascending = !method.ascending;
++                        .id(i)
++                        .on_click(cx.listener(move |this, _, _, cx| {
++                            this.sort_method.update(cx, move |this, cx| {
++                                if let Some(method) = this.as_mut() {
++                                    if method.column == column_id {
++                                        method.ascending = !method.ascending;
++                                    } else {
++                                        *this = Some(TableSort {
++                                            column: column_id,
++                                            ascending: true,
++                                        });
++                                    }
+                                 } else {
+                                     *this = Some(TableSort {
+                                         column: column_id,
+                                         ascending: true,
+                                     });
+                                 }
+-                            } else {
+-                                *this = Some(TableSort {
+-                                    column: column_id,
+-                                    ascending: true,
+-                                });
+-                            }
+ 
+-                            cx.notify();
+-                        });
+-                        // 排序变化即时持久化，重启后恢复用户上次的选择
+-                        this.persist_settings(cx);
+-                    }))
+-                    .on_drag(ColumnReorderDrag { source_index: i }, move |_, _, _, cx| {
+-                        DragPreview::new(cx, column_id.get_column_name())
+-                    })
+-                    .drag_over::<ColumnReorderDrag>(move |style, _, _, _| {
+-                        style.bg(drop_background_color)
+-                    })
+-                    .on_drop(cx.listener(move |this, drag: &ColumnReorderDrag, _, cx| {
+-                        this.reorder_column(drag.source_index, i, cx);
+-                    })),
+-            );
+-
+-            if column_id.is_resizable() && !is_last {
+-                header = header.child(column_resize_handle(
+-                    i,
+-                    self.columns.clone(),
+-                    default_width,
+-                    self.persist_on_resize_end.clone(),
+-                ));
++                                cx.notify();
++                            });
++                            // 排序变化即时持久化，重启后恢复用户上次的选择
++                            this.persist_settings(cx);
++                        }))
++                        .on_drag(ColumnReorderDrag { source_index: i }, move |_, _, _, cx| {
++                            DragPreview::new(cx, column_id.get_column_name())
++                        })
++                        .drag_over::<ColumnReorderDrag>(move |style, _, _, _| {
++                            style.bg(drop_background_color)
++                        })
++                        .on_drop(cx.listener(move |this, drag: &ColumnReorderDrag, _, cx| {
++                            this.reorder_column(drag.source_index, i, cx);
++                        })),
++                );
++
++                if column_id.is_resizable() && !is_last {
++                    header = header.child(column_resize_handle(
++                        i,
++                        self.columns.clone(),
++                        default_width,
++                        self.persist_on_resize_end.clone(),
++                    ));
++                }
+             }
+         }
+ 
+@@ -715,7 +1113,6 @@ where
+         // 会每帧分配并丢弃一整棵菜单树（拖列宽按指针上报率重绘），
+         // 而这棵菜单通常根本不会
+         // 被打开。
+-        let table = cx.entity();
+         let header_with_context =
+             context("table-header-context")
+                 .with(header)
+@@ -750,11 +1147,16 @@ where
+ 
+         div()
+             .id(T::get_table_name())
++            .when(is_song_layout, |this| {
++                this.track_focus(&self.focus_handle)
++                    .on_key_down(cx.listener(Self::handle_song_key_down))
++            })
+             .overflow_hidden()
+             .flex()
+             .flex_col()
+             .w_full()
+             .h_full()
++            .when_some(width_probe, |this, probe| this.child(probe))
+             .child(match view_mode {
+                 TableViewMode::List => {
+                     let views_model = self.views.clone();
+@@ -765,6 +1167,10 @@ where
+                     let list_vertical_scroll_handle = self.list_vertical_scroll_handle.clone();
+                     let list_horizontal_scroll_handle = self.list_horizontal_scroll_handle.clone();
+                     let prefetch_state = self.prefetch_state.clone();
++                    let song_compact = self.song_layout_compact;
++                    let selected_id = self.selected_id.clone();
++                    let list_focused = self.list_focused.clone();
++                    let table_focus_handle = self.focus_handle.clone();
+ 
+                     let mut horizontal_viewport = div()
+                         .id(self.horizontal_scroll_id.clone())
+@@ -798,6 +1204,27 @@ where
+                         .flex_col()
+                         .child(header_with_context)
+                         .when_some(items, |this, items| {
++                            if is_song_layout && items.is_empty() {
++                                let empty_label = T::song_empty_label().unwrap_or_default();
++                                return this.child(
++                                    div()
++                                        .flex_1()
++                                        .w_full()
++                                        .flex()
++                                        .flex_col()
++                                        .items_center()
++                                        .justify_center()
++                                        .gap(px(10.0))
++                                        .child(icon(MUSIC).size(px(32.0)).text_color(text_disabled))
++                                        .child(
++                                            div()
++                                                .text_sm()
++                                                .text_color(text_secondary)
++                                                .child(empty_label),
++                                        ),
++                                );
++                            }
++
+                             let items_len = items.len();
+                             this.child(
+                                 div()
+@@ -844,6 +1271,18 @@ where
+                                                     .enumerate()
+                                                     .map(|(idx, item)| {
+                                                         let idx = idx + start;
++                                                        let song_state = if is_song_layout {
++                                                            Some(SongItemState {
++                                                                row_index: idx,
++                                                                compact: song_compact,
++                                                                selected_id: selected_id.clone(),
++                                                                list_focused: list_focused.clone(),
++                                                                table_focus_handle:
++                                                                    table_focus_handle.clone(),
++                                                            })
++                                                        } else {
++                                                            None
++                                                        };
+ 
+                                                         // 缓存行视图：行的全部动态输入都有
+                                                         // notify 契约（列宽由行自身观察、
+@@ -864,6 +1303,7 @@ where
+                                                                     list_handler.clone(),
+                                                                     list_context_menu_context
+                                                                         .clone(),
++                                                                    song_state,
+                                                                 )
+                                                             },
+                                                             cx,
+@@ -871,7 +1311,7 @@ where
+                                                         .cached(
+                                                             StyleRefinement::default()
+                                                                 .w_full()
+-                                                                .h(px(ROW_HEIGHT)),
++                                                                .h(px(row_height)),
+                                                         )
+                                                         .into_any_element()
+                                                     })
+@@ -999,7 +1439,7 @@ where
+                         "list-vertical-scrollbar",
+                         self.list_vertical_scroll_handle.clone(),
+                     )
+-                    .top(px(TABLE_HEADER_HEIGHT))
++                    .top(px(header_height))
+                     .right(px(4.0))
+                     .bottom(px(14.0)),
+                 )
+diff --git a/crates/meliora-ui-core/src/components/table/table_data.rs b/crates/meliora-ui-core/src/components/table/table_data.rs
+index 55414cf..4cb78ec 100644
+--- a/crates/meliora-ui-core/src/components/table/table_data.rs
++++ b/crates/meliora-ui-core/src/components/table/table_data.rs
+@@ -219,6 +219,64 @@ pub enum GridContext {
+     Standalone,
+ }
+ 
++/// Opt-in layout metrics for a ListenFree-style song row table.
++/// Tables returning `None` from [`TableData::song_row_layout`] keep the classic 36px layout.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct SongRowLayoutMetrics {
++    pub compact: bool,
++    pub header_height: f32,
++    pub row_height: f32,
++    pub row_radius: f32,
++    pub number_width: f32,
++    pub cover_gap_left: f32,
++    pub cover_size: f32,
++    pub cover_radius: f32,
++    pub title_gap_left: f32,
++    pub action_width: f32,
++    pub time_width: f32,
++    pub time_pad_left: f32,
++    pub right_pad: f32,
++    pub album_min_width: f32,
++    pub title_font_size: f32,
++    pub subtitle_font_size: f32,
++    pub album_font_size: f32,
++    pub time_font_size: f32,
++    pub number_font_size: f32,
++}
++
++/// Pre-snapshotted per-row strings and metadata for ListenFree-style song rows.
++/// Computed once in `TableItem::new` so `render()` performs no DB queries or string merges.
++#[derive(Clone, Debug)]
++pub struct SongRowDisplay {
++    pub title: SharedString,
++    pub subtitle_normal: SharedString,
++    pub subtitle_compact: SharedString,
++    pub album: SharedString,
++    pub duration: SharedString,
++    pub is_local: bool,
++    pub can_download: bool,
++    pub track_id: Option<i64>,
++    pub selection_key: Option<i64>,
++}
++
++/// Localized tooltips supplied by the implementing crate so `meliora-ui-core`
++/// does not define duplicate i18n keys.
++#[derive(Clone, Debug)]
++pub struct SongActionLabels {
++    pub play_now: SharedString,
++    pub download_local_disabled: SharedString,
++    pub like: SharedString,
++    pub unlike: SharedString,
++    pub play_next: SharedString,
++}
++
++/// Logical keyboard navigation result for an opt-in song table.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum SongNavAction {
++    MoveTo(usize),
++    ActivateSelected,
++}
++
+ /// TableData trait 定义表格数据获取、排序与列举的接口。实现它即可让表格以结构化方式展示数据。
+ pub trait TableData<C>: Sized
+ where
+@@ -279,6 +337,12 @@ where
+     /// 取表格的默认列宽映射。
+     fn default_columns() -> IndexMap<C, f32, FxBuildHasher>;
+ 
++    /// Optional subset of `default_columns()` shown when no saved table settings exist yet.
++    /// Hidden columns remain in `default_columns()` so column menu toggles and legacy migrations work.
++    fn default_visible_columns() -> Option<&'static [C]> {
++        None
++    }
++
+     /// 返回给定列是否应使用等宽字体绘制。
+     ///
+     /// 主要由数字构成的列（日期、时长）应为 true。
+@@ -353,4 +417,106 @@ where
+     ) -> Option<(SharedString, Option<SharedString>)> {
+         self.get_grid_content(cx)
+     }
++
++    /// Returns layout metrics when a table opts into the ListenFree song-row layout.
++    fn song_row_layout(_compact: bool) -> Option<SongRowLayoutMetrics> {
++        None
++    }
++
++    /// Evaluates whether the measured table width should use compact song-row layout.
++    fn is_song_layout_compact(_table_width: f32) -> bool {
++        false
++    }
++
++    /// Localized action tooltips for opt-in song rows.
++    fn song_action_labels() -> Option<SongActionLabels> {
++        None
++    }
++
++    /// Empty-state text shown when an opt-in song table has finished loading with zero rows.
++    fn song_empty_label() -> Option<SharedString> {
++        None
++    }
++
++    /// Optional display override for a column header in opt-in song layout.
++    /// Does not affect `Column::get_column_name()` or persisted `Column::ident()`.
++    fn column_header_label(_column: C, _compact: bool) -> Option<SharedString> {
++        None
++    }
++
++    /// Identifies the stacked title/artist column after which the reserved action slot is placed.
++    fn is_song_primary_column(_column: C) -> bool {
++        false
++    }
++
++    /// Identifies the album column hidden in compact mode (merged into the subtitle line).
++    fn is_song_album_column(_column: C) -> bool {
++        false
++    }
++
++    /// Identifies the right-aligned duration column.
++    fn is_song_duration_column(_column: C) -> bool {
++        false
++    }
++
++    /// Computes the border-box width of the duration column in opt-in song layout
++    /// so header, rows, and persisted resize widths stay aligned with a safe minimum floor.
++    fn song_duration_column_width(saved_width: f32, layout: &SongRowLayoutMetrics) -> f32 {
++        let base_time = if layout.time_width.is_finite() && layout.time_width > 0.0 {
++            layout.time_width
++        } else {
++            0.0
++        };
++        let pad_left = if layout.time_pad_left.is_finite() && layout.time_pad_left >= 0.0 {
++            layout.time_pad_left
++        } else {
++            0.0
++        };
++        let pad_right = if layout.right_pad.is_finite() && layout.right_pad >= 0.0 {
++            layout.right_pad
++        } else {
++            0.0
++        };
++        let min_box_width = base_time + pad_left + pad_right;
++        if saved_width.is_finite() && saved_width > 0.0 {
++            saved_width.max(min_box_width)
++        } else {
++            min_box_width
++        }
++    }
++
++    /// Stable numeric key for row selection persistence across re-sorts and reloads.
++    fn selection_key(_id: &Self::Identifier) -> Option<i64> {
++        None
++    }
++
++    /// Maps a key press inside an opt-in song table to a navigation or activation action.
++    fn resolve_song_nav_action(
++        _key: &str,
++        _has_shortcut_modifier: bool,
++        _current: Option<usize>,
++        _len: usize,
++        _viewport_height: f32,
++        _row_height: f32,
++    ) -> Option<SongNavAction> {
++        None
++    }
++
++    /// Click playback gate for opt-in song rows (single click selects, double click plays).
++    fn should_play_song_on_click(_click_count: usize, _is_available: bool) -> bool {
++        true
++    }
++
++    /// Pre-snapshots display fields for an opt-in song row at `TableItem::new` time.
++    fn song_row_display(&self, _cx: &mut App) -> Option<SongRowDisplay> {
++        None
++    }
++
++    /// Returns whether this row matches the currently playing track.
++    fn song_matches_current_track(&self, _current: &crate::storage_data::CurrentTrack) -> bool {
++        false
++    }
++
++    /// Inserts this row immediately after the currently playing item in the queue.
++    fn song_play_next(&self, _cx: &mut App) {}
+ }
+diff --git a/crates/meliora-ui-core/src/components/table/table_item.rs b/crates/meliora-ui-core/src/components/table/table_item.rs
+index b1ec9e3..33c7ec6 100644
+--- a/crates/meliora-ui-core/src/components/table/table_item.rs
++++ b/crates/meliora-ui-core/src/components/table/table_item.rs
+@@ -1,4 +1,4 @@
+-use std::sync::Arc;
++use std::sync::{Arc, OnceLock};
+ 
+ use gpui::{prelude::FluentBuilder, *};
+ use indexmap::IndexMap;
+@@ -7,16 +7,96 @@ use rustc_hash::FxBuildHasher;
+ use super::{
+     OnSelectHandler,
+     table_data::{
+-        Column, GridContext, MIN_COLUMN_WIDTH, TABLE_IMAGE_COLUMN_WIDTH, TableData, TableDragData,
++        Column, GridContext, MIN_COLUMN_WIDTH, SongActionLabels, SongRowDisplay,
++        SongRowLayoutMetrics, TABLE_IMAGE_COLUMN_WIDTH, TableData, TableDragData,
+         apply_row_selection, with_drag_handlers, wrap_with_context_menu,
+     },
+ };
+-use crate::theme::Theme;
++use crate::{
++    components::{
++        icons::{DOWNLOAD, HEART, HEART_FILLED, MUSIC, PLAY, PLAYLIST_ADD, icon},
++        tooltip::build_tooltip,
++    },
++    models::{HasLikedState, PlaybackInfo, is_song_liked, subscribe_liked_updates, toggle_like},
++    theme::Theme,
++};
+ 
+ /// 每个行单元格的固定高度；与表头高度一致。也是外壳在缓存本行视图时传进来的外部高度
+ /// （缓存路径从不测量内容）。
+ pub const ROW_HEIGHT: f32 = 36.0;
+ 
++/// Optional state passed into [`TableItem::new`] when a table opts into ListenFree song rows.
++#[derive(Clone)]
++pub(super) struct SongItemState {
++    pub(super) row_index: usize,
++    pub(super) compact: bool,
++    pub(super) selected_id: Entity<Option<i64>>,
++    pub(super) list_focused: Entity<bool>,
++    pub(super) table_focus_handle: FocusHandle,
++}
++
++/// Pre-formatted 1-based ordinals for rows 1..=512 to avoid heap allocations while scrolling.
++fn song_ordinal_label(index: usize) -> SharedString {
++    static LABELS: OnceLock<Vec<SharedString>> = OnceLock::new();
++    let labels = LABELS.get_or_init(|| {
++        (1..=512)
++            .map(|n| SharedString::from(n.to_string()))
++            .collect()
++    });
++    if let Some(label) = labels.get(index) {
++        label.clone()
++    } else {
++        index
++            .checked_add(1)
++            .map(|n| n.to_string())
++            .unwrap_or_default()
++            .into()
++    }
++}
++
++#[allow(clippy::too_many_arguments)]
++fn song_action_button(
++    id: (&'static str, usize),
++    slot_width: f32,
++    icon_path: &'static str,
++    icon_size: f32,
++    glyph_color: Rgba,
++    hover_bg: Rgba,
++    active_bg: Rgba,
++    enabled: bool,
++    tooltip: SharedString,
++    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
++) -> Div {
++    let mut btn = div()
++        .id(id)
++        .w(px(28.0))
++        .h(px(28.0))
++        .rounded(px(8.0))
++        .flex()
++        .items_center()
++        .justify_center()
++        .tooltip(build_tooltip(tooltip))
++        .on_click(on_click)
++        .child(icon(icon_path).size(px(icon_size)).text_color(glyph_color));
++
++    if enabled {
++        btn = btn
++            .cursor_pointer()
++            .hover(move |s| s.bg(hover_bg))
++            .active(move |s| s.bg(active_bg));
++    } else {
++        btn = btn.opacity(0.3).cursor_default();
++    }
++
++    div()
++        .w(px(slot_width))
++        .h(px(34.0))
++        .flex()
++        .items_center()
++        .justify_center()
++        .child(btn)
++}
++
+ #[derive(Clone)]
+ pub struct TableItem<T, C>
+ where
+@@ -34,6 +114,32 @@ where
+     /// 预先构建一次；`on_drag` 每帧按值取走载荷，所以 render 里克隆这份而不是重跑
+     /// `get_drag_data`。
+     drag_data: Option<TableDragData>,
++    row_index: usize,
++    is_song_layout: bool,
++    song_compact: bool,
++    song_display: Option<SongRowDisplay>,
++    song_action_labels: Option<SongActionLabels>,
++    song_is_liked: Option<i64>,
++    song_is_current: bool,
++    song_is_selected: bool,
++    song_list_focused: bool,
++    song_is_hovered: bool,
++    selected_id: Option<Entity<Option<i64>>>,
++    table_focus_handle: Option<FocusHandle>,
++}
++
++impl<T, C> HasLikedState for TableItem<T, C>
++where
++    T: TableData<C> + 'static,
++    C: Column + 'static,
++{
++    fn is_liked(&self) -> Option<i64> {
++        self.song_is_liked
++    }
++
++    fn set_liked(&mut self, item_id: Option<i64>) {
++        self.song_is_liked = item_id;
++    }
+ }
+ 
+ impl<T, C> TableItem<T, C>
+@@ -41,12 +147,13 @@ where
+     T: TableData<C> + 'static,
+     C: Column + 'static,
+ {
+-    pub fn new(
++    pub(super) fn new(
+         cx: &mut App,
+         id: T::Identifier,
+         columns: &Entity<Arc<IndexMap<C, f32, FxBuildHasher>>>,
+         on_select: Option<OnSelectHandler<T, C>>,
+         context_menu_context: T::ContextMenuContext,
++        song_state: Option<SongItemState>,
+     ) -> Entity<Self> {
+         let row = T::get_row(cx, id).ok().flatten();
+ 
+@@ -61,6 +168,57 @@ where
+         let image_path = row.as_ref().and_then(|row| row.get_image_path());
+         let is_available = row.as_ref().is_some_and(|row| row.is_available(cx));
+         let drag_data = row.as_ref().and_then(|row| row.get_drag_data());
++
++        let (
++            row_index,
++            is_song_layout,
++            song_compact,
++            song_display,
++            song_action_labels,
++            song_is_liked,
++            song_is_current,
++            song_is_selected,
++            song_list_focused,
++            selected_id,
++            list_focused,
++            table_focus_handle,
++        ) = if let Some(state) = song_state {
++            let display = row.as_ref().and_then(|row| row.song_row_display(cx));
++            let labels = T::song_action_labels();
++            let liked = display
++                .as_ref()
++                .and_then(|d| d.track_id)
++                .and_then(|tid| is_song_liked(cx, tid));
++            let current = row.as_ref().is_some_and(|row| {
++                cx.global::<PlaybackInfo>()
++                    .current_track
++                    .read(cx)
++                    .as_ref()
++                    .is_some_and(|cur| row.song_matches_current_track(cur))
++            });
++            let sel_key = display.as_ref().and_then(|d| d.selection_key);
++            let selected = sel_key.is_some() && sel_key == *state.selected_id.read(cx);
++            let focused = *state.list_focused.read(cx);
++            (
++                state.row_index,
++                true,
++                state.compact,
++                display,
++                labels,
++                liked,
++                current,
++                selected,
++                focused,
++                Some(state.selected_id),
++                Some(state.list_focused),
++                Some(state.table_focus_handle),
++            )
++        } else {
++            (
++                0, false, false, None, None, None, false, false, false, None, None, None,
++            )
++        };
++
+         cx.new(|cx| {
+             cx.observe(columns, |this: &mut TableItem<T, C>, m, cx| {
+                 // 列宽通知（拖拽）远多于结构变化；get_column 取值只依赖列
+@@ -83,6 +241,54 @@ where
+             })
+             .detach();
+ 
++            if is_song_layout {
++                if song_display.as_ref().and_then(|d| d.track_id).is_some() {
++                    subscribe_liked_updates(cx, |this: &Self| {
++                        this.song_display.as_ref().and_then(|d| d.track_id)
++                    });
++                }
++
++                let current_track = cx.global::<PlaybackInfo>().current_track.clone();
++                cx.observe(&current_track, |this: &mut TableItem<T, C>, model, cx| {
++                    let now_current = this.row.as_ref().is_some_and(|row| {
++                        model
++                            .read(cx)
++                            .as_ref()
++                            .is_some_and(|cur| row.song_matches_current_track(cur))
++                    });
++                    if now_current != this.song_is_current {
++                        this.song_is_current = now_current;
++                        cx.notify();
++                    }
++                })
++                .detach();
++
++                if let Some(selected_entity) = selected_id.as_ref() {
++                    cx.observe(selected_entity, |this: &mut TableItem<T, C>, model, cx| {
++                        let key = this.song_display.as_ref().and_then(|d| d.selection_key);
++                        let now_selected = key.is_some() && key == *model.read(cx);
++                        if now_selected != this.song_is_selected {
++                            this.song_is_selected = now_selected;
++                            cx.notify();
++                        }
++                    })
++                    .detach();
++                }
++
++                if let Some(focused_entity) = list_focused.as_ref() {
++                    cx.observe(focused_entity, |this: &mut TableItem<T, C>, model, cx| {
++                        let now_focused = *model.read(cx);
++                        if now_focused != this.song_list_focused {
++                            this.song_list_focused = now_focused;
++                            if this.song_is_selected {
++                                cx.notify();
++                            }
++                        }
++                    })
++                    .detach();
++                }
++            }
++
+             Self {
+                 context_menu_context,
+                 data,
+@@ -93,6 +299,18 @@ where
+                 row,
+                 is_available,
+                 drag_data,
++                row_index,
++                is_song_layout,
++                song_compact,
++                song_display,
++                song_action_labels,
++                song_is_liked,
++                song_is_current,
++                song_is_selected,
++                song_list_focused,
++                song_is_hovered: false,
++                selected_id,
++                table_focus_handle,
+             }
+         })
+     }
+@@ -108,6 +326,439 @@ where
+             .map(|column| row.get_column(cx, *column))
+             .collect()
+     }
++
++    fn render_song_row(
++        &self,
++        layout: SongRowLayoutMetrics,
++        window: &mut Window,
++        cx: &mut Context<'_, Self>,
++    ) -> AnyElement {
++        let Some(display) = self.song_display.as_ref() else {
++            return div().w_full().h(px(layout.row_height)).into_any_element();
++        };
++
++        let row_data = self.row.clone();
++        let is_available = self.is_available;
++        let is_hovered = self.song_is_hovered;
++        let is_selected = self.song_is_selected;
++        let is_current = self.song_is_current;
++        let is_liked = self.song_is_liked.is_some();
++        let show_actions = is_hovered || is_selected;
++        let context_menu = self.row.as_ref().and_then(|row| {
++            T::get_context_menu_shared(
++                row,
++                window,
++                cx,
++                &self.context_menu_context,
++                GridContext::Table,
++                is_available,
++            )
++        });
++        let theme = cx.global::<Theme>();
++        let drag_data = if is_available {
++            self.drag_data.clone()
++        } else {
++            None
++        };
++
++        let row_bg = if is_selected {
++            Some(theme.queue_item_selected)
++        } else if is_current {
++            Some(theme.queue_item_current)
++        } else if is_hovered {
++            Some(theme.nav_button_hover)
++        } else {
++            None
++        };
++        let border_color = if is_selected && self.song_list_focused {
++            theme.text_link
++        } else if is_selected {
++            theme.nav_button_active_border
++        } else {
++            Rgba::new(0.0, 0.0, 0.0, 0.0)
++        };
++        let number_color = if is_current {
++            theme.liked_song
++        } else {
++            theme.text_secondary
++        };
++        let hover_bg = theme.nav_button_hover;
++        let active_bg = theme.nav_button_active;
++        let secondary_color = theme.text_secondary;
++        let liked_color = theme.liked_song;
++        let primary_color = theme.text;
++        let placeholder_color = theme.text_disabled;
++        let cover_bg = theme.album_art_background;
++        let action_slot_width = layout.action_width / 3.0;
++        let action_icon_size = if layout.compact { 16.0 } else { 18.0 };
++        let cover_icon_size = if layout.compact { 14.0 } else { 16.0 };
++
++        let labels = self.song_action_labels.as_ref();
++        let play_tip = labels.map(|l| l.play_now.clone()).unwrap_or_default();
++        let download_tip = labels
++            .map(|l| l.download_local_disabled.clone())
++            .unwrap_or_default();
++        let like_tip = labels
++            .map(|l| {
++                if is_liked {
++                    l.unlike.clone()
++                } else {
++                    l.like.clone()
++                }
++            })
++            .unwrap_or_default();
++        let play_next_tip = labels.map(|l| l.play_next.clone()).unwrap_or_default();
++
++        let mut row = div()
++            .id(self.id.clone().unwrap_or("bad".into()))
++            .w_full()
++            .h(px(layout.row_height))
++            .flex()
++            .items_center()
++            .rounded(px(layout.row_radius))
++            .border_1()
++            .border_color(border_color)
++            .when_some(row_bg, |this, bg| this.bg(bg))
++            .when(!is_available, |this| this.opacity(0.5))
++            .when(is_available, |this| this.cursor_pointer())
++            .when(!is_available, |this| this.cursor_default())
++            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
++                if this.song_is_hovered != *hovered {
++                    this.song_is_hovered = *hovered;
++                    cx.notify();
++                }
++            }))
++            .on_click({
++                let row = row_data.clone();
++                let on_select = self.on_select.clone();
++                let selected_id = self.selected_id.clone();
++                let table_focus_handle = self.table_focus_handle.clone();
++                let selection_key = display.selection_key;
++                move |ev: &ClickEvent, window, cx| {
++                    if let Some(selected_id) = selected_id.as_ref() {
++                        selected_id.update(cx, |sel, cx| {
++                            if *sel != selection_key {
++                                *sel = selection_key;
++                                cx.notify();
++                            }
++                        });
++                    }
++                    if let Some(focus_handle) = table_focus_handle.as_ref() {
++                        focus_handle.focus(window, cx);
++                    }
++                    if T::should_play_song_on_click(ev.click_count(), is_available)
++                        && let Some(on_select) = on_select.as_ref()
++                        && let Some(row) = row.as_ref()
++                    {
++                        let id = row.get_table_id();
++                        on_select(cx, &id);
++                    }
++                }
++            })
++            .on_aux_click({
++                let row = row_data.clone();
++                move |ev, window, cx| {
++                    if is_available
++                        && let Some(row_data) = row.as_ref()
++                        && ev.is_middle_click()
++                    {
++                        row_data.handle_middle_mouse(window, cx, GridContext::Table);
++                    }
++                }
++            });
++
++        row = with_drag_handlers(row, drag_data);
++
++        // Leading `#` ordinal that swaps to an independent play button on hover.
++        let number_slot = div()
++            .w(px(layout.number_width))
++            .h_full()
++            .flex_shrink_0()
++            .flex()
++            .items_center()
++            .justify_center()
++            .child(if is_hovered {
++                let row_for_play = row_data.clone();
++                let on_select = self.on_select.clone();
++                let selected_id = self.selected_id.clone();
++                let table_focus_handle = self.table_focus_handle.clone();
++                let selection_key = display.selection_key;
++                let mut play_btn = div()
++                    .id(("song-row-play", self.row_index))
++                    .w(px(26.0))
++                    .h(px(26.0))
++                    .rounded(px(7.0))
++                    .flex()
++                    .items_center()
++                    .justify_center()
++                    .tooltip(build_tooltip(play_tip))
++                    .on_click(move |_, window, cx| {
++                        cx.stop_propagation();
++                        if let Some(selected_id) = selected_id.as_ref() {
++                            selected_id.update(cx, |sel, cx| {
++                                if *sel != selection_key {
++                                    *sel = selection_key;
++                                    cx.notify();
++                                }
++                            });
++                        }
++                        if let Some(focus_handle) = table_focus_handle.as_ref() {
++                            focus_handle.focus(window, cx);
++                        }
++                        if is_available
++                            && let Some(on_select) = on_select.as_ref()
++                            && let Some(row) = row_for_play.as_ref()
++                        {
++                            let id = row.get_table_id();
++                            on_select(cx, &id);
++                        }
++                    })
++                    .child(icon(PLAY).size(px(16.0)).text_color(primary_color));
++                if is_available {
++                    play_btn = play_btn
++                        .cursor_pointer()
++                        .hover(move |s| s.bg(hover_bg))
++                        .active(move |s| s.bg(active_bg));
++                } else {
++                    play_btn = play_btn.opacity(0.35).cursor_default();
++                }
++                play_btn.into_any_element()
++            } else {
++                div()
++                    .text_size(px(layout.number_font_size))
++                    .text_color(number_color)
++                    .child(song_ordinal_label(self.row_index))
++                    .into_any_element()
++            });
++
++        // Cover thumbnail with underlying placeholder icon (missing DB covers decode to transparent 1x1).
++        let cover_slot = div()
++            .w(px(layout.cover_gap_left
++                + layout.cover_size
++                + layout.title_gap_left))
++            .pl(px(layout.cover_gap_left))
++            .pr(px(layout.title_gap_left))
++            .flex_shrink_0()
++            .flex()
++            .items_center()
++            .child(
++                div()
++                    .relative()
++                    .w(px(layout.cover_size))
++                    .h(px(layout.cover_size))
++                    .rounded(px(layout.cover_radius))
++                    .overflow_hidden()
++                    .bg(cover_bg)
++                    .flex()
++                    .items_center()
++                    .justify_center()
++                    .child(
++                        icon(MUSIC)
++                            .size(px(cover_icon_size))
++                            .text_color(placeholder_color),
++                    )
++                    .when_some(self.image_path.clone(), |this, image| {
++                        this.child(
++                            img(image)
++                                .absolute()
++                                .inset_0()
++                                .w(px(layout.cover_size))
++                                .h(px(layout.cover_size))
++                                .rounded(px(layout.cover_radius))
++                                .object_fit(ObjectFit::Cover),
++                        )
++                    }),
++            );
++
++        row = row.child(number_slot).child(cover_slot);
++
++        let subtitle = if layout.compact {
++            display.subtitle_compact.clone()
++        } else {
++            display.subtitle_normal.clone()
++        };
++
++        if let Some(data) = self.data.as_ref() {
++            for (i, column_data) in data.iter().enumerate() {
++                let Some((column, width)) = self.columns.get_index(i) else {
++                    continue;
++                };
++
++                if T::is_song_album_column(*column) && layout.compact {
++                    continue;
++                }
++
++                if T::is_song_primary_column(*column) {
++                    let track_id = display.track_id;
++                    let row_for_next = row_data.clone();
++                    let download_enabled = !display.is_local && display.can_download;
++                    let like_enabled = is_available && track_id.is_some();
++                    let play_next_enabled = is_available;
++
++                    row = row
++                        .child(
++                            div()
++                                .flex_grow(width.max(1.0))
++                                .flex_basis(px(0.0))
++                                .min_w(px(36.0))
++                                .pr(px(8.0))
++                                .overflow_hidden()
++                                .flex()
++                                .flex_col()
++                                .justify_center()
++                                .gap(px(4.0))
++                                .child(
++                                    div()
++                                        .w_full()
++                                        .min_w(px(0.0))
++                                        .text_size(px(layout.title_font_size))
++                                        .font_weight(FontWeight::MEDIUM)
++                                        .text_color(primary_color)
++                                        .overflow_x_hidden()
++                                        .whitespace_nowrap()
++                                        .text_ellipsis()
++                                        .child(display.title.clone()),
++                                )
++                                .child(
++                                    div()
++                                        .w_full()
++                                        .min_w(px(0.0))
++                                        .text_size(px(layout.subtitle_font_size))
++                                        .text_color(secondary_color)
++                                        .overflow_x_hidden()
++                                        .whitespace_nowrap()
++                                        .text_ellipsis()
++                                        .child(subtitle.clone()),
++                                ),
++                        )
++                        // Reserved geometry prevents column jitter when hover actions appear.
++                        .child(
++                            div()
++                                .w(px(layout.action_width))
++                                .h(px(34.0))
++                                .flex_shrink_0()
++                                .flex()
++                                .items_center()
++                                .justify_center()
++                                .when(show_actions, |this| {
++                                    this.child(song_action_button(
++                                        ("song-row-download", self.row_index),
++                                        action_slot_width,
++                                        DOWNLOAD,
++                                        action_icon_size,
++                                        secondary_color,
++                                        hover_bg,
++                                        active_bg,
++                                        download_enabled,
++                                        download_tip.clone(),
++                                        |_, _, cx| {
++                                            cx.stop_propagation();
++                                        },
++                                    ))
++                                    .child(song_action_button(
++                                        ("song-row-like", self.row_index),
++                                        action_slot_width,
++                                        if is_liked { HEART_FILLED } else { HEART },
++                                        action_icon_size,
++                                        if is_liked {
++                                            liked_color
++                                        } else {
++                                            secondary_color
++                                        },
++                                        hover_bg,
++                                        active_bg,
++                                        like_enabled,
++                                        like_tip.clone(),
++                                        cx.listener(move |_, _, _, cx| {
++                                            cx.stop_propagation();
++                                            if like_enabled && let Some(tid) = track_id {
++                                                toggle_like(tid, cx.entity(), cx);
++                                            }
++                                        }),
++                                    ))
++                                    .child(
++                                        song_action_button(
++                                            ("song-row-play-next", self.row_index),
++                                            action_slot_width,
++                                            PLAYLIST_ADD,
++                                            action_icon_size,
++                                            secondary_color,
++                                            hover_bg,
++                                            active_bg,
++                                            play_next_enabled,
++                                            play_next_tip.clone(),
++                                            move |_, _, cx| {
++                                                cx.stop_propagation();
++                                                if play_next_enabled
++                                                    && let Some(row) = row_for_next.as_ref()
++                                                {
++                                                    row.song_play_next(cx);
++                                                }
++                                            },
++                                        ),
++                                    )
++                                }),
++                        );
++                } else if T::is_song_album_column(*column) {
++                    row = row.child(
++                        div()
++                            .flex_grow(width.max(1.0))
++                            .flex_basis(px(0.0))
++                            .min_w(px(layout.album_min_width))
++                            .px(px(8.0))
++                            .text_size(px(layout.album_font_size))
++                            .text_color(secondary_color)
++                            .overflow_hidden()
++                            .whitespace_nowrap()
++                            .text_ellipsis()
++                            .child(display.album.clone()),
++                    );
++                } else if T::is_song_duration_column(*column) {
++                    let duration_width = T::song_duration_column_width(*width, &layout);
++                    row = row.child(
++                        div()
++                            .w(px(duration_width))
++                            .min_w(px(duration_width))
++                            .flex_shrink_0()
++                            .pl(px(layout.time_pad_left))
++                            .pr(px(layout.right_pad))
++                            .overflow_hidden()
++                            .text_size(px(layout.time_font_size))
++                            .text_color(secondary_color)
++                            .text_align(TextAlign::Right)
++                            .whitespace_nowrap()
++                            .child(display.duration.clone()),
++                    );
++                } else {
++                    row = row.child(
++                        div()
++                            .flex_grow(width.max(1.0))
++                            .flex_basis(px(0.0))
++                            .min_w(px(MIN_COLUMN_WIDTH))
++                            .px(px(8.0))
++                            .when(T::column_monospace(*column), |div| {
++                                div.font_family("Roboto Mono")
++                            })
++                            .text_sm()
++                            .text_color(secondary_color)
++                            .overflow_hidden()
++                            .whitespace_nowrap()
++                            .text_ellipsis()
++                            .when_some(column_data.as_ref(), |div, string| {
++                                div.child(string.clone())
++                            }),
++                    );
++                }
++            }
++        }
++
++        wrap_with_context_menu(
++            self.id.clone().unwrap_or("bad-context".into()),
++            row,
++            context_menu,
++            false,
++        )
++    }
+ }
+ 
+ impl<T, C> Render for TableItem<T, C>
+@@ -119,6 +770,12 @@ where
+         let _render = meliora_core::render_tally::tally_render(
+             meliora_core::render_tally::RenderedView::TableItem,
+         );
++        if self.is_song_layout
++            && let Some(layout) = T::song_row_layout(self.song_compact)
++        {
++            return self.render_song_row(layout, window, cx);
++        }
++
+         let row_data = self.row.clone();
+         let is_available = self.is_available;
+         let context_menu = self.row.as_ref().and_then(|row| {
+diff --git a/src/ui/library/listenfree_song_layout.rs b/src/ui/library/listenfree_song_layout.rs
+new file mode 100644
+index 0000000..9af6d84
+--- /dev/null
++++ b/src/ui/library/listenfree_song_layout.rs
+@@ -0,0 +1,518 @@
++//! Pure layout, responsive breakpoint, keyboard navigation, and row-key
++//! helpers for the ListenFree-style local Songs page.
++//!
++//! Kept free of `gpui` and `meliora_*` imports so it can be unit-tested
++//! directly with `rustc --edition=2024 --test -D warnings`.
++
++/// Horizontal padding around the songs header and table (`LibraryPage.qml`: `x: 28`, `width: page.width - 56`).
++pub(crate) const PAGE_HORIZONTAL_PADDING: f32 = 28.0;
++/// Extra left/right inset for the page title so title aligns at `28 + 10 = 38px`.
++pub(crate) const PAGE_TITLE_LEFT_PAD_EXTRA: f32 = 10.0;
++/// Top padding for the page title (`LibraryPage.qml`: `y: 18`).
++pub(crate) const PAGE_HEADER_TOP_PADDING: f32 = 18.0;
++/// Bottom padding between page title row and song table column headers.
++pub(crate) const PAGE_HEADER_BOTTOM_PADDING: f32 = 16.0;
++/// Title font size (`LibraryPage.qml`: `font.pixelSize: 24`).
++pub(crate) const PAGE_TITLE_FONT_SIZE: f32 = 24.0;
++/// Gap between title and inline track count (`LibraryPage.qml`: `titleLabel.width + 10`).
++pub(crate) const PAGE_COUNT_GAP: f32 = 10.0;
++/// Track count font size (`LibraryPage.qml`: `font.pixelSize: 12`).
++pub(crate) const PAGE_COUNT_FONT_SIZE: f32 = 12.0;
++
++/// Width threshold below which the song table switches to compact layout (`SongTable.qml`: `width < 620`).
++pub(crate) const COMPACT_BREAKPOINT_WIDTH: f32 = 620.0;
++/// Song table column header height (`SongTable.qml`: `height: 34`).
++pub(crate) const HEADER_HEIGHT: f32 = 34.0;
++/// Standard row height (`SongRow.qml`: `62`).
++pub(crate) const NORMAL_ROW_HEIGHT: f32 = 62.0;
++/// Compact row height (`SongRow.qml`: `60`).
++pub(crate) const COMPACT_ROW_HEIGHT: f32 = 60.0;
++/// Row pill corner radius (`SongRow.qml`: `radius: 10`).
++pub(crate) const ROW_RADIUS: f32 = 10.0;
++/// Cover thumbnail corner radius (`SongRow.qml`: `cornerRadius: 7`).
++pub(crate) const COVER_RADIUS: f32 = 7.0;
++/// Standard cover square size (`SongRow.qml`: `40`).
++pub(crate) const NORMAL_COVER_SIZE: f32 = 40.0;
++/// Compact cover square size (`SongRow.qml`: `34`).
++pub(crate) const COMPACT_COVER_SIZE: f32 = 34.0;
++/// Standard `#` / play button slot width (`SongRow.qml`: `38`).
++pub(crate) const NORMAL_NUMBER_WIDTH: f32 = 38.0;
++/// Compact `#` / play button slot width (`SongRow.qml`: `28`).
++pub(crate) const COMPACT_NUMBER_WIDTH: f32 = 28.0;
++/// Space between `#` column and cover (`SongRow.qml`: `x: numberWidth + 6`).
++pub(crate) const COVER_GAP_LEFT: f32 = 6.0;
++/// Space between cover and title column (`SongRow.qml`: `titleX: numberWidth + coverSize + 16`).
++pub(crate) const TITLE_GAP_LEFT: f32 = 10.0;
++/// Standard reserved hover action slot width (`SongRow.qml`: `102`).
++pub(crate) const NORMAL_ACTION_WIDTH: f32 = 102.0;
++/// Compact reserved hover action slot width (`SongRow.qml`: `84`).
++pub(crate) const COMPACT_ACTION_WIDTH: f32 = 84.0;
++/// Standard duration column width (`SongRow.qml`: `58`).
++pub(crate) const NORMAL_TIME_WIDTH: f32 = 58.0;
++/// Compact duration column width (`SongRow.qml`: `38`).
++pub(crate) const COMPACT_TIME_WIDTH: f32 = 38.0;
++/// Left padding inside the duration column matching header/row cell spacing.
++pub(crate) const TIME_PADDING_LEFT: f32 = 8.0;
++/// Trailing horizontal inset (`SongRow.qml`: `width - timeWidth - 8`).
++pub(crate) const RIGHT_PAD: f32 = 8.0;
++/// Default border-box width for the duration column in normal mode (`58 + 8 + 8 = 74`).
++pub(crate) const NORMAL_DURATION_COLUMN_WIDTH: f32 =
++    NORMAL_TIME_WIDTH + TIME_PADDING_LEFT + RIGHT_PAD;
++/// Minimum border-box width for the duration column in compact mode (`38 + 8 + 8 = 54`).
++pub(crate) const COMPACT_DURATION_MIN_WIDTH: f32 =
++    COMPACT_TIME_WIDTH + TIME_PADDING_LEFT + RIGHT_PAD;
++/// Minimum album column width in standard mode (`SongTable.qml`: `Math.max(115, width * 0.23)`).
++pub(crate) const ALBUM_MIN_WIDTH: f32 = 115.0;
++/// Fallback PageUp/PageDown row count before the list viewport has measured height.
++pub(crate) const DEFAULT_PAGE_STEP: usize = 10;
++
++/// Exact geometry values derived for either normal or compact song-row mode.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) struct SongMetrics {
++    pub(crate) compact: bool,
++    pub(crate) header_height: f32,
++    pub(crate) row_height: f32,
++    pub(crate) row_radius: f32,
++    pub(crate) number_width: f32,
++    pub(crate) cover_gap_left: f32,
++    pub(crate) cover_size: f32,
++    pub(crate) cover_radius: f32,
++    pub(crate) title_gap_left: f32,
++    pub(crate) action_width: f32,
++    pub(crate) time_width: f32,
++    pub(crate) time_pad_left: f32,
++    pub(crate) right_pad: f32,
++    pub(crate) album_min_width: f32,
++    pub(crate) title_font_size: f32,
++    pub(crate) subtitle_font_size: f32,
++    pub(crate) album_font_size: f32,
++    pub(crate) time_font_size: f32,
++    pub(crate) number_font_size: f32,
++}
++
++/// Logical navigation action produced by a song-table key press.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum SongNavAction {
++    MoveTo(usize),
++    ActivateSelected,
++}
++
++/// Returns `true` when the laid-out song table width falls below the `620px` compact breakpoint.
++/// Non-positive or NaN widths stay non-compact until layout measures a real width.
++pub(crate) fn is_compact_width(table_width: f32) -> bool {
++    table_width.is_finite() && table_width > 0.0 && table_width < COMPACT_BREAKPOINT_WIDTH
++}
++
++/// Computes all song-row metrics matching ListenFree's `SongTable.qml` and `SongRow.qml`.
++pub(crate) fn compute_song_metrics(compact: bool) -> SongMetrics {
++    if compact {
++        SongMetrics {
++            compact: true,
++            header_height: HEADER_HEIGHT,
++            row_height: COMPACT_ROW_HEIGHT,
++            row_radius: ROW_RADIUS,
++            number_width: COMPACT_NUMBER_WIDTH,
++            cover_gap_left: COVER_GAP_LEFT,
++            cover_size: COMPACT_COVER_SIZE,
++            cover_radius: COVER_RADIUS,
++            title_gap_left: TITLE_GAP_LEFT,
++            action_width: COMPACT_ACTION_WIDTH,
++            time_width: COMPACT_TIME_WIDTH,
++            time_pad_left: TIME_PADDING_LEFT,
++            right_pad: RIGHT_PAD,
++            album_min_width: 0.0,
++            title_font_size: 12.0,
++            subtitle_font_size: 11.0,
++            album_font_size: 12.0,
++            time_font_size: 11.0,
++            number_font_size: 12.0,
++        }
++    } else {
++        SongMetrics {
++            compact: false,
++            header_height: HEADER_HEIGHT,
++            row_height: NORMAL_ROW_HEIGHT,
++            row_radius: ROW_RADIUS,
++            number_width: NORMAL_NUMBER_WIDTH,
++            cover_gap_left: COVER_GAP_LEFT,
++            cover_size: NORMAL_COVER_SIZE,
++            cover_radius: COVER_RADIUS,
++            title_gap_left: TITLE_GAP_LEFT,
++            action_width: NORMAL_ACTION_WIDTH,
++            time_width: NORMAL_TIME_WIDTH,
++            time_pad_left: TIME_PADDING_LEFT,
++            right_pad: RIGHT_PAD,
++            album_min_width: ALBUM_MIN_WIDTH,
++            title_font_size: 14.0,
++            subtitle_font_size: 11.0,
++            album_font_size: 12.0,
++            time_font_size: 11.0,
++            number_font_size: 12.0,
++        }
++    }
++}
++
++/// Computes the rendered border-box width of the duration column so header, rows, and
++/// persisted resize widths stay aligned while preserving the minimum content floor.
++pub(crate) fn duration_column_width(
++    saved_width: f32,
++    time_width: f32,
++    time_pad_left: f32,
++    right_pad: f32,
++) -> f32 {
++    let base_time = if time_width.is_finite() && time_width > 0.0 {
++        time_width
++    } else {
++        NORMAL_TIME_WIDTH
++    };
++    let pad_left = if time_pad_left.is_finite() && time_pad_left >= 0.0 {
++        time_pad_left
++    } else {
++        TIME_PADDING_LEFT
++    };
++    let pad_right = if right_pad.is_finite() && right_pad >= 0.0 {
++        right_pad
++    } else {
++        RIGHT_PAD
++    };
++    let min_box_width = base_time + pad_left + pad_right;
++    if saved_width.is_finite() && saved_width > 0.0 {
++        saved_width.max(min_box_width)
++    } else {
++        min_box_width
++    }
++}
++
++/// Formats the second line under the song title (`SongRow.qml` line 108).
++/// Compact mode appends ` · <album>` only when an album name is present.
++pub(crate) fn format_song_subtitle(artist: &str, album: &str, compact: bool) -> String {
++    if compact && !album.trim().is_empty() {
++        format!("{artist} · {album}")
++    } else {
++        artist.to_owned()
++    }
++}
++
++/// Resolves a track's index in the current sorted snapshot by stable track ID.
++/// Never falls back to `0` so stale/deleted IDs cannot play a different track.
++pub(crate) fn find_track_index_by_id(
++    items: &[(i64, Option<i64>, String)],
++    target_id: i64,
++) -> Option<usize> {
++    items.iter().position(|(row_id, _, _)| *row_id == target_id)
++}
++
++/// Computes the number of rows moved by `PageUp` / `PageDown`.
++pub(crate) fn page_step_for_viewport(viewport_height: f32, row_height: f32) -> usize {
++    if !viewport_height.is_finite()
++        || !row_height.is_finite()
++        || viewport_height <= 0.0
++        || row_height <= 0.0
++    {
++        return DEFAULT_PAGE_STEP;
++    }
++    ((viewport_height / row_height).floor() as usize).max(1)
++}
++
++/// Maps a key press inside the song table to a navigation or activation action.
++/// Modified keystrokes (Ctrl/Alt/Shift/Platform/Fn) are left to global shortcuts.
++pub(crate) fn resolve_song_nav_action(
++    key: &str,
++    has_shortcut_modifier: bool,
++    current: Option<usize>,
++    len: usize,
++    viewport_height: f32,
++    row_height: f32,
++) -> Option<SongNavAction> {
++    if has_shortcut_modifier || len == 0 {
++        return None;
++    }
++
++    let last = len - 1;
++    let step = page_step_for_viewport(viewport_height, row_height);
++
++    match key {
++        "up" => Some(SongNavAction::MoveTo(
++            current.map_or(last, |idx| idx.min(last).saturating_sub(1)),
++        )),
++        "down" => Some(SongNavAction::MoveTo(
++            current.map_or(0, |idx| idx.min(last).saturating_add(1).min(last)),
++        )),
++        "home" => Some(SongNavAction::MoveTo(0)),
++        "end" => Some(SongNavAction::MoveTo(last)),
++        "pageup" => Some(SongNavAction::MoveTo(
++            current.map_or(0, |idx| idx.min(last).saturating_sub(step)),
++        )),
++        "pagedown" => {
++            Some(SongNavAction::MoveTo(current.map_or(0, |idx| {
++                idx.min(last).saturating_add(step).min(last)
++            })))
++        }
++        "enter" => current
++            .filter(|idx| *idx < len)
++            .map(|_| SongNavAction::ActivateSelected),
++        _ => None,
++    }
++}
++
++/// Single click only selects; double click (or higher) plays when the row is available.
++pub(crate) fn should_play_on_click(click_count: usize, is_available: bool) -> bool {
++    click_count >= 2 && is_available
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn title_start(m: &SongMetrics) -> f32 {
++        m.number_width + m.cover_gap_left + m.cover_size + m.title_gap_left
++    }
++
++    #[test]
++    fn page_header_constants_match_library_page_qml() {
++        assert_eq!(PAGE_HORIZONTAL_PADDING, 28.0);
++        assert_eq!(PAGE_HORIZONTAL_PADDING + PAGE_TITLE_LEFT_PAD_EXTRA, 38.0);
++        assert_eq!(PAGE_HEADER_TOP_PADDING, 18.0);
++        assert_eq!(PAGE_HEADER_BOTTOM_PADDING, 16.0);
++        assert_eq!(PAGE_TITLE_FONT_SIZE, 24.0);
++        assert_eq!(PAGE_COUNT_GAP, 10.0);
++        assert_eq!(PAGE_COUNT_FONT_SIZE, 12.0);
++    }
++
++    #[test]
++    fn normal_and_compact_metrics_match_listenfree_qml() {
++        let normal = compute_song_metrics(false);
++        assert_eq!(normal.header_height, 34.0);
++        assert_eq!(normal.row_height, 62.0);
++        assert_eq!(normal.row_radius, 10.0);
++        assert_eq!(normal.cover_size, 40.0);
++        assert_eq!(normal.cover_radius, 7.0);
++        assert_eq!(normal.number_width, 38.0);
++        assert_eq!(normal.action_width, 102.0);
++        assert_eq!(normal.time_width, 58.0);
++        assert_eq!(normal.time_pad_left, 8.0);
++        assert_eq!(normal.album_min_width, 115.0);
++        assert_eq!(normal.title_font_size, 14.0);
++        assert_eq!(title_start(&normal), 94.0);
++
++        let compact = compute_song_metrics(true);
++        assert_eq!(compact.header_height, 34.0);
++        assert_eq!(compact.row_height, 60.0);
++        assert_eq!(compact.row_radius, 10.0);
++        assert_eq!(compact.cover_size, 34.0);
++        assert_eq!(compact.cover_radius, 7.0);
++        assert_eq!(compact.number_width, 28.0);
++        assert_eq!(compact.action_width, 84.0);
++        assert_eq!(compact.time_width, 38.0);
++        assert_eq!(compact.time_pad_left, 8.0);
++        assert_eq!(compact.album_min_width, 0.0);
++        assert_eq!(compact.title_font_size, 12.0);
++        assert_eq!(title_start(&compact), 78.0);
++    }
++
++    #[test]
++    fn duration_column_width_tracks_persisted_width_and_enforces_floor() {
++        let normal = compute_song_metrics(false);
++        let compact = compute_song_metrics(true);
++
++        // Default border-box widths match time_width + left/right padding.
++        assert_eq!(NORMAL_DURATION_COLUMN_WIDTH, 74.0);
++        assert_eq!(COMPACT_DURATION_MIN_WIDTH, 54.0);
++        assert_eq!(
++            duration_column_width(
++                NORMAL_DURATION_COLUMN_WIDTH,
++                normal.time_width,
++                normal.time_pad_left,
++                normal.right_pad,
++            ),
++            74.0
++        );
++
++        // Reordered & widened duration persists consistently across restart and compact mode.
++        assert_eq!(
++            duration_column_width(
++                180.0,
++                normal.time_width,
++                normal.time_pad_left,
++                normal.right_pad
++            ),
++            180.0
++        );
++        assert_eq!(
++            duration_column_width(
++                180.0,
++                compact.time_width,
++                compact.time_pad_left,
++                compact.right_pad,
++            ),
++            180.0
++        );
++
++        // Shrinking below the floor (e.g. COLUMN_MIN_WIDTH=50) or invalid saved values clamp safely.
++        for low in [50.0, 0.0, -10.0, f32::NAN, f32::INFINITY] {
++            assert_eq!(
++                duration_column_width(
++                    low,
++                    normal.time_width,
++                    normal.time_pad_left,
++                    normal.right_pad,
++                ),
++                74.0
++            );
++            assert_eq!(
++                duration_column_width(
++                    low,
++                    compact.time_width,
++                    compact.time_pad_left,
++                    compact.right_pad,
++                ),
++                54.0
++            );
++        }
++
++        // Invalid layout padding/time inputs fall back cleanly to positive defaults.
++        assert_eq!(
++            duration_column_width(0.0, f32::NAN, -1.0, f32::INFINITY),
++            74.0
++        );
++    }
++
++    #[test]
++    fn compact_breakpoint_handles_edges_and_unmeasured_widths() {
++        assert!(!is_compact_width(0.0));
++        assert!(!is_compact_width(-100.0));
++        assert!(!is_compact_width(f32::NAN));
++        assert!(!is_compact_width(f32::INFINITY));
++        assert!(is_compact_width(1.0));
++        assert!(is_compact_width(619.9));
++        assert!(!is_compact_width(620.0));
++        assert!(!is_compact_width(1200.0));
++    }
++
++    #[test]
++    fn subtitle_merges_album_only_in_compact_mode_when_present() {
++        assert_eq!(
++            format_song_subtitle("测试歌手", "测试专辑名称很长", false),
++            "测试歌手"
++        );
++        assert_eq!(
++            format_song_subtitle("测试歌手", "测试专辑名称很长", true),
++            "测试歌手 · 测试专辑名称很长"
++        );
++        assert_eq!(format_song_subtitle("测试歌手", "", true), "测试歌手");
++        assert_eq!(format_song_subtitle("测试歌手", "   ", true), "测试歌手");
++    }
++
++    #[test]
++    fn find_track_index_by_id_tracks_resorts_and_rejects_stale_ids() {
++        let sorted_a = vec![
++            (10, Some(1), "/a.flac".to_owned()),
++            (20, Some(1), "/b.flac".to_owned()),
++            (30, Some(2), "/c.flac".to_owned()),
++        ];
++        let sorted_b = vec![
++            (30, Some(2), "/c.flac".to_owned()),
++            (10, Some(1), "/a.flac".to_owned()),
++        ];
++
++        assert_eq!(find_track_index_by_id(&sorted_a, 20), Some(1));
++        assert_eq!(find_track_index_by_id(&sorted_a, 30), Some(2));
++        // After re-sorting, same ID resolves to its new row index.
++        assert_eq!(find_track_index_by_id(&sorted_b, 30), Some(0));
++        assert_eq!(find_track_index_by_id(&sorted_b, 10), Some(1));
++        // Deleted track never falls back to index 0.
++        assert_eq!(find_track_index_by_id(&sorted_b, 20), None);
++        assert_eq!(find_track_index_by_id(&[], 10), None);
++    }
++
++    #[test]
++    fn keyboard_navigation_clamps_and_respects_modifiers() {
++        assert_eq!(
++            resolve_song_nav_action("down", false, None, 5, 310.0, 62.0),
++            Some(SongNavAction::MoveTo(0))
++        );
++        assert_eq!(
++            resolve_song_nav_action("up", false, None, 5, 310.0, 62.0),
++            Some(SongNavAction::MoveTo(4))
++        );
++        assert_eq!(
++            resolve_song_nav_action("up", false, Some(0), 5, 310.0, 62.0),
++            Some(SongNavAction::MoveTo(0))
++        );
++        assert_eq!(
++            resolve_song_nav_action("down", false, Some(4), 5, 310.0, 62.0),
++            Some(SongNavAction::MoveTo(4))
++        );
++        assert_eq!(
++            resolve_song_nav_action("home", false, Some(3), 5, 310.0, 62.0),
++            Some(SongNavAction::MoveTo(0))
++        );
++        assert_eq!(
++            resolve_song_nav_action("end", false, Some(1), 5, 310.0, 62.0),
++            Some(SongNavAction::MoveTo(4))
++        );
++        // 310 / 62 = 5 rows per page.
++        assert_eq!(
++            resolve_song_nav_action("pagedown", false, Some(1), 20, 310.0, 62.0),
++            Some(SongNavAction::MoveTo(6))
++        );
++        assert_eq!(
++            resolve_song_nav_action("pageup", false, Some(2), 20, 310.0, 62.0),
++            Some(SongNavAction::MoveTo(0))
++        );
++        // Enter requires a valid in-bounds selection.
++        assert_eq!(
++            resolve_song_nav_action("enter", false, None, 5, 310.0, 62.0),
++            None
++        );
++        assert_eq!(
++            resolve_song_nav_action("enter", false, Some(5), 5, 310.0, 62.0),
++            None
++        );
++        assert_eq!(
++            resolve_song_nav_action("enter", false, Some(2), 5, 310.0, 62.0),
++            Some(SongNavAction::ActivateSelected)
++        );
++        // Empty list and modified shortcuts produce no action.
++        assert_eq!(
++            resolve_song_nav_action("down", false, None, 0, 310.0, 62.0),
++            None
++        );
++        assert_eq!(
++            resolve_song_nav_action("down", true, Some(0), 5, 310.0, 62.0),
++            None
++        );
++        assert_eq!(
++            resolve_song_nav_action("space", false, Some(0), 5, 310.0, 62.0),
++            None
++        );
++        assert_eq!(
++            resolve_song_nav_action("down", false, Some(99), 5, 310.0, 62.0),
++            Some(SongNavAction::MoveTo(4))
++        );
++        assert_eq!(
++            resolve_song_nav_action("up", false, Some(99), 5, 310.0, 62.0),
++            Some(SongNavAction::MoveTo(3))
++        );
++    }
++
++    #[test]
++    fn page_step_falls_back_cleanly_on_invalid_dimensions() {
++        assert_eq!(page_step_for_viewport(0.0, 62.0), DEFAULT_PAGE_STEP);
++        assert_eq!(page_step_for_viewport(-20.0, 62.0), DEFAULT_PAGE_STEP);
++        assert_eq!(page_step_for_viewport(300.0, 0.0), DEFAULT_PAGE_STEP);
++        assert_eq!(page_step_for_viewport(f32::NAN, 62.0), DEFAULT_PAGE_STEP);
++        assert_eq!(page_step_for_viewport(20.0, 62.0), 1);
++        assert_eq!(page_step_for_viewport(600.0, 60.0), 10);
++    }
++
++    #[test]
++    fn click_play_gating_requires_double_click_and_availability() {
++        assert!(!should_play_on_click(0, true));
++        assert!(!should_play_on_click(1, true));
++        assert!(!should_play_on_click(1, false));
++        assert!(!should_play_on_click(2, false));
++        assert!(should_play_on_click(2, true));
++        assert!(should_play_on_click(3, true));
++    }
++}
+diff --git a/src/ui/library/table_view_header.rs b/src/ui/library/table_view_header.rs
+index e43e773..e12b1e7 100644
+--- a/src/ui/library/table_view_header.rs
++++ b/src/ui/library/table_view_header.rs
+@@ -9,10 +9,11 @@ use crate::ui::{
+         tooltip::build_tooltip,
+     },
+     library::view_header::view_header,
++    library_table::listenfree_song_layout,
+     theme::Theme,
+ };
+ 
+-use cntp_i18n::tr;
++use cntp_i18n::{tr, trn};
+ 
+ pub struct TableViewHeader<T, C>
+ where
+@@ -20,6 +21,7 @@ where
+     C: crate::ui::components::table::table_data::Column + 'static,
+ {
+     table: Entity<Table<T, C>>,
++    cached_count: (Option<usize>, SharedString),
+ }
+ 
+ impl<T, C> TableViewHeader<T, C>
+@@ -28,7 +30,19 @@ where
+     C: crate::ui::components::table::table_data::Column + 'static,
+ {
+     pub fn new(cx: &mut App, table: Entity<Table<T, C>>) -> Entity<Self> {
+-        cx.new(|_| Self { table })
++        cx.new(|cx| {
++            if T::song_row_layout(false).is_some() {
++                cx.observe(&table, |_, _, cx| {
++                    cx.notify();
++                })
++                .detach();
++            }
++
++            Self {
++                table,
++                cached_count: (None, SharedString::default()),
++            }
++        })
+     }
+ 
+     /// 列表/网格视图模式的一个切换按钮。两个按钮共用这个形状，只在元素 id、目标模式、
+@@ -66,6 +80,54 @@ where
+     C: crate::ui::components::table::table_data::Column + 'static,
+ {
+     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        if T::song_row_layout(false).is_some() {
++            let count = self.table.read(cx).row_count();
++            if self.cached_count.0 != count {
++                let label = count
++                    .map(|n| {
++                        trn!(
++                            "SONGS_COUNT",
++                            "{{count}} song",
++                            "{{count}} songs",
++                            count = n as i64
++                        )
++                        .into()
++                    })
++                    .unwrap_or_default();
++                self.cached_count = (count, label);
++            }
++            let count_label = self.cached_count.1.clone();
++            let theme = cx.global::<Theme>();
++
++            return div()
++                .w_full()
++                .pt(px(listenfree_song_layout::PAGE_HEADER_TOP_PADDING))
++                .pb(px(listenfree_song_layout::PAGE_HEADER_BOTTOM_PADDING))
++                .px(px(listenfree_song_layout::PAGE_TITLE_LEFT_PAD_EXTRA))
++                .flex()
++                .items_end()
++                .child(
++                    div()
++                        .text_size(px(listenfree_song_layout::PAGE_TITLE_FONT_SIZE))
++                        .line_height(px(30.0))
++                        .font_weight(FontWeight::SEMIBOLD)
++                        .text_color(theme.text)
++                        .child(Table::<T, C>::get_table_name()),
++                )
++                .when(count.is_some(), |this| {
++                    this.child(
++                        div()
++                            .ml(px(listenfree_song_layout::PAGE_COUNT_GAP))
++                            .pb(px(3.0))
++                            .text_size(px(listenfree_song_layout::PAGE_COUNT_FONT_SIZE))
++                            .text_color(theme.text_secondary)
++                            .whitespace_nowrap()
++                            .child(count_label),
++                    )
++                })
++                .into_any_element();
++        }
++
+         let theme = cx.global::<Theme>();
+ 
+         let table_ref = self.table.clone();
+@@ -109,6 +171,8 @@ where
+         };
+ 
+         // 视图模式切换挂在共享的页面头部上，让每个顶层视图的头部在观感上完全一致。
+-        view_header(Table::<T, C>::get_table_name()).when_some(right, |h, right| h.right(right))
++        view_header(Table::<T, C>::get_table_name())
++            .when_some(right, |h, right| h.right(right))
++            .into_any_element()
+     }
+ }
+diff --git a/src/ui/library/track_view.rs b/src/ui/library/track_view.rs
+index 800c3db..29fa3ba 100644
+--- a/src/ui/library/track_view.rs
++++ b/src/ui/library/track_view.rs
+@@ -2,7 +2,7 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc};
+ 
+ use gpui::{prelude::FluentBuilder, *};
+ 
+-use crate::ui::library_table::TrackColumn;
++use crate::ui::library_table::{TrackColumn, listenfree_song_layout};
+ use crate::ui::{
+     components::table::{Table, table_data::capped_table_width},
+     library::{
+@@ -48,11 +48,11 @@ impl TrackView {
+                 return;
+             }
+ 
+-            // 被点击行的下标直接从这次 items 扫描里得出——不再对建好的队列走第二遍。
+-            let index = items
+-                .iter()
+-                .position(|(row_id, _, _)| *row_id == id.0)
+-                .unwrap_or(0);
++            // 按稳定曲目 ID 在当前排序快照中定位；若曲目已被删除或刷新掉则直接返回，
++            // 绝不回退到下标 0 误播另一首。
++            let Some(index) = listenfree_song_layout::find_track_index_by_id(&items, id.0) else {
++                return;
++            };
+ 
+             let queue_items = queue_items_from_rows(&items);
+ 
+@@ -112,11 +112,13 @@ impl Render for TrackView {
+             .when(!full_width, capped_table_width)
+             .child(
+                 div()
++                    .px(px(listenfree_song_layout::PAGE_HORIZONTAL_PADDING))
+                     .pb(px(0.0))
+                     .flex()
+                     .flex_col()
+                     .w_full()
+                     .h_full()
++                    .min_h(px(0.0))
+                     .child(header)
+                     .child(table),
+             )
+diff --git a/src/ui/library_table.rs b/src/ui/library_table.rs
+index 9f6658e..d4534a4 100644
+--- a/src/ui/library_table.rs
++++ b/src/ui/library_table.rs
+@@ -15,7 +15,8 @@ use crate::ui::{
+         drag_drop::{AlbumDragData, TrackDragData},
+         managed_image::ManagedImageKey,
+         table::table_data::{
+-            Column, ContextMenuBuilder, GridContext, TableData, TableDragData, TableSort,
++            Column, ContextMenuBuilder, GridContext, SongActionLabels, SongNavAction,
++            SongRowDisplay, SongRowLayoutMetrics, TableData, TableDragData, TableSort,
+         },
+     },
+     library::context_menus::{
+@@ -23,9 +24,12 @@ use crate::ui::{
+         play_album_next, play_track_next, track_menu_for_table_shared,
+     },
+     library_access::LibraryAccess,
+-    models::{Models, cached_album},
++    models::{CurrentTrack, Models, cached_album},
+     util::format_duration,
+ };
++
++#[path = "library/listenfree_song_layout.rs"]
++pub(crate) mod listenfree_song_layout;
+ use meliora_core::sync::{RecoveredMutex, RecoveredRwLock};
+ use meliora_library::db::{self, AlbumSortMethod, ArtistSortMethod, TrackSortMethod};
+ use meliora_library::types::{
+@@ -821,7 +825,10 @@ impl TableData<TrackColumn> for Track {
+             (TrackColumn::Title, 350.0),
+             (TrackColumn::Album, 250.0),
+             (TrackColumn::Artist, 225.0),
+-            (TrackColumn::Length, 100.0),
++            (
++                TrackColumn::Length,
++                listenfree_song_layout::NORMAL_DURATION_COLUMN_WIDTH,
++            ),
+         ])
+     }
+ 
+@@ -904,6 +911,185 @@ impl TableData<TrackColumn> for Track {
+     ) {
+         play_track_next(cx, self);
+     }
++
++    fn default_visible_columns() -> Option<&'static [TrackColumn]> {
++        Some(&[TrackColumn::Title, TrackColumn::Album, TrackColumn::Length])
++    }
++
++    fn song_row_layout(compact: bool) -> Option<SongRowLayoutMetrics> {
++        let m = listenfree_song_layout::compute_song_metrics(compact);
++        Some(SongRowLayoutMetrics {
++            compact: m.compact,
++            header_height: m.header_height,
++            row_height: m.row_height,
++            row_radius: m.row_radius,
++            number_width: m.number_width,
++            cover_gap_left: m.cover_gap_left,
++            cover_size: m.cover_size,
++            cover_radius: m.cover_radius,
++            title_gap_left: m.title_gap_left,
++            action_width: m.action_width,
++            time_width: m.time_width,
++            time_pad_left: m.time_pad_left,
++            right_pad: m.right_pad,
++            album_min_width: m.album_min_width,
++            title_font_size: m.title_font_size,
++            subtitle_font_size: m.subtitle_font_size,
++            album_font_size: m.album_font_size,
++            time_font_size: m.time_font_size,
++            number_font_size: m.number_font_size,
++        })
++    }
++
++    fn is_song_layout_compact(table_width: f32) -> bool {
++        listenfree_song_layout::is_compact_width(table_width)
++    }
++
++    fn song_action_labels() -> Option<SongActionLabels> {
++        Some(SongActionLabels {
++            play_now: tr!("PLAY_NOW", "Play now").into(),
++            download_local_disabled: tr!(
++                "LOCAL_DOWNLOAD_UNAVAILABLE",
++                "Local tracks do not need downloading"
++            )
++            .into(),
++            like: tr!("LIKE").into(),
++            unlike: tr!("UNLIKE").into(),
++            play_next: tr!("PLAY_NEXT").into(),
++        })
++    }
++
++    fn song_empty_label() -> Option<SharedString> {
++        Some(tr!("EMPTY_TRACKS_TITLE", "No songs in library").into())
++    }
++
++    fn column_header_label(column: TrackColumn, _compact: bool) -> Option<SharedString> {
++        match column {
++            TrackColumn::Title => Some(tr!("SONG_COL_TITLE_ARTIST", "Song / Artist").into()),
++            _ => None,
++        }
++    }
++
++    fn is_song_primary_column(column: TrackColumn) -> bool {
++        matches!(column, TrackColumn::Title)
++    }
++
++    fn is_song_album_column(column: TrackColumn) -> bool {
++        matches!(column, TrackColumn::Album)
++    }
++
++    fn is_song_duration_column(column: TrackColumn) -> bool {
++        matches!(column, TrackColumn::Length)
++    }
++
++    fn song_duration_column_width(saved_width: f32, layout: &SongRowLayoutMetrics) -> f32 {
++        listenfree_song_layout::duration_column_width(
++            saved_width,
++            layout.time_width,
++            layout.time_pad_left,
++            layout.right_pad,
++        )
++    }
++
++    fn selection_key(id: &Self::Identifier) -> Option<i64> {
++        Some(id.0)
++    }
++
++    fn resolve_song_nav_action(
++        key: &str,
++        has_shortcut_modifier: bool,
++        current: Option<usize>,
++        len: usize,
++        viewport_height: f32,
++        row_height: f32,
++    ) -> Option<SongNavAction> {
++        listenfree_song_layout::resolve_song_nav_action(
++            key,
++            has_shortcut_modifier,
++            current,
++            len,
++            viewport_height,
++            row_height,
++        )
++        .map(|action| match action {
++            listenfree_song_layout::SongNavAction::MoveTo(idx) => SongNavAction::MoveTo(idx),
++            listenfree_song_layout::SongNavAction::ActivateSelected => {
++                SongNavAction::ActivateSelected
++            }
++        })
++    }
++
++    fn should_play_song_on_click(click_count: usize, is_available: bool) -> bool {
++        listenfree_song_layout::should_play_on_click(click_count, is_available)
++    }
++
++    fn song_row_display(&self, cx: &mut App) -> Option<SongRowDisplay> {
++        let cached_album_entry = self.album_id.and_then(|id| cached_album(cx, id));
++        let title: SharedString = if self.title.0.trim().is_empty() {
++            tr!("UNKNOWN_TRACK").into()
++        } else {
++            self.title.0.clone()
++        };
++        let artist: SharedString = self
++            .artist_names
++            .as_ref()
++            .filter(|v| !v.0.trim().is_empty())
++            .map(|v| v.0.clone())
++            .or_else(|| {
++                cached_album_entry.as_ref().and_then(|album| {
++                    album
++                        .artist_display_override
++                        .as_ref()
++                        .filter(|v| !v.0.trim().is_empty())
++                        .map(|v| v.0.clone())
++                })
++            })
++            .unwrap_or_else(|| tr!("UNKNOWN_ARTIST").into());
++        let album_raw = cached_album_entry
++            .as_ref()
++            .map(|album| album.title.0.clone());
++        let album_compact_source = album_raw
++            .as_deref()
++            .filter(|s| !s.trim().is_empty())
++            .unwrap_or("");
++        let subtitle_normal = listenfree_song_layout::format_song_subtitle(
++            artist.as_ref(),
++            album_compact_source,
++            false,
++        )
++        .into();
++        let subtitle_compact = listenfree_song_layout::format_song_subtitle(
++            artist.as_ref(),
++            album_compact_source,
++            true,
++        )
++        .into();
++        let album: SharedString = album_raw
++            .filter(|s| !s.trim().is_empty())
++            .unwrap_or_else(|| tr!("UNKNOWN_ALBUM", "Unknown Album").into());
++        let duration: SharedString = format_duration(self.duration, false).into();
++        let is_local = !is_online_path(&self.location);
++
++        Some(SongRowDisplay {
++            title,
++            subtitle_normal,
++            subtitle_compact,
++            album,
++            duration,
++            is_local,
++            can_download: false,
++            track_id: Some(self.id),
++            selection_key: Some(self.id),
++        })
++    }
++
++    fn song_matches_current_track(&self, current: &CurrentTrack) -> bool {
++        *current == self.location
++    }
++
++    fn song_play_next(&self, cx: &mut App) {
++        play_track_next(cx, self);
++    }
+ }
+ 
+ #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
