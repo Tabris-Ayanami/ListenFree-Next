@@ -192,3 +192,17 @@ LF_X_TCP=1 bash scripts/smoke-portable-preview-linux.sh LINKED_LINUX_APP SYNTHET
 - 未验证 Windows 实机、WASAPI、DPI、性能或分发。实际 Windows GNU x64 交叉链接通过，PE 232,861,625 字节，SHA-256 `15bf40aa57a7147c43167c95b599de2d9c81a296c938f7154eff5a7011048b86`，MinGW GCC14 POSIX，Rust 1.100.1，FDK 源恢复原 SHA。无降画质、禁用格式或修改旧用户数据。
 
 构建工具最终复测（带 0005）成功生成 PE（232,861,625 字节，SHA-256 `9a791dfb787693737556c2365e0fc8695e3c6bd9cd72d8963e317ef5a9bcf5af`）及同目录精确 `ListenFreeNext.portable` marker（SHA-256 `e7dc399639ac0ff7a3720762b4e84ac8b78c7fd8d1fca65a8bb5b23545e7de60`，跟真实 Linux 便携测试的标记逐字节一致）；FDK 头原样恢复。构建脚本没有预创建数据目录，普通安装无 marker 路径仍保持。未执行 Windows 二进制、未分发、未发布。
+
+## 2026-12-22：PR #13 经典播放详情集成通过
+
+精确 head `84ba94bd778da57b1d1777e1afdcb42a8b01e0cb`；0003 blob `c5d3c117d621322e0d27bf4b7306ba1f85cd5d86`、SHA-256 `1178f21be326673537c24c1a2108bafc89404657d10c40a7db2098bf11bebeff`；最新 0001/0002/0004/0005 加 0003 完整实际构建，与默认脚本新顺序重放的 11 个修改文件全部 SHA 匹配，未改 Cargo.lock。三条详情文件指纹：
+- `src/ui/immersive.rs`：`b47bc1d73d257ed0fdacb50effad1d1666d14d835c673229558a5ffd242d7464`
+- `src/ui/lyrics.rs`：`da56590d23ee00b5b712238c3812f0e167027af12f1810ac92d4f24ec49a6037`
+- `src/ui/immersive/listenfree_layout.rs`：`068ea0e4038641a6088990c5bf1d63fe96591c82af2b294603685f9d1fbbdcb1`
+
+Debian 13 / Rust 1.100.1 原样完整 Linux 应用链接（无本地修正）ELF SHA-256 `6d8b23163040e502375f3bc2f0a75412cd1dbf6a367944f190eeea1847785e74`，未报告新增重复翻译定义；独立宿主模块测试 9/9 包括前后跳转/逐字 3950→4000ms，间奏内不重绘。实际 GPUI Xvfb/llvmpipe、1100×710 与 800×620、独立 Pulse 定时虚拟端，三首 FLAC：
+- 暂停实际 00:01，按住到预览 00:18，仍 00:01；松手实际 00:18。快速音量 100→按住33→松手33。旧曲拖动中 Ctrl+Left 切换第二首，按住新曲实际 00:00→松手 00:01 自然推进，无旧定位回放。
+- 实际两张圆角封面、无封面占位、真实元数据弹层、KRC/LRC 与无歌词切换及快速返回、收藏状态与浮岛/曲库同步（Liked Songs 1 track）、队列入口、窄窗以及 Escape。KRC 末字正常进入 4 秒边界后截图像素区域与 5 秒间奏相同（570→856→856 个 RGB 各通道 >225 像素，仅对该裁剪图的数值，不是性能或字体质量指标）。
+- Windows GNU x64 原样完整链接（37.67s 为已缓存的增量构建时间，非启动性能），PE 234,112,995 字节，SHA-256 `f51003f10f0a99a18b56615519c8d650cdfb225e90d32eeaa1fa5075d1eda6eb`，便携 marker 已生成，FDK 头恢复原 SHA，锁文件不变。
+
+无失败 CI 状态、白名单与目标无冲突，Draft 的构建阻塞解除，经 Dot 审核合入 `933b67d57737485bcf9df3e73b91af64a6eaf461`，Issue #12 关闭。**未测 Windows 实机、最终视觉、GPU/CPU/内存/功耗，未分发。** 上游背景渲染仍可能在无图曲目残留上一首的背景（实际发现，前景封面/歌词正常）；作为背景/材质专项交给 Dot 修复，不把临时背景当最终视觉或豁免已定功能。完整记录：[PR 审查与结果](https://github.com/Tabris-Ayanami/ListenFree-Next/pull/13#issuecomment-7936664296)。
