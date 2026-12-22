@@ -238,3 +238,5 @@ Debian 13 / Rust 1.100.1 原样完整 Linux 应用链接（无本地修正）ELF
 - 实际将 Length 从末列拖到 Album 前，拖宽 74→171.00146；表头与行位置同步；退出后 app_data.json 保存 `column_order=[title,length,album]`、Length=171.00146 和标题降序，重启后紧凑与常规布局保持。缩至最小宽度的既知钳制保留；没有用拖动改变旧播放状态或误播。
 - 实际 515 歌曲页滚动探针（同一 Linux dev、软件渲染且同时在进行 Windows 编译，不作延迟/功耗对比）：60s 时窗帧探针为 0，静止至约96s 后发送60次滚轮；120s 汇总 37 次窗口 draw，table-item render 289 次，约 7.8 次/窗口 draw。这是实际绘制归属计数，证明没有每次 draw 重建515首的列表；不是 Windows 165Hz、GPU/CPU 性能或帧时结论。
 - 简中 locale 实际运行显示新增 count 和组合表头仍为英文 fallback，后续 Dot 补齐。Core/在线服务、最终材质及 Windows 实机尚未验证。
+
+可复跑实际歌曲页回归（用于 0006 已应用的构建）：将 `smoke-local-songs-fixtures.py --count 512` 的 library 与 `smoke-now-playing.py` 的 3 首合成 FLAC + 歌词复制到一个新的测试目录；执行 `bash scripts/smoke-local-songs-linux.sh LINKED_LINUX_PREVIEW COMBINED_SYNTHETIC_LIBRARY NEW_RESULTS_DIR`（云端根免安装时设置本地 ALSA_PLUGIN_DIR、VK_ICD_FILENAMES、LF_X_TCP=1、不同的显示号及 Pulse 端口）。脚本基于上述精确候选实际完整复跑退出 0：首启 0 曲、导入515、哨兵不变、坏 marker 拒绝、四次实际打开顺序 C/C/A/B、下一首插入 A、列宽 171.00146/顺序 title,length,album/标题降序落盘并重启。输出真实截图和日志；坐标绑定当前 1000×660 布局，未来有意改版需同步调整；视觉截图仍需人工核对。不用于 Windows 实机、性能或最终材质结论。
