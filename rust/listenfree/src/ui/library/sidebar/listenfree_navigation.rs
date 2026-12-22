@@ -22,8 +22,23 @@ pub(crate) const SIDEBAR_ITEM_RADIUS: f32 = 12.0;
 pub(crate) const SIDEBAR_ITEM_GAP: f32 = 6.0;
 /// Primary navigation icon size (`AppShell.qml`: `IconGlyph { width: 20; height: 20 }`).
 pub(crate) const SIDEBAR_ICON_SIZE: f32 = 20.0;
+/// Expanded SidebarButton icon and label positions in the QML row.
+pub(crate) const SIDEBAR_ICON_LEFT: f32 = 14.0 - 4.0;
+pub(crate) const SIDEBAR_LABEL_LEFT: f32 = 47.0 - 4.0;
+pub(crate) const SIDEBAR_LABEL_RIGHT: f32 = 8.0;
+pub(crate) const SIDEBAR_LABEL_GAP: f32 =
+    SIDEBAR_LABEL_LEFT - SIDEBAR_ICON_LEFT - SIDEBAR_ICON_SIZE;
+pub(crate) const SIDEBAR_BRAND_ICON_SIZE: f32 = 22.0;
+pub(crate) const SIDEBAR_BRAND_LABEL_GAP: f32 =
+    SIDEBAR_LABEL_LEFT - SIDEBAR_ICON_LEFT - SIDEBAR_BRAND_ICON_SIZE;
 /// Section label row height (`AppShell.qml`: `SectionLabel { height: 18 }`).
 pub(crate) const SIDEBAR_SECTION_HEIGHT: f32 = 18.0;
+/// QML column starts at (58−32)/2, then brand 32 + gap 6 + spacer 12 + gap 6.
+/// Windows/Linux GPUI header already occupies 58px, so the body starts 11px later.
+pub(crate) const SIDEBAR_BODY_TOP_INSET: f32 =
+    (TOOLBAR_HEIGHT - TOOLBAR_CONTROL_HEIGHT) / 2.0
+    + TOOLBAR_CONTROL_HEIGHT + 2.0 * SIDEBAR_ITEM_GAP + 12.0 - TOOLBAR_HEIGHT;
+pub(crate) const SIDEBAR_LIST_SPACER_HEIGHT: f32 = 8.0;
 /// Horizontal pill divider dimensions shown when the sidebar is collapsed.
 pub(crate) const SIDEBAR_COLLAPSED_PILL_WIDTH: f32 = 30.0;
 pub(crate) const SIDEBAR_COLLAPSED_PILL_HEIGHT: f32 = 2.0;
@@ -383,6 +398,31 @@ mod tests {
         assert_eq!(SIDEBAR_SECTION_HEIGHT, 18.0);
         assert_eq!(SIDEBAR_COLLAPSED_PILL_HEIGHT, 2.0);
         assert!(SIDEBAR_DISABLED_OPACITY > 0.4 && SIDEBAR_DISABLED_OPACITY < 0.6);
+    }
+
+    #[test]
+    fn qml_nav_icon_and_label_coordinates_at_stable_endpoints() {
+        for window_width in [800.0, 1000.0, 1200.0, 2560.0] {
+            let sidebar = compute_sidebar_target_width(false, SIDEBAR_EXPANDED_WIDTH);
+            let row = compute_sidebar_visuals(sidebar, false);
+            assert_eq!(row.item_width, 192.0);
+            let first_top = TOOLBAR_HEIGHT + SIDEBAR_BODY_TOP_INSET;
+            assert_eq!(first_top, 69.0);
+            let section_top = first_top + 7.0 * SIDEBAR_ITEM_HEIGHT
+                + 8.0 * SIDEBAR_ITEM_GAP + SIDEBAR_LIST_SPACER_HEIGHT;
+            assert_eq!(section_top, 419.0);
+            assert_eq!(SIDEBAR_CONTENT_MARGIN + SIDEBAR_ICON_LEFT, 22.0);
+            let label_x = SIDEBAR_ICON_LEFT + SIDEBAR_ICON_SIZE + SIDEBAR_LABEL_GAP;
+            assert_eq!(label_x, 43.0);
+            assert_eq!(row.item_width - label_x - SIDEBAR_LABEL_RIGHT, 141.0);
+            assert_eq!(SIDEBAR_ICON_LEFT + SIDEBAR_BRAND_ICON_SIZE + SIDEBAR_BRAND_LABEL_GAP, 43.0);
+            let collapsed = compute_sidebar_visuals(SIDEBAR_COLLAPSED_WIDTH, true);
+            let row_x = ((SIDEBAR_COLLAPSED_WIDTH - 24.0 - collapsed.item_width) / 2.0).round();
+            let icon_x = (collapsed.item_width - SIDEBAR_ICON_SIZE) / 2.0;
+            assert_eq!(icon_x, 11.0);
+            assert_eq!(SIDEBAR_CONTENT_MARGIN + row_x + icon_x, 28.0);
+            assert!(window_width - sidebar >= 584.0);
+        }
     }
 
     #[test]

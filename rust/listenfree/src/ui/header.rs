@@ -10,7 +10,8 @@ use super::{
         sidebar::{
             collapse_sidebar_label, expand_sidebar_label,
             listenfree_navigation::{
-                HEADER_PADDING_X, HEADER_RIGHT_GAP, SIDEBAR_CONTENT_MARGIN, SIDEBAR_ICON_SIZE,
+                HEADER_PADDING_X, HEADER_RIGHT_GAP, SIDEBAR_CONTENT_MARGIN,
+                SIDEBAR_ICON_LEFT, SIDEBAR_LABEL_RIGHT, SIDEBAR_BRAND_ICON_SIZE, SIDEBAR_BRAND_LABEL_GAP,
                 TOOLBAR_CONTROL_HEIGHT, TOOLBAR_HEIGHT, compute_header_search_metrics,
                 compute_sidebar_visuals,
             },
@@ -20,7 +21,7 @@ use super::{
     theme::{LIGHT_THEME_ID, Theme},
 };
 #[cfg(not(target_os = "macos"))]
-use crate::ui::components::icons::{CROSS, MAXIMIZE, MINIMIZE, MINUS, SIDEBAR, SIDEBAR_INACTIVE};
+use crate::ui::components::icons::{CROSS, MAXIMIZE, MINIMIZE, MINUS, LISTENFREE_SIDEBAR};
 use crate::ui::design::{ICON_MD, ICON_SM};
 use crate::ui::{
     components::{
@@ -407,7 +408,7 @@ impl Render for Header {
                                 this.w(px(42.0)).justify_center()
                             })
                             .when(!visuals.show_collapsed_pill, |this| {
-                                this.w_full().px(px(11.0)).gap(px(10.0))
+                                this.w_full().pl(px(SIDEBAR_ICON_LEFT)).pr(px(SIDEBAR_LABEL_RIGHT)).gap(px(SIDEBAR_BRAND_LABEL_GAP))
                             })
                             .hover(|el| el.bg(theme.nav_button_hover))
                             .active(|el| el.bg(theme.nav_button_active))
@@ -420,8 +421,8 @@ impl Render for Header {
                                 });
                             })
                             .child(
-                                icon(if collapsed { SIDEBAR } else { SIDEBAR_INACTIVE })
-                                    .size(px(SIDEBAR_ICON_SIZE))
+                                icon(LISTENFREE_SIDEBAR)
+                                    .size(px(SIDEBAR_BRAND_ICON_SIZE))
                                     .flex_shrink_0()
                                     .text_color(theme.text),
                             )
