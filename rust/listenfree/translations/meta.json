@@ -421,61 +421,61 @@
   },
   "COLUMN_ALBUM": {
     "context": "library_table.rs",
-    "definedIn": "src/ui/library_table.rs:660",
+    "definedIn": "src/ui/library_table.rs:718",
     "plural": false,
     "description": null
   },
   "COLUMN_ALBUMS": {
     "context": "library_table.rs",
-    "definedIn": "src/ui/library_table.rs:1106",
+    "definedIn": "src/ui/library_table.rs:1164",
     "plural": false,
     "description": null
   },
   "COLUMN_ARTIST": {
     "context": "library_table.rs",
-    "definedIn": "src/ui/library_table.rs:409",
+    "definedIn": "src/ui/library_table.rs:415",
     "plural": false,
     "description": null
   },
   "COLUMN_CATALOG_NUMBER": {
     "context": "library_table.rs",
-    "definedIn": "src/ui/library_table.rs:412",
+    "definedIn": "src/ui/library_table.rs:418",
     "plural": false,
     "description": null
   },
   "COLUMN_DATE": {
     "context": "library_table.rs",
-    "definedIn": "src/ui/library_table.rs:410",
+    "definedIn": "src/ui/library_table.rs:416",
     "plural": false,
     "description": null
   },
   "COLUMN_LABEL": {
     "context": "library_table.rs",
-    "definedIn": "src/ui/library_table.rs:411",
+    "definedIn": "src/ui/library_table.rs:417",
     "plural": false,
     "description": null
   },
   "COLUMN_LENGTH": {
     "context": "library_table.rs",
-    "definedIn": "src/ui/library_table.rs:662",
+    "definedIn": "src/ui/library_table.rs:720",
     "plural": false,
     "description": null
   },
   "COLUMN_NAME": {
     "context": "library_table.rs",
-    "definedIn": "src/ui/library_table.rs:1105",
+    "definedIn": "src/ui/library_table.rs:1163",
     "plural": false,
     "description": null
   },
   "COLUMN_TITLE": {
     "context": "library_table.rs",
-    "definedIn": "src/ui/library_table.rs:408",
+    "definedIn": "src/ui/library_table.rs:414",
     "plural": false,
     "description": null
   },
   "COLUMN_TRACKS": {
     "context": "library_table.rs",
-    "definedIn": "src/ui/library_table.rs:1107",
+    "definedIn": "src/ui/library_table.rs:1165",
     "plural": false,
     "description": null
   },
@@ -523,7 +523,7 @@
   },
   "EMPTY_TRACKS_TITLE": {
     "context": "library_table.rs",
-    "definedIn": "src/ui/library_table.rs:963",
+    "definedIn": "src/ui/library_table.rs:1021",
     "plural": false,
     "description": null
   },
@@ -721,7 +721,7 @@
   },
   "GRID_VIEW": {
     "context": "table_view_header.rs",
-    "definedIn": "src/ui/library/table_view_header.rs:166",
+    "definedIn": "src/ui/library/table_view_header.rs:167",
     "plural": false,
     "description": null
   },
@@ -1357,13 +1357,13 @@
   },
   "LIST_VIEW": {
     "context": "table_view_header.rs",
-    "definedIn": "src/ui/library/table_view_header.rs:156",
+    "definedIn": "src/ui/library/table_view_header.rs:157",
     "plural": false,
     "description": null
   },
   "LOCAL_DOWNLOAD_UNAVAILABLE": {
     "context": "library_table.rs",
-    "definedIn": "src/ui/library_table.rs:952",
+    "definedIn": "src/ui/library_table.rs:1010",
     "plural": false,
     "description": null
   },
@@ -1681,7 +1681,7 @@
   },
   "PLAY_NOW": {
     "context": "library_table.rs",
-    "definedIn": "src/ui/library_table.rs:950",
+    "definedIn": "src/ui/library_table.rs:1008",
     "plural": false,
     "description": null
   },
@@ -2143,7 +2143,7 @@
   },
   "SONG_COL_TITLE_ARTIST": {
     "context": "library_table.rs",
-    "definedIn": "src/ui/library_table.rs:968",
+    "definedIn": "src/ui/library_table.rs:1026",
     "plural": false,
     "description": null
   },
@@ -2353,19 +2353,19 @@
   },
   "TABLE_ALBUMS": {
     "context": "library_table.rs",
-    "definedIn": "src/ui/library_table.rs:457",
+    "definedIn": "src/ui/library_table.rs:463",
     "plural": false,
     "description": null
   },
   "TABLE_ARTISTS": {
     "context": "library_table.rs",
-    "definedIn": "src/ui/library_table.rs:1146",
+    "definedIn": "src/ui/library_table.rs:1204",
     "plural": false,
     "description": null
   },
   "TABLE_TRACKS": {
     "context": "library_table.rs",
-    "definedIn": "src/ui/library_table.rs:707",
+    "definedIn": "src/ui/library_table.rs:765",
     "plural": false,
     "description": null
   },
@@ -2431,7 +2431,7 @@
   },
   "TRACK_NUMBER": {
     "context": "library_table.rs",
-    "definedIn": "src/ui/library_table.rs:658",
+    "definedIn": "src/ui/library_table.rs:716",
     "plural": false,
     "description": null
   },
@@ -2491,7 +2491,7 @@
   },
   "UNKNOWN_ALBUM": {
     "context": "library_table.rs",
-    "definedIn": "src/ui/library_table.rs:1069",
+    "definedIn": "src/ui/library_table.rs:1127",
     "plural": false,
     "description": null
   },
