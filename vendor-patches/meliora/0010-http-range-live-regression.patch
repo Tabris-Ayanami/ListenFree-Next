@@ -1,3 +1,67 @@
+--- a/crates/meliora-core/src/media.rs
++++ b/crates/meliora-core/src/media.rs
+@@ -97,18 +97,26 @@
+     } else {
+         return Cow::Borrowed(path);
+     };
+-    let rest = &path[prefix_len..];
+-    let host_end = rest.find('/').unwrap_or(rest.len());
+-    let host = &rest[..host_end];
+-    let last_segment = rest[host_end..].rsplit('/').next().unwrap_or_default();
+-    let stem = last_segment.split(['?', '#']).next().unwrap_or_default();
++    let scheme = &path[..prefix_len];
++    // Parsing the authority is necessary: without a slash, a query or fragment
++    // may immediately follow the host, and userinfo may contain credentials.
++    // Never include the parser error or raw authority on malformed input.
++    let Ok(url) = url::Url::parse(path) else {
++        return Cow::Owned(format!("{scheme}…"));
++    };
++    let Some(host) = url.host_str() else {
++        return Cow::Owned(format!("{scheme}…"));
++    };
++    let authority = url
++        .port()
++        .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}"));
++    let stem = url.path().rsplit('/').next().unwrap_or_default();
+     let ext = stem.rsplit('.').find(|_| stem.contains('.')).filter(|ext| {
+         !ext.is_empty() && ext.len() <= 5 && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+     });
+-    let scheme = &path[..prefix_len];
+     match ext {
+-        Some(ext) => Cow::Owned(format!("{scheme}{host}/….{ext}")),
+-        None => Cow::Owned(format!("{scheme}{host}/…")),
++        Some(ext) => Cow::Owned(format!("{scheme}{authority}/….{ext}")),
++        None => Cow::Owned(format!("{scheme}{authority}/…")),
+     }
+ }
+ 
+@@ -153,6 +161,26 @@
+         );
+     }
+ 
++    #[test]
++    fn redacts_userinfo_query_fragment_and_malformed_authority() {
++        assert_eq!(
++            redact_media_path("https://user:private@example.com:8443/song.flac?token=secret"),
++            "https://example.com:8443/….flac"
++        );
++        assert_eq!(
++            redact_media_path("https://example.com?token=secret"),
++            "https://example.com/…"
++        );
++        assert_eq!(
++            redact_media_path("http://127.0.0.1:47210#secret"),
++            "http://127.0.0.1:47210/…"
++        );
++        assert_eq!(
++            redact_media_path("http://bad host?token=secret"),
++            "http://…"
++        );
++    }
++
+     #[test]
+     fn error_text_embeds_redacted_url_not_full_stream_url() {
+         // http_source.rs 错误构造口径：整串 URL 经 redact_media_path 后才嵌
 --- a/crates/meliora-core/src/media/http_source.rs
 +++ b/crates/meliora-core/src/media/http_source.rs
 @@ -899,4 +899,232 @@
@@ -233,6 +297,38 @@
 +        );
 +    }
  }
+--- a/crates/meliora-core/src/media/metadata.rs
++++ b/crates/meliora-core/src/media/metadata.rs
+@@ -569,17 +569,17 @@
+         // 回归用例：质量标记检查曾用字节切片，在结尾为多字节字符的 stem
+         // （"...耳机"）上 panic，并打死播放线程
+         let mut metadata = Metadata::default();
+-        metadata.fill_from_filename(Path::new("D:\\music\\木蜘蛛 - 我试着把孤独藏进耳机.mp3"));
++        metadata.fill_from_filename(&Path::new("music").join("木蜘蛛 - 我试着把孤独藏进耳机.mp3"));
+         assert_eq!(metadata.name.as_deref(), Some("我试着把孤独藏进耳机"));
+         assert_eq!(metadata.artist.as_deref(), Some("木蜘蛛"));
+ 
+         let mut metadata = Metadata::default();
+-        metadata.fill_from_filename(Path::new("D:\\music\\云狗蛋 - 天若有情_MQ.mp3"));
++        metadata.fill_from_filename(&Path::new("music").join("云狗蛋 - 天若有情_MQ.mp3"));
+         assert_eq!(metadata.name.as_deref(), Some("天若有情"));
+         assert_eq!(metadata.artist.as_deref(), Some("云狗蛋"));
+ 
+         let mut metadata = Metadata::default();
+-        metadata.fill_from_filename(Path::new("D:\\music\\遗失的心跳-白允y.mp3"));
++        metadata.fill_from_filename(&Path::new("music").join("遗失的心跳-白允y.mp3"));
+         assert_eq!(metadata.name.as_deref(), Some("遗失的心跳-白允y"));
+ 
+         // 真实标签绝不会被覆盖
+@@ -587,7 +587,7 @@
+             name: Some("Real Title".to_string()),
+             ..Metadata::default()
+         };
+-        metadata.fill_from_filename(Path::new("D:\\music\\云狗蛋 - 天若有情_MQ.mp3"));
++        metadata.fill_from_filename(&Path::new("music").join("云狗蛋 - 天若有情_MQ.mp3"));
+         assert_eq!(metadata.name.as_deref(), Some("Real Title"));
+     }
+ 
 --- a/crates/meliora-core/src/online_sources/mod.rs
 +++ b/crates/meliora-core/src/online_sources/mod.rs
 @@ -28,6 +28,10 @@
@@ -257,6 +353,76 @@
                  #[cfg(feature = "kugou")]
                  kugou_quality,
                  display: display.clone(),
+--- a/crates/meliora-ui-core/src/queue_metadata.rs
++++ b/crates/meliora-ui-core/src/queue_metadata.rs
+@@ -102,6 +102,23 @@
+             return;
+         }
+ 
++        // A direct HTTP entry without provider metadata must not trigger a
++        // file-system probe or a second network stream for every visible row.
++        // The actual playback metadata arrives on the playback model; provider
++        // metadata continues to use the persisted branch above.
++        if meliora_core::media::is_http_path(&path) {
++            let seconds = duration.load(Ordering::Relaxed);
++            *m = Some(QueueItemUIData {
++                album_id: None,
++                name: None,
++                artist_name: None,
++                source: DataSource::Metadata,
++                duration: (seconds != UNKNOWN_DURATION).then_some(seconds),
++                cover_url: None,
++            });
++            return;
++        }
++
+         *m = Some(QueueItemUIData {
+             album_id: None,
+             name: None,
+@@ -160,8 +177,13 @@
+     STORE_ENTRIES.store(store.0.len() as u64, Ordering::Relaxed);
+ }
+ 
+-#[tracing::instrument(level = "trace")]
++#[tracing::instrument(level = "trace", skip(path))]
+ fn read_metadata(path: &Path) -> anyhow::Result<QueueItemUIData> {
++    if meliora_core::media::is_http_path(path) {
++        return Err(anyhow::anyhow!(
++            "remote queue entries require playback/provider metadata"
++        ));
++    }
+     let mut stream = try_open_media(path, MediaProviderFeatures::PROVIDES_METADATA)?
+         .ok_or_else(|| anyhow::anyhow!("no metadata provider for {}", path.display()))?;
+     stream.start_playback()?;
+@@ -197,7 +219,10 @@
+     duration: Arc<AtomicI64>,
+     cx: &mut App,
+ ) {
+-    let span = trace_span!("read_metadata_outer", path = %path.display());
++    let span = trace_span!(
++        "read_metadata_outer",
++        path = %meliora_core::media::redact_media_path(&path.to_string_lossy())
++    );
+     let task = meliora_core::RUNTIME.spawn_blocking(move || read_metadata(&path));
+     cx.spawn(async move |cx| match task.err_into().await.flatten() {
+         Err(err) => error!(parent: span, ?err, "Failed to read metadata: {err}"),
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1110,9 +1110,11 @@
+     }
+ }
+ 
+-// This local-only bring-up must not acquire upstream's updater or online accounts.
+-#[cfg(any(feature = "online", feature = "online_sources", feature = "kugou"))]
+-compile_error!("ListenFree preview baseline must be built without upstream online features");
++// Permit only the shared HTTP transport after the local-only bring-up.
++// Keep upstream updater and provider/account automation prohibited until
++// those services are explicitly integrated and verified as ListenFree sources.
++#[cfg(any(feature = "online", feature = "kugou"))]
++compile_error!("ListenFree preview must not enable upstream updater or account features");
+ 
+ fn main() -> anyhow::Result<()> {
+     // 启动期快照可执行文件路径（spawn_replacement 用）：必须在任何
 --- a/src/ui/app.rs
 +++ b/src/ui/app.rs
 @@ -1153,6 +1153,8 @@
