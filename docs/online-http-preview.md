@@ -54,7 +54,20 @@ cargo build --locked --offline --no-default-features --features online_sources \
 
 ## 后续门槛
 
-Windows x64 GNU 完整链接正在进行；必须单独记录结果。
-Linux 无网络特性默认构建仍需回归；上游更新器/账户 feature 必须仍拒绝。
+Windows GNU x64 完整交叉链接已通过（MinGW 14 POSIX / Rust 1.100.1，
+dev profile；热缓存，2m21s，不是全新构建耗时）：
+```bash
+bash scripts/build-meliora-preview-gnu.sh PREPARED_SOURCE NEW_OUTPUT dev http
+```
+产物 249,804,224 bytes，PE32+ x86-64，SHA-256
+`9f625834487525326a669b15747561ce92bbace9e5539e35b29826b4575d721d`。
+可移植标记存在，未发现额外 MinGW 运行时 DLL 导入；FDK 临时兼容改动
+恢复原 SHA-256 `e75f74edd8f03aee2a35986faa8c4ad7c0f18ac667559632c452a8586b3be8e6`。
+没有执行 PE，没有做系统依赖可用性、硬件输出或发布验证。
+Linux 默认无网络特性的完整 app 重编译也已通过（45.91s 热缓存，ELF SHA-256
+`c353e9688a137fcb4ac86f1c21b7a2533e2673538faac6464ea2e825de3cc832`）。
+向默认本地 app 提供同一对 HTTP+本地文件时，负对照观测到回环服务器无请求、
+本地文件打开；要求 HTTP 成功的 smoke 按预期退出非零。不是完整本地 UI 回归。
+源码继续 compile_error 禁止 upstream online/kugou feature。
 不发布 PE；Windows 实机启动、音频驱动输出、真实在线提供方、JS 脚本兼容、
 网易云/B站、最终 UI、165Hz/低功耗实测与发布许可证门槛仍未完成。
