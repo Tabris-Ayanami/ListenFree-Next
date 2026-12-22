@@ -121,3 +121,21 @@ f82a070bab56706a0311e3e53b90dc9c869a43bfe5e6c9e99d3bb23a10098ea9  src/ui/control
 PR #11 head `a27735a705731d2dafc2979abbe7c7606a2dc37c` 的 0002 blob `701307d90e8ad77f1a297624d082b0b5cb29993a`、SHA-256 `08a8c38cd5b2b67c8e936bf2e14f31ce72a4c0ae986e419a3ecb7625323a3611`，配合原 0001，在 Dot 云端新目录独立重放、diff 检查和反向检查。恰好七个修改文件、无额外文件，以上八项指纹全部一致。因此上一轮最小修正副本的 Linux 完整链接、实际 GPUI 音量拖动/Escape 和 Windows GNU 完整交叉链接证据适用于此精确源码。非再次编译或 Windows 实机试播。无失败 CI 状态、无审查线程、白名单一致且无冲突；已合并 `476214a44555e4aedea28c388e6ae2c13861359f` 至 dot/rust-gpui。
 
 `prepare-meliora-preview.sh NEW_DIRECTORY` 默认重放已验证的两个补丁；若要复现实验中“0001 only”的历史基线，用 `--baseline-only NEW_DIRECTORY`。默认生成源码 diff 与上述独立检验一致；基线仅四个修改文件，既存目录哨兵保留。实际 Windows 启动、音频、DPI、性能与许可分发门仍待验证。
+
+## 播放详情 #12 的真实媒体验收夹具
+
+运行 `python3 scripts/smoke-now-playing.py NEW_DIRECTORY`（Python 3 + FFmpeg/FFprobe 在 PATH，Windows 也可用 python 命令；本轮 Windows 未运行）。只生成原创合成波形、几何 PNG 封面和合成歌词，拒绝覆盖既有目录。仅选生成的 `library/` 扫描；不会访问旧播放器或个人媒体。三首真实 FLAC 均为 48 kHz 双声道 16 bit，分别 24/20/12 秒。
+
+- 01：内嵌 512×512 PNG、长中文题名、UTF-8 KRC 明文逐字 1.0/2.0/3.0s，6.5/7.2/8.5s，16/18s（另放一条识别用 LRC 以验证 KRC 优先）。
+- 02：无封面、不同专辑、UTF-8 LRC 0.5/8.25/18s。切歌后旧封面和逐字高亮应清除。
+- 03：另一内嵌 PNG、无歌词、不同专辑。快速 01→02→03→01 后只显示当前曲目真实内容，重返 01 应正常恢复逐字时序。
+
+实际 Debian 13 / FFmpeg 7.1.6 双次生成：三首解码后字节数和 PCM SHA-256 全部匹配生成源；FFprobe 三首元数据/声道/频率、两张内嵌图尺寸/附图标志、02 无图均通过；两张 PNG 提取完整字节相等，双次输出 manifest 与全部六个库文件逐字节相同。既存目录拒绝覆盖、哨兵保留。下表为 3 首 **FFmpeg 解码校验**，不代表 Meliora 的曲库、歌词或 Windows 已实测。运行脚本输出 `verification.json` 记录工具链及文件指纹。
+
+| track | PCM frames | PCM SHA-256 |
+|---|---:|---|
+| 01-karaoke.flac | 1152000 | `79002211123f72e7124a2e0bf9d0444f4b53dd3540a241bd92d757a7cc70de15` |
+| 02-lines.flac | 960000 | `c86f7599a0e04347645a04ff393870694f279f5d498bbeb667aa6802655b1a05` |
+| 03-no-lyrics.flac | 576000 | `7153e42dae792cbd72d82554a9babfffc6f33cb6d48fb1cdd3b876884895781b` |
+
+下一轮用此库和真实 GPUI #12 页面检查封面占位、标签、时间定位、歌词逐字/逐行/无歌词、窗口尺寸和切歌清理。在实际应用中验证前，不能凭 FFmpeg 证明 Meliora 解码、显示或播放表现。
