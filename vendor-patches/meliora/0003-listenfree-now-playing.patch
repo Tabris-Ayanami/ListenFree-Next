@@ -1,5 +1,5 @@
 diff --git a/src/ui/immersive.rs b/src/ui/immersive.rs
-index d1548fb..16f2167 100644
+index d1548fb..d8574dc 100644
 --- a/src/ui/immersive.rs
 +++ b/src/ui/immersive.rs
 @@ -35,8 +35,11 @@
@@ -14,7 +14,7 @@ index d1548fb..16f2167 100644
      sync::Arc,
      time::{Duration, Instant},
  };
-@@ -44,34 +47,63 @@ use std::{
+@@ -44,34 +47,64 @@ use std::{
  use cntp_i18n::tr;
  use gpui::prelude::FluentBuilder;
  use gpui::{
@@ -22,18 +22,19 @@ index d1548fb..16f2167 100644
 -    InteractiveElement, IntoElement, ObjectFit, ParentElement, PathBuilder, Render, Rgba,
 -    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window,
 -    canvas, div, linear_color_stop, linear_gradient, point, px, relative,
-+    Anchor, AnyElement, App, AppContext, ClickEvent, Context, Entity, FocusHandle, Focusable,
++    Anchor, AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, FocusHandle, Focusable,
 +    FontWeight, InteractiveElement, IntoElement, ListAlignment, ListState, MouseButton, ObjectFit,
-+    ParentElement, PathBuilder, Pixels, Render, Rgba, ScrollHandle, SharedString,
++    ParentElement, PathBuilder, Pixels, Render, Rgba, ScrollHandle, SharedString, Stateful,
 +    StatefulInteractiveElement, Styled, Subscription, Task, Window, anchored, canvas, deferred,
 +    div, linear_color_stop, linear_gradient, list, point, px, relative, rems,
  };
  
 +use self::listenfree_layout::{
-+    ClassicRepeatKind, active_line_by, compute_classic_layout, compute_lyric_scroll_target,
-+    discrete_classic_lyric_font_size, format_artist_album, format_elapsed_and_remaining,
-+    format_mm_ss, is_single_word_active, next_playback_mode_flags, progress_fraction,
-+    should_notify_classic_lyrics, should_notify_classic_progress, snapped_emphasis_step,
++    ClassicRepeatKind, active_line_by, any_word_progress_changed_by, compute_classic_layout,
++    compute_lyric_scroll_target, discrete_classic_lyric_font_size, format_artist_album,
++    format_elapsed_and_remaining, format_mm_ss, is_single_word_active, next_playback_mode_flags,
++    progress_fraction, should_notify_classic_lyrics, should_notify_classic_progress,
++    snapped_emphasis_step,
 +};
 +#[cfg(feature = "kugou")]
 +use crate::ui::kugou::{
@@ -55,9 +56,10 @@ index d1548fb..16f2167 100644
              backdrop_cache_shrink, backdrop_decode_allowed, managed_image, memory_pressure,
              render_cache_shrink,
          },
+-        slider::{SLIDER_CHANGE_INTERVAL, slider},
 +        menu::{menu, menu_check_item, menu_item},
 +        scrollbar::{ScrollableHandle, floating_scrollbar},
-         slider::{SLIDER_CHANGE_INTERVAL, slider},
++        slider::slider,
          tooltip::build_tooltip,
      },
      equalizer::spectrum::{SpectrumData, SpectrumState, ensure_analyzer},
@@ -87,7 +89,7 @@ index d1548fb..16f2167 100644
  
  /// 圆盘标签封面的解码尺寸——小图，走渲染缓存。
  const LABEL_THUMB_PX: u32 = 512;
-@@ -86,6 +118,16 @@ const BACKDROP_FADE: Duration = Duration::from_millis(400);
+@@ -86,6 +119,16 @@ const BACKDROP_FADE: Duration = Duration::from_millis(400);
  /// 切歌后等待当前曲目稳定播放 3 秒才启动下一首大图解码：在用户快速连续切歌、
  /// 试听时彻底消灭无意义的大图重管线并发堆叠，避免瞬态占用叠加冲破 500MB 硬上限。
  const BACKDROP_PREFETCH_DELAY: Duration = Duration::from_secs(3);
@@ -104,7 +106,7 @@ index d1548fb..16f2167 100644
  
  /// 进入或离开沉浸模式：翻转 [`Models::immersive`] 并同步切换主窗口的 OS 全屏
  /// 状态。所有入口（快捷键、侧栏开关、信息区双击、退出按钮）都汇入这里。
-@@ -104,10 +146,27 @@ pub fn set_immersive(entering: bool, cx: &mut App) {
+@@ -104,10 +147,27 @@ pub fn set_immersive(entering: bool, cx: &mut App) {
  #[derive(Clone, Copy, PartialEq, Eq, Default)]
  pub enum ImmersiveStageMode {
      #[default]
@@ -132,7 +134,7 @@ index d1548fb..16f2167 100644
  /// crossfade 槽位内容：`(封面键, 元素 id 代数, 该图解码时的设备像素目标尺寸)`。
  type BackdropLayer = (ManagedImageKey, u64, (u32, u32));
  
-@@ -210,20 +269,868 @@ fn poster_scroll_top(handle_offset_y: f32, content_height: f32, viewport_height:
+@@ -210,20 +270,887 @@ fn poster_scroll_top(handle_offset_y: f32, content_height: f32, viewport_height:
      (-handle_offset_y).max(0.0).min(max_scroll)
  }
  
@@ -148,6 +150,7 @@ index d1548fb..16f2167 100644
 +    last_pos_ms: u64,
 +    last_duration_ms: u64,
 +    last_state: PlaybackState,
++    track_epoch: u64,
 +    time_labels: CachedTimeText<(SharedString, SharedString)>,
 +}
 +
@@ -216,6 +219,15 @@ index d1548fb..16f2167 100644
 +            })
 +            .detach();
 +
++            let track_model = info.current_track.clone();
++            cx.observe(&track_model, |this: &mut Self, _, cx| {
++                this.track_epoch = this.track_epoch.wrapping_add(1);
++                if *this.visible.read(cx) {
++                    cx.notify();
++                }
++            })
++            .detach();
++
 +            Self {
 +                visible,
 +                position: info.position,
@@ -225,6 +237,7 @@ index d1548fb..16f2167 100644
 +                last_pos_ms: initial_pos,
 +                last_duration_ms: initial_dur,
 +                last_state: initial_state,
++                track_epoch: 0,
 +                time_labels: CachedTimeText::unseeded(),
 +            }
 +        })
@@ -240,6 +253,8 @@ index d1548fb..16f2167 100644
 +        let position_ms = if stopped { 0 } else { *self.position.read(cx) };
 +        let duration_ms = if stopped { 0 } else { *self.duration.read(cx) };
 +        let progress = progress_fraction(position_ms, duration_ms);
++        let track_epoch = self.track_epoch;
++        let progress_view = cx.entity().downgrade();
 +
 +        let (elapsed_text, remaining_text) = self.time_labels.resolve(
 +            position_ms / 1000,
@@ -263,17 +278,22 @@ index d1548fb..16f2167 100644
 +                    .items_center()
 +                    .child(
 +                        slider()
-+                            .id("classic-np-progress")
++                            .id(("classic-np-progress", track_epoch))
 +                            .w_full()
 +                            .h(px(4.0))
 +                            .rounded_full()
 +                            .time_preview(duration_ms)
-+                            .change_interval(SLIDER_CHANGE_INTERVAL)
++                            .commit_on_release()
 +                            .bg(Rgba::new(1.0, 1.0, 1.0, 0.34))
 +                            .text_color(Rgba::new(1.0, 1.0, 1.0, 0.92))
 +                            .value(progress)
 +                            .on_change(move |v, _, cx| {
-+                                seek_to_fraction(v as f64, duration_ms, cx);
++                                if progress_view
++                                    .read_with(cx, |this, _| this.track_epoch == track_epoch)
++                                    .unwrap_or(false)
++                                {
++                                    seek_to_fraction(v as f64, duration_ms, cx);
++                                }
 +                            }),
 +                    ),
 +            )
@@ -394,8 +414,8 @@ index d1548fb..16f2167 100644
 +            .detach();
 +
 +            cx.observe(&info.position, |this: &mut Self, pos, cx| {
++                let prev_pos_ms = this.position_ms;
 +                let pos_ms = *pos.read(cx);
-+                let pos_changed = pos_ms != this.position_ms;
 +                this.position_ms = pos_ms;
 +                if !*this.visible.read(cx) {
 +                    return;
@@ -419,27 +439,28 @@ index d1548fb..16f2167 100644
 +                    }
 +                }
 +
-+                let (has_real_words, word_active) =
-+                    this.current_line
-+                        .and_then(|idx| this.parsed.as_ref()?.get(idx))
-+                        .map_or((false, false), |line| {
-+                            if line.words.is_empty() {
-+                                (false, false)
-+                            } else {
-+                                let active = line.words.iter().any(|w| {
-+                                    is_single_word_active(w.time_ms, w.duration_ms, pos_ms)
-+                                });
-+                                (true, active)
-+                            }
-+                        });
++                let (has_real_words, word_progress_changed) = this
++                    .current_line
++                    .and_then(|idx| this.parsed.as_ref()?.get(idx))
++                    .map_or((false, false), |line| {
++                        if line.words.is_empty() {
++                            (false, false)
++                        } else {
++                            let changed = any_word_progress_changed_by(
++                                &line.words,
++                                prev_pos_ms,
++                                pos_ms,
++                                |w| (w.time_ms, w.duration_ms),
++                            );
++                            (true, changed)
++                        }
++                    });
 +
 +                if should_notify_classic_lyrics(
 +                    prev_line,
 +                    new_line,
 +                    has_real_words,
-+                    word_active,
-+                    this.playing,
-+                    pos_changed,
++                    word_progress_changed,
 +                ) {
 +                    cx.notify();
 +                }
@@ -965,7 +986,7 @@ index d1548fb..16f2167 100644
 +                                .size(px(18.0))
 +                                .text_color(Rgba::new(1.0, 1.0, 1.0, 0.56)),
 +                        )
-+                        .child(tr!("NO_LYRICS", "No lyrics")),
++                        .child(tr!("NO_LYRICS")),
 +                )
 +                .into_any_element()
 +        };
@@ -1002,7 +1023,15 @@ index d1548fb..16f2167 100644
      spectrum_data: Option<Entity<SpectrumData>>,
      spectrum_viewers: Option<Arc<std::sync::atomic::AtomicUsize>>,
      /// 本视图当前是否持有一个频谱观察者席位（want 状态记账）：want =
-@@ -296,6 +1203,14 @@ pub struct ImmersiveView {
+@@ -250,6 +1177,7 @@ pub struct ImmersiveView {
+     /// 镜像当前播放进度（ms），由 position 观察者同步维护，供动感歌词动画帧停火判定使用。
+     current_position_ms: u64,
+     current_track: Entity<Option<CurrentTrack>>,
++    track_epoch: u64,
+     queue: Entity<Queue>,
+     /// 侧栏的歌词模型——共享它，在线抓取才能复用。
+     lyrics: Entity<Lyrics>,
+@@ -296,6 +1224,14 @@ pub struct ImmersiveView {
      prefetch_task: Option<tokio::task::JoinHandle<()>>,
      track_name: Option<SharedString>,
      artist_name: Option<SharedString>,
@@ -1017,7 +1046,7 @@ index d1548fb..16f2167 100644
      meta_subscription: Option<Subscription>,
      /// 上一次解析的 `(队列位置, 当前曲目路径)`；每次切歌两个触发器都会响，
      /// 第二个必须是空操作。
-@@ -308,6 +1223,15 @@ pub struct ImmersiveView {
+@@ -308,6 +1244,15 @@ pub struct ImmersiveView {
      frame_scheduled: bool,
  }
  
@@ -1033,7 +1062,7 @@ index d1548fb..16f2167 100644
  impl Focusable for ImmersiveView {
      fn focus_handle(&self, _: &App) -> FocusHandle {
          self.focus_handle.clone()
-@@ -316,10 +1240,24 @@ impl Focusable for ImmersiveView {
+@@ -316,10 +1261,24 @@ impl Focusable for ImmersiveView {
  
  impl ImmersiveView {
      pub fn new(cx: &mut App, lyrics: Entity<Lyrics>) -> Entity<Self> {
@@ -1058,7 +1087,7 @@ index d1548fb..16f2167 100644
  
              // 全屏切换本身住在 `set_immersive`（它需要窗口句柄）；这个观察者
              // 只把旗标镜像进视图自己的状态。
-@@ -334,6 +1272,11 @@ impl ImmersiveView {
+@@ -334,6 +1293,11 @@ impl ImmersiveView {
                  }
                  let pos_ms = *pos.read(cx);
                  this.current_position_ms = pos_ms;
@@ -1070,7 +1099,7 @@ index d1548fb..16f2167 100644
                  let mut needs_repaint = this.track_lyric_line(pos_ms);
                  // 仅当切行或当前行存在活跃飞行的逐字变色时才重绘；
                  // 纯文本行、字间呼吸停顿或尾音结束后的间奏期，各字形像素完全静止，直接停火。
-@@ -344,7 +1287,10 @@ impl ImmersiveView {
+@@ -344,7 +1308,10 @@ impl ImmersiveView {
                  // 不变早退；PositionChanged 仅真实变化或 seek force）时触发，
                  // 暂停下的 seek 恒得单帧重绘——泵停转后行内 seek 落在末字
                  // 窗口之外时再无其它重绘来源，不补就会留下旧扫色。
@@ -1082,7 +1111,7 @@ index d1548fb..16f2167 100644
                      needs_repaint = true;
                  }
                  if needs_repaint {
-@@ -360,6 +1306,62 @@ impl ImmersiveView {
+@@ -360,6 +1327,62 @@ impl ImmersiveView {
              })
              .detach();
  
@@ -1145,7 +1174,15 @@ index d1548fb..16f2167 100644
              cx.observe(&info.playback_state, |this, state, cx| {
                  // 读值缓存无条件更新（视图隐藏期间也不能落伍，否则激活后
                  // 泵判据是陈值）；notify 行为保持原样。
-@@ -395,7 +1397,9 @@ impl ImmersiveView {
+@@ -373,6 +1396,7 @@ impl ImmersiveView {
+             // 每次切歌的两个触发器都汇入同一个带守卫的 resolve：SongChanged
+             // 落地时队列位置还指向上一个曲目，QueuePositionChanged 才补齐全貌。
+             cx.observe(&info.current_track, |this, _, cx| {
++                this.track_epoch = this.track_epoch.wrapping_add(1);
+                 if this.active {
+                     this.resolve_track_presentation(cx);
+                 }
+@@ -395,7 +1419,9 @@ impl ImmersiveView {
                  if generation != this.synced_lyrics_generation {
                      this.synced_lyrics_generation = generation;
                      this.sync_lyrics(cx);
@@ -1156,7 +1193,7 @@ index d1548fb..16f2167 100644
                  }
              })
              .detach();
-@@ -418,13 +1422,22 @@ impl ImmersiveView {
+@@ -418,13 +1444,22 @@ impl ImmersiveView {
  
              let mut this = Self {
                  focus_handle: cx.focus_handle(),
@@ -1181,7 +1218,7 @@ index d1548fb..16f2167 100644
                  spectrum_data,
                  spectrum_viewers,
                  spectrum_viewers_registered: false,
-@@ -436,8 +1449,8 @@ impl ImmersiveView {
+@@ -436,9 +1471,10 @@ impl ImmersiveView {
                  cached_badge_text: SharedString::default(),
                  spectrum_bar_buffer: Vec::new(),
                  playback_state: info.playback_state.clone(),
@@ -1190,9 +1227,11 @@ index d1548fb..16f2167 100644
 +                playing: initial_playing,
 +                current_position_ms: initial_position_ms,
                  current_track: info.current_track.clone(),
++                track_epoch: 0,
                  queue,
                  lyrics,
-@@ -446,6 +1459,14 @@ impl ImmersiveView {
+                 synced_lyrics_generation: 0,
+@@ -446,6 +1482,14 @@ impl ImmersiveView {
                  image_element_key: 0,
                  track_name: None,
                  artist_name: None,
@@ -1207,7 +1246,7 @@ index d1548fb..16f2167 100644
                  meta_subscription: None,
                  resolved_signature: None,
                  parsed: None,
-@@ -469,6 +1490,24 @@ impl ImmersiveView {
+@@ -469,6 +1513,24 @@ impl ImmersiveView {
          })
      }
  
@@ -1232,7 +1271,7 @@ index d1548fb..16f2167 100644
      /// `Models::immersive` 在视图仍活着（住在 `MainWindow` 里）时被翻转为
      /// 开/关。
      fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
-@@ -479,13 +1518,13 @@ impl ImmersiveView {
+@@ -479,13 +1541,13 @@ impl ImmersiveView {
          if active {
              self.activate(cx);
          } else {
@@ -1248,7 +1287,7 @@ index d1548fb..16f2167 100644
      /// 1s 驻车档（~94 次 FFT/s 后台 CPU 与 30 次/s 主线程实体更新全部归
      /// 零）；频谱 observer 的 notify 本就按舞台门控（见 new 里的观察者），
      /// 这里管的是分析器与数据产出本身。
-@@ -515,6 +1554,10 @@ impl ImmersiveView {
+@@ -515,6 +1577,10 @@ impl ImmersiveView {
          // 需重解码（磁盘缓存命中）。
          render_cache_shrink(RENDER_CACHE_PRESSURE_KEEP);
          self.resolve_track_presentation(cx);
@@ -1259,7 +1298,7 @@ index d1548fb..16f2167 100644
          // 重进沉浸页：resolve 可能因签名守卫早退（同一首歌），这里兜底
          // 重新布防背景 settle（退出时已失显/中止）。
          self.arm_backdrop(cx);
-@@ -522,10 +1565,13 @@ impl ImmersiveView {
+@@ -522,10 +1588,13 @@ impl ImmersiveView {
          // 同首歌重进（resolve 早退）时 resolve 里的预取不会执行，这里补。
          self.prefetch_next_track_art(cx);
          self.sync_spectrum_viewers();
@@ -1274,7 +1313,7 @@ index d1548fb..16f2167 100644
          // 退出沉浸页：取消解码任务并立即失显。已显示背景随元素 unmount
          // 推进回收漏斗，短年龄门（大图 1s，2026-11-04 决议）后像素与瓦片
          // 放行；背景缓存
-@@ -560,6 +1606,167 @@ impl ImmersiveView {
+@@ -560,6 +1629,167 @@ impl ImmersiveView {
              crate::mimalloc_force_collect_reclaim_mb(before);
          });
      }
@@ -1442,7 +1481,7 @@ index d1548fb..16f2167 100644
      /// 针对此刻正在播放的曲目重新解析封面/名称/取色。由 `SongChanged` 与
      /// `QueuePositionChanged` 双双触发；签名守卫让每次切歌的第二次触发变成
      /// 空操作。
-@@ -585,18 +1792,31 @@ impl ImmersiveView {
+@@ -585,18 +1815,31 @@ impl ImmersiveView {
          self.image_element_key += 1;
          self.track_name = None;
          self.artist_name = None;
@@ -1476,7 +1515,7 @@ index d1548fb..16f2167 100644
              // 在线曲目的队列条目自带封面 URL；本地文件回退到内嵌封面 /
              // sidecar 文件。
              #[cfg(feature = "online_sources")]
-@@ -641,6 +1861,7 @@ impl ImmersiveView {
+@@ -641,6 +1884,7 @@ impl ImmersiveView {
              }));
          }
          self.image_key = cover_key;
@@ -1484,7 +1523,7 @@ index d1548fb..16f2167 100644
          // 完全停止（无 current_track）时沿用原行为照常布防；只有
          // "槽位与播放中曲目不一致" 的陈旧 resolve 才跳过。
          if resolved_slot_is_current || track_path.is_none() {
-@@ -925,11 +2146,10 @@ impl ImmersiveView {
+@@ -925,11 +2169,10 @@ impl ImmersiveView {
          // 引用计数。
          self.parsed = self.lyrics.read(cx).parsed_lines();
          let pos_ms = *self.position.read(cx);
@@ -1500,7 +1539,7 @@ index d1548fb..16f2167 100644
      }
  
      /// 返回活动行是否移动了（即歌词栏发生变化、需要重绘）。
-@@ -937,8 +2157,7 @@ impl ImmersiveView {
+@@ -937,8 +2180,7 @@ impl ImmersiveView {
          let Some(parsed) = &self.parsed else {
              return false;
          };
@@ -1510,7 +1549,7 @@ index d1548fb..16f2167 100644
          if new_line == self.current_line {
              return false;
          }
-@@ -969,7 +2188,7 @@ impl ImmersiveView {
+@@ -969,7 +2211,7 @@ impl ImmersiveView {
          let pos_ms = self.current_position_ms;
          line.words
              .iter()
@@ -1519,7 +1558,7 @@ index d1548fb..16f2167 100644
      }
  
      fn needs_animation_frame(&self) -> bool {
-@@ -1125,114 +2344,1055 @@ impl ImmersiveView {
+@@ -1125,114 +2367,1053 @@ impl ImmersiveView {
                                  .size_full()
                                  .object_fit(ObjectFit::Cover),
                          )
@@ -1897,16 +1936,16 @@ index d1548fb..16f2167 100644
 +        };
 +
 +        let title_text: SharedString = if !has_current_track {
-+            tr!("NO_TRACK", "Nothing playing").into()
++            tr!("NO_TRACK").into()
 +        } else {
 +            self.track_name
 +                .clone()
-+                .unwrap_or_else(|| tr!("UNKNOWN_TRACK", "Unknown Track").into())
++                .unwrap_or_else(|| tr!("UNKNOWN_TRACK").into())
 +        };
 +        let subtitle_text: SharedString = if !has_current_track {
 +            tr!("APP_NAME").into()
 +        } else {
-+            let fallback_artist: SharedString = tr!("UNKNOWN_ARTIST", "Unknown Artist").into();
++            let fallback_artist: SharedString = tr!("UNKNOWN_ARTIST").into();
 +            SharedString::from(format_artist_album(
 +                self.artist_name.as_deref(),
 +                fallback_artist.as_ref(),
@@ -1974,13 +2013,20 @@ index d1548fb..16f2167 100644
 +                    .text_color(Rgba::new(1.0, 1.0, 1.0, 0.26)),
 +            )
 +            .when_some(image_key, |el, key| {
++                let inner_radius = (layout.cover_corner_radius - 1.0).max(0.0);
 +                el.child(
-+                    div().absolute().inset_0().child(
-+                        managed_image(("classic-np-art", image_gen), key)
-+                            .thumb_max(512)
-+                            .size_full()
-+                            .object_fit(ObjectFit::Cover),
-+                    ),
++                    div()
++                        .absolute()
++                        .inset_0()
++                        .rounded(px(inner_radius))
++                        .overflow_hidden()
++                        .child(
++                            managed_image(("classic-np-art", image_gen), key)
++                                .thumb_max(512)
++                                .size_full()
++                                .rounded(px(inner_radius))
++                                .object_fit(ObjectFit::Cover),
++                        ),
 +                )
 +            });
 +
@@ -2001,13 +2047,13 @@ index d1548fb..16f2167 100644
 +                }),
 +        )
 +        .when(!has_like_track, |el| {
-+            el.tooltip(build_tooltip(tr!("LIKE_UNAVAILABLE", "No library track")))
++            el.tooltip(build_tooltip(tr!("LIKE_UNAVAILABLE")))
 +        })
 +        .when(has_like_track, |el| {
 +            let like_tip: SharedString = if is_liked_filled {
-+                tr!("UNLIKE", "Unlike").into()
++                tr!("UNLIKE").into()
 +            } else {
-+                tr!("LIKE", "Like").into()
++                tr!("LIKE").into()
 +            };
 +            el.tooltip(build_tooltip(like_tip))
 +                .on_click(cx.listener(|this, _, _, cx| {
@@ -2042,7 +2088,7 @@ index d1548fb..16f2167 100644
 +                            icon_disabled
 +                        }),
 +                )
-+                .tooltip(build_tooltip(tr!("CLASSIC_MEDIA_INFO", "Media Info")))
++                .tooltip(build_tooltip(tr!("CLASSIC_MEDIA_INFO")))
 +                .when(has_current_track, |el| {
 +                    el.on_click(cx.listener(|this, _, _, cx| {
 +                        this.media_info_open = !this.media_info_open;
@@ -2232,7 +2278,7 @@ index d1548fb..16f2167 100644
 +                        .item(menu_check_item(
 +                            "classic-mode-shuffle",
 +                            shuffling,
-+                            tr!("SHUFFLE", "Shuffle"),
++                            tr!("SHUFFLE"),
 +                            |_, _, cx| {
 +                                cx.global::<PlaybackInterface>().toggle_shuffle();
 +                            },
@@ -2241,7 +2287,7 @@ index d1548fb..16f2167 100644
 +                            m.item(menu_item(
 +                                "classic-mode-repeat-off",
 +                                Some(REPEAT_OFF),
-+                                tr!("REPEAT_OFF", "Off"),
++                                tr!("REPEAT_OFF"),
 +                                |_, _, cx| {
 +                                    cx.global::<PlaybackInterface>()
 +                                        .set_repeat(RepeatState::NotRepeating);
@@ -2251,7 +2297,7 @@ index d1548fb..16f2167 100644
 +                        .item(menu_item(
 +                            "classic-mode-repeat-all",
 +                            Some(REPEAT),
-+                            tr!("REPEAT", "Repeat"),
++                            tr!("REPEAT"),
 +                            |_, _, cx| {
 +                                cx.global::<PlaybackInterface>()
 +                                    .set_repeat(RepeatState::Repeating);
@@ -2260,7 +2306,7 @@ index d1548fb..16f2167 100644
 +                        .item(menu_item(
 +                            "classic-mode-repeat-one",
 +                            Some(REPEAT_ONCE),
-+                            tr!("REPEAT_ONE", "Repeat One"),
++                            tr!("REPEAT_ONE"),
 +                            |_, _, cx| {
 +                                cx.global::<PlaybackInterface>()
 +                                    .set_repeat(RepeatState::RepeatingOne);
@@ -2300,7 +2346,7 @@ index d1548fb..16f2167 100644
 +                            .size(px((layout.skip_button_size * 0.50).max(16.0)))
 +                            .text_color(icon_white),
 +                    )
-+                    .tooltip(build_tooltip(tr!("PREVIOUS_TRACK", "Previous Track")))
++                    .tooltip(build_tooltip(tr!("PREVIOUS_TRACK")))
 +                    .on_click(|_, _, cx| {
 +                        cx.global::<PlaybackInterface>().previous();
 +                    }),
@@ -2314,9 +2360,9 @@ index d1548fb..16f2167 100644
 +                    )
 +                    .tooltip(build_tooltip({
 +                        let tip: SharedString = if playing {
-+                            tr!("PAUSE", "Pause").into()
++                            tr!("PAUSE").into()
 +                        } else {
-+                            tr!("PLAY", "Play").into()
++                            tr!("PLAY").into()
 +                        };
 +                        tip
 +                    }))
@@ -2337,7 +2383,7 @@ index d1548fb..16f2167 100644
 +                            .size(px((layout.skip_button_size * 0.50).max(16.0)))
 +                            .text_color(icon_white),
 +                    )
-+                    .tooltip(build_tooltip(tr!("NEXT_TRACK", "Next Track")))
++                    .tooltip(build_tooltip(tr!("NEXT_TRACK")))
 +                    .on_click(|_, _, cx| {
 +                        cx.global::<PlaybackInterface>().next();
 +                    }),
@@ -2349,7 +2395,7 @@ index d1548fb..16f2167 100644
 +                            .size(px((layout.mode_button_size * 0.48).max(15.0)))
 +                            .text_color(icon_soft),
 +                    )
-+                    .tooltip(build_tooltip(tr!("EQUALIZER", "Equalizer")))
++                    .tooltip(build_tooltip(tr!("EQUALIZER")))
 +                    .on_click(|_, window, cx| {
 +                        window.dispatch_action(Box::new(OpenEqualizer), cx);
 +                    }),
@@ -2376,9 +2422,9 @@ index d1548fb..16f2167 100644
 +                )
 +                .tooltip(build_tooltip({
 +                    let tip: SharedString = if is_muted {
-+                        tr!("UNMUTE", "Unmute").into()
++                        tr!("UNMUTE").into()
 +                    } else {
-+                        tr!("MUTE", "Mute").into()
++                        tr!("MUTE").into()
 +                    };
 +                    tip
 +                }))
@@ -2405,7 +2451,7 @@ index d1548fb..16f2167 100644
 +                            .w_full()
 +                            .h(px(4.0))
 +                            .rounded_full()
-+                            .change_interval(SLIDER_CHANGE_INTERVAL)
++                            .live_change()
 +                            .bg(Rgba::new(1.0, 1.0, 1.0, 0.29))
 +                            .text_color(Rgba::new(1.0, 1.0, 1.0, 0.85))
 +                            .value(volume as f32)
@@ -2533,10 +2579,7 @@ index d1548fb..16f2167 100644
 +                            .size(px(18.0))
 +                            .text_color(Rgba::new(0.933, 0.933, 0.933, 0.88)),
 +                    )
-+                    .tooltip(build_tooltip(tr!(
-+                        "IMMERSIVE_BACK_TO_POSTER_WALL",
-+                        "Back to Poster Wall"
-+                    )))
++                    .tooltip(build_tooltip(tr!("IMMERSIVE_BACK_TO_POSTER_WALL")))
 +                    .on_click(cx.listener(|this, _, _, cx| {
 +                        this.set_stage_mode(ImmersiveStageMode::PosterWall, cx);
 +                    })),
@@ -2629,10 +2672,7 @@ index d1548fb..16f2167 100644
 +                        .on_click(cx.listener(|this, _, _, cx| {
 +                            this.set_stage_mode(ImmersiveStageMode::PosterWall, cx);
 +                        }))
-+                        .tooltip(build_tooltip(tr!(
-+                            "IMMERSIVE_BACK_TO_POSTER_WALL",
-+                            "Back to Poster Wall"
-+                        )))
++                        .tooltip(build_tooltip(tr!("IMMERSIVE_BACK_TO_POSTER_WALL")))
 +                        .child(icon(GRID).size(px(18.0)).text_color(text)),
 +                )
 +            })
@@ -2650,10 +2690,7 @@ index d1548fb..16f2167 100644
 +                            .on_click(cx.listener(|this, _, _, cx| {
 +                                this.set_stage_mode(ImmersiveStageMode::KineticLyrics, cx);
 +                            }))
-+                            .tooltip(build_tooltip(tr!(
-+                                "CLASSIC_KINETIC_STAGE",
-+                                "Kinetic Lyrics"
-+                            )))
++                            .tooltip(build_tooltip(tr!("CLASSIC_KINETIC_STAGE")))
 +                            .child(icon(LYRICS).size(px(18.0)).text_color(text)),
 +                    )
 +                },
@@ -2667,12 +2704,12 @@ index d1548fb..16f2167 100644
 +                    .cursor_pointer()
 +                    .hover(|el| el.opacity(1.0).bg(Rgba::new(1.0, 1.0, 1.0, 0.10)))
 +                    .on_click(|_: &ClickEvent, _, cx| set_immersive(false, cx))
-+                    .tooltip(build_tooltip(tr!("IMMERSIVE_EXIT", "Exit Immersive Mode")))
++                    .tooltip(build_tooltip(tr!("IMMERSIVE_EXIT")))
 +                    .child(icon(MINIMIZE).size(px(18.0)).text_color(text)),
              )
              .into_any_element()
      }
-@@ -1324,32 +3484,24 @@ impl Render for ImmersiveView {
+@@ -1324,32 +3505,24 @@ impl Render for ImmersiveView {
                  (1.0 - fade_progress).clamp(0.0, 1.0),
              ))
              .child(self.backdrop_layer(self.backdrop_active, fade_progress.clamp(0.0, 1.0)));
@@ -2715,7 +2752,53 @@ index d1548fb..16f2167 100644
          let stage_center_view = if self.stage_mode == ImmersiveStageMode::KineticLyrics {
              let gold_glow = Rgba::new(1.0, 0.88, 0.45, 1.0);
              let dimmed_color = lerp_color(text, text_secondary, 0.45);
-@@ -2256,6 +4408,20 @@ impl Render for ImmersiveView {
+@@ -2071,6 +4244,7 @@ impl Render for ImmersiveView {
+                                             .w_full()
+                                             .h(px(4.0))
+                                             .rounded_full()
++                                            .live_change()
+                                             .value(volume as f32)
+                                             .on_change(move |v, _, cx| {
+                                                 cx.global::<PlaybackInterface>()
+@@ -2177,6 +4351,9 @@ impl Render for ImmersiveView {
+                 None
+             };
+ 
++            let track_epoch = self.track_epoch;
++            let immersive_weak = cx.entity().downgrade();
++
+             // 底部电影级极简悬浮光轨 (Minimal Floating Aurora Progress Bar - With Drag-seeking Slider)
+             let floating_progress = div()
+                 .id("stage-floating-progress")
+@@ -2192,19 +4369,24 @@ impl Render for ImmersiveView {
+                 .child(
+                     div().w(px(480.0)).child(
+                         slider()
+-                            .id("stage-floating-slider")
++                            .id(("stage-floating-slider", track_epoch))
+                             .w_full()
+                             .h(px(5.0))
+                             .rounded_full()
+                             .time_preview(duration_ms)
+-                            .change_interval(SLIDER_CHANGE_INTERVAL)
++                            .commit_on_release()
+                             .value(if duration_ms > 0 {
+                                 (position_ms as f32 / duration_ms as f32).clamp(0.0, 1.0)
+                             } else {
+                                 0.0
+                             })
+                             .on_change(move |v, _, cx| {
+-                                seek_to_fraction(v as f64, duration_ms, cx);
++                                if immersive_weak
++                                    .read_with(cx, |this, _| this.track_epoch == track_epoch)
++                                    .unwrap_or(false)
++                                {
++                                    seek_to_fraction(v as f64, duration_ms, cx);
++                                }
+                             }),
+                     ),
+                 )
+@@ -2256,6 +4438,20 @@ impl Render for ImmersiveView {
              .child(right_shade);
  
          match self.stage_mode {
@@ -2736,7 +2819,7 @@ index d1548fb..16f2167 100644
              ImmersiveStageMode::PosterWall => {
                  let viewport = window.viewport_size();
                  let viewport_height = viewport.height.as_f32();
-@@ -2263,14 +4429,14 @@ impl Render for ImmersiveView {
+@@ -2263,14 +4459,14 @@ impl Render for ImmersiveView {
                  root =
                      root.child(self.render_poster_wall(viewport_height, viewport_width_device, cx));
              }
@@ -2755,10 +2838,10 @@ index d1548fb..16f2167 100644
  
 diff --git a/src/ui/immersive/listenfree_layout.rs b/src/ui/immersive/listenfree_layout.rs
 new file mode 100644
-index 0000000..1ad314f
+index 0000000..bb9878d
 --- /dev/null
 +++ b/src/ui/immersive/listenfree_layout.rs
-@@ -0,0 +1,732 @@
+@@ -0,0 +1,770 @@
 +//! Pure geometry, formatting, playback-mode, and lyric-update logic for
 +//! ListenFree's Classic double-column Now Playing view.
 +//!
@@ -2768,7 +2851,8 @@ index 0000000..1ad314f
 +//! columns never overlap or become negative.
 +//!
 +//! This module intentionally avoids `gpui` / `meliora_*` imports so its logic
-+//! tests can also be compiled and run standalone via `rustc --edition=2024 --test`.
++//! tests can also be compiled and run standalone via a host file declaring
++//! `#[path = ".../listenfree_layout.rs"] mod listenfree_layout;`.
 +
 +/// Logical-pixel geometry for the Classic Now Playing dual-column page.
 +#[derive(Clone, Copy, Debug, PartialEq)]
@@ -3131,24 +3215,61 @@ index 0000000..1ad314f
 +        .any(|&(start_ms, duration_ms)| is_single_word_active(start_ms, duration_ms, pos_ms))
 +}
 +
++/// Compute word fill progress in `[0.0, 1.0]`, matching `src/ui/lyrics.rs::word_progress`.
++pub(super) fn word_progress_value(start_ms: u64, duration_ms: u64, pos_ms: u64) -> f32 {
++    if pos_ms <= start_ms {
++        0.0
++    } else if pos_ms >= start_ms.saturating_add(duration_ms) {
++        1.0
++    } else {
++        (pos_ms - start_ms) as f32 / duration_ms.max(1) as f32
++    }
++}
++
++/// True when any real word's fill progress differs between `prev_pos_ms` and `next_pos_ms`.
++/// Zero-allocation generic helper so `ClassicLyricsView` can scan `&[LrcWord]` directly.
++pub(super) fn any_word_progress_changed_by<T>(
++    words: &[T],
++    prev_pos_ms: u64,
++    next_pos_ms: u64,
++    bounds_of: impl Fn(&T) -> (u64, u64),
++) -> bool {
++    if prev_pos_ms == next_pos_ms {
++        return false;
++    }
++    words.iter().any(|word| {
++        let (start_ms, duration_ms) = bounds_of(word);
++        word_progress_value(start_ms, duration_ms, prev_pos_ms)
++            != word_progress_value(start_ms, duration_ms, next_pos_ms)
++    })
++}
++
++/// Slice helper matching [`any_word_progress_changed_by`] for standalone tests.
++#[cfg(test)]
++pub(super) fn any_word_progress_changed(
++    words: &[(u64, u64)],
++    prev_pos_ms: u64,
++    next_pos_ms: u64,
++) -> bool {
++    any_word_progress_changed_by(words, prev_pos_ms, next_pos_ms, |&bounds| bounds)
++}
++
 +/// Decide whether `ClassicLyricsView` needs to repaint on a position tick.
 +/// Plain LRC lines without real word timing only repaint when the active line
-+/// changes; silence/interlude/word-gap frames stay completely idle.
++/// changes. Real word-timed lines repaint whenever any word's progress differs
++/// between the previous and next position (including finishing into an interlude,
++/// forward/backward jumps across word boundaries, and paused seeks); idle
++/// interlude/word-gap ticks stay completely silent.
 +pub(super) fn should_notify_classic_lyrics(
 +    prev_line: Option<usize>,
 +    next_line: Option<usize>,
 +    has_real_words: bool,
-+    word_active: bool,
-+    is_playing: bool,
-+    pos_changed: bool,
++    word_progress_changed: bool,
 +) -> bool {
 +    if prev_line != next_line {
 +        return true;
 +    }
-+    if !has_real_words {
-+        return false;
-+    }
-+    word_active || (!is_playing && pos_changed)
++    has_real_words && word_progress_changed
 +}
 +
 +/// Quantize line emphasis into 4 discrete steps (`0.0, 1/3, 2/3, 1.0`) to keep
@@ -3402,59 +3523,59 @@ index 0000000..1ad314f
 +            Some(0),
 +            Some(0),
 +            false,
-+            false,
-+            true,
-+            true
-+        ));
-+        assert!(!should_notify_classic_lyrics(
-+            Some(0),
-+            Some(0),
-+            false,
-+            false,
-+            false,
-+            true
-+        ));
-+        assert!(should_notify_classic_lyrics(
-+            Some(0),
-+            Some(1),
-+            false,
-+            false,
-+            true,
-+            true
-+        ));
-+        // Real word-timed line repaints during active word and paused seek, sleeps in gaps.
-+        assert!(should_notify_classic_lyrics(
-+            Some(0),
-+            Some(0),
-+            true,
-+            true,
-+            true,
-+            true
-+        ));
-+        assert!(!should_notify_classic_lyrics(
-+            Some(0),
-+            Some(0),
-+            true,
-+            false,
-+            true,
-+            true
-+        ));
-+        assert!(should_notify_classic_lyrics(
-+            Some(0),
-+            Some(0),
-+            true,
-+            false,
-+            false,
-+            true
-+        ));
-+        assert!(!should_notify_classic_lyrics(
-+            Some(0),
-+            Some(0),
-+            true,
-+            false,
-+            false,
 +            false
 +        ));
++        assert!(!should_notify_classic_lyrics(Some(0), Some(0), false, true));
++        assert!(should_notify_classic_lyrics(Some(0), Some(1), false, false));
++        // Real word-timed line repaints on progress delta or line switch, sleeps otherwise.
++        assert!(should_notify_classic_lyrics(Some(0), Some(0), true, true));
++        assert!(!should_notify_classic_lyrics(Some(0), Some(0), true, false));
++        assert!(should_notify_classic_lyrics(Some(0), Some(1), true, false));
++    }
++
++    #[test]
++    fn word_progress_predicate_covers_interlude_skips_and_paused_seek() {
++        // Synthetic fixture 01 line 0: [1000,3000]<0,1000,0>逐<1000,1000,0>字<2000,1000,0>测
++        let fixture_line0 = [(1_000, 1_000), (2_000, 1_000), (3_000, 1_000)];
++        // Entering interlude at exact end of last word MUST trigger final repaint (0.95 -> 1.0).
++        assert!(any_word_progress_changed(&fixture_line0, 3_950, 4_000));
++        assert!(should_notify_classic_lyrics(
++            Some(0),
++            Some(0),
++            true,
++            any_word_progress_changed(&fixture_line0, 3_950, 4_000),
++        ));
++        // Staying idle in interlude after completion MUST NOT repaint.
++        assert!(!any_word_progress_changed(&fixture_line0, 4_000, 4_250));
++        assert!(!should_notify_classic_lyrics(
++            Some(0),
++            Some(0),
++            true,
++            any_word_progress_changed(&fixture_line0, 4_000, 4_250),
++        ));
++        // Forward/backward jumps skipping across word boundaries MUST repaint.
++        assert!(any_word_progress_changed(&fixture_line0, 2_500, 4_500));
++        assert!(any_word_progress_changed(&fixture_line0, 4_500, 2_500));
++        assert!(any_word_progress_changed(&fixture_line0, 4_250, 3_950));
++        // Identical timestamps or paused seeks inside interlude stay idle.
++        assert!(!any_word_progress_changed(&fixture_line0, 3_200, 3_200));
++        assert!(!any_word_progress_changed(&fixture_line0, 4_100, 5_900));
++        // Zero-duration word flips 0.0 -> 1.0 when crossing start_ms.
++        let zero_dur = [(2_000, 0)];
++        assert!(!any_word_progress_changed(&zero_dur, 1_900, 2_000));
++        assert!(any_word_progress_changed(&zero_dur, 2_000, 2_001));
++        assert!(!any_word_progress_changed(&zero_dur, 2_001, 2_500));
++
++        // Word-gap ticks stay idle when no word progress changes; saturating overflow handled.
++        let gapped = [(1_000, 400), (1_800, 500), (u64::MAX - 5, 100)];
++        assert!(!any_word_progress_changed(&gapped, 1_400, 1_750));
++        assert!(any_word_progress_changed(&gapped, 1_399, 1_400));
++        assert!(any_word_progress_changed(&gapped, u64::MAX - 5, u64::MAX));
++        assert_eq!(word_progress_value(1_000, 400, 999), 0.0);
++        assert_eq!(word_progress_value(1_000, 400, 1_000), 0.0);
++        assert_eq!(word_progress_value(1_000, 400, 1_200), 0.5);
++        assert_eq!(word_progress_value(1_000, 400, 1_400), 1.0);
++        assert_eq!(word_progress_value(1_000, 400, 1_900), 1.0);
 +    }
 +
 +    #[test]
