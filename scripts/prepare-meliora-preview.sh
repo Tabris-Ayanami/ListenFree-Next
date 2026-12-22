@@ -20,6 +20,7 @@ if [[ $baseline_only == false ]]; then
   patches+=("$root/vendor-patches/meliora/0004-shared-slider-interaction.patch")
   patches+=("$root/vendor-patches/meliora/0005-portable-preview-profile.patch")
   patches+=("$root/vendor-patches/meliora/0007-now-playing-backdrop-fallback.patch")
+  patches+=("$root/vendor-patches/meliora/0010-http-range-live-regression.patch")
 fi
 upstream=https://github.com/li-ming1/meliora.git
 revision=d536f5d405ef69b8b800bfb32e76700fbb10d9e4
@@ -47,5 +48,5 @@ for patch in "${patches[@]}"; do
   printf 'Applied %s\n' "${patch##*/}"
 done
 
-printf 'Local-only Meliora preview source prepared at %s (%s + selected patches).\n' "$PWD" "$revision"
+printf 'Isolated Meliora preview source prepared at %s (%s + selected patches).\n' "$PWD" "$revision"
 printf 'Source only: no executable was built, run, or packaged.\n'
