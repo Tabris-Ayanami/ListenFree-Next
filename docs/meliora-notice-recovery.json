@@ -483,6 +483,21 @@
   {
     "package": "winapi-x86_64-pc-windows-gnu",
     "version": "0.4.0",
-    "reason": "no exact vcs revision in published crate"
+    "repo": "https://github.com/retep998/winapi-rs",
+    "sha": "9497609ef44cc9bcd16cd2411c0ee6ccaf5483aa",
+    "path_in_vcs": "x86_64",
+    "evidence": "All 1416 .a members plus original Cargo.toml, src/lib.rs and build.rs match exact git blob IDs. Root license files at the matched commit; subsequent fa4e2c5a6dc495c71e6031bdde2e52870ebf6fdf added licenses to subcrate and updated MIT copyright years without changing the 1416 libraries or Rust files.",
+    "files": [
+      {
+        "path": "LICENSE-MIT",
+        "sha256": "5b19674a1db628a475850a131956ed49521b744e3dda8f5a94141f9aba681219",
+        "bytes": 1068
+      },
+      {
+        "path": "LICENSE-APACHE",
+        "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+        "bytes": 11357
+      }
+    ]
   }
 ]
