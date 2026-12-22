@@ -1,0 +1,3467 @@
+diff --git a/src/ui/queue.rs b/src/ui/queue.rs
+index 8e0953d..cc9591c 100644
+--- a/src/ui/queue.rs
++++ b/src/ui/queue.rs
+@@ -1,3 +1,7 @@
++#[path = "queue/listenfree_queue_layout.rs"]
++pub(crate) mod listenfree_queue_layout;
++
++use self::listenfree_queue_layout::{QueueClickAction, QueueDurationSummary, QueueLayoutMode};
+ use crate::ui::design::ICON_SM;
+ use crate::ui::{
+     availability::is_track_path_available,
+@@ -9,7 +13,10 @@ use crate::ui::{
+             check_drag_cancelled, handle_external_drag_move, handle_track_drag_move,
+             handle_track_drop_multi, request_edge_scroll,
+         },
+-        icons::{CROSS, DISC, FOLDER_SEARCH, PLAYLIST_ADD, STAR, STAR_FILLED, TRASH, USERS, icon},
++        icons::{
++            CROSS, DISC, FOLDER_SEARCH, HEART, HEART_FILLED, MUSIC, PLAY, PLAYLIST_ADD, STAR,
++            STAR_FILLED, USERS, icon,
++        },
+         managed_image::{ManagedImageKey, managed_image},
+         menu::{menu, menu_item, menu_separator},
+         nav_button::nav_button,
+@@ -27,15 +34,15 @@ use cntp_i18n::{tr, trn};
+ use gpui::*;
+ use meliora_core::sync::RecoveredRwLock;
+ use meliora_core::toasts::{Toast, emit_toast};
++use meliora_library::{Pool, db};
+ use meliora_playback::{interface::PlaybackInterface, queue::QueueItemData, thread::PlaybackState};
+ use meliora_settings::SettingsGlobal;
+ use prelude::FluentBuilder;
+ use rustc_hash::{FxHashMap, FxHashSet};
+-use std::{path::PathBuf, sync::Arc, time::Duration};
++use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+ use tracing::{debug, error};
+ 
+ use super::{
+-    components::button::{ButtonSize, ButtonStyle, button},
+     models::{
+         HasLikedState, Models, PlaybackInfo, is_song_liked, subscribe_liked_updates,
+         toggle_album_like, toggle_like,
+@@ -47,8 +54,8 @@ use super::{
+ 
+ /// 队列拖放操作的列表标识符
+ const QUEUE_LIST_ID: &str = "queue";
+-/// 每个队列条目的像素高度
+-const QUEUE_ITEM_HEIGHT: f32 = 60.0;
++/// 每个队列槽位的像素高度（固定步长，供 uniform_list / 拖放命中 / 滚动定位共用）。
++const QUEUE_ITEM_HEIGHT: f32 = listenfree_queue_layout::QUEUE_SLOT_HEIGHT;
+ /// 队列自动跟随动画的时长。
+ const QUEUE_FOLLOW_ANIMATION_DURATION: Duration = Duration::from_millis(180);
+ 
+@@ -192,8 +199,14 @@ pub struct QueueItem {
+     /// 队列内重排拖拽的指纹账本（与列表共享同一实体）：拖拽开始时把本行
+     /// 负载的坐标与槽位 uid 指纹记入账本，投放回调对账重验。
+     drag_ledger: Entity<InternalDragLedger>,
++    /// 面板响应式布局模式（窄/紧凑/宽），仅在影响行结构的断点翻转时 notify。
++    last_layout_mode: QueueLayoutMode,
++    /// 行悬停态：用于将 `#` 序号切换为独立播放按钮并显示悬停操作槽。
++    is_hovered: bool,
+     track_id: Option<i64>,
+     is_liked: Option<i64>,
++    /// 来自 `Models::album_cache`（或一次异步库读取）的专辑名；render 热路径零 DB/文件 I/O。
++    album_name: Option<SharedString>,
+     /// 在视图构造时算一次即可：每帧对每条可见行做 `path.exists()` stat
+     /// 开销太大。
+     is_available: bool,
+@@ -220,6 +233,7 @@ impl QueueItem {
+     // 模块内私有：签名携带本模块私有的 `InternalDragLedger`，公开到
+     // `pub(in crate::ui)` 会触发 private_interfaces；唯一调用点在下方
+     // 列表渲染处（同模块）。
++    #[allow(clippy::too_many_arguments)]
+     fn new(
+         cx: &mut App,
+         item: QueueItemData,
+@@ -228,6 +242,7 @@ impl QueueItem {
+         scroll_handle: UniformListScrollHandle,
+         selection: Entity<QueueSelection>,
+         drag_ledger: Entity<InternalDragLedger>,
++        layout_mode: Entity<QueueLayoutMode>,
+     ) -> Entity<Self> {
+         cx.new(move |cx| {
+             cx.on_release(|m: &mut QueueItem, cx| {
+@@ -266,6 +281,7 @@ impl QueueItem {
+             .detach();
+ 
+             let track_id = item.get_db_id();
++            let album_id = item.get_db_album_id();
+             // 元数据住在 ui 侧旁表，以条目的 uid 为键（加载器与恢复分支同旧槽位）
+             let data = queue_metadata::queue_ui_data(cx, &item);
+             // 每个行视图生命周期只做一次 stat，而不是每帧一次
+@@ -287,6 +303,61 @@ impl QueueItem {
+             })
+             .detach();
+ 
++            let last_layout_mode = *layout_mode.read(cx);
++            cx.observe(&layout_mode, |this: &mut QueueItem, mode, cx| {
++                let next = *mode.read(cx);
++                if next.compact_rows != this.last_layout_mode.compact_rows
++                    || next.narrow_panel != this.last_layout_mode.narrow_panel
++                {
++                    this.last_layout_mode = next;
++                    cx.notify();
++                }
++            })
++            .detach();
++
++            // 仅在构造时读取一次纯内存缓存；未命中时派发单次异步库查询，
++            // 不在 render 热路径做 DB 或文件 I/O。
++            let album_cache = cx.global::<Models>().album_cache.clone();
++            let (album_name, cache_has_entry) = match album_id {
++                Some(aid) => {
++                    let cache = album_cache.read(cx);
++                    match cache.get(&aid) {
++                        Some(album) => {
++                            let title =
++                                (!album.title.0.trim().is_empty()).then(|| album.title.0.clone());
++                            (title, true)
++                        }
++                        None => (None, false),
++                    }
++                }
++                None => (None, true),
++            };
++            if let Some(aid) = album_id
++                && !cache_has_entry
++            {
++                let pool = cx.global::<Pool>().0.clone();
++                cx.spawn(async move |this, cx| {
++                    let Ok(Ok(album)) = meliora_core::RUNTIME
++                        .spawn(async move { db::get_album_by_id(&pool, aid).await })
++                        .await
++                    else {
++                        return;
++                    };
++                    let title = (!album.title.0.trim().is_empty()).then(|| album.title.0.clone());
++                    let _ = this.update(cx, |item, cx| {
++                        let cache = cx.global::<Models>().album_cache.clone();
++                        cache.update(cx, |map, _| {
++                            map.entry(aid).or_insert_with(|| album.clone());
++                        });
++                        if item.album_name != title {
++                            item.album_name = title;
++                            cx.notify();
++                        }
++                    });
++                })
++                .detach();
++            }
++
+             // 纯缓存读取、零 IO：liked-id 集合在每次收藏歌单变化时重载，
+             // 且 is_song_liked 给出的正是每行存储的曲目 id 约定
+             // （见 HasLikedState / is_song_liked）。
+@@ -304,8 +375,11 @@ impl QueueItem {
+                 scroll_handle,
+                 selection,
+                 drag_ledger,
++                last_layout_mode,
++                is_hovered: false,
+                 track_id,
+                 is_liked,
++                album_name,
+                 is_available,
+                 duration_text: None,
+                 cached_duration: None,
+@@ -333,11 +407,14 @@ impl Render for QueueItem {
+         let _render = crate::tally_render(crate::RenderedView::QueueRow);
+         let album_id = self.item.get_db_album_id();
+         let track_id = self.item.get_db_id();
++        let item_uid = self.item.uid();
+         let data_entity = queue_metadata::queue_ui_data(cx, &self.item);
+         let ui_data = data_entity.read(cx);
++        let metrics = listenfree_queue_layout::compute_row_metrics(self.last_layout_mode);
+         let theme = cx.global::<Theme>();
+         let is_available = self.is_available;
+         let is_selected = self.selection.read(cx).contains(self.idx);
++        let is_hovered = self.is_hovered;
+ 
+         if let Some(item) = ui_data.as_ref() {
+             // 仅在条目时长变化时重建时长文本。
+@@ -359,13 +436,11 @@ impl Render for QueueItem {
+                     && scroll_handle.should_draw_vertical_scrollbar()
+             };
+             // queue.position 的 0 是双义值：停止态被播放线程置 0 作「无当前
+-            // 曲目」哨兵（thread.rs 的撤销到空路径发 QueuePositionChanged(0)，
+-            // 且 stop() 后 position 可能残留旧值），播放中的 0 则真的是队头
+-            // 在播——只比 current==idx 会让停止后的第 0 行假高亮（undo 清空
+-            // 播放历史后尤其误导）。播放态守卫：Stopped 下不高亮任何行。
+-            let playing =
+-                *cx.global::<PlaybackInfo>().playback_state.read(cx) != PlaybackState::Stopped;
+-            let is_current = playing && self.current == self.idx;
++            // 曲目」哨兵，播放/暂停态才是当前曲目。Stopped 下不高亮任何行。
++            let playback_state = *cx.global::<PlaybackInfo>().playback_state.read(cx);
++            let is_playback_active = playback_state != PlaybackState::Stopped;
++            let is_playing = playback_state == PlaybackState::Playing;
++            let is_current = is_playback_active && self.current == self.idx;
+             let image_key = track_id.map(ManagedImageKey::Track).or_else(|| {
+                 #[cfg(feature = "online_sources")]
+                 {
+@@ -377,21 +452,21 @@ impl Render for QueueItem {
+                 Some(ManagedImageKey::track_file(self.item.get_path()))
+             });
+             let idx = self.idx;
+-            // 停止态下 queue.position 是 0 哨兵/残留旧值（is_current 同款守卫），
+-            // 不作为 shift 区间选择的锚点——锚到不可见/误导行会展开错误区间。
+-            let current = playing.then_some(self.current);
++            let current_active = is_playback_active.then_some(self.current);
+             let selection = self.selection.clone();
+             let selection_for_drag = selection.clone();
+             let selection_for_aux = selection.clone();
+             let selection_for_menu = selection.clone();
+-            let selection_read = selection.read(cx);
+-            let is_multi_selected = selection_read.is_multi() && selection_read.contains(idx);
++            let drag_manager_for_click = self.drag_drop_manager.clone();
++            let drag_manager_for_play = self.drag_drop_manager.clone();
+             let single_track_id = self.track_id;
+             let queue_item_entity = cx.entity();
+-            // add_to 是首次用菜单时才懒创建，它的存在与否不再能区分
+-            // 库内曲目与在线曲目
+             let has_add_to = self.track_id.is_some();
+             let is_liked = self.is_liked.is_some();
++            let show_inline_actions = metrics.show_inline_actions && (is_hovered || is_selected);
++            let can_play_next = is_available
++                && !is_current
++                && current_active.map_or(idx != 0, |cur| idx != cur + 1);
+ 
+             let item_state =
+                 DragDropItemState::for_index(self.drag_drop_manager.read(cx), self.idx);
+@@ -400,322 +475,551 @@ impl Render for QueueItem {
+                 .name
+                 .clone()
+                 .unwrap_or_else(|| tr!("UNKNOWN_TRACK").into());
++            let artist_name: SharedString = item
++                .artist_name
++                .clone()
++                .unwrap_or_else(|| tr!("UNKNOWN_ARTIST").into());
++            // 仅读纯内存 album_cache（零 DB/文件 I/O），兼容由曲库页先行填充的专辑名。
++            let album_name = self.album_name.clone().or_else(|| {
++                album_id.and_then(|aid| {
++                    cx.global::<Models>()
++                        .album_cache
++                        .read(cx)
++                        .get(&aid)
++                        .map(|album| album.title.0.clone())
++                        .filter(|name| !name.trim().is_empty())
++                })
++            });
++            let subtitle: SharedString = if metrics.compact_rows {
++                if let Some(album) = album_name.as_deref().filter(|s| !s.trim().is_empty()) {
++                    listenfree_queue_layout::format_queue_subtitle(
++                        artist_name.as_ref(),
++                        Some(album),
++                        true,
++                    )
++                    .into()
++                } else {
++                    artist_name
++                }
++            } else {
++                artist_name
++            };
++            let album_display: SharedString = if metrics.show_album_column {
++                album_name.unwrap_or_else(|| tr!("UNKNOWN_ALBUM").into())
++            } else {
++                SharedString::default()
++            };
+ 
+-            context(ElementId::View(cx.entity_id()))
+-                .with(
++            let row_bg = if is_selected && !item_state.is_being_dragged {
++                Some(theme.queue_item_selected)
++            } else if is_current && !item_state.is_being_dragged {
++                Some(theme.queue_item_current)
++            } else {
++                None
++            };
++            let hover_bg = theme.nav_button_hover;
++            let active_bg = theme.nav_button_active;
++            let row_hover_bg = theme.queue_item_hover;
++            let row_active_bg = theme.queue_item_active;
++            let primary_color = theme.text;
++            let secondary_color = theme.text_secondary;
++            let placeholder_color = theme.text_disabled;
++            let accent_color = theme.button_primary;
++            let accent_text = theme.button_primary_text;
++            let liked_color = theme.liked_song;
++            let cover_bg = theme.album_art_background;
++            let action_slot_width = if metrics.show_inline_actions {
++                metrics.action_width / 2.0
++            } else {
++                0.0
++            };
++            let action_icon_size = if metrics.compact_rows { 16.0 } else { 18.0 };
++            let cover_icon_size = if metrics.compact_rows { 14.0 } else { 16.0 };
++            let remove_btn_size = if self.last_layout_mode.narrow_panel {
++                24.0
++            } else {
++                28.0
++            };
++            let remove_opacity = if is_hovered || is_selected { 1.0 } else { 0.55 };
++
++            let play_tip: SharedString = tr!("PLAY_NOW").into();
++            let like_tip: SharedString = if is_liked {
++                tr!("UNLIKE").into()
++            } else {
++                tr!("LIKE").into()
++            };
++            let play_next_tip: SharedString = tr!("PLAY_NEXT").into();
++            let remove_tip: SharedString = tr!("REMOVE_FROM_QUEUE").into();
++
++            let mut row = div()
++                .id("item-contents")
++                .relative()
++                .w_full()
++                .h_full()
++                .flex()
++                .items_center()
++                .overflow_x_hidden()
++                .rounded(px(metrics.row_radius))
++                .pr(px(metrics.right_pad))
++                // 常驻绘制滚动条时补额外右内边距，避免滚动条盖住逐行移除按钮。
++                .when(scrollbar_always_visible, |div| div.pr(px(25.0)))
++                .when(is_available, |div| div.cursor_pointer())
++                .when(!is_available, |div| div.cursor_default().opacity(0.5))
++                .when(item_state.is_being_dragged, |div| div.opacity(0.5))
++                .when_some(row_bg, |div, bg| div.bg(bg))
++                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
++                    if this.is_hovered != *hovered {
++                        this.is_hovered = *hovered;
++                        cx.notify();
++                    }
++                }))
++                .when(
++                    is_available && !is_selected && !item_state.is_being_dragged,
++                    |div| {
++                        div.hover(move |div| div.bg(row_hover_bg))
++                            .active(move |div| div.bg(row_active_bg))
++                    },
++                )
++                .when(
++                    is_available && is_selected && !item_state.is_being_dragged,
++                    |div| div.active(move |div| div.bg(row_active_bg)),
++                )
++                .when(is_available, |div| {
++                    div.on_click(move |event: &ClickEvent, _, cx| {
++                        cx.stop_propagation();
++                        let dragging = is_dragging_now(cx, &drag_manager_for_click);
++                        let modifiers = event.modifiers();
++                        let ctrl = modifiers.control || modifiers.platform;
++                        let action = listenfree_queue_layout::resolve_queue_click_action(
++                            event.click_count(),
++                            ctrl,
++                            modifiers.shift,
++                            is_available,
++                            dragging,
++                        );
++                        if matches!(action, QueueClickAction::None) {
++                            return;
++                        }
++                        let Some(live_idx) = resolve_live_queue_index(cx, item_uid) else {
++                            return;
++                        };
++                        match action {
++                            QueueClickAction::Jump => {
++                                cx.global::<PlaybackInterface>().jump(live_idx);
++                            }
++                            QueueClickAction::CtrlToggle => {
++                                selection.update(cx, |s, cx| s.ctrl_toggle(live_idx, cx));
++                            }
++                            QueueClickAction::ShiftRange => {
++                                let live_current = current_active_queue_index(cx);
++                                selection
++                                    .update(cx, |s, cx| s.shift_range(live_idx, live_current, cx));
++                            }
++                            QueueClickAction::None => {}
++                        }
++                    })
++                })
++                .on_aux_click(move |ev: &ClickEvent, _, cx| {
++                    if ev.is_right_click()
++                        && let Some(live_idx) = resolve_live_queue_index(cx, item_uid)
++                        && !selection_for_aux.read(cx).contains(live_idx)
++                    {
++                        selection_for_aux.update(cx, |s, cx| s.select(live_idx, cx));
++                    }
++                });
++
++            if is_available {
++                // 拖拽负载基底只在显示名变化（元数据加载）时重建；
++                // 每帧只克隆它并重新盖上实时索引与选中状态。
++                if self
++                    .drag_base
++                    .as_ref()
++                    .is_none_or(|(name, _)| *name != track_name)
++                {
++                    let base = if let Some(tid) = self.track_id {
++                        TrackDragData::from_track(
++                            tid,
++                            album_id,
++                            self.item.get_path().to_path_buf(),
++                            track_name.clone(),
++                        )
++                    } else {
++                        TrackDragData::new(self.item.get_path().to_path_buf(), track_name.clone())
++                    };
++                    self.drag_base = Some((track_name.clone(), base));
++                }
++                if let Some((_, base)) = self.drag_base.as_ref() {
++                    let mut drag_data = base.clone().with_reorder_info(QUEUE_LIST_ID, idx);
++
++                    if is_selected {
++                        let selection_epoch = selection_for_drag.read(cx).epoch();
++                        if self
++                            .drag_others
++                            .as_ref()
++                            .is_none_or(|c| c.epoch != selection_epoch || c.idx != idx)
++                        {
++                            let others: Arc<[usize]> = selection_for_drag
++                                .read(cx)
++                                .sorted()
++                                .iter()
++                                .filter(|&&i| i != idx)
++                                .copied()
++                                .collect();
++                            let others_uids: Arc<[u64]> = {
++                                let queue = cx.global::<Models>().queue.read(cx);
++                                let data = queue.data.read_recovered();
++                                others
++                                    .iter()
++                                    .map(|&i| data.get(i).map(|item| item.uid()))
++                                    .collect::<Option<Vec<u64>>>()
++                                    .unwrap_or_default()
++                                    .into()
++                            };
++                            self.drag_others = Some(DragOthers {
++                                epoch: selection_epoch,
++                                idx,
++                                indices: others,
++                                uids: others_uids,
++                            });
++                        }
++                        if let Some(cache) = &self.drag_others {
++                            drag_data = drag_data.with_additional_indices(cache.indices.clone());
++                        }
++                    }
++
++                    let drag_label = track_name.clone();
++                    let others_uids = self.drag_others.as_ref().map(|cache| cache.uids.clone());
++                    let drag_ledger = self.drag_ledger.clone();
++                    row = row
++                        .on_drag(drag_data, move |drag, _, _, cx| {
++                            let entry =
++                                build_drag_fingerprints(drag, item_uid, others_uids.as_deref());
++                            drag_ledger.update(cx, |ledger, _| ledger.entry = entry);
++                            DragPreview::new(cx, drag_label.clone())
++                        })
++                        .drag_over::<TrackDragData>(move |style, _, _, _| {
++                            style.bg(gpui::rgba(0x88888822))
++                        });
++                }
++            }
++
++            if is_current && !item_state.is_being_dragged {
++                row = row.child(
+                     div()
+-                        .w_full()
+-                        .id("item-contents")
++                        .absolute()
++                        .left(px(2.0))
++                        .top(px(17.0))
++                        .w(px(3.0))
++                        .h(px(25.0))
++                        .rounded_full()
++                        .bg(accent_color),
++                );
++            }
++
++            // 前导序号 / 悬停独立播放按钮（SongRow.qml: songRowNumber / songRowPlay）。
++            let number_slot = div()
++                .w(px(metrics.number_width))
++                .h_full()
++                .flex_shrink_0()
++                .flex()
++                .items_center()
++                .justify_center()
++                .child(if is_hovered && is_available {
++                    div()
++                        .id(("queue-row-play", item_uid))
++                        .w(px(24.0))
++                        .h(px(24.0))
++                        .rounded(px(7.0))
+                         .flex()
+-                        .flex_shrink_0()
+-                        .overflow_x_hidden()
+-                        .gap(px(11.0))
+-                        .h(px(QUEUE_ITEM_HEIGHT))
+-                        .px(px(17.0))
+-                        .py(px(11.0))
+-                        // 常驻绘制滚动条时补额外内边距：
+-                        // 11px 队列行内边距 + 4px 滚动条 + 10px 余量
+-                        .when(scrollbar_always_visible, |div| div.pr(px(25.0)))
+-                        .when(is_available, |div| div.cursor_pointer())
+-                        .when(!is_available, |div| div.cursor_default().opacity(0.5))
+-                        .relative()
+-                        // 默认下边框——始终存在
+-                        .border_b(px(1.0))
+-                        .border_color(theme.border_color)
+-                        .when(item_state.is_being_dragged, |div| div.opacity(0.5))
+-                        .when(is_selected && !item_state.is_being_dragged, |div| {
+-                            div.bg(theme.queue_item_selected)
++                        .items_center()
++                        .justify_center()
++                        .cursor_pointer()
++                        .hover(move |s| s.bg(hover_bg))
++                        .active(move |s| s.bg(active_bg))
++                        .tooltip(build_tooltip(play_tip))
++                        .on_click(move |_, _, cx| {
++                            cx.stop_propagation();
++                            if is_dragging_now(cx, &drag_manager_for_play) {
++                                return;
++                            }
++                            if let Some(live_idx) = resolve_live_queue_index(cx, item_uid) {
++                                cx.global::<PlaybackInterface>().jump(live_idx);
++                            }
+                         })
+-                        .when(
+-                            !is_selected && is_current && !item_state.is_being_dragged,
+-                            |div| {
+-                                div.bg(theme.queue_item_current)
+-                                    .border_l(px(3.0))
+-                                    .border_color(theme.button_primary)
+-                            },
+-                        )
+-                        .when(is_available, |div| {
+-                            div.on_click(move |event: &ClickEvent, _, cx| {
+-                                cx.stop_propagation();
+-                                let modifiers = event.modifiers();
+-                                let ctrl = modifiers.control || modifiers.platform;
+-
+-                                let select_on_click = cx
+-                                    .global::<SettingsGlobal>()
+-                                    .model
+-                                    .read(cx)
+-                                    .interface
+-                                    .queue_select_on_click;
+-
+-                                if event.click_count() == 2 {
+-                                    cx.global::<PlaybackInterface>().jump(idx);
+-                                } else if ctrl {
+-                                    selection.update(cx, |s, cx| s.ctrl_toggle(idx, cx));
+-                                } else if modifiers.shift {
+-                                    selection.update(cx, |s, cx| s.shift_range(idx, current, cx));
+-                                } else if select_on_click {
+-                                    selection.update(cx, |s, cx| s.select(idx, cx));
+-                                } else {
+-                                    cx.global::<PlaybackInterface>().jump(idx);
+-                                }
+-                            })
++                        .child(icon(PLAY).size(px(14.0)).text_color(primary_color))
++                        .into_any_element()
++                } else {
++                    div()
++                        .text_size(px(metrics.number_font_size))
++                        .when(is_current, |d| {
++                            d.font_weight(FontWeight::SEMIBOLD).text_color(accent_color)
+                         })
+-                        .when(
+-                            is_available && !is_selected && !item_state.is_being_dragged,
+-                            |div| {
+-                                div.hover(|div| div.bg(theme.queue_item_hover))
+-                                    .active(|div| div.bg(theme.queue_item_active))
+-                            },
+-                        )
+-                        .when(
+-                            is_available && is_selected && !item_state.is_being_dragged,
+-                            |div| {
+-                                div.hover(|div| div.bg(theme.queue_item_selected))
+-                                    .active(|div| div.bg(theme.queue_item_active))
+-                            },
++                        .when(!is_current, |d| d.text_color(secondary_color))
++                        .child((idx + 1).to_string())
++                        .into_any_element()
++                });
++
++            // 封面缩略图 + 占位图标；仅正在播放态显示三段电平指示。
++            let cover_slot = div()
++                .w(px(metrics.cover_gap_left
++                    + metrics.cover_size
++                    + metrics.title_gap_left))
++                .pl(px(metrics.cover_gap_left))
++                .pr(px(metrics.title_gap_left))
++                .flex_shrink_0()
++                .flex()
++                .items_center()
++                .child(
++                    div()
++                        .relative()
++                        .w(px(metrics.cover_size))
++                        .h(px(metrics.cover_size))
++                        .rounded(px(metrics.cover_radius))
++                        .overflow_hidden()
++                        .bg(cover_bg)
++                        .flex()
++                        .items_center()
++                        .justify_center()
++                        .child(
++                            icon(MUSIC)
++                                .size(px(cover_icon_size))
++                                .text_color(placeholder_color),
+                         )
+-                        .when(is_available, |div| {
+-                            // 拖拽负载基底只在显示名变化（元数据加载）时重建；
+-                            // 每帧只克隆它并重新盖上实时索引与选中状态——
+-                            // 名称（SharedString）与路径（Arc<Path>）均为引用
+-                            // 计数克隆，逐帧重盖章不重新分配字节。
+-                            if self
+-                                .drag_base
+-                                .as_ref()
+-                                .is_none_or(|(name, _)| *name != track_name)
+-                            {
+-                                let base = if let Some(tid) = self.track_id {
+-                                    TrackDragData::from_track(
+-                                        tid,
+-                                        album_id,
+-                                        self.item.get_path().to_path_buf(),
+-                                        track_name.clone(),
++                        .when_some(image_key, |div, key| {
++                            div.child(
++                                managed_image(("queue-art", item_uid), key)
++                                    .absolute()
++                                    .inset_0()
++                                    .w(px(metrics.cover_size))
++                                    .h(px(metrics.cover_size))
++                                    .object_fit(ObjectFit::Cover)
++                                    .rounded(px(metrics.cover_radius))
++                                    .thumb(),
++                            )
++                        })
++                        .when(is_current && is_playing, |container| {
++                            container.child(
++                                div()
++                                    .absolute()
++                                    .inset_0()
++                                    .rounded(px(metrics.cover_radius))
++                                    .bg(Rgba::new(0.0, 0.0, 0.0, 0.45))
++                                    .flex()
++                                    .items_center()
++                                    .justify_center()
++                                    .gap(px(2.0))
++                                    .child(
++                                        div().w(px(2.5)).h(px(12.0)).rounded_full().bg(accent_text),
+                                     )
+-                                } else {
+-                                    TrackDragData::new(
+-                                        self.item.get_path().to_path_buf(),
+-                                        track_name.clone(),
++                                    .child(
++                                        div().w(px(2.5)).h(px(8.0)).rounded_full().bg(accent_text),
+                                     )
+-                                };
+-                                self.drag_base = Some((track_name.clone(), base));
+-                            }
+-                            let mut drag_data = self.drag_base.as_ref().unwrap().1.clone();
+-                            drag_data = drag_data.with_reorder_info(QUEUE_LIST_ID, idx);
+-
+-                            if is_selected {
+-                                // 多选拖拽同伴：有序选中集减去本行。整个拖拽
+-                                // 会话用缓存而非每帧重算——为什么安全：
+-                                // 1. `QueueSelection::sorted()` 本就是每次变更
+-                                //    重建的快照，有序集合本身不会过期；本缓存
+-                                //    只去掉喂给负载的那次每帧 filter+collect 分配。
+-                                // 2. 每个选中变更器都由点击驱动
+-                                //    （`on_click`/`on_aux_click`），拖拽进行中
+-                                //    集合不可能变化。
+-                                // 3. 即使未来某个变更器在拖拽中途触发，它的
+-                                //    epoch 自增会在下一帧重建缓存——输出与旧的
+-                                //    每帧重算完全一致，绝不会过期。
+-                                // 4. 队列内容变化会清空选中（Queue 观察者）
+-                                //    → epoch 自增 → 坐标与 uid 指纹整组重建。
+-                                let selection_epoch = selection_for_drag.read(cx).epoch();
+-                                if self
+-                                    .drag_others
+-                                    .as_ref()
+-                                    .is_none_or(|c| c.epoch != selection_epoch || c.idx != idx)
+-                                {
+-                                    let others: Arc<[usize]> = selection_for_drag
+-                                        .read(cx)
+-                                        .sorted()
+-                                        .iter()
+-                                        .filter(|&&i| i != idx)
+-                                        .copied()
+-                                        .collect();
+-                                    // 同帧捕获同伴槽位的 uid 指纹（与上面的
+-                                    // 索引快照一一对应）：负载坐标在拖拽开始
+-                                    // 那一刻冻结，投放时要靠这份同帧指纹才能
+-                                    // 重验并重解析为当前索引（见
+-                                    // InternalDragLedger）。
+-                                    let others_uids: Arc<[u64]> = {
+-                                        let queue = cx.global::<Models>().queue.read(cx);
+-                                        let data = queue.data.read_recovered();
+-                                        others
+-                                            .iter()
+-                                            .map(|&i| data.get(i).map(|item| item.uid()))
+-                                            .collect::<Option<Vec<u64>>>()
+-                                            // 越界即选中集与队列脱钩（理论不可达：
+-                                            // 内容变化即清空选中）——记空指纹，
+-                                            // 投放侧按数量不符取消，而不是移错行
+-                                            .unwrap_or_default()
+-                                            .into()
+-                                    };
+-                                    self.drag_others = Some(DragOthers {
+-                                        epoch: selection_epoch,
+-                                        idx,
+-                                        indices: others,
+-                                        uids: others_uids,
+-                                    });
+-                                }
+-                                if let Some(cache) = &self.drag_others {
+-                                    // 引用计数自增：负载上的
+-                                    // `additional_indices` 是 `Arc<[usize]>`
+-                                    drag_data =
+-                                        drag_data.with_additional_indices(cache.indices.clone());
+-                                }
+-                            }
++                                    .child(
++                                        div().w(px(2.5)).h(px(14.0)).rounded_full().bg(accent_text),
++                                    ),
++                            )
++                        }),
++                );
+ 
+-                            div.on_drag(drag_data, {
+-                                // 取一份克隆：下面的 move 闭包不能吞掉本次
+-                                // render 里后面还要复用的 `track_name`
+-                                let track_name = track_name.clone();
+-                                // 指纹与负载同帧冻结：source 的 uid 就是本行
+-                                // 条目（行视图以 uid 为键，与负载的 source 坐标
+-                                // 恒一致），同伴 uid 借上面的同帧缓存。
+-                                let own_uid = self.item.uid();
+-                                let others_uids =
+-                                    self.drag_others.as_ref().map(|cache| cache.uids.clone());
+-                                let drag_ledger = self.drag_ledger.clone();
+-                                // 本构造器由 gpui 在拖拽激活那一刻调用一次
+-                                // （官方语义：等价 on-drag-start）：把负载坐标与
+-                                // 同帧 uid 指纹一起记入账本——负载在整个拖拽
+-                                // 会话里恒定，这份账本就是投放侧唯一的对账依据。
+-                                move |drag, _, _, cx| {
+-                                    let entry = build_drag_fingerprints(
+-                                        drag,
+-                                        own_uid,
+-                                        others_uids.as_deref(),
+-                                    );
+-                                    drag_ledger.update(cx, |ledger, _| ledger.entry = entry);
+-                                    DragPreview::new(cx, track_name.clone())
+-                                }
++            row = row.child(number_slot).child(cover_slot).child(
++                div()
++                    .flex_1()
++                    .min_w(px(36.0))
++                    .pr(px(4.0))
++                    .overflow_hidden()
++                    .flex()
++                    .flex_col()
++                    .justify_center()
++                    .gap(px(3.0))
++                    .child(
++                        div()
++                            .w_full()
++                            .min_w(px(0.0))
++                            .text_size(px(metrics.title_font_size))
++                            .font_weight(if is_current {
++                                FontWeight::SEMIBOLD
++                            } else {
++                                FontWeight::MEDIUM
+                             })
+-                            .drag_over::<TrackDragData>(
+-                                move |style, _, _, _| style.bg(gpui::rgba(0x88888822)),
+-                            )
+-                        })
+-                        .on_aux_click(move |ev: &ClickEvent, _, cx| {
+-                            if ev.is_right_click() && !selection_for_aux.read(cx).contains(idx) {
+-                                selection_for_aux.update(cx, |s, cx| s.select(idx, cx));
+-                            }
+-                        })
+-                        .child(DropIndicator::with_state(
+-                            item_state.is_drop_target_before,
+-                            item_state.is_drop_target_after,
+-                            theme.button_primary,
+-                        ))
+-                        .child(
+-                            div()
+-                                .relative()
+-                                .w(px(36.0))
+-                                .h(px(36.0))
+-                                .flex_shrink_0()
+-                                .child(
+-                                    div()
+-                                        .id("album-art")
+-                                        .rounded(px(theme.radius_sm))
+-                                        .bg(theme.album_art_background)
+-                                        .shadow_sm()
+-                                        .size_full()
+-                                        .when_some(image_key, |div, key| {
+-                                            div.child(
+-                                                managed_image(("queue-art", idx), key)
+-                                                    .size_full()
+-                                                    .object_fit(ObjectFit::Fill)
+-                                                    .rounded(px(theme.radius_sm))
+-                                                    .thumb(),
+-                                            )
+-                                        }),
+-                                )
+-                                .when(is_current, |container| {
+-                                    container.child(
+-                                        div()
+-                                            .absolute()
+-                                            .inset_0()
+-                                            .rounded(px(theme.radius_sm))
+-                                            .bg(Rgba::new(0.0, 0.0, 0.0, 0.45))
+-                                            .flex()
+-                                            .items_center()
+-                                            .justify_center()
+-                                            .gap(px(2.0))
+-                                            .child(
+-                                                div()
+-                                                    .w(px(2.5))
+-                                                    .h(px(14.0))
+-                                                    .rounded_full()
+-                                                    .bg(theme.button_primary_text),
+-                                            )
+-                                            .child(
+-                                                div()
+-                                                    .w(px(2.5))
+-                                                    .h(px(10.0))
+-                                                    .rounded_full()
+-                                                    .bg(theme.button_primary_text),
+-                                            )
+-                                            .child(
+-                                                div()
+-                                                    .w(px(2.5))
+-                                                    .h(px(16.0))
+-                                                    .rounded_full()
+-                                                    .bg(theme.button_primary_text),
+-                                            ),
+-                                    )
+-                                }),
+-                        )
+-                        .child(
+-                            div()
+-                                .flex()
+-                                .flex_col()
+-                                .line_height(rems(1.0))
+-                                .text_size(px(15.0))
+-                                .gap_1()
+-                                .w_full()
+-                                .overflow_x_hidden()
+-                                .child(
+-                                    div()
+-                                        .w_full()
+-                                        .text_ellipsis()
+-                                        .font_weight(FontWeight::EXTRA_BOLD)
+-                                        // 复用上面算好的每帧 `track_name`，
+-                                        // 不再每帧调一次 tr!
+-                                        .child(track_name),
+-                                )
+-                                .child(
+-                                    div()
+-                                        .overflow_x_hidden()
+-                                        .flex()
+-                                        .w_full()
+-                                        .max_w_full()
+-                                        .justify_between()
+-                                        .child(
+-                                            div()
+-                                                .text_ellipsis()
+-                                                .overflow_x_hidden()
+-                                                .flex_shrink(1.0)
+-                                                .child(item.artist_name.clone().unwrap_or_else(
+-                                                    || tr!("UNKNOWN_ARTIST").into(),
+-                                                )),
++                            .text_color(primary_color)
++                            .overflow_x_hidden()
++                            .whitespace_nowrap()
++                            .text_ellipsis()
++                            .child(track_name),
++                    )
++                    .child(
++                        div()
++                            .w_full()
++                            .min_w(px(0.0))
++                            .text_size(px(metrics.subtitle_font_size))
++                            .text_color(secondary_color)
++                            .overflow_x_hidden()
++                            .whitespace_nowrap()
++                            .text_ellipsis()
++                            .child(subtitle),
++                    ),
++            );
++
++            if metrics.show_inline_actions {
++                let like_enabled = is_available && single_track_id.is_some();
++                row = row.child(
++                    div()
++                        .w(px(metrics.action_width))
++                        .h(px(32.0))
++                        .flex_shrink_0()
++                        .flex()
++                        .items_center()
++                        .justify_center()
++                        .when(show_inline_actions, |this| {
++                            this.child(queue_action_button(
++                                ("queue-row-like", item_uid),
++                                action_slot_width,
++                                28.0,
++                                if is_liked { HEART_FILLED } else { HEART },
++                                action_icon_size,
++                                if is_liked {
++                                    liked_color
++                                } else {
++                                    secondary_color
++                                },
++                                hover_bg,
++                                active_bg,
++                                like_enabled,
++                                like_tip,
++                                {
++                                    let entity = queue_item_entity.clone();
++                                    move |_, _, cx| {
++                                        cx.stop_propagation();
++                                        if like_enabled && let Some(tid) = single_track_id {
++                                            toggle_like(tid, entity.clone(), cx);
++                                        }
++                                    }
++                                },
++                            ))
++                            .child(queue_action_button(
++                                ("queue-row-play-next", item_uid),
++                                action_slot_width,
++                                28.0,
++                                PLAYLIST_ADD,
++                                action_icon_size,
++                                secondary_color,
++                                hover_bg,
++                                active_bg,
++                                can_play_next,
++                                play_next_tip,
++                                move |_, _, cx| {
++                                    cx.stop_propagation();
++                                    if !can_play_next {
++                                        return;
++                                    }
++                                    let Some(live_idx) = resolve_live_queue_index(cx, item_uid)
++                                    else {
++                                        return;
++                                    };
++                                    let live_len = cx
++                                        .global::<Models>()
++                                        .queue
++                                        .read(cx)
++                                        .data
++                                        .read_recovered()
++                                        .len();
++                                    let live_current = current_active_queue_index(cx);
++                                    if let Some(target) =
++                                        listenfree_queue_layout::play_next_move_target(
++                                            live_idx,
++                                            live_current,
++                                            live_len,
+                                         )
+-                                        .when_some(duration_text, |child, text| {
+-                                            child.child(
+-                                                div()
+-                                                    .flex_shrink_0()
+-                                                    .ml(px(6.0))
+-                                                    .font_weight(FontWeight::SEMIBOLD)
+-                                                    .text_color(theme.text_secondary)
+-                                                    .child(text),
+-                                            )
+-                                        }),
+-                                ),
+-                        ),
++                                    {
++                                        cx.global::<PlaybackInterface>()
++                                            .move_item(live_idx, target);
++                                    }
++                                },
++                            ))
++                        }),
++                );
++            }
++
++            if metrics.show_album_column {
++                row = row.child(
++                    div()
++                        .flex_grow(0.45)
++                        .flex_basis(px(0.0))
++                        .min_w(px(metrics.album_min_width))
++                        .px(px(8.0))
++                        .text_size(px(metrics.album_font_size))
++                        .text_color(secondary_color)
++                        .overflow_hidden()
++                        .whitespace_nowrap()
++                        .text_ellipsis()
++                        .child(album_display),
++                );
++            }
++
++            row = row
++                .child(
++                    div()
++                        .w(px(metrics.time_width))
++                        .min_w(px(metrics.time_width))
++                        .ml(px(metrics.time_gap_left))
++                        .flex_shrink_0()
++                        .text_size(px(metrics.time_font_size))
++                        .text_color(secondary_color)
++                        .text_align(TextAlign::Right)
++                        .whitespace_nowrap()
++                        .when_some(duration_text, |d, text| d.child(text)),
+                 )
++                .child(
++                    div()
++                        .flex_shrink_0()
++                        .opacity(remove_opacity)
++                        .child(queue_action_button(
++                            ("queue-row-remove", item_uid),
++                            metrics.remove_width,
++                            remove_btn_size,
++                            CROSS,
++                            f32::from(ICON_SM),
++                            secondary_color,
++                            hover_bg,
++                            active_bg,
++                            true,
++                            remove_tip,
++                            move |_, _, cx| {
++                                cx.stop_propagation();
++                                if let Some(live_idx) = resolve_live_queue_index(cx, item_uid) {
++                                    cx.global::<PlaybackInterface>().remove_item(live_idx);
++                                } else {
++                                    emit_stale_remove_toast();
++                                }
++                            },
++                        )),
++                );
++
++            let slot = div()
++                .relative()
++                .w_full()
++                .h(px(QUEUE_ITEM_HEIGHT))
++                .py(px(metrics.pill_gap_y))
++                .child(DropIndicator::with_state(
++                    item_state.is_drop_target_before,
++                    item_state.is_drop_target_after,
++                    accent_color,
++                ))
++                .child(row);
++
++            context(ElementId::View(cx.entity_id()))
++                .with(slot)
+                 .menu_on_open(move |_, cx| {
++                    let live_idx = resolve_live_queue_index(cx, item_uid);
++                    let is_multi_selected = live_idx.is_some_and(|i| {
++                        let selection_read = selection_for_menu.read(cx);
++                        selection_read.is_multi() && selection_read.contains(i)
++                    });
+                     if is_multi_selected {
+                         // 选中集与队列的快照在这里（菜单打开时）取，
+                         // 而不是每帧渲染时取。
+                         let remove_indices = selection_for_menu.read(cx).indices();
+                         let remove_count = remove_indices.len();
+-                        // 每个选中行一条 (index, track_id, path)，在菜单打开时
+-                        // 取。菜单开着的时候队列可能并发变化（播放时自动插入、
+-                        // 从别的入口移除），所以「移除 N 项」回调删除前会重新
+-                        // 校验这份快照：光靠索引会把如今占在这些位置上的行删掉。
+                         let remove_snapshot: Vec<(usize, Option<i64>, PathBuf)> = {
+                             let queue = cx.global::<Models>().queue.read(cx);
+                             let queue_data = queue.data.read_recovered();
+@@ -734,10 +1038,6 @@ impl Render for QueueItem {
+                             .collect();
+                         let add_to_ids = selected_track_ids.clone();
+ 
+-                        // 缓存的 liked-ids 集合（见 is_song_liked）：菜单只需要
+-                        // 已收藏/未收藏这个布尔量来决定图标与标签，且取消收藏
+-                        // 按曲目 id 删除——这里不需要 playlist_item 行 id，
+-                        // 也零 DB 访问。
+                         let liked_ids: Vec<i64> = selected_track_ids
+                             .iter()
+                             .copied()
+@@ -768,10 +1068,6 @@ impl Render for QueueItem {
+                                         tr!("LIKE")
+                                     },
+                                     move |_, _, cx| {
+-                                        // 一次批量切换：对从未收藏过的 id，
+-                                        // 取消收藏的 DELETE 是空操作，所以无论
+-                                        // 哪一侧都只有已收藏的子集会变动
+-                                        // （见 toggle_album_like）。
+                                         toggle_album_like(
+                                             track_ids_for_like.clone(),
+                                             any_liked,
+@@ -791,9 +1087,6 @@ impl Render for QueueItem {
+                                     count = remove_count
+                                 ),
+                                 move |_, _, cx| {
+-                                    // 仅当菜单打开时快照的每个槽位仍持有相同
+-                                    // 内容才执行；菜单开着期间队列被改动会让
+-                                    // 捕获的索引失效（见上面的 `remove_snapshot`）。
+                                     if remove_snapshot.iter().all(|&(i, id, ref path)| {
+                                         queue_slot_matches(cx, i, id, path)
+                                     }) {
+@@ -810,22 +1103,18 @@ impl Render for QueueItem {
+                                 },
+                             ))
+                     } else {
+-                        // 在菜单打开时快照该行内容（与上面的多选快照同一时刻）：
+-                        // 点击落地前队列可能已变化，所以移除回调重新校验，
+-                        // 而不是直接相信捕获的 `idx`。
+-                        let remove_snapshot = {
++                        let target_idx = live_idx.unwrap_or(idx);
++                        let remove_snapshot = live_idx.and_then(|i| {
+                             let queue = cx.global::<Models>().queue.read(cx);
+                             let queue_data = queue.data.read_recovered();
+                             queue_data
+-                                .get(idx)
++                                .get(i)
+                                 .map(|item| (item.get_db_id(), item.get_path().clone()))
+-                        };
++                        });
+                         let artist_ids = single_track_id
+                             .and_then(|id| cx.artist_ids_for_track(id).ok())
+                             .unwrap_or_default();
+                         let can_go_to_artist = !artist_ids.is_empty();
+-                        // 「在文件管理器中显示」的数据源与移除回调共用同一份
+-                        // 打开时快照；克隆 path，别把 remove_snapshot 搬进闭包
+                         let reveal_path = remove_snapshot
+                             .as_ref()
+                             .map(|(_, path)| path.clone());
+@@ -911,18 +1200,16 @@ impl Render for QueueItem {
+                                 Some(CROSS),
+                                 tr!("REMOVE_FROM_QUEUE", "Remove from queue"),
+                                 move |_, _, cx| {
+-                                    // 与上面 remove_items 同样的过期索引守卫：
+-                                    // 只有快照的行内容仍在此位置时才删除。
+                                     let unchanged =
+                                         remove_snapshot.as_ref().is_some_and(|&(id, ref path)| {
+-                                            queue_slot_matches(cx, idx, id, path)
++                                            queue_slot_matches(cx, target_idx, id, path)
+                                         });
+                                     if unchanged {
+-                                        cx.global::<PlaybackInterface>().remove_item(idx);
++                                        cx.global::<PlaybackInterface>().remove_item(target_idx);
+                                     } else {
+                                         error!(
+                                             "queue remove cancelled: queue changed while the \
+-                                             remove menu was open (row {idx})"
++                                             remove menu was open (row {target_idx})"
+                                         );
+                                         emit_stale_remove_toast();
+                                     }
+@@ -933,16 +1220,19 @@ impl Render for QueueItem {
+                 })
+                 .into_any_element()
+         } else {
+-            // 元数据仍在加载：用普通方块保住该行的形状，列表不跳动；
+-            // 数据到位后条目会自行重绘。分隔线画在底边，与已加载行
+-            // （border_b）同口径——顶边会与队头标题的 border_b 叠成 2px，
+-            // 且与下一行交界处漏线。
++            // 元数据仍在加载：用圆角骨架保住行槽高度，列表不跳动。
+             div()
+                 .h(px(QUEUE_ITEM_HEIGHT))
+-                .border_b(px(1.0))
+-                .border_color(theme.border_color)
++                .py(px(metrics.pill_gap_y))
+                 .w_full()
+                 .id(ElementId::View(cx.entity_id()))
++                .child(
++                    div()
++                        .size_full()
++                        .rounded(px(metrics.row_radius))
++                        .bg(theme.background_tertiary)
++                        .opacity(0.45),
++                )
+                 .into_any_element()
+         }
+     }
+@@ -957,6 +1247,148 @@ fn emit_stale_remove_toast() {
+     )));
+ }
+ 
++/// 按实例 UID 解析当前活队列中的槽位索引；绝不回退到 0。
++fn resolve_live_queue_index(cx: &App, target_uid: u64) -> Option<usize> {
++    let queue = cx.global::<Models>().queue.read(cx);
++    let data = queue.data.read_recovered();
++    data.iter().position(|item| item.uid() == target_uid)
++}
++
++/// 读取当前非停止态下有效的队列索引。
++fn current_active_queue_index(cx: &App) -> Option<usize> {
++    let playback_active =
++        *cx.global::<PlaybackInfo>().playback_state.read(cx) != PlaybackState::Stopped;
++    let queue = cx.global::<Models>().queue.read(cx);
++    let queue_len = queue.data.read_recovered().len();
++    listenfree_queue_layout::valid_current_index(playback_active, queue.position, queue_len)
++}
++
++fn is_dragging_now(cx: &App, manager: &Entity<DragDropListManager>) -> bool {
++    cx.has_active_drag() || manager.read(cx).state.is_dragging
++}
++
++#[allow(clippy::too_many_arguments)]
++fn queue_action_button(
++    id: (&'static str, u64),
++    slot_width: f32,
++    button_size: f32,
++    icon_path: &'static str,
++    icon_size: f32,
++    glyph_color: Rgba,
++    hover_bg: Rgba,
++    active_bg: Rgba,
++    enabled: bool,
++    tooltip: SharedString,
++    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
++) -> Div {
++    let mut btn = div()
++        .id(id)
++        .w(px(button_size))
++        .h(px(button_size))
++        .rounded(px(8.0))
++        .flex()
++        .items_center()
++        .justify_center()
++        .tooltip(build_tooltip(tooltip))
++        .on_click(on_click)
++        .child(icon(icon_path).size(px(icon_size)).text_color(glyph_color));
++
++    if enabled {
++        btn = btn
++            .cursor_pointer()
++            .hover(move |s| s.bg(hover_bg))
++            .active(move |s| s.bg(active_bg));
++    } else {
++        btn = btn.opacity(0.3).cursor_default();
++    }
++
++    div()
++        .w(px(slot_width))
++        .h(px(32.0))
++        .flex_shrink_0()
++        .flex()
++        .items_center()
++        .justify_center()
++        .child(btn)
++}
++
++#[allow(clippy::too_many_arguments)]
++fn header_pill_button(
++    id: &'static str,
++    label: SharedString,
++    accent: bool,
++    enabled: bool,
++    theme: &Theme,
++    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
++) -> Stateful<Div> {
++    let bg = if !enabled {
++        theme.background_tertiary
++    } else if accent {
++        theme.button_primary
++    } else {
++        theme.button_secondary
++    };
++    let border = if !enabled {
++        theme.border_color
++    } else if accent {
++        theme.button_primary_border
++    } else {
++        theme.button_secondary_border
++    };
++    let text = if !enabled {
++        theme.text_disabled
++    } else if accent {
++        theme.button_primary_text
++    } else {
++        theme.button_secondary_text
++    };
++    let hover_bg = if accent {
++        theme.button_primary_hover
++    } else {
++        theme.button_secondary_hover
++    };
++    let hover_border = if accent {
++        theme.button_primary_border_hover
++    } else {
++        theme.button_secondary_border_hover
++    };
++    let active_bg = if accent {
++        theme.button_primary_active
++    } else {
++        theme.button_secondary_active
++    };
++
++    let mut pill = div()
++        .id(id)
++        .h(px(listenfree_queue_layout::HEADER_PILL_HEIGHT))
++        .px(px(12.0))
++        .flex_shrink_0()
++        .flex()
++        .items_center()
++        .justify_center()
++        .rounded(px(listenfree_queue_layout::HEADER_PILL_RADIUS))
++        .border_1()
++        .border_color(border)
++        .bg(bg)
++        .text_size(px(listenfree_queue_layout::HEADER_PILL_FONT_SIZE))
++        .font_weight(FontWeight::MEDIUM)
++        .text_color(text)
++        .whitespace_nowrap()
++        .child(label);
++
++    if enabled {
++        pill = pill
++            .cursor_pointer()
++            .hover(move |s| s.bg(hover_bg).border_color(hover_border))
++            .active(move |s| s.bg(active_bg))
++            .on_click(on_click);
++    } else {
++        pill = pill.opacity(0.45).cursor_default();
++    }
++
++    pill
++}
++
+ /// 若活队列在 `index` 处仍持有右键菜单打开时捕获的内容（曲目 id 与路径都相同）
+ /// 则为真。
+ ///
+@@ -1098,35 +1530,40 @@ pub struct Queue {
+     /// 队列内重排拖拽的指纹账本（行视图在拖拽开始时写入，投放回调读取
+     /// 对账，见 [`InternalDragLedger`]）。
+     drag_ledger: Entity<InternalDragLedger>,
++    /// 响应式面板布局模式（窄/紧凑/宽），由无高度 `canvas` 宽度探针更新。
++    layout_mode: Entity<QueueLayoutMode>,
++    layout_mode_cache: QueueLayoutMode,
++    pending_layout_mode: Rc<Cell<QueueLayoutMode>>,
+     last_queue_position: usize,
++    last_playback_active: bool,
+     queue_hovered: bool,
+     follow_current_pending: bool,
++    manual_locate_pending: bool,
+     follow_frame_scheduled: bool,
+     scroll_follow: SmoothScrollFollow,
+-    /// 格式化好的「(N 首) • (总时长)」摘要，对缓存的 `(queue_len, total_seconds)`
+-    /// 键有效。总时长是增量维护的（见 `rescan_views_and_summary`），所以渲染
+-    /// 路径只在键真的变动时才重新格式化。
+-    cached_summary: (usize, i64, SharedString),
++    /// 格式化好的曲数标签缓存，键为 `queue_len`。
++    cached_count: (usize, SharedString),
++    /// 格式化好的总时长标签与未完整提示缓存，键为 `(queue_len, total_secs, pending_count)`。
++    cached_duration: (
++        usize,
++        i64,
++        usize,
++        Option<SharedString>,
++        Option<SharedString>,
++    ),
+     /// 迄今已解析出的时长之和；`rescan_views_and_summary` 每次队列内容变化都
+     /// 重建，渲染期间随着待加载元数据落地继续累加。
+     summary_total: i64,
+     /// 时长尚未解析完成的索引集合。渲染只精确读这批（从而保持对它们元数据
+     /// 实体的响应式依赖），而不是每帧重扫整个队列。
+     pending_durations: Vec<usize>,
+-    /// 上一次执行行视图修剪所针对的槽位窗口 `(start, end)`。窗口没变时列表
+-    /// 闭包会跳过重建保留集；`rescan_views_and_summary` 每次队列内容变化都
+-    /// 重置它，因为槽位键随条目一起移动——变更后即便槽位窗口不变，键集合
+-    /// 也可能不同。仅位置变化的 notify 刻意不重置：没有键移动，而若跟随滚动
+-    /// 把另一段槽位范围带入视野，窗口元组本身就变了，修剪自然重跑。
++    /// 上一次执行行视图修剪所针对的槽位窗口 `(start, end)`。
+     last_prune_window: (usize, usize),
+     /// 面板隐藏期间收到队列内容变化（content_epoch 移动，见观察者）时置位：
+-    /// 行视图修剪与摘要重扫推迟到面板重新显示后的首次渲染。仅位置变化的
+-    /// notify 不置位——没有要补的账。
++    /// 行视图修剪与摘要重扫推迟到面板重新显示后的首次渲染。
+     needs_queue_rescan: bool,
+     /// 截至上一次 `rescan_views_and_summary` 时 `models::Queue::content_epoch`
+-    /// 的镜像：观察者用来判别内容是否变化。位置移动但 epoch 没动的队列 notify
+-    /// （每次切歌走的 `QueuePositionChanged` 路径）整个跳过重扫；为什么这样
+-    /// 安全见观察者。
++    /// 的镜像：观察者用来判别内容是否变化。
+     last_seen_content_epoch: u64,
+ }
+ 
+@@ -1135,10 +1572,24 @@ impl Queue {
+         cx.new(|cx| {
+             let views_model = cx.new(|_| FxHashMap::default());
+             let items = cx.global::<Models>().queue.clone();
+-            let initial_queue_position = items.read(cx).position;
+-            let initial_content_epoch = items.read(cx).content_epoch;
+-            let initial_has_current_track =
+-                cx.global::<PlaybackInfo>().current_track.read(cx).is_some();
++            let (initial_queue_position, initial_content_epoch, initial_queue_len) = {
++                let queue_state = items.read(cx);
++                let len = queue_state.data.read_recovered().len();
++                (queue_state.position, queue_state.content_epoch, len)
++            };
++            let initial_playback_active =
++                *cx.global::<PlaybackInfo>().playback_state.read(cx) != PlaybackState::Stopped;
++            let initial_has_valid_current = listenfree_queue_layout::valid_current_index(
++                initial_playback_active,
++                initial_queue_position,
++                initial_queue_len,
++            )
++            .is_some();
++            let initial_layout_mode = QueueLayoutMode::from_panel_width(f32::from(
++                *cx.global::<Models>().queue_width.read(cx),
++            ));
++            let layout_mode = cx.new(|_| initial_layout_mode);
++            let pending_layout_mode = Rc::new(Cell::new(initial_layout_mode));
+ 
+             let config = DragDropListConfig::new(QUEUE_LIST_ID, px(QUEUE_ITEM_HEIGHT));
+             let drag_drop_manager = DragDropListManager::new(cx, config);
+@@ -1146,42 +1597,42 @@ impl Queue {
+             let drag_ledger = cx.new(|_| InternalDragLedger { entry: None });
+ 
+             cx.observe(&items, move |this: &mut Queue, _, cx| {
+-                let (new_position, new_content_epoch) = {
++                let (new_position, new_content_epoch, new_len) = {
+                     let queue_state = cx.global::<Models>().queue.read(cx);
+-                    (queue_state.position, queue_state.content_epoch)
++                    let len = queue_state.data.read_recovered().len();
++                    (queue_state.position, queue_state.content_epoch, len)
+                 };
++                let playback_active =
++                    *cx.global::<PlaybackInfo>().playback_state.read(cx) != PlaybackState::Stopped;
++                let has_valid_current = listenfree_queue_layout::valid_current_index(
++                    playback_active,
++                    new_position,
++                    new_len,
++                )
++                .is_some();
+                 if this.last_queue_position != new_position {
+                     this.last_queue_position = new_position;
+-                    this.follow_current_pending = true;
++                    this.follow_current_pending = has_valid_current;
++                    this.scroll_follow.cancel();
++                } else if !has_valid_current {
++                    this.follow_current_pending = false;
++                    this.manual_locate_pending = false;
+                     this.scroll_follow.cancel();
+                 }
+ 
+-                // 仅位置变化的通知（QueuePositionChanged：当前曲目索引移动了）：
+-                // 它不改动活 uid 集合，也不改任何条目的时长状态，所以重扫的三个
+-                // 产物对它全是空操作——行视图 retain 会保留同一批键，元数据旁表
+-                // GC 什么也不会丢弃，摘要状态（总时长 + 待解析索引）不变。
+-                // 这条路径整个跳过 O(n) 扫描；过去每次切歌都要付这笔开销。
+-                // 位置变化「确实需要」的事都按设计在别处发生：当前行高亮由
+-                // `QueueItem` 自己的观察者逐行守卫，跟随滚动的记账就在上面。
+-                // 判别依据是 content_epoch 镜像（只在事件桥收到 QueueUpdated
+-                // 时自增）：一批同时带内容变化与位置移动的事件仍会重扫，
+-                // 因为 epoch 动了。
++                // 仅位置变化的通知（QueuePositionChanged）：跳过 O(n) 重扫。
+                 let content_changed = this.last_seen_content_epoch != new_content_epoch;
+                 this.last_seen_content_epoch = new_content_epoch;
+ 
+-                // 修剪与摘要重扫只在面板可见时才有意义；面板隐藏期间这些活
+-                // 推迟到重新显示后的首次渲染。
+                 if content_changed {
+                     if *this.show_queue.read(cx) {
+                         this.rescan_views_and_summary(cx);
+                     } else {
+                         this.needs_queue_rescan = true;
+-                        // 摘要/修剪可以推迟到重新显示，槽位回收不行：见
+-                        // `reclaim_stale_slots` 的缘由。
++                        // 摘要/修剪可以推迟到重新显示，槽位回收不行。
+                         this.reclaim_stale_slots(cx);
+                     }
+-                    // 仅位置切换时各行索引保持不变，此时清空选中只会让每条
+-                    // 活行重绘一遍，还白白丢掉一次多选。
++                    // 仅位置切换时各行索引不变，不清空选中。
+                     this.selection.update(cx, |s, cx| s.clear(cx));
+                 }
+ 
+@@ -1189,6 +1640,21 @@ impl Queue {
+             })
+             .detach();
+ 
++            let playback_state = cx.global::<PlaybackInfo>().playback_state.clone();
++            cx.observe(&playback_state, |this: &mut Queue, state, cx| {
++                let active = *state.read(cx) != PlaybackState::Stopped;
++                if active != this.last_playback_active {
++                    this.last_playback_active = active;
++                    if !active {
++                        this.follow_current_pending = false;
++                        this.manual_locate_pending = false;
++                        this.scroll_follow.cancel();
++                    }
++                    cx.notify();
++                }
++            })
++            .detach();
++
+             Self {
+                 views_model,
+                 show_queue,
+@@ -1196,20 +1662,23 @@ impl Queue {
+                 drag_drop_manager,
+                 selection,
+                 drag_ledger,
++                layout_mode,
++                layout_mode_cache: initial_layout_mode,
++                pending_layout_mode,
+                 last_queue_position: initial_queue_position,
++                last_playback_active: initial_playback_active,
+                 queue_hovered: false,
+-                follow_current_pending: initial_has_current_track,
++                follow_current_pending: initial_has_valid_current,
++                manual_locate_pending: false,
+                 follow_frame_scheduled: false,
+                 scroll_follow: SmoothScrollFollow::new(QUEUE_FOLLOW_ANIMATION_DURATION),
+-                // usize::MAX 永远匹配不上真实的队列长度：强制构建一次
+-                cached_summary: (usize::MAX, 0, SharedString::default()),
++                // usize::MAX 永远匹配不上真实队列长度：强制首次构建。
++                cached_count: (usize::MAX, SharedString::default()),
++                cached_duration: (usize::MAX, 0, usize::MAX, None, None),
+                 summary_total: 0,
+                 pending_durations: Vec::new(),
+-                // usize::MAX 永远匹配不上真实的槽位窗口：强制首次渲染就修剪
+                 last_prune_window: (usize::MAX, usize::MAX),
+-                // 首次渲染从零开始构建摘要状态
+                 needs_queue_rescan: true,
+-                // 与实体构造时的 epoch 一致；此后的第一次内容变化仍会重扫
+                 last_seen_content_epoch: initial_content_epoch,
+             }
+         })
+@@ -1290,23 +1759,27 @@ impl Render for Queue {
+             self.needs_queue_rescan = false;
+         }
+ 
+-        let queue_len = {
++        let (queue_len, queue_position) = {
+             let queue = cx.global::<Models>().queue.clone().read(cx);
+-            queue.data.read_recovered().len()
++            (queue.data.read_recovered().len(), queue.position)
+         };
+-        // 只解析时长仍待完成的条目：在这里读取它们能保持对其元数据实体的
+-        // 响应式依赖，所以每次加载落地时摘要都正好刷新——不必每帧重扫整个队列。
++        let playback_active =
++            *cx.global::<PlaybackInfo>().playback_state.read(cx) != PlaybackState::Stopped;
++        let current_index = listenfree_queue_layout::valid_current_index(
++            playback_active,
++            queue_position,
++            queue_len,
++        );
++        let (clear_enabled, locate_enabled) =
++            listenfree_queue_layout::resolve_header_button_states(queue_len, current_index);
++
++        // 只解析时长仍待完成的条目：保持对其元数据实体的响应式依赖，不重扫全队列。
+         if !self.pending_durations.is_empty() {
+             let data = cx.global::<Models>().queue.read(cx).data.clone();
+             let queue = data.read_recovered();
+             let mut i = 0;
+             while i < self.pending_durations.len() {
+                 let idx = self.pending_durations[i];
+-                // 实体读取保持响应式依赖（元数据落地即刷新摘要）；但行被滚动
+-                // 修剪后 on_release 会清空仍在线条目的实体内容，而加载器早已
+-                // 同帧写过原子 known_duration——只看实体会让 pending 永不收
+-                // 敛、摘要在下次内容变化 rescan 前少计该曲时长。实体空时退回
+-                // 原子兜底（loader 同帧写两侧，不会双计）。
+                 let secs = queue.get(idx).and_then(|item| {
+                     queue_metadata::queue_loaded_duration(cx, item)
+                         .or_else(|| item.known_duration())
+@@ -1320,455 +1793,706 @@ impl Render for Queue {
+                 }
+             }
+         }
+-        // (长度, 总秒数) 键不变时复用已格式化的摘要；只有任一值真的移动才
+-        // 重跑 format!/trn!。
+-        let queue_summary =
+-            if self.cached_summary.0 == queue_len && self.cached_summary.1 == self.summary_total {
+-                self.cached_summary.2.clone()
+-            } else {
+-                let summary = SharedString::from(format!(
+-                    "{} • {}",
+-                    trn!(
+-                        "QUEUE_SUMMARY_TRACKS",
+-                        "{{count}} song",
+-                        "{{count}} songs",
+-                        count = queue_len as i64
+-                    ),
+-                    crate::ui::util::format_duration_compact(self.summary_total)
+-                ));
+-                self.cached_summary = (queue_len, self.summary_total, summary.clone());
+-                summary
+-            };
++
++        let (count_text, duration_text, duration_tooltip) = self.resolve_summary_texts(queue_len);
++        let title_label: SharedString = tr!("QUEUE_TITLE", "Queue").into();
++        let clear_label: SharedString = tr!("CLEAR_QUEUE", "Clear").into();
++        let locate_label: SharedString = tr!("QUEUE_LOCATE_CURRENT", "Locate current").into();
++        let empty_label: SharedString = tr!("IMMERSIVE_QUEUE_EMPTY").into();
++        let close_tooltip: SharedString = tr!("CLOSE").into();
++
++        let layout_mode = self.layout_mode_cache;
+         let views_model = self.views_model.clone();
+         let this_entity = cx.entity();
++        let queue_weak = this_entity.downgrade();
++        let pending_layout_mode = self.pending_layout_mode.clone();
+         let scroll_handle = self.scroll_handle.clone();
+         let item_scroll_handle = scroll_handle.clone();
++        let item_layout_mode = self.layout_mode.clone();
+         let drag_drop_manager = self.drag_drop_manager.clone();
+         let selection = self.selection.clone();
+         let drag_ledger = self.drag_ledger.clone();
+         let reduced_motion = reduced_motion_enabled(cx);
+         let is_dragging = self.drag_drop_manager.read(cx).state.is_dragging;
++        let panel_visible = *self.show_queue.read(cx);
+ 
+-        if self.scroll_follow.is_active() && (self.queue_hovered || is_dragging) {
++        if current_index.is_none() {
++            self.follow_current_pending = false;
++            self.manual_locate_pending = false;
++            self.scroll_follow.cancel();
++        } else if self.scroll_follow.is_active() && (self.queue_hovered || is_dragging) {
+             self.scroll_follow.cancel();
+         }
+ 
+-        if reduced_motion {
+-            if self.follow_current_pending || self.scroll_follow.is_active() {
+-                self.advance_follow_animation(window, cx, reduced_motion);
++        if panel_visible && current_index.is_some() {
++            if self.manual_locate_pending {
++                self.schedule_follow_frame(window, cx);
++            } else if reduced_motion {
++                if self.follow_current_pending || self.scroll_follow.is_active() {
++                    self.advance_follow_animation(window, cx, reduced_motion);
++                }
++            } else if (self.follow_current_pending || self.scroll_follow.is_active())
++                && !self.queue_hovered
++                && !is_dragging
++            {
++                self.schedule_follow_frame(window, cx);
+             }
+-        } else if (self.follow_current_pending || self.scroll_follow.is_active())
+-            && !self.queue_hovered
+-            && !is_dragging
+-        {
+-            self.schedule_follow_frame(window, cx);
+         }
+ 
+-        // 在上面最后一次使用 `&mut cx` 之后才借用主题；下面的逐元素样式只读
+-        // 它的 Copy 字段。
++        let on_locate = cx.listener(|this: &mut Self, _: &ClickEvent, window, cx| {
++            cx.stop_propagation();
++            this.locate_current(window, cx);
++        });
++        let on_close = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
++            this.show_queue.update(cx, |v, cx| {
++                *v = false;
++                crate::log_mem_event("sidebar: queue hide");
++                cx.notify();
++            });
++        });
++
++        let width_probe = div().w_full().h(px(0.0)).flex_shrink_0().child(
++            canvas(
++                |bounds, _, _| {
++                    let width: f32 = bounds.size.width.into();
++                    width
++                },
++                move |_bounds, width, _, cx| {
++                    if !width.is_finite() || width <= 0.0 {
++                        return;
++                    }
++                    let next_mode = QueueLayoutMode::from_panel_width(width);
++                    if pending_layout_mode.get() != next_mode {
++                        pending_layout_mode.set(next_mode);
++                        let queue_weak = queue_weak.clone();
++                        cx.defer(move |cx| {
++                            let _ = queue_weak.update(cx, |this, cx| {
++                                this.apply_layout_mode(next_mode, cx);
++                            });
++                        });
++                    }
++                },
++            )
++            .w_full()
++            .h(px(0.0)),
++        );
++
++        // 在上面最后一次使用 `&mut cx` 之后才借用主题；下面的逐元素样式只读 Copy 字段。
+         let theme = cx.global::<Theme>();
++        let text_secondary = theme.text_secondary;
++        let header_pad_x = layout_mode.header_pad_x();
++        let divider_inset = layout_mode.divider_inset();
++        let list_pad_x = layout_mode.list_pad_x();
++
++        let title_group = div()
++            .flex_1()
++            .min_w(px(0.0))
++            .flex()
++            .items_baseline()
++            .overflow_hidden()
++            .child(
++                div()
++                    .flex_shrink_0()
++                    .text_size(px(listenfree_queue_layout::HEADER_TITLE_FONT_SIZE))
++                    .font_weight(FontWeight::SEMIBOLD)
++                    .text_color(theme.text)
++                    .whitespace_nowrap()
++                    .child(title_label),
++            )
++            .child(
++                div()
++                    .ml(px(listenfree_queue_layout::HEADER_COUNT_GAP))
++                    .flex_shrink_0()
++                    .text_size(px(listenfree_queue_layout::HEADER_COUNT_FONT_SIZE))
++                    .text_color(text_secondary)
++                    .whitespace_nowrap()
++                    .child(count_text),
++            )
++            .when_some(duration_text, |d, text| {
++                d.child(
++                    div()
++                        .id("queue-duration-summary")
++                        .ml(px(4.0))
++                        .min_w(px(0.0))
++                        .overflow_hidden()
++                        .whitespace_nowrap()
++                        .text_ellipsis()
++                        .text_size(px(listenfree_queue_layout::HEADER_COUNT_FONT_SIZE))
++                        .text_color(text_secondary)
++                        .when_some(duration_tooltip, |el, tip| el.tooltip(build_tooltip(tip)))
++                        .child(text),
++                )
++            });
++
++        let pills_group = div()
++            .flex()
++            .flex_wrap()
++            .items_center()
++            .gap(px(listenfree_queue_layout::HEADER_PILL_GAP))
++            .flex_shrink_0()
++            .child(header_pill_button(
++                "clear-queue",
++                clear_label,
++                false,
++                clear_enabled,
++                theme,
++                |_, _, cx| {
++                    cx.stop_propagation();
++                    let is_empty = cx
++                        .global::<Models>()
++                        .queue
++                        .read(cx)
++                        .data
++                        .read_recovered()
++                        .is_empty();
++                    if !is_empty {
++                        cx.global::<PlaybackInterface>().clear_queue();
++                    }
++                },
++            ))
++            .child(header_pill_button(
++                "locate-current",
++                locate_label,
++                true,
++                locate_enabled,
++                theme,
++                on_locate,
++            ));
++
++        let close_btn = nav_button("close", CROSS)
++            .on_click(on_close)
++            .tooltip(build_tooltip(close_tooltip));
++
++        let header = if layout_mode.single_row_header {
++            div()
++                .w_full()
++                .flex_shrink_0()
++                .px(px(header_pad_x))
++                .pt(px(listenfree_queue_layout::HEADER_PADDING_TOP))
++                .pb(px(listenfree_queue_layout::HEADER_PADDING_BOTTOM))
++                .flex()
++                .items_center()
++                .gap(px(8.0))
++                .child(title_group)
++                .child(pills_group)
++                .child(close_btn)
++        } else {
++            div()
++                .w_full()
++                .flex_shrink_0()
++                .px(px(header_pad_x))
++                .pt(px(listenfree_queue_layout::HEADER_PADDING_TOP))
++                .pb(px(listenfree_queue_layout::HEADER_PADDING_BOTTOM))
++                .flex()
++                .flex_col()
++                .gap(px(8.0))
++                .child(
++                    div()
++                        .w_full()
++                        .flex()
++                        .items_center()
++                        .gap(px(6.0))
++                        .child(title_group)
++                        .child(close_btn),
++                )
++                .child(
++                    div()
++                        .w_full()
++                        .flex()
++                        .items_center()
++                        .justify_end()
++                        .child(pills_group),
++                )
++        };
++
++        let divider = div()
++            .flex_shrink_0()
++            .mx(px(divider_inset))
++            .h(px(1.0))
++            .bg(theme.border_color);
+ 
+         div()
+             .h_full()
+             .w_full()
++            .min_w(px(0.0))
++            .min_h(px(0.0))
+             .flex()
+             .flex_col()
++            .child(width_probe)
++            .child(header)
++            .child(divider)
+             .child(
++                // 水平/垂直外边距留在容器外层，确保 `#queue-list-container` 的
++                // bounds 与 `uniform_list` 原点严格重合（drag_drop 命中计算依赖此不变式）。
+                 div()
++                    .flex_1()
++                    .min_h(px(0.0))
+                     .w_full()
+-                    .py(px(11.0))
+-                    .pl(px(18.0))
+-                    .pr(px(12.0))
+-                    .flex()
+-                    .items_center()
+-                    .border_b_1()
+-                    .border_color(theme.border_color)
++                    .px(px(list_pad_x))
++                    .pt(px(listenfree_queue_layout::LIST_PADDING_TOP))
++                    .pb(px(listenfree_queue_layout::LIST_PADDING_BOTTOM))
+                     .child(
+                         div()
++                            .id("queue-list-container")
+                             .flex()
+-                            .flex_col()
+-                            .line_height(rems(1.1))
+-                            .child(
+-                                div()
+-                                    .line_height(px(26.0))
+-                                    .font_weight(FontWeight::SEMIBOLD)
+-                                    .text_size(px(22.0))
+-                                    .child(tr!("QUEUE_TITLE", "Queue")),
+-                            )
+-                            .child(
+-                                div()
+-                                    .text_sm()
+-                                    .text_color(theme.text_secondary)
+-                                    .child(queue_summary),
+-                            ),
+-                    )
+-                    .child(
+-                        button()
+-                            .ml_auto()
+-                            .style(ButtonStyle::Minimal)
+-                            .size(ButtonSize::Large)
+-                            .child(icon(TRASH).size(ICON_SM).my_auto())
+-                            .child(tr!("CLEAR_QUEUE", "Clear"))
+-                            .id("clear-queue")
+-                            .on_click(|_, _, cx| {
+-                                cx.global::<PlaybackInterface>().clear_queue();
+-                            }),
+-                    )
+-                    .child(
+-                        nav_button("close", CROSS)
+-                            .on_click(cx.listener(|this: &mut Self, _, _, cx| {
+-                                this.show_queue.update(cx, |v, _| {
+-                                    *v = !(*v);
+-                                    crate::log_mem_event(if *v {
+-                                        "sidebar: queue show"
+-                                    } else {
+-                                        "sidebar: queue hide"
+-                                    });
+-                                })
++                            .w_full()
++                            .h_full()
++                            .relative()
++                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
++                                this.selection.update(cx, |s, cx| s.clear(cx));
+                             }))
+-                            .tooltip(build_tooltip(tr!("CLOSE"))),
+-                    ),
+-            )
+-            .child(
+-                div()
+-                    .id("queue-list-container")
+-                    .flex()
+-                    .w_full()
+-                    .h_full()
+-                    .relative()
+-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+-                        this.selection.update(cx, |s, cx| s.clear(cx));
+-                    }))
+-                    .on_hover(cx.listener(|this, is_hovering: &bool, _, cx| {
+-                        if this.queue_hovered == *is_hovering {
+-                            return;
+-                        }
++                            .on_hover(cx.listener(|this, is_hovering: &bool, _, cx| {
++                                if this.queue_hovered == *is_hovering {
++                                    return;
++                                }
+ 
+-                        this.queue_hovered = *is_hovering;
++                                this.queue_hovered = *is_hovering;
+ 
+-                        if *is_hovering {
+-                            this.scroll_follow.cancel();
+-                        }
++                                if *is_hovering {
++                                    this.scroll_follow.cancel();
++                                }
+ 
+-                        cx.notify();
+-                    }))
+-                    .on_drag_move::<TrackDragData>(cx.listener(
+-                        move |this: &mut Queue,
+-                              event: &DragMoveEvent<TrackDragData>,
+-                              window,
+-                              cx| {
+-                            let before = {
+-                                let manager = this.drag_drop_manager.read(cx);
+-                                (manager.state.is_dragging, manager.state.drop_target)
+-                            };
+-                            let scroll_handle: ScrollableHandle = this.scroll_handle.clone().into();
+-                            let scrolled = handle_track_drag_move(
+-                                this.drag_drop_manager.clone(),
+-                                scroll_handle,
+-                                event,
+-                                queue_len,
+-                                cx,
+-                                reduced_motion_enabled(cx),
+-                            );
+-                            this.finish_drag_move(before, scrolled, window, cx);
+-                        },
+-                    ))
+-                    .on_drag_move::<AlbumDragData>(cx.listener(
+-                        move |this: &mut Queue,
+-                              event: &DragMoveEvent<AlbumDragData>,
+-                              window,
+-                              cx| {
+-                            let before = {
+-                                let manager = this.drag_drop_manager.read(cx);
+-                                (manager.state.is_dragging, manager.state.drop_target)
+-                            };
+-                            let scroll_handle: ScrollableHandle = this.scroll_handle.clone().into();
+-                            let mouse_pos = event.event.position;
+-                            let container_bounds = event.bounds;
+-                            let scrolled = handle_external_drag_move(
+-                                this.drag_drop_manager.clone(),
+-                                scroll_handle,
+-                                mouse_pos,
+-                                container_bounds,
+-                                queue_len,
+-                                cx,
+-                                reduced_motion_enabled(cx),
+-                            );
+-                            this.finish_drag_move(before, scrolled, window, cx);
+-                        },
+-                    ))
+-                    .on_drop(cx.listener(
+-                        move |this: &mut Queue, drag_data: &TrackDragData, _, cx| {
+-                            let is_internal = drag_data
+-                                .source_list_id
+-                                .as_ref()
+-                                .map(|id| *id == QUEUE_LIST_ID.into())
+-                                .unwrap_or(false);
+-
+-                            if is_internal {
+-                                // 回调内需再读一次投放目标来定补偿边界：handle_track_drop_multi
+-                                // 在回调返回之后才 end_drag 清空它（drag_drop.rs:726→730）。
+-                                let drop_manager = this.drag_drop_manager.clone();
+-                                let drag_ledger = this.drag_ledger.clone();
+-                                handle_track_drop_multi(
+-                                    this.drag_drop_manager.clone(),
+-                                    drag_data,
+-                                    cx,
+-                                    move |drag_data, _to, cx| {
+-                                        // 内容重验（照右键移除的 queue_slot_matches
+-                                        // 先例，但按实例 uid 而非槽位内容比对）：
+-                                        // 负载的 source/additional 索引冻结在拖拽
+-                                        // 开始那一帧，投放目标却是活跃坐标——期间
+-                                        // EOF 消费/stop-after-current/洗牌回绕任一
+-                                        // 发生即混算。先按指纹把被拖条目重解析为
+-                                        // 当前索引；任一条目已不在队列或账本对不上，
+-                                        // 就整个取消（用户拖了一个已经变化的队列，
+-                                        // 取消比移错行正确）。
+-                                        let drop_target = drop_manager.read(cx).state.drop_target;
+-                                        let Some((target_index, position)) = drop_target else {
+-                                            // 理论不可达：handle_track_drop_multi 仅在
+-                                            // drop_target 存在时才回调；保守取消。
+-                                            return;
+-                                        };
+-                                        let resolved =
+-                                            resolve_internal_drag(cx, &drag_ledger, drag_data);
+-                                        let Some(resolved) = resolved else {
+-                                            debug!(
+-                                                "queue drop cancelled: queue changed while \
+-                                                 dragging (source={:?}, additional={:?})",
+-                                                drag_data.source_index,
+-                                                drag_data.additional_indices.as_ref(),
+-                                            );
+-                                            return;
+-                                        };
+-                                        // 以重解析后的 source 重算落点：`_to` 是
+-                                        // handle_track_drop_multi 用冻结 source 算出的，
+-                                        // 队列变化后会偏离指示线；用同一纯函数以当前
+-                                        // source 重算，队列未变时与 `_to` 恒等。
+-                                        let to = calculate_move_target(
+-                                            resolved.source,
+-                                            target_index,
+-                                            position,
++                                cx.notify();
++                            }))
++                            .on_drag_move::<TrackDragData>(cx.listener(
++                                move |this: &mut Queue,
++                                      event: &DragMoveEvent<TrackDragData>,
++                                      window,
++                                      cx| {
++                                    let before = {
++                                        let manager = this.drag_drop_manager.read(cx);
++                                        (manager.state.is_dragging, manager.state.drop_target)
++                                    };
++                                    let scroll_handle: ScrollableHandle =
++                                        this.scroll_handle.clone().into();
++                                    let scrolled = handle_track_drag_move(
++                                        this.drag_drop_manager.clone(),
++                                        scroll_handle,
++                                        event,
++                                        queue_len,
++                                        cx,
++                                        reduced_motion_enabled(cx),
++                                    );
++                                    this.finish_drag_move(before, scrolled, window, cx);
++                                },
++                            ))
++                            .on_drag_move::<AlbumDragData>(cx.listener(
++                                move |this: &mut Queue,
++                                      event: &DragMoveEvent<AlbumDragData>,
++                                      window,
++                                      cx| {
++                                    let before = {
++                                        let manager = this.drag_drop_manager.read(cx);
++                                        (manager.state.is_dragging, manager.state.drop_target)
++                                    };
++                                    let scroll_handle: ScrollableHandle =
++                                        this.scroll_handle.clone().into();
++                                    let mouse_pos = event.event.position;
++                                    let container_bounds = event.bounds;
++                                    let scrolled = handle_external_drag_move(
++                                        this.drag_drop_manager.clone(),
++                                        scroll_handle,
++                                        mouse_pos,
++                                        container_bounds,
++                                        queue_len,
++                                        cx,
++                                        reduced_motion_enabled(cx),
++                                    );
++                                    this.finish_drag_move(before, scrolled, window, cx);
++                                },
++                            ))
++                            .on_drop(cx.listener(
++                                move |this: &mut Queue, drag_data: &TrackDragData, _, cx| {
++                                    let is_internal = drag_data
++                                        .source_list_id
++                                        .as_ref()
++                                        .map(|id| *id == QUEUE_LIST_ID.into())
++                                        .unwrap_or(false);
++
++                                    if is_internal {
++                                        let drop_manager = this.drag_drop_manager.clone();
++                                        let drag_ledger = this.drag_ledger.clone();
++                                        handle_track_drop_multi(
++                                            this.drag_drop_manager.clone(),
++                                            drag_data,
++                                            cx,
++                                            move |drag_data, _to, cx| {
++                                                let drop_target =
++                                                    drop_manager.read(cx).state.drop_target;
++                                                let Some((target_index, position)) = drop_target
++                                                else {
++                                                    return;
++                                                };
++                                                let resolved = resolve_internal_drag(
++                                                    cx,
++                                                    &drag_ledger,
++                                                    drag_data,
++                                                );
++                                                let Some(resolved) = resolved else {
++                                                    debug!(
++                                                        "queue drop cancelled: queue changed while \
++                                                         dragging (source={:?}, additional={:?})",
++                                                        drag_data.source_index,
++                                                        drag_data.additional_indices.as_ref(),
++                                                    );
++                                                    return;
++                                                };
++                                                let to = calculate_move_target(
++                                                    resolved.source,
++                                                    target_index,
++                                                    position,
++                                                );
++                                                if drag_data.additional_indices.is_empty() {
++                                                    cx.global::<PlaybackInterface>()
++                                                        .move_item(resolved.source, to);
++                                                } else {
++                                                    let bound = match position {
++                                                        DropPosition::Before => target_index,
++                                                        DropPosition::After => target_index + 1,
++                                                    };
++                                                    let corrected_to = corrected_multi_drop_target(
++                                                        to,
++                                                        &resolved.additional,
++                                                        bound,
++                                                    );
++                                                    let mut indices = resolved.additional;
++                                                    indices.push(resolved.source);
++                                                    indices.sort_unstable();
++                                                    indices.dedup();
++                                                    cx.global::<PlaybackInterface>()
++                                                        .move_items(indices, corrected_to);
++                                                }
++                                            },
+                                         );
+-                                        if drag_data.additional_indices.is_empty() {
++                                    } else {
++                                        let queue_item = QueueItemData::new(
++                                            drag_data.path.to_path_buf(),
++                                            drag_data.track_id,
++                                            drag_data.album_id,
++                                        );
++
++                                        let drop_target =
++                                            this.drag_drop_manager.read(cx).state.drop_target;
++
++                                        if let Some((target_index, position)) = drop_target {
++                                            let insert_pos = match position {
++                                                DropPosition::Before => target_index,
++                                                DropPosition::After => target_index + 1,
++                                            };
+                                             cx.global::<PlaybackInterface>()
+-                                                .move_item(resolved.source, to);
++                                                .insert_at(queue_item, insert_pos);
+                                         } else {
+-                                            // 坐标系换算与边界公式的 rationale 见
+-                                            // corrected_multi_drop_target 契约；bound 是投放
+-                                            // 间隙的原始坐标上界（Before 目标行 t → t，After → t+1）。
+-                                            let bound = match position {
++                                            cx.global::<PlaybackInterface>().queue(queue_item);
++                                        }
++
++                                        this.drag_drop_manager
++                                            .update(cx, |m, _| m.state.end_drag());
++                                    }
++                                    cx.notify();
++                                },
++                            ))
++                            // 专辑拖放
++                            .on_drop(cx.listener(
++                                move |this: &mut Queue, drag_data: &AlbumDragData, _, cx| {
++                                    use crate::ui::library_access::LibraryAccess;
++
++                                    if let Ok(tracks) = cx.list_tracks_in_album(drag_data.album_id)
++                                    {
++                                        let queue_items: Vec<QueueItemData> = tracks
++                                            .iter()
++                                            .map(|track| {
++                                                let item = QueueItemData::new(
++                                                    track.location.clone(),
++                                                    Some(track.id),
++                                                    Some(drag_data.album_id),
++                                                );
++                                                item.set_known_duration(Some(track.duration));
++                                                item
++                                            })
++                                            .collect();
++
++                                        let drop_target =
++                                            this.drag_drop_manager.read(cx).state.drop_target;
++
++                                        if let Some((target_index, position)) = drop_target {
++                                            let insert_pos = match position {
+                                                 DropPosition::Before => target_index,
+                                                 DropPosition::After => target_index + 1,
+                                             };
+-                                            let corrected_to = corrected_multi_drop_target(
+-                                                to,
+-                                                &resolved.additional,
+-                                                bound,
+-                                            );
+-                                            let mut indices = resolved.additional;
+-                                            indices.push(resolved.source);
+-                                            indices.sort_unstable();
+-                                            indices.dedup();
+                                             cx.global::<PlaybackInterface>()
+-                                                .move_items(indices, corrected_to);
++                                                .insert_list_at(queue_items, insert_pos);
++                                        } else {
++                                            cx.global::<PlaybackInterface>()
++                                                .queue_list(queue_items);
+                                         }
+-                                    },
+-                                );
+-                            } else {
+-                                let queue_item = QueueItemData::new(
+-                                    drag_data.path.to_path_buf(),
+-                                    drag_data.track_id,
+-                                    drag_data.album_id,
+-                                );
+-
+-                                let drop_target = this.drag_drop_manager.read(cx).state.drop_target;
+-
+-                                if let Some((target_index, position)) = drop_target {
+-                                    let insert_pos = match position {
+-                                        DropPosition::Before => target_index,
+-                                        DropPosition::After => target_index + 1,
+-                                    };
+-                                    cx.global::<PlaybackInterface>()
+-                                        .insert_at(queue_item, insert_pos);
+-                                } else {
+-                                    cx.global::<PlaybackInterface>().queue(queue_item);
+-                                }
+-
+-                                this.drag_drop_manager.update(cx, |m, _| m.state.end_drag());
+-                            }
+-                            cx.notify();
+-                        },
+-                    ))
+-                    // 专辑拖放
+-                    .on_drop(cx.listener(
+-                        move |this: &mut Queue, drag_data: &AlbumDragData, _, cx| {
+-                            use crate::ui::library_access::LibraryAccess;
+-
+-                            if let Ok(tracks) = cx.list_tracks_in_album(drag_data.album_id) {
+-                                let queue_items: Vec<QueueItemData> = tracks
+-                                    .iter()
+-                                    .map(|track| {
+-                                        let item = QueueItemData::new(
+-                                            track.location.clone(),
+-                                            Some(track.id),
+-                                            Some(drag_data.album_id),
+-                                        );
+-                                        item.set_known_duration(Some(track.duration));
+-                                        item
+-                                    })
+-                                    .collect();
+-
+-                                let drop_target = this.drag_drop_manager.read(cx).state.drop_target;
+-
+-                                if let Some((target_index, position)) = drop_target {
+-                                    let insert_pos = match position {
+-                                        DropPosition::Before => target_index,
+-                                        DropPosition::After => target_index + 1,
+-                                    };
+-                                    cx.global::<PlaybackInterface>()
+-                                        .insert_list_at(queue_items, insert_pos);
+-                                } else {
+-                                    cx.global::<PlaybackInterface>().queue_list(queue_items);
+-                                }
+-                            }
+-                            this.drag_drop_manager.update(cx, |m, _| m.state.end_drag());
+-                            cx.notify();
+-                        },
+-                    ))
+-                    .child(
+-                        uniform_list("queue", queue_len, move |range, _, cx| {
+-                            let start = range.start;
++                                    }
++                                    this.drag_drop_manager.update(cx, |m, _| m.state.end_drag());
++                                    cx.notify();
++                                },
++                            ))
++                            .child(
++                                uniform_list("queue", queue_len, move |range, _, cx| {
++                                    let start = range.start;
+ 
+-                            let queue = cx
+-                                .global::<Models>()
+-                                .queue
+-                                .clone()
+-                                .read(cx)
+-                                .data
+-                                .read_recovered();
+-
+-                            if range.end <= queue.len() {
+-                                // 每行的视图键就是其条目的 uid：跨克隆稳定且
+-                                // 总能拿到——持有队列守卫期间不需要 `cx`
+-                                let keys: Vec<(usize, u64)> =
+-                                    (start..range.end).map(|i| (i, queue[i].uid())).collect();
+-
+-                                // 滚动修剪：行视图存在 `views_model` 里、以条目 uid
+-                                // 为键，单向滚动时不会移除任何一个，所以长队列会为
+-                                // 每个渲染过的槽位累积一个活行实体（连带其观察者）。
+-                                // 只保留可见窗口 ± 表格用的同一条带；被修剪的行按需
+-                                // 重建。保留集只在窗口移动时才重建；队列变化会在
+-                                // `rescan_views_and_summary` 里重置
+-                                // `last_prune_window`，所以变更后即便槽位窗口不变
+-                                // 也一定重新修剪。
+-                                let last_prune_window = this_entity.read(cx).last_prune_window;
+-                                let prune_start = start.saturating_sub(VIEW_KEEP_AROUND);
+-                                let prune_end = (range.end + VIEW_KEEP_AROUND).min(queue.len());
+-                                let keep = if last_prune_window != (prune_start, prune_end) {
+-                                    Some(
+-                                        (prune_start..prune_end)
+-                                            .filter_map(|i| queue.get(i).map(|item| item.uid()))
+-                                            .collect::<FxHashSet<u64>>(),
+-                                    )
+-                                } else {
+-                                    None
+-                                };
++                                    let queue = cx
++                                        .global::<Models>()
++                                        .queue
++                                        .clone()
++                                        .read(cx)
++                                        .data
++                                        .read_recovered();
++
++                                    if range.end <= queue.len() {
++                                        let keys: Vec<(usize, u64)> = (start..range.end)
++                                            .map(|i| (i, queue[i].uid()))
++                                            .collect();
++
++                                        let last_prune_window =
++                                            this_entity.read(cx).last_prune_window;
++                                        let prune_start = start.saturating_sub(VIEW_KEEP_AROUND);
++                                        let prune_end =
++                                            (range.end + VIEW_KEEP_AROUND).min(queue.len());
++                                        let keep = if last_prune_window != (prune_start, prune_end)
++                                        {
++                                            Some(
++                                                (prune_start..prune_end)
++                                                    .filter_map(|i| {
++                                                        queue.get(i).map(|item| item.uid())
++                                                    })
++                                                    .collect::<FxHashSet<u64>>(),
++                                            )
++                                        } else {
++                                            None
++                                        };
+ 
+-                                drop(queue);
++                                        drop(queue);
+ 
+-                                if let Some(keep) = keep {
+-                                    views_model
+-                                        .update(cx, |m, _| m.retain(|k, _| keep.contains(k)));
+-                                    this_entity.update(cx, |this, _| {
+-                                        this.last_prune_window = (prune_start, prune_end);
+-                                    });
+-                                }
++                                        if let Some(keep) = keep {
++                                            views_model.update(cx, |m, _| {
++                                                m.retain(|k, _| keep.contains(k))
++                                            });
++                                            this_entity.update(cx, |this, _| {
++                                                this.last_prune_window = (prune_start, prune_end);
++                                            });
++                                        }
+ 
+-                                keys.into_iter()
+-                                    .map(|(idx, item_key)| {
+-                                        let drag_drop_manager = drag_drop_manager.clone();
+-                                        let scroll_handle = item_scroll_handle.clone();
+-                                        let item_selection = selection.clone();
+-                                        let item_ledger = drag_ledger.clone();
+-
+-                                        // uid 总在手上，所以「为了读实体 id 而先
+-                                        // 构建元数据实体」这个旧兜底已移除
+-                                        let view = create_or_retrieve_view(
+-                                            &views_model,
+-                                            item_key,
+-                                            move |cx| {
+-                                                // 只在行视图被（重新）构建时克隆该行，
+-                                                // 缓存命中的帧不再克隆
+-                                                let item = cx
+-                                                    .global::<Models>()
+-                                                    .queue
+-                                                    .clone()
+-                                                    .read(cx)
+-                                                    .data
+-                                                    .read_recovered()
+-                                                    .get(idx)
+-                                                    .cloned();
+-                                                // 行键遍历与本次重建之间队列变短了
+-                                                // （实践中从未观测到）：构建一个占位行，
+-                                                // 而不是让这一帧 panic
+-                                                let item = match item {
+-                                                    Some(item) => item,
+-                                                    None => QueueItemData::new(
+-                                                        PathBuf::new(),
+-                                                        None,
+-                                                        None,
+-                                                    ),
+-                                                };
+-                                                QueueItem::new(
++                                        keys.into_iter()
++                                            .map(|(idx, item_key)| {
++                                                let drag_drop_manager = drag_drop_manager.clone();
++                                                let scroll_handle = item_scroll_handle.clone();
++                                                let item_selection = selection.clone();
++                                                let item_ledger = drag_ledger.clone();
++                                                let layout_mode = item_layout_mode.clone();
++
++                                                let view = create_or_retrieve_view(
++                                                    &views_model,
++                                                    item_key,
++                                                    move |cx| {
++                                                        let item = cx
++                                                            .global::<Models>()
++                                                            .queue
++                                                            .clone()
++                                                            .read(cx)
++                                                            .data
++                                                            .read_recovered()
++                                                            .get(idx)
++                                                            .cloned();
++                                                        let item = match item {
++                                                            Some(item) => item,
++                                                            None => QueueItemData::new(
++                                                                PathBuf::new(),
++                                                                None,
++                                                                None,
++                                                            ),
++                                                        };
++                                                        QueueItem::new(
++                                                            cx,
++                                                            item,
++                                                            idx,
++                                                            drag_drop_manager,
++                                                            scroll_handle,
++                                                            item_selection,
++                                                            item_ledger,
++                                                            layout_mode,
++                                                        )
++                                                    },
+                                                     cx,
+-                                                    item,
+-                                                    idx,
+-                                                    drag_drop_manager,
+-                                                    scroll_handle,
+-                                                    item_selection,
+-                                                    item_ledger,
++                                                );
++                                                if view.read(cx).idx != idx {
++                                                    view.update(cx, |q, cx| q.update_idx(idx, cx));
++                                                }
++
++                                                AnyView::from(view).cached(
++                                                    StyleRefinement::default()
++                                                        .w_full()
++                                                        .h(px(QUEUE_ITEM_HEIGHT))
++                                                        .flex_shrink_0(),
+                                                 )
+-                                            },
+-                                            cx,
+-                                        );
+-                                        if view.read(cx).idx != idx {
+-                                            view.update(cx, |q, cx| q.update_idx(idx, cx));
+-                                        }
+-
+-                                        // 缓存行视图：行的动态输入（队列位置/元数据/
+-                                        // 选中/索引）全部有 notify 契约，拖拽期 gpui 的
+-                                        // 整窗 refresh 也会绕过缓存。不缓存时每一帧根
+-                                        // 重绘都会按可见行数重跑 render（2026-10-17
+-                                        // 实测 queue-row≈8×Queue 次数）。
+-                                        AnyView::from(view).cached(
+-                                            StyleRefinement::default()
+-                                                .w_full()
+-                                                .h(px(QUEUE_ITEM_HEIGHT))
+-                                                .flex_shrink_0(),
+-                                        )
+-                                    })
+-                                    .collect()
+-                            } else {
+-                                Vec::new()
+-                            }
+-                        })
+-                        .w_full()
+-                        .h_full()
+-                        .flex()
+-                        .flex_col()
+-                        .track_scroll(&scroll_handle),
+-                    )
+-                    .child(floating_scrollbar("queue_scrollbar", scroll_handle).right(px(4.0))),
++                                            })
++                                            .collect()
++                                    } else {
++                                        Vec::new()
++                                    }
++                                })
++                                .w_full()
++                                .h_full()
++                                .flex()
++                                .flex_col()
++                                .track_scroll(&scroll_handle),
++                            )
++                            .when(queue_len == 0, |d| {
++                                d.child(
++                                    div()
++                                        .absolute()
++                                        .inset_0()
++                                        .flex()
++                                        .items_center()
++                                        .justify_center()
++                                        .text_size(px(listenfree_queue_layout::EMPTY_FONT_SIZE))
++                                        .text_color(text_secondary)
++                                        .child(empty_label),
++                                )
++                            })
++                            .child(
++                                floating_scrollbar("queue_scrollbar", scroll_handle).right(px(2.0)),
++                            ),
++                    ),
+             )
+     }
+ }
+ 
+ impl Queue {
+-    /// 两个拖拽移动处理器的共用尾部：本次移动滚动了列表时才安排边缘自动滚动
+-    /// ——带守卫、最多一条待处理帧链（过去按事件调度会累积出多条链：滚动速度
+-    /// 被鼠标上报频率成倍放大）；并且只在有可见内容移动时才重绘
+-    /// （门控方式与歌单视图的处理器相同）。
++    fn apply_layout_mode(&mut self, next: QueueLayoutMode, cx: &mut Context<Self>) {
++        if self.layout_mode_cache == next {
++            return;
++        }
++        self.layout_mode_cache = next;
++        self.pending_layout_mode.set(next);
++        self.layout_mode.update(cx, |mode, cx| {
++            *mode = next;
++            cx.notify();
++        });
++        cx.notify();
++    }
++
++    fn resolve_summary_texts(
++        &mut self,
++        queue_len: usize,
++    ) -> (SharedString, Option<SharedString>, Option<SharedString>) {
++        if self.cached_count.0 != queue_len {
++            let count = SharedString::from(trn!(
++                "QUEUE_SUMMARY_TRACKS",
++                "{{count}} song",
++                "{{count}} songs",
++                count = queue_len as i64
++            ));
++            self.cached_count = (queue_len, count);
++        }
++
++        let pending_count = self.pending_durations.len();
++        if self.cached_duration.0 != queue_len
++            || self.cached_duration.1 != self.summary_total
++            || self.cached_duration.2 != pending_count
++        {
++            let (dur_text, loading_counts) = match listenfree_queue_layout::classify_queue_duration(
++                queue_len,
++                self.summary_total,
++                pending_count,
++            ) {
++                QueueDurationSummary::Empty => (None, None),
++                QueueDurationSummary::Complete { total_secs } => (
++                    Some(SharedString::from(format!(
++                        "• {}",
++                        crate::ui::util::format_duration_compact(total_secs)
++                    ))),
++                    None,
++                ),
++                QueueDurationSummary::Partial {
++                    known_secs,
++                    resolved,
++                    total,
++                } => (
++                    Some(SharedString::from(format!(
++                        "• {}+",
++                        crate::ui::util::format_duration_compact(known_secs)
++                    ))),
++                    Some((resolved, total)),
++                ),
++                QueueDurationSummary::Loading { total } => {
++                    (Some(SharedString::from("• --:--")), Some((0usize, total)))
++                }
++            };
++            let dur_tip = loading_counts.map(|(resolved, total)| {
++                let resolved = resolved.to_string();
++                let total = total.to_string();
++                SharedString::from(tr!(
++                    "QUEUE_DURATION_LOADING_TOOLTIP",
++                    "Total duration is still loading ({{resolved}}/{{total}})",
++                    resolved = resolved,
++                    total = total
++                ))
++            });
++            self.cached_duration = (
++                queue_len,
++                self.summary_total,
++                pending_count,
++                dur_text,
++                dur_tip,
++            );
++        }
++
++        (
++            self.cached_count.1.clone(),
++            self.cached_duration.3.clone(),
++            self.cached_duration.4.clone(),
++        )
++    }
++
++    /// 用户显式点击「定位当前歌曲」：仅在面板打开且存在有效当前项时，居中跳转至当前条目。
++    fn locate_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        if !*self.show_queue.read(cx) {
++            self.follow_current_pending = false;
++            self.manual_locate_pending = false;
++            self.scroll_follow.cancel();
++            return;
++        }
++        let Some(target_idx) = current_active_queue_index(cx) else {
++            self.follow_current_pending = false;
++            self.manual_locate_pending = false;
++            self.scroll_follow.cancel();
++            return;
++        };
++
++        self.follow_current_pending = false;
++        self.scroll_follow.cancel();
++
++        let scroll_handle: ScrollableHandle = self.scroll_handle.clone().into();
++        let viewport_height: f32 = scroll_handle.bounds().size.height.into();
++        let max_scroll_top: f32 = scroll_handle.max_offset().y.max(px(0.0)).into();
++        let Some(target_scroll_top) = listenfree_queue_layout::compute_centered_scroll_top(
++            target_idx,
++            QUEUE_ITEM_HEIGHT,
++            viewport_height,
++            max_scroll_top,
++        ) else {
++            self.manual_locate_pending = true;
++            self.schedule_follow_frame(window, cx);
++            return;
++        };
++
++        self.manual_locate_pending = false;
++        let current_scroll_top: f32 = (-scroll_handle.offset().y).into();
++        if (target_scroll_top - current_scroll_top).abs()
++            <= listenfree_queue_layout::MIN_LOCATE_DELTA_PX
++        {
++            return;
++        }
++        self.scroll_follow
++            .jump_to(&scroll_handle, px(target_scroll_top));
++        cx.notify();
++    }
++
++    /// 两个拖拽移动处理器的共用尾部：本次移动滚动了列表时才安排边缘自动滚动。
+     fn finish_drag_move(
+         &mut self,
+         before: (bool, Option<(usize, DropPosition)>),
+@@ -1813,6 +2537,43 @@ impl Queue {
+         cx: &mut Context<Self>,
+         reduced_motion: bool,
+     ) {
++        if !*self.show_queue.read(cx) {
++            self.manual_locate_pending = false;
++            self.scroll_follow.cancel();
++            return;
++        }
++
++        if self.manual_locate_pending {
++            let Some(target_idx) = current_active_queue_index(cx) else {
++                self.manual_locate_pending = false;
++                self.follow_current_pending = false;
++                self.scroll_follow.cancel();
++                return;
++            };
++            let scroll_handle: ScrollableHandle = self.scroll_handle.clone().into();
++            let viewport_height: f32 = scroll_handle.bounds().size.height.into();
++            let max_scroll_top: f32 = scroll_handle.max_offset().y.max(px(0.0)).into();
++            let Some(target_scroll_top) = listenfree_queue_layout::compute_centered_scroll_top(
++                target_idx,
++                QUEUE_ITEM_HEIGHT,
++                viewport_height,
++                max_scroll_top,
++            ) else {
++                self.schedule_follow_frame(window, cx);
++                return;
++            };
++            self.manual_locate_pending = false;
++            let current_scroll_top: f32 = (-scroll_handle.offset().y).into();
++            if (target_scroll_top - current_scroll_top).abs()
++                > listenfree_queue_layout::MIN_LOCATE_DELTA_PX
++            {
++                self.scroll_follow
++                    .jump_to(&scroll_handle, px(target_scroll_top));
++                cx.notify();
++            }
++            return;
++        }
++
+         if self.queue_hovered || self.drag_drop_manager.read(cx).state.is_dragging {
+             self.scroll_follow.cancel();
+             return;
+@@ -1854,13 +2615,9 @@ impl Queue {
+     }
+ 
+     fn compute_follow_target(&self, cx: &App) -> FollowTarget {
+-        let queue = cx.global::<Models>().queue.read(cx);
+-        let position = queue.position;
+-        let queue_len = queue.data.read_recovered().len();
+-
+-        if queue_len == 0 || position >= queue_len {
++        let Some(position) = current_active_queue_index(cx) else {
+             return FollowTarget::NoScrollNeeded;
+-        }
++        };
+ 
+         let scroll_handle: ScrollableHandle = self.scroll_handle.clone().into();
+         let bounds = scroll_handle.bounds();
+@@ -1885,7 +2642,9 @@ impl Queue {
+             return FollowTarget::NoScrollNeeded;
+         };
+ 
+-        if (target_scroll_top - current_scroll_top).abs() <= px(0.1) {
++        if (target_scroll_top - current_scroll_top).abs()
++            <= px(listenfree_queue_layout::MIN_LOCATE_DELTA_PX)
++        {
+             FollowTarget::NoScrollNeeded
+         } else {
+             FollowTarget::Target(target_scroll_top)
+diff --git a/src/ui/queue/listenfree_queue_layout.rs b/src/ui/queue/listenfree_queue_layout.rs
+new file mode 100644
+index 0000000..52e87f9
+--- /dev/null
++++ b/src/ui/queue/listenfree_queue_layout.rs
+@@ -0,0 +1,654 @@
++//! Pure layout, responsive breakpoint, duration-summary, click-gating, and
++//! live-index helpers for the ListenFree-style playback queue panel.
++//!
++//! Kept free of `gpui` and `meliora_*` imports so it can be unit-tested
++//! directly with `rustc --edition=2024 --test -D warnings`.
++
++/// Regular drawer width from ListenFree `AppShell.qml` (`width: 390`).
++pub(crate) const PANEL_REGULAR_WIDTH: f32 = 390.0;
++/// Maximum drawer width in detail / now-playing mode (`Math.min(520, parent.width)`).
++#[cfg(test)]
++pub(crate) const PANEL_DETAIL_MAX_WIDTH: f32 = 520.0;
++
++/// Header horizontal padding in regular/detail widths (`QueuePanel.qml`: `x: 20`).
++pub(crate) const HEADER_PADDING_X_REGULAR: f32 = 20.0;
++/// Tighter header horizontal padding for narrow sidebar widths (`< 340px`).
++pub(crate) const HEADER_PADDING_X_NARROW: f32 = 16.0;
++/// Header vertical padding (`QueuePanel.qml`: `y: 14`).
++pub(crate) const HEADER_PADDING_TOP: f32 = 14.0;
++/// Header bottom padding before the divider.
++pub(crate) const HEADER_PADDING_BOTTOM: f32 = 12.0;
++/// Header title size (`QueuePanel.qml`: `font.pixelSize: 20`).
++pub(crate) const HEADER_TITLE_FONT_SIZE: f32 = 20.0;
++/// Space between title and inline count (`QueuePanel.qml`: `leftMargin: 9`).
++pub(crate) const HEADER_COUNT_GAP: f32 = 9.0;
++/// Inline count / duration text size (`QueuePanel.qml`: `font.pixelSize: 12`).
++pub(crate) const HEADER_COUNT_FONT_SIZE: f32 = 12.0;
++/// Header pill button height (`QueuePanel.qml`: `height: 30`).
++pub(crate) const HEADER_PILL_HEIGHT: f32 = 30.0;
++/// Header pill corner radius (`QueuePanel.qml`: `radius: 15`).
++pub(crate) const HEADER_PILL_RADIUS: f32 = 15.0;
++/// Header pill label font size (`QueuePanel.qml`: `font.pixelSize: 11`).
++pub(crate) const HEADER_PILL_FONT_SIZE: f32 = 11.0;
++/// Gap between header pill buttons (`QueuePanel.qml`: `spacing: 7`).
++pub(crate) const HEADER_PILL_GAP: f32 = 7.0;
++
++/// Divider inset matching the header margin (`QueuePanel.qml`: `x: 20`).
++pub(crate) const DIVIDER_INSET_REGULAR: f32 = 20.0;
++/// Tighter divider inset for narrow sidebar widths (`< 340px`).
++pub(crate) const DIVIDER_INSET_NARROW: f32 = 16.0;
++
++/// List horizontal padding (`QueuePanel.qml`: `x: 12`).
++pub(crate) const LIST_PADDING_X_REGULAR: f32 = 12.0;
++/// Tighter list horizontal padding for narrow sidebar widths (`< 340px`).
++pub(crate) const LIST_PADDING_X_NARROW: f32 = 8.0;
++/// Space between divider and first row (`QueuePanel.qml`: `y: 74` vs divider `66`).
++pub(crate) const LIST_PADDING_TOP: f32 = 8.0;
++/// Bottom breathing space under the list container.
++pub(crate) const LIST_PADDING_BOTTOM: f32 = 10.0;
++
++/// Width below which header/list switch to narrow insets and hide inline hover actions.
++pub(crate) const NARROW_PANEL_BREAKPOINT: f32 = 340.0;
++/// Width at or above which title/summary and pill buttons/close fit on one row.
++pub(crate) const SINGLE_ROW_HEADER_BREAKPOINT: f32 = 480.0;
++/// Row width threshold matching ListenFree `SongRow.qml` (`compact: width < 620`).
++pub(crate) const COMPACT_ROW_BREAKPOINT: f32 = 620.0;
++
++/// Fixed uniform slot stride matching `SongRow.qml` (`60–62px`) and preserving exact
++/// hit-testing for `drag_drop::calculate_drop_target`.
++pub(crate) const QUEUE_SLOT_HEIGHT: f32 = 62.0;
++/// Vertical inset inside each fixed slot, producing a `3px` visual gap between pills
++/// (`QueuePanel.qml`: `spacing: 3`).
++pub(crate) const ROW_PILL_GAP_Y: f32 = 1.5;
++/// Row pill corner radius (`SongRow.qml`: `radius: 10`).
++pub(crate) const ROW_RADIUS: f32 = 10.0;
++/// Cover thumbnail corner radius (`SongRow.qml`: `cornerRadius: 7`).
++pub(crate) const COVER_RADIUS: f32 = 7.0;
++/// Empty-state font size (`QueuePanel.qml`: `font.pixelSize: 13`).
++pub(crate) const EMPTY_FONT_SIZE: f32 = 13.0;
++/// Minimum scroll delta in logical px before triggering a scroll/notify on locate.
++pub(crate) const MIN_LOCATE_DELTA_PX: f32 = 0.1;
++
++/// Responsive presentation mode derived from the laid-out queue panel width.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct QueueLayoutMode {
++    pub(crate) narrow_panel: bool,
++    pub(crate) single_row_header: bool,
++    pub(crate) compact_rows: bool,
++}
++
++impl QueueLayoutMode {
++    /// Derives the layout mode from the panel's laid-out width.
++    /// Non-positive or non-finite widths fall back to `PANEL_REGULAR_WIDTH` (`390px`).
++    pub(crate) fn from_panel_width(panel_width: f32) -> Self {
++        let width = if panel_width.is_finite() && panel_width > 0.0 {
++            panel_width
++        } else {
++            PANEL_REGULAR_WIDTH
++        };
++        let narrow_panel = width < NARROW_PANEL_BREAKPOINT;
++        let single_row_header = width >= SINGLE_ROW_HEADER_BREAKPOINT;
++        let list_pad_x = if narrow_panel {
++            LIST_PADDING_X_NARROW
++        } else {
++            LIST_PADDING_X_REGULAR
++        };
++        let row_width = (width - 2.0 * list_pad_x).max(0.0);
++        let compact_rows = row_width < COMPACT_ROW_BREAKPOINT;
++
++        Self {
++            narrow_panel,
++            single_row_header,
++            compact_rows,
++        }
++    }
++
++    pub(crate) fn header_pad_x(self) -> f32 {
++        if self.narrow_panel {
++            HEADER_PADDING_X_NARROW
++        } else {
++            HEADER_PADDING_X_REGULAR
++        }
++    }
++
++    pub(crate) fn divider_inset(self) -> f32 {
++        if self.narrow_panel {
++            DIVIDER_INSET_NARROW
++        } else {
++            DIVIDER_INSET_REGULAR
++        }
++    }
++
++    pub(crate) fn list_pad_x(self) -> f32 {
++        if self.narrow_panel {
++            LIST_PADDING_X_NARROW
++        } else {
++            LIST_PADDING_X_REGULAR
++        }
++    }
++}
++
++/// Geometry values for a queue row derived from [`QueueLayoutMode`].
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) struct QueueRowMetrics {
++    pub(crate) compact_rows: bool,
++    pub(crate) show_inline_actions: bool,
++    pub(crate) show_album_column: bool,
++    pub(crate) slot_height: f32,
++    pub(crate) pill_gap_y: f32,
++    pub(crate) row_radius: f32,
++    pub(crate) number_width: f32,
++    pub(crate) cover_gap_left: f32,
++    pub(crate) cover_size: f32,
++    pub(crate) cover_radius: f32,
++    pub(crate) title_gap_left: f32,
++    pub(crate) action_width: f32,
++    pub(crate) album_min_width: f32,
++    pub(crate) time_width: f32,
++    pub(crate) time_gap_left: f32,
++    pub(crate) remove_width: f32,
++    pub(crate) right_pad: f32,
++    pub(crate) title_font_size: f32,
++    pub(crate) subtitle_font_size: f32,
++    pub(crate) album_font_size: f32,
++    pub(crate) time_font_size: f32,
++    pub(crate) number_font_size: f32,
++}
++
++/// Computes row geometry for narrow (`<340px`), compact (`340..620px` row), and wide (`>=620px` row).
++pub(crate) fn compute_row_metrics(mode: QueueLayoutMode) -> QueueRowMetrics {
++    if mode.narrow_panel {
++        QueueRowMetrics {
++            compact_rows: true,
++            show_inline_actions: false,
++            show_album_column: false,
++            slot_height: QUEUE_SLOT_HEIGHT,
++            pill_gap_y: ROW_PILL_GAP_Y,
++            row_radius: ROW_RADIUS,
++            number_width: 24.0,
++            cover_gap_left: 4.0,
++            cover_size: 32.0,
++            cover_radius: COVER_RADIUS,
++            title_gap_left: 8.0,
++            action_width: 0.0,
++            album_min_width: 0.0,
++            time_width: 36.0,
++            time_gap_left: 4.0,
++            remove_width: 26.0,
++            right_pad: 4.0,
++            title_font_size: 12.0,
++            subtitle_font_size: 11.0,
++            album_font_size: 12.0,
++            time_font_size: 11.0,
++            number_font_size: 12.0,
++        }
++    } else if mode.compact_rows {
++        QueueRowMetrics {
++            compact_rows: true,
++            show_inline_actions: true,
++            show_album_column: false,
++            slot_height: QUEUE_SLOT_HEIGHT,
++            pill_gap_y: ROW_PILL_GAP_Y,
++            row_radius: ROW_RADIUS,
++            number_width: 28.0,
++            cover_gap_left: 6.0,
++            cover_size: 34.0,
++            cover_radius: COVER_RADIUS,
++            title_gap_left: 10.0,
++            // Two inline actions (Like + Play next) at 28px each; no fake Download action.
++            action_width: 56.0,
++            album_min_width: 0.0,
++            time_width: 38.0,
++            time_gap_left: 6.0,
++            remove_width: 30.0,
++            right_pad: 6.0,
++            title_font_size: 12.0,
++            subtitle_font_size: 11.0,
++            album_font_size: 12.0,
++            time_font_size: 11.0,
++            number_font_size: 12.0,
++        }
++    } else {
++        QueueRowMetrics {
++            compact_rows: false,
++            show_inline_actions: true,
++            show_album_column: true,
++            slot_height: QUEUE_SLOT_HEIGHT,
++            pill_gap_y: ROW_PILL_GAP_Y,
++            row_radius: ROW_RADIUS,
++            number_width: 38.0,
++            cover_gap_left: 6.0,
++            cover_size: 40.0,
++            cover_radius: COVER_RADIUS,
++            title_gap_left: 10.0,
++            action_width: 64.0,
++            album_min_width: 115.0,
++            time_width: 58.0,
++            time_gap_left: 8.0,
++            remove_width: 30.0,
++            right_pad: 8.0,
++            title_font_size: 14.0,
++            subtitle_font_size: 11.0,
++            album_font_size: 12.0,
++            time_font_size: 11.0,
++            number_font_size: 12.0,
++        }
++    }
++}
++
++/// Formats the second line under the song title (`SongRow.qml` line 108).
++/// Compact/narrow rows append ` · <album>` only when an album name is present.
++pub(crate) fn format_queue_subtitle(
++    artist: &str,
++    album: Option<&str>,
++    compact_rows: bool,
++) -> String {
++    if compact_rows && let Some(album_name) = album.map(str::trim).filter(|name| !name.is_empty()) {
++        return format!("{artist} · {album_name}");
++    }
++    artist.to_owned()
++}
++
++/// Completeness state of the queue header duration summary so partially loaded
++/// sums are never presented as finished total durations.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum QueueDurationSummary {
++    Empty,
++    Complete {
++        total_secs: i64,
++    },
++    Partial {
++        known_secs: i64,
++        resolved: usize,
++        total: usize,
++    },
++    Loading {
++        total: usize,
++    },
++}
++
++/// Classifies the current incremental duration accumulator against pending items.
++pub(crate) fn classify_queue_duration(
++    queue_len: usize,
++    summary_total: i64,
++    pending_count: usize,
++) -> QueueDurationSummary {
++    if queue_len == 0 {
++        return QueueDurationSummary::Empty;
++    }
++    let known_secs = summary_total.max(0);
++    let clamped_pending = pending_count.min(queue_len);
++    if clamped_pending == 0 {
++        QueueDurationSummary::Complete {
++            total_secs: known_secs,
++        }
++    } else if known_secs > 0 {
++        QueueDurationSummary::Partial {
++            known_secs,
++            resolved: queue_len - clamped_pending,
++            total: queue_len,
++        }
++    } else {
++        QueueDurationSummary::Loading { total: queue_len }
++    }
++}
++
++/// Returns the active queue index when playback is not `Stopped` (which leaves
++/// `queue.position` at a `0` sentinel) and the index is within bounds.
++pub(crate) fn valid_current_index(
++    playback_active: bool,
++    queue_position: usize,
++    queue_len: usize,
++) -> Option<usize> {
++    if !playback_active || queue_len == 0 || queue_position >= queue_len {
++        None
++    } else {
++        Some(queue_position)
++    }
++}
++
++/// Computes `(clear_enabled, locate_enabled)` for the header pill buttons.
++pub(crate) fn resolve_header_button_states(
++    queue_len: usize,
++    current_index: Option<usize>,
++) -> (bool, bool) {
++    (queue_len > 0, current_index.is_some())
++}
++
++/// Computes the rounded vertical scroll offset that centers `index` in the viewport
++/// (`QueuePanel.qml`: `ListView.Center`), clamped to `[0, max_scroll_top]`.
++pub(crate) fn compute_centered_scroll_top(
++    index: usize,
++    slot_height: f32,
++    viewport_height: f32,
++    max_scroll_top: f32,
++) -> Option<f32> {
++    if !slot_height.is_finite()
++        || !viewport_height.is_finite()
++        || !max_scroll_top.is_finite()
++        || slot_height <= 0.0
++        || viewport_height <= 0.0
++    {
++        return None;
++    }
++    let item_center = index as f32 * slot_height + slot_height * 0.5;
++    let clamped_max = max_scroll_top.max(0.0);
++    let target = (item_center - viewport_height * 0.5).clamp(0.0, clamped_max);
++    Some(target.round())
++}
++
++/// Resolves a queue item's current slot by its stable instance UID.
++/// Never falls back to `0` so stale rows cannot act on another item.
++pub(crate) fn resolve_queue_index_by_uid(queue_uids: &[u64], target_uid: u64) -> Option<usize> {
++    queue_uids.iter().position(|&uid| uid == target_uid)
++}
++
++/// Action produced by clicking a queue row.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum QueueClickAction {
++    None,
++    Jump,
++    CtrlToggle,
++    ShiftRange,
++}
++
++/// Maps a left-click on a queue row to playback or multi-selection.
++/// Plain click jumps/plays (matching ListenFree `QueuePanel.qml`), while Ctrl/Cmd
++/// and Shift preserve Meliora's multi-selection. Unavailable or actively dragged
++/// rows ignore clicks so drags never trigger accidental playback.
++pub(crate) fn resolve_queue_click_action(
++    click_count: usize,
++    ctrl: bool,
++    shift: bool,
++    is_available: bool,
++    is_dragging: bool,
++) -> QueueClickAction {
++    if !is_available || is_dragging {
++        QueueClickAction::None
++    } else if click_count >= 2 {
++        QueueClickAction::Jump
++    } else if ctrl {
++        QueueClickAction::CtrlToggle
++    } else if shift {
++        QueueClickAction::ShiftRange
++    } else {
++        QueueClickAction::Jump
++    }
++}
++
++/// Computes the `move_item(from, to)` destination for "Play next" inside an
++/// existing queue, matching ListenFree `portable_session.cpp::enqueueTrackInternal`.
++/// Returns `None` when the row is already playing, already next, or out of bounds.
++pub(crate) fn play_next_move_target(
++    from: usize,
++    current: Option<usize>,
++    len: usize,
++) -> Option<usize> {
++    if len <= 1 || from >= len {
++        return None;
++    }
++    match current {
++        Some(cur) if cur < len => {
++            if from == cur {
++                None
++            } else if from < cur {
++                Some(cur)
++            } else if from == cur + 1 {
++                None
++            } else {
++                Some(cur + 1)
++            }
++        }
++        _ => (from != 0).then_some(0),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn row_fixed_overhead(m: &QueueRowMetrics) -> f32 {
++        m.number_width
++            + m.cover_gap_left
++            + m.cover_size
++            + m.title_gap_left
++            + m.action_width
++            + m.album_min_width
++            + m.time_gap_left
++            + m.time_width
++            + m.remove_width
++            + m.right_pad
++    }
++
++    #[test]
++    fn header_and_panel_constants_match_queue_panel_qml() {
++        assert_eq!(HEADER_PADDING_TOP, 14.0);
++        assert_eq!(HEADER_PADDING_BOTTOM, 12.0);
++        assert_eq!(HEADER_TITLE_FONT_SIZE, 20.0);
++        assert_eq!(HEADER_COUNT_GAP, 9.0);
++        assert_eq!(HEADER_COUNT_FONT_SIZE, 12.0);
++        assert_eq!(HEADER_PILL_HEIGHT, 30.0);
++        assert_eq!(HEADER_PILL_RADIUS, 15.0);
++        assert_eq!(HEADER_PILL_FONT_SIZE, 11.0);
++        assert_eq!(HEADER_PILL_GAP, 7.0);
++        assert_eq!(LIST_PADDING_TOP, 8.0);
++        assert_eq!(LIST_PADDING_BOTTOM, 10.0);
++        assert_eq!(EMPTY_FONT_SIZE, 13.0);
++        assert_eq!(MIN_LOCATE_DELTA_PX, 0.1);
++    }
++
++    #[test]
++    fn layout_modes_cover_min_default_regular_detail_and_wide() {
++        let fallback_zero = QueueLayoutMode::from_panel_width(0.0);
++        let fallback_nan = QueueLayoutMode::from_panel_width(f32::NAN);
++        let regular = QueueLayoutMode::from_panel_width(PANEL_REGULAR_WIDTH);
++        assert_eq!(fallback_zero, regular);
++        assert_eq!(fallback_nan, regular);
++
++        let min = QueueLayoutMode::from_panel_width(225.0);
++        assert!(min.narrow_panel);
++        assert!(!min.single_row_header);
++        assert!(min.compact_rows);
++
++        let default_w = QueueLayoutMode::from_panel_width(275.0);
++        assert!(default_w.narrow_panel);
++        assert!(!default_w.single_row_header);
++        assert!(default_w.compact_rows);
++
++        assert!(!regular.narrow_panel);
++        assert!(!regular.single_row_header);
++        assert!(regular.compact_rows);
++        assert_eq!(regular.header_pad_x(), 20.0);
++        assert_eq!(regular.divider_inset(), 20.0);
++        assert_eq!(regular.list_pad_x(), 12.0);
++
++        let detail = QueueLayoutMode::from_panel_width(PANEL_DETAIL_MAX_WIDTH);
++        assert!(!detail.narrow_panel);
++        assert!(detail.single_row_header);
++        assert!(detail.compact_rows);
++
++        let wide = QueueLayoutMode::from_panel_width(644.0);
++        assert!(!wide.narrow_panel);
++        assert!(wide.single_row_header);
++        assert!(!wide.compact_rows);
++    }
++
++    #[test]
++    fn row_metrics_preserve_readable_title_space_across_widths() {
++        let min_mode = QueueLayoutMode::from_panel_width(225.0);
++        let min_m = compute_row_metrics(min_mode);
++        let min_row_w = 225.0 - 2.0 * min_mode.list_pad_x();
++        assert!(!min_m.show_inline_actions);
++        assert!(!min_m.show_album_column);
++        assert!(min_row_w - row_fixed_overhead(&min_m) >= 60.0);
++
++        let reg_mode = QueueLayoutMode::from_panel_width(PANEL_REGULAR_WIDTH);
++        let reg_m = compute_row_metrics(reg_mode);
++        let reg_row_w = PANEL_REGULAR_WIDTH - 2.0 * reg_mode.list_pad_x();
++        assert!(reg_m.show_inline_actions);
++        assert!(!reg_m.show_album_column);
++        assert_eq!(reg_m.slot_height, 62.0);
++        assert_eq!(reg_m.slot_height - 2.0 * reg_m.pill_gap_y, 59.0);
++        assert!(reg_row_w - row_fixed_overhead(&reg_m) >= 140.0);
++
++        let detail_mode = QueueLayoutMode::from_panel_width(PANEL_DETAIL_MAX_WIDTH);
++        let detail_m = compute_row_metrics(detail_mode);
++        let detail_row_w = PANEL_DETAIL_MAX_WIDTH - 2.0 * detail_mode.list_pad_x();
++        assert!(detail_row_w - row_fixed_overhead(&detail_m) >= 250.0);
++
++        let wide_mode = QueueLayoutMode::from_panel_width(680.0);
++        let wide_m = compute_row_metrics(wide_mode);
++        let wide_row_w = 680.0 - 2.0 * wide_mode.list_pad_x();
++        assert!(wide_m.show_album_column);
++        assert_eq!(wide_m.album_min_width, 115.0);
++        assert!(wide_row_w - row_fixed_overhead(&wide_m) >= 250.0);
++    }
++
++    #[test]
++    fn subtitle_appends_album_only_when_compact_and_non_empty() {
++        assert_eq!(
++            format_queue_subtitle("合成歌手 01", Some("合成专辑 02"), true),
++            "合成歌手 01 · 合成专辑 02"
++        );
++        assert_eq!(
++            format_queue_subtitle("合成歌手 01", Some("   "), true),
++            "合成歌手 01"
++        );
++        assert_eq!(
++            format_queue_subtitle("合成歌手 01", None, true),
++            "合成歌手 01"
++        );
++        assert_eq!(
++            format_queue_subtitle("合成歌手 01", Some("合成专辑 02"), false),
++            "合成歌手 01"
++        );
++    }
++
++    #[test]
++    fn duration_summary_distinguishes_empty_loading_partial_and_complete() {
++        assert_eq!(
++            classify_queue_duration(0, 0, 0),
++            QueueDurationSummary::Empty
++        );
++        assert_eq!(
++            classify_queue_duration(0, 120, 3),
++            QueueDurationSummary::Empty
++        );
++        assert_eq!(
++            classify_queue_duration(3, 540, 0),
++            QueueDurationSummary::Complete { total_secs: 540 }
++        );
++        assert_eq!(
++            classify_queue_duration(512, 180, 500),
++            QueueDurationSummary::Partial {
++                known_secs: 180,
++                resolved: 12,
++                total: 512,
++            }
++        );
++        assert_eq!(
++            classify_queue_duration(512, 0, 512),
++            QueueDurationSummary::Loading { total: 512 }
++        );
++        // Defensive clamp against negative sums or oversized pending counts.
++        assert_eq!(
++            classify_queue_duration(4, -10, 99),
++            QueueDurationSummary::Loading { total: 4 }
++        );
++    }
++
++    #[test]
++    fn valid_current_index_and_header_buttons_guard_stopped_and_empty() {
++        assert_eq!(valid_current_index(false, 0, 10), None);
++        assert_eq!(valid_current_index(true, 0, 0), None);
++        assert_eq!(valid_current_index(true, 10, 10), None);
++        assert_eq!(valid_current_index(true, 0, 10), Some(0));
++        assert_eq!(valid_current_index(true, 9, 10), Some(9));
++
++        assert_eq!(resolve_header_button_states(0, None), (false, false));
++        assert_eq!(resolve_header_button_states(5, None), (true, false));
++        assert_eq!(resolve_header_button_states(5, Some(2)), (true, true));
++    }
++
++    #[test]
++    fn centered_scroll_top_clamps_and_rejects_unmeasured_viewport() {
++        assert_eq!(compute_centered_scroll_top(50, 62.0, 0.0, 10000.0), None);
++        assert_eq!(
++            compute_centered_scroll_top(50, 62.0, f32::NAN, 10000.0),
++            None
++        );
++        assert_eq!(compute_centered_scroll_top(50, 0.0, 500.0, 10000.0), None);
++
++        // Head item clamps to 0.
++        assert_eq!(
++            compute_centered_scroll_top(0, 62.0, 500.0, 10000.0),
++            Some(0.0)
++        );
++        // Middle item centers: 50*62 + 31 - 250 = 2881.
++        assert_eq!(
++            compute_centered_scroll_top(50, 62.0, 500.0, 31244.0),
++            Some(2881.0)
++        );
++        // Tail item clamps to max_scroll_top.
++        assert_eq!(
++            compute_centered_scroll_top(511, 62.0, 500.0, 31244.0),
++            Some(31244.0)
++        );
++    }
++
++    #[test]
++    fn resolve_uid_tracks_reorder_and_never_falls_back_to_zero() {
++        let before = [100u64, 200, 300];
++        let after = [300u64, 100];
++        assert_eq!(resolve_queue_index_by_uid(&before, 200), Some(1));
++        assert_eq!(resolve_queue_index_by_uid(&after, 300), Some(0));
++        assert_eq!(resolve_queue_index_by_uid(&after, 100), Some(1));
++        assert_eq!(resolve_queue_index_by_uid(&after, 200), None);
++        assert_eq!(resolve_queue_index_by_uid(&[], 100), None);
++    }
++
++    #[test]
++    fn click_action_plays_on_plain_click_and_guards_drag_and_modifiers() {
++        assert_eq!(
++            resolve_queue_click_action(1, false, false, true, false),
++            QueueClickAction::Jump
++        );
++        assert_eq!(
++            resolve_queue_click_action(2, true, false, true, false),
++            QueueClickAction::Jump
++        );
++        assert_eq!(
++            resolve_queue_click_action(1, true, false, true, false),
++            QueueClickAction::CtrlToggle
++        );
++        assert_eq!(
++            resolve_queue_click_action(1, false, true, true, false),
++            QueueClickAction::ShiftRange
++        );
++        assert_eq!(
++            resolve_queue_click_action(1, false, false, false, false),
++            QueueClickAction::None
++        );
++        assert_eq!(
++            resolve_queue_click_action(1, false, false, true, true),
++            QueueClickAction::None
++        );
++    }
++
++    #[test]
++    fn play_next_move_target_matches_listenfree_semantics() {
++        // Playing index 1 in [0, 1, 2, 3].
++        assert_eq!(play_next_move_target(3, Some(1), 4), Some(2));
++        assert_eq!(play_next_move_target(0, Some(1), 4), Some(1));
++        assert_eq!(play_next_move_target(2, Some(1), 4), None);
++        assert_eq!(play_next_move_target(1, Some(1), 4), None);
++        // Playing last item (index 3) in [0, 1, 2, 3].
++        assert_eq!(play_next_move_target(0, Some(3), 4), Some(3));
++        // Stopped: moves non-head item to index 0.
++        assert_eq!(play_next_move_target(2, None, 4), Some(0));
++        assert_eq!(play_next_move_target(0, None, 4), None);
++        // Bounds / singleton.
++        assert_eq!(play_next_move_target(0, None, 1), None);
++        assert_eq!(play_next_move_target(5, Some(1), 4), None);
++    }
++}
+diff --git a/src/ui/right_sidebar.rs b/src/ui/right_sidebar.rs
+index 77c5766..3ab5c53 100644
+--- a/src/ui/right_sidebar.rs
++++ b/src/ui/right_sidebar.rs
+@@ -2,7 +2,7 @@ use cntp_i18n::tr;
+ use gpui::*;
+ use prelude::FluentBuilder;
+ 
+-use crate::ui::storage::DEFAULT_QUEUE_WIDTH;
++use crate::ui::queue::listenfree_queue_layout::PANEL_REGULAR_WIDTH;
+ use crate::ui::{
+     components::{
+         icons::CROSS,
+@@ -57,12 +57,15 @@ impl RightSidebar {
+         resizable("queue-resizable", queue_width, ResizeEdge::Left)
+             .min_size(px(QUEUE_MIN_WIDTH))
+             .max_size(px(QUEUE_MAX_WIDTH))
+-            .default_size(DEFAULT_QUEUE_WIDTH)
++            .default_size(px(PANEL_REGULAR_WIDTH))
+             .h_full()
+             .child(
+                 div()
+                     .h_full()
+                     .w_full()
++                    .min_w(px(0.0))
++                    .min_h(px(0.0))
++                    .bg(theme.background_secondary)
+                     .flex()
+                     .flex_col()
+                     .when(show_queue && !show_lyrics, {
+@@ -70,7 +73,15 @@ impl RightSidebar {
+                         move |d| {
+                             let queue_view = AnyView::from(queue_entity)
+                                 .cached(StyleRefinement::default().size_full());
+-                            d.child(div().h_full().w_full().overflow_hidden().child(queue_view))
++                            d.child(
++                                div()
++                                    .h_full()
++                                    .w_full()
++                                    .min_w(px(0.0))
++                                    .min_h(px(0.0))
++                                    .overflow_hidden()
++                                    .child(queue_view),
++                            )
+                         }
+                     })
+                     .when(!show_queue && show_lyrics, |d| {
+@@ -213,7 +224,13 @@ impl RightSidebar {
+                                             ),
+                                     )
+                                     .child(
+-                                        div().flex_1().h_full().overflow_hidden().child(queue_view),
++                                        div()
++                                            .flex_1()
++                                            .h_full()
++                                            .min_w(px(0.0))
++                                            .min_h(px(0.0))
++                                            .overflow_hidden()
++                                            .child(queue_view),
+                                     ),
+                             )
+                         }
