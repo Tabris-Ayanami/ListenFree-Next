@@ -154,4 +154,5 @@ pub const LISTENFREE_QUEUE: &str = "!bundled:icons/listenfree-queue.svg";
 pub const LISTENFREE_VOLUME_0: &str = "!bundled:icons/listenfree-volume0.svg";
 pub const LISTENFREE_VOLUME_1: &str = "!bundled:icons/listenfree-volume1.svg";
 pub const LISTENFREE_VOLUME_2: &str = "!bundled:icons/listenfree-volume2.svg";
-pub const LISTENFREE_CHEVRON_DOWN: &str = "!bundled:icons/listenfree-chevronDown.svg";
+pub const LISTENFREE_CHEVRON_LEFT: &str = "!bundled:icons/listenfree-chevronLeft.svg";
+pub const LISTENFREE_CHEVRON_RIGHT: &str = "!bundled:icons/listenfree-chevronRight.svg";

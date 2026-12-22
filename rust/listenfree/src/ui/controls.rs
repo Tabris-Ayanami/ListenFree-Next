@@ -14,8 +14,9 @@ use crate::ui::{
     components::{
         context::context,
         icons::{
-            DOTS_VERTICAL, LISTENFREE_CHEVRON_DOWN, LISTENFREE_HEART, LISTENFREE_HEART_FILLED,
-            LISTENFREE_NEXT, LISTENFREE_PAUSE, LISTENFREE_PLAY, LISTENFREE_PREVIOUS,
+            DOTS_VERTICAL, LISTENFREE_CHEVRON_LEFT, LISTENFREE_CHEVRON_RIGHT, LISTENFREE_HEART,
+            LISTENFREE_HEART_FILLED, LISTENFREE_NEXT, LISTENFREE_PAUSE, LISTENFREE_PLAY,
+            LISTENFREE_PREVIOUS,
             LISTENFREE_QUEUE, LISTENFREE_REPEAT, LISTENFREE_REPEAT_ONE, LISTENFREE_SEQUENTIAL,
             LISTENFREE_SHUFFLE, LISTENFREE_VOLUME_0, LISTENFREE_VOLUME_1, LISTENFREE_VOLUME_2,
             LYRICS, MAXIMIZE, MICROPHONE, REPEAT, REPEAT_OFF, REPEAT_ONCE, icon,
@@ -48,10 +49,6 @@ const VOLUME_ECHO_GRACE: Duration = Duration::from_millis(600);
 const VOLUME_ECHO_EPSILON: f32 = 0.005;
 const VOLUME_WHEEL_SCALE: f64 = 0.01666666;
 const VOLUME_HITBOX_PAD_X: Pixels = px(7.0);
-// FloatingPlayer.qml: collapse uses chevronDown +90° (left), expand uses chevronDown -90° (right).
-const COLLAPSE_CHEVRON_ROTATION_RAD: f32 = std::f32::consts::FRAC_PI_2;
-const EXPAND_CHEVRON_ROTATION_RAD: f32 = -std::f32::consts::FRAC_PI_2;
-
 /// Maps volume in `[0.0, 1.0]` to ListenFree's `volume0`/`volume1`/`volume2` SVGs,
 /// matching `FloatingPlayer.qml` (`volumeValue <= 0 ? 0 : Math.max(1, Math.round(volumeValue * 3))`)
 /// clamped by `IconGlyph.qml` (`Math.min(2, Math.max(0, volumeLevel))`).
@@ -63,20 +60,6 @@ fn listenfree_volume_icon(volume: f64) -> &'static str {
     } else {
         LISTENFREE_VOLUME_1
     }
-}
-
-/// Renders a rotated monochrome ListenFree SVG through GPUI's standard SVG tint pipeline.
-fn listenfree_chevron_icon(
-    icon_path: &'static str,
-    glyph_size: f32,
-    angle_radians: f32,
-    color: Rgba,
-) -> Svg {
-    svg()
-        .path(SharedString::new_static(icon_path))
-        .size(px(glyph_size))
-        .text_color(color)
-        .with_transformation(Transformation::rotate(radians(angle_radians)))
 }
 
 /// 播放模式按钮左键循环状态机：
@@ -448,14 +431,11 @@ impl Controls {
                 },
             )));
 
+        // QML chevronDown rotated −90° about (12,12). Use the identical original
+        // static right SVG; upstream observed DirectX runtime-transform displacement.
         let expand_button =
             island_round_button("floating-expand-button", pill.expand.width, true, theme)
-                .child(listenfree_chevron_icon(
-                    LISTENFREE_CHEVRON_DOWN,
-                    pill.expand_glyph_size,
-                    EXPAND_CHEVRON_ROTATION_RAD,
-                    theme.text,
-                ))
+                .child(icon(LISTENFREE_CHEVRON_RIGHT).size(px(pill.expand_glyph_size)))
                 .tooltip(build_tooltip(tr!("EXPAND_PLAYER", "Expand Player")))
                 .on_click(move |_, _, cx| {
                     collapsed.update(cx, |v, cx| {
@@ -2010,14 +1990,10 @@ impl Render for SecondaryControls {
             });
 
         // 5. 收起按钮（ListenFree 末位：仅 UI 层收起为 166×62 胶囊，不停播）
+        // QML chevronDown +90° about (12,12) pre-rotated in the derived SVG.
         let collapse_button =
             island_round_button("floating-collapse-button", geom.button_size, true, theme)
-                .child(listenfree_chevron_icon(
-                    LISTENFREE_CHEVRON_DOWN,
-                    geom.button_glyph_size,
-                    COLLAPSE_CHEVRON_ROTATION_RAD,
-                    theme.text,
-                ))
+                .child(icon(LISTENFREE_CHEVRON_LEFT).size(icon_size))
                 .tooltip(build_tooltip(tr!("COLLAPSE_PLAYER", "Collapse Player")))
                 .on_click(move |_, _, cx| {
                     collapsed.update(cx, |v, cx| {
@@ -2759,15 +2735,13 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn listenfree_chevron_rotations_match_qml_directions() {
-        // GPUI TransformationMatrix::rotate uses [[cos, -sin], [sin, cos]] in screen coords (+y down).
-        // Rotating downward vector (0, 1) by +90° yields (-1, 0) (left); -90° yields (+1, 0) (right).
-        let (col_sin, col_cos) = COLLAPSE_CHEVRON_ROTATION_RAD.sin_cos();
-        assert!((-col_sin - (-1.0)).abs() < 1e-6);
-        assert!(col_cos.abs() < 1e-6);
-
-        let (exp_sin, exp_cos) = EXPAND_CHEVRON_ROTATION_RAD.sin_cos();
-        assert!((-exp_sin - 1.0).abs() < 1e-6);
-        assert!(exp_cos.abs() < 1e-6);
+    fn listenfree_chevron_assets_match_qml_cardinal_paths() {
+        // The down vector (5,9)→(12,16)→(19,9) rotated about (12,12)
+        // becomes (15,5)→(8,12)→(15,19) and (9,19)→(16,12)→(9,5).
+        let left = include_str!("../../assets/icons/listenfree-chevronLeft.svg");
+        let right = include_str!("../../assets/icons/listenfree-chevronRight.svg");
+        assert!(left.contains(r#"d="m15 5-7 7 7 7""#));
+        assert!(right.contains(r#"d="m9 5 7 7-7 7""#));
+        assert_ne!(LISTENFREE_CHEVRON_LEFT, LISTENFREE_CHEVRON_RIGHT);
     }
 }
