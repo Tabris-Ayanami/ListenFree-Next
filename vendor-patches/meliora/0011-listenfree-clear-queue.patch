@@ -1,0 +1,74 @@
+diff --git a/crates/meliora-settings/src/playback.rs b/crates/meliora-settings/src/playback.rs
+index 1b48a16..8f30735 100644
+--- a/crates/meliora-settings/src/playback.rs
++++ b/crates/meliora-settings/src/playback.rs
+@@ -6,7 +6,8 @@ use super::equalizer::EqualizerSettings;
+ use super::replaygain::ReplayGainSettings;
+ 
+ fn default_keep_current_on_queue_clear() -> bool {
+-    true
++    // ListenFree 的清空列表默认移除全部曲目并停止播放。
++    false
+ }
+ 
+ fn default_audio_cache_enabled() -> bool {
+@@ -66,7 +67,7 @@ pub struct PlaybackSettings {
+     /// 如果为 false，清空队列会移除全部曲目并停止播放。如果为 true，清空时队列里
+     /// 会保留当前播放的曲目。
+     ///
+-    /// 默认为 true。
++    /// ListenFree 默认 false；显式用户设置 true 仍保留当前曲目。
+     #[serde(default = "default_keep_current_on_queue_clear")]
+     pub keep_current_on_queue_clear: bool,
+ 
+@@ -128,7 +129,7 @@ impl Default for PlaybackSettings {
+         Self {
+             always_repeat: false,
+             prev_track_jump_first: false,
+-            keep_current_on_queue_clear: true,
++            keep_current_on_queue_clear: default_keep_current_on_queue_clear(),
+             replaygain: ReplayGainSettings::default(),
+             equalizer: EqualizerSettings::default(),
+             prevent_idle: false,
+@@ -139,3 +140,25 @@ impl Default for PlaybackSettings {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::PlaybackSettings;
++
++    #[test]
++    fn listenfree_clear_queue_defaults_to_remove_all() {
++        assert!(!PlaybackSettings::default().keep_current_on_queue_clear);
++        let missing: PlaybackSettings = serde_json::from_str("{}").unwrap();
++        assert!(!missing.keep_current_on_queue_clear);
++    }
++
++    #[test]
++    fn explicit_keep_current_preference_survives_round_trip() {
++        let chosen: PlaybackSettings =
++            serde_json::from_str(r#"{"keep_current_on_queue_clear":true}"#).unwrap();
++        assert!(chosen.keep_current_on_queue_clear);
++        let encoded = serde_json::to_string(&chosen).unwrap();
++        let restored: PlaybackSettings = serde_json::from_str(&encoded).unwrap();
++        assert!(restored.keep_current_on_queue_clear);
++    }
++}
+diff --git a/src/ui/playback_bridge.rs b/src/ui/playback_bridge.rs
+index c062594..0ccf709 100644
+--- a/src/ui/playback_bridge.rs
++++ b/src/ui/playback_bridge.rs
+@@ -74,6 +74,11 @@ pub fn start_broadcast(interface: &mut PlaybackInterface, app: &mut App) {
+                         playback_info.playback_state.write(cx, v);
+ 
+                         if v == PlaybackState::Stopped {
++                            // The engine has closed its media. Its terminal event is
++                            // the authoritative boundary for both time mirrors; leave
++                            // paused tracks and the ordered stats events untouched.
++                            update_if_changed(&playback_info.position, cx, 0);
++                            update_if_changed(&playback_info.duration, cx, 0);
+                             playback_info.current_track.update(cx, |m, cx| {
+                                 *m = None;
+                                 cx.notify()
