@@ -233,3 +233,52 @@
 +        );
 +    }
  }
+--- a/crates/meliora-core/src/online_sources/mod.rs
++++ b/crates/meliora-core/src/online_sources/mod.rs
+@@ -28,6 +28,10 @@
+ pub struct RefreshContext<'a> {
+     #[cfg(feature = "kugou")]
+     pub kugou_quality: &'a str,
++    // With only the shared HTTP feature enabled, no provider borrows settings
++    // yet. Keep the same refresh interface without adding runtime storage.
++    #[cfg(not(feature = "kugou"))]
++    pub provider_lifetime: std::marker::PhantomData<&'a ()>,
+     pub display: OnlineDisplay,
+ }
+ 
+--- a/crates/meliora-playback/src/thread.rs
++++ b/crates/meliora-playback/src/thread.rs
+@@ -638,6 +638,8 @@
+         let kugou_quality = self.playback_settings.online_quality.as_str();
+         Arc::new(move || {
+             let ctx = meliora_core::online_sources::RefreshContext {
++                #[cfg(not(feature = "kugou"))]
++                provider_lifetime: std::marker::PhantomData,
+                 #[cfg(feature = "kugou")]
+                 kugou_quality,
+                 display: display.clone(),
+--- a/src/ui/app.rs
++++ b/src/ui/app.rs
+@@ -1153,6 +1153,8 @@
+             // （歌词 / 收藏 / 下载都按这张注册表解析，所以刷新过的 URL 必须
+             // 重新登记，否则轮到刷新后的流播起来时这些功能就断）。
+             let ctx = meliora_core::online_sources::RefreshContext {
++                #[cfg(not(feature = "kugou"))]
++                provider_lifetime: std::marker::PhantomData,
+                 #[cfg(feature = "kugou")]
+                 kugou_quality: kugou_quality.as_str(),
+                 display,
+@@ -1291,7 +1293,12 @@
+     }
+ 
+     if !files.is_empty() {
+-        info!("Queueing files found in arguments: {:?}", files);
++        // Positional media paths can include signed HTTP URLs. Never expose
++        // a URL's path or query (or the user's local filenames) in this log.
++        info!(
++            count = files.len(),
++            "Queueing media paths found in arguments"
++        );
+ 
+         interface.queue_list(
+             files
