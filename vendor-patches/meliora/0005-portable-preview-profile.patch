@@ -1,0 +1,245 @@
+diff --git a/crates/meliora-core/src/paths.rs b/crates/meliora-core/src/paths.rs
+index 4da55f9..16af33c 100644
+--- a/crates/meliora-core/src/paths.rs
++++ b/crates/meliora-core/src/paths.rs
+@@ -1,5 +1,7 @@
+ use std::{
+     ffi::OsStr,
++    fs::{self, Metadata, OpenOptions},
++    io::{self, Write},
+     path::{Path, PathBuf},
+     sync::OnceLock,
+ };
+@@ -8,6 +10,117 @@ use directories::ProjectDirs;
+ 
+ static PROJECT_DIRS: OnceLock<ProjectDirs> = OnceLock::new();
+ 
++// The optional marker is shipped beside a private portable executable. An
++// ordinary installation without this marker retains its isolated platform path.
++pub const PORTABLE_MARKER_FILE: &str = "ListenFreeNext.portable";
++pub const PORTABLE_MARKER_CONTENT: &[u8] = b"ListenFree Next Preview portable v1\n";
++const PORTABLE_PROFILE_DIR: &str = "ListenFreeNextPreview-data";
++const PROFILE_MARKER_FILE: &str = ".listenfree-next-preview-profile";
++const PROFILE_MARKER_CONTENT: &[u8] = b"ListenFree Next Preview profile v1\n";
++static PORTABLE_ROOT: OnceLock<PathBuf> = OnceLock::new();
++
++fn regular_path(meta: &Metadata) -> bool {
++    if meta.file_type().is_symlink() {
++        return false;
++    }
++    #[cfg(windows)]
++    {
++        use std::os::windows::fs::MetadataExt;
++        // Directory junctions and other reparse points may not report symlink.
++        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
++        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
++            return false;
++        }
++    }
++    true
++}
++
++fn invalid_profile(path: &Path, reason: &str) -> io::Error {
++    io::Error::new(io::ErrorKind::InvalidData, format!("{}: {reason}", path.display()))
++}
++
++fn marker_matches(path: &Path, expected: &[u8]) -> io::Result<bool> {
++    let meta = match fs::symlink_metadata(path) {
++        Ok(meta) => meta,
++        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
++        Err(e) => return Err(e),
++    };
++    if !regular_path(&meta) || !meta.is_file() || meta.len() != expected.len() as u64 {
++        return Err(invalid_profile(path, "invalid or redirected preview marker"));
++    }
++    if fs::read(path)? != expected {
++        return Err(invalid_profile(path, "unexpected preview marker contents"));
++    }
++    Ok(true)
++}
++
++/// Create only a dedicated directory; never follow a symlink/junction or adopt
++/// an unrelated existing profile. A failed or crashed initialization remains
++/// recognizable as invalid and is never silently erased or migrated.
++fn checked_directory(path: &Path) -> io::Result<()> {
++    match fs::symlink_metadata(path) {
++        Ok(meta) if regular_path(&meta) && meta.is_dir() => Ok(()),
++        Ok(_) => Err(invalid_profile(path, "expected a non-redirected directory")),
++        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(path),
++        Err(e) => Err(e),
++    }
++}
++
++fn prepare_portable_profile(exe: &Path) -> io::Result<Option<PathBuf>> {
++    if !exe.is_absolute() {
++        return Err(invalid_profile(exe, "expected absolute executable path"));
++    }
++    let parent = exe.parent().ok_or_else(|| invalid_profile(exe, "missing executable directory"))?;
++    let launch_marker = parent.join(PORTABLE_MARKER_FILE);
++    if !marker_matches(&launch_marker, PORTABLE_MARKER_CONTENT)? {
++        return Ok(None);
++    }
++    let root = parent.join(PORTABLE_PROFILE_DIR);
++    let profile_marker = root.join(PROFILE_MARKER_FILE);
++    match fs::symlink_metadata(&root) {
++        Ok(meta) if regular_path(&meta) && meta.is_dir() => {
++            if !marker_matches(&profile_marker, PROFILE_MARKER_CONTENT)? {
++                return Err(invalid_profile(&root, "existing directory is not a ListenFree preview profile"));
++            }
++        }
++        Ok(_) => return Err(invalid_profile(&root, "portable profile directory is redirected or not a directory")),
++        Err(e) if e.kind() == io::ErrorKind::NotFound => {
++            fs::create_dir(&root)?;
++            let mut marker = OpenOptions::new().write(true).create_new(true).open(&profile_marker)?;
++            marker.write_all(PROFILE_MARKER_CONTENT)?;
++            marker.sync_all()?;
++        }
++        Err(e) => return Err(e),
++    }
++    // Reject redirected immediate inputs (settings, database, log files and
++    // cache directory roots) without a recursive scan of a potentially large cache.
++    for dir in [root.join("data"), root.join("logs")] {
++        checked_directory(&dir)?;
++        for entry in fs::read_dir(&dir)? {
++            let path = entry?.path();
++            if !regular_path(&fs::symlink_metadata(&path)?) {
++                return Err(invalid_profile(&path, "redirected portable profile entry"));
++            }
++        }
++    }
++    Ok(Some(root))
++}
++
++/// Called once after the preview's Windows single-instance guard, before
++/// logging, settings, database, and cache access. Marker-less startup is unchanged.
++/// Internal and OS-triggered restarts see the same marker beside the executable.
++pub fn initialize_preview_paths(exe: &Path) -> io::Result<()> {
++    if let Some(root) = prepare_portable_profile(exe)? {
++        PORTABLE_ROOT.set(root).map_err(|_| io::Error::other("preview paths are already initialized"))?;
++    }
++    Ok(())
++}
++
++pub fn portable_preview_root() -> Option<&'static Path> {
++    PORTABLE_ROOT.get().map(PathBuf::as_path)
++}
++
++
+ fn dirs_for(org: &str, app: &str) -> ProjectDirs {
+     ProjectDirs::from("org", org, app).expect("couldn't generate project dirs")
+ }
+@@ -17,10 +130,17 @@ pub fn project_dirs() -> &'static ProjectDirs {
+ }
+ 
+ pub fn data_dir() -> PathBuf {
+-    project_dirs().data_dir().to_path_buf()
++    portable_preview_root()
++        .map(|root| root.join("data"))
++        .unwrap_or_else(|| project_dirs().data_dir().to_path_buf())
+ }
+ 
+ pub fn log_dir() -> PathBuf {
++    // Portable profile takes precedence over the diagnostic environment override,
++    // so the bundled application cannot accidentally write logs outside its folder.
++    if let Some(root) = portable_preview_root() {
++        return root.join("logs");
++    }
+     log_dir_in(
+         project_dirs(),
+         std::env::var_os("LISTENFREE_PREVIEW_LOG_DIR").as_deref(),
+@@ -156,6 +276,80 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn markerless_preview_does_not_create_portable_directory() {
++        let dir = meliora_test_support::TestDir::new("listenfree-portable-unmarked");
++        assert_eq!(prepare_portable_profile(&dir.join("player.exe")).unwrap(), None);
++        assert!(!dir.join(PORTABLE_PROFILE_DIR).exists());
++    }
++
++    #[test]
++    fn valid_portable_marker_creates_isolated_profile_and_preserves_settings() {
++        let dir = meliora_test_support::TestDir::new("listenfree-portable-valid");
++        fs::write(dir.join(PORTABLE_MARKER_FILE), PORTABLE_MARKER_CONTENT).unwrap();
++        let exe = dir.join("player.exe");
++        let root = prepare_portable_profile(&exe).unwrap().unwrap();
++        assert_eq!(root, dir.join(PORTABLE_PROFILE_DIR));
++        assert_eq!(fs::read(root.join(PROFILE_MARKER_FILE)).unwrap(), PROFILE_MARKER_CONTENT);
++        assert!(root.join("data").is_dir());
++        assert!(root.join("logs").is_dir());
++        let sentinel = root.join("data/settings.json");
++        fs::write(&sentinel, b"KEEP").unwrap();
++        assert_eq!(prepare_portable_profile(&exe).unwrap(), Some(root));
++        assert_eq!(fs::read(sentinel).unwrap(), b"KEEP");
++    }
++
++    #[test]
++    fn invalid_launch_marker_fails_closed() {
++        let dir = meliora_test_support::TestDir::new("listenfree-portable-invalid-marker");
++        fs::write(dir.join(PORTABLE_MARKER_FILE), b"invalid").unwrap();
++        assert!(prepare_portable_profile(&dir.join("player.exe")).is_err());
++        assert!(!dir.join(PORTABLE_PROFILE_DIR).exists());
++    }
++
++    #[test]
++    fn existing_unmarked_profile_is_not_adopted_or_overwritten() {
++        let dir = meliora_test_support::TestDir::new("listenfree-portable-unowned");
++        fs::write(dir.join(PORTABLE_MARKER_FILE), PORTABLE_MARKER_CONTENT).unwrap();
++        let root = dir.join(PORTABLE_PROFILE_DIR);
++        fs::create_dir(&root).unwrap();
++        fs::write(root.join("sentinel"), b"KEEP").unwrap();
++        assert!(prepare_portable_profile(&dir.join("player.exe")).is_err());
++        assert_eq!(fs::read(root.join("sentinel")).unwrap(), b"KEEP");
++        assert!(!root.join(PROFILE_MARKER_FILE).exists());
++        assert!(!root.join("data").exists());
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn portable_roots_and_markers_do_not_follow_symlinks() {
++        use std::os::unix::fs::symlink;
++        let dir = meliora_test_support::TestDir::new("listenfree-portable-links");
++        let outside = dir.join("outside");
++        fs::create_dir(&outside).unwrap();
++        fs::write(outside.join("sentinel"), b"KEEP").unwrap();
++        fs::write(outside.join("marker"), PORTABLE_MARKER_CONTENT).unwrap();
++        let launch = dir.join(PORTABLE_MARKER_FILE);
++        symlink(outside.join("marker"), &launch).unwrap();
++        let exe = dir.join("player.exe");
++        assert!(prepare_portable_profile(&exe).is_err());
++        fs::remove_file(launch).unwrap();
++        fs::write(dir.join(PORTABLE_MARKER_FILE), PORTABLE_MARKER_CONTENT).unwrap();
++        let root = dir.join(PORTABLE_PROFILE_DIR);
++        symlink(&outside, &root).unwrap();
++        assert!(prepare_portable_profile(&exe).is_err());
++        fs::remove_file(&root).unwrap();
++        let created = prepare_portable_profile(&exe).unwrap().unwrap();
++        fs::remove_dir(created.join("data")).unwrap();
++        symlink(&outside, created.join("data")).unwrap();
++        assert!(prepare_portable_profile(&exe).is_err());
++        fs::remove_file(created.join("data")).unwrap();
++        fs::create_dir(created.join("data")).unwrap();
++        symlink(outside.join("sentinel"), created.join("data/settings.json")).unwrap();
++        assert!(prepare_portable_profile(&exe).is_err());
++        assert_eq!(fs::read(outside.join("sentinel")).unwrap(), b"KEEP");
++    }
++
+     #[cfg(windows)]
+     #[test]
+     fn copy_fallback_failure_removes_partial_destination() {
+diff --git a/src/main.rs b/src/main.rs
+index 5f51db8..f5e4a16 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1158,6 +1158,10 @@ fn main_inner() -> anyhow::Result<()> {
+     #[cfg(target_os = "windows")]
+     let handoff_wait = enforce_single_instance()?;
+ 
++    // Select an explicitly marked portable profile before any log/settings/DB I/O.
++    // An invalid marker is a fatal error, never a fallback to another profile.
++    meliora_core::paths::initialize_preview_paths(&std::env::current_exe()?)?;
++
+     // RegisterApplicationRestart 在受策略限制/较旧的构建上可能失败；这只是一个
+     // 锦上添花的 OS 集成，绝不是拒绝启动的理由。logger 还没起来，所以先把错误
+     // 带在身上，等它起来再记。
