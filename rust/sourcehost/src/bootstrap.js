@@ -1,0 +1,137 @@
+(function (emit, scriptInfo) {
+    "use strict";
+    // Port of ListenFree's source-host event boundary. The Rust parent brokers
+    // every external operation; the JS child has no private account or OS API.
+    const root = globalThis;
+    const parse = JSON.parse.bind(JSON);
+    const stringify = JSON.stringify.bind(JSON);
+    const resolve = Promise.resolve.bind(Promise);
+    const reject = Promise.reject.bind(Promise);
+    const handlers = Object.create(null);
+    const requests = new Map();
+    const timers = new Map();
+    let sequence = 0, active = null, initialized = false, alertSent = false;
+    const events = Object.freeze({request: "request", inited: "inited", updateAlert: "updateAlert"});
+    const fail = (id, code) => emit(stringify({type:"error", id, code}));
+    function send(packet) { emit(stringify(packet)); }
+    function finish(id, value, ok) {
+        if (active !== id) return;
+        cancelOwned(id);
+        active = null;
+        if (!ok) return fail(id, "script_rejected");
+        if (typeof value === "undefined") return fail(id, "undefined_result");
+        try { send({type:"result", id, value}); } catch (_) { fail(id, "invalid_result"); }
+    }
+    function cancelOwned(owner) {
+        for (const [id, item] of requests) {
+            if (item.owner === owner) { requests.delete(id); send({type:"http_cancel", id}); }
+        }
+        for (const [id, item] of timers) {
+            if (item.owner === owner) { timers.delete(id); send({type:"timer_cancel", id}); }
+        }
+    }
+    root.window = root;
+    root.self = root;
+    root.console = Object.freeze(Object.fromEntries(
+        ["log","info","warn","error","debug","trace","time","timeLog","timeEnd",
+         "clear","assert","count","countReset","dir","dirxml","table","group",
+         "groupCollapsed","groupEnd","profile","profileEnd","timeStamp"].map(n=>[n,()=>{}])));
+    root.setTimeout = (callback, delay, ...args) => {
+        if (typeof callback !== "function" || timers.size >= 64) throw new Error("timer limit");
+        const id = "t" + (++sequence);
+        const ms = Math.max(0, Math.min(60000, Math.trunc(Number(delay) || 0)));
+        timers.set(id, {owner:active, callback, args});
+        send({type:"timer_set", id, delay_ms:ms});
+        return id;
+    };
+    root.clearTimeout = id => {
+        if (timers.delete(id)) send({type:"timer_cancel", id});
+    };
+    root.lx = Object.freeze({
+        version: "2.0.0", env:"desktop", EVENT_NAMES:events,
+        currentScriptInfo:Object.freeze(parse(scriptInfo)),
+        on(name, callback) {
+            if (name !== events.request || typeof callback !== "function")
+                return reject(new Error("unsupported event"));
+            handlers[name] = callback;
+            return resolve(true);
+        },
+        send(name, data) {
+            if (name === events.inited) {
+                if (initialized || !data || typeof data.sources !== "object" || !data.sources)
+                    return reject(new Error("invalid initialization"));
+                initialized = true;
+                send({type:"initialized", data:{sources:data.sources}});
+            } else if (name === events.updateAlert) {
+                if (alertSent || !data || typeof data.log !== "string")
+                    return reject(new Error("invalid update alert"));
+                alertSent = true;
+                // Never auto-open a URL or emit source-authored text to logs.
+                send({type:"update_available"});
+            } else return reject(new Error("unsupported event"));
+            return resolve(true);
+        },
+        request(url, options, callback) {
+            if (typeof url !== "string" || !/^https?:\/\//i.test(url) ||
+                typeof callback !== "function" || requests.size >= 64)
+                throw new Error("invalid request");
+            const id = "h" + (++sequence);
+            requests.set(id, {owner:active, callback});
+            try {
+                // Keep raw binary body explicit, as in the previous SourceHost.
+                const packet = stringify({type:"http_request", id, url, options:options || {}},
+                    (key,value)=>value && value.type === "Buffer" && Array.isArray(value.data)
+                        ? {__lf_base64:root.Buffer.from(value.data).toString("base64")} : value);
+                emit(packet);
+            } catch (error) { requests.delete(id); throw error; }
+            return () => { if (requests.delete(id)) send({type:"http_cancel", id}); };
+        },
+        utils:Object.freeze({
+            buffer:Object.freeze({
+                from:(value, encoding)=>root.Buffer.from(value, encoding),
+                bufToString:(value, encoding)=>root.Buffer.from(value, "binary").toString(encoding || "utf8")
+            })
+        })
+    });
+    return {
+        invoke(id, eventJson) {
+            if (!initialized || typeof handlers.request !== "function" || active !== null) {
+                fail(id, "not_ready_or_busy"); return;
+            }
+            active = id;
+            let result;
+            try { result = handlers.request(parse(eventJson)); }
+            catch (_) { finish(id, null, false); return; }
+            resolve(result).then(v=>finish(id,v,true),()=>finish(id,null,false));
+        },
+        completeHttp(id, error, packetJson) {
+            const item = requests.get(id);
+            if (!item) return false;
+            requests.delete(id);
+            try {
+                if (error) item.callback(new Error("network error"), null, null);
+                else {
+                    const packet = parse(packetJson);
+                    if (packet.response && typeof packet.response.rawBase64 === "string")
+                        packet.response.raw = root.Buffer.from(packet.response.rawBase64, "base64");
+                    if (packet.response) packet.response.body = packet.body;
+                    item.callback(null, packet.response || null, packet.body);
+                }
+            } catch (_) { if (item.owner !== null) finish(item.owner,null,false); }
+            return true;
+        },
+        fireTimer(id) {
+            const item = timers.get(id);
+            if (!item) return false;
+            timers.delete(id);
+            try { item.callback(...item.args); }
+            catch (_) { if (item.owner !== null) finish(item.owner,null,false); }
+            return true;
+        },
+        cancel(id) {
+            if (active !== id) return false;
+            cancelOwned(id); active = null;
+            fail(id,"cancelled"); return true;
+        }
+    };
+})
