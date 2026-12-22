@@ -162,3 +162,5 @@ Debian 13 / Rust 1.100.1、Linux 完整链接（仅 0001/0002/0004）ELF SHA-256
 | 0004 + 本地详情调用修正，快移音量 | 100% | 33% | 33% | 33% |
 
 测试为真实应用的 UI 与软件端播放交互，不是音频接缝、Windows 实机、GPU 性能数据。共享进度滑杆采用曲目世代 id 与提交校验；旧默认节流行为不变。Windows 交叉链接在进行，详情 PR 保持草稿，不分发构建。
+
+**共享滑杆 Windows GNU x64 交叉链接补验通过。** 仅重放 0001/0002/0004，不含 0003；Debian 13、Rust 1.100.1、MinGW GCC 14 POSIX，`cargo build --offline --locked --no-default-features --bin meliora --target x86_64-pc-windows-gnu -j1` 实际完整链接，12m54s。PE32+ AMD64，232,841,948 字节，SHA-256 `fa628df6deb59b694ee8b43ba7bd92f6ca55ec519566de02dbbcfc8ab53b8fdf`；静态导入含 D3D11、DirectComposition、DirectWrite、MMDevice、ICU 等系统 DLL，无 MinGW 运行库 DLL 导入。临时 FDK 冲突修正恢复并核对原头 SHA-256 `e75f74edd8f03aee2a35986faa8c4ad7c0f18ac667559632c452a8586b3be8e6`；Cargo.lock 未改，未减少编解码支持。未执行 Windows 程序，未分发；没有 GPU/CPU/内存/功耗或实际播放结论。上述已合入共享组件的交叉链接不能转用于仍待修改的 0003。
