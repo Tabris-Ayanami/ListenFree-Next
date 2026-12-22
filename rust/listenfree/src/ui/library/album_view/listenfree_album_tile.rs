@@ -17,8 +17,8 @@
 //!   [`crate::ui::library::artist_view::listenfree_grid_geometry`] rather than duplicating them.
 //! - Does not query SQLite or fabricate mock rows; callers supply real library row fields,
 //!   navigation callback, optional lazy right-click menu builder, and optional middle-click handler.
-//! - Existing `TableShell<Album, AlbumColumn>` path in `album_view.rs` remains unchanged until
-//!   Dot wires this tile into the formal `AlbumView` grid mode.
+//! - The formal AlbumView opt-in supplies stable rows through the existing TableShell cache;
+//!   list mode, sorting, persisted view mode, and other tables retain their existing paths.
 
 use std::{rc::Rc, time::Instant};
 
@@ -28,9 +28,9 @@ use gpui::{prelude::FluentBuilder, *};
 use crate::ui::{
     components::{
         context::ContextMenuBuilder,
-        icons::{MUSIC, icon},
+        icons::{LISTENFREE_MUSIC, icon},
         managed_image::{ManagedImageKey, managed_image},
-        table::table_data::wrap_with_context_menu,
+        table::table_data::{TableDragData, with_drag_handlers, wrap_with_context_menu},
     },
     library::{
         NavigationHistory, ViewSwitchMessage, artist_view::listenfree_grid_geometry as layout,
@@ -76,6 +76,10 @@ pub(crate) struct AlbumTileActions {
     /// mounted through the shared `wrap_with_context_menu` scaffold so menus only
     /// build while open.
     pub(crate) context_menu: Option<ContextMenuBuilder>,
+    /// Preserve the shared album drag action on the fixed tile hitbox.
+    pub(crate) drag_data: Option<TableDragData>,
+    /// Preserve previous unavailable-row affordance without removing its menu.
+    pub(crate) unavailable: bool,
 }
 
 impl AlbumTileActions {
@@ -223,7 +227,7 @@ pub(crate) fn listenfree_album_tile(
         .items_center()
         .justify_center()
         .child(
-            icon(MUSIC)
+            icon(LISTENFREE_MUSIC)
                 .size(px(glyph_size))
                 .text_color(rgba(0xffffffe0)),
         )
@@ -252,6 +256,7 @@ pub(crate) fn listenfree_album_tile(
         .w(px(layout::TILE_SIZE))
         .h(px(layout::TILE_HEIGHT))
         .when(has_activate, |this| this.cursor_pointer())
+        .when(actions.unavailable, |this| this.opacity(0.5))
         .on_hover(move |yes, _, cx| {
             let reduced = reduced_motion_enabled(cx);
             hover.update(cx, |state, cx| {
@@ -347,6 +352,7 @@ pub(crate) fn listenfree_album_tile(
 
     // Scope the context-menu hitbox to the tile itself (fill_container = false),
     // matching ArtworkTile.qml:43 rather than empty cell side margins.
+    let tile = with_drag_handlers(tile, actions.drag_data);
     let tile = wrap_with_context_menu(
         ("album-tile-context", tile_key),
         tile,

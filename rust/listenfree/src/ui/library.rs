@@ -47,9 +47,9 @@ fn scroll_storage_key(message: &ViewSwitchMessage) -> ViewSwitchMessage {
 }
 
 pub mod add_to_playlist;
-mod album_view;
+pub(crate) mod album_view;
 mod artist_detail_view;
-mod artist_view;
+pub(crate) mod artist_view;
 pub mod collection_summary;
 pub mod context_menus;
 pub mod files_view;

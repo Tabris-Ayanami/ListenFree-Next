@@ -114,6 +114,7 @@ pub const PENCIL: &str = "!bundled:icons/pencil.svg";
 pub const FILE_EXPORT: &str = "!bundled:icons/file-export.svg";
 pub const DOWNLOAD: &str = "!bundled:icons/download.svg";
 pub const MUSIC: &str = "!bundled:icons/music.svg";
+pub const LISTENFREE_MUSIC: &str = "!bundled:icons/listenfree-music.svg";
 pub const POWER: &str = "!bundled:icons/power.svg";
 pub const FOLDER: &str = "!bundled:icons/folder.svg";
 pub const FOLDER_OPEN: &str = "!bundled:icons/folder-open.svg";

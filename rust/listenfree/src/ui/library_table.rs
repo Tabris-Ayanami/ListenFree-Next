@@ -4,9 +4,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use chrono::{DateTime, NaiveDate, Utc};
 use cntp_i18n::{Date, I18N_MANAGER, StringModifier, tr};
 use futures::future::BoxFuture;
-use gpui::{App, SharedString};
+use gpui::{AnyElement, App, SharedString, Window};
 use indexmap::IndexMap;
 use rustc_hash::{FxBuildHasher, FxHashMap};
+use std::rc::Rc;
 
 use crate::ui::storage::TableSettings;
 use crate::ui::{
@@ -15,10 +16,15 @@ use crate::ui::{
         drag_drop::{AlbumDragData, TrackDragData},
         managed_image::ManagedImageKey,
         table::table_data::{
-            Column, ContextMenuBuilder, GridContext, SongActionLabels, SongNavAction,
-            SongRowDisplay, SongRowLayoutMetrics, TableData, TableDragData, TableSort,
+            Column, ContextMenuBuilder, FixedGridLayout, GridContext, SongActionLabels,
+            SongNavAction, SongRowDisplay, SongRowLayoutMetrics, TableData, TableDragData,
+            TableSort,
         },
     },
+    library::album_view::listenfree_album_tile::{
+        AlbumTileActions, AlbumTileItem, listenfree_album_tile,
+    },
+    library::artist_view::listenfree_grid_geometry as artwork_layout,
     library::context_menus::{
         AlbumContextMenuContext, TrackContextMenuContext, album_menu_for_table_shared,
         play_album_next, play_track_next, track_menu_for_table_shared,
@@ -597,6 +603,58 @@ impl TableData<AlbumColumn> for Album {
 
     fn supports_grid_view() -> bool {
         true
+    }
+
+    fn fixed_grid_layout() -> Option<FixedGridLayout> {
+        Some(FixedGridLayout {
+            min_cell_width: artwork_layout::CELL_MIN_WIDTH,
+            cell_height: artwork_layout::CELL_HEIGHT,
+            horizontal_margin: artwork_layout::GRID_X,
+            bottom_margin: artwork_layout::GRID_BOTTOM_MARGIN,
+        })
+    }
+
+    fn render_fixed_grid_item(
+        row: &Arc<Self>,
+        on_select: Option<crate::ui::components::table::OnSelectHandler<Self, AlbumColumn>>,
+        context_menu: Option<ContextMenuBuilder>,
+        drag_data: Option<TableDragData>,
+        is_available: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let on_activate = if is_available {
+            on_select.map(|select| {
+                let id = row.get_table_id();
+                Rc::new(move |cx: &mut App, _album_id: i64| select(cx, &id))
+                    as crate::ui::library::album_view::listenfree_album_tile::AlbumActivateHandler
+            })
+        } else {
+            None
+        };
+        let album = row.clone();
+        let on_middle_click = Rc::new(move |_: &mut Window, cx: &mut App, _: i64| {
+            play_album_next(cx, &album);
+        });
+        let theme = cx.global::<crate::ui::theme::Theme>().clone();
+        Some(listenfree_album_tile(
+            AlbumTileItem {
+                album_id: row.id,
+                title: Some(row.title.0.clone()),
+                artist: row.artist_display_override.as_ref().map(|v| v.0.clone()),
+                request_artwork: true,
+            },
+            AlbumTileActions {
+                on_activate,
+                on_middle_click: Some(on_middle_click),
+                context_menu,
+                drag_data,
+                unavailable: !is_available,
+            },
+            &theme,
+            window,
+            cx,
+        ))
     }
 
     fn get_grid_content(&self, _cx: &mut App) -> Option<(SharedString, Option<SharedString>)> {
@@ -1244,6 +1302,17 @@ impl TableData<ArtistColumn> for ArtistWithCounts {
 #[cfg(test)]
 mod tests {
     use super::{album_release_date_format, parse_album_release_date};
+
+    #[test]
+    fn only_album_table_opts_into_original_fixed_grid_geometry() {
+        use super::{Album, AlbumColumn, Track, TrackColumn};
+        use crate::ui::components::table::table_data::TableData;
+        let grid = <Album as TableData<AlbumColumn>>::fixed_grid_layout().unwrap();
+        assert_eq!((grid.min_cell_width, grid.cell_height), (157.0, 178.0));
+        assert_eq!((grid.horizontal_margin, grid.bottom_margin), (24.0, 96.0));
+        assert!(<Track as TableData<TrackColumn>>::fixed_grid_layout().is_none());
+    }
+
     use chrono::{TimeZone, Utc};
     use meliora_library::types::{
         DATE_PRECISION_FULL_DATE, DATE_PRECISION_YEAR, DATE_PRECISION_YEAR_MONTH, DBString,
