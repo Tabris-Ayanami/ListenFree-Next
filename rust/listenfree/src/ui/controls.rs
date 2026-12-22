@@ -14,9 +14,12 @@ use crate::ui::{
     components::{
         context::context,
         icons::{
-            CHEVRON_DOWN, CHEVRON_UP, DOTS_VERTICAL, HEART, HEART_FILLED, LYRICS, MAXIMIZE,
-            MICROPHONE, NEXT_TRACK, PAUSE, PLAY, PLAYLIST, PREV_TRACK, REPEAT, REPEAT_OFF,
-            REPEAT_ONCE, SHUFFLE, icon,
+            DOTS_VERTICAL, LISTENFREE_CHEVRON_LEFT, LISTENFREE_CHEVRON_RIGHT, LISTENFREE_HEART,
+            LISTENFREE_HEART_FILLED, LISTENFREE_NEXT, LISTENFREE_PAUSE, LISTENFREE_PLAY,
+            LISTENFREE_PREVIOUS,
+            LISTENFREE_QUEUE, LISTENFREE_REPEAT, LISTENFREE_REPEAT_ONE, LISTENFREE_SEQUENTIAL,
+            LISTENFREE_SHUFFLE, LISTENFREE_VOLUME_0, LISTENFREE_VOLUME_1, LISTENFREE_VOLUME_2,
+            LYRICS, MAXIMIZE, MICROPHONE, REPEAT, REPEAT_OFF, REPEAT_ONCE, icon,
         },
         menu::{menu, menu_check_item, menu_item},
         modal::ModalActive,
@@ -46,6 +49,18 @@ const VOLUME_ECHO_GRACE: Duration = Duration::from_millis(600);
 const VOLUME_ECHO_EPSILON: f32 = 0.005;
 const VOLUME_WHEEL_SCALE: f64 = 0.01666666;
 const VOLUME_HITBOX_PAD_X: Pixels = px(7.0);
+/// Maps volume in `[0.0, 1.0]` to ListenFree's `volume0`/`volume1`/`volume2` SVGs,
+/// matching `FloatingPlayer.qml` (`volumeValue <= 0 ? 0 : Math.max(1, Math.round(volumeValue * 3))`)
+/// clamped by `IconGlyph.qml` (`Math.min(2, Math.max(0, volumeLevel))`).
+fn listenfree_volume_icon(volume: f64) -> &'static str {
+    if !volume.is_finite() || volume <= 0.0 {
+        LISTENFREE_VOLUME_0
+    } else if volume >= 0.5 {
+        LISTENFREE_VOLUME_2
+    } else {
+        LISTENFREE_VOLUME_1
+    }
+}
 
 /// 播放模式按钮左键循环状态机：
 /// 列表循环 → 单曲循环 → 随机 → 关闭（若 always_repeat 则回到列表循环）。
@@ -378,14 +393,14 @@ impl Controls {
                     })
                     .when(state == PlaybackState::Playing, |div| {
                         div.child(
-                            icon(PAUSE)
+                            icon(LISTENFREE_PAUSE)
                                 .size(px(pill.play_pause_glyph_size))
                                 .text_color(theme.button_primary_text),
                         )
                     })
                     .when(state != PlaybackState::Playing, |div| {
                         div.child(
-                            icon(PLAY)
+                            icon(LISTENFREE_PLAY)
                                 .size(px(pill.play_pause_glyph_size))
                                 .text_color(theme.button_primary_text),
                         )
@@ -416,9 +431,11 @@ impl Controls {
                 },
             )));
 
+        // QML chevronDown rotated −90° about (12,12). Use the identical original
+        // static right SVG; upstream observed DirectX runtime-transform displacement.
         let expand_button =
             island_round_button("floating-expand-button", pill.expand.width, true, theme)
-                .child(icon(CHEVRON_UP).size(px(pill.expand_glyph_size)))
+                .child(icon(LISTENFREE_CHEVRON_RIGHT).size(px(pill.expand_glyph_size)))
                 .tooltip(build_tooltip(tr!("EXPAND_PLAYER", "Expand Player")))
                 .on_click(move |_, _, cx| {
                     collapsed.update(cx, |v, cx| {
@@ -629,7 +646,7 @@ impl Render for PlaybackSection {
             .gap(px(geom.transport_gap))
             .child(transport_button(
                 "header-prev-button",
-                PREV_TRACK,
+                LISTENFREE_PREVIOUS,
                 build_tooltip(tr!("PREVIOUS_TRACK", "Previous Track")),
                 TransportAction::Previous,
                 geom.button_size,
@@ -660,14 +677,14 @@ impl Render for PlaybackSection {
                             })
                             .when(state == PlaybackState::Playing, |div| {
                                 div.child(
-                                    icon(PAUSE)
+                                    icon(LISTENFREE_PAUSE)
                                         .size(icon_size)
                                         .text_color(theme.button_primary_text),
                                 )
                             })
                             .when(state != PlaybackState::Playing, |div| {
                                 div.child(
-                                    icon(PLAY)
+                                    icon(LISTENFREE_PLAY)
                                         .size(icon_size)
                                         .text_color(theme.button_primary_text),
                                 )
@@ -700,7 +717,7 @@ impl Render for PlaybackSection {
             )
             .child(transport_button(
                 "header-next-button",
-                NEXT_TRACK,
+                LISTENFREE_NEXT,
                 build_tooltip(tr!("NEXT_TRACK", "Next Track")),
                 TransportAction::Next,
                 geom.button_size,
@@ -1617,7 +1634,8 @@ impl Render for SecondaryControls {
 
         let volume = *self.info.volume.read(cx);
         let prev_volume = *self.info.prev_volume.read(cx);
-        let (volume_target, volume_icon) = volume_toggle_target(volume, prev_volume);
+        let (volume_target, _) = volume_toggle_target(volume, prev_volume);
+        let volume_icon = listenfree_volume_icon(volume);
         let volume_expanded = self.is_volume_capsule_visible();
 
         let queue_active = *self.show_queue.read(cx);
@@ -1629,15 +1647,19 @@ impl Render for SecondaryControls {
         // 1. 收藏按钮（ListenFree 首位）
         let favorite_button = island_round_button("info-like", geom.button_size, has_track, theme)
             .child(
-                icon(if is_liked_filled { HEART_FILLED } else { HEART })
-                    .size(icon_size)
-                    .text_color(if !has_track {
-                        theme.text_disabled
-                    } else if is_liked_filled {
-                        theme.liked_song
-                    } else {
-                        theme.text
-                    }),
+                icon(if is_liked_filled {
+                    LISTENFREE_HEART_FILLED
+                } else {
+                    LISTENFREE_HEART
+                })
+                .size(icon_size)
+                .text_color(if !has_track {
+                    theme.text_disabled
+                } else if is_liked_filled {
+                    theme.liked_song
+                } else {
+                    theme.text
+                }),
             )
             .when(!has_track, |this| {
                 this.tooltip(build_tooltip(tr!("LIKE_UNAVAILABLE", "No library track")))
@@ -1663,21 +1685,25 @@ impl Render for SecondaryControls {
                 RepeatState::Repeating => "Shuffle + Repeat (right-click for options)",
                 RepeatState::NotRepeating => "Shuffle (right-click for options)",
             };
-            (SHUFFLE, theme.playback_button_toggled, tip.into())
+            (
+                LISTENFREE_SHUFFLE,
+                theme.playback_button_toggled,
+                tip.into(),
+            )
         } else {
             match repeating {
                 RepeatState::RepeatingOne => (
-                    REPEAT_ONCE,
+                    LISTENFREE_REPEAT_ONE,
                     theme.playback_button_repeat_one,
                     "Repeat One (right-click for options)".into(),
                 ),
                 RepeatState::Repeating => (
-                    REPEAT,
+                    LISTENFREE_REPEAT,
                     theme.playback_button_toggled,
                     "Repeat All (right-click for options)".into(),
                 ),
                 RepeatState::NotRepeating => (
-                    REPEAT_OFF,
+                    LISTENFREE_SEQUENTIAL,
                     theme.text,
                     "Repeat Off (right-click for options)".into(),
                 ),
@@ -1769,11 +1795,15 @@ impl Render for SecondaryControls {
 
         // 3. 队列按钮（保持与右侧歌词面板互斥）
         let queue_button = island_round_button("queue-button", geom.button_size, true, theme)
-            .child(icon(PLAYLIST).size(icon_size).text_color(if queue_active {
-                theme.playback_button_toggled
-            } else {
-                theme.text
-            }))
+            .child(
+                icon(LISTENFREE_QUEUE)
+                    .size(icon_size)
+                    .text_color(if queue_active {
+                        theme.playback_button_toggled
+                    } else {
+                        theme.text
+                    }),
+            )
             .tooltip(build_tooltip(tr!("QUEUE_TITLE")))
             .on_click(move |_, _, cx| {
                 let next = !*show_queue.read(cx);
@@ -1960,9 +1990,10 @@ impl Render for SecondaryControls {
             });
 
         // 5. 收起按钮（ListenFree 末位：仅 UI 层收起为 166×62 胶囊，不停播）
+        // QML chevronDown +90° about (12,12) pre-rotated in the derived SVG.
         let collapse_button =
             island_round_button("floating-collapse-button", geom.button_size, true, theme)
-                .child(icon(CHEVRON_DOWN).size(icon_size))
+                .child(icon(LISTENFREE_CHEVRON_LEFT).size(icon_size))
                 .tooltip(build_tooltip(tr!("COLLAPSE_PLAYER", "Collapse Player")))
                 .on_click(move |_, _, cx| {
                     collapsed.update(cx, |v, cx| {
@@ -2668,5 +2699,49 @@ mod tests {
         assert!(!can_dismiss_volume_capsule(true, true, true, false, false));
         assert!(!can_dismiss_volume_capsule(true, true, false, true, false));
         assert!(!can_dismiss_volume_capsule(true, true, false, false, true));
+    }
+
+    #[::core::prelude::v1::test]
+    fn listenfree_volume_icon_matches_qml_thresholds() {
+        assert_eq!(listenfree_volume_icon(f64::NAN), LISTENFREE_VOLUME_0);
+        assert_eq!(
+            listenfree_volume_icon(f64::NEG_INFINITY),
+            LISTENFREE_VOLUME_0
+        );
+        assert_eq!(listenfree_volume_icon(-0.2), LISTENFREE_VOLUME_0);
+        assert_eq!(listenfree_volume_icon(0.0), LISTENFREE_VOLUME_0);
+        assert_eq!(listenfree_volume_icon(0.001), LISTENFREE_VOLUME_1);
+        assert_eq!(listenfree_volume_icon(0.25), LISTENFREE_VOLUME_1);
+        assert_eq!(listenfree_volume_icon(0.499), LISTENFREE_VOLUME_1);
+        assert_eq!(listenfree_volume_icon(0.5), LISTENFREE_VOLUME_2);
+        assert_eq!(listenfree_volume_icon(0.75), LISTENFREE_VOLUME_2);
+        assert_eq!(listenfree_volume_icon(1.0), LISTENFREE_VOLUME_2);
+        assert_eq!(listenfree_volume_icon(1.2), LISTENFREE_VOLUME_2);
+
+        for pct in 0..=100 {
+            let v = pct as f64 / 100.0;
+            // QML: FloatingPlayer volumeLevel clamped by IconGlyph Math.min(2, Math.max(0, level))
+            let expected = if v <= 0.0 {
+                LISTENFREE_VOLUME_0
+            } else {
+                let rounded = (v * 3.0 + 0.5).floor() as i32;
+                match rounded.clamp(1, 2) {
+                    1 => LISTENFREE_VOLUME_1,
+                    _ => LISTENFREE_VOLUME_2,
+                }
+            };
+            assert_eq!(listenfree_volume_icon(v), expected, "pct={pct}");
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn listenfree_chevron_assets_match_qml_cardinal_paths() {
+        // The down vector (5,9)→(12,16)→(19,9) rotated about (12,12)
+        // becomes (15,5)→(8,12)→(15,19) and (9,19)→(16,12)→(9,5).
+        let left = include_str!("../../assets/icons/listenfree-chevronLeft.svg");
+        let right = include_str!("../../assets/icons/listenfree-chevronRight.svg");
+        assert!(left.contains(r#"d="m15 5-7 7 7 7""#));
+        assert!(right.contains(r#"d="m9 5 7 7-7 7""#));
+        assert_ne!(LISTENFREE_CHEVRON_LEFT, LISTENFREE_CHEVRON_RIGHT);
     }
 }
