@@ -1,0 +1,263 @@
+diff --git a/crates/meliora-ui-core/src/components/slider.rs b/crates/meliora-ui-core/src/components/slider.rs
+index df917a1..ca66cad 100644
+--- a/crates/meliora-ui-core/src/components/slider.rs
++++ b/crates/meliora-ui-core/src/components/slider.rs
+@@ -13,6 +13,37 @@ type ClickHandler = dyn FnMut(f32, &mut Window, &mut App);
+ type DoubleClickHandler = dyn FnMut(&mut Window, &mut App);
+ type PreviewFormatter = dyn Fn(f32) -> SharedString;
+ 
++/// Explicit commit behavior; preserve the old default for unrelated controls.
++#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
++enum ChangePolicy {
++    #[default]
++    Throttled,
++    ReleaseOnly,
++    Live,
++}
++
++impl ChangePolicy {
++    fn press(self) -> bool {
++        self != Self::ReleaseOnly
++    }
++
++    fn movement(self, changed: bool, due: bool) -> bool {
++        match self {
++            Self::Throttled => due,
++            Self::ReleaseOnly => false,
++            Self::Live => changed,
++        }
++    }
++
++    fn release(self, changed: bool, flush_throttled: bool) -> bool {
++        match self {
++            Self::Throttled => flush_throttled,
++            Self::ReleaseOnly => true,
++            Self::Live => changed,
++        }
++    }
++}
++
+ /// 每个滑条的拖动记账，作为 keyed element state 保存。
+ #[derive(Clone)]
+ struct SliderDragState {
+@@ -65,6 +96,7 @@ pub struct Slider {
+     pub(self) on_change: Option<Rc<RefCell<ClickHandler>>>,
+     pub(self) on_double_click: Option<Rc<RefCell<DoubleClickHandler>>>,
+     pub(self) change_interval: Option<Duration>,
++    change_policy: ChangePolicy,
+     pub(self) preview_formatter: Option<Rc<PreviewFormatter>>,
+ }
+ 
+@@ -118,6 +150,20 @@ impl Slider {
+         }
+     }
+ 
++    /// Preview immediately while held; send exactly one value on normal release.
++    /// Capture loss cancels without sending any seek.
++    pub fn commit_on_release(mut self) -> Self {
++        self.change_policy = ChangePolicy::ReleaseOnly;
++        self
++    }
++
++    /// Apply every changed pointer value while held, including the final value.
++    /// No timer or idle redraw; use for live controls whose operation is cheap.
++    pub fn live_change(mut self) -> Self {
++        self.change_policy = ChangePolicy::Live;
++        self
++    }
++
+     pub fn change_interval(mut self, interval: Duration) -> Self {
+         self.change_interval = Some(interval);
+         self
+@@ -364,6 +410,7 @@ impl Element for Slider {
+ 
+         let on_double_click = self.on_double_click.clone();
+         let change_interval = self.change_interval;
++        let change_policy = self.change_policy;
+         let min_interval = change_interval.unwrap_or(DEFAULT_CHANGE_INTERVAL);
+ 
+         let drag_state_down = drag_entity.clone();
+@@ -384,7 +431,9 @@ impl Element for Slider {
+             window.prevent_default();
+             cx.stop_propagation();
+ 
+-            if ev.click_count == 2 {
++            if ev.click_count == 2
++                && (on_double_click.is_some() || change_policy == ChangePolicy::Throttled)
++            {
+                 if let Some(on_double_click) = on_double_click.as_ref() {
+                     (on_double_click.borrow_mut())(window, cx);
+                 }
+@@ -394,7 +443,9 @@ impl Element for Slider {
+ 
+             let value = normalized_value(ev.position, bounds);
+ 
+-            (func_down.borrow_mut())(value, window, cx);
++            if change_policy.press() {
++                (func_down.borrow_mut())(value, window, cx);
++            }
+             drag_state_down.update(cx, |state, cx_state| {
+                 state.dragging = true;
+                 state.released_at = None;
+@@ -430,6 +481,7 @@ impl Element for Slider {
+                     if ev.pressed_button.is_none() {
+                         state.dragging = false;
+                         state.hover_ratio = None;
++                        state.released_at = None;
+                         cx_state.notify();
+                         return None;
+                     }
+@@ -439,10 +491,11 @@ impl Element for Slider {
+                     state.hover_ratio = Some(value);
+ 
+                     let due = now.duration_since(state.last_emit) >= min_interval;
+-                    if due {
++                    let emit = change_policy.movement(value_changed, due);
++                    if emit {
+                         state.last_emit = now;
+                     }
+-                    emit_val = due.then_some(value);
++                    emit_val = emit.then_some(value);
+                     // 拖动期自供帧：不依赖引擎回显穿透上层位置守卫（慢拖/微调时回显
+                     // 被量子档吞掉，knob 会冻结成 4Hz 跳步）。值变化才 notify，纯纵向
+                     // 移动零开销；gpui 按帧合并，无事件风暴。
+@@ -495,16 +548,23 @@ impl Element for Slider {
+                 if !state.dragging {
+                     return None;
+                 }
++                let final_value = if change_policy == ChangePolicy::Throttled {
++                    state.drag_value
++                } else {
++                    normalized_value(ev.position, bounds)
++                };
++                let changed = final_value != state.drag_value;
++                state.drag_value = final_value;
+                 state.released_at = Some(Instant::now());
+                 state.dragging = false;
+                 if !hitbox_up.is_hovered(window) {
+                     state.hover_ratio = None;
+                 }
+                 cx_state.notify();
+-                Some(state.drag_value)
++                change_policy.release(changed, flush_on_release).then_some(final_value)
+             });
+ 
+-            if flush_on_release && let Some(value) = flushed {
++            if let Some(value) = flushed {
+                 (func_release.borrow_mut())(value, window, cx);
+             }
+         });
+@@ -519,6 +579,42 @@ pub fn slider() -> Slider {
+         on_change: None,
+         on_double_click: None,
+         change_interval: None,
++        change_policy: ChangePolicy::default(),
+         preview_formatter: None,
+     }
+ }
++
++#[cfg(test)]
++mod commit_policy_tests {
++    use super::ChangePolicy;
++
++    #[test]
++    fn seek_is_preview_only_until_release() {
++        let policy = ChangePolicy::ReleaseOnly;
++        assert!(!policy.press());
++        assert!(!policy.movement(true, false));
++        assert!(!policy.movement(true, true));
++        assert!(policy.release(false, false));
++        assert!(policy.release(true, true));
++    }
++
++    #[test]
++    fn live_volume_emits_changed_value_before_release() {
++        let policy = ChangePolicy::Live;
++        assert!(policy.press());
++        assert!(policy.movement(true, false));
++        assert!(!policy.movement(false, true));
++        assert!(!policy.release(false, false));
++        assert!(policy.release(true, false));
++    }
++
++    #[test]
++    fn existing_throttle_contract_is_unchanged() {
++        let policy = ChangePolicy::Throttled;
++        assert!(policy.press());
++        assert!(!policy.movement(true, false));
++        assert!(policy.movement(true, true));
++        assert!(policy.release(false, true));
++        assert!(!policy.release(true, false));
++    }
++}
+diff --git a/src/ui/controls.rs b/src/ui/controls.rs
+index d06ded3..7514e36 100644
+--- a/src/ui/controls.rs
++++ b/src/ui/controls.rs
+@@ -875,6 +875,7 @@ pub struct Scrubber {
+     time_labels: CachedTimeText<(SharedString, SharedString, SharedString)>,
+     /// 上次触发重绘的 position 量化值（`POSITION_DISPLAY_QUANTUM_MS` 粒度）。
+     drawn_position_quantum: u64,
++    track_epoch: u64,
+ }
+ 
+ impl Scrubber {
+@@ -895,6 +896,12 @@ impl Scrubber {
+             })
+             .detach();
+             observe_notify(cx, &duration_model);
++            let track_model = cx.global::<PlaybackInfo>().current_track.clone();
++            cx.observe(&track_model, |this: &mut Self, _, cx| {
++                this.track_epoch = this.track_epoch.wrapping_add(1);
++                cx.notify();
++            })
++            .detach();
+ 
+             Self {
+                 position: position_model,
+@@ -902,6 +909,7 @@ impl Scrubber {
+                 // 整秒键缓存：u64::MAX 种子永不匹配真实秒数，强制首建。
+                 time_labels: CachedTimeText::unseeded(),
+                 drawn_position_quantum: 0,
++                track_epoch: 0,
+             }
+         })
+     }
+@@ -933,6 +941,8 @@ impl Render for Scrubber {
+         );
+ 
+         let layout = compute_island_layout(window.viewport_size().width.into());
++        let track_epoch = self.track_epoch;
++        let scrubber = cx.entity().downgrade();
+ 
+         div()
+             .w_full()
+@@ -967,17 +977,24 @@ impl Render for Scrubber {
+                         .w_full()
+                         .h(px(6.0))
+                         .rounded(px(theme.radius_sm))
+-                        .id("scrubber-back")
++                        .id(("scrubber-back", self.track_epoch))
+                         .time_preview(duration_ms)
+-                        .change_interval(SLIDER_CHANGE_INTERVAL)
++                        .commit_on_release()
+                         .value(if duration_ms > 0 {
+                             position_ms as f32 / duration_ms as f32
+                         } else {
+                             0.0
+                         })
+                         .on_change(move |v, _, cx| {
+-                            // 保留既有门控与拖动预览/提交行为：duration_ms > 0 且非 Stopped 才 seek。
+-                            seek_to_fraction(v as f64, duration_ms, cx);
++                            // 保留既有门控；ListenFree 拖动期间仅预览，松手才 seek。
++                            // A queued track change can precede the next layout/paint.
++                            // Do not apply a gesture from the previous track to its successor.
++                            if scrubber
++                                .read_with(cx, |this, _| this.track_epoch == track_epoch)
++                                .unwrap_or(false)
++                            {
++                                seek_to_fraction(v as f64, duration_ms, cx);
++                            }
+                         }),
+                 ),
+             )
