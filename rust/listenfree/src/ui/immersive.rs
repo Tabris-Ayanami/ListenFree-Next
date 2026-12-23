@@ -3056,6 +3056,7 @@ impl ImmersiveView {
             .child(
                 div().bg(elevated_bg).child(
                     menu()
+                        .text_color(cx.global::<Theme>().text)
                         .item(menu_check_item(
                             "classic-mode-shuffle",
                             shuffling,
