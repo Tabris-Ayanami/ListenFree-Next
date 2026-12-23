@@ -1152,6 +1152,7 @@ impl Render for ClassicLyricsView {
 
 pub struct ImmersiveView {
     focus_handle: FocusHandle,
+    focus_pending: bool,
     /// 镜像 `Models::immersive`；守每次观察者的 `notify`。
     active: bool,
     /// 沉浸模式下的舞台展示形态：Classic（ListenFree 经典双栏）、PosterWall（瀑布流海报墙）、KineticLyrics（随意跳动巨幕歌词）。
@@ -1474,6 +1475,7 @@ impl ImmersiveView {
 
             let mut this = Self {
                 focus_handle: cx.focus_handle(),
+                focus_pending: initial_active,
                 active: initial_active,
                 stage_mode: ImmersiveStageMode::Classic,
                 classic_visible,
@@ -1564,12 +1566,20 @@ impl ImmersiveView {
 
     /// `Models::immersive` 在视图仍活着（住在 `MainWindow` 里）时被翻转为
     /// 开/关。
+    pub(crate) fn restore_focus_after_editor(&mut self, cx: &mut Context<Self>) {
+        if self.active {
+            self.focus_pending = true;
+            cx.notify();
+        }
+    }
+
     fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         if self.active == active {
             return;
         }
         self.active = active;
         if active {
+            self.focus_pending = true;
             self.activate(cx);
         } else {
             self.deactivate(cx);
@@ -2933,15 +2943,14 @@ impl ImmersiveView {
                 }))
         });
 
-        let media_info_popover = (has_current_track && self.media_info_open).then(|| {
-            self.render_media_info_popover(
-                title_text.clone(),
-                subtitle_text.clone(),
-                sample_rate,
-                duration_ms,
-                cx,
-            )
-        });
+        // Original NowPlayingPage.qml mediaAction: local tracks open the
+        // three-tab editor; online media uses the download icon (disabled
+        // until the real provider/download backend is connected).
+        let local_editor_path = self.current_track.read(cx).as_ref()
+            .map(|t| t.get_path().clone())
+            .filter(|p| !meliora_core::media::is_http_path(p) && p.is_absolute());
+        let can_edit_current = local_editor_path.is_some();
+        let local_id = self.current_library_track.as_ref().map_or(0, |t| t.id);
         let media_info_button = div()
             .relative()
             .flex_shrink_0()
@@ -2949,26 +2958,24 @@ impl ImmersiveView {
                 Self::classic_round_button(
                     "classic-np-media-info-button",
                     layout.title_action_size,
-                    has_current_track,
+                    can_edit_current,
                 )
                 .child(
-                    icon(DISC)
+                    icon(if can_edit_current {"!bundled:icons/listenfree-info.svg"} else {"!bundled:icons/listenfree-download.svg"})
                         .size(px((layout.title_action_size * 0.56).max(14.0)))
-                        .text_color(if has_current_track {
-                            icon_soft
-                        } else {
-                            icon_disabled
-                        }),
+                        .text_color(if can_edit_current { icon_soft } else { icon_disabled }),
                 )
-                .tooltip(build_tooltip(tr!("CLASSIC_MEDIA_INFO")))
-                .when(has_current_track, |el| {
-                    el.on_click(cx.listener(|this, _, _, cx| {
-                        this.media_info_open = !this.media_info_open;
-                        cx.notify();
-                    }))
+                .tooltip(build_tooltip(if can_edit_current {
+                    tr!("LF_TRACK_EDITOR_OPEN")
+                } else {
+                    tr!("LF_TRACK_EDITOR_DOWNLOAD_UNAVAILABLE", "Online download is not connected")
+                }))
+                .when_some(local_editor_path, |el, path| {
+                    el.on_click(move |_, _, cx| {
+                        crate::ui::library::track_editor_host::open_path(cx, local_id, path.clone());
+                    })
                 }),
-            )
-            .children(media_info_popover);
+            );
 
         let title_area = div()
             .id("classic-np-title-area")
@@ -3495,8 +3502,12 @@ impl ImmersiveView {
 impl Render for ImmersiveView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render = crate::tally_render(crate::RenderedView::Immersive);
-        // 让键盘焦点落到 Esc 绑定上（AboutDialog 的模式；幂等）。
-        self.focus_handle.focus(window, cx);
+        // Focus on entering, never on each lyric/render frame: a modal editor
+        // must keep TextInput/IME focus until explicitly dismissed.
+        if self.focus_pending {
+            self.focus_pending = false;
+            self.focus_handle.focus(window, cx);
+        }
 
         let reduced_motion = reduced_motion_enabled(cx);
         if self.needs_animation_frame() {

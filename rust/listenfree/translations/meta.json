@@ -3436,5 +3436,215 @@
     "definedIn": "src/ui/settings/sources.rs:364",
     "plural": false,
     "description": null
+  },
+  "LF_TRACK_EDITOR_CHANNEL_SUFFIX": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2506",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_DOWNLOAD_UNAVAILABLE": {
+    "context": "immersive.rs",
+    "definedIn": "src/ui/immersive.rs:2961",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_FIELD_ALBUM": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2262",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_FIELD_ALBUM_ARTIST": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2267",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_FIELD_ARTIST": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2261",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_FIELD_COMMENT": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2269",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_FIELD_COMPOSER": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2268",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_FIELD_GENRE": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2263",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_FIELD_TITLE": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2260",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_FIELD_YEAR": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2264",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_LYRICS_TITLE": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2428",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_MATCH_LYRICS": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2439",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_MATCH_UNAVAILABLE": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2397",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_OPEN": {
+    "context": "track.rs",
+    "definedIn": "src/ui/library/context_menus/track.rs:150",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_PROP_BITRATE": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2519",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_PROP_BIT_DEPTH": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2527",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_PROP_CHANNELS": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2533",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_PROP_DURATION": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2541",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_PROP_FILE_SIZE": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2537",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_PROP_FORMAT": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2515",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_PROP_MODIFIED": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2545",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_PROP_PATH": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2618",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_PROP_SAMPLE_RATE": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2523",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_READ_FAILED": {
+    "context": "track_editor_host.rs",
+    "definedIn": "src/ui/library/track_editor_host.rs:37",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_SAVE": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2737",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_SAVED": {
+    "context": "track_editor_host.rs",
+    "definedIn": "src/ui/library/track_editor_host.rs:99",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_SAVE_FAILED": {
+    "context": "track_editor_host.rs",
+    "definedIn": "src/ui/library/track_editor_host.rs:109",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_SAVE_UNAVAILABLE": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2717",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_SAVING": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2713",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_SEARCH_HINT": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2247",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_SEARCH_METADATA": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2286",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_SEARCH_UNAVAILABLE": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2253",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_TAB_BASIC": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2041",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_TAB_PROPERTIES": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2043",
+    "plural": false,
+    "description": null
+  },
+  "LF_TRACK_EDITOR_UNKNOWN": {
+    "context": "track_editor.rs",
+    "definedIn": "src/ui/library/track_editor.rs:2505",
+    "plural": false,
+    "description": null
   }
 }

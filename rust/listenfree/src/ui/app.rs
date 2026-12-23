@@ -84,6 +84,8 @@ pub(crate) struct MainWindow {
     pub add_to_playlist: Entity<AddToPlaylist>,
     pub image_cache: Entity<MelioraImageCache>,
     pub toast_layer: Entity<ToastLayer>,
+    pub track_editor: Option<Entity<super::library::track_editor::TrackEditorDialog>>,
+    pub track_editor_generation: u64,
 }
 
 impl Render for MainWindow {
@@ -109,6 +111,7 @@ impl Render for MainWindow {
                 .key_context("app")
                 .size_full()
                 .child(self.immersive_view.clone())
+                .when_some(self.track_editor.clone(), |this, editor| this.child(editor))
                 .child(self.toast_layer.clone());
         }
         let show_queue = *self.show_queue.read(cx);
@@ -215,6 +218,7 @@ impl Render for MainWindow {
                     // 毫无收益。两种情况下实体都在树里，所以可见性与之前逐字节相同。
                     .child(self.missing_folder_dialog.clone())
                     .child(self.corrupt_settings_dialog.clone())
+                    .when_some(self.track_editor.clone(), |this, editor| this.child(editor))
                     .child(self.toast_layer.clone()),
             ))
     }
@@ -584,6 +588,8 @@ fn build_main_window(
                 MelioraImageCache::new(12, cx)
             }),
             toast_layer,
+            track_editor: None,
+            track_editor_generation: 0,
         }
     });
 
