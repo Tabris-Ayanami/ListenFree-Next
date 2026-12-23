@@ -251,7 +251,12 @@ impl Session {
             .await
             .map_err(|_| HostError::Timeout)?
             .map_err(|_| HostError::Launch)?;
-        let mut child = Command::new(exe)
+        let mut command = Command::new(exe);
+        // Windows developer fixture goes through the real fail-closed wrapper.
+        // Linux still runs only the trusted fixture; no real script is enabled.
+        #[cfg(windows)]
+        command.arg("--sandboxed");
+        let mut child = command
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -275,6 +280,11 @@ impl Session {
         let hello = s.next().await?;
         if hello["type"] != "hello" || hello["protocol"] != 1 {
             return Err(HostError::Protocol);
+        }
+        // An older worker accepting unknown CLI args is not proof of isolation.
+        #[cfg(windows)]
+        if hello["isolation"] != "windows-lpac-job" {
+            return Err(HostError::Launch);
         }
         s.send(json!({"type":"load","script":script})).await?;
         s.drive(true).await?;
