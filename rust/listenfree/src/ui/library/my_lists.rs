@@ -39,12 +39,10 @@
 //! - **`collectionMorph`**: shared hero-flight overlay is not yet implemented
 //!   in Rust/GPUI; card activation routes directly via
 //!   `ViewSwitchMessage::Playlist(id)`.
-//! - **First-track artwork fallback**: loads `ManagedImageKey::Album(album_id)`
-//!   from one indexed first-row query per playlist (single SQL statement).
-//!   Tracks with `NULL` `album_id` or missing album cover
-//!   fall back to `#8597a5` + `LISTENFREE_MUSIC` glyph; querying per-track
-//!   embedded `track.artwork_id` without an album cover would need a dedicated
-//!   query outside this PR's whitelist.
+//! - **First-track artwork fallback**: one indexed first-row lookup per playlist
+//!   in a single SQL statement. Like PlaylistView, prefer real album artwork,
+//!   otherwise use the canonical first track's embedded artwork, then the
+//!   original placeholder. Never borrow the next track's cover.
 //! - **Track-level playlist filtering**: joins playlist display title and
 //!   subtitle, plus asynchronously checks tracks' title, artist, album with
 //!   Unicode lowercase and coalesced latest-query results. No full track
@@ -94,15 +92,16 @@ use meliora_library::{
 #[allow(dead_code)]
 pub(crate) mod layout;
 
+use super::playlist_view::layout::{PlaylistCoverSource, select_first_track_cover};
 pub(crate) use layout::{CollectionTab, MyListsNavigationState};
 
 /// Snapshot row loaded off the UI thread when playlists or library contents change.
 #[derive(Clone, Debug)]
 struct MyListEntry {
     playlist: Playlist,
-    /// `album_id` of the first track (`ORDER BY pl.position ASC`) from
-    /// `db::list_playlist_tracks`, fed into `ManagedImageKey::Album` cache.
-    cover_album_id: Option<i64>,
+    /// Canonical first track cover, shared with the detail header: album
+    /// artwork when present, otherwise embedded track artwork.
+    cover_source: Option<PlaylistCoverSource>,
 }
 
 /// Active create/rename modal state (`MyListsPage.qml:138-145`).
@@ -198,21 +197,39 @@ fn format_playlist_subtitle(track_count: i64) -> SharedString {
     .into()
 }
 
-/// Loads all local playlists and each non-empty playlist's first track album id
+/// Loads all local playlists and canonical first-track artwork references
 /// off the UI thread so `render` performs zero database I/O.
 async fn load_playlist_entries(pool: sqlx::SqlitePool) -> sqlx::Result<Vec<MyListEntry>> {
     let playlists = db::list_all_playlists(&pool).await?;
     // One indexed first-item lookup per playlist in a single SQLite statement.
     // No allocation or transfer of every track merely to display its first cover.
-    let covers: std::collections::HashMap<i64, Option<i64>> =
-        sqlx::query_as::<_, (i64, Option<i64>)>(
-            "SELECT p.id, (SELECT t.album_id FROM playlist_item pi JOIN track t ON t.id=pi.track_id WHERE pi.playlist_id=p.id ORDER BY pi.position, pi.id LIMIT 1) FROM playlist p"
-        ).fetch_all(&pool).await?.into_iter().collect();
+    let covers: std::collections::HashMap<i64, PlaylistCoverSource> =
+        sqlx::query_as::<_, (i64, Option<i64>, Option<i64>)>(
+            "SELECT p.id,
+                    CASE WHEN a.artwork_id IS NOT NULL THEN a.id END,
+                    CASE WHEN t.artwork_id IS NOT NULL THEN t.id END
+             FROM playlist p
+             LEFT JOIN playlist_item pi ON pi.id = (
+                 SELECT first.id FROM playlist_item first
+                 JOIN track candidate ON candidate.id = first.track_id
+                 WHERE first.playlist_id = p.id
+                 ORDER BY first.position, first.id LIMIT 1
+             )
+             LEFT JOIN track t ON t.id = pi.track_id
+             LEFT JOIN album a ON a.id = t.album_id",
+        )
+        .fetch_all(&pool)
+        .await?
+        .into_iter()
+        .filter_map(|(id, album, track)| {
+            select_first_track_cover(album, track).map(|source| (id, source))
+        })
+        .collect();
     Ok(playlists
         .iter()
         .map(|playlist| MyListEntry {
             playlist: playlist.clone(),
-            cover_album_id: covers.get(&playlist.id).copied().flatten(),
+            cover_source: covers.get(&playlist.id).copied(),
         })
         .collect())
 }
@@ -829,10 +846,14 @@ impl MyListsView {
                     .size(px(glyph_size))
                     .text_color(rgba(0xffffffe0)),
             )
-            .when_some(entry.cover_album_id, |this, album_id| {
+            .when_some(entry.cover_source, |this, source| {
+                let key = match source {
+                    PlaylistCoverSource::Album(id) => ManagedImageKey::Album(id),
+                    PlaylistCoverSource::Track(id) => ManagedImageKey::Track(id),
+                };
                 this.child(
                     div().absolute().top_0().left_0().size(px(side)).child(
-                        managed_image(("my-list-art", tile_key), ManagedImageKey::Album(album_id))
+                        managed_image(("my-list-art", tile_key), key)
                             .size(px(side))
                             .rounded(px(radius))
                             .thumb_max(thumb_pixels)
