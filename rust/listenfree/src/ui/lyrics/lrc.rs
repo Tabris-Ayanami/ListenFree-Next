@@ -121,6 +121,18 @@ pub fn parse_lrc(content: &str) -> Option<Vec<LrcLine>> {
     }
 
     lines.sort_by_key(|l| l.time_ms);
+    // Embedded and sidecar LRC can repeat an identical row at the same time.
+    // Keep genuine later repetitions, distinct translations at the same
+    // timestamp, and explicit blank spacers. Dedup only exact nonempty rows.
+    let mut timestamp = None;
+    let mut seen = std::collections::HashSet::new();
+    lines.retain(|line| {
+        if timestamp != Some(line.time_ms) {
+            timestamp = Some(line.time_ms);
+            seen.clear();
+        }
+        line.text.is_empty() || seen.insert(line.text.clone())
+    });
     Some(lines)
 }
 
@@ -472,6 +484,21 @@ mod tests {
                 (1_000, "Hello".to_string()),
                 (1_000, String::new()),
                 (2_000, "World".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn exact_duplicate_rows_do_not_remove_later_repeats_or_same_time_translation() {
+        let parsed = parse_lrc("[00:01]合成重复行\n[00:01]同一时刻译文\n[00:01]合成重复行\n[00:05]合成重复行\n[00:05][00:05]合成重复行\n\n[00:09]后续").unwrap();
+        assert_eq!(
+            line_tuples(parsed),
+            vec![
+                (1000, "合成重复行".into()),
+                (1000, "同一时刻译文".into()),
+                (5000, "合成重复行".into()),
+                (5000, String::new()),
+                (9000, "后续".into())
             ]
         );
     }

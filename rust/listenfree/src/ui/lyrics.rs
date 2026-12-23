@@ -280,6 +280,24 @@ impl Lyrics {
                 if scan_event.read(cx).is_complete_with_changes() {
                     this.lyric_cache.clear();
                     this.lyric_cache_order.clear();
+                    // A rescan can add or change lyrics for the *current*
+                    // local track without a track-change notification.
+                    // Invalidate any in-flight old result, then re-read only
+                    // when a lyrics surface is visible (or on next open).
+                    let track = cx.global::<PlaybackInfo>().current_track.read(cx).clone();
+                    if track
+                        .as_ref()
+                        .is_some_and(|t| !crate::ui::availability::is_online_path(t.get_path()))
+                    {
+                        this.load_generation = this.load_generation.wrapping_add(1);
+                        let visible = *cx.global::<Models>().show_lyrics.read(cx)
+                            || *cx.global::<Models>().immersive.read(cx)
+                            || crate::ui::desktop_lyrics::is_open(cx);
+                        this.load_pending = !visible;
+                        if visible {
+                            this.load_lyrics_for_track(track, cx);
+                        }
+                    }
                 }
             })
             .detach();
