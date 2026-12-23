@@ -1,6 +1,6 @@
 //! Parent-controlled HTTPS transport for the LX child protocol.
 //!
-//! This is not a script loader, an approval UI, or a media-stream policy.
+//! This is not a script loader or approval UI.
 //! Callers must obtain an explicit per-origin user approval and enforce OS
 //! process isolation before allowing actual third-party scripts. A returned
 //! URL is only lexically checked here: the actual media/image client must
@@ -61,6 +61,18 @@ fn public_address(addr: IpAddr) -> bool {
     }
 }
 
+fn validate_dns_answers(answers: &[SocketAddr]) -> Result<()> {
+    if answers.is_empty()
+        || answers.len() > MAX_DNS_ANSWERS
+        || answers
+            .iter()
+            .any(|a| !public_address(a.ip()) || a.port() != 443)
+    {
+        return Err(HostError::NetworkPolicy);
+    }
+    Ok(())
+}
+
 fn checked_https(raw: &str) -> Result<Url> {
     if raw.is_empty()
         || raw.len() > MAX_URL
@@ -102,6 +114,7 @@ fn checked_https(raw: &str) -> Result<Url> {
     Ok(u)
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub struct ApprovedHttpsBroker {
     hosts: HashSet<String>,
 }
@@ -134,6 +147,21 @@ impl ApprovedHttpsBroker {
         Ok(u)
     }
     async fn client(&self, u: &Url) -> Result<Client> {
+        self.pinned_client(u, Some(MAX_REQUEST)).await
+    }
+
+    /// For streaming, bound DNS/connect and each read separately; no overall
+    /// deadline that would cut off a song. Always validate the raw URL first.
+    pub(crate) async fn media_client(&self, raw: &str) -> Result<Client> {
+        let url = self.url(raw)?;
+        self.pinned_client(&url, None).await
+    }
+
+    pub(crate) fn validate_media_url(&self, raw: &str) -> Result<()> {
+        self.url(raw).map(|_| ())
+    }
+
+    async fn pinned_client(&self, u: &Url, total_timeout: Option<Duration>) -> Result<Client> {
         let host = u.host_str().ok_or(HostError::NetworkPolicy)?;
         // Resolve once, validate each answer, then pin that exact validated
         // set to the HTTP client. No second DNS or proxy resolution.
@@ -142,22 +170,18 @@ impl ApprovedHttpsBroker {
             .map_err(|_| HostError::Timeout)?
             .map_err(|_| HostError::NetworkPolicy)?;
         let answers: Vec<SocketAddr> = answers.take(MAX_DNS_ANSWERS + 1).collect();
-        if answers.is_empty()
-            || answers.len() > MAX_DNS_ANSWERS
-            || answers
-                .iter()
-                .any(|a| !public_address(a.ip()) || a.port() != 443)
-        {
-            return Err(HostError::NetworkPolicy);
-        }
-        Client::builder()
+        validate_dns_answers(&answers)?;
+        let builder = Client::builder()
             .no_proxy()
             .redirect_policy(zed_reqwest::redirect::Policy::none())
             .https_only(true)
             .resolve_to_addrs(host, &answers)
-            .timeout(MAX_REQUEST)
-            .build()
-            .map_err(|_| HostError::NetworkPolicy)
+            .connect_timeout(MAX_REQUEST);
+        let builder = match total_timeout {
+            Some(timeout) => builder.timeout(timeout),
+            None => builder,
+        };
+        builder.build().map_err(|_| HostError::NetworkPolicy)
     }
 }
 
@@ -314,6 +338,21 @@ impl SourceHostTransport for ApprovedHttpsBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejects_mixed_dns_results_instead_of_filtering_and_retrying() {
+        let public: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        assert!(validate_dns_answers(&[public]).is_ok());
+        for private in ["127.0.0.1:443", "10.1.2.3:443", "[::1]:443", "1.1.1.1:80"] {
+            let private = private.parse().unwrap();
+            assert_eq!(
+                validate_dns_answers(&[public, private]),
+                Err(HostError::NetworkPolicy)
+            );
+        }
+        assert!(validate_dns_answers(&[]).is_err());
+        assert!(validate_dns_answers(&[public; MAX_DNS_ANSWERS + 1]).is_err());
+    }
+
     #[test]
     fn blocks_local_and_ambiguous_destinations() {
         let b = ApprovedHttpsBroker::new(&["https://example.com".into()]).unwrap();

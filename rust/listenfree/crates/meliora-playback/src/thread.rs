@@ -617,28 +617,26 @@ impl PlaybackThread {
     /// （队列条目持久化的身份，或流注册表兜底）。在打开时就装到 source 上，
     /// 过期的签名 URL 于是在填充线程自愈，而不是拖到触发致命跳过。
     #[cfg(feature = "online_sources")]
-    fn build_current_refresh_hook(
-        &self,
-    ) -> Option<meliora_core::media::http_source::MediaUrlRefresh> {
+    fn build_current_refresh_hook(&self) -> Option<OnlineRefresh> {
         let path = self.queue.current_path()?;
-        if !meliora_core::media::is_http_path(&path) {
-            return None;
-        }
-        let identity = self
-            .queue
-            .current_online_identity()
-            .or_else(|| meliora_core::online_sources::identify_path(&path).map(|m| m.identity))?;
+        let identity = self.queue.current_online_identity().or_else(|| {
+            if !meliora_core::media::is_http_path(&path) {
+                return None;
+            }
+            meliora_core::online_sources::identify_path(&path).map(|m| m.identity)
+        })?;
         let display = self
             .queue
             .current_display()
             .unwrap_or((None, None, None, None));
-        Some(self.build_refresh_hook(identity, display))
+        Some(OnlineRefresh {
+            access: meliora_core::online_sources::media_access(&identity),
+            retry: self.build_refresh_hook(identity, display),
+        })
     }
 
     #[cfg(not(feature = "online_sources"))]
-    fn build_current_refresh_hook(
-        &self,
-    ) -> Option<meliora_core::media::http_source::MediaUrlRefresh> {
+    fn build_current_refresh_hook(&self) -> Option<OnlineRefresh> {
         None
     }
 
@@ -662,6 +660,7 @@ impl PlaybackThread {
         // `as_str` 返回 `&'static str`，因此音质快照能直接随闭包带走，不必借用 `self`。
         #[cfg(feature = "kugou")]
         let kugou_quality = self.playback_settings.online_quality.as_str();
+        let access = meliora_core::online_sources::media_access(&identity);
         Arc::new(move || {
             let ctx = meliora_core::online_sources::RefreshContext {
                 #[cfg(not(feature = "kugou"))]
@@ -682,7 +681,13 @@ impl PlaybackThread {
             // E0382，kugou 面自该提交起编译不过（R24 测试轮与 exe 都落在它之前
             // 的内容上，故未暴露；R25 中间 check 抓获）。
             let refreshed_timed_out = refreshed.is_err();
-            let fresh = refreshed.ok().flatten().map(PathBuf::from);
+            // Validate before persisting a replacement path or passing it
+            // to another open. The stream independently checks each GET/DNS.
+            let fresh = refreshed
+                .ok()
+                .flatten()
+                .map(PathBuf::from)
+                .filter(|path| access.validate_path(path));
             if fresh.is_none() {
                 // 两种 None 归因不同：Err(_) = 刷新调用在 STREAM_REFRESH_TIMEOUT 内
                 // 超时；Ok(None) = 无 provider 认领 identity 或 provider 产不出
@@ -710,12 +715,12 @@ impl PlaybackThread {
     /// 在那里阻塞等待提供者刷新不会拖住播放循环。
     #[cfg(feature = "online_sources")]
     fn build_prepare_refresh(&self, next_path: &Path) -> Option<OnlineRefresh> {
-        if !meliora_core::media::is_http_path(next_path) {
-            return None;
-        }
         let identity = self.queue.peek_next_online_identity().or_else(|| {
             // 与切换重试同一兜底：歌单条目只持久化裸流 URL，而各提供者的流
             // 注册表记得这些 URL 背后的曲目。
+            if !meliora_core::media::is_http_path(next_path) {
+                return None;
+            }
             meliora_core::online_sources::identify_path(next_path).map(|m| m.identity)
         })?;
         let display = self
@@ -723,6 +728,7 @@ impl PlaybackThread {
             .peek_next_display()
             .unwrap_or((None, None, None, None));
         Some(OnlineRefresh {
+            access: meliora_core::online_sources::media_access(&identity),
             retry: self.build_refresh_hook(identity, display),
         })
     }
@@ -1700,6 +1706,24 @@ impl PlaybackThread {
     /// drop 在同一轮的 is_next_prepared 早退门之前落地，真下一首当轮即可重新
     /// 布防，无空窗。
     fn handle_prepared_report(&mut self, report: PrepareReport) {
+        // A queue edit can replace an item with the same URL but another
+        // identity. Never write a completed refresh into that new authority.
+        #[cfg(feature = "online_sources")]
+        {
+            let current_access = self
+                .queue
+                .peek_next_path()
+                .and_then(|path| self.build_prepare_refresh(&path))
+                .map(|hook| hook.access)
+                .unwrap_or_default();
+            if current_access != report.access {
+                self.engine.drop_prepared();
+                self.engine.clear_prepare_failure_cooldown();
+                return;
+            }
+        }
+        #[cfg(not(feature = "online_sources"))]
+        let _ = &report.access;
         if report.path != report.requested {
             self.queue
                 .replace_next_path(&report.requested, report.path.clone());
@@ -1798,6 +1822,40 @@ mod tests {
             })
             .collect();
         (dir, items)
+    }
+
+    #[cfg(feature = "online_sources")]
+    #[test]
+    fn restricted_queue_identity_cannot_be_prepared_or_opened_as_local_file() {
+        use meliora_core::{media::http_source::MediaAccess, online_sources::OnlineIdentity};
+        register_test_media_providers();
+        let (_dir, mut items) = wav_dir_items("lf-restricted-media", 2);
+        let path = items[1].get_path().clone();
+        items[1] = items[1]
+            .clone()
+            .with_online_identity(OnlineIdentity::ListenFreeSource {
+                script_id: "unapproved-script".into(),
+                source: "kw".into(),
+                track_id: "synthetic".into(),
+                quality: "flac".into(),
+            });
+        let (mut thread, _events_rx) = thread_with_queue(items);
+        thread.queue.jump(0);
+        let hook = thread.build_prepare_refresh(&path).unwrap();
+        assert_eq!(hook.access, MediaAccess::Denied);
+        thread.handle_prepared_report(PrepareReport {
+            requested: path.clone(),
+            path: PathBuf::from("https://unrelated.example.com/changed"),
+            succeeded: true,
+            access: MediaAccess::Legacy,
+        });
+        assert_eq!(
+            thread.queue.peek_next_path().as_deref(),
+            Some(path.as_path())
+        );
+        thread.queue.jump(1);
+        let err = thread.open_with_resampler(&path, false).unwrap_err();
+        assert!(err.to_string().contains("media access denied"), "{err}");
     }
 
     /// 收取事件流里首个 SongChanged 与首个 QueuePositionChanged 的到达序号。

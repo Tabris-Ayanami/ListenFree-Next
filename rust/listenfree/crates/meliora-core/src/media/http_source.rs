@@ -75,6 +75,132 @@ const FILL_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// 对该 provider 调用的阻塞由钩子自身限时。
 pub type MediaUrlRefresh = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 
+/// Identity-bound transport authority, supplied by the trusted provider layer,
+/// never inferred from a script result URL. Restricted media cannot use the
+/// ambient client, shared disk cache or a local filesystem fallback.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum MediaAccess {
+    #[default]
+    Legacy,
+    Denied,
+    Approved {
+        script_id: String,
+        broker: Arc<crate::online_sources::lx_https::ApprovedHttpsBroker>,
+    },
+    #[cfg(feature = "listenfree_source_smoke")]
+    Fixture {
+        origin: String,
+    },
+}
+
+impl MediaAccess {
+    pub fn allows_shared_cache(&self) -> bool {
+        matches!(self, Self::Legacy)
+    }
+
+    pub fn validate_path(&self, path: &Path) -> bool {
+        let Some(raw) = path.to_str() else {
+            return matches!(self, Self::Legacy);
+        };
+        match self {
+            Self::Legacy => true,
+            Self::Denied => false,
+            Self::Approved { broker, .. } => broker.validate_media_url(raw).is_ok(),
+            #[cfg(feature = "listenfree_source_smoke")]
+            Self::Fixture { origin } => {
+                raw == format!("{origin}/expired.flac") || raw == format!("{origin}/fresh.flac")
+            }
+        }
+    }
+
+    async fn client(&self, url: &Url) -> io::Result<zed_reqwest::Client> {
+        if !self.validate_path(Path::new(url.as_str())) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "media origin not approved",
+            ));
+        }
+        match self {
+            Self::Legacy => Ok(HTTP_CLIENT.clone()),
+            Self::Denied => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "media access denied",
+            )),
+            Self::Approved { broker, .. } => {
+                broker.media_client(url.as_str()).await.map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "media DNS/origin policy denied",
+                    )
+                })
+            }
+            #[cfg(feature = "listenfree_source_smoke")]
+            Self::Fixture { .. } => zed_reqwest::Client::builder()
+                .no_proxy()
+                .redirect_policy(zed_reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(4))
+                .build()
+                .map_err(|_| io::Error::other("fixture media client unavailable")),
+        }
+    }
+
+    async fn get_range(
+        &self,
+        url: &Url,
+        range: Option<String>,
+    ) -> io::Result<zed_reqwest::Response> {
+        let client = self.client(url).await?;
+        let mut req = client.get(url.clone());
+        if let Some(range) = range {
+            req = req.header(RANGE, range);
+        }
+        let response = req
+            .send()
+            .await
+            .map_err(|e| io::Error::other(format!("HTTP request failed: {}", e.without_url())))?;
+        let status = response.status();
+        // error_for_status accepts redirects. Never decode or follow a 3xx.
+        if !status.is_success() {
+            let kind = if status.is_client_error() || status.is_redirection() {
+                io::ErrorKind::PermissionDenied
+            } else {
+                io::ErrorKind::Other
+            };
+            return Err(io::Error::new(
+                kind,
+                format!("remote URL rejected (HTTP {status})"),
+            ));
+        }
+        Ok(response)
+    }
+}
+
+/// Explicit restricted media entry point. Cache population and cache lookup
+/// are deliberately excluded until there is identity-bound cache authority.
+pub fn open_http_media_with_access(
+    path: &Path,
+    refresh: Option<MediaUrlRefresh>,
+    populate_cache: bool,
+    access: MediaAccess,
+) -> anyhow::Result<Box<dyn MediaStream>> {
+    if access.allows_shared_cache() {
+        return open_http_media_inner(path, refresh, populate_cache);
+    }
+    anyhow::ensure!(access.validate_path(path), "media origin not approved");
+    let url = Url::parse(
+        path.to_str()
+            .ok_or_else(|| anyhow::anyhow!("invalid media path"))?,
+    )
+    .map_err(|_| anyhow::anyhow!("invalid media URL"))?;
+    let ext = url_extension(&url);
+    let source = HttpRangeSource::connect_with_access(url, refresh, access)
+        .map_err(|e| anyhow::anyhow!("restricted media open failed: {e}"))?;
+    let source = crate::media::prefetch::PrefetchSource::new(source);
+    SymphoniaProvider
+        .open_source(Box::new(source), ext.as_deref().map(OsStr::new))
+        .map_err(|e| anyhow::anyhow!("failed to probe remote media: {e}"))
+}
+
 /// 单次封面下载（`http_cover_bytes`）的请求级上限。
 const COVER_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -540,6 +666,7 @@ fn content_range_total(value: &str) -> Option<u64> {
 /// 尽管实际只有播放线程会碰它。
 struct HttpRangeSource {
     url: Url,
+    access: MediaAccess,
     /// 下一次 `read` 返回的首字节的逻辑位置。
     pos: u64,
     /// 资源总长度（服务端上报时）。
@@ -566,23 +693,24 @@ impl HttpRangeSource {
     /// 打开资源，并用一次 `bytes=0-` 请求探测 range 支持。
     /// 响应体保留为初始流。
     fn connect(url: Url, refresh: Option<MediaUrlRefresh>) -> Result<Self, String> {
+        Self::connect_with_access(url, refresh, MediaAccess::Legacy)
+    }
+
+    fn connect_with_access(
+        url: Url,
+        refresh: Option<MediaUrlRefresh>,
+        access: MediaAccess,
+    ) -> Result<Self, String> {
         let response = crate::RUNTIME
             .block_on(async {
                 tokio::time::timeout(
                     STREAM_IO_TIMEOUT,
-                    HTTP_CLIENT
-                        .get(url.clone())
-                        .header(RANGE, "bytes=0-")
-                        .send(),
+                    access.get_range(&url, Some("bytes=0-".into())),
                 )
                 .await
             })
             .map_err(|_| format!("request timed out after {STREAM_IO_TIMEOUT:?}"))?
-            .and_then(|response| response.error_for_status())
-            // reqwest 错误的 Display 自带 `for url (<URL>)`，转 String 前先
-            // without_url() 剥掉，否则取流 URL 全文嵌进错误文本（同上游
-            // kugou/client.rs 的卫生口径）。
-            .map_err(|e| format!("request failed: {}", e.without_url()))?;
+            .map_err(|e| e.to_string())?;
 
         let range_supported = response.status() == StatusCode::PARTIAL_CONTENT;
         let total_len = if range_supported {
@@ -604,6 +732,7 @@ impl HttpRangeSource {
 
         Ok(Self {
             url,
+            access,
             pos: 0,
             total_len,
             range_supported,
@@ -665,23 +794,12 @@ impl HttpRangeSource {
     /// 从当前位置发起一次 ranged GET。客户端拒绝（4xx）会以 `PermissionDenied`
     /// 浮出，这样刷新逻辑无需解析错误字符串就能把它归类。
     fn send_range_request(&self) -> io::Result<zed_reqwest::Response> {
-        let mut request = HTTP_CLIENT.get(self.url.clone());
-        if self.range_supported {
-            request = request.header(RANGE, format!("bytes={}-", self.pos));
-        }
+        let range = self.range_supported.then(|| format!("bytes={}-", self.pos));
         crate::RUNTIME
-            .block_on(async { tokio::time::timeout(FILL_IO_TIMEOUT, request.send()).await })
-            .map_err(|_| io::Error::other("HTTP request timed out"))?
-            .and_then(|response| response.error_for_status())
-            .map_err(|e| match e.status() {
-                Some(status) if status.is_client_error() => io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("remote URL rejected (HTTP {status})"),
-                ),
-                // 4xx 分支只写 status 已干净；其余分支必须 without_url()
-                // 剥掉 reqwest Display 自带的 URL 全文再转 String。
-                _ => io::Error::other(format!("HTTP request failed: {}", e.without_url())),
+            .block_on(async {
+                tokio::time::timeout(FILL_IO_TIMEOUT, self.access.get_range(&self.url, range)).await
             })
+            .map_err(|_| io::Error::other("HTTP request timed out"))?
     }
 
     fn client_rejected(err: &io::Error) -> bool {
@@ -777,7 +895,10 @@ impl Read for HttpRangeSource {
                 }
                 Ok(Err(e)) => {
                     self.body = None;
-                    return Err(io::Error::other(format!("HTTP stream failed: {e}")));
+                    return Err(io::Error::other(format!(
+                        "HTTP stream failed: {}",
+                        e.without_url()
+                    )));
                 }
                 Err(_) => {
                     self.body = None;
@@ -848,6 +969,136 @@ impl crate::media::prefetch::FillSource for HttpRangeSource {
 mod tests {
     use super::*;
     use crate::media::is_http_path;
+
+    #[test]
+    fn restricted_access_denies_ambient_paths_even_before_cache_lookup() {
+        use crate::online_sources::{OnlineIdentity, media_access};
+        let identity = OnlineIdentity::ListenFreeSource {
+            script_id: "not-approved".into(),
+            source: "kw".into(),
+            track_id: "test".into(),
+            quality: "flac".into(),
+        };
+        assert_eq!(media_access(&identity), MediaAccess::Denied);
+        let approved = MediaAccess::Approved {
+            script_id: "test".into(),
+            broker: Arc::new(
+                crate::online_sources::lx_https::ApprovedHttpsBroker::new(&[
+                    "https://cdn.example.com".into(),
+                ])
+                .unwrap(),
+            ),
+        };
+        for denied in [
+            "http://cdn.example.com/a",
+            "https://other.example.com/a",
+            "https://127.0.0.1/a",
+            "https://cdn.example.com:444/a",
+            "C:/music/a.flac",
+            "https://user:secret@cdn.example.com/a",
+            "https://cdn.example.com/a#fragment",
+        ] {
+            assert!(!approved.validate_path(Path::new(denied)));
+            assert!(
+                open_http_media_with_access(Path::new(denied), None, true, approved.clone())
+                    .is_err()
+            );
+        }
+        assert!(approved.validate_path(Path::new("https://cdn.example.com/a?signature=synthetic")));
+        assert!(!approved.allows_shared_cache());
+        assert!(
+            open_http_media_with_access(
+                Path::new("https://cdn.example.com/a"),
+                None,
+                true,
+                MediaAccess::Denied
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(feature = "listenfree_source_smoke")]
+    #[test]
+    fn restricted_fixture_cannot_follow_redirect_or_refresh_to_unapproved_path() {
+        use std::{
+            io::{Read as _, Write as _},
+            net::TcpListener,
+            thread,
+        };
+        // Only this origin and the two exact synthetic track paths are allowed.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        target.set_nonblocking(true).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let forbidden = format!("http://{}/private.flac", target.local_addr().unwrap());
+        let location = forbidden.clone();
+        let access = MediaAccess::Fixture {
+            origin: origin.clone(),
+        };
+        let worker = thread::spawn(move || {
+            for i in 0..3 {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut conn = loop {
+                    match listener.accept() {
+                        Ok((conn, _)) => break conn,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "missing fixture request"
+                            );
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(e) => panic!("fixture accept failed: {e}"),
+                    }
+                };
+                conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut req = Vec::new();
+                while !req.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    conn.read_exact(&mut byte).unwrap();
+                    req.push(byte[0]);
+                }
+                let req = String::from_utf8(req).unwrap();
+                match i {
+                    0 => {
+                        assert!(req.starts_with("GET /fresh.flac "));
+                        write!(conn, "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    }
+                    1 => {
+                        assert!(req.starts_with("GET /expired.flac "));
+                        conn.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/2\r\nContent-Length: 2\r\nConnection: close\r\n\r\nab").unwrap();
+                    }
+                    _ => {
+                        assert!(req.starts_with("GET /expired.flac "));
+                        conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    }
+                }
+            }
+        });
+        assert!(
+            HttpRangeSource::connect_with_access(
+                Url::parse(&format!("{origin}/fresh.flac")).unwrap(),
+                None,
+                access.clone()
+            )
+            .is_err()
+        );
+        let mut source = HttpRangeSource::connect_with_access(
+            Url::parse(&format!("{origin}/expired.flac")).unwrap(),
+            Some(Arc::new(move || Some(PathBuf::from(&forbidden)))),
+            access,
+        )
+        .unwrap();
+        source.seek(SeekFrom::Start(1)).unwrap();
+        assert_eq!(
+            source.read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(source.url_dead);
+        worker.join().unwrap();
+        assert!(matches!(target.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    }
 
     #[test]
     fn is_http_path_matches_schemes_case_insensitively() {

@@ -13,6 +13,11 @@ pub mod http_source;
 pub mod http_source {
     use std::{path::PathBuf, sync::Arc};
     pub type MediaUrlRefresh = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub enum MediaAccess {
+        #[default]
+        Legacy,
+    }
 }
 pub mod lofty;
 pub mod lookup_table;

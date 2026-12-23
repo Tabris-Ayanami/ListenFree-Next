@@ -24,7 +24,7 @@ port=${LF_FIXTURE_PORT:-47313}
 mkdir -p "$D"/{home/data/listenfreenextpreview,home/config,home/cache,home/state,run,logs}
 chmod 700 "$D/run" "$D/home"
 export HOME=$D/home XDG_RUNTIME_DIR=$D/run XDG_DATA_HOME=$D/home/data XDG_CONFIG_HOME=$D/home/config XDG_CACHE_HOME=$D/home/cache XDG_STATE_HOME=$D/home/state LISTENFREE_PREVIEW_LOG_DIR=$D/logs
-printf '{"scanning":{"paths":[],"watch_for_changes":false},"update":{"auto_check":false,"auto_download":false},"playback":{"audio_cache_enabled":false},"interface":{"language":"en","startup_library_view":"tracks"}}\n' > "$XDG_DATA_HOME/listenfreenextpreview/settings.json"
+printf '{"scanning":{"paths":[],"watch_for_changes":false},"update":{"auto_check":false,"auto_download":false},"playback":{"audio_cache_enabled":true},"interface":{"language":"en","startup_library_view":"tracks"}}\n' > "$XDG_DATA_HOME/listenfreenextpreview/settings.json"
 export ALSA_CONFIG_PATH=$D/asound.conf
 mkfifo "$D/capture.fifo"
 printf 'pcm.!default { type file slave.pcm "null" file "%s" format "raw" }\npcm.null { type null }\nctl.!default { type hw card 0 }\n' "$D/capture.fifo" >"$ALSA_CONFIG_PATH"
@@ -93,6 +93,11 @@ ordered(server,["resolver expired.flac","expired_403","resolver fresh.flac","fre
 ordered(app,["persisted stream URL expired; retrying with refreshed URL","opened remote media stream","first samples submitted","next track pre-opened","EOF, moving to next song","Opening next file in queue at index 1","attaching pre-opened media stream"])
 assert "Float32, rate: 48000, channel_count: 2" in app
 assert "PANIC captured" not in app
+# The restricted identity must not use the legacy full-track cache, even
+# when the user's general cache toggle is enabled.
+cache=d/"home/data/listenfreenextpreview/audio_cache"
+assert not cache.exists() or not any(p.is_file() for p in cache.rglob("*")), "restricted stream populated shared cache"
+
 s=json.loads((d/"home/data/listenfreenextpreview/playback_session.json").read_text())
 assert len(s["queue"])==2
 assert s["queue"][0]["online_identity"]["ListenFreeSource"]=={"script_id":"listenfree-fixed-fixture-v1","source":"kw","track_id":"synthetic-track-1","quality":"flac"}
