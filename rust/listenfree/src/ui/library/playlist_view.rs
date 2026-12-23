@@ -8,9 +8,9 @@ use std::{
 use cntp_i18n::tr;
 use gpui::{
     AnyElement, App, AppContext, Context, DragMoveEvent, Entity, FocusHandle, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    UniformListScrollHandle, Window, actions, canvas, div, prelude::FluentBuilder, px, rgba,
-    uniform_list,
+    IntoElement, KeyDownEvent, ParentElement, Render, ScrollStrategy, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, actions,
+    canvas, div, prelude::FluentBuilder, px, uniform_list,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::error;
@@ -22,10 +22,9 @@ use crate::ui::{
     components::{
         button::{ButtonSize, button},
         drag_drop::{
-            AlbumDragData, DragDropItemState, DragDropListConfig, DragDropListManager, DragPreview,
-            DropIndicator, DropPosition, TrackDragData, check_drag_cancelled,
-            handle_external_drag_move, handle_track_drag_move, handle_track_drop,
-            request_edge_scroll,
+            AlbumDragData, DragDropListConfig, DragDropListManager, DropPosition, TrackDragData,
+            check_drag_cancelled, handle_external_drag_move, handle_track_drag_move,
+            handle_track_drop, request_edge_scroll,
         },
         dropdown::dropdown,
         icons::{SORT_ASCENDING, SORT_DESCENDING, icon},
@@ -34,10 +33,11 @@ use crate::ui::{
         tooltip::build_tooltip,
     },
     library::collection_summary::format_collection_summary,
-    library::context_menus::queue_items_from_playlist_rows,
-    library::track_item::{ArtistNameVisibility, TrackItem, TrackItemLeftField, TrackItemOptions},
+    library::context_menus::{play_from_track, queue_items_from_playlist_rows},
     library_access::LibraryAccess,
-    models::{LIKED_SONGS_PLAYLIST_ID, Models, PlaybackInfo, PlaylistEvent},
+    models::{
+        LIKED_SONGS_PLAYLIST_ID, Models, PlaybackInfo, PlaylistEvent, is_track_available_snapshot,
+    },
     theme::Theme,
     util::{create_or_retrieve_view, prune_views, reduced_motion_enabled},
 };
@@ -49,12 +49,14 @@ use meliora_library::{
 };
 use meliora_playback::queue::QueueItemData;
 
-use super::track_item::TrackPlaylistInfo;
 use crate::ui::design::ICON_LG;
 
 #[allow(dead_code)]
 pub(crate) mod layout;
 mod listenfree_header;
+mod song_table;
+#[allow(dead_code)]
+mod song_table_layout;
 
 use self::{
     layout::{
@@ -64,12 +66,14 @@ use self::{
     listenfree_header::{
         PlaylistHeaderProps, TrackListingProvider, render_listenfree_playlist_header,
     },
+    song_table::{PlaylistSongRow, next_sort_method_for_column, render_song_table_header},
+    song_table_layout::{
+        SongNavAction, SongTableColumn, SongTableLayout, TABLE_BOTTOM_MARGIN, TABLE_MAX_WIDTH,
+        compute_song_table_layout, fallback_table_width, resolve_nav_action, table_inset_x,
+    },
 };
 
 actions!(playlist, [Export, Import]);
-
-// 行高 + 边框
-const PLAYLIST_ITEM_HEIGHT: f32 = 40.0;
 
 /// 预取带宽：当可见行中心移动超过该行数的一半时，视图就在异步运行时上批量预取
 /// `center ± ROW_PREFETCH_PAD` 的整行，写入视图本地的行缓存，于是新建的行命中
@@ -250,89 +254,6 @@ const BASE_SORT_METHODS: [PlaylistTrackSortMethod; 6] = [
     PlaylistTrackSortMethod::RecentlyAdded,
 ];
 
-/// 歌单曲目行的包装组件，外加拖放支持
-pub struct PlaylistTrackItem {
-    track_item: Entity<TrackItem>,
-    idx: usize,
-    playlist_item_id: i64,
-    track_title: SharedString,
-    drag_drop_manager: Entity<DragDropListManager>,
-    /// 拖拽负载预先构造一次；`on_drag` 每帧按值取走它，所以 render 只 clone 这个小
-    /// 结构体，不再重跑 `from_track`（那是每帧一次 `PathBuf` 分配）。
-    /// 仅在允许重排时为 `Some`。
-    drag_data: Option<TrackDragData>,
-}
-
-impl PlaylistTrackItem {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        cx: &mut App,
-        track_item: Entity<TrackItem>,
-        idx: usize,
-        playlist_item_id: i64,
-        track_title: SharedString,
-        drag_drop_manager: Entity<DragDropListManager>,
-        list_id: gpui::ElementId,
-        track_id: i64,
-        album_id: Option<i64>,
-        track_path: std::path::PathBuf,
-        drag_enabled: bool,
-    ) -> Entity<Self> {
-        cx.new(|_| {
-            // 拖拽负载在构造时预先建好：`on_drag` 每帧按值取走它，所以 render 只
-            // clone 这个小结构体，不再重跑 `from_track`（每帧一次 `PathBuf` 分配）
-            let drag_data = if drag_enabled {
-                Some(
-                    TrackDragData::from_track(track_id, album_id, track_path, track_title.clone())
-                        .with_reorder_info(list_id, idx),
-                )
-            } else {
-                None
-            };
-
-            Self {
-                track_item,
-                idx,
-                playlist_item_id,
-                track_title,
-                drag_drop_manager,
-                drag_data,
-            }
-        })
-    }
-}
-
-impl Render for PlaylistTrackItem {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.global::<Theme>();
-        let item_state = DragDropItemState::for_index(self.drag_drop_manager.read(cx), self.idx);
-
-        let track_title = self.track_title.clone();
-
-        let mut element = div()
-            .id(("playlist-track-item", self.playlist_item_id as u64))
-            .w_full()
-            .h(px(PLAYLIST_ITEM_HEIGHT))
-            .relative()
-            .when(item_state.is_being_dragged, |d| d.opacity(0.5))
-            .drag_over::<TrackDragData>(move |style, _, _, _| style.bg(rgba(0x88888822)))
-            .child(DropIndicator::with_state(
-                item_state.is_drop_target_before,
-                item_state.is_drop_target_after,
-                theme.button_primary,
-            ));
-
-        // 负载在构造时预先建好；`on_drag` 每帧按值取走它，所以 render 只 clone 小结构体
-        if let Some(drag_data) = self.drag_data.clone() {
-            element = element.on_drag(drag_data, move |_, _, _, cx| {
-                DragPreview::new(cx, track_title.clone())
-            });
-        }
-
-        element.child(self.track_item.clone())
-    }
-}
-
 pub struct PlaylistView {
     playlist: Arc<Playlist>,
     /// 汇总行在构造与 reload 时由 `playlist` 推导；render 只 clone 它
@@ -342,7 +263,7 @@ pub struct PlaylistView {
     /// 每次加载都自增，使晚于新一轮完成的慢加载不能把它覆盖（与
     /// `Table::reload_rows` 同一个守卫）。
     load_generation: u64,
-    views: Entity<FxHashMap<usize, Entity<PlaylistTrackItem>>>,
+    views: Entity<FxHashMap<usize, Entity<PlaylistSongRow>>>,
     render_counter: Entity<usize>,
     focus_handle: FocusHandle,
     first_render: bool,
@@ -362,6 +283,15 @@ pub struct PlaylistView {
     measured_size: Option<(f32, f32)>,
     /// 去重挂起中的尺寸更新，并在 `apply_measured_size` 入口清空以防后续缩回卡死。
     pending_measured_size: Rc<Cell<Option<(f32, f32)>>>,
+    /// `SongTable` 实际布局几何（扣除 `capped_table_width` 与左右 `24px` 留白）。
+    table_layout: Entity<SongTableLayout>,
+    /// 当前选中行（按稳定的 `playlist_item_id`，区分同一歌单里的重复曲目）。
+    selected_item_id: Entity<Option<i64>>,
+    /// 列表是否持有键盘焦点，用于区分焦点/失焦选框样式。
+    list_focused: Entity<bool>,
+    focus_subscriptions: Vec<Subscription>,
+    measured_table_width: Option<f32>,
+    pending_table_width: Rc<Cell<Option<f32>>>,
 }
 
 /// 后台加载落地前显示的占位：id 此刻已知，而「我喜欢的」歌单是固定的系统歌单
@@ -394,8 +324,18 @@ impl PlaylistView {
             let playlist_tracker = cx.global::<Models>().playlist_tracker.clone();
 
             let list_id: gpui::ElementId = format!("playlist-{}", playlist_id).into();
-            let config = DragDropListConfig::new(list_id.clone(), px(PLAYLIST_ITEM_HEIGHT));
+            let initial_full_width = crate::ui::util::full_width_enabled(cx);
+            let initial_table_metrics = compute_song_table_layout(fallback_table_width(
+                FALLBACK_PAGE_WIDTH,
+                initial_full_width,
+            ));
+            let config =
+                DragDropListConfig::new(list_id.clone(), px(initial_table_metrics.row_height));
             let drag_drop_manager = DragDropListManager::new(cx, config);
+
+            let table_layout = cx.new(|_| initial_table_metrics);
+            let selected_item_id = cx.new(|_| None);
+            let list_focused = cx.new(|_| false);
 
             let sort_method = cx
                 .global::<Models>()
@@ -419,10 +359,7 @@ impl PlaylistView {
 
             let focus_handle = cx.focus_handle();
 
-            // 换曲时整视图重渲：TrackItem 的 is_current 读取（track_item.rs）每
-            // 渲染读一次全局但不观察——没有这里的父级单观察，自动切歌后行内高亮
-            // 停更到下一次任意重渲染（release_view 与 kugou_ranks 的同一契约；
-            // SongChanged 级事件频次低，虚拟化钳住重渲成本）。
+            // 换曲时整视图重渲：保持与 release_view / kugou_ranks 相同的全局观测契约。
             if cx.has_global::<PlaybackInfo>() {
                 let current_track = cx.global::<PlaybackInfo>().current_track.clone();
                 cx.observe(&current_track, |_, _, cx| cx.notify()).detach();
@@ -476,6 +413,12 @@ impl PlaylistView {
                 cover_source: None,
                 measured_size: None,
                 pending_measured_size: Rc::new(Cell::new(None)),
+                table_layout,
+                selected_item_id,
+                list_focused,
+                focus_subscriptions: Vec::new(),
+                measured_table_width: None,
+                pending_table_width: Rc::new(Cell::new(None)),
             };
             // 恢复导航历史记忆的滚动位置（上游 e15e8ba），原始 offset 原样往返；
             // UniformList 句柄经 base_handle 落位（同 Table 的恢复路径）
@@ -507,6 +450,107 @@ impl PlaylistView {
         }
         self.measured_size = Some((width, height));
         cx.notify();
+    }
+
+    fn apply_measured_table_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        self.pending_table_width.set(None);
+        if !width.is_finite() || width <= 0.0 {
+            return;
+        }
+        let unchanged = self
+            .measured_table_width
+            .is_some_and(|pw| (width - pw).abs() <= 0.5);
+        if unchanged {
+            return;
+        }
+        self.measured_table_width = Some(width);
+        let next_layout = compute_song_table_layout(width);
+        let prev_row_height = self.table_layout.read(cx).row_height;
+        self.table_layout.update(cx, |slot, cx| {
+            *slot = next_layout;
+            cx.notify();
+        });
+        if (prev_row_height - next_layout.row_height).abs() > 0.01 {
+            self.drag_drop_manager.update(cx, |m, _| {
+                m.config.item_height = px(next_layout.row_height);
+            });
+        }
+        cx.notify();
+    }
+
+    fn cycle_table_sort_column(&mut self, column: SongTableColumn, cx: &mut Context<Self>) {
+        let next_sort = next_sort_method_for_column(self.sort_method, column);
+        self.set_sort_method(next_sort, cx);
+    }
+
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let items = &self.playlist_track_ids;
+        let current = (*self.selected_item_id.read(cx))
+            .and_then(|sel| items.iter().position(|row| row.playlist_item_id == sel));
+        let viewport_h: f32 = self
+            .scroll_handle
+            .0
+            .borrow()
+            .base_handle
+            .bounds()
+            .size
+            .height
+            .into();
+        let row_height = self.table_layout.read(cx).row_height;
+
+        let Some(action) = resolve_nav_action(
+            &ev.keystroke.key,
+            ev.keystroke.modifiers.modified(),
+            current,
+            items.len(),
+            viewport_h,
+            row_height,
+        ) else {
+            return;
+        };
+
+        match action {
+            SongNavAction::MoveTo(next_idx) => {
+                if let Some(target_row) = items.get(next_idx) {
+                    let next_id = Some(target_row.playlist_item_id);
+                    self.selected_item_id.update(cx, |slot, cx| {
+                        if *slot != next_id {
+                            *slot = next_id;
+                            cx.notify();
+                        }
+                    });
+                    self.scroll_handle
+                        .scroll_to_item(next_idx, ScrollStrategy::Nearest);
+                }
+            }
+            SongNavAction::ActivateSelected => {
+                let Some(idx) = current else {
+                    self.selected_item_id.update(cx, |slot, cx| {
+                        if slot.is_some() {
+                            *slot = None;
+                            cx.notify();
+                        }
+                    });
+                    return;
+                };
+                if let Some(target_row) = items.get(idx) {
+                    let track_id = target_row.track_id;
+                    let track = prefetched_track(&self.track_row_cache, track_id).or_else(|| {
+                        cx.get_track_by_id(track_id).ok().inspect(|t| {
+                            insert_prefetched_current(&self.track_row_cache, t.clone());
+                        })
+                    });
+                    if let Some(track) = track
+                        && is_track_available_snapshot(cx, &track)
+                    {
+                        let queue_items = queue_items_from_playlist_rows(items);
+                        cx.defer(move |cx| play_from_track(cx, &track, queue_items));
+                    }
+                }
+            }
+        }
+
+        cx.stop_propagation();
     }
 
     /// 导航历史用的滚动记忆：列表 handle 的纵向原始偏移。
@@ -845,6 +889,29 @@ impl Render for PlaylistView {
             self.focus_handle.focus(window, cx);
         }
 
+        if self.focus_subscriptions.is_empty() {
+            let focused_entity = self.list_focused.clone();
+            let on_focus = cx.on_focus(&self.focus_handle, window, move |_, _, cx| {
+                focused_entity.update(cx, |v, cx| {
+                    if !*v {
+                        *v = true;
+                        cx.notify();
+                    }
+                });
+            });
+            let focused_entity = self.list_focused.clone();
+            let on_blur = cx.on_blur(&self.focus_handle, window, move |_, _, cx| {
+                focused_entity.update(cx, |v, cx| {
+                    if *v {
+                        *v = false;
+                        cx.notify();
+                    }
+                });
+            });
+            self.focus_subscriptions.push(on_focus);
+            self.focus_subscriptions.push(on_blur);
+        }
+
         let theme = cx.global::<Theme>().clone();
         let full_width = crate::ui::util::full_width_enabled(cx);
 
@@ -852,6 +919,18 @@ impl Render for PlaylistView {
             .measured_size
             .unwrap_or((FALLBACK_PAGE_WIDTH, FALLBACK_PAGE_HEIGHT));
         let header_metrics = compute_playlist_header_layout(page_w, page_h);
+        let fallback_cover = self.cover_source;
+        let table_layout = self.table_layout.clone();
+        let table_metrics = *table_layout.read(cx);
+        let row_height = table_metrics.row_height;
+        let selected_item_id = self.selected_item_id.clone();
+        let list_focused = self.list_focused.clone();
+        let table_focus_handle = self.focus_handle.clone();
+        let table_inset = table_inset_x(if full_width {
+            page_w
+        } else {
+            page_w.min(TABLE_MAX_WIDTH)
+        });
 
         let view_weak = cx.entity().downgrade();
         let pending_size = self.pending_measured_size.clone();
@@ -979,6 +1058,49 @@ impl Render for PlaylistView {
             cx,
         );
 
+        let table_view_weak = cx.entity().downgrade();
+        let pending_table_width = self.pending_table_width.clone();
+        let prev_table_width = self.measured_table_width;
+        let table_bounds_probe = div().absolute().inset_0().child(
+            canvas(
+                |bounds, _, _| {
+                    let width: f32 = bounds.size.width.into();
+                    width
+                },
+                move |_, width, _, cx| {
+                    if !width.is_finite() || width <= 0.0 {
+                        return;
+                    }
+                    let same_as_prev = prev_table_width.is_some_and(|pw| (width - pw).abs() <= 0.5);
+                    if same_as_prev {
+                        return;
+                    }
+                    let same_as_pending = pending_table_width
+                        .get()
+                        .is_some_and(|pw| (width - pw).abs() <= 0.5);
+                    if same_as_pending {
+                        return;
+                    }
+                    pending_table_width.set(Some(width));
+                    let weak = table_view_weak.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.apply_measured_table_width(width, cx);
+                        });
+                    });
+                },
+            )
+            .size_full(),
+        );
+
+        let header_sort_entity = cx.entity();
+        let song_table_header =
+            render_song_table_header(&table_metrics, current_sort, &theme, move |column, cx| {
+                header_sort_entity.update(cx, |this, cx| {
+                    this.cycle_table_sort_column(column, cx);
+                });
+            });
+
         div()
             .image_cache(meliora_cache(
                 ("playlist", self.playlist.id as u64),
@@ -989,6 +1111,7 @@ impl Render for PlaylistView {
             .track_focus(&self.focus_handle)
             .role(gpui::Role::Table)
             .key_context("Library")
+            .on_key_down(cx.listener(Self::handle_key_down))
             .on_action(move |_: &Export, _, cx| {
                 if let Err(err) = export_playlist(cx, pl_id, &playlist_name) {
                     error!("Failed to export playlist: {}", err);
@@ -1016,12 +1139,34 @@ impl Render for PlaylistView {
                         div()
                             .id("playlist-list-container")
                             .flex()
+                            .flex_col()
                             .w_full()
                             .when(!full_width, capped_table_width)
                             .flex_1()
                             .min_h(px(0.0))
-                            .relative()
                             .mt(px(header_metrics.list_top_gap))
+                            .px(px(table_inset))
+                            .pb(px(TABLE_BOTTOM_MARGIN))
+                            .child(
+                                div()
+                                    .id("playlist-song-table")
+                                    .relative()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_h(px(0.0))
+                                    .w_full()
+                                    .overflow_x_hidden()
+                                    .child(table_bounds_probe)
+                                    .child(song_table_header)
+                                    .child(
+                                        div()
+                                            .id("playlist-rows-viewport")
+                                            .flex()
+                                            .w_full()
+                                            .flex_1()
+                                            .min_h(px(0.0))
+                                            .relative()
                             .on_drag_move::<TrackDragData>(cx.listener(
                                 move |this: &mut PlaylistView,
                                       event: &DragMoveEvent<TrackDragData>,
@@ -1215,53 +1360,36 @@ impl Render for PlaylistView {
                                             let drag_drop_manager = drag_drop_manager.clone();
                                             let list_id = list_id.clone();
                                             let track_row_cache = track_row_cache.clone();
+                                            let row_queue_snapshot = items_clone.clone();
+                                            let table_layout = table_layout.clone();
+                                            let selected_item_id = selected_item_id.clone();
+                                            let list_focused = list_focused.clone();
+                                            let table_focus_handle = table_focus_handle.clone();
                                             let playlist_item_id = item.playlist_item_id;
                                             let track_id = item.track_id;
 
-                                            div().h(px(PLAYLIST_ITEM_HEIGHT)).child(
+                                            div().h(px(row_height)).child(
                                                 create_or_retrieve_view(
                                                     &views_model,
                                                     idx,
                                                     move |cx| {
-                                                        // 下面两条行路径装配的都是同一对
-                                                        // TrackItem/PlaylistTrackItem，
-                                                        // 只是携带的数据不同
                                                         let make_row = |cx: &mut App,
                                                                         track: Track,
-                                                                        track_title: SharedString,
-                                                                        album_id: Option<i64>,
-                                                                        track_path: std::path::PathBuf| {
-                                                            let track_item = TrackItem::new(
+                                                                        row_fallback: Option<PlaylistCoverSource>| {
+                                                            PlaylistSongRow::new(
                                                                 cx,
                                                                 track,
-                                                                ArtistNameVisibility::Always,
-                                                                TrackItemLeftField::Art,
-                                                                Some(TrackPlaylistInfo {
-                                                                    id: pl_id,
-                                                                    item_id: playlist_item_id,
-                                                                }),
-                                                                None, // max_track_num：Art 左栏字段用不到
-                                                                None, // queue_context：歌单改用 pl_id
-                                                                TrackItemOptions {
-                                                                    is_start: false,
-                                                                    // vinyl_numbering：歌单不适用
-                                                                    vinyl_numbering: false,
-                                                                    show_go_to_album: true,
-                                                                    show_go_to_artist: true,
-                                                                },
-                                                            );
-
-                                                            PlaylistTrackItem::new(
-                                                                cx,
-                                                                track_item,
                                                                 idx,
+                                                                pl_id,
                                                                 playlist_item_id,
-                                                                track_title,
+                                                                row_fallback,
+                                                                row_queue_snapshot,
+                                                                table_layout,
+                                                                selected_item_id,
+                                                                list_focused,
+                                                                table_focus_handle,
                                                                 drag_drop_manager.clone(),
                                                                 list_id.clone(),
-                                                                track_id,
-                                                                album_id,
-                                                                track_path,
                                                                 is_custom_sort,
                                                             )
                                                         };
@@ -1303,25 +1431,17 @@ impl Render for PlaylistView {
                                                                                 artist_names: None,
                                                                                 disc_subtitle: None,
                                                                             },
-                                                                            SharedString::default(),
                                                                             None,
-                                                                            std::path::PathBuf::new(),
                                                                         );
                                                                     }
                                                                 }
                                                             }
                                                         };
-                                                        let track_title: SharedString =
-                                                            track.title.clone().0;
-                                                        let track_path = track.location.clone();
-                                                        let album_id = track.album_id;
 
                                                         make_row(
                                                             cx,
                                                             (*track).clone(),
-                                                            track_title,
-                                                            album_id,
-                                                            track_path,
+                                                            fallback_cover,
                                                         )
                                                     },
                                                     cx,
@@ -1339,6 +1459,8 @@ impl Render for PlaylistView {
                             .child(
                                 floating_scrollbar("playlist", scroll_handle)
                                     .right(px(4.0)),
+                            ),
+                                    ),
                             ),
                     ),
             )
