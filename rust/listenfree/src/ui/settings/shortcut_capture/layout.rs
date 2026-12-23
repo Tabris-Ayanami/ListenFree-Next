@@ -283,7 +283,8 @@ impl ShortcutRowMetrics {
             0.0
         };
         let pill_max_width = (editor_width - clear_reserve).max(PILL_MIN_WIDTH.min(editor_width));
-        let desired_pill = PILL_MIN_WIDTH.max(pill_text_width.max(0.0) + PILL_HORIZONTAL_PADDING_TOTAL);
+        let desired_pill =
+            PILL_MIN_WIDTH.max(pill_text_width.max(0.0) + PILL_HORIZONTAL_PADDING_TOTAL);
         let pill_width = desired_pill.min(pill_max_width);
         let clear_width = if is_shortcut_row {
             CLEAR_BUTTON_WIDTH
@@ -377,7 +378,8 @@ mod tests {
         // 640px window -> body 359px, card inner 327px -> compact stacked layout.
         assert_eq!(settings_body_width(640.0), 359.0);
         assert_eq!(settings_card_inner_width(640.0), 327.0);
-        let m640 = ShortcutRowMetrics::compute(settings_card_inner_width(640.0), 640.0, 140.0, true);
+        let m640 =
+            ShortcutRowMetrics::compute(settings_card_inner_width(640.0), 640.0, 140.0, true);
         assert!(m640.compact);
         assert_eq!(m640.text_width, 327.0);
         assert_eq!(m640.editor_width, 327.0);

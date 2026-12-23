@@ -56,6 +56,8 @@ static TRAY_TX: OnceLock<Sender<TrayCommand>> = OnceLock::new();
 
 /// 主窗口 HWND（供菜单标签判断显隐）。显隐/轮询命令经 gpui 路径刷新。
 static MAIN_HWND: AtomicUsize = AtomicUsize::new(0);
+mod hotkeys;
+pub(crate) use hotkeys::{global_hotkeys_available, global_hotkeys_enabled, replace_global_hotkeys, global_hotkey_event_current, global_hotkey_error, global_hotkeys_bindings};
 
 /// 右键菜单是否已打开。`TrackPopupMenu` 在 WndProc 内跑嵌套模态消息循环，
 /// 菜单开着时再次右键会经 `WM_APP_CALLBACK` 重入 `open_menu`——用它在入口
@@ -270,6 +272,7 @@ impl WindowsTray {
 
 impl Drop for WindowsTray {
     fn drop(&mut self) {
+        hotkeys::clear_receiver(self.hwnd);
         unsafe {
             notify(
                 "delete",
@@ -343,6 +346,7 @@ pub(super) fn init(tx: Sender<TrayCommand>) -> Option<WindowsTray> {
     }
     // 不调 NIM_SETVERSION：v0（经典行为）的 tooltip 路径最可靠，
     // 而我们用不到 v4 的焦点语义。
+    hotkeys::set_receiver(hwnd);
     Some(WindowsTray { hwnd, icon })
 }
 
@@ -600,6 +604,12 @@ unsafe extern "system" fn tray_wndproc(
             // 第二次启动的唤回请求。
             WM_APP_ACTIVATE => {
                 send(TrayCommand::ShowWindow);
+                LRESULT(0)
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_HOTKEY => {
+                if let Some((slot, generation)) = hotkeys::event(wparam.0 as i32) {
+                    send(TrayCommand::GlobalHotkey { slot, generation });
+                }
                 LRESULT(0)
             }
             WM_DESTROY => LRESULT(0),

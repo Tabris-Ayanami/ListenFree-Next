@@ -272,9 +272,10 @@ impl ShortcutAction {
 
     pub const fn detail(self, chinese: bool) -> &'static str {
         match (self, chinese) {
-            (Self::AppPlayPause | Self::AppPrevious | Self::AppNext | Self::AppFocusSearch, true) => {
-                "单击录入组合键，可清空。"
-            }
+            (
+                Self::AppPlayPause | Self::AppPrevious | Self::AppNext | Self::AppFocusSearch,
+                true,
+            ) => "单击录入组合键，可清空。",
             (
                 Self::AppPlayPause | Self::AppPrevious | Self::AppNext | Self::AppFocusSearch,
                 false,
@@ -672,7 +673,10 @@ impl ShortcutKeyEvent {
 
     pub fn is_bare_escape(&self) -> bool {
         self.modifiers.is_empty()
-            && matches!(self.key.trim().to_ascii_lowercase().as_str(), "escape" | "esc")
+            && matches!(
+                self.key.trim().to_ascii_lowercase().as_str(),
+                "escape" | "esc"
+            )
     }
 }
 
@@ -844,10 +848,7 @@ impl ShortcutValidationError {
                 format!("与“{}”的快捷键冲突，未保存。", other.title(true))
             }
             (Self::Conflict { other }, false) => {
-                format!(
-                    "Conflicts with \"{}\". Not saved.",
-                    other.title(false)
-                )
+                format!("Conflicts with \"{}\". Not saved.", other.title(false))
             }
         }
     }
@@ -1630,7 +1631,10 @@ mod tests {
             assert_eq!(parsed.format_portable(), action.default_binding());
         }
         assert_eq!(
-            CanonicalShortcut::parse("Ctrl+,").unwrap().unwrap().format_portable(),
+            CanonicalShortcut::parse("Ctrl+,")
+                .unwrap()
+                .unwrap()
+                .format_portable(),
             "Ctrl+,"
         );
     }
@@ -1756,10 +1760,7 @@ mod tests {
             } => {
                 assert_eq!(action, ShortcutAction::AppNext);
                 assert_eq!(binding.format_portable(), "Ctrl+F8");
-                assert_eq!(
-                    intent,
-                    ShortcutIntent::ProposeBinding { action, binding }
-                );
+                assert_eq!(intent, ShortcutIntent::ProposeBinding { action, binding });
             }
             other => panic!("expected Proposed, got {other:?}"),
         }
@@ -1853,7 +1854,10 @@ mod tests {
             ShortcutGroup::Application.reset_dialog_message(true),
             "恢复应用内分组的默认绑定？另一分组不受影响。"
         );
-        assert_eq!(session.cancel_reset_group(), Some(ShortcutIntent::CancelResetGroup));
+        assert_eq!(
+            session.cancel_reset_group(),
+            Some(ShortcutIntent::CancelResetGroup)
+        );
         assert_eq!(session.reset_dialog_group(), None);
 
         session.request_reset_group(ShortcutGroup::Global, &snap);
@@ -1874,9 +1878,20 @@ mod tests {
     fn pending_unavailable_and_registration_failure_stay_honest() {
         let mut unwired = ShortcutHostSnapshot::unwired_defaults("待接入");
         let mut session = ShortcutCaptureSession::new(true);
-        assert_eq!(session.begin_capture(ShortcutAction::AppPlayPause, &unwired), None);
-        assert!(session.clear_binding(ShortcutAction::AppPlayPause, &unwired).is_empty());
-        assert!(session.toggle_group(ShortcutGroup::Global, &unwired).is_empty());
+        assert_eq!(
+            session.begin_capture(ShortcutAction::AppPlayPause, &unwired),
+            None
+        );
+        assert!(
+            session
+                .clear_binding(ShortcutAction::AppPlayPause, &unwired)
+                .is_empty()
+        );
+        assert!(
+            session
+                .toggle_group(ShortcutGroup::Global, &unwired)
+                .is_empty()
+        );
         assert!(
             session
                 .request_reset_group(ShortcutGroup::Application, &unwired)
@@ -1950,7 +1965,10 @@ mod tests {
     #[test]
     fn clear_label_sync_dedup_and_modal_guard() {
         assert_eq!(clear_button_label("播放/暂停", true), "清空播放/暂停快捷键");
-        assert_eq!(clear_button_label("Play / Pause", false), "Clear Play / Pause shortcut");
+        assert_eq!(
+            clear_button_label("Play / Pause", false),
+            "Clear Play / Pause shortcut"
+        );
 
         let mut snap = ShortcutHostSnapshot::original_defaults();
         let mut session = ShortcutCaptureSession::new(true);
@@ -1965,7 +1983,10 @@ mod tests {
         snap.host_conflict_key = Some(ShortcutAction::GlobalNext);
         session.sync_snapshot(&snap);
         assert_eq!(session.notice(), Some("占用冲突"));
-        assert_eq!(session.take_scroll_to_conflict(), Some(ShortcutAction::GlobalNext));
+        assert_eq!(
+            session.take_scroll_to_conflict(),
+            Some(ShortcutAction::GlobalNext)
+        );
 
         session.clear_notice();
         session.sync_snapshot(&snap);
@@ -1979,6 +2000,10 @@ mod tests {
             session.clear_binding(ShortcutAction::AppBack, &snap),
             vec![ShortcutIntent::CancelCapture]
         );
-        assert!(session.clear_binding(ShortcutAction::AppBack, &snap).is_empty());
+        assert!(
+            session
+                .clear_binding(ShortcutAction::AppBack, &snap)
+                .is_empty()
+        );
     }
 }

@@ -221,7 +221,8 @@ windows = { version = "0.62", features = [
     # 系统托盘壳（Shell_NotifyIconW / NOTIFYICONDATAW，tray/windows.rs）。
     "Win32_UI_Shell",
     # 零字面引用但不可删：单实例守护的 MessageBoxW（main.rs enforce_single_instance）
-    "Win32_UI_WindowsAndMessaging"
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse"
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

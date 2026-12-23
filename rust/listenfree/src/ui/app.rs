@@ -109,6 +109,7 @@ impl Render for MainWindow {
             return div()
                 .image_cache(self.image_cache.clone())
                 .key_context("app")
+                .capture_key_up(super::settings::shortcut_host::release)
                 .size_full()
                 .child(self.immersive_view.clone())
                 .when_some(self.track_editor.clone(), |this, editor| this.child(editor))
@@ -121,6 +122,7 @@ impl Render for MainWindow {
         div()
             .image_cache(self.image_cache.clone())
             .key_context("app")
+            .capture_key_up(super::settings::shortcut_host::release)
             .size_full()
             .capture_action({
                 let controls = self.controls.clone();
@@ -445,6 +447,7 @@ fn build_main_window(
 
     let window_root = cx.new(|cx| {
         cx.observe_window_activation(window, |_, window, cx| {
+            if !window.is_window_active() { super::settings::shortcut_host::clear_pressed(cx); }
             // 33ms 档的 OR 条件：桌面歌词悬浮窗开着时，主窗口失焦也不降档
             // （其主场景恰是主窗失焦的逐字扫色）。
             let broadcast_active =
@@ -822,6 +825,7 @@ pub fn run() -> anyhow::Result<()> {
         super::keymap::load_default_keymap(cx);
 
         cx.set_global(modal::ModalActive::default());
+        super::settings::shortcut_host::install(cx);
 
         let settings_model = cx.global::<SettingsGlobal>().model.clone();
         // 定向 refresh 第一批（2026-09-26 审计 A-4）：观察回调做内容级 diff，

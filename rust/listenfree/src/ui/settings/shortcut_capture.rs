@@ -55,8 +55,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Context, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement,
-    Styled, Window, anchored, deferred, div, point, prelude::FluentBuilder, px, rgb, rgba,
+    KeyDownEvent, MouseButton, ParentElement, Render, ScrollAnchor, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point,
+    prelude::FluentBuilder, px, rgb, rgba,
 };
 
 use crate::ui::{
@@ -227,12 +228,7 @@ impl DialogMotionState {
         }
     }
 
-    fn sync_open(
-        &mut self,
-        group: Option<ShortcutGroup>,
-        now: Instant,
-        motion_enabled: bool,
-    ) {
+    fn sync_open(&mut self, group: Option<ShortcutGroup>, now: Instant, motion_enabled: bool) {
         let should_open = group.is_some();
         if let Some(g) = group {
             self.last_group = g;
@@ -271,8 +267,11 @@ impl DialogMotionState {
         };
         let mut active = false;
 
-        let op_dur =
-            layout::scaled_duration_ms(layout::DIALOG_OPACITY_ANIM_MS, motion_enabled, bright_style);
+        let op_dur = layout::scaled_duration_ms(
+            layout::DIALOG_OPACITY_ANIM_MS,
+            motion_enabled,
+            bright_style,
+        );
         if let Some(start) = self.opacity_started {
             if op_dur <= 0.0 {
                 self.opacity = to_opacity;
@@ -345,14 +344,12 @@ pub struct ShortcutSettingsSection {
     dialog_confirm_pressed: bool,
     dialog_motion: DialogMotionState,
     notice_generation: u64,
+    anchors: Option<[ScrollAnchor; 10]>,
+    pending_proposal: Option<(ShortcutAction, CanonicalShortcut)>,
 }
 
 impl ShortcutSettingsSection {
-    pub fn new(
-        snapshot: ShortcutHostSnapshot,
-        chinese: bool,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(snapshot: ShortcutHostSnapshot, chinese: bool, cx: &mut Context<Self>) -> Self {
         let app_on = snapshot.application_enabled;
         let global_on = snapshot.global_enabled;
         Self {
@@ -382,7 +379,15 @@ impl ShortcutSettingsSection {
             dialog_confirm_pressed: false,
             dialog_motion: DialogMotionState::new(),
             notice_generation: 0,
+            anchors: None,
+            pending_proposal: None,
         }
+    }
+
+    pub(crate) fn set_scroll_handle(&mut self, handle: ScrollHandle) {
+        self.anchors = Some(std::array::from_fn(|_| {
+            ScrollAnchor::for_handle(handle.clone())
+        }));
     }
 
     pub fn set_on_intent(&mut self, handler: ShortcutIntentHandler) {
@@ -453,6 +458,13 @@ impl ShortcutSettingsSection {
             now,
             animate,
         );
+        if let Some((action, key)) = self.pending_proposal.take()
+            && action.group() == ShortcutGroup::Global
+            && snapshot.host_error.is_some()
+            && snapshot.binding(action) != key.format_portable()
+        {
+            let _ = self.session.begin_capture(action, &snapshot);
+        }
         let _cancelled = self.session.sync_snapshot(&snapshot);
         self.snapshot = snapshot;
         if self.session.notice().map(str::to_owned) != prev_notice
@@ -592,12 +604,7 @@ impl ShortcutSettingsSection {
         }
     }
 
-    fn toggle_group(
-        &mut self,
-        group: ShortcutGroup,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn toggle_group(&mut self, group: ShortcutGroup, window: &mut Window, cx: &mut Context<Self>) {
         let intents = self.session.toggle_group(group, &self.snapshot);
         if !intents.is_empty() {
             self.emit_intents(intents, window, cx);
@@ -648,7 +655,39 @@ impl ShortcutSettingsSection {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key_ev = to_model_key_event(ev);
+        self.process_model_key(to_model_key_event(ev), true, window, cx);
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn handle_registered_key(
+        &mut self,
+        key: CanonicalShortcut,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.session.is_capturing() {
+            return false;
+        }
+        let (name, keypad) = match key.key {
+            PhysicalKey::NumpadDigit(n) => (n.to_string(), true),
+            other => (other.portable_name(), false),
+        };
+        self.process_model_key(
+            ShortcutKeyEvent::new(name, key.modifiers, false, keypad),
+            false,
+            window,
+            cx,
+        );
+        true
+    }
+
+    fn process_model_key(
+        &mut self,
+        key_ev: ShortcutKeyEvent,
+        latch: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let outcome = self.session.handle_key_event(&key_ev, &self.snapshot);
         match outcome {
             CaptureKeyOutcome::NotCapturing
@@ -662,7 +701,15 @@ impl ShortcutSettingsSection {
                 self.schedule_notice_dismiss(cx);
                 cx.notify();
             }
-            CaptureKeyOutcome::Proposed { intent, .. } => {
+            CaptureKeyOutcome::Proposed {
+                intent,
+                action,
+                binding,
+            } => {
+                self.pending_proposal = Some((action, binding));
+                if latch {
+                    super::shortcut_host::suppress_held_key(binding, cx);
+                }
                 self.emit_intent(intent, window, cx);
                 cx.notify();
             }
@@ -707,6 +754,11 @@ impl ShortcutSettingsSection {
 
         div()
             .id(id)
+            .anchor_scroll(if id.0 == "lf-shortcut-row" {
+                self.anchors.as_ref().map(|a| a[id.1].clone())
+            } else {
+                None
+            })
             .w_full()
             .min_h(px(metrics.min_row_height))
             .flex()
@@ -829,7 +881,9 @@ impl ShortcutSettingsSection {
             .flex_shrink_0()
             .when_some(tooltip, |this, tip| this.tooltip(build_tooltip(tip)))
             .when(enabled, |this| {
-                this.cursor_pointer()
+                this.tab_index(0)
+                    .role(gpui::Role::Button)
+                    .cursor_pointer()
                     .on_hover(cx.listener(move |this, yes: &bool, _, cx| {
                         this.switch_motion[g_idx].hovered = *yes;
                         cx.notify();
@@ -904,7 +958,9 @@ impl ShortcutSettingsSection {
             .overflow_hidden()
             .tooltip(build_tooltip(binding_label.clone()))
             .when(display.enabled, |this| {
-                this.cursor_pointer()
+                this.tab_index(0)
+                    .role(gpui::Role::Button)
+                    .cursor_pointer()
                     .on_hover(cx.listener(move |this, yes: &bool, _, cx| {
                         this.pill_hovered[idx] = *yes;
                         cx.notify();
@@ -936,17 +992,15 @@ impl ShortcutSettingsSection {
             .items_center()
             .justify_center()
             .flex_shrink_0()
-            .opacity(if display.clear_enabled {
-                1.0
-            } else {
-                0.42
-            })
+            .opacity(if display.clear_enabled { 1.0 } else { 0.42 })
             .when(clear_hovered && display.clear_enabled, |this| {
                 this.bg(rgba(palette.action_hover_rgba))
             })
             .tooltip(build_tooltip(clear_tooltip))
             .when(display.clear_enabled, |this| {
-                this.cursor_pointer()
+                this.tab_index(0)
+                    .role(gpui::Role::Button)
+                    .cursor_pointer()
                     .on_hover(cx.listener(move |this, yes: &bool, _, cx| {
                         this.clear_hovered[idx] = *yes;
                         cx.notify();
@@ -1022,7 +1076,9 @@ impl ShortcutSettingsSection {
             .items_center()
             .justify_center()
             .when(enabled, |this| {
-                this.cursor_pointer()
+                this.tab_index(0)
+                    .role(gpui::Role::Button)
+                    .cursor_pointer()
                     .on_hover(cx.listener(move |this, yes: &bool, _, cx| {
                         this.reset_hovered[g_idx] = *yes;
                         cx.notify();
@@ -1091,6 +1147,8 @@ impl ShortcutSettingsSection {
             .on_hover(on_hover)
             .on_mouse_down(MouseButton::Left, on_press)
             .on_mouse_up(MouseButton::Left, on_release)
+            .tab_index(0)
+            .role(gpui::Role::Button)
             .on_click(on_click)
             .child(
                 div()
@@ -1209,6 +1267,7 @@ impl ShortcutSettingsSection {
                             .shadow_lg()
                             .role(gpui::Role::Dialog)
                             .track_focus(&self.dialog_focus)
+                            .key_context("ListenFreeShortcutCapture")
                             .on_any_mouse_down(|_, _, cx| {
                                 cx.stop_propagation();
                             })
@@ -1274,6 +1333,11 @@ impl ShortcutSettingsSection {
 
 impl Render for ShortcutSettingsSection {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(action) = self.take_scroll_to_conflict()
+            && let Some(anchors) = &self.anchors
+        {
+            anchors[action.index()].scroll_to(window, cx);
+        }
         let now = Instant::now();
         let motion_enabled = self.effective_motion_enabled(cx);
         let mut animating = false;
@@ -1307,6 +1371,9 @@ impl Render for ShortcutSettingsSection {
             .gap(px(layout::SETTINGS_BODY_SPACING))
             .role(gpui::Role::Group)
             .track_focus(&self.capture_focus)
+            .when(self.session.is_capturing(), |d| {
+                d.key_context("ListenFreeShortcutCapture")
+            })
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if this.session.is_capturing() {
                     window.prevent_default();
@@ -1346,21 +1413,13 @@ impl Render for ShortcutSettingsSection {
             for action in group.actions().iter().copied() {
                 let display = self.session.row_display(action, &self.snapshot);
                 let title = action.title(chinese);
-                let filter_value = format!(
-                    "{} {}",
-                    self.snapshot.binding(action),
-                    display.binding_text
-                );
+                let filter_value =
+                    format!("{} {}", self.snapshot.binding(action), display.binding_text);
                 if !self.row_matches_filter(group, title, &display.detail_text, &filter_value) {
                     continue;
                 }
-                let control = self.render_shortcut_row_control(
-                    action,
-                    &display,
-                    row_metrics,
-                    palette,
-                    cx,
-                );
+                let control =
+                    self.render_shortcut_row_control(action, &display, row_metrics, palette, cx);
                 rows_el.push(self.render_row_shell(
                     ("lf-shortcut-row", action.index()),
                     title.into(),
@@ -1442,17 +1501,16 @@ impl Render for ShortcutSettingsSection {
             let notice_text: SharedString = notice.to_owned().into();
             let toast_w = layout::notice_width(viewport_w);
             root = root.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_center()
-                    .pt(px(4.0))
-                    .child(
+                anchored()
+                    .position(point(
+                        px((viewport_w - toast_w) / 2.),
+                        px((viewport_h - layout::NOTICE_HEIGHT - 20.).max(0.)),
+                    ))
+                    .child(deferred(
                         div()
                             .w(px(toast_w))
-                            .min_h(px(layout::NOTICE_HEIGHT))
+                            .h(px(layout::NOTICE_HEIGHT))
                             .px(px(14.0))
-                            .py(px(8.0))
                             .rounded(px(layout::NOTICE_RADIUS))
                             .bg(rgba(palette.notice_bg_rgba))
                             .border_1()
@@ -1465,14 +1523,12 @@ impl Render for ShortcutSettingsSection {
                                 div()
                                     .w_full()
                                     .text_center()
+                                    .text_ellipsis()
                                     .text_size(px(layout::NOTICE_FONT_SIZE))
                                     .text_color(rgb(palette.primary_text_rgb))
-                                    .when(cfg!(target_os = "windows"), |this| {
-                                        this.font_family("Microsoft YaHei UI")
-                                    })
                                     .child(notice_text),
                             ),
-                    ),
+                    )),
             );
         }
 
