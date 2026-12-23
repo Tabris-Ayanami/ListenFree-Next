@@ -20,9 +20,17 @@ pub struct Label {
     on_click: Option<ClickEvHandler>,
     children: SmallVec<[AnyElement; 2]>,
     div: Div,
+    stack_below: Option<f32>,
 }
 
 impl Label {
+    /// Opt-in responsive row layout for settings. Keep ordinary labels
+    /// unchanged; only dedicated narrow windows stack large controls.
+    pub fn stack_below(mut self, window_width: f32) -> Self {
+        self.stack_below = Some(window_width);
+        self
+    }
+
     pub fn subtext(mut self, subtext: impl Into<SharedString>) -> Self {
         self.subtext = Some(subtext.into());
         self
@@ -50,13 +58,17 @@ impl ParentElement for Label {
 }
 
 impl RenderOnce for Label {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.global::<Theme>();
 
         let has_on_click = self.on_click.is_some();
+        let compact = self
+            .stack_below
+            .is_some_and(|width| f32::from(window.bounds().size.width) < width);
         self.div
             .id(self.id)
             .flex()
+            .when(compact, |this| this.flex_col())
             .overflow_hidden()
             .text_sm()
             .gap(SPACE_SM)
@@ -88,7 +100,15 @@ impl RenderOnce for Label {
                         )
                     }),
             )
-            .child(div().my_auto().flex().children(self.children))
+            .child(
+                div()
+                    .my_auto()
+                    .flex()
+                    .when(compact, |this| {
+                        this.w_full().flex_wrap().gap(SPACE_SM).justify_end()
+                    })
+                    .children(self.children),
+            )
             .when_some(self.on_click, |this, on_click| this.on_click(on_click))
     }
 }
@@ -101,5 +121,6 @@ pub fn label(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Label {
         children: SmallVec::new(),
         on_click: None,
         div: div(),
+        stack_below: None,
     }
 }

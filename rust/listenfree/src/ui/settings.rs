@@ -5,11 +5,11 @@ mod equalizer;
 mod interface;
 #[cfg(feature = "kugou")]
 mod kugou;
+mod library;
+mod listenfree_shell;
+mod listenfree_shell_layout;
 #[cfg(feature = "kugou")]
 mod online_common;
-#[cfg(feature = "kugou")]
-use crate::ui::components::icons::KUGOU;
-mod library;
 mod playback;
 mod source_review;
 mod sources;
@@ -22,23 +22,29 @@ use gpui::{
     Action, App, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
     ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
     TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
-    WindowHandle, WindowKind, WindowOptions, div, prelude::FluentBuilder, px,
+    WindowHandle, WindowKind, WindowOptions, div, linear_color_stop, linear_gradient, point,
+    prelude::FluentBuilder, px, rgb, rgba,
 };
 
-use crate::ui::storage::DEFAULT_SIDEBAR_WIDTH;
 use crate::ui::{
     components::{
         button::{ButtonIntent, ButtonStyle, button},
-        icons::{ADJUSTMENTS, ALERT_CIRCLE, BOOKS, PLAY, RANKING, WORLD},
-        label::{Label, label},
+        label::{Label, label as base_label},
         scrollbar::{ScrollableHandle, floating_scrollbar},
-        sidebar::{sidebar, sidebar_item},
         window_chrome::window_chrome,
         window_header::header,
     },
     settings::{
-        about::AboutSettings, equalizer::EqualizerSettings, interface::InterfaceSettings,
-        library::LibrarySettings, playback::PlaybackSettings, sources::SourceSettings,
+        about::AboutSettings,
+        equalizer::EqualizerSettings,
+        interface::{InterfaceGroup, InterfaceSettings},
+        library::LibrarySettings,
+        listenfree_shell as shell,
+        listenfree_shell_layout::{
+            self as shell_layout, EMPTY_FRAME_INDEX, SettingsCategory, SettingsShellPalette,
+        },
+        playback::PlaybackSettings,
+        sources::SourceSettings,
         stats::StatsSettings,
     },
     theme::Theme,
@@ -151,95 +157,19 @@ pub enum SettingsSectionKind {
     About,
 }
 
-impl SettingsSectionKind {
-    fn id(self) -> &'static str {
-        match self {
-            Self::Interface => "interface",
-            Self::Library => "library",
-            Self::Playback => "playback",
-            Self::Equalizer => "equalizer",
-            Self::Stats => "stats",
-            Self::Sources => "sources",
+impl From<SettingsSectionKind> for SettingsCategory {
+    fn from(section: SettingsSectionKind) -> Self {
+        match section {
+            SettingsSectionKind::Interface => Self::General,
+            SettingsSectionKind::Library => Self::Library,
+            SettingsSectionKind::Playback => Self::Playback,
+            SettingsSectionKind::Equalizer => Self::Equalizer,
+            SettingsSectionKind::Stats => Self::Stats,
+            SettingsSectionKind::Sources => Self::Sources,
             #[cfg(feature = "kugou")]
-            Self::Kugou => "kugou",
-            Self::About => "about",
+            SettingsSectionKind::Kugou => Self::Kugou,
+            SettingsSectionKind::About => Self::About,
         }
-    }
-
-    fn icon(self) -> &'static str {
-        match self {
-            Self::Interface => WORLD,
-            Self::Library => BOOKS,
-            Self::Playback => PLAY,
-            Self::Equalizer => ADJUSTMENTS,
-            Self::Stats => RANKING,
-            Self::Sources => "!bundled:icons/listenfree-sourceSwap.svg",
-            #[cfg(feature = "kugou")]
-            Self::Kugou => KUGOU,
-            Self::About => ALERT_CIRCLE,
-        }
-    }
-
-    fn label(self) -> SharedString {
-        match self {
-            Self::Interface => tr!("INTERFACE", "Interface").into(),
-            Self::Library => tr!("LIBRARY", "Library").into(),
-            Self::Playback => tr!("PLAYBACK", "Playback").into(),
-            Self::Equalizer => tr!("EQUALIZER", "Equalizer").into(),
-            Self::Stats => tr!("STATS_SECTION", "Listening Stats").into(),
-            Self::Sources => tr!("LF_SOURCE_SECTION", "Sources").into(),
-            #[cfg(feature = "kugou")]
-            Self::Kugou => tr!("KUGOU_SECTION", "KuGou Music").into(),
-            Self::About => tr!("ABOUT_SECTION", "About and Help").into(),
-        }
-    }
-
-    /// `[frame] section=` 字段用的稳定序号（与 [`SETTINGS_ACTIVE_SECTION_INDEX`]
-    /// 的取值口径一致；kugou 缺席时 5 号空缺，不重排后续分区）。
-    fn index(self) -> u8 {
-        match self {
-            Self::Interface => 0,
-            Self::Library => 1,
-            Self::Playback => 2,
-            Self::Equalizer => 3,
-            Self::Stats => 4,
-            Self::Sources => 7,
-            #[cfg(feature = "kugou")]
-            Self::Kugou => 5,
-            Self::About => 6,
-        }
-    }
-
-    // 唯一调用点在 settings_active_section_label 里，而后者只被 main.rs 的 `[frame]`
-    // 探针消费（log_frame_aggregate 整体 cfg(not(test))）——测试构建会把这条链编译掉，
-    // 本函数随之报死代码。告警是 test 趟伪影，release 趟链路活着（`[frame] periodic
-    // win=settings section=` 分页帧归因），绝不能按死代码删除。
-    #[cfg_attr(test, allow(dead_code))]
-    fn from_index(index: u8) -> Option<Self> {
-        match index {
-            0 => Some(Self::Interface),
-            1 => Some(Self::Library),
-            2 => Some(Self::Playback),
-            3 => Some(Self::Equalizer),
-            4 => Some(Self::Stats),
-            7 => Some(Self::Sources),
-            #[cfg(feature = "kugou")]
-            5 => Some(Self::Kugou),
-            6 => Some(Self::About),
-            _ => None,
-        }
-    }
-
-    // 在竖直方向填满内容区、而不是滚动的那些分区
-    fn fills_height(self) -> bool {
-        matches!(self, Self::Equalizer)
-    }
-
-    /// 分区实体能否跨切换缓存。均衡器例外：频谱抽头按视图生命周期门控
-    /// （`equalizer/view.rs` 的 `on_release` 递减 `spectrum_viewers`），常驻会让
-    /// FFT 抽头在整个会话保持开启，所以它每次切回都新建。
-    fn cacheable(self) -> bool {
-        !matches!(self, Self::Equalizer)
     }
 }
 
@@ -254,6 +184,7 @@ enum SettingsSection {
     #[cfg(feature = "kugou")]
     Kugou(Entity<KugouSettings>),
     About(Entity<AboutSettings>),
+    Unavailable(SettingsCategory),
 }
 
 /// 当前激活的设置分区序号：`[frame] periodic win=settings` 行 `section=`
@@ -263,91 +194,124 @@ enum SettingsSection {
 static SETTINGS_ACTIVE_SECTION_INDEX: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0);
 
-/// 供 main.rs 的 `[frame]` 探针读取：当前激活分区的稳定 id（interface /
-/// library / playback / equalizer / stats / kugou / about）。
+/// 供 main.rs 的 `[frame]` 探针读取：当前激活分区的稳定 id（沿用既有
+/// interface / library / playback / equalizer / stats / kugou / about / sources，
+/// 并覆盖新增 QML 分类 appearance / downloads / accounts / shortcuts / backup / other / empty）。
 // 唯一调用点在 main.rs log_frame_aggregate 的 `win == "settings"` 分支里，而该
 // 函数整体 cfg(not(test))——测试构建报的死代码是 test 趟伪影，release 趟支撑
 // `[frame] periodic win=settings section=` 分页帧归因，不能删。
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn settings_active_section_label() -> &'static str {
     let index = SETTINGS_ACTIVE_SECTION_INDEX.load(std::sync::atomic::Ordering::Relaxed);
-    SettingsSectionKind::from_index(index).map_or("closed", |kind| kind.id())
+    shell_layout::frame_label_for_index(index)
 }
 
 impl SettingsSection {
-    fn new(section: SettingsSectionKind, cx: &mut App) -> Self {
-        match section {
-            SettingsSectionKind::Interface => Self::Interface(InterfaceSettings::new(cx)),
-            SettingsSectionKind::Library => Self::Library(LibrarySettings::new(cx)),
-            SettingsSectionKind::Playback => Self::Playback(PlaybackSettings::new(cx)),
-            SettingsSectionKind::Equalizer => Self::Equalizer(EqualizerSettings::new(cx)),
-            SettingsSectionKind::Stats => Self::Stats(StatsSettings::new(cx)),
-            SettingsSectionKind::Sources => Self::Sources(SourceSettings::new(cx)),
+    fn new(category: SettingsCategory, cx: &mut App) -> Self {
+        match category {
+            SettingsCategory::General => Self::Interface(InterfaceSettings::new_with_group(
+                InterfaceGroup::General,
+                cx,
+            )),
+            SettingsCategory::Appearance => Self::Interface(InterfaceSettings::new_with_group(
+                InterfaceGroup::Appearance,
+                cx,
+            )),
+            SettingsCategory::Other => {
+                Self::Interface(InterfaceSettings::new_with_group(InterfaceGroup::Other, cx))
+            }
+            SettingsCategory::Library => Self::Library(LibrarySettings::new(cx)),
+            SettingsCategory::Playback => Self::Playback(PlaybackSettings::new(cx)),
+            SettingsCategory::Equalizer => Self::Equalizer(EqualizerSettings::new(cx)),
+            SettingsCategory::Stats => Self::Stats(StatsSettings::new(cx)),
+            SettingsCategory::Sources => Self::Sources(SourceSettings::new(cx)),
             #[cfg(feature = "kugou")]
-            SettingsSectionKind::Kugou => Self::Kugou(KugouSettings::new(cx)),
-            SettingsSectionKind::About => Self::About(AboutSettings::new(cx)),
+            SettingsCategory::Kugou => Self::Kugou(KugouSettings::new(cx)),
+            #[cfg(not(feature = "kugou"))]
+            SettingsCategory::Kugou => Self::Unavailable(SettingsCategory::Kugou),
+            SettingsCategory::About => Self::About(AboutSettings::new(cx)),
+            SettingsCategory::Downloads
+            | SettingsCategory::Accounts
+            | SettingsCategory::Shortcuts
+            | SettingsCategory::Backup => Self::Unavailable(category),
         }
     }
 
-    fn kind(&self) -> SettingsSectionKind {
+    fn element(&self, palette: SettingsShellPalette) -> gpui::AnyElement {
         match self {
-            Self::Interface(_) => SettingsSectionKind::Interface,
-            Self::Library(_) => SettingsSectionKind::Library,
-            Self::Playback(_) => SettingsSectionKind::Playback,
-            Self::Equalizer(_) => SettingsSectionKind::Equalizer,
-            Self::Stats(_) => SettingsSectionKind::Stats,
-            Self::Sources(_) => SettingsSectionKind::Sources,
-            #[cfg(feature = "kugou")]
-            Self::Kugou(_) => SettingsSectionKind::Kugou,
-            Self::About(_) => SettingsSectionKind::About,
-        }
-    }
-
-    fn element(&self) -> gpui::AnyElement {
-        match self {
-            Self::Interface(interface) => interface.clone().into_any_element(),
-            Self::Library(library) => library.clone().into_any_element(),
-            Self::Playback(playback) => playback.clone().into_any_element(),
+            Self::Interface(interface) => {
+                shell::render_group_card(palette, interface.clone().into_any_element())
+            }
+            Self::Library(library) => {
+                shell::render_group_card(palette, library.clone().into_any_element())
+            }
+            Self::Playback(playback) => {
+                shell::render_group_card(palette, playback.clone().into_any_element())
+            }
             Self::Equalizer(equalizer) => equalizer.clone().into_any_element(),
+            // StatsSettings already renders its own inner cards and needs full
+            // body width so the 53-week heatmap stays as wide as possible.
             Self::Stats(stats) => stats.clone().into_any_element(),
-            Self::Sources(sources) => sources.clone().into_any_element(),
+            Self::Sources(sources) => {
+                shell::render_group_card(palette, sources.clone().into_any_element())
+            }
             #[cfg(feature = "kugou")]
-            Self::Kugou(kugou) => kugou.clone().into_any_element(),
-            Self::About(about) => about.clone().into_any_element(),
+            Self::Kugou(kugou) => {
+                shell::render_group_card(palette, kugou.clone().into_any_element())
+            }
+            Self::About(about) => {
+                shell::render_group_card(palette, about.clone().into_any_element())
+            }
+            Self::Unavailable(category) => shell::render_unavailable_card(*category, palette),
         }
     }
 }
 
+fn store_active_frame_index(category: Option<SettingsCategory>) {
+    let index = category.map_or(EMPTY_FRAME_INDEX, SettingsCategory::frame_index);
+    SETTINGS_ACTIVE_SECTION_INDEX.store(index, std::sync::atomic::Ordering::Relaxed);
+}
+
 struct SettingsWindow {
-    active: SettingsSection,
-    /// 已创建过的分区实体（键 = [`SettingsSectionKind::index`]）。切走的分区不再
-    /// 随渲染销毁：扫码轮询、未提交的下载目录输入、统计页 30s 刷新循环都必须跨
-    /// 切换存活。均衡器不入缓存，见 [`SettingsSectionKind::cacheable`]。
-    cache: HashMap<u8, SettingsSection>,
+    active_category: Option<SettingsCategory>,
+    active: Option<SettingsSection>,
+    /// 已创建过的真实分区实体（键 = [`SettingsCategory`]）。切走的分区不再
+    /// 随渲染销毁：扫码轮询、未提交输入、防抖保存及统计页 30s 刷新循环必须
+    /// 跨切换存活；基本/外观/其他各有独立 `InterfaceSettings` 实体以免冲突。
+    /// 均衡器与不可用占位页不入缓存，见 [`SettingsCategory::cacheable`]。
+    cache: HashMap<SettingsCategory, SettingsSection>,
+    /// Reserved filter state matching `SettingsPage.qml` `filterText` for #36.
+    filter_text: String,
+    sidebar_scroll_handle: ScrollHandle,
     scroll_handle: ScrollHandle,
     focus_handle: FocusHandle,
+    pending_sidebar_reveal: Option<SettingsCategory>,
+    sidebar_reveal_attempts: u8,
     first_render: bool,
     redraw: bool,
 }
 
 impl SettingsWindow {
     fn new(initial_section: SettingsSectionKind, cx: &mut App) -> gpui::Entity<Self> {
+        let initial_category = SettingsCategory::from(initial_section);
         let focus_handle = cx.focus_handle();
-        let active = SettingsSection::new(initial_section, cx);
+        let active = SettingsSection::new(initial_category, cx);
         let mut cache = HashMap::new();
-        if initial_section.cacheable() {
-            cache.insert(initial_section.index(), active.clone());
+        if initial_category.cacheable() {
+            cache.insert(initial_category, active.clone());
         }
-        SETTINGS_ACTIVE_SECTION_INDEX.store(
-            initial_section.index(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        store_active_frame_index(Some(initial_category));
         cx.new(|_| Self {
-            active,
+            active_category: Some(initial_category),
+            active: Some(active),
             cache,
+            filter_text: String::new(),
+            sidebar_scroll_handle: ScrollHandle::new(),
             scroll_handle: ScrollHandle::new(),
-            first_render: true,
             focus_handle,
+            pending_sidebar_reveal: Some(initial_category),
+            sidebar_reveal_attempts: 0,
+            first_render: true,
             redraw: false,
         })
     }
@@ -355,52 +319,78 @@ impl SettingsWindow {
     /// 取分区实体：缓存命中直接复用，未命中才创建并入缓存。
     fn cached_section(
         &mut self,
-        section: SettingsSectionKind,
+        category: SettingsCategory,
         cx: &mut Context<Self>,
     ) -> SettingsSection {
-        if !section.cacheable() {
-            return SettingsSection::new(section, cx);
+        if !category.cacheable() {
+            return SettingsSection::new(category, cx);
         }
         self.cache
-            .entry(section.index())
-            .or_insert_with(|| SettingsSection::new(section, cx))
+            .entry(category)
+            .or_insert_with(|| SettingsSection::new(category, cx))
             .clone()
     }
 
+    fn reset_content_scroll(&self) {
+        self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+        self.scroll_handle.scroll_to_top_of_item(0);
+    }
+
     fn switch_section(&mut self, section: SettingsSectionKind, cx: &mut Context<Self>) {
-        if self.active.kind() == section {
+        self.switch_category(SettingsCategory::from(section), cx);
+    }
+
+    fn switch_category(&mut self, category: SettingsCategory, cx: &mut Context<Self>) {
+        if self.active_category == Some(category) {
             return;
         }
 
-        let from = self.active.kind();
-        self.active = self.cached_section(section, cx);
-        SETTINGS_ACTIVE_SECTION_INDEX.store(section.index(), std::sync::atomic::Ordering::Relaxed);
+        let from = self
+            .active_category
+            .map_or("empty", SettingsCategory::stable_id);
+        self.active_category = Some(category);
+        self.active = Some(self.cached_section(category, cx));
+        store_active_frame_index(Some(category));
         // 分页帧归因的关联锚点：30s 聚合窗若跨了切换，靠这行把每段 draw
         // 成本对回当时的分区。
-        tracing::info!(
-            from = from.id(),
-            to = section.id(),
-            "settings section switch"
-        );
-        self.scroll_handle.scroll_to_top_of_item(0);
+        tracing::info!(from, to = category.stable_id(), "settings section switch");
+        self.reset_content_scroll();
+        self.pending_sidebar_reveal = Some(category);
+        self.sidebar_reveal_attempts = 0;
         cx.notify();
 
         // 强制重绘，确保滚动条与内边距被正确更新。
         self.redraw = true;
     }
 
-    fn render_section_item(
-        &self,
-        section: SettingsSectionKind,
+    /// Reserved filter hook for #36 (`AppShell` search linkage).
+    /// Applies `SettingsPage.qml` `matchingCategories` + `selectMatchingCategory`
+    /// semantics and resets content scroll whenever the active category changes.
+    #[allow(dead_code)]
+    pub(super) fn set_filter_text(
+        &mut self,
+        filter_text: impl Into<String>,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        sidebar_item(section.id())
-            .icon(section.icon())
-            .child(section.label())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.switch_section(section, cx);
-            }))
-            .when(self.active.kind() == section, |this| this.active())
+    ) {
+        let next_filter = filter_text.into();
+        if self.filter_text == next_filter {
+            return;
+        }
+        self.filter_text = next_filter;
+        let entries = shell::category_search_entries(cfg!(feature = "kugou"));
+        let matching = shell_layout::matching_categories(&self.filter_text, &entries);
+        let next_category =
+            shell_layout::resolve_selected_category(self.active_category, &matching);
+        if next_category != self.active_category {
+            self.active_category = next_category;
+            self.active = next_category.map(|cat| self.cached_section(cat, cx));
+            store_active_frame_index(next_category);
+            self.pending_sidebar_reveal = next_category;
+            self.sidebar_reveal_attempts = 0;
+        }
+        self.reset_content_scroll();
+        cx.notify();
+        self.redraw = true;
     }
 }
 
@@ -417,8 +407,42 @@ impl Render for SettingsWindow {
         }
 
         let theme = cx.global::<Theme>();
-        let active = &self.active;
+        let palette = SettingsShellPalette::for_theme(shell::is_dark_theme(theme));
         let scroll_handle = self.scroll_handle.clone();
+        let sidebar_scroll_handle = self.sidebar_scroll_handle.clone();
+        let matching_owned: Vec<SettingsCategory>;
+        let matching: &[SettingsCategory] = if self.filter_text.trim().is_empty() {
+            SettingsCategory::visible_categories(cfg!(feature = "kugou"))
+        } else {
+            let entries = shell::category_search_entries(cfg!(feature = "kugou"));
+            matching_owned = shell_layout::matching_categories(&self.filter_text, &entries);
+            &matching_owned
+        };
+        let (primary_categories, extra_categories) = shell_layout::partition_categories(matching);
+
+        // Reveal the active category (e.g. Equalizer/KuGou opened directly in a
+        // 640×420 window) once GPUI has measured the sidebar viewport height.
+        if let Some(category) = self.pending_sidebar_reveal {
+            let viewport_h = f32::from(sidebar_scroll_handle.bounds().size.height);
+            if viewport_h > 0.0 {
+                self.pending_sidebar_reveal = None;
+                self.sidebar_reveal_attempts = 0;
+                let sidebar_layout = shell_layout::compute_sidebar_layout(viewport_h, matching);
+                let current_scroll_y = (-f32::from(sidebar_scroll_handle.offset().y)).max(0.0);
+                let target_y = sidebar_layout.scroll_to_reveal(category, current_scroll_y);
+                if (target_y - current_scroll_y).abs() > 0.5 {
+                    sidebar_scroll_handle.set_offset(point(px(0.0), px(-target_y)));
+                    window.request_animation_frame();
+                }
+            } else if self.sidebar_reveal_attempts < 2 {
+                self.sidebar_reveal_attempts += 1;
+                window.request_animation_frame();
+            } else {
+                self.pending_sidebar_reveal = None;
+                self.sidebar_reveal_attempts = 0;
+            }
+        }
+
         let scrollbar_always_visible = {
             let settings = cx.global::<SettingsGlobal>();
             let scroll_handle: ScrollableHandle = scroll_handle.clone().into();
@@ -430,58 +454,149 @@ impl Render for SettingsWindow {
                     || scroll_handle.should_draw_vertical_scrollbar())
         };
 
-        let content = active.element();
-        let fills_height = active.kind().fills_height();
+        let fills_height = self
+            .active_category
+            .is_some_and(SettingsCategory::fills_height);
+
         let body = if fills_height {
+            let content = self
+                .active
+                .as_ref()
+                .map(|section| section.element(palette))
+                .unwrap_or_else(|| div().into_any_element());
+            // Equalizer keeps its own compact header and needs full pane height
+            // (graph min_h 160px) even at 640×420; do not stack a second header.
             div()
                 .size_full()
                 .overflow_hidden()
                 .child(content)
                 .into_any_element()
         } else {
+            let pad_right = shell_layout::BODY_PAD_X
+                + if scrollbar_always_visible {
+                    shell_layout::SCROLLBAR_ALWAYS_VISIBLE_GUTTER
+                } else {
+                    0.0
+                };
+            let mut body_column = div()
+                .w_full()
+                .pl(px(shell_layout::BODY_PAD_X))
+                .pr(px(pad_right))
+                .pt(px(shell_layout::BODY_PAD_TOP))
+                .pb(px(shell_layout::BODY_BOTTOM_PAD))
+                .flex()
+                .flex_col()
+                .gap(px(shell_layout::BODY_SPACING));
+
+            match (self.active_category, self.active.as_ref()) {
+                (Some(category), Some(section)) => {
+                    body_column = body_column
+                        .child(shell::render_page_header(
+                            shell::category_label(category),
+                            shell::category_description(category),
+                            palette,
+                        ))
+                        .child(section.element(palette));
+                }
+                _ => {
+                    body_column = body_column.child(shell::render_empty_search_header(palette));
+                }
+            }
+
             div()
                 .id("settings-content-scroll")
-                .w_full()
+                .size_full()
                 .overflow_y_scroll()
                 .track_scroll(&scroll_handle)
-                .flex_shrink(1.0)
                 .overflow_x_hidden()
-                .child(
-                    div()
-                        .w_full()
-                        .p(px(16.0))
-                        .when(scrollbar_always_visible, |div| {
-                            // 16px 内边距 + 10px 余量
-                            div.pr(px(26.0))
-                        })
-                        .child(content),
-                )
+                .child(body_column)
                 .into_any_element()
         };
-        let sidebar = sidebar()
-            .width(DEFAULT_SIDEBAR_WIDTH)
-            .h_full()
-            .pt(px(8.0))
-            .pb(px(8.0))
-            .pl(px(8.0))
-            .pr(px(8.0))
-            .border_r_1()
-            .border_color(theme.border_color)
-            .overflow_hidden()
+
+        let mut sidebar_items = div()
+            .w_full()
+            .px(px(shell_layout::CATEGORY_PANE_PAD_X))
+            .pt(px(shell_layout::CATEGORY_PANE_PAD_TOP))
+            .pb(px(shell_layout::CATEGORY_PANE_PAD_BOTTOM))
             .flex()
             .flex_col()
+            .gap(px(shell_layout::CATEGORY_ITEM_SPACING))
+            .child(shell::render_sidebar_title(palette));
+
+        for category in &primary_categories {
+            let cat = *category;
+            let selected = self.active_category == Some(cat);
+            let weak_self = cx.weak_entity();
+            sidebar_items = sidebar_items.child(shell::render_category_item(
+                cat,
+                selected,
+                palette,
+                window,
+                cx,
+                move |cx| {
+                    if let Some(this) = weak_self.upgrade() {
+                        this.update(cx, |this, cx| this.switch_category(cat, cx));
+                    }
+                },
+            ));
+        }
+
+        if !primary_categories.is_empty() && !extra_categories.is_empty() {
+            sidebar_items = sidebar_items.child(shell::render_extra_divider(palette));
+        }
+
+        for category in &extra_categories {
+            let cat = *category;
+            let selected = self.active_category == Some(cat);
+            let weak_self = cx.weak_entity();
+            sidebar_items = sidebar_items.child(shell::render_category_item(
+                cat,
+                selected,
+                palette,
+                window,
+                cx,
+                move |cx| {
+                    if let Some(this) = weak_self.upgrade() {
+                        this.update(cx, |this, cx| this.switch_category(cat, cx));
+                    }
+                },
+            ));
+        }
+
+        sidebar_items = sidebar_items
+            .child(
+                div()
+                    .h(px(shell_layout::CATEGORY_RETURN_SPACER_HEIGHT))
+                    .flex_shrink_0(),
+            )
+            .child(shell::render_return_button(palette));
+
+        let category_pane = div()
+            .relative()
+            .w(px(shell_layout::CATEGORY_PANE_WIDTH))
+            .h_full()
             .flex_shrink_0()
-            .child(self.render_section_item(SettingsSectionKind::Interface, cx))
-            .child(self.render_section_item(SettingsSectionKind::Library, cx))
-            .child(self.render_section_item(SettingsSectionKind::Playback, cx))
-            .child(self.render_section_item(SettingsSectionKind::Equalizer, cx))
-            .child(self.render_section_item(SettingsSectionKind::Stats, cx))
-            .child(self.render_section_item(SettingsSectionKind::Sources, cx));
-
-        #[cfg(feature = "kugou")]
-        let sidebar = sidebar.child(self.render_section_item(SettingsSectionKind::Kugou, cx));
-
-        let sidebar = sidebar.child(self.render_section_item(SettingsSectionKind::About, cx));
+            .overflow_hidden()
+            .bg(linear_gradient(
+                180.0,
+                linear_color_stop(rgb(palette.sidebar_start_rgb), 0.0),
+                linear_color_stop(rgb(palette.sidebar_end_rgb), 1.0),
+            ))
+            .border_r_1()
+            .border_color(rgba(palette.sidebar_divider_rgba))
+            .child(
+                div()
+                    .id("settings-category-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .track_scroll(&sidebar_scroll_handle)
+                    .child(sidebar_items),
+            )
+            .child(
+                floating_scrollbar("settings-sidebar-scrollbar", sidebar_scroll_handle)
+                    .right(px(2.0)),
+            );
 
         window_chrome(
             div()
@@ -500,13 +615,15 @@ impl Render for SettingsWindow {
                         .flex_shrink(1.0)
                         .flex_grow(1.0)
                         .min_h(px(0.0))
-                        .child(sidebar)
+                        .bg(rgb(palette.surface_rgb))
+                        .child(category_pane)
                         .child(
                             div()
                                 .relative()
                                 .flex()
                                 .flex_grow(1.0)
                                 .flex_shrink(1.0)
+                                .min_w(px(0.0))
                                 .min_h(px(0.0))
                                 .overflow_hidden()
                                 .child(body)
@@ -533,6 +650,13 @@ pub(crate) fn update_playback_settings(
         save_settings(cx, settings);
         cx.notify();
     });
+}
+
+// At 640px the 223px category rail and exact QML margins leave roughly
+// 320px for a card. A fixed 250px selector beside text made descriptions
+// unreadable; stack only settings rows below 760px, not global labels.
+fn label(id: impl Into<gpui::ElementId>, text: impl Into<SharedString>) -> Label {
+    base_label(id, text).stack_below(760.0)
 }
 
 /// 设置页共用的一行动作：标题 + 副文本，加一个整宽的次级按钮，点击时分发 `action`

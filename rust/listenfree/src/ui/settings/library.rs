@@ -1,3 +1,4 @@
+use super::label;
 use crate::ui::design::{ICON_MD, ICON_SM};
 use camino::{Utf8Path, Utf8PathBuf};
 use cntp_i18n::tr;
@@ -15,7 +16,6 @@ use crate::ui::{
         checkbox::checkbox,
         dropdown::dropdown,
         icons::{ALERT_CIRCLE, CIRCLE_PLUS, FOLDER_SEARCH, TRASH, icon},
-        label::label,
         section_header::section_header,
     },
     global_actions::{ForceScan, ShuffleAll},
@@ -207,7 +207,7 @@ impl Render for LibrarySettings {
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(section_header(tr!("LIBRARY")))
+            .child(section_header(tr!("LIBRARY", "Library")))
             .child(action_row(
                 cx,
                 "library-shuffle-all",

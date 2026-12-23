@@ -1,9 +1,8 @@
+use super::label;
 use crate::{
     power::PowerManager,
     ui::components::{
-        checkbox::checkbox,
-        label::{Label, label},
-        labeled_slider::labeled_slider,
+        checkbox::checkbox, label::Label, labeled_slider::labeled_slider,
         section_header::section_header,
     },
 };

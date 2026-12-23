@@ -1,5 +1,6 @@
 //! 酷狗设置分区：扫码登录、账号信息展示与登出。受 `kugou` cargo feature 门控。
 
+use super::label;
 use std::{future::Future, sync::Arc, time::Duration};
 
 use crate::ui::design::ICON_SM;
@@ -14,7 +15,6 @@ use crate::ui::{
         button::{ButtonIntent, button},
         checkbox::checkbox,
         icons::{FOLDER, icon},
-        label::label,
         section_header::section_header,
         tooltip::build_tooltip,
     },
