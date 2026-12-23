@@ -38,12 +38,8 @@ use std::{
 const LYRICS_FOLLOW_ANIMATION_DURATION: Duration = Duration::from_millis(180);
 const LYRICS_ACTIVE_LINE_ANIMATION_DURATION: Duration = Duration::from_millis(180);
 const LYRICS_USER_INTERACTION_TIMEOUT: Duration = Duration::from_secs(2);
-const LYRICS_BASE_TEXT_SIZE: f32 = 22.0;
-const LYRICS_ACTIVE_TEXT_SIZE: f32 = 25.0;
 const LYRICS_BASE_VERTICAL_PADDING: f32 = 7.0;
 const LYRICS_ACTIVE_VERTICAL_PADDING: f32 = 9.0;
-const LYRICS_BASE_LINE_HEIGHT: f32 = 1.5;
-const LYRICS_ACTIVE_LINE_HEIGHT: f32 = 1.65;
 /// 上下渐隐遮罩高度：掩盖滚动边缘的硬裁切，越靠面板边缘越透明。
 const LYRICS_FADE_MASK_HEIGHT: f32 = 56.0;
 /// 按曲目歌词缓存容量（LRU 逐出）：覆盖来回切歌重访的最近曲目。
@@ -833,6 +829,7 @@ impl Render for Lyrics {
         let queue = cx.global::<Models>().queue_width.read(cx).as_f32();
         let playback_state = *self.playback_state.read(cx);
         let reduced_motion = reduced_motion_enabled(cx);
+        let text_size = cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.lyric_display_options().primary_size();
 
         let muted = theme.text_secondary;
         let normal = theme.text;
@@ -946,12 +943,12 @@ impl Render for Lyrics {
                     // 照旧连续动画。
                     let snapped_emphasis = (emphasis * 3.0).round() / 3.0;
                     let font_size = lerp(
-                        LYRICS_BASE_TEXT_SIZE,
-                        LYRICS_ACTIVE_TEXT_SIZE,
+                        if playback_state == PlaybackState::Playing { lyric_options.primary_inactive_size() } else { lyric_options.primary_size() },
+                        lyric_options.primary_size(),
                         snapped_emphasis,
                     )
                     .round();
-                    let width = (font_size / LYRICS_ACTIVE_TEXT_SIZE) * queue;
+                    let width = (font_size / lyric_options.primary_size()) * queue;
 
                     div()
                         .id(("lyric", idx))
@@ -970,11 +967,9 @@ impl Render for Lyrics {
                             snapped_emphasis,
                         )))
                         .text_size(px(font_size))
-                        .line_height(rems(lerp(
-                            LYRICS_BASE_LINE_HEIGHT,
-                            LYRICS_ACTIVE_LINE_HEIGHT,
-                            snapped_emphasis,
-                        )))
+                        // The QML Text uses intrinsic line metrics; do not let the
+                        // formerly fixed 16px rem clip the 48px setting.
+                        .line_height(px((font_size * 1.28).round()))
                         .font_weight(if is_active {
                             FontWeight::EXTRA_BOLD
                         } else {
@@ -1005,8 +1000,9 @@ impl Render for Lyrics {
                                 })
                                 .children(lyric_options.secondary_lines(line.translation.as_ref(), line.romanization.as_ref()).into_iter().flatten().map(|translation| {
                                         div()
-                                            .mt(px(2.0))
-                                            .text_sm()
+                                            .mt(px(7.0))
+                                            .text_size(px(lyric_options.secondary_size()))
+                                            .line_height(px((lyric_options.secondary_size() * 1.28).round()))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(muted)
                                             .child(translation.clone())
@@ -1075,8 +1071,8 @@ impl Render for Lyrics {
                         .track_scroll(&scroll_handle)
                         .px(px(16.0))
                         .py(px(14.0))
-                        .text_size(px(20.0))
-                        .line_height(rems(1.6))
+                        .text_size(px(text_size))
+                        .line_height(px((text_size * 1.28).round()))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(normal)
                         .child(text),

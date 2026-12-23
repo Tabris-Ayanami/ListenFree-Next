@@ -134,10 +134,6 @@ const BACKDROP_PREFETCH_DELAY: Duration = Duration::from_secs(3);
 const CLASSIC_LYRICS_FOLLOW_DURATION: Duration = Duration::from_millis(220);
 const CLASSIC_LYRICS_EMPHASIS_DURATION: Duration = Duration::from_millis(180);
 const CLASSIC_LYRICS_INTERACTION_TIMEOUT: Duration = Duration::from_secs(2);
-const CLASSIC_LYRICS_BASE_SIZE: f32 = 22.0;
-const CLASSIC_LYRICS_ACTIVE_SIZE: f32 = 28.0;
-const CLASSIC_LYRICS_BASE_LINE_HEIGHT: f32 = 1.45;
-const CLASSIC_LYRICS_ACTIVE_LINE_HEIGHT: f32 = 1.5;
 const CLASSIC_LYRICS_BASE_PAD_Y: f32 = 8.0;
 const CLASSIC_LYRICS_ACTIVE_PAD_Y: f32 = 10.0;
 
@@ -983,13 +979,11 @@ impl Render for ClassicLyricsView {
                 let text_color = lerp_color(inactive_color, active_color, emphasis);
                 let snapped = snapped_emphasis_step(emphasis);
                 let font_size = discrete_classic_lyric_font_size(
-                    CLASSIC_LYRICS_BASE_SIZE,
-                    CLASSIC_LYRICS_ACTIVE_SIZE,
+                    if playing { lyric_options.primary_inactive_size() } else { lyric_options.primary_size() },
+                    lyric_options.primary_size(),
                     emphasis,
                 );
-                let line_height = CLASSIC_LYRICS_BASE_LINE_HEIGHT
-                    + (CLASSIC_LYRICS_ACTIVE_LINE_HEIGHT - CLASSIC_LYRICS_BASE_LINE_HEIGHT)
-                        * snapped;
+                let line_height = (font_size * 1.28).round();
                 let pad_y = CLASSIC_LYRICS_BASE_PAD_Y
                     + (CLASSIC_LYRICS_ACTIVE_PAD_Y - CLASSIC_LYRICS_BASE_PAD_Y) * snapped;
                 let translation_color = lerp_color(
@@ -1015,7 +1009,7 @@ impl Render for ClassicLyricsView {
                         }
                     })
                     .text_size(px(font_size))
-                    .line_height(rems(line_height))
+                    .line_height(px(line_height))
                     .font_weight(if is_active {
                         FontWeight::BOLD
                     } else {
@@ -1047,9 +1041,9 @@ impl Render for ClassicLyricsView {
                             )
                             .children(lyric_options.secondary_lines(line.translation.as_ref(), line.romanization.as_ref()).into_iter().flatten().map(|translation| {
                                     div()
-                                        .mt(px(4.0))
-                                        .text_size(px(15.0))
-                                        .line_height(rems(1.35))
+                                        .mt(px(7.0))
+                                        .text_size(px(lyric_options.secondary_size()))
+                                        .line_height(px((lyric_options.secondary_size() * 1.28).round()))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(translation_color)
                                         .child(translation.clone())
@@ -1109,8 +1103,8 @@ impl Render for ClassicLyricsView {
                         .track_scroll(&scroll_handle)
                         .pr(px(18.0))
                         .py(px(48.0))
-                        .text_size(px(20.0))
-                        .line_height(rems(1.65))
+                        .text_size(px(cx.global::<SettingsGlobal>().model.read(cx).interface.lyric_display_options().primary_size()))
+                        .line_height(px((cx.global::<SettingsGlobal>().model.read(cx).interface.lyric_display_options().primary_size() * 1.28).round()))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(Rgba::new(1.0, 0.992, 0.992, 0.88))
                         .child(text),

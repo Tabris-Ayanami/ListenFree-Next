@@ -7,6 +7,8 @@ use super::{
     listenfree_shell_layout::{SettingsCategory, SettingsShellPalette},
     original_rows::{GROUPS, Kind, L, RowSpec},
     sources::SourceSettings,
+    debounced_save::DebouncedSave,
+    original_slider::{OriginalSlider, model::{BackgroundType, OriginalSliderKind, OriginalSliderSnapshot, OriginalSliderIntent}},
 };
 use crate::ui::{
     components::{
@@ -41,6 +43,8 @@ pub(super) struct OriginalSettings {
     source: Option<Entity<SourceSettings>>,
     manager_open: bool,
     modal_focus: FocusHandle,
+    sliders: std::collections::HashMap<OriginalSliderKind, Entity<OriginalSlider>>,
+    slider_save: DebouncedSave,
 }
 
 fn zh(s: &Settings) -> bool {
@@ -178,6 +182,8 @@ impl OriginalSettings {
                 source: None,
                 manager_open: false,
                 modal_focus,
+                sliders: Default::default(),
+                slider_save: DebouncedSave::new(),
             };
             if category == SettingsCategory::Library {
                 this.reload_count(cx);
@@ -290,6 +296,80 @@ impl OriginalSettings {
         self.manager_open = false;
         cx.notify();
     }
+    fn slider_control(
+        &mut self, kind: OriginalSliderKind, s: &Settings, p: SettingsShellPalette,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // Only the lyric backend is ready. Display the other original controls
+        // as disabled with an explicit label until GlobalBackground is ported.
+        let mut snapshot = OriginalSliderSnapshot::original_default(
+            kind, BackgroundType::AutoCover, Some(f64::from(f32::from(window.viewport_size().width))), p.is_dark,
+        );
+        snapshot.reduced_motion = s.interface.reduced_motion;
+        if kind == OriginalSliderKind::LyricTextSize {
+            snapshot.value = f64::from(s.interface.lyric_display_options().text_size_px);
+        } else {
+            snapshot.host_enabled = false;
+            snapshot.unavailable_reason = Some(L("全局背景待接入", "Global background not implemented").get(zh(s)).into());
+        }
+        let slider = self.sliders.entry(kind).or_insert_with(|| {
+            let owner = cx.entity().downgrade();
+            cx.new(|cx| {
+                let mut slider = OriginalSlider::new(snapshot.clone(), cx);
+                if kind == OriginalSliderKind::LyricTextSize {
+                    let slider_weak = cx.entity().downgrade();
+                    slider.set_on_intent(std::rc::Rc::new(move |intent, _, cx| {
+                        if matches!(intent, OriginalSliderIntent::InteractionEnded { key: "lyrics.textSize", .. }) {
+                            let _ = owner.update(cx, |this, cx| {
+                                let snapshot = this.settings.read(cx).clone();
+                                save_settings(cx, &snapshot);
+                            });
+                            return;
+                        }
+                        let OriginalSliderIntent::ValueChanged { key: "lyrics.textSize", value, .. } = intent else { return };
+                        if !value.is_finite() || !(16.0..=48.0).contains(&value) { return; }
+                        let value = value.round() as u32;
+                        let dragging = slider_weak.read_with(cx, |slider, _| slider.is_dragging()).unwrap_or(false);
+                        let applied = owner.update(cx, |this, cx| {
+                            let changed = this.settings.update(cx, |s, cx| {
+                                if s.interface.lyrics_text_size == value { return false; }
+                                s.interface.lyrics_text_size = value;
+                                cx.notify();
+                                true
+                            });
+                            if changed {
+                                if dragging { this.slider_save.schedule(&this.settings, cx); }
+                                else {
+                                    let snapshot = this.settings.read(cx).clone();
+                                    save_settings(cx, &snapshot);
+                                }
+                            }
+                        }).is_ok();
+                        if applied {
+                            // Acknowledge the actual host value synchronously, so a
+                            // second wheel event before redraw does not reuse the old value.
+                            let _ = slider_weak.update(cx, |slider, cx| {
+                                let mut snapshot = slider.snapshot().clone();
+                                snapshot.value = f64::from(value);
+                                if slider.snapshot() != &snapshot { let _ = slider.sync_snapshot(snapshot, cx); }
+                            });
+                        }
+                    }));
+                }
+                slider
+            })
+        }).clone();
+        if slider.read(cx).snapshot() != &snapshot {
+            slider.update(cx, |slider, cx| { let _ = slider.sync_snapshot(snapshot, cx); });
+        }
+        if kind == OriginalSliderKind::LyricTextSize {
+            slider.into_any_element()
+        } else {
+            div().w_full().flex().flex_col().items_end().child(slider)
+                .child(div().text_size(px(10.)).text_color(rgb(p.canvas_secondary_rgb))
+                    .child(L("待接入", "Not implemented").get(zh(s)))).into_any_element()
+        }
+    }
     fn row_control(
         &mut self,
         r: &'static RowSpec,
@@ -298,6 +378,14 @@ impl OriginalSettings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(kind) = match r.key {
+            "lyrics.textSize" => Some(OriginalSliderKind::LyricTextSize),
+            "background.autoBlurPx" => Some(OriginalSliderKind::BackgroundBlur),
+            "background.mask" => Some(OriginalSliderKind::BackgroundMask),
+            _ => None,
+        } {
+            return self.slider_control(kind, s, p, window, cx);
+        }
         let chinese = zh(s);
         let toggle_value = bool_setting(r.key, s);
         let select_value = select_value(r.key, s);
@@ -408,12 +496,7 @@ impl OriginalSettings {
         // No write-only booleans, pseudo-logins, or invented values. The
         // original control/action is explicitly unavailable, with the
         // original code-derived initial value/choices retained in source.
-        let initial = if r.key == "background.autoBlurPx" {
-            let n = (f32::from(window.viewport_size().width) * 0.03).round();
-            format!("{n:.0} px · 0–192 px")
-        } else {
-            r.initial.get(chinese).to_owned()
-        };
+        let initial = r.initial.get(chinese).to_owned();
         let mut hint = String::new();
         if !r.options.is_empty() {
             hint = r
