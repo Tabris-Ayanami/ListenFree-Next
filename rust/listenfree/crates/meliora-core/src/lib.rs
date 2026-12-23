@@ -52,6 +52,8 @@ pub mod session_io;
 #[cfg(feature = "online_sources")]
 pub mod online_sources;
 
+pub mod source_origin_policy;
+
 // Phase B3：播放线程的 [mem] 采样探针用（原在根 main.rs）。
 /// 当前进程内存，单位 MiB：`(private_committed, working_set)`。
 /// `private_committed` 是*提交电荷*（任务管理器显示的那个 / OS 实际保留的量），

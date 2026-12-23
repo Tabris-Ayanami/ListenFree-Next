@@ -6,6 +6,7 @@
 //! URL is only lexically checked here: the actual media/image client must
 //! independently pin/validate its own connection before real use.
 use super::lx_host::{HostError, Result, SourceHostTransport};
+use crate::source_origin_policy::{MAX_ORIGINS, canonical_approved_origins, checked_https};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
@@ -13,14 +14,12 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
-use url::{Host, Url};
+use url::Url;
 use zed_reqwest::{
     Client, Method,
     header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
 };
 
-const MAX_ORIGINS: usize = 32;
-const MAX_URL: usize = 8192;
 const MAX_BODY: usize = 256 * 1024;
 const MAX_REPLY: usize = 512 * 1024;
 const MAX_DNS_ANSWERS: usize = 16;
@@ -73,47 +72,6 @@ fn validate_dns_answers(answers: &[SocketAddr]) -> Result<()> {
     Ok(())
 }
 
-fn checked_https(raw: &str) -> Result<Url> {
-    if raw.is_empty()
-        || raw.len() > MAX_URL
-        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err(HostError::NetworkPolicy);
-    }
-    let u = Url::parse(raw).map_err(|_| HostError::NetworkPolicy)?;
-    if u.scheme() != "https"
-        || u.port_or_known_default() != Some(443)
-        || !matches!(u.host(), Some(Host::Domain(_)))
-        || !u.username().is_empty()
-        || u.password().is_some()
-        || u.fragment().is_some()
-    {
-        return Err(HostError::NetworkPolicy);
-    }
-    let domain = u.host_str().ok_or(HostError::NetworkPolicy)?;
-    // Reject local search suffixes, single labels, trailing dots and
-    // non-canonical/ambiguous URL hosts. IDNA is normalized by Url.
-    if !domain.contains('.')
-        || domain.ends_with('.')
-        || domain.ends_with(".local")
-        || domain.ends_with(".localhost")
-        || domain.ends_with(".internal")
-        || domain.ends_with(".home.arpa")
-        || domain.split('.').any(|label| {
-            label.is_empty()
-                || label.len() > 63
-                || label.starts_with('-')
-                || label.ends_with('-')
-                || !label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-    {
-        return Err(HostError::NetworkPolicy);
-    }
-    Ok(u)
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub struct ApprovedHttpsBroker {
     hosts: HashSet<String>,
@@ -126,18 +84,17 @@ impl ApprovedHttpsBroker {
         if approved_origins.is_empty() || approved_origins.len() > MAX_ORIGINS {
             return Err(HostError::Limit);
         }
-        let mut hosts = HashSet::new();
-        for raw in approved_origins {
-            let u = checked_https(raw)?;
-            if u.path() != "/" || u.query().is_some() {
-                return Err(HostError::NetworkPolicy);
-            }
-            hosts.insert(u.host_str().ok_or(HostError::NetworkPolicy)?.to_owned());
-        }
+        let origins =
+            canonical_approved_origins(approved_origins).ok_or(HostError::NetworkPolicy)?;
+        let hosts = origins
+            .iter()
+            .map(|raw| checked_https(raw).and_then(|u| u.host_str().map(str::to_owned)))
+            .collect::<Option<HashSet<_>>>()
+            .ok_or(HostError::NetworkPolicy)?;
         Ok(Self { hosts })
     }
     fn url(&self, raw: &str) -> Result<Url> {
-        let u = checked_https(raw)?;
+        let u = checked_https(raw).ok_or(HostError::NetworkPolicy)?;
         if !self
             .hosts
             .contains(u.host_str().ok_or(HostError::NetworkPolicy)?)

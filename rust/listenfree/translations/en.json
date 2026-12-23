@@ -576,5 +576,14 @@
   "LF_ARTIST_SECTION_TRACK_COUNT": {
     "one": "{{count}} track",
     "other": "{{count}} tracks"
-  }
+  },
+  "LF_SOURCE_CONFIRM_GRANT": "Save permission (inactive)",
+  "LF_SOURCE_GRANT_CONFIRM_HELP": "Confirm these exact origins for this script SHA-256. Saving permission does not enable execution.",
+  "LF_SOURCE_GRANT_ERROR": "Could not save or revoke permission. Enter exact HTTPS origins separated by spaces; no paths, wildcards, credentials or nonstandard ports.",
+  "LF_SOURCE_GRANT_HELP": "Enter exact HTTPS origins separated by spaces. Imported scripts cannot choose their own permissions.",
+  "LF_SOURCE_GRANT_INVALID": "Permission data is invalid and cannot be used. Revoke it before entering new origins.",
+  "LF_SOURCE_GRANT_SAVED": "Allowed origins saved. Script remains inactive.",
+  "LF_SOURCE_REVIEW_GRANT": "Review origins",
+  "LF_SOURCE_REVOKE_GRANT": "Revoke permission",
+  "LF_SOURCE_SET_GRANT": "Set allowed origins"
 }
