@@ -167,7 +167,7 @@ impl SettingsCategory {
     pub(crate) fn is_unavailable(self) -> bool {
         matches!(
             self,
-            Self::Downloads | Self::Accounts | Self::Shortcuts | Self::Backup
+            Self::Downloads | Self::Accounts | Self::Backup
         )
     }
 
@@ -180,7 +180,7 @@ impl SettingsCategory {
     /// Equalizer MUST remain `false` so leaving it drops `EqualizerView` and
     /// decrements `spectrum_viewers` (stopping the FFT tap immediately).
     pub(crate) fn cacheable(self) -> bool {
-        !matches!(self, Self::Equalizer) && !self.is_unavailable()
+        !matches!(self, Self::Equalizer | Self::Shortcuts) && !self.is_unavailable()
     }
 
     /// Stable identifier used in logs and `[frame] section=` attribution.
@@ -1074,7 +1074,6 @@ mod tests {
         for cat in [
             SettingsCategory::Downloads,
             SettingsCategory::Accounts,
-            SettingsCategory::Shortcuts,
             SettingsCategory::Backup,
         ] {
             assert!(cat.is_unavailable());
@@ -1082,6 +1081,8 @@ mod tests {
             assert!(!cat.fills_height());
         }
 
+        assert!(!SettingsCategory::Shortcuts.is_unavailable());
+        assert!(!SettingsCategory::Shortcuts.cacheable());
         for cat in SettingsCategory::visible_categories(true) {
             let idx = cat.frame_index();
             assert_eq!(SettingsCategory::from_frame_index(idx), Some(*cat));

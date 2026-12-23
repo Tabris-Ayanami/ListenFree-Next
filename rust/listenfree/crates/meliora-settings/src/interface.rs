@@ -72,6 +72,14 @@ pub struct InterfaceSettings {
     pub lyrics_word_timing: bool,
     #[serde(default = "default_enabled")]
     pub lyrics_karaoke: bool,
+    #[serde(default = "default_enabled")]
+    pub application_shortcuts_enabled: bool,
+    #[serde(default = "default_application_shortcuts")]
+    pub application_shortcuts: [String; 5],
+    #[serde(default)]
+    pub global_shortcuts_enabled: bool,
+    #[serde(default = "default_global_shortcuts")]
+    pub global_shortcuts: [String; 5],
     #[serde(default = "default_remember_scroll_position")]
     pub remember_scroll_position: bool,
     #[serde(default)]
@@ -95,6 +103,14 @@ pub struct InterfaceSettings {
 }
 
 fn default_enabled() -> bool { true }
+
+pub fn default_global_shortcuts() -> [String; 5] {
+    ["Ctrl+Alt+F5", "Ctrl+Alt+Left", "Ctrl+Alt+Right", "Ctrl+Alt+Up", "Ctrl+Alt+Down"].map(str::to_owned)
+}
+
+pub fn default_application_shortcuts() -> [String; 5] {
+    ["Ctrl+F5", "Ctrl+Left", "Ctrl+Right", "F1", "Esc"].map(str::to_owned)
+}
 
 fn default_remember_scroll_position() -> bool {
     true
@@ -155,6 +171,10 @@ impl Default for InterfaceSettings {
             lyrics_romanization_first: false,
             lyrics_word_timing: true,
             lyrics_karaoke: true,
+            application_shortcuts_enabled: true,
+            application_shortcuts: default_application_shortcuts(),
+            global_shortcuts_enabled: false,
+            global_shortcuts: default_global_shortcuts(),
             remember_scroll_position: true,
             always_show_scrollbars: false,
             slim_scrollbars: true,

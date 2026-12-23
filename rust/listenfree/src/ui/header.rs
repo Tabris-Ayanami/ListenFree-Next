@@ -670,6 +670,7 @@ impl Render for ScanStatus {
 
 fn search_bar_sized(cx: &App, width: f32, show_shortcut_hint: bool) -> impl IntoElement {
     let theme = cx.global::<Theme>();
+    let hint=show_shortcut_hint.then(||super::settings::shortcut_host::search_hint(cx)).flatten();
 
     div()
         .id("search-bar")
@@ -719,7 +720,7 @@ fn search_bar_sized(cx: &App, width: f32, show_shortcut_hint: bool) -> impl Into
                         .child(tr!("SEARCH_PLACEHOLDER", "Search songs, artists or lyrics")),
                 ),
         )
-        .when(show_shortcut_hint, |this| {
+        .when_some(hint, |this,hint| {
             this.child(
                 div()
                     .flex_shrink_0()
@@ -733,7 +734,7 @@ fn search_bar_sized(cx: &App, width: f32, show_shortcut_hint: bool) -> impl Into
                     .text_color(theme.text_secondary)
                     .text_size(px(10.0))
                     .font_weight(FontWeight::MEDIUM)
-                    .child("Ctrl+F"),
+                    .child(hint),
             )
         })
 }

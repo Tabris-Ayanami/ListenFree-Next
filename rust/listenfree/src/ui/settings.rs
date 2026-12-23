@@ -14,6 +14,8 @@ mod original_rows;
 mod original_settings;
 mod playback;
 mod source_review;
+pub(crate) mod shortcut_capture;
+pub(crate) mod shortcut_host;
 mod sources;
 mod stats;
 
@@ -64,6 +66,21 @@ fn find_settings_window(cx: &App) -> Option<WindowHandle<SettingsWindow>> {
     cx.windows()
         .into_iter()
         .find_map(|window| window.downcast::<SettingsWindow>())
+}
+
+#[cfg(windows)]
+pub(crate) fn is_settings_window(handle: gpui::AnyWindowHandle) -> bool {
+    handle.downcast::<SettingsWindow>().is_some()
+}
+#[cfg(windows)]
+pub(crate) fn capture_registered_hotkey(key: shortcut_capture::CanonicalShortcut,cx:&mut App)->bool{
+    let Some(handle)=find_settings_window(cx) else{return false};
+    handle.update(cx,|this,window,cx|{
+        if !window.is_window_active(){return false}
+        if let Some(SettingsSection::Shortcuts(view))=&this.active {
+            view.update(cx,|view,cx|view.handle_registered_key(key,window,cx))
+        }else{false}
+    }).unwrap_or(false)
 }
 
 pub fn open_settings_window_with_section(cx: &mut App, section: SettingsSectionKind) {
@@ -177,6 +194,7 @@ impl From<SettingsSectionKind> for SettingsCategory {
 
 #[derive(Clone, PartialEq)]
 enum SettingsSection {
+    Shortcuts(Entity<shortcut_capture::ShortcutSettingsSection>),
     Original(Entity<original_settings::OriginalSettings>),
     Interface(Entity<InterfaceSettings>),
     Library(Entity<LibrarySettings>),
@@ -211,6 +229,9 @@ pub(crate) fn settings_active_section_label() -> &'static str {
 
 impl SettingsSection {
     fn new(category: SettingsCategory, cx: &mut App) -> Self {
+        if category == SettingsCategory::Shortcuts {
+            return Self::Shortcuts(shortcut_host::new_section(cx));
+        }
         if category.is_qml_primary() {
             return Self::Original(original_settings::OriginalSettings::new(category, cx));
         }
@@ -244,6 +265,9 @@ impl SettingsSection {
     }
 
     fn set_original_filter(&self, filter: String, cx: &mut App) {
+        if let Self::Shortcuts(view) = self {
+            view.update(cx, |view,cx| view.set_filter_text(filter.clone(), cx));
+        }
         if let Self::Original(view) = self {
             view.update(cx, |view, cx| view.set_filter(filter, cx));
         }
@@ -251,6 +275,7 @@ impl SettingsSection {
     fn element(&self, palette: SettingsShellPalette) -> gpui::AnyElement {
         match self {
             Self::Original(view) => view.clone().into_any_element(),
+            Self::Shortcuts(view) => view.clone().into_any_element(),
             Self::Interface(interface) => {
                 shell::render_group_card(palette, interface.clone().into_any_element())
             }
@@ -337,7 +362,11 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> SettingsSection {
         if !category.cacheable() {
-            return SettingsSection::new(category, cx);
+            let section=SettingsSection::new(category,cx);
+            if let SettingsSection::Shortcuts(view)=&section {
+                view.update(cx,|view,_|view.set_scroll_handle(self.scroll_handle.clone()));
+            }
+            return section;
         }
         self.cache
             .entry(category)
@@ -426,6 +455,12 @@ impl Render for SettingsWindow {
         if self.first_render {
             self.first_render = false;
             self.focus_handle.focus(window, cx);
+            cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() { shortcut_host::clear_pressed(cx); }
+                if !window.is_window_active() && let Some(SettingsSection::Shortcuts(view)) = &this.active {
+                    view.update(cx, |view,cx| view.on_window_deactivated(window,cx));
+                }
+            }).detach();
         }
 
         if self.redraw {
@@ -631,6 +666,7 @@ impl Render for SettingsWindow {
                 .track_focus(&self.focus_handle)
                 .role(gpui::Role::Region)
                 .key_context("SettingsWindow")
+                .capture_key_up(shortcut_host::release)
                 .size_full()
                 .flex()
                 .flex_col()

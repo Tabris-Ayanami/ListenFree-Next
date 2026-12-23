@@ -33,6 +33,8 @@ use std::{
 mod macos;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::{global_hotkeys_available, global_hotkeys_enabled, replace_global_hotkeys, global_hotkey_event_current, global_hotkey_error, global_hotkeys_bindings};
 
 use cntp_i18n::tr;
 use gpui::{AnyWindowHandle, App, Entity, Window};
@@ -55,6 +57,8 @@ pub enum TrayCommand {
     PlayPause,
     Next,
     Previous,
+    #[cfg(windows)]
+    GlobalHotkey { slot: usize, generation: u64 },
 }
 
 /// 两平台共用的菜单标签。集中在此保证 i18n 生成器的"单一定义点"约束
@@ -154,6 +158,8 @@ pub fn init(cx: &mut App) {
         return;
     }
     TRAY_AVAILABLE.store(true, Ordering::Relaxed);
+    #[cfg(windows)]
+    crate::ui::settings::shortcut_host::register_saved_global(cx);
 
     // 登记主窗口句柄（Windows 菜单标签的显隐判断用）。
     if let Some(handle) = crate::ui::app::find_main_window(cx) {
@@ -300,6 +306,8 @@ fn handle_command(command: TrayCommand, cx: &mut App) {
         }
         TrayCommand::Next => cx.global::<PlaybackInterface>().next(),
         TrayCommand::Previous => cx.global::<PlaybackInterface>().previous(),
+        #[cfg(windows)]
+        TrayCommand::GlobalHotkey { slot, generation } => crate::ui::settings::shortcut_host::dispatch_global(slot, generation, cx),
     }
 }
 
