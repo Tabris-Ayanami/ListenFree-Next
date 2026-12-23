@@ -475,6 +475,8 @@ impl PlaybackThread {
                 PlaybackCommand::Previous => self.previous(),
                 PlaybackCommand::ClearQueue => self.clear_queue(),
                 PlaybackCommand::Jump(v) => self.jump(v),
+                PlaybackCommand::RestoreSession { index, offset, autoplay } =>
+                    self.restore_session(index, offset, autoplay),
                 PlaybackCommand::Seek(v) => self.seek(v),
                 PlaybackCommand::SetVolume(v) => self.set_volume(v),
                 PlaybackCommand::ReplaceQueue(v) => self.replace_queue(v),
@@ -1412,6 +1414,27 @@ impl PlaybackThread {
         }
     }
 
+    /// Session restore is one command, not Jump/Seek/Pause raced against
+    /// audio production. Never seek an unsuccessfully opened media stream.
+    fn restore_session(&mut self, index: usize, offset: Option<(u64, u64)>, autoplay: bool) {
+        let JumpResult::Jumped { path } = self.queue.jump(index) else { return };
+        self.set_stop_after_current(false);
+        self.drop_stale_prepared_after_navigation();
+        if let Err(error) = self.open(&path) {
+            warn!(?error, "Unable to restore saved queue entry");
+            if !autoplay { self.stop(); }
+            self.send_event(PlaybackEvent::QueuePositionChanged(index));
+            return;
+        }
+        if !autoplay { self.pause(); }
+        if let (Some((position_ms, saved_duration)), Some(duration)) = (offset, self.duration_ms) {
+            if position_ms > 0 && position_ms < duration && duration.abs_diff(saved_duration) <= 1000 {
+                self.seek(position_ms as f64 / 1000.0);
+            }
+        }
+        self.send_event(PlaybackEvent::QueuePositionChanged(index));
+    }
+
     /// 跳转到队列中的指定下标。
     fn jump(&mut self, index: usize) {
         match self.queue.jump(index) {
@@ -1876,6 +1899,26 @@ mod tests {
             order += 1;
         }
         (song, position, position_value)
+    }
+
+    #[test]
+    fn restore_session_seeks_before_playback_and_preserves_pause() {
+        register_test_media_providers();
+        let dir = TestDir::new("lf-resume-position");
+        let path = dir.join("t.wav");
+        write_wav_i16(&path, 44_100, 2, &vec![100_i16; 44_100 * 2 * 4]);
+        for (autoplay, offset, expected_ms) in [
+            (false, Some((1500, 4000)), 1500),
+            (true, Some((1500, 4000)), 1500),
+            (false, None, 0),
+            (false, Some((1500, 9000)), 0),
+        ] {
+            let (mut thread, _) = thread_with_queue(vec![QueueItemData::new(path.clone(), None, None)]);
+            thread.restore_session(0, offset, autoplay);
+            assert_eq!(thread.queue.current_position(), Some(0));
+            assert_eq!(thread.state(), if autoplay { PlaybackState::Playing } else { PlaybackState::Paused });
+            assert!(thread.engine.position_ms().unwrap().abs_diff(expected_ms) <= 30);
+        }
     }
 
     /// 停止态 play 先把光标归位再 open（F2）：open 期间的流刷新钩子按

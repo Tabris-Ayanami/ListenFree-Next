@@ -934,6 +934,12 @@ pub fn run() -> anyhow::Result<()> {
             playback_settings.auto_play_on_launch
         };
 
+        let restore_offset = if playback_settings.restore_position {
+            initial_position.and_then(|index| {
+                let item = playback_session.queue.get(index)?;
+                storage_data.playback_resume.as_ref()?.validated_offset(index, item.get_path())
+            })
+        } else { None };
         let mut playback_interface: PlaybackInterface = PlaybackThread::start(
             queue.clone(),
             playback_settings,
@@ -951,10 +957,7 @@ pub fn run() -> anyhow::Result<()> {
         let cli_queued = std::env::var_os(crate::RESTART_HANDOFF_ENV).is_none()
             && parse_args_and_prepare(&playback_interface);
         if !cli_queued && let Some(pos) = initial_position {
-            playback_interface.jump(pos);
-            if !resume_playback {
-                playback_interface.pause();
-            }
+            playback_interface.restore_session(pos, restore_offset, resume_playback);
         }
         cx.set_global(playback_interface);
         startup_step!("playback started");

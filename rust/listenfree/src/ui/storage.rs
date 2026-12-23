@@ -30,8 +30,26 @@ pub fn capture_storage_data(cx: &App) -> StorageData {
         .copied()
         .unwrap_or(f32::from(DEFAULT_SPLIT_FRACTION));
 
+    let current_track = playback.current_track.read(cx).clone();
+    let playback_resume = current_track.as_ref().and_then(|current| {
+        use meliora_core::sync::RecoveredRwLock;
+        use meliora_playback::thread::PlaybackState;
+        if *playback.playback_state.read(cx) == PlaybackState::Stopped { return None; }
+        let position_ms = *playback.position.read(cx);
+        let duration_ms = *playback.duration.read(cx);
+        let queue = models.queue.read(cx);
+        let data = queue.data.read_recovered();
+        let path = current.get_path();
+        // Never persist private signed online URLs as an extra checkpoint.
+        if meliora_core::media::is_http_path(path) || position_ms >= duration_ms ||
+            data.get(queue.position).is_none_or(|item| item.get_path() != path) {
+            return None;
+        }
+        Some(PlaybackResumePoint { path: path.clone(), queue_position: queue.position, position_ms, duration_ms })
+    });
     StorageData {
-        current_track: playback.current_track.read(cx).clone(),
+        current_track,
+        playback_resume,
         volume: *playback.volume.read(cx),
         sidebar_width: (*models.sidebar_width.read(cx)).into(),
         queue_width: (*models.queue_width.read(cx)).into(),
@@ -103,6 +121,7 @@ impl Storage {
                             Some(current_track) if !current_track.get_path().exists() => {
                                 StorageData {
                                     current_track: None,
+                                    playback_resume: None,
                                     // 使 current_track 失效时保留其他设置
                                     ..data
                                 }
@@ -126,7 +145,7 @@ impl Storage {
 mod tests {
     use gpui::{Size, px};
 
-    use super::{Storage, StorageData, TableSettings, TableSortSetting, TableViewModeSetting};
+    use super::{PlaybackResumePoint, Storage, StorageData, TableSettings, TableSortSetting, TableViewModeSetting};
     use crate::ui::models::{CurrentTrack, WindowInformation};
     use meliora_library::db::{LikedTrackSortMethod, PlaylistTrackSortMethod};
     use meliora_test_support::TestDir;
@@ -199,6 +218,7 @@ mod tests {
 
         let expected = StorageData {
             current_track: Some(CurrentTrack::new(track_path.clone())),
+            playback_resume: Some(PlaybackResumePoint { path: track_path.clone(), queue_position: 0, position_ms: 5000, duration_ms: 20000 }),
             volume: 0.42,
             sidebar_width: 300.0,
             queue_width: 410.0,
@@ -234,6 +254,7 @@ mod tests {
             loaded.current_track.as_ref().map(CurrentTrack::get_path),
             Some(&track_path)
         );
+        assert_eq!(loaded.playback_resume, expected.playback_resume);
         assert_eq!(loaded.volume, expected.volume);
         assert_eq!(loaded.sidebar_width, expected.sidebar_width);
         assert_eq!(loaded.queue_width, expected.queue_width);
@@ -284,6 +305,7 @@ mod tests {
 
         let stored = StorageData {
             current_track: Some(CurrentTrack::new(missing_track)),
+            playback_resume: None,
             volume: 0.33,
             sidebar_width: 280.0,
             queue_width: 350.0,

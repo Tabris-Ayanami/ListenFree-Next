@@ -116,6 +116,10 @@ impl PlaybackInterface {
         self.send(PlaybackCommand::Jump(index));
     }
 
+    pub fn restore_session(&self, index: usize, offset: Option<(u64, u64)>, autoplay: bool) {
+        self.send(PlaybackCommand::RestoreSession { index, offset, autoplay });
+    }
+
     pub fn seek(&self, position: f64) {
         self.send(PlaybackCommand::Seek(position));
     }

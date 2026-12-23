@@ -52,6 +52,9 @@ pub enum PlaybackCommand {
     ClearQueue,
     /// 跳到队列中的指定位置。
     Jump(usize),
+    /// Open a saved queue slot and restore its validated local offset before
+    /// the playback loop is permitted to produce any samples.
+    RestoreSession { index: usize, offset: Option<(u64, u64)>, autoplay: bool },
     /// 请求播放线程在当前文件中跳转定位到指定位置。
     Seek(f64),
     /// 请求播放线程把音量设为指定值。

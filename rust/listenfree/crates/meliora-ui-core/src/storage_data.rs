@@ -140,10 +140,29 @@ fn default_split_fractions() -> HashMap<String, f32> {
 /// 拥有各自独立分隔比例的五个视图键。
 pub const SPLIT_FRACTION_KEYS: [&str; 5] = ["albums", "tracks", "artists", "playlist", "files"];
 
+/// Local track resume checkpoint. Tied to both slot and path; a separately
+/// persisted queue that has moved/replaced its current item cannot reuse it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlaybackResumePoint {
+    pub path: PathBuf,
+    pub queue_position: usize,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+}
+
+impl PlaybackResumePoint {
+    pub fn validated_offset(&self, index: usize, path: &std::path::Path) -> Option<(u64, u64)> {
+        (self.queue_position == index && self.path == path && self.position_ms < self.duration_ms)
+            .then_some((self.position_ms, self.duration_ms))
+    }
+}
+
 /// 退出应用时要存储的数据
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageData {
     pub current_track: Option<CurrentTrack>,
+    #[serde(default)]
+    pub playback_resume: Option<PlaybackResumePoint>,
     #[serde(default = "default_volume")]
     pub volume: f64,
     /// 音乐库侧栏宽度，单位像素
@@ -228,6 +247,7 @@ impl Default for StorageData {
     fn default() -> Self {
         Self {
             current_track: None,
+            playback_resume: None,
             volume: default_volume(),
             sidebar_width: default_sidebar_width(),
             queue_width: default_queue_width(),
@@ -245,5 +265,18 @@ impl Default for StorageData {
             controls_right_width: default_controls_right_width(),
             window_information: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod playback_resume_tests {
+    use super::*;
+    #[test]
+    fn resume_requires_slot_path_and_duration() {
+        let mark = PlaybackResumePoint { path: "a.flac".into(), queue_position: 3, position_ms: 12345, duration_ms: 50000 };
+        assert_eq!(mark.validated_offset(3, std::path::Path::new("a.flac")), Some((12345, 50000)));
+        assert_eq!(mark.validated_offset(4, std::path::Path::new("a.flac")), None);
+        assert_eq!(mark.validated_offset(3, std::path::Path::new("b.flac")), None);
+        assert_eq!(PlaybackResumePoint { position_ms: 50000, ..mark }.validated_offset(3, std::path::Path::new("a.flac")), None);
     }
 }

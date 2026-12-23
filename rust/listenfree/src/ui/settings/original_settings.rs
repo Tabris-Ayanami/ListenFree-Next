@@ -77,6 +77,7 @@ fn bool_setting(key: &str, s: &Settings) -> Option<bool> {
         "playback.preventSystemSleep" => Some(s.playback.prevent_idle),
         "list.rememberScrollPosition" => Some(s.interface.remember_scroll_position),
         "playback.autoPlayOnLaunch" => Some(s.playback.auto_play_on_launch),
+        "playback.restorePosition" => Some(s.playback.restore_position),
         "window.startInFullScreen" => Some(s.interface.start_in_full_screen),
         _ => None,
     }
@@ -96,6 +97,7 @@ fn toggle(key: &str, cx: &mut App) {
         "playback.preventSystemSleep" => s.playback.prevent_idle = !old,
         "list.rememberScrollPosition" => s.interface.remember_scroll_position = !old,
         "playback.autoPlayOnLaunch" => s.playback.auto_play_on_launch = !old,
+        "playback.restorePosition" => s.playback.restore_position = !old,
         "window.startInFullScreen" => s.interface.start_in_full_screen = !old,
         _ => {}
     });
