@@ -35,3 +35,11 @@ cargo test --locked --offline -p meliora-core --features online_sources --target
 - 实跑 `scripts/smoke-lx-source-queue-linux.sh DEV_SOURCE_SMOKE_APP PINNED_SOURCEHOST SYNTHETIC_FIXTURE_LIBRARY NEW_RESULTS_DIR`，Xvfb/llvmpipe、合成 FLAC、paced ALSA file/null FIFO（虚拟端点）：resolver expired -> HTTP 403 -> resolver fresh -> 真实 Range / FLAC 解码 -> 48k stereo float32 PCM -> 下一首预打开本地合成 FLAC，实际推进队列 index 1。重复捕获 5,132,288 字节，1,222,095 非零 float32 样本，SHA-256 0673583071df2cfee0bc21249be29f30a658f40ab7e0ffe8b930ed8b6cc00356；队列稳定 identity 与来源 title 持久化，截图验证弹岛与队列 title 一致，真实 PCM 流而非音频模拟器。上游刷新后的 path 仍可能未写入 session（保存的是旧候选 URL，live 路径已更新）；尚不宣称完整重启恢复。此测试非实际声卡、无 Windows 运行、无 GPU/power/165Hz 数据，也非真实网易云/B站/洛雪音源。
 - 修订脚本 blob 160b9b512e9b027446907c2884d81b7d2d4e3fb3：等待图形表初始化及音频提交、拒绝空截图、捕获子进程完整退出；上述重复实测与该脚本一致。GPUI 固定浅 fetch 缓存种子脚本实际新缓存、重复跳过及 offline cargo metadata 通过，后续云冷启动时可复用。
 - 同一 38 路径精确候选源 Windows GNU x64 dev / source-smoke 完整交叉链接（非 cargo check）成功，PE32+ AMD64，251,166,751 bytes，SHA-256 4825a9e67154ca6acdf1e1e32e0edc1ad0a4b5e32c49cdb802d5d6920bb023d2；FDK AAC 临时兼容头恢复原 SHA-256 e75f74edd8f03aee2a35986faa8c4ad7c0f18ac667559632c452a8586b3be8e6，不禁用 AAC。Windows 仅开发链接证据，未启动、未实际 WASAPI、未验证 MSVC 或分发权，不发布。
+
+## 正式 Rust 源码：实际媒体授权路径（#16）
+
+源代码已迁入 `rust/listenfree`，不再重放新补丁。LX 队列身份在播放线程转换成显式媒体授权，初次打开、下一首后台预打开、失败取新链及流中 Range 重连携带同一份授权；预打开快路径必须同时匹配路径与授权。真实第三方脚本尚无用户授权和 OS 隔离入口，因此此类身份默认拒绝，不能回退到普通 URL 或本地文件。开发专用受信合成脚本只允许已安装的环回 origin 的两条固定媒体路径。
+
+为将来通过授权界面批准的 HTTPS 媒体 origin，使用 `ApprovedHttpsBroker` 的实际连接策略：严格主机白名单与 443 端口，完整 DNS 答案均须公开单播，固定该次解析结果，无系统代理、无重定向，TLS 证书验证不降级；每次 GET/Range 都重新校验。仅解析、连接、响应头和单次块读取有期限，不以 JS JSON 请求的 4 秒总期限截断整首音频。刷新结果在更新队列路径前也验证，日志不打印完整签名 URL。受限媒体不读取、不布防 legacy 公用整曲缓存（包括预打开挂载后），不允许进入普通本地文件读取器。
+
+此阶段只建立实际音频流安全入口和可测试的固定 fixture，不等于第三方音源可启用。正式源配置必须绑定脚本摘要、用户明确 origin 授权及撤销机制；Windows 受限进程隔离、独立图片/歌词/下载安全入口、真实在线搜索和平台协议仍待完成。未完成前不向这些无授权路径传入第三方源数据，也不降级至全局 HTTP client。既有明确 legacy provider（以及先前的 provider-free 合成测试）路径行为保留。

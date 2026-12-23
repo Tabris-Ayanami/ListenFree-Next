@@ -658,6 +658,7 @@ impl PlaybackThread {
         // `as_str` 返回 `&'static str`，因此音质快照能直接随闭包带走，不必借用 `self`。
         #[cfg(feature = "kugou")]
         let kugou_quality = self.playback_settings.online_quality.as_str();
+        let access = meliora_core::online_sources::media_access(&identity);
         Arc::new(move || {
             let ctx = meliora_core::online_sources::RefreshContext {
                 #[cfg(not(feature = "kugou"))]
@@ -678,7 +679,13 @@ impl PlaybackThread {
             // E0382，kugou 面自该提交起编译不过（R24 测试轮与 exe 都落在它之前
             // 的内容上，故未暴露；R25 中间 check 抓获）。
             let refreshed_timed_out = refreshed.is_err();
-            let fresh = refreshed.ok().flatten().map(PathBuf::from);
+            // Validate before persisting a replacement path or passing it
+            // to another open. The stream independently checks each GET/DNS.
+            let fresh = refreshed
+                .ok()
+                .flatten()
+                .map(PathBuf::from)
+                .filter(|path| access.validate_path(path));
             if fresh.is_none() {
                 // 两种 None 归因不同：Err(_) = 刷新调用在 STREAM_REFRESH_TIMEOUT 内
                 // 超时；Ok(None) = 无 provider 认领 identity 或 provider 产不出
