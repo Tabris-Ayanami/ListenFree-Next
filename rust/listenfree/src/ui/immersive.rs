@@ -494,6 +494,19 @@ impl ClassicLyricsView {
     fn new(cx: &mut App, visible: Entity<bool>, lyrics: Entity<Lyrics>) -> Entity<Self> {
         let info = cx.global::<PlaybackInfo>().clone();
         cx.new(|cx| {
+            let settings = cx.global::<SettingsGlobal>().model.clone();
+            let mut shown_options = settings.read(cx).interface.lyric_display_options();
+            cx.observe(&settings, move |this: &mut Self, model, cx| {
+                let next = model.read(cx).interface.lyric_display_options();
+                if next != shown_options {
+                    shown_options = next;
+                    if let Some(lines) = &this.parsed {
+                        this.list_state.remeasure_items(0..lines.len());
+                    }
+                    this.follow_pending = this.current_line.is_some();
+                    if *this.visible.read(cx) { cx.notify(); }
+                }
+            }).detach();
             let initial_visible = *visible.read(cx);
             let initial_pos = *info.position.read(cx);
             let initial_playing = *info.playback_state.read(cx) == PlaybackState::Playing;
@@ -586,7 +599,7 @@ impl ClassicLyricsView {
                     .current_line
                     .and_then(|idx| this.parsed.as_ref()?.get(idx))
                     .map_or((false, false), |line| {
-                        if line.words.is_empty() {
+                        if line.words.is_empty() || !cx.global::<SettingsGlobal>().model.read(cx).interface.lyric_fill_enabled() {
                             (false, false)
                         } else {
                             let changed = any_word_progress_changed_by(
@@ -943,6 +956,7 @@ impl Render for ClassicLyricsView {
                 let Some(line) = this.parsed.as_ref().and_then(|parsed| parsed.get(idx)) else {
                     return div().into_any_element();
                 };
+                let lyric_options = cx.global::<SettingsGlobal>().model.read(cx).interface.lyric_display_options();
                 let time_ms = line.time_ms;
                 if line.text.is_empty() {
                     return div()
@@ -1013,7 +1027,7 @@ impl Render for ClassicLyricsView {
                             .flex()
                             .flex_col()
                             .child(
-                                if Some(idx) == this.current_line && !line.words.is_empty() {
+                                if Some(idx) == this.current_line && lyric_options.word_timing && lyric_options.karaoke && !line.words.is_empty() {
                                     // 仅当当前活动行自身携带真实逐字时间戳（如 KRC）时逐字扫色。
                                     div()
                                         .flex()
@@ -1031,17 +1045,15 @@ impl Render for ClassicLyricsView {
                                     line.text.clone().into_any_element()
                                 },
                             )
-                            .when_some(line.translation.as_ref(), |d, translation| {
-                                d.child(
+                            .children(lyric_options.secondary_lines(line.translation.as_ref(), line.romanization.as_ref()).into_iter().flatten().map(|translation| {
                                     div()
                                         .mt(px(4.0))
                                         .text_size(px(15.0))
                                         .line_height(rems(1.35))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(translation_color)
-                                        .child(translation.clone()),
-                                )
-                            }),
+                                        .child(translation.clone())
+                            })),
                     )
                     .into_any_element()
             });
@@ -1161,6 +1173,7 @@ pub struct ImmersiveView {
     repeating: Entity<RepeatState>,
     stop_after_current: Entity<bool>,
     always_repeat_cached: bool,
+    lyrics_stage_options: meliora_settings::interface::LyricDisplayOptions,
     prev_volume: Entity<f64>,
     spectrum_data: Option<Entity<SpectrumData>>,
     spectrum_viewers: Option<Arc<std::sync::atomic::AtomicUsize>>,
@@ -1284,6 +1297,7 @@ impl ImmersiveView {
             let metadata_model = cx.global::<Models>().metadata.clone();
             let settings_model = cx.global::<SettingsGlobal>().model.clone();
             let always_repeat_cached = settings_model.read(cx).playback.always_repeat;
+            let lyrics_stage_options = settings_model.read(cx).interface.lyric_display_options();
             let initial_playing = *info.playback_state.read(cx) == PlaybackState::Playing;
             let initial_position_ms = *info.position.read(cx);
 
@@ -1375,6 +1389,11 @@ impl ImmersiveView {
 
             cx.observe(&settings_model, |this: &mut ImmersiveView, model, cx| {
                 let next = model.read(cx).playback.always_repeat;
+                let next_lyrics = model.read(cx).interface.lyric_display_options();
+                if next_lyrics != this.lyrics_stage_options {
+                    this.lyrics_stage_options = next_lyrics;
+                    if this.active && this.stage_mode == ImmersiveStageMode::KineticLyrics { cx.notify(); }
+                }
                 if next != this.always_repeat_cached {
                     this.always_repeat_cached = next;
                     if this.active && this.stage_mode == ImmersiveStageMode::Classic {
@@ -1470,6 +1489,7 @@ impl ImmersiveView {
                 repeating: info.repeating.clone(),
                 stop_after_current: info.stop_after_current.clone(),
                 always_repeat_cached,
+                lyrics_stage_options,
                 prev_volume: info.prev_volume.clone(),
                 spectrum_data,
                 spectrum_viewers,
@@ -2226,7 +2246,7 @@ impl ImmersiveView {
     /// 变色与弹跳的字时才为 true。
     /// 纯文本行、无歌词、词前等待、字间呼吸停顿与段落间奏期均返回 false，彻底阻断全屏空转重绘。
     fn has_active_lyric_animation(&self) -> bool {
-        if !self.active || !self.playing || self.stage_mode != ImmersiveStageMode::KineticLyrics {
+        if !self.active || !self.playing || !self.lyrics_stage_options.word_timing || self.stage_mode != ImmersiveStageMode::KineticLyrics {
             return false;
         }
         let Some(parsed) = &self.parsed else {
@@ -3602,7 +3622,7 @@ impl Render for ImmersiveView {
                 if let Some(line) = parsed.get(active_idx) {
                     let line_time_ms = line.time_ms;
                     let words_elements: smallvec::SmallVec<[AnyElement; 16]> =
-                        if !line.words.is_empty() {
+                        if self.lyrics_stage_options.word_timing && !line.words.is_empty() {
                             line.words
                                 .iter()
                                 .map(|word| {
@@ -3723,7 +3743,7 @@ impl Render for ImmersiveView {
                     );
 
                     // 伴随优雅译文
-                    if let Some(trans) = &line.translation {
+                    for trans in self.lyrics_stage_options.secondary_lines(line.translation.as_ref(), line.romanization.as_ref()).into_iter().flatten() {
                         elements.push(
                             div()
                                 .mt(px(14.0))
@@ -4894,12 +4914,14 @@ mod tests {
                 time_ms: 1000,
                 text: "纯文本行".into(),
                 translation: None,
+                romanization: None,
                 words: Vec::new(),
             },
             LrcLine {
                 time_ms: 2000,
                 text: "动感 歌词".into(),
                 translation: None,
+                romanization: None,
                 words: vec![
                     LrcWord {
                         time_ms: 2000,

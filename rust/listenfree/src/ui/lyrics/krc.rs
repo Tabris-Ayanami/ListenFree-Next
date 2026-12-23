@@ -103,7 +103,7 @@ pub fn parse_krc(content: &str) -> Option<Vec<LrcLine>> {
         }
     }
 
-    // 第二遍：解析歌词行；翻译按行索引对齐，音译拼到正文后面。
+    // 第二遍：解析歌词行，翻译和音译独立按行索引对齐，显示取决于原版设置。
     let mut lines: Vec<LrcLine> = Vec::new();
     let mut line_index = 0usize;
     for line in content.lines() {
@@ -115,7 +115,7 @@ pub fn parse_krc(content: &str) -> Option<Vec<LrcLine>> {
             continue; // 元数据 / [language:] 行
         };
 
-        let (mut text, words) = parse_words(raw, start_ms);
+        let (text, words) = parse_words(raw, start_ms);
         let translation = translations.as_ref().and_then(|list| {
             list.get(line_index)
                 .and_then(|entry| entry.first())
@@ -125,18 +125,11 @@ pub fn parse_krc(content: &str) -> Option<Vec<LrcLine>> {
             .as_ref()
             .and_then(|list| list.get(line_index).map(|entry| entry.concat()));
 
-        if let Some(romanization) = romanization
-            && !romanization.is_empty()
-        {
-            text.push_str("  〔");
-            text.push_str(&romanization);
-            text.push('〕');
-        }
-
         lines.push(LrcLine {
             time_ms: start_ms,
             text: text.into(),
-            translation: translation.map(SharedString::from),
+            translation: translation.filter(|s| !s.is_empty()).map(SharedString::from),
+            romanization: romanization.filter(|s| !s.is_empty()).map(SharedString::from),
             words,
         });
         line_index += 1;
@@ -338,6 +331,17 @@ mod tests {
             Some("\u{4F60}\u{597D}\u{4E16}\u{754C}")
         );
         assert_eq!(lines[1].translation.as_deref(), Some("\u{5929}\u{7A7A}"));
+    }
+
+    #[test]
+    fn auxiliary_lyrics_are_not_appended_to_main_words() {
+        let language = r#"{"content":[{"type":1,"lyricContent":[["Translation"]]},{"type":0,"lyricContent":[["Roma","ji"]]}]}"#;
+        let encoded = STANDARD.encode(language);
+        let lines = parse_krc(&format!("[language:{encoded}]\n[0,1000]<0,1000,0>Original")).unwrap();
+        assert_eq!(lines[0].text, "Original");
+        assert_eq!(lines[0].translation.as_deref(), Some("Translation"));
+        assert_eq!(lines[0].romanization.as_deref(), Some("Romaji"));
+        assert_eq!(lines[0].words[0].text, "Original");
     }
 
     #[test]

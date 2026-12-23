@@ -65,6 +65,10 @@ fn save(cx: &mut App, f: impl FnOnce(&mut Settings)) {
 fn bool_setting(key: &str, s: &Settings) -> Option<bool> {
     match key {
         "ui.motionEnabled" => Some(!s.interface.reduced_motion),
+        "lyrics.showTranslation" => Some(s.interface.lyrics_show_translation),
+        "lyrics.showRomanization" => Some(s.interface.lyrics_show_romanization),
+        "lyrics.wordTimingEnabled" => Some(s.interface.lyrics_word_timing),
+        "lyrics.karaokeEnabled" => Some(s.interface.lyrics_karaoke),
         "library.autoWatch" => Some(s.scanning.watch_for_changes),
         "playback.preventSystemSleep" => Some(s.playback.prevent_idle),
         "list.rememberScrollPosition" => Some(s.interface.remember_scroll_position),
@@ -80,6 +84,10 @@ fn toggle(key: &str, cx: &mut App) {
     };
     save(cx, |s| match key {
         "ui.motionEnabled" => s.interface.reduced_motion = old,
+        "lyrics.showTranslation" => s.interface.lyrics_show_translation = !old,
+        "lyrics.showRomanization" => s.interface.lyrics_show_romanization = !old,
+        "lyrics.wordTimingEnabled" => s.interface.lyrics_word_timing = !old,
+        "lyrics.karaokeEnabled" => s.interface.lyrics_karaoke = !old,
         "library.autoWatch" => s.scanning.watch_for_changes = !old,
         "playback.preventSystemSleep" => s.playback.prevent_idle = !old,
         "list.rememberScrollPosition" => s.interface.remember_scroll_position = !old,
@@ -95,6 +103,8 @@ fn toggle(key: &str, cx: &mut App) {
 fn select_value(key: &str, s: &Settings) -> Option<&'static str> {
     match key {
         "ui.language" => Some(if zh(s) { "ZhCn" } else { "EnUs" }),
+        "lyrics.secondaryLineOrder" if s.interface.lyrics_show_translation && s.interface.lyrics_show_romanization =>
+            Some(if s.interface.lyrics_romanization_first { "RomanizationFirst" } else { "TranslationFirst" }),
         "appearance.mode" => Some(match s.interface.theme.as_deref() {
             None | Some("system") => "System",
             Some("light") => "Light",
@@ -118,6 +128,13 @@ fn select(key: &str, value: &str, cx: &mut App) {
             cntp_i18n::I18N_MANAGER.clear_cache();
             save(cx, |s| s.interface.language = locale.to_string());
             cx.refresh_windows();
+        }
+        ("lyrics.secondaryLineOrder", "RomanizationFirst" | "TranslationFirst") => {
+            save(cx, |s| {
+                if s.interface.lyrics_show_translation && s.interface.lyrics_show_romanization {
+                    s.interface.lyrics_romanization_first = value == "RomanizationFirst";
+                }
+            });
         }
         ("appearance.mode", "System" | "Light" | "Dark") => {
             let theme = match value {
@@ -286,6 +303,11 @@ impl OriginalSettings {
         let select_value = select_value(r.key, s);
         if let Some(value) = toggle_value {
             let key = r.key;
+            if r.kind == Kind::Check {
+                return div().id(key).cursor_pointer()
+                    .child(crate::ui::components::checkbox::checkbox((key, 1usize), value))
+                    .on_click(move |_, _, cx| toggle(key, cx)).into_any_element();
+            }
             return div()
                 .id(key)
                 .w(px(48.))
@@ -376,6 +398,12 @@ impl OriginalSettings {
                 .child(label)
                 .on_click(cx.listener(move |this, _, window, cx| this.action(key, window, cx)))
                 .into_any_element();
+        }
+        if r.key == "lyrics.secondaryLineOrder" {
+            let label = if s.interface.lyrics_romanization_first { L("罗马音优先", "Romanization first") } else { L("翻译优先", "Translation first") };
+            return div().w(px(206.)).h(px(34.)).rounded(px(5.)).items_center().flex()
+                .px(px(10.)).border_1().border_color(rgba(p.divider_rgba)).opacity(0.55)
+                .child(label.get(chinese)).into_any_element();
         }
         // No write-only booleans, pseudo-logins, or invented values. The
         // original control/action is explicitly unavailable, with the

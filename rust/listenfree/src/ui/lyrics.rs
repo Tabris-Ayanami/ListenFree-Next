@@ -132,6 +132,19 @@ impl Lyrics {
             let current_track = playback_info.current_track.clone();
             let position = playback_info.position;
 
+            let settings = cx.global::<meliora_settings::SettingsGlobal>().model.clone();
+            let mut shown_options = settings.read(cx).interface.lyric_display_options();
+            cx.observe(&settings, move |this: &mut Lyrics, model, cx| {
+                let next = model.read(cx).interface.lyric_display_options();
+                if next != shown_options {
+                    shown_options = next;
+                    if let Some(lines) = &this.parsed {
+                        this.list_state.remeasure_items(0..lines.len());
+                    }
+                    this.follow_pending = this.last_active_line.is_some();
+                    cx.notify();
+                }
+            }).detach();
             let initial_track = current_track.read(cx).clone();
 
             // 启动时的歌词加载照搬下面的切歌路径：sidecar 文件读加上两次 DB
@@ -240,6 +253,7 @@ impl Lyrics {
                             cx.notify();
                         }
                     } else if visible
+                        && cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.lyric_fill_enabled()
                         && this.last_active_line.is_some_and(|line| {
                             // 激活行带逐字歌词：当前存在正在活跃变色的字才按字进度重绘
                             //（position 每 ~33ms 广播一次）；词间呼吸停顿与尾音窗口后
@@ -901,6 +915,7 @@ impl Render for Lyrics {
                 let Some(line) = this.parsed.as_ref().and_then(|parsed| parsed.get(idx)) else {
                     return div().into_any_element();
                 };
+                let lyric_options = cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.lyric_display_options();
                 let time_ms = line.time_ms;
                 if line.text.is_empty() {
                     // 空白的间奏行同样可点击，这样跳到纯器乐段开头也能生效
@@ -970,7 +985,7 @@ impl Render for Lyrics {
                             div()
                                 .flex()
                                 .flex_col()
-                                .child(if is_active && !line.words.is_empty() {
+                                .child(if is_active && lyric_options.word_timing && lyric_options.karaoke && !line.words.is_empty() {
                                     // KRC 逐字卡拉OK：当前播放位置对应的字按
                                     // 完成进度从暗淡渐变到高亮，完成字全亮。
                                     div()
@@ -988,16 +1003,14 @@ impl Render for Lyrics {
                                 } else {
                                     line.text.clone().into_any_element()
                                 })
-                                .when_some(line.translation.as_ref(), |d, translation| {
-                                    d.child(
+                                .children(lyric_options.secondary_lines(line.translation.as_ref(), line.romanization.as_ref()).into_iter().flatten().map(|translation| {
                                         div()
                                             .mt(px(2.0))
                                             .text_sm()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(muted)
-                                            .child(translation.clone()),
-                                    )
-                                }),
+                                            .child(translation.clone())
+                                })),
                         )
                         .into_any_element()
                 }
