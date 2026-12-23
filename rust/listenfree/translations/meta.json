@@ -2430,8 +2430,8 @@
     "description": null
   },
   "SORT_ASCENDING": {
-    "context": "artist_detail_view.rs",
-    "definedIn": "src/ui/library/artist_detail_view.rs:696",
+    "context": "playlist_view.rs",
+    "definedIn": "src/ui/library/playlist_view.rs:1032",
     "plural": false,
     "description": null
   },
@@ -2442,8 +2442,8 @@
     "description": null
   },
   "SORT_DESCENDING": {
-    "context": "artist_detail_view.rs",
-    "definedIn": "src/ui/library/artist_detail_view.rs:701",
+    "context": "playlist_view.rs",
+    "definedIn": "src/ui/library/playlist_view.rs:1034",
     "plural": false,
     "description": null
   },
@@ -2454,8 +2454,8 @@
     "description": null
   },
   "SORT_RECENTLY_ADDED": {
-    "context": "artist_detail_view.rs",
-    "definedIn": "src/ui/library/artist_detail_view.rs:712",
+    "context": "playlist_view.rs",
+    "definedIn": "src/ui/library/playlist_view.rs:243",
     "plural": false,
     "description": null
   },
@@ -2466,8 +2466,8 @@
     "description": null
   },
   "SORT_TITLE": {
-    "context": "artist_detail_view.rs",
-    "definedIn": "src/ui/library/artist_detail_view.rs:716",
+    "context": "playlist_view.rs",
+    "definedIn": "src/ui/library/playlist_view.rs:231",
     "plural": false,
     "description": null
   },
@@ -3153,6 +3153,12 @@
     "context": "finder.rs",
     "definedIn": "src/components/palette/finder.rs:1649",
     "plural": false,
+    "description": null
+  },
+  "LF_ARTIST_SECTION_TRACK_COUNT": {
+    "context": "listenfree_album_sections.rs",
+    "definedIn": "src/ui/library/artist_detail_view/listenfree_album_sections.rs:215",
+    "plural": true,
     "description": null
   }
 }

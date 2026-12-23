@@ -607,6 +607,42 @@ pub(crate) fn compute_cell_origin(
     (x, y)
 }
 
+/// Keep the same logical row at the sticky hero boundary while reflowing the
+/// grid. Preserving a raw pixel offset across 1/2/3 columns or 60/62 px rows
+/// otherwise jumps to a different song in a long album.
+pub(crate) fn reflow_scroll_offset(
+    old: &SectionsLayout,
+    new: &SectionsLayout,
+    old_offset: f32,
+    sticky_height: f32,
+) -> f32 {
+    if old_offset <= 0.0 || old.sections.len() != new.sections.len() {
+        return old_offset;
+    }
+    // The hero is still collapsing: retain its exact collapse state.
+    if old_offset < old.utility_bar_y - sticky_height {
+        return old_offset;
+    }
+    let top = old_offset + sticky_height;
+    let i = old.sections.partition_point(|s| s.y + s.height < top);
+    let Some(prev) = old.sections.get(i) else {
+        return (new.total_height - (old.total_height - old_offset)).max(0.0);
+    };
+    let next = &new.sections[i];
+    let new_top = if top <= prev.grid_y || prev.row_count == 0 {
+        next.y + (top - prev.y)
+    } else {
+        let row = (((top - prev.grid_y) / prev.row_pitch).floor() as usize)
+            .min(prev.row_count.saturating_sub(1));
+        let local_index = (row * old.columns).min(prev.track_count.saturating_sub(1));
+        let intra_row = top - (prev.grid_y + row as f32 * prev.row_pitch);
+        next.grid_y
+            + (local_index / new.columns) as f32 * next.row_pitch
+            + intra_row.min(next.row_pitch)
+    };
+    (new_top - sticky_height).max(0.0)
+}
+
 /// Computes the buffered visible sections and row ranges (`row_start..row_end`)
 /// overlapping `[scroll_offset - cache_buffer_px, scroll_offset + viewport_height + cache_buffer_px]`.
 /// Uses binary search over sections and O(1) row slicing inside huge albums.
@@ -1140,6 +1176,36 @@ mod tests {
             );
             assert_eq!(layout.total_height - layout.footer_y, SECTION_FOOTER_HEIGHT);
         }
+    }
+
+    #[test]
+    fn measured_pane_breakpoints_and_deep_scroll_reflow() {
+        let layout = |width| compute_sections_layout(width, 240.0, true, &[7, 5000, 9]);
+        for (width, columns, compact) in [
+            (625.0, 1, true),
+            (626.0, 2, true),
+            (915.0, 2, true),
+            (916.0, 3, true),
+            (1975.0, 3, true),
+            (1976.0, 3, false),
+        ] {
+            let l = layout(width);
+            assert_eq!(l.columns, columns, "{width}");
+            assert_eq!(l.cell_metrics.compact, compact, "{width}");
+        }
+        let old = layout(1975.0);
+        let new = layout(1976.0);
+        let hero = 122.0;
+        let offset = old.sections[1].grid_y + 900.0 * old.sections[1].row_pitch + 5.0 - hero;
+        let expected = new.sections[1].grid_y + 900.0 * new.sections[1].row_pitch + 5.0 - hero;
+        let reflowed = reflow_scroll_offset(&old, &new, offset, hero);
+        assert_eq!(reflowed, expected);
+        assert_eq!(reflow_scroll_offset(&new, &old, reflowed, hero), offset);
+        let narrow = layout(625.0);
+        let expected =
+            narrow.sections[1].grid_y + 2700.0 * narrow.sections[1].row_pitch + 5.0 - hero;
+        assert_eq!(reflow_scroll_offset(&old, &narrow, offset, hero), expected);
+        assert_eq!(reflow_scroll_offset(&old, &narrow, 0.0, hero), 0.0);
     }
 
     #[test]

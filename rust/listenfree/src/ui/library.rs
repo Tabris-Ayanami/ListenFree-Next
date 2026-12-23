@@ -810,7 +810,12 @@ impl Render for Library {
                 .w_full()
                 .when(
                     !full_width
-                        && !matches!(view, LibraryView::MyLists(_) | LibraryView::Playlist(_)),
+                        && !matches!(
+                            view,
+                            LibraryView::MyLists(_)
+                                | LibraryView::Playlist(_)
+                                | LibraryView::ArtistDetail(_)
+                        ),
                     capped_table_width,
                 )
                 .h_full()

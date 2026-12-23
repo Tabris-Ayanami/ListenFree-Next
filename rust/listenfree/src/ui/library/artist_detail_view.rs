@@ -19,8 +19,6 @@ use meliora_library::{
 };
 use meliora_playback::thread::PlaybackState;
 
-use super::ViewSwitchMessage;
-
 mod album_sections;
 #[allow(dead_code)]
 mod hero_layout;
@@ -190,7 +188,30 @@ impl ArtistDetailView {
             .measured_size
             .is_none_or(|(pw, ph)| (width - pw).abs() > 0.5 || (height - ph).abs() > 0.5);
         if changed {
+            let old_layout = (self.loaded
+                && self.measured_size.is_some()
+                && self.pending_scroll_restore.is_none())
+            .then(|| self.current_sections_layout());
             self.measured_size = Some((width, height));
+            if let Some((_, _, hero, old)) = old_layout {
+                let (_, _, _, new) = self.current_sections_layout();
+                if old.columns != new.columns
+                    || old.cell_metrics.row_height != new.cell_metrics.row_height
+                {
+                    let old_offset = hero_layout::scroll_offset_from_handle_y(
+                        self.scroll_handle.offset().y.into(),
+                    );
+                    let next = album_sections::reflow_scroll_offset(
+                        &old,
+                        &new,
+                        old_offset,
+                        hero.hero_height,
+                    );
+                    if (next - old_offset).abs() > 0.5 {
+                        self.pending_scroll_restore = Some(-next);
+                    }
+                }
+            }
             let next_cell_metrics = album_sections::compute_sections_layout(
                 width,
                 hero_layout::expanded_hero_height(
@@ -780,6 +801,10 @@ impl Render for ArtistDetailView {
                     .child(scroll_sync_probe)
                     .child(
                         div()
+                            .image_cache(meliora_cache(
+                                ("artist_album_sections", self.artist_id as u64),
+                                128,
+                            ))
                             .id("artist-detail-view")
                             .track_focus(&self.focus_handle)
                             .on_key_down(cx.listener(Self::handle_key_down))
@@ -790,10 +815,6 @@ impl Render for ArtistDetailView {
                             .min_h(px(0.0))
                             .flex_shrink(1.0)
                             .overflow_x_hidden()
-                            .image_cache(meliora_cache(
-                                ("artist_album_sections", self.artist_id as u64),
-                                128,
-                            ))
                             .child(
                                 div()
                                     .id("artist-album-sections-canvas")

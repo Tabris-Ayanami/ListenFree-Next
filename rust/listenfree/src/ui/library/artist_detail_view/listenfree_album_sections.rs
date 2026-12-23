@@ -212,7 +212,7 @@ pub(crate) fn render_section_header(
         .clone()
         .unwrap_or_else(|| tr!("UNKNOWN_ALBUM").into());
     let count_text: SharedString = trn!(
-        "LF_RELEASE_TRACK_COUNT",
+        "LF_ARTIST_SECTION_TRACK_COUNT",
         "{{count}} track",
         "{{count}} tracks",
         count = section.track_count as i64
@@ -533,7 +533,8 @@ impl Render for ArtistTrackCell {
         let track_id = self.track.id;
         let is_available = self.is_available;
         let is_liked = self.is_liked.is_some();
-        let show_actions = self.is_hovered || self.is_selected;
+        // QML reserves the geometry but only shows the actions on hover.
+        let show_actions = self.is_hovered;
 
         let primary_color = rgb(layout::SONG_ROW_PRIMARY_TEXT_RGB);
         let secondary_color = rgb(layout::SONG_ROW_SECONDARY_TEXT_RGB);
