@@ -322,6 +322,11 @@
   "PLAYBACK_PREVIOUS_JUMPS": "Previous button jumps to the beginning of the track if more than 5 seconds has elapsed",
   "PLAYBACK_RG_FALLBACK_PREAMP": "ReplayGain fallback pre-amp",
   "PLAYBACK_RG_FALLBACK_PREAMP_SUBTEXT": "Applied when tracks have no ReplayGain data.",
+  "PLAYLIST_HEADER_DOWNLOAD_UNAVAILABLE": "Playlist download is not yet available",
+  "PLAYLIST_HEADER_PLAYS_SUFFIX": "plays",
+  "PLAYLIST_HEADER_PLAY_ALL": "Play All",
+  "PLAYLIST_HEADER_SAVE_LOCAL_UNAVAILABLE": "Playlist is already in My Favorites; toggle is not yet available",
+  "PLAYLIST_HEADER_SAVE_SYSTEM_UNAVAILABLE": "System playlist cannot be removed from favorites",
   "PLAYLIST_TRACK_COUNT": {
     "one": "{{count}} track",
     "other": "{{count}} tracks"

@@ -685,7 +685,7 @@
   },
   "EXPORT_PLAYLIST_TO_M3U": {
     "context": "playlist_view.rs",
-    "definedIn": "src/ui/library/playlist_view.rs:416",
+    "definedIn": "src/ui/library/playlist_view.rs:435",
     "plural": false,
     "description": null
   },
@@ -1775,6 +1775,36 @@
     "plural": false,
     "description": null
   },
+  "PLAYLIST_HEADER_DOWNLOAD_UNAVAILABLE": {
+    "context": "listenfree_header.rs",
+    "definedIn": "src/ui/library/playlist_view/listenfree_header.rs:489",
+    "plural": false,
+    "description": null
+  },
+  "PLAYLIST_HEADER_PLAYS_SUFFIX": {
+    "context": "listenfree_header.rs",
+    "definedIn": "src/ui/library/playlist_view/listenfree_header.rs:189",
+    "plural": false,
+    "description": null
+  },
+  "PLAYLIST_HEADER_PLAY_ALL": {
+    "context": "listenfree_header.rs",
+    "definedIn": "src/ui/library/playlist_view/listenfree_header.rs:459",
+    "plural": false,
+    "description": null
+  },
+  "PLAYLIST_HEADER_SAVE_LOCAL_UNAVAILABLE": {
+    "context": "listenfree_header.rs",
+    "definedIn": "src/ui/library/playlist_view/listenfree_header.rs:444",
+    "plural": false,
+    "description": null
+  },
+  "PLAYLIST_HEADER_SAVE_SYSTEM_UNAVAILABLE": {
+    "context": "listenfree_header.rs",
+    "definedIn": "src/ui/library/playlist_view/listenfree_header.rs:438",
+    "plural": false,
+    "description": null
+  },
   "PLAYLIST_TRACK_COUNT": {
     "context": "playlists.rs",
     "definedIn": "src/ui/library/sidebar/playlists.rs:457",
@@ -2269,13 +2299,13 @@
   },
   "SORT_ALBUM": {
     "context": "playlist_view.rs",
-    "definedIn": "src/ui/library/playlist_view.rs:220",
+    "definedIn": "src/ui/library/playlist_view.rs:233",
     "plural": false,
     "description": null
   },
   "SORT_ARTIST": {
     "context": "playlist_view.rs",
-    "definedIn": "src/ui/library/playlist_view.rs:217",
+    "definedIn": "src/ui/library/playlist_view.rs:230",
     "plural": false,
     "description": null
   },
@@ -2287,7 +2317,7 @@
   },
   "SORT_CUSTOM": {
     "context": "playlist_view.rs",
-    "definedIn": "src/ui/library/playlist_view.rs:212",
+    "definedIn": "src/ui/library/playlist_view.rs:225",
     "plural": false,
     "description": null
   },
@@ -2299,7 +2329,7 @@
   },
   "SORT_DURATION": {
     "context": "playlist_view.rs",
-    "definedIn": "src/ui/library/playlist_view.rs:223",
+    "definedIn": "src/ui/library/playlist_view.rs:236",
     "plural": false,
     "description": null
   },

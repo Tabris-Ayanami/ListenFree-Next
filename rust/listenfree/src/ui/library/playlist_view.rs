@@ -960,6 +960,7 @@ impl Render for PlaylistView {
 
         let header = render_listenfree_playlist_header(
             PlaylistHeaderProps {
+                playlist_id: self.playlist.id,
                 title: display_title,
                 subtitle: collection_summary,
                 // Meliora SQLite playlist table has no play-count column; never fabricate one.
@@ -975,6 +976,7 @@ impl Render for PlaylistView {
             },
             &theme,
             window,
+            cx,
         );
 
         div()
@@ -996,7 +998,8 @@ impl Render for PlaylistView {
             .flex_col()
             .flex_shrink(1.0)
             .overflow_x_hidden()
-            .when(!full_width, capped_table_width)
+            // QML header is positioned relative to the complete page.
+            // Keep the inherited table-width preference on the table only.
             .h_full()
             .min_h(px(0.0))
             .child(bounds_probe)
@@ -1014,6 +1017,7 @@ impl Render for PlaylistView {
                             .id("playlist-list-container")
                             .flex()
                             .w_full()
+                            .when(!full_width, capped_table_width)
                             .flex_1()
                             .min_h(px(0.0))
                             .relative()

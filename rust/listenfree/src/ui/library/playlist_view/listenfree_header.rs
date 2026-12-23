@@ -25,17 +25,16 @@
 //!   row with `>= 16px` clearance; on narrower viewports (e.g. `800x600` or
 //!   sidebar-deducted panes), they drop into a dedicated non-overlapping strip
 //!   directly below `playlistHeader`.
-//! - **UiButton press scale**: exact QML surface/border/hover/active colors are
-//!   applied; `scale: 0.97` is omitted on variable-width flex text buttons to
-//!   avoid jittering adjacent controls without a GPUI transform matrix API.
+//! - **UiButton motion**: use a stable hitbox and an independent visual subtree
+//!   for the original 110ms linear color and 100ms OutCubic 0.97 press scale.
 
-use std::rc::Rc;
+use std::{rc::Rc, time::Instant};
 
 use cntp_i18n::tr;
 use gpui::{
-    AnyElement, App, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, rgb,
-    rgba,
+    AnyElement, App, FontWeight, InteractiveElement, IntoElement, Lerp, MouseButton,
+    ObjectFit, ParentElement, Rgba, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px, relative, rgb, rgba,
 };
 use meliora_playback::{
     interface::{PlaybackInterface, replace_queue},
@@ -52,6 +51,7 @@ use crate::ui::{
     design::ICON_MD,
     models::PlaybackInfo,
     theme::Theme,
+    util::reduced_motion_enabled,
 };
 
 use super::layout::{self, PlaylistCoverSource, PlaylistHeaderColors, PlaylistHeaderLayout};
@@ -64,6 +64,7 @@ const LISTENFREE_DOWNLOAD: &str = "!bundled:icons/listenfree-download.svg";
 pub(crate) type TrackListingProvider = Rc<dyn Fn(&mut App) -> Vec<QueueItemData> + 'static>;
 
 pub(crate) struct PlaylistHeaderProps {
+    pub(crate) playlist_id: i64,
     pub(crate) title: SharedString,
     pub(crate) subtitle: SharedString,
     pub(crate) play_count: Option<u64>,
@@ -145,6 +146,10 @@ fn render_title_block(
         .flex_col()
         .gap(px(layout::TITLE_BLOCK_GAP))
         .w_full()
+        // AppTheme.fontFamily on Windows; other platforms retain system fallback.
+        .when(cfg!(target_os = "windows"), |this| {
+            this.font_family("Microsoft YaHei UI")
+        })
         .overflow_hidden()
         .child(
             div()
@@ -188,41 +193,200 @@ fn render_title_block(
         .into_any_element()
 }
 
+/// Original QML UiButton uses independent color and scale Behaviors. Keep
+/// visual animation decoupled from the hitbox so adjacent controls never move.
+struct UiButtonMotion {
+    hovered: bool,
+    pressed: bool,
+    color: Rgba,
+    color_target: Rgba,
+    color_transition: Option<(Instant, Rgba)>,
+    scale: f32,
+    scale_target: f32,
+    scale_transition: Option<(Instant, f32)>,
+}
+
+impl UiButtonMotion {
+    fn new(color: Rgba) -> Self {
+        Self {
+            hovered: false,
+            pressed: false,
+            color,
+            color_target: color,
+            color_transition: None,
+            scale: 1.0,
+            scale_target: 1.0,
+            scale_transition: None,
+        }
+    }
+
+    fn advance(&mut self, now: Instant, reduced: bool) -> bool {
+        if reduced {
+            self.color = self.color_target;
+            self.scale = self.scale_target;
+            self.color_transition = None;
+            self.scale_transition = None;
+            return false;
+        }
+        if let Some((start, from)) = self.color_transition {
+            let progress = (now.saturating_duration_since(start).as_secs_f32() * 1000.0
+                / layout::UI_BUTTON_COLOR_DURATION_MS)
+                .clamp(0.0, 1.0);
+            self.color = from.lerp(&self.color_target, progress);
+            if progress >= 1.0 {
+                self.color = self.color_target;
+                self.color_transition = None;
+            }
+        }
+        if let Some((start, from)) = self.scale_transition {
+            let (scale, done) = layout::interpolate_ui_button_scale(
+                from,
+                self.scale_target,
+                now.saturating_duration_since(start).as_secs_f32() * 1000.0,
+                layout::UI_BUTTON_SCALE_DURATION_MS,
+            );
+            self.scale = scale;
+            if done {
+                self.scale_transition = None;
+            }
+        }
+        self.color_transition.is_some() || self.scale_transition.is_some()
+    }
+
+    fn retarget(&mut self, colors: PlaylistHeaderColors, enabled: bool, reduced: bool) {
+        let now = Instant::now();
+        self.advance(now, reduced);
+        if !enabled {
+            self.hovered = false;
+            self.pressed = false;
+        }
+        let color = rgba(if self.pressed {
+            colors.action_pressed_rgba
+        } else if self.hovered {
+            colors.action_hover_rgba
+        } else {
+            colors.action_surface_rgba
+        });
+        let scale = if self.pressed {
+            layout::UI_BUTTON_PRESSED_SCALE
+        } else {
+            1.0
+        };
+        if color != self.color_target {
+            self.color_target = color;
+            self.color_transition = Some((now, self.color));
+        }
+        if scale != self.scale_target {
+            self.scale_target = scale;
+            self.scale_transition = Some((now, self.scale));
+        }
+        if reduced || !enabled {
+            self.advance(now, true);
+        }
+    }
+}
+
 fn render_ui_button(
     id: &'static str,
+    playlist_id: i64,
     label: SharedString,
     enabled: bool,
     colors: PlaylistHeaderColors,
+    window: &mut Window,
+    cx: &mut App,
     on_click: impl Fn(&mut App) + 'static,
 ) -> AnyElement {
+    let motion = window.use_keyed_state((id, playlist_id as u64), cx, |_, _| {
+        UiButtonMotion::new(rgba(colors.action_surface_rgba))
+    });
+    let reduced = reduced_motion_enabled(cx);
+    let (background, scale, animating) = motion.update(cx, |s, _| {
+        s.retarget(colors, enabled, reduced);
+        let animating = s.advance(Instant::now(), reduced);
+        (s.color, s.scale, animating)
+    });
+    if animating {
+        window.request_animation_frame();
+    }
+    let inset = (1.0 - scale) * 0.5;
+    let hover = motion.clone();
+    let down = motion.clone();
+    let up = motion.clone();
+    let up_out = motion;
     div()
         .id(id)
+        .relative()
         .min_w(px(layout::UI_BUTTON_MIN_WIDTH))
         .h(px(layout::UI_BUTTON_HEIGHT))
         .px(px(layout::UI_BUTTON_PADDING_X))
-        .rounded(px(layout::UI_BUTTON_RADIUS))
-        .border_1()
-        .border_color(rgba(colors.action_border_rgba))
-        .bg(rgba(colors.action_surface_rgba))
         .flex()
         .flex_shrink_0()
         .items_center()
         .justify_center()
         .text_size(px(layout::UI_BUTTON_FONT_SIZE))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(colors.canvas_text_rgb))
         .whitespace_nowrap()
         .when(enabled, |this| {
             this.cursor_pointer()
-                .hover(move |s| s.bg(rgba(colors.action_hover_rgba)))
-                .active(move |s| s.bg(rgba(colors.action_pressed_rgba)))
+                .on_hover(move |yes, _, cx| {
+                    let reduced = reduced_motion_enabled(cx);
+                    hover.update(cx, |s, cx| {
+                        s.hovered = *yes;
+                        s.retarget(colors, true, reduced);
+                        cx.notify();
+                    });
+                })
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    let reduced = reduced_motion_enabled(cx);
+                    down.update(cx, |s, cx| {
+                        s.pressed = true;
+                        s.retarget(colors, true, reduced);
+                        cx.notify();
+                    });
+                })
+                .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                    let reduced = reduced_motion_enabled(cx);
+                    up.update(cx, |s, cx| {
+                        s.pressed = false;
+                        s.retarget(colors, true, reduced);
+                        cx.notify();
+                    });
+                })
+                .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                    let reduced = reduced_motion_enabled(cx);
+                    up_out.update(cx, |s, cx| {
+                        s.pressed = false;
+                        s.hovered = false;
+                        s.retarget(colors, true, reduced);
+                        cx.notify();
+                    });
+                })
                 .on_click(move |_, _, cx| on_click(cx))
         })
         .when(!enabled, |this| {
             this.opacity(layout::ROUND_BUTTON_DISABLED_OPACITY)
                 .cursor_default()
         })
-        .child(label)
+        // Invisible unscaled text determines the same intrinsic box width.
+        .child(div().opacity(0.0).child(label.clone()))
+        .child(
+            div()
+                .absolute()
+                .left(relative(inset))
+                .right(relative(inset))
+                .top(px(layout::UI_BUTTON_HEIGHT * inset))
+                .bottom(px(layout::UI_BUTTON_HEIGHT * inset))
+                .rounded(px(layout::UI_BUTTON_RADIUS * scale))
+                .border_1()
+                .border_color(rgba(colors.action_border_rgba))
+                .bg(background)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(layout::UI_BUTTON_FONT_SIZE * scale))
+                .text_color(rgb(colors.canvas_text_rgb))
+                .child(label),
+        )
         .into_any_element()
 }
 
@@ -258,6 +422,9 @@ fn render_core_actions(
     colors: PlaylistHeaderColors,
     queue_provider: &TrackListingProvider,
     stacked: bool,
+    playlist_id: i64,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let play_tracks = queue_provider.clone();
     let shuffle_tracks = queue_provider.clone();
@@ -288,18 +455,24 @@ fn render_core_actions(
         .when(stacked, |this| this.flex_wrap().w_full())
         .child(render_ui_button(
             "playlist-play-all-button",
+            playlist_id,
             tr!("PLAYLIST_HEADER_PLAY_ALL", "Play All").into(),
             caps.can_play_all,
             colors,
+            window,
+            cx,
             move |cx| {
                 replace_queue(play_tracks(cx), cx);
             },
         ))
         .child(render_ui_button(
             "playlist-shuffle-button",
+            playlist_id,
             tr!("SHUFFLE", "Shuffle").into(),
             caps.can_shuffle,
             colors,
+            window,
+            cx,
             move |cx| {
                 if cx.has_global::<PlaybackInfo>()
                     && !(*cx.global::<PlaybackInfo>().shuffling.read(cx))
@@ -364,7 +537,8 @@ fn render_utility_controls(
 pub(crate) fn render_listenfree_playlist_header(
     props: PlaylistHeaderProps,
     theme: &Theme,
-    window: &Window,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let metrics = layout::compute_playlist_header_layout(props.page_width, props.page_height);
     let colors = layout::header_color_roles(is_dark_theme(theme));
@@ -372,7 +546,15 @@ pub(crate) fn render_listenfree_playlist_header(
 
     let cover = render_cover(props.cover_source, &metrics, window);
     let title_block = render_title_block(props.title, props.subtitle, props.play_count, colors);
-    let core_actions = render_core_actions(caps, colors, &props.queue_provider, metrics.stacked);
+    let core_actions = render_core_actions(
+        caps,
+        colors,
+        &props.queue_provider,
+        metrics.stacked,
+        props.playlist_id,
+        window,
+        cx,
+    );
 
     if metrics.stacked {
         let utility_controls = render_utility_controls(
