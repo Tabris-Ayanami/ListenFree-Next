@@ -12,6 +12,7 @@ mod listenfree_shell_layout;
 mod online_common;
 mod original_rows;
 mod original_settings;
+mod original_slider;
 mod playback;
 mod source_review;
 pub(crate) mod shortcut_capture;

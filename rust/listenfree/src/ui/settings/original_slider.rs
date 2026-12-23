@@ -40,9 +40,9 @@ use gpui::{
     App, BorderStyle, Bounds, Context, Corners, CursorStyle, DispatchPhase, Edges, Element,
     ElementId, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, InteractiveElement,
     IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Refineable, Render, ScrollWheelEvent, SharedString, StatefulInteractiveElement,
-    Style, StyleRefinement, Styled, WeakEntity, Window, div, point, prelude::FluentBuilder, px,
-    quad, rgb, rgba, size,
+    ParentElement, Pixels, Refineable, Render, ScrollWheelEvent, SharedString,
+    StatefulInteractiveElement, Style, StyleRefinement, Styled, WeakEntity, Window, div, point,
+    prelude::FluentBuilder, px, quad, rgb, rgba, size,
 };
 
 use crate::ui::components::tooltip::build_tooltip;
@@ -187,7 +187,7 @@ impl OriginalSlider {
     ) {
         let cancelled = self.sync_snapshot(snapshot, cx);
         if let (Some(intent), Some(handler)) = (cancelled, self.on_intent.clone()) {
-            handler(intent, window, cx);
+            window.defer(cx, move |window, cx| handler(intent, window, cx));
         }
     }
 
@@ -205,7 +205,7 @@ impl OriginalSlider {
     pub fn cancel_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let (Some(intent), Some(handler)) = (self.cancel_drag_intent(cx), self.on_intent.clone())
         {
-            handler(intent, window, cx);
+            window.defer(cx, move |window, cx| handler(intent, window, cx));
         }
     }
 
@@ -237,7 +237,6 @@ impl OriginalSlider {
     ) -> (SliderEffects, Option<OriginalSliderIntentHandler>) {
         let prev_visual = self.state.handle_visual_state();
         let mut effects = SliderEffects::EMPTY;
-        let mut visual_changed = false;
 
         if self.state.is_dragging() {
             effects = self.state.pointer_move(
@@ -246,7 +245,7 @@ impl OriginalSlider {
                 primary_button_pressed,
                 &self.snapshot.spec,
             );
-            visual_changed = prev_visual != self.state.handle_visual_state();
+            let visual_changed = prev_visual != self.state.handle_visual_state();
             if visual_changed {
                 self.update_handle_target();
             }
@@ -561,7 +560,7 @@ impl Element for OriginalSliderTrack {
         let entity_wheel = self.entity.clone();
         let hitbox_wheel = hitbox.clone();
         window.on_mouse_event(move |ev: &ScrollWheelEvent, phase, window, cx| {
-            if phase != DispatchPhase::Bubble || !hitbox_wheel.is_hovered(window) {
+            if phase != DispatchPhase::Bubble || !hitbox_wheel.should_handle_scroll(window) {
                 return;
             }
             let dy: f32 = ev.delta.pixel_delta(px(1.0)).y.into();

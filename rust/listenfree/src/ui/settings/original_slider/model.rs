@@ -406,7 +406,7 @@ impl OriginalSliderSnapshot {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum OriginalSliderIntent {
     /// Emitted live on pointer press, pointer drag (when stepped value changes),
-    /// release (if final stepped value changed), and mouse wheel.
+    /// and mouse wheel. Release emits only InteractionEnded (QML commitOnRelease is false).
     ValueChanged {
         key: &'static str,
         value: f64,
@@ -662,8 +662,8 @@ impl SliderInteractionState {
     /// Always emits `InteractionEnded { cancelled: false }` when a drag was active.
     pub fn pointer_up(
         &mut self,
-        local_x: f64,
-        width: f64,
+        _local_x: f64,
+        _width: f64,
         hovered_after: bool,
         spec: &SliderSpec,
     ) -> SliderEffects {
@@ -676,23 +676,15 @@ impl SliderInteractionState {
                 interaction_ended: self.cancel_drag(spec),
             };
         }
-        let final_value = pointer_to_value(local_x, width, spec).unwrap_or(self.drag_value);
-        let value_changed = if final_value != self.last_emitted_value {
-            self.last_emitted_value = final_value;
-            Some(OriginalSliderIntent::ValueChanged {
-                key: spec.key,
-                value: final_value,
-                normalized: spec.normalized(final_value),
-            })
-        } else {
-            None
-        };
+        // QML ProgressBar commits on press/move in SettingsRow; release
+        // must not synthesize a new position absent a move.
+        let final_value = self.drag_value;
         self.drag_value = final_value;
         self.dragging = false;
         self.hovered = hovered_after;
 
         SliderEffects {
-            value_changed,
+            value_changed: None,
             interaction_ended: Some(OriginalSliderIntent::InteractionEnded {
                 key: spec.key,
                 value: final_value,
@@ -979,7 +971,7 @@ mod tests {
         );
 
         // Release outside hitbox drops hover and emits InteractionEnded.
-        let up = st.pointer_up(250.0, 160.0, false, &spec);
+        let up = st.pointer_up(0.0, 160.0, false, &spec);
         assert_eq!(up.value_changed, None);
         assert_eq!(
             up.interaction_ended,

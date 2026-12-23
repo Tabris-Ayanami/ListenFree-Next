@@ -62,6 +62,8 @@ pub struct InterfaceSettings {
     #[serde(default)]
     pub reduced_motion: bool,
     // Original SettingsPage.qml / LyricsPanel.qml defaults.
+    #[serde(default = "default_lyric_text_size")]
+    pub lyrics_text_size: u32,
     #[serde(default = "default_enabled")]
     pub lyrics_show_translation: bool,
     #[serde(default)]
@@ -118,13 +120,20 @@ fn default_remember_scroll_position() -> bool {
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct LyricDisplayOptions {
+    pub text_size_px: u32,
     pub translation: bool,
     pub romanization: bool,
     pub romanization_first: bool,
     pub word_timing: bool,
     pub karaoke: bool,
 }
+fn default_lyric_text_size() -> u32 { 28 }
+
 impl LyricDisplayOptions {
+    pub fn primary_size(self) -> f32 { self.text_size_px as f32 }
+    // Original LyricsPanel.qml:662. Secondary text has a 12px floor.
+    pub fn secondary_size(self) -> f32 { (self.primary_size() * 0.54).round().max(12.) }
+    pub fn primary_inactive_size(self) -> f32 { self.primary_size() * 0.97 }
     pub fn secondary_lines<'a, T>(&self, translation: Option<&'a T>, romanization: Option<&'a T>) -> [Option<&'a T>; 2] {
         let translation = translation.filter(|_| self.translation);
         let romanization = romanization.filter(|_| self.romanization);
@@ -135,6 +144,7 @@ impl LyricDisplayOptions {
 impl InterfaceSettings {
     pub fn lyric_display_options(&self) -> LyricDisplayOptions {
         LyricDisplayOptions {
+            text_size_px: self.lyrics_text_size.clamp(16, 48),
             translation: self.lyrics_show_translation,
             romanization: self.lyrics_show_romanization,
             romanization_first: self.lyrics_romanization_first,
@@ -166,6 +176,7 @@ impl Default for InterfaceSettings {
             startup_library_view: StartupLibraryView::default(),
             grid_min_item_width: default_grid_min_item_width(),
             reduced_motion: false,
+            lyrics_text_size: default_lyric_text_size(),
             lyrics_show_translation: true,
             lyrics_show_romanization: false,
             lyrics_romanization_first: false,
@@ -208,6 +219,12 @@ mod lyric_option_tests {
     fn original_lyric_preferences_default_and_round_trip() {
         let mut s: InterfaceSettings = serde_json::from_str("{}").unwrap();
         assert!(s.lyric_display_options().translation);
+        assert_eq!(s.lyric_display_options().primary_size(), 28.);
+        assert_eq!(s.lyric_display_options().secondary_size(), 15.);
+        s.lyrics_text_size = 16;
+        assert_eq!(s.lyric_display_options().secondary_size(), 12.);
+        s.lyrics_text_size = 99;
+        assert_eq!(s.lyric_display_options().primary_size(), 48.);
         assert!(!s.lyric_display_options().romanization);
         assert!(s.lyric_display_options().word_timing && s.lyric_display_options().karaoke);
         s.lyrics_show_translation = false;
