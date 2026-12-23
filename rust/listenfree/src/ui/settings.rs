@@ -10,6 +10,8 @@ mod listenfree_shell;
 mod listenfree_shell_layout;
 #[cfg(feature = "kugou")]
 mod online_common;
+mod original_rows;
+mod original_settings;
 mod playback;
 mod source_review;
 mod sources;
@@ -175,6 +177,7 @@ impl From<SettingsSectionKind> for SettingsCategory {
 
 #[derive(Clone, PartialEq)]
 enum SettingsSection {
+    Original(Entity<original_settings::OriginalSettings>),
     Interface(Entity<InterfaceSettings>),
     Library(Entity<LibrarySettings>),
     Playback(Entity<PlaybackSettings>),
@@ -208,6 +211,9 @@ pub(crate) fn settings_active_section_label() -> &'static str {
 
 impl SettingsSection {
     fn new(category: SettingsCategory, cx: &mut App) -> Self {
+        if category.is_qml_primary() {
+            return Self::Original(original_settings::OriginalSettings::new(category, cx));
+        }
         match category {
             SettingsCategory::General => Self::Interface(InterfaceSettings::new_with_group(
                 InterfaceGroup::General,
@@ -237,8 +243,14 @@ impl SettingsSection {
         }
     }
 
+    fn set_original_filter(&self, filter: String, cx: &mut App) {
+        if let Self::Original(view) = self {
+            view.update(cx, |view, cx| view.set_filter(filter, cx));
+        }
+    }
     fn element(&self, palette: SettingsShellPalette) -> gpui::AnyElement {
         match self {
+            Self::Original(view) => view.clone().into_any_element(),
             Self::Interface(interface) => {
                 shell::render_group_card(palette, interface.clone().into_any_element())
             }
@@ -288,6 +300,7 @@ struct SettingsWindow {
     pending_sidebar_reveal: Option<SettingsCategory>,
     sidebar_reveal_attempts: u8,
     first_render: bool,
+    title_locale: Option<String>,
     redraw: bool,
 }
 
@@ -312,6 +325,7 @@ impl SettingsWindow {
             pending_sidebar_reveal: Some(initial_category),
             sidebar_reveal_attempts: 0,
             first_render: true,
+            title_locale: None,
             redraw: false,
         })
     }
@@ -350,6 +364,9 @@ impl SettingsWindow {
             .map_or("empty", SettingsCategory::stable_id);
         self.active_category = Some(category);
         self.active = Some(self.cached_section(category, cx));
+        if let Some(active) = &self.active {
+            active.set_original_filter(self.filter_text.clone(), cx);
+        }
         store_active_frame_index(Some(category));
         // 分页帧归因的关联锚点：30s 聚合窗若跨了切换，靠这行把每段 draw
         // 成本对回当时的分区。
@@ -388,6 +405,9 @@ impl SettingsWindow {
             self.pending_sidebar_reveal = next_category;
             self.sidebar_reveal_attempts = 0;
         }
+        if let Some(active) = &self.active {
+            active.set_original_filter(self.filter_text.clone(), cx);
+        }
         self.reset_content_scroll();
         cx.notify();
         self.redraw = true;
@@ -396,6 +416,13 @@ impl SettingsWindow {
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        cx.global::<crate::ui::components::modal::ModalActive>()
+            .clear(window.window_handle().window_id());
+        let language = &cx.global::<SettingsGlobal>().model.read(cx).interface.language;
+        if self.title_locale.as_ref() != Some(language) {
+            self.title_locale = Some(language.clone());
+            window.set_window_title(tr!("SETTINGS").to_string().as_str());
+        }
         if self.first_render {
             self.first_render = false;
             self.focus_handle.focus(window, cx);

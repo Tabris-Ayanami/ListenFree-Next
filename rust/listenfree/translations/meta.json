@@ -3271,13 +3271,13 @@
   },
   "LF_SETTINGS_DESC_ABOUT": {
     "context": "listenfree_shell.rs",
-    "definedIn": "src/ui/settings/listenfree_shell.rs:120",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:118",
     "plural": false,
     "description": null
   },
   "LF_SETTINGS_DESC_ACCOUNTS": {
     "context": "listenfree_shell.rs",
-    "definedIn": "src/ui/settings/listenfree_shell.rs:100",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:98",
     "plural": false,
     "description": null
   },
@@ -3289,7 +3289,7 @@
   },
   "LF_SETTINGS_DESC_BACKUP": {
     "context": "listenfree_shell.rs",
-    "definedIn": "src/ui/settings/listenfree_shell.rs:110",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:108",
     "plural": false,
     "description": null
   },
@@ -3325,7 +3325,7 @@
   },
   "LF_SETTINGS_DESC_OTHER": {
     "context": "listenfree_shell.rs",
-    "definedIn": "src/ui/settings/listenfree_shell.rs:115",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:113",
     "plural": false,
     "description": null
   },
@@ -3337,7 +3337,7 @@
   },
   "LF_SETTINGS_DESC_SHORTCUTS": {
     "context": "listenfree_shell.rs",
-    "definedIn": "src/ui/settings/listenfree_shell.rs:105",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:103",
     "plural": false,
     "description": null
   },
