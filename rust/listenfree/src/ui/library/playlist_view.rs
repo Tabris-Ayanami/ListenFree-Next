@@ -7,9 +7,9 @@ use std::{
 
 use cntp_i18n::tr;
 use gpui::{
-    App, AppContext, Context, DragMoveEvent, Entity, FocusHandle, FontWeight, InteractiveElement,
+    AnyElement, App, AppContext, Context, DragMoveEvent, Entity, FocusHandle, InteractiveElement,
     IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    UniformListScrollHandle, Window, actions, div, prelude::FluentBuilder, px, rems, rgba,
+    UniformListScrollHandle, Window, actions, canvas, div, prelude::FluentBuilder, px, rgba,
     uniform_list,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -28,8 +28,7 @@ use crate::ui::{
             request_edge_scroll,
         },
         dropdown::dropdown,
-        icons::{PLAYLIST, SORT_ASCENDING, SORT_DESCENDING, STAR, icon},
-        playback_controls::playback_controls,
+        icons::{SORT_ASCENDING, SORT_DESCENDING, icon},
         scrollbar::{ScrollableHandle, floating_scrollbar},
         table::table_data::capped_table_width,
         tooltip::build_tooltip,
@@ -52,6 +51,20 @@ use meliora_playback::queue::QueueItemData;
 
 use super::track_item::TrackPlaylistInfo;
 use crate::ui::design::ICON_LG;
+
+#[allow(dead_code)]
+pub(crate) mod layout;
+mod listenfree_header;
+
+use self::{
+    layout::{
+        FALLBACK_PAGE_HEIGHT, FALLBACK_PAGE_WIDTH, PlaylistCoverSource,
+        compute_playlist_header_layout, select_first_track_cover,
+    },
+    listenfree_header::{
+        PlaylistHeaderProps, TrackListingProvider, render_listenfree_playlist_header,
+    },
+};
 
 actions!(playlist, [Export, Import]);
 
@@ -343,6 +356,12 @@ pub struct PlaylistView {
     track_row_cache: PrefetchedRowsHandle,
     /// 上一次安排的行预取：（缓存世代号，可见中心）。见 `schedule_row_prefetch`。
     prefetch_state: Rc<Cell<(u64, usize)>>,
+    /// 歌单首曲（按 `pi.position ASC, pi.id ASC`）的真实封面引用，仅在后台 `reload` 更新。
+    cover_source: Option<PlaylistCoverSource>,
+    /// 由 `canvas` 探测到的实际容器尺寸（逻辑像素），驱动 `CollectionPage.qml` 响应式页头。
+    measured_size: Option<(f32, f32)>,
+    /// 去重挂起中的尺寸更新，并在 `apply_measured_size` 入口清空以防后续缩回卡死。
+    pending_measured_size: Rc<Cell<Option<(f32, f32)>>>,
 }
 
 /// 后台加载落地前显示的占位：id 此刻已知，而「我喜欢的」歌单是固定的系统歌单
@@ -454,6 +473,9 @@ impl PlaylistView {
                 sort_method,
                 track_row_cache,
                 prefetch_state,
+                cover_source: None,
+                measured_size: None,
+                pending_measured_size: Rc::new(Cell::new(None)),
             };
             // 恢复导航历史记忆的滚动位置（上游 e15e8ba），原始 offset 原样往返；
             // UniformList 句柄经 base_handle 落位（同 Table 的恢复路径）
@@ -470,6 +492,21 @@ impl PlaylistView {
             this.reload(cx);
             this
         })
+    }
+
+    fn apply_measured_size(&mut self, width: f32, height: f32, cx: &mut Context<Self>) {
+        self.pending_measured_size.set(None);
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let unchanged = self
+            .measured_size
+            .is_some_and(|(pw, ph)| (width - pw).abs() <= 0.5 && (height - ph).abs() <= 0.5);
+        if unchanged {
+            return;
+        }
+        self.measured_size = Some((width, height));
+        cx.notify();
     }
 
     /// 导航历史用的滚动记忆：列表 handle 的纵向原始偏移。
@@ -510,11 +547,34 @@ impl PlaylistView {
                             |err| tracing::warn!(error = %err, "playlist tracks query failed"),
                         )
                         .ok();
-                    (playlist, tracks)
+                    // 单行索引查找：始终以歌单自定义顺序首曲为封面，切换排序不跳图；
+                    // Err 降级为 None 以保留旧封面，Ok(None) 则清空为空歌单占位符。
+                    let cover = sqlx::query_as::<_, (Option<i64>, Option<i64>)>(
+                        "SELECT \
+                             CASE WHEN a.artwork_id IS NOT NULL THEN a.id END, \
+                             CASE WHEN t.artwork_id IS NOT NULL THEN t.id END \
+                         FROM playlist_item pi \
+                         JOIN track t ON t.id = pi.track_id \
+                         LEFT JOIN album a ON a.id = t.album_id \
+                         WHERE pi.playlist_id = ?1 \
+                         ORDER BY pi.position ASC, pi.id ASC \
+                         LIMIT 1",
+                    )
+                    .bind(playlist_id)
+                    .fetch_optional(&pool)
+                    .await
+                    .inspect_err(|err| tracing::warn!(error = %err, "playlist cover query failed"))
+                    .ok()
+                    .map(|row| {
+                        row.and_then(|(album_id, track_id)| {
+                            select_first_track_cover(album_id, track_id)
+                        })
+                    });
+                    (playlist, tracks, cover)
                 })
                 .await
                 .inspect_err(|err| tracing::warn!(error = ?err, "playlist reload task failed"))
-                .unwrap_or((None, None));
+                .unwrap_or((None, None, None));
 
             let _ = this.update(cx, |this, cx| {
                 // 更新的加载已取代这一轮：本结果陈旧。
@@ -529,6 +589,9 @@ impl PlaylistView {
                 }
                 if let Some(tracks) = loaded.1 {
                     this.playlist_track_ids = tracks;
+                }
+                if let Some(cover_source) = loaded.2 {
+                    this.cover_source = cover_source;
                 }
                 this.views = cx.new(|_| FxHashMap::default());
                 this.render_counter = cx.new(|_| 0);
@@ -782,12 +845,55 @@ impl Render for PlaylistView {
             self.focus_handle.focus(window, cx);
         }
 
-        let theme = cx.global::<Theme>();
+        let theme = cx.global::<Theme>().clone();
         let full_width = crate::ui::util::full_width_enabled(cx);
+
+        let (page_w, page_h) = self
+            .measured_size
+            .unwrap_or((FALLBACK_PAGE_WIDTH, FALLBACK_PAGE_HEIGHT));
+        let header_metrics = compute_playlist_header_layout(page_w, page_h);
+
+        let view_weak = cx.entity().downgrade();
+        let pending_size = self.pending_measured_size.clone();
+        let prev_size = self.measured_size;
+        let bounds_probe = div().absolute().inset_0().child(
+            canvas(
+                |bounds, _, _| {
+                    let width: f32 = bounds.size.width.into();
+                    let height: f32 = bounds.size.height.into();
+                    (width, height)
+                },
+                move |_, (width, height), _, cx| {
+                    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+                        return;
+                    }
+                    let same_as_prev = prev_size.is_some_and(|(pw, ph)| {
+                        (width - pw).abs() <= 0.5 && (height - ph).abs() <= 0.5
+                    });
+                    if same_as_prev {
+                        return;
+                    }
+                    let same_as_pending = pending_size.get().is_some_and(|(pw, ph)| {
+                        (width - pw).abs() <= 0.5 && (height - ph).abs() <= 0.5
+                    });
+                    if same_as_pending {
+                        return;
+                    }
+                    pending_size.set(Some((width, height)));
+                    let weak = view_weak.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.apply_measured_size(width, height, cx);
+                        });
+                    });
+                },
+            )
+            .size_full(),
+        );
 
         let entity = cx.entity();
         let mut sort_dropdown = dropdown("playlist-sort-dropdown")
-            .w(px(220.0))
+            .w(px(header_metrics.sort_dropdown_width))
             .flex_shrink_0()
             .selected(Self::base_sort(current_sort))
             .on_change(move |method: &PlaylistTrackSortMethod, _, cx| {
@@ -799,12 +905,87 @@ impl Render for PlaylistView {
             sort_dropdown = sort_dropdown.option(method, sort_method_label(method));
         }
 
+        let sort_direction_button: Option<AnyElement> = (!is_custom_sort).then(|| {
+            let is_desc = Self::is_descending(self.sort_method);
+            button()
+                .id("playlist-sort-direction-button")
+                .size(ButtonSize::Large)
+                .on_click(cx.listener(|this: &mut PlaylistView, _, _, cx| {
+                    this.toggle_sort_order(cx);
+                }))
+                .child(
+                    icon(if is_desc {
+                        SORT_DESCENDING
+                    } else {
+                        SORT_ASCENDING
+                    })
+                    .text_color(theme.text_secondary)
+                    .size(ICON_LG),
+                )
+                .tooltip(if is_desc {
+                    build_tooltip(tr!("SORT_ASCENDING"))
+                } else {
+                    build_tooltip(tr!("SORT_DESCENDING"))
+                })
+                .into_any_element()
+        });
+
+        let queue_provider: TrackListingProvider = {
+            // 点击时按屏上快照建队列（所见即所得）：
+            // 播放的顺序正是用户看到的顺序，而不是在
+            // UI 线程 block_on 下重跑排序聚合查询。
+            // PlaylistUpdated 时的 reload() 把快照的
+            // 陈旧窗口压得很小；下面的阻塞兜底纯属防御
+            // （空列表时按钮不带 on_click 渲染，无法触发）。
+            let snapshot = items_clone.clone();
+            Rc::new(move |cx| {
+                let playlist_tracks = if snapshot.is_empty() {
+                    cx.list_playlist_tracks_sorted(playlist_id, current_sort)
+                        .unwrap_or_default()
+                } else {
+                    snapshot.clone()
+                };
+
+                queue_items_from_playlist_rows(&playlist_tracks)
+            })
+        };
+
+        let display_title: SharedString = if self.playlist.is_liked_songs() {
+            tr!("LIKED_SONGS").into()
+        } else {
+            self.playlist.name.0.clone()
+        };
+        let is_system_playlist =
+            self.playlist.is_liked_songs() || self.playlist.playlist_type == PlaylistType::System;
+
+        let header = render_listenfree_playlist_header(
+            PlaylistHeaderProps {
+                playlist_id: self.playlist.id,
+                title: display_title,
+                subtitle: collection_summary,
+                // Meliora SQLite playlist table has no play-count column; never fabricate one.
+                play_count: None,
+                cover_source: self.cover_source,
+                is_system_playlist,
+                track_count: item_count,
+                page_width: page_w,
+                page_height: page_h,
+                queue_provider,
+                sort_direction_button,
+                sort_dropdown: sort_dropdown.into_any_element(),
+            },
+            &theme,
+            window,
+            cx,
+        );
+
         div()
             .image_cache(meliora_cache(
                 ("playlist", self.playlist.id as u64),
                 100,
             ))
             .id("playlist-view")
+            .relative()
             .track_focus(&self.focus_handle)
             .role(gpui::Role::Table)
             .key_context("Library")
@@ -817,164 +998,30 @@ impl Render for PlaylistView {
             .flex_col()
             .flex_shrink(1.0)
             .overflow_x_hidden()
-            .when(!full_width, capped_table_width)
+            // QML header is positioned relative to the complete page.
+            // Keep the inherited table-width preference on the table only.
             .h_full()
+            .min_h(px(0.0))
+            .child(bounds_probe)
             .child(
                 div()
-                    .pt(px(52.0))
                     .flex()
                     .overflow_x_hidden()
-                    .flex_shrink(1.0)
+                    .flex_1()
+                    .min_h(px(0.0))
                     .flex_col()
-                    .h_full()
-                    .child(
-                        div()
-                            .flex()
-                            .overflow_x_hidden()
-                            .flex_shrink(1.0)
-                            .px(px(18.0))
-                            .w_full()
-                            .child(
-                                div()
-                                    .bg(theme.album_art_background)
-                                    .shadow_sm()
-                                    .w(px(160.0))
-                                    .h(px(160.0))
-                                    .flex_shrink_0()
-                                    .rounded(px(theme.radius_sm))
-                                    .overflow_hidden()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        icon(if self.playlist.playlist_type == PlaylistType::System {
-                                            STAR
-                                        } else {
-                                            PLAYLIST
-                                        })
-                                        .size(px(100.0)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .ml(px(18.0))
-                                    .mt_auto()
-                                    .flex_shrink(1.0)
-                                    .flex()
-                                    .flex_col()
-                                    .w_full()
-                                    .overflow_x_hidden()
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::EXTRA_BOLD)
-                                            .text_size(rems(2.5))
-                                            .line_height(rems(2.75))
-                                            .overflow_x_hidden()
-                                            .pb(px(10.0))
-                                            .w_full()
-                                            .text_ellipsis()
-                                            .child(if self.playlist.is_liked_songs() {
-                                                div().child(tr!("LIKED_SONGS"))
-                                            } else {
-                                                div().child(self.playlist.name.clone())
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .pb(px(10.0))
-                                            .text_sm()
-                                            .text_color(theme.text_secondary)
-                                            .child(collection_summary),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_end()
-                                            .justify_between()
-                                            .gap(px(12.0))
-                                            .w_full()
-                                            .child(playback_controls(
-                                                "playlist",
-                                                !self.playlist_track_ids.is_empty(),
-                                                false,
-                                                false,
-                                                {
-                                                    // 点击时按屏上快照建队列（所见即所得）：
-                                                    // 播放的顺序正是用户看到的顺序，而不是在
-                                                    // UI 线程 block_on 下重跑排序聚合查询。
-                                                    // PlaylistUpdated 时的 reload() 把快照的
-                                                    // 陈旧窗口压得很小；下面的阻塞兜底纯属防御
-                                                    // （空列表时按钮不带 on_click 渲染，无法触发）。
-                                                    let snapshot = items_clone.clone();
-                                                    move |cx| {
-                                                        let playlist_tracks =
-                                                            if snapshot.is_empty() {
-                                                                cx.list_playlist_tracks_sorted(
-                                                                    playlist_id,
-                                                                    current_sort,
-                                                                )
-                                                                .unwrap_or_default()
-                                                            } else {
-                                                                snapshot.clone()
-                                                            };
-
-                                                        queue_items_from_playlist_rows(&playlist_tracks)
-                                                    }
-                                                }
-                                            ))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .gap(px(12.0))
-                                                    .items_stretch()
-                                                    .when(!is_custom_sort, |this| {
-                                                        this.child(
-                                                            button()
-                                                                .id("playlist-sort-direction-button")
-                                                                .size(ButtonSize::Large)
-                                                                .on_click(cx.listener(
-                                                                    |this: &mut PlaylistView, _, _, cx| {
-                                                                        this.toggle_sort_order(cx);
-                                                                    },
-                                                                ))
-                                                                .child(
-                                                                    icon(
-                                                                        if Self::is_descending(
-                                                                            self.sort_method,
-                                                                        ) {
-                                                                            SORT_DESCENDING
-                                                                        } else {
-                                                                            SORT_ASCENDING
-                                                                        },
-                                                                    )
-                                                                    .text_color(theme.text_secondary)
-                                                                    .size(ICON_LG),
-                                                                )
-                                                                .tooltip(
-                                                                    if Self::is_descending(self.sort_method)
-                                                                    {
-                                                                        build_tooltip(tr!("SORT_ASCENDING"))
-                                                                    } else {
-                                                                        build_tooltip(tr!(
-                                                                            "SORT_DESCENDING"
-                                                                        ))
-                                                                    },
-                                                                ),
-                                                        )
-                                                    })
-                                                    .child(sort_dropdown),
-                                            ),
-                                    ),
-                            ),
-                    )
+                    .w_full()
+                    .child(header)
                     .child(
                         div()
                             .id("playlist-list-container")
                             .flex()
                             .w_full()
-                            .h_full()
+                            .when(!full_width, capped_table_width)
+                            .flex_1()
+                            .min_h(px(0.0))
                             .relative()
-                            .mt(px(18.0))
+                            .mt(px(header_metrics.list_top_gap))
                             .on_drag_move::<TrackDragData>(cx.listener(
                                 move |this: &mut PlaylistView,
                                       event: &DragMoveEvent<TrackDragData>,

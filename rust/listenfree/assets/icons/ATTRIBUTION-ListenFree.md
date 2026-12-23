@@ -7,4 +7,6 @@ The 23 original `listenfree-*.svg` files are copied byte-for-byte from the proje
 
 - ArtworkTile missing cover (#41): byte-exact original `music.svg` in `listenfree-music.svg`, used by both artist and album tiles as the original `CoverArt.qml` fallback.
 
+- Playlist detail header (#48): byte-exact original `download.svg` (203 bytes, SHA-256 `7d8b20f9d82ec65f8d6587bd64d25c4dc4fd3a0f09ad5ee804a8b9b87f7da00a`) in `listenfree-download.svg`, used by `PlaylistView` header's disabled download button slot; unfavorited/favorited heart and placeholder note icons reuse existing `listenfree-heart.svg`, `listenfree-heartFilled.svg`, and `listenfree-music.svg` without duplication.
+
 They are used through the existing GPUI SVG tint path as QML `IconGlyph` did through `MultiEffect` colorization. Existing Meliora/Tabler assets and their separate licenses are unchanged. This private project reuse is not a general redistribution license or a clearance of unrelated assets.
