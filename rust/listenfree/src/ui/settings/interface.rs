@@ -373,6 +373,15 @@ impl Render for InterfaceSettings {
             ))
             .child(toggle_row(
                 cx,
+                "interface-remember-scroll-position",
+                "interface-remember-scroll-position-check",
+                tr!("INTERFACE_REMEMBER_SCROLL", "Remember list scroll position"),
+                tr!("INTERFACE_REMEMBER_SCROLL_SUBTEXT", "Restore the last position on revisiting library pages or restarting."),
+                interface.remember_scroll_position,
+                |interface| interface.remember_scroll_position = !interface.remember_scroll_position,
+            ))
+            .child(toggle_row(
+                cx,
                 "interface-always-show-scrollbars",
                 "interface-always-show-scrollbars-check",
                 tr!("INTERFACE_ALWAYS_SHOW_SCROLLBARS", "Always show scrollbars"),

@@ -95,6 +95,11 @@ impl Textbox {
         self.input.update(cx, |input, _| input.reset());
     }
 
+    /// Subscribe to the underlying text input changes for validation.
+    pub fn input_model(&self) -> Entity<TextInput> {
+        self.input.clone()
+    }
+
     /// 取当前文本内容。
     pub fn value(&self, cx: &App) -> SharedString {
         self.input.read(cx).content.clone()

@@ -24,6 +24,7 @@ use super::{
 use crate::ui::components::icons::{CROSS, MAXIMIZE, MINIMIZE, MINUS, LISTENFREE_SIDEBAR};
 use crate::ui::design::{ICON_MD, ICON_SM};
 use crate::ui::{
+    components::input::TextInput,
     components::{
         icons::{
             ARROW_LEFT, ARROW_RIGHT, FOLDER_BOLT, FOLDER_SEARCH, MOON, SEARCH, SETTINGS, SUN, icon,
@@ -259,6 +260,7 @@ fn traffic_cluster(window: &mut Window, cx: &mut App) -> impl IntoElement {
 pub struct Header {
     scan_status: Entity<ScanStatus>,
     settings: Entity<Settings>,
+    local_filter: Entity<TextInput>,
 }
 
 impl Header {
@@ -274,7 +276,40 @@ impl Header {
 
             // Observe navigation history so Back/Forward disabled states stay fresh.
             let nav_model = cx.global::<Models>().switcher_model.clone();
-            cx.observe(&nav_model, |_, _, cx| cx.notify()).detach();
+            let filter_focus = cx.focus_handle();
+            let local_filter = TextInput::new(
+                cx,
+                filter_focus,
+                None,
+                Some(tr!("MY_LISTS_FILTER_PLACEHOLDER", "Filter favorites").into()),
+                None,
+            );
+            let nav_for_filter = nav_model.clone();
+            cx.subscribe(
+                &local_filter,
+                move |_: &mut Header, _, text: &SharedString, cx| {
+                    nav_for_filter.update(cx, |nav, cx| {
+                        if nav.current() == ViewSwitchMessage::MyLists
+                            && nav.set_route_filter(ViewSwitchMessage::MyLists, text.as_ref())
+                        {
+                            cx.notify();
+                        }
+                    });
+                },
+            )
+            .detach();
+            cx.observe(&nav_model, |this: &mut Header, nav, cx| {
+                if nav.read(cx).current() == ViewSwitchMessage::MyLists {
+                    let value = nav.read(cx).route_filter(ViewSwitchMessage::MyLists);
+                    if this.local_filter.read(cx).content.as_ref().trim() != value {
+                        let value: SharedString = value.to_owned().into();
+                        this.local_filter
+                            .update(cx, |input, cx| input.set_value(cx, value));
+                    }
+                }
+                cx.notify();
+            })
+            .detach();
 
             // Observe settings so the top-right Theme button flips MOON/SUN immediately.
             let settings = cx.global::<SettingsGlobal>().model.clone();
@@ -283,6 +318,7 @@ impl Header {
             Self {
                 scan_status: ScanStatus::new(cx),
                 settings,
+                local_filter,
             }
         })
     }
@@ -470,11 +506,55 @@ impl Render for Header {
             .items_center()
             .gap(px(HEADER_RIGHT_GAP))
             .child(nav_buttons())
-            .child(search_bar_sized(
-                cx,
-                search_metrics.search_width,
-                search_metrics.show_shortcut_hint,
-            ))
+            .child(
+                if cx.global::<Models>().switcher_model.read(cx).current()
+                    == ViewSwitchMessage::MyLists
+                {
+                    div()
+                        .id("my-lists-route-filter")
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .w(px(search_metrics.search_width))
+                        .min_w(px(0.0))
+                        .flex_shrink(1.0)
+                        .h(px(TOOLBAR_CONTROL_HEIGHT))
+                        .px(px(8.0))
+                        .gap(px(6.0))
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(theme.border_color)
+                        .bg(theme.background_secondary)
+                        .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
+                        .child(
+                            div()
+                                .id("my-lists-global-search")
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .tooltip(build_tooltip(tr!("SEARCH_PLACEHOLDER")))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(Search), cx)
+                                })
+                                .child(icon(SEARCH).size(ICON_SM).text_color(theme.text_secondary)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_xs()
+                                .text_color(theme.text)
+                                .child(self.local_filter.clone()),
+                        )
+                        .into_any_element()
+                } else {
+                    search_bar_sized(
+                        cx,
+                        search_metrics.search_width,
+                        search_metrics.show_shortcut_hint,
+                    )
+                    .into_any_element()
+                },
+            )
             .child(div().flex_1().min_w(px(8.0)))
             .child(right_cluster);
 

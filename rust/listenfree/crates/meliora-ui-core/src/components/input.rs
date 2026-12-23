@@ -843,7 +843,10 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), hsla(0., 0., 0., 0.2))
+            (
+                input.placeholder.clone(),
+                palette::IntoColor::into_color(cx.global::<Theme>().text_secondary),
+            )
         } else {
             (content, style.color)
         };

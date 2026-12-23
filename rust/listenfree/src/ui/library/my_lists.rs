@@ -1,0 +1,1495 @@
+//! ListenFree-style "我的收藏" (`MyListsPage.qml`) local playlist grid and
+//! management view.
+//!
+//! Semantic source of truth (read-only pinned reference
+//! `ListenFree-desktop@09e69cfe03520709aa6b131adbda131516214371`):
+//! - `music_player_desktop/pages/MyListsPage.qml`
+//! - `music_player_desktop/components/ArtworkTile.qml`
+//! - `music_player_desktop/components/CoverArt.qml`
+//! - `music_player_desktop/components/SegmentedTabBar.qml`
+//! - `music_player_desktop/components/UiButton.qml`
+//! - `music_player_desktop/components/RoundIconButton.qml`
+//! - `music_player_desktop/components/AppTheme.qml`
+//! - `music_player_desktop/AppShell.qml` (lines 200, 1250, 1848-1878)
+//! - `src/qmlbridge/collection_service.cpp` (lines 173-206)
+//!
+//! Data & integration contract:
+//! - Construct with [`MyListsView::new`]`(cx, navigation)` where `navigation`
+//!   is `Entity<NavigationHistory>`.
+//! - Left-click navigation emits `ViewSwitchMessage::Playlist(id)` via
+//!   `cx.defer` to avoid re-entrant view switches.
+//! - Uses existing SQLite APIs (`db::list_all_playlists`,
+//!   `db::list_playlist_tracks`), `Playlist`, `LibraryAccess`,
+//!   `PlaylistEvent`, `announce_playlist_update`, and `ManagedImage` cache.
+//!   No SQL query ever runs inside `render`.
+//! - System Liked Songs (`playlist.is_liked_songs()` / `PlaylistType::System`)
+//!   remains openable but cannot be renamed or deleted.
+//! - Exposes `set_filter_text`, `filter_text`, `save_navigation_state`,
+//!   `restore_navigation_state`, and `get_scroll_offset` for upcoming #36
+//!   `AppShell` route/filter/scroll integration.
+//!
+//! Explicit differences / unwired backend capabilities (honestly marked):
+//! - **Main routing (#36)**: this PR only registers `pub(crate) mod my_lists;`
+//!   in `ui/library.rs`; sidebar `MyFavorites` still routes to Liked Songs
+//!   until Dot connects it in #36.
+//! - **Radio tab & online refresh**: kept in their exact QML positions with
+//!   honest empty/disabled states (`opacity: 0.38`, no fabricated items or
+//!   no-op success toasts). Online `更新网络歌单` context menu action is
+//!   hidden for local SQLite playlists (matching `visible: !!reference`).
+//! - **`collectionMorph`**: shared hero-flight overlay is not yet implemented
+//!   in Rust/GPUI; card activation routes directly via
+//!   `ViewSwitchMessage::Playlist(id)`.
+//! - **First-track artwork fallback**: loads `ManagedImageKey::Album(album_id)`
+//!   from one indexed first-row query per playlist (single SQL statement).
+//!   Tracks with `NULL` `album_id` or missing album cover
+//!   fall back to `#8597a5` + `LISTENFREE_MUSIC` glyph; querying per-track
+//!   embedded `track.artwork_id` without an album cover would need a dedicated
+//!   query outside this PR's whitelist.
+//! - **Track-level playlist filtering**: joins playlist display title and
+//!   subtitle, plus asynchronously checks tracks' title, artist, album with
+//!   Unicode lowercase and coalesced latest-query results. No full track
+//!   metadata is retained by the grid.
+//! - **Popup input & confirmation**: uses the shared `Textbox` (no placeholder
+//!   text API yet) and `modal()` (`ModalActive` + Escape/backdrop dismiss),
+//!   with Cancel + Save buttons inside the 350×160 layout. Deletion uses the
+//!   repository's two-click confirmation pattern (`sidebar/playlists.rs`).
+//! - **Duplicate-name errors**: reuses `is_duplicate_playlist_name` and
+//!   `playlist_name_taken_toast` and keeps the popup open so users can edit.
+
+use futures::TryStreamExt;
+use std::{cell::Cell, collections::HashSet, rc::Rc, sync::Arc, time::Instant};
+
+use cntp_i18n::{tr, trn};
+use gpui::{prelude::FluentBuilder, *};
+use tracing::error;
+
+use crate::ui::{
+    app::Pool,
+    components::{
+        button::{ButtonIntent, ButtonSize, button},
+        context::context,
+        icons::{CROSS, LISTENFREE_MUSIC, LISTENFREE_REPEAT, PENCIL, PLUS, icon},
+        managed_image::{ManagedImageKey, managed_image},
+        menu::{menu, menu_item, menu_separator},
+        modal::modal,
+        textbox::Textbox,
+        tooltip::build_tooltip,
+        uniform_grid::uniform_grid,
+    },
+    library::{
+        NavigationHistory, ViewSwitchMessage, artist_view::listenfree_grid_geometry as grid_geo,
+    },
+    library_access::{LibraryAccess, is_duplicate_playlist_name, playlist_name_taken_toast},
+    models::{Models, PlaylistEvent},
+    theme::Theme,
+    util::reduced_motion_enabled,
+};
+use meliora_core::toasts::emit_toast;
+use meliora_library::{
+    db,
+    playlist::announce_playlist_update,
+    types::{Playlist, PlaylistType},
+};
+
+#[allow(dead_code)]
+pub(crate) mod layout;
+
+pub(crate) use layout::{CollectionTab, MyListsNavigationState};
+
+/// Snapshot row loaded off the UI thread when playlists or library contents change.
+#[derive(Clone, Debug)]
+struct MyListEntry {
+    playlist: Playlist,
+    /// `album_id` of the first track (`ORDER BY pl.position ASC`) from
+    /// `db::list_playlist_tracks`, fed into `ManagedImageKey::Album` cache.
+    cover_album_id: Option<i64>,
+}
+
+/// Active create/rename modal state (`MyListsPage.qml:138-145`).
+#[derive(Clone, Copy, Debug)]
+struct NamePopupState {
+    renaming_playlist_id: Option<i64>,
+    pending_focus: bool,
+    pending_select_all: bool,
+}
+
+/// Per-tile hover/press animation state reusing `listenfree_grid_geometry`'s
+/// exact 1.025 / 0.96 / 150ms OutCubic curve and stopping frames when idle.
+struct TileMotion {
+    pointer: grid_geo::TileInteractionState,
+    scale: f32,
+    target: f32,
+    transition: Option<(Instant, f32)>,
+}
+
+impl Default for TileMotion {
+    fn default() -> Self {
+        Self {
+            pointer: grid_geo::TileInteractionState::default(),
+            scale: grid_geo::SCALE_REST,
+            target: grid_geo::SCALE_REST,
+            transition: None,
+        }
+    }
+}
+
+impl TileMotion {
+    fn retarget(&mut self, reduced: bool) {
+        let target = grid_geo::target_tile_scale(self.pointer);
+        if target == self.target {
+            return;
+        }
+        self.target = target;
+        if reduced {
+            self.scale = target;
+            self.transition = None;
+        } else {
+            self.transition = Some((Instant::now(), self.scale));
+        }
+    }
+
+    fn advance(&mut self, elapsed_ms: f32, reduced: bool) -> bool {
+        if reduced {
+            self.scale = self.target;
+            self.transition = None;
+            return false;
+        }
+        let Some((_, from)) = self.transition else {
+            return false;
+        };
+        let (scale, done) = grid_geo::interpolate_tile_scale(
+            from,
+            self.target,
+            elapsed_ms,
+            grid_geo::INTERACTION_DURATION_MS,
+        );
+        self.scale = scale;
+        if done {
+            self.transition = None;
+            false
+        } else {
+            true
+        }
+    }
+}
+
+fn is_dark_theme(theme: &Theme) -> bool {
+    let bg = theme.background_primary;
+    0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
+}
+
+fn playlist_display_title(playlist: &Playlist) -> SharedString {
+    if playlist.is_liked_songs() {
+        tr!("LIKED_SONGS").into()
+    } else if playlist.name.0.is_empty() {
+        tr!("MY_LISTS_UNTITLED_PLAYLIST", "Untitled Playlist").into()
+    } else {
+        playlist.name.0.clone()
+    }
+}
+
+fn format_playlist_subtitle(track_count: i64) -> SharedString {
+    trn!(
+        "MY_LISTS_TRACK_COUNT",
+        "{{count}} track",
+        "{{count}} tracks",
+        count = track_count
+    )
+    .into()
+}
+
+/// Loads all local playlists and each non-empty playlist's first track album id
+/// off the UI thread so `render` performs zero database I/O.
+async fn load_playlist_entries(pool: sqlx::SqlitePool) -> sqlx::Result<Vec<MyListEntry>> {
+    let playlists = db::list_all_playlists(&pool).await?;
+    // One indexed first-item lookup per playlist in a single SQLite statement.
+    // No allocation or transfer of every track merely to display its first cover.
+    let covers: std::collections::HashMap<i64, Option<i64>> =
+        sqlx::query_as::<_, (i64, Option<i64>)>(
+            "SELECT p.id, (SELECT t.album_id FROM playlist_item pi JOIN track t ON t.id=pi.track_id WHERE pi.playlist_id=p.id ORDER BY pi.position, pi.id LIMIT 1) FROM playlist p"
+        ).fetch_all(&pool).await?.into_iter().collect();
+    Ok(playlists
+        .iter()
+        .map(|playlist| MyListEntry {
+            playlist: playlist.clone(),
+            cover_album_id: covers.get(&playlist.id).copied().flatten(),
+        })
+        .collect())
+}
+
+/// Match QML's joined title / artist / album, using Rust Unicode lowercase
+/// rather than SQLite's ASCII-only lower(). Stream rows off the UI thread.
+async fn matching_track_playlists(
+    pool: sqlx::SqlitePool,
+    filter: String,
+) -> sqlx::Result<HashSet<i64>> {
+    let needle = filter.trim().to_lowercase();
+    let mut matched = HashSet::new();
+    let mut rows = sqlx::query_as::<_, (i64, String, Option<String>, Option<String>, Option<String>)>(
+        "SELECT pi.playlist_id, t.title, t.artists, a.title, a.artist_display_override
+         FROM playlist_item pi JOIN track t ON t.id=pi.track_id LEFT JOIN album a ON a.id=t.album_id"
+    ).fetch(&pool);
+    while let Some((id, title, artists, album, album_artist)) = rows.try_next().await? {
+        if matched.contains(&id) {
+            continue;
+        }
+        let artist = artists
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+            .map(|v| v.join(" "))
+            .filter(|s| !s.is_empty())
+            .or(album_artist)
+            .unwrap_or_default();
+        if format!("{} {} {}", title, artist, album.unwrap_or_default())
+            .to_lowercase()
+            .contains(&needle)
+        {
+            matched.insert(id);
+        }
+    }
+    Ok(matched)
+}
+
+/// Local "我的收藏" page (`MyListsPage.qml`) backed by SQLite playlists.
+pub struct MyListsView {
+    entries: Arc<Vec<MyListEntry>>,
+    filtered_cache: Option<Arc<Vec<MyListEntry>>>,
+    navigation: Entity<NavigationHistory>,
+    scroll: UniformListScrollHandle,
+    measured_size: Option<(f32, f32)>,
+    pending_measured_size: Rc<Cell<Option<(f32, f32)>>>,
+    collection_tab: CollectionTab,
+    filter_text: String,
+    track_matches: HashSet<i64>,
+    filter_generation: u64,
+    filter_in_flight: bool,
+    filter_queued: bool,
+    restore_scroll: Option<f32>,
+    reload_generation: u64,
+    reload_in_flight: bool,
+    reload_queued: bool,
+    load_failed: bool,
+    tab_indicator_progress: f32,
+    tab_indicator_target: f32,
+    tab_indicator_transition: Option<(Instant, f32)>,
+    pending_delete_playlist: Option<i64>,
+    name_popup: Option<NamePopupState>,
+    name_input: Entity<Textbox>,
+}
+
+impl MyListsView {
+    /// Creates a new `MyListsView` wired to the shared `NavigationHistory`.
+    pub fn new(cx: &mut App, navigation: Entity<NavigationHistory>) -> Entity<Self> {
+        cx.new(|cx| {
+            let playlist_tracker = cx.global::<Models>().playlist_tracker.clone();
+            cx.subscribe(
+                &playlist_tracker,
+                |this: &mut Self, _, _: &PlaylistEvent, cx| {
+                    this.reload(cx);
+                },
+            )
+            .detach();
+
+            let scanning = cx.global::<Models>().scan_state.clone();
+            cx.observe(&scanning, |this: &mut Self, event, cx| {
+                if event.read(cx).is_complete_with_changes() {
+                    this.reload(cx);
+                }
+            })
+            .detach();
+
+            let weak_self = cx.entity().downgrade();
+            let name_input = Textbox::new_with_submit(cx, StyleRefinement::default(), move |cx| {
+                if let Some(entity) = weak_self.upgrade() {
+                    entity.update(cx, |this, cx| this.submit_name_popup(cx));
+                }
+            });
+
+            let input_model = name_input.read(cx).input_model();
+            cx.subscribe(&input_model, |_: &mut Self, _, _: &SharedString, cx| {
+                cx.notify()
+            })
+            .detach();
+
+            let mut this = Self {
+                entries: Arc::new(Vec::new()),
+                filtered_cache: None,
+                navigation,
+                scroll: UniformListScrollHandle::new(),
+                measured_size: None,
+                pending_measured_size: Rc::new(Cell::new(None)),
+                collection_tab: CollectionTab::Playlists,
+                filter_text: String::new(),
+                track_matches: HashSet::new(),
+                filter_generation: 0,
+                filter_in_flight: false,
+                filter_queued: false,
+                restore_scroll: None,
+                reload_generation: 0,
+                reload_in_flight: false,
+                reload_queued: false,
+                load_failed: false,
+                tab_indicator_progress: 0.0,
+                tab_indicator_target: 0.0,
+                tab_indicator_transition: None,
+                pending_delete_playlist: None,
+                name_popup: None,
+                name_input,
+            };
+            this.reload(cx);
+            this
+        })
+    }
+
+    /// Returns the current vertical scroll offset (`>= 0.0`) for scroll memory.
+    pub fn get_scroll_offset(&self, _cx: &App) -> f32 {
+        let offset: f32 = (-self.scroll.0.borrow().base_handle.offset().y).into();
+        offset.max(0.0)
+    }
+
+    /// Captures tab and scroll offset matching `MyListsPage.qml:15-19`.
+    pub fn save_navigation_state(&self) -> MyListsNavigationState {
+        MyListsNavigationState {
+            tab: self.collection_tab,
+            scroll_y: self.get_scroll_offset_unchecked(),
+        }
+    }
+
+    fn get_scroll_offset_unchecked(&self) -> f32 {
+        let offset: f32 = (-self.scroll.0.borrow().base_handle.offset().y).into();
+        offset.max(0.0)
+    }
+
+    /// Restores tab and scroll offset matching `MyListsPage.qml:16-19`.
+    pub fn restore_navigation_state(
+        &mut self,
+        state: MyListsNavigationState,
+        cx: &mut Context<Self>,
+    ) {
+        self.collection_tab = state.tab;
+        let target = state.tab.index() as f32;
+        self.tab_indicator_progress = target;
+        self.tab_indicator_target = target;
+        self.tab_indicator_transition = None;
+        self.restore_scroll = Some(state.scroll_y.max(0.0));
+        self.apply_pending_scroll_restore();
+        cx.notify();
+    }
+
+    /// Updates route-local search filter (`AppShell.qml:200, 1850`).
+    pub fn set_filter_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        let next = text.into().trim().to_owned();
+        if self.filter_text != next {
+            self.filter_text = next;
+            self.track_matches.clear();
+            self.filtered_cache = None;
+            self.filter_generation = self.filter_generation.wrapping_add(1);
+            self.schedule_track_filter(cx);
+            self.apply_pending_scroll_restore();
+            cx.notify();
+        }
+    }
+
+    fn schedule_track_filter(&mut self, cx: &mut Context<Self>) {
+        if self.filter_text.is_empty() {
+            self.track_matches.clear();
+            self.filter_queued = false;
+            return;
+        }
+        if self.filter_in_flight {
+            self.filter_queued = true;
+            return;
+        }
+        self.filter_in_flight = true;
+        let generation = self.filter_generation;
+        let filter = self.filter_text.clone();
+        let pool = cx.global::<Pool>().0.clone();
+        cx.spawn(async move |this, cx| {
+            // Bound bursts from typing to a coalesced worker.
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(110))
+                .await;
+            let stale = this
+                .update(cx, |view, _| view.filter_generation != generation)
+                .unwrap_or(true);
+            let result = if stale {
+                None
+            } else {
+                Some(
+                    meliora_core::RUNTIME
+                        .spawn(matching_track_playlists(pool, filter))
+                        .await,
+                )
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.filter_in_flight = false;
+                if view.filter_generation == generation {
+                    match result {
+                        Some(Ok(Ok(matches))) => {
+                            view.track_matches = matches;
+                            view.filtered_cache = None;
+                        }
+                        Some(Ok(Err(err))) => tracing::warn!(%err,"my lists: track filter failed"),
+                        Some(Err(err)) => tracing::warn!(?err, "my lists: filter task failed"),
+                        None => {}
+                    }
+                    view.apply_pending_scroll_restore();
+                    cx.notify();
+                }
+                if view.filter_queued {
+                    view.filter_queued = false;
+                    view.schedule_track_filter(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Current route-local search filter string.
+    pub fn filter_text(&self) -> &str {
+        &self.filter_text
+    }
+
+    /// Active collection tab (`Playlists` or `Radio`).
+    pub fn collection_tab(&self) -> CollectionTab {
+        self.collection_tab
+    }
+
+    /// Switches collection tab and resets grid scroll offset (`MyListsPage.qml:41`).
+    pub fn set_collection_tab(&mut self, tab: CollectionTab, cx: &mut Context<Self>) {
+        if self.collection_tab == tab {
+            return;
+        }
+        self.collection_tab = tab;
+        self.pending_delete_playlist = None;
+        self.restore_scroll = None;
+        self.scroll
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(point(px(0.0), px(0.0)));
+
+        let target = tab.index() as f32;
+        self.tab_indicator_target = target;
+        if reduced_motion_enabled(cx) {
+            self.tab_indicator_progress = target;
+            self.tab_indicator_transition = None;
+        } else {
+            self.tab_indicator_transition = Some((Instant::now(), self.tab_indicator_progress));
+        }
+        cx.notify();
+    }
+
+    fn apply_measured_size(&mut self, width: f32, height: f32, cx: &mut Context<Self>) {
+        self.pending_measured_size.set(None);
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let changed = match self.measured_size {
+            Some((prev_w, prev_h)) => (width - prev_w).abs() > 0.5 || (height - prev_h).abs() > 0.5,
+            None => true,
+        };
+        if changed {
+            self.measured_size = Some((width, height));
+            self.apply_pending_scroll_restore();
+            cx.notify();
+        }
+    }
+
+    fn apply_pending_scroll_restore(&mut self) {
+        if self.reload_in_flight || (!self.filter_text.is_empty() && self.filter_in_flight) {
+            return;
+        }
+        let (Some(saved_y), Some((page_w, page_h))) = (self.restore_scroll, self.measured_size)
+        else {
+            return;
+        };
+        let metrics = layout::compute_my_lists_grid_layout(page_w, page_h);
+        let item_count = if self.collection_tab.is_radio() {
+            0
+        } else {
+            self.filtered_entries().len()
+        };
+        let clamped = layout::clamp_navigation_scroll(saved_y, item_count, &metrics);
+        self.scroll
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(point(px(0.0), px(-clamped)));
+        self.restore_scroll = None;
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        if self.reload_in_flight {
+            self.reload_queued = true;
+            return;
+        }
+        self.reload_in_flight = true;
+        self.reload_generation = self.reload_generation.wrapping_add(1);
+        let generation = self.reload_generation;
+        let pool = cx.global::<Pool>().0.clone();
+
+        cx.spawn(async move |this, cx| {
+            let loaded = meliora_core::RUNTIME
+                .spawn(load_playlist_entries(pool))
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.reload_in_flight = false;
+                if this.reload_generation != generation {
+                    return;
+                }
+
+                match loaded {
+                    Ok(Ok(entries)) => {
+                        this.entries = Arc::new(entries);
+                        this.filtered_cache = None;
+                        this.track_matches.clear();
+                        this.load_failed = false;
+                        this.filter_generation = this.filter_generation.wrapping_add(1);
+                        this.schedule_track_filter(cx);
+                        this.apply_pending_scroll_restore();
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(error = %err, "my lists: playlist reload failed");
+                        this.load_failed = true;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = ?err, "my lists: playlist reload task failed");
+                        this.load_failed = true;
+                    }
+                }
+                cx.notify();
+
+                if this.reload_queued {
+                    this.reload_queued = false;
+                    this.reload(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn filtered_entries(&mut self) -> Arc<Vec<MyListEntry>> {
+        if self.filter_text.is_empty() {
+            return self.entries.clone();
+        }
+        if let Some(entries) = &self.filtered_cache {
+            return entries.clone();
+        }
+        let entries: Arc<Vec<MyListEntry>> = Arc::new(
+            self.entries
+                .iter()
+                .filter(|entry| {
+                    let title = playlist_display_title(&entry.playlist);
+                    let subtitle = format_playlist_subtitle(entry.playlist.track_count);
+                    self.track_matches.contains(&entry.playlist.id)
+                        || layout::matches_playlist_filter(
+                            title.as_ref(),
+                            entry.playlist.name.0.as_ref(),
+                            subtitle.as_ref(),
+                            &self.filter_text,
+                        )
+                })
+                .cloned()
+                .collect(),
+        );
+        self.filtered_cache = Some(entries.clone());
+        entries
+    }
+
+    fn is_system_playlist_id(&self, playlist_id: i64) -> bool {
+        // Unknown/stale IDs are not eligible for destructive actions.
+        !self.entries.iter().any(|entry| {
+            entry.playlist.id == playlist_id && entry.playlist.playlist_type == PlaylistType::User
+        })
+    }
+
+    fn open_create_popup(&mut self, cx: &mut Context<Self>) {
+        self.name_input.update(cx, |input, cx| input.reset(cx));
+        self.name_popup = Some(NamePopupState {
+            renaming_playlist_id: None,
+            pending_focus: true,
+            pending_select_all: false,
+        });
+        cx.notify();
+    }
+
+    fn open_rename_popup(&mut self, playlist: &Playlist, cx: &mut Context<Self>) {
+        if !layout::playlist_menu_capabilities(playlist.playlist_type == PlaylistType::System)
+            .can_rename
+        {
+            return;
+        }
+        let current_name = playlist.name.0.clone();
+        self.name_input.update(cx, |input, cx| {
+            input.set_value(cx, current_name);
+        });
+        self.name_popup = Some(NamePopupState {
+            renaming_playlist_id: Some(playlist.id),
+            pending_focus: true,
+            pending_select_all: true,
+        });
+        cx.notify();
+    }
+
+    fn close_name_popup(&mut self, cx: &mut Context<Self>) {
+        if self.name_popup.take().is_some() {
+            self.name_input.update(cx, |input, cx| input.reset(cx));
+            cx.notify();
+        }
+    }
+
+    fn submit_name_popup(&mut self, cx: &mut Context<Self>) {
+        let Some(popup) = self.name_popup else {
+            return;
+        };
+        let raw_value = self.name_input.read(cx).value(cx);
+        let name = match layout::validate_playlist_name(raw_value.as_ref()) {
+            layout::PlaylistNameValidation::Valid(trimmed) => trimmed,
+            layout::PlaylistNameValidation::Empty => {
+                // Keep popup open on empty/whitespace input, matching
+                // MyListsPage.qml:145 (`enabled: nameField.text.trim().length > 0`).
+                return;
+            }
+        };
+
+        match popup.renaming_playlist_id {
+            Some(pl_id) => {
+                if self.is_system_playlist_id(pl_id) {
+                    self.close_name_popup(cx);
+                    return;
+                }
+                match cx.rename_playlist(pl_id, &name) {
+                    Ok(()) => {
+                        let tracker = cx.global::<Models>().playlist_tracker.clone();
+                        announce_playlist_update(&tracker, cx, pl_id);
+                        self.name_popup = None;
+                        self.name_input.update(cx, |input, cx| input.reset(cx));
+                    }
+                    Err(err) => {
+                        if is_duplicate_playlist_name(&err) {
+                            emit_toast(playlist_name_taken_toast(&name));
+                        } else {
+                            error!("Failed to rename playlist {}: {}", pl_id, err);
+                        }
+                    }
+                }
+            }
+            None => match cx.create_playlist(&name) {
+                Ok(id) => {
+                    let tracker = cx.global::<Models>().playlist_tracker.clone();
+                    announce_playlist_update(&tracker, cx, id);
+                    self.name_popup = None;
+                    self.name_input.update(cx, |input, cx| input.reset(cx));
+                }
+                Err(err) => {
+                    if is_duplicate_playlist_name(&err) {
+                        emit_toast(playlist_name_taken_toast(&name));
+                    } else {
+                        error!("Failed to create playlist '{}': {}", name, err);
+                    }
+                }
+            },
+        }
+        cx.notify();
+    }
+
+    fn clear_pending_delete_playlist(&mut self, cx: &mut Context<Self>) {
+        if self.pending_delete_playlist.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn delete_playlist(&mut self, pl_id: i64, cx: &mut Context<Self>) {
+        if self.is_system_playlist_id(pl_id) {
+            return;
+        }
+        if let Err(err) = cx.delete_playlist(pl_id) {
+            error!("Failed to delete playlist {}: {}", pl_id, err);
+            return;
+        }
+
+        self.pending_delete_playlist = None;
+
+        let playlist_tracker = cx.global::<Models>().playlist_tracker.clone();
+        playlist_tracker.update(cx, |_, cx| cx.emit(PlaylistEvent::PlaylistDeleted(pl_id)));
+
+        let playlist_sort_methods = cx.global::<Models>().playlist_sort_methods.clone();
+        playlist_sort_methods.update(cx, |map, _| {
+            map.remove(&pl_id);
+        });
+
+        let switcher_model = cx.global::<Models>().switcher_model.clone();
+        switcher_model.update(cx, |history, cx| {
+            let was_current = history.current() == ViewSwitchMessage::Playlist(pl_id);
+            history.retain(|v| *v != ViewSwitchMessage::Playlist(pl_id));
+            if was_current {
+                cx.emit(ViewSwitchMessage::Refresh);
+            }
+            cx.notify();
+        });
+    }
+
+    fn navigate_to_playlist(
+        navigation: &Entity<NavigationHistory>,
+        playlist_id: i64,
+        cx: &mut App,
+    ) {
+        let navigation = navigation.clone();
+        cx.defer(move |cx| {
+            navigation.update(cx, |_, cx| {
+                cx.emit(ViewSwitchMessage::Playlist(playlist_id));
+            });
+        });
+    }
+
+    fn advance_tab_indicator(&mut self, window: &mut Window, cx: &App) {
+        let reduced = reduced_motion_enabled(cx);
+        if reduced {
+            self.tab_indicator_progress = self.tab_indicator_target;
+            self.tab_indicator_transition = None;
+            return;
+        }
+        let Some((start, from)) = self.tab_indicator_transition else {
+            return;
+        };
+        let elapsed_ms = start.elapsed().as_secs_f32() * 1000.0;
+        let (progress, done) = layout::interpolate_tab_indicator(
+            from,
+            self.tab_indicator_target,
+            elapsed_ms,
+            layout::TAB_SLIDE_DURATION_MS,
+            false,
+        );
+        self.tab_indicator_progress = progress;
+        if done {
+            self.tab_indicator_transition = None;
+        } else {
+            window.request_animation_frame();
+        }
+    }
+
+    fn render_tile(
+        entry: &MyListEntry,
+        metrics: layout::MyListsGridLayout,
+        navigation: &Entity<NavigationHistory>,
+        view_weak: &WeakEntity<Self>,
+        pending_delete_playlist: Option<i64>,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let playlist = &entry.playlist;
+        let pl_id = playlist.id;
+        let tile_key = pl_id as u64;
+        let is_system = playlist.playlist_type == PlaylistType::System;
+        let caps = layout::playlist_menu_capabilities(is_system);
+        let title = playlist_display_title(playlist);
+        let subtitle = format_playlist_subtitle(playlist.track_count);
+        let title_color = theme.text;
+        let subtitle_color = theme.text_secondary;
+
+        let motion = window.use_keyed_state(("my-list-motion", tile_key), cx, |_, _| {
+            TileMotion::default()
+        });
+        let reduced = reduced_motion_enabled(cx);
+        let mut animating = false;
+        motion.update(cx, |state, _| {
+            let elapsed_ms = state
+                .transition
+                .map(|(start, _)| start.elapsed().as_secs_f32() * 1000.0)
+                .unwrap_or(0.0);
+            animating = state.advance(elapsed_ms, reduced);
+        });
+        if animating {
+            window.request_animation_frame();
+        }
+
+        let scale = motion.read(cx).scale;
+        let side = metrics.tile_size * scale;
+        let radius = grid_geo::tile_corner_radius(metrics.tile_size, false) * scale;
+        let glyph_size = grid_geo::placeholder_glyph_size(metrics.tile_size) * scale;
+        // Derive decode hints from unscaled tile_size so hover/press animations
+        // never change the ManagedImage cache key or trigger re-decoding.
+        let thumb_pixels =
+            grid_geo::artwork_pixels_for_tile(metrics.tile_size, window.scale_factor());
+
+        let image = div()
+            .size(px(side))
+            .rounded(px(radius))
+            .bg(rgb(0x8597a5))
+            .overflow_hidden()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                icon(LISTENFREE_MUSIC)
+                    .size(px(glyph_size))
+                    .text_color(rgba(0xffffffe0)),
+            )
+            .when_some(entry.cover_album_id, |this, album_id| {
+                this.child(
+                    div().absolute().top_0().left_0().size(px(side)).child(
+                        managed_image(("my-list-art", tile_key), ManagedImageKey::Album(album_id))
+                            .size(px(side))
+                            .rounded(px(radius))
+                            .thumb_max(thumb_pixels)
+                            .object_fit(ObjectFit::Cover),
+                    ),
+                )
+            });
+
+        let hover = motion.clone();
+        let down = motion.clone();
+        let up = motion.clone();
+        let up_out = motion;
+        let nav_click = navigation.clone();
+
+        // Keep the hitbox fixed at tile_size × (tile_size + 43) while scaling the
+        // visual subtree around its center so hover never oscillates on edges.
+        let tile = div()
+            .id(("my-list-tile", tile_key))
+            .relative()
+            .w(px(metrics.tile_size))
+            .h(px(metrics.tile_height))
+            .cursor_pointer()
+            .on_hover(move |yes, _, cx| {
+                let reduced = reduced_motion_enabled(cx);
+                hover.update(cx, |state, cx| {
+                    if state.pointer.hovered != *yes {
+                        state.pointer.hovered = *yes;
+                        if !*yes {
+                            state.pointer.pressed = false;
+                        }
+                        state.retarget(reduced);
+                        cx.notify();
+                    }
+                });
+            })
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                let reduced = reduced_motion_enabled(cx);
+                down.update(cx, |state, cx| {
+                    if !state.pointer.pressed {
+                        state.pointer.pressed = true;
+                        state.retarget(reduced);
+                        cx.notify();
+                    }
+                });
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                let reduced = reduced_motion_enabled(cx);
+                up.update(cx, |state, cx| {
+                    if state.pointer.pressed {
+                        state.pointer.pressed = false;
+                        state.retarget(reduced);
+                        cx.notify();
+                    }
+                });
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                let reduced = reduced_motion_enabled(cx);
+                up_out.update(cx, |state, cx| {
+                    if state.pointer.pressed {
+                        state.pointer.pressed = false;
+                        state.retarget(reduced);
+                        cx.notify();
+                    }
+                });
+            })
+            .on_click(move |_, _, cx| {
+                Self::navigate_to_playlist(&nav_click, pl_id, cx);
+            })
+            .child(
+                div()
+                    .absolute()
+                    .left(px((metrics.tile_size - side) / 2.0))
+                    .top(px(metrics.tile_height * (1.0 - scale) / 2.0))
+                    .w(px(side))
+                    .h(px(metrics.tile_height * scale))
+                    .child(image)
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(layout::tile_title_y(metrics.tile_size) * scale))
+                            .w_full()
+                            .text_size(px(grid_geo::TILE_TITLE_FONT_SIZE * scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_center()
+                            .text_color(title_color)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(layout::tile_subtitle_y(metrics.tile_size) * scale))
+                            .w_full()
+                            .text_size(px(grid_geo::TILE_SUBTITLE_FONT_SIZE * scale))
+                            .text_center()
+                            .text_color(subtitle_color)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(subtitle),
+                    ),
+            );
+
+        let nav_menu = navigation.clone();
+        let weak_close = view_weak.clone();
+        let weak_rename = view_weak.clone();
+        let weak_delete = view_weak.clone();
+        let playlist_for_rename = playlist.clone();
+        let pending_confirm = pending_delete_playlist == Some(pl_id);
+
+        let wrapped = context(("my-list-context", tile_key))
+            .with(tile)
+            .on_close(move |_, cx| {
+                if let Some(entity) = weak_close.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        this.clear_pending_delete_playlist(cx);
+                    });
+                }
+            })
+            .menu_on_open(move |_, cx| {
+                let theme = cx.global::<Theme>();
+                let status_error = theme.status_error;
+                let elevated_bg = theme.elevated_background;
+                let nav_open = nav_menu.clone();
+                let weak_rename = weak_rename.clone();
+                let weak_delete = weak_delete.clone();
+                let playlist_for_rename = playlist_for_rename.clone();
+
+                div()
+                    .bg(elevated_bg)
+                    .child(
+                        menu()
+                            .text_color(theme.text)
+                            .min_w(px(layout::CONTEXT_MENU_WIDTH))
+                            .p(px(layout::CONTEXT_MENU_PADDING))
+                            .when(caps.can_open, |m| {
+                                m.item(menu_item(
+                                    ("my-list-open", tile_key),
+                                    None::<&'static str>,
+                                    tr!("MY_LISTS_OPEN_PLAYLIST", "Open playlist"),
+                                    move |_, _, cx| {
+                                        Self::navigate_to_playlist(&nav_open, pl_id, cx);
+                                    },
+                                ))
+                            })
+                            .when(caps.can_rename || caps.can_remove, |m| {
+                                m.item(menu_separator())
+                            })
+                            .when(caps.can_rename, |m| {
+                                m.item(menu_item(
+                                    ("my-list-rename", tile_key),
+                                    Some(PENCIL),
+                                    tr!("RENAME_PLAYLIST"),
+                                    move |_, _, cx| {
+                                        if let Some(entity) = weak_rename.upgrade() {
+                                            let playlist = playlist_for_rename.clone();
+                                            entity.update(cx, move |this, cx| {
+                                                this.open_rename_popup(&playlist, cx);
+                                            });
+                                        }
+                                    },
+                                ))
+                            })
+                            .when(caps.can_remove, |m| {
+                                if pending_confirm {
+                                    m.item(
+                                        menu_item(
+                                            ("my-list-remove-confirm", tile_key),
+                                            Some(CROSS),
+                                            tr!("DELETE_PLAYLIST_CONFIRM"),
+                                            move |_, _, cx| {
+                                                if let Some(entity) = weak_delete.upgrade() {
+                                                    entity.update(cx, |this, cx| {
+                                                        this.delete_playlist(pl_id, cx);
+                                                    });
+                                                }
+                                            },
+                                        )
+                                        .text_color(status_error)
+                                        .icon_color(status_error),
+                                    )
+                                } else {
+                                    m.item(menu_item(
+                                        ("my-list-remove", tile_key),
+                                        Some(CROSS),
+                                        tr!("MY_LISTS_REMOVE_PLAYLIST", "Remove from My Favorites"),
+                                        move |_, _, cx| {
+                                            if let Some(entity) = weak_delete.upgrade() {
+                                                entity.update(cx, |this, cx| {
+                                                    this.pending_delete_playlist = Some(pl_id);
+                                                    cx.notify();
+                                                });
+                                            }
+                                            cx.stop_propagation();
+                                        },
+                                    ))
+                                }
+                            }),
+                    )
+                    .into_any_element()
+            });
+
+        div()
+            .w_full()
+            .h_full()
+            .flex()
+            .justify_center()
+            .child(wrapped)
+            .into_any_element()
+    }
+
+    fn render_segmented_tabs(
+        &self,
+        is_dark: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let glass_bg = if is_dark {
+            rgba(0xffffff1f)
+        } else {
+            rgba(0xffffff29)
+        };
+        let glass_border = if is_dark {
+            rgba(0xffffff38)
+        } else {
+            rgba(0x0000002c)
+        };
+        let pill_bg = if is_dark {
+            rgba(0x434f59d4)
+        } else {
+            rgba(0xf7f8fad9)
+        };
+        let hover_bg = rgba(0xffffff24);
+        let pill_x = layout::tab_indicator_x(self.tab_indicator_progress);
+        let active_tab = self.collection_tab;
+
+        let text_color = theme.text;
+        let mut tab_items = Vec::with_capacity(2);
+        for (tab, id, label) in [
+            (
+                CollectionTab::Playlists,
+                "my-lists-tab-playlists",
+                SharedString::from(tr!("MY_LISTS_TAB_PLAYLISTS", "Playlists")),
+            ),
+            (
+                CollectionTab::Radio,
+                "my-lists-tab-radio",
+                SharedString::from(tr!("MY_LISTS_TAB_RADIO", "Radio")),
+            ),
+        ] {
+            let selected = active_tab == tab;
+            tab_items.push(
+                div()
+                    .id(id)
+                    .w(px(layout::TAB_CELL_WIDTH))
+                    .h(px(layout::TAB_CELL_HEIGHT))
+                    .rounded(px(layout::TAB_CELL_RADIUS))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .when(!selected, |this| this.hover(move |s| s.bg(hover_bg)))
+                    .text_size(px(layout::TAB_FONT_SIZE))
+                    .font_weight(if selected {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(text_color)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_collection_tab(tab, cx);
+                    }))
+                    .child(label),
+            );
+        }
+
+        // Do not chain `.relative()` after `.absolute()` in GPUI (it overwrites Position).
+        div()
+            .absolute()
+            .left(px(layout::TAB_BAR_X))
+            .top(px(layout::TAB_BAR_Y))
+            .w(px(layout::TAB_BAR_WIDTH))
+            .h(px(layout::TAB_BAR_HEIGHT))
+            .rounded(px(layout::TAB_BAR_RADIUS))
+            .bg(glass_bg)
+            .border_1()
+            .border_color(glass_border)
+            .backdrop_blur(px(layout::TAB_BAR_BLUR_PX))
+            .overflow_hidden()
+            .child(
+                div()
+                    .absolute()
+                    .left(px(pill_x))
+                    .top(px(layout::TAB_OUTER_PADDING))
+                    .w(px(layout::TAB_CELL_WIDTH))
+                    .h(px(layout::TAB_CELL_HEIGHT))
+                    .rounded(px(layout::TAB_CELL_RADIUS))
+                    .bg(pill_bg),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(layout::TAB_OUTER_PADDING))
+                    .top(px(layout::TAB_OUTER_PADDING))
+                    .flex()
+                    .items_center()
+                    .children(tab_items),
+            )
+            .into_any_element()
+    }
+
+    fn render_name_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(popup) = self.name_popup.as_mut() else {
+            return div().into_any_element();
+        };
+        let is_renaming = popup.renaming_playlist_id.is_some();
+        let should_focus = popup.pending_focus;
+        let should_select_all = popup.pending_select_all;
+        popup.pending_focus = false;
+        popup.pending_select_all = false;
+
+        if should_select_all {
+            self.name_input.update(cx, |input, cx| {
+                input.select_all(cx);
+            });
+        }
+        if should_focus {
+            let focus = self.name_input.read(cx).focus_handle();
+            focus.focus(window, cx);
+        }
+
+        let theme = cx.global::<Theme>();
+        let title_color = theme.text;
+        let popup_title: SharedString = if is_renaming {
+            tr!("RENAME_PLAYLIST").into()
+        } else {
+            tr!("MY_LISTS_CREATE_TITLE", "New Playlist").into()
+        };
+        let input = self.name_input.clone();
+        let valid_name = !input.read(cx).value(cx).trim().is_empty();
+        let weak_exit = cx.entity().downgrade();
+
+        modal()
+            .on_exit(move |_, cx| {
+                if let Some(entity) = weak_exit.upgrade() {
+                    entity.update(cx, |this, cx| this.close_name_popup(cx));
+                }
+            })
+            .child(
+                div()
+                    .w(px(layout::NAME_POPUP_WIDTH))
+                    .h(px(layout::NAME_POPUP_HEIGHT))
+                    .p(px(layout::NAME_POPUP_PADDING))
+                    .flex()
+                    .flex_col()
+                    .gap(px(layout::NAME_POPUP_SPACING))
+                    .child(
+                        div()
+                            .text_size(px(layout::NAME_POPUP_TITLE_FONT_SIZE))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(title_color)
+                            .child(popup_title),
+                    )
+                    .child(input)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                button()
+                                    .id("my-lists-name-cancel")
+                                    .size(ButtonSize::Small)
+                                    .child(tr!("CANCEL"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_name_popup(cx);
+                                    })),
+                            )
+                            .child(
+                                button()
+                                    .id("my-lists-name-save")
+                                    .size(ButtonSize::Small)
+                                    .intent(ButtonIntent::Primary)
+                                    .child(tr!("MY_LISTS_SAVE", "Save"))
+                                    .when(!valid_name, |button| button.opacity(0.38))
+                                    .when(valid_name, |button| {
+                                        button.on_click(cx.listener(|this, _, _, cx| {
+                                            this.submit_name_popup(cx);
+                                        }))
+                                    }),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for MyListsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.advance_tab_indicator(window, cx);
+
+        let view_weak = cx.entity().downgrade();
+        let pending_size = self.pending_measured_size.clone();
+        let prev_size = self.measured_size;
+        let bounds_probe = div().absolute().inset_0().child(
+            canvas(
+                |bounds, _, _| {
+                    let width: f32 = bounds.size.width.into();
+                    let height: f32 = bounds.size.height.into();
+                    (width, height)
+                },
+                move |_, (width, height), _, cx| {
+                    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+                        return;
+                    }
+                    let same_as_prev = prev_size.is_some_and(|(pw, ph)| {
+                        (width - pw).abs() <= 0.5 && (height - ph).abs() <= 0.5
+                    });
+                    if same_as_prev {
+                        return;
+                    }
+                    let same_as_pending = pending_size.get().is_some_and(|(pw, ph)| {
+                        (width - pw).abs() <= 0.5 && (height - ph).abs() <= 0.5
+                    });
+                    if same_as_pending {
+                        return;
+                    }
+                    pending_size.set(Some((width, height)));
+                    let weak = view_weak.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.apply_measured_size(width, height, cx);
+                        });
+                    });
+                },
+            )
+            .size_full(),
+        );
+
+        let (page_w, page_h) = self
+            .measured_size
+            .unwrap_or((layout::FALLBACK_PAGE_WIDTH, layout::FALLBACK_PAGE_HEIGHT));
+        let metrics = layout::compute_my_lists_grid_layout(page_w, page_h);
+
+        let visible_entries: Arc<Vec<MyListEntry>> = if self.collection_tab.is_radio() {
+            Arc::new(Vec::new())
+        } else {
+            self.filtered_entries()
+        };
+        let visible_count = visible_entries.len();
+        let empty_state = layout::resolve_empty_state(
+            self.collection_tab,
+            visible_count,
+            self.load_failed,
+            &self.filter_text,
+        );
+
+        let theme = cx.global::<Theme>().clone();
+        let is_dark = is_dark_theme(&theme);
+        let count_text: SharedString = if self.collection_tab.is_radio() {
+            trn!(
+                "MY_LISTS_RADIO_COUNT",
+                "{{count}} radio station or podcast",
+                "{{count}} radio stations & podcasts",
+                count = 0usize
+            )
+            .into()
+        } else {
+            trn!(
+                "MY_LISTS_COUNT",
+                "{{count}} playlist",
+                "{{count}} playlists",
+                count = visible_count
+            )
+            .into()
+        };
+
+        let empty_label = if !self.collection_tab.is_radio()
+            && visible_count == 0
+            && (self.filter_in_flight || self.reload_in_flight)
+        {
+            Some(tr!("MY_LISTS_LOADING", "Loading favorites…"))
+        } else {
+            empty_state.map(|kind| match kind {
+                layout::EmptyStateKind::LoadFailed => {
+                    tr!("MY_LISTS_READ_FAILED", "Could not load playlists")
+                }
+                layout::EmptyStateKind::RadioUnavailable => tr!(
+                    "MY_LISTS_RADIO_UNAVAILABLE",
+                    "Radio and podcasts are not yet available"
+                ),
+                layout::EmptyStateKind::NoSearchMatch => {
+                    tr!("MY_LISTS_NO_MATCH", "No matching favorites")
+                }
+                layout::EmptyStateKind::NoPlaylists => tr!(
+                    "MY_LISTS_EMPTY_PLAYLISTS",
+                    "Create a playlist to save your favorite music"
+                ),
+            })
+        };
+
+        let tabs = self.render_segmented_tabs(is_dark, &theme, cx);
+        let nav = self.navigation.clone();
+        let tile_weak = cx.entity().downgrade();
+        let tile_theme = theme.clone();
+        let pending_delete = self.pending_delete_playlist;
+        let scroll = self.scroll.clone();
+        let name_popup = self.render_name_popup(window, cx);
+
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .w_full()
+            .h_full()
+            .min_h(px(0.0))
+            .child(bounds_probe)
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(layout::GRID_Y))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(layout::HEADER_TITLE_X))
+                            .top(px(layout::HEADER_TITLE_Y))
+                            .flex()
+                            .flex_col()
+                            .gap(px(layout::HEADER_TITLE_SPACING))
+                            .child(
+                                div()
+                                    .text_size(px(layout::HEADER_TITLE_FONT_SIZE))
+                                    .line_height(px(30.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text)
+                                    .child(tr!("NAV_MY_FAVORITES")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(layout::HEADER_COUNT_FONT_SIZE))
+                                    .line_height(px(14.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(count_text),
+                            ),
+                    )
+                    .when(self.collection_tab.shows_playlist_actions(), |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .right(px(layout::HEADER_ACTIONS_RIGHT))
+                                .top(px(layout::HEADER_ACTIONS_Y))
+                                .flex()
+                                .items_center()
+                                .gap(px(layout::HEADER_ACTIONS_GAP))
+                                .child(
+                                    button()
+                                        .id("my-lists-create-playlist")
+                                        .min_w(px(layout::CREATE_BUTTON_MIN_WIDTH))
+                                        .h(px(layout::CREATE_BUTTON_HEIGHT))
+                                        .px(px(layout::CREATE_BUTTON_PADDING_X))
+                                        .rounded(px(layout::CREATE_BUTTON_RADIUS))
+                                        .gap(px(layout::CREATE_BUTTON_GAP))
+                                        .text_size(px(layout::CREATE_BUTTON_FONT_SIZE))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.text)
+                                        .child(
+                                            icon(PLUS)
+                                                .size(px(layout::CREATE_BUTTON_ICON_SIZE))
+                                                .text_color(theme.text),
+                                        )
+                                        .child(tr!("MY_LISTS_CREATE_BUTTON", "New Playlist"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_create_popup(cx);
+                                        })),
+                                )
+                                .child(
+                                    // Online refresh backend is not yet connected:
+                                    // keep original slot and glyph with QML disabled opacity (0.38).
+                                    div()
+                                        .id("my-lists-refresh-unavailable")
+                                        .size(px(layout::REFRESH_BUTTON_DIAMETER))
+                                        .rounded(px(layout::REFRESH_BUTTON_DIAMETER / 2.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .opacity(layout::REFRESH_BUTTON_DISABLED_OPACITY)
+                                        .tooltip(build_tooltip(tr!(
+                                            "MY_LISTS_REFRESH_UNAVAILABLE",
+                                            "Online playlist refresh is not yet available"
+                                        )))
+                                        .child(
+                                            icon(LISTENFREE_REPEAT)
+                                                .size(px(layout::refresh_button_glyph_size()))
+                                                .text_color(theme.text),
+                                        ),
+                                ),
+                        )
+                    })
+                    .child(tabs),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .child(
+                        div().w_full().h_full().px(px(layout::GRID_X)).child(
+                            uniform_grid(
+                                "listenfree-my-lists-grid",
+                                visible_count,
+                                Some(scroll),
+                                move |idx, window, cx| {
+                                    Self::render_tile(
+                                        &visible_entries[idx],
+                                        metrics,
+                                        &nav,
+                                        &tile_weak,
+                                        pending_delete,
+                                        &tile_theme,
+                                        window,
+                                        cx,
+                                    )
+                                },
+                            )
+                            .min_item_width(px(metrics.uniform_grid_min_item_width))
+                            .fixed_item_height(px(metrics.cell_height))
+                            .bottom_padding(px(metrics.bottom_margin)),
+                        ),
+                    )
+                    .when_some(empty_label, |this, label| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .px(px(layout::GRID_X))
+                                .child(
+                                    div()
+                                        .text_size(px(layout::EMPTY_MESSAGE_FONT_SIZE))
+                                        .text_color(theme.text_secondary)
+                                        .text_center()
+                                        .child(label),
+                                ),
+                        )
+                    }),
+            )
+            .child(name_popup)
+    }
+}
