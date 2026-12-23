@@ -330,8 +330,8 @@
     "description": null
   },
   "CANCEL": {
-    "context": "sources.rs",
-    "definedIn": "src/ui/settings/sources.rs:250",
+    "context": "playlists.rs",
+    "definedIn": "src/ui/library/sidebar/playlists.rs:857",
     "plural": false,
     "description": null
   },
