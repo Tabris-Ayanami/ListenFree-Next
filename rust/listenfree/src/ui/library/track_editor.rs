@@ -1965,7 +1965,7 @@ impl TrackEditorDialog {
             } else {
                 layout::DISABLED_OPACITY
             })
-            .tooltip(build_tooltip(tr!("CLOSE").into()))
+            .tooltip(build_tooltip(tr!("CLOSE")))
             .when(enabled, |this| {
                 this.cursor_pointer()
                     .on_hover(cx.listener(|this, yes: &bool, _, cx| {
@@ -2599,6 +2599,7 @@ impl TrackEditorDialog {
                 .flex_col()
                 .gap(px(layout::FIELD_LABEL_GAP))
                 .flex_shrink_0()
+                .id("lf-track-editor-path-tooltip")
                 .tooltip(build_tooltip(SharedString::from(path.to_owned())))
                 .child(
                     div()
@@ -2721,10 +2722,10 @@ impl Render for TrackEditorDialog {
             _ => None,
         };
 
-        let basic_page = self.render_basic_page(&m, palette, cx);
-        let lyrics_page = self.render_lyrics_page(&m, palette, cx);
+        let basic_page = self.render_basic_page(&m, palette, cx).into_any_element();
+        let lyrics_page = self.render_lyrics_page(&m, palette, cx).into_any_element();
         let properties_page =
-            self.render_properties_page(&m, &props, &draft.track_path, palette, cx);
+            self.render_properties_page(&m, &props, &draft.track_path, palette, cx).into_any_element();
 
         let save_button = Self::render_ui_button(
             "lf-track-editor-save",
@@ -2762,7 +2763,7 @@ impl Render for TrackEditorDialog {
                 }
             },
         );
-        let close_button = self.render_close_button(self.session.is_open(), palette, cx);
+        let close_button = self.render_close_button(self.session.is_open(), palette, cx).into_any_element();
 
         let dialog_surface = div()
             .id("lf-track-editor-surface")

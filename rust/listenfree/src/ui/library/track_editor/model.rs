@@ -120,7 +120,18 @@ impl EditorArtworkRef {
             EditorArtworkRef::InternalUri(_) => {
                 value.starts_with("!db://") || value.starts_with("!bundled:")
             }
-            EditorArtworkRef::EmbeddedTrack(_) | EditorArtworkRef::ImagePath(_) => true,
+            EditorArtworkRef::EmbeddedTrack(_) | EditorArtworkRef::ImagePath(_) => {
+                // Reject URI schemes, relative paths, UNC/mapped device names and
+                // Win32 device namespaces. Filesystem canonicalization and the
+                // actual local-file authorization remain the host's responsibility.
+                let bytes = value.as_bytes();
+                let posix = value.starts_with('/') && !value.starts_with("//");
+                let drive = bytes.len() >= 3
+                    && bytes[0].is_ascii_alphabetic()
+                    && bytes[1] == b':'
+                    && matches!(bytes[2], b'/' | b'\\');
+                !value.contains('\0') && (posix || drive)
+            },
         }
     }
 
@@ -1309,6 +1320,11 @@ mod tests {
         assert!(!EditorArtworkRef::ImagePath("https://example.com/a.jpg".into()).is_local_only());
         assert!(!EditorArtworkRef::InternalUri("http://example.com/a.jpg".into()).is_local_only());
         assert!(!EditorArtworkRef::InternalUri("/music/a.png".into()).is_local_only());
+        assert!(EditorArtworkRef::ImagePath(r"C:\Music\cover.jpg".into()).is_local_only());
+        for remote in ["ftp://example.com/a", "file:///etc/a", "//server/share/a",
+            r"\\server\share\a", r"\\?\UNC\server\share\a", "cover.jpg", "C:relative"] {
+            assert!(!EditorArtworkRef::ImagePath(remote.into()).is_local_only(), "{remote}");
+        }
     }
 
     #[test]
