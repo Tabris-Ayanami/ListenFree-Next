@@ -360,6 +360,8 @@ impl Render for SourceSettings {
                                 .when(busy, |b| b.opacity(0.38).cursor_default())
                                 .when(!busy, |b| b.on_click(cx.listener(move |view,_,_,cx| view.remove(digest.clone(),cx)))))))
                     .when(record.grant_unreadable, |d| d.child(div().text_xs().text_color(theme.text_secondary).child(tr!("LF_SOURCE_GRANT_INVALID","Permission data is invalid and cannot be used. Revoke it before entering new origins."))))
+                    .when(record.grant_needs_reapproval, |d| d.child(div().text_xs().text_color(theme.text_secondary).child(
+                        tr!("LF_SOURCE_GRANT_RECONFIRM","Older permission record: revoke and explicitly confirm the origins again before use."))))
                     .when(!record.approved_origins.is_empty(), |d| d.child(div().text_xs().text_color(theme.text_secondary)
                         .child(tr!("LF_SOURCE_GRANT_SAVED","Allowed origins saved. Script remains inactive."))
                         .children(record.approved_origins.iter().cloned().map(|o| div().child(SharedString::from(o))))))

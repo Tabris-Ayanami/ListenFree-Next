@@ -53,6 +53,7 @@ pub mod session_io;
 pub mod online_sources;
 
 pub mod source_origin_policy;
+pub mod source_store;
 
 // Phase B3：播放线程的 [mem] 采样探针用（原在根 main.rs）。
 /// 当前进程内存，单位 MiB：`(private_committed, working_set)`。

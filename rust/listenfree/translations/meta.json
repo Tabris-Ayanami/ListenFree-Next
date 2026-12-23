@@ -3163,13 +3163,13 @@
   },
   "LF_SOURCE_CONFIRM_GRANT": {
     "context": "sources.rs",
-    "definedIn": "src/ui/settings/sources.rs:383",
+    "definedIn": "src/ui/settings/sources.rs:385",
     "plural": false,
     "description": null
   },
   "LF_SOURCE_GRANT_CONFIRM_HELP": {
     "context": "sources.rs",
-    "definedIn": "src/ui/settings/sources.rs:380",
+    "definedIn": "src/ui/settings/sources.rs:382",
     "plural": false,
     "description": null
   },
@@ -3181,7 +3181,7 @@
   },
   "LF_SOURCE_GRANT_HELP": {
     "context": "sources.rs",
-    "definedIn": "src/ui/settings/sources.rs:367",
+    "definedIn": "src/ui/settings/sources.rs:369",
     "plural": false,
     "description": null
   },
@@ -3193,13 +3193,13 @@
   },
   "LF_SOURCE_GRANT_SAVED": {
     "context": "sources.rs",
-    "definedIn": "src/ui/settings/sources.rs:364",
+    "definedIn": "src/ui/settings/sources.rs:366",
     "plural": false,
     "description": null
   },
   "LF_SOURCE_REVIEW_GRANT": {
     "context": "sources.rs",
-    "definedIn": "src/ui/settings/sources.rs:371",
+    "definedIn": "src/ui/settings/sources.rs:373",
     "plural": false,
     "description": null
   },
@@ -3428,6 +3428,12 @@
   "LF_SETTINGS_UNAVAILABLE_SHORTCUTS_TITLE": {
     "context": "listenfree_shell.rs",
     "definedIn": "src/ui/settings/listenfree_shell.rs:200",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_GRANT_RECONFIRM": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:364",
     "plural": false,
     "description": null
   }

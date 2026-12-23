@@ -53,6 +53,9 @@ pub type Result<T> = std::result::Result<T, HostError>;
 /// media-fetch policy are implemented.
 #[async_trait::async_trait]
 pub trait SourceHostTransport: Send + Sync {
+    fn check_authorization(&self) -> Result<()> {
+        Ok(())
+    }
     async fn request(&self, packet: Value) -> Result<Value>;
     fn validate_result_url(&self, url: &str) -> Result<()>;
 }
@@ -180,11 +183,67 @@ impl SourceHostTransport for FixtureBroker {
     }
 }
 
+/// The Windows wrapper normally removes its own zero-capability profile.
+/// The trusted parent owns the random name as well so cancellation/timeout
+/// can reap the exact profile after the wrapper has actually exited.
+struct HostChild {
+    child: Option<Child>,
+    #[cfg(windows)]
+    nonce: String,
+}
+impl HostChild {
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.child.as_mut().expect("live child").wait().await
+    }
+}
+#[cfg(windows)]
+fn delete_profile(nonce: &str) {
+    use windows::{Win32::Security::Isolation::DeleteAppContainerProfile, core::PCWSTR};
+    let name: Vec<u16> = format!("ListenFreeNext.SourceHost.{nonce}")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    // Normal wrapper shutdown already removed the profile. Retrying the exact
+    // random profile name is safe; never enumerate or delete unrelated names.
+    let _ = unsafe { DeleteAppContainerProfile(PCWSTR(name.as_ptr())) };
+}
+impl Drop for HostChild {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        #[cfg(windows)]
+        {
+            // start_kill is nonblocking. Wait for actual exit before deletion:
+            // the wrapper owns the job, so its termination also kills worker.
+            let _ = child.start_kill();
+            let nonce = self.nonce.clone();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    if matches!(
+                        tokio::time::timeout(Duration::from_secs(3), child.wait()).await,
+                        Ok(Ok(_))
+                    ) {
+                        delete_profile(&nonce);
+                    }
+                });
+            }
+            // Runtime/process teardown can abort a reaper. The wrapper's own
+            // cleanup covers clean exits; abrupt process death remains a
+            // Windows acceptance and recovery concern, not claimed solved.
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child.start_kill();
+        }
+    }
+}
+
 /// Owned single-operation child: a timed-out, cancelled, or failed operation
 /// can never reuse an old JS context. Dropping the future kills the child and
 /// aborts every pending broker task. stderr is never captured or logged.
 pub struct Session {
-    _child: Child,
+    _child: HostChild,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     broker: std::sync::Arc<dyn SourceHostTransport>,
@@ -246,6 +305,7 @@ impl Session {
             Some("lyric") => "lyric",
             _ => return Err(HostError::Protocol),
         };
+        broker.check_authorization()?;
         let deadline = Instant::now() + TOTAL_TIMEOUT;
         let _permit = timeout_at(deadline, HOST_SLOTS.acquire())
             .await
@@ -255,8 +315,17 @@ impl Session {
         // Windows developer fixture goes through the real fail-closed wrapper.
         // Linux still runs only the trusted fixture; no real script is enabled.
         #[cfg(windows)]
-        command.arg("--sandboxed");
-        let mut child = command
+        let nonce = {
+            use rand::TryRngCore;
+            let mut bytes = [0u8; 16];
+            rand::rngs::OsRng
+                .try_fill_bytes(&mut bytes)
+                .map_err(|_| HostError::Launch)?;
+            let nonce: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            command.arg("--sandboxed").arg(&nonce);
+            nonce
+        };
+        let child = command
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -264,10 +333,16 @@ impl Session {
             .kill_on_drop(true)
             .spawn()
             .map_err(|_| HostError::Launch)?;
+        let mut owner = HostChild {
+            child: Some(child),
+            #[cfg(windows)]
+            nonce,
+        };
+        let child = owner.child.as_mut().ok_or(HostError::Launch)?;
         let input = child.stdin.take().ok_or(HostError::Launch)?;
         let output = BufReader::new(child.stdout.take().ok_or(HostError::Launch)?);
         let mut s = Self {
-            _child: child,
+            _child: owner,
             input,
             output,
             broker,
@@ -286,11 +361,14 @@ impl Session {
         if hello["isolation"] != "windows-lpac-job" {
             return Err(HostError::Launch);
         }
+        s.broker.check_authorization()?;
         s.send(json!({"type":"load","script":script})).await?;
         s.drive(true).await?;
+        s.broker.check_authorization()?;
         s.send(json!({"type":"call","id":"resolve-1","event":event}))
             .await?;
         let result = s.drive(false).await?;
+        s.broker.check_authorization()?;
         // This is a distinct result, not trust inherited from the child.
         match action {
             "musicUrl" | "pic" => s
@@ -309,6 +387,7 @@ impl Session {
         if !status.success() {
             return Err(HostError::Protocol);
         }
+        s.broker.check_authorization()?;
         Ok(result)
     }
 
@@ -410,6 +489,54 @@ mod tests {
         ] {
             assert_eq!(broker.url(bad), Err(HostError::NetworkPolicy));
         }
+    }
+
+    /// Actual QuickJS child, only a synthetic local fixture; no external network
+    /// or execution of a user script. The permission is persisted just as the UI
+    /// would persist it, and the broker verifies it on every results boundary.
+    #[tokio::test]
+    async fn actual_child_uses_exact_granted_script_and_rejects_retired_generation() {
+        use crate::online_sources::lx_https::ApprovedHttpsBroker;
+        use crate::source_store::{ApprovedSource, PendingSource, approve_origins, revoke_origins};
+        use std::sync::Arc;
+        let exe = std::fs::canonicalize(
+            std::env::var_os("LISTENFREE_TEST_SOURCEHOST").expect("build the pinned child first"),
+        )
+        .unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "lf-approved-runtime-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let fixture = path.join("synthetic.js");
+        let store = path.join("store");
+        let script = r#"lx.on('request', e => e.action === 'lyric'
+            ? Promise.resolve({lyric:'[00:00.00]Synthetic authorized'})
+            : Promise.resolve('https://example.com/synthetic.flac'));
+            lx.send('inited',{sources:{kw:{name:'Synthetic',type:'music',actions:['musicUrl','lyric'],qualitys:['flac']}}});"#;
+        std::fs::write(&fixture, script).unwrap();
+        let record = PendingSource::inspect(&fixture)
+            .unwrap()
+            .import(&store)
+            .unwrap();
+        let origins = vec!["https://example.com".to_owned()];
+        approve_origins(&store, &record.digest, &origins).unwrap();
+        let approved = ApprovedSource::capture(&store, &record.digest).unwrap();
+        let broker = Arc::new(ApprovedHttpsBroker::from_grant(approved.grant().clone()).unwrap());
+        let event = json!({"action":"musicUrl","source":"kw","info":{"type":"flac","musicInfo":{"id":"synthetic"}}});
+        let result =
+            Session::run_trusted_fixture(&exe, broker.clone(), approved.script(), event.clone())
+                .await
+                .unwrap();
+        assert_eq!(result.as_str(), Some("https://example.com/synthetic.flac"));
+        revoke_origins(&store, &record.digest).unwrap();
+        approve_origins(&store, &record.digest, &origins).unwrap();
+        assert_eq!(
+            Session::run_trusted_fixture(&exe, broker, approved.script(), event).await,
+            Err(HostError::NetworkPolicy)
+        );
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[tokio::test]

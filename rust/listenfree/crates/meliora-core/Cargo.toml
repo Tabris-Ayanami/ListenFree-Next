@@ -49,6 +49,7 @@ rtrb = "0.3"
 rubato = "5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 smallvec = "1"
 symphonia = { version = "0.6", default-features = false, features = [
     "adpcm",
@@ -87,7 +88,7 @@ zed-reqwest = { version = "0.12.15-zed", default-features = false, optional = tr
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # MMCSS 线程角色（devices/mmcss.rs 的 AvSetMmThreadCharacteristicsW）。
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Threading"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Security_Isolation"] }
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 # [mem] 探针的进程内存采样（process_memory_mb 的非 Windows 分支；Windows 走 PSAPI
