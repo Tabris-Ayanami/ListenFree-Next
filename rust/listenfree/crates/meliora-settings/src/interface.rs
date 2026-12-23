@@ -55,6 +55,8 @@ pub struct InterfaceSettings {
     pub grid_min_item_width: f32,
     #[serde(default)]
     pub reduced_motion: bool,
+    #[serde(default = "default_remember_scroll_position")]
+    pub remember_scroll_position: bool,
     #[serde(default)]
     pub always_show_scrollbars: bool,
     #[serde(default = "default_slim_scrollbars")]
@@ -73,6 +75,10 @@ pub struct InterfaceSettings {
     /// 启动时直接以托盘隐藏状态启动。
     #[serde(default)]
     pub start_minimized: bool,
+}
+
+fn default_remember_scroll_position() -> bool {
+    true
 }
 
 impl InterfaceSettings {
@@ -95,6 +101,7 @@ impl Default for InterfaceSettings {
             startup_library_view: StartupLibraryView::default(),
             grid_min_item_width: default_grid_min_item_width(),
             reduced_motion: false,
+            remember_scroll_position: true,
             always_show_scrollbars: false,
             slim_scrollbars: true,
             queue_select_on_click: true,

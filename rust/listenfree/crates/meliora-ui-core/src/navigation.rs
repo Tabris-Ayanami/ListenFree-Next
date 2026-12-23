@@ -4,6 +4,7 @@
 //! `ViewSwitchMessage` 同时是切屏命令与历史条目，酷狗变体由 feature 门控。
 
 use gpui::EventEmitter;
+use std::collections::HashMap;
 
 /// 导航历史 + 一个指出「当前是哪条」的光标。
 #[derive(Debug)]
@@ -11,6 +12,7 @@ pub struct NavigationHistory {
     startup_view: ViewSwitchMessage,
     history: Vec<ViewSwitchMessage>,
     cursor: usize,
+    filters: HashMap<ViewSwitchMessage, String>,
 }
 
 impl NavigationHistory {
@@ -19,11 +21,30 @@ impl NavigationHistory {
             startup_view,
             history: vec![startup_view],
             cursor: 0,
+            filters: HashMap::new(),
         }
     }
 
     pub fn current(&self) -> ViewSwitchMessage {
         self.history[self.cursor]
+    }
+
+    /// Route-scoped local filter, independent from the global search palette.
+    pub fn route_filter(&self, route: ViewSwitchMessage) -> &str {
+        self.filters.get(&route).map(String::as_str).unwrap_or("")
+    }
+
+    pub fn set_route_filter(&mut self, route: ViewSwitchMessage, text: &str) -> bool {
+        let value = text.trim();
+        if self.route_filter(route) == value {
+            return false;
+        }
+        if value.is_empty() {
+            self.filters.remove(&route);
+        } else {
+            self.filters.insert(route, value.to_owned());
+        }
+        true
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -178,6 +199,7 @@ pub enum ViewSwitchMessage {
     Tracks,
     Artists,
     Files,
+    MyLists,
     /// 专辑 id、曲目 id
     Release(i64, Option<i64>),
     Artist(i64),
@@ -239,6 +261,20 @@ mod tests {
 
         assert_eq!(h.go_back(), Some(ViewSwitchMessage::Albums));
         assert!(!h.can_go_back());
+    }
+
+    #[test]
+    fn my_lists_has_distinct_history_and_route_filter() {
+        let mut h = history();
+        h.navigate(ViewSwitchMessage::MyLists);
+        assert!(h.set_route_filter(ViewSwitchMessage::MyLists, "  Alpha  "));
+        assert!(!h.set_route_filter(ViewSwitchMessage::MyLists, "Alpha"));
+        h.navigate(ViewSwitchMessage::Playlist(9));
+        assert_eq!(h.route_filter(ViewSwitchMessage::Playlist(9)), "");
+        assert_eq!(h.go_back(), Some(ViewSwitchMessage::MyLists));
+        assert_eq!(h.route_filter(h.current()), "Alpha");
+        assert!(h.set_route_filter(h.current(), "  "));
+        assert_eq!(h.route_filter(h.current()), "");
     }
 
     #[test]

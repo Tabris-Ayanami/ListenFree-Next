@@ -3,6 +3,7 @@ use std::{
     sync::Arc,
 };
 
+use meliora_core::media::http_source::MediaAccess;
 use tracing::{debug, info};
 
 use meliora_core::{
@@ -36,6 +37,7 @@ pub struct PreparedMedia {
     pub(crate) path: PathBuf,
     pub(crate) stream: Box<dyn MediaStream>,
     pub(crate) duration_ms: Option<u64>,
+    pub(crate) access: MediaAccess,
 }
 
 /// 媒体流管理的控制器。
@@ -66,24 +68,25 @@ impl MediaController {
         path: &Path,
         refresh: Option<meliora_core::media::http_source::MediaUrlRefresh>,
         purpose: OpenPurpose,
+        access: MediaAccess,
     ) -> Result<(Box<dyn MediaStream>, Option<u64>), PlaybackStartError> {
         // 远端 HTTP(S) 流绕过基于文件的提供者查找
         #[cfg(feature = "online_sources")]
-        let src = if meliora_core::media::is_http_path(path) {
-            match purpose {
-                OpenPurpose::Playback => {
-                    meliora_core::media::http_source::open_http_media(path, refresh).map(Some)
-                }
-                OpenPurpose::Prepare => {
-                    meliora_core::media::http_source::open_http_media_without_cache(path, refresh)
-                        .map(Some)
-                }
-            }
+        let src = if !access.validate_path(path) {
+            return Err(PlaybackStartError::MediaError("media access denied".into()));
+        } else if meliora_core::media::is_http_path(path) {
+            meliora_core::media::http_source::open_http_media_with_access(
+                path,
+                refresh,
+                purpose == OpenPurpose::Playback,
+                access,
+            )
+            .map(Some)
         } else {
             try_open_media(path, MediaProviderFeatures::PROVIDES_DECODER)
         };
         #[cfg(not(feature = "online_sources"))]
-        let _ = (refresh, purpose);
+        let _ = (refresh, purpose, access);
         #[cfg(not(feature = "online_sources"))]
         let src = try_open_media(path, MediaProviderFeatures::PROVIDES_DECODER);
 
@@ -115,6 +118,7 @@ impl MediaController {
         &mut self,
         path: &Path,
         refresh: Option<meliora_core::media::http_source::MediaUrlRefresh>,
+        access: MediaAccess,
     ) -> Result<Option<u64>, PlaybackStartError> {
         debug!(
             "Opening track '{}'",
@@ -124,7 +128,8 @@ impl MediaController {
         // 先关掉已有的流
         self.close();
 
-        let (media_stream, duration_ms) = Self::open_stream(path, refresh, OpenPurpose::Playback)?;
+        let (media_stream, duration_ms) =
+            Self::open_stream(path, refresh, OpenPurpose::Playback, access)?;
 
         self.media_stream = Some(media_stream);
         self.current_path = Some(path.to_path_buf());
@@ -156,7 +161,9 @@ impl MediaController {
         // 已存在则 audio_cache 自行短路）。
         #[cfg(feature = "online_sources")]
         {
-            if meliora_core::media::is_http_path(&prepared.path) {
+            if prepared.access.allows_shared_cache()
+                && meliora_core::media::is_http_path(&prepared.path)
+            {
                 meliora_core::media::http_source::spawn_audio_cache_for_path(&prepared.path, false);
             }
         }

@@ -21,7 +21,6 @@ use crate::ui::components::icons::LISTENFREE_SIDEBAR;
 use crate::ui::components::tooltip::build_tooltip;
 #[cfg(feature = "kugou")]
 use crate::ui::design::ICON_SM;
-use crate::ui::models::LIKED_SONGS_PLAYLIST_ID;
 use crate::ui::storage::DEFAULT_SIDEBAR_WIDTH;
 use crate::ui::util::{reduced_motion_enabled, two_column_enabled};
 use crate::ui::{
@@ -372,7 +371,6 @@ impl Sidebar {
     fn build_primary_spec(
         key: PrimaryNavKey,
         sidebar_view: ViewSwitchMessage,
-        liked_playlist_id: i64,
     ) -> NavEntrySpec {
         let enabled = primary_nav_enabled(key, cfg!(feature = "kugou"));
         match key {
@@ -495,8 +493,8 @@ impl Sidebar {
                 icon_path: LISTENFREE_NAV_FAVORITES,
                 label: tr!("NAV_MY_FAVORITES", "My Favorites").into(),
                 tooltip: None,
-                message: Some(ViewSwitchMessage::Playlist(liked_playlist_id)),
-                active: sidebar_view == ViewSwitchMessage::Playlist(liked_playlist_id),
+                message: Some(ViewSwitchMessage::MyLists),
+                active: sidebar_view == ViewSwitchMessage::MyLists,
                 enabled,
             },
         }
@@ -518,12 +516,6 @@ impl Render for Sidebar {
         } else {
             current_view
         };
-
-        let liked_playlist_id = self
-            .playlists
-            .read(cx)
-            .liked_playlist_id()
-            .unwrap_or(LIKED_SONGS_PLAYLIST_ID);
 
         let sidebar_width = cx.global::<Models>().sidebar_width.clone();
         let sidebar_collapsed_entity = cx.global::<Models>().sidebar_collapsed.clone();
@@ -665,7 +657,7 @@ impl Render for Sidebar {
 
         // ListenFree primary navigation order: 发现 / 歌单 / 电台 / 歌曲 / 专辑 / 艺术家 / 我的收藏.
         for key in PRIMARY_NAV_ORDER {
-            let spec = Self::build_primary_spec(key, sidebar_view, liked_playlist_id);
+            let spec = Self::build_primary_spec(key, sidebar_view);
             nav_group = nav_group.child(Self::nav_entry(
                 window,
                 cx,

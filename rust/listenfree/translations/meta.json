@@ -337,37 +337,37 @@
   },
   "CLASSIC_GO_TO_ALBUM": {
     "context": "immersive.rs",
-    "definedIn": "src/ui/immersive.rs:2697",
+    "definedIn": "src/ui/immersive.rs:2700",
     "plural": false,
     "description": null
   },
   "CLASSIC_KINETIC_STAGE": {
     "context": "immersive.rs",
-    "definedIn": "src/ui/immersive.rs:3346",
+    "definedIn": "src/ui/immersive.rs:3369",
     "plural": false,
     "description": null
   },
   "CLASSIC_MEDIA_INFO": {
     "context": "immersive.rs",
-    "definedIn": "src/ui/immersive.rs:2606",
+    "definedIn": "src/ui/immersive.rs:2609",
     "plural": false,
     "description": null
   },
   "CLASSIC_ONLINE_STREAM": {
     "context": "immersive.rs",
-    "definedIn": "src/ui/immersive.rs:2555",
+    "definedIn": "src/ui/immersive.rs:2558",
     "plural": false,
     "description": null
   },
   "CLASSIC_SHOW_IN_FOLDER": {
     "context": "immersive.rs",
-    "definedIn": "src/ui/immersive.rs:2721",
+    "definedIn": "src/ui/immersive.rs:2724",
     "plural": false,
     "description": null
   },
   "CLASSIC_STAGE_MODE": {
     "context": "immersive.rs",
-    "definedIn": "src/ui/immersive.rs:3396",
+    "definedIn": "src/ui/immersive.rs:3419",
     "plural": false,
     "description": null
   },
@@ -739,7 +739,7 @@
   },
   "IMMERSIVE_BACK_TO_POSTER_WALL": {
     "context": "immersive.rs",
-    "definedIn": "src/ui/immersive.rs:4224",
+    "definedIn": "src/ui/immersive.rs:4247",
     "plural": false,
     "description": null
   },
@@ -751,13 +751,13 @@
   },
   "IMMERSIVE_EXIT": {
     "context": "immersive.rs",
-    "definedIn": "src/ui/immersive.rs:3277",
+    "definedIn": "src/ui/immersive.rs:3300",
     "plural": false,
     "description": null
   },
   "IMMERSIVE_QUEUE_EMPTY": {
     "context": "immersive.rs",
-    "definedIn": "src/ui/immersive.rs:2305",
+    "definedIn": "src/ui/immersive.rs:2308",
     "plural": false,
     "description": null
   },
@@ -1693,7 +1693,7 @@
   },
   "POSTER_NOW_PLAYING": {
     "context": "immersive.rs",
-    "definedIn": "src/ui/immersive.rs:2435",
+    "definedIn": "src/ui/immersive.rs:2438",
     "plural": false,
     "description": null
   },

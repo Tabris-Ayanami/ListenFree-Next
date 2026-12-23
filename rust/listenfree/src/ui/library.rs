@@ -35,10 +35,109 @@ struct ScrollStateStorage {
     /// 歌手/歌单。存取两侧都是原始 offset 值的原样往返（不做符号归一）。
     scroll_offsets: FxHashMap<ViewSwitchMessage, f32>,
     files_expanded: Vec<PathBuf>,
+    my_lists_state: Option<my_lists::MyListsNavigationState>,
 }
 
 /// 滚动记忆的键：详情页把「跳转到曲目」的 target 分量抹掉，让同一详情页的
 /// 不同入口（点封面进、点曲目跳进）共享一份滚动位置。
+fn persisted_scroll_key(message: ViewSwitchMessage) -> Option<String> {
+    Some(match message {
+        ViewSwitchMessage::Albums => "albums".into(),
+        ViewSwitchMessage::Tracks => "songs".into(),
+        ViewSwitchMessage::Artists => "artists".into(),
+        ViewSwitchMessage::Files => "files".into(),
+        ViewSwitchMessage::MyLists => "my-lists".into(),
+        ViewSwitchMessage::Playlist(id) => format!("playlist/{id}"),
+        ViewSwitchMessage::Release(id, _) => format!("album/{id}"),
+        ViewSwitchMessage::Artist(id) => format!("artist/{id}"),
+        _ => return None,
+    })
+}
+
+fn parse_persisted_scroll_key(key: &str) -> Option<ViewSwitchMessage> {
+    Some(match key {
+        "albums" => ViewSwitchMessage::Albums,
+        "songs" => ViewSwitchMessage::Tracks,
+        "artists" => ViewSwitchMessage::Artists,
+        "files" => ViewSwitchMessage::Files,
+        "my-lists" => ViewSwitchMessage::MyLists,
+        _ => {
+            let (kind, id) = key.split_once('/')?;
+            let id: i64 = id.parse().ok()?;
+            match kind {
+                "playlist" => ViewSwitchMessage::Playlist(id),
+                "album" => ViewSwitchMessage::Release(id, None),
+                "artist" => ViewSwitchMessage::Artist(id),
+                _ => return None,
+            }
+        }
+    })
+}
+
+impl ScrollStateStorage {
+    fn from_saved(saved: &std::collections::HashMap<String, f32>) -> Self {
+        let scroll_offsets = saved
+            .iter()
+            .filter_map(|(key, v)| {
+                let route = parse_persisted_scroll_key(key)?;
+                v.is_finite().then_some((route, *v))
+            })
+            .collect::<FxHashMap<_, _>>();
+        let my_lists_state = scroll_offsets.get(&ViewSwitchMessage::MyLists).map(|v| {
+            my_lists::MyListsNavigationState {
+                tab: my_lists::CollectionTab::Playlists,
+                scroll_y: v.max(0.0),
+            }
+        });
+        Self {
+            scroll_offsets,
+            my_lists_state,
+            files_expanded: Vec::new(),
+        }
+    }
+
+    fn persisted(&self) -> std::collections::HashMap<String, f32> {
+        self.scroll_offsets
+            .iter()
+            .filter_map(|(k, v)| {
+                if !v.is_finite() {
+                    return None;
+                }
+                Some((persisted_scroll_key(*k)?, *v))
+            })
+            .collect()
+    }
+}
+
+/// Only one live library; capture its actual scroll handles with app_data
+/// on normal exit and the existing periodic save, even without navigation.
+#[derive(Clone)]
+pub(crate) struct LibraryScrollHost(pub WeakEntity<Library>);
+impl Global for LibraryScrollHost {}
+
+pub(crate) fn capture_library_scroll(cx: &App) -> std::collections::HashMap<String, f32> {
+    if !cx
+        .global::<meliora_settings::SettingsGlobal>()
+        .model
+        .read(cx)
+        .interface
+        .remember_scroll_position
+    {
+        return std::collections::HashMap::new();
+    }
+    if let Some(view) = cx
+        .try_global::<LibraryScrollHost>()
+        .and_then(|host| host.0.upgrade())
+    {
+        let view = view.read(cx);
+        let mut state = view.scroll_state.clone();
+        Library::save_scroll_state(&view.view, &mut state, cx);
+        state.persisted()
+    } else {
+        cx.global::<Models>().library_scroll_offsets.clone()
+    }
+}
+
 fn scroll_storage_key(message: &ViewSwitchMessage) -> ViewSwitchMessage {
     match message {
         ViewSwitchMessage::Release(id, _) => ViewSwitchMessage::Release(*id, None),
@@ -139,7 +238,7 @@ impl LibrarySection {
             ViewSwitchMessage::Tracks => Some(Self::Tracks),
             ViewSwitchMessage::Artists | ViewSwitchMessage::Artist(_) => Some(Self::Artists),
             ViewSwitchMessage::Files => Some(Self::Files),
-            ViewSwitchMessage::Playlist(_) => Some(Self::Playlists),
+            ViewSwitchMessage::Playlist(_) | ViewSwitchMessage::MyLists => Some(Self::Playlists),
             // Release 可能出现在 Albums 或 Artists 下——保持当前分区。
             ViewSwitchMessage::Release(_, _) => None,
             // 酷狗页面不属于本地库分区——保持当前分区。
@@ -158,6 +257,7 @@ enum LibraryView {
     Tracks(Entity<TrackView>),
     Release(Entity<ReleaseView>),
     Playlist(Entity<PlaylistView>),
+    MyLists(Entity<my_lists::MyListsView>),
     Artists(Entity<ArtistView>),
     ArtistDetail(Entity<ArtistDetailView>),
     Files(Entity<FilesView>),
@@ -173,7 +273,7 @@ impl LibraryView {
             LibraryView::Album(_) => "albums",
             LibraryView::Tracks(_) => "tracks",
             LibraryView::Artists(_) => "artists",
-            LibraryView::Playlist(_) => "playlist",
+            LibraryView::Playlist(_) | LibraryView::MyLists(_) => "playlist",
             LibraryView::Release(_) => "albums",
             LibraryView::ArtistDetail(_) => "artists",
             LibraryView::Files(_) => "files",
@@ -194,6 +294,7 @@ pub struct Library {
     focus_handle: FocusHandle,
     scroll_state: ScrollStateStorage,
     reclaim_focus: bool,
+    remember_scroll: bool,
     _focus_lost_sub: Option<Subscription>,
 }
 
@@ -208,6 +309,7 @@ fn navigation_view_matches(msg: &ViewSwitchMessage, lv: &LibraryView) -> bool {
             // ArtistDetail：不缓存——不加额外存储就无法验证 id 是否仍然匹配
             | (LibraryView::Artists(_), ViewSwitchMessage::Artists)
             | (LibraryView::Files(_), ViewSwitchMessage::Files)
+            | (LibraryView::MyLists(_), ViewSwitchMessage::MyLists)
     ) {
         return true;
     }
@@ -286,6 +388,20 @@ fn make_view(
                 .get(&scroll_storage_key(message))
                 .copied(),
         )),
+        ViewSwitchMessage::MyLists => {
+            let view = my_lists::MyListsView::new(cx, model.clone());
+            let filter = model
+                .read(cx)
+                .route_filter(ViewSwitchMessage::MyLists)
+                .to_owned();
+            view.update(cx, |view, cx| {
+                view.set_filter_text(filter, cx);
+                if let Some(state) = scroll_state.my_lists_state {
+                    view.restore_navigation_state(state, cx);
+                }
+            });
+            LibraryView::MyLists(view)
+        }
         ViewSwitchMessage::Playlist(id) => LibraryView::Playlist(PlaylistView::new(
             cx,
             *id,
@@ -365,6 +481,13 @@ impl Library {
                 v.read(cx).scroll_storage_key(),
                 Some(v.read(cx).get_scroll_offset()),
             ),
+            LibraryView::MyLists(v) => {
+                scroll_state.my_lists_state = Some(v.read(cx).save_navigation_state());
+                (
+                    ViewSwitchMessage::MyLists,
+                    Some(v.read(cx).get_scroll_offset(cx)),
+                )
+            }
             LibraryView::Playlist(v) => (
                 v.read(cx).scroll_storage_key(),
                 Some(v.read(cx).get_scroll_offset()),
@@ -417,7 +540,18 @@ impl Library {
     pub fn new(cx: &mut App) -> Entity<Self> {
         cx.new(|cx| {
             let switcher_model = cx.global::<Models>().switcher_model.clone();
-            let scroll_state = ScrollStateStorage::default();
+            let remember_scroll = cx
+                .global::<meliora_settings::SettingsGlobal>()
+                .model
+                .read(cx)
+                .interface
+                .remember_scroll_position;
+            let scroll_state = if remember_scroll {
+                ScrollStateStorage::from_saved(&cx.global::<Models>().library_scroll_offsets)
+            } else {
+                ScrollStateStorage::default()
+            };
+            cx.set_global(LibraryScrollHost(cx.entity().downgrade()));
             let initial_message = switcher_model.read(cx).current();
             let view = make_view(&initial_message, cx, &switcher_model, &scroll_state);
             let section = library_section_from_history(switcher_model.read(cx));
@@ -434,7 +568,10 @@ impl Library {
 
                     // 如果我们要离开一个偷走了焦点的视图（例如 PlaylistView），
                     // 就安排一次焦点回收，让 Library 的 div 在下一次渲染时重新拿到焦点。
-                    if matches!(this.view, LibraryView::Playlist(_)) {
+                    if matches!(
+                        this.view,
+                        LibraryView::Playlist(_) | LibraryView::MyLists(_)
+                    ) {
                         this.reclaim_focus = true;
                     }
 
@@ -485,6 +622,17 @@ impl Library {
                     cx.notify();
                 },
             )
+            .detach();
+
+            cx.observe(&switcher_model, |this: &mut Library, nav, cx| {
+                if let LibraryView::MyLists(view) = &this.view {
+                    let filter = nav
+                        .read(cx)
+                        .route_filter(ViewSwitchMessage::MyLists)
+                        .to_owned();
+                    view.update(cx, |view, cx| view.set_filter_text(filter, cx));
+                }
+            })
             .detach();
 
             let split_width_entities: Vec<Entity<Pixels>> = cx
@@ -565,7 +713,16 @@ impl Library {
                 .clone();
             cx.observe(&settings, {
                 let switcher_model = switcher_model.clone();
-                move |this: &mut Library, _, cx| {
+                move |this: &mut Library, changed, cx| {
+                    let remember = changed.read(cx).interface.remember_scroll_position;
+                    if this.remember_scroll && !remember {
+                        this.scroll_state = ScrollStateStorage::default();
+                        let route = switcher_model.read(cx).current();
+                        this.view = make_view(&route, cx, &switcher_model, &this.scroll_state);
+                        this.left_view = None;
+                        this.right_view = None;
+                    }
+                    this.remember_scroll = remember;
                     this.sync_visible_views(&switcher_model, cx);
                     cx.notify();
                 }
@@ -581,6 +738,7 @@ impl Library {
                 focus_handle,
                 scroll_state,
                 reclaim_focus: true,
+                remember_scroll,
                 _focus_lost_sub: None,
             };
             library.sync_visible_views(&switcher_model, cx);
@@ -596,6 +754,7 @@ fn library_view_key(view: &LibraryView) -> &'static str {
         LibraryView::Tracks(_) => "tracks",
         LibraryView::Release(_) => "release",
         LibraryView::Playlist(_) => "playlist",
+        LibraryView::MyLists(_) => "my-lists",
         LibraryView::Artists(_) => "artists",
         LibraryView::ArtistDetail(_) => "artist",
         LibraryView::Files(_) => "files",
@@ -611,7 +770,11 @@ impl Render for Library {
         let _render = crate::tally_render(crate::RenderedView::Library);
         if self._focus_lost_sub.is_none() {
             self._focus_lost_sub = Some(cx.on_focus_lost(window, |this, window, _cx| {
-                this.focus_handle.focus(window, _cx);
+                // MyLists exposes a route filter in the header and a real
+                // name editor. Do not steal focus from those controls.
+                if !matches!(this.view, LibraryView::MyLists(_)) {
+                    this.focus_handle.focus(window, _cx);
+                }
             }));
         }
         if self.reclaim_focus {
@@ -631,6 +794,7 @@ impl Render for Library {
                 LibraryView::Tracks(v) => v.clone().into_any_element(),
                 LibraryView::Release(v) => v.clone().into_any_element(),
                 LibraryView::Playlist(v) => v.clone().into_any_element(),
+                LibraryView::MyLists(v) => v.clone().into_any_element(),
                 LibraryView::Artists(v) => v.clone().into_any_element(),
                 LibraryView::ArtistDetail(v) => v.clone().into_any_element(),
                 LibraryView::Files(v) => v.clone().into_any_element(),

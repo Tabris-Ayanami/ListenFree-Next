@@ -165,6 +165,8 @@ pub struct StorageData {
     pub split_fractions: HashMap<String, f32>,
     #[serde(default = "default_table_settings")]
     pub table_settings: HashMap<String, TableSettings>,
+    #[serde(default)]
+    pub library_scroll_offsets: HashMap<String, f32>,
     #[serde(default = "default_liked_tracks_sort_method")]
     pub liked_tracks_sort_method: LikedTrackSortMethod,
     #[serde(default = "default_playlist_sort_methods")]
@@ -234,6 +236,7 @@ impl Default for StorageData {
             split_fraction: default_split_fraction(),
             split_fractions: default_split_fractions(),
             table_settings: default_table_settings(),
+            library_scroll_offsets: HashMap::new(),
             liked_tracks_sort_method: default_liked_tracks_sort_method(),
             playlist_sort_methods: default_playlist_sort_methods(),
             sidebar_collapsed: false,

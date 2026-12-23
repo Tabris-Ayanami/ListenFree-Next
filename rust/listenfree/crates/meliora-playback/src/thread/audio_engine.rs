@@ -170,6 +170,7 @@ const PREPARE_FAILURE_COOLDOWN: std::time::Duration = std::time::Duration::from_
 /// 送回播放线程的后台预备结果。
 struct PrepareOutcome {
     path: PathBuf,
+    access: meliora_core::media::http_source::MediaAccess,
     result: Result<(Box<dyn MediaStream>, Option<u64>), String>,
 }
 
@@ -179,7 +180,9 @@ struct PrepareOutcome {
 /// 的超时约束）跑在那个专用 std 线程上，拖不住播放循环。同一个钩子会被克隆进
 /// 已打开的流作为其流中刷新（见 `MediaUrlRefresh`），所以可共享的 `Arc`/`Fn`
 /// 形态是必需项而非偶然。
+#[derive(Clone)]
 pub struct OnlineRefresh {
+    pub access: meliora_core::media::http_source::MediaAccess,
     pub retry: meliora_core::media::http_source::MediaUrlRefresh,
 }
 
@@ -192,6 +195,7 @@ pub struct PrepareReport {
     pub path: PathBuf,
     /// 是否打开了流（直接打开，或经刷新重试之后）。
     pub succeeded: bool,
+    pub access: meliora_core::media::http_source::MediaAccess,
 }
 
 impl AudioEngine {
@@ -332,6 +336,10 @@ impl AudioEngine {
         self.prepare_cancel = Some(Arc::clone(&cancel));
         // 同一个钩子兼作已打开流的流中刷新。
         let source_refresh = on_open_error.as_ref().map(|hook| Arc::clone(&hook.retry));
+        let access = on_open_error
+            .as_ref()
+            .map(|hook| hook.access.clone())
+            .unwrap_or_default();
         let spawned = std::thread::Builder::new()
             .name("media-prepare".into())
             .spawn(move || {
@@ -344,35 +352,43 @@ impl AudioEngine {
                 let _mmcss_registration = meliora_core::devices::mmcss::register_playback_thread();
                 // 过期的签名 URL：首次打开失败，钩子重新取一个新路径，并对它
                 // 重试打开一次。结果里上报最终路径，好让调用方把它回写给队列。
-                let (path, result) =
-                    match MediaController::open_stream(&path, source_refresh, OpenPurpose::Prepare)
-                    {
-                        Ok(stream) => (path, Ok(stream)),
-                        Err(err) => {
-                            if cancel.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            match on_open_error {
-                                Some(hook) => match (hook.retry)() {
-                                    Some(fresh) => {
-                                        if cancel.load(Ordering::Relaxed) {
-                                            return;
-                                        }
-                                        let result = MediaController::open_stream(
-                                            &fresh,
-                                            Some(Arc::clone(&hook.retry)),
-                                            OpenPurpose::Prepare,
-                                        )
-                                        .map_err(|e| e.to_string());
-                                        (fresh, result)
-                                    }
-                                    None => (path, Err(err.to_string())),
-                                },
-                                None => (path, Err(err.to_string())),
-                            }
+                let (path, result) = match MediaController::open_stream(
+                    &path,
+                    source_refresh,
+                    OpenPurpose::Prepare,
+                    access.clone(),
+                ) {
+                    Ok(stream) => (path, Ok(stream)),
+                    Err(err) => {
+                        if cancel.load(Ordering::Relaxed) {
+                            return;
                         }
-                    };
-                let _ = tx.send(PrepareOutcome { path, result });
+                        match on_open_error {
+                            Some(hook) => match (hook.retry)() {
+                                Some(fresh) => {
+                                    if cancel.load(Ordering::Relaxed) {
+                                        return;
+                                    }
+                                    let result = MediaController::open_stream(
+                                        &fresh,
+                                        Some(Arc::clone(&hook.retry)),
+                                        OpenPurpose::Prepare,
+                                        access.clone(),
+                                    )
+                                    .map_err(|e| e.to_string());
+                                    (fresh, result)
+                                }
+                                None => (path, Err(err.to_string())),
+                            },
+                            None => (path, Err(err.to_string())),
+                        }
+                    }
+                };
+                let _ = tx.send(PrepareOutcome {
+                    path,
+                    result,
+                    access,
+                });
             });
         if spawned.is_err() {
             // 没有预备线程；切换时退回普通打开路径。
@@ -408,11 +424,13 @@ impl AudioEngine {
                             path: outcome.path.clone(),
                             stream,
                             duration_ms,
+                            access: outcome.access.clone(),
                         });
                         Some(PrepareReport {
                             requested,
                             path: outcome.path,
                             succeeded: true,
+                            access: outcome.access,
                         })
                     }
                     Err(e) => {
@@ -427,6 +445,7 @@ impl AudioEngine {
                             requested,
                             path: outcome.path,
                             succeeded: false,
+                            access: outcome.access,
                         })
                     }
                 }
@@ -484,7 +503,7 @@ impl AudioEngine {
         &mut self,
         path: &Path,
         preserve_resampler: bool,
-        refresh: Option<meliora_core::media::http_source::MediaUrlRefresh>,
+        online: Option<OnlineRefresh>,
     ) -> Result<Option<u64>, PlaybackStartError> {
         debug!(
             "AudioEngine: Opening track '{}'",
@@ -529,13 +548,20 @@ impl AudioEngine {
 
         // 无缝衔接快路径：下一曲已在后台预打开（连接 + 探测 + 启动都已在线下完成）。
         // attach_prepared 实际不可失败（MediaController 内部恒 Ok），`?` 只是签名使然。
+        let access = online
+            .as_ref()
+            .map(|hook| hook.access.clone())
+            .unwrap_or_default();
+        let refresh = online.map(|hook| hook.retry);
         let duration_ms = match self.prepared.take() {
-            Some(prepared) if prepared.path == path => self.media.attach_prepared(prepared)?,
+            Some(prepared) if prepared.path == path && prepared.access == access => {
+                self.media.attach_prepared(prepared)?
+            }
             Some(stale) => {
                 // 只有队列变更能改写目标；它的 QueueUpdated 已经丢弃了预备的流，
                 // 所以这里出现陈旧且不匹配的流很罕见——直接丢掉即可。
                 drop(stale);
-                match self.media.open(path, refresh.clone()) {
+                match self.media.open(path, refresh.clone(), access.clone()) {
                     Ok(d) => d,
                     Err(e) => {
                         self.fail_open();
@@ -544,7 +570,7 @@ impl AudioEngine {
                 }
             }
             // media.open 内部已 close 旧流；fail_open 的 close 幂等。
-            None => match self.media.open(path, refresh.clone()) {
+            None => match self.media.open(path, refresh.clone(), access.clone()) {
                 Ok(d) => d,
                 Err(e) => {
                     self.fail_open();

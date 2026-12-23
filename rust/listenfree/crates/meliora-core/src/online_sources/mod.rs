@@ -86,6 +86,23 @@ pub fn identify_path(path: &Path) -> Option<OnlineTrackMatch> {
     providers().iter().find_map(|p| p.identify_path(path))
 }
 
+/// The LX identity must never silently inherit legacy HTTP or local-file
+/// authority. Real script approval is not enabled until a sandboxed loader
+/// provides an identity-bound broker; the dev fixture is exact-origin only.
+pub fn media_access(identity: &OnlineIdentity) -> crate::media::http_source::MediaAccess {
+    use crate::media::http_source::MediaAccess;
+    match identity {
+        OnlineIdentity::ListenFreeSource { .. } => {
+            #[cfg(feature = "listenfree_source_smoke")]
+            if let Some(access) = lx_fixture::media_access(identity) {
+                return access;
+            }
+            MediaAccess::Denied
+        }
+        OnlineIdentity::Kugou { .. } => MediaAccess::Legacy,
+    }
+}
+
 pub mod cover_art;
 #[cfg(feature = "kugou")]
 pub mod kugou;

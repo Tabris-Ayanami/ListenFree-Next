@@ -515,9 +515,12 @@ pub(crate) fn matches_playlist_filter(
         return true;
     }
     let needle = term.to_lowercase();
-    display_title.to_lowercase().contains(&needle)
-        || raw_name.to_lowercase().contains(&needle)
-        || subtitle.to_lowercase().contains(&needle)
+    format!("{display_title} {subtitle}")
+        .to_lowercase()
+        .contains(&needle)
+        || format!("{raw_name} {subtitle}")
+            .to_lowercase()
+            .contains(&needle)
 }
 
 /// Empty-state priority for `MyListsView`.

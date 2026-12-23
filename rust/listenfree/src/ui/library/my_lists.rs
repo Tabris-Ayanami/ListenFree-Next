@@ -40,15 +40,15 @@
 //!   in Rust/GPUI; card activation routes directly via
 //!   `ViewSwitchMessage::Playlist(id)`.
 //! - **First-track artwork fallback**: loads `ManagedImageKey::Album(album_id)`
-//!   from the first row returned by `db::list_playlist_tracks` (order
-//!   `pl.position ASC`). Tracks with `NULL` `album_id` or missing album cover
+//!   from one indexed first-row query per playlist (single SQL statement).
+//!   Tracks with `NULL` `album_id` or missing album cover
 //!   fall back to `#8597a5` + `LISTENFREE_MUSIC` glyph; querying per-track
 //!   embedded `track.artwork_id` without an album cover would need a dedicated
 //!   query outside this PR's whitelist.
-//! - **Track-level playlist filtering**: filters display title, raw stored
-//!   name, and subtitle (track count). Matching individual track titles,
-//!   artists, and albums inside every playlist is deferred to #36 to avoid
-//!   caching full track lists for every playlist in this grid snapshot.
+//! - **Track-level playlist filtering**: joins playlist display title and
+//!   subtitle, plus asynchronously checks tracks' title, artist, album with
+//!   Unicode lowercase and coalesced latest-query results. No full track
+//!   metadata is retained by the grid.
 //! - **Popup input & confirmation**: uses the shared `Textbox` (no placeholder
 //!   text API yet) and `modal()` (`ModalActive` + Escape/backdrop dismiss),
 //!   with Cancel + Save buttons inside the 350×160 layout. Deletion uses the
@@ -56,7 +56,8 @@
 //! - **Duplicate-name errors**: reuses `is_duplicate_playlist_name` and
 //!   `playlist_name_taken_toast` and keeps the popup open so users can edit.
 
-use std::{cell::Cell, rc::Rc, sync::Arc, time::Instant};
+use futures::TryStreamExt;
+use std::{cell::Cell, collections::HashSet, rc::Rc, sync::Arc, time::Instant};
 
 use cntp_i18n::{tr, trn};
 use gpui::{prelude::FluentBuilder, *};
@@ -201,40 +202,68 @@ fn format_playlist_subtitle(track_count: i64) -> SharedString {
 /// off the UI thread so `render` performs zero database I/O.
 async fn load_playlist_entries(pool: sqlx::SqlitePool) -> sqlx::Result<Vec<MyListEntry>> {
     let playlists = db::list_all_playlists(&pool).await?;
-    let mut entries = Vec::with_capacity(playlists.len());
-    for playlist in playlists.iter() {
-        let cover_album_id = if playlist.track_count > 0 {
-            match db::list_playlist_tracks(&pool, playlist.id).await {
-                Ok(rows) => rows.first().map(|row| row.album_id),
-                Err(err) => {
-                    tracing::warn!(
-                        playlist_id = playlist.id,
-                        error = %err,
-                        "my lists: failed to load first track artwork"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        entries.push(MyListEntry {
+    // One indexed first-item lookup per playlist in a single SQLite statement.
+    // No allocation or transfer of every track merely to display its first cover.
+    let covers: std::collections::HashMap<i64, Option<i64>> =
+        sqlx::query_as::<_, (i64, Option<i64>)>(
+            "SELECT p.id, (SELECT t.album_id FROM playlist_item pi JOIN track t ON t.id=pi.track_id WHERE pi.playlist_id=p.id ORDER BY pi.position, pi.id LIMIT 1) FROM playlist p"
+        ).fetch_all(&pool).await?.into_iter().collect();
+    Ok(playlists
+        .iter()
+        .map(|playlist| MyListEntry {
             playlist: playlist.clone(),
-            cover_album_id,
-        });
+            cover_album_id: covers.get(&playlist.id).copied().flatten(),
+        })
+        .collect())
+}
+
+/// Match QML's joined title / artist / album, using Rust Unicode lowercase
+/// rather than SQLite's ASCII-only lower(). Stream rows off the UI thread.
+async fn matching_track_playlists(
+    pool: sqlx::SqlitePool,
+    filter: String,
+) -> sqlx::Result<HashSet<i64>> {
+    let needle = filter.trim().to_lowercase();
+    let mut matched = HashSet::new();
+    let mut rows = sqlx::query_as::<_, (i64, String, Option<String>, Option<String>, Option<String>)>(
+        "SELECT pi.playlist_id, t.title, t.artists, a.title, a.artist_display_override
+         FROM playlist_item pi JOIN track t ON t.id=pi.track_id LEFT JOIN album a ON a.id=t.album_id"
+    ).fetch(&pool);
+    while let Some((id, title, artists, album, album_artist)) = rows.try_next().await? {
+        if matched.contains(&id) {
+            continue;
+        }
+        let artist = artists
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+            .map(|v| v.join(" "))
+            .filter(|s| !s.is_empty())
+            .or(album_artist)
+            .unwrap_or_default();
+        if format!("{} {} {}", title, artist, album.unwrap_or_default())
+            .to_lowercase()
+            .contains(&needle)
+        {
+            matched.insert(id);
+        }
     }
-    Ok(entries)
+    Ok(matched)
 }
 
 /// Local "我的收藏" page (`MyListsPage.qml`) backed by SQLite playlists.
 pub struct MyListsView {
     entries: Arc<Vec<MyListEntry>>,
+    filtered_cache: Option<Arc<Vec<MyListEntry>>>,
     navigation: Entity<NavigationHistory>,
     scroll: UniformListScrollHandle,
     measured_size: Option<(f32, f32)>,
     pending_measured_size: Rc<Cell<Option<(f32, f32)>>>,
     collection_tab: CollectionTab,
     filter_text: String,
+    track_matches: HashSet<i64>,
+    filter_generation: u64,
+    filter_in_flight: bool,
+    filter_queued: bool,
     restore_scroll: Option<f32>,
     reload_generation: u64,
     reload_in_flight: bool,
@@ -276,14 +305,25 @@ impl MyListsView {
                 }
             });
 
+            let input_model = name_input.read(cx).input_model();
+            cx.subscribe(&input_model, |_: &mut Self, _, _: &SharedString, cx| {
+                cx.notify()
+            })
+            .detach();
+
             let mut this = Self {
                 entries: Arc::new(Vec::new()),
+                filtered_cache: None,
                 navigation,
                 scroll: UniformListScrollHandle::new(),
                 measured_size: None,
                 pending_measured_size: Rc::new(Cell::new(None)),
                 collection_tab: CollectionTab::Playlists,
                 filter_text: String::new(),
+                track_matches: HashSet::new(),
+                filter_generation: 0,
+                filter_in_flight: false,
+                filter_queued: false,
                 restore_scroll: None,
                 reload_generation: 0,
                 reload_in_flight: false,
@@ -338,11 +378,71 @@ impl MyListsView {
 
     /// Updates route-local search filter (`AppShell.qml:200, 1850`).
     pub fn set_filter_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
-        let next = text.into();
+        let next = text.into().trim().to_owned();
         if self.filter_text != next {
             self.filter_text = next;
+            self.track_matches.clear();
+            self.filtered_cache = None;
+            self.filter_generation = self.filter_generation.wrapping_add(1);
+            self.schedule_track_filter(cx);
+            self.apply_pending_scroll_restore();
             cx.notify();
         }
+    }
+
+    fn schedule_track_filter(&mut self, cx: &mut Context<Self>) {
+        if self.filter_text.is_empty() {
+            self.track_matches.clear();
+            self.filter_queued = false;
+            return;
+        }
+        if self.filter_in_flight {
+            self.filter_queued = true;
+            return;
+        }
+        self.filter_in_flight = true;
+        let generation = self.filter_generation;
+        let filter = self.filter_text.clone();
+        let pool = cx.global::<Pool>().0.clone();
+        cx.spawn(async move |this, cx| {
+            // Bound bursts from typing to a coalesced worker.
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(110))
+                .await;
+            let stale = this
+                .update(cx, |view, _| view.filter_generation != generation)
+                .unwrap_or(true);
+            let result = if stale {
+                None
+            } else {
+                Some(
+                    meliora_core::RUNTIME
+                        .spawn(matching_track_playlists(pool, filter))
+                        .await,
+                )
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.filter_in_flight = false;
+                if view.filter_generation == generation {
+                    match result {
+                        Some(Ok(Ok(matches))) => {
+                            view.track_matches = matches;
+                            view.filtered_cache = None;
+                        }
+                        Some(Ok(Err(err))) => tracing::warn!(%err,"my lists: track filter failed"),
+                        Some(Err(err)) => tracing::warn!(?err, "my lists: filter task failed"),
+                        None => {}
+                    }
+                    view.apply_pending_scroll_restore();
+                    cx.notify();
+                }
+                if view.filter_queued {
+                    view.filter_queued = false;
+                    view.schedule_track_filter(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Current route-local search filter string.
@@ -397,6 +497,9 @@ impl MyListsView {
     }
 
     fn apply_pending_scroll_restore(&mut self) {
+        if self.reload_in_flight || (!self.filter_text.is_empty() && self.filter_in_flight) {
+            return;
+        }
         let (Some(saved_y), Some((page_w, page_h))) = (self.restore_scroll, self.measured_size)
         else {
             return;
@@ -440,7 +543,11 @@ impl MyListsView {
                 match loaded {
                     Ok(Ok(entries)) => {
                         this.entries = Arc::new(entries);
+                        this.filtered_cache = None;
+                        this.track_matches.clear();
                         this.load_failed = false;
+                        this.filter_generation = this.filter_generation.wrapping_add(1);
+                        this.schedule_track_filter(cx);
                         this.apply_pending_scroll_restore();
                     }
                     Ok(Err(err)) => {
@@ -463,26 +570,38 @@ impl MyListsView {
         .detach();
     }
 
-    fn filtered_entries(&self) -> Vec<MyListEntry> {
-        self.entries
-            .iter()
-            .filter(|entry| {
-                let title = playlist_display_title(&entry.playlist);
-                let subtitle = format_playlist_subtitle(entry.playlist.track_count);
-                layout::matches_playlist_filter(
-                    title.as_ref(),
-                    entry.playlist.name.0.as_ref(),
-                    subtitle.as_ref(),
-                    &self.filter_text,
-                )
-            })
-            .cloned()
-            .collect()
+    fn filtered_entries(&mut self) -> Arc<Vec<MyListEntry>> {
+        if self.filter_text.is_empty() {
+            return self.entries.clone();
+        }
+        if let Some(entries) = &self.filtered_cache {
+            return entries.clone();
+        }
+        let entries = Arc::new(
+            self.entries
+                .iter()
+                .filter(|entry| {
+                    let title = playlist_display_title(&entry.playlist);
+                    let subtitle = format_playlist_subtitle(entry.playlist.track_count);
+                    self.track_matches.contains(&entry.playlist.id)
+                        || layout::matches_playlist_filter(
+                            title.as_ref(),
+                            entry.playlist.name.0.as_ref(),
+                            subtitle.as_ref(),
+                            &self.filter_text,
+                        )
+                })
+                .cloned()
+                .collect(),
+        );
+        self.filtered_cache = Some(entries.clone());
+        entries
     }
 
     fn is_system_playlist_id(&self, playlist_id: i64) -> bool {
-        self.entries.iter().any(|entry| {
-            entry.playlist.id == playlist_id && entry.playlist.playlist_type == PlaylistType::System
+        // Unknown/stale IDs are not eligible for destructive actions.
+        !self.entries.iter().any(|entry| {
+            entry.playlist.id == playlist_id && entry.playlist.playlist_type == PlaylistType::User
         })
     }
 
@@ -848,6 +967,7 @@ impl MyListsView {
                     .bg(elevated_bg)
                     .child(
                         menu()
+                            .text_color(theme.text)
                             .min_w(px(layout::CONTEXT_MENU_WIDTH))
                             .p(px(layout::CONTEXT_MENU_PADDING))
                             .when(caps.can_open, |m| {
@@ -1057,6 +1177,7 @@ impl MyListsView {
             tr!("MY_LISTS_CREATE_TITLE", "New Playlist").into()
         };
         let input = self.name_input.clone();
+        let valid_name = !input.read(cx).value(cx).trim().is_empty();
         let weak_exit = cx.entity().downgrade();
 
         modal()
@@ -1102,9 +1223,12 @@ impl MyListsView {
                                     .size(ButtonSize::Small)
                                     .intent(ButtonIntent::Primary)
                                     .child(tr!("MY_LISTS_SAVE", "Save"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_name_popup(cx);
-                                    })),
+                                    .when(!valid_name, |button| button.opacity(0.38))
+                                    .when(valid_name, |button| {
+                                        button.on_click(cx.listener(|this, _, _, cx| {
+                                            this.submit_name_popup(cx);
+                                        }))
+                                    }),
                             ),
                     ),
             )
@@ -1162,7 +1286,7 @@ impl Render for MyListsView {
         let visible_entries: Arc<Vec<MyListEntry>> = if self.collection_tab.is_radio() {
             Arc::new(Vec::new())
         } else {
-            Arc::new(self.filtered_entries())
+            self.filtered_entries()
         };
         let visible_count = visible_entries.len();
         let empty_state = layout::resolve_empty_state(

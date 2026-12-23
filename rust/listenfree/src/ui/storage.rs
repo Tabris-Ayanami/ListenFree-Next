@@ -40,6 +40,7 @@ pub fn capture_storage_data(cx: &App) -> StorageData {
         split_fraction,
         split_fractions,
         table_settings: models.table_settings.read(cx).clone(),
+        library_scroll_offsets: crate::ui::library::capture_library_scroll(cx),
         liked_tracks_sort_method: *models.liked_tracks_sort_method.read(cx),
         playlist_sort_methods: models.playlist_sort_methods.read(cx).clone(),
         sidebar_collapsed: *models.sidebar_collapsed.read(cx),
@@ -209,6 +210,7 @@ mod tests {
                 ("tracks".to_string(), 0.45),
             ]),
             table_settings,
+            library_scroll_offsets: HashMap::from([("my-lists".into(), 123.0)]),
             liked_tracks_sort_method: LikedTrackSortMethod::RecentlyAddedAsc,
             playlist_sort_methods: HashMap::from([
                 (1, PlaylistTrackSortMethod::Custom),
@@ -239,6 +241,10 @@ mod tests {
         assert_eq!(loaded.show_lyrics, expected.show_lyrics);
         assert_eq!(loaded.split_fraction, expected.split_fraction);
         assert_eq!(loaded.split_fractions, expected.split_fractions);
+        assert_eq!(
+            loaded.library_scroll_offsets,
+            expected.library_scroll_offsets
+        );
         assert_eq!(
             loaded.liked_tracks_sort_method,
             expected.liked_tracks_sort_method
@@ -286,6 +292,7 @@ mod tests {
             split_fraction: 0.55,
             split_fractions: HashMap::from([("artists".to_string(), 0.60)]),
             table_settings,
+            library_scroll_offsets: HashMap::new(),
             liked_tracks_sort_method: LikedTrackSortMethod::TitleDesc,
             playlist_sort_methods: HashMap::from([(7, PlaylistTrackSortMethod::RecentlyAdded)]),
             sidebar_collapsed: true,

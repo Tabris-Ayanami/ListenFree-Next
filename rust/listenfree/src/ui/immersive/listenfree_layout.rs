@@ -75,11 +75,60 @@ pub(super) enum ClassicRepeatKind {
     One,
 }
 
+/// Classic transport playback-mode icon selection, matching ListenFree SVG
+/// constants without pulling in GPUI/Meliora types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClassicModeIconKind {
+    Sequential,
+    Repeat,
+    RepeatOne,
+    Shuffle,
+}
+
+/// QML `RoundIconButton.qml`: `property real glyphSize: diameter * .52`.
+pub(super) const CLASSIC_ROUND_GLYPH_RATIO: f32 = 0.52;
+
 fn clean_dim(value: f32) -> f32 {
     if value.is_finite() && value > 0.0 {
         value
     } else {
         0.0
+    }
+}
+
+/// Compute ListenFree `RoundIconButton` glyph size (`diameter * 0.52`).
+pub(super) fn classic_round_glyph_size(diameter: f32) -> f32 {
+    clean_dim(diameter) * CLASSIC_ROUND_GLYPH_RATIO
+}
+
+/// Mirror of ListenFree Classic `NowPlayingPage.qml` volume glyph selection:
+/// `volumeLevel: Math.round(page.volumeValue * 3)` clamped by `IconGlyph.qml`
+/// to `0..=2`. Unlike `FloatingPlayer.qml`, non-zero values below `1/6` round
+/// down to level `0`. Non-finite and negative inputs map to `0`; values above
+/// `1.0` clamp to `2`.
+pub(super) fn classic_volume_icon_level(volume: f64) -> u8 {
+    if !volume.is_finite() || volume <= 0.0 {
+        return 0;
+    }
+    let scaled = volume.min(1.0) * 3.0;
+    // Matches JS `Math.round(x)` (half toward +infinity) for non-negative `x`.
+    let rounded = (scaled + 0.5).floor();
+    rounded.clamp(0.0, 2.0) as u8
+}
+
+/// Select ListenFree Classic transport mode SVG kind from playback flags.
+pub(super) fn classic_mode_icon_kind(
+    shuffling: bool,
+    repeat: ClassicRepeatKind,
+) -> ClassicModeIconKind {
+    if shuffling {
+        ClassicModeIconKind::Shuffle
+    } else {
+        match repeat {
+            ClassicRepeatKind::Off => ClassicModeIconKind::Sequential,
+            ClassicRepeatKind::All => ClassicModeIconKind::Repeat,
+            ClassicRepeatKind::One => ClassicModeIconKind::RepeatOne,
+        }
     }
 }
 
@@ -766,5 +815,109 @@ mod tests {
             compute_lyric_scroll_target(900.0, 40.0, 100.0, 400.0, 200.0, 350.0, 0.5),
             Some(350.0)
         );
+    }
+
+    #[test]
+    fn classic_volume_icon_level_matches_qml_round_and_clamp() {
+        // 0% and non-finite / negative -> volume0
+        assert_eq!(classic_volume_icon_level(0.0), 0);
+        assert_eq!(classic_volume_icon_level(-0.0), 0);
+        assert_eq!(classic_volume_icon_level(-0.2), 0);
+        assert_eq!(classic_volume_icon_level(-1.5), 0);
+        assert_eq!(classic_volume_icon_level(f64::NAN), 0);
+        assert_eq!(classic_volume_icon_level(f64::INFINITY), 0);
+        assert_eq!(classic_volume_icon_level(f64::NEG_INFINITY), 0);
+
+        // Differs from FloatingPlayer.qml: non-zero values < 1/6 round to 0.
+        assert_eq!(classic_volume_icon_level(0.001), 0);
+        assert_eq!(classic_volume_icon_level(0.166), 0);
+        assert_eq!(classic_volume_icon_level(0.167), 1);
+        assert_eq!(classic_volume_icon_level(1.0 / 6.0), 1);
+
+        // Mid-point boundary 49.9% / 50.0%
+        assert_eq!(classic_volume_icon_level(0.499), 1);
+        assert_eq!(classic_volume_icon_level(0.50), 2);
+
+        // Upper boundary and above-range clamp
+        assert_eq!(classic_volume_icon_level(1.0), 2);
+        assert_eq!(classic_volume_icon_level(1.2), 2);
+        assert_eq!(classic_volume_icon_level(10.0), 2);
+    }
+
+    #[test]
+    fn classic_mode_icon_kind_matches_listenfree_states() {
+        assert_eq!(
+            classic_mode_icon_kind(false, ClassicRepeatKind::Off),
+            ClassicModeIconKind::Sequential
+        );
+        assert_eq!(
+            classic_mode_icon_kind(false, ClassicRepeatKind::All),
+            ClassicModeIconKind::Repeat
+        );
+        assert_eq!(
+            classic_mode_icon_kind(false, ClassicRepeatKind::One),
+            ClassicModeIconKind::RepeatOne
+        );
+        assert_eq!(
+            classic_mode_icon_kind(true, ClassicRepeatKind::Off),
+            ClassicModeIconKind::Shuffle
+        );
+        assert_eq!(
+            classic_mode_icon_kind(true, ClassicRepeatKind::All),
+            ClassicModeIconKind::Shuffle
+        );
+        assert_eq!(
+            classic_mode_icon_kind(true, ClassicRepeatKind::One),
+            ClassicModeIconKind::Shuffle
+        );
+    }
+
+    #[test]
+    fn classic_transport_glyph_sizes_match_qml_at_target_viewports() {
+        // NowPlayingPage.qml controlScale = clamp(min(w/1066, h/709), 0.75, 1.25)
+        // RoundIconButton.qml glyphSize = diameter * 0.52
+        // Note: existing compute_classic_layout keeps volume_icon_size.max(18.0) unchanged.
+        let cases = [
+            // (w, h, expected_scale, expected_vol_icon_in_existing_layout)
+            (800.0, 600.0, 800.0 / 1066.0, 18.0),
+            (1000.0, 660.0, 660.0 / 709.0, 20.0 * (660.0 / 709.0)),
+            (2560.0, 1600.0, 1.25, 25.0),
+        ];
+
+        for (w, h, scale, expected_vol_icon) in cases {
+            let l = compute_classic_layout(w, h);
+            approx_eq(l.control_scale, scale);
+            approx_eq(l.transport_scale, scale);
+
+            let mode_d = 40.0 * scale;
+            let skip_d = 48.0 * scale;
+            let play_d = 64.0 * scale;
+
+            approx_eq(l.mode_button_size, mode_d);
+            approx_eq(l.skip_button_size, skip_d);
+            approx_eq(l.play_button_size, play_d);
+            approx_eq(l.volume_icon_size, expected_vol_icon);
+
+            approx_eq(classic_round_glyph_size(l.mode_button_size), mode_d * 0.52);
+            approx_eq(classic_round_glyph_size(l.skip_button_size), skip_d * 0.52);
+            approx_eq(classic_round_glyph_size(l.play_button_size), play_d * 0.52);
+        }
+
+        // Degenerate diameters map cleanly to 0.0.
+        assert_eq!(classic_round_glyph_size(0.0), 0.0);
+        assert_eq!(classic_round_glyph_size(-40.0), 0.0);
+        assert_eq!(classic_round_glyph_size(f32::NAN), 0.0);
+        assert_eq!(classic_round_glyph_size(f32::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn classic_settings_svg_matches_original_bytes() {
+        let svg = include_str!("../../../assets/icons/listenfree-settings.svg");
+        assert_eq!(svg.len(), 242);
+        assert_eq!(
+            svg,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h16"/><path d="M8 3v6M16 9v6M10 15v6" stroke-width="3"/></svg>"#
+        );
+        assert!(!svg.contains("transform="));
     }
 }
