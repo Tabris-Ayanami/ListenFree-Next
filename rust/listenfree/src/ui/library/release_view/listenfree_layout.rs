@@ -713,6 +713,27 @@ pub(crate) fn extract_album_year(release_date: Option<&str>) -> Option<&str> {
     }
 }
 
+// Album detail owns this route-specific positive representation inside the
+// existing f32 scroll storage. Older negative pixel offsets remain readable.
+// A stable logical row avoids lost position when GPUI remeasures virtual rows.
+const SCROLL_ANCHOR_STRIDE: f32 = 1024.0;
+pub(crate) fn encode_scroll_anchor(item_index: usize, offset_in_item: f32) -> f32 {
+    // f32 precisely preserves fractional row offsets for ordinary album sizes.
+    1.0 + item_index.min(1_000_000) as f32 * SCROLL_ANCHOR_STRIDE
+        + finite_non_negative(offset_in_item).min(SCROLL_ANCHOR_STRIDE - 2.0)
+}
+pub(crate) fn decode_scroll_anchor(value: f32, item_count: usize) -> Option<(usize, f32)> {
+    if !value.is_finite() || value < 1.0 || item_count == 0 {
+        return None;
+    }
+    let encoded = value - 1.0;
+    let index = (encoded / SCROLL_ANCHOR_STRIDE).floor() as usize;
+    if index >= item_count {
+        return Some((item_count - 1, 0.0));
+    }
+    Some((index, encoded - index as f32 * SCROLL_ANCHOR_STRIDE))
+}
+
 /// Formats `CollectionPage.qml:143`: `(albumYear ? albumYear + " · " : "") + trackLabel`.
 pub(crate) fn format_album_year_and_tracks(year: Option<&str>, track_count_label: &str) -> String {
     match year.map(str::trim).filter(|y| !y.is_empty()) {
@@ -793,6 +814,22 @@ pub(crate) fn size_changed(prev: Option<(f32, f32)>, width: f32, height: f32) ->
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn logical_scroll_anchor_round_trips_and_accepts_legacy_pixel_values() {
+        for (index, offset) in [(0, 0.0), (9, 18.5), (250, 32.25)] {
+            let (decoded, within) =
+                decode_scroll_anchor(encode_scroll_anchor(index, offset), 300).unwrap();
+            assert_eq!(decoded, index);
+            assert!((within - offset).abs() < 0.1);
+        }
+        assert_eq!(decode_scroll_anchor(-431.0, 300), None);
+        assert_eq!(decode_scroll_anchor(f32::NAN, 300), None);
+        assert_eq!(
+            decode_scroll_anchor(encode_scroll_anchor(9, 18.5), 4),
+            Some((3, 0.0))
+        );
+    }
+
     use super::*;
 
     fn approx(a: f32, b: f32) {

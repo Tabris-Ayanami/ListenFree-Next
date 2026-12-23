@@ -145,6 +145,9 @@
   "SIDEBAR_PLAYLISTS": "歌单",
   "LIKE": "收藏",
   "LIKED_SONGS": "喜欢的歌曲",
+  "LF_RELEASE_TRACK_COUNT": {
+    "other": "{{count}} 首歌曲"
+  },
   "LIKE_ALBUM": "收藏专辑",
   "LIST_VIEW": "列表视图",
   "LYRICS": "歌词",

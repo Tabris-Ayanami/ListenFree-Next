@@ -36,9 +36,8 @@
 //!   single-click select / double-click play, hover `Play` / `Favorite` /
 //!   `PlayNext` actions (download honestly disabled), `TrackContextMenu`,
 //!   current-track highlight, and unavailable dimming.
-//! - **Track-list title wrap/clamp**: GPUI 0.2.2 in this workspace exposes no
-//!   `.line_clamp(2)`; the 24px DemiBold title uses `max_h(60px)` (2 × 30px
-//!   line height) with `overflow_hidden()` and `text_ellipsis()`.
+//! - **Album title wrap/clamp**: GPUI CE exposes `.line_clamp(2)`;
+//!   use it with 24px DemiBold, 30px line height, wrapping and ellipsis.
 
 use std::{rc::Rc, sync::Arc, time::Instant};
 
@@ -47,7 +46,7 @@ use gpui::{
     AnyElement, App, AppContext, ClickEvent, Context, Entity, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, Lerp, MouseButton, ObjectFit, ParentElement, Render, Rgba,
     SharedString, StatefulInteractiveElement, Styled, StyledImage, TextAlign, Window, div, img,
-    linear_color_stop, linear_gradient, prelude::FluentBuilder, px, rgb, rgba,
+    linear_color_stop, linear_gradient, prelude::FluentBuilder, px, relative, rgb, rgba,
 };
 use meliora_library::types::{Album, DBString, Track};
 use meliora_playback::interface::replace_queue;
@@ -556,9 +555,9 @@ fn render_album_like_round_button(
         .tooltip(build_tooltip(if !enabled {
             tr!("LIKE_UNAVAILABLE")
         } else if all_liked {
-            tr!("UNLIKE_ALBUM")
+            tr!("UNLIKE_ALBUM", "Unlike Album")
         } else {
-            tr!("LIKE_ALBUM")
+            tr!("LIKE_ALBUM", "Like Album")
         }))
         .when(enabled, |this| {
             this.cursor_pointer()
@@ -902,10 +901,21 @@ pub(crate) fn render_release_table_header(m: &ReleaseTableLayout) -> AnyElement 
         .child(
             div()
                 .absolute()
-                .left(px(m.time_x))
+                // The localized heading may be wider than the QML numeric
+                // duration column (e.g. English). Borrow empty action-header
+                // space on tight tables, keeping the right edge unchanged.
+                .left(px(if m.tight {
+                    (m.time_x - 16.0).max(0.0)
+                } else {
+                    m.time_x
+                }))
                 .top_0()
                 .bottom_0()
-                .w(px(m.time_width))
+                .w(px(if m.tight {
+                    m.time_width + m.time_x.min(16.0)
+                } else {
+                    m.time_width
+                }))
                 .flex()
                 .items_center()
                 .justify_end()
@@ -1053,6 +1063,7 @@ fn row_action_button(
         .when(enabled, |this| {
             this.cursor_pointer().on_click(on_click).child(
                 div()
+                    .id("action-glyph")
                     .size(px(layout::ACTION_BUTTON_SIZE))
                     .rounded(px(layout::ACTION_BUTTON_RADIUS))
                     .hover(|s| s.bg(rgba(layout::ACTION_HOVER_RGBA)))
@@ -1532,18 +1543,17 @@ impl Render for ReleaseTrackRow {
                     .text_ellipsis()
                     .when(self.vinyl_numbering && (1..=26).contains(&num), |this| {
                         let side = ((b'A' + (num - 1) as u8) as char).to_string();
-                        this.child(tr!("TRACK_SIDE", "Side {{side}}", side = side))
+                        this.child(tr!("TRACK_SIDE", side = side))
                     })
                     .when(!(self.vinyl_numbering && (1..=26).contains(&num)), |this| {
                         if let Some(subtitle) = &self.track.disc_subtitle {
                             this.child(tr!(
                                 "TRACK_DISC_SUBTITLE",
-                                "Disc {{num}} - {{subtitle}}",
                                 num = num,
                                 subtitle = subtitle.0.as_str()
                             ))
                         } else {
-                            this.child(tr!("TRACK_DISC", "Disc {{num}}", num = num))
+                            this.child(tr!("TRACK_DISC", num = num))
                         }
                     })
             })

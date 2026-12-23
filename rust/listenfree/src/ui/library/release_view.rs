@@ -176,6 +176,7 @@ pub struct ReleaseView {
     pending_scroll: Option<usize>,
     /// 导航历史要恢复的原始 offset y：等待 `loaded` 且 viewport 就绪后再写入。
     pending_restore: Option<f32>,
+    restore_layout_frames: u8,
     scroll_follow: SmoothScrollFollow,
     scroll_frame_scheduled: bool,
     all_liked: bool,
@@ -259,10 +260,11 @@ impl ReleaseView {
                 scroll_handle: ScrollableHandle::List { state: list_state },
                 pending_scroll: None,
                 pending_restore: if target_track_id.is_none() {
-                    initial_scroll_offset.filter(|y| y.is_finite() && *y < 0.0)
+                    initial_scroll_offset.filter(|y| y.is_finite() && *y != 0.0)
                 } else {
                     None
                 },
+                restore_layout_frames: 0,
                 scroll_follow: SmoothScrollFollow::new(RELEASE_SCROLL_ANIMATION_DURATION),
                 scroll_frame_scheduled: false,
                 all_liked: false,
@@ -289,8 +291,10 @@ impl ReleaseView {
 
     /// 导航历史用的滚动记忆：尚未完成恢复前保留待恢复偏移，避免覆盖保存值。
     pub(super) fn get_scroll_offset(&self) -> f32 {
-        self.pending_restore
-            .unwrap_or_else(|| self.scroll_handle.offset().y.into())
+        self.pending_restore.unwrap_or_else(|| {
+            let logical = self.list_state.logical_scroll_top();
+            layout::encode_scroll_anchor(logical.item_ix, logical.offset_in_item.into())
+        })
     }
 
     /// 滚动历史的键（抹掉「跳转到曲目」分量，见 `library::scroll_storage_key`）。
@@ -304,6 +308,9 @@ impl ReleaseView {
             return;
         }
         self.measured_size = Some((width, height));
+        if self.pending_restore.is_some() {
+            self.restore_layout_frames = 0;
+        }
         let window_layout = compute_album_window_layout(width, height);
         let next_table = compute_release_table_layout(window_layout.list_width);
         self.table_layout.update(cx, |slot, cx| {
@@ -373,6 +380,9 @@ impl ReleaseView {
         cx: &mut Context<Self>,
     ) {
         self.loaded = true;
+        if self.pending_restore.is_some() {
+            self.restore_layout_frames = 0;
+        }
         let prev_title = self.album.title.clone();
         let prev_artist_name = self.artist_name.clone();
         let prev_vinyl_numbering = self.album.vinyl_numbering;
@@ -443,7 +453,7 @@ impl ReleaseView {
             tracks.iter().map(|track| track.duration).sum(),
         );
         let track_count_label = trn!(
-            "MY_LISTS_TRACK_COUNT",
+            "LF_RELEASE_TRACK_COUNT",
             "{{count}} track",
             "{{count}} tracks",
             count = tracks.len() as i64
@@ -502,7 +512,7 @@ impl ReleaseView {
         cx.notify();
     }
 
-    fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let current = (*self.selected_track_id.read(cx))
             .and_then(|sel| self.tracks.iter().position(|track| track.id == sel));
         let viewport_h: f32 = self.scroll_handle.bounds().size.height.into();
@@ -519,6 +529,10 @@ impl ReleaseView {
             return;
         };
 
+        // The backdrop is a pointer-only dismiss surface. Enter belongs to
+        // the selected song, not GPUI's synthetic Keyboard ClickEvent.
+        window.prevent_default();
+        cx.stop_propagation();
         match action {
             SongNavAction::MoveTo(next_idx) => {
                 if let Some(target_track) = self.tracks.get(next_idx) {
@@ -668,11 +682,31 @@ impl ReleaseView {
             && let Some(y) = self.pending_restore
         {
             let viewport = self.scroll_handle.bounds();
-            if viewport.size.height > px(0.0) {
-                let max_scroll: f32 = self.scroll_handle.max_offset().y.max(px(0.0)).into();
-                self.scroll_handle
-                    .set_offset(point(px(0.0), px(y.clamp(-max_scroll, 0.0))));
-                self.pending_restore = None;
+            if self.measured_size.is_some() && viewport.size.height > px(0.0) {
+                // A loaded placeholder can still have the old fallback bounds
+                // and unmeasured list heights. Let the actual measured panel
+                // settle before restoring, then repaint after changing offset.
+                if self.restore_layout_frames < 2 {
+                    self.restore_layout_frames += 1;
+                    self.schedule_scroll_frame(window, cx);
+                    cx.notify();
+                } else {
+                    if let Some((item_ix, offset)) =
+                        layout::decode_scroll_anchor(y, release_list_item_count(self.tracks.len()))
+                    {
+                        self.list_state.scroll_to(ListOffset {
+                            item_ix,
+                            offset_in_item: px(offset),
+                        });
+                    } else {
+                        // Existing saved profiles contain negative pixel offsets.
+                        let max_scroll: f32 = self.scroll_handle.max_offset().y.max(px(0.0)).into();
+                        self.scroll_handle
+                            .set_offset(point(px(0.0), px(y.clamp(-max_scroll, 0.0))));
+                    }
+                    self.pending_restore = None;
+                    cx.notify();
+                }
             } else {
                 self.schedule_scroll_frame(window, cx);
             }
@@ -992,8 +1026,10 @@ impl Render for ReleaseView {
             .h_full()
             .overflow_hidden()
             .bg(rgba(colors.scrim_rgba))
-            .on_click(|_, window, cx| {
-                window.dispatch_action(Box::new(EscapeBack), cx);
+            .on_click(|event, window, cx| {
+                if !matches!(event, ClickEvent::Keyboard(_)) {
+                    window.dispatch_action(Box::new(EscapeBack), cx);
+                }
             })
             .child(bounds_probe)
             .child(render_album_window_surface(
