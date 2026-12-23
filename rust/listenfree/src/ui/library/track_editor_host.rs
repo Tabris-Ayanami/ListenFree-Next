@@ -48,6 +48,10 @@ fn mount(main: &mut MainWindow, data: Snapshot, cx: &mut Context<MainWindow>) {
     let weak = cx.entity().downgrade();
     let caps = EditorCapabilities { save: data.can_save, ..Default::default() };
     let editor = TrackEditorDialog::new(cx, caps, move |command, generation, _, cx| {
+        if matches!(command, EditorCommand::Close) {
+            restore_immersive_focus(cx);
+            return;
+        }
         if let EditorCommand::Save(draft) = command {
             let captured = captured.clone();
             let weak = weak.clone();
@@ -97,6 +101,7 @@ fn save(
                     }
                     if editor.finish_save_ok(id, &path, generation, cx) {
                         emit_toast(Toast::success(tr!("LF_TRACK_EDITOR_SAVED", "Track information saved.")));
+                        restore_immersive_focus(cx);
                     }
                 }
                 Ok(Err(err)) => {
@@ -134,4 +139,15 @@ fn refresh_live_metadata(path: &std::path::Path, metadata: meliora_core::media::
         let model = cx.global::<Models>().metadata.clone();
         model.update(cx, |value, cx| { *value = metadata; cx.notify(); });
     }
+}
+
+
+fn restore_immersive_focus(cx: &mut App) {
+    cx.defer(|cx| {
+        if let Some(window) = find_main_window(cx) {
+            let _ = window.update(cx, |main, _, cx| {
+                main.immersive_view.update(cx, |view, cx| view.restore_focus_after_editor(cx));
+            });
+        }
+    });
 }

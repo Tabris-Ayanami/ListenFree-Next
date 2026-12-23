@@ -1152,6 +1152,7 @@ impl Render for ClassicLyricsView {
 
 pub struct ImmersiveView {
     focus_handle: FocusHandle,
+    focus_pending: bool,
     /// 镜像 `Models::immersive`；守每次观察者的 `notify`。
     active: bool,
     /// 沉浸模式下的舞台展示形态：Classic（ListenFree 经典双栏）、PosterWall（瀑布流海报墙）、KineticLyrics（随意跳动巨幕歌词）。
@@ -1474,6 +1475,7 @@ impl ImmersiveView {
 
             let mut this = Self {
                 focus_handle: cx.focus_handle(),
+                focus_pending: initial_active,
                 active: initial_active,
                 stage_mode: ImmersiveStageMode::Classic,
                 classic_visible,
@@ -1564,12 +1566,20 @@ impl ImmersiveView {
 
     /// `Models::immersive` 在视图仍活着（住在 `MainWindow` 里）时被翻转为
     /// 开/关。
+    pub(crate) fn restore_focus_after_editor(&mut self, cx: &mut Context<Self>) {
+        if self.active {
+            self.focus_pending = true;
+            cx.notify();
+        }
+    }
+
     fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         if self.active == active {
             return;
         }
         self.active = active;
         if active {
+            self.focus_pending = true;
             self.activate(cx);
         } else {
             self.deactivate(cx);
@@ -3492,8 +3502,12 @@ impl ImmersiveView {
 impl Render for ImmersiveView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render = crate::tally_render(crate::RenderedView::Immersive);
-        // 让键盘焦点落到 Esc 绑定上（AboutDialog 的模式；幂等）。
-        self.focus_handle.focus(window, cx);
+        // Focus on entering, never on each lyric/render frame: a modal editor
+        // must keep TextInput/IME focus until explicitly dismissed.
+        if self.focus_pending {
+            self.focus_pending = false;
+            self.focus_handle.focus(window, cx);
+        }
 
         let reduced_motion = reduced_motion_enabled(cx);
         if self.needs_animation_frame() {
