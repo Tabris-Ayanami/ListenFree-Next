@@ -63,6 +63,7 @@
   "ARTIST_GRID_TRACKS": {
     "other": "{{count}} 首"
   },
+  "ARTIST_FAVORITE_UNAVAILABLE": "暂不支持收藏艺术家",
   "ARTIST_GRID_UNKNOWN": "未知艺术家",
   "ARTISTS": "艺术家",
   "ARTIST_ALBUMS": "专辑",

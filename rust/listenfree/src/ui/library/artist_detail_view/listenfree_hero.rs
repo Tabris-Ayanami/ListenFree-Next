@@ -1,0 +1,571 @@
+//! ListenFree-style `CollectionPage.qml` `artistStickyHeader` rendered in GPUI.
+//!
+//! Semantic source of truth (read-only pinned reference
+//! `ListenFree-desktop@09e69cfe03520709aa6b131adbda131516214371`):
+//! - `music_player_desktop/pages/CollectionPage.qml` (lines 43-49, 175-300)
+//! - `music_player_desktop/AppShell.qml` (lines 150-157, 791-805, 1960-2003)
+//! - `music_player_desktop/components/ArtistBackdrop.qml` (line 72)
+//! - `music_player_desktop/components/CoverArt.qml` (lines 60-76)
+//! - `music_player_desktop/components/RoundIconButton.qml` (lines 14-15, 35-64, 123)
+//! - `music_player_desktop/components/AppTheme.qml` (lines 31-34, 80-86)
+//! - `music_player_desktop/shaders/artist-list-mask.frag` (lines 1-14)
+//!
+//! Explicit boundaries & honest differences:
+//! - **Top list fade mask (`shaders/artist-list-mask.frag`)**: GPUI 0.2.2 in
+//!   Meliora exposes no custom per-container `ShaderEffect` fragment-shader mask.
+//!   Scrolling sections flow cleanly underneath the opaque sticky hero surface
+//!   (`.overflow_hidden().occlude()`) with a subtle 1px bottom hairline fading
+//!   in once collapse begins; underlying scrolling and virtualization are
+//!   completely preserved. Exact shader uniform math remains verified in
+//!   `hero_layout::compute_hero_list_mask`.
+//! - **Artist backdrop, portrait, and signature**: Meliora SQLite has no
+//!   artist-visual, portrait, or signature source. `artistArtworkReady` and
+//!   `signature_ready` stay `false` without fabricating images; the default
+//!   rounded square cover (`y: 70`, `side: min(108, heroHeight - 198)`, `r: 16`,
+//!   `heroHeight > 230`, `showShadow: false`) and centered `artistNameFallback`
+//!   are always rendered. The hero backing uses `ArtistBackdrop.qml:72`
+//!   `#253a35` (with subtle `#1d2e2a` vertical depth floor) so literal QML
+//!   `#f1f5f1` / `#263e34` Play button, `"white"` artist name, and
+//!   `darkMode: true` Favorite button maintain strong contrast in both dark and
+//!   light Meliora themes. Full-window blurred `ArtistBackdrop.qml` is deferred
+//!   outside #52.
+//! - **Artist favorite button**: Meliora SQLite has no artist-favorites table
+//!   or backend toggle; `artistFavoriteButton` remains in its exact QML slot
+//!   (`rightMargin: 24`, `diameter: 34`, `LISTENFREE_HEART`, `darkMode: true`,
+//!   `opacity: 0.38`, disabled) with a truthful tooltip and no fake state.
+//! - **Wheel forwarding units**: `artistStickyHeader` forwards wheel deltas via
+//!   `ev.delta.pixel_delta(window.line_height()).y`, matching
+//!   `meliora-ui-core/src/components/scrollbar.rs:660` (rather than Qt's
+//!   `angleDelta.y * 0.65`), and stops propagation only when the offset moves
+//!   so scrollbar double-scrolling never occurs.
+//! - **Preserved Meliora `all_tracks` utilities**: `Add to queue`
+//!   (`CIRCLE_PLUS`) and `Shuffle` (`SHUFFLE`) remain available via
+//!   [`render_all_tracks_utility_buttons`] inside the scrolling content body so
+//!   `artistStickyHeader` keeps exact 3-slot QML geometry without dropping
+//!   existing functionality.
+
+use std::{rc::Rc, time::Instant};
+
+use cntp_i18n::tr;
+use gpui::{
+    AnyElement, App, FontWeight, InteractiveElement, IntoElement, MouseButton, ObjectFit,
+    ParentElement, ScrollHandle, ScrollWheelEvent, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px,
+    rgb, rgba,
+};
+use meliora_playback::{
+    interface::{PlaybackInterface, replace_queue},
+    queue::QueueItemData,
+};
+
+use crate::ui::{
+    components::{
+        button::{ButtonSize, button},
+        icons::{
+            CIRCLE_PLUS, CROSS, LISTENFREE_HEART, LISTENFREE_MUSIC, LISTENFREE_PAUSE,
+            LISTENFREE_PLAY, SHUFFLE, icon,
+        },
+        input::PlayPause,
+        managed_image::{ManagedImageKey, managed_image},
+        tooltip::build_tooltip,
+    },
+    design::ICON_MD,
+    library::EscapeBack,
+    models::PlaybackInfo,
+    theme::Theme,
+    util::reduced_motion_enabled,
+};
+
+use super::hero_layout::{self, ArtistHeroArtworkSource, ArtistHeroLayout, ArtistPlayButtonAction};
+
+pub(crate) type TrackListingProvider = Rc<dyn Fn(&mut App) -> Vec<QueueItemData> + 'static>;
+
+pub(crate) struct ArtistHeroProps {
+    pub(crate) artist_id: i64,
+    pub(crate) display_name: SharedString,
+    pub(crate) cover_source: Option<ArtistHeroArtworkSource>,
+    pub(crate) has_available_tracks: bool,
+    pub(crate) current_track_in_artist: bool,
+    pub(crate) is_playing: bool,
+    pub(crate) two_column: bool,
+    pub(crate) metrics: ArtistHeroLayout,
+    pub(crate) scroll_handle: ScrollHandle,
+    pub(crate) queue_provider: TrackListingProvider,
+}
+
+struct PlayButtonMotion {
+    hovered: bool,
+    pressed: bool,
+    scale: f32,
+    target: f32,
+    transition: Option<(Instant, f32)>,
+}
+
+impl PlayButtonMotion {
+    fn new() -> Self {
+        Self {
+            hovered: false,
+            pressed: false,
+            scale: 1.0,
+            target: 1.0,
+            transition: None,
+        }
+    }
+
+    fn advance(&mut self, now: Instant, reduced: bool) -> bool {
+        if reduced {
+            self.scale = self.target;
+            self.transition = None;
+            return false;
+        }
+        if let Some((start, from)) = self.transition {
+            let (next, done) = hero_layout::interpolate_round_button_scale(
+                from,
+                self.target,
+                now.saturating_duration_since(start).as_secs_f32() * 1000.0,
+                hero_layout::ROUND_BUTTON_SCALE_DURATION_MS,
+            );
+            self.scale = next;
+            if done {
+                self.transition = None;
+            }
+        }
+        self.transition.is_some()
+    }
+
+    fn retarget(&mut self, enabled: bool, reduced: bool) {
+        if !enabled {
+            self.hovered = false;
+            self.pressed = false;
+        }
+        let next_target = if self.pressed {
+            hero_layout::ROUND_BUTTON_PRESSED_SCALE
+        } else if self.hovered {
+            hero_layout::ROUND_BUTTON_HOVER_SCALE
+        } else {
+            1.0
+        };
+        if next_target != self.target {
+            let now = Instant::now();
+            self.advance(now, reduced);
+            self.target = next_target;
+            if reduced {
+                self.scale = next_target;
+                self.transition = None;
+            } else {
+                self.transition = Some((now, self.scale));
+            }
+        }
+    }
+}
+
+fn render_default_cover(
+    cover_source: Option<ArtistHeroArtworkSource>,
+    m: &ArtistHeroLayout,
+    window: &Window,
+) -> AnyElement {
+    let thumb_pixels = hero_layout::small_artwork_pixels(window.scale_factor());
+
+    div()
+        .id("artist-default-cover")
+        .absolute()
+        .left(px(m.cover_x))
+        .top(px(m.cover_y))
+        .size(px(m.cover_size))
+        .rounded(px(m.cover_radius))
+        .bg(rgb(hero_layout::PLACEHOLDER_SURFACE_RGB))
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            icon(LISTENFREE_MUSIC)
+                .size(px(m.cover_glyph_size))
+                .text_color(rgba(hero_layout::PLACEHOLDER_GLYPH_RGBA)),
+        )
+        .when_some(cover_source, |this, source| {
+            this.when_some(source.album_id, |this, album_id| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size(px(m.cover_size))
+                        .child(
+                            managed_image(
+                                ("artist-hero-album-art", album_id as u64),
+                                ManagedImageKey::Album(album_id),
+                            )
+                            .size(px(m.cover_size))
+                            .rounded(px(m.cover_radius))
+                            .thumb_max(thumb_pixels)
+                            .object_fit(ObjectFit::Cover),
+                        ),
+                )
+            })
+            .when_some(source.track_id, |this, track_id| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size(px(m.cover_size))
+                        .child(
+                            managed_image(
+                                ("artist-hero-track-art", track_id as u64),
+                                ManagedImageKey::Track(track_id),
+                            )
+                            .size(px(m.cover_size))
+                            .rounded(px(m.cover_radius))
+                            .thumb_max(thumb_pixels)
+                            .object_fit(ObjectFit::Cover),
+                        ),
+                )
+            })
+        })
+        .into_any_element()
+}
+
+fn render_play_button(
+    artist_id: i64,
+    m: &ArtistHeroLayout,
+    caps: hero_layout::ArtistHeroCapabilities,
+    queue_provider: TrackListingProvider,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let action = hero_layout::resolve_play_button_action(caps);
+    let enabled = action != ArtistPlayButtonAction::Disabled;
+    let show_pause = caps.current_track_in_artist && caps.is_playing;
+    let play_icon = if show_pause {
+        LISTENFREE_PAUSE
+    } else {
+        LISTENFREE_PLAY
+    };
+    let tooltip_text: SharedString = if !enabled {
+        tr!("LIKE_UNAVAILABLE").into()
+    } else if show_pause {
+        tr!("PAUSE").into()
+    } else {
+        tr!("PLAY").into()
+    };
+
+    let motion =
+        window.use_keyed_state(("artist-hero-play-motion", artist_id as u64), cx, |_, _| {
+            PlayButtonMotion::new()
+        });
+    let reduced = reduced_motion_enabled(cx);
+    let (scale, animating) = motion.update(cx, |s, _| {
+        s.retarget(enabled, reduced);
+        let animating = s.advance(Instant::now(), reduced);
+        (s.scale, animating)
+    });
+    if animating {
+        window.request_animation_frame();
+    }
+
+    let visual_diameter = m.play_diameter * scale;
+    let visual_inset = (m.play_diameter - visual_diameter) * 0.5;
+    let hover = motion.clone();
+    let down = motion.clone();
+    let up = motion.clone();
+    let up_out = motion;
+
+    div()
+        .id("artist-play-button")
+        .absolute()
+        .left(px(m.play_x))
+        .top(px(m.play_y))
+        .size(px(m.play_diameter))
+        .rounded_full()
+        .tooltip(build_tooltip(tooltip_text))
+        .when(enabled, |this| {
+            this.cursor_pointer()
+                .on_hover(move |yes, _, cx| {
+                    let reduced = reduced_motion_enabled(cx);
+                    hover.update(cx, |s, cx| {
+                        if s.hovered != *yes {
+                            s.hovered = *yes;
+                            if !*yes {
+                                s.pressed = false;
+                            }
+                            s.retarget(true, reduced);
+                            cx.notify();
+                        }
+                    });
+                })
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    let reduced = reduced_motion_enabled(cx);
+                    down.update(cx, |s, cx| {
+                        s.pressed = true;
+                        s.retarget(true, reduced);
+                        cx.notify();
+                    });
+                })
+                .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                    let reduced = reduced_motion_enabled(cx);
+                    up.update(cx, |s, cx| {
+                        if s.pressed {
+                            s.pressed = false;
+                            s.retarget(true, reduced);
+                            cx.notify();
+                        }
+                    });
+                })
+                .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                    let reduced = reduced_motion_enabled(cx);
+                    up_out.update(cx, |s, cx| {
+                        if s.pressed {
+                            s.pressed = false;
+                            s.retarget(true, reduced);
+                            cx.notify();
+                        }
+                    });
+                })
+                .on_click(move |_, window, cx| match action {
+                    ArtistPlayButtonAction::TogglePlayPause => {
+                        window.dispatch_action(Box::new(PlayPause), cx);
+                    }
+                    ArtistPlayButtonAction::ReplaceQueueAndPlay => {
+                        replace_queue(queue_provider(cx), cx);
+                    }
+                    ArtistPlayButtonAction::Disabled => {}
+                })
+        })
+        .when(!enabled, |this| {
+            this.opacity(hero_layout::ROUND_BUTTON_DISABLED_OPACITY)
+                .cursor_default()
+        })
+        .child(
+            div()
+                .absolute()
+                .left(px(visual_inset))
+                .top(px(visual_inset))
+                .size(px(visual_diameter))
+                .rounded_full()
+                .bg(rgb(hero_layout::PLAY_SURFACE_RGB))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    icon(play_icon)
+                        .size(px(m.play_glyph_size * scale))
+                        .text_color(rgb(hero_layout::PLAY_GLYPH_RGB)),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_favorite_button_disabled(m: &ArtistHeroLayout) -> AnyElement {
+    div()
+        .id("artist-favorite-button")
+        .absolute()
+        .left(px(m.favorite_x))
+        .top(px(m.favorite_y))
+        .size(px(m.favorite_diameter))
+        .rounded_full()
+        .bg(rgba(hero_layout::FAVORITE_SURFACE_RGBA))
+        .border_1()
+        .border_color(rgba(hero_layout::FAVORITE_BORDER_RGBA))
+        .flex()
+        .items_center()
+        .justify_center()
+        .opacity(hero_layout::ROUND_BUTTON_DISABLED_OPACITY)
+        .cursor_default()
+        .tooltip(build_tooltip(tr!(
+            "ARTIST_FAVORITE_UNAVAILABLE",
+            "Artist favorites are not yet available"
+        )))
+        .child(
+            icon(LISTENFREE_HEART)
+                .size(px(m.favorite_glyph_size))
+                .text_color(rgb(hero_layout::FAVORITE_GLYPH_RGB)),
+        )
+        .into_any_element()
+}
+
+/// Preserved light-on-dark close button for `two_column` split mode over the
+/// `#253a35` hero surface (keeps exact `artist_detail_close` element ID and
+/// `EscapeBack` action without losing contrast in Meliora's light theme).
+fn render_two_column_close_button(theme: &Theme) -> AnyElement {
+    div()
+        .id("artist_detail_close")
+        .absolute()
+        .top(px(12.0))
+        .right(px(18.0))
+        .size(px(28.0))
+        .rounded(px(theme.radius_sm))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|style| style.bg(rgba(0xFF_FF_FF_24)))
+        .active(|style| style.bg(rgba(0xFF_FF_FF_38)))
+        .tooltip(build_tooltip(tr!("CLOSE_RELEASE_DETAIL")))
+        .on_click(|_, window, cx| {
+            window.dispatch_action(Box::new(EscapeBack), cx);
+        })
+        .child(
+            icon(CROSS)
+                .size(ICON_MD)
+                .text_color(rgb(hero_layout::FAVORITE_GLYPH_RGB)),
+        )
+        .into_any_element()
+}
+
+/// Preserves existing Meliora `all_tracks` Add-to-queue and Shuffle controls in
+/// the scrolling body so `artistStickyHeader` retains exact 3-slot QML layout.
+pub(crate) fn render_all_tracks_utility_buttons(
+    has_available_tracks: bool,
+    queue_provider: TrackListingProvider,
+) -> AnyElement {
+    let add_provider = queue_provider.clone();
+    let shuffle_provider = queue_provider;
+
+    div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            button()
+                .id("artist-all-queue-button")
+                .size(ButtonSize::Large)
+                .flex_none()
+                .when(!has_available_tracks, |this| {
+                    this.opacity(0.5).cursor_default()
+                })
+                .when(has_available_tracks, |this| {
+                    this.on_click(move |_, _, cx| {
+                        let queue_items = add_provider(cx);
+                        cx.global::<PlaybackInterface>().queue_list(queue_items);
+                    })
+                })
+                .tooltip(build_tooltip(tr!("ADD_TO_QUEUE")))
+                .child(icon(CIRCLE_PLUS).size(ICON_MD).my_auto()),
+        )
+        .child(
+            button()
+                .id("artist-all-shuffle-button")
+                .size(ButtonSize::Large)
+                .flex_none()
+                .when(!has_available_tracks, |this| {
+                    this.opacity(0.5).cursor_default()
+                })
+                .when(has_available_tracks, |this| {
+                    this.on_click(move |_, _, cx| {
+                        if cx.has_global::<PlaybackInfo>()
+                            && !(*cx.global::<PlaybackInfo>().shuffling.read(cx))
+                        {
+                            cx.global::<PlaybackInterface>().toggle_shuffle();
+                        }
+                        replace_queue(shuffle_provider(cx), cx);
+                    })
+                })
+                .tooltip(build_tooltip(tr!("SHUFFLE")))
+                .child(icon(SHUFFLE).size(ICON_MD).my_auto()),
+        )
+        .into_any_element()
+}
+
+pub(crate) fn render_artist_sticky_hero(
+    props: ArtistHeroProps,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let m = props.metrics;
+    let caps = hero_layout::resolve_artist_hero_capabilities(
+        props.has_available_tracks,
+        props.current_track_in_artist,
+        props.is_playing,
+    );
+    let wheel_scroll_handle = props.scroll_handle;
+
+    div()
+        .id("artist-sticky-header")
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(px(m.hero_height))
+        .overflow_hidden()
+        .occlude()
+        .bg(linear_gradient(
+            180.0,
+            linear_color_stop(rgb(hero_layout::HERO_BACKDROP_BASE_RGB), 0.0),
+            linear_color_stop(rgb(hero_layout::HERO_BACKDROP_BOTTOM_RGB), 1.0),
+        ))
+        .on_scroll_wheel(move |ev: &ScrollWheelEvent, window, cx| {
+            let max_scroll: f32 = wheel_scroll_handle.max_offset().y.max(px(0.0)).into();
+            let current = wheel_scroll_handle.offset();
+            let dy: f32 = ev.delta.pixel_delta(window.line_height()).y.into();
+            let current_y: f32 = current.y.into();
+            let next_y = hero_layout::apply_hero_wheel_delta(current_y, dy, max_scroll);
+            if (next_y - current_y).abs() > hero_layout::WHEEL_EPSILON_PX {
+                wheel_scroll_handle.set_offset(point(current.x, px(next_y)));
+                window.prevent_default();
+                cx.stop_propagation();
+                window.refresh();
+            }
+        })
+        .when(m.cover_visible, |this| {
+            this.child(render_default_cover(props.cover_source, &m, window))
+        })
+        .when(props.two_column, |this| {
+            this.child(render_two_column_close_button(theme))
+        })
+        .child(render_play_button(
+            props.artist_id,
+            &m,
+            caps,
+            props.queue_provider,
+            window,
+            cx,
+        ))
+        .when(m.title_width > 0.0, |this| {
+            this.child(
+                div()
+                    .id("artist-name-fallback")
+                    .absolute()
+                    .left(px(m.title_x))
+                    .top(px(m.title_y))
+                    .w(px(m.title_width))
+                    .h(px(m.title_height))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .when(cfg!(target_os = "windows"), |this| {
+                        this.font_family("Microsoft YaHei UI")
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .text_center()
+                            .text_size(px(m.title_font_size))
+                            .line_height(px(m.title_line_height))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(hero_layout::TITLE_COLOR_RGB))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(props.display_name),
+                    ),
+            )
+        })
+        .child(render_favorite_button_disabled(&m))
+        .when(m.bottom_divider_opacity > 0.0, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(1.0))
+                    .bg(rgba(hero_layout::HERO_BOTTOM_DIVIDER_RGBA))
+                    .opacity(m.bottom_divider_opacity),
+            )
+        })
+        .into_any_element()
+}

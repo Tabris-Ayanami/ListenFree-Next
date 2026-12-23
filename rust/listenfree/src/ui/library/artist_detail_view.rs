@@ -24,7 +24,6 @@ use crate::ui::{
     },
     library::{
         context_menus::{AlbumContextMenuContext, queue_items_from_tracks},
-        detail_close_button,
         track_item::{ArtistNameVisibility, TrackItem, TrackItemLeftField, TrackItemOptions},
     },
     models::{
@@ -41,6 +40,10 @@ use meliora_playback::thread::PlaybackState;
 
 use super::ViewSwitchMessage;
 use crate::ui::design::ICON_MD;
+
+#[allow(dead_code)]
+mod hero_layout;
+mod listenfree_hero;
 
 type GridHandler = dyn Fn(&mut App, &(u32, String)) + 'static;
 
@@ -154,6 +157,13 @@ pub struct ArtistDetailView {
     /// 整视图加载时自增，使晚于新一轮完成的慢加载不能覆盖它
     /// （与 `Table::reload_rows` 同一个守卫）。
     load_generation: u64,
+    /// 首次 `reload` 落地后置真，避免加载期间闪现「未知艺术家」。
+    loaded: bool,
+    /// `canvas` 探针测得的实际可视内容宽高（已扣侧栏与可选队列面板）。
+    measured_size: Option<(f32, f32)>,
+    pending_measured_size: Rc<std::cell::Cell<Option<(f32, f32)>>>,
+    // Async library loading can clamp a restored offset before real rows exist.
+    pending_scroll_restore: Option<f32>,
 }
 
 impl ArtistDetailView {
@@ -182,6 +192,8 @@ impl ArtistDetailView {
             if cx.has_global::<PlaybackInfo>() {
                 let current_track = cx.global::<PlaybackInfo>().current_track.clone();
                 cx.observe(&current_track, |_, _, cx| cx.notify()).detach();
+                let playback_state = cx.global::<PlaybackInfo>().playback_state.clone();
+                cx.observe(&playback_state, |_, _, cx| cx.notify()).detach();
             }
 
             let grid_views = cx.new(|_| FxHashMap::default());
@@ -217,15 +229,14 @@ impl ArtistDetailView {
                 liked_load_generation: 0,
                 standalone_load_generation: 0,
                 load_generation: 0,
+                loaded: false,
+                measured_size: None,
+                pending_measured_size: Rc::new(std::cell::Cell::new(None)),
+                pending_scroll_restore: initial_scroll_offset.filter(|y| y.is_finite() && *y < 0.0),
             };
             // 打开视图时在运行时上加载艺术家头部、专辑网格与三个曲目列表（见 reload）；
             // 落地前视图显示空页。
-            // 恢复导航历史记忆的滚动位置（上游 e15e8ba），原始 offset 原样往返
-            if let Some(y) = initial_scroll_offset {
-                this.scroll_handle
-                    .set_offset(gpui::point(gpui::px(0.), gpui::px(y)));
-            }
-
+            // 导航滚动恢复在真实异步数据和视口测量完成后执行。
             this.reload(cx);
 
             // 重扫完成即刷新打开中的详情（上游 bcea976），语义同 ReleaseView
@@ -249,12 +260,27 @@ impl ArtistDetailView {
     /// 的点赞/取消赞或排序重载，绝不会是这个更慢的整视图加载覆盖掉的。
     /// 导航历史用的滚动记忆：主内容 handle 的纵向原始偏移。
     pub(super) fn get_scroll_offset(&self) -> f32 {
-        self.scroll_handle.offset().y.into()
+        self.pending_scroll_restore
+            .unwrap_or_else(|| self.scroll_handle.offset().y.into())
     }
 
     /// 滚动历史的键（同 ReleaseView，见 library::scroll_storage_key）。
     pub(super) fn scroll_storage_key(&self) -> super::ViewSwitchMessage {
         super::ViewSwitchMessage::Artist(self.artist_id)
+    }
+
+    fn apply_measured_size(&mut self, width: f32, height: f32, cx: &mut Context<Self>) {
+        self.pending_measured_size.set(None);
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let changed = self
+            .measured_size
+            .is_none_or(|(pw, ph)| (width - pw).abs() > 0.5 || (height - ph).abs() > 0.5);
+        if changed {
+            self.measured_size = Some((width, height));
+            cx.notify();
+        }
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
@@ -310,6 +336,7 @@ impl ArtistDetailView {
 
                 let (artist, album_ids, all_tracks, liked_tracks, standalone_tracks) = loaded;
                 this.artist_name = artist.and_then(|a| a.name.clone());
+                this.loaded = true;
                 // 网格瓦片实体按索引缓存、构造时绑死专辑 id：专辑集合变了还沿用
                 // 旧实体就会显示/导航到旧专辑。Table 在 reload 后 clear_row_views
                 // 是同一守卫。
@@ -540,8 +567,8 @@ impl ArtistDetailView {
 }
 
 impl Render for ArtistDetailView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.global::<Theme>();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<Theme>().clone();
         let entity = cx.entity();
         let standalone_entity = entity.clone();
         let liked_list_entity = entity.clone();
@@ -816,11 +843,132 @@ impl Render for ArtistDetailView {
             px(TRACK_ROW_HEIGHT * standalone_row_count.min(MAX_VISIBLE_TRACK_ROWS) as f32);
         let standalone_scroll_handle = self.standalone_scroll_handle.clone();
 
+        let (page_w, page_h) = self.measured_size.unwrap_or((
+            hero_layout::FALLBACK_PAGE_WIDTH,
+            hero_layout::FALLBACK_PAGE_HEIGHT,
+        ));
+        let scroll_offset =
+            hero_layout::scroll_offset_from_handle_y(scroll_handle.offset().y.into());
+        let hero_metrics = hero_layout::compute_artist_hero_layout(hero_layout::ArtistHeroInput {
+            page_width: page_w,
+            page_height: page_h,
+            scroll_offset,
+            // No artist portrait/signature source exists in Meliora SQLite yet.
+            artist_artwork_ready: false,
+            artist_image_aspect: hero_layout::DEFAULT_ARTIST_IMAGE_ASPECT,
+            signature_ready: false,
+        });
+
+        let raw_artist_name = self.artist_name.as_ref().map(|name| name.0.as_ref());
+        let display_name: SharedString = if !self.loaded {
+            SharedString::default()
+        } else if raw_artist_name.is_some_and(|name| !name.trim().is_empty()) {
+            SharedString::from(
+                hero_layout::resolve_artist_display_name(true, raw_artist_name).to_owned(),
+            )
+        } else {
+            tr!("ARTIST_GRID_UNKNOWN").into()
+        };
+
+        let cover_source = self.all_tracks.first().and_then(|track| {
+            hero_layout::select_artist_fallback_cover(track.album_id, Some(track.id))
+        });
+        let has_all_tracks = !self.all_tracks.is_empty();
+        let all_tracks_for_hero = self.all_tracks.clone();
+        let hero_queue_provider: listenfree_hero::TrackListingProvider =
+            Rc::new(move |_cx| queue_items_from_tracks(&all_tracks_for_hero));
+        let album_queue_provider = hero_queue_provider.clone();
+        let standalone_utility_queue_provider = hero_queue_provider.clone();
+
+        let view_weak = cx.entity().downgrade();
+        let pending_size = self.pending_measured_size.clone();
+        let prev_size = self.measured_size;
+        let bounds_probe = div().absolute().inset_0().child(
+            canvas(
+                |bounds, _, _| {
+                    let width: f32 = bounds.size.width.into();
+                    let height: f32 = bounds.size.height.into();
+                    (width, height)
+                },
+                move |_, (width, height), _, cx| {
+                    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+                        return;
+                    }
+                    let same_as_prev = prev_size.is_some_and(|(pw, ph)| {
+                        (width - pw).abs() <= 0.5 && (height - ph).abs() <= 0.5
+                    });
+                    if same_as_prev {
+                        return;
+                    }
+                    let same_as_pending = pending_size.get().is_some_and(|(pw, ph)| {
+                        (width - pw).abs() <= 0.5 && (height - ph).abs() <= 0.5
+                    });
+                    if same_as_pending {
+                        return;
+                    }
+                    pending_size.set(Some((width, height)));
+                    let weak = view_weak.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.apply_measured_size(width, height, cx);
+                        });
+                    });
+                },
+            )
+            .size_full(),
+        );
+
+        let restore_scroll_probe = (self.loaded
+            && self.measured_size.is_some()
+            && self.pending_scroll_restore.is_some())
+        .then(|| {
+            let weak = cx.entity().downgrade();
+            div().absolute().inset_0().child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, (), _, cx| {
+                        let weak = weak.clone();
+                        cx.defer(move |cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                if let Some(y) = this.pending_scroll_restore.take() {
+                                    let max: f32 =
+                                        this.scroll_handle.max_offset().y.max(px(0.)).into();
+                                    this.scroll_handle
+                                        .set_offset(point(px(0.), px(y.clamp(-max, 0.))));
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    },
+                )
+                .size_full(),
+            )
+        });
+
+        let sticky_hero = listenfree_hero::render_artist_sticky_hero(
+            listenfree_hero::ArtistHeroProps {
+                artist_id: self.artist_id,
+                display_name,
+                cover_source,
+                has_available_tracks: has_available_artist_tracks,
+                current_track_in_artist,
+                is_playing,
+                two_column,
+                metrics: hero_metrics,
+                scroll_handle: scroll_handle.clone(),
+                queue_provider: hero_queue_provider,
+            },
+            &theme,
+            window,
+            cx,
+        );
+
         div()
             .flex()
             .flex_col()
             .w_full()
-            .max_h_full()
+            .h_full()
+            .min_h(px(0.0))
             .relative()
             .overflow_hidden()
             .when(!full_width, capped_table_width)
@@ -828,9 +976,11 @@ impl Render for ArtistDetailView {
                 div()
                     .flex()
                     .w_full()
-                    .max_h_full()
+                    .h_full()
+                    .min_h(px(0.0))
                     .relative()
                     .overflow_hidden()
+                    .child(bounds_probe)
                     .child(
                         div()
                             .id("artist-detail-view")
@@ -838,59 +988,34 @@ impl Render for ArtistDetailView {
                             .track_scroll(&scroll_handle)
                             .pb(px(18.0))
                             .w_full()
+                            .h_full()
+                            .min_h(px(0.0))
                             .flex_shrink(1.0)
                             .overflow_x_hidden()
                             .child(
+                                // Reserves exact expandedHeight so content begins directly below
+                                // the sticky hero and scrolls smoothly beneath it (`CollectionPage.qml:207`).
                                 div()
-                                    .pt(px(48.0))
-                                    .pb(px(20.0))
-                                    .px(px(22.0))
+                                    .id("artist-hero-spacer")
                                     .w_full()
-                                    .relative()
-                                    .rounded_b(px(theme.radius_lg))
-                                    .bg(linear_gradient(
-                                        180.0,
-                                        linear_color_stop(
-                                            Rgba::new(
-                                                theme.button_primary.red,
-                                                theme.button_primary.green,
-                                                theme.button_primary.blue,
-                                                0.12,
-                                            ),
-                                            0.0,
-                                        ),
-                                        linear_color_stop(Rgba::new(0.0, 0.0, 0.0, 0.0), 1.0),
-                                    ))
-                                    .when(two_column, |this| {
-                                        this.child(detail_close_button("artist_detail_close"))
-                                    })
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::EXTRA_BOLD)
-                                            .text_size(rems(2.6))
-                                            .line_height(rems(2.85))
-                                            .text_color(theme.text)
-                                            .overflow_x_hidden()
-                                            .pb(px(10.0))
-                                            .w_full()
-                                            .text_ellipsis()
-                                            .when_some(self.artist_name.clone(), |this, name| {
-                                                this.child(name)
-                                            }),
-                                    )
-                                    .when(!self.all_tracks.is_empty(), |this| {
-                                        this.child(div().pb(px(8.0)).child(playback_controls(
-                                            "artist",
-                                            has_available_artist_tracks,
-                                            current_track_in_artist,
-                                            is_playing,
-                                            {
-                                                let all_tracks = self.all_tracks.clone();
-                                                move |_cx| queue_items_from_tracks(&all_tracks)
-                                            },
-                                        )))
-                                    }),
+                                    .h(px(hero_metrics.expanded_height))
+                                    .flex_shrink_0(),
                             )
+                            .when(album_count == 0 && has_all_tracks, |this| {
+                                this.child(
+                                    div()
+                                        .w_full()
+                                        .px(px(18.0))
+                                        .pt(px(10.0))
+                                        .pb(px(6.0))
+                                        .flex()
+                                        .justify_end()
+                                        .child(listenfree_hero::render_all_tracks_utility_buttons(
+                                            has_available_artist_tracks,
+                                            standalone_utility_queue_provider,
+                                        )),
+                                )
+                            })
                             .when(album_count > 0, |this| {
                                 let handler: Option<Rc<GridHandler>> =
                                     Some(Rc::new(move |cx, id| {
@@ -905,9 +1030,26 @@ impl Render for ArtistDetailView {
                                         .border_color(theme.border_color)
                                         .px(px(18.0))
                                         .pt(px(10.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_size(px(18.0))
-                                        .child(tr!("ARTIST_ALBUMS", "Albums")),
+                                        .pb(px(4.0))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(12.0))
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_size(px(18.0))
+                                                .child(tr!("ARTIST_ALBUMS", "Albums")),
+                                        )
+                                        .when(has_all_tracks, |this| {
+                                            this.child(
+                                                listenfree_hero::render_all_tracks_utility_buttons(
+                                                    has_available_artist_tracks,
+                                                    album_queue_provider,
+                                                ),
+                                            )
+                                        }),
                                 )
                                 .child({
                                     // 单元渲染闭包：自然高度与有界滚动两种形态共用一份，
@@ -1121,6 +1263,8 @@ impl Render for ArtistDetailView {
                                 )
                             }),
                     )
+                    .when_some(restore_scroll_probe, |this, probe| this.child(probe))
+                    .child(sticky_hero)
                     .child(
                         floating_scrollbar("artist_detail_scrollbar", scroll_handle).right(px(4.0)),
                     ),

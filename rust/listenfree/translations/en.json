@@ -51,6 +51,7 @@
   "APP_NAME": "ListenFree Next",
   "ARTISTS": "Artists",
   "ARTIST_ALBUMS": "Albums",
+  "ARTIST_FAVORITE_UNAVAILABLE": "Artist favorites are not yet available",
   "ARTIST_GRID_ALBUMS": {
     "one": "{{count}} album",
     "other": "{{count}} albums"
