@@ -11,6 +11,8 @@ mod online_common;
 use crate::ui::components::icons::KUGOU;
 mod library;
 mod playback;
+mod source_review;
+mod sources;
 mod stats;
 
 use std::collections::HashMap;
@@ -36,7 +38,8 @@ use crate::ui::{
     },
     settings::{
         about::AboutSettings, equalizer::EqualizerSettings, interface::InterfaceSettings,
-        library::LibrarySettings, playback::PlaybackSettings, stats::StatsSettings,
+        library::LibrarySettings, playback::PlaybackSettings, sources::SourceSettings,
+        stats::StatsSettings,
     },
     theme::Theme,
 };
@@ -142,6 +145,7 @@ pub enum SettingsSectionKind {
     Playback,
     Equalizer,
     Stats,
+    Sources,
     #[cfg(feature = "kugou")]
     Kugou,
     About,
@@ -155,6 +159,7 @@ impl SettingsSectionKind {
             Self::Playback => "playback",
             Self::Equalizer => "equalizer",
             Self::Stats => "stats",
+            Self::Sources => "sources",
             #[cfg(feature = "kugou")]
             Self::Kugou => "kugou",
             Self::About => "about",
@@ -168,6 +173,7 @@ impl SettingsSectionKind {
             Self::Playback => PLAY,
             Self::Equalizer => ADJUSTMENTS,
             Self::Stats => RANKING,
+            Self::Sources => "!bundled:icons/listenfree-sourceSwap.svg",
             #[cfg(feature = "kugou")]
             Self::Kugou => KUGOU,
             Self::About => ALERT_CIRCLE,
@@ -181,6 +187,7 @@ impl SettingsSectionKind {
             Self::Playback => tr!("PLAYBACK", "Playback").into(),
             Self::Equalizer => tr!("EQUALIZER", "Equalizer").into(),
             Self::Stats => tr!("STATS_SECTION", "Listening Stats").into(),
+            Self::Sources => tr!("LF_SOURCE_SECTION", "Sources").into(),
             #[cfg(feature = "kugou")]
             Self::Kugou => tr!("KUGOU_SECTION", "KuGou Music").into(),
             Self::About => tr!("ABOUT_SECTION", "About and Help").into(),
@@ -196,6 +203,7 @@ impl SettingsSectionKind {
             Self::Playback => 2,
             Self::Equalizer => 3,
             Self::Stats => 4,
+            Self::Sources => 7,
             #[cfg(feature = "kugou")]
             Self::Kugou => 5,
             Self::About => 6,
@@ -214,6 +222,7 @@ impl SettingsSectionKind {
             2 => Some(Self::Playback),
             3 => Some(Self::Equalizer),
             4 => Some(Self::Stats),
+            7 => Some(Self::Sources),
             #[cfg(feature = "kugou")]
             5 => Some(Self::Kugou),
             6 => Some(Self::About),
@@ -241,6 +250,7 @@ enum SettingsSection {
     Playback(Entity<PlaybackSettings>),
     Equalizer(Entity<EqualizerSettings>),
     Stats(Entity<StatsSettings>),
+    Sources(Entity<SourceSettings>),
     #[cfg(feature = "kugou")]
     Kugou(Entity<KugouSettings>),
     About(Entity<AboutSettings>),
@@ -272,6 +282,7 @@ impl SettingsSection {
             SettingsSectionKind::Playback => Self::Playback(PlaybackSettings::new(cx)),
             SettingsSectionKind::Equalizer => Self::Equalizer(EqualizerSettings::new(cx)),
             SettingsSectionKind::Stats => Self::Stats(StatsSettings::new(cx)),
+            SettingsSectionKind::Sources => Self::Sources(SourceSettings::new(cx)),
             #[cfg(feature = "kugou")]
             SettingsSectionKind::Kugou => Self::Kugou(KugouSettings::new(cx)),
             SettingsSectionKind::About => Self::About(AboutSettings::new(cx)),
@@ -285,6 +296,7 @@ impl SettingsSection {
             Self::Playback(_) => SettingsSectionKind::Playback,
             Self::Equalizer(_) => SettingsSectionKind::Equalizer,
             Self::Stats(_) => SettingsSectionKind::Stats,
+            Self::Sources(_) => SettingsSectionKind::Sources,
             #[cfg(feature = "kugou")]
             Self::Kugou(_) => SettingsSectionKind::Kugou,
             Self::About(_) => SettingsSectionKind::About,
@@ -298,6 +310,7 @@ impl SettingsSection {
             Self::Playback(playback) => playback.clone().into_any_element(),
             Self::Equalizer(equalizer) => equalizer.clone().into_any_element(),
             Self::Stats(stats) => stats.clone().into_any_element(),
+            Self::Sources(sources) => sources.clone().into_any_element(),
             #[cfg(feature = "kugou")]
             Self::Kugou(kugou) => kugou.clone().into_any_element(),
             Self::About(about) => about.clone().into_any_element(),
@@ -462,7 +475,8 @@ impl Render for SettingsWindow {
             .child(self.render_section_item(SettingsSectionKind::Library, cx))
             .child(self.render_section_item(SettingsSectionKind::Playback, cx))
             .child(self.render_section_item(SettingsSectionKind::Equalizer, cx))
-            .child(self.render_section_item(SettingsSectionKind::Stats, cx));
+            .child(self.render_section_item(SettingsSectionKind::Stats, cx))
+            .child(self.render_section_item(SettingsSectionKind::Sources, cx));
 
         #[cfg(feature = "kugou")]
         let sidebar = sidebar.child(self.render_section_item(SettingsSectionKind::Kugou, cx));
