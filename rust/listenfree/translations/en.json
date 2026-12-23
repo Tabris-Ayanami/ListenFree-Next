@@ -621,5 +621,6 @@
   "LF_SETTINGS_UNAVAILABLE_GENERIC_DESC": "This section is not wired in this build yet.",
   "LF_SETTINGS_UNAVAILABLE_GENERIC_TITLE": "Not Available",
   "LF_SETTINGS_UNAVAILABLE_SHORTCUTS_DESC": "Custom shortcut capture and global hotkey editing are not connected in this build yet. Default keybindings remain active.",
-  "LF_SETTINGS_UNAVAILABLE_SHORTCUTS_TITLE": "Shortcut Editor Not Yet Wired"
+  "LF_SETTINGS_UNAVAILABLE_SHORTCUTS_TITLE": "Shortcut Editor Not Yet Wired",
+  "LF_SOURCE_GRANT_RECONFIRM": "Older permission record: revoke and explicitly confirm the origins again before use."
 }

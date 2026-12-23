@@ -6,7 +6,10 @@
 //! URL is only lexically checked here: the actual media/image client must
 //! independently pin/validate its own connection before real use.
 use super::lx_host::{HostError, Result, SourceHostTransport};
-use crate::source_origin_policy::{MAX_ORIGINS, canonical_approved_origins, checked_https};
+use crate::{
+    source_origin_policy::{MAX_ORIGINS, canonical_approved_origins, checked_https},
+    source_store::SourceGrant,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
@@ -75,12 +78,13 @@ fn validate_dns_answers(answers: &[SocketAddr]) -> Result<()> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct ApprovedHttpsBroker {
     hosts: HashSet<String>,
+    grant: Option<SourceGrant>,
 }
 impl ApprovedHttpsBroker {
     /// The list contains origins, not request paths or a wildcard. The caller
     /// must already have approval for those origins; there is no implicit
     /// approval via the script itself or a returned URL.
-    pub fn new(approved_origins: &[String]) -> Result<Self> {
+    pub(crate) fn new(approved_origins: &[String]) -> Result<Self> {
         if approved_origins.is_empty() || approved_origins.len() > MAX_ORIGINS {
             return Err(HostError::Limit);
         }
@@ -91,9 +95,26 @@ impl ApprovedHttpsBroker {
             .map(|raw| checked_https(raw).and_then(|u| u.host_str().map(str::to_owned)))
             .collect::<Option<HashSet<_>>>()
             .ok_or(HostError::NetworkPolicy)?;
-        Ok(Self { hosts })
+        Ok(Self { hosts, grant: None })
+    }
+    /// Production use must bind the broker to exact, independently verified
+    /// user consent. The lexical constructor is retained for developer tests.
+    pub fn from_grant(grant: SourceGrant) -> Result<Self> {
+        if !grant.is_current() {
+            return Err(HostError::NetworkPolicy);
+        }
+        let mut broker = Self::new(grant.origins())?;
+        broker.grant = Some(grant);
+        Ok(broker)
+    }
+    fn check_grant(&self) -> Result<()> {
+        if self.grant.as_ref().is_some_and(|grant| !grant.is_current()) {
+            return Err(HostError::NetworkPolicy);
+        }
+        Ok(())
     }
     fn url(&self, raw: &str) -> Result<Url> {
+        self.check_grant()?;
         let u = checked_https(raw).ok_or(HostError::NetworkPolicy)?;
         if !self
             .hosts
@@ -114,6 +135,12 @@ impl ApprovedHttpsBroker {
         self.pinned_client(&url, None).await
     }
 
+    pub(crate) fn bound_to(&self, digest: &str) -> bool {
+        self.grant
+            .as_ref()
+            .is_some_and(|grant| grant.digest() == digest)
+    }
+
     pub(crate) fn validate_media_url(&self, raw: &str) -> Result<()> {
         self.url(raw).map(|_| ())
     }
@@ -128,6 +155,7 @@ impl ApprovedHttpsBroker {
             .map_err(|_| HostError::NetworkPolicy)?;
         let answers: Vec<SocketAddr> = answers.take(MAX_DNS_ANSWERS + 1).collect();
         validate_dns_answers(&answers)?;
+        self.check_grant()?;
         let builder = Client::builder()
             .no_proxy()
             .redirect_policy(zed_reqwest::redirect::Policy::none())
@@ -197,6 +225,9 @@ fn encode_body(
 
 #[async_trait::async_trait]
 impl SourceHostTransport for ApprovedHttpsBroker {
+    fn check_authorization(&self) -> Result<()> {
+        self.check_grant()
+    }
     fn validate_result_url(&self, url: &str) -> Result<()> {
         self.url(url).map(|_| ())
     }
@@ -273,6 +304,7 @@ impl SourceHostTransport for ApprovedHttpsBroker {
             let client=self.client(&u).await?;
             let mut req=client.request(method,u).headers(headers);
             if let Some(body)=body {req=req.body(body);}
+            self.check_grant()?;
             let mut resp=req.send().await.map_err(|_|HostError::Rejected)?;
             if resp.status().is_redirection(){return Err(HostError::NetworkPolicy);}
             let status=resp.status().as_u16();
@@ -286,6 +318,7 @@ impl SourceHostTransport for ApprovedHttpsBroker {
                 if raw.len().saturating_add(bytes.len())>MAX_REPLY{return Err(HostError::Limit);}
                 raw.extend_from_slice(&bytes);
             }
+            self.check_grant()?;
             let body=serde_json::from_slice::<Value>(&raw).unwrap_or_else(|_|json!(String::from_utf8_lossy(&raw)));
             Ok(json!({"response":{"statusCode":status,"headers":headers,"rawBase64":STANDARD.encode(raw)},"body":body}))
         }).await.map_err(|_|HostError::Timeout)?
@@ -295,6 +328,44 @@ impl SourceHostTransport for ApprovedHttpsBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn revoked_broker_denies_resolver_and_media_before_network() {
+        use crate::source_store::{ApprovedSource, PendingSource, approve_origins, revoke_origins};
+        let path = std::env::temp_dir().join(format!(
+            "lf-guard-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let source = path.join("s.js");
+        let store = path.join("store");
+        std::fs::write(&source, "/* synthetic */").unwrap();
+        let record = PendingSource::inspect(&source)
+            .unwrap()
+            .import(&store)
+            .unwrap();
+        let origins = vec!["https://example.com".to_owned()];
+        approve_origins(&store, &record.digest, &origins).unwrap();
+        let grant = ApprovedSource::capture(&store, &record.digest).unwrap();
+        let broker = ApprovedHttpsBroker::from_grant(grant.grant().clone()).unwrap();
+        let url = "https://example.com/fixture.flac";
+        assert!(broker.validate_media_url(url).is_ok());
+        revoke_origins(&store, &record.digest).unwrap();
+        approve_origins(&store, &record.digest, &origins).unwrap();
+        assert_eq!(
+            broker.validate_result_url(url),
+            Err(HostError::NetworkPolicy)
+        );
+        assert!(matches!(
+            broker.media_client(url).await,
+            Err(HostError::NetworkPolicy)
+        ));
+        assert_eq!(
+            broker.request(json!({"url":url,"options":{}})).await,
+            Err(HostError::NetworkPolicy)
+        );
+        std::fs::remove_dir_all(path).unwrap();
+    }
     #[test]
     fn rejects_mixed_dns_results_instead_of_filtering_and_retrying() {
         let public: SocketAddr = "1.1.1.1:443".parse().unwrap();

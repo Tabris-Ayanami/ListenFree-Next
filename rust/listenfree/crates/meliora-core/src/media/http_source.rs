@@ -105,7 +105,9 @@ impl MediaAccess {
         match self {
             Self::Legacy => true,
             Self::Denied => false,
-            Self::Approved { broker, .. } => broker.validate_media_url(raw).is_ok(),
+            Self::Approved { script_id, broker } => {
+                broker.bound_to(script_id) && broker.validate_media_url(raw).is_ok()
+            }
             #[cfg(feature = "listenfree_source_smoke")]
             Self::Fixture { origin } => {
                 raw == format!("{origin}/expired.flac") || raw == format!("{origin}/fresh.flac")
@@ -980,14 +982,39 @@ mod tests {
             quality: "flac".into(),
         };
         assert_eq!(media_access(&identity), MediaAccess::Denied);
-        let approved = MediaAccess::Approved {
-            script_id: "test".into(),
-            broker: Arc::new(
-                crate::online_sources::lx_https::ApprovedHttpsBroker::new(&[
-                    "https://cdn.example.com".into(),
-                ])
+        use crate::source_store::{ApprovedSource, PendingSource, approve_origins, revoke_origins};
+        let path = std::env::temp_dir().join(format!(
+            "lf-media-grant-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let source = path.join("s.js");
+        let store = path.join("store");
+        std::fs::write(&source, "/* synthetic */").unwrap();
+        let record = PendingSource::inspect(&source)
+            .unwrap()
+            .import(&store)
+            .unwrap();
+        approve_origins(
+            &store,
+            &record.digest,
+            &["https://cdn.example.com".to_owned()],
+        )
+        .unwrap();
+        let grant = ApprovedSource::capture(&store, &record.digest).unwrap();
+        let broker = Arc::new(
+            crate::online_sources::lx_https::ApprovedHttpsBroker::from_grant(grant.grant().clone())
                 .unwrap(),
-            ),
+        );
+        let mismatched = MediaAccess::Approved {
+            script_id: "wrong-digest".into(),
+            broker: broker.clone(),
+        };
+        assert!(!mismatched.validate_path(Path::new("https://cdn.example.com/a")));
+        let approved = MediaAccess::Approved {
+            script_id: record.digest.clone(),
+            broker,
         };
         for denied in [
             "http://cdn.example.com/a",
@@ -1006,6 +1033,9 @@ mod tests {
         }
         assert!(approved.validate_path(Path::new("https://cdn.example.com/a?signature=synthetic")));
         assert!(!approved.allows_shared_cache());
+        revoke_origins(&store, &record.digest).unwrap();
+        assert!(!approved.validate_path(Path::new("https://cdn.example.com/a")));
+        std::fs::remove_dir_all(path).unwrap();
         assert!(
             open_http_media_with_access(
                 Path::new("https://cdn.example.com/a"),
