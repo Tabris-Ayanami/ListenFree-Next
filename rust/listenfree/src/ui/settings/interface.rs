@@ -123,14 +123,28 @@ fn toggle_row(
         .child(checkbox(check_id, checked))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InterfaceGroup {
+    All,
+    General,
+    Appearance,
+    Other,
+}
+
 pub struct InterfaceSettings {
+    group: InterfaceGroup,
     settings: Entity<meliora_settings::Settings>,
     theme_options: Entity<Vec<ThemeOption>>,
     save_debounce: DebouncedSave,
 }
 
 impl InterfaceSettings {
+    #[allow(dead_code)]
     pub fn new(cx: &mut App) -> Entity<Self> {
+        Self::new_with_group(InterfaceGroup::All, cx)
+    }
+
+    pub(super) fn new_with_group(group: InterfaceGroup, cx: &mut App) -> Entity<Self> {
         let settings_global = cx.global::<SettingsGlobal>();
         let settings = settings_global.model.clone();
         let theme_options = cx.global::<ThemeOptionsGlobal>().model.clone();
@@ -140,6 +154,7 @@ impl InterfaceSettings {
             cx.observe(&theme_options, |_, _, cx| cx.notify()).detach();
 
             Self {
+                group,
                 settings,
                 theme_options,
                 save_debounce: DebouncedSave::new(),
@@ -167,304 +182,336 @@ impl Render for InterfaceSettings {
         let interface = self.settings.read(cx).interface.clone();
         let settings = self.settings.clone();
 
-        let language_dropdown = {
-            let settings_c = settings.clone();
-            let mut dd = dropdown::<String>("language-dropdown")
-                .w(px(250.0))
-                .selected(interface.language.clone())
-                .on_change(move |code, _, cx| {
-                    update_interface_settings(&settings_c, cx, |s| s.language = code.clone());
-                });
-            for lang in available_languages() {
-                dd = dd.option(lang.code.to_string(), lang.display_name.clone());
-            }
-            dd
-        };
+        let show_all = matches!(self.group, InterfaceGroup::All);
+        let show_general = show_all || matches!(self.group, InterfaceGroup::General);
+        let show_appearance = show_all || matches!(self.group, InterfaceGroup::Appearance);
+        let show_other = show_all || matches!(self.group, InterfaceGroup::Other);
 
-        let theme_dropdown = {
-            let settings_c = settings.clone();
-            // 有效性改查 fs watcher 维护的 theme_options 列表，替代逐 render
-            // 的 is_file() stat；内置 Light 无对应文件，列表命中才能正确回显。
-            let resolved = interface.theme.clone().filter(|selected| {
-                self.theme_options
-                    .read(cx)
-                    .iter()
-                    .any(|t| t.id.as_deref() == Some(selected.as_str()))
-            });
-            let mut dd = dropdown::<Option<String>>("theme-dropdown")
-                .w(px(250.0))
-                .selected(resolved)
-                .on_change(move |id, _, cx| {
-                    update_interface_settings(&settings_c, cx, |s| s.theme = id.clone());
-                });
-            for theme in self.theme_options.read(cx).iter() {
-                let label: SharedString = if theme.id.is_none() {
-                    tr!("THEME_DEFAULT", "Default").into()
-                } else {
-                    theme.label.clone().into()
-                };
-                dd = dd.option(theme.id.clone(), label);
-            }
-            dd
-        };
+        let mut body = div().flex().flex_col().gap(SPACE_LG);
+        if show_all {
+            body = body.child(section_header(tr!("INTERFACE")));
+        }
 
-        let startup_view_dropdown = {
-            let settings_c = settings.clone();
-            dropdown::<StartupLibraryView>("startup-library-view-dropdown")
-                .w(px(250.0))
-                .selected(interface.startup_library_view)
-                .option(StartupLibraryView::Albums, tr!("ALBUMS"))
-                .option(StartupLibraryView::Artists, tr!("ARTISTS"))
-                .option(StartupLibraryView::Tracks, tr!("TRACKS"))
-                .option(StartupLibraryView::LikedSongs, tr!("LIKED_SONGS"))
-                .option(StartupLibraryView::Files, tr!("FILES"))
-                .on_change(move |view, _, cx| {
-                    update_interface_settings(&settings_c, cx, |s| s.startup_library_view = *view);
-                })
-        };
+        if show_general {
+            let language_dropdown = {
+                let settings_c = settings.clone();
+                let mut dd = dropdown::<String>("language-dropdown")
+                    .w(px(250.0))
+                    .selected(interface.language.clone())
+                    .on_change(move |code, _, cx| {
+                        update_interface_settings(&settings_c, cx, |s| s.language = code.clone());
+                    });
+                for lang in available_languages() {
+                    dd = dd.option(lang.code.to_string(), lang.display_name.clone());
+                }
+                dd
+            };
 
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap(SPACE_LG)
-            .child(section_header(tr!("INTERFACE")))
-            .child(
-                label("language-selector", tr!("LANGUAGE", "Language"))
+            let startup_view_dropdown = {
+                let settings_c = settings.clone();
+                dropdown::<StartupLibraryView>("startup-library-view-dropdown")
+                    .w(px(250.0))
+                    .selected(interface.startup_library_view)
+                    .option(StartupLibraryView::Albums, tr!("ALBUMS"))
+                    .option(StartupLibraryView::Artists, tr!("ARTISTS"))
+                    .option(StartupLibraryView::Tracks, tr!("TRACKS"))
+                    .option(StartupLibraryView::LikedSongs, tr!("LIKED_SONGS"))
+                    .option(StartupLibraryView::Files, tr!("FILES"))
+                    .on_change(move |view, _, cx| {
+                        update_interface_settings(&settings_c, cx, |s| {
+                            s.startup_library_view = *view
+                        });
+                    })
+            };
+
+            body = body
+                .child(
+                    label("language-selector", tr!("LANGUAGE", "Language"))
+                        .subtext(tr!(
+                            "LANGUAGE_SUBTEXT",
+                            "Select your preferred language for the application. Changes to the \
+                            language will take effect after restarting the application."
+                        ))
+                        .w_full()
+                        .child(language_dropdown),
+                )
+                .child(
+                    label(
+                        "startup-library-view-selector",
+                        tr!("INTERFACE_STARTUP_LIBRARY_VIEW", "Default startup view"),
+                    )
                     .subtext(tr!(
-                        "LANGUAGE_SUBTEXT",
-                        "Select your preferred language for the application. Changes to the \
-                        language will take effect after restarting the application."
+                        "INTERFACE_STARTUP_LIBRARY_VIEW_SUBTEXT",
+                        "Choose which library page opens when Meliora launches."
                     ))
                     .w_full()
-                    .child(language_dropdown),
-            )
-            .child(
-                label("theme-selector", tr!("INTERFACE_THEME", "Theme"))
+                    .child(startup_view_dropdown),
+                )
+                .child(toggle_row(
+                    cx,
+                    "interface-reduced-motion",
+                    "interface-reduced-motion-check",
+                    tr!("INTERFACE_REDUCED_MOTION", "Reduced motion"),
+                    tr!(
+                        "INTERFACE_REDUCED_MOTION_SUBTEXT",
+                        "Disables smooth scrolling, fades, and other motion-heavy UI animations."
+                    ),
+                    interface.reduced_motion,
+                    |interface| interface.reduced_motion = !interface.reduced_motion,
+                ));
+        }
+
+        if show_appearance {
+            let theme_dropdown = {
+                let settings_c = settings.clone();
+                // 有效性改查 fs watcher 维护的 theme_options 列表，替代逐 render
+                // 的 is_file() stat；内置 Light 无对应文件，列表命中才能正确回显。
+                let resolved = interface.theme.clone().filter(|selected| {
+                    self.theme_options
+                        .read(cx)
+                        .iter()
+                        .any(|t| t.id.as_deref() == Some(selected.as_str()))
+                });
+                let mut dd = dropdown::<Option<String>>("theme-dropdown")
+                    .w(px(250.0))
+                    .selected(resolved)
+                    .on_change(move |id, _, cx| {
+                        update_interface_settings(&settings_c, cx, |s| s.theme = id.clone());
+                    });
+                for theme in self.theme_options.read(cx).iter() {
+                    let label: SharedString = if theme.id.is_none() {
+                        tr!("THEME_DEFAULT", "Default").into()
+                    } else {
+                        theme.label.clone().into()
+                    };
+                    dd = dd.option(theme.id.clone(), label);
+                }
+                dd
+            };
+
+            body = body
+                .child(
+                    label("theme-selector", tr!("INTERFACE_THEME", "Theme"))
+                        .subtext(tr!(
+                            "INTERFACE_THEME_SUBTEXT",
+                            "Choose a built-in theme or add your own. Place custom theme files in the \
+                            themes folder. Changes apply immediately."
+                        ))
+                        .w_full()
+                        .child(
+                            div().flex().flex_col().gap(SPACE_SM).child(theme_dropdown).child(
+                                button()
+                                    .style(ButtonStyle::Regular)
+                                    .intent(ButtonIntent::Secondary)
+                                    .child(tr!("OPEN_THEMES_FOLDER", "Open Themes Folder"))
+                                    .id("open-themes-folder-button")
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.defer(move |cx| {
+                                            cx.dispatch_action(&OpenThemeFolder);
+                                        });
+                                    })),
+                            ),
+                        ),
+                )
+                .child({
+                    let full_width_label = label(
+                        "interface-full-width-library",
+                        tr!("INTERFACE_FULL_WIDTH_LIBRARY", "Full-width library"),
+                    )
                     .subtext(tr!(
-                        "INTERFACE_THEME_SUBTEXT",
-                        "Choose a built-in theme or add your own. Place custom theme files in the \
-                        themes folder. Changes apply immediately."
+                        "INTERFACE_FULL_WIDTH_LIBRARY_SUBTEXT",
+                        "Allows the library to take up the full width of the screen."
+                    ))
+                    .cursor_pointer()
+                    .w_full()
+                    .child(checkbox(
+                        "interface-full-width-library-check",
+                        interface.full_width_library || interface.two_column_library,
+                    ));
+
+                    if interface.two_column_library {
+                        full_width_label.opacity(0.5)
+                    } else {
+                        full_width_label.on_click(cx.listener(move |this, _, _, cx| {
+                            this.update_interface(cx, |interface| {
+                                interface.full_width_library = !interface.full_width_library;
+                            });
+                        }))
+                    }
+                })
+                .child(toggle_row(
+                    cx,
+                    "interface-two-column-library",
+                    "interface-two-column-library-check",
+                    tr!("INTERFACE_TWO_COLUMN_LIBRARY", "Two-column library"),
+                    tr!(
+                        "INTERFACE_TWO_COLUMN_LIBRARY_SUBTEXT",
+                        "Show navigation pages (like Artists) and content pages (like an album) side by side."
+                    ),
+                    interface.two_column_library,
+                    |interface| {
+                        interface.two_column_library = !interface.two_column_library;
+                        // 保持冻结的整宽槽位同步：two_column 会强制把生效值置为开启，
+                        // 少了这一步，之后关掉 two_column 就会静默复活该槽位之前的过期值。
+                        if interface.two_column_library {
+                            interface.full_width_library = true;
+                        }
+                    },
+                ))
+                .child(
+                    label(
+                        "interface-grid-min-item-width",
+                        tr!("INTERFACE_GRID_MIN_ITEM_WIDTH", "Grid item width"),
+                    )
+                    .subtext(tr!(
+                        "INTERFACE_GRID_MIN_ITEM_WIDTH_SUBTEXT",
+                        "Adjusts the minimum width of items in grid view."
                     ))
                     .w_full()
                     .child(
-                        div().flex().flex_col().gap(SPACE_SM).child(theme_dropdown).child(
+                        labeled_slider("interface-grid-min-item-width-slider")
+                            .slider_id("interface-grid-min-item-width-slider-track")
+                            .w(px(250.0))
+                            .min(MIN_GRID_MIN_ITEM_WIDTH)
+                            .max(MAX_GRID_MIN_ITEM_WIDTH)
+                            .default_value(DEFAULT_GRID_MIN_ITEM_WIDTH)
+                            .value(interface.normalized_grid_min_item_width())
+                            .format_value(|v| format!("{v:.0} px").into())
+                            .on_change({
+                                let weak_self = cx.weak_entity();
+                                move |value, _, cx| {
+                                    // 实时值写入模型，但**不** notify 设置模型：每个 tick 都
+                                    // notify 模型会级联到应用级的 refresh_windows 观察者
+                                    // （app.rs）——拖拽时每次鼠标移动都重绘所有窗口。这里只
+                                    // notify 本页面实体，让滑块与读数跟随拖拽；其余 UI 等防抖
+                                    // 保存落地时刷一次（外加设置文件监视器的那次真实刷新）。
+                                    settings.update(cx, |settings, _| {
+                                        settings.interface.grid_min_item_width =
+                                            clamp_grid_min_item_width(value);
+                                    });
+                                    if let Some(this) = weak_self.upgrade() {
+                                        this.update(cx, |this, cx| {
+                                            cx.notify();
+                                            this.save_debounce.schedule(&this.settings, cx);
+                                        });
+                                    }
+                                }
+                            }),
+                    ),
+                )
+                .child(toggle_row(
+                    cx,
+                    "interface-always-show-scrollbars",
+                    "interface-always-show-scrollbars-check",
+                    tr!("INTERFACE_ALWAYS_SHOW_SCROLLBARS", "Always show scrollbars"),
+                    tr!(
+                        "INTERFACE_ALWAYS_SHOW_SCROLLBARS_SUBTEXT",
+                        "Keeps scrollbars visible instead of hiding them automatically."
+                    ),
+                    interface.always_show_scrollbars,
+                    |interface| {
+                        interface.always_show_scrollbars = !interface.always_show_scrollbars
+                    },
+                ))
+                .child(toggle_row(
+                    cx,
+                    "interface-slim-scrollbars",
+                    "interface-slim-scrollbars-check",
+                    tr!("INTERFACE_SLIM_SCROLLBARS", "Slim scrollbars"),
+                    tr!(
+                        "INTERFACE_SLIM_SCROLLBARS_SUBTEXT",
+                        "Use slimmer scrollbars for a cleaner visual style."
+                    ),
+                    interface.slim_scrollbars,
+                    |interface| interface.slim_scrollbars = !interface.slim_scrollbars,
+                ));
+        }
+
+        if show_other {
+            body = body
+                .child(toggle_row(
+                    cx,
+                    "interface-queue-select-on-click",
+                    "interface-queue-select-on-click-check",
+                    tr!(
+                        "INTERFACE_QUEUE_SELECT_ON_CLICK",
+                        "Clicking on queue selects tracks"
+                    ),
+                    tr!(
+                        "INTERFACE_QUEUE_SELECT_ON_CLICK_SUBTEXT",
+                        "Clicking on a queue item selects it, double clicking plays it."
+                    ),
+                    interface.queue_select_on_click,
+                    |interface| interface.queue_select_on_click = !interface.queue_select_on_click,
+                ))
+                .child(toggle_row(
+                    cx,
+                    "interface-remember-scroll-position",
+                    "interface-remember-scroll-position-check",
+                    tr!("INTERFACE_REMEMBER_SCROLL", "Remember list scroll position"),
+                    tr!(
+                        "INTERFACE_REMEMBER_SCROLL_SUBTEXT",
+                        "Restore the last position on revisiting library pages or restarting."
+                    ),
+                    interface.remember_scroll_position,
+                    |interface| {
+                        interface.remember_scroll_position = !interface.remember_scroll_position
+                    },
+                ))
+                .child(toggle_row(
+                    cx,
+                    "interface-close-to-tray",
+                    "interface-close-to-tray-check",
+                    tr!(
+                        "INTERFACE_CLOSE_TO_TRAY",
+                        "Closing the window hides to tray"
+                    ),
+                    tr!(
+                        "INTERFACE_CLOSE_TO_TRAY_SUBTEXT",
+                        "On: closing the main window hides it to the tray and music keeps playing. Off: closing the main window quits Meliora."
+                    ),
+                    interface.close_to_tray,
+                    |interface| interface.close_to_tray = !interface.close_to_tray,
+                ))
+                .child(toggle_row(
+                    cx,
+                    "interface-start-minimized",
+                    "interface-start-minimized-check",
+                    tr!("INTERFACE_START_MINIMIZED", "Start minimized to tray"),
+                    tr!(
+                        "INTERFACE_START_MINIMIZED_SUBTEXT",
+                        "Start hidden in the tray; click the tray icon to show the window."
+                    ),
+                    interface.start_minimized,
+                    |interface| interface.start_minimized = !interface.start_minimized,
+                ))
+                .child(
+                    label(
+                        "interface-command-palette",
+                        tr!("COMMAND_PALETTE", "Command Palette"),
+                    )
+                    .subtext(tr!(
+                        "INTERFACE_COMMAND_PALETTE_SUBTEXT",
+                        "Open the command palette to quickly access actions, shortcuts, and search."
+                    ))
+                    .w_full()
+                    .child(
+                        div().mt(SPACE_SM).child(
                             button()
                                 .style(ButtonStyle::Regular)
                                 .intent(ButtonIntent::Secondary)
-                                .child(tr!("OPEN_THEMES_FOLDER", "Open Themes Folder"))
-                                .id("open-themes-folder-button")
+                                .child(tr!("COMMAND_PALETTE_OPEN", "Open Command Palette"))
+                                .id("open-command-palette-button")
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     cx.defer(move |cx| {
-                                        cx.dispatch_action(&OpenThemeFolder);
+                                        cx.dispatch_action(&OpenPalette);
                                     });
                                 })),
                         ),
                     ),
-            )
-            .child(
-                label(
-                    "startup-library-view-selector",
-                    tr!("INTERFACE_STARTUP_LIBRARY_VIEW", "Default startup view"),
-                )
-                .subtext(tr!(
-                    "INTERFACE_STARTUP_LIBRARY_VIEW_SUBTEXT",
-                    "Choose which library page opens when Meliora launches."
-                ))
-                .w_full()
-                .child(startup_view_dropdown),
-            )
-            .child({
-                let full_width_label = label(
-                    "interface-full-width-library",
-                    tr!("INTERFACE_FULL_WIDTH_LIBRARY", "Full-width library"),
-                )
-                .subtext(tr!(
-                    "INTERFACE_FULL_WIDTH_LIBRARY_SUBTEXT",
-                    "Allows the library to take up the full width of the screen."
-                ))
-                .cursor_pointer()
-                .w_full()
-                .child(checkbox(
-                    "interface-full-width-library-check",
-                    interface.full_width_library || interface.two_column_library,
-                ));
+                );
+        }
 
-                if interface.two_column_library {
-                    full_width_label.opacity(0.5)
-                } else {
-                    full_width_label.on_click(cx.listener(move |this, _, _, cx| {
-                        this.update_interface(cx, |interface| {
-                            interface.full_width_library = !interface.full_width_library;
-                        });
-                    }))
-                }
-            })
-            .child(toggle_row(
-                cx,
-                "interface-two-column-library",
-                "interface-two-column-library-check",
-                tr!("INTERFACE_TWO_COLUMN_LIBRARY", "Two-column library"),
-                tr!(
-                    "INTERFACE_TWO_COLUMN_LIBRARY_SUBTEXT",
-                    "Show navigation pages (like Artists) and content pages (like an album) side by side."
-                ),
-                interface.two_column_library,
-                |interface| {
-                    interface.two_column_library = !interface.two_column_library;
-                    // 保持冻结的整宽槽位同步：two_column 会强制把生效值置为开启，
-                    // 少了这一步，之后关掉 two_column 就会静默复活该槽位之前的过期值。
-                    if interface.two_column_library {
-                        interface.full_width_library = true;
-                    }
-                },
-            ))
-            .child(
-                label(
-                    "interface-grid-min-item-width",
-                    tr!("INTERFACE_GRID_MIN_ITEM_WIDTH", "Grid item width"),
-                )
-                .subtext(tr!(
-                    "INTERFACE_GRID_MIN_ITEM_WIDTH_SUBTEXT",
-                    "Adjusts the minimum width of items in grid view."
-                ))
-                .w_full()
-                .child(
-                    labeled_slider("interface-grid-min-item-width-slider")
-                        .slider_id("interface-grid-min-item-width-slider-track")
-                        .w(px(250.0))
-                        .min(MIN_GRID_MIN_ITEM_WIDTH)
-                        .max(MAX_GRID_MIN_ITEM_WIDTH)
-                        .default_value(DEFAULT_GRID_MIN_ITEM_WIDTH)
-                        .value(interface.normalized_grid_min_item_width())
-                        .format_value(|v| format!("{v:.0} px").into())
-                        .on_change({
-                            let weak_self = cx.weak_entity();
-                            move |value, _, cx| {
-                                // 实时值写入模型，但**不** notify 设置模型：每个 tick 都
-                                // notify 模型会级联到应用级的 refresh_windows 观察者
-                                // （app.rs）——拖拽时每次鼠标移动都重绘所有窗口。这里只
-                                // notify 本页面实体，让滑块与读数跟随拖拽；其余 UI 等防抖
-                                // 保存落地时刷一次（外加设置文件监视器的那次真实刷新）。
-                                settings.update(cx, |settings, _| {
-                                    settings.interface.grid_min_item_width =
-                                        clamp_grid_min_item_width(value);
-                                });
-                                if let Some(this) = weak_self.upgrade() {
-                                    this.update(cx, |this, cx| {
-                                        cx.notify();
-                                        this.save_debounce.schedule(&this.settings, cx);
-                                    });
-                                }
-                            }
-                        }),
-                ),
-            )
-            .child(toggle_row(
-                cx,
-                "interface-reduced-motion",
-                "interface-reduced-motion-check",
-                tr!("INTERFACE_REDUCED_MOTION", "Reduced motion"),
-                tr!(
-                    "INTERFACE_REDUCED_MOTION_SUBTEXT",
-                    "Disables smooth scrolling, fades, and other motion-heavy UI animations."
-                ),
-                interface.reduced_motion,
-                |interface| interface.reduced_motion = !interface.reduced_motion,
-            ))
-            .child(toggle_row(
-                cx,
-                "interface-remember-scroll-position",
-                "interface-remember-scroll-position-check",
-                tr!("INTERFACE_REMEMBER_SCROLL", "Remember list scroll position"),
-                tr!("INTERFACE_REMEMBER_SCROLL_SUBTEXT", "Restore the last position on revisiting library pages or restarting."),
-                interface.remember_scroll_position,
-                |interface| interface.remember_scroll_position = !interface.remember_scroll_position,
-            ))
-            .child(toggle_row(
-                cx,
-                "interface-always-show-scrollbars",
-                "interface-always-show-scrollbars-check",
-                tr!("INTERFACE_ALWAYS_SHOW_SCROLLBARS", "Always show scrollbars"),
-                tr!(
-                    "INTERFACE_ALWAYS_SHOW_SCROLLBARS_SUBTEXT",
-                    "Keeps scrollbars visible instead of hiding them automatically."
-                ),
-                interface.always_show_scrollbars,
-                |interface| interface.always_show_scrollbars = !interface.always_show_scrollbars,
-            ))
-            .child(toggle_row(
-                cx,
-                "interface-slim-scrollbars",
-                "interface-slim-scrollbars-check",
-                tr!("INTERFACE_SLIM_SCROLLBARS", "Slim scrollbars"),
-                tr!(
-                    "INTERFACE_SLIM_SCROLLBARS_SUBTEXT",
-                    "Use slimmer scrollbars for a cleaner visual style."
-                ),
-                interface.slim_scrollbars,
-                |interface| interface.slim_scrollbars = !interface.slim_scrollbars,
-            ))
-            .child(toggle_row(
-                cx,
-                "interface-queue-select-on-click",
-                "interface-queue-select-on-click-check",
-                tr!("INTERFACE_QUEUE_SELECT_ON_CLICK", "Clicking on queue selects tracks"),
-                tr!(
-                    "INTERFACE_QUEUE_SELECT_ON_CLICK_SUBTEXT",
-                    "Clicking on a queue item selects it, double clicking plays it."
-                ),
-                interface.queue_select_on_click,
-                |interface| interface.queue_select_on_click = !interface.queue_select_on_click,
-            ))
-            .child(toggle_row(
-                cx,
-                "interface-close-to-tray",
-                "interface-close-to-tray-check",
-                tr!("INTERFACE_CLOSE_TO_TRAY", "Closing the window hides to tray"),
-                tr!(
-                    "INTERFACE_CLOSE_TO_TRAY_SUBTEXT",
-                    "On: closing the main window hides it to the tray and music keeps playing. Off: closing the main window quits Meliora."
-                ),
-                interface.close_to_tray,
-                |interface| interface.close_to_tray = !interface.close_to_tray,
-            ))
-            .child(toggle_row(
-                cx,
-                "interface-start-minimized",
-                "interface-start-minimized-check",
-                tr!("INTERFACE_START_MINIMIZED", "Start minimized to tray"),
-                tr!(
-                    "INTERFACE_START_MINIMIZED_SUBTEXT",
-                    "Start hidden in the tray; click the tray icon to show the window."
-                ),
-                interface.start_minimized,
-                |interface| interface.start_minimized = !interface.start_minimized,
-            ));
-
-        body.child(
-            label(
-                "interface-command-palette",
-                tr!("COMMAND_PALETTE", "Command Palette"),
-            )
-            .subtext(tr!(
-                "INTERFACE_COMMAND_PALETTE_SUBTEXT",
-                "Open the command palette to quickly access actions, shortcuts, and search."
-            ))
-            .w_full()
-            .child(
-                div().mt(SPACE_SM).child(
-                    button()
-                        .style(ButtonStyle::Regular)
-                        .intent(ButtonIntent::Secondary)
-                        .child(tr!("COMMAND_PALETTE_OPEN", "Open Command Palette"))
-                        .id("open-command-palette-button")
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.defer(move |cx| {
-                                cx.dispatch_action(&OpenPalette);
-                            });
-                        })),
-                ),
-            ),
-        )
+        body
     }
 }
