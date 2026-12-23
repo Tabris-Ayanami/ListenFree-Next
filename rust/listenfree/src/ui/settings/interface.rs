@@ -1,3 +1,4 @@
+use super::label;
 use std::sync::OnceLock;
 
 use cntp_i18n::tr;
@@ -12,7 +13,7 @@ use crate::{
         button::{ButtonIntent, ButtonStyle, button},
         checkbox::checkbox,
         dropdown::dropdown,
-        label::{Label, label},
+        label::Label,
         labeled_slider::labeled_slider,
         section_header::section_header,
     },
@@ -189,7 +190,7 @@ impl Render for InterfaceSettings {
 
         let mut body = div().flex().flex_col().gap(SPACE_LG);
         if show_all {
-            body = body.child(section_header(tr!("INTERFACE")));
+            body = body.child(section_header(tr!("INTERFACE", "Interface")));
         }
 
         if show_general {

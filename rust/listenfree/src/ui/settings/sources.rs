@@ -1,11 +1,11 @@
 //! Local source manager (SettingsPage.qml's 音源 section). Selection and import
 //! are real local file operations. Imported scripts remain inert until the
 //! separate Windows sandbox + explicit digest/origin permission gate exists.
+use super::label;
 use super::source_review::{self, PendingSource, SourceRecord};
 use crate::ui::{
     components::{
         button::{ButtonIntent, ButtonStyle, button},
-        label::label,
         section_header::section_header,
         textbox::Textbox,
     },
@@ -312,8 +312,8 @@ impl Render for SourceSettings {
                     .when(!busy, |b| b.on_click(cx.listener(|view,_,_,cx| view.choose(cx))))))
             .child(label("lf-source-manual", tr!("LF_SOURCE_MANUAL", "Or enter an absolute .js path"))
                 .subtext(tr!("LF_SOURCE_MANUAL_HELP", "Use this only if the native file chooser is unavailable."))
-                .child(div().flex().items_center().gap(px(6.0))
-                    .child(div().w(px(250.)).child(self.manual_path.clone()))
+                .child(div().flex().flex_wrap().items_center().gap(px(6.0))
+                    .child(div().w(px(250.)).max_w_full().child(self.manual_path.clone()))
                     .child(button().id("lf-source-inspect-path").child(tr!("LF_SOURCE_INSPECT","Review"))
                      .when(!busy, |b| b.on_click(cx.listener(|view,_,_,cx| view.inspect_manual(cx)))))))
             .when(self.failed, |d| d.child(div().text_color(theme.text_secondary)
@@ -365,8 +365,8 @@ impl Render for SourceSettings {
                         .children(record.approved_origins.iter().cloned().map(|o| div().child(SharedString::from(o))))))
                     .when(editing && !busy, |d| d
                         .child(div().text_sm().child(tr!("LF_SOURCE_GRANT_HELP","Enter exact HTTPS origins separated by spaces. Imported scripts cannot choose their own permissions.")))
-                        .child(div().flex().items_center().gap(px(6.))
-                            .child(div().w(px(280.)).child(self.origin_entry.clone()))
+                        .child(div().flex().flex_wrap().items_center().gap(px(6.))
+                            .child(div().w(px(280.)).max_w_full().child(self.origin_entry.clone()))
                             .child(button().id(("lf-source-grant-review",index as u64))
                                 .child(tr!("LF_SOURCE_REVIEW_GRANT","Review origins"))
                                 .on_click(cx.listener(|view,_,_,cx| view.review_grant(cx))))

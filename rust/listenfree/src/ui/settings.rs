@@ -29,7 +29,7 @@ use gpui::{
 use crate::ui::{
     components::{
         button::{ButtonIntent, ButtonStyle, button},
-        label::{Label, label},
+        label::{Label, label as base_label},
         scrollbar::{ScrollableHandle, floating_scrollbar},
         window_chrome::window_chrome,
         window_header::header,
@@ -650,6 +650,13 @@ pub(crate) fn update_playback_settings(
         save_settings(cx, settings);
         cx.notify();
     });
+}
+
+// At 640px the 223px category rail and exact QML margins leave roughly
+// 320px for a card. A fixed 250px selector beside text made descriptions
+// unreadable; stack only settings rows below 760px, not global labels.
+fn label(id: impl Into<gpui::ElementId>, text: impl Into<SharedString>) -> Label {
+    base_label(id, text).stack_below(760.0)
 }
 
 /// 设置页共用的一行动作：标题 + 副文本，加一个整宽的次级按钮，点击时分发 `action`

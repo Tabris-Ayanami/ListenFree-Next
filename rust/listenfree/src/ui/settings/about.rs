@@ -1,3 +1,5 @@
+#[cfg(feature = "online")]
+use super::label;
 use cntp_i18n::tr;
 use gpui::{
     App, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px,
@@ -21,7 +23,7 @@ use crate::{
     ui::components::{
         button::{ButtonIntent, ButtonStyle, button},
         checkbox::checkbox,
-        label::{Label, label},
+        label::Label,
     },
     updater::{CheckSource, UpdateFailureStage, UpdateStatus, UpdaterGlobal},
 };
@@ -256,7 +258,7 @@ impl Render for AboutSettings {
             .flex()
             .flex_col()
             .gap(px(14.0))
-            .child(section_header(tr!("ABOUT_SECTION")))
+            .child(section_header(tr!("ABOUT_SECTION", "About and Help")))
             .child(action_row(
                 cx,
                 "about-open-about",

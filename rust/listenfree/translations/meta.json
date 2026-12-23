@@ -60,8 +60,8 @@
     "description": null
   },
   "ABOUT_SECTION": {
-    "context": "settings.rs",
-    "definedIn": "src/ui/settings.rs:193",
+    "context": "about.rs",
+    "definedIn": "src/ui/settings/about.rs:260",
     "plural": false,
     "description": null
   },
@@ -534,8 +534,8 @@
     "description": null
   },
   "EQUALIZER": {
-    "context": "settings.rs",
-    "definedIn": "src/ui/settings.rs:188",
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:61",
     "plural": false,
     "description": null
   },
@@ -768,8 +768,8 @@
     "description": null
   },
   "INTERFACE": {
-    "context": "settings.rs",
-    "definedIn": "src/ui/settings.rs:185",
+    "context": "interface.rs",
+    "definedIn": "src/ui/settings/interface.rs:193",
     "plural": false,
     "description": null
   },
@@ -1248,8 +1248,8 @@
     "description": null
   },
   "KUGOU_SECTION": {
-    "context": "settings.rs",
-    "definedIn": "src/ui/settings.rs:192",
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:63",
     "plural": false,
     "description": null
   },
@@ -1416,8 +1416,8 @@
     "description": null
   },
   "LF_SOURCE_SECTION": {
-    "context": "settings.rs",
-    "definedIn": "src/ui/settings.rs:190",
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:55",
     "plural": false,
     "description": null
   },
@@ -1428,8 +1428,8 @@
     "description": null
   },
   "LIBRARY": {
-    "context": "settings.rs",
-    "definedIn": "src/ui/settings.rs:186",
+    "context": "library.rs",
+    "definedIn": "src/ui/settings/library.rs:210",
     "plural": false,
     "description": null
   },
@@ -1740,8 +1740,8 @@
     "description": null
   },
   "PLAYBACK": {
-    "context": "settings.rs",
-    "definedIn": "src/ui/settings.rs:187",
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:52",
     "plural": false,
     "description": null
   },
@@ -2323,7 +2323,7 @@
   },
   "SETTINGS": {
     "context": "settings.rs",
-    "definedIn": "src/ui/settings.rs:94",
+    "definedIn": "src/ui/settings.rs:100",
     "plural": false,
     "description": null
   },
@@ -2544,8 +2544,8 @@
     "description": null
   },
   "STATS_SECTION": {
-    "context": "settings.rs",
-    "definedIn": "src/ui/settings.rs:189",
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:62",
     "plural": false,
     "description": null
   },
@@ -3212,6 +3212,222 @@
   "LF_SOURCE_SET_GRANT": {
     "context": "sources.rs",
     "definedIn": "src/ui/settings/sources.rs:353",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_CAT_ABOUT": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:60",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_CAT_ACCOUNTS": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:56",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_CAT_APPEARANCE": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:53",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_CAT_BACKUP": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:58",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_CAT_DOWNLOADS": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:54",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_CAT_GENERAL": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:50",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_CAT_LIBRARY": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:51",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_CAT_OTHER": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:59",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_CAT_SHORTCUTS": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:57",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_DESC_ABOUT": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:120",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_DESC_ACCOUNTS": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:100",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_DESC_APPEARANCE": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:85",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_DESC_BACKUP": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:110",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_DESC_DOWNLOADS": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:90",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_DESC_EQUALIZER": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:125",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_DESC_GENERAL": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:70",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_DESC_KUGOU": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:135",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_DESC_LIBRARY": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:75",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_DESC_OTHER": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:115",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_DESC_PLAYBACK": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:80",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_DESC_SHORTCUTS": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:105",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_DESC_SOURCES": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:95",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_DESC_STATS": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:130",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_NO_MATCH_DESC": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:491",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_NO_MATCH_TITLE": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:489",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_RETURN_TO_PLAYER": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:389",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_UNAVAILABLE_ACCOUNTS_DESC": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:193",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_UNAVAILABLE_ACCOUNTS_TITLE": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:188",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_UNAVAILABLE_BACKUP_DESC": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:217",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_UNAVAILABLE_BACKUP_TITLE": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:212",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_UNAVAILABLE_DOWNLOADS_DESC": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:181",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_UNAVAILABLE_DOWNLOADS_TITLE": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:176",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_UNAVAILABLE_GENERIC_DESC": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:225",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_UNAVAILABLE_GENERIC_TITLE": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:223",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_UNAVAILABLE_SHORTCUTS_DESC": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:205",
+    "plural": false,
+    "description": null
+  },
+  "LF_SETTINGS_UNAVAILABLE_SHORTCUTS_TITLE": {
+    "context": "listenfree_shell.rs",
+    "definedIn": "src/ui/settings/listenfree_shell.rs:200",
     "plural": false,
     "description": null
   }

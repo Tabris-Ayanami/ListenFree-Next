@@ -19,8 +19,6 @@
 //! - **Scrollable `categoryPane`**: unlike QML's fixed `Column`, the 223px
 //!   sidebar scrolls vertically when window height cannot fit every category
 //!   and the return pill (for example `640×420` and `900×600`).
-//! - **Reused translation key**: `About` reuses existing `ABOUT_SECTION`
-//!   ("关于与帮助") instead of introducing a duplicate key for QML's "关于".
 
 use std::time::Instant;
 
@@ -50,7 +48,7 @@ pub(super) fn is_dark_theme(theme: &Theme) -> bool {
 pub(super) fn category_label(category: SettingsCategory) -> SharedString {
     match category {
         SettingsCategory::General => tr!("LF_SETTINGS_CAT_GENERAL", "General").into(),
-        SettingsCategory::Library => tr!("LIBRARY", "Library").into(),
+        SettingsCategory::Library => tr!("LF_SETTINGS_CAT_LIBRARY", "Library").into(),
         SettingsCategory::Playback => tr!("PLAYBACK", "Playback").into(),
         SettingsCategory::Appearance => tr!("LF_SETTINGS_CAT_APPEARANCE", "Appearance").into(),
         SettingsCategory::Downloads => tr!("LF_SETTINGS_CAT_DOWNLOADS", "Downloads").into(),
@@ -59,7 +57,7 @@ pub(super) fn category_label(category: SettingsCategory) -> SharedString {
         SettingsCategory::Shortcuts => tr!("LF_SETTINGS_CAT_SHORTCUTS", "Shortcuts").into(),
         SettingsCategory::Backup => tr!("LF_SETTINGS_CAT_BACKUP", "Backup & Restore").into(),
         SettingsCategory::Other => tr!("LF_SETTINGS_CAT_OTHER", "Other").into(),
-        SettingsCategory::About => tr!("ABOUT_SECTION", "About and Help").into(),
+        SettingsCategory::About => tr!("LF_SETTINGS_CAT_ABOUT", "About").into(),
         SettingsCategory::Equalizer => tr!("EQUALIZER", "Equalizer").into(),
         SettingsCategory::Stats => tr!("STATS_SECTION", "Listening Stats").into(),
         SettingsCategory::Kugou => tr!("KUGOU_SECTION", "KuGou Music").into(),
@@ -263,7 +261,7 @@ pub(super) fn render_sidebar_title(palette: SettingsShellPalette) -> impl IntoEl
         .when(cfg!(target_os = "windows"), |this| {
             this.font_family("Microsoft YaHei UI")
         })
-        .child(tr!("SETTINGS", "Settings"))
+        .child(tr!("SETTINGS"))
 }
 
 pub(super) fn render_category_item(
