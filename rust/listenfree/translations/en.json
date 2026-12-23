@@ -155,6 +155,8 @@
   "INTERFACE_QUEUE_SELECT_ON_CLICK_SUBTEXT": "Clicking on a queue item selects it, double clicking plays it.",
   "INTERFACE_REDUCED_MOTION": "Reduced motion",
   "INTERFACE_REDUCED_MOTION_SUBTEXT": "Disables smooth scrolling, fades, and other motion-heavy UI animations.",
+  "INTERFACE_REMEMBER_SCROLL": "Remember list scroll position",
+  "INTERFACE_REMEMBER_SCROLL_SUBTEXT": "Restore the last position on revisiting library pages or restarting.",
   "INTERFACE_SLIM_SCROLLBARS": "Slim scrollbars",
   "INTERFACE_SLIM_SCROLLBARS_SUBTEXT": "Use slimmer scrollbars for a cleaner visual style.",
   "INTERFACE_STARTUP_LIBRARY_VIEW": "Default startup view",
@@ -248,6 +250,33 @@
   "LYRICS": "Lyrics",
   "MORE_CONTROLS": "Lyrics, Immersive & ReplayGain",
   "MUTE": "Mute",
+  "MY_LISTS_COUNT": {
+    "one": "{{count}} playlist",
+    "other": "{{count}} playlists"
+  },
+  "MY_LISTS_CREATE_BUTTON": "New Playlist",
+  "MY_LISTS_CREATE_TITLE": "New Playlist",
+  "MY_LISTS_EMPTY_PLAYLISTS": "Create a playlist to save your favorite music",
+  "MY_LISTS_FILTER_PLACEHOLDER": "Filter favorites",
+  "MY_LISTS_LOADING": "Loading favorites…",
+  "MY_LISTS_NO_MATCH": "No matching favorites",
+  "MY_LISTS_OPEN_PLAYLIST": "Open playlist",
+  "MY_LISTS_RADIO_COUNT": {
+    "one": "{{count}} radio station or podcast",
+    "other": "{{count}} radio stations & podcasts"
+  },
+  "MY_LISTS_RADIO_UNAVAILABLE": "Radio and podcasts are not yet available",
+  "MY_LISTS_READ_FAILED": "Could not load playlists",
+  "MY_LISTS_REFRESH_UNAVAILABLE": "Online playlist refresh is not yet available",
+  "MY_LISTS_REMOVE_PLAYLIST": "Remove from My Favorites",
+  "MY_LISTS_SAVE": "Save",
+  "MY_LISTS_TAB_PLAYLISTS": "Playlists",
+  "MY_LISTS_TAB_RADIO": "Radio",
+  "MY_LISTS_TRACK_COUNT": {
+    "one": "{{count}} track",
+    "other": "{{count}} tracks"
+  },
+  "MY_LISTS_UNTITLED_PLAYLIST": "Untitled Playlist",
   "NAV_DISCOVER": "Discover",
   "NAV_MY_FAVORITES": "My Favorites",
   "NAV_PLAYLISTS": "Playlists",

@@ -808,7 +808,10 @@ impl Render for Library {
         let single_column = |view: &LibraryView| {
             div()
                 .w_full()
-                .when(!full_width, capped_table_width)
+                .when(
+                    !full_width && !matches!(view, LibraryView::MyLists(_)),
+                    capped_table_width,
+                )
                 .h_full()
                 .flex()
                 .flex_col()

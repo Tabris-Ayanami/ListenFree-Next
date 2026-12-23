@@ -508,5 +508,31 @@
   "SIDEBAR_LIST_SECTION": "列表",
   "WINDOW_MAXIMIZE": "最大化",
   "WINDOW_MINIMIZE": "最小化",
-  "WINDOW_RESTORE": "还原"
+  "WINDOW_RESTORE": "还原",
+  "MY_LISTS_FILTER_PLACEHOLDER": "筛选收藏",
+  "MY_LISTS_UNTITLED_PLAYLIST": "未命名歌单",
+  "MY_LISTS_TRACK_COUNT": {
+    "other": "{{count}} 首歌曲"
+  },
+  "MY_LISTS_OPEN_PLAYLIST": "进入歌单",
+  "MY_LISTS_REMOVE_PLAYLIST": "从我的收藏移除",
+  "MY_LISTS_TAB_PLAYLISTS": "歌单",
+  "MY_LISTS_TAB_RADIO": "电台",
+  "MY_LISTS_CREATE_TITLE": "新建歌单",
+  "MY_LISTS_SAVE": "保存",
+  "MY_LISTS_RADIO_COUNT": {
+    "other": "{{count}} 个电台、播客与节目"
+  },
+  "MY_LISTS_COUNT": {
+    "other": "{{count}} 个歌单"
+  },
+  "MY_LISTS_READ_FAILED": "无法读取歌单",
+  "MY_LISTS_RADIO_UNAVAILABLE": "电台、播客与节目暂未接入",
+  "MY_LISTS_NO_MATCH": "没有匹配的收藏",
+  "MY_LISTS_EMPTY_PLAYLISTS": "创建歌单，收藏喜欢的音乐",
+  "MY_LISTS_CREATE_BUTTON": "新建歌单",
+  "MY_LISTS_REFRESH_UNAVAILABLE": "暂未接入网络歌单刷新",
+  "INTERFACE_REMEMBER_SCROLL": "记忆列表滚动位置",
+  "INTERFACE_REMEMBER_SCROLL_SUBTEXT": "返回列表或重新启动时恢复上次浏览位置。",
+  "MY_LISTS_LOADING": "正在加载收藏…"
 }

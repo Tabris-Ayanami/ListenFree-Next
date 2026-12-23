@@ -577,7 +577,7 @@ impl MyListsView {
         if let Some(entries) = &self.filtered_cache {
             return entries.clone();
         }
-        let entries = Arc::new(
+        let entries: Arc<Vec<MyListEntry>> = Arc::new(
             self.entries
                 .iter()
                 .filter(|entry| {
@@ -1316,22 +1316,29 @@ impl Render for MyListsView {
             .into()
         };
 
-        let empty_label = empty_state.map(|kind| match kind {
-            layout::EmptyStateKind::LoadFailed => {
-                tr!("MY_LISTS_READ_FAILED", "Could not load playlists")
-            }
-            layout::EmptyStateKind::RadioUnavailable => tr!(
-                "MY_LISTS_RADIO_UNAVAILABLE",
-                "Radio and podcasts are not yet available"
-            ),
-            layout::EmptyStateKind::NoSearchMatch => {
-                tr!("MY_LISTS_NO_MATCH", "No matching favorites")
-            }
-            layout::EmptyStateKind::NoPlaylists => tr!(
-                "MY_LISTS_EMPTY_PLAYLISTS",
-                "Create a playlist to save your favorite music"
-            ),
-        });
+        let empty_label = if !self.collection_tab.is_radio()
+            && visible_count == 0
+            && (self.filter_in_flight || self.reload_in_flight)
+        {
+            Some(tr!("MY_LISTS_LOADING", "Loading favorites…"))
+        } else {
+            empty_state.map(|kind| match kind {
+                layout::EmptyStateKind::LoadFailed => {
+                    tr!("MY_LISTS_READ_FAILED", "Could not load playlists")
+                }
+                layout::EmptyStateKind::RadioUnavailable => tr!(
+                    "MY_LISTS_RADIO_UNAVAILABLE",
+                    "Radio and podcasts are not yet available"
+                ),
+                layout::EmptyStateKind::NoSearchMatch => {
+                    tr!("MY_LISTS_NO_MATCH", "No matching favorites")
+                }
+                layout::EmptyStateKind::NoPlaylists => tr!(
+                    "MY_LISTS_EMPTY_PLAYLISTS",
+                    "Create a playlist to save your favorite music"
+                ),
+            })
+        };
 
         let tabs = self.render_segmented_tabs(is_dark, &theme, cx);
         let nav = self.navigation.clone();
@@ -1366,6 +1373,7 @@ impl Render for MyListsView {
                             .child(
                                 div()
                                     .text_size(px(layout::HEADER_TITLE_FONT_SIZE))
+                                    .line_height(px(30.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text)
                                     .child(tr!("NAV_MY_FAVORITES")),
@@ -1373,6 +1381,7 @@ impl Render for MyListsView {
                             .child(
                                 div()
                                     .text_size(px(layout::HEADER_COUNT_FONT_SIZE))
+                                    .line_height(px(14.0))
                                     .text_color(theme.text_secondary)
                                     .child(count_text),
                             ),
