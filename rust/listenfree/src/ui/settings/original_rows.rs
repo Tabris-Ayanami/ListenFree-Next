@@ -227,7 +227,7 @@ pub(super) const GROUPS: &[Group] = &[
                 ),
                 kind: Kind::Toggle,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
             RowSpec {
@@ -293,7 +293,7 @@ pub(super) const GROUPS: &[Group] = &[
                 ),
                 kind: Kind::Toggle,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
             RowSpec {
@@ -362,7 +362,7 @@ pub(super) const GROUPS: &[Group] = &[
                 ),
                 kind: Kind::Toggle,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
         ],
@@ -395,7 +395,7 @@ pub(super) const GROUPS: &[Group] = &[
                 ),
                 kind: Kind::Toggle,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
             RowSpec {
@@ -407,7 +407,7 @@ pub(super) const GROUPS: &[Group] = &[
                 ),
                 kind: Kind::Toggle,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
             RowSpec {
@@ -419,7 +419,7 @@ pub(super) const GROUPS: &[Group] = &[
                 ),
                 kind: Kind::Toggle,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
         ],
@@ -474,7 +474,7 @@ pub(super) const GROUPS: &[Group] = &[
                 ),
                 kind: Kind::Toggle,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
         ],
@@ -513,7 +513,7 @@ pub(super) const GROUPS: &[Group] = &[
                 ),
                 kind: Kind::Toggle,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
             RowSpec {
@@ -742,7 +742,7 @@ pub(super) const GROUPS: &[Group] = &[
                 detail: L("只调整缩放和字重。", "Adjusts scale and font weight."),
                 kind: Kind::Toggle,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
             RowSpec {
@@ -754,7 +754,7 @@ pub(super) const GROUPS: &[Group] = &[
                 ),
                 kind: Kind::Toggle,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
             RowSpec {
@@ -766,7 +766,7 @@ pub(super) const GROUPS: &[Group] = &[
                 ),
                 kind: Kind::Toggle,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
             RowSpec {
@@ -778,7 +778,7 @@ pub(super) const GROUPS: &[Group] = &[
                 ),
                 kind: Kind::Check,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
             RowSpec {
@@ -848,7 +848,7 @@ pub(super) const GROUPS: &[Group] = &[
                 ),
                 kind: Kind::Toggle,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
             RowSpec {
@@ -857,7 +857,7 @@ pub(super) const GROUPS: &[Group] = &[
                 detail: L("逐字时间存在时生效。", "Requires word timing data."),
                 kind: Kind::Toggle,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
         ],
@@ -875,7 +875,7 @@ pub(super) const GROUPS: &[Group] = &[
                 ),
                 kind: Kind::Toggle,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
             RowSpec {
@@ -1019,7 +1019,7 @@ pub(super) const GROUPS: &[Group] = &[
                 detail: L("写入可用的原文歌词。", "Save available original lyrics."),
                 kind: Kind::Check,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
             RowSpec {
@@ -1031,7 +1031,7 @@ pub(super) const GROUPS: &[Group] = &[
                 ),
                 kind: Kind::Check,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
             RowSpec {
@@ -1073,7 +1073,7 @@ pub(super) const GROUPS: &[Group] = &[
                 ),
                 kind: Kind::Check,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
             RowSpec {
@@ -1085,7 +1085,7 @@ pub(super) const GROUPS: &[Group] = &[
                 ),
                 kind: Kind::Check,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
             RowSpec {
@@ -1094,7 +1094,7 @@ pub(super) const GROUPS: &[Group] = &[
                 detail: L("写入可用的艺术家标签。", "Embed the available artist tag."),
                 kind: Kind::Check,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
             RowSpec {
@@ -1115,7 +1115,7 @@ pub(super) const GROUPS: &[Group] = &[
                 ),
                 kind: Kind::Toggle,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
         ],
@@ -1220,7 +1220,7 @@ pub(super) const GROUPS: &[Group] = &[
                 ),
                 kind: Kind::Toggle,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
             RowSpec {
@@ -1497,7 +1497,7 @@ pub(super) const GROUPS: &[Group] = &[
                 ),
                 kind: Kind::Toggle,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
             RowSpec {
@@ -1530,7 +1530,7 @@ pub(super) const GROUPS: &[Group] = &[
                 ),
                 kind: Kind::Toggle,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
             RowSpec {
@@ -1539,7 +1539,7 @@ pub(super) const GROUPS: &[Group] = &[
                 detail: L("关闭后隐藏托盘图标。", "Hide the tray icon when disabled."),
                 kind: Kind::Toggle,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
             RowSpec {
@@ -1594,7 +1594,7 @@ pub(super) const GROUPS: &[Group] = &[
                 ),
                 kind: Kind::Toggle,
                 options: &[],
-                initial: L("关闭", "Off"),
+                initial: L("开启", "On"),
                 conditional: "",
             },
         ],
@@ -1706,6 +1706,44 @@ pub(super) const GROUPS: &[Group] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pinned_qml_default_booleans_are_preserved() {
+        let rows = GROUPS.iter().flat_map(|g| g.rows).collect::<Vec<_>>();
+        let on = [
+            "ui.motionEnabled",
+            "library.autoWatch",
+            "playback.restorePosition",
+            "playback.clearShuffleHistory",
+            "audio.pauseOnDeviceRemoval",
+            "playback.preventSystemSleep",
+            "window.showTaskbarProgress",
+            "playback.skipOnError",
+            "appearance.dynamicArtworkEnabled",
+            "lyrics.currentLineScaleEnabled",
+            "lyrics.inactiveBlurEnabled",
+            "lyrics.springScrollingEnabled",
+            "lyrics.showTranslation",
+            "lyrics.wordTimingEnabled",
+            "lyrics.karaokeEnabled",
+            "download.enabled",
+            "download.lyrics.content.Original",
+            "download.lyrics.content.Translation",
+            "download.embedContent.Artwork",
+            "download.embedContent.Lyrics",
+            "download.embedContent.Artist",
+            "download.tryAlternateSource",
+            "shortcuts.application.enabled",
+            "window.transparencyEnabled",
+            "window.askBeforeClosing",
+            "tray.enabled",
+            "list.rememberScrollPosition",
+        ];
+        for row in rows {
+            if matches!(row.kind, Kind::Toggle | Kind::Check) {
+                assert_eq!(row.initial.0 == "开启", on.contains(&row.key), "{}", row.key);
+            }
+        }
+    }
     #[test]
     fn complete_pinned_settings_surface_with_unique_keys() {
         let mut keys = std::collections::HashSet::new();
