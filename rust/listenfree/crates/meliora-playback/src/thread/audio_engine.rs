@@ -195,6 +195,7 @@ pub struct PrepareReport {
     pub path: PathBuf,
     /// 是否打开了流（直接打开，或经刷新重试之后）。
     pub succeeded: bool,
+    pub access: meliora_core::media::http_source::MediaAccess,
 }
 
 impl AudioEngine {
@@ -423,12 +424,13 @@ impl AudioEngine {
                             path: outcome.path.clone(),
                             stream,
                             duration_ms,
-                            access: outcome.access,
+                            access: outcome.access.clone(),
                         });
                         Some(PrepareReport {
                             requested,
                             path: outcome.path,
                             succeeded: true,
+                            access: outcome.access,
                         })
                     }
                     Err(e) => {
@@ -443,6 +445,7 @@ impl AudioEngine {
                             requested,
                             path: outcome.path,
                             succeeded: false,
+                            access: outcome.access,
                         })
                     }
                 }
