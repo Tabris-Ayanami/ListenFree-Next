@@ -104,3 +104,33 @@ tests/utils_smoke.py 使用独立 Node crypto/zlib 生成合成向量和临时�
 20 个源/质量组合回环 HTTP、取消、调度和资源边界回归通过。新增依赖许可表
 来自完整 locked Cargo metadata，未移除或更新旧锁内的版本。
 Windows GNU x64 SourceHost 完整链接 PE32+ AMD64，未执行 Windows，未测试 OS 沙箱。
+
+## Windows SourceHost 实际隔离启动入口（开发门槛，尚未实机验收）
+
+Windows 11 使用正式 Rust launcher：`--sandboxed`，由受信任父进程用管道启动；
+基于 [Microsoft AppContainer 启动指南](https://learn.microsoft.com/en-us/windows/win32/secauthz/implementing-an-appcontainer)
+和 [进程属性 API](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute)。
+每次随机创建独立 profile，采用零 capability 的 LPAC（ALL APPLICATION PACKAGES opt-out），
+显式白名单继承 stdin/stdout/NUL stderr，空环境；Job List 在 CreateProcessW 原子附加
+进程数 1、进程内存 160 MiB、关闭即杀进程。进程 suspended 时核验实际 AppContainer/LPAC
+标记、零 capabilities、SID 与专用 Job，成功才 resume；worker 再核验 LPAC/job 后才输出
+hello isolation=windows-lpac-job。15 秒 wrapper watchdog；超时/失败均拒绝，不退回普通进程。
+在 Windows 的受控 fixture 父进程也检查 hello 标记后才发送合成脚本。
+无参数路径仍只供既有受信合成测试。Linux 对 --sandboxed 明确返回失败。
+不主动调整文件 ACL、用户防火墙、管理员设置或添加网络豁免。
+如包所在目录不可执行或机器策略不支持 LPAC，则正常启动失败而非放宽权限。
+正常退出尝试 DeleteAppContainerProfile；测试强制终止时由测试父进程清理自己生成并传入的随机 nonce profile。
+生产父进程崩溃恢复仍需要受控清理流程，不能删除未知 profile。
+
+在 Windows 11 开发机上，使用独立合成测试，不需私人音源或在线账号：
+```powershell
+cargo build --locked --target x86_64-pc-windows-msvc
+python tests/windows_sandbox_smoke.py target/x86_64-pc-windows-msvc/debug/listenfree-sourcehost.exe
+```
+通过条件包括：不在沙箱内直接进入 worker 被拒绝；父进程能读取合成文件/连接回环监听，
+LPAC native probe 不能；Job 禁止子进程、wrapper 被杀后 worker 输出管道迅速 EOF；
+真实 QuickJS 20 组合、父代理 HTTP、Promise、定时器、限制与取消保持通过。
+云端 Linux 仅已执行普通 QuickJS 黑盒回归与 --sandboxed 拒绝，Windows GNU x64
+完整交叉链接通过；Windows token、Job、文件/网络隔离和真实 IPC **仍待 Windows 实测**。
+以上不是可启用第三方脚本的安全认证；每个 SHA-256 的明确网络 origin 同意、
+撤回、生产专用入口和处理异常 profile 的回收仍是必要门槛。真实脚本继续停用。

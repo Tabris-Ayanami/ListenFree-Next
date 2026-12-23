@@ -10,6 +10,8 @@ use std::{
 };
 
 mod utils;
+#[cfg(windows)]
+mod windows_sandbox;
 
 const MAX_FRAME: usize = 2 * 1024 * 1024;
 const MAX_SCRIPT: usize = 1024 * 1024;
@@ -318,11 +320,11 @@ fn write_packet(out: &mut impl Write, packet: &Value) -> io::Result<()> {
     out.flush()
 }
 
-fn run(input: &mut impl BufRead, out: &mut impl Write) -> io::Result<()> {
+fn run(input: &mut impl BufRead, out: &mut impl Write, isolation: &str) -> io::Result<()> {
     let mut host = Host::new().map_err(io::Error::other)?;
     write_packet(
         out,
-        &json!({"type":"hello","protocol":1,"engine":"rquickjs-0.15.0","network":"parent_broker","capabilities":["events","promises","http_callback","timer_callback","buffer","crypto","zlib"]}),
+        &json!({"type":"hello","protocol":1,"engine":"rquickjs-0.15.0","network":"parent_broker","isolation":isolation,"capabilities":["events","promises","http_callback","timer_callback","buffer","crypto","zlib"]}),
     )?;
     loop {
         let mut frame = Vec::new();
@@ -361,8 +363,43 @@ fn run(input: &mut impl BufRead, out: &mut impl Write) -> io::Result<()> {
     }
 }
 fn main() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if !args.is_empty() {
+        #[cfg(windows)]
+        {
+            let result = match args.as_slice() {
+                [arg] if arg == "--sandboxed" => windows_sandbox::launch(false, None),
+                [arg] if arg == "--sandbox-probe" => windows_sandbox::launch(true, None),
+                [arg, nonce] if arg == "--sandboxed" => windows_sandbox::launch(false, Some(nonce)),
+                [arg] if arg == "--sandbox-probe-worker" => windows_sandbox::probe(),
+                [arg] if arg == "--sandbox-worker" => {
+                    if windows_sandbox::verify_current_worker().is_ok() {
+                        run(
+                            &mut io::stdin().lock(),
+                            &mut io::stdout().lock(),
+                            "windows-lpac-job",
+                        )
+                        .map_err(|_| ())
+                    } else {
+                        Err(())
+                    }
+                }
+                [arg] if arg == "--sandbox-probe-exit" => Ok(()),
+                _ => Err(()),
+            };
+            std::process::exit(if result.is_ok() { 0 } else { 1 });
+        }
+        #[cfg(not(windows))]
+        std::process::exit(1);
+    }
     // No source text, URLs, errors or account data on stderr.
-    if run(&mut io::stdin().lock(), &mut io::stdout().lock()).is_err() {
+    if run(
+        &mut io::stdin().lock(),
+        &mut io::stdout().lock(),
+        "trusted-fixture",
+    )
+    .is_err()
+    {
         std::process::exit(1);
     }
 }
