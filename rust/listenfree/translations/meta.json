@@ -269,12 +269,6 @@
     "plural": false,
     "description": null
   },
-  "ADD_TO_SELECTED_PLAYLIST": {
-    "context": "finder.rs",
-    "definedIn": "src/components/palette/finder.rs:1619",
-    "plural": false,
-    "description": null
-  },
   "ALBUMS": {
     "context": "sidebar.rs",
     "definedIn": "src/ui/library/sidebar.rs:470",
@@ -530,12 +524,6 @@
   "DESKTOP_LYRICS": {
     "context": "controls.rs",
     "definedIn": "src/ui/controls.rs:2115",
-    "plural": false,
-    "description": null
-  },
-  "DROPDOWN_PLACEHOLDER": {
-    "context": "dropdown.rs",
-    "definedIn": "src/components/dropdown.rs:99",
     "plural": false,
     "description": null
   },
@@ -1007,42 +995,6 @@
     "plural": false,
     "description": null
   },
-  "KUGOU_IMPORT_NETEASE_BAD_RESPONSE": {
-    "context": "import.rs",
-    "definedIn": "src/kugou/import.rs:245",
-    "plural": false,
-    "description": null
-  },
-  "KUGOU_IMPORT_NETEASE_FETCH_FAILED": {
-    "context": "import.rs",
-    "definedIn": "src/kugou/import.rs:285",
-    "plural": false,
-    "description": null
-  },
-  "KUGOU_IMPORT_NETEASE_NO_ID": {
-    "context": "import.rs",
-    "definedIn": "src/kugou/import.rs:59",
-    "plural": false,
-    "description": null
-  },
-  "KUGOU_IMPORT_NETEASE_NO_SONGS": {
-    "context": "import.rs",
-    "definedIn": "src/kugou/import.rs:303",
-    "plural": false,
-    "description": null
-  },
-  "KUGOU_IMPORT_NETEASE_PARSE_FAILED": {
-    "context": "import.rs",
-    "definedIn": "src/kugou/import.rs:236",
-    "plural": false,
-    "description": null
-  },
-  "KUGOU_IMPORT_NETEASE_REQUEST_FAILED": {
-    "context": "import.rs",
-    "definedIn": "src/kugou/import.rs:220",
-    "plural": false,
-    "description": null
-  },
   "KUGOU_IMPORT_NOT_FOUND": {
     "context": "kugou_playlists.rs",
     "definedIn": "src/ui/library/kugou_playlists.rs:708",
@@ -1052,12 +1004,6 @@
   "KUGOU_IMPORT_NO_MATCH": {
     "context": "kugou_playlists.rs",
     "definedIn": "src/ui/library/kugou_playlists.rs:717",
-    "plural": false,
-    "description": null
-  },
-  "KUGOU_IMPORT_NO_VALID_LINK": {
-    "context": "import.rs",
-    "definedIn": "src/kugou/import.rs:68",
     "plural": false,
     "description": null
   },
@@ -1073,39 +1019,9 @@
     "plural": false,
     "description": null
   },
-  "KUGOU_IMPORT_QQ_FETCH_FAILED": {
-    "context": "import.rs",
-    "definedIn": "src/kugou/import.rs:542",
-    "plural": false,
-    "description": null
-  },
-  "KUGOU_IMPORT_QQ_NO_ID": {
-    "context": "import.rs",
-    "definedIn": "src/kugou/import.rs:452",
-    "plural": false,
-    "description": null
-  },
-  "KUGOU_IMPORT_QQ_NO_SONGS": {
-    "context": "import.rs",
-    "definedIn": "src/kugou/import.rs:486",
-    "plural": false,
-    "description": null
-  },
-  "KUGOU_IMPORT_RESPONSE_READ_FAILED": {
-    "context": "import.rs",
-    "definedIn": "src/kugou/import.rs:228",
-    "plural": false,
-    "description": null
-  },
   "KUGOU_IMPORT_RUNNING": {
     "context": "kugou_playlists.rs",
     "definedIn": "src/ui/library/kugou_playlists.rs:1196",
-    "plural": false,
-    "description": null
-  },
-  "KUGOU_IMPORT_SHORTLINK_FAILED": {
-    "context": "import.rs",
-    "definedIn": "src/kugou/import.rs:158",
     "plural": false,
     "description": null
   },
@@ -1118,12 +1034,6 @@
   "KUGOU_IMPORT_TITLE": {
     "context": "kugou_playlists.rs",
     "definedIn": "src/ui/library/kugou_playlists.rs:1163",
-    "plural": false,
-    "description": null
-  },
-  "KUGOU_IMPORT_UNSUPPORTED_LINK": {
-    "context": "import.rs",
-    "definedIn": "src/kugou/import.rs:51",
     "plural": false,
     "description": null
   },
@@ -1184,12 +1094,6 @@
   "KUGOU_LOGIN": {
     "context": "kugou.rs",
     "definedIn": "src/ui/settings/kugou.rs:319",
-    "plural": false,
-    "description": null
-  },
-  "KUGOU_LOGIN_EXPIRED": {
-    "context": "client.rs",
-    "definedIn": "src/kugou/client.rs:45",
     "plural": false,
     "description": null
   },
@@ -1823,12 +1727,6 @@
     "plural": false,
     "description": null
   },
-  "PALETTE_SHOW_MORE": {
-    "context": "finder.rs",
-    "definedIn": "src/components/palette/finder.rs:1095",
-    "plural": true,
-    "description": null
-  },
   "PAUSE": {
     "context": "controls.rs",
     "definedIn": "src/ui/controls.rs:156",
@@ -1997,12 +1895,6 @@
     "plural": false,
     "description": null
   },
-  "PLAYBACK_THREAD_GONE": {
-    "context": "interface.rs",
-    "definedIn": "src/interface.rs:70",
-    "plural": false,
-    "description": null
-  },
   "PLAYLIST_HEADER_DOWNLOAD_UNAVAILABLE": {
     "context": "listenfree_header.rs",
     "definedIn": "src/ui/library/playlist_view/listenfree_header.rs:489",
@@ -2030,12 +1922,6 @@
   "PLAYLIST_HEADER_SAVE_SYSTEM_UNAVAILABLE": {
     "context": "listenfree_header.rs",
     "definedIn": "src/ui/library/playlist_view/listenfree_header.rs:438",
-    "plural": false,
-    "description": null
-  },
-  "PLAYLIST_NAME_TAKEN": {
-    "context": "library_access.rs",
-    "definedIn": "src/library_access.rs:127",
     "plural": false,
     "description": null
   },
@@ -2150,12 +2036,6 @@
   "REMOVE_FROM_QUEUE": {
     "context": "queue.rs",
     "definedIn": "src/ui/queue.rs:1201",
-    "plural": false,
-    "description": null
-  },
-  "REMOVE_FROM_SELECTED_PLAYLIST": {
-    "context": "finder.rs",
-    "definedIn": "src/components/palette/finder.rs:1626",
     "plural": false,
     "description": null
   },
@@ -2399,36 +2279,6 @@
     "plural": false,
     "description": null
   },
-  "SCAN_CRASHED": {
-    "context": "scan.rs",
-    "definedIn": "src/scan.rs:53",
-    "plural": false,
-    "description": null
-  },
-  "SCAN_FAILED_ARTIST_RECOMPUTE": {
-    "context": "execution.rs",
-    "definedIn": "src/scan/execution.rs:134",
-    "plural": false,
-    "description": null
-  },
-  "SCAN_FAILED_FILES": {
-    "context": "execution.rs",
-    "definedIn": "src/scan/execution.rs:128",
-    "plural": false,
-    "description": null
-  },
-  "SCAN_FAILED_TRANSACTION": {
-    "context": "execution.rs",
-    "definedIn": "src/scan/execution.rs:140",
-    "plural": false,
-    "description": null
-  },
-  "SCAN_FAILED_WORKER": {
-    "context": "execution.rs",
-    "definedIn": "src/scan/execution.rs:122",
-    "plural": false,
-    "description": null
-  },
   "SCAN_PROGRESS_DISCOVERING": {
     "context": "header.rs",
     "definedIn": "src/ui/header.rs:649",
@@ -2459,30 +2309,6 @@
     "plural": false,
     "description": null
   },
-  "SEARCH_EMPTY_HINT": {
-    "context": "finder.rs",
-    "definedIn": "src/components/palette/finder.rs:886",
-    "plural": false,
-    "description": null
-  },
-  "SEARCH_EMPTY_HINT_SECONDARY": {
-    "context": "finder.rs",
-    "definedIn": "src/components/palette/finder.rs:896",
-    "plural": false,
-    "description": null
-  },
-  "SEARCH_NO_RESULTS_FOR_QUERY": {
-    "context": "finder.rs",
-    "definedIn": "src/components/palette/finder.rs:880",
-    "plural": false,
-    "description": null
-  },
-  "SEARCH_NO_RESULTS_HINT": {
-    "context": "finder.rs",
-    "definedIn": "src/components/palette/finder.rs:893",
-    "plural": false,
-    "description": null
-  },
   "SEARCH_PLACEHOLDER": {
     "context": "header.rs",
     "definedIn": "src/ui/header.rs:718",
@@ -2492,12 +2318,6 @@
   "SELECT_DOWNLOAD_DIR": {
     "context": "kugou.rs",
     "definedIn": "src/ui/settings/kugou.rs:181",
-    "plural": false,
-    "description": null
-  },
-  "SELECT_M3U": {
-    "context": "playlist.rs",
-    "definedIn": "src/playlist.rs:276",
     "plural": false,
     "description": null
   },
@@ -3053,12 +2873,6 @@
     "plural": false,
     "description": null
   },
-  "UPDATE_PLAYLIST": {
-    "context": "finder.rs",
-    "definedIn": "src/components/palette/finder.rs:1649",
-    "plural": false,
-    "description": null
-  },
   "UPDATE_READY_TOAST": {
     "context": "updater.rs",
     "definedIn": "src/updater.rs:393",
@@ -3152,6 +2966,192 @@
   "WINDOW_RESTORE": {
     "context": "header.rs",
     "definedIn": "src/ui/header.rs:163",
+    "plural": false,
+    "description": null
+  },
+  "KUGOU_IMPORT_NETEASE_BAD_RESPONSE": {
+    "context": "import.rs",
+    "definedIn": "src/kugou/import.rs:245",
+    "plural": false,
+    "description": null
+  },
+  "KUGOU_IMPORT_NETEASE_FETCH_FAILED": {
+    "context": "import.rs",
+    "definedIn": "src/kugou/import.rs:285",
+    "plural": false,
+    "description": null
+  },
+  "KUGOU_IMPORT_NETEASE_NO_ID": {
+    "context": "import.rs",
+    "definedIn": "src/kugou/import.rs:59",
+    "plural": false,
+    "description": null
+  },
+  "KUGOU_IMPORT_NETEASE_NO_SONGS": {
+    "context": "import.rs",
+    "definedIn": "src/kugou/import.rs:303",
+    "plural": false,
+    "description": null
+  },
+  "KUGOU_IMPORT_NETEASE_PARSE_FAILED": {
+    "context": "import.rs",
+    "definedIn": "src/kugou/import.rs:236",
+    "plural": false,
+    "description": null
+  },
+  "KUGOU_IMPORT_NETEASE_REQUEST_FAILED": {
+    "context": "import.rs",
+    "definedIn": "src/kugou/import.rs:220",
+    "plural": false,
+    "description": null
+  },
+  "KUGOU_IMPORT_NO_VALID_LINK": {
+    "context": "import.rs",
+    "definedIn": "src/kugou/import.rs:68",
+    "plural": false,
+    "description": null
+  },
+  "KUGOU_IMPORT_QQ_FETCH_FAILED": {
+    "context": "import.rs",
+    "definedIn": "src/kugou/import.rs:542",
+    "plural": false,
+    "description": null
+  },
+  "KUGOU_IMPORT_QQ_NO_ID": {
+    "context": "import.rs",
+    "definedIn": "src/kugou/import.rs:452",
+    "plural": false,
+    "description": null
+  },
+  "KUGOU_IMPORT_QQ_NO_SONGS": {
+    "context": "import.rs",
+    "definedIn": "src/kugou/import.rs:486",
+    "plural": false,
+    "description": null
+  },
+  "KUGOU_IMPORT_RESPONSE_READ_FAILED": {
+    "context": "import.rs",
+    "definedIn": "src/kugou/import.rs:228",
+    "plural": false,
+    "description": null
+  },
+  "KUGOU_IMPORT_SHORTLINK_FAILED": {
+    "context": "import.rs",
+    "definedIn": "src/kugou/import.rs:158",
+    "plural": false,
+    "description": null
+  },
+  "KUGOU_IMPORT_UNSUPPORTED_LINK": {
+    "context": "import.rs",
+    "definedIn": "src/kugou/import.rs:51",
+    "plural": false,
+    "description": null
+  },
+  "KUGOU_LOGIN_EXPIRED": {
+    "context": "client.rs",
+    "definedIn": "src/kugou/client.rs:45",
+    "plural": false,
+    "description": null
+  },
+  "SCAN_CRASHED": {
+    "context": "scan.rs",
+    "definedIn": "src/scan.rs:53",
+    "plural": false,
+    "description": null
+  },
+  "SCAN_FAILED_ARTIST_RECOMPUTE": {
+    "context": "execution.rs",
+    "definedIn": "src/scan/execution.rs:134",
+    "plural": false,
+    "description": null
+  },
+  "SCAN_FAILED_FILES": {
+    "context": "execution.rs",
+    "definedIn": "src/scan/execution.rs:128",
+    "plural": false,
+    "description": null
+  },
+  "SCAN_FAILED_TRANSACTION": {
+    "context": "execution.rs",
+    "definedIn": "src/scan/execution.rs:140",
+    "plural": false,
+    "description": null
+  },
+  "SCAN_FAILED_WORKER": {
+    "context": "execution.rs",
+    "definedIn": "src/scan/execution.rs:122",
+    "plural": false,
+    "description": null
+  },
+  "SELECT_M3U": {
+    "context": "playlist.rs",
+    "definedIn": "src/playlist.rs:276",
+    "plural": false,
+    "description": null
+  },
+  "PLAYBACK_THREAD_GONE": {
+    "context": "interface.rs",
+    "definedIn": "src/interface.rs:70",
+    "plural": false,
+    "description": null
+  },
+  "ADD_TO_SELECTED_PLAYLIST": {
+    "context": "finder.rs",
+    "definedIn": "src/components/palette/finder.rs:1619",
+    "plural": false,
+    "description": null
+  },
+  "DROPDOWN_PLACEHOLDER": {
+    "context": "dropdown.rs",
+    "definedIn": "src/components/dropdown.rs:99",
+    "plural": false,
+    "description": null
+  },
+  "PALETTE_SHOW_MORE": {
+    "context": "finder.rs",
+    "definedIn": "src/components/palette/finder.rs:1095",
+    "plural": true,
+    "description": null
+  },
+  "PLAYLIST_NAME_TAKEN": {
+    "context": "library_access.rs",
+    "definedIn": "src/library_access.rs:127",
+    "plural": false,
+    "description": null
+  },
+  "REMOVE_FROM_SELECTED_PLAYLIST": {
+    "context": "finder.rs",
+    "definedIn": "src/components/palette/finder.rs:1626",
+    "plural": false,
+    "description": null
+  },
+  "SEARCH_EMPTY_HINT": {
+    "context": "finder.rs",
+    "definedIn": "src/components/palette/finder.rs:886",
+    "plural": false,
+    "description": null
+  },
+  "SEARCH_EMPTY_HINT_SECONDARY": {
+    "context": "finder.rs",
+    "definedIn": "src/components/palette/finder.rs:896",
+    "plural": false,
+    "description": null
+  },
+  "SEARCH_NO_RESULTS_FOR_QUERY": {
+    "context": "finder.rs",
+    "definedIn": "src/components/palette/finder.rs:880",
+    "plural": false,
+    "description": null
+  },
+  "SEARCH_NO_RESULTS_HINT": {
+    "context": "finder.rs",
+    "definedIn": "src/components/palette/finder.rs:893",
+    "plural": false,
+    "description": null
+  },
+  "UPDATE_PLAYLIST": {
+    "context": "finder.rs",
+    "definedIn": "src/components/palette/finder.rs:1649",
     "plural": false,
     "description": null
   }

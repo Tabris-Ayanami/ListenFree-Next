@@ -15,6 +15,8 @@ from urllib.error import HTTPError
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 BIN = str(Path(sys.argv[1]).resolve())
+MODE = sys.argv[2:]
+assert MODE in ([], ["--sandboxed"]), "unknown smoke mode"
 seen = []
 
 class Server(BaseHTTPRequestHandler):
@@ -32,14 +34,16 @@ class Server(BaseHTTPRequestHandler):
 
 class Child:
     def __init__(self):
-        self.p = subprocess.Popen([BIN], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.p = subprocess.Popen([BIN, *MODE], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.events = queue.Queue()
         def reader():
             for line in self.p.stdout:
                 self.events.put(json.loads(line))
             self.events.put(None)
         threading.Thread(target=reader, daemon=True).start()
-        assert self.get()["type"] == "hello"
+        hello = self.get()
+        assert hello["type"] == "hello"
+        assert hello["isolation"] == ("windows-lpac-job" if MODE else "trusted-fixture")
 
     def get(self):
         return self.events.get(timeout=5)

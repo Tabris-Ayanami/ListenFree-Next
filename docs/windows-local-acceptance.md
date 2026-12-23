@@ -24,3 +24,15 @@
 正式源码首次完整 Linux 构建已通过；真实便携启动空库、明确导入 3 首合成 FLAC、原资料哨兵保持、坏 marker 拒绝。实际 GPUI 中文侧栏、歌曲列表、队列、播放控制和重启设置已运行；使用独立 PulseAudio 虚拟端点捕获非零 PCM，切换上一首；照片为软件渲染实际应用。按旧版 FloatingPlayer.qml:151–159 与 AppShell.qml:627、1353 纠正封面默认双击和悬停预览的差异：浮岛单击进入详情，Escape 返回，实际复测真封面与逐字歌词显示。其他 compact 行保留既有行为。没有重写已合格部分。QML 其余几何/响应差异由 #27 核对修正。此为云端功能回归，不是 Windows 声卡、硬件高刷或最终材质。正式源码 Windows GNU x64 dev 完整交叉链接已通过；与实际 Linux 回归的 694 源码/资源路径逐字节一致，生成 AMD64 PE 与便携标记，未禁用 AAC（FDK 临时兼容头已恢复原始 SHA）。MSVC 与本机实测待验收。此为开发构建验证，不是 Windows 已运行或公开分发许可。
 
 交叉构建开发证据：PE SHA-256 `3395841ada16317ab671bc93ca870202203e06a8722ae838fc1620f22621070f`，237,065,236 bytes，MinGW GNU x64 dev。FDK 原始恢复 SHA-256 `e75f74edd8f03aee2a35986faa8c4ad7c0f18ac667559632c452a8586b3be8e6`。无本机听音、GPU、功耗或真实 165Hz 数据。
+
+## 在线音源的独立 Windows 隔离开发验收（不阻塞本地首版）
+
+进入 rust/sourcehost，在同一 Windows Developer PowerShell：
+```powershell
+cargo +1.100.1-x86_64-pc-windows-msvc build --locked --target x86_64-pc-windows-msvc
+python tests/windows_sandbox_smoke.py target/x86_64-pc-windows-msvc/debug/listenfree-sourcehost.exe
+```
+
+此脚本只测试合成文件、回环 socket 与合成 QuickJS 协议，验证实际 LPAC/Job 隔离；
+不加载私人音源，不开网络豁免，不变更 ACL，不需管理员。如果机器策略拒绝启动，
+记录失败，不放宽系统限制，不启用真实音源。见 rust/sourcehost/README.md。
