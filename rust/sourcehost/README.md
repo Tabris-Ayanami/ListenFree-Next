@@ -43,7 +43,8 @@ QuickJS 每次进入 JS 的执行限时 500 ms、32 MiB 引擎内存、512 KiB �
   Promise、musicUrl/lyric/pic 结果类型检查、定时器 broker、URL/Buffer 兼容、简短
   scriptInfo 头部解析、更新事件仅标记（不自动打开或更新，不传日志文本）。正式网络
   broker 尚未接入应用；Python 黑盒测试仅作为真实回环 HTTP 的测试父进程。
-- **尚待**：完整 LX API 兼容（crypto AES/RSA/MD5/randomBytes、zlib、压缩脚本、
+- **已实现兼容工具**：crypto AES（128/192/256 CBC/ECB，PKCS#7）、MD5、系统随机字节、LX 文档所需的 1024 位公钥无填充 RSA；zlib inflate/deflate 返回 Promise。仅供脚本兼容，不作为应用加密安全方案。不访问文件或网络。
+- **尚待**：完整 LX API 兼容（其他 AES 模式、压缩脚本、
   请求选项完整序列化/取消与超时、状态重试以及实际脚本验证）、Windows 权限与资源
   隔离、Meliora 在线队列身份/刷新/缓存与真正的 provider 接入。不能声称已支持所有
   洛雪源或网易云/B站，也不包含任何私人源脚本。
@@ -81,3 +82,25 @@ JSON body、真实 JS 定时器注册/取消/触发、元信息、歌词、拒�
   `2afe76b4f8d1ab6453564dba85a6d6c1db206f9215b7935ebe35a6d2cdf2f46e`；
   完整交叉链接通过，不代表 Windows 实机执行、IPC、音频性能或发布许可。
 - 独立 lock SHA-256 `296e0945da2d4aa4ed42055cfbd4bd554251e5878f94cd727ec655ddebf7cd2b`。
+
+## 桌面端 utility API 兼容（#16）
+
+与 [LX 官方 API](https://lxmusic.toside.cn/desktop/custom-source#globalthislxutils) 和
+[上游桌面 preload 固定实现](https://github.com/lyswhut/lx-music-desktop/blob/84b463818107c13933505d937519f3554225f537/src/main/modules/userApi/renderer/preload.js)
+核对：字节/字符串、AES CBC/ECB PKCS#7、MD5 十六进制输出、随机 Buffer、
+RSA 128 字节左补零的公钥运算、zlib Promise 均对应真实 QuickJS 子进程。未复制上游代码。
+不支持未验证的 AES 模式、非 1024 位公钥或超限数据；未支持一般 Node crypto。
+单次输入/输出上限 512 KiB，子进程累计 8 MiB、最多 128 次，
+每次入口前后检查既有 500ms deadline；无 private key/decrypt 接口。
+拒绝无效及截断 zlib 流和超限解压，错误不输出脚本、数据、密钥或异常细节。
+tests/utils_smoke.py 使用独立 Node crypto/zlib 生成合成向量和临时公钥，
+对子进程真实 IPC 进行交叉验证；保留 tests/smoke.py 原 HTTP/Promise 回归。
+新增锁定依赖仅 SourceHost 独立锁，未更改 Meliora Cargo.lock；分发许可仍待完整审核。
+该工具补齐不改变生产入口的禁用状态，不代表真实第三方脚本已获授权或在线服务可用。
+
+2026-12-23 Debian 13 / Rust 1.100.1：实际 Linux QuickJS 子进程测试均通过：
+六种 AES 模式与 Node 对照、UTF-8/二进制 MD5、两种 PEM 公钥格式的 RSA 输出、
+随机字节、双向 zlib（Node/Python 对照）、错误、截断、超限与调用预算；原
+20 个源/质量组合回环 HTTP、取消、调度和资源边界回归通过。新增依赖许可表
+来自完整 locked Cargo metadata，未移除或更新旧锁内的版本。
+Windows GNU x64 SourceHost 完整链接 PE32+ AMD64，未执行 Windows，未测试 OS 沙箱。
