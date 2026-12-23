@@ -88,6 +88,16 @@ pub async fn resolve_fixture() -> Option<String> {
     Some(url.to_owned())
 }
 
+pub fn media_access(identity: &OnlineIdentity) -> Option<crate::media::http_source::MediaAccess> {
+    if *identity != fixture_identity() {
+        return None;
+    }
+    let config = CONFIG.get()?;
+    Some(crate::media::http_source::MediaAccess::Fixture {
+        origin: config.origin.clone(),
+    })
+}
+
 pub struct FixtureSource;
 #[async_trait::async_trait]
 impl OnlineSourceProvider for FixtureSource {

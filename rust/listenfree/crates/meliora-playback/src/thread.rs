@@ -617,13 +617,8 @@ impl PlaybackThread {
     /// （队列条目持久化的身份，或流注册表兜底）。在打开时就装到 source 上，
     /// 过期的签名 URL 于是在填充线程自愈，而不是拖到触发致命跳过。
     #[cfg(feature = "online_sources")]
-    fn build_current_refresh_hook(
-        &self,
-    ) -> Option<meliora_core::media::http_source::MediaUrlRefresh> {
+    fn build_current_refresh_hook(&self) -> Option<OnlineRefresh> {
         let path = self.queue.current_path()?;
-        if !meliora_core::media::is_http_path(&path) {
-            return None;
-        }
         let identity = self
             .queue
             .current_online_identity()
@@ -632,13 +627,14 @@ impl PlaybackThread {
             .queue
             .current_display()
             .unwrap_or((None, None, None, None));
-        Some(self.build_refresh_hook(identity, display))
+        Some(OnlineRefresh {
+            access: meliora_core::online_sources::media_access(&identity),
+            retry: self.build_refresh_hook(identity, display),
+        })
     }
 
     #[cfg(not(feature = "online_sources"))]
-    fn build_current_refresh_hook(
-        &self,
-    ) -> Option<meliora_core::media::http_source::MediaUrlRefresh> {
+    fn build_current_refresh_hook(&self) -> Option<OnlineRefresh> {
         None
     }
 
@@ -710,9 +706,6 @@ impl PlaybackThread {
     /// 在那里阻塞等待提供者刷新不会拖住播放循环。
     #[cfg(feature = "online_sources")]
     fn build_prepare_refresh(&self, next_path: &Path) -> Option<OnlineRefresh> {
-        if !meliora_core::media::is_http_path(next_path) {
-            return None;
-        }
         let identity = self.queue.peek_next_online_identity().or_else(|| {
             // 与切换重试同一兜底：歌单条目只持久化裸流 URL，而各提供者的流
             // 注册表记得这些 URL 背后的曲目。
@@ -723,6 +716,7 @@ impl PlaybackThread {
             .peek_next_display()
             .unwrap_or((None, None, None, None));
         Some(OnlineRefresh {
+            access: meliora_core::online_sources::media_access(&identity),
             retry: self.build_refresh_hook(identity, display),
         })
     }
