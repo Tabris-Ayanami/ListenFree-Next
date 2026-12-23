@@ -15,6 +15,10 @@ pub enum StartupLibraryView {
     Files,
 }
 
+fn default_language() -> String {
+    "zh-CN".to_owned()
+}
+
 fn default_grid_min_item_width() -> f32 {
     DEFAULT_GRID_MIN_ITEM_WIDTH
 }
@@ -28,7 +32,7 @@ fn default_queue_select_on_click() -> bool {
 }
 
 fn default_close_to_tray() -> bool {
-    true
+    false
 }
 
 pub fn clamp_grid_min_item_width(value: f32) -> f32 {
@@ -41,8 +45,10 @@ pub fn clamp_grid_min_item_width(value: f32) -> f32 {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct InterfaceSettings {
-    #[serde(default)]
+    #[serde(default = "default_language")]
     pub language: String,
+    #[serde(default)]
+    pub start_in_full_screen: bool,
     #[serde(default)]
     pub theme: Option<String>,
     #[serde(default)]
@@ -94,7 +100,8 @@ impl InterfaceSettings {
 impl Default for InterfaceSettings {
     fn default() -> Self {
         Self {
-            language: String::new(),
+            language: default_language(),
+            start_in_full_screen: false,
             theme: None,
             full_width_library: false,
             two_column_library: false,
@@ -107,8 +114,22 @@ impl Default for InterfaceSettings {
             queue_select_on_click: true,
             desktop_lyrics: false,
             desktop_lyrics_pos: None,
-            close_to_tray: true,
+            close_to_tray: default_close_to_tray(),
             start_minimized: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod original_defaults {
+    use super::*;
+    #[test]
+    fn original_close_action_and_language_are_consistent() {
+        let missing: InterfaceSettings = serde_json::from_str("{}").unwrap();
+        let cold = InterfaceSettings::default();
+        assert_eq!(missing.close_to_tray, cold.close_to_tray);
+        assert!(!cold.close_to_tray);
+        assert_eq!(missing.language, cold.language);
+        assert_eq!(cold.language, "zh-CN");
     }
 }

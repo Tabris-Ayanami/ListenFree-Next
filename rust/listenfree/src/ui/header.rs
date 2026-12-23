@@ -10,10 +10,10 @@ use super::{
         sidebar::{
             collapse_sidebar_label, expand_sidebar_label,
             listenfree_navigation::{
-                HEADER_PADDING_X, HEADER_RIGHT_GAP, SIDEBAR_CONTENT_MARGIN,
-                SIDEBAR_ICON_LEFT, SIDEBAR_LABEL_RIGHT, SIDEBAR_BRAND_ICON_SIZE, SIDEBAR_BRAND_LABEL_GAP,
-                TOOLBAR_CONTROL_HEIGHT, TOOLBAR_HEIGHT, compute_header_search_metrics,
-                compute_sidebar_visuals,
+                HEADER_PADDING_X, HEADER_RIGHT_GAP, SIDEBAR_BRAND_ICON_SIZE,
+                SIDEBAR_BRAND_LABEL_GAP, SIDEBAR_CONTENT_MARGIN, SIDEBAR_ICON_LEFT,
+                SIDEBAR_LABEL_RIGHT, TOOLBAR_CONTROL_HEIGHT, TOOLBAR_HEIGHT,
+                compute_header_search_metrics, compute_sidebar_visuals,
             },
         },
     },
@@ -21,7 +21,7 @@ use super::{
     theme::{LIGHT_THEME_ID, Theme},
 };
 #[cfg(not(target_os = "macos"))]
-use crate::ui::components::icons::{CROSS, MAXIMIZE, MINIMIZE, MINUS, LISTENFREE_SIDEBAR};
+use crate::ui::components::icons::{CROSS, LISTENFREE_SIDEBAR, MAXIMIZE, MINIMIZE, MINUS};
 use crate::ui::design::{ICON_MD, ICON_SM};
 use crate::ui::{
     components::input::TextInput,
@@ -329,7 +329,8 @@ impl Render for Header {
         let _render = crate::tally_render(crate::RenderedView::Header);
         let theme = cx.global::<Theme>().clone();
         let decorations = window.window_decorations();
-        let is_light = self.settings.read(cx).interface.theme.as_deref() == Some(LIGHT_THEME_ID);
+        let bg = theme.background_primary;
+        let is_light = 0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue >= 0.5;
         let collapsed = *cx.global::<Models>().sidebar_collapsed.read(cx);
         let sidebar_width = *cx.global::<Models>().animated_sidebar_width.read(cx);
         let viewport_width = f32::from(window.viewport_size().width);
@@ -363,11 +364,8 @@ impl Render for Header {
             )
             .on_click(move |_, _, cx| {
                 settings.update(cx, |s, cx| {
-                    s.interface.theme = if s.interface.theme.as_deref() == Some(LIGHT_THEME_ID) {
-                        None
-                    } else {
-                        Some(LIGHT_THEME_ID.to_string())
-                    };
+                    s.interface.theme =
+                        Some(if is_light { "dark" } else { LIGHT_THEME_ID }.to_string());
                     save_settings(cx, s);
                     cx.notify();
                 });
@@ -444,7 +442,10 @@ impl Render for Header {
                                 this.w(px(42.0)).justify_center()
                             })
                             .when(!visuals.show_collapsed_pill, |this| {
-                                this.w_full().pl(px(SIDEBAR_ICON_LEFT)).pr(px(SIDEBAR_LABEL_RIGHT)).gap(px(SIDEBAR_BRAND_LABEL_GAP))
+                                this.w_full()
+                                    .pl(px(SIDEBAR_ICON_LEFT))
+                                    .pr(px(SIDEBAR_LABEL_RIGHT))
+                                    .gap(px(SIDEBAR_BRAND_LABEL_GAP))
                             })
                             .hover(|el| el.bg(theme.nav_button_hover))
                             .active(|el| el.bg(theme.nav_button_active))

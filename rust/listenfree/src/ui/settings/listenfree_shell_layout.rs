@@ -133,7 +133,7 @@ pub(crate) enum SettingsCategory {
     Kugou,
 }
 
-const ALL_CATEGORIES_WITH_KUGOU: &[SettingsCategory] = &[
+const ORIGINAL_CATEGORIES: &[SettingsCategory] = &[
     SettingsCategory::General,
     SettingsCategory::Library,
     SettingsCategory::Playback,
@@ -145,34 +145,11 @@ const ALL_CATEGORIES_WITH_KUGOU: &[SettingsCategory] = &[
     SettingsCategory::Backup,
     SettingsCategory::Other,
     SettingsCategory::About,
-    SettingsCategory::Equalizer,
-    SettingsCategory::Stats,
-    SettingsCategory::Kugou,
-];
-
-const ALL_CATEGORIES_WITHOUT_KUGOU: &[SettingsCategory] = &[
-    SettingsCategory::General,
-    SettingsCategory::Library,
-    SettingsCategory::Playback,
-    SettingsCategory::Appearance,
-    SettingsCategory::Downloads,
-    SettingsCategory::Sources,
-    SettingsCategory::Accounts,
-    SettingsCategory::Shortcuts,
-    SettingsCategory::Backup,
-    SettingsCategory::Other,
-    SettingsCategory::About,
-    SettingsCategory::Equalizer,
-    SettingsCategory::Stats,
 ];
 
 impl SettingsCategory {
-    pub(crate) fn visible_categories(include_kugou: bool) -> &'static [Self] {
-        if include_kugou {
-            ALL_CATEGORIES_WITH_KUGOU
-        } else {
-            ALL_CATEGORIES_WITHOUT_KUGOU
-        }
+    pub(crate) fn visible_categories(_include_kugou: bool) -> &'static [Self] {
+        ORIGINAL_CATEGORIES
     }
 
     /// True for the 11 original `SettingsPage.qml` categories (`0..=10`).
@@ -510,17 +487,14 @@ pub(crate) fn matching_categories(
 ) -> Vec<SettingsCategory> {
     let lower_filter = filter_text.trim().to_lowercase();
     let words: Vec<&str> = lower_filter.split_whitespace().collect();
-    if words.is_empty() {
-        return entries.iter().map(|entry| entry.category).collect();
+    let mut result = Vec::new();
+    for entry in entries {
+        let haystack = entry.searchable_text.to_lowercase();
+        if words.iter().all(|word| haystack.contains(word)) && !result.contains(&entry.category) {
+            result.push(entry.category);
+        }
     }
-    entries
-        .iter()
-        .filter(|entry| {
-            let haystack = entry.searchable_text.to_lowercase();
-            words.iter().all(|word| haystack.contains(word))
-        })
-        .map(|entry| entry.category)
-        .collect()
+    result
 }
 
 /// Mirrors `SettingsPage.qml:32-36` (`selectMatchingCategory`).
@@ -871,13 +845,9 @@ mod tests {
                 SettingsCategory::About,
             ]
         );
-        assert_eq!(
-            &cats[11..],
-            &[SettingsCategory::Equalizer, SettingsCategory::Stats]
-        );
+        assert_eq!(cats.len(), 11);
         let with_kugou = SettingsCategory::visible_categories(true);
-        assert_eq!(with_kugou.len(), 14);
-        assert_eq!(with_kugou[13], SettingsCategory::Kugou);
+        assert_eq!(with_kugou, cats);
 
         let mut ids = std::collections::HashSet::new();
         for cat in with_kugou {
@@ -898,7 +868,7 @@ mod tests {
             assert_eq!(min_layout.body.content_rect.width, 397.0);
             assert_eq!(min_layout.body.body_width, 339.0);
             assert!(min_layout.sidebar.needs_scroll);
-            assert!(min_layout.sidebar.extra_divider_rect.is_some());
+            assert!(min_layout.sidebar.extra_divider_rect.is_none());
 
             // 900×600 (default window size): verify exact body deduction (w - 58).
             let default_layout = compute_shell_layout(900.0, 600.0, true, matching, false);
@@ -1001,8 +971,8 @@ mod tests {
             0.0
         );
         // Bottom-most item (KuGou) is hidden at scroll 0 -> scroll down precisely to reveal bottom.
-        let kugou_rect = sidebar.slot(SettingsCategory::Kugou).unwrap().rect;
-        let reveal_kugou = sidebar.scroll_to_reveal(SettingsCategory::Kugou, 0.0);
+        let kugou_rect = sidebar.slot(SettingsCategory::About).unwrap().rect;
+        let reveal_kugou = sidebar.scroll_to_reveal(SettingsCategory::About, 0.0);
         assert!(reveal_kugou > 0.0);
         assert!(reveal_kugou <= kugou_rect.y);
         assert!((reveal_kugou + 363.0 - kugou_rect.bottom()).abs() < 0.01);
@@ -1020,11 +990,11 @@ mod tests {
         let entries = sample_entries(true);
 
         // Empty / whitespace filter keeps every category.
-        assert_eq!(matching_categories("   ", &entries).len(), 14);
+        assert_eq!(matching_categories("   ", &entries).len(), 11);
 
         // Multi-token case-insensitive AND match.
         let eq_matches = matching_categories("eq 频段", &entries);
-        assert_eq!(eq_matches, vec![SettingsCategory::Equalizer]);
+        assert!(eq_matches.is_empty());
 
         let source_matches = matching_categories("sha-256 洛雪", &entries);
         assert_eq!(source_matches, vec![SettingsCategory::Sources]);

@@ -68,57 +68,55 @@ pub(super) fn category_description(category: SettingsCategory) -> SharedString {
     match category {
         SettingsCategory::General => tr!(
             "LF_SETTINGS_DESC_GENERAL",
-            "Language, startup view, and UI motion."
+            "Language, font, startup, animations and frame rate."
         )
         .into(),
         SettingsCategory::Library => tr!(
             "LF_SETTINGS_DESC_LIBRARY",
-            "Manage local music folders, library scanning, and playlists."
+            "Manage music folders, the library index and duplicates."
         )
         .into(),
         SettingsCategory::Playback => tr!(
             "LF_SETTINGS_DESC_PLAYBACK",
-            "Configure queue behavior, audio output, and track transitions."
+            "Configure queue restoration, audio output and track playback."
         )
         .into(),
         SettingsCategory::Appearance => tr!(
             "LF_SETTINGS_DESC_APPEARANCE",
-            "Adjust theme, library layout, grid sizing, and scrollbars."
+            "Adjust motion, Now Playing and lyrics."
         )
         .into(),
         SettingsCategory::Downloads => tr!(
             "LF_SETTINGS_DESC_DOWNLOADS",
-            "Manage downloads, concurrency, and lyric files."
+            "Manage downloaded files, concurrency and lyrics."
         )
         .into(),
-        SettingsCategory::Sources => tr!(
-            "LF_SETTINGS_DESC_SOURCES",
-            "Import and review local LX source scripts."
-        )
-        .into(),
+        SettingsCategory::Sources => {
+            tr!("LF_SETTINGS_DESC_SOURCES", "Import LX Music sources").into()
+        }
         SettingsCategory::Accounts => tr!(
             "LF_SETTINGS_DESC_ACCOUNTS",
-            "Manage NetEase Cloud Music and Bilibili account sign-in."
+            "Manage Cookie login for NetEase Cloud Music and Bilibili."
         )
         .into(),
         SettingsCategory::Shortcuts => tr!(
             "LF_SETTINGS_DESC_SHORTCUTS",
-            "Manage in-app and global keyboard shortcuts."
+            "Manage application and global shortcuts."
         )
         .into(),
         SettingsCategory::Backup => tr!(
             "LF_SETTINGS_DESC_BACKUP",
-            "Export, import, or reset public settings."
+            "Export, import or reset public preferences."
         )
         .into(),
         SettingsCategory::Other => tr!(
             "LF_SETTINGS_DESC_OTHER",
-            "Manage window tray behavior, list state, and command palette."
+            "Manage window behavior, lists, caches and data cleanup."
         )
         .into(),
         SettingsCategory::About => tr!(
             "LF_SETTINGS_DESC_ABOUT",
-            "View version, diagnostics, logs, and open-source licenses."
+            "View version information, diagnostics and licenses."
         )
         .into(),
         SettingsCategory::Equalizer => tr!(
@@ -140,31 +138,38 @@ pub(super) fn category_description(category: SettingsCategory) -> SharedString {
 }
 
 /// Builds searchable entries for `filter_text` linkage (reserved for #36).
-pub(super) fn category_search_entries(include_kugou: bool) -> Vec<CategorySearchEntry> {
-    SettingsCategory::visible_categories(include_kugou)
+pub(super) fn category_search_entries(_include_kugou: bool) -> Vec<CategorySearchEntry> {
+    use super::original_rows::GROUPS;
+    // Same-row AND rule: QML matches each row's category, group, title,
+    // detail, actions and option labels together, not unrelated row text.
+    GROUPS
         .iter()
-        .map(|&category| {
-            let label = category_label(category);
-            let desc = category_description(category);
-            let extra = match category {
-                SettingsCategory::General => "general basic language startup motion",
-                SettingsCategory::Library => "library folder scan rescan playlist shuffle",
-                SettingsCategory::Playback => "playback queue repeat replaygain idle audio",
-                SettingsCategory::Appearance => {
-                    "appearance theme full width two column grid scrollbar"
-                }
-                SettingsCategory::Downloads => "download offline lyrics concurrency",
-                SettingsCategory::Sources => "source lx script sha256 origin",
-                SettingsCategory::Accounts => "account login cookie netease bilibili",
-                SettingsCategory::Shortcuts => "shortcut hotkey keybind global",
-                SettingsCategory::Backup => "backup restore export import reset",
-                SettingsCategory::Other => "other tray minimize scroll position command palette",
-                SettingsCategory::About => "about help version license log diagnostics update",
-                SettingsCategory::Equalizer => "equalizer eq spectrum band audio effect",
-                SettingsCategory::Stats => "stats listening history heatmap ranking",
-                SettingsCategory::Kugou => "kugou online account qr",
-            };
-            CategorySearchEntry::new(category, format!("{label} {desc} {extra}"))
+        .flat_map(|group| {
+            group
+                .rows
+                .iter()
+                .filter(|row| row.conditional.is_empty())
+                .map(move |row| {
+                    let mut text = format!(
+                        "{} {} {} {} {} {} {} {} {}",
+                        category_label(group.category),
+                        group.title.0,
+                        group.title.1,
+                        row.title.0,
+                        row.title.1,
+                        row.detail.0,
+                        row.detail.1,
+                        row.initial.0,
+                        row.initial.1
+                    );
+                    for option in row.options {
+                        text.push(' ');
+                        text.push_str(option.label.0);
+                        text.push(' ');
+                        text.push_str(option.label.1);
+                    }
+                    CategorySearchEntry::new(group.category, text)
+                })
         })
         .collect()
 }

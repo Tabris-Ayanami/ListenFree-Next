@@ -473,7 +473,8 @@ fn build_main_window(
         })
         .detach();
 
-        cx.observe_window_appearance(window, |_, _, cx| {
+        cx.observe_window_appearance(window, |_, window, cx| {
+            crate::ui::theme::sync_system_theme(cx, window.appearance());
             cx.refresh_windows();
         })
         .detach();
@@ -828,14 +829,27 @@ pub fn run() -> anyhow::Result<()> {
             if *current == rendered_settings {
                 return;
             }
+            if current.interface.language != rendered_settings.interface.language {
+                I18N_MANAGER.write_recovered().locale =
+                    Locale::new_from_locale_identifier(if current.interface.language.is_empty() {
+                        "zh-CN".to_string()
+                    } else {
+                        current.interface.language.clone()
+                    });
+                // cntp_i18n caches default-locale lookups by call site, not locale.
+                I18N_MANAGER.clear_cache();
+            }
             rendered_settings = current.clone();
             cx.refresh_windows();
         })
         .detach();
 
-        if !language.is_empty() {
-            I18N_MANAGER.write_recovered().locale = Locale::new_from_locale_identifier(language);
-        }
+        I18N_MANAGER.write_recovered().locale =
+            Locale::new_from_locale_identifier(if language.is_empty() {
+                "zh-CN".to_string()
+            } else {
+                language
+            });
 
         let (scan_interface, scan_events) = start_scanner(pool.clone(), scanning_settings);
         let initial_health = cx.global::<Models>().settings_health.read(cx).clone();
@@ -904,8 +918,11 @@ pub fn run() -> anyhow::Result<()> {
         // 被动重启（硬阀门/更新重启的 MELIORA_RESTART_HANDOFF 交接）且会话
         // 保存时正在播放：恢复分支续播而不是暂停——阀门强杀不该顺带把歌停了。
         // 主动退出再打开维持暂停不变。须在 playback_session 被 move 前读出。
-        let resume_playback =
-            std::env::var_os(crate::RESTART_HANDOFF_ENV).is_some() && playback_session.playing;
+        let resume_playback = if std::env::var_os(crate::RESTART_HANDOFF_ENV).is_some() {
+            playback_session.playing
+        } else {
+            playback_settings.auto_play_on_launch
+        };
 
         let mut playback_interface: PlaybackInterface = PlaybackThread::start(
             queue.clone(),
@@ -1024,6 +1041,19 @@ pub fn run() -> anyhow::Result<()> {
 
         startup_step!("pre-window wiring done");
         let main_window = ensure_main_window(cx, toast_layer_entity).unwrap();
+        if cx
+            .global::<SettingsGlobal>()
+            .model
+            .read(cx)
+            .interface
+            .start_in_full_screen
+        {
+            let _ = main_window.update(cx, |_, window, _| {
+                if !window.is_fullscreen() {
+                    window.toggle_fullscreen();
+                }
+            });
+        }
         startup_step!("main window created");
 
         // 可用性快照的启动首跑放在这里，而不是 models 构建时：首帧正是在
