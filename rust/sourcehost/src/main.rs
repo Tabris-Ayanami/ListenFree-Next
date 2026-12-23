@@ -9,6 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod utils;
+
 const MAX_FRAME: usize = 2 * 1024 * 1024;
 const MAX_SCRIPT: usize = 1024 * 1024;
 const MAX_OUTPUT: usize = 1024 * 1024;
@@ -74,6 +76,27 @@ impl Host {
                 .with(|ctx| {
                     ctx.eval::<(), _>(BROWSER)?;
                     let factory: Function = ctx.eval(BOOTSTRAP)?;
+                    let util_budget = RefCell::new(utils::UtilsBudget::default());
+                    let util_deadline = deadline.clone();
+                    let util = Func::from(
+                        move |op: String,
+                              input: String,
+                              a: String,
+                              b: String,
+                              c: String|
+                              -> rquickjs::Result<String> {
+                            util_budget
+                                .borrow_mut()
+                                .dispatch(util_deadline.get(), &op, &input, &a, &b, &c)
+                                .map_err(|_| {
+                                    Error::new_from_js_message(
+                                        "utility",
+                                        "LX",
+                                        "invalid utility input or limit",
+                                    )
+                                })
+                        },
+                    );
                     let emit = Func::from(move |packet: String| -> rquickjs::Result<()> {
                         let mut out = output.borrow_mut();
                         if Instant::now() >= deadline.get()
@@ -94,7 +117,7 @@ impl Host {
                         out.0.push(value);
                         Ok(())
                     });
-                    let api: Object = factory.call((emit, info.to_string()))?;
+                    let api: Object = factory.call((emit, info.to_string(), util))?;
                     // Save privately before executing the guest; no global native emitter.
                     let persistent = Persistent::save(&ctx, api);
                     ctx.eval::<(), _>(script)?;
@@ -299,7 +322,7 @@ fn run(input: &mut impl BufRead, out: &mut impl Write) -> io::Result<()> {
     let mut host = Host::new().map_err(io::Error::other)?;
     write_packet(
         out,
-        &json!({"type":"hello","protocol":1,"engine":"rquickjs-0.15.0","network":"parent_broker","capabilities":["events","promises","http_callback","timer_callback","buffer"]}),
+        &json!({"type":"hello","protocol":1,"engine":"rquickjs-0.15.0","network":"parent_broker","capabilities":["events","promises","http_callback","timer_callback","buffer","crypto","zlib"]}),
     )?;
     loop {
         let mut frame = Vec::new();

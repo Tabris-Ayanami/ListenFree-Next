@@ -162,6 +162,8 @@ pub struct ArtistDetailView {
     /// `canvas` 探针测得的实际可视内容宽高（已扣侧栏与可选队列面板）。
     measured_size: Option<(f32, f32)>,
     pending_measured_size: Rc<std::cell::Cell<Option<(f32, f32)>>>,
+    // Async library loading can clamp a restored offset before real rows exist.
+    pending_scroll_restore: Option<f32>,
 }
 
 impl ArtistDetailView {
@@ -190,6 +192,8 @@ impl ArtistDetailView {
             if cx.has_global::<PlaybackInfo>() {
                 let current_track = cx.global::<PlaybackInfo>().current_track.clone();
                 cx.observe(&current_track, |_, _, cx| cx.notify()).detach();
+                let playback_state = cx.global::<PlaybackInfo>().playback_state.clone();
+                cx.observe(&playback_state, |_, _, cx| cx.notify()).detach();
             }
 
             let grid_views = cx.new(|_| FxHashMap::default());
@@ -228,15 +232,11 @@ impl ArtistDetailView {
                 loaded: false,
                 measured_size: None,
                 pending_measured_size: Rc::new(std::cell::Cell::new(None)),
+                pending_scroll_restore: initial_scroll_offset.filter(|y| y.is_finite() && *y < 0.0),
             };
             // 打开视图时在运行时上加载艺术家头部、专辑网格与三个曲目列表（见 reload）；
             // 落地前视图显示空页。
-            // 恢复导航历史记忆的滚动位置（上游 e15e8ba），原始 offset 原样往返
-            if let Some(y) = initial_scroll_offset {
-                this.scroll_handle
-                    .set_offset(gpui::point(gpui::px(0.), gpui::px(y)));
-            }
-
+            // 导航滚动恢复在真实异步数据和视口测量完成后执行。
             this.reload(cx);
 
             // 重扫完成即刷新打开中的详情（上游 bcea976），语义同 ReleaseView
@@ -260,7 +260,8 @@ impl ArtistDetailView {
     /// 的点赞/取消赞或排序重载，绝不会是这个更慢的整视图加载覆盖掉的。
     /// 导航历史用的滚动记忆：主内容 handle 的纵向原始偏移。
     pub(super) fn get_scroll_offset(&self) -> f32 {
-        self.scroll_handle.offset().y.into()
+        self.pending_scroll_restore
+            .unwrap_or_else(|| self.scroll_handle.offset().y.into())
     }
 
     /// 滚动历史的键（同 ReleaseView，见 library::scroll_storage_key）。
@@ -866,7 +867,7 @@ impl Render for ArtistDetailView {
                 hero_layout::resolve_artist_display_name(true, raw_artist_name).to_owned(),
             )
         } else {
-            tr!("ARTIST_GRID_UNKNOWN", "Unknown Artist").into()
+            tr!("ARTIST_GRID_UNKNOWN").into()
         };
 
         let cover_source = self.all_tracks.first().and_then(|track| {
@@ -916,6 +917,33 @@ impl Render for ArtistDetailView {
             )
             .size_full(),
         );
+
+        let restore_scroll_probe = (self.loaded
+            && self.measured_size.is_some()
+            && self.pending_scroll_restore.is_some())
+        .then(|| {
+            let weak = cx.entity().downgrade();
+            div().absolute().inset_0().child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, (), _, cx| {
+                        let weak = weak.clone();
+                        cx.defer(move |cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                if let Some(y) = this.pending_scroll_restore.take() {
+                                    let max: f32 =
+                                        this.scroll_handle.max_offset().y.max(px(0.)).into();
+                                    this.scroll_handle
+                                        .set_offset(point(px(0.), px(y.clamp(-max, 0.))));
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    },
+                )
+                .size_full(),
+            )
+        });
 
         let sticky_hero = listenfree_hero::render_artist_sticky_hero(
             listenfree_hero::ArtistHeroProps {
@@ -1235,6 +1263,7 @@ impl Render for ArtistDetailView {
                                 )
                             }),
                     )
+                    .when_some(restore_scroll_probe, |this, probe| this.child(probe))
                     .child(sticky_hero)
                     .child(
                         floating_scrollbar("artist_detail_scrollbar", scroll_handle).right(px(4.0)),

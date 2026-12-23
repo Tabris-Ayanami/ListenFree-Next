@@ -243,11 +243,11 @@ fn render_play_button(
         LISTENFREE_PLAY
     };
     let tooltip_text: SharedString = if !enabled {
-        tr!("LIKE_UNAVAILABLE", "No library track").into()
+        tr!("LIKE_UNAVAILABLE").into()
     } else if show_pause {
-        tr!("PAUSE", "Pause").into()
+        tr!("PAUSE").into()
     } else {
-        tr!("PLAY", "Play").into()
+        tr!("PLAY").into()
     };
 
     let motion =
@@ -401,7 +401,7 @@ fn render_two_column_close_button(theme: &Theme) -> AnyElement {
         .cursor_pointer()
         .hover(|style| style.bg(rgba(0xFF_FF_FF_24)))
         .active(|style| style.bg(rgba(0xFF_FF_FF_38)))
-        .tooltip(build_tooltip(tr!("CLOSE_RELEASE_DETAIL", "Close")))
+        .tooltip(build_tooltip(tr!("CLOSE_RELEASE_DETAIL")))
         .on_click(|_, window, cx| {
             window.dispatch_action(Box::new(EscapeBack), cx);
         })
@@ -441,7 +441,7 @@ pub(crate) fn render_all_tracks_utility_buttons(
                         cx.global::<PlaybackInterface>().queue_list(queue_items);
                     })
                 })
-                .tooltip(build_tooltip(tr!("ADD_TO_QUEUE", "Add to queue")))
+                .tooltip(build_tooltip(tr!("ADD_TO_QUEUE")))
                 .child(icon(CIRCLE_PLUS).size(ICON_MD).my_auto()),
         )
         .child(
@@ -462,7 +462,7 @@ pub(crate) fn render_all_tracks_utility_buttons(
                         replace_queue(shuffle_provider(cx), cx);
                     })
                 })
-                .tooltip(build_tooltip(tr!("SHUFFLE", "Shuffle")))
+                .tooltip(build_tooltip(tr!("SHUFFLE")))
                 .child(icon(SHUFFLE).size(ICON_MD).my_auto()),
         )
         .into_any_element()

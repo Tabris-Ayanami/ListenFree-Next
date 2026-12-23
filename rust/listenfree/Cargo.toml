@@ -14,7 +14,7 @@ members = ["crates/meliora-core", "crates/meliora-library", "crates/meliora-play
 
 [features]
 console = ["dep:console-subscriber", "tokio/tracing"]
-online = ["dep:zed-reqwest", "dep:sha2", "meliora-core/online"]
+online = ["dep:zed-reqwest", "meliora-core/online"]
 # Exposes the [mem] probe's `atlas=` field (main.rs atlas_probe_snapshot).
 # Requires the MELIORA PERMANENT OBSERVABILITY PATCH in the local gpui-ce
 # checkout (directx_atlas.rs, see AGENTS.md); upstream gpui-ce has no
@@ -85,9 +85,9 @@ rustc-hash = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Update artifact integrity (updater.rs)：对下载的裸二进制计算 sha256，与 release 的
-# checksums.txt 比对。本 optional 声明仅由 `online` feature 开启（updater.rs 直接引用）；
-# sha2 v0.11 本身另经 rust-embed-utils 在 default 面无条件入图（图中另有 sha2 0.10.9 代）。
-sha2 = { version = "0.11", optional = true }
+# checksums.txt 比对，同时用于本地音源导入时的内容摘要。
+# sha2 v0.11 原本已在 default 依赖图；不引入新版本。
+sha2 = "0.11"
 smallvec = "1"
 sqlx = { version = "0.9", default-features = false, features = [
     "chrono",

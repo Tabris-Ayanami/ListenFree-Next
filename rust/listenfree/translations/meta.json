@@ -61,7 +61,7 @@
   },
   "ABOUT_SECTION": {
     "context": "settings.rs",
-    "definedIn": "src/ui/settings.rs:186",
+    "definedIn": "src/ui/settings.rs:193",
     "plural": false,
     "description": null
   },
@@ -289,7 +289,13 @@
   },
   "ARTIST_ALBUMS": {
     "context": "artist_detail_view.rs",
-    "definedIn": "src/ui/library/artist_detail_view.rs:910",
+    "definedIn": "src/ui/library/artist_detail_view.rs:1043",
+    "plural": false,
+    "description": null
+  },
+  "ARTIST_FAVORITE_UNAVAILABLE": {
+    "context": "listenfree_hero.rs",
+    "definedIn": "src/ui/library/artist_detail_view/listenfree_hero.rs:376",
     "plural": false,
     "description": null
   },
@@ -325,7 +331,7 @@
   },
   "ARTIST_LIKED_TRACKS": {
     "context": "artist_detail_view.rs",
-    "definedIn": "src/ui/library/artist_detail_view.rs:626",
+    "definedIn": "src/ui/library/artist_detail_view.rs:653",
     "plural": false,
     "description": null
   },
@@ -529,7 +535,7 @@
   },
   "EQUALIZER": {
     "context": "settings.rs",
-    "definedIn": "src/ui/settings.rs:182",
+    "definedIn": "src/ui/settings.rs:188",
     "plural": false,
     "description": null
   },
@@ -763,7 +769,7 @@
   },
   "INTERFACE": {
     "context": "settings.rs",
-    "definedIn": "src/ui/settings.rs:179",
+    "definedIn": "src/ui/settings.rs:185",
     "plural": false,
     "description": null
   },
@@ -1243,7 +1249,7 @@
   },
   "KUGOU_SECTION": {
     "context": "settings.rs",
-    "definedIn": "src/ui/settings.rs:185",
+    "definedIn": "src/ui/settings.rs:192",
     "plural": false,
     "description": null
   },
@@ -1307,9 +1313,117 @@
     "plural": false,
     "description": null
   },
+  "LF_SOURCE_ACTIVE": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:226",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_BROWSE": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:232",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_CHOOSE": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:81",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_EMPTY": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:256",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_IMPORT": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:228",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_IMPORTED": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:254",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_IMPORT_FAILED": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:242",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_IMPORT_HELP": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:229",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_INSPECT": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:239",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_MANAGER": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:225",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_MANUAL": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:235",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_MANUAL_HELP": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:236",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_NO_ACTIVE": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:227",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_REMOVE": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:264",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_REMOVE_CONFIRM": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:264",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_SAVE_PENDING": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:247",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_SECTION": {
+    "context": "settings.rs",
+    "definedIn": "src/ui/settings.rs:190",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_UNNAMED": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:219",
+    "plural": false,
+    "description": null
+  },
   "LIBRARY": {
     "context": "settings.rs",
-    "definedIn": "src/ui/settings.rs:180",
+    "definedIn": "src/ui/settings.rs:186",
     "plural": false,
     "description": null
   },
@@ -1621,7 +1735,7 @@
   },
   "PLAYBACK": {
     "context": "settings.rs",
-    "definedIn": "src/ui/settings.rs:181",
+    "definedIn": "src/ui/settings.rs:187",
     "plural": false,
     "description": null
   },
@@ -2203,7 +2317,7 @@
   },
   "SETTINGS": {
     "context": "settings.rs",
-    "definedIn": "src/ui/settings.rs:91",
+    "definedIn": "src/ui/settings.rs:94",
     "plural": false,
     "description": null
   },
@@ -2311,7 +2425,7 @@
   },
   "SORT_ASCENDING": {
     "context": "artist_detail_view.rs",
-    "definedIn": "src/ui/library/artist_detail_view.rs:669",
+    "definedIn": "src/ui/library/artist_detail_view.rs:696",
     "plural": false,
     "description": null
   },
@@ -2323,7 +2437,7 @@
   },
   "SORT_DESCENDING": {
     "context": "artist_detail_view.rs",
-    "definedIn": "src/ui/library/artist_detail_view.rs:674",
+    "definedIn": "src/ui/library/artist_detail_view.rs:701",
     "plural": false,
     "description": null
   },
@@ -2335,19 +2449,19 @@
   },
   "SORT_RECENTLY_ADDED": {
     "context": "artist_detail_view.rs",
-    "definedIn": "src/ui/library/artist_detail_view.rs:685",
+    "definedIn": "src/ui/library/artist_detail_view.rs:712",
     "plural": false,
     "description": null
   },
   "SORT_RELEASE_ORDER": {
     "context": "artist_detail_view.rs",
-    "definedIn": "src/ui/library/artist_detail_view.rs:693",
+    "definedIn": "src/ui/library/artist_detail_view.rs:720",
     "plural": false,
     "description": null
   },
   "SORT_TITLE": {
     "context": "artist_detail_view.rs",
-    "definedIn": "src/ui/library/artist_detail_view.rs:689",
+    "definedIn": "src/ui/library/artist_detail_view.rs:716",
     "plural": false,
     "description": null
   },
@@ -2425,7 +2539,7 @@
   },
   "STATS_SECTION": {
     "context": "settings.rs",
-    "definedIn": "src/ui/settings.rs:183",
+    "definedIn": "src/ui/settings.rs:189",
     "plural": false,
     "description": null
   },

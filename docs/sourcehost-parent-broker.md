@@ -45,3 +45,7 @@ cargo test --locked --offline -p meliora-core --features online_sources --target
 此阶段只建立实际音频流安全入口和可测试的固定 fixture，不等于第三方音源可启用。正式源配置必须绑定脚本摘要、用户明确 origin 授权及撤销机制；Windows 受限进程隔离、独立图片/歌词/下载安全入口、真实在线搜索和平台协议仍待完成。未完成前不向这些无授权路径传入第三方源数据，也不降级至全局 HTTP client。既有明确 legacy provider（以及先前的 provider-free 合成测试）路径行为保留。
 
 2026-12-23 验证：Debian 13 x64、Rust 1.100.1，正式 Linux 应用启用开发 fixture 的完整链接与正常无 feature 的本地程序链接均通过。实际合成源的过期 URL 403 → SourceHost 刷新 → Range FLAC 解码 → 下一首本地 FLAC 预打开并挂载；全局缓存开关为 true，受限源没有生成共享音频缓存文件；虚拟 ALSA 端点采集 5,312,512 字节、1,251,518 个有限非零 48 kHz 双声道 float32 样本。这是功能证据，不是性能基准或物理声卡测量。Core 160 passed / 1 ignored，Playback 157 passed / 2 ignored，另明确执行真实子进程/Range seek/PCM 对比用例通过；包含混合 DNS 答案拒绝、实际 HTTP 302 禁止跟随、刷新越界地址禁止连接、未授权身份禁止本地回退及预打开报告禁止跨授权覆写。正常 Linux 便携首启 0 曲，导入 3 首，普通配置/日志 sentinel 不变，无效便携标记拒绝启动。最终与 #44 原版 Classic UI 修订联合的 Windows GNU x64 dev 完整交叉链接成功，PE32+ AMD64 SHA-256 `7b05a99e9fcd39456cff49ab17770fcadb3b8b0ba28a8e7bd60c6ff922815a22`；FDK AAC 临时兼容头恢复原 SHA，未移除解码功能。没有 Windows 实机、WASAPI、真实服务测试，也未公开任何版本。
+
+## 本地音源导入管理（#16，待启用）
+
+设置中的独立「音源」入口对用户明确选择的 UTF-8 JS 文件做有界读取（1 MiB），只读取首个元数据注释、计算 SHA-256，显示名称/版本/字节数/摘要；确认导入后把刚刚审核的精确字节保存到当前 ListenFree 独立本地数据目录的 `pending-lx-sources/<sha256>.js`。不重新读取选中的源文件、不覆盖已有内容、相同摘要去重。列表只显示仍与内容摘要一致的普通文件，移除需要再次确认，仅移除应用副本。UI 将所有已导入项明确标记为 inactive，当前音源为空。无脚本 eval、无 HTTP、无自动更新或上传，元数据不是授权。下一阶段由受限 Windows 子进程、用户按摘要及明确 HTTPS origin 授权并实现撤销之后，才允许把真实脚本交给 SourceHost；现有仅受信合成开发测试的 runtime 边界保持不变。
