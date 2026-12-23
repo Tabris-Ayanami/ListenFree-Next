@@ -87,6 +87,9 @@ pub struct PlaybackSettings {
     pub prevent_idle: bool,
     #[serde(default)]
     pub auto_play_on_launch: bool,
+    /// Original playback.restorePosition, independent from autoplay.
+    #[serde(default = "default_restore_position")]
+    pub restore_position: bool,
 
     /// 启用后，当前曲目播放完毕即从队列移除。
     ///
@@ -129,6 +132,8 @@ pub fn default_download_dir() -> PathBuf {
     PathBuf::from(home).join("Downloads")
 }
 
+fn default_restore_position() -> bool { true }
+
 impl Default for PlaybackSettings {
     fn default() -> Self {
         Self {
@@ -139,6 +144,7 @@ impl Default for PlaybackSettings {
             equalizer: EqualizerSettings::default(),
             prevent_idle: default_prevent_idle(),
             auto_play_on_launch: false,
+            restore_position: default_restore_position(),
             consume: false,
             audio_cache_enabled: true,
             online_quality: OnlineQuality::default(),
@@ -150,6 +156,16 @@ impl Default for PlaybackSettings {
 #[cfg(test)]
 mod tests {
     use super::PlaybackSettings;
+
+    #[test]
+    fn original_restore_position_default_is_independent_from_autoplay() {
+        let missing: PlaybackSettings = serde_json::from_str("{}").unwrap();
+        assert!(missing.restore_position);
+        assert!(!missing.auto_play_on_launch);
+        let disabled: PlaybackSettings = serde_json::from_str(r#"{"restore_position":false,"auto_play_on_launch":true}"#).unwrap();
+        assert!(!disabled.restore_position);
+        assert!(disabled.auto_play_on_launch);
+    }
 
     #[test]
     fn listenfree_clear_queue_defaults_to_remove_all() {
