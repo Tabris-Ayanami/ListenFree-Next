@@ -19,8 +19,12 @@ pub struct ScanSettings {
     pub missing_folder_policy: MissingFolderPolicy,
     #[serde(default)]
     pub slow_disk_mode: bool,
-    #[serde(default)]
+    #[serde(default = "default_auto_watch")]
     pub watch_for_changes: bool,
+}
+
+fn default_auto_watch() -> bool {
+    true
 }
 
 impl Default for ScanSettings {
@@ -29,7 +33,7 @@ impl Default for ScanSettings {
             paths: Vec::new(),
             missing_folder_policy: MissingFolderPolicy::default(),
             slow_disk_mode: false,
-            watch_for_changes: false,
+            watch_for_changes: default_auto_watch(),
         }
     }
 }
@@ -42,20 +46,19 @@ mod preview_tests {
     fn absent_or_partial_settings_do_not_select_music() {
         let defaults = ScanSettings::default();
         assert!(defaults.paths.is_empty());
-        assert!(!defaults.watch_for_changes);
+        assert!(defaults.watch_for_changes);
         for json in ["{}", r#"{"paths":[]}"#, r#"{"slow_disk_mode":true}"#] {
             let scan: ScanSettings = serde_json::from_str(json).unwrap();
             assert!(scan.paths.is_empty());
-            assert!(!scan.watch_for_changes);
+            assert!(scan.watch_for_changes);
         }
     }
 
     #[test]
     fn selected_paths_and_watching_are_preserved() {
-        let scan: ScanSettings = serde_json::from_str(
-            r#"{"paths":["C:/synthetic/library"],"watch_for_changes":true}"#,
-        )
-        .unwrap();
+        let scan: ScanSettings =
+            serde_json::from_str(r#"{"paths":["C:/synthetic/library"],"watch_for_changes":true}"#)
+                .unwrap();
         assert_eq!(scan.paths, [Utf8PathBuf::from("C:/synthetic/library")]);
         assert!(scan.watch_for_changes);
     }

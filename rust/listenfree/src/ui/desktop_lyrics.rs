@@ -403,6 +403,12 @@ impl DesktopLyricsView {
             last_sweep_quantum: 0,
         };
         view.sync_from_lyrics(cx);
+        let settings = cx.global::<SettingsGlobal>().model.clone();
+        let mut fill = settings.read(cx).interface.lyric_fill_enabled();
+        cx.observe(&settings, move |_: &mut Self, model, cx| {
+            let next = model.read(cx).interface.lyric_fill_enabled();
+            if next != fill { fill = next; cx.notify(); }
+        }).detach();
 
         // 销毁路径统一收口（Alt+F4 直接 DestroyWindow，没有别的钩子能
         // 触达）：持久化最后位置；若 Global 仍指向本窗口则清句柄并恢复
@@ -474,7 +480,7 @@ impl DesktopLyricsView {
         let new_line = self.line_at(pos_ms);
         let line_changed = new_line != self.current_line;
 
-        let active_word_sweeping = new_line
+        let active_word_sweeping = cx.global::<SettingsGlobal>().model.read(cx).interface.lyric_fill_enabled() && new_line
             .and_then(|i| self.parsed.as_ref()?.get(i))
             .is_some_and(|line| {
                 !line.words.is_empty()
@@ -524,7 +530,7 @@ impl Render for DesktopLyricsView {
         let unsung = lerp_color(theme.text, theme.text_secondary, 0.4);
 
         let content: AnyElement = match self.current_line() {
-            Some(line) if !line.words.is_empty() => {
+            Some(line) if cx.global::<SettingsGlobal>().model.read(cx).interface.lyric_fill_enabled() && !line.words.is_empty() => {
                 let mut row = div().flex().flex_wrap().items_baseline();
                 for word in &line.words {
                     let progress = word_progress(word, pos_ms);
@@ -664,12 +670,14 @@ mod tests {
                 time_ms: 1000,
                 text: "纯文本行".into(),
                 translation: None,
+                romanization: None,
                 words: Vec::new(),
             },
             LrcLine {
                 time_ms: 2000,
                 text: "卡拉 OK".into(),
                 translation: None,
+                romanization: None,
                 words: vec![
                     LrcWord {
                         time_ms: 2000,

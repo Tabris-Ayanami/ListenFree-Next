@@ -1,0 +1,690 @@
+//! Original ListenFree SettingsPage.qml groups and SettingsRow.qml semantics.
+//! The fixed row inventory is product code, not a general QML interpreter.
+//! Unsupported controllers remain explicit at the original row; only real
+//! backend actions are enabled.
+use super::{
+    listenfree_shell::is_dark_theme,
+    listenfree_shell_layout::{SettingsCategory, SettingsShellPalette},
+    original_rows::{GROUPS, Kind, L, RowSpec},
+    sources::SourceSettings,
+};
+use crate::ui::{
+    components::{
+        button::{ButtonIntent, ButtonStyle, button},
+        dropdown::dropdown,
+        modal::{CloseModal, modal},
+        tooltip::build_tooltip,
+    },
+    models::Models,
+    theme::Theme,
+};
+use camino::Utf8PathBuf;
+use gpui::{
+    AnyElement, App, AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, PathPromptOptions, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, rgb, rgba,
+};
+use meliora_core::sync::RecoveredRwLock;
+use meliora_library::{
+    Pool,
+    scan::{ScanEvent, ScanInterface},
+};
+use meliora_settings::{Settings, SettingsGlobal, save_settings};
+
+pub(super) struct OriginalSettings {
+    category: SettingsCategory,
+    settings: Entity<Settings>,
+    count: Option<i64>,
+    count_failed: bool,
+    filter: String,
+    count_generation: u64,
+    source: Option<Entity<SourceSettings>>,
+    manager_open: bool,
+    modal_focus: FocusHandle,
+}
+
+fn zh(s: &Settings) -> bool {
+    s.interface.language.is_empty() || s.interface.language.starts_with("zh")
+}
+fn scanning(event: &ScanEvent) -> bool {
+    matches!(
+        event,
+        ScanEvent::Cleaning
+            | ScanEvent::ScanProgress { .. }
+            | ScanEvent::WaitingForMissingFolderDecision { .. }
+    )
+}
+fn save(cx: &mut App, f: impl FnOnce(&mut Settings)) {
+    let model = cx.global::<SettingsGlobal>().model.clone();
+    model.update(cx, |s, cx| {
+        f(s);
+        save_settings(cx, s);
+        cx.notify();
+    });
+}
+fn bool_setting(key: &str, s: &Settings) -> Option<bool> {
+    match key {
+        "ui.motionEnabled" => Some(!s.interface.reduced_motion),
+        "lyrics.showTranslation" => Some(s.interface.lyrics_show_translation),
+        "lyrics.showRomanization" => Some(s.interface.lyrics_show_romanization),
+        "lyrics.wordTimingEnabled" => Some(s.interface.lyrics_word_timing),
+        "lyrics.karaokeEnabled" => Some(s.interface.lyrics_karaoke),
+        "library.autoWatch" => Some(s.scanning.watch_for_changes),
+        "playback.preventSystemSleep" => Some(s.playback.prevent_idle),
+        "list.rememberScrollPosition" => Some(s.interface.remember_scroll_position),
+        "playback.autoPlayOnLaunch" => Some(s.playback.auto_play_on_launch),
+        "window.startInFullScreen" => Some(s.interface.start_in_full_screen),
+        _ => None,
+    }
+}
+fn toggle(key: &str, cx: &mut App) {
+    let s = cx.global::<SettingsGlobal>().model.read(cx);
+    let Some(old) = bool_setting(key, s) else {
+        return;
+    };
+    save(cx, |s| match key {
+        "ui.motionEnabled" => s.interface.reduced_motion = old,
+        "lyrics.showTranslation" => s.interface.lyrics_show_translation = !old,
+        "lyrics.showRomanization" => s.interface.lyrics_show_romanization = !old,
+        "lyrics.wordTimingEnabled" => s.interface.lyrics_word_timing = !old,
+        "lyrics.karaokeEnabled" => s.interface.lyrics_karaoke = !old,
+        "library.autoWatch" => s.scanning.watch_for_changes = !old,
+        "playback.preventSystemSleep" => s.playback.prevent_idle = !old,
+        "list.rememberScrollPosition" => s.interface.remember_scroll_position = !old,
+        "playback.autoPlayOnLaunch" => s.playback.auto_play_on_launch = !old,
+        "window.startInFullScreen" => s.interface.start_in_full_screen = !old,
+        _ => {}
+    });
+    if key == "playback.preventSystemSleep" && cx.has_global::<crate::power::PowerManager>() {
+        let power = cx.global::<crate::power::PowerManager>().clone();
+        power.set_prevent_idle(cx, !old);
+    }
+}
+fn select_value(key: &str, s: &Settings) -> Option<&'static str> {
+    match key {
+        "ui.language" => Some(if zh(s) { "ZhCn" } else { "EnUs" }),
+        "lyrics.secondaryLineOrder" if s.interface.lyrics_show_translation && s.interface.lyrics_show_romanization =>
+            Some(if s.interface.lyrics_romanization_first { "RomanizationFirst" } else { "TranslationFirst" }),
+        "appearance.mode" => Some(match s.interface.theme.as_deref() {
+            None | Some("system") => "System",
+            Some("light") => "Light",
+            _ => "Dark",
+        }),
+        #[cfg(windows)]
+        "window.closeAction" => Some(if s.interface.close_to_tray {
+            "MinimizeToTray"
+        } else {
+            "Quit"
+        }),
+        _ => None,
+    }
+}
+fn select(key: &str, value: &str, cx: &mut App) {
+    match (key, value) {
+        ("ui.language", "ZhCn" | "EnUs") => {
+            let locale = if value == "ZhCn" { "zh-CN" } else { "en" };
+            cntp_i18n::I18N_MANAGER.write_recovered().locale =
+                cntp_i18n::Locale::new_from_locale_identifier(locale.to_string());
+            cntp_i18n::I18N_MANAGER.clear_cache();
+            save(cx, |s| s.interface.language = locale.to_string());
+            cx.refresh_windows();
+        }
+        ("lyrics.secondaryLineOrder", "RomanizationFirst" | "TranslationFirst") => {
+            save(cx, |s| {
+                if s.interface.lyrics_show_translation && s.interface.lyrics_show_romanization {
+                    s.interface.lyrics_romanization_first = value == "RomanizationFirst";
+                }
+            });
+        }
+        ("appearance.mode", "System" | "Light" | "Dark") => {
+            let theme = match value {
+                "System" => "system",
+                "Light" => "light",
+                _ => "dark",
+            };
+            save(cx, |s| s.interface.theme = Some(theme.to_string()));
+        }
+        #[cfg(windows)]
+        ("window.closeAction", "Quit" | "MinimizeToTray") => save(cx, |s| {
+            s.interface.close_to_tray = value == "MinimizeToTray"
+        }),
+        _ => {}
+    }
+}
+
+impl OriginalSettings {
+    pub(super) fn new(category: SettingsCategory, cx: &mut App) -> Entity<Self> {
+        let settings = cx.global::<SettingsGlobal>().model.clone();
+        let scan = cx.global::<Models>().scan_state.clone();
+        let modal_focus = cx.focus_handle();
+        cx.new(|cx: &mut Context<Self>| {
+            cx.observe(&settings, |_, _, cx| cx.notify()).detach();
+            cx.observe(&scan, |this, event, cx| {
+                if this.category == SettingsCategory::Library
+                    && event.read(cx).is_complete_with_changes()
+                {
+                    this.reload_count(cx);
+                }
+                cx.notify();
+            })
+            .detach();
+            let mut this = Self {
+                category,
+                settings,
+                count: None,
+                count_failed: false,
+                filter: String::new(),
+                count_generation: 0,
+                source: None,
+                manager_open: false,
+                modal_focus,
+            };
+            if category == SettingsCategory::Library {
+                this.reload_count(cx);
+            }
+            this
+        })
+    }
+    pub(super) fn set_filter(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.filter != text {
+            self.filter = text;
+            cx.notify();
+        }
+    }
+    fn reload_count(&mut self, cx: &mut Context<Self>) {
+        self.count_generation += 1;
+        let generation = self.count_generation;
+        let pool = cx.global::<Pool>().0.clone();
+        cx.spawn(async move |this, cx| {
+            let result = meliora_core::RUNTIME
+                .spawn(async move {
+                    sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM track")
+                        .fetch_one(&pool)
+                        .await
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.count_generation == generation {
+                    this.count = result.ok().and_then(Result::ok);
+                    this.count_failed = this.count.is_none();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+    fn add_folder(&mut self, cx: &mut Context<Self>) {
+        let future = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择音乐目录 / Select music folder".into()),
+        });
+        cx.spawn(async move |_, cx| {
+            let Ok(Ok(Some(paths))) = future.await else {
+                return;
+            };
+            let paths = meliora_core::RUNTIME
+                .spawn_blocking(move || {
+                    paths
+                        .into_iter()
+                        .filter_map(|p| p.canonicalize().ok())
+                        .filter(|p| p.is_dir())
+                        .filter_map(|p| Utf8PathBuf::try_from(p).ok())
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default();
+            let _ = cx.update(|cx| {
+                let mut changed = false;
+                let model = cx.global::<SettingsGlobal>().model.clone();
+                model.update(cx, |s, cx| {
+                    for p in paths {
+                        if !s.scanning.paths.contains(&p) {
+                            s.scanning.paths.push(p);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        save_settings(cx, s);
+                        cx.notify();
+                    }
+                });
+                if changed {
+                    cx.global::<ScanInterface>().scan();
+                }
+            });
+        })
+        .detach();
+    }
+    fn action(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match key {
+            "library.addFolder" => self.add_folder(cx),
+            "library.rescan" => {
+                let state = cx.global::<Models>().scan_state.read(cx);
+                let scanner = cx.global::<ScanInterface>();
+                if scanning(state) {
+                    scanner.stop()
+                } else {
+                    scanner.force_scan()
+                }
+            }
+            "source.manage" => {
+                if self.source.is_none() {
+                    self.source = Some(SourceSettings::new(cx));
+                }
+                self.manager_open = true;
+                self.modal_focus.focus(window, cx);
+                cx.notify();
+            }
+            "diagnostics.copy" => cx.defer(|cx| {
+                cx.dispatch_action(&crate::ui::troubleshooting::CopyTroubleshootingInfo)
+            }),
+            "updates.openReleasePage" => {
+                cx.open_url("https://github.com/Tabris-Ayanami/ListenFree-Next/releases")
+            }
+            _ => {}
+        }
+    }
+    fn close_manager(&mut self, cx: &mut Context<Self>) {
+        self.manager_open = false;
+        cx.notify();
+    }
+    fn row_control(
+        &mut self,
+        r: &'static RowSpec,
+        s: &Settings,
+        p: SettingsShellPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let chinese = zh(s);
+        let toggle_value = bool_setting(r.key, s);
+        let select_value = select_value(r.key, s);
+        if let Some(value) = toggle_value {
+            let key = r.key;
+            if r.kind == Kind::Check {
+                return div().id(key).cursor_pointer()
+                    .child(crate::ui::components::checkbox::checkbox((key, 1usize), value))
+                    .on_click(move |_, _, cx| toggle(key, cx)).into_any_element();
+            }
+            return div()
+                .id(key)
+                .w(px(48.))
+                .h(px(26.))
+                .rounded(px(13.))
+                .flex()
+                .items_center()
+                .px(px(2.))
+                .when(value, |d| d.justify_end())
+                .bg(rgb(if value {
+                    0x34c759
+                } else if p.is_dark {
+                    0x59636c
+                } else {
+                    0xc7c9cc
+                }))
+                .child(
+                    div()
+                        .size(px(22.))
+                        .rounded_full()
+                        .bg(rgb(0xffffff))
+                        .border_1()
+                        .border_color(rgba(0x00000016)),
+                )
+                .cursor_pointer()
+                .on_click(move |_, _, cx| toggle(key, cx))
+                .into_any_element();
+        }
+        if let Some(value) = select_value {
+            let key = r.key;
+            let mut d = dropdown::<&'static str>(key).w(px(206.)).selected(value);
+            for o in r.options {
+                d = d.option(o.value, o.label.get(chinese));
+            }
+            return d
+                .on_change(move |v, _, cx| select(key, v, cx))
+                .into_any_element();
+        }
+        let info = match r.key {
+            "overview.tracks" => Some(self.count.map(|n| n.to_string()).unwrap_or_else(|| {
+                if self.count_failed {
+                    L("读取失败", "Read failed")
+                } else {
+                    L("读取中…", "Loading…")
+                }
+                .get(chinese)
+                .into()
+            })),
+            "overview.folders" => Some(s.scanning.paths.len().to_string()),
+            "overview.index" => Some(
+                if scanning(cx.global::<Models>().scan_state.read(cx)) {
+                    L("扫描中", "Scanning")
+                } else {
+                    L("已就绪", "Ready")
+                }
+                .get(chinese)
+                .into(),
+            ),
+            "about.version" => Some(crate::VERSION_STRING.to_string()),
+            _ => None,
+        };
+        if let Some(value) = info {
+            return div()
+                .text_size(px(12.))
+                .text_color(rgb(p.canvas_secondary_rgb))
+                .child(value)
+                .into_any_element();
+        }
+        if matches!(
+            r.key,
+            "library.addFolder"
+                | "library.rescan"
+                | "source.manage"
+                | "diagnostics.copy"
+                | "updates.openReleasePage"
+        ) {
+            let key = r.key;
+            let label =
+                if key == "library.rescan" && scanning(cx.global::<Models>().scan_state.read(cx)) {
+                    L("取消", "Cancel").get(chinese)
+                } else {
+                    r.initial.get(chinese)
+                };
+            return button()
+                .style(ButtonStyle::Regular)
+                .intent(ButtonIntent::Secondary)
+                .id(key)
+                .child(label)
+                .on_click(cx.listener(move |this, _, window, cx| this.action(key, window, cx)))
+                .into_any_element();
+        }
+        if r.key == "lyrics.secondaryLineOrder" {
+            let label = if s.interface.lyrics_romanization_first { L("罗马音优先", "Romanization first") } else { L("翻译优先", "Translation first") };
+            return div().w(px(206.)).h(px(34.)).rounded(px(5.)).items_center().flex()
+                .px(px(10.)).border_1().border_color(rgba(p.divider_rgba)).opacity(0.55)
+                .child(label.get(chinese)).into_any_element();
+        }
+        // No write-only booleans, pseudo-logins, or invented values. The
+        // original control/action is explicitly unavailable, with the
+        // original code-derived initial value/choices retained in source.
+        let initial = if r.key == "background.autoBlurPx" {
+            let n = (f32::from(window.viewport_size().width) * 0.03).round();
+            format!("{n:.0} px · 0–192 px")
+        } else {
+            r.initial.get(chinese).to_owned()
+        };
+        let mut hint = String::new();
+        if !r.options.is_empty() {
+            hint = r
+                .options
+                .iter()
+                .map(|o| o.label.get(chinese))
+                .collect::<Vec<_>>()
+                .join(" / ");
+        }
+        let pending = L("待接入", "Not implemented").get(chinese);
+        let disabled = match r.kind {
+            Kind::Toggle => div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .w(px(48.))
+                        .h(px(26.))
+                        .rounded(px(13.))
+                        .bg(rgb(if p.is_dark { 0x45505a } else { 0xd8dadd }))
+                        .flex()
+                        .items_center()
+                        .px(px(2.))
+                        .when(r.initial.0 == "开启", |d| d.justify_end())
+                        .opacity(0.55)
+                        .child(div().size(px(22.)).rounded_full().bg(rgb(0xffffff))),
+                )
+                .child(pending)
+                .into_any_element(),
+            Kind::Check => div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .size(px(20.))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(rgb(0xb7bbc0))
+                        .bg(rgb(if p.is_dark { 0x46515a } else { 0xf7f7f8 }))
+                        .opacity(0.48)
+                        .flex()
+                        .justify_center()
+                        .items_center()
+                        .child(if r.initial.0 == "开启" { "✓" } else { "" }),
+                )
+                .child(pending)
+                .into_any_element(),
+            Kind::Select | Kind::Shortcut | Kind::Action => div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .max_w(px(135.))
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgba(p.divider_rgba))
+                        .opacity(0.65)
+                        .child(if initial.is_empty() {
+                            pending.to_owned()
+                        } else {
+                            initial
+                        }),
+                )
+                .child(pending)
+                .into_any_element(),
+            _ => div()
+                .child(if initial.is_empty() {
+                    pending.to_owned()
+                } else {
+                    format!("{initial} · {pending}")
+                })
+                .into_any_element(),
+        };
+        div()
+            .id(r.key)
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .text_size(px(11.))
+            .text_color(rgb(p.canvas_secondary_rgb))
+            .child(disabled)
+            .when(!hint.is_empty(), |d| d.tooltip(build_tooltip(hint)))
+            .into_any_element()
+    }
+    fn row(
+        &self,
+        title: impl Into<SharedString>,
+        detail: impl Into<SharedString>,
+        control: AnyElement,
+        p: SettingsShellPalette,
+        compact: bool,
+    ) -> AnyElement {
+        div()
+            .w_full()
+            .min_h(px(50.))
+            .flex()
+            .when(compact, |d| d.flex_col().py(px(4.)))
+            .gap(px(if compact { 3. } else { 18. }))
+            .items_center()
+            .child(
+                div()
+                    .flex_col()
+                    .flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .when(compact, |d| d.w_full())
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.canvas_text_rgb))
+                            .child(title.into()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(p.canvas_secondary_rgb))
+                            .child(detail.into()),
+                    ),
+            )
+            .child(
+                div()
+                    .when(!compact, |d| d.w(px(206.)).flex_shrink_0())
+                    .when(compact, |d| d.w_full())
+                    .flex()
+                    .justify_end()
+                    .items_center()
+                    .child(control),
+            )
+            .into_any_element()
+    }
+}
+impl Render for OriginalSettings {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = SettingsShellPalette::for_theme(is_dark_theme(cx.global::<Theme>()));
+        let s = self.settings.read(cx).clone();
+        let chinese = zh(&s);
+        let compact = f32::from(window.viewport_size().width) < 760.;
+        let mut page = div().w_full().flex().flex_col().gap(px(13.));
+        let category = self.category;
+        for g in GROUPS.iter().filter(|g| g.category == category) {
+            let mut card = div()
+                .w_full()
+                .px(px(16.))
+                .py(px(1.))
+                .rounded(px(14.))
+                .border_1()
+                .border_color(rgba(p.card_border_rgba))
+                .bg(rgba(p.panel_rgba))
+                .flex()
+                .flex_col();
+            let mut n = 0;
+            for r in g.rows {
+                // Background-specific picker rows are present but conditional
+                // on the original type. No backend yet => original AutoCover.
+                if !r.conditional.is_empty() {
+                    continue;
+                }
+                if r.key == "ui.motionStyle"
+                    && s.interface.reduced_motion
+                    && self.filter.trim().is_empty()
+                {
+                    continue;
+                }
+                if !self.filter.trim().is_empty() && r.key != "library.removeFolder" {
+                    let category = super::listenfree_shell::category_label(self.category);
+                    let mut text = format!(
+                        "{} {} {} {} {}",
+                        category,
+                        g.title.get(chinese),
+                        r.title.get(chinese),
+                        r.detail.get(chinese),
+                        r.initial.get(chinese)
+                    );
+                    for option in r.options {
+                        text.push(' ');
+                        text.push_str(option.label.get(chinese));
+                    }
+                    let text = text.to_lowercase();
+                    if !self
+                        .filter
+                        .to_lowercase()
+                        .split_whitespace()
+                        .all(|word| text.contains(word))
+                    {
+                        continue;
+                    }
+                }
+                if r.key == "library.removeFolder" {
+                    for (idx, path) in s.scanning.paths.iter().enumerate() {
+                        let location = path.clone();
+                        if n > 0 {
+                            card = card.child(div().h(px(1.)).bg(rgba(p.divider_rgba)));
+                        }
+                        let btn = button()
+                            .style(ButtonStyle::Regular)
+                            .intent(ButtonIntent::Secondary)
+                            .id(("original-remove-root", idx as u64))
+                            .child(L("移除", "Remove").get(chinese))
+                            .on_click(move |_, _, cx| {
+                                save(cx, |s| s.scanning.paths.retain(|v| v != &location));
+                                cx.global::<ScanInterface>().scan();
+                            });
+                        card = card.child(self.row(
+                            path.as_str().to_owned(),
+                            r.detail.get(chinese),
+                            btn.into_any_element(),
+                            p,
+                            compact,
+                        ));
+                        n += 1;
+                    }
+                    continue;
+                }
+                if n > 0 {
+                    card = card.child(div().h(px(1.)).bg(rgba(p.divider_rgba)));
+                }
+                let title = if r.key == "source.manage" {
+                    L("当前音源 · 未启用", "Current source · none enabled").get(chinese)
+                } else {
+                    r.title.get(chinese)
+                };
+                let control = self.row_control(r, &s, p, window, cx);
+                card = card.child(self.row(title, r.detail.get(chinese), control, p, compact));
+                n += 1;
+            }
+            if n == 0 {
+                continue;
+            }
+            page = page.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(p.canvas_secondary_rgb))
+                            .child(g.title.get(chinese).to_uppercase()),
+                    )
+                    .child(card),
+            );
+        }
+        if self.manager_open
+            && let Some(manager) = self.source.clone()
+        {
+            let w = (f32::from(window.viewport_size().width) - 80.)
+                .max(240.)
+                .min(660.);
+            let h = (f32::from(window.viewport_size().height) - 60.)
+                .max(180.)
+                .min(450.);
+            let close = cx.listener(|this, _, _, cx| this.close_manager(cx));
+            page=page.child(modal().child(div().id("original-source-manager").track_focus(&self.modal_focus)
+                .on_action(cx.listener(|this,_:&CloseModal,_,cx|this.close_manager(cx)))
+                .on_action(cx.listener(|this,_:&crate::ui::global_actions::CloseWindow,_,cx|this.close_manager(cx)))
+                .w(px(w)).h(px(h)).rounded(px(22.)).bg(rgb(p.surface_rgb)).p(px(24.)).flex().flex_col().gap(px(8.))
+                .child(div().flex().justify_between().items_center()
+                    .child(div().text_size(px(21.)).font_weight(FontWeight::SEMIBOLD).child(L("音源管理","Source manager").get(chinese)))
+                    .child(button().style(ButtonStyle::Minimal).id("original-source-close").child("×").on_click(close)))
+                .child(div().text_size(px(11.)).text_color(rgb(p.canvas_secondary_rgb)).child(L("当前一次只能启用一个音源；导入、移除与更新检测由后端接口完成。","Only one source can be enabled. Imports, removal and update checks are handled by the backend.").get(chinese)))
+                .child(div().id("original-source-manager-scroll").flex_1().overflow_y_scroll().child(manager))
+                .child(div().text_size(px(11.)).text_color(rgb(p.canvas_secondary_rgb)).child(L("在线导入：待接入","Online import: not implemented").get(chinese)))));
+        }
+        page
+    }
+}

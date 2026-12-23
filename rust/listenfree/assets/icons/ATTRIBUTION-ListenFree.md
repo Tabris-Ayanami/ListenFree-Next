@@ -14,3 +14,7 @@ The 23 original `listenfree-*.svg` files are copied byte-for-byte from the proje
 They are used through the existing GPUI SVG tint path as QML `IconGlyph` did through `MultiEffect` colorization. Existing Meliora/Tabler assets and their separate licenses are unchanged. This private project reuse is not a general redistribution license or a clearance of unrelated assets.
 
 - `listenfree-sourceSwap.svg`: original `music_player_desktop/assets/icons/sourceSwap.svg`, ListenFree-desktop commit `09e69cfe03520709aa6b131adbda131516214371`, SHA-256 `0fe6eabfb81994096444292b8f3a1907dc072ed58fe8d72f7d7a277b778a4f0f`; exact bytes, used for local source management.
+
+- Track information editor (#64): byte-exact original `close.svg` from the same pinned ListenFree-desktop asset directory, copied as `listenfree-close.svg` for MusicEditorDialog.qml. SHA-256 `4b8ea134c8592913c3fe53c2832766c9e5af786b34043ae860c1d9fd59d73760`.
+
+- Now Playing editor entry (#64): byte-exact original `info.svg`, copied as `listenfree-info.svg` for the local track media action, SHA-256 `14a8940f19da578d7cdb873732c62326476043d206b6cf663de41c095b715fd7`.

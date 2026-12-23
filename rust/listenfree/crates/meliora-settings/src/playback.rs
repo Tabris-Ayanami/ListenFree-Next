@@ -10,6 +10,9 @@ fn default_keep_current_on_queue_clear() -> bool {
     false
 }
 
+fn default_prevent_idle() -> bool {
+    true
+}
 fn default_audio_cache_enabled() -> bool {
     true
 }
@@ -80,8 +83,10 @@ pub struct PlaybackSettings {
     pub equalizer: EqualizerSettings,
 
     /// 播放时是否阻止系统屏保与睡眠。
-    #[serde(default)]
+    #[serde(default = "default_prevent_idle")]
     pub prevent_idle: bool,
+    #[serde(default)]
+    pub auto_play_on_launch: bool,
 
     /// 启用后，当前曲目播放完毕即从队列移除。
     ///
@@ -132,7 +137,8 @@ impl Default for PlaybackSettings {
             keep_current_on_queue_clear: default_keep_current_on_queue_clear(),
             replaygain: ReplayGainSettings::default(),
             equalizer: EqualizerSettings::default(),
-            prevent_idle: false,
+            prevent_idle: default_prevent_idle(),
+            auto_play_on_launch: false,
             consume: false,
             audio_cache_enabled: true,
             online_quality: OnlineQuality::default(),

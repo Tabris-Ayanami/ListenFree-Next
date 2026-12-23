@@ -20,6 +20,7 @@ pub struct LrcLine {
     pub text: SharedString,
     /// 可选的译文，由 KRC 解析填充（`[language:]` 块）。
     pub translation: Option<SharedString>,
+    pub romanization: Option<SharedString>,
     /// 逐字卡拉OK 时间；普通 LRC 行为空。
     pub words: Vec<LrcWord>,
 }
@@ -82,6 +83,7 @@ fn parse_lrc_line(line: &str) -> Option<Vec<LrcLine>> {
                 time_ms,
                 text: text.clone(),
                 translation: None,
+                romanization: None,
                 words: Vec::new(),
             })
             .collect(),
@@ -106,6 +108,7 @@ pub fn parse_lrc(content: &str) -> Option<Vec<LrcLine>> {
                     time_ms: last.time_ms,
                     text: SharedString::default(),
                     translation: None,
+                    romanization: None,
                     words: Vec::new(),
                 });
             }
@@ -163,6 +166,7 @@ pub fn parse_lxlyric(content: &str) -> Option<Vec<LrcLine>> {
                 time_ms,
                 text: rest.trim().into(),
                 translation: None,
+                romanization: None,
                 words: Vec::new(),
             });
             continue;
@@ -205,6 +209,7 @@ pub fn parse_lxlyric(content: &str) -> Option<Vec<LrcLine>> {
             time_ms,
             text: text.into(),
             translation: None,
+            romanization: None,
             words,
         });
     }

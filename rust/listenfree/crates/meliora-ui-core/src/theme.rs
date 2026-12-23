@@ -943,6 +943,38 @@ impl Global for ThemeWatcher {}
 /// `ui/app.rs` 的启动序列）。选中主题的文件读取（`load_selected_theme`，
 /// 单个小 JSON）保持同步——首帧前就需要 Theme，且它依赖设置加载的结果，
 /// 无法再往前并行。
+/// Original ListenFree follows system appearance by default. Explicit Dark
+/// remains separate from System; custom underlying themes remain supported.
+fn is_system_theme(selected: Option<&str>) -> bool {
+    matches!(selected, None | Some("system"))
+}
+fn system_theme(appearance: gpui::WindowAppearance) -> Theme {
+    match appearance {
+        gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight => Theme::light(),
+        _ => Theme::default(),
+    }
+}
+pub fn sync_system_theme(cx: &mut App, appearance: gpui::WindowAppearance) {
+    if is_system_theme(
+        cx.global::<SettingsGlobal>()
+            .model
+            .read(cx)
+            .interface
+            .theme
+            .as_deref(),
+    ) {
+        cx.set_global(system_theme(appearance));
+    }
+}
+fn effective_theme(cx: &App, data_dir: &Path, selected: Option<&str>) -> Theme {
+    if is_system_theme(selected) {
+        return system_theme(cx.window_appearance());
+    }
+    if selected == Some("dark") {
+        return Theme::default();
+    }
+    load_selected_theme(data_dir, selected)
+}
 pub fn setup_theme_with_options(cx: &mut App, data_dir: PathBuf, theme_options: Vec<ThemeOption>) {
     let settings_model = cx.global::<SettingsGlobal>().model.clone();
     let selected_theme = settings_model.read(cx).interface.theme.clone();
@@ -953,7 +985,7 @@ pub fn setup_theme_with_options(cx: &mut App, data_dir: PathBuf, theme_options: 
         model: theme_options_model.clone(),
     });
 
-    cx.set_global(load_selected_theme(&data_dir, selected_theme.as_deref()));
+    cx.set_global(effective_theme(cx, &data_dir, selected_theme.as_deref()));
     let theme_transmitter = cx.new(|_| ThemeEvTransmitter);
 
     cx.subscribe(&theme_transmitter, |_, theme, cx| {
@@ -979,7 +1011,7 @@ pub fn setup_theme_with_options(cx: &mut App, data_dir: PathBuf, theme_options: 
         };
 
         if should_update {
-            let theme = load_selected_theme(&data_dir_for_settings, selected_theme.as_deref());
+            let theme = effective_theme(cx, &data_dir_for_settings, selected_theme.as_deref());
             theme_transmitter_for_settings.update(cx, move |_, m| {
                 m.emit(theme);
             });

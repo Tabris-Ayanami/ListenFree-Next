@@ -58,6 +58,7 @@ impl RenderOnce for TrackContextMenu {
         let track_for_album = self.track.clone();
         let track_for_reveal = self.track.clone();
         let track_for_rescan = self.track.clone();
+        let track_for_editor = self.track.clone();
         let can_go_to_artist = self.context.show_go_to_artist
             && track
                 .artist_names
@@ -141,6 +142,18 @@ impl RenderOnce for TrackContextMenu {
                     .disabled(!can_go_to_album),
                 )
             })
+            .item(menu_separator())
+            .item(
+                menu_item(
+                    "track_edit_information",
+                    None::<SharedString>,
+                    tr!("LF_TRACK_EDITOR_OPEN", "Edit information"),
+                    move |_, _, cx| {
+                        crate::ui::library::track_editor_host::open_track(cx, &track_for_editor);
+                    },
+                )
+                .disabled(!can_reveal_track),
+            )
             .item(
                 menu_item(
                     "track_show_in_file_manager",

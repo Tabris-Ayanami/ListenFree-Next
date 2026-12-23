@@ -167,6 +167,23 @@ pub fn queue_drop_data(cx: &mut App, item: &QueueItemData) {
     });
 }
 
+/// A verified local tag edit refreshes existing live queue-row entities in
+/// place; do not remove or re-enqueue audio, and never touch online entries.
+/// Freshly materialized rows will load from the rescanned library.
+pub fn refresh_local_tags(cx: &mut App, item: &QueueItemData, metadata: &Metadata) {
+    if meliora_core::media::is_http_path(item.get_path()) { return; }
+    let Some(entity) = cx.try_global::<QueueMetadataStore>()
+        .and_then(|store| store.0.get(&item.uid()).cloned()) else { return; };
+    entity.update(cx, |slot, cx| {
+        if let Some(data) = slot {
+            data.name = metadata.name.clone().map(SharedString::from);
+            data.artist_name = metadata.artist.clone().or_else(|| metadata.album_artist.clone()).map(SharedString::from);
+            data.source = DataSource::Metadata;
+            cx.notify();
+        }
+    });
+}
+
 /// 只保留 uid 在 `live` 里的槽位（队列面板的 `rescan_views_and_summary` 传入
 /// 当前队列条目的 uid 集合）；其余全部丢弃，从而释放那些实体句柄。取
 /// `&mut App`，因为 gpui 没有能用 `&App` 修改 `Global` 的路径。
@@ -232,6 +249,7 @@ fn spawn_metadata_load(
                 Ordering::Relaxed,
             );
             entity.update(cx, |m, cx| {
+                if m.as_ref().is_some_and(|existing| existing.source == DataSource::Metadata) { return; }
                 *m = Some(metadata);
                 cx.notify();
             });
@@ -281,6 +299,7 @@ fn spawn_library_load(
             return; // 加载任务 panic：占位项留在原位
         };
         entity.update(cx, |m, cx| {
+            if m.as_ref().is_some_and(|existing| existing.source == DataSource::Metadata) { return; }
             let (Some(track), Some(album)) = (track, album) else {
                 spawn_metadata_load(path, cx.entity(), duration, cx);
                 return;

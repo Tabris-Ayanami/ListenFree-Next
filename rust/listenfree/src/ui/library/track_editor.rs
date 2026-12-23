@@ -19,10 +19,8 @@
 //!   not expose an arbitrary subtree matrix scale transform; the 200ms
 //!   `0.96 -> 1.0` present/exit animation scales the centered dialog shell
 //!   bounds while keeping typography crisp at native resolution.
-//! - **Icons reused from existing bundle**: `IconGlyph.qml` references
-//!   `close.svg` (not currently bundled), so the close `RoundIconButton` reuses
-//!   the bundled Tabler `icons::CROSS` (`x.svg`); the cover placeholder reuses
-//!   the byte-identical owner asset `icons::LISTENFREE_MUSIC`.
+//! - **Original icons**: the close button uses the exact owner `close.svg`
+//!   and the cover placeholder uses the byte-identical owner music icon.
 //! - **No direct I/O, networking, or fake success**: this entity never reads or
 //!   writes audio files, queries databases, or fetches metadata/lyrics. Hosts
 //!   wire [`EditorCapabilities`] and handle [`EditorCommand`]. Un-wired
@@ -51,7 +49,7 @@ use gpui::{
 
 use crate::ui::{
     components::{
-        icons::{CROSS, LISTENFREE_MUSIC, icon},
+        icons::{LISTENFREE_MUSIC, icon},
         input::{EnrichedInputAction, PlayPause, TextInput},
         managed_image::{ManagedImageKey, managed_image},
         modal::{CloseModal, ModalActive},
@@ -69,7 +67,7 @@ pub use self::model::{
 };
 
 /// Callback invoked when the editor emits an explicit user command to the host.
-pub type EditorCommandHandler = Box<dyn Fn(EditorCommand, &mut Window, &mut App) + 'static>;
+pub type EditorCommandHandler = Box<dyn Fn(EditorCommand, u64, &mut Window, &mut App) + 'static>;
 
 /// Matches `playlist_view/listenfree_header.rs` and `settings/listenfree_shell.rs`.
 fn is_dark_theme(theme: &Theme) -> bool {
@@ -1339,7 +1337,7 @@ impl TrackEditorDialog {
     pub fn new(
         cx: &mut App,
         capabilities: EditorCapabilities,
-        on_command: impl Fn(EditorCommand, &mut Window, &mut App) + 'static,
+        on_command: impl Fn(EditorCommand, u64, &mut Window, &mut App) + 'static,
     ) -> Entity<Self> {
         let light = EditorPalette::for_dark_mode(false);
         cx.new(|cx| {
@@ -1546,6 +1544,7 @@ impl TrackEditorDialog {
             self.session
                 .finish_save_err(track_id, track_path, save_generation, message.into());
         if applied {
+            self.sync_inputs_from_draft(cx);
             cx.notify();
         }
         applied
@@ -1661,13 +1660,16 @@ impl TrackEditorDialog {
 
     fn emit_command(&mut self, cmd: EditorCommand, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(handler) = self.on_command.take() {
-            handler(cmd, window, cx);
+            handler(cmd, self.session.save_generation(), window, cx);
             self.on_command = Some(handler);
         }
     }
 
     fn request_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((_gen, cmd)) = self.session.request_save() {
+            // The write is expressly committed by Save. Drop text focus while it
+            // is in flight so further keyboard/IME input cannot change that draft.
+            self.dialog_focus.focus(window, cx);
             cx.notify();
             self.emit_command(cmd, window, cx);
         }
@@ -2021,7 +2023,7 @@ impl TrackEditorDialog {
                             .bg(rgba(overlay_rgba)),
                     )
                     .child(
-                        icon(CROSS)
+                        icon("!bundled:icons/listenfree-close.svg")
                             .size(px(layout::CLOSE_GLYPH_SIZE))
                             .text_color(rgb(palette.close_glyph_rgb)),
                     ),
@@ -2171,7 +2173,10 @@ impl TrackEditorDialog {
                     .when(cfg!(target_os = "windows"), |this| {
                         this.font_family("Microsoft YaHei UI")
                     })
-                    .child(input),
+                    // TextInput's root is flex/intrinsic; a definite width is
+                    // required by its 100%-wide TextElement. Without this wrapper
+                    // GPUI lays out a near-zero width input inside the flex row.
+                    .child(div().w_full().min_w(px(0.)).child(input)),
             )
     }
 
@@ -2710,7 +2715,7 @@ impl Render for TrackEditorDialog {
             Some(
                 tr!(
                     "LF_TRACK_EDITOR_SAVE_UNAVAILABLE",
-                    "Saving tags is not wired in this build"
+                    "This file format, permissions or path do not support safe tag saving"
                 )
                 .into(),
             )
@@ -2763,7 +2768,7 @@ impl Render for TrackEditorDialog {
                 }
             },
         );
-        let close_button = self.render_close_button(self.session.is_open(), palette, cx).into_any_element();
+        let close_button = self.render_close_button(self.session.is_open() && !self.session.is_saving(), palette, cx).into_any_element();
 
         let dialog_surface = div()
             .id("lf-track-editor-surface")

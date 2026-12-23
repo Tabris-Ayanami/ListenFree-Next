@@ -97,7 +97,7 @@ fn map_standard_tag(item: &TagItem) -> Option<MetadataTag> {
         }
         ItemKey::TrackArtistSortOrder => item_value_to_string(value).map(MetadataTag::ArtistSort),
         ItemKey::MusicBrainzReleaseId => item_value_to_string(value).map(MetadataTag::MbidAlbum),
-        ItemKey::Lyrics => item_value_to_string(value).map(MetadataTag::Lyrics),
+        ItemKey::Lyrics | ItemKey::UnsyncLyrics => item_value_to_string(value).map(MetadataTag::Lyrics),
         ItemKey::ReplayGainTrackGain => {
             item_value_to_string(value).map(MetadataTag::ReplayGainTrackGain)
         }

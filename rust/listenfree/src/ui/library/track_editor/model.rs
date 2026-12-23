@@ -639,7 +639,7 @@ impl EditorSession {
 
     /// Updates a single field in the active draft. Ignored if closed.
     pub fn set_field(&mut self, field: EditorField, value: String) -> bool {
-        if !self.open {
+        if !self.open || self.is_saving() {
             return false;
         }
         let Some(draft) = self.draft.as_mut() else {
@@ -653,7 +653,7 @@ impl EditorSession {
     }
 
     pub fn replace_artwork(&mut self, artwork: Option<EditorArtworkRef>) -> bool {
-        if !self.open {
+        if !self.open || self.is_saving() {
             return false;
         }
         let Some(draft) = self.draft.as_mut() else {
@@ -756,7 +756,7 @@ impl EditorSession {
     /// Closes the editor without mutating `source` and invalidates any pending
     /// async callbacks by bumping both generation counters.
     pub fn request_close(&mut self) -> Option<EditorCommand> {
-        if !self.open {
+        if !self.open || self.is_saving() {
             return None;
         }
         self.close_internal();

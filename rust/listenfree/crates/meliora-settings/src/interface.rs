@@ -15,6 +15,10 @@ pub enum StartupLibraryView {
     Files,
 }
 
+fn default_language() -> String {
+    "zh-CN".to_owned()
+}
+
 fn default_grid_min_item_width() -> f32 {
     DEFAULT_GRID_MIN_ITEM_WIDTH
 }
@@ -28,7 +32,7 @@ fn default_queue_select_on_click() -> bool {
 }
 
 fn default_close_to_tray() -> bool {
-    true
+    false
 }
 
 pub fn clamp_grid_min_item_width(value: f32) -> f32 {
@@ -41,8 +45,10 @@ pub fn clamp_grid_min_item_width(value: f32) -> f32 {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct InterfaceSettings {
-    #[serde(default)]
+    #[serde(default = "default_language")]
     pub language: String,
+    #[serde(default)]
+    pub start_in_full_screen: bool,
     #[serde(default)]
     pub theme: Option<String>,
     #[serde(default)]
@@ -55,6 +61,17 @@ pub struct InterfaceSettings {
     pub grid_min_item_width: f32,
     #[serde(default)]
     pub reduced_motion: bool,
+    // Original SettingsPage.qml / LyricsPanel.qml defaults.
+    #[serde(default = "default_enabled")]
+    pub lyrics_show_translation: bool,
+    #[serde(default)]
+    pub lyrics_show_romanization: bool,
+    #[serde(default)]
+    pub lyrics_romanization_first: bool,
+    #[serde(default = "default_enabled")]
+    pub lyrics_word_timing: bool,
+    #[serde(default = "default_enabled")]
+    pub lyrics_karaoke: bool,
     #[serde(default = "default_remember_scroll_position")]
     pub remember_scroll_position: bool,
     #[serde(default)]
@@ -77,11 +94,42 @@ pub struct InterfaceSettings {
     pub start_minimized: bool,
 }
 
+fn default_enabled() -> bool { true }
+
 fn default_remember_scroll_position() -> bool {
     true
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct LyricDisplayOptions {
+    pub translation: bool,
+    pub romanization: bool,
+    pub romanization_first: bool,
+    pub word_timing: bool,
+    pub karaoke: bool,
+}
+impl LyricDisplayOptions {
+    pub fn secondary_lines<'a, T>(&self, translation: Option<&'a T>, romanization: Option<&'a T>) -> [Option<&'a T>; 2] {
+        let translation = translation.filter(|_| self.translation);
+        let romanization = romanization.filter(|_| self.romanization);
+        if self.romanization_first { [romanization, translation] } else { [translation, romanization] }
+    }
+}
+
 impl InterfaceSettings {
+    pub fn lyric_display_options(&self) -> LyricDisplayOptions {
+        LyricDisplayOptions {
+            translation: self.lyrics_show_translation,
+            romanization: self.lyrics_show_romanization,
+            romanization_first: self.lyrics_romanization_first,
+            word_timing: self.lyrics_word_timing,
+            karaoke: self.lyrics_karaoke,
+        }
+    }
+    pub fn lyric_fill_enabled(&self) -> bool {
+        self.lyrics_word_timing && self.lyrics_karaoke
+    }
+
     pub fn normalized_grid_min_item_width(&self) -> f32 {
         clamp_grid_min_item_width(self.grid_min_item_width)
     }
@@ -94,21 +142,62 @@ impl InterfaceSettings {
 impl Default for InterfaceSettings {
     fn default() -> Self {
         Self {
-            language: String::new(),
+            language: default_language(),
+            start_in_full_screen: false,
             theme: None,
             full_width_library: false,
             two_column_library: false,
             startup_library_view: StartupLibraryView::default(),
             grid_min_item_width: default_grid_min_item_width(),
             reduced_motion: false,
+            lyrics_show_translation: true,
+            lyrics_show_romanization: false,
+            lyrics_romanization_first: false,
+            lyrics_word_timing: true,
+            lyrics_karaoke: true,
             remember_scroll_position: true,
             always_show_scrollbars: false,
             slim_scrollbars: true,
             queue_select_on_click: true,
             desktop_lyrics: false,
             desktop_lyrics_pos: None,
-            close_to_tray: true,
+            close_to_tray: default_close_to_tray(),
             start_minimized: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod original_defaults {
+    use super::*;
+    #[test]
+    fn original_close_action_and_language_are_consistent() {
+        let missing: InterfaceSettings = serde_json::from_str("{}").unwrap();
+        let cold = InterfaceSettings::default();
+        assert_eq!(missing.close_to_tray, cold.close_to_tray);
+        assert!(!cold.close_to_tray);
+        assert_eq!(missing.language, cold.language);
+        assert_eq!(cold.language, "zh-CN");
+    }
+}
+
+#[cfg(test)]
+mod lyric_option_tests {
+    use super::*;
+    #[test]
+    fn original_lyric_preferences_default_and_round_trip() {
+        let mut s: InterfaceSettings = serde_json::from_str("{}").unwrap();
+        assert!(s.lyric_display_options().translation);
+        assert!(!s.lyric_display_options().romanization);
+        assert!(s.lyric_display_options().word_timing && s.lyric_display_options().karaoke);
+        s.lyrics_show_translation = false;
+        s.lyrics_word_timing = false;
+        let json = serde_json::to_string(&s).unwrap();
+        let restored: InterfaceSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.lyric_display_options(), s.lyric_display_options());
+        assert_eq!(restored.lyric_display_options().secondary_lines(Some(&"translation"), Some(&"romanization")), [None, None]);
+        s.lyrics_show_translation = true; s.lyrics_show_romanization = true; s.lyrics_romanization_first = true;
+        assert_eq!(s.lyric_display_options().secondary_lines(Some(&"translation"), Some(&"romanization")), [Some(&"romanization"), Some(&"translation")]);
+        assert!(!restored.lyric_fill_enabled());
     }
 }
