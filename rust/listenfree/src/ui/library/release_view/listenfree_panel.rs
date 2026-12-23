@@ -684,6 +684,8 @@ pub(crate) fn render_album_meta_column(
                 .line_height(px(layout::TITLE_LINE_HEIGHT))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(layout::TITLE_COLOR_RGB))
+                .whitespace_normal()
+                .line_clamp(layout::TITLE_MAX_LINES)
                 .text_ellipsis()
                 .child(props.title),
         )
@@ -696,8 +698,7 @@ pub(crate) fn render_album_meta_column(
                     .text_size(px(layout::ARTIST_FONT_SIZE))
                     .line_height(px(layout::ARTIST_LINE_HEIGHT))
                     .text_color(rgb(layout::ARTIST_COLOR_RGB))
-                    .overflow_hidden()
-                    .text_ellipsis()
+                    .whitespace_normal()
                     .cursor_pointer()
                     .hover(|s| s.text_color(rgb(layout::TITLE_COLOR_RGB)))
                     .on_click(move |ev, _, cx| {
