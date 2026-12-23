@@ -564,5 +564,14 @@
   "LF_SOURCE_INSPECT": "审核",
   "LF_ARTIST_SECTION_TRACK_COUNT": {
     "other": "{{count}} 首歌曲"
-  }
+  },
+  "LF_SOURCE_GRANT_ERROR": "无法保存或撤销授权。请输入空格分隔的 HTTPS 源站，不允许路径、通配符、凭据或非标准端口。",
+  "LF_SOURCE_REVOKE_GRANT": "撤销授权",
+  "LF_SOURCE_SET_GRANT": "设置允许的源站",
+  "LF_SOURCE_GRANT_SAVED": "已保存允许的源站，音源仍未启用。",
+  "LF_SOURCE_GRANT_HELP": "请输入空格分隔的 HTTPS 源站。导入的脚本不能自行获取授权。",
+  "LF_SOURCE_REVIEW_GRANT": "核对源站",
+  "LF_SOURCE_GRANT_CONFIRM_HELP": "请确认本脚本 SHA-256 对应的确切源站。保存授权不会启用脚本。",
+  "LF_SOURCE_CONFIRM_GRANT": "保存授权（仍停用）",
+  "LF_SOURCE_GRANT_INVALID": "授权记录无效，无法使用。请撤销后重新输入源站。"
 }

@@ -1,6 +1,6 @@
 //! User-initiated local LX script import. Never evaluates code or makes requests.
-//! A content-addressed private store deliberately has no "enabled" grant.
-//! A future isolated launcher must obtain separate per-digest/origin approval.
+//! Imported scripts remain inactive. Explicit per-digest/origin consent is
+//! stored separately and never starts script execution.
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -11,6 +11,7 @@ use std::{
 const MAX_SCRIPT: u64 = 1024 * 1024;
 const MAX_HEADER: usize = 8192;
 const MAX_SOURCES: usize = 128;
+const MAX_GRANT: u64 = 32 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SourceRecord {
@@ -18,6 +19,8 @@ pub(crate) struct SourceRecord {
     pub name: String,
     pub version: String,
     pub size: usize,
+    pub approved_origins: Vec<String>,
+    pub grant_unreadable: bool,
 }
 
 // Do not derive Debug on this type: the script may contain private credentials.
@@ -113,6 +116,8 @@ fn metadata(bytes: &[u8]) -> Result<SourceRecord> {
         name,
         version,
         size: bytes.len(),
+        approved_origins: Vec::new(),
+        grant_unreadable: false,
     })
 }
 
@@ -153,6 +158,11 @@ impl PendingSource {
         }
         if fs::read_dir(store)
             .map_err(|_| ImportError::Io)?
+            .filter(|entry| {
+                !entry
+                    .as_ref()
+                    .is_ok_and(|e| e.file_name() == "approved-origins")
+            })
             .take(MAX_SOURCES)
             .count()
             >= MAX_SOURCES
@@ -194,6 +204,11 @@ pub(crate) fn list(store: &Path) -> Result<Vec<SourceRecord>> {
     let mut output = Vec::new();
     for entry in fs::read_dir(store)
         .map_err(|_| ImportError::Io)?
+        .filter(|entry| {
+            !entry
+                .as_ref()
+                .is_ok_and(|e| e.file_name() == "approved-origins")
+        })
         .take(MAX_SOURCES)
     {
         let entry = entry.map_err(|_| ImportError::Io)?;
@@ -214,6 +229,11 @@ pub(crate) fn list(store: &Path) -> Result<Vec<SourceRecord>> {
         if let Ok(record) = bounded_file(&path).and_then(|b| metadata(&b))
             && record.digest == digest
         {
+            let mut record = record;
+            match read_origins(store, digest) {
+                Ok(origins) => record.approved_origins = origins,
+                Err(_) => record.grant_unreadable = true,
+            }
             output.push(record);
         }
     }
@@ -240,7 +260,145 @@ pub(crate) fn remove(store: &Path, digest: &str) -> Result<()> {
     if metadata(&bounded_file(&path)?)?.digest != digest {
         return Err(ImportError::Conflict);
     }
+    revoke_origins(store, digest)?;
     fs::remove_file(path).map_err(|_| ImportError::Io)
+}
+
+fn valid_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn grant_dir(store: &Path) -> std::path::PathBuf {
+    store.join("approved-origins")
+}
+
+fn verified_script(store: &Path, digest: &str) -> Result<Vec<u8>> {
+    if !valid_digest(digest)
+        || !fs::symlink_metadata(store)
+            .map_err(|_| ImportError::Io)?
+            .file_type()
+            .is_dir()
+    {
+        return Err(ImportError::Invalid);
+    }
+    let bytes = bounded_file(&store.join(format!("{digest}.js")))?;
+    if metadata(&bytes)?.digest != digest {
+        return Err(ImportError::Conflict);
+    }
+    Ok(bytes)
+}
+
+/// User must review the canonical exact origins and the digest before calling
+/// this. A script cannot supply permission through its own metadata.
+pub(crate) fn approve_origins(store: &Path, digest: &str, origins: &[String]) -> Result<()> {
+    verified_script(store, digest)?;
+    let canonical = meliora_core::source_origin_policy::canonical_approved_origins(origins)
+        .ok_or(ImportError::Invalid)?;
+    if canonical != origins {
+        return Err(ImportError::Invalid);
+    }
+    let dir = grant_dir(store);
+    fs::create_dir_all(&dir).map_err(|_| ImportError::Io)?;
+    if !fs::symlink_metadata(&dir)
+        .map_err(|_| ImportError::Io)?
+        .file_type()
+        .is_dir()
+    {
+        return Err(ImportError::Invalid);
+    }
+    let bytes = serde_json::to_vec(&canonical).map_err(|_| ImportError::Invalid)?;
+    if bytes.len() as u64 > MAX_GRANT {
+        return Err(ImportError::TooLarge);
+    }
+    let path = dir.join(format!("{digest}.json"));
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).map_err(|_| ImportError::Conflict)?;
+    if file
+        .write_all(&bytes)
+        .and_then(|_| file.sync_all())
+        .is_err()
+    {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(ImportError::Io);
+    }
+    Ok(())
+}
+
+pub(crate) fn read_origins(store: &Path, digest: &str) -> Result<Vec<String>> {
+    verified_script(store, digest)?;
+    let dir = grant_dir(store);
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    if !fs::symlink_metadata(&dir)
+        .map_err(|_| ImportError::Io)?
+        .file_type()
+        .is_dir()
+    {
+        return Err(ImportError::Invalid);
+    }
+    let path = dir.join(format!("{digest}.json"));
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(ImportError::Io),
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_GRANT {
+        return Err(ImportError::Invalid);
+    }
+    let mut f = fs::File::open(&path).map_err(|_| ImportError::Io)?;
+    let mut bytes = Vec::new();
+    (&mut f)
+        .take(MAX_GRANT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ImportError::Io)?;
+    if bytes.len() as u64 > MAX_GRANT {
+        return Err(ImportError::TooLarge);
+    }
+    let origins: Vec<String> = serde_json::from_slice(&bytes).map_err(|_| ImportError::Invalid)?;
+    let canonical = meliora_core::source_origin_policy::canonical_approved_origins(&origins)
+        .ok_or(ImportError::Invalid)?;
+    if canonical != origins {
+        return Err(ImportError::Invalid);
+    }
+    Ok(canonical)
+}
+
+pub(crate) fn revoke_origins(store: &Path, digest: &str) -> Result<()> {
+    if !valid_digest(digest)
+        || !fs::symlink_metadata(store)
+            .map_err(|_| ImportError::Io)?
+            .file_type()
+            .is_dir()
+    {
+        return Err(ImportError::Invalid);
+    }
+    let dir = grant_dir(store);
+    if !dir.exists() {
+        return Ok(());
+    }
+    if !fs::symlink_metadata(&dir)
+        .map_err(|_| ImportError::Io)?
+        .file_type()
+        .is_dir()
+    {
+        return Err(ImportError::Invalid);
+    }
+    match fs::remove_file(dir.join(format!("{digest}.json"))) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(ImportError::Io),
+    }
 }
 
 #[cfg(test)]
@@ -292,6 +450,46 @@ mod tests {
         remove(&store, &saved.digest).unwrap();
         assert!(list(&store).unwrap().is_empty());
         assert_eq!(fs::read(&chosen).unwrap(), bytes);
+    }
+    #[test]
+    fn consent_bound_to_exact_digest_and_revocable() {
+        let tmp = Scratch::new();
+        let source = tmp.0.join("s.js");
+        let store = tmp.0.join("store");
+        fs::write(&source, b"/* synthetic never run */").unwrap();
+        let a = PendingSource::inspect(&source)
+            .unwrap()
+            .import(&store)
+            .unwrap();
+        let origins = vec!["https://example.com".to_owned()];
+        assert!(read_origins(&store, &a.digest).unwrap().is_empty());
+        approve_origins(&store, &a.digest, &origins).unwrap();
+        assert_eq!(list(&store).unwrap()[0].approved_origins, origins);
+        assert!(approve_origins(&store, &a.digest, &origins).is_err());
+        fs::write(&source, b"/* different revision */").unwrap();
+        let b = PendingSource::inspect(&source)
+            .unwrap()
+            .import(&store)
+            .unwrap();
+        assert!(read_origins(&store, &b.digest).unwrap().is_empty());
+        revoke_origins(&store, &a.digest).unwrap();
+        assert!(read_origins(&store, &a.digest).unwrap().is_empty());
+        approve_origins(&store, &a.digest, &origins).unwrap();
+        let grant = grant_dir(&store).join(format!("{}.json", a.digest));
+        fs::write(&grant, b"not a grant").unwrap();
+        assert!(read_origins(&store, &a.digest).is_err());
+        let records = list(&store).unwrap();
+        let corrupted = records.iter().find(|r| r.digest == a.digest).unwrap();
+        assert!(corrupted.grant_unreadable && corrupted.approved_origins.is_empty());
+        revoke_origins(&store, &a.digest).unwrap();
+        approve_origins(&store, &a.digest, &origins).unwrap();
+        remove(&store, &a.digest).unwrap();
+        assert!(
+            !grant_dir(&store)
+                .join(format!("{}.json", a.digest))
+                .exists()
+        );
+        assert!(read_origins(&store, &a.digest).is_err());
     }
     #[test]
     fn malformed_overlarge_and_tampered_not_trusted() {

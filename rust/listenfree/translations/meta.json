@@ -1321,97 +1321,97 @@
   },
   "LF_SOURCE_ACTIVE": {
     "context": "sources.rs",
-    "definedIn": "src/ui/settings/sources.rs:226",
+    "definedIn": "src/ui/settings/sources.rs:304",
     "plural": false,
     "description": null
   },
   "LF_SOURCE_BROWSE": {
     "context": "sources.rs",
-    "definedIn": "src/ui/settings/sources.rs:232",
+    "definedIn": "src/ui/settings/sources.rs:310",
     "plural": false,
     "description": null
   },
   "LF_SOURCE_CHOOSE": {
     "context": "sources.rs",
-    "definedIn": "src/ui/settings/sources.rs:81",
+    "definedIn": "src/ui/settings/sources.rs:90",
     "plural": false,
     "description": null
   },
   "LF_SOURCE_EMPTY": {
     "context": "sources.rs",
-    "definedIn": "src/ui/settings/sources.rs:256",
+    "definedIn": "src/ui/settings/sources.rs:334",
     "plural": false,
     "description": null
   },
   "LF_SOURCE_IMPORT": {
     "context": "sources.rs",
-    "definedIn": "src/ui/settings/sources.rs:228",
+    "definedIn": "src/ui/settings/sources.rs:306",
     "plural": false,
     "description": null
   },
   "LF_SOURCE_IMPORTED": {
     "context": "sources.rs",
-    "definedIn": "src/ui/settings/sources.rs:254",
+    "definedIn": "src/ui/settings/sources.rs:332",
     "plural": false,
     "description": null
   },
   "LF_SOURCE_IMPORT_FAILED": {
     "context": "sources.rs",
-    "definedIn": "src/ui/settings/sources.rs:242",
+    "definedIn": "src/ui/settings/sources.rs:320",
     "plural": false,
     "description": null
   },
   "LF_SOURCE_IMPORT_HELP": {
     "context": "sources.rs",
-    "definedIn": "src/ui/settings/sources.rs:229",
+    "definedIn": "src/ui/settings/sources.rs:307",
     "plural": false,
     "description": null
   },
   "LF_SOURCE_INSPECT": {
     "context": "sources.rs",
-    "definedIn": "src/ui/settings/sources.rs:239",
+    "definedIn": "src/ui/settings/sources.rs:317",
     "plural": false,
     "description": null
   },
   "LF_SOURCE_MANAGER": {
     "context": "sources.rs",
-    "definedIn": "src/ui/settings/sources.rs:225",
+    "definedIn": "src/ui/settings/sources.rs:303",
     "plural": false,
     "description": null
   },
   "LF_SOURCE_MANUAL": {
     "context": "sources.rs",
-    "definedIn": "src/ui/settings/sources.rs:235",
+    "definedIn": "src/ui/settings/sources.rs:313",
     "plural": false,
     "description": null
   },
   "LF_SOURCE_MANUAL_HELP": {
     "context": "sources.rs",
-    "definedIn": "src/ui/settings/sources.rs:236",
+    "definedIn": "src/ui/settings/sources.rs:314",
     "plural": false,
     "description": null
   },
   "LF_SOURCE_NO_ACTIVE": {
     "context": "sources.rs",
-    "definedIn": "src/ui/settings/sources.rs:227",
+    "definedIn": "src/ui/settings/sources.rs:305",
     "plural": false,
     "description": null
   },
   "LF_SOURCE_REMOVE": {
     "context": "sources.rs",
-    "definedIn": "src/ui/settings/sources.rs:264",
+    "definedIn": "src/ui/settings/sources.rs:359",
     "plural": false,
     "description": null
   },
   "LF_SOURCE_REMOVE_CONFIRM": {
     "context": "sources.rs",
-    "definedIn": "src/ui/settings/sources.rs:264",
+    "definedIn": "src/ui/settings/sources.rs:359",
     "plural": false,
     "description": null
   },
   "LF_SOURCE_SAVE_PENDING": {
     "context": "sources.rs",
-    "definedIn": "src/ui/settings/sources.rs:247",
+    "definedIn": "src/ui/settings/sources.rs:325",
     "plural": false,
     "description": null
   },
@@ -1423,7 +1423,7 @@
   },
   "LF_SOURCE_UNNAMED": {
     "context": "sources.rs",
-    "definedIn": "src/ui/settings/sources.rs:219",
+    "definedIn": "src/ui/settings/sources.rs:297",
     "plural": false,
     "description": null
   },
@@ -3159,6 +3159,60 @@
     "context": "listenfree_album_sections.rs",
     "definedIn": "src/ui/library/artist_detail_view/listenfree_album_sections.rs:215",
     "plural": true,
+    "description": null
+  },
+  "LF_SOURCE_CONFIRM_GRANT": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:383",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_GRANT_CONFIRM_HELP": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:380",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_GRANT_ERROR": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:336",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_GRANT_HELP": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:367",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_GRANT_INVALID": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:362",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_GRANT_SAVED": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:364",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_REVIEW_GRANT": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:371",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_REVOKE_GRANT": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:352",
+    "plural": false,
+    "description": null
+  },
+  "LF_SOURCE_SET_GRANT": {
+    "context": "sources.rs",
+    "definedIn": "src/ui/settings/sources.rs:353",
+    "plural": false,
     "description": null
   }
 }

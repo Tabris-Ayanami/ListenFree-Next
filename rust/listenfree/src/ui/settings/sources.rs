@@ -26,6 +26,10 @@ pub struct SourceSettings {
     pending: Option<PendingSource>,
     manual_path: Entity<Textbox>,
     remove_confirm: Option<String>,
+    origin_entry: Entity<Textbox>,
+    editing_grant: Option<String>,
+    reviewed_grant: Option<(String, Vec<String>)>,
+    permission_failed: bool,
     busy: bool,
     failed: bool,
 }
@@ -39,11 +43,16 @@ impl SourceSettings {
                     view.update(cx, |this: &mut Self, cx| this.inspect_manual(cx));
                 }
             });
+            let origin_entry = Textbox::new_with_submit(cx, Default::default(), |_| {});
             let mut this = Self {
                 sources: Vec::new(),
                 pending: None,
                 manual_path,
                 remove_confirm: None,
+                origin_entry,
+                editing_grant: None,
+                reviewed_grant: None,
+                permission_failed: false,
                 busy: false,
                 failed: false,
             };
@@ -173,6 +182,71 @@ impl SourceSettings {
         })
         .detach();
     }
+
+    fn begin_grant(&mut self, digest: String, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.origin_entry.update(cx, |input, cx| input.reset(cx));
+        self.editing_grant = Some(digest);
+        self.reviewed_grant = None;
+        self.permission_failed = false;
+        cx.notify();
+    }
+
+    fn review_grant(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(digest) = self.editing_grant.clone() else {
+            return;
+        };
+        let value = self.origin_entry.read(cx).value(cx);
+        let raw: Vec<String> = value.split_ascii_whitespace().map(str::to_owned).collect();
+        let origins = meliora_core::source_origin_policy::canonical_approved_origins(&raw);
+        self.permission_failed = origins.is_none();
+        self.reviewed_grant = origins.map(|origins| (digest, origins));
+        cx.notify();
+    }
+
+    fn change_grant(
+        &mut self,
+        digest: String,
+        origins: Option<Vec<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.permission_failed = false;
+        self.editing_grant = None;
+        self.reviewed_grant = None;
+        self.origin_entry.update(cx, |input, cx| input.reset(cx));
+        cx.notify();
+        let path = store();
+        cx.spawn(async move |this, cx| {
+            let result = meliora_core::RUNTIME
+                .spawn_blocking(move || {
+                    match origins {
+                        Some(origins) => source_review::approve_origins(&path, &digest, &origins)?,
+                        None => source_review::revoke_origins(&path, &digest)?,
+                    }
+                    source_review::list(&path)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.busy = false;
+                match result {
+                    Ok(Ok(rows)) => view.sources = rows,
+                    _ => view.permission_failed = true,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn remove(&mut self, digest: String, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -183,6 +257,8 @@ impl SourceSettings {
             return;
         }
         self.remove_confirm = None;
+        self.editing_grant = None;
+        self.reviewed_grant = None;
         self.busy = true;
         self.failed = false;
         cx.notify();
@@ -214,6 +290,8 @@ impl Render for SourceSettings {
         let pending = self.pending.as_ref().map(|s| s.record().clone());
         let rows = self.sources.clone();
         let remove_confirm = self.remove_confirm.clone();
+        let editing_grant = self.editing_grant.clone();
+        let reviewed_grant = self.reviewed_grant.clone();
         let record_name = |record: &SourceRecord| -> SharedString {
             if record.name.is_empty() {
                 tr!("LF_SOURCE_UNNAMED", "Unnamed source").into()
@@ -254,16 +332,58 @@ impl Render for SourceSettings {
             .child(section_header(tr!("LF_SOURCE_IMPORTED","Imported sources (inactive)")))
             .when(rows.is_empty() && !busy, |d| d.child(div().text_sm().text_color(theme.text_secondary)
                 .child(tr!("LF_SOURCE_EMPTY","No imported sources."))))
+            .when(self.permission_failed, |d| d.child(div().text_sm().text_color(theme.text_secondary).child(
+                tr!("LF_SOURCE_GRANT_ERROR","Could not save or revoke permission. Enter exact HTTPS origins separated by spaces; no paths, wildcards, credentials or nonstandard ports."))))
             .children(rows.into_iter().enumerate().map(|(index, record)| {
                 let confirm = remove_confirm.as_deref() == Some(record.digest.as_str());
                 let digest = record.digest.clone();
                 let name = record_name(&record);
                 let details = format!("{} · {} B · {}",record.version,record.size,record.digest);
-                label(("lf-source-entry",index as u64),name).subtext(SharedString::from(details))
-                    .child(button().id(("lf-source-remove",index as u64)).intent(ButtonIntent::Secondary)
-                        .child(if confirm { tr!("LF_SOURCE_REMOVE_CONFIRM","Confirm remove") } else { tr!("LF_SOURCE_REMOVE","Remove") })
-                        .when(busy, |b| b.opacity(0.38).cursor_default())
-                        .when(!busy, |b| b.on_click(cx.listener(move |view,_,_,cx| view.remove(digest.clone(),cx)))))
+                let permission_digest = digest.clone();
+                let grant_digest = digest.clone();
+                let editing = editing_grant.as_deref() == Some(record.digest.as_str());
+                let reviewed = reviewed_grant.as_ref().filter(|(d,_)| d == &record.digest);
+                let has_grant = !record.approved_origins.is_empty() || record.grant_unreadable;
+                div().flex().flex_col().gap(px(5.))
+                    .child(label(("lf-source-entry",index as u64),name).subtext(SharedString::from(details))
+                        .child(div().flex().gap(px(6.))
+                            .child(button().id(("lf-source-grant", index as u64)).intent(ButtonIntent::Secondary)
+                                .child(if has_grant {
+                                    tr!("LF_SOURCE_REVOKE_GRANT","Revoke permission")
+                                } else { tr!("LF_SOURCE_SET_GRANT","Set allowed origins") })
+                                .when(!busy, |b| b.on_click(cx.listener(move |view,_,_,cx| {
+                                    if has_grant { view.change_grant(permission_digest.clone(),None,cx); }
+                                    else { view.begin_grant(permission_digest.clone(),cx); }
+                                }))))
+                            .child(button().id(("lf-source-remove",index as u64)).intent(ButtonIntent::Secondary)
+                                .child(if confirm { tr!("LF_SOURCE_REMOVE_CONFIRM","Confirm remove") } else { tr!("LF_SOURCE_REMOVE","Remove") })
+                                .when(busy, |b| b.opacity(0.38).cursor_default())
+                                .when(!busy, |b| b.on_click(cx.listener(move |view,_,_,cx| view.remove(digest.clone(),cx)))))))
+                    .when(record.grant_unreadable, |d| d.child(div().text_xs().text_color(theme.text_secondary).child(tr!("LF_SOURCE_GRANT_INVALID","Permission data is invalid and cannot be used. Revoke it before entering new origins."))))
+                    .when(!record.approved_origins.is_empty(), |d| d.child(div().text_xs().text_color(theme.text_secondary)
+                        .child(tr!("LF_SOURCE_GRANT_SAVED","Allowed origins saved. Script remains inactive."))
+                        .children(record.approved_origins.iter().cloned().map(|o| div().child(SharedString::from(o))))))
+                    .when(editing && !busy, |d| d
+                        .child(div().text_sm().child(tr!("LF_SOURCE_GRANT_HELP","Enter exact HTTPS origins separated by spaces. Imported scripts cannot choose their own permissions.")))
+                        .child(div().flex().items_center().gap(px(6.))
+                            .child(div().w(px(280.)).child(self.origin_entry.clone()))
+                            .child(button().id(("lf-source-grant-review",index as u64))
+                                .child(tr!("LF_SOURCE_REVIEW_GRANT","Review origins"))
+                                .on_click(cx.listener(|view,_,_,cx| view.review_grant(cx))))
+                            .child(button().id(("lf-source-grant-cancel",index as u64)).intent(ButtonIntent::Secondary)
+                                .child(tr!("CANCEL")).on_click(cx.listener(|view,_,_,cx| {
+                                    view.editing_grant=None; view.reviewed_grant=None;cx.notify();
+                                }))))
+                        .when_some(reviewed, |d, (_, origins)| {
+                            let origins=origins.clone();
+                            let to_save=origins.clone();
+                            d.child(div().text_sm().child(tr!("LF_SOURCE_GRANT_CONFIRM_HELP","Confirm these exact origins for this script SHA-256. Saving permission does not enable execution.")))
+                                .children(origins.into_iter().map(|o| div().text_sm().child(SharedString::from(o))))
+                                .child(button().id(("lf-source-grant-confirm",index as u64))
+                                    .child(tr!("LF_SOURCE_CONFIRM_GRANT","Save permission (inactive)"))
+                                    .on_click(cx.listener(move |view,_,_,cx| view.change_grant(grant_digest.clone(),Some(to_save.clone()),cx))))
+                        }))
+
             }))
     }
 }
