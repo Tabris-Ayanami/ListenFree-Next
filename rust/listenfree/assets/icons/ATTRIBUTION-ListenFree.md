@@ -12,3 +12,5 @@ The 23 original `listenfree-*.svg` files are copied byte-for-byte from the proje
 - Playlist detail song table (#50): byte-exact original `playNext.svg` (323 bytes, SHA-256 `b20348c1499de0d74f7392fde6f4e819a5895c5482f39aa4ff1f247de4f01d3f`) in `listenfree-playNext.svg`, used by `PlaylistSongRow`'s "Play next" hover action; download, favorite, play, and placeholder note icons reuse existing `listenfree-download.svg`, `listenfree-heart.svg`, `listenfree-heartFilled.svg`, `listenfree-play.svg`, and `listenfree-music.svg` without duplication.
 
 They are used through the existing GPUI SVG tint path as QML `IconGlyph` did through `MultiEffect` colorization. Existing Meliora/Tabler assets and their separate licenses are unchanged. This private project reuse is not a general redistribution license or a clearance of unrelated assets.
+
+- `listenfree-sourceSwap.svg`: original `music_player_desktop/assets/icons/sourceSwap.svg`, ListenFree-desktop commit `09e69cfe03520709aa6b131adbda131516214371`, SHA-256 `0fe6eabfb81994096444292b8f3a1907dc072ed58fe8d72f7d7a277b778a4f0f`; exact bytes, used for local source management.

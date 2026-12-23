@@ -1,4 +1,4 @@
-(function (emit, scriptInfo) {
+(function (emit, scriptInfo, nativeUtil) {
     "use strict";
     // Port of ListenFree's source-host event boundary. The Rust parent brokers
     // every external operation; the JS child has no private account or OS API.
@@ -47,6 +47,35 @@
     root.clearTimeout = id => {
         if (timers.delete(id)) send({type:"timer_cancel", id});
     };
+    // Utility bridge is closure-private. Strings/buffers are converted only
+    // after size checks, and Rust independently enforces per-session budgets.
+    const MAX_UTIL = 512 * 1024;
+    const bytesHex = value => {
+        const b = root.Buffer.isBuffer(value) ? value : root.Buffer.from(value);
+        if (b.length > MAX_UTIL) throw new Error("utility limit");
+        return b.toString("hex");
+    };
+    const asBuffer = hex => root.Buffer.from(hex, "hex");
+    const callUtil = (op, data, a = "", b = "", c = "") => nativeUtil(op, bytesHex(data), a, b, c);
+    const crypto = Object.freeze({
+        md5: value => callUtil("md5", value),
+        randomBytes: size => {
+            if (!Number.isSafeInteger(size) || size < 0 || size > MAX_UTIL) throw new Error("utility limit");
+            return asBuffer(nativeUtil("random", "", String(size), "", ""));
+        },
+        aesEncrypt: (input, mode, key, iv) => {
+            if (typeof mode !== "string" || mode.length > 32) throw new Error("utility mode");
+            return asBuffer(callUtil("aes", input, mode.toLowerCase(), bytesHex(key), iv == null ? "" : bytesHex(iv)));
+        },
+        rsaEncrypt: (input, key) => {
+            if (typeof key !== "string" || key.length > 4096) throw new Error("utility key");
+            return asBuffer(callUtil("rsa", input, key));
+        }
+    });
+    const zlib = Object.freeze({
+        inflate: input => resolve().then(() => asBuffer(callUtil("inflate", input))),
+        deflate: input => resolve().then(() => asBuffer(callUtil("deflate", input)))
+    });
     root.lx = Object.freeze({
         version: "2.0.0", env:"desktop", EVENT_NAMES:events,
         currentScriptInfo:Object.freeze(parse(scriptInfo)),
@@ -87,6 +116,7 @@
             return () => { if (requests.delete(id)) send({type:"http_cancel", id}); };
         },
         utils:Object.freeze({
+            crypto, zlib,
             buffer:Object.freeze({
                 from:(value, encoding)=>root.Buffer.from(value, encoding),
                 bufToString:(value, encoding)=>root.Buffer.from(value, "binary").toString(encoding || "utf8")
