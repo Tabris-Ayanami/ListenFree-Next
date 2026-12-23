@@ -1,7 +1,6 @@
 use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 
-use crate::ui::design::ICON_MD;
-use cntp_i18n::tr;
+use cntp_i18n::{tr, trn};
 use gpui::*;
 use prelude::FluentBuilder;
 use rustc_hash::FxHashMap;
@@ -9,30 +8,14 @@ use rustc_hash::FxHashMap;
 use crate::ui::{
     app::Pool,
     caching::meliora_cache,
-    components::{
-        button::{ButtonSize, button},
-        icons::{DOTS_VERTICAL, STAR, STAR_FILLED, icon},
-        playback_controls::playback_controls,
-        popover::{PopoverPosition, popover},
-        scrollbar::{ScrollableHandle, floating_scrollbar},
-        table::table_data::capped_table_width,
-        tooltip::build_tooltip,
-    },
+    components::scrollbar::{ScrollableHandle, floating_scrollbar},
     library::{
-        collection_summary::format_collection_summary,
-        context_menus::{
-            AlbumContextMenuContext, album::AlbumContextMenu, navigate_to_album_artists,
-            queue_items_from_tracks,
-        },
-        detail_close_button,
-        track_item::{ArtistNameVisibility, TrackItem, TrackItemLeftField, TrackItemOptions},
+        EscapeBack, collection_summary::format_collection_summary,
+        context_menus::play_from_track_listing,
     },
-    models::{
-        LIKED_SONGS_PLAYLIST_ID, Models, PlaybackInfo, is_track_available_snapshot,
-        toggle_album_like,
-    },
+    library_table::listenfree_song_layout::{SongNavAction, resolve_song_nav_action},
+    models::{LIKED_SONGS_PLAYLIST_ID, Models, PlaybackInfo, is_track_available_snapshot},
     scroll_follow::SmoothScrollFollow,
-    theme::Theme,
     util::{create_or_retrieve_view, prune_views, reduced_motion_enabled},
 };
 use meliora_library::{
@@ -44,21 +27,29 @@ use meliora_library::{
 };
 use meliora_playback::thread::PlaybackState;
 
+mod listenfree_layout;
+mod listenfree_panel;
+
+use listenfree_layout::{
+    self as layout, AlbumWindowMode, ReleaseTableLayout, compute_album_window_layout,
+    compute_release_table_layout, extract_album_year, format_album_year_and_tracks,
+    resolve_album_title, resolve_release_action_state, size_changed,
+};
+use listenfree_panel::{
+    AlbumMetaProps, ReleaseTrackRow, render_album_menu_trigger, render_album_meta_column,
+    render_album_window_surface, render_close_button, render_release_table_header,
+};
+
 const RELEASE_SCROLL_ANIMATION_DURATION: Duration = Duration::from_millis(250);
 
-/// 发行页头部里专辑封面盒子及其图像的固定尺寸。
-const COVER_SIZE_PX: f32 = 160.0;
+/// 变高虚拟化列表的过绘带（视口上下额外渲染的像素）：约一行标准 `SongRow` 高度（62px）。
+const LIST_OVERDRAW_PX: f32 = layout::NORMAL_ROW_HEIGHT;
 
-/// 变高虚拟化列表的过绘带（视口上下额外渲染的像素）：约一行主行高
-/// （主行 39px + 边界取整；先例 lyrics.rs 用 60px 行高/400px 过绘，本页行矮）。
-const LIST_OVERDRAW_PX: f32 = 40.0;
-
-/// 未测量条目的统一高度提示：滚动条在首次绘制收敛真实高度之前按它近似
-/// （先例 lyrics.rs 的 `reset_with_uniform_height` 60px）。
-const ROW_HEIGHT_HINT_PX: f32 = 40.0;
+/// 未测量条目的统一高度提示：对齐 `SongRow.qml` 标准行高（62px）。
+const ROW_HEIGHT_HINT_PX: f32 = layout::NORMAL_ROW_HEIGHT;
 
 /// 列表条目总数：头部占 0、曲目 i 在条目 i+1、页脚在条目 n+1（空专辑即
-/// 头部 + 页脚两条，与占位头部始终可见的既有行为一致）。
+/// 头部 + 页脚两条，与占位条目始终存在的既有映射不变量一致）。
 fn release_list_item_count(track_count: usize) -> usize {
     track_count + 2
 }
@@ -69,7 +60,7 @@ fn track_list_index(track_index: usize) -> usize {
 }
 
 /// 判定第 `index` 首曲目是否渲染组头：专辑首曲 / 每张碟的 1 号轨 / 碟号变化处。
-/// 纯函数（原判定内联在行实体构造闭包里，提出来供测试与按需装配共用）。
+/// 纯函数（供测试与按需装配共用）。
 fn track_is_group_start(tracks: &[Track], index: usize) -> bool {
     let track = &tracks[index];
     index == 0
@@ -79,9 +70,8 @@ fn track_is_group_start(tracks: &[Track], index: usize) -> bool {
             .is_some_and(|t| t.disc_number != track.disc_number)
 }
 
-/// 后台加载落地前显示的占位：此刻只知道 id，所以头部渲染为空、曲目列表保持空白，
-/// 其余字段等 `reload` 完成时填入。在我们脚下被删除的专辑（例如清理扫描）同样永远
-/// 拿不到真实数据——它持续渲染这张空发行页，而不是把 UI 线程 panic 掉。
+/// 后台加载落地前显示的占位：此刻只知道 id，其余字段等 `reload` 完成时填入。
+/// 被删除的专辑持续渲染空发行页，而不是把 UI 线程 panic 掉。
 fn placeholder_album(album_id: i64) -> Album {
     Album {
         id: album_id,
@@ -100,70 +90,58 @@ fn compute_all_liked(cx: &App, tracks: &[Track]) -> bool {
     if tracks.is_empty() {
         return false;
     }
-    // 缓存集合是异步落地的、本视图观察它，所以点赞/取消赞不再花一次 UI 线程上的
-    // `block_on` 查询。
     let Some(liked) = cx.global::<Models>().liked_ids.read(cx).clone() else {
         return false;
     };
     tracks.iter().all(|track| liked.contains(&track.id))
 }
 
-/// 曲目行的按需装配参数：行实体不再在加载完成时全量预建——render 的
-/// `gpui::list()` 变高虚拟化（先例 lyrics.rs / finder.rs）只对「可见 + 过绘」
-/// 条目运行 `render_item`，行实体按需建进 `ReleaseView::row_views`，滚出
-/// VIEW_KEEP_AROUND 带之外由 `prune_views` 修剪。本结构只存构建行所需的定型
-/// 参数，render 每帧克隆进条目闭包的只是 Arc 引用计数。不用 `uniform_list`：
-/// 行高不恒定（组头行在 39px 主行上方追加 ~45px 组头 div），而本仓 gpui
-/// checkout 无 ItemHeight 枚举，uniform_list 会把单个条目的测量高度强钳到全
-/// 列表（条目 0 恒为 ~84px 组头行 → 全列表按 84px 计，行间出空洞）——
-/// GPUI_HARDCORE_PERFORMANCE.md §38「未虚拟化」的旧口径随本次迁移作废。
-/// `show_go_to_album`/`show_go_to_artist` 原是构造参数，但两个调用点的实值
-/// 恒为 false/true，直接定死，免得行装配守卫还得比对它们。
+/// 曲目行的按需装配参数：虚拟化 `gpui::list()` 只对「可见 + 过绘」条目运行
+/// `render_item`，行实体按需建进 `ReleaseView::row_views`，滚出带外由 `prune_views` 修剪。
 struct TrackListing {
     tracks: Arc<Vec<Track>>,
-    artist_name_visibility: ArtistNameVisibility,
+    album_title: SharedString,
+    album_artist: Option<DBString>,
     vinyl_numbering: bool,
-    /// 找出最大的曲目号并交给 track item 用于测量宽度。
-    max_track_num_str: Option<SharedString>,
+    selected_track_id: Entity<Option<i64>>,
+    table_focus_handle: FocusHandle,
+    table_layout: Entity<ReleaseTableLayout>,
 }
 
 impl TrackListing {
     fn new(
         tracks: Arc<Vec<Track>>,
-        artist_name_visibility: ArtistNameVisibility,
+        album_title: SharedString,
+        album_artist: Option<DBString>,
         vinyl_numbering: bool,
+        selected_track_id: Entity<Option<i64>>,
+        table_focus_handle: FocusHandle,
+        table_layout: Entity<ReleaseTableLayout>,
     ) -> Self {
-        let max_track_num_str = tracks
-            .iter()
-            .filter_map(|t| t.track_number)
-            .max()
-            .map(|n| format!("{}", n).into());
-
         Self {
             tracks,
-            artist_name_visibility,
+            album_title,
+            album_artist,
             vinyl_numbering,
-            max_track_num_str,
+            selected_track_id,
+            table_focus_handle,
+            table_layout,
         }
     }
 
-    /// 按需构建第 `index` 首曲目的行实体（只在 `render_item` 为可见/过绘条目
-    /// 装配时调用；行实体的建造成本是一次快照集合查找 + 元素树，无 DB/stat）。
-    fn build_row(&self, index: usize, cx: &mut App) -> Entity<TrackItem> {
-        TrackItem::new(
+    fn build_row(&self, index: usize, cx: &mut App) -> Entity<ReleaseTrackRow> {
+        ReleaseTrackRow::new(
             cx,
             self.tracks[index].clone(),
-            self.artist_name_visibility.clone(),
-            TrackItemLeftField::TrackNum,
-            None,
-            self.max_track_num_str.clone(),
-            None,
-            TrackItemOptions {
-                is_start: track_is_group_start(&self.tracks, index),
-                vinyl_numbering: self.vinyl_numbering,
-                show_go_to_album: false,
-                show_go_to_artist: true,
-            },
+            index,
+            track_is_group_start(&self.tracks, index),
+            self.vinyl_numbering,
+            self.album_title.clone(),
+            self.album_artist.clone(),
+            self.tracks.clone(),
+            self.selected_track_id.clone(),
+            self.table_focus_handle.clone(),
+            self.table_layout.clone(),
         )
     }
 }
@@ -175,56 +153,38 @@ pub struct ReleaseView {
     /// 逐曲目的可用性，加载时算一次，而不是每帧 N 次 stat。
     tracks_available: Arc<Vec<bool>>,
     track_listing: Arc<TrackListing>,
-    /// 按列表条目缓存（键 = 条目 idx，曲目 i 在条目 i+1）的行实体：虚拟化后只在
-    /// `render_item` 装配可见/过绘条目时创建，滚出 VIEW_KEEP_AROUND 带即被
-    /// `prune_views` 修剪（先例 finder.rs 的 views_model / artist_detail_view 的
-    /// grid_views）。
-    row_views: Entity<FxHashMap<usize, Entity<TrackItem>>>,
-    /// 上一次装配到达的条目，供 `prune_views` 计算修剪带（先例 finder.rs）。
+    /// 按列表条目缓存（键 = 条目 idx，曲目 i 在条目 i+1）的有界行实体缓存。
+    row_views: Entity<FxHashMap<usize, Entity<ReleaseTrackRow>>>,
+    /// 上一次装配到达的条目，供 `prune_views` 计算修剪带。
     render_counter: Entity<usize>,
-    /// 变高虚拟化列表状态（`gpui::list`；先例 lyrics.rs）。条目映射见
-    /// [`release_list_item_count`]；条目内容变化时在 `apply_loaded` 里
-    /// `reset_with_uniform_height`，行装配守卫判定未变时保留滚动位置与已测行高。
+    /// 变高虚拟化列表状态（`gpui::list`）。
     list_state: ListState,
-    /// 每次加载都自增，使晚于新一轮完成的慢加载不能覆盖它（与 `Table::reload_rows`
-    /// 同一个守卫）。
+    /// 每次加载自增，使晚于新一轮完成的慢加载不能覆盖新结果。
     load_generation: u64,
+    /// 首次 `reload` 落地后置真，避免加载期间闪现占位文案或过早消费滚动恢复。
+    loaded: bool,
+    /// `canvas` 探针测得的实际可用内容区域宽高（已扣侧栏与可选队列面板）。
+    measured_size: Option<(f32, f32)>,
+    pending_measured_size: Rc<Cell<Option<(f32, f32)>>>,
+    table_layout: Entity<ReleaseTableLayout>,
+    selected_track_id: Entity<Option<i64>>,
+    focus_handle: FocusHandle,
     collection_summary: SharedString,
+    year_and_tracks: SharedString,
     release_info: Option<SharedString>,
-    img_path: SharedString,
-    /// 抽象滚动句柄（List 变体）：offset 语义与 `Regular` 相同（负 y，0 = 顶部），
-    /// 导航历史的原始 offset 原样往返。
     scroll_handle: ScrollableHandle,
     pending_scroll: Option<usize>,
-    /// 导航历史要恢复的原始 offset y：列表首次布局前 `set_offset_from_scrollbar`
-    /// 会因 `last_layout_bounds` 为 None 静默早退（list.rs 的实现），故存到这里，
-    /// 借 PendingLayout 重试环等 viewport 就绪的帧再写入。
+    /// 导航历史要恢复的原始 offset y：等待 `loaded` 且 viewport 就绪后再写入。
     pending_restore: Option<f32>,
+    restore_layout_frames: u8,
     scroll_follow: SmoothScrollFollow,
     scroll_frame_scheduled: bool,
     all_liked: bool,
-    /// 加载时算好并缓存：`tracks_available` 一旦建就不可变，于是头部不再每次渲染
-    /// 都重扫一遍。
     has_available_tracks: bool,
-    /// 当前播放的曲目是否属于本专辑。由 `PlaybackInfo::current_track` 推导，在
-    /// 曲目变更时（下面的观察者）与加载时重算——字段本身非每帧重算。它只驱动
-    /// 头部播放控件的高亮；行内高亮的承重墙是 track_item.rs 里每行每帧对
-    /// current_track 的读取（唤醒窗口并随整帧重渲生效），观察者的 `!=` 守卫
-    /// 拦不住、也不需要拦换曲重渲帧。
     current_track_in_album: bool,
     menu_open: bool,
-    track_ids: std::rc::Rc<[i64]>,
-    /// 只解析一次；否则页脚每帧都要重新解析它。
+    track_ids: Rc<[i64]>,
     release_date_utc: Option<chrono::DateTime<chrono::Utc>>,
-}
-
-/// [`ReleaseView::render_header`] 的头部渲染标志位，打包成一个结构体，
-/// 好让该方法不必收一堆位置参数 bool。
-struct HeaderState {
-    has_available_tracks: bool,
-    current_track_in_album: bool,
-    is_playing: bool,
-    show_close_button: bool,
 }
 
 impl ReleaseView {
@@ -235,8 +195,6 @@ impl ReleaseView {
         initial_scroll_offset: Option<f32>,
     ) -> Entity<Self> {
         cx.new(|cx| {
-            // 观察的是集合本身而不是歌单追踪器：追踪器在异步 reload 落地前就触发，
-            // 那时读缓存会是陈旧的。
             let liked_ids = cx.global::<Models>().liked_ids.clone();
             cx.observe(&liked_ids, |this: &mut Self, _, cx| {
                 let new_all_liked = compute_all_liked(cx, &this.tracks);
@@ -247,13 +205,9 @@ impl ReleaseView {
             })
             .detach();
 
-            // 头部播放控件在当前曲目属于本专辑时高亮。就在这里于曲目变更时重算
-            // （带 `!=` 守卫），字段本身不必每帧重算。行内高亮不依赖这个守卫——
-            // 它由 TrackItem::render 每帧读 current_track 唤醒窗口并随整帧重渲
-            // 生效（track_item.rs 的 is_current 读取），行实体虚拟化后该机制在活
-            // 行上自动收敛；删除那个每帧读取就必须同时为行引入 current_track 观察，
-            // 否则同专辑切歌时行内高亮停更。
-            let current_track = cx.global::<PlaybackInfo>().current_track.clone();
+            let playback_info = cx.global::<PlaybackInfo>();
+            let current_track = playback_info.current_track.clone();
+            let playback_state = playback_info.playback_state.clone();
             cx.observe(&current_track, |this: &mut Self, _, cx| {
                 let in_album = this.compute_current_track_in_album(cx);
                 if in_album != this.current_track_in_album {
@@ -262,17 +216,18 @@ impl ReleaseView {
                 }
             })
             .detach();
-
-            cx.on_release(|this: &mut Self, cx: &mut App| {
-                ImageSource::Resource(Resource::Embedded(this.img_path.clone())).remove_asset(cx);
-            })
-            .detach();
+            cx.observe(&playback_state, |_, _, cx| cx.notify()).detach();
 
             let placeholder = Arc::new(placeholder_album(album_id));
             let collection_summary = format_collection_summary(0, 0);
-
-            // 占位期条目数就是 2（头部 + 页脚）：头部（空盒封面 + 空标题）必须
-            // 在后台加载落地前可见，与既有占位行为一致。
+            let initial_window = compute_album_window_layout(
+                layout::FALLBACK_PAGE_WIDTH,
+                layout::FALLBACK_PAGE_HEIGHT,
+            );
+            let initial_table_layout = compute_release_table_layout(initial_window.list_width);
+            let table_layout = cx.new(|_| initial_table_layout);
+            let selected_track_id = cx.new(|_| None);
+            let focus_handle = cx.focus_handle();
             let list_state = ListState::new(2, ListAlignment::Top, px(LIST_OVERDRAW_PX));
 
             let mut this = Self {
@@ -282,35 +237,47 @@ impl ReleaseView {
                 tracks_available: Arc::new(Vec::new()),
                 track_listing: Arc::new(TrackListing::new(
                     Arc::new(Vec::new()),
-                    ArtistNameVisibility::OnlyIfDifferent(None),
+                    SharedString::default(),
+                    None,
                     false,
+                    selected_track_id.clone(),
+                    focus_handle.clone(),
+                    table_layout.clone(),
                 )),
                 row_views: cx.new(|_| FxHashMap::default()),
                 render_counter: cx.new(|_| 0),
                 list_state: list_state.clone(),
+                load_generation: 0,
+                loaded: false,
+                measured_size: None,
+                pending_measured_size: Rc::new(Cell::new(None)),
+                table_layout,
+                selected_track_id,
+                focus_handle,
                 collection_summary,
+                year_and_tracks: SharedString::default(),
                 release_info: None,
-                img_path: SharedString::from(format!("!db://album/{album_id}/full")),
                 scroll_handle: ScrollableHandle::List { state: list_state },
                 pending_scroll: None,
-                pending_restore: None,
+                pending_restore: if target_track_id.is_none() {
+                    initial_scroll_offset.filter(|y| y.is_finite() && *y != 0.0)
+                } else {
+                    None
+                },
+                restore_layout_frames: 0,
                 scroll_follow: SmoothScrollFollow::new(RELEASE_SCROLL_ANIMATION_DURATION),
                 scroll_frame_scheduled: false,
                 all_liked: false,
                 has_available_tracks: false,
                 current_track_in_album: false,
                 menu_open: false,
-                track_ids: std::rc::Rc::from(Vec::new()),
+                track_ids: Rc::from(Vec::new()),
                 release_date_utc: None,
-                load_generation: 0,
             };
-            // 打开视图时在运行时上加载专辑头部与其曲目列表（见 reload）；
-            // 落地前视图显示占位头部与空列表。
+
             this.reload(cx, target_track_id);
 
-            // 重扫完成即刷新打开中的详情（上游 bcea976）：文件监视器自动重扫
-            // 增删曲目后，停留中的视图不得继续展示旧曲目列表
-            let scan_state = cx.global::<crate::ui::models::Models>().scan_state.clone();
+            let scan_state = cx.global::<Models>().scan_state.clone();
             cx.observe(&scan_state, |this: &mut Self, e, cx| {
                 if e.read(cx).is_complete_with_changes() {
                     this.reload(cx, None);
@@ -318,32 +285,43 @@ impl ReleaseView {
             })
             .detach();
 
-            // 恢复导航历史记忆的滚动位置（上游 e15e8ba）；「跳转到曲目」的
-            // 目标滚动优先，带 target 的入口不恢复。存取两侧都是原始 offset
-            // 原样往返，不做符号归一。虚拟化列表在首次布局前 set_offset 会静默
-            // 早退（last_layout_bounds 为 None），故存进 pending_restore，借
-            // PendingLayout 重试环等 viewport 就绪后再写入。
-            if target_track_id.is_none() {
-                this.pending_restore = initial_scroll_offset;
-            }
-
             this
         })
     }
 
-    /// 导航历史用的滚动记忆：主内容 handle 的纵向原始偏移。
+    /// 导航历史用的滚动记忆：尚未完成恢复前保留待恢复偏移，避免覆盖保存值。
     pub(super) fn get_scroll_offset(&self) -> f32 {
-        self.scroll_handle.offset().y.into()
+        self.pending_restore.unwrap_or_else(|| {
+            let logical = self.list_state.logical_scroll_top();
+            layout::encode_scroll_anchor(logical.item_ix, logical.offset_in_item.into())
+        })
     }
 
-    /// 滚动历史的键（抹掉「跳转到曲目」分量，见 library::scroll_storage_key）。
+    /// 滚动历史的键（抹掉「跳转到曲目」分量，见 `library::scroll_storage_key`）。
     pub(super) fn scroll_storage_key(&self) -> super::ViewSwitchMessage {
         super::ViewSwitchMessage::Release(self.album.id, None)
     }
 
-    /// 在后台运行时上加载专辑头部及其曲目列表：打开视图过去会在「专辑行 + 完整曲目列表
-    /// 查询（外加已点赞专辑归属检查）」上阻塞 UI 线程。加载落地前视图继续显示占位；
-    /// 世代守卫丢弃被更新一轮加载取代的结果。
+    fn apply_measured_size(&mut self, width: f32, height: f32, cx: &mut Context<Self>) {
+        self.pending_measured_size.set(None);
+        if !size_changed(self.measured_size, width, height) {
+            return;
+        }
+        self.measured_size = Some((width, height));
+        if self.pending_restore.is_some() {
+            self.restore_layout_frames = 0;
+        }
+        let window_layout = compute_album_window_layout(width, height);
+        let next_table = compute_release_table_layout(window_layout.list_width);
+        self.table_layout.update(cx, |slot, cx| {
+            if *slot != next_table {
+                *slot = next_table;
+                cx.notify();
+            }
+        });
+        cx.notify();
+    }
+
     fn reload(&mut self, cx: &mut Context<Self>, target_track_id: Option<i64>) {
         self.load_generation = self.load_generation.wrapping_add(1);
         let generation = self.load_generation;
@@ -353,8 +331,6 @@ impl ReleaseView {
         cx.spawn(async move |this, cx| {
             let loaded = meliora_core::RUNTIME
                 .spawn(async move {
-                    // 查询失败按原样降级（保留占位头部/空列表/未全赞），但不静默：
-                    // 照 sidebar 先例记 warn，使 Err 与正常空结果在日志里可分辨。
                     let album = db::get_album_by_id(&pool, album_id)
                         .await
                         .inspect_err(
@@ -367,9 +343,6 @@ impl ReleaseView {
                             tracing::warn!(error = %err, "album tracks query failed");
                             Arc::new(Vec::new())
                         });
-                    // 与 `compute_all_liked` 完全相同的已点赞专辑检查（含它的空列表
-                    // 提前返回），但挪出 UI 线程：这些 id 只在曲目列表加载完后才存在，
-                    // 所以检查就搭在这里跑。
                     let all_liked = if tracks.is_empty() {
                         false
                     } else {
@@ -388,7 +361,6 @@ impl ReleaseView {
                 .unwrap_or((None, Arc::new(Vec::new()), false));
 
             let _ = this.update(cx, |this, cx| {
-                // 更新的加载已取代这一轮：本结果陈旧。
                 if this.load_generation != generation {
                     return;
                 }
@@ -399,8 +371,6 @@ impl ReleaseView {
         .detach();
     }
 
-    /// 用一次后台加载的结果填掉占位。派生状态（行、可用性、滚动目标）在这里的
-    /// UI 线程上重建——只有查询本身在线程外跑。
     fn apply_loaded(
         &mut self,
         album: Option<Arc<Album>>,
@@ -409,10 +379,14 @@ impl ReleaseView {
         target_track_id: Option<i64>,
         cx: &mut Context<Self>,
     ) {
-        // 专辑取回失败时保留占位：在我们脚下被删除的专辑（例如清理扫描）会渲染一张
-        // 空发行页，而不是把 UI 线程 panic 掉。
+        self.loaded = true;
+        if self.pending_restore.is_some() {
+            self.restore_layout_frames = 0;
+        }
+        let prev_title = self.album.title.clone();
         let prev_artist_name = self.artist_name.clone();
         let prev_vinyl_numbering = self.album.vinyl_numbering;
+
         if let Some(album) = album {
             self.artist_name = album.artist_display_override.clone();
             self.release_info = match (&album.label, &album.catalog_number) {
@@ -425,7 +399,6 @@ impl ReleaseView {
                 (None, Some(catalog_number)) => Some(catalog_number.0.to_string()),
                 (None, None) => None,
             }
-            // 结果为空（例如厂牌为空白）时不渲染页脚行
             .filter(|info| !info.is_empty())
             .map(SharedString::from);
             self.release_date_utc = album.release_date.as_ref().and_then(|date| {
@@ -440,6 +413,7 @@ impl ReleaseView {
             });
             self.album = album;
         }
+
         self.track_ids = tracks.iter().map(|track| track.id).collect();
         let new_available = Arc::new(
             tracks
@@ -447,53 +421,78 @@ impl ReleaseView {
                 .map(|track| is_track_available_snapshot(cx, track))
                 .collect(),
         );
-        // 行装配守卫（album_ids 式，先例 artist_detail_view.rs / Table 的
-        // clear_row_views）：曲目内容、可用性、艺人名可见性与 vinyl 模式全部未变
-        // 时保留行实体缓存与列表状态——`reset_with_uniform_height` 会丢掉滚动
-        // 位置与已测行高，重扫无变更触发的 reload 不得把读者弹回顶部。头部/页脚
-        // 不在守卫范围内：它们每次渲染都从 self 现场构建，没有缓存可陈旧。
         let listing_changed = self.tracks != tracks
             || self.tracks_available != new_available
+            || prev_title != self.album.title
             || prev_artist_name != self.artist_name
             || prev_vinyl_numbering != self.album.vinyl_numbering;
+
         self.tracks = tracks.clone();
         self.tracks_available = new_available;
+
         if listing_changed {
             self.track_listing = Arc::new(TrackListing::new(
                 tracks.clone(),
-                ArtistNameVisibility::OnlyIfDifferent(self.artist_name.clone()),
+                self.album.title.0.clone(),
+                self.artist_name.clone(),
                 self.album.vinyl_numbering,
+                self.selected_track_id.clone(),
+                self.focus_handle.clone(),
+                self.table_layout.clone(),
             ));
             self.row_views.update(cx, |views, _| views.clear());
             self.render_counter.update(cx, |counter, _| *counter = 0);
-            // 曲目集合变化等于一张新列表：用统一行高提示重建，滚动条在首次绘制
-            // 收敛真实高度之前大致正确（先例 lyrics.rs 的 reset_with_uniform_height）。
-            // reset 同时把视图送回顶部——「跳转到曲目」的 pending_scroll 随后接管。
             self.list_state.reset_with_uniform_height(
                 release_list_item_count(tracks.len()),
                 px(ROW_HEIGHT_HINT_PX),
             );
         }
+
         self.collection_summary = format_collection_summary(
             tracks.len() as i64,
             tracks.iter().map(|track| track.duration).sum(),
         );
-        self.pending_scroll = target_track_id.and_then(|track_id| {
-            tracks
+        let track_count_label = trn!(
+            "LF_RELEASE_TRACK_COUNT",
+            "{{count}} track",
+            "{{count}} tracks",
+            count = tracks.len() as i64
+        );
+        let year = extract_album_year(self.album.release_date.as_ref().map(|d| d.0.as_str()));
+        self.year_and_tracks =
+            SharedString::from(format_album_year_and_tracks(year, &track_count_label));
+
+        if let Some(target_id) = target_track_id {
+            let target_pos = tracks
                 .iter()
-                .position(|track| track.id == track_id && is_track_available_snapshot(cx, track))
-        });
+                .position(|track| track.id == target_id && is_track_available_snapshot(cx, track));
+            self.pending_scroll = target_pos;
+            if target_pos.is_some() {
+                self.selected_track_id.update(cx, |slot, cx| {
+                    *slot = Some(target_id);
+                    cx.notify();
+                });
+            }
+        } else {
+            self.pending_scroll = None;
+            let current_sel = *self.selected_track_id.read(cx);
+            if let Some(sel) = current_sel
+                && !tracks.iter().any(|track| track.id == sel)
+            {
+                self.selected_track_id.update(cx, |slot, cx| {
+                    *slot = None;
+                    cx.notify();
+                });
+            }
+        }
+
         self.all_liked = all_liked;
-        // 派生的头部状态，每次加载算一次而不是每帧算。
         self.has_available_tracks = self.tracks_available.iter().any(|&a| a);
         self.current_track_in_album = self.compute_current_track_in_album(cx);
 
         cx.notify();
     }
 
-    /// 当前播放曲目是否属于本专辑可用曲目之一：借用当前路径（不 clone），
-    /// 并把每首曲目与它预先算好的可用性配对——没有每帧 stat，而且这次扫描只在
-    /// 曲目变更 / 加载时跑，不在每次渲染跑。
     fn compute_current_track_in_album(&self, cx: &App) -> bool {
         cx.global::<PlaybackInfo>()
             .current_track
@@ -508,223 +507,73 @@ impl ReleaseView {
             })
     }
 
-    fn render_header(
-        &self,
-        theme: &Theme,
-        state: HeaderState,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let HeaderState {
-            has_available_tracks,
-            current_track_in_album,
-            is_playing,
-            show_close_button,
-        } = state;
-
-        div()
-            .pt(px(52.0))
-            .flex_shrink(1.0)
-            .flex()
-            .overflow_x_hidden()
-            .px(px(18.0))
-            .w_full()
-            .relative()
-            .when(show_close_button, |this| {
-                this.child(detail_close_button("release_close"))
-            })
-            .child(
-                div()
-                    .rounded(px(theme.radius_lg))
-                    .bg(theme.album_art_background)
-                    .border_1()
-                    .border_color(theme.elevated_border_color)
-                    .shadow_lg()
-                    .w(px(COVER_SIZE_PX))
-                    .h(px(COVER_SIZE_PX))
-                    .flex_shrink_0()
-                    .overflow_hidden()
-                    .child(
-                        img(self.img_path.clone())
-                            .min_w(px(COVER_SIZE_PX))
-                            .min_h(px(COVER_SIZE_PX))
-                            .max_w(px(COVER_SIZE_PX))
-                            .max_h(px(COVER_SIZE_PX))
-                            .overflow_hidden()
-                            .flex()
-                            // TODO: 理想情况这里应是 ObjectFit::Cover，但那样会破坏圆角
-                            // FIXME: 这是一个 GPUI bug
-                            .object_fit(ObjectFit::Fill)
-                            .rounded(px(theme.radius_lg)),
-                    ),
-            )
-            .child(
-                div()
-                    .ml(px(18.0))
-                    .mt_auto()
-                    .flex_shrink(1.0)
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .overflow_x_hidden()
-                    .child(
-                        div()
-                            .id(("release_view_artist", self.album.id as usize))
-                            .text_ellipsis()
-                            .overflow_x_hidden()
-                            .cursor_pointer()
-                            .on_click({
-                                let album_id = self.album.id;
-                                move |ev, _, cx| {
-                                    navigate_to_album_artists(cx, album_id, ev.position());
-                                }
-                            })
-                            .when_some(self.artist_name.clone(), |this, artist| this.child(artist)),
-                    )
-                    .child(
-                        div()
-                            .font_weight(FontWeight::EXTRA_BOLD)
-                            .text_size(rems(2.5))
-                            .line_height(rems(2.75))
-                            .overflow_x_hidden()
-                            .pb(px(10.0))
-                            .w_full()
-                            .text_ellipsis()
-                            .child(self.album.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .pb(px(10.0))
-                            .text_sm()
-                            .text_color(theme.text_secondary)
-                            .child(self.collection_summary.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(
-                                playback_controls(
-                                    "release",
-                                    has_available_tracks,
-                                    current_track_in_album,
-                                    is_playing,
-                                    {
-                                        let tracks = self.track_listing.tracks.clone();
-                                        move |_cx| queue_items_from_tracks(&tracks)
-                                    },
-                                )
-                                .show_add_to_queue(false)
-                                .trailing(self.render_menu_button(cx)),
-                            )
-                            .child(self.render_like_button(theme)),
-                    ),
-            )
-    }
-
-    fn render_like_button(&self, theme: &Theme) -> impl IntoElement {
-        let all_liked = self.all_liked;
-        let has_tracks = !self.tracks.is_empty();
-        let track_ids = self.track_ids.clone();
-
-        div()
-            .id("release-like")
-            .rounded_sm()
-            .p(px(8.0))
-            .when(has_tracks, |this| {
-                this.cursor_pointer()
-                    .hover(|this| this.bg(theme.button_secondary_hover))
-                    .active(|this| this.bg(theme.button_secondary_active))
-                    .tooltip(build_tooltip(if all_liked {
-                        tr!("UNLIKE_ALBUM", "Unlike Album")
-                    } else {
-                        tr!("LIKE_ALBUM", "Like Album")
-                    }))
-                    .on_click(move |_, _, cx| {
-                        toggle_album_like(track_ids.to_vec(), all_liked, cx);
-                    })
-            })
-            .when(!has_tracks, |this| this.opacity(0.5))
-            .child(
-                icon(if all_liked { STAR_FILLED } else { STAR })
-                    .size(ICON_MD)
-                    .text_color(if all_liked {
-                        theme.liked_song
-                    } else {
-                        theme.text_secondary
-                    }),
-            )
-    }
-
     fn close_menu(&mut self, cx: &mut Context<Self>) {
         self.menu_open = false;
         cx.notify();
     }
 
-    fn render_menu_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let menu_open = self.menu_open;
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let current = (*self.selected_track_id.read(cx))
+            .and_then(|sel| self.tracks.iter().position(|track| track.id == sel));
+        let viewport_h: f32 = self.scroll_handle.bounds().size.height.into();
+        let row_height = self.table_layout.read(cx).row_height;
 
-        div()
-            .relative()
-            .flex()
-            .child(
-                button()
-                    .id("release-menu-button")
-                    .size(ButtonSize::Large)
-                    .flex_none()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
+        let Some(action) = resolve_song_nav_action(
+            &ev.keystroke.key,
+            ev.keystroke.modifiers.modified(),
+            current,
+            self.tracks.len(),
+            viewport_h,
+            row_height,
+        ) else {
+            return;
+        };
 
-                            this.menu_open = !menu_open;
+        // The backdrop is a pointer-only dismiss surface. Enter belongs to
+        // the selected song, not GPUI's synthetic Keyboard ClickEvent.
+        window.prevent_default();
+        cx.stop_propagation();
+        match action {
+            SongNavAction::MoveTo(next_idx) => {
+                if let Some(target_track) = self.tracks.get(next_idx) {
+                    let next_id = Some(target_track.id);
+                    self.selected_track_id.update(cx, |slot, cx| {
+                        if *slot != next_id {
+                            *slot = next_id;
                             cx.notify();
-                        }),
-                    )
-                    .child(icon(DOTS_VERTICAL).size(ICON_MD).my_auto()),
-            )
-            .when(menu_open, |this| {
-                let album = Rc::new((*self.album).clone());
-                let weak_self = cx.entity().downgrade();
-                let close = {
-                    move |cx: &mut App| {
-                        weak_self.update(cx, |this, cx| this.close_menu(cx)).ok();
-                    }
-                };
-                let close_for_dismiss = close.clone();
-                let close_for_out = close.clone();
-                this.child(
-                    popover()
-                        .position(PopoverPosition::BottomRight)
-                        .edge_offset(px(4.0))
-                        .p(px(0.0))
-                        .on_dismiss(move |_, cx| close_for_dismiss(cx))
-                        .on_mouse_down_out(move |_, _, cx| close_for_out(cx))
-                        .child(
-                            div()
-                                .id("release-menu-container")
-                                .on_click(move |_, _, cx| close(cx))
-                                .child(AlbumContextMenu::new(
-                                    album,
-                                    AlbumContextMenuContext::default(),
-                                )),
-                        ),
-                )
-            })
-            .into_any_element()
+                        }
+                    });
+                    self.list_state
+                        .scroll_to_reveal_item(track_list_index(next_idx));
+                    cx.stop_propagation();
+                }
+            }
+            SongNavAction::ActivateSelected => {
+                if let Some(idx) = current
+                    && let Some(track) = self.tracks.get(idx)
+                    && self.tracks_available.get(idx).copied().unwrap_or(false)
+                {
+                    play_from_track_listing(cx, track, None, Some(self.tracks.clone()));
+                    cx.stop_propagation();
+                }
+            }
+        }
     }
 
-    fn render_footer(&self, theme: &Theme) -> impl IntoElement {
+    fn render_footer(&self) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
-            .text_sm()
-            .ml(px(18.0))
-            .pt(px(12.0))
+            .gap(px(2.0))
+            .text_size(px(layout::META_FONT_SIZE))
+            .line_height(px(layout::META_LINE_HEIGHT))
+            .px(px(10.0))
+            .pt(px(14.0))
             .pb(px(12.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.text_secondary)
+            .text_color(rgb(layout::META_COLOR_RGB))
+            .when(!self.tracks.is_empty(), |this| {
+                this.child(div().child(self.collection_summary.clone()))
+            })
             .when_some(self.release_info.clone(), |this, release_info| {
                 this.child(div().child(release_info))
             })
@@ -750,8 +599,6 @@ impl ReleaseView {
                         }
                     }
                     DATE_PRECISION_YEAR => {
-                        // release_date 缺失或短于 4 字符年份前缀（元数据畸形）时：
-                        // 跳过发行年这一行，而不是让渲染过程 panic
                         let year = self
                             .album
                             .release_date
@@ -770,6 +617,46 @@ impl ReleaseView {
             .when_some(self.album.isrc.as_ref(), |this, isrc| {
                 this.child(div().child(isrc.clone()))
             })
+    }
+
+    fn build_meta_props(
+        &self,
+        window_metrics: &layout::AlbumWindowLayout,
+        is_playing: bool,
+    ) -> AlbumMetaProps {
+        let fallback_title = tr!("UNKNOWN_ALBUM");
+        let title_str = resolve_album_title(
+            self.loaded,
+            self.album.title.0.as_ref(),
+            fallback_title.as_ref(),
+        );
+        let artist_name = self
+            .artist_name
+            .as_ref()
+            .filter(|a| !a.0.trim().is_empty())
+            .map(|a| a.0.clone());
+        let action_state = resolve_release_action_state(
+            self.has_available_tracks,
+            self.current_track_in_album,
+            is_playing,
+            self.tracks.len(),
+        );
+
+        AlbumMetaProps {
+            album_id: self.album.id,
+            title: SharedString::from(title_str.to_owned()),
+            artist_name,
+            year_and_tracks: self.year_and_tracks.clone(),
+            cover_size: window_metrics.cover_size,
+            cover_radius: window_metrics.cover_radius,
+            cover_glyph_size: window_metrics.cover_glyph_size,
+            action_state,
+            all_liked: self.all_liked,
+            tracks: self.tracks.clone(),
+            track_ids: self.track_ids.clone(),
+            side_by_side_narrow: window_metrics.mode == AlbumWindowMode::StackedNarrow
+                && window_metrics.narrow_header_side_by_side,
+        }
     }
 
     fn schedule_scroll_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -791,14 +678,35 @@ impl ReleaseView {
         cx: &mut Context<Self>,
         reduced_motion: bool,
     ) {
-        // 导航历史的原始 offset 恢复：viewport 尚未布局时排下一帧再试——
-        // 恢复不能死等外部 notify（首帧布局后未必再有渲染帧）。
-        if let Some(y) = self.pending_restore {
+        if self.loaded
+            && let Some(y) = self.pending_restore
+        {
             let viewport = self.scroll_handle.bounds();
-            if viewport.size.height > px(0.0) {
-                self.scroll_handle
-                    .set_offset(gpui::point(gpui::px(0.0), gpui::px(y)));
-                self.pending_restore = None;
+            if self.measured_size.is_some() && viewport.size.height > px(0.0) {
+                // A loaded placeholder can still have the old fallback bounds
+                // and unmeasured list heights. Let the actual measured panel
+                // settle before restoring, then repaint after changing offset.
+                if self.restore_layout_frames < 2 {
+                    self.restore_layout_frames += 1;
+                    self.schedule_scroll_frame(window, cx);
+                    cx.notify();
+                } else {
+                    if let Some((item_ix, offset)) =
+                        layout::decode_scroll_anchor(y, release_list_item_count(self.tracks.len()))
+                    {
+                        self.list_state.scroll_to(ListOffset {
+                            item_ix,
+                            offset_in_item: px(offset),
+                        });
+                    } else {
+                        // Existing saved profiles contain negative pixel offsets.
+                        let max_scroll: f32 = self.scroll_handle.max_offset().y.max(px(0.0)).into();
+                        self.scroll_handle
+                            .set_offset(point(px(0.0), px(y.clamp(-max_scroll, 0.0))));
+                    }
+                    self.pending_restore = None;
+                    cx.notify();
+                }
             } else {
                 self.schedule_scroll_frame(window, cx);
             }
@@ -843,13 +751,8 @@ impl ReleaseView {
             return FollowTarget::PendingLayout;
         }
 
-        // 列表条目映射：头部占 0，曲目 i 在条目 i+1。
         let list_ix = track_list_index(track_index);
         let Some(item_bounds) = self.list_state.bounds_for_item(list_ix) else {
-            // 虚拟化后目标行可能尚未测量（滚出可见带的 Unmeasured 条目，
-            // `bounds_for_item` 只对已测量条目有值）：先 reveal 粗定位把它拉进
-            // 渲染窗口（sum_tree 游标按行高提示可跨越未测量条目），下一帧行被
-            // 测量后再走下面的平滑路径精确落位（先例 lyrics.rs 的跟随路径）。
             self.list_state.scroll_to_reveal_item(list_ix);
             return FollowTarget::PendingLayout;
         };
@@ -874,6 +777,11 @@ enum FollowTarget {
     Target(Pixels),
 }
 
+fn is_dark_theme(theme: &crate::ui::theme::Theme) -> bool {
+    let bg = theme.background_primary;
+    0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
+}
+
 impl Render for ReleaseView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = cx
@@ -881,19 +789,26 @@ impl Render for ReleaseView {
             .model
             .read(cx);
         let reduced_motion = settings.interface.reduced_motion;
-        let full_width = settings.interface.effective_full_width();
         if self.pending_scroll.is_some()
-            || self.pending_restore.is_some()
+            || (self.loaded && self.pending_restore.is_some())
             || self.scroll_follow.is_active()
         {
             if reduced_motion {
-                // 减弱动效下仍需一趟来敲定待定布局，并把在途的滚动动画吸附到终值；
-                // 只是之后不再安排新的动画帧。
                 self.advance_scroll_animation(window, cx, reduced_motion);
             } else {
                 self.schedule_scroll_frame(window, cx);
             }
         }
+
+        let (page_w, page_h) = self
+            .measured_size
+            .unwrap_or((layout::FALLBACK_PAGE_WIDTH, layout::FALLBACK_PAGE_HEIGHT));
+        let window_metrics = compute_album_window_layout(page_w, page_h);
+        let table_metrics = *self.table_layout.read(cx);
+        let theme = cx.global::<crate::ui::theme::Theme>();
+        let colors = layout::album_window_colors(is_dark_theme(theme));
+        let is_playing =
+            cx.global::<PlaybackInfo>().playback_state.read(cx) == &PlaybackState::Playing;
 
         let list_state = self.list_state.clone();
         let this_entity = cx.entity();
@@ -901,100 +816,227 @@ impl Render for ReleaseView {
         let render_counter = self.render_counter.clone();
         let listing = self.track_listing.clone();
         let footer_ix = release_list_item_count(self.track_listing.tracks.len()) - 1;
-        let show_footer = self.release_info.is_some()
+        let show_footer = !self.tracks.is_empty()
+            || self.release_info.is_some()
             || self.album.release_date.is_some()
             || self.album.isrc.is_some();
-        // 每次渲染只 prune 一次（首条目触发；闭包随渲染每帧重建，Cell 天然
-        // 逐帧复位），render_counter 仍逐条目推进，band 演化与 finder.rs 一致。
+        let show_empty_hint = self.loaded && self.tracks.is_empty();
+        let is_narrow = window_metrics.mode == AlbumWindowMode::StackedNarrow;
         let prune_gate = Cell::new(false);
 
-        div()
-            .image_cache(meliora_cache(("release", self.album.id as u64), 1))
-            .flex()
-            .flex_col()
-            .w_full()
-            .h_full()
-            .relative()
-            .overflow_hidden()
-            .when(!full_width, capped_table_width)
-            .child(
+        let list_element = list(list_state, move |idx, window, cx| {
+            if prune_gate.replace(true) {
+                render_counter.update(cx, |m, _| *m = idx);
+            } else {
+                prune_views(&row_views, &render_counter, idx, cx);
+            }
+            if idx == 0 {
+                if is_narrow {
+                    let (meta_props, tbl_metrics) = {
+                        let this = this_entity.read(cx);
+                        let is_playing = cx.global::<PlaybackInfo>().playback_state.read(cx)
+                            == &PlaybackState::Playing;
+                        (
+                            this.build_meta_props(&window_metrics, is_playing),
+                            *this.table_layout.read(cx),
+                        )
+                    };
+                    return div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(layout::LEFT_COLUMN_SPACING))
+                        .pt(px(4.0))
+                        .child(render_album_meta_column(meta_props, window, cx))
+                        .child(render_release_table_header(&tbl_metrics))
+                        .into_any_element();
+                }
+                return div().into_any_element();
+            }
+            if idx == footer_ix {
+                return if show_footer {
+                    this_entity.read(cx).render_footer().into_any_element()
+                } else {
+                    div().into_any_element()
+                };
+            }
+            let track_ix = idx - 1;
+            create_or_retrieve_view(&row_views, idx, |cx| listing.build_row(track_ix, cx), cx)
+                .into_any_element()
+        })
+        .w_full()
+        .h_full();
+
+        let view_weak = cx.entity().downgrade();
+        let pending_size = self.pending_measured_size.clone();
+        let prev_size = self.measured_size;
+        let bounds_probe = div().absolute().inset_0().child(
+            canvas(
+                |bounds, _, _| {
+                    let width: f32 = bounds.size.width.into();
+                    let height: f32 = bounds.size.height.into();
+                    (width, height)
+                },
+                move |_, (width, height), _, cx| {
+                    if !size_changed(prev_size, width, height) {
+                        return;
+                    }
+                    let same_as_pending = pending_size.get().is_some_and(|(pw, ph)| {
+                        (width - pw).abs() <= 0.5 && (height - ph).abs() <= 0.5
+                    });
+                    if same_as_pending {
+                        return;
+                    }
+                    pending_size.set(Some((width, height)));
+                    let weak = view_weak.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.apply_measured_size(width, height, cx);
+                        });
+                    });
+                },
+            )
+            .size_full(),
+        );
+
+        let weak_toggle = cx.entity().downgrade();
+        let weak_close = cx.entity().downgrade();
+        let menu_trigger = render_album_menu_trigger(
+            &window_metrics,
+            self.menu_open,
+            self.album.clone(),
+            move |cx| {
+                weak_toggle
+                    .update(cx, |this, cx| {
+                        this.menu_open = !this.menu_open;
+                        cx.notify();
+                    })
+                    .ok();
+            },
+            Rc::new(move |cx| {
+                weak_close.update(cx, |this, cx| this.close_menu(cx)).ok();
+            }),
+        );
+        let close_button = render_close_button(&window_metrics);
+
+        let mut panel_children: Vec<AnyElement> = Vec::with_capacity(4);
+        if is_narrow {
+            panel_children.push(
                 div()
                     .id("release-view")
-                    .w_full()
-                    .flex_grow_1()
-                    .flex_shrink(1.0)
-                    .overflow_x_hidden()
-                    // 变高虚拟化：滚动由 List 自身处理（paint 阶段注册滚轮事件），
-                    // 外层不再 overflow_y_scroll / track_scroll；高度链必须
-                    // definite——外层 h_full（库容器本就 h_full），本层 flex_grow
-                    // 拿满剩余空间，列表 h_full 解析为本层高度。
+                    .absolute()
+                    .left(px(window_metrics.list_x))
+                    .top(px(window_metrics.list_y))
+                    .w(px(window_metrics.list_width))
+                    .h(px(window_metrics.list_height))
+                    .overflow_hidden()
+                    .child(list_element)
+                    .when(show_empty_hint, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom(px(24.0))
+                                .flex()
+                                .justify_center()
+                                .text_size(px(layout::META_FONT_SIZE))
+                                .text_color(rgb(layout::ROW_MUTED_TEXT_RGB))
+                                .child(tr!("LIKE_UNAVAILABLE")),
+                        )
+                    })
                     .child(
-                        list(list_state, move |idx, _, cx| {
-                            if prune_gate.replace(true) {
-                                render_counter.update(cx, |m, _| *m = idx);
-                            } else {
-                                prune_views(&row_views, &render_counter, idx, cx);
-                            }
-                            if idx == 0 {
-                                // 头部：render_menu_button 的 listener 需要
-                                // &mut Context，经实体 update 取——此时本视图的
-                                // render lease 早已释放（先例 lyrics.rs 条目闭包
-                                // 的 read/update 时序注释）。
-                                return this_entity.update(cx, |this, cx| {
-                                    let theme = cx.global::<Theme>().clone();
-                                    let is_playing =
-                                        cx.global::<PlaybackInfo>().playback_state.read(cx)
-                                            == &PlaybackState::Playing;
-                                    let two_column = cx
-                                        .global::<meliora_settings::SettingsGlobal>()
-                                        .model
-                                        .read(cx)
-                                        .interface
-                                        .two_column_library;
-                                    this.render_header(
-                                        &theme,
-                                        HeaderState {
-                                            has_available_tracks: this.has_available_tracks,
-                                            current_track_in_album: this.current_track_in_album,
-                                            is_playing,
-                                            show_close_button: two_column,
-                                        },
-                                        cx,
-                                    )
-                                    .into_any_element()
-                                });
-                            }
-                            if idx == footer_ix {
-                                return if show_footer {
-                                    // 页脚是只读渲染，read 足够（与头部不同，
-                                    // 它不装 listener）。
-                                    let this = this_entity.read(cx);
-                                    let theme = cx.global::<Theme>().clone();
-                                    this.render_footer(&theme).into_any_element()
-                                } else {
-                                    // 页脚字段全空：零高度占位条目，保持条目映射
-                                    // 恒定（头部=0、页脚=n+1）不随内容漂移。
-                                    div().into_any_element()
-                                };
-                            }
-                            // 曲目行：条目 idx ↔ 曲目索引 idx-1；行实体按需建进
-                            // row_views（键 = 条目 idx），带外由 prune_views 修剪。
-                            let track_ix = idx - 1;
-                            create_or_retrieve_view(
-                                &row_views,
-                                idx,
-                                |cx| listing.build_row(track_ix, cx),
-                                cx,
-                            )
-                            .into_any_element()
-                        })
-                        .w_full()
-                        .h_full(),
-                    ),
-            )
-            .child(
-                floating_scrollbar("release_scrollbar", self.scroll_handle.clone()).right(px(4.0)),
-            )
+                        floating_scrollbar("release_scrollbar", self.scroll_handle.clone())
+                            .right(px(2.0)),
+                    )
+                    .into_any_element(),
+            );
+        } else {
+            let meta_props = self.build_meta_props(&window_metrics, is_playing);
+            let meta_column = render_album_meta_column(meta_props, window, cx);
+            let left_max_h = (window_metrics.window_height
+                - layout::LEFT_COLUMN_Y
+                - layout::LEFT_COLUMN_BOTTOM_PADDING)
+                .max(0.0);
+
+            panel_children.push(
+                div()
+                    .id("release-meta-column")
+                    .absolute()
+                    .left(px(window_metrics.cover_x))
+                    .top(px(window_metrics.cover_y))
+                    .w(px(window_metrics.cover_size))
+                    .max_h(px(left_max_h))
+                    .overflow_y_scroll()
+                    .child(meta_column)
+                    .into_any_element(),
+            );
+            panel_children.push(
+                div()
+                    .id("release-track-list-panel")
+                    .absolute()
+                    .left(px(window_metrics.list_x))
+                    .top(px(window_metrics.list_y))
+                    .w(px(window_metrics.list_width))
+                    .h(px(window_metrics.list_height))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(render_release_table_header(&table_metrics))
+                    .child(
+                        div()
+                            .id("release-view")
+                            .relative()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .overflow_hidden()
+                            .child(list_element)
+                            .when(show_empty_hint, |this| {
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(layout::META_FONT_SIZE))
+                                        .text_color(rgb(layout::ROW_MUTED_TEXT_RGB))
+                                        .child(tr!("LIKE_UNAVAILABLE")),
+                                )
+                            })
+                            .child(
+                                floating_scrollbar("release_scrollbar", self.scroll_handle.clone())
+                                    .right(px(4.0)),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        panel_children.push(menu_trigger);
+        panel_children.push(close_button);
+
+        div()
+            .image_cache(meliora_cache(("release", self.album.id as u64), 100))
+            .id("release-backdrop")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .relative()
+            .w_full()
+            .h_full()
+            .overflow_hidden()
+            .bg(rgba(colors.scrim_rgba))
+            .on_click(|event, window, cx| {
+                if !matches!(event, ClickEvent::Keyboard(_)) {
+                    window.dispatch_action(Box::new(EscapeBack), cx);
+                }
+            })
+            .child(bounds_probe)
+            .child(render_album_window_surface(
+                &window_metrics,
+                colors,
+                panel_children,
+            ))
     }
 }
 

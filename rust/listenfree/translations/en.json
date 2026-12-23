@@ -236,6 +236,10 @@
   "LANGUAGE": "Language",
   "LANGUAGE_SUBTEXT": "Select your preferred language for the application. Changes to the language will take effect after restarting the application.",
   "LANGUAGE_SYSTEM_DEFAULT": "System Default",
+  "LF_RELEASE_TRACK_COUNT": {
+    "one": "{{count}} track",
+    "other": "{{count}} tracks"
+  },
   "LF_SOURCE_ACTIVE": "Current source",
   "LF_SOURCE_BROWSE": "Choose .js",
   "LF_SOURCE_CHOOSE": "Select an LX JavaScript source",

@@ -1313,6 +1313,12 @@
     "plural": false,
     "description": null
   },
+  "LF_RELEASE_TRACK_COUNT": {
+    "context": "release_view.rs",
+    "definedIn": "src/ui/library/release_view.rs:456",
+    "plural": true,
+    "description": null
+  },
   "LF_SOURCE_ACTIVE": {
     "context": "sources.rs",
     "definedIn": "src/ui/settings/sources.rs:226",
@@ -1470,8 +1476,8 @@
     "description": null
   },
   "LIKE_ALBUM": {
-    "context": "release_view.rs",
-    "definedIn": "src/ui/library/release_view.rs:642",
+    "context": "listenfree_panel.rs",
+    "definedIn": "src/ui/library/release_view/listenfree_panel.rs:560",
     "plural": false,
     "description": null
   },
@@ -2011,13 +2017,13 @@
   },
   "RELEASED_DATE": {
     "context": "release_view.rs",
-    "definedIn": "src/ui/library/release_view.rs:738",
+    "definedIn": "src/ui/library/release_view.rs:587",
     "plural": false,
     "description": null
   },
   "RELEASED_YEAR": {
     "context": "release_view.rs",
-    "definedIn": "src/ui/library/release_view.rs:762",
+    "definedIn": "src/ui/library/release_view.rs:609",
     "plural": false,
     "description": null
   },
@@ -2778,8 +2784,8 @@
     "description": null
   },
   "UNLIKE_ALBUM": {
-    "context": "release_view.rs",
-    "definedIn": "src/ui/library/release_view.rs:640",
+    "context": "listenfree_panel.rs",
+    "definedIn": "src/ui/library/release_view/listenfree_panel.rs:558",
     "plural": false,
     "description": null
   },
