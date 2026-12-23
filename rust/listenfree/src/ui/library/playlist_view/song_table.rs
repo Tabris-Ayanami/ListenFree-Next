@@ -15,18 +15,16 @@
 //!   `RENDER_CACHE_MAX` is 16 active tiles across the whole app. Using
 //!   `img("!db://.../thumb")` leverages the view's 100-entry `meliora_cache` and
 //!   `db::thumb_cache` without thrashing `RENDER_CACHE`. Known trade-off: the
-//!   scanner's stored 70px BMP is slightly smaller than `64 * dpr` above ~1.1×
-//!   DPR (`CoverArt.qml` `"Thumbnail"` tier).
+//!   scanner's stored 70px BMP is used only when it meets the QML Thumbnail
+//!   tier. Higher DPR uses the existing bounded full-art ManagedImage path.
 //! - **Cover fallback layering**: missing DB covers resolve to a 1×1 transparent
 //!   PNG, so stacking `placeholder -> playlist fallback -> album -> track`
 //!   reproduces `CoverArt.qml`'s `fallbackArtwork` behavior with zero blocking
 //!   DB queries in the row render path.
 //! - **State colors**: text roles follow `AppTheme.canvasText`/`canvasSecondary`;
-//!   row `hover`/`current`/`selected` backgrounds, focus ring, and liked/current
-//!   accents use Meliora `Theme` roles (`queue_item_selected`,
-//!   `queue_item_current`, `nav_button_hover`, `nav_button_active`,
-//!   `liked_song`, `text_link`) so states stay clearly visible on
-//!   `Theme::light()` (`#FFFFFF`), matching Local Songs (`table_item.rs`).
+//!   dark row states and accent use original AppTheme values. Keep the existing
+//!   keyboard focus outline, and light row state contrast on the current white
+//!   Meliora canvas (original light canvas itself has not yet been migrated).
 //! - **Column header album alignment**: matches `SongTable.qml:178` (`columnX(1)`)
 //!   literally while row album text keeps `SongRow.qml:123`'s `+8px` / `-16px`
 //!   inset inside the same column band.
@@ -39,17 +37,19 @@ use std::{rc::Rc, sync::Arc};
 
 use cntp_i18n::tr;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, ObjectFit, ParentElement, Render, Rgba, SharedString, StatefulInteractiveElement,
-    Styled, TextAlign, Window, div, img, prelude::FluentBuilder, px, rgb, rgba,
+    AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, Rgba, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, TextAlign, Window, div, img,
+    prelude::FluentBuilder, px, rgb, rgba,
 };
 use meliora_library::{
     db::{PlaylistTrackRow, PlaylistTrackSortMethod},
     types::Track,
 };
+use meliora_playback::interface::PlaybackInterface;
 
 use crate::ui::{
-    availability::is_online_path,
+    availability::{is_online_path, is_track_available},
     components::{
         context::context,
         drag_drop::{
@@ -58,15 +58,16 @@ use crate::ui::{
         icons::{
             LISTENFREE_HEART, LISTENFREE_HEART_FILLED, LISTENFREE_MUSIC, LISTENFREE_PLAY, icon,
         },
+        managed_image::{ManagedImageKey, managed_image},
         table::table_data::elevated_menu_element,
         tooltip::build_tooltip,
     },
     library::context_menus::{
-        PlaylistMenuInfo, TrackContextMenuContext, play_from_track, play_track_next,
-        queue_items_from_playlist_rows, track::TrackContextMenu,
+        PlaylistMenuInfo, TrackContextMenuContext, play_track_next, queue_items_from_playlist_rows,
+        track::TrackContextMenu,
     },
     models::{
-        HasLikedState, PlaybackInfo, cached_album, is_song_liked, is_track_available_snapshot,
+        HasLikedState, PlaybackInfo, is_song_liked, is_track_available_snapshot,
         subscribe_liked_updates, toggle_like,
     },
     theme::Theme,
@@ -158,6 +159,61 @@ pub(crate) fn next_sort_method_for_column(
 ) -> PlaylistTrackSortMethod {
     let current_state = sort_method_to_table_state(current);
     table_state_to_sort_method(layout::cycle_column_sort(current_state, clicked))
+}
+
+/// Start at the actual playlist occurrence, not the first matching path.
+pub(crate) fn play_from_playlist_item(
+    cx: &mut App,
+    track: &Track,
+    rows: &[PlaylistTrackRow],
+    playlist_item_id: i64,
+) {
+    if !is_track_available(track) {
+        return;
+    }
+    let Some(index) = rows
+        .iter()
+        .position(|row| row.playlist_item_id == playlist_item_id && row.track_id == track.id)
+    else {
+        return;
+    };
+    cx.global::<PlaybackInterface>()
+        .replace_queue_with_index(queue_items_from_playlist_rows(rows), index);
+}
+
+fn row_cover_layer(
+    id: (&'static str, u64),
+    source: PlaylistCoverSource,
+    uri: SharedString,
+    metrics: &SongTableLayout,
+    thumb_pixels: u32,
+) -> AnyElement {
+    if thumb_pixels <= 70 {
+        img(uri)
+            .absolute()
+            .inset_0()
+            .w(px(metrics.cover_size))
+            .h(px(metrics.cover_size))
+            .rounded(px(metrics.cover_radius))
+            .object_fit(ObjectFit::Cover)
+            .into_any_element()
+    } else {
+        let key = match source {
+            PlaylistCoverSource::Album(id) => ManagedImageKey::Album(id),
+            PlaylistCoverSource::Track(id) => ManagedImageKey::Track(id),
+        };
+        // The existing decoder switches from the stored thumb to original bytes
+        // above 72; request at least 73px rather than ever upscaling the 70px BMP.
+        managed_image(id, key)
+            .thumb_max(thumb_pixels.max(73))
+            .absolute()
+            .inset_0()
+            .w(px(metrics.cover_size))
+            .h(px(metrics.cover_size))
+            .rounded(px(metrics.cover_radius))
+            .object_fit(ObjectFit::Cover)
+            .into_any_element()
+    }
 }
 
 fn select_item_and_focus(
@@ -309,7 +365,7 @@ pub(crate) fn render_song_table_header(
             "playlist-col-title",
             metrics.title_x,
             metrics.title_width,
-            tr!("SONG_COL_TITLE_ARTIST", "Song / Artist").into(),
+            tr!("SONG_COL_TITLE_ARTIST").into(),
             SongTableColumn::Title,
             sort_state,
             heading_color,
@@ -321,7 +377,7 @@ pub(crate) fn render_song_table_header(
                 "playlist-col-album",
                 metrics.header_album_x,
                 metrics.header_album_width,
-                tr!("SORT_ALBUM", "Album").into(),
+                tr!("SORT_ALBUM").into(),
                 SongTableColumn::Album,
                 sort_state,
                 heading_color,
@@ -333,7 +389,7 @@ pub(crate) fn render_song_table_header(
             "playlist-col-duration",
             metrics.time_x,
             metrics.time_width,
-            tr!("SORT_DURATION", "Duration").into(),
+            tr!("SORT_DURATION").into(),
             SongTableColumn::Duration,
             sort_state,
             heading_color,
@@ -357,6 +413,7 @@ pub struct PlaylistSongRow {
     subtitle_compact: SharedString,
     album_text: SharedString,
     duration_text: SharedString,
+    cover_layers: layout::RowCoverLayers,
     fallback_cover_uri: Option<SharedString>,
     album_cover_uri: Option<SharedString>,
     track_cover_uri: Option<SharedString>,
@@ -395,6 +452,7 @@ impl PlaylistSongRow {
         playlist_id: i64,
         playlist_item_id: i64,
         fallback_cover: Option<PlaylistCoverSource>,
+        album_label: Option<(String, String)>,
         queue_snapshot: Arc<Vec<PlaylistTrackRow>>,
         table_layout: Entity<SongTableLayout>,
         selected_item_id: Entity<Option<i64>>,
@@ -406,11 +464,10 @@ impl PlaylistSongRow {
     ) -> Entity<Self> {
         let track_id = track.id;
         let album_id = track.album_id;
-        let cached_album_entry = album_id.and_then(|id| cached_album(cx, id));
 
         let drag_title: SharedString = track.title.0.clone();
         let title_text: SharedString = if track.title.0.trim().is_empty() {
-            tr!("UNKNOWN_TRACK", "Unknown Track").into()
+            tr!("UNKNOWN_TRACK").into()
         } else {
             track.title.0.clone()
         };
@@ -420,18 +477,13 @@ impl PlaylistSongRow {
             .filter(|v| !v.0.trim().is_empty())
             .map(|v| v.0.clone())
             .or_else(|| {
-                cached_album_entry.as_ref().and_then(|album| {
-                    album
-                        .artist_display_override
-                        .as_ref()
-                        .filter(|v| !v.0.trim().is_empty())
-                        .map(|v| v.0.clone())
-                })
+                album_label
+                    .as_ref()
+                    .filter(|(_, artist)| !artist.trim().is_empty())
+                    .map(|(_, artist)| SharedString::from(artist.clone()))
             })
-            .unwrap_or_else(|| tr!("UNKNOWN_ARTIST", "Unknown Artist").into());
-        let album_raw = cached_album_entry
-            .as_ref()
-            .map(|album| album.title.0.clone());
+            .unwrap_or_else(|| tr!("UNKNOWN_ARTIST").into());
+        let album_raw = album_label.map(|(title, _)| SharedString::from(title));
         let album_compact_source = album_raw
             .as_deref()
             .filter(|s| !s.trim().is_empty())
@@ -442,7 +494,7 @@ impl PlaylistSongRow {
             layout::format_row_subtitle(artist.as_ref(), album_compact_source, true).into();
         let album_text: SharedString = album_raw
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| tr!("UNKNOWN_ALBUM", "Unknown Album").into());
+            .unwrap_or_else(|| tr!("UNKNOWN_ALBUM").into());
         let duration_text: SharedString = format_duration(track.duration, false).into();
         let row_number_text: SharedString = (idx + 1).to_string().into();
 
@@ -544,6 +596,7 @@ impl PlaylistSongRow {
                 subtitle_compact,
                 album_text,
                 duration_text,
+                cover_layers,
                 fallback_cover_uri,
                 album_cover_uri,
                 track_cover_uri,
@@ -567,30 +620,48 @@ impl PlaylistSongRow {
 }
 
 impl Render for PlaylistSongRow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _render = crate::tally_render(crate::RenderedView::TrackRow);
         let m = *self.table_layout.read(cx);
         let item_state = DragDropItemState::for_index(self.drag_drop_manager.read(cx), self.idx);
         let theme = cx.global::<Theme>();
-        let text_colors = layout::song_table_text_colors(is_dark_theme(theme));
+        let dark = is_dark_theme(theme);
+        let text_colors = layout::song_table_text_colors(dark);
 
         let primary_color = rgb(text_colors.primary_rgb);
         let secondary_color = rgb(text_colors.secondary_rgb);
         let muted_color = rgb(text_colors.muted_rgb);
-        let liked_color = theme.liked_song;
-        let hover_bg = theme.nav_button_hover;
-        let active_bg = theme.nav_button_active;
+        let liked_color = rgb(if dark { 0xb5bdc5 } else { 0x58636d });
+        let hover_bg = if dark {
+            rgba(0x495661e0)
+        } else {
+            theme.nav_button_hover
+        };
+        let active_bg = if dark {
+            rgba(0xffffff30)
+        } else {
+            theme.nav_button_active
+        };
         let number_color = if self.is_current {
             liked_color
         } else {
             muted_color
         };
 
-        let row_bg = if self.is_selected {
-            Some(theme.queue_item_selected)
-        } else if self.is_current {
-            Some(theme.queue_item_current)
+        let row_bg = if self.is_selected || self.is_current {
+            Some(if dark {
+                rgba(layout::QML_CANVAS_SELECTED_DARK_RGBA)
+            } else if self.is_selected {
+                theme.queue_item_selected
+            } else {
+                theme.queue_item_current
+            })
         } else if self.is_hovered {
-            Some(theme.nav_button_hover)
+            Some(if dark {
+                rgba(layout::QML_CANVAS_HOVER_DARK_RGBA)
+            } else {
+                theme.nav_button_hover
+            })
         } else {
             None
         };
@@ -613,25 +684,23 @@ impl Render for PlaylistSongRow {
         };
 
         let download_tip: SharedString = if caps.download_is_local {
-            tr!(
-                "LOCAL_DOWNLOAD_UNAVAILABLE",
-                "Local tracks do not need downloading"
-            )
-            .into()
+            tr!("LOCAL_DOWNLOAD_UNAVAILABLE").into()
         } else {
-            tr!(
-                "PLAYLIST_HEADER_DOWNLOAD_UNAVAILABLE",
-                "Playlist download is not yet available"
-            )
-            .into()
+            tr!("PLAYLIST_HEADER_DOWNLOAD_UNAVAILABLE").into()
         };
         let like_tip: SharedString = if is_liked {
-            tr!("UNLIKE", "Unlike").into()
+            tr!("UNLIKE").into()
         } else {
-            tr!("LIKE", "Like").into()
+            tr!("LIKE").into()
         };
-        let play_next_tip: SharedString = tr!("PLAY_NEXT", "Play next").into();
+        let play_next_tip: SharedString = tr!("PLAY_NEXT").into();
 
+        // Exact Thumbnail tier: 64 logical pixels × DPR (capped by existing QML helper).
+        let thumb_pixels =
+            crate::ui::library::artist_view::listenfree_grid_geometry::artwork_pixels_for_tile(
+                m.cover_size,
+                window.scale_factor(),
+            );
         // Cover: bare rounded placeholder + deduplicated fallback -> album -> track layers.
         let cover_element = div()
             .absolute()
@@ -656,39 +725,44 @@ impl Render for PlaylistSongRow {
                             .size(px(layout::placeholder_glyph_size(m.cover_size)))
                             .text_color(rgba(layout::PLACEHOLDER_GLYPH_RGBA)),
                     )
-                    .when_some(self.fallback_cover_uri.clone(), |this, uri| {
-                        this.child(
-                            img(uri)
-                                .absolute()
-                                .inset_0()
-                                .w(px(m.cover_size))
-                                .h(px(m.cover_size))
-                                .rounded(px(m.cover_radius))
-                                .object_fit(ObjectFit::Cover),
-                        )
-                    })
-                    .when_some(self.album_cover_uri.clone(), |this, uri| {
-                        this.child(
-                            img(uri)
-                                .absolute()
-                                .inset_0()
-                                .w(px(m.cover_size))
-                                .h(px(m.cover_size))
-                                .rounded(px(m.cover_radius))
-                                .object_fit(ObjectFit::Cover),
-                        )
-                    })
-                    .when_some(self.track_cover_uri.clone(), |this, uri| {
-                        this.child(
-                            img(uri)
-                                .absolute()
-                                .inset_0()
-                                .w(px(m.cover_size))
-                                .h(px(m.cover_size))
-                                .rounded(px(m.cover_radius))
-                                .object_fit(ObjectFit::Cover),
-                        )
-                    }),
+                    .when_some(
+                        self.fallback_cover_uri
+                            .clone()
+                            .zip(self.cover_layers.fallback),
+                        |this, (uri, source)| {
+                            this.child(row_cover_layer(
+                                ("playlist-fallback-cover", self.playlist_item_id as u64),
+                                source,
+                                uri,
+                                &m,
+                                thumb_pixels,
+                            ))
+                        },
+                    )
+                    .when_some(
+                        self.album_cover_uri.clone().zip(self.cover_layers.album),
+                        |this, (uri, source)| {
+                            this.child(row_cover_layer(
+                                ("playlist-album-cover", self.playlist_item_id as u64),
+                                source,
+                                uri,
+                                &m,
+                                thumb_pixels,
+                            ))
+                        },
+                    )
+                    .when_some(
+                        self.track_cover_uri.clone().zip(self.cover_layers.track),
+                        |this, (uri, source)| {
+                            this.child(row_cover_layer(
+                                ("playlist-track-cover", self.playlist_item_id as u64),
+                                source,
+                                uri,
+                                &m,
+                                thumb_pixels,
+                            ))
+                        },
+                    ),
             );
 
         // Leading ordinal / hover Play slot (`SongRow.qml:79-96`).
@@ -700,7 +774,7 @@ impl Render for PlaylistSongRow {
                 .flex()
                 .items_center()
                 .justify_center()
-                .tooltip(build_tooltip(tr!("PLAY_NOW", "Play now")))
+                .tooltip(build_tooltip(tr!("PLAY_NOW")))
                 .when(caps.can_play, |this| {
                     let selected_item_id = self.selected_item_id.clone();
                     let table_focus_handle = self.table_focus_handle.clone();
@@ -716,7 +790,7 @@ impl Render for PlaylistSongRow {
                             window,
                             cx,
                         );
-                        play_from_track(cx, &track, queue_items_from_playlist_rows(&snapshot));
+                        play_from_playlist_item(cx, &track, &snapshot, item_id);
                     })
                 })
                 .when(!caps.can_play, |this| {
@@ -856,11 +930,7 @@ impl Render for PlaylistSongRow {
             .on_click(move |ev: &ClickEvent, window, cx| {
                 select_item_and_focus(&selected_item_id, item_id, &table_focus_handle, window, cx);
                 if layout::should_play_on_click(ev.click_count(), can_play) {
-                    play_from_track(
-                        cx,
-                        &track_for_click,
-                        queue_items_from_playlist_rows(&snapshot_for_click),
-                    );
+                    play_from_playlist_item(cx, &track_for_click, &snapshot_for_click, item_id);
                 }
             })
             .on_aux_click(move |ev, _, cx| {
@@ -964,7 +1034,7 @@ impl Render for PlaylistSongRow {
                     show_go_to_album: true,
                     show_go_to_artist: true,
                     play_from_here: Some(Rc::new(move |cx, track| {
-                        play_from_track(cx, track, queue_items_from_playlist_rows(&snapshot));
+                        play_from_playlist_item(cx, track, &snapshot, playlist_item_id);
                     })),
                 };
                 elevated_menu_element(

@@ -33,7 +33,7 @@ use crate::ui::{
         tooltip::build_tooltip,
     },
     library::collection_summary::format_collection_summary,
-    library::context_menus::{play_from_track, queue_items_from_playlist_rows},
+    library::context_menus::queue_items_from_playlist_rows,
     library_access::LibraryAccess,
     models::{
         LIKED_SONGS_PLAYLIST_ID, Models, PlaybackInfo, PlaylistEvent, is_track_available_snapshot,
@@ -269,6 +269,7 @@ pub struct PlaylistView {
     first_render: bool,
     playlist_id: i64,
     scroll_handle: UniformListScrollHandle,
+    pending_scroll_restore: Option<f32>,
     drag_drop_manager: Entity<DragDropListManager>,
     list_id: gpui::ElementId,
     sort_method: PlaylistTrackSortMethod,
@@ -279,6 +280,8 @@ pub struct PlaylistView {
     prefetch_state: Rc<Cell<(u64, usize)>>,
     /// 歌单首曲（按 `pi.position ASC, pi.id ASC`）的真实封面引用，仅在后台 `reload` 更新。
     cover_source: Option<PlaylistCoverSource>,
+    /// Album title/artist labels loaded in one background query, never per visible row.
+    album_labels: Arc<FxHashMap<i64, (String, String)>>,
     /// 由 `canvas` 探测到的实际容器尺寸（逻辑像素），驱动 `CollectionPage.qml` 响应式页头。
     measured_size: Option<(f32, f32)>,
     /// 去重挂起中的尺寸更新，并在 `apply_measured_size` 入口清空以防后续缩回卡死。
@@ -405,12 +408,16 @@ impl PlaylistView {
                 first_render: true,
                 playlist_id,
                 scroll_handle,
+                pending_scroll_restore: initial_scroll_offset
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.min(0.0)),
                 drag_drop_manager,
                 list_id,
                 sort_method,
                 track_row_cache,
                 prefetch_state,
                 cover_source: None,
+                album_labels: Arc::new(FxHashMap::default()),
                 measured_size: None,
                 pending_measured_size: Rc::new(Cell::new(None)),
                 table_layout,
@@ -420,16 +427,7 @@ impl PlaylistView {
                 measured_table_width: None,
                 pending_table_width: Rc::new(Cell::new(None)),
             };
-            // 恢复导航历史记忆的滚动位置（上游 e15e8ba），原始 offset 原样往返；
-            // UniformList 句柄经 base_handle 落位（同 Table 的恢复路径）
-            if let Some(y) = initial_scroll_offset {
-                this.scroll_handle
-                    .0
-                    .borrow()
-                    .base_handle
-                    .set_offset(gpui::point(gpui::px(0.), gpui::px(y)));
-            }
-
+            // Restore only after the asynchronous rows and viewport have real bounds.
             // 打开视图时在运行时上加载歌单头部 + 其排序后的曲目列表（见 reload）；
             // 结果落地前视图显示占位头部与空列表。
             this.reload(cx);
@@ -543,8 +541,11 @@ impl PlaylistView {
                     if let Some(track) = track
                         && is_track_available_snapshot(cx, &track)
                     {
-                        let queue_items = queue_items_from_playlist_rows(items);
-                        cx.defer(move |cx| play_from_track(cx, &track, queue_items));
+                        let snapshot = items.clone();
+                        let item_id = target_row.playlist_item_id;
+                        cx.defer(move |cx| {
+                            song_table::play_from_playlist_item(cx, &track, &snapshot, item_id)
+                        });
                     }
                 }
             }
@@ -555,7 +556,8 @@ impl PlaylistView {
 
     /// 导航历史用的滚动记忆：列表 handle 的纵向原始偏移。
     pub(super) fn get_scroll_offset(&self) -> f32 {
-        self.scroll_handle.0.borrow().base_handle.offset().y.into()
+        self.pending_scroll_restore
+            .unwrap_or_else(|| self.scroll_handle.0.borrow().base_handle.offset().y.into())
     }
 
     /// 滚动历史的键（同 ReleaseView，见 library::scroll_storage_key）。
@@ -614,11 +616,32 @@ impl PlaylistView {
                             select_first_track_cover(album_id, track_id)
                         })
                     });
-                    (playlist, tracks, cover)
+                    let labels = sqlx::query_as::<_, (i64, String, String)>(
+                        "SELECT a.id, a.title, a.artist_display_override FROM album a JOIN (
+                            SELECT DISTINCT t.album_id FROM playlist_item pi
+                            JOIN track t ON t.id = pi.track_id
+                            WHERE pi.playlist_id = ?1 AND t.album_id IS NOT NULL
+                        ) ids ON ids.album_id = a.id",
+                    )
+                    .bind(playlist_id)
+                    .fetch_all(&pool)
+                    .await
+                    .inspect_err(
+                        |err| tracing::warn!(error = %err, "playlist album labels query failed"),
+                    )
+                    .ok()
+                    .map(|rows| {
+                        Arc::new(
+                            rows.into_iter()
+                                .map(|(id, title, artist)| (id, (title, artist)))
+                                .collect::<FxHashMap<_, _>>(),
+                        )
+                    });
+                    (playlist, tracks, cover, labels)
                 })
                 .await
                 .inspect_err(|err| tracing::warn!(error = ?err, "playlist reload task failed"))
-                .unwrap_or((None, None, None));
+                .unwrap_or((None, None, None, None));
 
             let _ = this.update(cx, |this, cx| {
                 // 更新的加载已取代这一轮：本结果陈旧。
@@ -636,6 +659,9 @@ impl PlaylistView {
                 }
                 if let Some(cover_source) = loaded.2 {
                     this.cover_source = cover_source;
+                }
+                if let Some(labels) = loaded.3 {
+                    this.album_labels = labels;
                 }
                 this.views = cx.new(|_| FxHashMap::default());
                 this.render_counter = cx.new(|_| 0);
@@ -920,6 +946,7 @@ impl Render for PlaylistView {
             .unwrap_or((FALLBACK_PAGE_WIDTH, FALLBACK_PAGE_HEIGHT));
         let header_metrics = compute_playlist_header_layout(page_w, page_h);
         let fallback_cover = self.cover_source;
+        let album_labels = self.album_labels.clone();
         let table_layout = self.table_layout.clone();
         let table_metrics = *table_layout.read(cx);
         let row_height = table_metrics.row_height;
@@ -1092,6 +1119,39 @@ impl Render for PlaylistView {
             )
             .size_full(),
         );
+
+        let restore_scroll_probe = (self.pending_scroll_restore.is_some()
+            && self.measured_table_width.is_some()
+            && item_count > 0)
+            .then(|| {
+                let weak = cx.entity().downgrade();
+                div().absolute().inset_0().child(
+                    canvas(
+                        |bounds, _, _| f32::from(bounds.size.height),
+                        move |_, height, _, cx| {
+                            if !height.is_finite() || height <= 0.0 {
+                                return;
+                            }
+                            let weak = weak.clone();
+                            cx.defer(move |cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    if let Some(y) = this.pending_scroll_restore.take() {
+                                        let max = (this.table_layout.read(cx).row_height
+                                            * this.playlist_track_ids.len() as f32
+                                            - height)
+                                            .max(0.0);
+                                        this.scroll_handle.0.borrow().base_handle.set_offset(
+                                            gpui::point(px(0.0), px(y.clamp(-max, 0.0))),
+                                        );
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        },
+                    )
+                    .size_full(),
+                )
+            });
 
         let header_sort_entity = cx.entity();
         let song_table_header =
@@ -1361,6 +1421,7 @@ impl Render for PlaylistView {
                                             let list_id = list_id.clone();
                                             let track_row_cache = track_row_cache.clone();
                                             let row_queue_snapshot = items_clone.clone();
+                                            let row_album_labels = album_labels.clone();
                                             let table_layout = table_layout.clone();
                                             let selected_item_id = selected_item_id.clone();
                                             let list_focused = list_focused.clone();
@@ -1376,6 +1437,7 @@ impl Render for PlaylistView {
                                                         let make_row = |cx: &mut App,
                                                                         track: Track,
                                                                         row_fallback: Option<PlaylistCoverSource>| {
+                                                            let album_label = track.album_id.and_then(|id| row_album_labels.get(&id)).cloned();
                                                             PlaylistSongRow::new(
                                                                 cx,
                                                                 track,
@@ -1383,6 +1445,7 @@ impl Render for PlaylistView {
                                                                 pl_id,
                                                                 playlist_item_id,
                                                                 row_fallback,
+                                                                album_label,
                                                                 row_queue_snapshot,
                                                                 table_layout,
                                                                 selected_item_id,
@@ -1456,6 +1519,7 @@ impl Render for PlaylistView {
                                 .flex_col()
                                 .track_scroll(&scroll_handle),
                             )
+                            .when_some(restore_scroll_probe, |this, probe| this.child(probe))
                             .child(
                                 floating_scrollbar("playlist", scroll_handle)
                                     .right(px(4.0)),
