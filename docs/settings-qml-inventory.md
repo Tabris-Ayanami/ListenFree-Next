@@ -1,0 +1,226 @@
+# 原版设置页功能清单（强制验收基准）
+
+原版只读参考：ListenFree-desktop @ 09e69cfe03520709aa6b131adbda131516214371，music_player_desktop/pages/SettingsPage.qml。以下按实际 QML 顺序从 SettingsGroup 提取标题、稳定键和控件类型；原 QML 的 detail、默认值、options、enabled/visible、控制器调用与确认流程仍为唯一依据。行号用于定位，不能用本清单替代读取源码。
+
+**用户明确要求（2026-12-23 22:30 北京）**：设置功能项、分类、分组、顺序、值域、默认值、条件显隐、动作和持久化必须按原版 QML/依赖/控制器实现，不能因 Meliora 已有功能而擅自增加，也不能因后端未接好而删掉原项。原版未支持的底座附加设置暂保留代码，不作为正式设置项展示；需要变更产品范围时先取得用户明确同意。未实现原项仍保留明确、不可误操作的原位置/状态，不得假成功或保存无实际作用的值。真实安全授权属于原音源管理流程的安全边界，不是随意新增普通功能。禁止把原版 Qt 版本/旧应用版本冒充新程序真实版本。
+
+## 基本／语言与启动（L562）
+
+| 原版控件 | 稳定键或动作 | 类型 | QML 行 |
+|---|---|---|---|
+| 语言 | ui.language | select | 576 |
+| 字体 | ui.fontFamily | select | 577 |
+| 登录时启动 | app.launchAtLogin | toggle | 578 |
+| 启动时全屏 | window.startInFullScreen | toggle | 579 |
+
+## 基本／自定义显示设置（QML L583–715）
+
+- 应用动画 ui.motionEnabled、动效节奏 ui.motionStyle（Elegant / Bright，依赖动画开启状态）、界面刷新率上限 ui.refreshRateLimit（原版 60 / 90 / 120 Hz 三个按钮与实际限制行为，检查源 QML，不随意增加或删除档位；项目既定 165Hz 目标与原档位如需变更，单独向用户确认）。
+
+## 资料库／资料库概览（L717）
+
+| 原版控件 | 稳定键或动作 | 类型 | QML 行 |
+|---|---|---|---|
+| 歌曲 | 只读信息 | info | 731 |
+| 音乐目录 | 只读信息 | info | 732 |
+| 索引状态 | 只读信息 | info | 734 |
+
+## 资料库／音乐目录（L737）
+
+| 原版控件 | 稳定键或动作 | 类型 | QML 行 |
+|---|---|---|---|
+| 添加音乐目录 | library.addFolder | action | 751 |
+| 自动监听音乐目录 | "library.autoWatch" | toggle | 752 |
+| 音乐目录（每个已添加目录） | library.removeFolder + ":" + path | action | 754 |
+| 重新扫描资料库 | library.rescan | action | 760 |
+| 合并重复歌曲 | library.analyzeDuplicates | action | 761 |
+
+## 播放／启动与队列（L767）
+
+| 原版控件 | 稳定键或动作 | 类型 | QML 行 |
+|---|---|---|---|
+| 启动后自动播放 | playback.autoPlayOnLaunch | toggle | 781 |
+| 恢复播放位置 | playback.restorePosition | toggle | 782 |
+| 默认播放模式 | playback.defaultMode | select | 783 |
+| 歌曲播放行为 | playback.playActionBehavior | select | 784 |
+| 随机播放后清理历史 | playback.clearShuffleHistory | toggle | 785 |
+
+## 播放／音频输出（L790）
+
+| 原版控件 | 稳定键或动作 | 类型 | QML 行 |
+|---|---|---|---|
+| 输出设备 | audio.outputDeviceId | select | 804 |
+| 设备断开时暂停 | audio.pauseOnDeviceRemoval | toggle | 805 |
+| 播放时防止系统休眠 | playback.preventSystemSleep | toggle | 806 |
+| 任务栏显示播放进度 | window.showTaskbarProgress | toggle | 807 |
+
+## 播放／音质与播放错误（L811）
+
+| 原版控件 | 稳定键或动作 | 类型 | QML 行 |
+|---|---|---|---|
+| 智能过渡 | "playback.transition.smart" | toggle | 825 |
+| 在线播放音质 | "playback.quality" | select | 826 |
+| 播放错误时自动跳过 | playback.skipOnError | toggle | 827 |
+
+## 外观／播放详情与应用背景（L832）
+
+| 原版控件 | 稳定键或动作 | 类型 | QML 行 |
+|---|---|---|---|
+| 播放器样式 | "nowPlaying.playerStyle" | select | 846 |
+| 动态封面 | "appearance.dynamicArtworkEnabled" | toggle | 847 |
+| 专辑页样式 | "appearance.albumLayout" | select | 848 |
+| 播放详情背景样式 | nowPlaying.backgroundStyle | select | 849 |
+| 背景类型 | "background.type" | select | 850 |
+| 背景图片 | "background.chooseImage" | action | 851 |
+| 背景颜色 | "background.chooseColor" | action | 852 |
+| 背景视频 | "background.chooseVideo" | action | 853 |
+| Wallpaper 壁纸 | "background.chooseWallpaper" | action | 854 |
+| 背景模糊度 | background.autoBlurPx（AutoCover）或 background.blur（其他） | slider | 855 |
+| 遮罩透明度 | "background.mask" | slider | 856 |
+
+## 外观／歌词（L861）
+
+| 原版控件 | 稳定键或动作 | 类型 | QML 行 |
+|---|---|---|---|
+| 歌词字号 | lyrics.textSize | slider | 875 |
+| 歌词对齐 | lyrics.alignment | select | 876 |
+| 当前歌词位置 | lyrics.currentLineAnchor | select | 877 |
+| 强调当前歌词 | lyrics.currentLineScaleEnabled | toggle | 878 |
+| 模糊非当前歌词 | lyrics.inactiveBlurEnabled | toggle | 879 |
+| 弹性滚动 | lyrics.springScrollingEnabled | toggle | 880 |
+| 显示翻译 | lyrics.showTranslation | check | 881 |
+| 显示罗马音 | lyrics.showRomanization | check | 882 |
+| 辅助歌词顺序 | lyrics.secondaryLineOrder | select | 883 |
+| 中文转换 | lyrics.chineseConversion | select | 884 |
+| 逐字歌词 | lyrics.wordTimingEnabled | toggle | 885 |
+| 卡拉 OK 高亮 | lyrics.karaokeEnabled | toggle | 886 |
+
+## 下载／文件保存（L891）
+
+| 原版控件 | 稳定键或动作 | 类型 | QML 行 |
+|---|---|---|---|
+| 启用下载 | download.enabled | toggle | 905 |
+| 下载目录 | download.folder | action | 906 |
+| 文件命名 | download.fileNameTemplate | select | 907 |
+| 同时下载数 | download.maxConcurrent | select | 908 |
+| 同名文件处理 | download.existingFilePolicy | select | 909 |
+
+## 下载／歌词文件（L914）
+
+| 原版控件 | 稳定键或动作 | 类型 | QML 行 |
+|---|---|---|---|
+| 保存独立歌词文件 | download.lyrics.externalFile | toggle | 928 |
+| 歌词编码 | download.lyrics.encoding | select | 929 |
+| 原文 | download.lyrics.content / Original | check | 930 |
+| 翻译 | download.lyrics.content / Translation | check | 931 |
+| 罗马音 | download.lyrics.content / Romanization | check | 932 |
+| 逐字信息 | download.lyrics.content / WordTiming | check | 933 |
+
+## 下载／嵌入音频文件（L937）
+
+| 原版控件 | 稳定键或动作 | 类型 | QML 行 |
+|---|---|---|---|
+| 封面 | download.embedContent / Artwork | check | 951 |
+| 歌词 | download.embedContent / Lyrics | check | 952 |
+| 艺术家 | download.embedContent / Artist | check | 953 |
+| 专辑 | download.embedContent / Album | check | 954 |
+| 尝试其他音源 | download.tryAlternateSource | toggle | 955 |
+
+## 音源／自定义音源选择与管理（QML L958–1033）
+
+- 当前音源及「音源管理」入口；同时间仅一个音源，管理对话框的导入、切换、更新及删除要读实际被引用组件与 sourceController。不得把所有操作堆成另一种设置页。已有显式 SHA/源站授权在管理流程中保留并诚实标明安全状态。
+
+## 音源／来源显示（L1034）
+
+| 原版控件 | 稳定键或动作 | 类型 | QML 行 |
+|---|---|---|---|
+| 来源名称 | source.nameStyle | select | 1048 |
+
+## 账号／网易云音乐（L1052）
+
+| 原版控件 | 稳定键或动作 | 类型 | QML 行 |
+|---|---|---|---|
+| 当前账号： | account.netease.inputCookie | action | 1066 |
+
+## 账号／哔哩哔哩（L1073）
+
+| 原版控件 | 稳定键或动作 | 类型 | QML 行 |
+|---|---|---|---|
+| 当前账号： | account.bilibili.inputCookie | action | 1087 |
+| 将哔哩哔哩纳入音源 | account.bilibili.sourceEnabled | toggle | 1091 |
+
+## 快捷键／应用内快捷键（L1099）
+
+| 原版控件 | 稳定键或动作 | 类型 | QML 行 |
+|---|---|---|---|
+| 启用应用内快捷键 | "shortcuts.application.enabled" | toggle | 1113 |
+| 播放/暂停 | shortcuts.application.playPause | shortcut | 1114 |
+| 上一首 | shortcuts.application.previous | shortcut | 1115 |
+| 下一首 | shortcuts.application.next | shortcut | 1116 |
+| 聚焦搜索 | shortcuts.application.focusSearch | shortcut | 1117 |
+| 返回 | "shortcuts.application.back" | shortcut | 1118 |
+| 恢复默认快捷键 | shortcuts.resetDefaults | action | 1119 |
+
+## 快捷键／全局快捷键（L1124）
+
+| 原版控件 | 稳定键或动作 | 类型 | QML 行 |
+|---|---|---|---|
+| 启用全局快捷键 | shortcuts.global.enabled | toggle | 1138 |
+| 播放/暂停 | shortcuts.global.playPause | shortcut | 1139 |
+| 上一首 | shortcuts.global.previous | shortcut | 1140 |
+| 下一首 | shortcuts.global.next | shortcut | 1141 |
+| 提高音量 | shortcuts.global.volumeUp | shortcut | 1142 |
+| 降低音量 | shortcuts.global.volumeDown | shortcut | 1143 |
+| 恢复默认快捷键 | shortcuts.global.resetDefaults | action | 1144 |
+
+## 备份与恢复／导出与导入（L1150）
+
+| 原版控件 | 稳定键或动作 | 类型 | QML 行 |
+|---|---|---|---|
+| 导出设置 | settingsBackup.export | action | 1164 |
+| 包含本机路径 | settingsBackup.includeDevicePaths | toggle | 1165 |
+| 导入设置 | settingsBackup.import | action | 1166 |
+| 本机路径处理 | settingsBackup.devicePathHandling | select | 1167 |
+| 恢复默认设置 | settings.resetDefaults | action | 1168 |
+
+## 其他／外观模式与窗口（L1174）
+
+| 原版控件 | 稳定键或动作 | 类型 | QML 行 |
+|---|---|---|---|
+| 外观模式 | appearance.mode | select | 1188 |
+| 窗口透明效果 | window.transparencyEnabled | toggle | 1189 |
+| 关闭按钮行为 | window.closeAction | select | 1190 |
+| 关闭时询问 | window.askBeforeClosing | toggle | 1191 |
+| 系统托盘 | tray.enabled | toggle | 1192 |
+| 托盘图标样式 | tray.iconStyle | select | 1193 |
+
+## 其他／搜索与列表（L1197）
+
+| 原版控件 | 稳定键或动作 | 类型 | QML 行 |
+|---|---|---|---|
+| 启动时聚焦搜索 | search.focusOnLaunch | toggle | 1211 |
+| 记住列表位置 | list.rememberScrollPosition | toggle | 1212 |
+
+## 其他／缓存与索引（L1216）
+
+| 原版控件 | 稳定键或动作 | 类型 | QML 行 |
+|---|---|---|---|
+| 封面与界面资源缓存 | cache.resources.clear | action | 1230 |
+| 清空资料库索引 | library.clearIndex | action | 1231 |
+| 清空歌单收藏 | playlist.clearSavedLists | action | 1232 |
+
+## 关于／应用信息（L1238）
+
+| 原版控件 | 稳定键或动作 | 类型 | QML 行 |
+|---|---|---|---|
+| ListenFree | 只读信息 | info | 1252 |
+| 复制诊断信息 | diagnostics.copy | action | 1253 |
+| 检查软件更新 | updates.checkManually | action | 1254 |
+| 打开下载页面 | updates.openReleasePage | action | 1255 |
+| 开源许可 | about.licenses | action | 1256 |
+
+## 当前偏差与实施顺序
+
+PR #63 的设置壳仅完成分类栏和底座旧控件接入，不能算原版完整设置迁移：目前有底座独有的默认启动视图、网格尺寸、滚动条等控件与附加分类（均衡器、听歌统计、可选酷狗）；这些未经用户批准不能作为原版设置项。先逐项映射真实可复用的现有后端（资料库、设备、播放恢复、外观/歌词、托盘与滚动位置），控制器尚未接通的原项留在正确分组并诚实标识，不引入无效存储。再完成在线来源、下载、账号、快捷键、备份、诊断等真实后端。保留底座内部能力而不擅自扩大入口；对原版对应的非设置页面功能按其原页面继续保留。每个 PR 必须列本清单对应项及真实交互、保存/重启、条件显隐、危险动作确认等证据。
+
+此清单所有源定义均来自固定原始 QML；未完成行不算验收通过。
