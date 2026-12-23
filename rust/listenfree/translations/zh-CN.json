@@ -561,5 +561,8 @@
   "LF_SOURCE_REMOVE": "移除",
   "LF_SOURCE_MANUAL": "或手动输入 .js 绝对路径",
   "LF_SOURCE_MANUAL_HELP": "仅在原生文件选择器不可用时使用。",
-  "LF_SOURCE_INSPECT": "审核"
+  "LF_SOURCE_INSPECT": "审核",
+  "LF_ARTIST_SECTION_TRACK_COUNT": {
+    "other": "{{count}} 首歌曲"
+  }
 }

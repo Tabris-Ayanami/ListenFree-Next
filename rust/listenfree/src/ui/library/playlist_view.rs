@@ -228,7 +228,7 @@ fn sort_method_label(method: PlaylistTrackSortMethod) -> SharedString {
     match method {
         PlaylistTrackSortMethod::Custom => tr!("SORT_CUSTOM", "Custom Order").into(),
         PlaylistTrackSortMethod::TitleAsc | PlaylistTrackSortMethod::TitleDesc => {
-            tr!("SORT_TITLE").into()
+            tr!("SORT_TITLE", "Title").into()
         }
         PlaylistTrackSortMethod::ArtistAsc | PlaylistTrackSortMethod::ArtistDesc => {
             tr!("SORT_ARTIST", "Artist").into()
@@ -240,7 +240,7 @@ fn sort_method_label(method: PlaylistTrackSortMethod) -> SharedString {
             tr!("SORT_DURATION", "Duration").into()
         }
         PlaylistTrackSortMethod::RecentlyAdded | PlaylistTrackSortMethod::RecentlyAddedAsc => {
-            tr!("SORT_RECENTLY_ADDED").into()
+            tr!("SORT_RECENTLY_ADDED", "Recently Added").into()
         }
     }
 }
@@ -1029,9 +1029,9 @@ impl Render for PlaylistView {
                     .size(ICON_LG),
                 )
                 .tooltip(if is_desc {
-                    build_tooltip(tr!("SORT_ASCENDING"))
+                    build_tooltip(tr!("SORT_ASCENDING", "Sort Ascending"))
                 } else {
-                    build_tooltip(tr!("SORT_DESCENDING"))
+                    build_tooltip(tr!("SORT_DESCENDING", "Sort Descending"))
                 })
                 .into_any_element()
         });

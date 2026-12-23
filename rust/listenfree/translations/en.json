@@ -572,5 +572,9 @@
   "SEARCH_EMPTY_HINT_SECONDARY": "Pinyin initial search and instant online matching supported",
   "SEARCH_NO_RESULTS_FOR_QUERY": "No results for \"{{query}}\"",
   "SEARCH_NO_RESULTS_HINT": "Try a shorter keyword, or check for typos",
-  "UPDATE_PLAYLIST": "Update {{name}}"
+  "UPDATE_PLAYLIST": "Update {{name}}",
+  "LF_ARTIST_SECTION_TRACK_COUNT": {
+    "one": "{{count}} track",
+    "other": "{{count}} tracks"
+  }
 }
