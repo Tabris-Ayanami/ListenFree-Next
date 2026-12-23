@@ -90,6 +90,7 @@ impl gpui::Global for KugouAccountEpoch {}
 #[cfg(feature = "kugou")]
 mod kugou_view_common;
 pub mod missing_folder_dialog;
+pub(crate) mod my_lists;
 pub mod playlist_view;
 mod release_view;
 pub mod sidebar;
