@@ -55,11 +55,12 @@ use gpui::{
 };
 
 use self::listenfree_layout::{
-    ClassicRepeatKind, active_line_by, any_word_progress_changed_by, compute_classic_layout,
-    compute_lyric_scroll_target, discrete_classic_lyric_font_size, format_artist_album,
-    format_elapsed_and_remaining, format_mm_ss, is_single_word_active, next_playback_mode_flags,
-    progress_fraction, should_notify_classic_lyrics, should_notify_classic_progress,
-    snapped_emphasis_step,
+    ClassicModeIconKind, ClassicRepeatKind, active_line_by, any_word_progress_changed_by,
+    classic_mode_icon_kind, classic_round_glyph_size, classic_volume_icon_level,
+    compute_classic_layout, compute_lyric_scroll_target, discrete_classic_lyric_font_size,
+    format_artist_album, format_elapsed_and_remaining, format_mm_ss, is_single_word_active,
+    next_playback_mode_flags, progress_fraction, should_notify_classic_lyrics,
+    should_notify_classic_progress, snapped_emphasis_step,
 };
 #[cfg(feature = "kugou")]
 use crate::ui::kugou::{
@@ -71,9 +72,11 @@ use crate::ui::{
     components::{
         context::context,
         icons::{
-            CHEVRON_DOWN, DISC, EQUALIZER, GRID, HEART, HEART_FILLED, LYRICS, MICROPHONE, MINIMIZE,
-            MUSIC, NEXT_TRACK, PAUSE, PLAY, PLAYLIST, PREV_TRACK, REPEAT, REPEAT_OFF, REPEAT_ONCE,
-            SHUFFLE, VOLUME, VOLUME_OFF, icon,
+            CHEVRON_DOWN, DISC, GRID, HEART, HEART_FILLED, LISTENFREE_NEXT, LISTENFREE_PAUSE,
+            LISTENFREE_PLAY, LISTENFREE_PREVIOUS, LISTENFREE_REPEAT, LISTENFREE_REPEAT_ONE,
+            LISTENFREE_SEQUENTIAL, LISTENFREE_SHUFFLE, LISTENFREE_VOLUME_0, LISTENFREE_VOLUME_1,
+            LISTENFREE_VOLUME_2, LYRICS, MICROPHONE, MINIMIZE, MUSIC, NEXT_TRACK, PAUSE, PLAY,
+            PLAYLIST, PREV_TRACK, REPEAT, REPEAT_OFF, REPEAT_ONCE, VOLUME, icon,
         },
         managed_image::{
             ImageCacheMode, ManagedImageKey, RENDER_CACHE_PRESSURE_KEEP, backdrop_cache_contains,
@@ -2731,6 +2734,18 @@ impl ImmersiveView {
             .into_any_element()
     }
 
+    /// Original ListenFree `music_player_desktop/assets/icons/settings.svg`
+    /// (`09e69cfe`), kept local to avoid editing shared `icons.rs` while #41 lands.
+    const LISTENFREE_SETTINGS: &'static str = "!bundled:icons/listenfree-settings.svg";
+
+    fn classic_volume_icon(volume: f64) -> &'static str {
+        match classic_volume_icon_level(volume) {
+            0 => LISTENFREE_VOLUME_0,
+            1 => LISTENFREE_VOLUME_1,
+            _ => LISTENFREE_VOLUME_2,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_classic_stage(
         &self,
@@ -2753,7 +2768,8 @@ impl ImmersiveView {
         let stop_after_current = *self.stop_after_current.read(cx);
         let always_repeat = self.always_repeat_cached;
         let prev_volume = *self.prev_volume.read(cx);
-        let (volume_target, volume_icon) = volume_toggle_target(volume, prev_volume);
+        let (volume_target, _) = volume_toggle_target(volume, prev_volume);
+        let classic_vol_icon = Self::classic_volume_icon(volume);
         let is_muted = volume <= 0.0;
         let image_gen = self.image_element_key;
         let image_key = has_current_track.then(|| self.image_key.clone()).flatten();
@@ -2787,8 +2803,13 @@ impl ImmersiveView {
             ))
         };
 
-        let (mode_icon, mode_color, mode_tooltip): (&'static str, Rgba, SharedString) = if shuffling
-        {
+        let mode_icon = match classic_mode_icon_kind(shuffling, repeat_state_to_kind(repeating)) {
+            ClassicModeIconKind::Shuffle => LISTENFREE_SHUFFLE,
+            ClassicModeIconKind::RepeatOne => LISTENFREE_REPEAT_ONE,
+            ClassicModeIconKind::Repeat => LISTENFREE_REPEAT,
+            ClassicModeIconKind::Sequential => LISTENFREE_SEQUENTIAL,
+        };
+        let (mode_color, mode_tooltip): (Rgba, SharedString) = if shuffling {
             let tip = match repeating {
                 RepeatState::RepeatingOne => {
                     "Shuffle + Repeat One (right-click for options; endless mode not yet available)"
@@ -2800,21 +2821,18 @@ impl ImmersiveView {
                     "Shuffle (right-click for options; endless mode not yet available)"
                 }
             };
-            (SHUFFLE, toggled_color, tip.into())
+            (toggled_color, tip.into())
         } else {
             match repeating {
                 RepeatState::RepeatingOne => (
-                    REPEAT_ONCE,
                     repeat_one_color,
                     "Repeat One (right-click for options; endless mode not yet available)".into(),
                 ),
                 RepeatState::Repeating => (
-                    REPEAT,
                     toggled_color,
                     "Repeat All (right-click for options; endless mode not yet available)".into(),
                 ),
                 RepeatState::NotRepeating => (
-                    REPEAT_OFF,
                     Rgba::new(0.957, 0.945, 0.949, 0.92),
                     "Repeat Off (right-click for options; endless mode not yet available)".into(),
                 ),
@@ -2993,7 +3011,7 @@ impl ImmersiveView {
                     .relative()
                     .child(
                         icon(mode_icon)
-                            .size(px((layout.mode_button_size * 0.48).max(15.0)))
+                            .size(px(classic_round_glyph_size(layout.mode_button_size)))
                             .text_color(mode_color),
                     )
                     .when(stop_after_current, |el| {
@@ -3038,6 +3056,7 @@ impl ImmersiveView {
             .child(
                 div().bg(elevated_bg).child(
                     menu()
+                        .text_color(cx.global::<Theme>().text)
                         .item(menu_check_item(
                             "classic-mode-shuffle",
                             shuffling,
@@ -3100,8 +3119,8 @@ impl ImmersiveView {
             .child(
                 Self::classic_round_button("classic-np-prev-button", layout.skip_button_size, true)
                     .child(
-                        icon(PREV_TRACK)
-                            .size(px((layout.skip_button_size * 0.50).max(16.0)))
+                        icon(LISTENFREE_PREVIOUS)
+                            .size(px(classic_round_glyph_size(layout.skip_button_size)))
                             .text_color(icon_white),
                     )
                     .tooltip(build_tooltip(tr!("PREVIOUS_TRACK")))
@@ -3112,9 +3131,13 @@ impl ImmersiveView {
             .child(
                 Self::classic_round_button("classic-np-play-button", layout.play_button_size, true)
                     .child(
-                        icon(if playing { PAUSE } else { PLAY })
-                            .size(px((layout.play_button_size * 0.50).max(20.0)))
-                            .text_color(Rgba::new(1.0, 1.0, 1.0, 1.0)),
+                        icon(if playing {
+                            LISTENFREE_PAUSE
+                        } else {
+                            LISTENFREE_PLAY
+                        })
+                        .size(px(classic_round_glyph_size(layout.play_button_size)))
+                        .text_color(Rgba::new(1.0, 1.0, 1.0, 1.0)),
                     )
                     .tooltip(build_tooltip({
                         let tip: SharedString = if playing {
@@ -3137,8 +3160,8 @@ impl ImmersiveView {
             .child(
                 Self::classic_round_button("classic-np-next-button", layout.skip_button_size, true)
                     .child(
-                        icon(NEXT_TRACK)
-                            .size(px((layout.skip_button_size * 0.50).max(16.0)))
+                        icon(LISTENFREE_NEXT)
+                            .size(px(classic_round_glyph_size(layout.skip_button_size)))
                             .text_color(icon_white),
                     )
                     .tooltip(build_tooltip(tr!("NEXT_TRACK")))
@@ -3149,8 +3172,8 @@ impl ImmersiveView {
             .child(
                 Self::classic_round_button("classic-np-eq-button", layout.mode_button_size, true)
                     .child(
-                        icon(EQUALIZER)
-                            .size(px((layout.mode_button_size * 0.48).max(15.0)))
+                        icon(Self::LISTENFREE_SETTINGS)
+                            .size(px(classic_round_glyph_size(layout.mode_button_size)))
                             .text_color(icon_soft),
                     )
                     .tooltip(build_tooltip(tr!("EQUALIZER")))
@@ -3174,7 +3197,7 @@ impl ImmersiveView {
                     true,
                 )
                 .child(
-                    icon(if is_muted { VOLUME_OFF } else { volume_icon })
+                    icon(classic_vol_icon)
                         .size(px(layout.volume_icon_size))
                         .text_color(icon_soft),
                 )
