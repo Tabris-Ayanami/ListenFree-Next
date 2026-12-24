@@ -118,5 +118,6 @@ pub use refresh::{OnlineDisplay, refresh_online_url};
 #[cfg(feature = "listenfree_source_smoke")]
 pub mod lx_fixture;
 pub mod lx_host;
+pub mod catalog_search;
 
 pub mod lx_https;

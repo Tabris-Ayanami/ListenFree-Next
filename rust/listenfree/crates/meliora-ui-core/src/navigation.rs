@@ -200,6 +200,10 @@ pub enum ViewSwitchMessage {
     Artists,
     Files,
     MyLists,
+    #[cfg(feature = "online_sources")]
+    OnlineDiscover,
+    #[cfg(feature = "online_sources")]
+    OnlineSearch,
     /// 专辑 id、曲目 id
     Release(i64, Option<i64>),
     Artist(i64),

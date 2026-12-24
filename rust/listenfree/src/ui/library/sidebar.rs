@@ -390,7 +390,19 @@ impl Sidebar {
                         enabled,
                     }
                 }
-                #[cfg(not(feature = "kugou"))]
+                #[cfg(all(not(feature = "kugou"), feature = "online_sources"))]
+                {
+                    NavEntrySpec {
+                        id: "nav-discover",
+                        icon_path: LISTENFREE_NAV_DISCOVER,
+                        label,
+                        tooltip: None,
+                        message: Some(ViewSwitchMessage::OnlineDiscover),
+                        active: matches!(sidebar_view, ViewSwitchMessage::OnlineDiscover | ViewSwitchMessage::OnlineSearch),
+                        enabled: true,
+                    }
+                }
+                #[cfg(not(any(feature = "kugou", feature = "online_sources")))]
                 {
                     NavEntrySpec {
                         id: "nav-discover",

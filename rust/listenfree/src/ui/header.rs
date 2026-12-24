@@ -269,6 +269,10 @@ pub struct Header {
     settings: Entity<Settings>,
     local_filter: Entity<TextInput>,
     album_filter: Entity<TextInput>,
+    #[cfg(feature = "online_sources")]
+    online_filter: Entity<TextInput>,
+    #[cfg(feature = "online_sources")]
+    online_focus_observers: Option<(Subscription, Subscription)>,
     album_focus_observers: Option<(Subscription,Subscription)>,
     search_width_motion: (f32,f32,std::time::Instant),
 }
@@ -290,6 +294,10 @@ impl Header {
 
     pub fn album_filter_is_focused(&self, window:&Window, cx:&App)->bool {
         crate::ui::library::album_view::mosaic_host::mosaic_active(cx) && self.album_filter.read(cx).focus_handle(cx).is_focused(window)
+    }
+    #[cfg(feature = "online_sources")]
+    pub(crate) fn online_focus_handle(&self,cx:&App)->FocusHandle {
+        self.online_filter.read(cx).focus_handle(cx)
     }
     pub fn new(cx: &mut App) -> Entity<Self> {
         cx.new(|cx| {
@@ -359,6 +367,35 @@ impl Header {
                     this.album_filter.update(cx,|input,cx|input.set_value(cx,value));
                 }
             }).detach();
+            #[cfg(feature = "online_sources")]
+            let online_filter = {
+                let typed=std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+                let input_for_submit=typed.clone();
+                let focus=cx.focus_handle();
+                let placeholder=if cx.global::<SettingsGlobal>().model.read(cx).interface.language.starts_with("zh") {"在线搜索".into()}else{"Search online".into()};
+                let input=TextInput::new(cx,focus,None,Some(placeholder),
+                    Some(Box::new(move |action,window,cx| {
+                        if matches!(action,EnrichedInputAction::Accept) {
+                            crate::ui::search::online_catalog::submit(&input_for_submit.borrow(),cx);
+                            window.blur();
+                        }
+                    })));
+                cx.subscribe(&input,move |_:&mut Header,_,text:&SharedString,_| {
+                    *typed.borrow_mut()=text.to_string();
+                }).detach();
+                input
+            };
+            #[cfg(feature = "online_sources")]
+            cx.observe(&nav_model,|this:&mut Header,nav,cx| {
+                if nav.read(cx).current()==ViewSwitchMessage::OnlineSearch {
+                    if let Some(query)=crate::ui::search::online_catalog::current_query(cx) {
+                        if this.online_filter.read(cx).content.as_ref()!=query {
+                            this.online_filter.update(cx,|input,cx|input.set_value(cx,query.into()));
+                        }
+                    }
+                }
+                cx.notify();
+            }).detach();
             // Observe settings so the top-right Theme button flips MOON/SUN immediately.
             let settings = cx.global::<SettingsGlobal>().model.clone();
             cx.observe(&settings, |this:&mut Header, _, cx| {
@@ -375,6 +412,10 @@ impl Header {
                 settings,
                 local_filter,
                 album_filter,
+                #[cfg(feature = "online_sources")]
+                online_filter,
+                #[cfg(feature = "online_sources")]
+                online_focus_observers: None,
                 album_focus_observers: None,
                 search_width_motion: (210.,210.,std::time::Instant::now()),
             }
@@ -386,12 +427,27 @@ impl Render for Header {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render = crate::tally_render(crate::RenderedView::Header);
         let mosaic=crate::ui::library::album_view::mosaic_host::mosaic_active(cx);
-        if !mosaic {self.search_width_motion=(210.,210.,std::time::Instant::now());}
+        #[cfg(feature = "online_sources")]
+        let online_active=crate::ui::search::online_catalog::is_scope(cx);
+        #[cfg(not(feature = "online_sources"))]
+        let online_active=false;
+        if !mosaic && !online_active {self.search_width_motion=(210.,210.,std::time::Instant::now());}
         let album_focus=self.album_filter.read(cx).focus_handle(cx);
         if self.album_focus_observers.is_none() {
             self.album_focus_observers=Some((cx.on_focus_in(&album_focus,window,|_,_,cx|cx.notify()),cx.on_blur(&album_focus,window,|_,_,cx|cx.notify())));
         }
         let mosaic_search_focused=mosaic && album_focus.is_focused(window);
+        #[cfg(feature = "online_sources")]
+        let online_focused={
+            let focus=self.online_filter.read(cx).focus_handle(cx);
+            if self.online_focus_observers.is_none(){
+                self.online_focus_observers=Some((cx.on_focus_in(&focus,window,|_,_,cx|cx.notify()),cx.on_blur(&focus,window,|_,_,cx|cx.notify())));
+            }
+            online_active && focus.is_focused(window)
+        };
+        #[cfg(not(feature = "online_sources"))]
+        let online_focused=false;
+        let online_width=if online_active{self.mosaic_search_width(online_focused,window,cx)}else{210.};
         let theme=crate::ui::library::album_view::mosaic_host::chrome_theme(cx);
         let decorations = window.window_decorations();
         let bg = cx.global::<Theme>().background_primary;
@@ -583,7 +639,29 @@ impl Render for Header {
             .gap(px(HEADER_RIGHT_GAP))
             .child(nav_buttons())
             .child(
-                if cx.global::<Models>().switcher_model.read(cx).current()
+                {
+                #[cfg(feature = "online_sources")]
+                let online_scope=crate::ui::search::online_catalog::is_scope(cx);
+                #[cfg(not(feature = "online_sources"))]
+                let online_scope=false;
+                if online_scope {
+                    #[cfg(feature = "online_sources")]
+                    {
+                        let input=self.online_filter.clone();
+                        div().id("listenfree-online-search-field").occlude().flex().items_center().w(px(online_width)).min_w(px(0.)).flex_shrink(1.)
+                            .h(px(TOOLBAR_CONTROL_HEIGHT)).px(px(8.)).gap(px(6.)).rounded(px(10.)).bg(if online_focused{rgba(0xffffffff)}else{theme.background_secondary})
+                            .on_mouse_down(MouseButton::Left,swallow_titlebar_drag)
+                            .child(div().id("listenfree-online-search-submit").cursor_pointer().on_click(move |_,window,cx| {
+                                let query=input.read(cx).content.to_string();
+                                crate::ui::search::online_catalog::submit(&query,cx);
+                                window.blur();
+                            }).child(icon(SEARCH).size(ICON_SM).text_color(theme.text_secondary)))
+                            .child(div().flex_1().min_w(px(0.)).text_xs().text_color(if online_focused{rgb(0x000000).into()}else{theme.text}).child(self.online_filter.clone()))
+                            .into_any_element()
+                    }
+                    #[cfg(not(feature = "online_sources"))]
+                    { div().into_any_element() }
+                } else if cx.global::<Models>().switcher_model.read(cx).current()
                     == ViewSwitchMessage::MyLists || mosaic
                 {
                     div()
@@ -630,7 +708,7 @@ impl Render for Header {
                         search_metrics.show_shortcut_hint,
                     )
                     .into_any_element()
-                },
+                }},
             )
             .child(div().flex_1().min_w(px(8.0)))
             .child(right_cluster);

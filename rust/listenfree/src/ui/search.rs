@@ -1,3 +1,6 @@
+pub mod listenfree_collection_results;
+#[cfg(feature = "online_sources")]
+pub mod online_catalog;
 pub mod listenfree_online_toolbar;
 pub mod model;
 pub mod search_item;
@@ -33,6 +36,19 @@ impl SearchView {
                 if super::app::find_main_window(cx)
                     .is_some_and(|main| cx.global::<ModalActive>().active_in(main.window_id()))
                 {
+                    return;
+                }
+
+                #[cfg(feature = "online_sources")]
+                if online_catalog::is_scope(cx) {
+                    cx.defer(|cx| {
+                        if let Some(main)=super::app::find_main_window(cx) {
+                            let _=main.update(cx,|main,window,cx| {
+                                let focus=main.header.read(cx).online_focus_handle(cx);
+                                focus.focus(window,cx);
+                            });
+                        }
+                    });
                     return;
                 }
 
