@@ -2,7 +2,7 @@ use gpui::{
     AnyElement, App, Bounds, Div, Element, ElementId, FontWeight, GlobalElementId,
     InspectorElementId, InteractiveElement, IntoElement, LayoutId, ParentElement, Pixels,
     RenderOnce, SharedString, Stateful, StatefulInteractiveElement, StyleRefinement, Styled,
-    Window, deferred, div, prelude::FluentBuilder, px,
+    Window, deferred, div, prelude::FluentBuilder, px, rgba,
 };
 
 use crate::storage_data::DEFAULT_SIDEBAR_WIDTH;
@@ -203,9 +203,16 @@ pub struct SidebarItem {
     collapsed: bool,
     label: Option<SharedString>,
     state_id: ElementId,
+    artwork_canvas: bool,
 }
 
 impl SidebarItem {
+    /// Original ListenFree AppTheme sidebar colors on a dark artwork canvas.
+    /// Menus and tooltips continue using the normal global theme.
+    pub fn artwork_canvas(mut self, artwork:bool)->Self {
+        self.artwork_canvas=artwork;
+        self
+    }
     pub fn icon(mut self, icon: &'static str) -> Self {
         self.icon = Some(icon);
         self
@@ -250,6 +257,13 @@ impl RenderOnce for SidebarItem {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let state = window.use_keyed_state(self.state_id.clone(), cx, |_, _| false);
         let theme = cx.global::<Theme>();
+        let artwork = self.artwork_canvas;
+        let bg = if artwork { rgba(0x00000000) } else { theme.background_primary };
+        let text = if artwork { rgba(0xf9fbffff) } else { theme.text };
+        let hover = if artwork { rgba(0xffffff10) } else { theme.nav_button_hover };
+        let selected = if artwork { rgba(0xffffff26) } else { theme.nav_button_active };
+        let hover_border = if artwork { rgba(0x00000000) } else {theme.nav_button_hover_border};
+        let active_border = if artwork { rgba(0x00000000) } else {theme.nav_button_active_border};
 
         let item = self
             .parent_div
@@ -290,18 +304,12 @@ impl RenderOnce for SidebarItem {
                     )
             })
             .when(!self.active, |this| {
-                this.bg(theme.background_primary)
+                this.bg(bg)
                     .border_1()
-                    .border_color(theme.background_primary)
-                    .text_color(theme.text)
-                    .hover(|el| {
-                        el.bg(theme.nav_button_hover)
-                            .border_color(theme.nav_button_hover_border)
-                    })
-                    .active(|el| {
-                        el.bg(theme.nav_button_active)
-                            .border_color(theme.nav_button_active_border)
-                    })
+                    .border_color(bg)
+                    .text_color(text)
+                    .hover(|el| el.bg(hover).border_color(hover_border))
+                    .active(|el| el.bg(selected).border_color(active_border))
             })
             // 占位块预留出图标本来会占的方格。
             .when_none(&self.icon, |this| {
@@ -312,7 +320,8 @@ impl RenderOnce for SidebarItem {
                     icon(used_icon)
                         .size(ICON_MD)
                         .flex_shrink_0()
-                        .min_w(px(18.0)),
+                        .min_w(px(18.0))
+                        .when(artwork, |el| el.text_color(text)),
                 )
             })
             .when(!self.collapsed, |this| {
@@ -381,6 +390,7 @@ pub fn sidebar_item(id: impl Into<ElementId>) -> SidebarItem {
         collapsed: false,
         label: None,
         state_id,
+        artwork_canvas: false,
     }
 }
 

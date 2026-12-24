@@ -54,6 +54,7 @@ use super::{
     immersive::ImmersiveView,
     library::{
         Library,
+        album_view::mosaic_host::{AlbumMosaicHost, MosaicHostGlobal},
         add_to_playlist::{AddToPlaylist, AddToPlaylistHost},
         sidebar::Sidebar,
     },
@@ -69,6 +70,7 @@ pub(crate) struct MainWindow {
     pub sidebar: Entity<Sidebar>,
     pub right_sidebar: RightSidebar,
     pub library: Entity<Library>,
+    pub album_mosaic: Entity<AlbumMosaicHost>,
     pub header: Entity<Header>,
     pub search: Entity<SearchView>,
     pub artist_picker: Entity<ArtistPickerView>,
@@ -118,6 +120,7 @@ impl Render for MainWindow {
         let show_queue = *self.show_queue.read(cx);
         let show_lyrics = *self.show_lyrics.read(cx);
         let show_sidebar = show_queue || show_lyrics;
+        let mosaic = self.album_mosaic.read(cx).active();
 
         div()
             .image_cache(self.image_cache.clone())
@@ -126,12 +129,16 @@ impl Render for MainWindow {
             .size_full()
             .capture_action({
                 let controls = self.controls.clone();
+                let header=self.header.clone();
                 move |_: &super::library::EscapeBack, window, cx| {
+                    if header.read(cx).album_filter_is_focused(window,cx) {
+                        window.blur();cx.stop_propagation();return;
+                    }
                     let window_id = window.window_handle().window_id();
                     let dismissed = controls.update(cx, |controls, cx| {
                         controls.dismiss_volume_capsule_for_window(window_id, cx)
                     });
-                    if dismissed {
+                    if dismissed || crate::ui::library::album_view::mosaic_host::close_top(cx) {
                         cx.stop_propagation();
                     }
                 }
@@ -156,6 +163,8 @@ impl Render for MainWindow {
                     .flex_col_reverse()
                     .max_w_full()
                     .max_h_full()
+                    .relative()
+                    .when(mosaic, |el| el.child(div().absolute().inset_0().child(self.album_mosaic.clone())))
                     .child(
                         // ListenFree 浮岛 dock：跨越左侧栏与内容区，底部独立悬浮且不遮挡侧栏底部按钮。
                         // 不固定 68px 且不包 cached，以便展开(80+margin)/收起(62+margin)高度变化即时生效。
@@ -163,6 +172,7 @@ impl Render for MainWindow {
                             .flex()
                             .w_full()
                             .flex_shrink_0()
+                            .when(mosaic, |el|el.occlude())
                             .child(self.controls.clone()),
                     )
                     .child(
@@ -183,7 +193,8 @@ impl Render for MainWindow {
                                     .max_w_full()
                                     .max_h_full()
                                     .overflow_hidden()
-                                    .child(
+                                    .when(mosaic, |el| el.child(div().flex_1().min_w(px(0.0)).h_full()))
+                                    .when(!mosaic, |el| el.child(
                                         AnyView::from(self.library.clone()).cached(
                                             StyleRefinement::default()
                                                 .flex_1()
@@ -192,7 +203,7 @@ impl Render for MainWindow {
                                                 .max_w_full()
                                                 .max_h_full(),
                                         ),
-                                    )
+                                    ))
                                     .when(show_sidebar, |this| {
                                         this.child(self.right_sidebar.render(
                                             cx,
@@ -549,7 +560,11 @@ fn build_main_window(
             crate::tray::handle_close_request(window, cx)
         });
 
+        let album_mosaic = AlbumMosaicHost::new(cx);
+        cx.set_global(MosaicHostGlobal(album_mosaic.downgrade()));
+        cx.observe(&album_mosaic, |_, _, cx| cx.notify()).detach();
         MainWindow {
+            album_mosaic,
             controls: timed_build("controls", &mut view_build_us, || {
                 Controls::new(cx, show_queue.clone(), show_lyrics.clone())
             }),

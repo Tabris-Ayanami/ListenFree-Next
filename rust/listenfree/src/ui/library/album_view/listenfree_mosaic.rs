@@ -226,6 +226,7 @@ pub struct ListenFreeAlbumMosaic {
     play_all_btn: ButtonScaleState,
     close_btn: ButtonScaleState,
     on_event: Option<MosaicEventHandler>,
+    destructive_commands_available: bool,
 }
 
 impl ListenFreeAlbumMosaic {
@@ -249,6 +250,7 @@ impl ListenFreeAlbumMosaic {
             play_all_btn: ButtonScaleState::default(),
             close_btn: ButtonScaleState::default(),
             on_event: None,
+            destructive_commands_available: true,
         }
     }
 
@@ -256,6 +258,8 @@ impl ListenFreeAlbumMosaic {
         self.id = id.into();
         self
     }
+
+    pub fn set_destructive_commands_available(&mut self, available: bool) { self.destructive_commands_available = available; }
 
     pub fn set_on_event(&mut self, handler: MosaicEventHandler) {
         self.on_event = Some(handler);
@@ -318,6 +322,16 @@ impl ListenFreeAlbumMosaic {
         if self.state.set_camera(pan_x, pan_y) {
             cx.notify();
         }
+    }
+
+    pub fn close_top(&mut self, cx: &mut Context<Self>) -> bool {
+        let (handled, events) = self.state.handle_escape(self.now_ms());
+        if handled {
+            self.sync_scroll_reset();
+            self.emit_events(events,cx);
+            cx.notify();
+        }
+        handled
     }
 
     pub fn close_album(&mut self, cx: &mut Context<Self>) {
@@ -1364,7 +1378,12 @@ impl ListenFreeAlbumMosaic {
 
         for (idx, item) in m.items.iter().enumerate() {
             let cmd = item.command;
-            let enabled = item.enabled;
+            let unavailable = !self.destructive_commands_available && matches!(cmd,
+                MosaicTrackCommand::RemoveFromLibrary | MosaicTrackCommand::DeleteFromDisk);
+            let enabled = item.enabled && !unavailable;
+            let label = if unavailable {
+                format!("{}{}", item.label, if cfg.locale == MosaicLocale::ZhCn { "（待接入）" } else { " (N/A)" })
+            } else { item.label.to_owned() };
             let destructive = item.destructive;
             let hover_rgba = if destructive {
                 palette.menu_destructive_hover_bg_rgba
@@ -1432,7 +1451,7 @@ impl ListenFreeAlbumMosaic {
                                 .when(cfg!(target_os = "windows"), |el| {
                                     el.font_family(layout::FONT_FAMILY_WINDOWS)
                                 })
-                                .child(item.label),
+                                .child(label),
                         ),
                 );
             list = list.child(row);
@@ -1507,7 +1526,8 @@ impl Render for ListenFreeAlbumMosaic {
             let vp = window.viewport_size();
             (f32::from(vp.width) as f64, f32::from(vp.height) as f64)
         });
-        self.state.set_viewport(viewport_w, viewport_h);
+        let resized=self.state.set_viewport(viewport_w, viewport_h);
+        self.emit_events(resized,cx);
 
         let now_ms = self.now_ms();
         let (state_animating, events) = self.state.tick(now_ms);
@@ -1646,7 +1666,7 @@ impl Render for ListenFreeAlbumMosaic {
                     )),
             )
             .when_some(detail_overlay, |this, el| this.child(el))
-            .when_some(context_menu_overlay, |this, el| this.child(el))
+            .when_some(context_menu_overlay, |this, el| this.child(gpui::deferred(el)))
             .when(empty_visible, |this| {
                 this.child(
                     div()

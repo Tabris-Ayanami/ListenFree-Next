@@ -168,6 +168,18 @@ pub(super) fn category_search_entries(_include_kugou: bool) -> Vec<CategorySearc
                         text.push(' ');
                         text.push_str(option.label.1);
                     }
+                    // The original two custom display cards use their own QML
+                    // keyword sets. Keep same-card AND matching at shell level.
+                    use super::original_motion_panel::model::*;
+                    let exact=match row.key {
+                        KEY_MOTION_ENABLED=>Some((SEARCH_ANIMATION_ZH,SEARCH_ANIMATION_EN)),
+                        KEY_MOTION_STYLE=>Some((SEARCH_STYLE_ZH,SEARCH_STYLE_EN)),
+                        KEY_REFRESH_RATE_LIMIT=>Some((SEARCH_REFRESH_ZH,SEARCH_REFRESH_EN)),
+                        _=>None,
+                    };
+                    if let Some((zh,en))=exact {
+                        text=format!("{TEXT_CATEGORY_GENERAL_ZH} {TEXT_CATEGORY_GENERAL_EN} {zh} {en}");
+                    }
                     CategorySearchEntry::new(group.category, text)
                 })
         })

@@ -69,6 +69,8 @@ pub struct PlaylistList {
 impl PlaylistList {
     pub fn new(cx: &mut App, nav_model: Entity<NavigationHistory>) -> Entity<Self> {
         cx.new(|cx| {
+            let settings=cx.global::<meliora_settings::SettingsGlobal>().model.clone();
+            cx.observe(&settings,|_,_,cx|cx.notify()).detach();
             let sidebar_collapsed = cx.global::<Models>().sidebar_collapsed.clone();
             cx.observe(&sidebar_collapsed, |_, _, cx| cx.notify())
                 .detach();
@@ -312,7 +314,8 @@ impl Render for PlaylistList {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         check_drag_cancelled(self.drag_drop_manager.clone(), cx);
 
-        let theme = cx.global::<Theme>();
+        let artwork=crate::ui::library::album_view::mosaic_host::mosaic_active(cx);
+        let theme=crate::ui::library::album_view::mosaic_host::chrome_theme(cx);
         let collapsed = *cx.global::<Models>().sidebar_collapsed.read(cx);
         let scroll_handle = self.scroll_handle.clone();
         let playlist_count = self.playlists.len();
@@ -423,7 +426,7 @@ impl Render for PlaylistList {
 
             let item_state = DragDropItemState::for_index(self.drag_drop_manager.read(cx), idx);
 
-            let mut item = sidebar_item(("main-sidebar-pl", playlist.id as u64)).icon(
+            let mut item = sidebar_item(("main-sidebar-pl", playlist.id as u64)).artwork_canvas(artwork).icon(
                 if playlist.playlist_type == PlaylistType::System {
                     STAR
                 } else {
@@ -802,6 +805,7 @@ impl Render for PlaylistList {
                 .when(!collapsed, |this| this.w_full())
                 .child(
                     sidebar_item("new-playlist-btn")
+                        .artwork_canvas(artwork)
                         .icon(PLUS)
                         .when(collapsed, |this| {
                             this.collapsed().collapsed_label(new_pl_label.clone())

@@ -44,6 +44,8 @@
     { "key": "shift-tab", "action": "dropdown::SelectPrev", "context": "Dropdown" },
     { "key": "enter", "action": "dropdown::Confirm", "context": "Dropdown" },
     { "key": "space", "action": "dropdown::Confirm", "context": "Dropdown" },
+    { "key": "enter", "action": "original_motion_panel::Activate", "context": "OriginalMotionControl" },
+    { "key": "space", "action": "original_motion_panel::Activate", "context": "OriginalMotionControl" },
     { "key": "home", "action": "dropdown::SelectFirst", "context": "Dropdown" },
     { "key": "end", "action": "dropdown::SelectLast", "context": "Dropdown" },
 

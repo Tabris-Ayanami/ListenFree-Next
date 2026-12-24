@@ -167,6 +167,7 @@ pub struct TextInput {
     pub content: SharedString,
     last_emitted: LastEmittedContent,
     placeholder: SharedString,
+    placeholder_contrast: Option<(Hsla,Hsla)>,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -591,6 +592,17 @@ impl TextInput {
         self.dispatch_enriched_action(EnrichedInputAction::Accept, window, cx);
     }
 
+    /// Optional canvas-specific contrast, without changing the global theme.
+    pub fn set_placeholder_contrast(&mut self, unfocused: Hsla, focused: Hsla, cx: &mut Context<Self>) {
+        self.placeholder_contrast=Some((unfocused,focused));
+        self.shaped_line=None;
+        cx.notify();
+    }
+
+    pub fn set_placeholder(&mut self, cx: &mut Context<Self>, value: SharedString) {
+        if self.placeholder != value { self.placeholder=value; cx.notify(); }
+    }
+
     /// 替换内容并把光标移到新文本末尾。
     pub fn set_value(&mut self, cx: &mut Context<Self>, value: SharedString) {
         self.content = value;
@@ -845,7 +857,9 @@ impl Element for TextElement {
         let (display_text, text_color) = if content.is_empty() {
             (
                 input.placeholder.clone(),
-                palette::IntoColor::into_color(cx.global::<Theme>().text_secondary),
+                input.placeholder_contrast.map(|(idle,active)| {
+                    if input.focus_handle.is_focused(window) { active } else { idle }
+                }).unwrap_or_else(||palette::IntoColor::into_color(cx.global::<Theme>().text_secondary)),
             )
         } else {
             (content, style.color)
@@ -1060,6 +1074,7 @@ impl TextInput {
                 last_emitted: LastEmittedContent::new(&content),
                 content,
                 placeholder: placeholder.unwrap_or_else(|| "".into()),
+                placeholder_contrast: None,
                 selected_range: 0..0,
                 selection_reversed: false,
                 marked_range: None,

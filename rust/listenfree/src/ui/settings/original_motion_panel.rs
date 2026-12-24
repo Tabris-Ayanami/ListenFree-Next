@@ -71,11 +71,8 @@ const SETTINGS_BODY_CHROME_WIDTH: f32 = 223.0 + 29.0 * 2.0;
 pub type MotionPanelIntentHandler =
     Rc<dyn Fn(MotionPanelIntent, &mut Window, &mut App) + 'static>;
 
-fn is_activate_key(key: &str) -> bool {
-    key.eq_ignore_ascii_case("space")
-        || key.eq_ignore_ascii_case("enter")
-        || key.eq_ignore_ascii_case("return")
-}
+// Context-specific keyboard activation outranks the player's Space action.
+gpui::actions!(original_motion_panel, [Activate]);
 
 /// Reusable GPUI view rendering the original ListenFree `animationSettings`
 /// and `refreshSettings` cards under General → Display settings.
@@ -214,6 +211,7 @@ impl OriginalMotionPanel {
             .when_some(tip, |this, text| this.tooltip(build_tooltip(text)))
             .when(enabled, |this| {
                 this.track_focus(&self.switch_focus)
+                    .key_context("OriginalMotionControl")
                     .tab_index(0)
                     .role(Role::Button)
                     .cursor_pointer()
@@ -226,13 +224,17 @@ impl OriginalMotionPanel {
                         this.switch_focus.focus(window, cx);
                         this.toggle_motion(window, cx);
                     }))
-                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                        if is_activate_key(ev.keystroke.key.as_str()) {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                            this.toggle_motion(window, cx);
-                        }
+                    .on_action(cx.listener(|this, _: &Activate, window, cx| {
+                        this.toggle_motion(window,cx);
+                        cx.stop_propagation();
                     }))
+                    // If a global/user key binding wins over the scoped binding,
+                    // absorb the player action as activation while focused.
+                    .on_action(cx.listener(|this, _: &crate::ui::global_actions::PlayPause, window, cx| {
+                        this.toggle_motion(window,cx);
+                        cx.stop_propagation();
+                    }))
+
             })
             // Render focus ring as an overlay so thumb coordinates stay exact.
             .when(focused, |this| {
@@ -332,6 +334,7 @@ impl OriginalMotionPanel {
                 .justify_center()
                 .when(enabled, |this| {
                     this.track_focus(&self.style_focus[idx])
+                        .key_context("OriginalMotionControl")
                         .tab_index(0)
                         .role(Role::Button)
                         .cursor_pointer()
@@ -351,13 +354,15 @@ impl OriginalMotionPanel {
                             this.style_focus[idx].focus(window, cx);
                             this.select_style(style, window, cx);
                         }))
+                        .on_action(cx.listener(move |this, _: &Activate,window,cx| {
+                            this.select_style(style,window,cx); cx.stop_propagation();
+                        }))
+                        .on_action(cx.listener(move |this, _: &crate::ui::global_actions::PlayPause,window,cx| {
+                            this.select_style(style,window,cx); cx.stop_propagation();
+                        }))
                         .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                             let key = ev.keystroke.key.as_str();
-                            if is_activate_key(key) {
-                                window.prevent_default();
-                                cx.stop_propagation();
-                                this.select_style(style, window, cx);
-                            } else if key.eq_ignore_ascii_case("left") {
+                            if key.eq_ignore_ascii_case("left") {
                                 window.prevent_default();
                                 cx.stop_propagation();
                                 this.style_focus[MotionStyle::Elegant.index()].focus(window, cx);
@@ -515,6 +520,15 @@ impl OriginalMotionPanel {
                             cx,
                         )),
                 )
+                .when(!self.state.snapshot().capabilities.motion_style_available, |this| {
+                    this.child(div().absolute()
+                        .left(px(layout::STYLE_TAB_LEFT-border+panel_layout.tab_total_width+8.0))
+                        .right(px(8.0))
+                        .bottom(px(layout::STYLE_TAB_BOTTOM+8.0-border))
+                        .text_size(px(11.0)).text_color(rgb(palette.secondary_text_rgb))
+                        .overflow_hidden().whitespace_nowrap().text_ellipsis()
+                        .child(if chinese {"待接入"} else {"Pending"}))
+                })
             })
             .into_any_element()
     }
@@ -579,6 +593,7 @@ impl OriginalMotionPanel {
                 .flex_shrink_0()
                 .when(enabled, |this| {
                     this.track_focus(&self.refresh_focus[idx])
+                        .key_context("OriginalMotionControl")
                         .tab_index(0)
                         .role(Role::Button)
                         .cursor_pointer()
@@ -598,13 +613,13 @@ impl OriginalMotionPanel {
                             this.refresh_focus[idx].focus(window, cx);
                             this.select_refresh(rate, window, cx);
                         }))
-                        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
-                            if is_activate_key(ev.keystroke.key.as_str()) {
-                                window.prevent_default();
-                                cx.stop_propagation();
-                                this.select_refresh(rate, window, cx);
-                            }
+                        .on_action(cx.listener(move |this, _: &Activate,window,cx| {
+                            this.select_refresh(rate,window,cx); cx.stop_propagation();
                         }))
+                        .on_action(cx.listener(move |this, _: &crate::ui::global_actions::PlayPause,window,cx| {
+                            this.select_refresh(rate,window,cx); cx.stop_propagation();
+                        }))
+
                 })
                 .child(
                     div()
@@ -640,20 +655,30 @@ impl OriginalMotionPanel {
             .child(
                 div()
                     .text_size(px(layout::REFRESH_TITLE_FONT_SIZE))
+                    .line_height(px(18.0))
+                    .h(px(18.0))
+                    .flex_shrink_0()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.primary_text_rgb))
                     .when(cfg!(target_os = "windows"), |d| {
                         d.font_family(layout::FONT_FAMILY_WINDOWS)
                     })
-                    .child(title),
+                    .flex().items_center().justify_between()
+                    .child(title)
+                    .when(!enabled,|d| d.child(div().text_size(px(11.0)).font_weight(FontWeight::NORMAL)
+                        .text_color(rgb(palette.secondary_text_rgb))
+                        .child(if chinese {"待接入"} else {"Pending"}))),
             )
             .child(
                 div()
                     .text_size(px(layout::REFRESH_DETAIL_FONT_SIZE))
+                    .line_height(px(14.0))
+                    .flex_shrink_0()
                     .text_color(rgb(palette.secondary_text_rgb))
                     .when(!panel_layout.refresh_allow_wrap, |d| {
-                        d.overflow_hidden().whitespace_nowrap().text_ellipsis()
+                        d.h(px(14.0)).overflow_hidden().whitespace_nowrap().text_ellipsis()
                     })
+                    .when(panel_layout.refresh_allow_wrap, |d| d.min_h(px(14.0)))
                     .when(cfg!(target_os = "windows"), |d| {
                         d.font_family(layout::FONT_FAMILY_WINDOWS)
                     })

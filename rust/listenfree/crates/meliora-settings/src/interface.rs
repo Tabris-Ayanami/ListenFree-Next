@@ -15,6 +15,20 @@ pub enum StartupLibraryView {
     Files,
 }
 
+/// ListenFree SettingsPage.qml appearance.albumLayout (Flow is the original default).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum AlbumLayout {
+    #[default]
+    Flow,
+    Grid,
+    Mosaic,
+}
+impl AlbumLayout {
+    pub fn setting_value(self) -> &'static str {
+        match self { Self::Flow => "Flow", Self::Grid => "Grid", Self::Mosaic => "Mosaic" }
+    }
+}
+
 fn default_language() -> String {
     "zh-CN".to_owned()
 }
@@ -59,6 +73,8 @@ pub struct InterfaceSettings {
     pub startup_library_view: StartupLibraryView,
     #[serde(default = "default_grid_min_item_width")]
     pub grid_min_item_width: f32,
+    #[serde(default, deserialize_with = "crate::deserialize_lenient")]
+    pub album_layout: AlbumLayout,
     #[serde(default)]
     pub reduced_motion: bool,
     // Original SettingsPage.qml / LyricsPanel.qml defaults.
@@ -196,6 +212,7 @@ impl Default for InterfaceSettings {
             two_column_library: false,
             startup_library_view: StartupLibraryView::default(),
             grid_min_item_width: default_grid_min_item_width(),
+            album_layout: AlbumLayout::default(),
             reduced_motion: false,
             lyrics_text_size: default_lyric_text_size(),
             lyrics_alignment: default_lyric_center(),
@@ -233,6 +250,11 @@ mod original_defaults {
         assert!(!cold.close_to_tray);
         assert_eq!(missing.language, cold.language);
         assert_eq!(cold.language, "zh-CN");
+        assert_eq!(missing.album_layout, AlbumLayout::Flow);
+        let loaded: InterfaceSettings = serde_json::from_str(r#"{"album_layout":"Mosaic"}"#).unwrap();
+        assert_eq!(loaded.album_layout, AlbumLayout::Mosaic);
+        let invalid: InterfaceSettings = serde_json::from_str(r#"{"album_layout":"bad"}"#).unwrap();
+        assert_eq!(invalid.album_layout, AlbumLayout::Flow);
     }
 }
 

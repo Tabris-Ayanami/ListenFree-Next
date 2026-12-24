@@ -238,6 +238,12 @@ pub(crate) fn compute_header_search_metrics(
     sidebar_width: f32,
     has_traffic_controls: bool,
 ) -> HeaderSearchMetrics {
+    let preferred = if window_width >= 1200.0 { 260.0 } else { 216.0 };
+    compute_header_search_metrics_for_preferred(window_width,sidebar_width,has_traffic_controls,preferred)
+}
+pub(crate) fn compute_header_search_metrics_for_preferred(
+    window_width:f32,sidebar_width:f32,has_traffic_controls:bool,preferred:f32
+)->HeaderSearchMetrics {
     let window_w = if window_width.is_finite() {
         window_width.max(0.0)
     } else {
@@ -269,7 +275,6 @@ pub(crate) fn compute_header_search_metrics(
         - inter_group_gaps)
         .max(0.0);
 
-    let preferred = if window_w >= 1200.0 { 260.0 } else { 216.0 };
     let search_width = available.min(preferred).max(available.min(112.0));
     let show_shortcut_hint = search_width >= 188.0;
     HeaderSearchMetrics {

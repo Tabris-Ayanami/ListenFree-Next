@@ -9,8 +9,11 @@ use meliora_library::types::Album;
 use super::ViewSwitchMessage;
 
 pub(crate) mod listenfree_album_tile;
+pub(crate) mod mosaic_host;
 #[allow(dead_code, unused_imports)]
 pub(crate) mod listenfree_mosaic;
+#[allow(dead_code, unused_imports)]
+pub(crate) mod listenfree_flow;
 
 #[derive(Clone)]
 pub struct AlbumView {
@@ -37,6 +40,8 @@ impl AlbumView {
             initial_scroll_offset,
         );
 
+        let table = shell.read(cx).table().clone();
+        table.update(cx, |t,cx| t.set_view_mode(crate::ui::components::table::TableViewMode::Grid,cx));
         cx.new(|_| AlbumView { shell })
     }
 

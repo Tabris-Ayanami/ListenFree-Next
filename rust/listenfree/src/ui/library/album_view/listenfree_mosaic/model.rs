@@ -1000,6 +1000,7 @@ impl MosaicState {
     pub fn sync_config(&mut self, next: MosaicConfig) -> Vec<MosaicEvent> {
         let mut events = Vec::new();
         let motion_disabled = !next.motion_active();
+        let sidebar_changed = next.sidebar_width != self.config.sidebar_width;
         if next.playlist_mode != self.config.playlist_mode {
             self.context_menu = None;
         }
@@ -1020,17 +1021,32 @@ impl MosaicState {
                 events.extend(self.finish_collapse_transition(0.0));
             }
         }
+        if sidebar_changed {
+            events.extend(self.recenter_active_for_geometry());
+        }
         self.rebuild_tiles();
         events
     }
 
-    pub fn set_viewport(&mut self, width: f64, height: f64) {
+    /// Reuse the original camera formula on window/sidebar resize. Otherwise
+    /// shrinking an already-open detail can strand its close/play controls
+    /// offscreen. A free, unexpanded wall preserves its pan exactly.
+    fn recenter_active_for_geometry(&mut self) -> Option<MosaicEvent> {
+        let rect=self.selection.as_ref()?.base_rect;
+        if self.expansion.target()<=0.0 { return None; }
+        let (x,y)=layout::compute_camera_target(rect,self.config.viewport_width,self.config.viewport_height,self.config.sidebar_width);
+        self.set_camera(x,y).then_some(MosaicEvent::CameraChanged {pan_x:x,pan_y:y})
+    }
+
+    pub fn set_viewport(&mut self, width: f64, height: f64) -> Vec<MosaicEvent> {
         if self.config.viewport_width == width && self.config.viewport_height == height {
-            return;
+            return Vec::new();
         }
         self.config.viewport_width = if width.is_finite() { width } else { 0.0 };
         self.config.viewport_height = if height.is_finite() { height } else { 0.0 };
+        let event=self.recenter_active_for_geometry();
         self.rebuild_tiles();
+        event.into_iter().collect()
     }
 
     pub fn set_camera(&mut self, pan_x: f64, pan_y: f64) -> bool {
