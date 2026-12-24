@@ -112,6 +112,7 @@ fn toggle(key: &str, cx: &mut App) {
 }
 fn select_value(key: &str, s: &Settings) -> Option<&'static str> {
     match key {
+        "playback.defaultMode" => Some(s.playback.default_mode.unwrap_or_default().as_setting_value()),
         "playback.playActionBehavior" => Some(s.playback.play_action_behavior.as_setting_value()),
         "ui.language" => Some(if zh(s) { "ZhCn" } else { "EnUs" }),
         "lyrics.alignment" => Some(s.interface.lyric_display_options().alignment),
@@ -141,6 +142,18 @@ fn select(key: &str, value: &str, cx: &mut App) {
             cntp_i18n::I18N_MANAGER.clear_cache();
             save(cx, |s| s.interface.language = locale.to_string());
             cx.refresh_windows();
+        }
+        ("playback.defaultMode", value) => {
+            use meliora_settings::playback::PlaybackMode;
+            let mode = match value {
+                "LoopAll" => PlaybackMode::LoopAll,
+                "LoopOne" => PlaybackMode::LoopOne,
+                "Shuffle" => PlaybackMode::Shuffle,
+                "Endless" => PlaybackMode::Endless,
+                "StopAfterCurrent" => PlaybackMode::StopAfterCurrent,
+                _ => return,
+            };
+            cx.global::<meliora_playback::interface::PlaybackInterface>().set_playback_mode(mode);
         }
         ("playback.playActionBehavior", "AppendToQueue" | "ReplaceCurrentList") => {
             use meliora_settings::playback::PlayActionBehavior;

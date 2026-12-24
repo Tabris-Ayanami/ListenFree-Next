@@ -23,7 +23,7 @@ use meliora_core::media::errors::PlaybackStartError;
 use meliora_core::media::metadata::Metadata;
 use meliora_settings::{
     equalizer::EqualizerSettings,
-    playback::PlaybackSettings,
+    playback::{PlaybackMode, PlaybackSettings},
     replaygain::{ReplayGainAutoHint, ReplayGainMode, calculate_gain},
 };
 
@@ -102,6 +102,24 @@ impl From<EngineState> for PlaybackState {
 }
 
 /// 播放线程通过协调音频引擎与队列管理器来编排音频播放。
+#[derive(Default)]
+struct EndlessState {
+    ticket: u64,
+    requested: bool,
+    exhausted: bool,
+    candidate: Option<QueueItemData>,
+    waiting_next: bool,
+}
+impl EndlessState {
+    fn invalidate(&mut self) {
+        self.ticket = self.ticket.wrapping_add(1);
+        self.requested = false;
+        self.exhausted = false;
+        self.candidate = None;
+        self.waiting_next = false;
+    }
+}
+
 pub struct PlaybackThread {
     /// 播放设置，线程启动时接收。
     playback_settings: PlaybackSettings,
@@ -129,6 +147,7 @@ pub struct PlaybackThread {
     /// 已知时当前曲目的时长（毫秒），驱动无缝切歌预备。
     duration_ms: Option<u64>,
     stop_after_current: bool,
+    endless: EndlessState,
     /// 播放中连续的无进展周期数；驱动退避与跳过。
     no_progress_cycles: u32,
     /// 空闲等待挂起期间从通道取出的命令，交给下一次 `command_intake`，
@@ -333,6 +352,7 @@ impl PlaybackThread {
                     last_album_peak: None,
                     duration_ms: None,
                     stop_after_current: false,
+                    endless: EndlessState::default(),
                     no_progress_cycles: 0,
                     pending_command: None,
                     command_batch: Vec::new(),
@@ -357,10 +377,12 @@ impl PlaybackThread {
         self.engine.set_equalizer(&self.playback_settings.equalizer);
 
         self.set_volume(self.initial_volume);
-        self.send_event(PlaybackEvent::RepeatChanged(self.queue.repeat_state()));
-        self.send_event(PlaybackEvent::ShuffleToggled(
-            self.queue.is_shuffle_enabled(),
-        ));
+        let mode = self.playback_settings.default_mode.unwrap_or_else(|| {
+            if self.queue.shuffled() { PlaybackMode::Shuffle }
+            else if self.queue.repeat_state() == RepeatState::RepeatingOne { PlaybackMode::LoopOne }
+            else { PlaybackMode::LoopAll }
+        });
+        self.set_playback_mode(mode);
 
         loop {
             self.main_loop();
@@ -404,7 +426,7 @@ impl PlaybackThread {
                         self.no_progress_cycles
                     );
                     self.no_progress_cycles = 0;
-                    self.next(false, false);
+                    if self.should_stop_after_current() { self.stop(); } else { self.next(false, false); }
                 } else {
                     // 我们没有阻塞等待设备，所以必须在这里休眠
                     sleep(no_progress_backoff(self.no_progress_cycles));
@@ -478,15 +500,22 @@ impl PlaybackThread {
                 PlaybackCommand::ClearQueue => self.clear_queue(),
                 PlaybackCommand::Jump(v) => self.jump(v),
                 PlaybackCommand::RestoreSession { index, offset, autoplay } =>
-                    self.restore_session(index, offset, autoplay),
+                    self.restore_session(self.queue.current_position().unwrap_or(index), offset, autoplay),
                 PlaybackCommand::Seek(v) => self.seek(v),
                 PlaybackCommand::SetVolume(v) => self.set_volume(v),
                 PlaybackCommand::ReplaceQueue(v) => self.replace_queue(v),
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
                 PlaybackCommand::Stop => self.stop(),
-                PlaybackCommand::ToggleShuffle => self.toggle_shuffle(),
-                PlaybackCommand::SetShuffle(v) => self.set_shuffle(v),
-                PlaybackCommand::SetRepeat(v) => self.set_repeat(v),
+                PlaybackCommand::ToggleShuffle => self.set_playback_mode(if self.current_mode() == PlaybackMode::Shuffle { PlaybackMode::LoopAll } else { PlaybackMode::Shuffle }),
+                PlaybackCommand::SetShuffle(v) => {
+                    if v { self.set_playback_mode(PlaybackMode::Shuffle); }
+                    else if self.current_mode() == PlaybackMode::Shuffle { self.set_playback_mode(PlaybackMode::LoopAll); }
+                },
+                PlaybackCommand::SetRepeat(v) => self.set_playback_mode(match v { RepeatState::RepeatingOne => PlaybackMode::LoopOne, _ => PlaybackMode::LoopAll }),
+                PlaybackCommand::SetPlaybackMode(mode) => self.set_playback_mode(mode),
+                PlaybackCommand::CyclePlaybackMode => self.set_playback_mode(self.current_mode().cycle()),
+                PlaybackCommand::ToggleEndless => self.set_playback_mode(self.current_mode().toggle_endless()),
+                PlaybackCommand::EndlessCandidate { ticket, item } => self.receive_endless(ticket, item),
                 PlaybackCommand::RemoveItem(idx) => self.remove(idx),
                 PlaybackCommand::RemoveItems(indices) => self.remove_many(indices),
                 PlaybackCommand::MoveItem { from, to } => self.move_item(from, to),
@@ -500,7 +529,7 @@ impl PlaybackThread {
                 PlaybackCommand::ReplaceQueueWithIndex(v, idx) => {
                     self.replace_queue_with_index(v, idx)
                 }
-                PlaybackCommand::StopAfterCurrent => self.toggle_stop_after_current(),
+                PlaybackCommand::StopAfterCurrent => self.set_playback_mode(if self.current_mode() == PlaybackMode::StopAfterCurrent { PlaybackMode::LoopAll } else { PlaybackMode::StopAfterCurrent }),
             }
         }
         // drain 后容量仍在，归还给下一个周期继续复用。
@@ -514,6 +543,10 @@ impl PlaybackThread {
 
     /// 暂停播放。
     pub fn pause(&mut self) {
+        if self.endless.waiting_next {
+            self.endless.invalidate();
+            if self.state() == PlaybackState::Stopped { self.stop(); return; }
+        }
         if self.state() == PlaybackState::Paused {
             return;
         }
@@ -530,6 +563,7 @@ impl PlaybackThread {
 
     /// 恢复播放。若上次播放的曲目是队列末尾，则从头重启队列。
     pub fn play(&mut self) {
+        if self.endless.waiting_next { self.endless.invalidate(); }
         let current_state = self.state();
 
         if current_state == PlaybackState::Playing {
@@ -841,7 +875,7 @@ impl PlaybackThread {
     /// 队列变更会使已预备的流失效。若下一条目是 HTTP 路径，预备会带上 URL 刷新钩子，
     /// 过期的签名 URL 在这个提前窗口内由预备线程自行救回（刷新 + 重开），不阻塞切换。
     fn maybe_prepare_next(&mut self) {
-        if self.stop_after_current || self.playback_settings.consume {
+        if self.should_stop_after_current() || self.playback_settings.consume {
             return;
         }
         let Some(duration) = self.duration_ms else {
@@ -857,6 +891,10 @@ impl PlaybackThread {
         if self.engine.is_next_prepared() {
             return;
         }
+        if self.current_mode() == PlaybackMode::Endless
+            && (self.endless.requested || self.endless.exhausted) && self.endless.candidate.is_none() {
+            return;
+        }
         // 失败冷却门（路径无关）：30s 失败冷却窗内每次尝试都注定被
         // prepare_rejected 拒掉，先 peek 只是白付——纯缺失尾部的逐周期
         // O(tail) stat 扫描还要持队列 RwLock 读守卫（UI 写者全程等待）。
@@ -864,7 +902,15 @@ impl PlaybackThread {
         if self.engine.prepare_failure_cooldown_active() {
             return;
         }
-        let Some(next_path) = self.queue.peek_next_path() else {
+        let queued = self.queue.peek_next_path();
+        let has_queued_next = queued.is_some();
+        let next_path = queued.or_else(|| {
+            if self.current_mode() == PlaybackMode::Endless {
+                self.endless.candidate.as_ref().map(|item|item.get_path().clone())
+            } else { None }
+        });
+        let Some(next_path) = next_path else {
+            if self.current_mode() == PlaybackMode::Endless { self.request_endless(); }
             return;
         };
         // 失败冷却长达 30 s，而这里每个解码周期都跑：当 prepare_next 只会拒绝这次
@@ -872,7 +918,7 @@ impl PlaybackThread {
         if self.engine.prepare_rejected(&next_path) {
             return;
         }
-        let on_open_error = self.build_prepare_refresh(&next_path);
+        let on_open_error = if has_queued_next { self.build_prepare_refresh(&next_path) } else { None };
         self.engine.prepare_next(&next_path, on_open_error);
     }
 
@@ -967,6 +1013,30 @@ impl PlaybackThread {
         {
             self.remove_with_resampler(current_idx, preserve_resampler);
             return;
+        }
+
+        if self.current_mode() == PlaybackMode::Endless && self.queue.peek_next_path().is_none() {
+            if let Some(item) = self.endless.candidate.take() {
+                if path_playable(item.get_path()) {
+                    self.queue.queue_item(item);
+                    self.refresh_rg_auto_hint();
+                    self.send_event(PlaybackEvent::QueueUpdated);
+                } else {
+                    self.endless.invalidate();
+                }
+            }
+            if self.queue.peek_next_path().is_none() {
+                if self.endless.exhausted || self.queue.current_position().is_none() {
+                    self.stop();
+                    return;
+                }
+                self.endless.waiting_next = true;
+                self.request_endless();
+                // EOF has no more samples. Wait on the command channel instead
+                // of spinning on EOF while the catalog provider is in flight.
+                if !user_initiated { self.engine.stop(); }
+                return;
+            }
         }
 
         match self.queue.next(user_initiated) {
@@ -1409,6 +1479,10 @@ impl PlaybackThread {
 
     /// 跳转到指定时间戳（单位：秒）。
     fn seek(&mut self, timestamp: f64) {
+        if self.endless.waiting_next {
+            self.endless.invalidate();
+            if self.state() == PlaybackState::Stopped { self.stop(); return; }
+        }
         if let Err(e) = self.engine.seek(timestamp) {
             warn!("Failed to seek: {:?}", e);
         } else {
@@ -1591,6 +1665,7 @@ impl PlaybackThread {
 
     /// 停止当前播放。
     fn stop(&mut self) {
+        self.endless.invalidate();
         self.set_stop_after_current(false);
         self.engine.stop();
         self.engine.drop_prepared();
@@ -1611,6 +1686,67 @@ impl PlaybackThread {
         {
             self.refresh_rg_auto_hint();
             self.send_event(PlaybackEvent::QueueUpdated);
+        }
+    }
+
+    fn current_mode(&self) -> PlaybackMode { self.playback_settings.default_mode.unwrap_or_default() }
+
+    fn should_stop_after_current(&self) -> bool {
+        self.stop_after_current || self.current_mode() == PlaybackMode::StopAfterCurrent
+    }
+
+    fn set_playback_mode(&mut self, mode: PlaybackMode) {
+        let waiting_idle = self.endless.waiting_next && self.state() == PlaybackState::Stopped;
+        self.endless.invalidate();
+        if waiting_idle { self.stop(); }
+        self.playback_settings.default_mode = Some(mode);
+        // The original five modes are mutually exclusive; obsolete Meliora
+        // "always repeat" cannot force Endless/StopAfterCurrent to wrap.
+        self.playback_settings.always_repeat = false;
+        self.queue.update_settings(self.playback_settings.clone());
+        self.set_stop_after_current(false);
+        let shuffle_changed = self.queue.shuffled() != (mode == PlaybackMode::Shuffle);
+        self.set_shuffle(mode == PlaybackMode::Shuffle);
+        if shuffle_changed { self.queue.clear_undo_for_mode_change(); }
+        self.set_repeat(match mode {
+            PlaybackMode::LoopAll | PlaybackMode::Shuffle => RepeatState::Repeating,
+            PlaybackMode::LoopOne => RepeatState::RepeatingOne,
+            PlaybackMode::Endless | PlaybackMode::StopAfterCurrent => RepeatState::NotRepeating,
+        });
+        self.drop_stale_prepared_after_navigation();
+        if mode == PlaybackMode::StopAfterCurrent { self.engine.drop_prepared(); }
+        self.send_event(PlaybackEvent::ShuffleToggled(self.queue.shuffled()));
+        self.send_event(PlaybackEvent::PlaybackModeChanged(mode));
+    }
+
+    fn effective_next_path(&self) -> Option<PathBuf> {
+        self.queue.peek_next_path().or_else(|| {
+            if self.current_mode() == PlaybackMode::Endless {
+                self.endless.candidate.as_ref().map(|item| item.get_path().clone())
+            } else { None }
+        })
+    }
+
+    fn request_endless(&mut self) {
+        if self.endless.requested || self.endless.exhausted || self.endless.candidate.is_some()
+            || self.queue.current_position().is_none() { return; }
+        self.endless.requested = true;
+        let ticket = self.endless.ticket;
+        self.send_event(PlaybackEvent::EndlessCandidateRequested { ticket, current: self.queue.current_path() });
+    }
+
+    fn receive_endless(&mut self, ticket: u64, item: Option<QueueItemData>) {
+        if self.current_mode() != PlaybackMode::Endless
+            || !self.endless.requested || self.endless.ticket != ticket { return; }
+        self.endless.requested = false;
+        if self.queue.peek_next_path().is_some() {
+            if std::mem::take(&mut self.endless.waiting_next) { self.next(false,false); }
+            return;
+        }
+        self.endless.candidate = item.filter(|i| i.get_db_id().is_some() && i.get_path().is_absolute());
+        self.endless.exhausted = self.endless.candidate.is_none();
+        if std::mem::take(&mut self.endless.waiting_next) {
+            self.next(false, false);
         }
     }
 
@@ -1690,7 +1826,9 @@ impl PlaybackThread {
     }
 
     /// 处理播放设置发生变更。
-    fn settings_changed(&mut self, settings: PlaybackSettings) {
+    fn settings_changed(&mut self, mut settings: PlaybackSettings) {
+        settings.default_mode = self.playback_settings.default_mode;
+        if self.playback_settings.default_mode.is_some() { settings.always_repeat = false; }
         let shuffle_history_changed = self.playback_settings.clear_shuffle_history != settings.clear_shuffle_history;
         self.engine.update_settings(&settings);
         self.queue.update_settings(settings.clone());
@@ -1727,7 +1865,7 @@ impl PlaybackThread {
                 true
             }
             EngineCycleResult::Eof => {
-                if self.stop_after_current {
+                if self.should_stop_after_current() {
                     info!("EOF, stopping after current track");
                     self.consume_current_track();
                     self.stop();
@@ -1738,7 +1876,7 @@ impl PlaybackThread {
                 true
             }
             EngineCycleResult::FatalError(msg) => {
-                if self.stop_after_current {
+                if self.should_stop_after_current() {
                     error!("Fatal error in audio engine: {}, stopping playback", msg);
                     self.consume_current_track();
                     self.stop();
@@ -1804,8 +1942,7 @@ impl PlaybackThread {
             self.engine.clear_prepare_failure_cooldown();
         }
         let still_next = self
-            .queue
-            .peek_next_path()
+            .effective_next_path()
             .is_some_and(|p| p == report.path);
         if !still_next {
             self.engine.drop_prepared();
@@ -1813,6 +1950,13 @@ impl PlaybackThread {
     }
 
     fn send_event(&mut self, event: PlaybackEvent) {
+        if matches!(event, PlaybackEvent::QueueUpdated | PlaybackEvent::QueuePositionChanged(_) | PlaybackEvent::SongChanged(_)) {
+            let canceled_wait = self.endless.waiting_next;
+            self.endless.invalidate();
+            if canceled_wait && self.state() == PlaybackState::Stopped {
+                self.stop();
+            }
+        }
         // 队列变更可能改变接下来要播哪一曲：从此刻起无缝衔接的预打开（若有）就
         // 已过期——但仅限"下一条条目确实变了"的情况。别处的编辑（元数据刷新、
         // 不触及 next 的重排）留下的预打开仍然有效，不必在预备冷却窗口里重付
@@ -1871,6 +2015,7 @@ mod tests {
             last_album_peak: None,
             duration_ms: None,
             stop_after_current: false,
+            endless: EndlessState::default(),
             no_progress_cycles: 0,
             pending_command: None,
             command_batch: Vec::new(),
@@ -2132,6 +2277,82 @@ mod tests {
             "device backoff must not advance the queue"
         );
         thread.engine.stop();
+    }
+
+    #[test]
+    fn original_modes_are_exclusive_and_stop_survives_manual_commands() {
+        register_test_media_providers();
+        let (_dir, items) = wav_dir_items("original-modes", 3);
+        let (mut thread, _) = thread_with_queue(items);
+        thread.jump(0);
+        let current=thread.queue.current_path();
+        for (mode, repeat, shuffle) in [
+            (PlaybackMode::LoopAll,RepeatState::Repeating,false),
+            (PlaybackMode::LoopOne,RepeatState::RepeatingOne,false),
+            (PlaybackMode::Shuffle,RepeatState::Repeating,true),
+            (PlaybackMode::StopAfterCurrent,RepeatState::NotRepeating,false),
+            (PlaybackMode::Endless,RepeatState::NotRepeating,false),
+        ] {
+            thread.set_playback_mode(mode);
+            assert_eq!(thread.current_mode(),mode);
+            assert_eq!(thread.queue.repeat_state(),repeat);
+            assert_eq!(thread.queue.shuffled(),shuffle);
+            assert_eq!(thread.queue.current_path(),current);
+        }
+        thread.set_playback_mode(PlaybackMode::LoopOne);
+        thread.jump(2);
+        thread.next(true,false);
+        assert_eq!(thread.queue.current_position(),Some(0));
+        thread.previous();
+        assert_eq!(thread.queue.current_position(),Some(2));
+        thread.next(false,false);
+        assert_eq!(thread.queue.current_position(),Some(2));
+        thread.jump(0);
+        thread.set_playback_mode(PlaybackMode::StopAfterCurrent);
+        thread.next(true,false);
+        assert!(thread.should_stop_after_current());
+        thread.jump(0);
+        assert!(thread.should_stop_after_current());
+        thread.stop();
+        assert!(thread.should_stop_after_current());
+        let mut stale=PlaybackSettings::default();
+        stale.clear_shuffle_history=false;
+        thread.settings_changed(stale);
+        assert_eq!(thread.current_mode(),PlaybackMode::StopAfterCurrent);
+        assert_eq!(thread.queue.repeat_state(),RepeatState::NotRepeating);
+    }
+
+    #[test]
+    fn original_endless_candidate_is_not_queued_until_boundary_and_old_ticket_is_rejected() {
+        register_test_media_providers();
+        let (_dir, items)=wav_dir_items("original-endless-candidate",3);
+        let candidate=QueueItemData::new(items[2].get_path().clone(),Some(42),None);
+        let (mut thread, mut events)=thread_with_queue(items[..2].to_vec());
+        thread.set_playback_mode(PlaybackMode::Endless);
+        thread.jump(1);
+        thread.request_endless();
+        let ticket=std::iter::from_fn(||events.try_recv().ok()).find_map(|e|if let PlaybackEvent::EndlessCandidateRequested{ticket,..}=e{Some(ticket)}else{None}).unwrap();
+        thread.set_playback_mode(PlaybackMode::LoopAll);
+        thread.receive_endless(ticket,Some(candidate.clone()));
+        assert!(thread.endless.candidate.is_none());
+        thread.set_playback_mode(PlaybackMode::Endless);
+        thread.request_endless();
+        let valid=thread.endless.ticket;
+        assert_ne!(valid,ticket);
+        thread.receive_endless(valid,Some(candidate.clone()));
+        assert_eq!(thread.queue.len(),2);
+        assert_eq!(thread.effective_next_path(),Some(candidate.get_path().clone()));
+        thread.next(true,false);
+        assert_eq!(thread.queue.len(),3);
+        assert_eq!(thread.queue.current_path(),Some(candidate.get_path().clone()));
+        assert!(thread.endless.candidate.is_none());
+        thread.request_endless();
+        let pending=thread.endless.ticket;
+        thread.next(true,false);
+        assert!(thread.endless.waiting_next);
+        thread.receive_endless(pending,None);
+        assert_eq!(thread.state(),PlaybackState::Stopped);
+        assert_eq!(thread.current_mode(),PlaybackMode::Endless);
     }
 
     #[test]

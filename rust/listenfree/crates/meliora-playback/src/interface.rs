@@ -6,7 +6,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::{dsp::spectrum::SpectrumTapConsumer, events::RepeatState};
 use meliora_core::toasts::{Toast, emit_toast};
-use meliora_settings::{equalizer::EqualizerSettings, playback::PlaybackSettings};
+use meliora_settings::{equalizer::EqualizerSettings, playback::{PlaybackMode, PlaybackSettings}};
 
 use super::{
     events::{PlaybackCommand, PlaybackEvent},
@@ -76,6 +76,18 @@ impl PlaybackInterface {
         }
     }
 
+    pub fn set_playback_mode(&self, mode: PlaybackMode) {
+        self.send(PlaybackCommand::SetPlaybackMode(mode));
+    }
+    pub fn cycle_playback_mode(&self) {
+        self.send(PlaybackCommand::CyclePlaybackMode);
+    }
+    pub fn toggle_endless(&self) {
+        self.send(PlaybackCommand::ToggleEndless);
+    }
+    pub fn endless_candidate(&self, ticket: u64, item: Option<QueueItemData>) {
+        self.send(PlaybackCommand::EndlessCandidate { ticket, item });
+    }
     pub fn play(&self) {
         self.send(PlaybackCommand::Play);
     }

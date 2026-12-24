@@ -149,6 +149,30 @@ pub fn start_broadcast(interface: &mut PlaybackInterface, app: &mut App) {
                             cx.notify();
                         }
                     }),
+                    PlaybackEvent::PlaybackModeChanged(mode) => {
+                        update_if_changed(&playback_info.stop_after_current, cx, mode == meliora_settings::playback::PlaybackMode::StopAfterCurrent);
+                        cx.update(|cx| {
+                            let model = cx.global::<meliora_settings::SettingsGlobal>().model.clone();
+                            model.update(cx, |s, cx| {
+                                if s.playback.default_mode != Some(mode) {
+                                    s.playback.default_mode = Some(mode);
+                                    meliora_settings::save_settings(cx, s);
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    }
+                    PlaybackEvent::EndlessCandidateRequested { ticket, current } => {
+                        let pool = stats_pool.clone();
+                        cx.update(|cx| {
+                            cx.spawn(async move |cx| {
+                                let item = meliora_core::RUNTIME.spawn(async move {
+                                    tokio::time::timeout(Duration::from_secs(5), select_endless_candidate(pool, current)).await.ok().flatten()
+                                }).await.ok().flatten();
+                                cx.update(|cx| cx.global::<PlaybackInterface>().endless_candidate(ticket, item));
+                            }).detach();
+                        });
+                    }
                     PlaybackEvent::RepeatChanged(v) => {
                         update_if_changed(&playback_info.repeating, cx, v);
                     }
@@ -208,6 +232,49 @@ fn drain_backlog(
     latest
 }
 
+/// Original PortableSession::appendEndlessTrack: random starting song, skip
+/// absent files, prefer a different local path and only reuse current as fallback.
+/// SQL and file metadata are on the data runtime, never on the playback pump.
+async fn select_endless_candidate(pool: sqlx::SqlitePool, current: Option<std::path::PathBuf>) -> Option<meliora_playback::queue::QueueItemData> {
+    use meliora_playback::queue::QueueItemData;
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM track").fetch_one(&pool).await.ok()?;
+    if count <= 0 { return None; }
+    let offset = rand::random_range(0..count);
+    let start: i64 = sqlx::query_scalar("SELECT id FROM track ORDER BY id LIMIT 1 OFFSET ?")
+        .bind(offset).fetch_one(&pool).await.ok()?;
+    let mut fallback = None;
+    for wrapped in [false,true] {
+        let mut cursor = if wrapped { i64::MIN } else { start };
+        loop {
+            // Positive DB IDs; >= initial ID, > previous ID after first page.
+            let rows: Vec<(i64,String,Option<i64>,i64)> = sqlx::query_as(
+                "SELECT id,location,album_id,duration FROM track WHERE id>=? AND (?=0 OR id<?) ORDER BY id LIMIT 64"
+            ).bind(cursor).bind(i64::from(wrapped)).bind(start).fetch_all(&pool).await.ok()?;
+            if rows.is_empty() { break; }
+            let last=rows.last()?.0;
+            let current=current.clone();
+            let (other, same)=tokio::task::spawn_blocking(move || {
+                let mut same=None;
+                for (id,path,album,duration) in rows {
+                    let path=std::path::PathBuf::from(path);
+                    if !path.is_absolute() || !path.is_file() { continue; }
+                    let is_current=current.as_ref()==Some(&path);
+                    let item=QueueItemData::new(path,Some(id),album);
+                    item.set_known_duration(Some(duration));
+                    if !is_current { return (Some(item),same); }
+                    if same.is_none() {same=Some(item);}
+                }
+                (None,same)
+            }).await.ok()?;
+            if let Some(other)=other { return Some(other); }
+            if fallback.is_none() {fallback=same;}
+            let Some(next)=last.checked_add(1) else { break; };
+            cursor=next;
+        }
+    }
+    fallback
+}
+
 /// 把一次收听记录步进喂给共享的统计记录器并刷出它产出的行。毒化的锁会被从中
 /// 恢复：更早一次记录步进里的 panic 绝不能把广播循环卡死。
 fn record_and_flush<T>(
@@ -235,6 +302,33 @@ mod tests {
     use super::drain_backlog;
     use meliora_playback::{events::PlaybackEvent, thread::PlaybackState};
     use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn original_endless_real_catalog_avoids_current_and_handles_missing_tracks() {
+        use meliora_library::testing::{create_test_pool, seed_library};
+        let (dir,pool)=create_test_pool("listenfree-endless-catalog").await;
+        seed_library(&pool,1,3,1).await;
+        let current=dir.join("current.flac");
+        let other=dir.join("other.flac");
+        let absent=dir.join("absent.flac");
+        // This is a file-identity unit test. Actual decode is exercised by
+        // the local FLAC playback integration; no generated music is needed.
+        std::fs::write(&current,b"identity").unwrap();
+        std::fs::write(&other,b"identity").unwrap();
+        for (id,path) in [(0,&current),(1,&absent),(2,&other)] {
+            sqlx::query("UPDATE track SET location=? WHERE id=?")
+                .bind(path.to_string_lossy().to_string()).bind(id).execute(&pool).await.unwrap();
+        }
+        for _ in 0..8 {
+            let chosen=super::select_endless_candidate(pool.clone(),Some(current.clone())).await.unwrap();
+            assert_eq!(chosen.get_path(),&other);assert_eq!(chosen.get_db_id(),Some(2));
+        }
+        std::fs::remove_file(&other).unwrap();
+        let chosen=super::select_endless_candidate(pool.clone(),Some(current.clone())).await.unwrap();
+        assert_eq!(chosen.get_path(),&current);
+        std::fs::remove_file(&current).unwrap();
+        assert!(super::select_endless_candidate(pool,Some(current)).await.is_none());
+    }
 
     /// 事件语义的两类（StatsRecorder 的输入）在积压归并中必须全量保序，
     /// 镜像字段仍按判别式只留最新——忙帧窗口的两次切歌/状态翻转不得

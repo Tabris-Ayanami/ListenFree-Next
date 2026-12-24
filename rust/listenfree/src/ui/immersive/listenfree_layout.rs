@@ -67,24 +67,6 @@ pub(super) struct ClassicNowPlayingLayout {
     pub is_narrow: bool,
 }
 
-/// Mirror of `meliora_playback::events::RepeatState` for standalone pure tests.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ClassicRepeatKind {
-    Off,
-    All,
-    One,
-}
-
-/// Classic transport playback-mode icon selection, matching ListenFree SVG
-/// constants without pulling in GPUI/Meliora types.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ClassicModeIconKind {
-    Sequential,
-    Repeat,
-    RepeatOne,
-    Shuffle,
-}
-
 /// QML `RoundIconButton.qml`: `property real glyphSize: diameter * .52`.
 pub(super) const CLASSIC_ROUND_GLYPH_RATIO: f32 = 0.52;
 
@@ -114,22 +96,6 @@ pub(super) fn classic_volume_icon_level(volume: f64) -> u8 {
     // Matches JS `Math.round(x)` (half toward +infinity) for non-negative `x`.
     let rounded = (scaled + 0.5).floor();
     rounded.clamp(0.0, 2.0) as u8
-}
-
-/// Select ListenFree Classic transport mode SVG kind from playback flags.
-pub(super) fn classic_mode_icon_kind(
-    shuffling: bool,
-    repeat: ClassicRepeatKind,
-) -> ClassicModeIconKind {
-    if shuffling {
-        ClassicModeIconKind::Shuffle
-    } else {
-        match repeat {
-            ClassicRepeatKind::Off => ClassicModeIconKind::Sequential,
-            ClassicRepeatKind::All => ClassicModeIconKind::Repeat,
-            ClassicRepeatKind::One => ClassicModeIconKind::RepeatOne,
-        }
-    }
 }
 
 /// Unscaled width of the 5-button ListenFree Classic transport row:
@@ -303,29 +269,6 @@ pub(super) fn compute_classic_layout(width: f32, height: f32) -> ClassicNowPlayi
         lyrics_width,
         lyrics_height,
         is_narrow: w < 960.0,
-    }
-}
-
-/// Playback-mode left-click cycle matching `src/ui/controls.rs`:
-/// Repeat All -> Repeat One -> Shuffle -> Off (or Repeat All when `always_repeat` is set).
-pub(super) fn next_playback_mode_flags(
-    shuffling: bool,
-    repeat: ClassicRepeatKind,
-    always_repeat: bool,
-) -> (bool, ClassicRepeatKind) {
-    if shuffling {
-        let next_repeat = if always_repeat {
-            ClassicRepeatKind::All
-        } else {
-            ClassicRepeatKind::Off
-        };
-        return (false, next_repeat);
-    }
-
-    match repeat {
-        ClassicRepeatKind::Off => (false, ClassicRepeatKind::All),
-        ClassicRepeatKind::All => (false, ClassicRepeatKind::One),
-        ClassicRepeatKind::One => (true, ClassicRepeatKind::All),
     }
 }
 
@@ -676,33 +619,6 @@ mod tests {
     }
 
     #[test]
-    fn playback_mode_cycle_matches_controls_contract() {
-        // always_repeat == false
-        assert_eq!(
-            next_playback_mode_flags(false, ClassicRepeatKind::Off, false),
-            (false, ClassicRepeatKind::All)
-        );
-        assert_eq!(
-            next_playback_mode_flags(false, ClassicRepeatKind::All, false),
-            (false, ClassicRepeatKind::One)
-        );
-        assert_eq!(
-            next_playback_mode_flags(false, ClassicRepeatKind::One, false),
-            (true, ClassicRepeatKind::All)
-        );
-        assert_eq!(
-            next_playback_mode_flags(true, ClassicRepeatKind::All, false),
-            (false, ClassicRepeatKind::Off)
-        );
-
-        // always_repeat == true skips Off
-        assert_eq!(
-            next_playback_mode_flags(true, ClassicRepeatKind::All, true),
-            (false, ClassicRepeatKind::All)
-        );
-    }
-
-    #[test]
     fn progress_and_lyric_notify_gates_suppress_redundant_ticks() {
         assert!(!should_notify_classic_progress(4, 1_120, 250, true));
         assert!(should_notify_classic_progress(4, 1_250, 250, true));
@@ -847,34 +763,6 @@ mod tests {
         assert_eq!(classic_volume_icon_level(1.0), 2);
         assert_eq!(classic_volume_icon_level(1.2), 2);
         assert_eq!(classic_volume_icon_level(10.0), 2);
-    }
-
-    #[test]
-    fn classic_mode_icon_kind_matches_listenfree_states() {
-        assert_eq!(
-            classic_mode_icon_kind(false, ClassicRepeatKind::Off),
-            ClassicModeIconKind::Sequential
-        );
-        assert_eq!(
-            classic_mode_icon_kind(false, ClassicRepeatKind::All),
-            ClassicModeIconKind::Repeat
-        );
-        assert_eq!(
-            classic_mode_icon_kind(false, ClassicRepeatKind::One),
-            ClassicModeIconKind::RepeatOne
-        );
-        assert_eq!(
-            classic_mode_icon_kind(true, ClassicRepeatKind::Off),
-            ClassicModeIconKind::Shuffle
-        );
-        assert_eq!(
-            classic_mode_icon_kind(true, ClassicRepeatKind::All),
-            ClassicModeIconKind::Shuffle
-        );
-        assert_eq!(
-            classic_mode_icon_kind(true, ClassicRepeatKind::One),
-            ClassicModeIconKind::Shuffle
-        );
     }
 
     #[test]

@@ -18,3 +18,5 @@ They are used through the existing GPUI SVG tint path as QML `IconGlyph` did thr
 - Track information editor (#64): byte-exact original `close.svg` from the same pinned ListenFree-desktop asset directory, copied as `listenfree-close.svg` for MusicEditorDialog.qml. SHA-256 `4b8ea134c8592913c3fe53c2832766c9e5af786b34043ae860c1d9fd59d73760`.
 
 - Now Playing editor entry (#64): byte-exact original `info.svg`, copied as `listenfree-info.svg` for the local track media action, SHA-256 `14a8940f19da578d7cdb873732c62326476043d206b6cf663de41c095b715fd7`.
+
+- Original playback-mode control (#66): byte-exact `infinity.svg` and `stop.svg` from the same owner's pinned ListenFree-desktop asset directory, copied to `listenfree-infinity.svg` / `listenfree-stop.svg`. They correspond to AppTheme.qml playbackModes and RoundIconButton.qml, used by the existing floating and classic Now Playing mode button. No third-party artwork or fonts added.

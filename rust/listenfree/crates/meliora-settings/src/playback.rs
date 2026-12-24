@@ -57,6 +57,39 @@ impl PlayActionBehavior {
     }
 }
 
+/// Exact original SettingsPage.qml playback.defaultMode values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PlaybackMode {
+    #[default]
+    LoopAll,
+    Shuffle,
+    LoopOne,
+    Endless,
+    StopAfterCurrent,
+}
+impl PlaybackMode {
+    pub const fn as_setting_value(self) -> &'static str {
+        match self {
+            Self::LoopAll => "LoopAll",
+            Self::Shuffle => "Shuffle",
+            Self::LoopOne => "LoopOne",
+            Self::Endless => "Endless",
+            Self::StopAfterCurrent => "StopAfterCurrent",
+        }
+    }
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::LoopAll => Self::LoopOne,
+            Self::LoopOne => Self::Shuffle,
+            Self::Shuffle => Self::StopAfterCurrent,
+            Self::StopAfterCurrent | Self::Endless => Self::LoopAll,
+        }
+    }
+    pub const fn toggle_endless(self) -> Self {
+        if matches!(self, Self::Endless) { Self::LoopAll } else { Self::Endless }
+    }
+}
+
 /// 用户设置的播放选项，会传给播放线程。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PlaybackSettings {
@@ -112,6 +145,8 @@ pub struct PlaybackSettings {
     /// Original playback.clearShuffleHistory: reshuffle at the end of a cycle.
     #[serde(default = "default_clear_shuffle_history")]
     pub clear_shuffle_history: bool,
+    #[serde(default, deserialize_with = "crate::deserialize_lenient")]
+    pub default_mode: Option<PlaybackMode>,
 
     /// 启用后，当前曲目播放完毕即从队列移除。
     ///
@@ -170,6 +205,7 @@ impl Default for PlaybackSettings {
             restore_position: default_restore_position(),
             play_action_behavior: PlayActionBehavior::default(),
             clear_shuffle_history: default_clear_shuffle_history(),
+            default_mode: None,
             consume: false,
             audio_cache_enabled: true,
             online_quality: OnlineQuality::default(),
@@ -182,6 +218,25 @@ impl Default for PlaybackSettings {
 mod tests {
     use super::{PlaybackSettings, PlayActionBehavior};
 
+    #[test]
+    fn original_modes_default_serialization_and_cycle() {
+        use super::PlaybackMode::*;
+        let missing: PlaybackSettings=serde_json::from_str("{}").unwrap();
+        assert_eq!(missing.default_mode.unwrap_or_default(),LoopAll);
+        let mut mode=LoopAll;
+        for expected in [LoopOne,Shuffle,StopAfterCurrent,LoopAll] {
+            mode=mode.cycle();assert_eq!(mode,expected);
+        }
+        assert_eq!(Shuffle.toggle_endless(),Endless);
+        assert_eq!(Endless.toggle_endless(),LoopAll);
+        assert_eq!(Endless.cycle(),LoopAll);
+        for mode in [LoopAll,LoopOne,Shuffle,Endless,StopAfterCurrent] {
+            let mut settings=PlaybackSettings::default();settings.default_mode=Some(mode);
+            let json=serde_json::to_string(&settings).unwrap();
+            let parsed:PlaybackSettings=serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.default_mode,Some(mode));
+        }
+    }
     #[test]
     fn original_play_action_behavior_default_and_persistence() {
         let missing: PlaybackSettings = serde_json::from_str("{}").unwrap();
