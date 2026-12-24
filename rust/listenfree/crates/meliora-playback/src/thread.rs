@@ -1999,10 +1999,15 @@ impl PlaybackThread {
                 true
             }
             EngineCycleResult::FatalError(msg) => {
-                error!("Fatal error in audio engine: {}", msg);
-                // A device failure is not a corrupt song and must not walk the queue.
-                let device = self.engine.in_device_backoff();
-                self.fail_track(device, !device);
+                error!("Fatal media error in audio engine: {}", msg);
+                self.fail_track(false, true);
+                true
+            }
+            EngineCycleResult::DeviceFatalError(msg) => {
+                error!("Fatal output error in audio engine: {}", msg);
+                // Even during a previously active recovery window, the cause
+                // comes from the engine's typed result, not a timing heuristic.
+                self.fail_track(true, false);
                 true
             }
             EngineCycleResult::NothingToDo => false,
@@ -2533,6 +2538,29 @@ mod tests {
                 .filter(|e| matches!(e, PlaybackEvent::PlaybackFailed { .. })).collect();
             assert_eq!(failures, vec![PlaybackEvent::PlaybackFailed { consecutive: 1, device: false }]);
         }
+    }
+
+    #[test]
+    fn original_skip_error_does_not_jump_on_real_device_fault() {
+        let _guard = engine_lock();
+        register_test_media_providers();
+        configure_dummy_device(44_100, "S16", 2);
+        unsafe { std::env::set_var("HB_DUMMY_PERSISTENT_FAULT", "1"); }
+        let (_dir, items) = wav_dir_items("lf-skip-device-fault", 2);
+        let (mut thread, mut rx) = thread_with_queue(items);
+        thread.engine.initialize().unwrap();
+        thread.set_playback_mode(PlaybackMode::LoopAll);
+        thread.play();
+        for _ in 0..50 {
+            if thread.state() == PlaybackState::Stopped { break; }
+            thread.play_audio();
+        }
+        unsafe { std::env::remove_var("HB_DUMMY_PERSISTENT_FAULT"); }
+        assert_eq!(thread.state(), PlaybackState::Stopped);
+        assert_eq!(thread.queue.current_position(), Some(0));
+        assert!(thread.error_skip_at.is_none());
+        assert!(std::iter::from_fn(|| rx.try_recv().ok())
+            .any(|e| e == PlaybackEvent::PlaybackFailed { consecutive: 1, device: true }));
     }
 
     #[test]

@@ -74,6 +74,8 @@ pub enum EngineCycleResult {
     Eof,
     /// 出现致命解码错误——应跳到下一曲。
     FatalError(String),
+    /// Output-device recovery failed; this is not a media failure.
+    DeviceFatalError(String),
     /// 无事可做——不在播放态，或没有可用的流。
     NothingToDo,
     /// 设备处于重建退避窗（[`DEVICE_RECREATE_BACKOFF_INITIAL`] 起步的阶梯）：
@@ -1177,7 +1179,7 @@ impl AudioEngine {
                     Please check your audio setup and try again."
                 );
 
-                return EngineCycleResult::FatalError(format!(
+                return EngineCycleResult::DeviceFatalError(format!(
                     "audio device unusable after recreation: {err}"
                 ));
             }
