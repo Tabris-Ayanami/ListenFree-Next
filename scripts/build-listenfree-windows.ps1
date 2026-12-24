@@ -42,7 +42,7 @@ if ($LASTEXITCODE -ne 0 -or $sha -notmatch '^[0-9a-f]{40}$') { throw 'Unable to 
 # Avoid upstream build.rs requiring its own .git directory; use this source revision.
 $env:MELIORA_RELEASE_CHANNEL = 'dev'
 $env:MELIORA_VERSION_ID = $sha.Substring(0, 12)
-$common = @("+$toolchain", '--locked', '--no-default-features', '--target', $target, '-j', [string]$Jobs)
+$common = @("+$toolchain", '--locked', '--no-default-features', '--features', 'online_sources', '--target', $target, '-j', [string]$Jobs)
 if ($Offline) { $common += '--offline' }
 Push-Location -LiteralPath $source
 try {
