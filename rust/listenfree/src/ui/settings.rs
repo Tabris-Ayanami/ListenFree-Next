@@ -13,6 +13,7 @@ mod online_common;
 mod original_rows;
 mod original_settings;
 mod original_slider;
+mod original_motion_panel;
 mod playback;
 mod source_review;
 pub(crate) mod shortcut_capture;

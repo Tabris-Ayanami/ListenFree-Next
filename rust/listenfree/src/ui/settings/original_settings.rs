@@ -6,6 +6,7 @@ use super::{
     listenfree_shell::is_dark_theme,
     listenfree_shell_layout::{SettingsCategory, SettingsShellPalette},
     original_rows::{GROUPS, Kind, L, RowSpec},
+    original_motion_panel::{OriginalMotionPanel, model::{MotionPanelSnapshot,MotionPanelIntent}},
     sources::SourceSettings,
     debounced_save::DebouncedSave,
     original_slider::{OriginalSlider, model::{BackgroundType, OriginalSliderKind, OriginalSliderSnapshot, OriginalSliderIntent}},
@@ -45,6 +46,7 @@ pub(super) struct OriginalSettings {
     modal_focus: FocusHandle,
     sliders: std::collections::HashMap<OriginalSliderKind, Entity<OriginalSlider>>,
     slider_save: DebouncedSave,
+    motion_panel: Option<Entity<OriginalMotionPanel>>,
 }
 
 fn zh(s: &Settings) -> bool {
@@ -228,6 +230,7 @@ impl OriginalSettings {
                 modal_focus,
                 sliders: Default::default(),
                 slider_save: DebouncedSave::new(),
+                motion_panel: None,
             };
             if category == SettingsCategory::Library {
                 this.reload_count(cx);
@@ -241,6 +244,37 @@ impl OriginalSettings {
             cx.notify();
         }
     }
+    fn motion_panel(&mut self, s:&Settings, dark:bool, cx:&mut Context<Self>)->Entity<OriginalMotionPanel> {
+        let snapshot=MotionPanelSnapshot {
+            filter_text:self.filter.clone(),
+            chinese:zh(s),
+            dark_mode:dark,
+            // The existing user switch is stored as inverse reduced_motion.
+            // OS-level accessibility state is not a separately wired setting.
+            motion_enabled:!s.interface.reduced_motion,
+            ..MotionPanelSnapshot::original_default()
+        };
+        if let Some(panel)=&self.motion_panel {
+            if panel.read(cx).snapshot()!=&snapshot {
+                panel.update(cx,|p,cx|p.sync_snapshot(snapshot,cx));
+            }
+            return panel.clone();
+        }
+        let panel=cx.new(|cx| {
+            let mut panel=OriginalMotionPanel::new(snapshot,cx);
+            panel.set_on_intent(std::rc::Rc::new(|intent,_window,cx| {
+                // The original switch already has a real backend. Do not pretend
+                // the global timing scaler/refresh limiter is wired yet.
+                if let MotionPanelIntent::SetMotionEnabled(value)=intent {
+                    save(cx,|s|s.interface.reduced_motion=!value);
+                }
+            }));
+            panel
+        });
+        self.motion_panel=Some(panel.clone());
+        panel
+    }
+
     fn reload_count(&mut self, cx: &mut Context<Self>) {
         self.count_generation += 1;
         let generation = self.count_generation;
@@ -690,6 +724,13 @@ impl Render for OriginalSettings {
         let mut page = div().w_full().flex().flex_col().gap(px(13.));
         let category = self.category;
         for g in GROUPS.iter().filter(|g| g.category == category) {
+            // The original QML display settings are two custom cards, not
+            // generic SettingsRows. Keep the inventory intact, render once.
+            if category==SettingsCategory::General && g.rows.first().is_some_and(|r| r.key=="ui.motionEnabled") {
+                let panel=self.motion_panel(&s,p.is_dark,cx);
+                if panel.read(cx).visibility().section_visible { page=page.child(panel); }
+                continue;
+            }
             let mut card = div()
                 .w_full()
                 .px(px(16.))
@@ -705,12 +746,6 @@ impl Render for OriginalSettings {
                 // Background-specific picker rows are present but conditional
                 // on the original type. No backend yet => original AutoCover.
                 if !r.conditional.is_empty() {
-                    continue;
-                }
-                if r.key == "ui.motionStyle"
-                    && s.interface.reduced_motion
-                    && self.filter.trim().is_empty()
-                {
                     continue;
                 }
                 if !self.filter.trim().is_empty() && r.key != "library.removeFolder" {
