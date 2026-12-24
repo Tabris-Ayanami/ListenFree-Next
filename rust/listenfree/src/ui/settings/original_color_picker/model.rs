@@ -324,6 +324,29 @@ impl SliderTarget {
     }
 }
 
+/// Editable text field inside the Value tab (`ColorPickerPopup.qml:93-134`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TextFieldSlot {
+    Hex,
+    Rgb(RgbChannel),
+}
+
+impl TextFieldSlot {
+    pub const ALL: [Self; 4] = [
+        Self::Hex,
+        Self::Rgb(RgbChannel::Red),
+        Self::Rgb(RgbChannel::Green),
+        Self::Rgb(RgbChannel::Blue),
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Hex => 0,
+            Self::Rgb(ch) => 1 + ch.index(),
+        }
+    }
+}
+
 /// Exact HSL-to-sRGB conversion matching Qt's `Qt.hsla(h, s, l, 1)` (`QColor::fromHslF`).
 ///
 /// NOTE: Strictly **HSL** (hue, saturation, lightness), NOT HSV.
@@ -521,6 +544,18 @@ pub struct TextCommitOutcome {
     pub reverted_to: Option<String>,
 }
 
+/// Ordered batch returned when flushing pending text drafts before a focus-stealing action.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FlushBatch {
+    /// Intents in exact causal order (draft commits first, then the triggering action).
+    pub intents: Vec<ColorPickerIntent>,
+    /// Per-slot commit outcomes for inputs whose text reverted or normalized.
+    pub outcomes: Vec<(TextFieldSlot, TextCommitOutcome)>,
+    /// Flushed slots that emitted `ColorEdited` together with their post-commit revision,
+    /// so the UI can revert only unmodified slots if the host rejects the edit.
+    pub post_commit_reverts: Vec<(TextFieldSlot, u64)>,
+}
+
 /// Controlled state machine backing `OriginalColorPicker`.
 ///
 /// `snapshot.selected_color` is NEVER mutated directly by user interactions; it
@@ -533,12 +568,20 @@ pub struct ColorPickerState {
     hex_invalid: bool,
     rgb_drafts: [String; 3],
     rgb_invalid: [bool; 3],
+    text_dirty: [bool; 4],
+    dirty_order: Vec<TextFieldSlot>,
+    draft_revisions: [u64; 4],
     active_drag: Option<SliderTarget>,
     /// Tracks the last value emitted during a single active pointer drag so
     /// dragging across multiple pixels inside the same integer step (or while
-    /// the host rejects a value) does not spam duplicate intents. Cleared on
-    /// pointer release and on `sync_snapshot`.
+    /// the host rejects a value and re-syncs the unchanged snapshot) does not
+    /// spam duplicate intents. Cleared on pointer release, open/close, or when
+    /// the host confirms that exact color.
     active_drag_last: Option<ColorRgba>,
+    /// Temporary base color seeded when a valid text draft is flushed right as
+    /// a slider drag starts, so follow-up moves before host sync do not clobber
+    /// the flushed draft. Cleared on release, tab switch, close, or color change.
+    active_drag_base: Option<ColorRgba>,
     close_hovered: bool,
     close_pressed: bool,
     focused_swatch: Option<usize>,
@@ -555,8 +598,12 @@ impl ColorPickerState {
             hex_invalid: false,
             rgb_drafts: rgb_drafts_for(color),
             rgb_invalid: [false; 3],
+            text_dirty: [false; 4],
+            dirty_order: Vec::with_capacity(4),
+            draft_revisions: [0; 4],
             active_drag: None,
             active_drag_last: None,
+            active_drag_base: None,
             close_hovered: false,
             close_pressed: false,
             focused_swatch: None,
@@ -596,6 +643,18 @@ impl ColorPickerState {
         self.rgb_invalid[channel.index()]
     }
 
+    pub const fn is_slot_dirty(&self, slot: TextFieldSlot) -> bool {
+        self.text_dirty[slot.index()]
+    }
+
+    pub fn has_dirty_draft(&self) -> bool {
+        !self.dirty_order.is_empty()
+    }
+
+    pub const fn slot_revision(&self, slot: TextFieldSlot) -> u64 {
+        self.draft_revisions[slot.index()]
+    }
+
     pub const fn active_drag(&self) -> Option<SliderTarget> {
         self.active_drag
     }
@@ -626,13 +685,22 @@ impl ColorPickerState {
         let closing = prev.open && !next.open;
         let color_changed = prev.selected_color != next.selected_color;
         self.snapshot = next;
-        self.active_drag_last = None;
+
+        if opening || closing {
+            self.active_drag = None;
+            self.active_drag_last = None;
+            self.active_drag_base = None;
+        } else if color_changed {
+            self.active_drag_base = None;
+            if self.active_drag_last == Some(next.selected_color) {
+                self.active_drag_last = None;
+            }
+        }
 
         if opening || color_changed {
             self.revert_text_drafts();
         }
         if closing {
-            self.active_drag = None;
             self.close_hovered = false;
             self.close_pressed = false;
             self.focused_swatch = None;
@@ -649,6 +717,41 @@ impl ColorPickerState {
         self.hex_invalid = false;
         self.rgb_drafts = rgb_drafts_for(color);
         self.rgb_invalid = [false; 3];
+        self.text_dirty = [false; 4];
+        self.dirty_order.clear();
+        for rev in &mut self.draft_revisions {
+            *rev = rev.wrapping_add(1);
+        }
+    }
+
+    /// Reverts a single text slot to the current host-confirmed color only if
+    /// its revision still matches `expected_rev` (protecting newer user edits
+    /// and host-confirmed updates).
+    pub fn revert_slot_if_revision(
+        &mut self,
+        slot: TextFieldSlot,
+        expected_rev: u64,
+    ) -> Option<String> {
+        let idx = slot.index();
+        if self.draft_revisions[idx] != expected_rev {
+            return None;
+        }
+        self.clear_slot_dirty(slot);
+        let text = match slot {
+            TextFieldSlot::Hex => {
+                let value = self.snapshot.selected_color.to_hex_rgb();
+                self.hex_draft = value.clone();
+                self.hex_invalid = false;
+                value
+            }
+            TextFieldSlot::Rgb(ch) => {
+                let value = self.snapshot.selected_color.channel(ch).to_string();
+                self.rgb_drafts[ch.index()] = value.clone();
+                self.rgb_invalid[ch.index()] = false;
+                value
+            }
+        };
+        Some(text)
     }
 
     pub fn set_tab(&mut self, tab: ColorPickerTab) -> bool {
@@ -658,7 +761,19 @@ impl ColorPickerState {
         self.current_tab = tab;
         self.active_drag = None;
         self.active_drag_last = None;
+        self.active_drag_base = None;
         true
+    }
+
+    /// Switches tab while flushing any dirty HEX/RGB drafts first (`onEditingFinished`),
+    /// preserving valid user edits in strict causal order.
+    pub fn set_tab_with_flush(&mut self, tab: ColorPickerTab) -> (bool, FlushBatch) {
+        if self.current_tab == tab {
+            return (false, FlushBatch::default());
+        }
+        let batch = self.flush_pending_drafts();
+        self.set_tab(tab);
+        (true, batch)
     }
 
     pub fn toggle_tab(&mut self) -> bool {
@@ -711,16 +826,20 @@ impl ColorPickerState {
         if !self.snapshot.open {
             return None;
         }
-        let swatch = palette_swatch(index)?;
-        let next = ColorRgba::from_unit_f64(
-            swatch.r,
-            swatch.g,
-            swatch.b,
-            f64::from(self.snapshot.selected_color.a) / 255.0,
-        );
-        // Guarantee byte-exact alpha preservation regardless of float rounding.
-        let next = ColorRgba::new(next.r, next.g, next.b, self.snapshot.selected_color.a);
-        self.emit_if_changed(next, false)
+        self.select_swatch_against_base(index, self.snapshot.selected_color)
+    }
+
+    /// Flushes any dirty text drafts first, then selects swatch `index` so old
+    /// drafts never overwrite the newly clicked swatch.
+    pub fn select_swatch_with_flush(&mut self, index: usize) -> FlushBatch {
+        if !self.snapshot.open || index >= PALETTE_COUNT {
+            return FlushBatch::default();
+        }
+        let (mut batch, base) = self.flush_pending_drafts_with_base();
+        if let Some(intent) = self.select_swatch_against_base(index, base) {
+            batch.intents.push(intent);
+        }
+        batch
     }
 
     /// Selects one of the 7 favorite quick colors, preserving current alpha.
@@ -728,9 +847,20 @@ impl ColorPickerState {
         if !self.snapshot.open || index >= FAVORITE_COUNT {
             return None;
         }
-        let fav = favorite_colors(self.snapshot.dark_mode)[index];
-        let next = ColorRgba::new(fav.r, fav.g, fav.b, self.snapshot.selected_color.a);
-        self.emit_if_changed(next, false)
+        self.select_favorite_against_base(index, self.snapshot.selected_color)
+    }
+
+    /// Flushes any dirty text drafts first, then selects favorite `index` so old
+    /// drafts never overwrite the newly clicked favorite.
+    pub fn select_favorite_with_flush(&mut self, index: usize) -> FlushBatch {
+        if !self.snapshot.open || index >= FAVORITE_COUNT {
+            return FlushBatch::default();
+        }
+        let (mut batch, base) = self.flush_pending_drafts_with_base();
+        if let Some(intent) = self.select_favorite_against_base(index, base) {
+            batch.intents.push(intent);
+        }
+        batch
     }
 
     /// Updates the in-progress HEX field draft, enforcing `maximumLength: 7`.
@@ -739,39 +869,13 @@ impl ColorPickerState {
         let clamped = truncate_chars(raw, HEX_MAX_LEN);
         self.hex_draft = clamped.clone();
         self.hex_invalid = ColorRgba::parse_hex_rgb(&self.hex_draft).is_none();
+        self.mark_slot_dirty(TextFieldSlot::Hex);
         clamped
     }
 
     /// Commits the HEX draft on Enter or focus loss, preserving current alpha.
     pub fn commit_hex(&mut self) -> TextCommitOutcome {
-        if !self.snapshot.open {
-            return TextCommitOutcome {
-                intent: None,
-                reverted_to: None,
-            };
-        }
-        match ColorRgba::parse_hex_rgb(&self.hex_draft) {
-            Some((r, g, b)) => {
-                let next = ColorRgba::new(r, g, b, self.snapshot.selected_color.a);
-                let normalized = next.to_hex_rgb();
-                self.hex_draft = normalized.clone();
-                self.hex_invalid = false;
-                let intent = self.emit_if_changed(next, false);
-                TextCommitOutcome {
-                    intent,
-                    reverted_to: None,
-                }
-            }
-            None => {
-                let reverted = self.snapshot.selected_color.to_hex_rgb();
-                self.hex_draft = reverted.clone();
-                self.hex_invalid = false;
-                TextCommitOutcome {
-                    intent: None,
-                    reverted_to: Some(reverted),
-                }
-            }
-        }
+        self.commit_slot(TextFieldSlot::Hex)
     }
 
     /// Updates the in-progress numeric RGB draft without truncating invalid
@@ -780,43 +884,63 @@ impl ColorPickerState {
         let idx = channel.index();
         self.rgb_drafts[idx] = raw.to_owned();
         self.rgb_invalid[idx] = parse_rgb_channel(raw).is_none();
+        self.mark_slot_dirty(TextFieldSlot::Rgb(channel));
     }
 
     /// Commits one RGB numeric draft on Enter or focus loss, preserving other
     /// channels and current alpha.
     pub fn commit_rgb(&mut self, channel: RgbChannel) -> TextCommitOutcome {
+        self.commit_slot(TextFieldSlot::Rgb(channel))
+    }
+
+    /// Commits one text slot against the current host-confirmed color.
+    pub fn commit_slot(&mut self, slot: TextFieldSlot) -> TextCommitOutcome {
         if !self.snapshot.open {
             return TextCommitOutcome {
                 intent: None,
                 reverted_to: None,
             };
         }
-        let idx = channel.index();
-        match parse_rgb_channel(&self.rgb_drafts[idx]) {
-            Some(value) => {
-                let next = self.snapshot.selected_color.with_channel(channel, value);
-                let normalized = value.to_string();
-                self.rgb_drafts[idx] = normalized;
-                self.rgb_invalid[idx] = false;
-                let intent = self.emit_if_changed(next, false);
-                TextCommitOutcome {
-                    intent,
-                    reverted_to: None,
-                }
-            }
-            None => {
-                let reverted = self.snapshot.selected_color.channel(channel).to_string();
-                self.rgb_drafts[idx] = reverted.clone();
-                self.rgb_invalid[idx] = false;
-                TextCommitOutcome {
-                    intent: None,
-                    reverted_to: Some(reverted),
-                }
-            }
-        }
+        self.clear_slot_dirty(slot);
+        self.commit_slot_against_base(slot, self.snapshot.selected_color)
     }
 
-    /// Starts a slider pointer drag and emits immediately for the press point.
+    /// Commits `slot` only if its revision still matches `expected_rev`, preventing
+    /// stale deferred blur commits from clobbering newer edits or prior flushes.
+    pub fn commit_slot_if_revision(
+        &mut self,
+        slot: TextFieldSlot,
+        expected_rev: u64,
+    ) -> Option<TextCommitOutcome> {
+        if !self.snapshot.open || self.draft_revisions[slot.index()] != expected_rev {
+            return None;
+        }
+        Some(self.commit_slot(slot))
+    }
+
+    /// Commits all dirty text drafts in edit order, chaining valid edits onto a
+    /// temporary base color without mutating `snapshot.selected_color`.
+    pub fn flush_pending_drafts(&mut self) -> FlushBatch {
+        self.flush_pending_drafts_with_base().0
+    }
+
+    /// Commits only dirty slots whose `(slot, revision)` pairs still match `expected`,
+    /// in edit order, chaining valid edits cleanly.
+    pub fn flush_matching_revisions(&mut self, expected: &[(TextFieldSlot, u64)]) -> FlushBatch {
+        if !self.snapshot.open || self.dirty_order.is_empty() || expected.is_empty() {
+            return FlushBatch::default();
+        }
+        let slots: Vec<TextFieldSlot> = self
+            .dirty_order
+            .iter()
+            .copied()
+            .filter(|slot| expected.contains(&(*slot, self.draft_revisions[slot.index()])))
+            .collect();
+        self.flush_slots_with_base(slots).0
+    }
+
+    /// Starts a slider pointer drag and emits immediately for the press point
+    /// if the integer slider step actually changes.
     pub fn begin_slider_drag(
         &mut self,
         target: SliderTarget,
@@ -827,10 +951,34 @@ impl ColorPickerState {
         }
         self.active_drag = Some(target);
         self.active_drag_last = None;
+        self.active_drag_base = None;
         self.apply_slider_normalized(target, normalized, true)
     }
 
-    /// Updates an active slider drag. No-op when no drag is active.
+    /// Flushes any dirty text drafts first (`onEditingFinished`), then begins the
+    /// slider drag against the resulting effective color so valid drafts are kept
+    /// while the slider action takes final precedence.
+    pub fn begin_slider_drag_with_flush(
+        &mut self,
+        target: SliderTarget,
+        normalized: f64,
+    ) -> FlushBatch {
+        if !self.snapshot.open {
+            return FlushBatch::default();
+        }
+        let (mut batch, base) = self.flush_pending_drafts_with_base();
+        let seeded_base = (base != self.snapshot.selected_color).then_some(base);
+        self.active_drag = Some(target);
+        self.active_drag_last = None;
+        self.active_drag_base = seeded_base;
+        if let Some(intent) = self.apply_slider_normalized(target, normalized, true) {
+            batch.intents.push(intent);
+        }
+        batch
+    }
+
+    /// Updates an active slider drag. No-op when no drag is active or when the
+    /// pointer remains on the current displayed integer slider step.
     pub fn update_slider_drag(&mut self, normalized: f64) -> Option<ColorPickerIntent> {
         if !self.snapshot.open {
             return None;
@@ -843,23 +991,32 @@ impl ColorPickerState {
     pub fn end_slider_drag(&mut self) {
         self.active_drag = None;
         self.active_drag_last = None;
+        self.active_drag_base = None;
     }
 
     /// Steps a slider via keyboard arrows (`delta` e.g. `-1`, `+1`, `-10`, `+10`).
+    /// No-op when the clamped integer slider step does not change.
     pub fn step_slider(&mut self, target: SliderTarget, delta: i16) -> Option<ColorPickerIntent> {
         if !self.snapshot.open {
             return None;
         }
-        let current = match target {
-            SliderTarget::Channel(ch) => i16::from(self.snapshot.selected_color.channel(ch)),
-            SliderTarget::Alpha => i16::from(self.snapshot.selected_color.alpha_percent()),
-        };
-        let next_val = (current + delta).clamp(0, i16::from(target.max_value())) as u8;
-        let next = color_with_slider_value(self.snapshot.selected_color, target, next_val);
-        self.emit_if_changed(next, false)
+        self.step_slider_against_base(target, delta, self.snapshot.selected_color)
+    }
+
+    /// Flushes any dirty text drafts first, then steps the slider.
+    pub fn step_slider_with_flush(&mut self, target: SliderTarget, delta: i16) -> FlushBatch {
+        if !self.snapshot.open {
+            return FlushBatch::default();
+        }
+        let (mut batch, base) = self.flush_pending_drafts_with_base();
+        if let Some(intent) = self.step_slider_against_base(target, delta, base) {
+            batch.intents.push(intent);
+        }
+        batch
     }
 
     /// Jumps a slider to its minimum (`0`) or maximum (`255` / `100`).
+    /// No-op when the slider is already displaying that boundary step.
     pub fn set_slider_boundary(
         &mut self,
         target: SliderTarget,
@@ -868,9 +1025,23 @@ impl ColorPickerState {
         if !self.snapshot.open {
             return None;
         }
-        let value = if to_max { target.max_value() } else { 0 };
-        let next = color_with_slider_value(self.snapshot.selected_color, target, value);
-        self.emit_if_changed(next, false)
+        self.set_slider_boundary_against_base(target, to_max, self.snapshot.selected_color)
+    }
+
+    /// Flushes any dirty text drafts first, then jumps the slider to its boundary.
+    pub fn set_slider_boundary_with_flush(
+        &mut self,
+        target: SliderTarget,
+        to_max: bool,
+    ) -> FlushBatch {
+        if !self.snapshot.open {
+            return FlushBatch::default();
+        }
+        let (mut batch, base) = self.flush_pending_drafts_with_base();
+        if let Some(intent) = self.set_slider_boundary_against_base(target, to_max, base) {
+            batch.intents.push(intent);
+        }
+        batch
     }
 
     /// Requests closing via close button, Escape, or press outside the popup.
@@ -880,7 +1051,175 @@ impl ColorPickerState {
         }
         self.active_drag = None;
         self.active_drag_last = None;
+        self.active_drag_base = None;
         Some(ColorPickerIntent::Close)
+    }
+
+    /// Flushes any dirty text drafts first (`onEditingFinished`), then emits
+    /// `Close` so valid edits are committed before closing and cannot fire afterward.
+    pub fn request_close_with_flush(&mut self) -> FlushBatch {
+        if !self.snapshot.open {
+            return FlushBatch::default();
+        }
+        let mut batch = self.flush_pending_drafts();
+        self.active_drag = None;
+        self.active_drag_last = None;
+        self.active_drag_base = None;
+        batch.intents.push(ColorPickerIntent::Close);
+        batch
+    }
+
+    fn mark_slot_dirty(&mut self, slot: TextFieldSlot) {
+        let idx = slot.index();
+        self.text_dirty[idx] = true;
+        self.draft_revisions[idx] = self.draft_revisions[idx].wrapping_add(1);
+        self.dirty_order.retain(|&existing| existing != slot);
+        self.dirty_order.push(slot);
+    }
+
+    fn clear_slot_dirty(&mut self, slot: TextFieldSlot) {
+        let idx = slot.index();
+        self.text_dirty[idx] = false;
+        self.draft_revisions[idx] = self.draft_revisions[idx].wrapping_add(1);
+        self.dirty_order.retain(|&existing| existing != slot);
+    }
+
+    fn flush_pending_drafts_with_base(&mut self) -> (FlushBatch, ColorRgba) {
+        if !self.snapshot.open || self.dirty_order.is_empty() {
+            return (FlushBatch::default(), self.snapshot.selected_color);
+        }
+        let slots = std::mem::take(&mut self.dirty_order);
+        self.flush_slots_with_base(slots)
+    }
+
+    fn flush_slots_with_base(&mut self, slots: Vec<TextFieldSlot>) -> (FlushBatch, ColorRgba) {
+        let mut batch = FlushBatch::default();
+        let mut base = self.snapshot.selected_color;
+        for slot in slots {
+            self.clear_slot_dirty(slot);
+            let outcome = self.commit_slot_against_base(slot, base);
+            if let Some(ColorPickerIntent::ColorEdited(next)) = outcome.intent {
+                base = next;
+                batch.intents.push(ColorPickerIntent::ColorEdited(next));
+                batch
+                    .post_commit_reverts
+                    .push((slot, self.draft_revisions[slot.index()]));
+            }
+            batch.outcomes.push((slot, outcome));
+        }
+        (batch, base)
+    }
+
+    fn commit_slot_against_base(
+        &mut self,
+        slot: TextFieldSlot,
+        base: ColorRgba,
+    ) -> TextCommitOutcome {
+        match slot {
+            TextFieldSlot::Hex => match ColorRgba::parse_hex_rgb(&self.hex_draft) {
+                Some((r, g, b)) => {
+                    let next = ColorRgba::new(r, g, b, base.a);
+                    let normalized = next.to_hex_rgb();
+                    self.hex_draft = normalized;
+                    self.hex_invalid = false;
+                    let intent = self.emit_if_changed_against(base, next, false);
+                    TextCommitOutcome {
+                        intent,
+                        reverted_to: None,
+                    }
+                }
+                None => {
+                    let reverted = base.to_hex_rgb();
+                    self.hex_draft = reverted.clone();
+                    self.hex_invalid = false;
+                    TextCommitOutcome {
+                        intent: None,
+                        reverted_to: Some(reverted),
+                    }
+                }
+            },
+            TextFieldSlot::Rgb(channel) => {
+                let idx = channel.index();
+                match parse_rgb_channel(&self.rgb_drafts[idx]) {
+                    Some(value) => {
+                        let next = base.with_channel(channel, value);
+                        self.rgb_drafts[idx] = value.to_string();
+                        self.rgb_invalid[idx] = false;
+                        let intent = self.emit_if_changed_against(base, next, false);
+                        TextCommitOutcome {
+                            intent,
+                            reverted_to: None,
+                        }
+                    }
+                    None => {
+                        let reverted = base.channel(channel).to_string();
+                        self.rgb_drafts[idx] = reverted.clone();
+                        self.rgb_invalid[idx] = false;
+                        TextCommitOutcome {
+                            intent: None,
+                            reverted_to: Some(reverted),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn select_swatch_against_base(
+        &mut self,
+        index: usize,
+        base: ColorRgba,
+    ) -> Option<ColorPickerIntent> {
+        let swatch = palette_swatch(index)?;
+        let next =
+            ColorRgba::from_unit_f64(swatch.r, swatch.g, swatch.b, f64::from(base.a) / 255.0);
+        // Guarantee byte-exact alpha preservation regardless of float rounding.
+        let next = ColorRgba::new(next.r, next.g, next.b, base.a);
+        self.emit_if_changed_against(base, next, false)
+    }
+
+    fn select_favorite_against_base(
+        &mut self,
+        index: usize,
+        base: ColorRgba,
+    ) -> Option<ColorPickerIntent> {
+        if index >= FAVORITE_COUNT {
+            return None;
+        }
+        let fav = favorite_colors(self.snapshot.dark_mode)[index];
+        let next = ColorRgba::new(fav.r, fav.g, fav.b, base.a);
+        self.emit_if_changed_against(base, next, false)
+    }
+
+    fn step_slider_against_base(
+        &mut self,
+        target: SliderTarget,
+        delta: i16,
+        base: ColorRgba,
+    ) -> Option<ColorPickerIntent> {
+        let current = current_slider_value(base, target);
+        let next_val = (i16::from(current) + delta).clamp(0, i16::from(target.max_value())) as u8;
+        if next_val == current {
+            // Preserve the exact underlying alpha byte when the displayed step does not move.
+            return None;
+        }
+        let next = color_with_slider_value(base, target, next_val);
+        self.emit_if_changed_against(base, next, false)
+    }
+
+    fn set_slider_boundary_against_base(
+        &mut self,
+        target: SliderTarget,
+        to_max: bool,
+        base: ColorRgba,
+    ) -> Option<ColorPickerIntent> {
+        let current = current_slider_value(base, target);
+        let value = if to_max { target.max_value() } else { 0 };
+        if value == current {
+            return None;
+        }
+        let next = color_with_slider_value(base, target, value);
+        self.emit_if_changed_against(base, next, false)
     }
 
     fn apply_slider_normalized(
@@ -894,15 +1233,32 @@ impl ColorPickerState {
         } else {
             return None;
         };
+        let base = if from_drag {
+            self.active_drag_base
+                .unwrap_or(self.snapshot.selected_color)
+        } else {
+            self.snapshot.selected_color
+        };
+        let current = current_slider_value(base, target);
         let value = (norm * f64::from(target.max_value()))
             .round()
             .clamp(0.0, f64::from(target.max_value())) as u8;
-        let next = color_with_slider_value(self.snapshot.selected_color, target, value);
-        self.emit_if_changed(next, from_drag)
+        if value == current {
+            // Matching QML Slider `onMoved`: clicking or hovering the current displayed
+            // integer step must not rewrite an underlying byte such as alpha=127 -> 128.
+            return None;
+        }
+        let next = color_with_slider_value(base, target, value);
+        self.emit_if_changed_against(base, next, from_drag)
     }
 
-    fn emit_if_changed(&mut self, next: ColorRgba, from_drag: bool) -> Option<ColorPickerIntent> {
-        if next == self.snapshot.selected_color {
+    fn emit_if_changed_against(
+        &mut self,
+        base: ColorRgba,
+        next: ColorRgba,
+        from_drag: bool,
+    ) -> Option<ColorPickerIntent> {
+        if next == base {
             return None;
         }
         if from_drag {
@@ -912,6 +1268,13 @@ impl ColorPickerState {
             self.active_drag_last = Some(next);
         }
         Some(ColorPickerIntent::ColorEdited(next))
+    }
+}
+
+fn current_slider_value(base: ColorRgba, target: SliderTarget) -> u8 {
+    match target {
+        SliderTarget::Channel(ch) => base.channel(ch),
+        SliderTarget::Alpha => base.alpha_percent(),
     }
 }
 

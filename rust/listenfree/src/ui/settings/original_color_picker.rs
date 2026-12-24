@@ -78,8 +78,8 @@ use self::{
     model::{
         ColorPickerIntent, ColorPickerSnapshot, ColorPickerState, ColorPickerTab, FAVORITE_COUNT,
         PALETTE_COUNT, RgbChannel, SliderTarget, TEXT_CLOSE_EN, TEXT_CLOSE_ZH, TEXT_HEX_LABEL,
-        TEXT_OPACITY_EN, TEXT_OPACITY_ZH, TEXT_TITLE_EN, TEXT_TITLE_ZH, favorite_colors,
-        is_swatch_selected, move_swatch_focus, palette_swatches,
+        TEXT_OPACITY_EN, TEXT_OPACITY_ZH, TEXT_TITLE_EN, TEXT_TITLE_ZH, TextCommitOutcome,
+        TextFieldSlot, favorite_colors, is_swatch_selected, move_swatch_focus, palette_swatches,
     },
 };
 
@@ -93,21 +93,6 @@ pub type ColorPickerIntentHandler = Rc<dyn Fn(ColorPickerIntent, &mut Window, &m
 
 // Context-specific keyboard activation for buttons/tabs/swatches/favorites.
 gpui::actions!(original_color_picker, [Activate]);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TextFieldSlot {
-    Hex,
-    Rgb(RgbChannel),
-}
-
-impl TextFieldSlot {
-    const fn index(self) -> usize {
-        match self {
-            Self::Hex => 0,
-            Self::Rgb(ch) => 1 + ch.index(),
-        }
-    }
-}
 
 /// Animates only the `28×28` close button hover/press scale (`RoundIconButton.qml:46-54`).
 #[derive(Clone, Copy, Debug)]
@@ -153,8 +138,8 @@ impl CloseScaleAnimator {
             return (self.current, false);
         }
         let t = ((now_ms - started_ms) / f64::from(duration_ms)).clamp(0.0, 1.0) as f32;
-        // Ease-out cubic matching the close settle curve closely without extra deps.
-        let eased = 1.0 - (1.0 - t).powi(3);
+        // Exact `RoundIconButton.qml:50-51` curve: cubic-bezier(0.23, 1, 0.32, 1).
+        let eased = layout::close_scale_ease(t);
         self.current = self.from + (self.target - self.from) * eased;
         if t >= 1.0 {
             self.current = self.target;
@@ -343,13 +328,30 @@ impl OriginalColorPicker {
         self.state.current_tab()
     }
 
+    /// Programmatic tab switch without a `Window`. Leaves any uncommitted text
+    /// drafts intact so the next `render` flushes focused dirty edits instead
+    /// of silently dropping valid user input.
     pub fn set_tab(&mut self, tab: ColorPickerTab, cx: &mut Context<Self>) {
         if self.state.set_tab(tab) {
-            self.input_was_focused = [false; 4];
-            self.state.revert_text_drafts();
-            self.sync_inputs_from_model(cx);
             cx.notify();
         }
+    }
+
+    /// UI tab switch that flushes dirty HEX/RGB drafts first (`onEditingFinished`).
+    pub fn set_tab_with_flush(
+        &mut self,
+        tab: ColorPickerTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (changed, batch) = self.state.set_tab_with_flush(tab);
+        if !changed {
+            return;
+        }
+        self.input_was_focused = [false; 4];
+        self.sync_inputs_from_flush(&batch.outcomes, cx);
+        self.emit_intents_with_revert(batch.intents, batch.post_commit_reverts, window, cx);
+        cx.notify();
     }
 
     /// Feeds a host-confirmed snapshot into the controlled color picker.
@@ -415,41 +417,154 @@ impl OriginalColorPicker {
         self.suppress_text_sync = false;
     }
 
+    fn sync_inputs_from_flush(
+        &mut self,
+        outcomes: &[(TextFieldSlot, TextCommitOutcome)],
+        cx: &mut Context<Self>,
+    ) {
+        for (slot, outcome) in outcomes {
+            let text = outcome.reverted_to.clone().unwrap_or_else(|| match slot {
+                TextFieldSlot::Hex => self.state.hex_draft().to_owned(),
+                TextFieldSlot::Rgb(ch) => self.state.rgb_draft(*ch).to_owned(),
+            });
+            self.sync_single_input(*slot, text, cx);
+        }
+    }
+
+    fn revert_slot_if_revision(
+        &mut self,
+        slot: TextFieldSlot,
+        expected_rev: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(reverted) = self.state.revert_slot_if_revision(slot, expected_rev) {
+            self.sync_single_input(slot, reverted, cx);
+            cx.notify();
+        }
+    }
+
     fn emit_intent(&self, intent: ColorPickerIntent, window: &mut Window, cx: &mut App) {
         if let Some(handler) = self.on_intent.clone() {
             window.defer(cx, move |window, cx| handler(intent, window, cx));
         }
     }
 
+    fn emit_intents_with_revert(
+        &self,
+        intents: Vec<ColorPickerIntent>,
+        reverts: Vec<(TextFieldSlot, u64)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if intents.is_empty() && reverts.is_empty() {
+            return;
+        }
+        let handler = self.on_intent.clone();
+        let weak = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            if let Some(h) = handler {
+                for intent in intents {
+                    h(intent, window, cx);
+                }
+            }
+            if !reverts.is_empty() {
+                let _ = weak.update(cx, |this, cx| {
+                    for (slot, expected_rev) in reverts {
+                        this.revert_slot_if_revision(slot, expected_rev, cx);
+                    }
+                });
+            }
+        });
+    }
+
     fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(intent) = self.state.request_close() {
-            self.emit_intent(intent, window, cx);
+        self.input_was_focused = [false; 4];
+        let batch = self.state.request_close_with_flush();
+        self.sync_inputs_from_flush(&batch.outcomes, cx);
+        self.emit_intents_with_revert(batch.intents, batch.post_commit_reverts, window, cx);
+        if !batch.outcomes.is_empty() {
+            cx.notify();
+        }
+    }
+
+    fn select_swatch_with_flush(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.input_was_focused = [false; 4];
+        let batch = self.state.select_swatch_with_flush(idx);
+        self.sync_inputs_from_flush(&batch.outcomes, cx);
+        self.emit_intents_with_revert(batch.intents, batch.post_commit_reverts, window, cx);
+        if !batch.outcomes.is_empty() {
+            cx.notify();
+        }
+    }
+
+    fn select_favorite_with_flush(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.input_was_focused = [false; 4];
+        let batch = self.state.select_favorite_with_flush(idx);
+        self.sync_inputs_from_flush(&batch.outcomes, cx);
+        self.emit_intents_with_revert(batch.intents, batch.post_commit_reverts, window, cx);
+        if !batch.outcomes.is_empty() {
+            cx.notify();
         }
     }
 
     fn commit_slot(&mut self, slot: TextFieldSlot, window: &mut Window, cx: &mut Context<Self>) {
-        let outcome = match slot {
-            TextFieldSlot::Hex => self.state.commit_hex(),
-            TextFieldSlot::Rgb(ch) => self.state.commit_rgb(ch),
+        let outcome = self.state.commit_slot(slot);
+        let post_rev = self.state.slot_revision(slot);
+        self.finish_slot_commit(slot, outcome, post_rev, window, cx);
+    }
+
+    fn commit_slot_if_revision(
+        &mut self,
+        slot: TextFieldSlot,
+        expected_rev: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(outcome) = self.state.commit_slot_if_revision(slot, expected_rev) else {
+            return;
         };
+        let post_rev = self.state.slot_revision(slot);
+        self.finish_slot_commit(slot, outcome, post_rev, window, cx);
+    }
+
+    fn commit_slots_if_revisions(
+        &mut self,
+        expected: Vec<(TextFieldSlot, u64)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let batch = self.state.flush_matching_revisions(&expected);
+        if batch.outcomes.is_empty() {
+            return;
+        }
+        self.sync_inputs_from_flush(&batch.outcomes, cx);
+        self.emit_intents_with_revert(batch.intents, batch.post_commit_reverts, window, cx);
+        cx.notify();
+    }
+
+    fn finish_slot_commit(
+        &mut self,
+        slot: TextFieldSlot,
+        outcome: TextCommitOutcome,
+        post_rev: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(reverted) = outcome.reverted_to {
             self.sync_single_input(slot, reverted, cx);
         }
         if let Some(intent) = outcome.intent {
-            let handler = self.on_intent.clone();
-            let weak = cx.entity().downgrade();
-            window.defer(cx, move |window, cx| {
-                if let Some(h) = handler {
-                    h(intent, window, cx);
-                }
-                // After the host either confirms (sync_snapshot) or rejects,
-                // keep text fields strictly truthful to the confirmed color.
-                let _ = weak.update(cx, |this, cx| {
-                    this.state.revert_text_drafts();
-                    this.sync_inputs_from_model(cx);
-                    cx.notify();
-                });
-            });
+            self.emit_intents_with_revert(vec![intent], vec![(slot, post_rev)], window, cx);
         } else {
             // Normalized case / leading zeros on same value.
             let text = match slot {
@@ -474,33 +589,34 @@ impl OriginalColorPicker {
         normalized: f64,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (Option<ColorPickerIntent>, Option<ColorPickerIntentHandler>) {
-        // Drop any uncommitted draft before moving focus away from TextInput
-        // so a deferred blur commit cannot clobber this slider drag.
+    ) {
         self.input_was_focused = [false; 4];
-        self.state.revert_text_drafts();
-        self.sync_inputs_from_model(cx);
+        let batch = self.state.begin_slider_drag_with_flush(target, normalized);
+        self.sync_inputs_from_flush(&batch.outcomes, cx);
         self.focus_slider(target, window, cx);
-        let intent = self.state.begin_slider_drag(target, normalized);
-        (intent, self.on_intent.clone())
+        self.emit_intents_with_revert(batch.intents, batch.post_commit_reverts, window, cx);
+        if !batch.outcomes.is_empty() {
+            cx.notify();
+        }
     }
 
     fn handle_slider_move(
         &mut self,
         normalized: f64,
         primary_pressed: bool,
-    ) -> (Option<ColorPickerIntent>, Option<ColorPickerIntentHandler>) {
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         if self.state.active_drag().is_none() {
-            return (None, None);
+            return;
         }
         if !primary_pressed {
             self.state.end_slider_drag();
-            return (None, None);
+            return;
         }
-        (
-            self.state.update_slider_drag(normalized),
-            self.on_intent.clone(),
-        )
+        if let Some(intent) = self.state.update_slider_drag(normalized) {
+            self.emit_intent(intent, window, cx);
+        }
     }
 
     fn handle_slider_up(&mut self) {
@@ -516,17 +632,20 @@ impl OriginalColorPicker {
     ) {
         let key = ev.keystroke.key.as_str();
         let step: i16 = if ev.keystroke.modifiers.shift { 10 } else { 1 };
-        let intent = match key {
-            "left" | "down" => self.state.step_slider(target, -step),
-            "right" | "up" => self.state.step_slider(target, step),
-            "home" => self.state.set_slider_boundary(target, false),
-            "end" => self.state.set_slider_boundary(target, true),
+        let batch = match key {
+            "left" | "down" => self.state.step_slider_with_flush(target, -step),
+            "right" | "up" => self.state.step_slider_with_flush(target, step),
+            "home" => self.state.set_slider_boundary_with_flush(target, false),
+            "end" => self.state.set_slider_boundary_with_flush(target, true),
             _ => return,
         };
+        self.input_was_focused = [false; 4];
+        self.sync_inputs_from_flush(&batch.outcomes, cx);
         window.prevent_default();
         cx.stop_propagation();
-        if let Some(intent) = intent {
-            self.emit_intent(intent, window, cx);
+        self.emit_intents_with_revert(batch.intents, batch.post_commit_reverts, window, cx);
+        if !batch.outcomes.is_empty() {
+            cx.notify();
         }
     }
 
@@ -703,14 +822,14 @@ impl OriginalColorPicker {
                     .role(Role::Button)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.tab_focus[idx].focus(window, cx);
-                        this.set_tab(tab, cx);
+                        this.set_tab_with_flush(tab, window, cx);
                     }))
-                    .on_action(cx.listener(move |this, _: &Activate, _, cx| {
-                        this.set_tab(tab, cx);
+                    .on_action(cx.listener(move |this, _: &Activate, window, cx| {
+                        this.set_tab_with_flush(tab, window, cx);
                         cx.stop_propagation();
                     }))
-                    .on_action(cx.listener(move |this, _: &PlayPause, _, cx| {
-                        this.set_tab(tab, cx);
+                    .on_action(cx.listener(move |this, _: &PlayPause, window, cx| {
+                        this.set_tab_with_flush(tab, window, cx);
                         cx.stop_propagation();
                     }))
                     .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
@@ -718,14 +837,14 @@ impl OriginalColorPicker {
                         if is_activate_key(key) {
                             window.prevent_default();
                             cx.stop_propagation();
-                            this.set_tab(tab, cx);
+                            this.set_tab_with_flush(tab, window, cx);
                         } else if key == "left" || key == "right" {
                             window.prevent_default();
                             cx.stop_propagation();
                             let next_idx = 1 - idx;
                             let next_tab = ColorPickerTab::ALL[next_idx];
                             this.tab_focus[next_idx].focus(window, cx);
-                            this.set_tab(next_tab, cx);
+                            this.set_tab_with_flush(next_tab, window, cx);
                         }
                     }))
                     .child(
@@ -808,20 +927,14 @@ impl OriginalColorPicker {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.swatch_focus[idx].focus(window, cx);
                         this.state.set_focused_swatch(Some(idx));
-                        if let Some(intent) = this.state.select_swatch(idx) {
-                            this.emit_intent(intent, window, cx);
-                        }
+                        this.select_swatch_with_flush(idx, window, cx);
                     }))
                     .on_action(cx.listener(move |this, _: &Activate, window, cx| {
-                        if let Some(intent) = this.state.select_swatch(idx) {
-                            this.emit_intent(intent, window, cx);
-                        }
+                        this.select_swatch_with_flush(idx, window, cx);
                         cx.stop_propagation();
                     }))
                     .on_action(cx.listener(move |this, _: &PlayPause, window, cx| {
-                        if let Some(intent) = this.state.select_swatch(idx) {
-                            this.emit_intent(intent, window, cx);
-                        }
+                        this.select_swatch_with_flush(idx, window, cx);
                         cx.stop_propagation();
                     }))
                     .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
@@ -829,9 +942,7 @@ impl OriginalColorPicker {
                         if is_activate_key(key) {
                             window.prevent_default();
                             cx.stop_propagation();
-                            if let Some(intent) = this.state.select_swatch(idx) {
-                                this.emit_intent(intent, window, cx);
-                            }
+                            this.select_swatch_with_flush(idx, window, cx);
                             return;
                         }
                         let (dc, dr) = match key {
@@ -1207,29 +1318,21 @@ impl OriginalColorPicker {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.favorite_focus[idx].focus(window, cx);
                         this.state.set_focused_favorite(Some(idx));
-                        if let Some(intent) = this.state.select_favorite(idx) {
-                            this.emit_intent(intent, window, cx);
-                        }
+                        this.select_favorite_with_flush(idx, window, cx);
                     }))
                     .on_action(cx.listener(move |this, _: &Activate, window, cx| {
-                        if let Some(intent) = this.state.select_favorite(idx) {
-                            this.emit_intent(intent, window, cx);
-                        }
+                        this.select_favorite_with_flush(idx, window, cx);
                         cx.stop_propagation();
                     }))
                     .on_action(cx.listener(move |this, _: &PlayPause, window, cx| {
-                        if let Some(intent) = this.state.select_favorite(idx) {
-                            this.emit_intent(intent, window, cx);
-                        }
+                        this.select_favorite_with_flush(idx, window, cx);
                         cx.stop_propagation();
                     }))
                     .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                         if is_activate_key(ev.keystroke.key.as_str()) {
                             window.prevent_default();
                             cx.stop_propagation();
-                            if let Some(intent) = this.state.select_favorite(idx) {
-                                this.emit_intent(intent, window, cx);
-                            }
+                            this.select_favorite_with_flush(idx, window, cx);
                         }
                     })),
             );
@@ -1297,18 +1400,34 @@ impl Render for OriginalColorPicker {
             ];
             for (slot, focused) in slots {
                 let idx = slot.index();
-                if self.input_was_focused[idx] && !focused {
+                if self.input_was_focused[idx] && !focused && self.state.is_slot_dirty(slot) {
+                    let expected_rev = self.state.slot_revision(slot);
                     let weak = cx.entity().downgrade();
                     window.defer(cx, move |window, cx| {
                         let _ = weak.update(cx, |this, cx| {
-                            this.commit_slot(slot, window, cx);
+                            this.commit_slot_if_revision(slot, expected_rev, window, cx);
                         });
                     });
                 }
                 self.input_was_focused[idx] = focused;
             }
         } else {
+            let dirty_pending: Vec<(TextFieldSlot, u64)> = TextFieldSlot::ALL
+                .into_iter()
+                .filter(|&slot| {
+                    self.input_was_focused[slot.index()] && self.state.is_slot_dirty(slot)
+                })
+                .map(|slot| (slot, self.state.slot_revision(slot)))
+                .collect();
             self.input_was_focused = [false; 4];
+            if !dirty_pending.is_empty() {
+                let weak = cx.entity().downgrade();
+                window.defer(cx, move |window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.commit_slots_if_revisions(dirty_pending, window, cx);
+                    });
+                });
+            }
         }
 
         // Animate close button scale on hover/press; zero frames requested at rest.
@@ -1426,17 +1545,6 @@ fn is_activate_key(key: &str) -> bool {
         || key.eq_ignore_ascii_case("return")
         || key == " "
         || key.eq_ignore_ascii_case("space")
-}
-
-fn dispatch_slider_intent(
-    handler: Option<ColorPickerIntentHandler>,
-    intent: Option<ColorPickerIntent>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    if let (Some(handler), Some(intent)) = (handler, intent) {
-        handler(intent, window, cx);
-    }
 }
 
 /// Paints the `274×16` opacity checkerboard using clipped quads instead of 72
@@ -1624,12 +1732,9 @@ impl Element for SliderDragOverlay {
             let local_x: f32 = (ev.position - bounds.origin).x.into();
             let width: f32 = bounds.size.width.into();
             let normalized = layout::slider_normalized_from_x(local_x, width, handle_width);
-            let Ok((intent, handler)) = entity_down.update(cx, |this, cx| {
-                this.handle_slider_down(target, normalized, window, cx)
-            }) else {
-                return;
-            };
-            dispatch_slider_intent(handler, intent, window, cx);
+            let _ = entity_down.update(cx, |this, cx| {
+                this.handle_slider_down(target, normalized, window, cx);
+            });
         });
 
         let entity_move = self.entity.clone();
@@ -1641,15 +1746,12 @@ impl Element for SliderDragOverlay {
             let width: f32 = bounds.size.width.into();
             let normalized = layout::slider_normalized_from_x(local_x, width, handle_width);
             let primary_pressed = ev.pressed_button == Some(MouseButton::Left);
-            let Ok((intent, handler)) = entity_move.update(cx, |this, _| {
+            let _ = entity_move.update(cx, |this, cx| {
                 if this.state.active_drag() != Some(target) {
-                    return (None, None);
+                    return;
                 }
-                this.handle_slider_move(normalized, primary_pressed)
-            }) else {
-                return;
-            };
-            dispatch_slider_intent(handler, intent, window, cx);
+                this.handle_slider_move(normalized, primary_pressed, window, cx);
+            });
         });
 
         let entity_up = self.entity.clone();

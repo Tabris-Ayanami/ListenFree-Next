@@ -39,6 +39,8 @@ pub const CLOSE_Y: f32 = -3.0;
 pub const CLOSE_HOVER_SCALE: f32 = 1.025;
 pub const CLOSE_PRESSED_SCALE: f32 = 0.96;
 pub const CLOSE_SCALE_ANIM_MS: f32 = 120.0;
+/// Exact `RoundIconButton.qml:50-51` easing curve (`[0.23, 1, 0.32, 1, 1, 1]`).
+pub const CLOSE_SCALE_BEZIER: [f64; 4] = [0.23, 1.0, 0.32, 1.0];
 pub const BRIGHT_MOTION_SCALE: f32 = 0.72;
 
 // ---------------------------------------------------------------------------
@@ -401,6 +403,74 @@ pub fn effective_duration_ms(base_ms: f32, motion_enabled: bool, bright_style: b
         1.0
     };
     (base_ms * scale).round().max(0.0)
+}
+
+fn cubic_bezier_coord(u: f64, p1: f64, p2: f64) -> f64 {
+    let inv = 1.0 - u;
+    3.0 * inv * inv * u * p1 + 3.0 * inv * u * u * p2 + u * u * u
+}
+
+fn cubic_bezier_deriv(u: f64, p1: f64, p2: f64) -> f64 {
+    let inv = 1.0 - u;
+    3.0 * inv * inv * p1 + 6.0 * inv * u * (p2 - p1) + 3.0 * u * u * (1.0 - p2)
+}
+
+/// Evaluates a single-segment CSS/Qt cubic Bezier `(0, 0) -> (x1, y1) -> (x2, y2) -> (1, 1)`
+/// via bounded Newton-Raphson with bisection fallback.
+pub fn cubic_bezier_ease(t: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    if !t.is_finite() || t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let mut u = t;
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+    for _ in 0..8 {
+        let err = cubic_bezier_coord(u, x1, x2) - t;
+        if err.abs() < 1.0e-10 {
+            return cubic_bezier_coord(u, y1, y2);
+        }
+        if err < 0.0 {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        let d = cubic_bezier_deriv(u, x1, x2);
+        if d.abs() < 1.0e-10 {
+            break;
+        }
+        let next = u - err / d;
+        u = if next > lo && next < hi {
+            next
+        } else {
+            0.5 * (lo + hi)
+        };
+    }
+    for _ in 0..52 {
+        let mid = 0.5 * (lo + hi);
+        let x = cubic_bezier_coord(mid, x1, x2);
+        if (x - t).abs() < 1.0e-10 {
+            return cubic_bezier_coord(mid, y1, y2);
+        }
+        if x < t {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    cubic_bezier_coord(0.5 * (lo + hi), y1, y2)
+}
+
+/// Evaluates `RoundIconButton.qml`'s exact close-button scale easing curve
+/// (`cubic-bezier(0.23, 1, 0.32, 1)`).
+pub fn close_scale_ease(t: f32) -> f32 {
+    if !t.is_finite() {
+        return 0.0;
+    }
+    let [x1, y1, x2, y2] = CLOSE_SCALE_BEZIER;
+    cubic_bezier_ease(f64::from(t), x1, y1, x2, y2) as f32
 }
 
 /// Exact dark/light palette tokens from `ColorPickerPopup.qml`, `AppTheme.qml`,

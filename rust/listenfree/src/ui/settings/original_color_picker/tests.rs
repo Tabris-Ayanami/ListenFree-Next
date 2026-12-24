@@ -6,17 +6,17 @@
 use super::layout::{
     ALPHA_CHECKER_SIZE, ALPHA_HANDLE_SIZE, ALPHA_SLIDER_HEIGHT, ALPHA_SLIDER_WIDTH, ALPHA_SLIDER_Y,
     ALPHA_TRACK_HEIGHT, BRIGHT_MOTION_SCALE, CLOSE_DIAMETER, CLOSE_GLYPH_SIZE, CLOSE_SCALE_ANIM_MS,
-    CLOSE_X, CLOSE_Y, CONTENT_HEIGHT, CONTENT_WIDTH, ColorPickerPalette, DIVIDER_Y, FAVORITE_SIZE,
-    FAVORITES_SPACING, FAVORITES_X, FAVORITES_Y, HEX_FIELD_HEIGHT, HEX_FIELD_WIDTH,
-    NUMBER_FIELD_HEIGHT, NUMBER_FIELD_WIDTH, OPACITY_LABEL_Y, PALETTE_CELL_HEIGHT, PALETTE_HEIGHT,
-    PALETTE_WIDTH, PALETTE_Y, POPUP_BORDER_WIDTH, POPUP_HEIGHT, POPUP_INNER_PADDING, POPUP_PADDING,
-    POPUP_RADIUS, POPUP_WIDTH, PREVIEW_SIZE, PREVIEW_Y, RGB_HANDLE_SIZE, RGB_SLIDER_HEIGHT,
-    RGB_SLIDER_WIDTH, Rect, TAB_HEIGHT, TAB_WIDTH, TABS_HEIGHT, TABS_MARGIN, TABS_WIDTH, TABS_Y,
-    VALUE_COL_Y, alpha_checker_dark_cells, alpha_slider_rect, close_button_rect,
-    compute_popup_placement, compute_scaled_rect, effective_duration_ms, favorite_rect,
-    hit_test_close_button, hit_test_favorite, hit_test_outside_popup, hit_test_swatch,
-    hit_test_tab, preview_rect, rgb_slider_rect, slider_handle_x, slider_normalized_from_x,
-    swatch_rect, tab_rect,
+    CLOSE_SCALE_BEZIER, CLOSE_X, CLOSE_Y, CONTENT_HEIGHT, CONTENT_WIDTH, ColorPickerPalette,
+    DIVIDER_Y, FAVORITE_SIZE, FAVORITES_SPACING, FAVORITES_X, FAVORITES_Y, HEX_FIELD_HEIGHT,
+    HEX_FIELD_WIDTH, NUMBER_FIELD_HEIGHT, NUMBER_FIELD_WIDTH, OPACITY_LABEL_Y, PALETTE_CELL_HEIGHT,
+    PALETTE_HEIGHT, PALETTE_WIDTH, PALETTE_Y, POPUP_BORDER_WIDTH, POPUP_HEIGHT,
+    POPUP_INNER_PADDING, POPUP_PADDING, POPUP_RADIUS, POPUP_WIDTH, PREVIEW_SIZE, PREVIEW_Y,
+    RGB_HANDLE_SIZE, RGB_SLIDER_HEIGHT, RGB_SLIDER_WIDTH, Rect, TAB_HEIGHT, TAB_WIDTH, TABS_HEIGHT,
+    TABS_MARGIN, TABS_WIDTH, TABS_Y, VALUE_COL_Y, alpha_checker_dark_cells, alpha_slider_rect,
+    close_button_rect, close_scale_ease, compute_popup_placement, compute_scaled_rect,
+    cubic_bezier_ease, effective_duration_ms, favorite_rect, hit_test_close_button,
+    hit_test_favorite, hit_test_outside_popup, hit_test_swatch, hit_test_tab, preview_rect,
+    rgb_slider_rect, slider_handle_x, slider_normalized_from_x, swatch_rect, tab_rect,
 };
 use super::model::{
     ACCENT_DARK, ACCENT_LIGHT, ColorPickerIntent, ColorPickerSnapshot, ColorPickerState,
@@ -25,8 +25,8 @@ use super::model::{
     PALETTE_ROWS, RGB_MAX, RGB_MIN, RgbChannel, SELECTION_DISTANCE_THRESHOLD, SliderTarget,
     TEXT_CHANNELS_EN, TEXT_CHANNELS_ZH, TEXT_HEX_LABEL, TEXT_OPACITY_EN, TEXT_OPACITY_ZH,
     TEXT_TAB_PALETTE_EN, TEXT_TAB_PALETTE_ZH, TEXT_TAB_VALUE_EN, TEXT_TAB_VALUE_ZH, TEXT_TITLE_EN,
-    TEXT_TITLE_ZH, favorite_colors, hsla_to_rgb, is_swatch_selected, move_swatch_focus,
-    palette_swatch, palette_swatches, parse_rgb_channel, swatch_accessible_name,
+    TEXT_TITLE_ZH, TextFieldSlot, favorite_colors, hsla_to_rgb, is_swatch_selected,
+    move_swatch_focus, palette_swatch, palette_swatches, parse_rgb_channel, swatch_accessible_name,
 };
 
 /// Independent HSL->RGB formula matching Qt's `QColor::fromHslF` specification
@@ -651,4 +651,408 @@ fn layout_geometry_hit_testing_scaling_and_narrow_viewport() {
     assert_eq!(dark.close_glyph_rgb, 0xEE_F2_F5);
     assert_eq!(light.close_glyph_rgb, 0x39_41_49);
     assert_eq!(dark.rgb_track_end_rgb, [0xFF_67_67, 0x50_C8_79, 0x4A_97_EF]);
+}
+
+#[test]
+fn slider_drag_dedup_persists_across_unchanged_sync_and_rearms_on_release() {
+    let initial = ColorRgba::new(0x10, 0x20, 0x30, 127);
+    let mut state = ColorPickerState::new(ColorPickerSnapshot {
+        open: true,
+        selected_color: initial,
+        ..ColorPickerSnapshot::default()
+    });
+
+    // Exact Dot repro: rejected drag + unchanged sync_snapshot must NOT re-emit.
+    let blue_255 = ColorRgba::new(0x10, 0x20, 255, 127);
+    assert_eq!(
+        state.begin_slider_drag(SliderTarget::Channel(RgbChannel::Blue), 1.0),
+        Some(ColorPickerIntent::ColorEdited(blue_255))
+    );
+    assert!(!state.sync_snapshot(*state.snapshot()));
+    assert_eq!(state.update_slider_drag(1.0), None);
+
+    // Non-color snapshot updates (theme/language/motion) must also preserve dedup.
+    assert!(state.sync_snapshot(ColorPickerSnapshot {
+        dark_mode: true,
+        chinese: false,
+        reduced_motion: true,
+        ..*state.snapshot()
+    }));
+    assert_eq!(state.update_slider_drag(1.0), None);
+
+    // Host clamping/rejecting to a different color must not trigger spamming Blue=255.
+    let clamped = ColorRgba::new(0x10, 0x20, 200, 127);
+    assert!(state.sync_snapshot(ColorPickerSnapshot {
+        selected_color: clamped,
+        ..*state.snapshot()
+    }));
+    assert_eq!(state.update_slider_drag(1.0), None);
+
+    // Releasing and re-pressing re-arms the intent for Blue=255.
+    state.end_slider_drag();
+    let clamped_blue_255 = ColorRgba::new(0x10, 0x20, 255, 127);
+    assert_eq!(
+        state.begin_slider_drag(SliderTarget::Channel(RgbChannel::Blue), 1.0),
+        Some(ColorPickerIntent::ColorEdited(clamped_blue_255))
+    );
+
+    // Host confirms Blue=255 -> same position emits None; moving away and back emits normally.
+    assert!(state.sync_snapshot(ColorPickerSnapshot {
+        selected_color: clamped_blue_255,
+        ..*state.snapshot()
+    }));
+    assert_eq!(state.update_slider_drag(1.0), None);
+    let mid = ColorRgba::new(0x10, 0x20, 128, 127);
+    assert_eq!(
+        state.update_slider_drag(128.0 / 255.0),
+        Some(ColorPickerIntent::ColorEdited(mid))
+    );
+    assert!(state.sync_snapshot(ColorPickerSnapshot {
+        selected_color: mid,
+        ..*state.snapshot()
+    }));
+    assert_eq!(
+        state.update_slider_drag(1.0),
+        Some(ColorPickerIntent::ColorEdited(clamped_blue_255))
+    );
+
+    // Closing resets drag state completely.
+    assert!(state.sync_snapshot(ColorPickerSnapshot {
+        open: false,
+        ..*state.snapshot()
+    }));
+    assert_eq!(state.active_drag(), None);
+    assert_eq!(state.update_slider_drag(0.0), None);
+}
+
+#[test]
+fn alpha_slider_preserves_underlying_byte_when_integer_step_is_unchanged() {
+    let base_rgb = ColorRgba::new(0x10, 0x20, 0x30, 127);
+    assert_eq!(base_rgb.alpha_percent(), 50);
+
+    let mut state = ColorPickerState::new(ColorPickerSnapshot {
+        open: true,
+        selected_color: base_rgb,
+        ..ColorPickerSnapshot::default()
+    });
+
+    // Exact Dot repro: clicking/dragging 0.5 at alpha=127 (displayed 50%) must emit None.
+    assert_eq!(state.begin_slider_drag(SliderTarget::Alpha, 0.5), None);
+    assert_eq!(state.update_slider_drag(0.504), None);
+    assert_eq!(state.step_slider(SliderTarget::Alpha, 0), None);
+
+    // Crossing from 50% to 51% commits once with QML value/100 (130), then returning commits 128.
+    let p51 = base_rgb.with_alpha_percent(51);
+    assert_eq!(p51.a, 130);
+    assert_eq!(
+        state.update_slider_drag(0.51),
+        Some(ColorPickerIntent::ColorEdited(p51))
+    );
+    assert!(state.sync_snapshot(ColorPickerSnapshot {
+        selected_color: p51,
+        ..*state.snapshot()
+    }));
+    let p50 = base_rgb.with_alpha_percent(50);
+    assert_eq!(p50.a, 128);
+    assert_eq!(
+        state.update_slider_drag(0.5),
+        Some(ColorPickerIntent::ColorEdited(p50))
+    );
+    state.end_slider_drag();
+
+    // Keyboard steps and boundaries from alpha=127 (50%).
+    state.sync_snapshot(ColorPickerSnapshot {
+        selected_color: base_rgb,
+        ..*state.snapshot()
+    });
+    assert_eq!(
+        state.step_slider(SliderTarget::Alpha, 1),
+        Some(ColorPickerIntent::ColorEdited(
+            base_rgb.with_alpha_percent(51)
+        ))
+    );
+    assert_eq!(
+        state.step_slider(SliderTarget::Alpha, -1),
+        Some(ColorPickerIntent::ColorEdited(
+            base_rgb.with_alpha_percent(49)
+        ))
+    );
+    assert_eq!(
+        state.set_slider_boundary(SliderTarget::Alpha, false),
+        Some(ColorPickerIntent::ColorEdited(ColorRgba::new(
+            0x10, 0x20, 0x30, 0
+        )))
+    );
+    assert_eq!(
+        state.set_slider_boundary(SliderTarget::Alpha, true),
+        Some(ColorPickerIntent::ColorEdited(ColorRgba::new(
+            0x10, 0x20, 0x30, 255
+        )))
+    );
+
+    // Sweep every alpha byte 0..=255 (including 127/128 and 1/254 endpoint half-steps).
+    for a in 0u8..=255 {
+        let color = ColorRgba::new(0x22, 0x44, 0x66, a);
+        let pct = color.alpha_percent();
+        let mut s = ColorPickerState::new(ColorPickerSnapshot {
+            open: true,
+            selected_color: color,
+            ..ColorPickerSnapshot::default()
+        });
+        assert_eq!(
+            s.begin_slider_drag(SliderTarget::Alpha, f64::from(pct) / 100.0),
+            None,
+            "same-step drag should not edit alpha={a} ({pct}%)"
+        );
+        s.end_slider_drag();
+        assert_eq!(
+            s.step_slider(SliderTarget::Alpha, 0),
+            None,
+            "zero step should not edit alpha={a} ({pct}%)"
+        );
+        if pct == 0 {
+            assert_eq!(s.set_slider_boundary(SliderTarget::Alpha, false), None);
+            assert_eq!(s.step_slider(SliderTarget::Alpha, -1), None);
+        }
+        if pct == 100 {
+            assert_eq!(s.set_slider_boundary(SliderTarget::Alpha, true), None);
+            assert_eq!(s.step_slider(SliderTarget::Alpha, 1), None);
+        }
+    }
+}
+
+#[test]
+fn ordered_draft_flush_preserves_valid_edits_across_tab_drag_favorite_and_close() {
+    let initial = ColorRgba::new(0x10, 0x20, 0x30, 127);
+    let mut state = ColorPickerState::new(ColorPickerSnapshot {
+        open: true,
+        selected_color: initial,
+        ..ColorPickerSnapshot::default()
+    });
+    assert!(state.set_tab(ColorPickerTab::Value));
+
+    // Same-tab flush is a no-op and preserves the in-progress draft.
+    state.set_hex_draft("#112233");
+    assert!(state.is_slot_dirty(TextFieldSlot::Hex));
+    let (changed, same_tab) = state.set_tab_with_flush(ColorPickerTab::Value);
+    assert!(!changed);
+    assert!(same_tab.intents.is_empty());
+    assert!(state.is_slot_dirty(TextFieldSlot::Hex));
+
+    // Programmatic set_tab keeps dirty draft intact so render can flush it later.
+    let hex_rev_before = state.slot_revision(TextFieldSlot::Hex);
+    assert!(state.set_tab(ColorPickerTab::Palette));
+    assert_eq!(state.hex_draft(), "#112233");
+    assert!(state.is_slot_dirty(TextFieldSlot::Hex));
+    let deferred_flush = state.flush_matching_revisions(&[(TextFieldSlot::Hex, hex_rev_before)]);
+    assert_eq!(
+        deferred_flush.intents,
+        vec![ColorPickerIntent::ColorEdited(ColorRgba::new(
+            0x11, 0x22, 0x33, 127
+        ))]
+    );
+    assert!(!state.has_dirty_draft());
+    // Stale revision commit after flush is a no-op.
+    assert_eq!(
+        state.commit_slot_if_revision(TextFieldSlot::Hex, hex_rev_before),
+        None
+    );
+
+    // Tab switch with dirty valid HEX commits BEFORE switching tabs.
+    assert!(state.set_tab(ColorPickerTab::Value));
+    state.set_hex_draft("#445566");
+    let (tab_changed, tab_batch) = state.set_tab_with_flush(ColorPickerTab::Palette);
+    assert!(tab_changed);
+    assert_eq!(state.current_tab(), ColorPickerTab::Palette);
+    assert_eq!(
+        tab_batch.intents,
+        vec![ColorPickerIntent::ColorEdited(ColorRgba::new(
+            0x44, 0x55, 0x66, 127
+        ))]
+    );
+    assert!(!state.has_dirty_draft());
+
+    // Valid HEX edit + Alpha drag at 80%: commits HEX first, then layers Alpha onto HEX.
+    assert!(state.set_tab(ColorPickerTab::Value));
+    state.set_hex_draft("#112233");
+    let drag_batch = state.begin_slider_drag_with_flush(SliderTarget::Alpha, 0.8);
+    assert_eq!(
+        drag_batch.intents,
+        vec![
+            ColorPickerIntent::ColorEdited(ColorRgba::new(0x11, 0x22, 0x33, 127)),
+            ColorPickerIntent::ColorEdited(ColorRgba::new(0x11, 0x22, 0x33, 204)),
+        ]
+    );
+    // Subsequent drag move before host sync keeps #112233 instead of snapping back to #102030.
+    assert_eq!(
+        state.update_slider_drag(0.9),
+        Some(ColorPickerIntent::ColorEdited(ColorRgba::new(
+            0x11, 0x22, 0x33, 230
+        )))
+    );
+    state.end_slider_drag();
+
+    // Valid HEX edit + clicking Alpha at current 50% (alpha=127): only HEX commits, alpha=127 stays.
+    state.set_hex_draft("#112233");
+    let same_alpha = state.begin_slider_drag_with_flush(SliderTarget::Alpha, 0.5);
+    assert_eq!(
+        same_alpha.intents,
+        vec![ColorPickerIntent::ColorEdited(ColorRgba::new(
+            0x11, 0x22, 0x33, 127
+        ))]
+    );
+    state.end_slider_drag();
+
+    // Red field edit + Red slider drag back to confirmed Red=16: slider wins cleanly.
+    state.set_rgb_draft(RgbChannel::Red, "200");
+    let red_override =
+        state.begin_slider_drag_with_flush(SliderTarget::Channel(RgbChannel::Red), 16.0 / 255.0);
+    assert_eq!(
+        red_override.intents,
+        vec![
+            ColorPickerIntent::ColorEdited(ColorRgba::new(200, 0x20, 0x30, 127)),
+            ColorPickerIntent::ColorEdited(ColorRgba::new(16, 0x20, 0x30, 127)),
+        ]
+    );
+    state.end_slider_drag();
+
+    // Red field edit + Red slider press on same value 200: single emit, no duplicate.
+    state.set_rgb_draft(RgbChannel::Red, "200");
+    let red_same =
+        state.begin_slider_drag_with_flush(SliderTarget::Channel(RgbChannel::Red), 200.0 / 255.0);
+    assert_eq!(
+        red_same.intents,
+        vec![ColorPickerIntent::ColorEdited(ColorRgba::new(
+            200, 0x20, 0x30, 127
+        ))]
+    );
+    state.end_slider_drag();
+
+    // Multiple dirty fields flush in exact edit order (HEX then Red overrides R).
+    state.set_hex_draft("#112233");
+    state.set_rgb_draft(RgbChannel::Red, "99");
+    let multi = state.flush_pending_drafts();
+    assert_eq!(
+        multi.intents,
+        vec![
+            ColorPickerIntent::ColorEdited(ColorRgba::new(0x11, 0x22, 0x33, 127)),
+            ColorPickerIntent::ColorEdited(ColorRgba::new(99, 0x22, 0x33, 127)),
+        ]
+    );
+
+    // Dirty HEX + Favorite matching confirmed color: favorite still wins and is never clobbered.
+    let fav0 = ColorRgba::new(0xC8, 0xBA, 0xD9, 127);
+    state.sync_snapshot(ColorPickerSnapshot {
+        selected_color: fav0,
+        ..*state.snapshot()
+    });
+    state.set_hex_draft("#112233");
+    let fav_batch = state.select_favorite_with_flush(0);
+    assert_eq!(
+        fav_batch.intents,
+        vec![
+            ColorPickerIntent::ColorEdited(ColorRgba::new(0x11, 0x22, 0x33, 127)),
+            ColorPickerIntent::ColorEdited(fav0),
+        ]
+    );
+
+    // Dirty HEX + swatch click commits HEX first, then swatch wins.
+    let sw12 = palette_swatch(12).unwrap().color;
+    state.set_hex_draft("#112233");
+    let sw_batch = state.select_swatch_with_flush(12);
+    assert_eq!(
+        sw_batch.intents,
+        vec![
+            ColorPickerIntent::ColorEdited(ColorRgba::new(0x11, 0x22, 0x33, 127)),
+            ColorPickerIntent::ColorEdited(ColorRgba::new(sw12.r, sw12.g, sw12.b, 127)),
+        ]
+    );
+
+    // Dirty HEX + keyboard slider step commits HEX first, then steps channel.
+    state.set_hex_draft("#112233");
+    let step_batch = state.step_slider_with_flush(SliderTarget::Channel(RgbChannel::Blue), 1);
+    assert_eq!(
+        step_batch.intents,
+        vec![
+            ColorPickerIntent::ColorEdited(ColorRgba::new(0x11, 0x22, 0x33, 127)),
+            ColorPickerIntent::ColorEdited(ColorRgba::new(0x11, 0x22, 0x34, 127)),
+        ]
+    );
+
+    // Dirty HEX + Close commits valid HEX before Close and leaves no dirty draft behind.
+    state.set_hex_draft("#223344");
+    let close_batch = state.request_close_with_flush();
+    assert_eq!(
+        close_batch.intents,
+        vec![
+            ColorPickerIntent::ColorEdited(ColorRgba::new(0x22, 0x33, 0x44, 127)),
+            ColorPickerIntent::Close,
+        ]
+    );
+    assert!(!state.has_dirty_draft());
+
+    // Post-commit revert only touches the matching unmodified slot, never a newer edit.
+    let &(slot, post_rev) = &close_batch.post_commit_reverts[0];
+    assert_eq!(slot, TextFieldSlot::Hex);
+    state.set_rgb_draft(RgbChannel::Green, "77");
+    assert_eq!(
+        state.revert_slot_if_revision(TextFieldSlot::Hex, post_rev),
+        Some(fav0.to_hex_rgb())
+    );
+    assert_eq!(state.rgb_draft(RgbChannel::Green), "77");
+    assert!(state.is_slot_dirty(TextFieldSlot::Rgb(RgbChannel::Green)));
+
+    let green_rev = state.slot_revision(TextFieldSlot::Rgb(RgbChannel::Green));
+    state.set_rgb_draft(RgbChannel::Green, "88");
+    assert_eq!(
+        state.revert_slot_if_revision(TextFieldSlot::Rgb(RgbChannel::Green), green_rev),
+        None
+    );
+    assert_eq!(state.rgb_draft(RgbChannel::Green), "88");
+
+    // Invalid HEX draft reverts cleanly without emitting a bogus ColorEdited before Close.
+    state.revert_text_drafts();
+    state.set_hex_draft("#ZZZZZZ");
+    let bad_close = state.request_close_with_flush();
+    assert_eq!(bad_close.intents, vec![ColorPickerIntent::Close]);
+    assert_eq!(bad_close.outcomes[0].1.reverted_to, Some(fav0.to_hex_rgb()));
+    assert!(!state.hex_invalid());
+}
+
+#[test]
+fn close_scale_curve_matches_exact_round_icon_button_bezier() {
+    assert_eq!(CLOSE_SCALE_BEZIER, [0.23, 1.0, 0.32, 1.0]);
+    assert_eq!(close_scale_ease(0.0), 0.0);
+    assert_eq!(close_scale_ease(1.0), 1.0);
+    assert_eq!(close_scale_ease(-0.5), 0.0);
+    assert_eq!(close_scale_ease(1.5), 1.0);
+    assert_eq!(close_scale_ease(f32::NAN), 0.0);
+    assert_eq!(cubic_bezier_ease(f64::NAN, 0.23, 1.0, 0.32, 1.0), 0.0);
+
+    // Exact samples for cubic-bezier(0.23, 1.0, 0.32, 1.0), matching repo playlist_view tests.
+    let samples = [
+        (0.2_f32, 0.681_869_f32),
+        (0.5_f32, 0.965_983_f32),
+        (0.8_f32, 0.998_753_f32),
+    ];
+    for (t, expected) in samples {
+        let got = close_scale_ease(t);
+        assert!(
+            (got - expected).abs() <= 0.000_05,
+            "close_scale_ease({t}) = {got}, expected {expected}"
+        );
+    }
+
+    // Confirm curve is distinctly steeper than the previous 1 - (1 - t)^3 approximation.
+    let approx_02 = 1.0 - (1.0 - 0.2_f32).powi(3);
+    assert!((close_scale_ease(0.2) - approx_02).abs() > 0.15);
+
+    // Strictly monotonic across [0, 1].
+    let mut prev = -1.0_f32;
+    for i in 0..=100 {
+        let t = i as f32 / 100.0;
+        let y = close_scale_ease(t);
+        assert!(y >= prev, "non-monotonic at t={t}: {y} < {prev}");
+        prev = y;
+    }
 }
