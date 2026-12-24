@@ -69,6 +69,7 @@ fn save(cx: &mut App, f: impl FnOnce(&mut Settings)) {
 fn bool_setting(key: &str, s: &Settings) -> Option<bool> {
     match key {
         "ui.motionEnabled" => Some(!s.interface.reduced_motion),
+        "lyrics.currentLineScaleEnabled" => Some(s.interface.lyrics_current_line_scale),
         "lyrics.showTranslation" => Some(s.interface.lyrics_show_translation),
         "lyrics.showRomanization" => Some(s.interface.lyrics_show_romanization),
         "lyrics.wordTimingEnabled" => Some(s.interface.lyrics_word_timing),
@@ -89,6 +90,7 @@ fn toggle(key: &str, cx: &mut App) {
     };
     save(cx, |s| match key {
         "ui.motionEnabled" => s.interface.reduced_motion = old,
+        "lyrics.currentLineScaleEnabled" => s.interface.lyrics_current_line_scale = !old,
         "lyrics.showTranslation" => s.interface.lyrics_show_translation = !old,
         "lyrics.showRomanization" => s.interface.lyrics_show_romanization = !old,
         "lyrics.wordTimingEnabled" => s.interface.lyrics_word_timing = !old,
@@ -109,6 +111,8 @@ fn toggle(key: &str, cx: &mut App) {
 fn select_value(key: &str, s: &Settings) -> Option<&'static str> {
     match key {
         "ui.language" => Some(if zh(s) { "ZhCn" } else { "EnUs" }),
+        "lyrics.alignment" => Some(s.interface.lyric_display_options().alignment),
+        "lyrics.currentLineAnchor" => Some(s.interface.lyric_display_options().anchor),
         "lyrics.secondaryLineOrder" if s.interface.lyrics_show_translation && s.interface.lyrics_show_romanization =>
             Some(if s.interface.lyrics_romanization_first { "RomanizationFirst" } else { "TranslationFirst" }),
         "appearance.mode" => Some(match s.interface.theme.as_deref() {
@@ -134,6 +138,12 @@ fn select(key: &str, value: &str, cx: &mut App) {
             cntp_i18n::I18N_MANAGER.clear_cache();
             save(cx, |s| s.interface.language = locale.to_string());
             cx.refresh_windows();
+        }
+        ("lyrics.alignment", "Left" | "Center" | "Right") => {
+            save(cx, |s| s.interface.lyrics_alignment = value.to_owned());
+        }
+        ("lyrics.currentLineAnchor", "Center" | "Upper" | "Lower") => {
+            save(cx, |s| s.interface.lyrics_current_line_anchor = value.to_owned());
         }
         ("lyrics.secondaryLineOrder", "RomanizationFirst" | "TranslationFirst") => {
             save(cx, |s| {
