@@ -14,7 +14,7 @@ kugou = ["dep:md-5", "dep:num-bigint-dig", "dep:zed-reqwest"]
 alloc-guard = ["dep:meliora-test-support"]
 # async-trait 由本 feature 拉入：OnlineSourceProvider trait 与 KugouSource impl 的
 # #[async_trait] 都在本门控模块树内，裸构建不编译它（cargo 1.100 unused-dep 检查点名）。
-online_sources = ["dep:zed-reqwest", "dep:async-trait", "tokio/process"]
+online_sources = ["dep:zed-reqwest", "dep:async-trait", "dep:quick-xml", "tokio/process"]
 # Developer-only trusted loopback fixture. Never enables third-party scripts.
 listenfree_source_smoke = ["online_sources"]
 # toasts 的 with_duration 门控（无自有依赖，由根 online 转发）。
@@ -44,6 +44,7 @@ intx = "0.1"
 lofty = "0.25"
 md-5 = { version = "0.11", optional = true }
 num-bigint-dig = { version = "0.9", optional = true, default-features = false, features = ["std"] }
+quick-xml = { version = "=0.41.0", optional = true }
 rand = "0.9"
 rtrb = "0.3"
 rubato = "5"

@@ -276,6 +276,7 @@ profiling-procmacros v1.0.18	MIT OR Apache-2.0
 psm v0.1.32	MIT OR Apache-2.0
 pxfm v0.1.30	BSD-3-Clause OR Apache-2.0
 quick-error v2.0.1	MIT/Apache-2.0
+quick-xml v0.41.0	MIT
 quick_cache v0.6.24	MIT
 quote v1.0.47	MIT OR Apache-2.0
 rand v0.9.5	MIT OR Apache-2.0

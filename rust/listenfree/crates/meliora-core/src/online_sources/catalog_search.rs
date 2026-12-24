@@ -122,7 +122,7 @@ fn endpoint(
 /// This adds only trust roots explicitly configured by the environment; it
 /// never disables hostname/certificate validation or changes proxy settings.
 /// No private CA file, credentials, or certificate content is logged/stored.
-fn client() -> Result<&'static zed_reqwest::Client, CatalogError> {
+pub(super) fn client() -> Result<&'static zed_reqwest::Client, CatalogError> {
     use std::{io::Read, sync::OnceLock};
     static CLIENT: OnceLock<Result<zed_reqwest::Client, CatalogError>> = OnceLock::new();
     CLIENT
@@ -238,7 +238,7 @@ fn normalize_single_quotes(raw: &str) -> Result<String, CatalogError> {
     Ok(output)
 }
 
-fn number(value: &Value) -> Option<u64> {
+pub(super) fn number(value: &Value) -> Option<u64> {
     value
         .as_u64()
         .or_else(|| value.as_str()?.parse().ok())
@@ -250,7 +250,7 @@ fn number(value: &Value) -> Option<u64> {
                 .then(|| n as u64)
         })
 }
-fn id(value: &Value) -> Option<String> {
+pub(super) fn id(value: &Value) -> Option<String> {
     let id = value
         .as_str()
         .map(str::to_owned)
@@ -265,7 +265,7 @@ fn id(value: &Value) -> Option<String> {
 /// Legacy platform_catalog.cpp decodes extra Kuwo Unicode escapes and HTML
 /// entities before displaying text. Do so without evaluating the response or
 /// handing any markup to GPUI. Limit both intermediate work and output.
-fn text(value: &Value) -> String {
+pub(super) fn text(value: &Value) -> String {
     let Some(s) = value.as_str() else {
         return String::new();
     };
@@ -404,7 +404,7 @@ pub fn catalog_cover_url(raw: &str) -> Option<Url> {
     }
     Some(url)
 }
-fn artwork(v: &Value) -> Option<String> {
+pub(super) fn artwork(v: &Value) -> Option<String> {
     let raw = v.as_str()?;
     if let Some(url) = catalog_cover_url(raw) {
         return Some(url.to_string());

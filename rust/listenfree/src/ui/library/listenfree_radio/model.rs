@@ -371,19 +371,13 @@ impl RadioItemId {
         if self.id.is_empty() {
             return false;
         }
-        if !self.provider.matches_source_tag(&self.source_tag) {
-            return false;
-        }
-        match self.kind {
-            RadioItemKind::Podcast => self.provider == RadioProvider::Netease,
-            RadioItemKind::Program => {
-                self.provider == RadioProvider::Netease
-                    && self
-                        .podcast_id
-                        .as_deref()
-                        .is_some_and(|p| !p.is_empty())
-            }
-            RadioItemKind::Station => true,
+        match (self.provider,self.kind) {
+            (RadioProvider::Icecast,RadioItemKind::Station) => self.source_tag=="icecast" && self.podcast_id.is_none(),
+            (RadioProvider::RadioBrowser,RadioItemKind::Station) => self.source_tag=="radiobrowser" && self.podcast_id.is_none(),
+            (RadioProvider::Netease,RadioItemKind::Station) => self.source_tag=="netease-broadcast" && self.podcast_id.is_none(),
+            (RadioProvider::Netease,RadioItemKind::Podcast) => self.source_tag=="netease-podcast" && self.podcast_id.is_none(),
+            (RadioProvider::Netease,RadioItemKind::Program) => self.source_tag=="netease-program" && self.podcast_id.as_deref().is_some_and(|p|!p.is_empty()),
+            _=>false,
         }
     }
 
@@ -391,12 +385,12 @@ impl RadioItemId {
     pub fn canonical_key(&self) -> String {
         let pod = self.podcast_id.as_deref().unwrap_or("");
         format!(
-            "{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}:{}:{}",
             self.provider.as_str(),
-            self.source_tag,
+            self.source_tag.len(), self.source_tag,
             self.kind.as_str(),
-            pod,
-            self.id
+            pod.len(), pod,
+            self.id.len(), self.id
         )
     }
 
@@ -1107,12 +1101,17 @@ impl RadioModel {
             .filter(|t| *t >= 0)
             .map(|t| self.snapshot.locale.format_total_prefix(t))
             .unwrap_or_default();
-        let tail = if self.is_programs() {
+        let tail = if self.is_programs() && self.snapshot.capabilities.allow_program_activate {
             copy.status_select_program
-        } else if self.is_podcasts() {
+        } else if self.is_podcasts() && self.snapshot.capabilities.allow_podcast_open {
             copy.status_open_podcast
-        } else {
+        } else if !self.is_programs() && self.snapshot.capabilities.allow_station_activate {
             copy.status_listen_station
+        } else {
+            match self.snapshot.locale {
+                RadioLocale::Chinese => "浏览目录，音频播放尚未接入",
+                RadioLocale::English => "Browse directory; playback is not connected",
+            }
         };
         format!("{prefix}{tail}")
     }
@@ -1942,7 +1941,7 @@ impl RadioModel {
             {
                 return None;
             }
-        } else if row.id.kind == RadioItemKind::Program {
+        } else if row.id.kind == RadioItemKind::Program && !self.snapshot.favorites_only {
             return None;
         }
         Some(RadioEvent::TrackFavorite {

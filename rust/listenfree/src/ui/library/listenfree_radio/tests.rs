@@ -779,3 +779,15 @@ fn identity_isolation_and_strict_event_guards() {
     assert_eq!(locked.resolve_track_favorite(&ep_ok.id, 30), None);
     assert_eq!(locked.resolve_filter_changed("jazz", 30), None);
 }
+
+#[test]
+fn delimited_ids_do_not_collide_and_unavailable_playback_is_honest() {
+    let a=RadioItemId::program("a:b","c");
+    let b=RadioItemId::program("a","b:c");
+    assert_ne!(a.canonical_key(),b.canonical_key());
+    assert!(!RadioItemId::podcast("12").with_source_tag("netease-program").is_valid());
+    let mut snapshot=sample_snapshot(1,RadioProvider::Icecast);
+    snapshot.capabilities.allow_station_activate=false;
+    let model=RadioModel::new(Arc::new(snapshot));
+    assert!(model.status_text().contains("音频播放尚未接入"));
+}

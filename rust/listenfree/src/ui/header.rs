@@ -376,18 +376,28 @@ impl Header {
                 let input=TextInput::new(cx,focus,None,Some(placeholder),
                     Some(Box::new(move |action,window,cx| {
                         if matches!(action,EnrichedInputAction::Accept) {
-                            crate::ui::search::online_catalog::submit(&input_for_submit.borrow(),cx);
+                            if crate::ui::library::radio_host::is_scope(cx) { crate::ui::library::radio_host::filter_text(&input_for_submit.borrow(),cx); }
+                            else { crate::ui::search::online_catalog::submit(&input_for_submit.borrow(),cx); }
                             window.blur();
                         }
                     })));
-                cx.subscribe(&input,move |_:&mut Header,_,text:&SharedString,_| {
+                cx.subscribe(&input,move |_:&mut Header,_,text:&SharedString,cx| {
                     *typed.borrow_mut()=text.to_string();
+                    if crate::ui::library::radio_host::is_scope(cx) { crate::ui::library::radio_host::filter_text(text.as_ref(),cx); }
                 }).detach();
                 input
             };
             #[cfg(feature = "online_sources")]
             cx.observe(&nav_model,|this:&mut Header,nav,cx| {
-                if nav.read(cx).current()==ViewSwitchMessage::OnlineSearch {
+                let cn=cx.global::<SettingsGlobal>().model.read(cx).interface.language.starts_with("zh");
+                let placeholder:SharedString=if nav.read(cx).current()==ViewSwitchMessage::Radio {
+                    if cn {"在电台中搜索".into()} else {"Search in Radio".into()}
+                } else if cn {"在线搜索".into()} else {"Search online".into()};
+                this.online_filter.update(cx,|input,cx|input.set_placeholder(cx,placeholder));
+                if nav.read(cx).current()==ViewSwitchMessage::Radio {
+                    let query=crate::ui::library::radio_host::current_query(cx).unwrap_or_default();
+                    if this.online_filter.read(cx).content.as_ref()!=query { this.online_filter.update(cx,|input,cx|input.set_value(cx,query.into())); }
+                } else if nav.read(cx).current()==ViewSwitchMessage::OnlineSearch {
                     if let Some(query)=crate::ui::search::online_catalog::current_query(cx) {
                         if this.online_filter.read(cx).content.as_ref()!=query {
                             this.online_filter.update(cx,|input,cx|input.set_value(cx,query.into()));
@@ -401,6 +411,14 @@ impl Header {
             cx.observe(&settings, |this:&mut Header, _, cx| {
                 let placeholder=album_filter_placeholder(cx);
                 this.album_filter.update(cx,|input,cx| input.set_placeholder(cx,placeholder));
+                #[cfg(feature="online_sources")]
+                {
+                    let cn=cx.global::<SettingsGlobal>().model.read(cx).interface.language.starts_with("zh");
+                    let placeholder:SharedString=if crate::ui::library::radio_host::is_scope(cx) {
+                        if cn {"在电台中搜索".into()} else {"Search in Radio".into()}
+                    }else if cn {"在线搜索".into()}else{"Search online".into()};
+                    this.online_filter.update(cx,|input,cx|input.set_placeholder(cx,placeholder));
+                }
                 cx.notify();
             }).detach();
             if let Some(host)=crate::ui::library::album_view::mosaic_host::host(cx) {
@@ -428,7 +446,7 @@ impl Render for Header {
         let _render = crate::tally_render(crate::RenderedView::Header);
         let mosaic=crate::ui::library::album_view::mosaic_host::mosaic_active(cx);
         #[cfg(feature = "online_sources")]
-        let online_active=crate::ui::search::online_catalog::is_scope(cx);
+        let online_active=crate::ui::search::online_catalog::is_scope(cx)||crate::ui::library::radio_host::is_scope(cx);
         #[cfg(not(feature = "online_sources"))]
         let online_active=false;
         if !mosaic && !online_active {self.search_width_motion=(210.,210.,std::time::Instant::now());}
@@ -641,7 +659,7 @@ impl Render for Header {
             .child(
                 {
                 #[cfg(feature = "online_sources")]
-                let online_scope=crate::ui::search::online_catalog::is_scope(cx);
+                let online_scope=crate::ui::search::online_catalog::is_scope(cx)||crate::ui::library::radio_host::is_scope(cx);
                 #[cfg(not(feature = "online_sources"))]
                 let online_scope=false;
                 if online_scope {
@@ -653,7 +671,8 @@ impl Render for Header {
                             .on_mouse_down(MouseButton::Left,swallow_titlebar_drag)
                             .child(div().id("listenfree-online-search-submit").cursor_pointer().on_click(move |_,window,cx| {
                                 let query=input.read(cx).content.to_string();
-                                crate::ui::search::online_catalog::submit(&query,cx);
+                                if crate::ui::library::radio_host::is_scope(cx) {crate::ui::library::radio_host::filter_text(&query,cx);}
+                                else {crate::ui::search::online_catalog::submit(&query,cx);}
                                 window.blur();
                             }).child(icon(SEARCH).size(ICON_SM).text_color(theme.text_secondary)))
                             .child(div().flex_1().min_w(px(0.)).text_xs().text_color(if online_focused{rgb(0x000000).into()}else{theme.text}).child(self.online_filter.clone()))

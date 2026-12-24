@@ -211,12 +211,12 @@ impl ListenFreeRadio {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
-        let maybe = {
+        let maybe = (|| {
             let b = self.bridge.borrow();
             let generation = b.model.snapshot().generation;
             let ev = b.model.resolve_filter_changed(raw_filter, generation)?;
             Some((self.on_event.clone()?, ev))
-        };
+        })();
         if let Some((handler, event)) = maybe {
             handler(event, window, cx);
             true
