@@ -454,10 +454,18 @@ impl Sidebar {
                     }
                 }
             }
-            PrimaryNavKey::Radio => NavEntrySpec {
+            PrimaryNavKey::Radio => {
+                let label: SharedString = tr!("NAV_RADIO", "Radio").into();
+                #[cfg(feature="online_sources")]
+                { NavEntrySpec {
+                    id: "nav-radio", icon_path: LISTENFREE_NAV_RADIO, label, tooltip: None,
+                    message: Some(ViewSwitchMessage::Radio), active: matches!(sidebar_view,ViewSwitchMessage::Radio), enabled: true,
+                } }
+                #[cfg(not(feature="online_sources"))]
+                { NavEntrySpec {
                 id: "nav-radio",
                 icon_path: LISTENFREE_NAV_RADIO,
-                label: tr!("NAV_RADIO", "Radio").into(),
+                label,
                 tooltip: Some(
                     tr!(
                         "NAV_UNAVAILABLE_RADIO",
@@ -468,6 +476,7 @@ impl Sidebar {
                 message: None,
                 active: false,
                 enabled,
+            } }
             },
             PrimaryNavKey::Songs => NavEntrySpec {
                 id: "nav-tracks",

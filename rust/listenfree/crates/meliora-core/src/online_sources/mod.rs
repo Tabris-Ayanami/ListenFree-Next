@@ -119,5 +119,6 @@ pub use refresh::{OnlineDisplay, refresh_online_url};
 pub mod lx_fixture;
 pub mod lx_host;
 pub mod catalog_search;
+pub mod radio_catalog;
 
 pub mod lx_https;

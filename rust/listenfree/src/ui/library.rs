@@ -190,6 +190,10 @@ impl gpui::Global for KugouAccountEpoch {}
 mod kugou_view_common;
 pub mod missing_folder_dialog;
 pub(crate) mod my_lists;
+#[cfg(feature = "online_sources")]
+pub(crate) mod listenfree_radio;
+#[cfg(feature = "online_sources")]
+pub(crate) mod radio_host;
 pub mod playlist_view;
 mod release_view;
 pub mod sidebar;
@@ -245,7 +249,7 @@ impl LibrarySection {
             // Release 可能出现在 Albums 或 Artists 下——保持当前分区。
             ViewSwitchMessage::Release(_, _) => None,
             #[cfg(feature = "online_sources")]
-            ViewSwitchMessage::OnlineDiscover | ViewSwitchMessage::OnlineSearch | ViewSwitchMessage::OnlineCollection(_) => None,
+            ViewSwitchMessage::OnlineDiscover | ViewSwitchMessage::OnlineSearch | ViewSwitchMessage::OnlineCollection(_) | ViewSwitchMessage::Radio => None,
             // 酷狗页面不属于本地库分区——保持当前分区。
             #[cfg(feature = "kugou")]
             ViewSwitchMessage::KugouPlaylists | ViewSwitchMessage::KugouRanks => None,
@@ -265,6 +269,8 @@ enum LibraryView {
     MyLists(Entity<my_lists::MyListsView>),
     #[cfg(feature = "online_sources")]
     OnlineCatalog(Entity<crate::ui::search::online_catalog::OnlineCatalog>),
+    #[cfg(feature = "online_sources")]
+    Radio(Entity<radio_host::RadioHost>),
     Artists(Entity<ArtistView>),
     ArtistDetail(Entity<ArtistDetailView>),
     Files(Entity<FilesView>),
@@ -285,7 +291,7 @@ impl LibraryView {
             LibraryView::ArtistDetail(_) => "artists",
             LibraryView::Files(_) => "files",
             #[cfg(feature = "online_sources")]
-            LibraryView::OnlineCatalog(_) => "albums",
+            LibraryView::OnlineCatalog(_) | LibraryView::Radio(_) => "albums",
             #[cfg(feature = "kugou")]
             LibraryView::KugouPlaylists(_) => "albums",
             #[cfg(feature = "kugou")]
@@ -429,6 +435,8 @@ fn make_view(
         }
         #[cfg(feature = "online_sources")]
         ViewSwitchMessage::OnlineDiscover | ViewSwitchMessage::OnlineSearch | ViewSwitchMessage::OnlineCollection(_) => LibraryView::OnlineCatalog(crate::ui::search::online_catalog::host(cx)),
+        #[cfg(feature = "online_sources")]
+        ViewSwitchMessage::Radio => LibraryView::Radio(radio_host::host(cx)),
         ViewSwitchMessage::Back => panic!("improper use of make_view (cannot make Back)"),
         ViewSwitchMessage::Forward => panic!("improper use of make_view (cannot make Forward)"),
         ViewSwitchMessage::Refresh => panic!("improper use of make_view (cannot make Refresh)"),
@@ -505,6 +513,8 @@ impl Library {
             ),
             #[cfg(feature = "online_sources")]
             LibraryView::OnlineCatalog(_) => (ViewSwitchMessage::OnlineSearch, None),
+            #[cfg(feature = "online_sources")]
+            LibraryView::Radio(_) => (ViewSwitchMessage::Radio, None),
             // 在线页的滚动记忆暂不持久化（页面每次切标签重建）
             #[cfg(feature = "kugou")]
             LibraryView::KugouPlaylists(_) => (ViewSwitchMessage::KugouPlaylists, None),
@@ -773,6 +783,8 @@ fn library_view_key(view: &LibraryView) -> &'static str {
         LibraryView::Files(_) => "files",
         #[cfg(feature = "online_sources")]
         LibraryView::OnlineCatalog(_) => "online_catalog",
+        #[cfg(feature = "online_sources")]
+        LibraryView::Radio(_) => "radio",
         #[cfg(feature = "kugou")]
         LibraryView::KugouPlaylists(_) => "kugou-playlists",
         #[cfg(feature = "kugou")]
@@ -788,7 +800,7 @@ impl Render for Library {
                 // MyLists exposes a route filter in the header and a real
                 // name editor. Do not steal focus from those controls.
                 #[cfg(feature = "online_sources")]
-                if matches!(this.view, LibraryView::OnlineCatalog(_)) { return; }
+                if matches!(this.view, LibraryView::OnlineCatalog(_) | LibraryView::Radio(_)) { return; }
                 if !matches!(this.view, LibraryView::MyLists(_)) {
                     this.focus_handle.focus(window, _cx);
                 }
@@ -817,6 +829,8 @@ impl Render for Library {
                 LibraryView::Files(v) => v.clone().into_any_element(),
                 #[cfg(feature = "online_sources")]
                 LibraryView::OnlineCatalog(v) => v.clone().into_any_element(),
+                #[cfg(feature = "online_sources")]
+                LibraryView::Radio(v) => v.clone().into_any_element(),
                 #[cfg(feature = "kugou")]
                 LibraryView::KugouPlaylists(v) => v.clone().into_any_element(),
                 #[cfg(feature = "kugou")]
@@ -826,7 +840,7 @@ impl Render for Library {
 
         let single_column = |view: &LibraryView| {
             #[cfg(feature = "online_sources")]
-            if matches!(view, LibraryView::OnlineCatalog(_)) { return div().size_full().overflow_hidden().child(render_library_view(view)).into_any_element(); }
+            if matches!(view, LibraryView::OnlineCatalog(_) | LibraryView::Radio(_)) { return div().size_full().overflow_hidden().child(render_library_view(view)).into_any_element(); }
             div()
                 .w_full()
                 .when(

@@ -4409,6 +4409,7 @@ dependencies = [
  "meliora-test-support",
  "num-bigint-dig",
  "qrcode",
+ "quick-xml",
  "rand 0.9.5",
  "rtrb",
  "rubato",
