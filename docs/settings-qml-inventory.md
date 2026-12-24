@@ -290,3 +290,7 @@ Linux Debian 13 / Rust 1.100.1 的正式 GPUI 程序通过实际命令行队列�
 
 ### 原版基本设置「显示设置」两张卡片（#88 / #90）
 固定 SettingsPage.qml:584–715：应用动画开关与 Elegant/ Bright（优雅/明快）同卡片，原有刷新率上限独立 60、90、120 Hz 三档，60 默认；没有新建设置或增加 144/165 档。正式设置页已按 QML 卡片结构接入现有应用动画开关（持久化的逆向 reduced_motion），关闭时原版节奏行隐藏、命中相应设置搜索时保留禁用；鼠标、焦点 Enter/Space 可操作，Space 不触发播放器。全局动效节奏缩放和真实帧率限制调度尚未完整实装，两组原设置按钮仍原位明确标记待接入，不写入假持久化，不修改显示器刷新率。正式后端见 #94。
+
+### 任务栏播放进度（#95）
+
+仍为原版 L807 `window.showTaskbarProgress`，默认 true（`src/qmlbridge/settings_schema.h:510`）；实现依据 `src/app/platform_settings.cpp:272–282`，不新增设置项。正式 Rust 使用 Windows ITaskbarList3 与实际播放器位置及状态，细则见 [Windows 验收](windows-local-acceptance.md#原版任务栏播放进度95)。非 Windows/初始化失败时原位明确不可用；Windows 真实 Shell 验收仍须实机执行。

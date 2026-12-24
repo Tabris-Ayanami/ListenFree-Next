@@ -84,10 +84,14 @@ fn bool_setting(key: &str, s: &Settings) -> Option<bool> {
         "playback.skipOnError" => Some(s.playback.skip_on_error),
         "playback.clearShuffleHistory" => Some(s.playback.clear_shuffle_history),
         "window.startInFullScreen" => Some(s.interface.start_in_full_screen),
+        #[cfg(windows)]
+        "window.showTaskbarProgress" => Some(s.interface.show_taskbar_progress),
         _ => None,
     }
 }
 fn toggle(key: &str, cx: &mut App) {
+    #[cfg(windows)]
+    if key == "window.showTaskbarProgress" && !crate::controllers::taskbar::available(cx) { return; }
     let s = cx.global::<SettingsGlobal>().model.read(cx);
     let Some(old) = bool_setting(key, s) else {
         return;
@@ -107,6 +111,8 @@ fn toggle(key: &str, cx: &mut App) {
         "playback.skipOnError" => s.playback.skip_on_error = !old,
         "playback.clearShuffleHistory" => s.playback.clear_shuffle_history = !old,
         "window.startInFullScreen" => s.interface.start_in_full_screen = !old,
+        #[cfg(windows)]
+        "window.showTaskbarProgress" => s.interface.show_taskbar_progress = !old,
         _ => {}
     });
     if key == "playback.preventSystemSleep" && cx.has_global::<crate::power::PowerManager>() {
@@ -465,7 +471,13 @@ impl OriginalSettings {
             return self.slider_control(kind, s, p, window, cx);
         }
         let chinese = zh(s);
-        let toggle_value = bool_setting(r.key, s);
+        let toggle_value = bool_setting(r.key, s).filter(|_| {
+            #[cfg(windows)]
+            if r.key == "window.showTaskbarProgress" {
+                return crate::controllers::taskbar::available(cx);
+            }
+            true
+        });
         let select_value = select_value(r.key, s);
         if let Some(value) = toggle_value {
             let key = r.key;
@@ -586,7 +598,9 @@ impl OriginalSettings {
                 .collect::<Vec<_>>()
                 .join(" / ");
         }
-        let pending = L("待接入", "Not implemented").get(chinese);
+        let pending = if r.key == "window.showTaskbarProgress" {
+            L("当前系统不可用", "Unavailable on this system").get(chinese)
+        } else { L("待接入", "Not implemented").get(chinese) };
         let disabled = match r.kind {
             Kind::Toggle => div()
                 .flex()
@@ -601,7 +615,7 @@ impl OriginalSettings {
                         .flex()
                         .items_center()
                         .px(px(2.))
-                        .when(r.initial.0 == "开启", |d| d.justify_end())
+                        .when(if r.key == "window.showTaskbarProgress" { s.interface.show_taskbar_progress } else { r.initial.0 == "开启" }, |d| d.justify_end())
                         .opacity(0.55)
                         .child(div().size(px(22.)).rounded_full().bg(rgb(0xffffff))),
                 )

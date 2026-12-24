@@ -103,3 +103,13 @@ Windows GNU x64 完整交叉链接通过（锁版本保持、AAC 兼容头临时
 按 SettingsPage.qml:584–715、SegmentedTabBar.qml、SettingsSwitch.qml、AppTheme.qml 逐组件接入正式设置页，不新增/删除键和档位。实际开关保留 original ui.motionEnabled 语义，关闭时节奏行隐藏、搜索命中时保留禁用。Elegant/Bright、60/90/120 Hz 的原位置与默认值可见且明确待接入；全局节奏/限帧真实后端见 #94，未接通前不可选择，不写设置，不修改显示器。
 
 本机验收：打开基本 → 显示设置，鼠标关闭动画且确保从已启用状态立即落位、节奏行收起，重启后保持关闭；打开应用动画，焦点 Enter/Space 切换时不启动暂停中的歌曲，键盘与鼠标状态一致。核对 900×600、640×420 容器滚动、深浅主题和中英文文字对齐，刷新率说明不能被挤掉。点击待接入的明快或90/120按钮无设置写入、无假成功。云端正式 Linux GPUI 实际深/浅主题、900×600/640×420、开关 On/Off 与重启持久化、Enter/Space 独立激活均已验证；修正实测发现的说明行裁切和全局 Space 键与播放器冲突。独立模型 8/8、正式 Linux 构建与根回归通过；最终 Windows GNU x64 完整链接 AMD64 PE32+，未在 Windows 上运行。Windows MSVC/实际高刷及功耗依旧待实机，不把原版 60/90/120 档当作新增 165Hz 承诺。
+
+### 原版任务栏播放进度（#95）
+
+原版 `SettingsPage.qml:807`、`src/qmlbridge/settings_schema.h:510`、`src/app/platform_settings.cpp:129–134,272–282`：设置 → 播放 → 音频输出 → 任务栏显示播放进度，默认开启。实际 Windows `ITaskbarList3` 仅针对主窗口：正常播放绿色、暂停黄色、停止/未知零时长/关闭开关隐藏，不改变浮岛时间轴。独立 COM 工作线程消费最新值而不是堆积逐帧事件；普通播放时间按既有 250 ms 显示节奏去重，暂停定位保留毫秒位置，任务栏状态和端点立即更新。主窗口再次激活、系统 `TaskbarButtonCreated` 通知会重新提交当前状态；窗口销毁终止工作线程，COM 资源在同一线程释放。非 Windows 或 COM 初始化失败时，该原版行留在原位并明确不可用。
+
+Windows 实机验收（不可用交叉构建代替）：在全新便携配置打开一首合法本地音频，播放到中间，检查任务栏实际绿色进度与浮岛同步；暂停应转黄且拖动定位后进度正确；恢复播放转绿；停止及关闭开关立刻隐藏，浮岛仍正常更新；重新开启立即恢复对应状态。换曲、正常退出重启（关闭值持久化）、最小化/托盘唤回、主窗口重建及 Explorer 重建任务栏后验证当前进度；关闭主窗口后不在任务栏残留。留意 Shell RPC 是否造成音频/界面阻塞。原版 QML 中没有额外颜色或频率设置，保持不添加。相关 API：[ITaskbarList3::SetProgressState](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-setprogressstate)、[SetProgressValue](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-setprogressvalue)。
+
+云端 Linux Debian 13 / Rust 1.100.1 正式 GPUI 实际运行：空白隔离便携配置 900×600 设置页面，原版任务栏行在「音频输出」第四项且显示「当前系统不可用」；点击灰显开关后该行像素完全相同、退出后 `show_taskbar_progress` 仍为 true，未产生虚假功能。独立任务栏状态和显示节奏回归 3/3，根回归 354 通过/7 忽略，设置 crate 回归 42/42（包含默认/关闭/序列化往返）。Windows 实际任务栏和声卡等仍必须按上述实机步骤验收。
+
+同一正式源树 Windows GNU x64 全量开发构建已链接通过；未启动该 PE，未测 Windows MSVC、Shell 显示、物理音频或硬件 GPU。实际 Windows 验收状态仍为待测。没有分发执行文件。

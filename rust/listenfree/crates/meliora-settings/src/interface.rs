@@ -63,6 +63,9 @@ pub struct InterfaceSettings {
     pub language: String,
     #[serde(default)]
     pub start_in_full_screen: bool,
+    /// Original ListenFree window.showTaskbarProgress, default enabled.
+    #[serde(default = "default_enabled")]
+    pub show_taskbar_progress: bool,
     #[serde(default)]
     pub theme: Option<String>,
     #[serde(default)]
@@ -207,6 +210,7 @@ impl Default for InterfaceSettings {
         Self {
             language: default_language(),
             start_in_full_screen: false,
+            show_taskbar_progress: true,
             theme: None,
             full_width_library: false,
             two_column_library: false,
@@ -242,6 +246,15 @@ impl Default for InterfaceSettings {
 #[cfg(test)]
 mod original_defaults {
     use super::*;
+    #[test]
+    fn original_taskbar_progress_default_and_persistence() {
+        let default: InterfaceSettings = serde_json::from_str("{}").unwrap();
+        assert!(default.show_taskbar_progress);
+        assert!(InterfaceSettings::default().show_taskbar_progress);
+        let disabled: InterfaceSettings = serde_json::from_str(r#"{"show_taskbar_progress":false}"#).unwrap();
+        let restored: InterfaceSettings = serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
+        assert!(!restored.show_taskbar_progress);
+    }
     #[test]
     fn original_close_action_and_language_are_consistent() {
         let missing: InterfaceSettings = serde_json::from_str("{}").unwrap();

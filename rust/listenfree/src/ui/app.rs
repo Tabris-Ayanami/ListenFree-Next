@@ -459,6 +459,8 @@ fn build_main_window(
     let window_root = cx.new(|cx| {
         cx.observe_window_activation(window, |_, window, cx| {
             if !window.is_window_active() { super::settings::shortcut_host::clear_pressed(cx); }
+            #[cfg(windows)]
+            if window.is_window_active() { crate::controllers::taskbar::refresh(cx); }
             // 33ms 档的 OR 条件：桌面歌词悬浮窗开着时，主窗口失焦也不降档
             // （其主场景恰是主窗失焦的逐字扫色）。
             let broadcast_active =
@@ -547,6 +549,8 @@ fn build_main_window(
         // 无托盘，悬浮窗自身无法重建主窗口），随后全部窗口关闭自然退出。
         // 退出兜底：防抖窗口内最后一笔设置（含悬浮窗位置）同步落盘。
         cx.on_release(|_: &mut MainWindow, cx| {
+            #[cfg(windows)]
+            crate::controllers::taskbar::retire(cx);
             crate::ui::desktop_lyrics::close(cx);
             meliora_settings::flush_pending_settings();
         })
@@ -638,6 +642,8 @@ fn ensure_main_window(
         build_main_window(window, cx, toast_layer)
     })?;
     focus_main_window(window, cx);
+    #[cfg(windows)]
+    let _ = window.update(cx, |_, window, cx| crate::controllers::taskbar::init(cx, window));
     Ok(window)
 }
 
