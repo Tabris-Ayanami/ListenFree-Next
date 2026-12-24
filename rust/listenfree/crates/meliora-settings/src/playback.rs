@@ -109,6 +109,9 @@ pub struct PlaybackSettings {
     pub restore_position: bool,
     #[serde(default, deserialize_with = "crate::deserialize_lenient")]
     pub play_action_behavior: PlayActionBehavior,
+    /// Original playback.clearShuffleHistory: reshuffle at the end of a cycle.
+    #[serde(default = "default_clear_shuffle_history")]
+    pub clear_shuffle_history: bool,
 
     /// 启用后，当前曲目播放完毕即从队列移除。
     ///
@@ -152,6 +155,7 @@ pub fn default_download_dir() -> PathBuf {
 }
 
 fn default_restore_position() -> bool { true }
+fn default_clear_shuffle_history() -> bool { true }
 
 impl Default for PlaybackSettings {
     fn default() -> Self {
@@ -165,6 +169,7 @@ impl Default for PlaybackSettings {
             auto_play_on_launch: false,
             restore_position: default_restore_position(),
             play_action_behavior: PlayActionBehavior::default(),
+            clear_shuffle_history: default_clear_shuffle_history(),
             consume: false,
             audio_cache_enabled: true,
             online_quality: OnlineQuality::default(),
@@ -187,6 +192,15 @@ mod tests {
         let unknown: PlaybackSettings = serde_json::from_str(r#"{"play_action_behavior":"unknown","restore_position":false}"#).unwrap();
         assert_eq!(unknown.play_action_behavior, PlayActionBehavior::AppendToQueue);
         assert!(!unknown.restore_position);
+    }
+
+    #[test]
+    fn original_shuffle_history_default_and_persistence() {
+        let missing: PlaybackSettings = serde_json::from_str("{}").unwrap();
+        assert!(missing.clear_shuffle_history);
+        let disabled: PlaybackSettings = serde_json::from_str(r#"{"clear_shuffle_history":false}"#).unwrap();
+        let restored: PlaybackSettings = serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
+        assert!(!restored.clear_shuffle_history);
     }
 
     #[test]
