@@ -204,6 +204,8 @@ pub enum ViewSwitchMessage {
     OnlineDiscover,
     #[cfg(feature = "online_sources")]
     OnlineSearch,
+    #[cfg(feature = "online_sources")]
+    OnlineCollection(u64),
     /// 专辑 id、曲目 id
     Release(i64, Option<i64>),
     Artist(i64),
@@ -221,10 +223,12 @@ pub enum ViewSwitchMessage {
 
 impl ViewSwitchMessage {
     pub fn is_detail_page(&self) -> bool {
-        matches!(
-            self,
-            ViewSwitchMessage::Release(_, _) | ViewSwitchMessage::Artist(_)
-        )
+        match self {
+            ViewSwitchMessage::Release(_, _) | ViewSwitchMessage::Artist(_) => true,
+            #[cfg(feature = "online_sources")]
+            ViewSwitchMessage::OnlineCollection(_) => true,
+            _ => false,
+        }
     }
 
     pub fn is_key_page(&self) -> bool {

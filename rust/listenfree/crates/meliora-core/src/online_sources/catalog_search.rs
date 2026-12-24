@@ -41,7 +41,7 @@ pub struct CatalogItem {
     pub album_id: Option<String>,
     pub duration_ms: Option<u64>,
     pub count: Option<u64>,
-    /// Display-only reference. Never fetch this with the metadata client.
+    /// Verified provider-owned HTTPS cover reference; only the scoped cover downloader may consume it.
     pub artwork: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +164,10 @@ pub async fn search(
     page: u32,
 ) -> Result<CatalogPage, CatalogError> {
     let url = endpoint(provider, category, query, page)?;
+    parse_response(provider, category, &request_metadata(provider, url).await?)
+}
+
+async fn request_metadata(provider: CatalogProvider, url: Url) -> Result<Vec<u8>, CatalogError> {
     // Only compiled-in HTTPS endpoints are used, no redirects or arbitrary
     // provider-returned URLs. Retain the OS's configured networking (including
     // a configured proxy) for these public metadata requests.
@@ -191,7 +195,7 @@ pub async fn search(
         }
         data.extend_from_slice(&chunk);
     }
-    parse_response(provider, category, &data)
+    Ok(data)
 }
 
 /// Convert only quoted-string syntax of the legacy Kuwo JSON dialect.
@@ -235,7 +239,16 @@ fn normalize_single_quotes(raw: &str) -> Result<String, CatalogError> {
 }
 
 fn number(value: &Value) -> Option<u64> {
-    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+    value
+        .as_u64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .or_else(|| {
+            // NetEase's playCount field is sometimes encoded as an integral JSON
+            // float. Accept only exact nonnegative integers in the safe range.
+            let n = value.as_f64()?;
+            (n.is_finite() && n >= 0.0 && n <= 9_007_199_254_740_991.0 && n.fract() == 0.0)
+                .then(|| n as u64)
+        })
 }
 fn id(value: &Value) -> Option<String> {
     let id = value
@@ -350,20 +363,113 @@ fn names(v: &Value) -> String {
         .collect::<Vec<_>>()
         .join("、")
 }
-fn artwork(v: &Value) -> Option<String> {
-    let raw = v.as_str()?;
+/// Only provider-owned HTTPS artwork CDNs with known image path shapes.
+/// Reject arbitrary hosts, credentials, redirects, query tokens, and HTTP.
+pub fn catalog_cover_url(raw: &str) -> Option<Url> {
     if raw.len() > 2048 {
         return None;
     }
-    // Merely a display reference; a separate host must authorize and pin
-    // an artwork request. Never pass this to a player.
     let url = Url::parse(raw).ok()?;
-    (url.scheme() == "https"
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.host_str().is_some()
-        && url.port_or_known_default() == Some(443))
-    .then(|| url.to_string())
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port_or_known_default() != Some(443)
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let path = url.path();
+    if !path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"/_-.=".contains(&b))
+        || ![".jpg", ".jpeg", ".png", ".webp"]
+            .iter()
+            .any(|ext| path.to_ascii_lowercase().ends_with(ext))
+    {
+        return None;
+    }
+    match url.host_str()? {
+        "p1.music.126.net" | "p2.music.126.net" => {
+            if path.split('/').filter(|s| !s.is_empty()).count() != 2 {
+                return None;
+            }
+        }
+        "img1.kuwo.cn" | "img2.kuwo.cn" | "img3.kuwo.cn" | "img4.kuwo.cn" => {
+            if !path.starts_with("/star/albumcover/") {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(url)
+}
+fn artwork(v: &Value) -> Option<String> {
+    let raw = v.as_str()?;
+    if let Some(url) = catalog_cover_url(raw) {
+        return Some(url.to_string());
+    }
+    // NetEase's original song metadata still emits public p1/p2 HTTP
+    // image references. Only rewrite that exact known public CDN to
+    // HTTPS, and then validate the entire canonical image path again.
+    // No request is made over HTTP, and no HTTP fallback exists.
+    if raw.len() > 2048 {
+        return None;
+    }
+    let mut url = Url::parse(raw).ok()?;
+    if url.scheme() != "http"
+        || !matches!(
+            url.host_str(),
+            Some("p1.music.126.net" | "p2.music.126.net")
+        )
+        || url.port_or_known_default() != Some(80)
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    url.set_port(None).ok()?;
+    url.set_scheme("https").ok()?;
+    catalog_cover_url(url.as_str()).map(|u| u.to_string())
+}
+
+/// Scoped cover-only downloader used by the existing bounded image decoder
+/// and renderer cache. Do not use the generic online media URL client.
+pub async fn fetch_catalog_cover(raw: &str) -> Result<Option<bytes::Bytes>, CatalogError> {
+    static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let Some(url) = catalog_cover_url(raw) else {
+        return Ok(None);
+    };
+    let _permit = GATE.acquire().await.map_err(|_| CatalogError::Network)?;
+    let mut response = client()?
+        .get(url)
+        .header("User-Agent", "ListenFree Next")
+        .send()
+        .await
+        .map_err(|_| CatalogError::Network)?;
+    if !response.status().is_success() {
+        return Ok(None);
+    }
+    let image_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !image_type.starts_with("image/")
+        || response
+            .content_length()
+            .is_some_and(|n| n > MAX_RESPONSE as u64)
+    {
+        return Ok(None);
+    }
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| CatalogError::Network)? {
+        if chunk.len() > MAX_RESPONSE.saturating_sub(data.len()) {
+            return Err(CatalogError::Limit);
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok((!data.is_empty()).then(|| bytes::Bytes::from(data)))
 }
 
 fn item(provider: CatalogProvider, category: CatalogCategory, v: &Value) -> Option<CatalogItem> {
@@ -394,7 +500,7 @@ fn item(provider: CatalogProvider, category: CatalogCategory, v: &Value) -> Opti
             r.title = text(&v["name"]);
             r.artist = text(&v["artist"]);
             r.count = number(&v["musiccnt"]);
-            r.artwork = artwork(&v["img"]);
+            r.artwork = artwork(&v["hts_img"]).or_else(|| artwork(&v["img"]));
         }
         (CatalogProvider::Kuwo, Playlists) => {
             r.id = id(&v["playlistid"])?;
@@ -432,12 +538,7 @@ fn item(provider: CatalogProvider, category: CatalogCategory, v: &Value) -> Opti
     (!r.title.is_empty()).then_some(r)
 }
 
-fn parse_response(
-    provider: CatalogProvider,
-    category: CatalogCategory,
-    data: &[u8],
-) -> Result<CatalogPage, CatalogError> {
-    use CatalogCategory::*;
+fn parse_json(provider: CatalogProvider, data: &[u8]) -> Result<Value, CatalogError> {
     if data.len() > MAX_RESPONSE {
         return Err(CatalogError::Limit);
     }
@@ -450,6 +551,378 @@ fn parse_response(
         }
         Err(_) => return Err(CatalogError::UnsupportedResponse),
     };
+    Ok(v)
+}
+
+/// Collection detail metadata, with strict collection identity. It does not
+/// confer access to media, lyrics, or private collections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogDetail {
+    pub collection: CatalogItem,
+    pub tracks: Vec<CatalogItem>,
+    pub total: Option<u64>,
+    pub play_count: Option<u64>,
+}
+
+fn detail_endpoint(item: &CatalogItem) -> Result<Url, CatalogError> {
+    if id(&Value::String(item.id.clone())).as_deref() != Some(item.id.as_str()) {
+        return Err(CatalogError::InvalidQuery);
+    }
+    let url = match (item.provider, item.category) {
+        (CatalogProvider::Kuwo, CatalogCategory::Albums) => {
+            let mut url = Url::parse("https://search.kuwo.cn/r.s").expect("static URL");
+            url.query_pairs_mut()
+                .append_pair("stype", "albuminfo")
+                .append_pair("albumid", &item.id)
+                .append_pair("pn", "0")
+                .append_pair("rn", "1000")
+                .append_pair("rformat", "json")
+                .append_pair("encoding", "utf8")
+                .append_pair("vipver", "MUSIC_9.1.0");
+            url
+        }
+        (CatalogProvider::Netease, CatalogCategory::Albums) => {
+            let mut url = Url::parse("https://music.163.com/api/v1/album/").expect("static URL");
+            url.path_segments_mut()
+                .expect("hierarchical URL")
+                .pop_if_empty()
+                .push(&item.id);
+            url
+        }
+        (CatalogProvider::Netease, CatalogCategory::Playlists) => {
+            let mut url =
+                Url::parse("https://music.163.com/api/v6/playlist/detail").expect("static URL");
+            url.query_pairs_mut()
+                .append_pair("n", "1000")
+                .append_pair("s", "0")
+                .append_pair("id", &item.id);
+            url
+        }
+        // Original platform_catalog.cpp has no Kuwo playlist-detail endpoint.
+        _ => return Err(CatalogError::UnsupportedResponse),
+    };
+    Ok(url)
+}
+
+pub async fn collection_detail(item: &CatalogItem) -> Result<CatalogDetail, CatalogError> {
+    let url = detail_endpoint(item)?;
+    let raw = request_metadata(item.provider, url).await?;
+    let mut detail = parse_detail(item, &raw)?;
+    if item.provider == CatalogProvider::Netease && item.category == CatalogCategory::Playlists {
+        let v = parse_json(item.provider, &raw)?;
+        let order = playlist_order(&v["playlist"]["trackIds"]);
+        if !order.is_empty() {
+            detail.total = Some(detail.total.unwrap_or(0).max(order.len() as u64));
+            let mut ordered = detail
+                .tracks
+                .drain(..)
+                .filter(|r| order.contains(&r.id))
+                .map(|r| (r.id.clone(), r))
+                .collect::<std::collections::HashMap<_, _>>();
+            // Original CollectionService batches at most 100 public metadata
+            // IDs in declared playlist order; never query audio or hidden IDs.
+            // A failure preserves preceding verified tracks as explicitly partial.
+            for chunk in order.chunks(100) {
+                let batch: Vec<_> = chunk
+                    .iter()
+                    .filter(|id| !ordered.contains_key(*id))
+                    .cloned()
+                    .collect();
+                if batch.is_empty() {
+                    continue;
+                }
+                let mut url =
+                    Url::parse("https://music.163.com/api/song/detail/").expect("static URL");
+                url.query_pairs_mut()
+                    .append_pair("ids", &format!("[{}]", batch.join(",")));
+                let Ok(data) = request_metadata(CatalogProvider::Netease, url).await else {
+                    break;
+                };
+                let Ok(response) = parse_json(CatalogProvider::Netease, &data) else {
+                    break;
+                };
+                let Ok(rows) = batch_tracks(&response, &batch) else {
+                    break;
+                };
+                ordered.extend(rows.into_iter().map(|r| (r.id.clone(), r)));
+            }
+            detail.tracks = order.iter().filter_map(|id| ordered.remove(id)).collect();
+        }
+    }
+    Ok(detail)
+}
+fn playlist_order(values: &Value) -> Vec<String> {
+    let mut seen = HashSet::new();
+    values
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| id(&r["id"]))
+        .filter(|id| seen.insert(id.clone()))
+        .take(5000)
+        .collect()
+}
+fn batch_tracks(response: &Value, batch: &[String]) -> Result<Vec<CatalogItem>, CatalogError> {
+    if number(&response["code"]) != Some(200) {
+        return Err(CatalogError::Service);
+    }
+    let rows = response["songs"]
+        .as_array()
+        .ok_or(CatalogError::UnsupportedResponse)?;
+    if rows.len() > 1000 {
+        return Err(CatalogError::Limit);
+    }
+    let expected: HashSet<_> = batch.iter().collect();
+    let mut seen = HashSet::new();
+    Ok(rows
+        .iter()
+        .filter_map(|r| item(CatalogProvider::Netease, CatalogCategory::Songs, r))
+        .filter(|r| expected.contains(&r.id) && seen.insert(r.id.clone()))
+        .collect())
+}
+
+fn parse_detail(item: &CatalogItem, data: &[u8]) -> Result<CatalogDetail, CatalogError> {
+    let v = parse_json(item.provider, data)?;
+    let (parent, key, id_key, total_key) = match (item.provider, item.category) {
+        (CatalogProvider::Kuwo, CatalogCategory::Albums) => (&v, "musiclist", "albumid", "songnum"),
+        (CatalogProvider::Netease, category) => {
+            if number(&v["code"]) != Some(200) {
+                return Err(CatalogError::Service);
+            }
+            match category {
+                CatalogCategory::Albums => (&v["album"], "songs", "id", "size"),
+                CatalogCategory::Playlists => (&v["playlist"], "tracks", "id", "trackCount"),
+                _ => return Err(CatalogError::UnsupportedResponse),
+            }
+        }
+        _ => return Err(CatalogError::UnsupportedResponse),
+    };
+    if id(&parent[id_key]).as_deref() != Some(item.id.as_str()) {
+        return Err(CatalogError::UnsupportedResponse);
+    }
+    let array =
+        if item.provider == CatalogProvider::Netease && item.category == CatalogCategory::Albums {
+            v.get(key).or_else(|| parent.get(key))
+        } else {
+            parent.get(key)
+        }
+        .and_then(Value::as_array)
+        .ok_or(CatalogError::UnsupportedResponse)?;
+    if array.len() > 1000 {
+        return Err(CatalogError::Limit);
+    }
+    let mut collection = item.clone();
+    let title = text(&parent["name"]);
+    if !title.is_empty() {
+        collection.title = title;
+    }
+    let artist = match (item.provider, item.category) {
+        (CatalogProvider::Kuwo, _) => text(&parent["artist"]),
+        (_, CatalogCategory::Albums) => text(&parent["artist"]["name"]),
+        (_, _) => text(&parent["creator"]["nickname"]),
+    };
+    if !artist.is_empty() {
+        collection.artist = artist;
+    }
+    let total = number(&parent[total_key]).or(item.count);
+    collection.count = total;
+    collection.artwork = match (item.provider, item.category) {
+        (CatalogProvider::Kuwo, _) => artwork(&parent["hts_img"]),
+        (_, CatalogCategory::Albums) => artwork(&parent["picUrl"]),
+        (_, _) => artwork(&parent["coverImgUrl"]),
+    }
+    .or(collection.artwork);
+    let mut seen = HashSet::new();
+    let tracks: Vec<_> = array
+        .iter()
+        .filter_map(|row| {
+            if item.provider != CatalogProvider::Kuwo {
+                return self::item(item.provider, CatalogCategory::Songs, row);
+            }
+            let mut track = CatalogItem {
+                provider: item.provider,
+                category: CatalogCategory::Songs,
+                id: id(&row["id"])?,
+                title: text(row.get("name").unwrap_or(&row["songname"])),
+                artist: text(&row["artist"]),
+                album: text(&row["album"]),
+                album_id: Some(item.id.clone()),
+                duration_ms: number(&row["duration"]).and_then(|v| v.checked_mul(1000)),
+                count: None,
+                artwork: None,
+            };
+            if track.album.is_empty() {
+                track.album = collection.title.clone();
+            }
+            if track.artist.is_empty() {
+                track.artist = collection.artist.clone();
+            }
+            (!track.title.is_empty()).then_some(track)
+        })
+        .filter(|row| seen.insert(row.id.clone()))
+        .collect();
+    if !array.is_empty() && tracks.is_empty() {
+        return Err(CatalogError::UnsupportedResponse);
+    }
+    Ok(CatalogDetail {
+        collection,
+        total,
+        tracks,
+        play_count: number(&parent["playCount"]),
+    })
+}
+
+/// Original anonymous Discover metadata, no account/session, no media.
+#[derive(Debug, Clone)]
+pub struct HomeCollection {
+    pub item: CatalogItem,
+    pub subtitle: String,
+    pub play_count: Option<u64>,
+}
+#[derive(Debug)]
+pub struct CatalogHome {
+    pub recommendations: Result<Vec<HomeCollection>, CatalogError>,
+    pub charts: Result<Vec<HomeCollection>, CatalogError>,
+    pub previews: [Result<CatalogDetail, CatalogError>; 2],
+    pub daily: Result<(Vec<CatalogItem>, bool), CatalogError>,
+}
+
+async fn wy_metadata(path: &'static str) -> Result<Value, CatalogError> {
+    let url = Url::parse(&format!("https://music.163.com{path}")).expect("static URL");
+    let v = parse_json(
+        CatalogProvider::Netease,
+        &request_metadata(CatalogProvider::Netease, url).await?,
+    )?;
+    if number(&v["code"]) != Some(200) {
+        return Err(CatalogError::Service);
+    }
+    Ok(v)
+}
+
+fn home_collections(v: &Value, cap: usize) -> Result<Vec<HomeCollection>, CatalogError> {
+    let rows = v.as_array().ok_or(CatalogError::UnsupportedResponse)?;
+    if rows.len() > 1000 {
+        return Err(CatalogError::Limit);
+    }
+    let mut seen = HashSet::new();
+    let values: Vec<_> = rows
+        .iter()
+        .filter_map(|r| {
+            let mut entry = item(CatalogProvider::Netease, CatalogCategory::Playlists, r)?;
+            entry.artwork = artwork(r.get("coverImgUrl").unwrap_or(&r["picUrl"]));
+            Some(HomeCollection {
+                item: entry,
+                subtitle: text(&r["updateFrequency"]),
+                play_count: number(&r["playCount"]),
+            })
+        })
+        .filter(|r| seen.insert(r.item.id.clone()))
+        .take(cap)
+        .collect();
+    if !rows.is_empty() && values.is_empty() {
+        return Err(CatalogError::UnsupportedResponse);
+    }
+    Ok(values)
+}
+async fn home_recommendations() -> Result<Vec<HomeCollection>, CatalogError> {
+    let v = wy_metadata("/api/personalized/playlist?limit=12&total=true&n=1000").await?;
+    home_collections(&v["result"], 12)
+}
+async fn home_charts() -> Result<Vec<HomeCollection>, CatalogError> {
+    let v = wy_metadata("/api/toplist").await?;
+    home_collections(&v["list"], 1000)
+}
+async fn home_preview(
+    id: &'static str,
+    title: &'static str,
+    path: &'static str,
+) -> Result<CatalogDetail, CatalogError> {
+    let raw = request_metadata(
+        CatalogProvider::Netease,
+        Url::parse(&format!("https://music.163.com{path}")).expect("static URL"),
+    )
+    .await?;
+    let initial = CatalogItem {
+        provider: CatalogProvider::Netease,
+        category: CatalogCategory::Playlists,
+        id: id.into(),
+        title: title.into(),
+        artist: String::new(),
+        album: String::new(),
+        album_id: None,
+        duration_ms: None,
+        count: None,
+        artwork: None,
+    };
+    let mut result = parse_detail(&initial, &raw)?;
+    result.tracks.truncate(5);
+    Ok(result)
+}
+fn daily_rows(values: &Value, nested_song: bool) -> Result<Vec<CatalogItem>, CatalogError> {
+    let rows = values.as_array().ok_or(CatalogError::UnsupportedResponse)?;
+    if rows.len() > 1000 {
+        return Err(CatalogError::Limit);
+    }
+    let mut seen = HashSet::new();
+    let tracks: Vec<_> = rows
+        .iter()
+        .filter_map(|r| {
+            item(
+                CatalogProvider::Netease,
+                CatalogCategory::Songs,
+                if nested_song { &r["song"] } else { r },
+            )
+        })
+        .filter(|r| seen.insert(r.id.clone()))
+        .take(30)
+        .collect();
+    if tracks.is_empty() {
+        return Err(CatalogError::UnsupportedResponse);
+    }
+    Ok(tracks)
+}
+async fn home_daily() -> Result<(Vec<CatalogItem>, bool), CatalogError> {
+    if let Ok(v) = wy_metadata("/api/v3/discovery/recommend/songs").await {
+        if let Ok(rows) = daily_rows(&v["data"]["dailySongs"], false) {
+            return Ok((rows, false));
+        }
+    }
+    let v = wy_metadata("/api/personalized/newsong?limit=30&type=recommend").await?;
+    Ok((daily_rows(&v["result"], true)?, true))
+}
+/// Mirrors the five original CollectionService refresh operations. Fixed
+/// public HTTPS paths only; one anonymous refresh, no credentials.
+pub async fn discover_home() -> CatalogHome {
+    let (recommendations, charts, new, hot, daily) = tokio::join!(
+        home_recommendations(),
+        home_charts(),
+        home_preview(
+            "3779629",
+            "New songs",
+            "/api/v6/playlist/detail?n=5&s=0&id=3779629"
+        ),
+        home_preview(
+            "3778678",
+            "Hot songs",
+            "/api/v6/playlist/detail?n=5&s=0&id=3778678"
+        ),
+        home_daily()
+    );
+    CatalogHome {
+        recommendations,
+        charts,
+        previews: [new, hot],
+        daily,
+    }
+}
+
+fn parse_response(
+    provider: CatalogProvider,
+    category: CatalogCategory,
+    data: &[u8],
+) -> Result<CatalogPage, CatalogError> {
+    use CatalogCategory::*;
+    let v = parse_json(provider, data)?;
     let (parent, rows_key, total_key) = match provider {
         CatalogProvider::Kuwo => (
             &v,
@@ -536,6 +1009,147 @@ mod tests {
             }
         }
     }
+    #[tokio::test]
+    #[ignore = "public metadata only, deliberate network probe"]
+    async fn live_discover_and_collection_probe() {
+        let home = discover_home().await;
+        println!(
+            "recommendations={:?}, charts={:?}, daily={:?}, previews={:?}",
+            home.recommendations.as_ref().map(|r| r.len()),
+            home.charts.as_ref().map(|r| r.len()),
+            home.daily.as_ref().map(|(r, f)| (r.len(), *f)),
+            home.previews
+                .iter()
+                .map(|r| r.as_ref().map(|d| d.tracks.len()))
+                .collect::<Vec<_>>()
+        );
+        if let Ok(rows) = home.recommendations {
+            if let Some(r) = rows.first() {
+                println!(
+                    "NetEase detail={:?}",
+                    collection_detail(&r.item)
+                        .await
+                        .map(|r| (r.tracks.len(), r.total))
+                );
+            }
+        }
+        let found = search(
+            CatalogProvider::Kuwo,
+            CatalogCategory::Albums,
+            "Beethoven",
+            1,
+        )
+        .await
+        .unwrap();
+        let d = collection_detail(&found.rows[0]).await.unwrap();
+        println!("Kuwo album tracks={}, total={:?}", d.tracks.len(), d.total);
+    }
+    #[test]
+    fn catalog_cover_hosts_paths_and_transport() {
+        assert!(catalog_cover_url("https://p2.music.126.net/abc==/123.jpg").is_some());
+        assert!(catalog_cover_url("https://img4.kuwo.cn/star/albumcover/240/a/1.jpg").is_some());
+        assert_eq!(
+            artwork(&Value::String(
+                "http://p1.music.126.net/abc==/123.jpg".into()
+            ))
+            .as_deref(),
+            Some("https://p1.music.126.net/abc==/123.jpg")
+        );
+        assert!(
+            artwork(&Value::String(
+                "http://p1.music.126.net.evil/abc/123.jpg".into()
+            ))
+            .is_none()
+        );
+        assert!(
+            artwork(&Value::String(
+                "http://p1.music.126.net/abc/123.jpg?token=private".into()
+            ))
+            .is_none()
+        );
+        for bad in [
+            "http://p2.music.126.net/a/b.jpg",
+            "https://p2.music.126.net.evil/a/b.jpg",
+            "https://user@p2.music.126.net/a/b.jpg",
+            "https://p2.music.126.net:444/a/b.jpg",
+            "https://p2.music.126.net/a/b.jpg?token=secret",
+            "https://img4.kuwo.cn/api/a.jpg",
+            "https://p2.music.126.net/a/b.mp3",
+            "https://127.0.0.1/a/b.jpg",
+            "https://p2.music.126.net/a/b%2fsecret.jpg",
+        ] {
+            assert!(catalog_cover_url(bad).is_none(), "{bad}");
+        }
+    }
+    #[test]
+    fn home_parsers_preserve_identity_and_no_fake_empty() {
+        let v = serde_json::json!([{"id":7,"name":"Same","picUrl":"https://example.test/a","playCount":3.0}, {"id":8,"name":"Same"}, {"id":7,"name":"dup"}]);
+        let list = home_collections(&v, 12).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].play_count, Some(3));
+        assert!(home_collections(&Value::String("opaque".into()), 12).is_err());
+        let daily = serde_json::json!([{"song":{"id":1,"name":"Song","duration":1000,"artists":[{"name":"A"}]}}]);
+        assert_eq!(daily_rows(&daily, true).unwrap()[0].duration_ms, Some(1000));
+        assert!(daily_rows(&daily, false).is_err());
+    }
+    #[test]
+    fn detail_identity_and_metadata_only() {
+        let a = item(
+            CatalogProvider::Kuwo,
+            CatalogCategory::Albums,
+            &serde_json::json!({"albumid":"12","name":"A"}),
+        )
+        .unwrap();
+        let detail = parse_detail(&a, br"{'albumid':'12','name':'A&amp;B','songnum':'3','musiclist':[{'id':'34','name':'First','artist':'X','duration':'123'},{'id':'35','name':'First','duration':'45'},{'id':'34','name':'Duplicate'}]}").unwrap();
+        assert_eq!(detail.collection.title, "A&B");
+        assert_eq!(detail.total, Some(3));
+        assert_eq!(detail.tracks.len(), 2);
+        assert_eq!(detail.tracks[0].duration_ms, Some(123000));
+        assert_eq!(detail.tracks[1].album_id.as_deref(), Some("12"));
+        assert!(matches!(
+            parse_detail(&a, br"{'albumid':'13','musiclist':[]}"),
+            Err(CatalogError::UnsupportedResponse)
+        ));
+        let mut wrong = a.clone();
+        wrong.id = "12&evil=1".into();
+        assert!(detail_endpoint(&wrong).is_err());
+        wrong = a.clone();
+        wrong.category = CatalogCategory::Playlists;
+        assert!(detail_endpoint(&wrong).is_err());
+    }
+
+    #[test]
+    fn public_playlist_batches_only_declared_ids_and_order() {
+        let declared = serde_json::json!([{"id":4},{"id":3},{"id":4},{"id":0},{"id":"bad"}]);
+        let order = playlist_order(&declared);
+        assert_eq!(order, vec!["4", "3"]);
+        let response = serde_json::json!({"code":200,"songs":[{"id":3,"name":"Same"},{"id":999,"name":"Foreign"},{"id":4,"name":"Same"},{"id":3,"name":"dup"}]});
+        let rows = batch_tracks(&response, &order).unwrap();
+        assert_eq!(rows.len(), 2);
+        let mut map = rows
+            .into_iter()
+            .map(|r| (r.id.clone(), r))
+            .collect::<std::collections::HashMap<_, _>>();
+        let ordered: Vec<_> = order.iter().filter_map(|id| map.remove(id)).collect();
+        assert_eq!(ordered[0].id, "4");
+        assert_eq!(ordered[1].id, "3");
+    }
+
+    #[test]
+    fn netease_collection_identity_and_no_opaque_response() {
+        let a = item(
+            CatalogProvider::Netease,
+            CatalogCategory::Playlists,
+            &serde_json::json!({"id":10,"name":"List"}),
+        )
+        .unwrap();
+        let valid = br#"{"code":200,"playlist":{"id":10,"name":"List","trackCount":2,"tracks":[{"id":3,"name":"Track","ar":[{"name":"Artist"}],"dt":1000}]}}"#;
+        let d = parse_detail(&a, valid).unwrap();
+        assert_eq!(d.total, Some(2));
+        assert_eq!(d.tracks[0].artist, "Artist");
+        assert!(parse_detail(&a, br#"{"code":200,"playlist":"opaque"}"#).is_err());
+    }
+
     #[test]
     fn legacy_metadata_text_decoding_without_markup() {
         assert_eq!(

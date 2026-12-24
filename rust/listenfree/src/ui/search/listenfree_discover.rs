@@ -405,6 +405,7 @@ impl ListenFreeDiscover {
 
         div()
             .w_full()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap(px(layout::RECOMMENDATIONS_SPACING))
@@ -775,6 +776,7 @@ impl ListenFreeDiscover {
 
         div()
             .id("lf-discover-chart-stage")
+            .flex_shrink_0()
             .relative()
             .w_full()
             .h(px(layout::CHART_STAGE_HEIGHT))
@@ -809,6 +811,7 @@ impl ListenFreeDiscover {
 
         div()
             .id("lf-discover-daily-section")
+            .flex_shrink_0()
             .w_full()
             .flex()
             .flex_col()
@@ -838,6 +841,7 @@ impl ListenFreeDiscover {
             .child(
                 div()
                     .id("lf-discover-daily-tracks")
+            .flex_shrink_0()
                     .relative()
                     .w_full()
                     .h(px(layout::DAILY_LIST_HEIGHT))
@@ -981,6 +985,7 @@ impl ListenFreeDiscover {
 
         div()
             .id("lf-discover-history-section")
+            .flex_shrink_0()
             .w_full()
             .flex()
             .flex_col()
