@@ -3,7 +3,7 @@
 //! `playback::interface`（架构审计：playback 层不得 import `ui::models`）；
 //! interface 本身保持为纯命令发送器。
 
-use std::sync::Mutex;
+use std::sync::{Mutex, Arc, atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
 
 use gpui::{App, AsyncApp, Entity};
@@ -44,6 +44,10 @@ pub fn start_broadcast(interface: &mut PlaybackInterface, app: &mut App) {
     let stats_pool = app.global::<Pool>().0.clone();
 
     app.spawn(async move |cx| {
+        // One file-stat batch at a time, even if a canceled Windows/UNC stat
+        // takes a long time to finish. A stale request never queues more I/O.
+        let endless_io = Arc::new(tokio::sync::Semaphore::new(1));
+        let mut active_endless: Option<(u64, tokio::task::AbortHandle, Arc<AtomicBool>)> = None;
         // `recv()` 返回 None 意味着播放线程已丢弃它的发送端；循环必须就此结束，
         // 否则会在 None 上空转。
         while let Some(event) = events_rx.recv().await {
@@ -163,15 +167,33 @@ pub fn start_broadcast(interface: &mut PlaybackInterface, app: &mut App) {
                         });
                     }
                     PlaybackEvent::EndlessCandidateRequested { ticket, current } => {
+                        if let Some((_, abort, cancelled)) = active_endless.take() {
+                            cancelled.store(true, Ordering::Release);
+                            abort.abort();
+                        }
                         let pool = stats_pool.clone();
+                        let cancelled = Arc::new(AtomicBool::new(false));
+                        let worker_cancelled=cancelled.clone();
+                        let io=endless_io.clone();
+                        let task = meliora_core::RUNTIME.spawn(async move {
+                            tokio::time::timeout(Duration::from_secs(5),
+                                select_endless_candidate(pool, current, worker_cancelled, io)).await.ok().flatten()
+                        });
+                        active_endless=Some((ticket,task.abort_handle(),cancelled));
                         cx.update(|cx| {
                             cx.spawn(async move |cx| {
-                                let item = meliora_core::RUNTIME.spawn(async move {
-                                    tokio::time::timeout(Duration::from_secs(5), select_endless_candidate(pool, current)).await.ok().flatten()
-                                }).await.ok().flatten();
-                                cx.update(|cx| cx.global::<PlaybackInterface>().endless_candidate(ticket, item));
+                                if let Ok(item)=task.await {
+                                    cx.update(|cx| cx.global::<PlaybackInterface>().endless_candidate(ticket, item));
+                                }
                             }).detach();
                         });
+                    }
+                    PlaybackEvent::EndlessCandidateCancelled(ticket) => {
+                        if active_endless.as_ref().is_some_and(|(active,_,_)|*active==ticket)
+                            && let Some((_,abort,cancelled))=active_endless.take() {
+                            cancelled.store(true, Ordering::Release);
+                            abort.abort();
+                        }
                     }
                     PlaybackEvent::RepeatChanged(v) => {
                         update_if_changed(&playback_info.repeating, cx, v);
@@ -190,6 +212,10 @@ pub fn start_broadcast(interface: &mut PlaybackInterface, app: &mut App) {
             // 排空）不再产生。没有这段的话，空闲播放会每次切歌漏一个图集页。
             // 排空只能在帧之间运行（绝不在 mid-paint 中间，见 managed_image.rs）。
             cx.update(crate::ui::components::managed_image::drain_pending_tile_drops);
+        }
+        if let Some((_,abort,cancelled))=active_endless.take() {
+            cancelled.store(true,Ordering::Release);
+            abort.abort();
         }
     })
     .detach();
@@ -235,7 +261,7 @@ fn drain_backlog(
 /// Original PortableSession::appendEndlessTrack: random starting song, skip
 /// absent files, prefer a different local path and only reuse current as fallback.
 /// SQL and file metadata are on the data runtime, never on the playback pump.
-async fn select_endless_candidate(pool: sqlx::SqlitePool, current: Option<std::path::PathBuf>) -> Option<meliora_playback::queue::QueueItemData> {
+async fn select_endless_candidate(pool: sqlx::SqlitePool, current: Option<std::path::PathBuf>, cancelled: Arc<AtomicBool>, io: Arc<tokio::sync::Semaphore>) -> Option<meliora_playback::queue::QueueItemData> {
     use meliora_playback::queue::QueueItemData;
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM track").fetch_one(&pool).await.ok()?;
     if count <= 0 { return None; }
@@ -246,6 +272,7 @@ async fn select_endless_candidate(pool: sqlx::SqlitePool, current: Option<std::p
     for wrapped in [false,true] {
         let mut cursor = if wrapped { i64::MIN } else { start };
         loop {
+            if cancelled.load(Ordering::Acquire) { return None; }
             // Positive DB IDs; >= initial ID, > previous ID after first page.
             let rows: Vec<(i64,String,Option<i64>,i64)> = sqlx::query_as(
                 "SELECT id,location,album_id,duration FROM track WHERE id>=? AND (?=0 OR id<?) ORDER BY id LIMIT 64"
@@ -253,9 +280,14 @@ async fn select_endless_candidate(pool: sqlx::SqlitePool, current: Option<std::p
             if rows.is_empty() { break; }
             let last=rows.last()?.0;
             let current=current.clone();
+            let cancel=cancelled.clone();
+            let permit=io.clone().acquire_owned().await.ok()?;
             let (other, same)=tokio::task::spawn_blocking(move || {
+                let _permit=permit;
                 let mut same=None;
                 for (id,path,album,duration) in rows {
+                    if cancel.load(Ordering::Acquire) {return (None,None);}
+
                     let path=std::path::PathBuf::from(path);
                     if !path.is_absolute() || !path.is_file() { continue; }
                     let is_current=current.as_ref()==Some(&path);
@@ -266,6 +298,7 @@ async fn select_endless_candidate(pool: sqlx::SqlitePool, current: Option<std::p
                 }
                 (None,same)
             }).await.ok()?;
+            if cancelled.load(Ordering::Acquire) {return None;}
             if let Some(other)=other { return Some(other); }
             if fallback.is_none() {fallback=same;}
             let Some(next)=last.checked_add(1) else { break; };
@@ -319,15 +352,20 @@ mod tests {
             sqlx::query("UPDATE track SET location=? WHERE id=?")
                 .bind(path.to_string_lossy().to_string()).bind(id).execute(&pool).await.unwrap();
         }
+        let io=std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let cancel=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         for _ in 0..8 {
-            let chosen=super::select_endless_candidate(pool.clone(),Some(current.clone())).await.unwrap();
+            let chosen=super::select_endless_candidate(pool.clone(),Some(current.clone()),cancel.clone(),io.clone()).await.unwrap();
             assert_eq!(chosen.get_path(),&other);assert_eq!(chosen.get_db_id(),Some(2));
         }
         std::fs::remove_file(&other).unwrap();
-        let chosen=super::select_endless_candidate(pool.clone(),Some(current.clone())).await.unwrap();
+        let chosen=super::select_endless_candidate(pool.clone(),Some(current.clone()),cancel.clone(),io.clone()).await.unwrap();
         assert_eq!(chosen.get_path(),&current);
         std::fs::remove_file(&current).unwrap();
-        assert!(super::select_endless_candidate(pool,Some(current)).await.is_none());
+        assert!(super::select_endless_candidate(pool.clone(),Some(current.clone()),cancel.clone(),io.clone()).await.is_none());
+        std::fs::write(&current,b"identity").unwrap();
+        cancel.store(true,std::sync::atomic::Ordering::Release);
+        assert!(super::select_endless_candidate(pool,Some(current),cancel,io).await.is_none());
     }
 
     /// 事件语义的两类（StatsRecorder 的输入）在积压归并中必须全量保序，

@@ -18,11 +18,10 @@ use crate::ui::{
             DOTS_VERTICAL, LISTENFREE_CHEVRON_LEFT, LISTENFREE_CHEVRON_RIGHT, LISTENFREE_HEART,
             LISTENFREE_HEART_FILLED, LISTENFREE_NEXT, LISTENFREE_PAUSE, LISTENFREE_PLAY,
             LISTENFREE_PREVIOUS,
-            LISTENFREE_QUEUE, LISTENFREE_REPEAT, LISTENFREE_REPEAT_ONE, LISTENFREE_SEQUENTIAL,
-            LISTENFREE_SHUFFLE, LISTENFREE_VOLUME_0, LISTENFREE_VOLUME_1, LISTENFREE_VOLUME_2,
-            LYRICS, MAXIMIZE, MICROPHONE, REPEAT, REPEAT_OFF, REPEAT_ONCE, icon,
+            LISTENFREE_QUEUE, LISTENFREE_VOLUME_0, LISTENFREE_VOLUME_1, LISTENFREE_VOLUME_2,
+            LYRICS, MAXIMIZE, MICROPHONE, icon,
         },
-        menu::{menu, menu_check_item, menu_item},
+        menu::{menu, menu_check_item},
         modal::ModalActive,
         popover::ClosePopover,
         slider::{SLIDER_CHANGE_INTERVAL, slider},
@@ -134,15 +133,6 @@ fn play_pause_tooltip(is_playing: bool) -> SharedString {
     } else {
         tr!("PLAY", "Play").into()
     }
-}
-
-/// 播完当前曲停止提示文案；保持 `STOP_AFTER_CURRENT_TOOLTIP` 的单一定义。
-fn stop_after_current_tooltip() -> SharedString {
-    tr!(
-        "STOP_AFTER_CURRENT_TOOLTIP",
-        "Will stop after current track"
-    )
-    .into()
 }
 
 /// 静音/取消静音按钮文案；保持 `UNMUTE` / `MUTE` 的单一定义。
@@ -385,19 +375,7 @@ impl Controls {
                     .tooltip(build_tooltip(play_pause_tooltip(
                         state == PlaybackState::Playing,
                     )))
-                    .when(stop_after_current, |this| {
-                        this.child(
-                            div()
-                                .id("collapsed-stop-after-current-indicator")
-                                .absolute()
-                                .top(px(3.0))
-                                .right(px(3.0))
-                                .size(px(6.0))
-                                .rounded_full()
-                                .bg(theme.stop_after_current_indicator)
-                                .tooltip(build_tooltip(stop_after_current_tooltip())),
-                        )
-                    }),
+                    ,
             )
             .child(menu().item(menu_check_item(
                 "collapsed-stop-after-current-menu-item",
@@ -669,19 +647,7 @@ impl Render for PlaybackSection {
                             .tooltip(build_tooltip(play_pause_tooltip(
                                 state == PlaybackState::Playing,
                             )))
-                            .when(stop_after_current, |this| {
-                                this.child(
-                                    div()
-                                        .id("stop-after-current-indicator")
-                                        .absolute()
-                                        .top(px(2.0))
-                                        .right(px(2.0))
-                                        .size(px(6.0))
-                                        .rounded_full()
-                                        .bg(theme.stop_after_current_indicator)
-                                        .tooltip(build_tooltip(stop_after_current_tooltip())),
-                                )
-                            }),
+                            ,
                     )
                     .child(menu().item(menu_check_item(
                         "stop-after-current-menu-item",

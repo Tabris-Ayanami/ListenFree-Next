@@ -71,26 +71,23 @@ use crate::ui::kugou::{
 use crate::ui::{
     app::Pool,
     components::{
-        context::context,
         icons::{
             CHEVRON_DOWN, DISC, GRID, HEART, HEART_FILLED, LISTENFREE_NEXT, LISTENFREE_PAUSE,
-            LISTENFREE_PLAY, LISTENFREE_PREVIOUS, LISTENFREE_REPEAT, LISTENFREE_REPEAT_ONE,
-            LISTENFREE_SEQUENTIAL, LISTENFREE_SHUFFLE, LISTENFREE_VOLUME_0, LISTENFREE_VOLUME_1,
+            LISTENFREE_PLAY, LISTENFREE_PREVIOUS, LISTENFREE_VOLUME_0, LISTENFREE_VOLUME_1,
             LISTENFREE_VOLUME_2, LYRICS, MICROPHONE, MINIMIZE, MUSIC, NEXT_TRACK, PAUSE, PLAY,
-            PLAYLIST, PREV_TRACK, REPEAT, REPEAT_OFF, REPEAT_ONCE, VOLUME, icon,
+            PLAYLIST, PREV_TRACK, VOLUME, icon,
         },
         managed_image::{
             ImageCacheMode, ManagedImageKey, RENDER_CACHE_PRESSURE_KEEP, backdrop_cache_contains,
             backdrop_cache_shrink, backdrop_decode_allowed, managed_image, memory_pressure,
             render_cache_shrink,
         },
-        menu::{menu, menu_check_item, menu_item},
         scrollbar::{ScrollableHandle, floating_scrollbar},
         slider::slider,
         tooltip::build_tooltip,
     },
     equalizer::spectrum::{SpectrumData, SpectrumState, ensure_analyzer},
-    global_actions::{OpenEqualizer, StopAfterCurrent},
+    global_actions::OpenEqualizer,
     library::context_menus::navigate_to_track_album_and_reveal,
     lyrics::{Lyrics, lerp_color, word_progress},
     models::{
@@ -159,10 +156,6 @@ pub enum ImmersiveStageMode {
     PosterWall,
     KineticLyrics,
 }
-
-
-
-
 
 /// crossfade 槽位内容：`(封面键, 元素 id 代数, 该图解码时的设备像素目标尺寸)`。
 type BackdropLayer = (ManagedImageKey, u64, (u32, u32));
@@ -2799,6 +2792,7 @@ impl ImmersiveView {
         sample_rate: u32,
         duration_ms: u64,
         playing: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let layout = compute_classic_layout(viewport_w, viewport_h);
@@ -4406,6 +4400,7 @@ impl Render for ImmersiveView {
                     sample_rate,
                     duration_ms,
                     playing,
+                    window,
                     cx,
                 );
                 return root.child(stage);

@@ -544,7 +544,7 @@ impl PlaybackThread {
     /// 暂停播放。
     pub fn pause(&mut self) {
         if self.endless.waiting_next {
-            self.endless.invalidate();
+            self.invalidate_endless();
             if self.state() == PlaybackState::Stopped { self.stop(); return; }
         }
         if self.state() == PlaybackState::Paused {
@@ -563,7 +563,7 @@ impl PlaybackThread {
 
     /// 恢复播放。若上次播放的曲目是队列末尾，则从头重启队列。
     pub fn play(&mut self) {
-        if self.endless.waiting_next { self.endless.invalidate(); }
+        if self.endless.waiting_next { self.invalidate_endless(); }
         let current_state = self.state();
 
         if current_state == PlaybackState::Playing {
@@ -581,9 +581,15 @@ impl PlaybackThread {
             return;
         }
 
-        // 处于停止且队列非空时，从头开始播放
+        // Original PortableSession::play starts the current selection after
+        // StopAfterCurrent/Stop, not the first item of an unrelated queue.
+        let selected = if self.playback_settings.default_mode.is_some() {
+            self.queue.current_position().zip(self.queue.current_path())
+                .filter(|(_, path)| path_playable(path))
+                .map(|(index,path)| (path,index))
+        } else { None };
         if current_state == PlaybackState::Stopped
-            && let Some((path, index)) = self.queue.first_playable_path()
+            && let Some((path, index)) = selected.or_else(|| self.queue.first_playable_path())
         {
             // 光标先于 open 归位（F2）：open 期间的流刷新钩子（identity/display/
             // URL 回写）经 queue.current_* 解析，须指向被打开的条目而不是旧光标
@@ -1022,7 +1028,7 @@ impl PlaybackThread {
                     self.refresh_rg_auto_hint();
                     self.send_event(PlaybackEvent::QueueUpdated);
                 } else {
-                    self.endless.invalidate();
+                    self.invalidate_endless();
                 }
             }
             if self.queue.peek_next_path().is_none() {
@@ -1034,7 +1040,11 @@ impl PlaybackThread {
                 self.request_endless();
                 // EOF has no more samples. Wait on the command channel instead
                 // of spinning on EOF while the catalog provider is in flight.
-                if !user_initiated { self.engine.stop(); }
+                if !user_initiated {
+                    self.engine.stop();
+                    self.send_event(PlaybackEvent::StateChanged(PlaybackState::Stopped));
+                    self.queue.set_session_playing(false);
+                }
                 return;
             }
         }
@@ -1092,7 +1102,8 @@ impl PlaybackThread {
         // 处理停止态——从最后一曲开始播。可播槽位未必是 `len() - 1`：末尾若
         // 有无用可播的条目，游标会停在真正打开的那曲之后，下一次 `next()`
         // 就会撞上 EndOfQueue 而不是继续播。
-        if self.state() == PlaybackState::Stopped {
+        if self.state() == PlaybackState::Stopped
+            && (self.playback_settings.default_mode.is_none() || self.queue.current_position().is_none()) {
             if let Some((path, index)) = self.queue.last_playable_path() {
                 // 光标先于 open 归位（F2）：流刷新钩子按 queue.current_* 解析，
                 // 须指向被打开的条目（与 jump 次序一致）。
@@ -1131,7 +1142,13 @@ impl PlaybackThread {
                 self.open_or_log(&path);
             }
             QueueNavigationResult::EndOfQueue => {
-                // 已在队列开头，什么都不做
+                // Original previous at a non-wrapping first slot restarts
+                // the selected track (PortableSession::previous target=current).
+                if self.playback_settings.default_mode.is_some()
+                    && let Some(path) = self.queue.current_path()
+                    && path_playable(&path) {
+                    self.open_or_log(&path);
+                }
             }
         }
     }
@@ -1480,7 +1497,7 @@ impl PlaybackThread {
     /// 跳转到指定时间戳（单位：秒）。
     fn seek(&mut self, timestamp: f64) {
         if self.endless.waiting_next {
-            self.endless.invalidate();
+            self.invalidate_endless();
             if self.state() == PlaybackState::Stopped { self.stop(); return; }
         }
         if let Err(e) = self.engine.seek(timestamp) {
@@ -1665,7 +1682,7 @@ impl PlaybackThread {
 
     /// 停止当前播放。
     fn stop(&mut self) {
-        self.endless.invalidate();
+        self.invalidate_endless();
         self.set_stop_after_current(false);
         self.engine.stop();
         self.engine.drop_prepared();
@@ -1689,6 +1706,14 @@ impl PlaybackThread {
         }
     }
 
+    fn invalidate_endless(&mut self) {
+        let canceled = self.endless.requested.then_some(self.endless.ticket);
+        self.endless.invalidate();
+        if let Some(ticket) = canceled {
+            let _ = self.events_tx.send(PlaybackEvent::EndlessCandidateCancelled(ticket));
+        }
+    }
+
     fn current_mode(&self) -> PlaybackMode { self.playback_settings.default_mode.unwrap_or_default() }
 
     fn should_stop_after_current(&self) -> bool {
@@ -1697,7 +1722,7 @@ impl PlaybackThread {
 
     fn set_playback_mode(&mut self, mode: PlaybackMode) {
         let waiting_idle = self.endless.waiting_next && self.state() == PlaybackState::Stopped;
-        self.endless.invalidate();
+        self.invalidate_endless();
         if waiting_idle { self.stop(); }
         self.playback_settings.default_mode = Some(mode);
         // The original five modes are mutually exclusive; obsolete Meliora
@@ -1952,7 +1977,7 @@ impl PlaybackThread {
     fn send_event(&mut self, event: PlaybackEvent) {
         if matches!(event, PlaybackEvent::QueueUpdated | PlaybackEvent::QueuePositionChanged(_) | PlaybackEvent::SongChanged(_)) {
             let canceled_wait = self.endless.waiting_next;
-            self.endless.invalidate();
+            self.invalidate_endless();
             if canceled_wait && self.state() == PlaybackState::Stopped {
                 self.stop();
             }
@@ -2313,8 +2338,13 @@ mod tests {
         assert!(thread.should_stop_after_current());
         thread.jump(0);
         assert!(thread.should_stop_after_current());
+        thread.jump(1);
         thread.stop();
         assert!(thread.should_stop_after_current());
+        thread.play();
+        assert_eq!(thread.queue.current_position(),Some(1));
+        assert!(thread.should_stop_after_current());
+        thread.stop();
         let mut stale=PlaybackSettings::default();
         stale.clear_shuffle_history=false;
         thread.settings_changed(stale);

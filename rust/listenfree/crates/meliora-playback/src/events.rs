@@ -132,6 +132,7 @@ pub enum PlaybackEvent {
     RepeatChanged(RepeatState),
     PlaybackModeChanged(PlaybackMode),
     EndlessCandidateRequested { ticket: u64, current: Option<PathBuf> },
+    EndlessCandidateCancelled(u64),
     /// 音量已变更。f64 是新音量，取值 0.0 到 1.0。
     VolumeChanged(f64),
     /// "播完当前曲目即停止"被置位或清除。

@@ -1,4 +1,7 @@
-use crate::ui::components::{icons::icon, tooltip::build_tooltip};
+use crate::ui::{
+    components::{icons::icon, tooltip::tooltip_container},
+    theme::Theme,
+};
 use gpui::{prelude::FluentBuilder, *};
 use meliora_playback::interface::PlaybackInterface;
 use meliora_settings::{SettingsGlobal, playback::PlaybackMode};
@@ -84,6 +87,31 @@ fn icon_label(mode: PlaybackMode, zh: bool) -> (&'static str, &'static str) {
         ),
     }
 }
+/// QML's tooltip text is a binding of the confirmed mode. Keep an already
+/// open tooltip synchronized instead of capturing an obsolete mode on hover.
+struct ModeTooltip {
+    settings: Entity<meliora_settings::Settings>,
+}
+impl Render for ModeTooltip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let settings = self.settings.read(cx);
+        let mode = settings.playback.default_mode.unwrap_or_default();
+        let zh =
+            settings.interface.language.is_empty() || settings.interface.language.starts_with("zh");
+        let (_, label) = icon_label(mode, zh);
+        tooltip_container(cx.global::<Theme>())
+            .max_w(px(260.))
+            .child(label)
+    }
+}
+fn mode_tooltip(_: &mut Window, cx: &mut App) -> AnyView {
+    let settings = cx.global::<SettingsGlobal>().model.clone();
+    cx.new(|cx: &mut Context<ModeTooltip>| {
+        cx.observe(&settings, |_, _, cx| cx.notify()).detach();
+        ModeTooltip { settings }
+    })
+    .into()
+}
 pub(crate) fn original_mode_button(
     base: Stateful<Div>,
     id: &'static str,
@@ -98,7 +126,7 @@ pub(crate) fn original_mode_button(
     let mode = settings.playback.default_mode.unwrap_or_default();
     let zh =
         settings.interface.language.is_empty() || settings.interface.language.starts_with("zh");
-    let (path, label) = icon_label(mode, zh);
+    let (path, _) = icon_label(mode, zh);
     let state = window.use_keyed_state((ElementId::from(id), "original-mode-hold"), cx, |_, _| {
         HoldState::default()
     });
@@ -117,7 +145,7 @@ pub(crate) fn original_mode_button(
     let click = state.clone();
     base.relative()
         .child(icon(path).size(px(glyph)).text_color(color))
-        .tooltip(build_tooltip(label))
+        .tooltip(mode_tooltip)
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             let serial = down.update(cx, |s, cx| {
                 let serial = s.press();
@@ -223,7 +251,7 @@ pub(crate) fn original_mode_button(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
+    #[::core::prelude::v1::test]
     fn five_original_mode_glyphs_are_distinct_and_localized() {
         use PlaybackMode::*;
         let modes = [LoopAll, LoopOne, Shuffle, Endless, StopAfterCurrent];
@@ -236,7 +264,7 @@ mod tests {
             assert_ne!(zh, en);
         }
     }
-    #[test]
+    #[::core::prelude::v1::test]
     fn hold_does_not_double_cycle_and_cancel_rejects_stale_timer() {
         let mut hold = HoldState::default();
         let old = hold.press();
