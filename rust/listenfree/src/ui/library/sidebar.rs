@@ -398,7 +398,7 @@ impl Sidebar {
                         label,
                         tooltip: None,
                         message: Some(ViewSwitchMessage::OnlineDiscover),
-                        active: matches!(sidebar_view, ViewSwitchMessage::OnlineDiscover | ViewSwitchMessage::OnlineSearch),
+                        active: matches!(sidebar_view, ViewSwitchMessage::OnlineDiscover | ViewSwitchMessage::OnlineSearch | ViewSwitchMessage::OnlineCollection(_)),
                         enabled: true,
                     }
                 }

@@ -1,7 +1,8 @@
-//! Original Discover/Search route. Metadata only; playback and collection
-//! detail commands are explicitly unavailable pending the authorized source
-//! host and detail controller. No automatic queries or artwork requests.
+//! Original Discover/Search/Collection routes. Public metadata only;
+//! playback/download require a separate authorized source chain. The Discover
+//! refresh mirrors the original fixed public metadata endpoints.
 use super::listenfree_collection_results::*;
+use super::listenfree_discover::*;
 use super::listenfree_online_toolbar::{
     ListenFreeOnlineSearchFooter, ListenFreeOnlineSearchToolbars, OnlineSearchToolbarEvent,
     OnlineSearchToolbarState, SearchCategory, SearchLocale, SearchPlatform,
@@ -9,10 +10,11 @@ use super::listenfree_online_toolbar::{
 use crate::ui::{library::ViewSwitchMessage, models::Models, theme::Theme};
 use gpui::{prelude::FluentBuilder, *};
 use meliora_core::online_sources::catalog_search::{
-    self, CatalogCategory, CatalogError, CatalogItem, CatalogProvider, PAGE_SIZE,
+    self, CatalogCategory, CatalogDetail, CatalogError, CatalogHome, CatalogItem, CatalogProvider,
+    HomeCollection, PAGE_SIZE,
 };
 use meliora_settings::SettingsGlobal;
-use std::{rc::Rc, sync::Arc};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc, time::Instant};
 
 #[derive(Clone)]
 struct CatalogHost(Entity<OnlineCatalog>);
@@ -22,14 +24,16 @@ pub(crate) fn host(cx: &mut App) -> Entity<OnlineCatalog> {
         return host.0.clone();
     }
     let entity = cx.new(OnlineCatalog::new);
-    entity.update(cx, |this, cx| this.sync(cx));
+    entity.update(cx, |this, cx| this.on_route(cx));
     cx.set_global(CatalogHost(entity.clone()));
     entity
 }
 pub(crate) fn is_scope(cx: &App) -> bool {
     matches!(
         cx.global::<Models>().switcher_model.read(cx).current(),
-        ViewSwitchMessage::OnlineDiscover | ViewSwitchMessage::OnlineSearch
+        ViewSwitchMessage::OnlineDiscover
+            | ViewSwitchMessage::OnlineSearch
+            | ViewSwitchMessage::OnlineCollection(_)
     )
 }
 pub(crate) fn current_query(cx: &App) -> Option<String> {
@@ -61,10 +65,42 @@ fn localized(zh: bool, a: &'static str, b: &'static str) -> &'static str {
     if zh { a } else { b }
 }
 
+type CoverMap = Rc<RefCell<BTreeMap<String, String>>>;
+fn art_key(item: &CatalogItem) -> Option<String> {
+    let url = item.artwork.as_deref()?;
+    catalog_search::catalog_cover_url(url)?;
+    let domain = match item.category {
+        CatalogCategory::Songs => "song",
+        CatalogCategory::Albums => "album",
+        CatalogCategory::Playlists => "playlist",
+    };
+    Some(format!("{}:{domain}:{}", item.provider.id(), item.id))
+}
+fn render_catalog_cover(id: &str, url: &str, size: f32, radius: f32, thumb: u32) -> AnyElement {
+    use crate::ui::components::managed_image::{ManagedImageKey, managed_image};
+    managed_image(
+        ElementId::Name(id.to_owned().into()),
+        ManagedImageKey::CatalogCover(url.to_owned().into()),
+    )
+    .size(px(size))
+    .rounded(px(radius))
+    .thumb_max(thumb.clamp(72, 640))
+    .object_fit(ObjectFit::Cover)
+    .into_any_element()
+}
+
+struct DetailEntry {
+    id: u64,
+    item: CatalogItem,
+    result: Option<Result<CatalogDetail, CatalogError>>,
+    scroll: UniformListScrollHandle,
+}
 pub struct OnlineCatalog {
     toolbar: Entity<ListenFreeOnlineSearchToolbars>,
     footer: Entity<ListenFreeOnlineSearchFooter>,
     grid: Entity<ListenFreeCollectionResults>,
+    discover: Entity<ListenFreeDiscover>,
+    covers: CoverMap,
     state: OnlineSearchToolbarState,
     query: String,
     rows: Vec<CatalogItem>,
@@ -74,6 +110,16 @@ pub struct OnlineCatalog {
     history: Vec<String>,
     width: f32,
     song_scroll: ScrollHandle,
+    home: Option<CatalogHome>,
+    home_busy: bool,
+    home_partial_error: bool,
+    home_attempted: Option<Instant>,
+    home_generation: u64,
+    details: BTreeMap<u64, DetailEntry>,
+    detail_serial: u64,
+    detail_request: Option<(u64, u64, tokio::task::AbortHandle)>,
+    request_serial: u64,
+    height: f32,
 }
 impl OnlineCatalog {
     fn new(cx: &mut Context<Self>) -> Self {
@@ -82,6 +128,24 @@ impl OnlineCatalog {
         let footer = cx.new(|cx| ListenFreeOnlineSearchFooter::new(state.clone(), cx));
         let grid = cx.new(|cx| {
             ListenFreeCollectionResults::new(Arc::new(CollectionResultsSnapshot::default()), cx)
+        });
+        let covers: CoverMap = Rc::new(RefCell::new(BTreeMap::new()));
+        let cover_map = covers.clone();
+        grid.update(cx, |v, cx| {
+            v.set_artwork_renderer(
+                Some(Rc::new(move |request, _, _| {
+                    let map = cover_map.borrow();
+                    let url = map.get(request.resource_key)?;
+                    Some(render_catalog_cover(
+                        request.element_key,
+                        url,
+                        request.visual_size,
+                        request.corner_radius,
+                        request.source_pixel_size,
+                    ))
+                })),
+                cx,
+            )
         });
         let weak = cx.weak_entity();
         let handler: super::listenfree_online_toolbar::OnlineSearchToolbarEventHandler =
@@ -108,18 +172,106 @@ impl OnlineCatalog {
                         item_id,
                         dataset_generation,
                     } = event;
-                    if this.generation == dataset_generation
-                        && this.rows.iter().any(|r| {
-                            r.provider.id() == item_id.provider.as_str() && r.id == item_id.id
-                        })
+                    if this.generation != dataset_generation
+                        || cx.global::<Models>().switcher_model.read(cx).current()
+                            != ViewSwitchMessage::OnlineSearch
                     {
-                        this.unavailable(cx);
+                        return;
+                    }
+                    let category = match item_id.kind {
+                        CollectionKind::Album => CatalogCategory::Albums,
+                        CollectionKind::Playlist => CatalogCategory::Playlists,
+                    };
+                    if let Some(item) = this
+                        .rows
+                        .iter()
+                        .find(|r| {
+                            r.provider.id() == item_id.provider.as_str()
+                                && r.category == category
+                                && r.id == item_id.id
+                        })
+                        .cloned()
+                    {
+                        // Avoid updating the grid from its own event callback.
+                        let weak = cx.weak_entity();
+                        cx.defer(move |cx| {
+                            let _ = weak.update(cx, |this, cx| this.open_detail(item, cx));
+                        });
                     }
                 });
             }))
         });
+        let discover =
+            cx.new(|cx| ListenFreeDiscover::new(Arc::new(DiscoverSnapshot::default()), cx));
+        let cover_map = covers.clone();
+        discover.update(cx, |v, cx| {
+            v.set_artwork_renderer(
+                Some(Rc::new(move |request, _, _| {
+                    let map = cover_map.borrow();
+                    let url = map.get(request.resource_key)?;
+                    Some(render_catalog_cover(
+                        request.element_key,
+                        url,
+                        request.visual_size,
+                        request.corner_radius,
+                        request.source_pixel_size,
+                    ))
+                })),
+                cx,
+            )
+        });
+        let weak = cx.weak_entity();
+        discover.update(cx, |v, _| {
+            v.set_on_event(Rc::new(move |event, _, cx| {
+                // The child is still in its click callback: defer so syncing its
+                // snapshot never tries to update an already borrowed entity.
+                let weak = weak.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if cx.global::<Models>().switcher_model.read(cx).current()
+                            != ViewSwitchMessage::OnlineDiscover
+                        {
+                            return;
+                        }
+                        match event {
+                            DiscoverEvent::HistoryRequested {
+                                term, generation, ..
+                            } if generation == this.home_generation
+                                && this.history.contains(&term) =>
+                            {
+                                this.submit(&term, cx);
+                                let nav = cx.global::<Models>().switcher_model.clone();
+                                nav.update(cx, |_, cx| cx.emit(ViewSwitchMessage::OnlineSearch));
+                            }
+                            DiscoverEvent::ClearHistory { generation }
+                                if generation == this.home_generation =>
+                            {
+                                this.history.clear();
+                                this.sync(cx);
+                            }
+                            DiscoverEvent::Refresh { generation }
+                                if generation == this.home_generation =>
+                            {
+                                this.refresh_home(cx)
+                            }
+                            DiscoverEvent::CollectionActivated {
+                                item_id,
+                                origin,
+                                generation,
+                                ..
+                            } if generation == this.home_generation => {
+                                if let Some(item) = this.home_item(&item_id, origin) {
+                                    this.open_detail(item, cx);
+                                }
+                            }
+                            _ => {}
+                        }
+                    });
+                });
+            }));
+        });
         let nav = cx.global::<Models>().switcher_model.clone();
-        cx.observe(&nav, |_, _, cx| cx.notify()).detach();
+        cx.observe(&nav, |this, _, cx| this.on_route(cx)).detach();
         let settings = cx.global::<SettingsGlobal>().model.clone();
         cx.observe(&settings, |this, _, cx| this.sync(cx)).detach();
         cx.observe_global::<Theme>(|this, cx| this.sync(cx))
@@ -128,6 +280,8 @@ impl OnlineCatalog {
             toolbar,
             footer,
             grid,
+            discover,
+            covers,
             state,
             query: String::new(),
             rows: Vec::new(),
@@ -137,13 +291,195 @@ impl OnlineCatalog {
             history: Vec::new(),
             width: 700.,
             song_scroll: ScrollHandle::new(),
+            home: None,
+            home_busy: false,
+            home_partial_error: false,
+            home_attempted: None,
+            home_generation: 0,
+            details: BTreeMap::new(),
+            detail_serial: 0,
+            detail_request: None,
+            request_serial: 0,
+            height: 600.,
         }
     }
-    fn unavailable(&self, _cx: &mut Context<Self>) {
-        meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(cntp_i18n::tr!(
-            "LISTENFREE_CATALOG_METADATA_ONLY",
-            "Metadata search only; playback and online collection details are not yet connected."
-        )));
+    fn on_route(&mut self, cx: &mut Context<Self>) {
+        let route = cx.global::<Models>().switcher_model.read(cx).current();
+        if let Some((id, _, task)) = self.detail_request.as_ref() {
+            if route != ViewSwitchMessage::OnlineCollection(*id) {
+                task.abort();
+                self.detail_request = None;
+            }
+        }
+        if let ViewSwitchMessage::OnlineCollection(id) = route {
+            self.request_detail(id, cx);
+        }
+        if route == ViewSwitchMessage::OnlineDiscover
+            && self
+                .home_attempted
+                .is_none_or(|t| t.elapsed().as_secs() >= 1800)
+        {
+            self.refresh_home(cx);
+        }
+        self.sync(cx);
+    }
+    fn refresh_home(&mut self, cx: &mut Context<Self>) {
+        if self.home_busy {
+            return;
+        }
+        self.home_busy = true;
+        self.home_partial_error = false;
+        self.home_attempted = Some(Instant::now());
+        self.sync(cx);
+        let worker = meliora_core::RUNTIME.spawn(catalog_search::discover_home());
+        cx.spawn(async move |this, cx| {
+            let result = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.home_busy = false;
+                this.home_partial_error = result.as_ref().map_or(true, |home| {
+                    home.recommendations.is_err()
+                        || home.charts.is_err()
+                        || home.daily.is_err()
+                        || home.previews.iter().any(Result::is_err)
+                });
+                if let Ok(mut home) = result {
+                    // Keep successful sections when another update has failed,
+                    // exactly as the original page does. Busy/error never
+                    // imply unavailable data is playable.
+                    if let Some(old) = this.home.take() {
+                        if home.recommendations.is_err() && old.recommendations.is_ok() {
+                            home.recommendations = old.recommendations;
+                        }
+                        if home.charts.is_err() && old.charts.is_ok() {
+                            home.charts = old.charts;
+                        }
+                        if home.daily.is_err() && old.daily.is_ok() {
+                            home.daily = old.daily;
+                        }
+                        for (slot, previous) in home.previews.iter_mut().zip(old.previews) {
+                            if slot.is_err() && previous.is_ok() {
+                                *slot = previous;
+                            }
+                        }
+                    }
+                    this.home = Some(home);
+                }
+                this.sync(cx);
+            });
+        })
+        .detach();
+    }
+    fn home_item(
+        &self,
+        id: &DiscoverCollectionId,
+        origin: DiscoverCollectionOrigin,
+    ) -> Option<CatalogItem> {
+        if id.provider.as_str() != "wy" {
+            return None;
+        }
+        let home = self.home.as_ref()?;
+        let rows = match origin {
+            DiscoverCollectionOrigin::Recommendation
+                if id.kind == DiscoverCollectionKind::Playlist =>
+            {
+                home.recommendations.as_ref().ok()?
+            }
+            DiscoverCollectionOrigin::AllCharts if id.kind == DiscoverCollectionKind::Chart => {
+                home.charts.as_ref().ok()?
+            }
+            _ => return None,
+        };
+        rows.iter()
+            .find(|v| v.item.id == id.id)
+            .map(|v| v.item.clone())
+    }
+    fn open_detail(&mut self, item: CatalogItem, cx: &mut Context<Self>) {
+        let existing = self.details.iter().find_map(|(&id, entry)| {
+            (entry.item.provider == item.provider
+                && entry.item.category == item.category
+                && entry.item.id == item.id)
+                .then_some(id)
+        });
+        let id = if let Some(id) = existing {
+            if let Some(entry) = self.details.get_mut(&id) {
+                let incomplete = match entry.result.as_ref() {
+                    Some(Err(_)) => true,
+                    Some(Ok(result)) => {
+                        result.total.is_some_and(|n| n > result.tracks.len() as u64)
+                    }
+                    None => false,
+                };
+                if incomplete {
+                    entry.result = None;
+                }
+            }
+            id
+        } else {
+            self.detail_serial += 1;
+            let id = self.detail_serial;
+            self.details.insert(
+                id,
+                DetailEntry {
+                    id,
+                    item,
+                    result: None,
+                    scroll: UniformListScrollHandle::new(),
+                },
+            );
+            // Navigation history is bounded; keep only that many identities.
+            while self.details.len() > 100 {
+                self.details.pop_first();
+            }
+            id
+        };
+        let nav = cx.global::<Models>().switcher_model.clone();
+        nav.update(cx, |_, cx| cx.emit(ViewSwitchMessage::OnlineCollection(id)));
+    }
+    fn request_detail(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.detail_request.is_some() {
+            return;
+        }
+        let Some(entry) = self.details.get(&id) else {
+            return;
+        };
+        if entry.result.is_some() {
+            return;
+        }
+        let item = entry.item.clone();
+        let worker = meliora_core::RUNTIME
+            .spawn(async move { catalog_search::collection_detail(&item).await });
+        self.request_serial = self.request_serial.wrapping_add(1);
+        let request_id = self.request_serial;
+        self.detail_request = Some((id, request_id, worker.abort_handle()));
+        cx.spawn(async move |this, cx| {
+            let result = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this
+                    .detail_request
+                    .as_ref()
+                    .is_some_and(|(current, serial, _)| *current == id && *serial == request_id)
+                {
+                    return;
+                }
+                this.detail_request = None;
+                if let Some(entry) = this.details.get_mut(&id) {
+                    entry.result = Some(result.unwrap_or(Err(CatalogError::Network)));
+                }
+                // Keep at most four loaded collection datasets (up to 5,000
+                // rows each); old history retains only id/scroll and reloads.
+                let mut loaded = this.details.values().filter(|e| e.result.is_some()).count();
+                for (&other, entry) in &mut this.details {
+                    if loaded <= 4 {
+                        break;
+                    }
+                    if other != id && entry.result.take().is_some() {
+                        loaded -= 1;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
     fn event(&mut self, event: OnlineSearchToolbarEvent, cx: &mut Context<Self>) {
         match event {
@@ -301,6 +637,42 @@ impl OnlineCatalog {
         self.state.canvas_dark = meliora_ui_core::canvas_background::is_dark_canvas(cx);
         self.state.reduced_motion = settings.reduced_motion;
         let remember = settings.remember_scroll_position;
+        // Replace the opaque capability map on every snapshot, not a
+        // general URL passthrough. Existing managed image cache owns bytes.
+        {
+            let mut covers = self.covers.borrow_mut();
+            covers.clear();
+            let mut insert = |item: &CatalogItem| {
+                if let (Some(key), Some(url)) = (art_key(item), item.artwork.as_ref()) {
+                    covers.insert(key, url.clone());
+                }
+            };
+            for r in &self.rows {
+                insert(r);
+            }
+            if let Some(home) = self.home.as_ref() {
+                for r in home
+                    .recommendations
+                    .as_ref()
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .chain(home.charts.as_ref().ok().into_iter().flatten())
+                {
+                    insert(&r.item);
+                }
+                for preview in home.previews.iter().filter_map(|p| p.as_ref().ok()) {
+                    for r in &preview.tracks {
+                        insert(r);
+                    }
+                }
+                if let Ok((r, _)) = &home.daily {
+                    for item in r {
+                        insert(item);
+                    }
+                }
+            }
+        }
         let category = match self.state.category {
             SearchCategory::Songs => CollectionCategory::Songs,
             SearchCategory::Playlists => CollectionCategory::Playlists,
@@ -330,7 +702,7 @@ impl OnlineCatalog {
                     CollectionItemId::new(provider.clone(), kind, r.id.clone()),
                     r.title.clone(),
                     subtitle,
-                    None,
+                    art_key(r).map(CollectionArtwork::new),
                 ))
             })
             .collect();
@@ -370,130 +742,173 @@ impl OnlineCatalog {
             .update(cx, |v, cx| v.sync_state(self.state.clone(), cx));
         self.grid
             .update(cx, |v, cx| v.sync_snapshot(Arc::new(snapshot), cx));
+        let unavailable = || DiscoverSectionStatus::Unavailable {
+            reason: Some(
+                localized(
+                    zh,
+                    "暂时无法加载，请刷新重试",
+                    "Unavailable; refresh to retry",
+                )
+                .into(),
+            ),
+        };
+        let collection = |r: &HomeCollection, kind| {
+            DiscoverCollectionItem::new(
+                DiscoverCollectionId::new(DiscoverProviderId::new("wy"), kind, r.item.id.clone()),
+                r.item.title.clone(),
+                r.subtitle.clone(),
+                r.play_count,
+                art_key(&r.item).map(|k| DiscoverArtworkToken::new(k, 320)),
+            )
+        };
+        let track = |r: &CatalogItem| {
+            DiscoverTrackItem::new(
+                DiscoverTrackId::new(DiscoverProviderId::new("wy"), r.id.clone(), None),
+                r.title.clone(),
+                r.artist.clone(),
+                r.album.clone(),
+                r.duration_ms,
+                art_key(r).map(|k| DiscoverArtworkToken::new(k, 256)),
+            )
+        };
+        let recommendations = self
+            .home
+            .as_ref()
+            .and_then(|h| h.recommendations.as_ref().ok());
+        let charts = self.home.as_ref().and_then(|h| h.charts.as_ref().ok());
+        let daily = self.home.as_ref().and_then(|h| h.daily.as_ref().ok());
+        let previews = self
+            .home
+            .as_ref()
+            .map(|h| {
+                h.previews
+                    .iter()
+                    .filter_map(|r| r.as_ref().ok())
+                    .map(|d| DiscoverChartPreview {
+                        chart_id: DiscoverCollectionId::new(
+                            DiscoverProviderId::new("wy"),
+                            DiscoverCollectionKind::Chart,
+                            d.collection.id.clone(),
+                        ),
+                        title: d.collection.title.clone(),
+                        tracks: Arc::from(d.tracks.iter().map(track).collect::<Vec<_>>()),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let discover = DiscoverSnapshot {
+            generation: self.home_generation,
+            locale: if zh {
+                DiscoverLocale::Chinese
+            } else {
+                DiscoverLocale::English
+            },
+            theme: DiscoverTheme {
+                dark_mode: dark,
+                canvas_dark: self.state.canvas_dark,
+            },
+            motion: DiscoverMotion {
+                motion_enabled: !self.state.reduced_motion,
+                bright_style: false,
+                reduced_motion: self.state.reduced_motion,
+            },
+            remember_scroll_position: remember,
+            visible: cx.global::<Models>().switcher_model.read(cx).current()
+                == ViewSwitchMessage::OnlineDiscover,
+            home_busy: self.home_busy,
+            home_error: self.home_partial_error.then(|| {
+                localized(
+                    zh,
+                    "部分推荐暂时无法更新，请稍后重试",
+                    "Some recommendations could not be updated; please try again",
+                )
+                .into()
+            }),
+            recommendations_status: if recommendations.is_some() {
+                DiscoverSectionStatus::Available
+            } else {
+                unavailable()
+            },
+            recommendations: Arc::from(
+                recommendations
+                    .into_iter()
+                    .flatten()
+                    .map(|r| collection(r, DiscoverCollectionKind::Playlist))
+                    .collect::<Vec<_>>(),
+            ),
+            charts_status: if charts.is_some() {
+                DiscoverSectionStatus::Available
+            } else {
+                unavailable()
+            },
+            all_charts: Arc::from(
+                charts
+                    .into_iter()
+                    .flatten()
+                    .map(|r| collection(r, DiscoverCollectionKind::Chart))
+                    .collect::<Vec<_>>(),
+            ),
+            chart_previews: Arc::from(previews),
+            daily_status: if daily.is_some() {
+                DiscoverSectionStatus::Available
+            } else {
+                unavailable()
+            },
+            daily_tracks: Arc::from(
+                daily
+                    .into_iter()
+                    .flat_map(|(r, _)| r)
+                    .map(track)
+                    .collect::<Vec<_>>(),
+            ),
+            daily_source: if daily.is_some_and(|(_, fallback)| *fallback) {
+                localized(zh, "网易云推荐新歌", "NetEase recommended new songs")
+            } else {
+                localized(zh, "网易云每日推荐", "NetEase daily recommendations")
+            }
+            .into(),
+            search_history: Arc::from(self.history.clone()),
+            capabilities: DiscoverCapabilities {
+                allow_refresh: true,
+                allow_collection_activate: true,
+                allow_track_activate: false,
+                allow_track_download: false,
+                allow_track_favorite: false,
+                allow_track_play_next: false,
+                allow_track_context_menu: false,
+            },
+            ..DiscoverSnapshot::default()
+        };
+        self.discover
+            .update(cx, |v, cx| v.sync_snapshot(Arc::new(discover), cx));
         cx.notify();
     }
-    fn set_width(&mut self, w: f32, cx: &mut Context<Self>) {
-        if !w.is_finite() || (w - self.width).abs() < 0.5 {
+    fn set_size(&mut self, w: f32, h: f32, cx: &mut Context<Self>) {
+        if !w.is_finite()
+            || !h.is_finite()
+            || ((w - self.width).abs() < 0.5 && (h - self.height).abs() < 0.5)
+        {
             return;
         }
         self.width = w;
+        self.height = h;
         self.toolbar
             .update(cx, |v, cx| v.set_page_width(Some(w), cx));
         self.footer
             .update(cx, |v, cx| v.set_page_width(Some(w), cx));
         cx.notify();
     }
-    fn discover(&self, cx: &mut Context<Self>) -> AnyElement {
-        let zh = language(cx);
-        let theme = meliora_ui_core::canvas_background::theme(cx);
-        let primary = theme.text;
-        let secondary = theme.text_secondary;
-        let heading = move |text: &'static str| {
-            div()
-                .text_size(px(22.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(primary)
-                .child(text)
+    fn songs(&self, detail: Option<&DetailEntry>, cx: &mut Context<Self>) -> AnyElement {
+        let rows = if let Some(entry) = detail {
+            entry
+                .result
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .map(|d| d.tracks.as_slice())
+                .unwrap_or(&[])
+        } else {
+            &self.rows
         };
-        let section = |title: &'static str, notice: &'static str, h: f32| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(16.))
-                .child(heading(title))
-                .child(
-                    div()
-                        .h(px(h))
-                        .flex()
-                        .justify_center()
-                        .items_center()
-                        .text_size(px(13.))
-                        .text_color(secondary)
-                        .child(notice),
-                )
-        };
-        div()
-            .id("lf-discover")
-            .size_full()
-            .overflow_y_scroll()
-            .px(px(26.))
-            .pt(px(18.))
-            .pb(px(128.))
-            .flex()
-            .flex_col()
-            .gap(px(28.))
-            .child(section(
-                localized(zh, "推荐歌单", "Recommended playlists"),
-                localized(zh, "暂时没有推荐歌单", "Recommendations not yet available"),
-                34.,
-            ))
-            .child(section(
-                localized(zh, "网易云榜单", "NetEase charts"),
-                localized(zh, "榜单暂时无法加载", "Charts not yet available"),
-                382.,
-            ))
-            .child(section(
-                localized(zh, "每日推荐", "Daily recommendations"),
-                localized(
-                    zh,
-                    "每日推荐暂时无法加载",
-                    "Daily recommendations not yet available",
-                ),
-                208.,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(heading(localized(zh, "搜索历史", "Search history")))
-                    .child(
-                        div()
-                            .id("clear-search-history")
-                            .text_size(px(12.))
-                            .cursor_pointer()
-                            .text_color(secondary)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.history.clear();
-                                cx.notify();
-                            }))
-                            .child(localized(zh, "清除", "Clear")),
-                    ),
-            )
-            .child(if self.history.is_empty() {
-                div()
-                    .text_size(px(12.))
-                    .text_color(secondary)
-                    .child(localized(
-                        zh,
-                        "搜索过的关键词会留在这里",
-                        "Search terms appear here",
-                    ))
-                    .into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .children(self.history.iter().enumerate().map(|(i, s)| {
-                        let query = s.clone();
-                        div()
-                            .id(("search-history", i))
-                            .rounded_full()
-                            .h(px(32.))
-                            .px(px(12.))
-                            .flex()
-                            .items_center()
-                            .text_color(primary)
-                            .cursor_pointer()
-                            .on_click(move |_, _, cx| submit(&query, cx))
-                            .child(s.clone())
-                    }))
-                    .into_any_element()
-            })
-            .into_any_element()
-    }
-    fn songs(&self, cx: &mut Context<Self>) -> AnyElement {
         let zh = language(cx);
         let theme = meliora_ui_core::canvas_background::theme(cx);
         let primary = theme.text;
@@ -503,7 +918,7 @@ impl OnlineCatalog {
             LISTENFREE_HEART, LISTENFREE_MUSIC, LISTENFREE_PLAY, icon,
         };
         use crate::ui::library_table::listenfree_song_layout as geo;
-        let table_w = (self.width - 8.).max(0.);
+        let table_w = (self.width - if detail.is_some() { 48. } else { 8. }).max(0.);
         let tight = geo::is_compact_width(table_w);
         let m = geo::compute_song_metrics(tight);
         let title_start = m.number_width + m.cover_gap_left + m.cover_size + m.title_gap_left;
@@ -563,187 +978,252 @@ impl OnlineCatalog {
                     .justify_end()
                     .child(localized(zh, "时长", "Time")),
             );
-        let empty = self.rows.is_empty() && !self.state.busy && self.state.has_query;
-        let error = self.error.clone().unwrap_or_else(|| {
-            if zh {
-                format!("没有找到“{}”", self.query)
-            } else {
-                format!("No results for “{}”", self.query)
+        let empty = detail.map_or_else(
+            || rows.is_empty() && !self.state.busy && self.state.has_query,
+            |e| e.result.is_none() || rows.is_empty(),
+        );
+        let error = if let Some(entry) = detail {
+            match entry.result.as_ref() {
+                None => localized(zh, "正在加载歌曲…", "Loading tracks…"),
+                Some(Err(CatalogError::UnsupportedResponse)) => localized(
+                    zh,
+                    "该来源暂不支持此集合详情",
+                    "This collection detail is not supported",
+                ),
+                Some(Err(_)) => {
+                    localized(zh, "集合详情加载失败", "Could not load collection details")
+                }
+                Some(Ok(_)) => localized(zh, "暂无歌曲", "No tracks"),
             }
-        });
+            .to_owned()
+        } else {
+            self.error.clone().unwrap_or_else(|| {
+                if zh {
+                    format!("没有找到“{}”", self.query)
+                } else {
+                    format!("No results for “{}”", self.query)
+                }
+            })
+        };
+        let row_view = move |i: usize, row: &CatalogItem, fallback: Option<&str>| {
+            let d = row
+                .duration_ms
+                .map(|ms| format!("{}:{:02}", ms / 60000, ms / 1000 % 60))
+                .unwrap_or_default();
+            let cover_url = row.artwork.as_deref().or(fallback);
+            let group: SharedString = format!("lf-catalog-song-{i}").into();
+            let artist = if row.artist.is_empty() {
+                localized(zh, "未知艺术家", "Unknown artist").to_owned()
+            } else {
+                row.artist.clone()
+            };
+            let subtitle = if tight && !row.album.is_empty() {
+                format!("{} · {}", artist, row.album)
+            } else {
+                artist
+            };
+            div()
+                .id(("lf-catalog-song", i))
+                .group(group.clone())
+                .relative()
+                .w_full()
+                .h(px(m.row_height))
+                .rounded(px(m.row_radius))
+                .text_color(primary)
+                .hover(|v| v.bg(hover))
+                .on_click(|event: &ClickEvent, _, _| {
+                    if event.click_count() > 1 {
+                        meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(
+                            cntp_i18n::tr!(
+                                "LISTENFREE_CATALOG_METADATA_ONLY",
+                                "Metadata only; authorized online playback is not yet connected."
+                            ),
+                        ));
+                    }
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(2.))
+                        .h_full()
+                        .w(px(m.number_width - 2.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.))
+                        .text_color(secondary)
+                        .group_hover(group.clone(), |v| v.opacity(0.))
+                        .child((i + 1).to_string()),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .h_full()
+                        .w(px(m.number_width))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .opacity(0.)
+                        .group_hover(group.clone(), |v| v.opacity(0.3))
+                        .child(icon(LISTENFREE_PLAY).size(px(16.)).text_color(primary)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(m.number_width + m.cover_gap_left))
+                        .top(px((m.row_height - m.cover_size) * 0.5))
+                        .size(px(m.cover_size))
+                        .rounded(px(m.cover_radius))
+                        .overflow_hidden()
+                        .bg(rgb(0x8597a5))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            icon(LISTENFREE_MUSIC)
+                                .size(px(17.))
+                                .text_color(rgba(0xffffffe0)),
+                        )
+                        .when_some(cover_url, |v, url| {
+                            v.child(div().absolute().inset_0().child(render_catalog_cover(
+                                &format!("lf-row-cover-{}-{}-{i}", row.provider.id(), row.id),
+                                url,
+                                m.cover_size,
+                                m.cover_radius,
+                                128,
+                            )))
+                        }),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(title_start))
+                        .w(px(title_width))
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(m.title_font_size))
+                                .font_weight(FontWeight::MEDIUM)
+                                .truncate()
+                                .child(row.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(m.subtitle_font_size))
+                                .text_color(secondary)
+                                .truncate()
+                                .child(subtitle),
+                        ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(title_start + title_width))
+                        .w(px(m.action_width))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .opacity(0.)
+                        .group_hover(group, |v| v.opacity(0.3))
+                        .children(
+                            [
+                                "!bundled:icons/listenfree-download.svg",
+                                LISTENFREE_HEART,
+                                "!bundled:icons/listenfree-playNext.svg",
+                            ]
+                            .map(|glyph| {
+                                div()
+                                    .w(px(m.action_width / 3.))
+                                    .h(px(34.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon(glyph).size(px(18.)).text_color(secondary))
+                            }),
+                        ),
+                )
+                .when(!tight, |v| {
+                    v.child(
+                        div()
+                            .absolute()
+                            .left(px(title_start + title_width + m.action_width + 8.))
+                            .w(px((album_width - 16.).max(0.)))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.))
+                            .text_color(secondary)
+                            .child(div().w_full().truncate().child(row.album.clone())),
+                    )
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(8.))
+                        .w(px(m.time_width))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .text_size(px(11.))
+                        .text_color(secondary)
+                        .child(d),
+                )
+                .into_any_element()
+        };
+        let list = if let Some(entry) = detail {
+            let entity = cx.entity();
+            let id = entry.id;
+            // Original long online playlists use a virtual SongTable. No
+            // per-track UI or artwork creation for rows off screen.
+            uniform_list(
+                ("lf-online-detail-rows", id),
+                rows.len(),
+                move |range, _, cx| {
+                    let host = entity.read(cx);
+                    let Some(entry) = host.details.get(&id) else {
+                        return Vec::new();
+                    };
+                    let Some(Ok(detail)) = entry.result.as_ref() else {
+                        return Vec::new();
+                    };
+                    let fallback = detail.collection.artwork.as_deref();
+                    range
+                        .filter_map(|i| detail.tracks.get(i).map(|row| row_view(i, row, fallback)))
+                        .collect()
+                },
+            )
+            .track_scroll(&entry.scroll)
+            .size_full()
+            .into_any_element()
+        } else {
+            div()
+                .id("lf-song-results")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.song_scroll)
+                .children(
+                    rows.iter()
+                        .enumerate()
+                        .map(|(i, row)| row_view(i, row, None)),
+                )
+                .when(self.state.has_query, |v| v.child(self.footer.clone()))
+                .into_any_element()
+        };
         div()
             .absolute()
             .inset_0()
-            .pt(px(56.))
-            .px(px(4.))
+            .pt(px(if detail.is_some() { 0. } else { 56. }))
+            .px(px(if detail.is_some() { 0. } else { 4. }))
             .flex()
             .flex_col()
-            .child(head)
-            .child(
-                div()
-                    .id("lf-song-results")
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.song_scroll)
-                    .children(self.rows.iter().enumerate().map(|(i, row)| {
-                        let d = row
-                            .duration_ms
-                            .map(|ms| format!("{}:{:02}", ms / 60000, ms / 1000 % 60))
-                            .unwrap_or_default();
-                        let group: SharedString = format!("lf-catalog-song-{i}").into();
-                        let artist = if row.artist.is_empty() {
-                            localized(zh, "未知艺术家", "Unknown artist").to_owned()
-                        } else {
-                            row.artist.clone()
-                        };
-                        let subtitle = if tight && !row.album.is_empty() {
-                            format!("{} · {}", artist, row.album)
-                        } else {
-                            artist
-                        };
-                        div()
-                            .id(("lf-catalog-song", i))
-                            .group(group.clone())
-                            .relative()
-                            .w_full()
-                            .h(px(m.row_height))
-                            .rounded(px(m.row_radius))
-                            .text_color(primary)
-                            .hover(|v| v.bg(hover))
-                            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
-                                if event.click_count() > 1 {
-                                    this.unavailable(cx);
-                                }
-                            }))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(2.))
-                                    .h_full()
-                                    .w(px(m.number_width - 2.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(12.))
-                                    .text_color(secondary)
-                                    .group_hover(group.clone(), |v| v.opacity(0.))
-                                    .child((i + 1).to_string()),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .h_full()
-                                    .w(px(m.number_width))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .opacity(0.)
-                                    .group_hover(group.clone(), |v| v.opacity(0.3))
-                                    .child(icon(LISTENFREE_PLAY).size(px(16.)).text_color(primary)),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(m.number_width + m.cover_gap_left))
-                                    .top(px((m.row_height - m.cover_size) * 0.5))
-                                    .size(px(m.cover_size))
-                                    .rounded(px(m.cover_radius))
-                                    .bg(rgb(0x8597a5))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        icon(LISTENFREE_MUSIC)
-                                            .size(px(17.))
-                                            .text_color(rgba(0xe0ffffff)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(title_start))
-                                    .w(px(title_width))
-                                    .h_full()
-                                    .flex()
-                                    .flex_col()
-                                    .justify_center()
-                                    .gap(px(4.))
-                                    .child(
-                                        div()
-                                            .text_size(px(m.title_font_size))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .truncate()
-                                            .child(row.title.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(m.subtitle_font_size))
-                                            .text_color(secondary)
-                                            .truncate()
-                                            .child(subtitle),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(title_start + title_width))
-                                    .w(px(m.action_width))
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .opacity(0.)
-                                    .group_hover(group, |v| v.opacity(0.3))
-                                    .children(
-                                        [
-                                            "!bundled:icons/listenfree-download.svg",
-                                            LISTENFREE_HEART,
-                                            "!bundled:icons/listenfree-playNext.svg",
-                                        ]
-                                        .map(|glyph| {
-                                            div()
-                                                .w(px(m.action_width / 3.))
-                                                .h(px(34.))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(
-                                                    icon(glyph).size(px(18.)).text_color(secondary),
-                                                )
-                                        }),
-                                    ),
-                            )
-                            .when(!tight, |v| {
-                                v.child(
-                                    div()
-                                        .absolute()
-                                        .left(px(title_start + title_width + m.action_width + 8.))
-                                        .w(px((album_width - 16.).max(0.)))
-                                        .h_full()
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(12.))
-                                        .text_color(secondary)
-                                        .child(div().w_full().truncate().child(row.album.clone())),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .absolute()
-                                    .right(px(8.))
-                                    .w(px(m.time_width))
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_end()
-                                    .text_size(px(11.))
-                                    .text_color(secondary)
-                                    .child(d),
-                            )
-                    }))
-                    .when(self.state.has_query, |v| v.child(self.footer.clone())),
-            )
+            .child(head.flex_shrink_0())
+            .child(div().flex_1().min_h(px(0.)).child(list))
             .when(empty, |v| {
                 v.child(
                     div()
@@ -755,18 +1235,197 @@ impl OnlineCatalog {
                         .justify_center()
                         .gap(px(8.))
                         .child(div().text_size(px(16.)).child(error))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(secondary)
-                                .child(localized(
+                        .when(detail.is_none(), |v| {
+                            v.child(div().text_size(px(12.)).text_color(secondary).child(
+                                localized(
                                     zh,
                                     "换一个关键词，或切换平台和分类。",
                                     "Try another search term, provider or category.",
-                                )),
-                        ),
+                                ),
+                            ))
+                        }),
                 )
             })
+            .into_any_element()
+    }
+    fn detail_view(&self, id: u64, cx: &mut Context<Self>) -> AnyElement {
+        use crate::ui::components::{
+            icons::{LISTENFREE_HEART, LISTENFREE_MUSIC, icon},
+            tooltip::build_tooltip,
+        };
+        use crate::ui::library::playlist_view::layout as geo;
+        let zh = language(cx);
+        let c = meliora_ui_core::canvas_background::theme(cx);
+        let Some(entry) = self.details.get(&id) else {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(c.text_secondary)
+                .child(localized(
+                    zh,
+                    "此集合已不在本次会话的缓存中",
+                    "This collection is no longer in the session cache",
+                ))
+                .into_any_element();
+        };
+        let detail = entry.result.as_ref().and_then(|r| r.as_ref().ok());
+        let item = detail.map(|d| &d.collection).unwrap_or(&entry.item);
+        let count = detail.and_then(|d| d.total).or(item.count);
+        let mut subtitle = count
+            .map(|n| {
+                format!(
+                    "{}{}{}{}",
+                    item.artist,
+                    if item.artist.is_empty() { "" } else { " · " },
+                    n,
+                    localized(zh, " 首歌曲", " tracks")
+                )
+            })
+            .unwrap_or_else(|| item.artist.clone());
+        if let Some((n, total)) = detail.and_then(|d| {
+            d.total
+                .filter(|&total| total > d.tracks.len() as u64)
+                .map(|total| (d.tracks.len(), total))
+        }) {
+            subtitle.push_str(&format!(
+                " · {n}/{total} {}",
+                localized(zh, "已加载", "loaded")
+            ));
+        }
+        let cover = geo::qml_cover_size(self.width, self.height);
+        let controls = geo::header_color_roles(self.state.canvas_dark);
+        let disabled_hint: SharedString = localized(
+            zh,
+            "在线播放及收藏下载尚未接入",
+            "Authorized playback, favorites and download not yet connected",
+        )
+        .into();
+        let disabled_button = |label: &'static str| {
+            div()
+                .id(label)
+                .h(px(geo::UI_BUTTON_HEIGHT))
+                .min_w(px(geo::UI_BUTTON_MIN_WIDTH))
+                .px(px(geo::UI_BUTTON_PADDING_X))
+                .rounded(px(geo::UI_BUTTON_RADIUS))
+                .bg(rgba(controls.action_surface_rgba))
+                .border_1()
+                .border_color(rgba(controls.action_border_rgba))
+                .text_size(px(geo::UI_BUTTON_FONT_SIZE))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(c.text)
+                .opacity(0.38)
+                .tooltip(build_tooltip(disabled_hint.clone()))
+                .child(label)
+        };
+        let disabled_icon = |path: &'static str| {
+            div()
+                .id(path)
+                .size(px(36.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .opacity(0.38)
+                .tooltip(build_tooltip(disabled_hint.clone()))
+                .child(icon(path).size(px(18.)).text_color(c.text))
+        };
+        div()
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .child(
+                div()
+                    .absolute()
+                    .top(px(20.))
+                    .left(px(32.))
+                    .right(px(32.))
+                    .h(px(cover + 40.))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(20.))
+                            .left_0()
+                            .size(px(cover))
+                            .rounded(px(16.))
+                            .overflow_hidden()
+                            .bg(rgb(0x8597a5))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                icon(LISTENFREE_MUSIC)
+                                    .size(px(30.))
+                                    .text_color(rgba(geo::PLACEHOLDER_GLYPH_RGBA)),
+                            )
+                            .when_some(item.artwork.as_deref(), |v, url| {
+                                v.child(div().absolute().inset_0().child(render_catalog_cover(
+                                    "lf-catalog-detail-cover",
+                                    url,
+                                    cover,
+                                    16.,
+                                    640,
+                                )))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(32.))
+                            .left(px(cover + 20.))
+                            .right_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.))
+                            .child(
+                                div()
+                                    .text_color(c.text)
+                                    .text_size(px(24.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child(item.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_color(c.text_secondary)
+                                    .text_size(px(12.))
+                                    .truncate()
+                                    .child(subtitle),
+                            )
+                            .when_some(detail.and_then(|d| d.play_count), |v, n| {
+                                v.child(
+                                    div().text_color(c.text_secondary).text_size(px(11.)).child(
+                                        format!("{}{}", n, localized(zh, " 次播放", " plays")),
+                                    ),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(cover + 20.))
+                            .bottom(px(32.))
+                            .flex()
+                            .items_center()
+                            .gap(px(14.))
+                            .child(disabled_button(localized(zh, "播放全部", "Play all")))
+                            .child(disabled_button(localized(zh, "随机播放", "Shuffle")))
+                            .child(disabled_icon("!bundled:icons/listenfree-download.svg"))
+                            .child(disabled_icon(LISTENFREE_HEART)),
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(24.))
+                    .right(px(24.))
+                    .top(px(82. + cover))
+                    .bottom(px(6.))
+                    .child(self.songs(Some(entry), cx)),
+            )
             .into_any_element()
     }
 }
@@ -775,26 +1434,36 @@ impl Render for OnlineCatalog {
         if cx.global::<Models>().switcher_model.read(cx).current()
             == ViewSwitchMessage::OnlineDiscover
         {
-            return self.discover(cx);
+            return self.discover.clone().into_any_element();
         }
         let weak = cx.weak_entity();
-        let width = self.width;
+        let (width, height) = (self.width, self.height);
         let probe = div().absolute().inset_0().child(
             canvas(
-                |b, _, _| f32::from(b.size.width),
-                move |_, w, _, cx| {
-                    if (w - width).abs() > 0.5 {
+                |b, _, _| (f32::from(b.size.width), f32::from(b.size.height)),
+                move |_, (w, h), _, cx| {
+                    if (w - width).abs() > 0.5 || (h - height).abs() > 0.5 {
                         let weak = weak.clone();
                         cx.defer(move |cx| {
-                            let _ = weak.update(cx, |this, cx| this.set_width(w, cx));
+                            let _ = weak.update(cx, |this, cx| this.set_size(w, h, cx));
                         });
                     }
                 },
             )
             .size_full(),
         );
+        if let ViewSwitchMessage::OnlineCollection(id) =
+            cx.global::<Models>().switcher_model.read(cx).current()
+        {
+            return div()
+                .size_full()
+                .relative()
+                .child(probe)
+                .child(self.detail_view(id, cx))
+                .into_any_element();
+        }
         let content = if self.state.category == SearchCategory::Songs {
-            self.songs(cx)
+            self.songs(None, cx)
         } else {
             self.grid.clone().into_any_element()
         };

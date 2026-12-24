@@ -209,6 +209,9 @@ pub enum ManagedImageKey {
     /// 经 HTTP 拉取的在线专辑封面（酷狗曲目封面 URL）。
     #[cfg(feature = "online_sources")]
     HttpCover(SharedString),
+    /// Strict provider-owned public catalog image; no arbitrary network URL.
+    #[cfg(feature = "online_sources")]
+    CatalogCover(SharedString),
     /// 同一张封面，但拉取时先试音源的大图显示档（酷狗 `stdmusic/480`），失败再退回原缩略图
     /// ——给沉浸页背景与标签用：256px 缩略图拉伸到整窗会糊成一团。见
     /// `online_sources::cover_art`。
@@ -877,6 +880,12 @@ impl ManagedImageKey {
                 Ok(decode_bounded_with_permit(bytes, thumb_size).await?)
             }
             #[cfg(feature = "online_sources")]
+            ManagedImageKey::CatalogCover(url) => {
+                let bytes = meliora_core::online_sources::catalog_search::fetch_catalog_cover(url).await?;
+                let Some(bytes) = bytes else { return Ok(None) };
+                Ok(decode_bounded_with_permit(bytes, thumb_size).await?)
+            }
+            #[cfg(feature = "online_sources")]
             ManagedImageKey::HttpCoverLarge(url) => {
                 // 缩略图类消费（圆盘标签 512 等）阶梯封顶显示×4：512 显示
                 // 用 2048 源已是 4× 过采样，观感与 4096 无差、解码成本
@@ -915,6 +924,8 @@ impl ManagedImageKey {
                     (ManagedImageKey::HttpCover(_), _) => unreachable!(),
                     #[cfg(feature = "online_sources")]
                     (ManagedImageKey::HttpCoverLarge(_), _) => unreachable!(),
+                    #[cfg(feature = "online_sources")]
+                    (ManagedImageKey::CatalogCover(_), _) => unreachable!(),
                 };
                 let Some((image_encoded,)): Option<(Option<Vec<u8>>,)> =
                     sqlx::query_as(query).bind(id).fetch_optional(&pool).await?
