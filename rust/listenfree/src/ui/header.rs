@@ -24,7 +24,7 @@ use super::{
 use crate::ui::components::icons::{CROSS, LISTENFREE_SIDEBAR, MAXIMIZE, MINIMIZE, MINUS};
 use crate::ui::design::{ICON_MD, ICON_SM};
 use crate::ui::{
-    components::input::TextInput,
+    components::input::{TextInput, EnrichedInputAction},
     components::{
         icons::{
             ARROW_LEFT, ARROW_RIGHT, FOLDER_BOLT, FOLDER_SEARCH, MOON, SEARCH, SETTINGS, SUN, icon,
@@ -88,6 +88,7 @@ fn nav_switch_button(
     if can_go {
         let vsm = vsm.clone();
         btn.on_click(move |_, _, cx| {
+            if message == ViewSwitchMessage::Back && crate::ui::library::album_view::mosaic_host::close_top(cx) { return; }
             vsm.update(cx, |_, cx| cx.emit(message));
         })
         .into_any_element()
@@ -101,9 +102,9 @@ pub struct NavButtons {}
 
 impl RenderOnce for NavButtons {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let theme = cx.global::<Theme>();
+        let theme = crate::ui::library::album_view::mosaic_host::chrome_theme(cx);
         let vsm = cx.global::<Models>().switcher_model.clone();
-        let can_go_back = vsm.read(cx).can_go_back();
+        let can_go_back = vsm.read(cx).can_go_back() || crate::ui::library::album_view::mosaic_host::can_close(cx);
         let can_go_forward = vsm.read(cx).can_go_forward();
 
         div()
@@ -119,7 +120,7 @@ impl RenderOnce for NavButtons {
                 tr!("ACTION_GO_BACK").into(),
                 can_go_back,
                 &vsm,
-                theme,
+                &theme,
             ))
             .child(nav_switch_button(
                 "forward",
@@ -128,7 +129,7 @@ impl RenderOnce for NavButtons {
                 tr!("ACTION_GO_FORWARD").into(),
                 can_go_forward,
                 &vsm,
-                theme,
+                &theme,
             ))
     }
 }
@@ -257,13 +258,39 @@ fn traffic_cluster(window: &mut Window, cx: &mut App) -> impl IntoElement {
         .child(traffic_button(TrafficAction::Close, reveal_glyph, window))
 }
 
+fn album_filter_placeholder(cx:&App)->SharedString {
+    if cx.global::<SettingsGlobal>().model.read(cx).interface.language.starts_with("zh") {
+        "在专辑中搜索".into()
+    } else {"Search in Albums".into()}
+}
+
 pub struct Header {
     scan_status: Entity<ScanStatus>,
     settings: Entity<Settings>,
     local_filter: Entity<TextInput>,
+    album_filter: Entity<TextInput>,
+    album_focus_observers: Option<(Subscription,Subscription)>,
+    search_width_motion: (f32,f32,std::time::Instant),
 }
 
 impl Header {
+    /// AppShell.qml searchField.width uses 210/244 logical px, 320 ms OutCubic.
+    fn mosaic_search_width(&mut self, focused:bool, window:&mut Window,cx:&App)->f32 {
+        let wanted=if focused {244.} else {210.};
+        let reduced=cx.global::<SettingsGlobal>().model.read(cx).interface.reduced_motion;
+        if reduced {self.search_width_motion=(wanted,wanted,std::time::Instant::now());return wanted;}
+        let now=std::time::Instant::now();
+        let (from,target,started)=self.search_width_motion;
+        let t=(now.duration_since(started).as_secs_f32()/0.320).clamp(0.,1.);
+        let current=from+(target-from)*(1.-(1.-t).powi(3));
+        if target!=wanted {self.search_width_motion=(current,wanted,now);window.request_animation_frame();}
+        else if t<1. && from!=target {window.request_animation_frame();}
+        current
+    }
+
+    pub fn album_filter_is_focused(&self, window:&Window, cx:&App)->bool {
+        crate::ui::library::album_view::mosaic_host::mosaic_active(cx) && self.album_filter.read(cx).focus_handle(cx).is_focused(window)
+    }
     pub fn new(cx: &mut App) -> Entity<Self> {
         cx.new(|cx| {
             let animated_sidebar_width = cx.global::<Models>().animated_sidebar_width.clone();
@@ -311,14 +338,45 @@ impl Header {
             })
             .detach();
 
+            let afocus=cx.focus_handle();
+            let placeholder=album_filter_placeholder(cx);
+            let album_filter=TextInput::new(cx,afocus,None,Some(placeholder),Some(Box::new(|action,window,_| {
+                if matches!(action,EnrichedInputAction::Accept) {window.blur();}
+            })));
+            album_filter.update(cx,|input,cx|input.set_placeholder_contrast(palette::IntoColor::into_color(rgb(0xd4dce5)),palette::IntoColor::into_color(rgb(0x646b73)),cx));
+            let afnav=nav_model.clone();
+            cx.subscribe(&album_filter,move |_: &mut Header,_,text:&SharedString,cx| {
+                if crate::ui::library::album_view::mosaic_host::mosaic_active(cx) {
+                    afnav.update(cx,|nav,cx| {
+                        if nav.set_route_filter(ViewSwitchMessage::Albums,text.as_ref()) { cx.notify(); }
+                    });
+                }
+            }).detach();
+            cx.observe(&nav_model,|this:&mut Header,nav,cx| {
+                let value=nav.read(cx).route_filter(ViewSwitchMessage::Albums);
+                if this.album_filter.read(cx).content.as_ref().trim()!=value {
+                    let value:SharedString=value.to_owned().into();
+                    this.album_filter.update(cx,|input,cx|input.set_value(cx,value));
+                }
+            }).detach();
             // Observe settings so the top-right Theme button flips MOON/SUN immediately.
             let settings = cx.global::<SettingsGlobal>().model.clone();
-            cx.observe(&settings, |_, _, cx| cx.notify()).detach();
+            cx.observe(&settings, |this:&mut Header, _, cx| {
+                let placeholder=album_filter_placeholder(cx);
+                this.album_filter.update(cx,|input,cx| input.set_placeholder(cx,placeholder));
+                cx.notify();
+            }).detach();
+            if let Some(host)=crate::ui::library::album_view::mosaic_host::host(cx) {
+                cx.observe(&host,|_,_,cx|cx.notify()).detach();
+            }
 
             Self {
                 scan_status: ScanStatus::new(cx),
                 settings,
                 local_filter,
+                album_filter,
+                album_focus_observers: None,
+                search_width_motion: (210.,210.,std::time::Instant::now()),
             }
         })
     }
@@ -327,9 +385,16 @@ impl Header {
 impl Render for Header {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render = crate::tally_render(crate::RenderedView::Header);
-        let theme = cx.global::<Theme>().clone();
+        let mosaic=crate::ui::library::album_view::mosaic_host::mosaic_active(cx);
+        if !mosaic {self.search_width_motion=(210.,210.,std::time::Instant::now());}
+        let album_focus=self.album_filter.read(cx).focus_handle(cx);
+        if self.album_focus_observers.is_none() {
+            self.album_focus_observers=Some((cx.on_focus_in(&album_focus,window,|_,_,cx|cx.notify()),cx.on_blur(&album_focus,window,|_,_,cx|cx.notify())));
+        }
+        let mosaic_search_focused=mosaic && album_focus.is_focused(window);
+        let theme=crate::ui::library::album_view::mosaic_host::chrome_theme(cx);
         let decorations = window.window_decorations();
-        let bg = theme.background_primary;
+        let bg = cx.global::<Theme>().background_primary;
         let is_light = 0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue >= 0.5;
         let collapsed = *cx.global::<Models>().sidebar_collapsed.read(cx);
         let sidebar_width = *cx.global::<Models>().animated_sidebar_width.read(cx);
@@ -341,6 +406,15 @@ impl Render for Header {
         #[cfg(target_os = "macos")]
         let search_metrics =
             compute_header_search_metrics(viewport_width, MACOS_TRAFFIC_LIGHT_SPACER, false);
+
+        let filter_width=if mosaic {
+            super::library::sidebar::listenfree_navigation::compute_header_search_metrics_for_preferred(
+                viewport_width,
+                { #[cfg(target_os="macos")] {MACOS_TRAFFIC_LIGHT_SPACER} #[cfg(not(target_os="macos"))] {f32::from(sidebar_width)} },
+                !cfg!(target_os="macos"),
+                self.mosaic_search_width(mosaic_search_focused,window,cx)
+            ).search_width
+        } else {search_metrics.search_width};
 
         let settings_button = header_round_button(
             "open-settings",
@@ -377,7 +451,8 @@ impl Render for Header {
             .w_full()
             .min_h(px(TOOLBAR_HEIGHT))
             .max_h(px(TOOLBAR_HEIGHT))
-            .bg(theme.background_primary)
+            .when(!mosaic, |el| el.bg(theme.background_primary))
+            .when(mosaic, |el| el.occlude())
             .flex()
             .items_center()
             .flex_shrink_0()
@@ -509,14 +584,14 @@ impl Render for Header {
             .child(nav_buttons())
             .child(
                 if cx.global::<Models>().switcher_model.read(cx).current()
-                    == ViewSwitchMessage::MyLists
+                    == ViewSwitchMessage::MyLists || mosaic
                 {
                     div()
                         .id("my-lists-route-filter")
                         .occlude()
                         .flex()
                         .items_center()
-                        .w(px(search_metrics.search_width))
+                        .w(px(filter_width))
                         .min_w(px(0.0))
                         .flex_shrink(1.0)
                         .h(px(TOOLBAR_CONTROL_HEIGHT))
@@ -524,8 +599,9 @@ impl Render for Header {
                         .gap(px(6.0))
                         .rounded(px(10.0))
                         .border_1()
-                        .border_color(theme.border_color)
-                        .bg(theme.background_secondary)
+                        .border_color(if mosaic_search_focused { rgba(0x58ffffff) } else { theme.border_color })
+                        .bg(if mosaic_search_focused {rgba(0xffffffff)} else {theme.background_secondary})
+                        .when(mosaic && !mosaic_search_focused, |el| el.backdrop_blur(px(24.0)))
                         .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
                         .child(
                             div()
@@ -533,18 +609,18 @@ impl Render for Header {
                                 .cursor_pointer()
                                 .flex_shrink_0()
                                 .tooltip(build_tooltip(tr!("SEARCH_PLACEHOLDER")))
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(Box::new(Search), cx)
+                                .on_click(move |_, window, cx| {
+                                    if mosaic {window.blur();} else {window.dispatch_action(Box::new(Search), cx);}
                                 })
-                                .child(icon(SEARCH).size(ICON_SM).text_color(theme.text_secondary)),
+                                .child(icon(SEARCH).size(ICON_SM).text_color(if mosaic_search_focused {rgb(0x20262b).into()} else {theme.text_secondary})),
                         )
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .text_xs()
-                                .text_color(theme.text)
-                                .child(self.local_filter.clone()),
+                                .text_color(if mosaic_search_focused {rgb(0x000000).into()} else {theme.text})
+                                .child(if mosaic { self.album_filter.clone() } else { self.local_filter.clone() }),
                         )
                         .into_any_element()
                 } else {

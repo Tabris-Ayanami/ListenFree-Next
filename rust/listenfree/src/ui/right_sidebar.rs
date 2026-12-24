@@ -66,6 +66,7 @@ impl RightSidebar {
                     .min_w(px(0.0))
                     .min_h(px(0.0))
                     .bg(theme.background_secondary)
+                    .when(crate::ui::library::album_view::mosaic_host::mosaic_active(cx), |el|el.occlude())
                     .flex()
                     .flex_col()
                     .when(show_queue && !show_lyrics, {

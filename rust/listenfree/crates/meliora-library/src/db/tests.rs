@@ -778,3 +778,20 @@ async fn artist_credit_union_deduplicates_playback_likes_counts_and_sort() {
     let standalone = list_standalone_tracks_by_artist(&pool,1,LikedTrackSortMethod::TitleAsc).await.unwrap();
     assert_eq!(standalone.iter().map(|t|t.id).collect::<Vec<_>>(),vec![4]);
 }
+
+#[tokio::test]
+async fn mosaic_catalog_preserves_album_identity_and_display_artist() {
+    let (_dir,pool)=crate::testing::create_test_pool("mosaic-catalog").await;
+    sqlx::query("INSERT INTO album(id,title,title_sortable,artist_sort,release_date,artist_display_override)
+        VALUES (1,'Same','Same','A','2025',''),(2,'Same','Same','B','2024','Override'),(3,'Other','Other','C',NULL,'')")
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO artist(id,name,name_sortable) VALUES(1,'Zed','Zed'),(2,'Alpha','Alpha')")
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO album_artist(album_id,artist_id) VALUES(1,1),(1,2),(2,1)")
+        .execute(&pool).await.unwrap();
+    assert_eq!(list_mosaic_albums(&pool).await.unwrap(),vec![
+        (1,"Same".to_string(),"Alpha / Zed".to_string()),
+        (2,"Same".to_string(),"Override".to_string()),
+        (3,"Other".to_string(),"".to_string()),
+    ]);
+}

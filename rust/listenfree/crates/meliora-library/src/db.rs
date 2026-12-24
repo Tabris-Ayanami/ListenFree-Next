@@ -268,6 +268,18 @@ pub enum PlaylistTrackSortMethod {
     RecentlyAddedAsc,
 }
 
+/// One indexed catalog query for the full-window album wall; no per-tile queries.
+pub async fn list_mosaic_albums(pool: &SqlitePool) -> sqlx::Result<Vec<(i64, String, String)>> {
+    sqlx::query_as(
+        "SELECT al.id, al.title, COALESCE(NULLIF(al.artist_display_override, ''),
+             (SELECT group_concat(name, ' / ') FROM
+                 (SELECT a.name FROM album_artist aa JOIN artist a ON a.id = aa.artist_id
+                  WHERE aa.album_id = al.id ORDER BY a.name_sortable COLLATE NOCASE, a.id)), '')
+         FROM album al
+         ORDER BY al.artist_sort COLLATE NOCASE, al.release_date, al.id"
+    ).fetch_all(pool).await
+}
+
 pub async fn list_albums(
     pool: &SqlitePool,
     sort_method: AlbumSortMethod,

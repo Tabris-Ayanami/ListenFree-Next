@@ -121,6 +121,7 @@ fn select_value(key: &str, s: &Settings) -> Option<&'static str> {
         "lyrics.currentLineAnchor" => Some(s.interface.lyric_display_options().anchor),
         "lyrics.secondaryLineOrder" if s.interface.lyrics_show_translation && s.interface.lyrics_show_romanization =>
             Some(if s.interface.lyrics_romanization_first { "RomanizationFirst" } else { "TranslationFirst" }),
+        "appearance.albumLayout" => Some(s.interface.album_layout.setting_value()),
         "appearance.mode" => Some(match s.interface.theme.as_deref() {
             None | Some("system") => "System",
             Some("light") => "Light",
@@ -177,6 +178,11 @@ fn select(key: &str, value: &str, cx: &mut App) {
                     s.interface.lyrics_romanization_first = value == "RomanizationFirst";
                 }
             });
+        }
+        ("appearance.albumLayout", "Grid" | "Mosaic") => {
+            use meliora_settings::interface::AlbumLayout;
+            save(cx, |s| s.interface.album_layout = if value == "Mosaic" { AlbumLayout::Mosaic } else { AlbumLayout::Grid });
+            cx.refresh_windows();
         }
         ("appearance.mode", "System" | "Light" | "Dark") => {
             let theme = match value {
@@ -466,7 +472,9 @@ impl OriginalSettings {
             let key = r.key;
             let mut d = dropdown::<&'static str>(key).w(px(206.)).selected(value);
             for o in r.options {
-                d = d.option(o.value, o.label.get(chinese));
+                d = if key == "appearance.albumLayout" && o.value == "Flow" {
+                    d.disabled_option(o.value, L("轮转（待接入）", "Cover flow (pending)").get(chinese))
+                } else { d.option(o.value, o.label.get(chinese)) };
             }
             return d
                 .on_change(move |v, _, cx| select(key, v, cx))
