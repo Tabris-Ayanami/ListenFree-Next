@@ -413,6 +413,56 @@ pub fn save_settings(cx: &mut App, settings: &Settings) {
     });
 }
 
+/// Explicit user-confirmed settings import/reset. Unlike the ordinary
+/// debounced switches, report success only after the complete snapshot has
+/// been written atomically. Refuse stale externally edited or corrupt input;
+/// preserve all previously registered saves on failure.
+fn commit_confirmed_snapshot(current: &Settings, next: &Settings, path: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    {
+        let _guard = SETTINGS_WRITE_LOCK.lock().map_err(|_| Error::other("settings write lock"))?;
+        let mut pending = PENDING_SETTINGS_SAVE.lock().map_err(|_| Error::other("settings pending lock"))?;
+        let unchanged = if let Some(p) = pending.as_ref() {
+            p.path == path && file_unchanged_since_registration(path, &p.baseline)
+        } else {
+            matches!(create_settings(path), SettingsLoadOutcome::Loaded(s) if &s == current)
+        };
+        if !unchanged {
+            return Err(Error::new(ErrorKind::WouldBlock, "settings changed on disk"));
+        }
+        // Do not call backup_unparseable_settings here: a failed import/reset
+        // must leave the previous on-disk file exactly where it was.
+        if matches!(create_settings(path), SettingsLoadOutcome::Corrupt { .. }) {
+            return Err(Error::new(ErrorKind::InvalidData, "settings file corrupt"));
+        }
+        let generation = SETTINGS_SAVE_GENERATION.load(Ordering::Relaxed) + 1;
+        write_settings_file(next, path, generation, "transfer")?;
+        SETTINGS_SAVE_GENERATION.store(generation, Ordering::Relaxed);
+        SETTINGS_WRITTEN_GENERATION.fetch_max(generation, Ordering::Relaxed);
+        *pending = None;
+    }
+    Ok(())
+}
+
+pub fn replace_settings_confirmed(cx: &mut App, next: Settings) -> std::io::Result<()> {
+    let model = cx.global::<SettingsGlobal>().model.clone();
+    let current = model.read(cx).clone();
+    let path = cx.global::<SettingsGlobal>().path.clone();
+    commit_confirmed_snapshot(&current, &next, &path)?;
+    // Publish only after successful commit. Use the existing full diff path
+    // (including mode, power and scanner) and notify every live observer.
+    model.update(cx, |settings, cx| {
+        if let Some(se) = SIDE_EFFECTS.get() {
+            (se.on_outcome_applied)(cx, settings, &next, SettingsHealth::Ok);
+        }
+        #[cfg(feature = "online_sources")]
+        meliora_core::media::audio_cache::set_audio_cache_enabled(next.playback.audio_cache_enabled);
+        *settings = next;
+        cx.notify();
+    });
+    Ok(())
+}
+
 /// 进程退出路径的兜底：防抖窗口内最后一笔还没落盘时（runtime drop 会取
 /// 消 sleep 中的防抖任务），同步补写。挂在主窗口 on_release（先于进程退
 /// 出）与硬 cap 阀门的 exit(70) 前。写盘段与防抖收口同锁串行
@@ -436,6 +486,13 @@ pub fn flush_pending_settings() {
         warn!("settings write lock poisoned; skipping exit flush");
         return;
     };
+    // A confirmed import/reset may have committed while this flush was
+    // waiting for the lock. Never overwrite it with the older registration.
+    if SETTINGS_WRITTEN_GENERATION.load(Ordering::Relaxed) >= pending.generation
+        || SETTINGS_SAVE_GENERATION.load(Ordering::Relaxed) != pending.generation
+    {
+        return;
+    }
     // 有意不做代纪复查：pending 本就是最新登记的快照（退出路径没有更新的
     // 代可登记）；旧代防抖其后进锁，会被 commit_if_current 的锁内代纪复查
     // 弃写，写盘归本 flush。
@@ -962,6 +1019,60 @@ mod tests {
 
     /// 串行化触碰写盘 statics 的测试（#[test] 并行跑会互踩）。
     static SETTINGS_STATICS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn confirmed_transfer_commits_or_preserves_original_snapshot() {
+        let _guard = SETTINGS_STATICS_LOCK.lock().unwrap();
+        let dir = create_test_dir();
+        let path = settings_path(&dir);
+        let current = Settings::default();
+        let mut next = current.clone();
+        next.interface.background_mask = 55;
+        super::SETTINGS_SAVE_GENERATION.store(400, std::sync::atomic::Ordering::Relaxed);
+        super::SETTINGS_WRITTEN_GENERATION.store(0, std::sync::atomic::Ordering::Relaxed);
+        *super::PENDING_SETTINGS_SAVE.lock().unwrap() = None;
+        let old = serde_json::to_vec(&current).unwrap();
+        fs::write(&path, &old).unwrap();
+        super::commit_confirmed_snapshot(&current, &next, &path).unwrap();
+        assert_eq!(create_settings(&path).into_settings(), next);
+        // A stale import after an external edit must never overwrite the file.
+        fs::write(&path, &old).unwrap();
+        assert!(super::commit_confirmed_snapshot(&next, &current, &path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), old);
+        // A malformed file must likewise be preserved at its original location.
+        fs::write(&path, b"{invalid").unwrap();
+        assert!(super::commit_confirmed_snapshot(&current, &next, &path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{invalid");
+    }
+
+    #[test]
+    fn confirmed_transfer_supersedes_pending_without_discarding_on_failure() {
+        let _guard = SETTINGS_STATICS_LOCK.lock().unwrap();
+        let dir = create_test_dir();
+        let path = settings_path(&dir);
+        let old = Settings::default();
+        let original = serde_json::to_vec(&old).unwrap();
+        fs::write(&path, &original).unwrap();
+        let mut current = old.clone();
+        current.interface.background_mask = 24;
+        let mut next = current.clone();
+        next.interface.background_mask = 58;
+        super::SETTINGS_SAVE_GENERATION.store(441, std::sync::atomic::Ordering::Relaxed);
+        super::SETTINGS_WRITTEN_GENERATION.store(0, std::sync::atomic::Ordering::Relaxed);
+        *super::PENDING_SETTINGS_SAVE.lock().unwrap() = Some(super::PendingSettingsSave {
+            generation: 441, baseline: Some(original.clone()),
+            snapshot: std::sync::Arc::new(current.clone()), path: path.clone(),
+        });
+        fs::write(&path, b"{}").unwrap();
+        assert!(super::commit_confirmed_snapshot(&current, &next, &path).is_err());
+        assert!(super::PENDING_SETTINGS_SAVE.lock().unwrap().is_some());
+        fs::write(&path, &original).unwrap();
+        super::commit_confirmed_snapshot(&current, &next, &path).unwrap();
+        assert!(super::PENDING_SETTINGS_SAVE.lock().unwrap().is_none());
+        assert_eq!(create_settings(&path).into_settings(), next);
+        assert!(!super::commit_if_current(441, &Some(original), &current, &path, "old").unwrap());
+        assert_eq!(create_settings(&path).into_settings(), next);
+    }
 
     /// 登记 pending 之后文件被手编动过（字节变化）：退出 flush 必须弃写，
     /// 磁盘上后写的文件是用户意图，不得被登记时的旧快照覆盖。

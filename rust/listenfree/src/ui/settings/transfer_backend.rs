@@ -1,0 +1,695 @@
+//! Explicit portable settings whitelist from ListenFree settings_schema.h at
+//! 09e69cfe. No generic Settings serialization, paths, account/source grants,
+//! device operations, scripts, queue, or media. Unsupported original rows remain
+//! visible in SettingsPage but are not exported or applied by this version.
+use meliora_settings::{
+    Settings,
+    interface::{AlbumLayout, BackgroundMode},
+    playback::{PlayActionBehavior, PlaybackMode},
+};
+use serde_json::{Map, Value, json};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::Path,
+};
+
+use super::shortcut_capture::model::{ShortcutAction, ShortcutGroup, find_conflict, validate_text};
+
+pub(super) const CATEGORIES: [(&str, &str, &str); 9] = [
+    ("general", "基本", "General"),
+    ("library", "资料库", "Library"),
+    ("playback", "播放", "Playback"),
+    ("appearance", "外观", "Appearance"),
+    ("download", "下载", "Downloads"),
+    ("source", "音源", "Sources"),
+    ("shortcuts", "快捷键", "Shortcuts"),
+    ("backup", "备份与恢复", "Backup & Restore"),
+    ("other", "其他", "Other"),
+];
+const LIMIT: usize = 2 * 1024 * 1024;
+type Values = Map<String, Value>;
+type Result<T> = std::result::Result<T, &'static str>;
+
+/// Each mapping is a real implemented original setting, not a serialization
+/// of all internal Meliora preferences. QML names and categories are canonical.
+macro_rules! booleans {
+    ($macro:ident, $($args:ident),*) => {
+        $macro! { $($args),*;
+            "general", "window.startInFullScreen", interface.start_in_full_screen;
+            "library", "library.autoWatch", scanning.watch_for_changes;
+            "playback", "playback.autoPlayOnLaunch", playback.auto_play_on_launch;
+            "playback", "playback.restorePosition", playback.restore_position;
+            "playback", "playback.skipOnError", playback.skip_on_error;
+            "playback", "playback.clearShuffleHistory", playback.clear_shuffle_history;
+            "playback", "playback.preventSystemSleep", playback.prevent_idle;
+            "appearance", "lyrics.currentLineScaleEnabled", interface.lyrics_current_line_scale;
+            "appearance", "lyrics.showTranslation", interface.lyrics_show_translation;
+            "appearance", "lyrics.showRomanization", interface.lyrics_show_romanization;
+            "appearance", "lyrics.wordTimingEnabled", interface.lyrics_word_timing;
+            "appearance", "lyrics.karaokeEnabled", interface.lyrics_karaoke;
+            "other", "list.rememberScrollPosition", interface.remember_scroll_position;
+            "shortcuts", "shortcuts.application.enabled", interface.application_shortcuts_enabled;
+            "shortcuts", "shortcuts.global.enabled", interface.global_shortcuts_enabled;
+        }
+    };
+}
+macro_rules! collect_bools {
+    ($s:ident,$values:ident; $($cat:literal,$key:literal,$a:ident.$b:ident;)*) => {
+        $($values.insert($key.to_owned(),json!($s.$a.$b));)*
+    }
+}
+macro_rules! category_bools {
+    ($key:ident; $($cat:literal,$name:literal,$a:ident.$b:ident;)*) => {
+        match $key { $($name => Some($cat),)* _=>None }
+    }
+}
+macro_rules! set_bools {
+    ($key:ident,$v:ident,$s:ident; $($cat:literal,$name:literal,$a:ident.$b:ident;)*) => {
+        match $key { $($name => { $s.$a.$b=$v.as_bool().ok_or("invalid setting value")?; return Ok(()); },)* _=>{} }
+    }
+}
+fn category(key: &str) -> Option<&'static str> {
+    if let Some(c) = booleans!(category_bools, key) {
+        return Some(c);
+    }
+    if ShortcutAction::from_key(key).is_some() {
+        return Some("shortcuts");
+    }
+    match key {
+        "ui.language" | "ui.motionEnabled" | "ui.fontFamily" => Some("general"),
+        "playback.defaultMode" | "playback.playActionBehavior" | "window.showTaskbarProgress" => {
+            Some("playback")
+        }
+        "appearance.albumLayout"
+        | "lyrics.alignment"
+        | "lyrics.currentLineAnchor"
+        | "lyrics.secondaryLineOrder"
+        | "lyrics.textSize"
+        | "background.color"
+        | "background.mask"
+        | "background.type" => Some("appearance"),
+        "appearance.mode" | "window.closeAction" => Some("other"),
+        _ => None,
+    }
+}
+fn color_string(rgba: u32) -> String {
+    let [r, g, b, a] = rgba.to_be_bytes();
+    if a == 255 {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    } else {
+        format!("#{a:02x}{r:02x}{g:02x}{b:02x}")
+    }
+}
+fn parse_color(s: &str) -> Result<u32> {
+    let h = s.strip_prefix('#').ok_or("invalid color")?;
+    if !matches!(h.len(), 6 | 8) || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid color");
+    }
+    let n = u32::from_str_radix(h, 16).map_err(|_| "invalid color")?;
+    Ok(if h.len() == 6 {
+        n << 8 | 255
+    } else {
+        n.rotate_left(8)
+    })
+}
+fn values(s: &Settings) -> Values {
+    let mut v = Values::new();
+    booleans!(collect_bools, s, v);
+    let mut add = |key: &str, value: Value| {
+        v.insert(key.into(), value);
+    };
+    add(
+        "ui.language",
+        json!(
+            if s.interface.language.starts_with("zh") || s.interface.language.is_empty() {
+                "ZhCn"
+            } else {
+                "EnUs"
+            }
+        ),
+    );
+    add("ui.motionEnabled", json!(!s.interface.reduced_motion));
+    if valid_font_name(&s.interface.font_family) {
+        add("ui.fontFamily", json!(&s.interface.font_family));
+    }
+    add(
+        "appearance.albumLayout",
+        json!(s.interface.album_layout.setting_value()),
+    );
+
+    add(
+        "playback.defaultMode",
+        json!(
+            s.playback
+                .default_mode
+                .unwrap_or_default()
+                .as_setting_value()
+        ),
+    );
+    add(
+        "playback.playActionBehavior",
+        json!(s.playback.play_action_behavior.as_setting_value()),
+    );
+    add(
+        "window.showTaskbarProgress",
+        json!(s.interface.show_taskbar_progress),
+    );
+    let l = s.interface.lyric_display_options();
+    add("lyrics.alignment", json!(l.alignment));
+    add("lyrics.currentLineAnchor", json!(l.anchor));
+    add("lyrics.textSize", json!(l.text_size_px));
+    add(
+        "lyrics.secondaryLineOrder",
+        json!(if s.interface.lyrics_romanization_first {
+            "RomanizationFirst"
+        } else {
+            "TranslationFirst"
+        }),
+    );
+    add(
+        "background.color",
+        json!(color_string(s.interface.background_color_rgba)),
+    );
+    add(
+        "background.mask",
+        json!(s.interface.background_mask.min(100)),
+    );
+    // Unsupported types are preserved in ordinary profiles but never imported
+    // as an active, functional device-dependent background.
+    if matches!(
+        s.interface.background_mode,
+        BackgroundMode::Color | BackgroundMode::AutoCover
+    ) {
+        add(
+            "background.type",
+            json!(s.interface.background_mode.setting_value()),
+        );
+    }
+    add(
+        "appearance.mode",
+        json!(match s.interface.theme.as_deref() {
+            Some("light") => "Light",
+            Some("dark") => "Dark",
+            _ => "System",
+        }),
+    );
+    add(
+        "window.closeAction",
+        json!(if s.interface.close_to_tray {
+            "MinimizeToTray"
+        } else {
+            "Quit"
+        }),
+    );
+    for action in ShortcutAction::ALL {
+        let i = action.index();
+        let binding = if i < 5 {
+            &s.interface.application_shortcuts[i]
+        } else {
+            &s.interface.global_shortcuts[i - 5]
+        };
+        if let Ok(parsed) = validate_text(binding, action.group()) {
+            add(
+                action.key(),
+                json!(parsed.map(|p| p.format_portable()).unwrap_or_default()),
+            );
+        }
+    }
+    v
+}
+/// This is a single local family name, never a path, URL or control sequence.
+/// Host additionally checks the actual installed font catalog before preview
+/// and export, so untrusted backup strings are never reflected as font names.
+fn valid_font_name(s: &str) -> bool {
+    !s.trim().is_empty()
+        && s.len() <= 256
+        && !s.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '/' | '\\'
+                        | ':'
+                        | '\u{202a}'
+                        | '\u{202b}'
+                        | '\u{202c}'
+                        | '\u{202d}'
+                        | '\u{202e}'
+                        | '\u{2066}'
+                        | '\u{2067}'
+                        | '\u{2068}'
+                        | '\u{2069}'
+                )
+        })
+}
+fn enum_text<'a>(v: &'a Value, allowed: &[&str]) -> Result<&'a str> {
+    v.as_str()
+        .filter(|s| allowed.contains(s))
+        .ok_or("invalid setting value")
+}
+fn integer(v: &Value, min: u32, max: u32) -> Result<u32> {
+    let n = v
+        .as_f64()
+        .filter(|n| {
+            n.is_finite() && n.fract() == 0. && *n >= f64::from(min) && *n <= f64::from(max)
+        })
+        .ok_or("invalid numeric setting")?;
+    Ok(n as u32)
+}
+fn set(s: &mut Settings, key: &str, v: &Value) -> Result<()> {
+    booleans!(set_bools, key, v, s);
+    let b = || v.as_bool().ok_or("invalid setting value");
+    match key {
+        "ui.language" => {
+            s.interface.language = if enum_text(v, &["ZhCn", "EnUs"])? == "ZhCn" {
+                "zh-CN"
+            } else {
+                "en"
+            }
+            .into()
+        }
+        "ui.motionEnabled" => s.interface.reduced_motion = !b()?,
+        "ui.fontFamily" => {
+            s.interface.font_family = v
+                .as_str()
+                .filter(|v| valid_font_name(v))
+                .ok_or("invalid font family")?
+                .into()
+        }
+        "appearance.albumLayout" => {
+            s.interface.album_layout = match enum_text(v, &["Flow", "Grid", "Mosaic"])? {
+                "Grid" => AlbumLayout::Grid,
+                "Mosaic" => AlbumLayout::Mosaic,
+                _ => AlbumLayout::Flow,
+            }
+        }
+        "playback.defaultMode" => {
+            s.playback.default_mode = Some(
+                match enum_text(
+                    v,
+                    &[
+                        "LoopAll",
+                        "LoopOne",
+                        "Shuffle",
+                        "Endless",
+                        "StopAfterCurrent",
+                    ],
+                )? {
+                    "LoopOne" => PlaybackMode::LoopOne,
+                    "Shuffle" => PlaybackMode::Shuffle,
+                    "Endless" => PlaybackMode::Endless,
+                    "StopAfterCurrent" => PlaybackMode::StopAfterCurrent,
+                    _ => PlaybackMode::LoopAll,
+                },
+            )
+        }
+        "playback.playActionBehavior" => {
+            s.playback.play_action_behavior =
+                if enum_text(v, &["AppendToQueue", "ReplaceCurrentList"])? == "ReplaceCurrentList" {
+                    PlayActionBehavior::ReplaceCurrentList
+                } else {
+                    PlayActionBehavior::AppendToQueue
+                }
+        }
+        "window.showTaskbarProgress" => s.interface.show_taskbar_progress = b()?,
+        "lyrics.alignment" => {
+            s.interface.lyrics_alignment = enum_text(v, &["Left", "Center", "Right"])?.into()
+        }
+        "lyrics.currentLineAnchor" => {
+            s.interface.lyrics_current_line_anchor =
+                enum_text(v, &["Center", "Upper", "Lower"])?.into()
+        }
+        "lyrics.secondaryLineOrder" => {
+            s.interface.lyrics_romanization_first =
+                enum_text(v, &["TranslationFirst", "RomanizationFirst"])? == "RomanizationFirst"
+        }
+        "lyrics.textSize" => s.interface.lyrics_text_size = integer(v, 16, 48)?,
+        "background.mask" => s.interface.background_mask = integer(v, 0, 100)? as u8,
+        "background.color" => {
+            s.interface.background_color_rgba = parse_color(v.as_str().ok_or("invalid color")?)?
+        }
+        "background.type" => {
+            s.interface.background_mode = if enum_text(v, &["Color", "AutoCover"])? == "Color" {
+                BackgroundMode::Color
+            } else {
+                BackgroundMode::AutoCover
+            }
+        }
+        "appearance.mode" => {
+            s.interface.theme = Some(
+                match enum_text(v, &["System", "Light", "Dark"])? {
+                    "Light" => "light",
+                    "Dark" => "dark",
+                    _ => "system",
+                }
+                .into(),
+            )
+        }
+        "window.closeAction" => {
+            s.interface.close_to_tray =
+                enum_text(v, &["Quit", "MinimizeToTray"])? == "MinimizeToTray"
+        }
+        _ => {
+            let action = ShortcutAction::from_key(key).ok_or("unsupported setting")?;
+            let text = v
+                .as_str()
+                .filter(|s| s.len() <= 128 && !s.chars().any(char::is_control))
+                .ok_or("invalid shortcut")?;
+            let binding = validate_text(text, action.group())
+                .map_err(|_| "invalid shortcut")?
+                .map(|p| p.format_portable())
+                .unwrap_or_default();
+            if action.group() == ShortcutGroup::Application {
+                s.interface.application_shortcuts[action.index()] = binding
+            } else {
+                s.interface.global_shortcuts[action.index() - 5] = binding
+            }
+        }
+    }
+    Ok(())
+}
+fn validate_ids(ids: &[String]) -> Result<()> {
+    if ids.is_empty() || ids.iter().any(|id| !CATEGORIES.iter().any(|c| c.0 == id)) {
+        return Err("invalid categories");
+    }
+    Ok(())
+}
+fn selected(category: &str, ids: &[String]) -> bool {
+    ids.iter().any(|id| id == category)
+}
+fn selected_values(mut values: Values, ids: &[String]) -> Values {
+    values.retain(|key, _| category(key).is_some_and(|c| selected(c, ids)));
+    values
+}
+pub(super) fn export_bytes(s: &Settings, ids: &[String], font_available: bool) -> Result<Vec<u8>> {
+    validate_ids(ids)?;
+    let mut v = selected_values(values(s), ids);
+    if !font_available {
+        v.remove("ui.fontFamily");
+    }
+    if v.is_empty() {
+        return Err("no implemented settings in selection");
+    }
+    serde_json::to_vec_pretty(
+        &json!({"format":"ListenFree.Settings","version":1,"appVersion":crate::VERSION_STRING,
+        "exportedAt":chrono::Utc::now().to_rfc3339(),"categories":ids,"settings":v}),
+    )
+    .map_err(|_| "cannot serialize backup")
+}
+/// No overwrite: even a malicious/accidentally selected existing file is never
+/// destroyed. Stage in the same directory, fsync, atomically publish with the
+/// filesystem's no-clobber hard-link operation. Fail safely if unsupported.
+/// Guard both native file picker and its path-entry fallback against creating
+/// a backup where the live settings profile belongs (including when absent).
+pub(super) fn export_file_checked(path: &Path, bytes: &[u8], profile: &Path) -> Result<()> {
+    let parent = path.parent().and_then(|p| p.canonicalize().ok());
+    let profile_parent = profile.parent().and_then(|p| p.canonicalize().ok());
+    if parent.is_some()
+        && parent == profile_parent
+        && path
+            .file_name()
+            .zip(profile.file_name())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    {
+        return Err("cannot write backup over active settings");
+    }
+    export_file(path, bytes)
+}
+pub(super) fn export_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        || path.exists()
+    {
+        return Err("choose a new .json file");
+    }
+    let dir = path.parent().ok_or("invalid destination")?;
+    let temp = dir.join(format!(
+        ".listenfree-settings-{:032x}.tmp",
+        rand::random::<u128>()
+    ));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|_| "cannot create backup")?;
+    let result = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
+    let result = result.and_then(|_| fs::hard_link(&temp, path));
+    let _ = fs::remove_file(&temp);
+    result.map_err(|_| "cannot save backup (choose a new file on a supported filesystem)")
+}
+pub(super) struct Pending {
+    values: Values,
+    ignored: usize,
+}
+impl Pending {
+    pub(super) fn retain_available_font(&mut self, available: impl FnOnce(&str) -> bool) {
+        if self
+            .values
+            .get("ui.fontFamily")
+            .and_then(Value::as_str)
+            .is_some_and(|name| !available(name))
+        {
+            self.values.remove("ui.fontFamily");
+            self.ignored += 1;
+        }
+    }
+
+    pub(super) fn preview(&self, chinese: bool) -> String {
+        let mut out = if chinese {
+            format!(
+                "可导入 {} 项设置；忽略 {} 项。确认后应用所选分类。\n",
+                self.values.len(),
+                self.ignored
+            )
+        } else {
+            format!(
+                "{} settings can be imported; {} ignored. Apply selected categories after confirmation.\n",
+                self.values.len(),
+                self.ignored
+            )
+        };
+        for (k, v) in &self.values {
+            out.push_str(&format!(
+                "{k} = {}\n",
+                v.as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| v.to_string())
+            ))
+        }
+        out
+    }
+    pub(super) fn apply(&self, current: &Settings, ids: &[String]) -> Result<Settings> {
+        apply_values(current, selected_values(self.values.clone(), ids), ids)
+    }
+}
+pub(super) fn inspect_file(path: &Path) -> Result<Pending> {
+    if !fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= LIMIT as u64) {
+        return Err("invalid or oversized backup");
+    }
+    let f = fs::File::open(path).map_err(|_| "cannot read backup")?;
+    if !f
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= LIMIT as u64)
+    {
+        return Err("invalid or oversized backup");
+    }
+    let mut bytes = Vec::new();
+    f.take((LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "cannot read backup")?;
+    inspect(&bytes)
+}
+fn inspect(bytes: &[u8]) -> Result<Pending> {
+    if bytes.len() > LIMIT {
+        return Err("oversized backup");
+    }
+    let d: Value = serde_json::from_slice(bytes).map_err(|_| "invalid backup JSON")?;
+    if d["format"] != "ListenFree.Settings" || d["version"] != 1 {
+        return Err("unsupported backup format");
+    }
+    let ids = d["categories"]
+        .as_array()
+        .ok_or("invalid categories")?
+        .iter()
+        .map(|v| v.as_str().ok_or("invalid categories").map(str::to_owned))
+        .collect::<Result<Vec<_>>>()?;
+    validate_ids(&ids)?;
+    let entries = d["settings"].as_object().ok_or("invalid settings")?;
+    let mut values = Values::new();
+    let mut ignored = usize::from(d.get("libraryFolders").is_some());
+    let mut scratch = Settings::default();
+    for (k, v) in entries {
+        let Some(c) = category(k) else {
+            ignored += 1;
+            continue;
+        };
+        if !selected(c, &ids) {
+            return Err("setting outside declared categories");
+        }
+        if k == "background.type" && matches!(v.as_str(), Some("Image" | "Video" | "Wallpaper")) {
+            ignored += 1;
+            continue;
+        }
+        set(&mut scratch, k, v)?;
+        // Store only validated, normalized, safe values before preview.
+        let normalized = self::values(&scratch)
+            .remove(k)
+            .ok_or("unsupported setting")?;
+        values.insert(k.clone(), normalized);
+    }
+    if values.is_empty() {
+        return Err("no implemented settings in backup");
+    }
+    Ok(Pending { values, ignored })
+}
+pub(super) fn reset(current: &Settings, ids: &[String]) -> Result<Settings> {
+    apply_values(
+        current,
+        selected_values(values(&Settings::default()), ids),
+        ids,
+    )
+}
+fn apply_values(current: &Settings, values: Values, ids: &[String]) -> Result<Settings> {
+    validate_ids(ids)?;
+    if values.is_empty() {
+        return Err("no implemented settings in selection");
+    }
+    let mut next = current.clone();
+    let shortcut_changed = values.keys().any(|k| category(k) == Some("shortcuts"));
+    for (k, v) in values {
+        set(&mut next, &k, &v)?
+    }
+    if shortcut_changed {
+        let all: [String; 10] = std::array::from_fn(|i| {
+            if i < 5 {
+                next.interface.application_shortcuts[i].clone()
+            } else {
+                next.interface.global_shortcuts[i - 5].clone()
+            }
+        });
+        for action in ShortcutAction::ALL {
+            if let Some(binding) = validate_text(&all[action.index()], action.group())
+                .map_err(|_| "invalid shortcut")?
+                && find_conflict(action, binding, &all).is_some()
+            {
+                return Err("conflicting shortcuts");
+            }
+        }
+    }
+    Ok(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn ids(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+    #[test]
+    fn round_trip_selected_and_private_excluded() {
+        let mut s = Settings::default();
+        s.interface.background_color_rgba = 0x22334480;
+        s.interface.background_mask = 51;
+        s.interface.background_mode = BackgroundMode::Color;
+        s.interface.album_layout = AlbumLayout::Mosaic;
+        s.interface.language = "en".into();
+        s.scanning.paths.push("/private/test-music".into());
+        let raw = export_bytes(&s, &ids(&["appearance", "general", "library"]), true).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(!text.contains("/private/"));
+        assert!(!text.contains("libraryFolders"));
+        let plan = inspect(&raw).unwrap();
+        let current = Settings::default();
+        let imported = plan.apply(&current, &ids(&["appearance"])).unwrap();
+        assert_eq!(imported.interface.background_color_rgba, 0x22334480);
+        assert_eq!(imported.interface.background_mask, 51);
+        assert_eq!(imported.interface.background_mode, BackgroundMode::Color);
+        assert_eq!(imported.interface.album_layout, AlbumLayout::Mosaic);
+        assert_eq!(imported.interface.language, current.interface.language);
+        assert_eq!(imported.scanning, current.scanning);
+        assert_eq!(
+            reset(&imported, &ids(&["appearance"]))
+                .unwrap()
+                .interface
+                .background_mask,
+            0
+        );
+    }
+    #[test]
+    fn ignored_secrets_never_previewed_and_invalid_rejected() {
+        let d = json!({"format":"ListenFree.Settings","version":1,"categories":["appearance","source"],"settings":{"background.color":"#112233","background.image":"/private/ABC","token":"SECRET","background.type":"Video"},"libraryFolders":["/private/XYZ"]});
+        let p = inspect(&serde_json::to_vec(&d).unwrap()).unwrap();
+        let preview = p.preview(false);
+        assert!(
+            !preview.contains("SECRET")
+                && !preview.contains("/private/")
+                && !preview.contains("Video")
+        );
+        assert_eq!(p.ignored, 4);
+        for (key, v) in [
+            ("background.color", json!("#invalid")),
+            ("background.mask", json!(101)),
+            ("lyrics.textSize", json!(16.5)),
+            ("ui.language", json!("EnUs")),
+        ] {
+            let d = json!({"format":"ListenFree.Settings","version":1,"categories":["appearance"],"settings":{(key):v}});
+            assert!(inspect(&serde_json::to_vec(&d).unwrap()).is_err());
+        }
+        assert!(inspect(&vec![0; LIMIT + 1]).is_err());
+    }
+    #[test]
+    fn export_no_clobber_and_import_bound() {
+        let dir = std::env::temp_dir().join(format!(
+            "listenfree-backup-test-{:032x}",
+            rand::random::<u128>()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let forbidden = dir.join("live-settings.json");
+        assert!(export_file_checked(&forbidden, b"fixture", &forbidden).is_err());
+        assert!(!forbidden.exists());
+        let raw = export_bytes(&Settings::default(), &ids(&["general"]), true).unwrap();
+        export_file(&path, &raw).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        assert!(export_file(&path, b"replacement").is_err());
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        assert!(inspect_file(&path).is_ok());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn library_reset_preserves_existing_roots_and_internal_preferences() {
+        let mut current = Settings::default();
+        current
+            .scanning
+            .paths
+            .push("/synthetic/owned-library".into());
+        current.scanning.watch_for_changes = false;
+        current.playback.always_repeat = true; // internal Meliora-only value
+        let next = reset(&current, &ids(&["library"])).unwrap();
+        assert_eq!(next.scanning.paths, current.scanning.paths);
+        assert!(next.scanning.watch_for_changes);
+        assert_eq!(next.playback, current.playback);
+    }
+    #[test]
+    fn imported_unknown_font_is_ignored_before_preview() {
+        let d = json!({"format":"ListenFree.Settings","version":1,"categories":["general"],
+            "settings":{"ui.fontFamily":"Unknown font fixture","ui.motionEnabled":false}});
+        let mut p = inspect(&serde_json::to_vec(&d).unwrap()).unwrap();
+        p.retain_available_font(|name| name == "SystemDefault");
+        assert!(!p.preview(false).contains("Unknown font fixture"));
+        assert_eq!(p.ignored, 1);
+        let current = Settings::default();
+        let next = p.apply(&current, &ids(&["general"])).unwrap();
+        assert_eq!(next.interface.font_family, current.interface.font_family);
+        assert!(next.interface.reduced_motion);
+    }
+    #[test]
+    fn shortcut_conflict_is_atomic() {
+        let raw=serde_json::to_vec(&json!({"format":"ListenFree.Settings","version":1,"categories":["shortcuts"],"settings":{"shortcuts.application.next":"Ctrl+Left"}})).unwrap();
+        let p = inspect(&raw).unwrap();
+        assert!(p.apply(&Settings::default(), &ids(&["shortcuts"])).is_err());
+    }
+}
