@@ -246,6 +246,19 @@ impl FilesView {
             return;
         };
 
+        let Some(entry) = entries.iter().find(|entry| entry.entry.is_audio && entry.entry.path.as_ref() == path.as_path()) else { return; };
+        let selected = meliora_playback::queue::QueueItemData::new(
+            path.clone(), entry.entry.track.as_ref().map(|track| track.id),
+            entry.entry.track.as_ref().and_then(|track| track.album_id),
+        );
+        if !crate::ui::library::context_menus::replace_on_track_activation(cx) {
+            // Invalidate an in-flight full-list activation before dispatching
+            // the new direct selection. No directory-wide stat on the UI thread.
+            BATCH_ACTION_TICKET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            cx.global::<PlaybackInterface>().activate_track(selected, None);
+            return;
+        }
+
         let audio_entries: SmallVec<[(PathBuf, Option<TrackRef>); 16]> = entries
             .iter()
             .filter(|entry| entry.entry.is_audio)
@@ -286,10 +299,8 @@ impl FilesView {
                 let items = queue_items_from_entries(&audio_entries);
 
                 let playback = cx.global::<PlaybackInterface>();
-                if let Some(idx) = audio_entries.iter().position(|(p, _)| *p == path) {
-                    playback.replace_queue_with_index(items, idx);
-                } else {
-                    playback.replace_queue(items);
+                if audio_entries.iter().any(|(p, _)| *p == path) {
+                    playback.activate_track(selected, Some(items));
                 }
             });
         })

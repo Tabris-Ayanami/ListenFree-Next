@@ -343,6 +343,20 @@ impl QueueManager {
         }
     }
 
+    /// Prefer an already playing occurrence, then the first identical song.
+    /// Called on explicit user activation, never on the audio callback.
+    pub fn find_song_position(&self, selected: &QueueItemData) -> Option<usize> {
+        let key = selected.song_identity()?;
+        // Keep the shared UI queue lock out of a potentially long search.
+        let queue = Arc::clone(&self.queue.read_recovered());
+        if let Some(index) = Self::cursor_index(queue.len(), self.queue_next) {
+            if queue[index].song_identity().as_ref() == Some(&key) {
+                return Some(index);
+            }
+        }
+        queue.iter().position(|item| item.song_identity().as_ref() == Some(&key))
+    }
+
     /// 当前队列位置（0 起始）；没在播放时返回 None。
     pub fn current_position(&self) -> Option<usize> {
         Self::cursor_index(self.len(), self.queue_next)

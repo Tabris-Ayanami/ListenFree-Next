@@ -466,6 +466,8 @@ impl PlaybackThread {
                 #[cfg(not(target_os = "windows"))]
                 PlaybackCommand::TogglePlayPause => self.toggle_play_pause(),
                 PlaybackCommand::Queue(v) => self.queue_item(&v),
+                PlaybackCommand::ActivateTrack { item, replacement } =>
+                    self.activate_track(item, replacement),
                 PlaybackCommand::QueueList(v) => self.queue_list(v),
                 PlaybackCommand::InsertAt { item, position } => self.insert_at(&item, position),
                 PlaybackCommand::InsertListAt { items, position } => {
@@ -1474,6 +1476,44 @@ impl PlaybackThread {
         }
     }
 
+    /// Original AppShell.playTrack / PortableSession::openTrack. Lookup,
+    /// append and actual navigation happen inside a single playback command.
+    fn activate_track(&mut self, item: QueueItemData, replacement: Option<Vec<QueueItemData>>) {
+        if item.song_identity().is_none() || !path_playable(item.get_path()) {
+            warn!("Activation refused: selected song has no playable path");
+            return;
+        }
+        if let Some(items) = replacement {
+            if let Some((mut items, selected_index)) = crate::queue::deduplicate_for_selection(items, &item) {
+                // Retain the first matching location in the list, but use the
+                // clicked song's concrete playable path/metadata. Never fall
+                // back to an unrelated first track if the selected file vanishes.
+                items[selected_index] = item;
+                self.set_stop_after_current(false);
+                self.queue.replace_queue(items);
+                self.refresh_rg_auto_hint();
+                if !self.jump_unshuffled(selected_index) {
+                    self.stop();
+                }
+                self.send_event(PlaybackEvent::QueueUpdated);
+                return;
+            }
+        }
+        let index = self.queue.find_song_position(&item).unwrap_or_else(|| {
+            // queue_item() would independently start playback when stopped;
+            // avoid opening the same stream twice.
+            let idx = self.queue.queue_item(item);
+            self.refresh_rg_auto_hint();
+            self.send_event(PlaybackEvent::QueueUpdated);
+            idx
+        });
+        if self.queue.current_position() == Some(index) && self.state() != PlaybackState::Stopped {
+            self.play(); // playing: no-op; paused: resume the existing offset
+        } else {
+            self.jump(index);
+        }
+    }
+
     /// 用给定的一组路径替换当前队列。
     fn replace_queue(&mut self, paths: Vec<QueueItemData>) {
         debug!(
@@ -1918,6 +1958,76 @@ mod tests {
             assert_eq!(thread.queue.current_position(), Some(0));
             assert_eq!(thread.state(), if autoplay { PlaybackState::Playing } else { PlaybackState::Paused });
             assert!(thread.engine.position_ms().unwrap().abs_diff(expected_ms) <= 30);
+        }
+    }
+
+    #[test]
+    fn activate_track_reuses_current_without_restarting_and_appends_only_new_songs() {
+        register_test_media_providers();
+        let dir = TestDir::new("lf-activate-track");
+        let items: Vec<_> = (0..3).map(|i| {
+            let path = dir.join(&format!("t{i}.wav"));
+            write_wav_i16(&path, 44_100, 2, &vec![100_i16; 44_100 * 2 * 4]);
+            QueueItemData::new(path, Some(i), None)
+        }).collect();
+        let (mut thread, mut events) = thread_with_queue(items[..2].to_vec());
+        thread.activate_track(items[1].clone(), None);
+        assert_eq!(thread.queue.current_position(), Some(1));
+        assert_eq!(thread.queue.len(), 2);
+        assert_eq!(thread.state(), PlaybackState::Playing);
+        let (song, _, index) = event_order(&mut events);
+        assert!(song.is_some());
+        assert_eq!(index, Some(1));
+
+        thread.seek(1.5);
+        thread.pause();
+        assert_eq!(thread.state(), PlaybackState::Paused);
+        let position = thread.engine.position_ms().unwrap();
+        assert!(position.abs_diff(1500) <= 30);
+        while events.try_recv().is_ok() {}
+        thread.activate_track(items[1].clone(), None);
+        assert_eq!(thread.state(), PlaybackState::Playing);
+        assert!(thread.engine.position_ms().unwrap().abs_diff(position) <= 30);
+        assert!(event_order(&mut events).0.is_none(), "resume must not reopen");
+        thread.activate_track(items[1].clone(), None);
+        assert!(event_order(&mut events).0.is_none(), "playing song must not reopen");
+        assert_eq!(thread.queue.len(), 2);
+
+        thread.activate_track(items[2].clone(), None);
+        assert_eq!(thread.queue.current_position(), Some(2));
+        assert_eq!(thread.queue.len(), 3);
+        assert!(event_order(&mut events).0.is_some());
+        thread.activate_track(items[0].clone(), None);
+        assert_eq!(thread.queue.current_position(), Some(0));
+        assert_eq!(thread.queue.len(), 3);
+        assert!(event_order(&mut events).0.is_some());
+    }
+
+    #[test]
+    fn activate_track_replacement_deduplicates_and_respects_selection_even_under_shuffle() {
+        register_test_media_providers();
+        let (_dir, items) = wav_dir_items("lf-replace-track", 3);
+        for shuffle in [false, true] {
+            let (mut thread, mut events) = thread_with_queue(vec![items[2].clone()]);
+            if shuffle { thread.set_shuffle(true); }
+            thread.activate_track(items[1].clone(), Some(vec![
+                items[0].clone(), items[0].clone(), items[1].clone(), items[2].clone(),
+            ]));
+            assert_eq!(thread.queue.len(), 3);
+            if !shuffle { assert_eq!(thread.queue.current_position(), Some(1)); }
+            let songs: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|ev| match ev {
+                PlaybackEvent::SongChanged(path) => Some(path),
+                _ => None,
+            }).collect();
+            assert_eq!(songs, vec![items[1].get_path().clone()]);
+            // A stale list missing selection falls back to activate, not item zero.
+            thread.activate_track(items[2].clone(), Some(vec![items[0].clone()]));
+            assert_eq!(thread.queue.len(), 3);
+            let songs: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|ev| match ev {
+                PlaybackEvent::SongChanged(path) => Some(path),
+                _ => None,
+            }).collect();
+            assert_eq!(songs, vec![items[2].get_path().clone()]);
         }
     }
 

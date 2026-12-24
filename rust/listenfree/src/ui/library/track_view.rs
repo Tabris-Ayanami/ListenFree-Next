@@ -6,7 +6,7 @@ use crate::ui::library_table::{TrackColumn, listenfree_song_layout};
 use crate::ui::{
     components::table::{Table, table_data::capped_table_width},
     library::{
-        context_menus::{TrackContextMenuContext, play_from_track},
+        context_menus::{TrackContextMenuContext, play_from_track, replace_on_track_activation},
         table_shell::TableShell,
     },
 };
@@ -54,11 +54,11 @@ impl TrackView {
                 return;
             };
 
-            let queue_items = queue_items_from_rows(&items);
-
-            let playback = cx.global::<PlaybackInterface>();
-            playback.replace_queue_with_index(queue_items, index);
-            playback.play();
+            let (id, album_id, path) = &items[index];
+            let item = QueueItemData::new(PathBuf::from(path), Some(*id), *album_id);
+            let replacement = replace_on_track_activation(cx)
+                .then(|| queue_items_from_rows(&items));
+            cx.global::<PlaybackInterface>().activate_track(item, replacement);
         });
 
         let context_menu_context = TrackContextMenuContext {
@@ -76,9 +76,7 @@ impl TrackView {
 
                     // 不做逐曲目的 exists() 探测（理由与上面的双击处理器相同）；
                     // 播放时跳过丢失的文件
-                    let queue_items = queue_items_from_rows(&items);
-
-                    play_from_track(cx, track, queue_items);
+                    play_from_track(cx, track, || queue_items_from_rows(&items));
                 }
             })),
         };

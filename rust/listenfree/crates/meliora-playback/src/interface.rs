@@ -84,6 +84,10 @@ impl PlaybackInterface {
         self.send(PlaybackCommand::Pause);
     }
 
+    pub fn activate_track(&self, item: QueueItemData, replacement: Option<Vec<QueueItemData>>) {
+        self.send(PlaybackCommand::ActivateTrack { item, replacement });
+    }
+
     pub fn queue(&self, item: QueueItemData) {
         self.send(PlaybackCommand::Queue(item));
     }

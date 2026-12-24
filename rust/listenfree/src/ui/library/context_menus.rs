@@ -135,20 +135,20 @@ pub(crate) fn album_menu_for_table_shared(
     })
 }
 
-pub fn play_from_track(cx: &mut App, track: &Track, queue_items: Vec<QueueItemData>) {
-    if !is_track_available(track) || queue_items.is_empty() {
+pub(crate) fn replace_on_track_activation(cx: &App) -> bool {
+    use meliora_settings::{SettingsGlobal, playback::PlayActionBehavior};
+    cx.global::<SettingsGlobal>().model.read(cx).playback.play_action_behavior
+        == PlayActionBehavior::ReplaceCurrentList
+}
+
+pub fn play_from_track(cx: &mut App, track: &Track, queue_items: impl FnOnce() -> Vec<QueueItemData>) {
+    if !is_track_available(track) {
         return;
     }
-
-    let playback_interface = cx.global::<PlaybackInterface>();
-    if let Some(index) = queue_items
-        .iter()
-        .position(|item| item.get_path() == &track.location)
-    {
-        playback_interface.replace_queue_with_index(queue_items, index);
-    } else {
-        playback_interface.replace_queue(queue_items);
-    }
+    let item = queue_item_data(track.location.clone(), track.id, track.album_id);
+    item.set_known_duration(Some(track.duration));
+    let replacement = replace_on_track_activation(cx).then(queue_items);
+    cx.global::<PlaybackInterface>().activate_track(item, replacement);
 }
 
 pub fn play_from_track_listing(
@@ -157,6 +157,11 @@ pub fn play_from_track_listing(
     playlist_id: Option<i64>,
     queue_context: Option<Arc<Vec<Track>>>,
 ) {
+    if !is_track_available(track) { return; }
+    if !replace_on_track_activation(cx) {
+        play_from_track(cx, track, Vec::new);
+        return;
+    }
     let queue_items = if let Some(tracks) = queue_context {
         queue_items_from_tracks(&tracks)
     } else if let Some(playlist_id) = playlist_id {
@@ -179,7 +184,7 @@ pub fn play_from_track_listing(
         )]
     };
 
-    play_from_track(cx, track, queue_items);
+    play_from_track(cx, track, || queue_items);
 }
 
 /// 曲目点赞/取消赞切换用的星标图标与本地化标签，按当前已点赞状态取键
@@ -253,10 +258,7 @@ pub(crate) fn next_queue_position(cx: &App) -> usize {
 }
 
 pub(crate) fn play_now(cx: &mut App, data: QueueItemData) {
-    let queue_length = current_queue_length(cx);
-    let playback_interface = cx.global::<PlaybackInterface>();
-    playback_interface.queue(data);
-    playback_interface.jump(queue_length);
+    cx.global::<PlaybackInterface>().activate_track(data, None);
 }
 
 pub(crate) fn play_next(cx: &mut App, data: QueueItemData) {
