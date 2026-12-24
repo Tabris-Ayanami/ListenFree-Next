@@ -15,6 +15,7 @@ pub struct NavButton {
     div: Div,
     icon: &'static str,
     enabled: bool,
+    canvas: bool,
 }
 
 impl StatefulInteractiveElement for NavButton {}
@@ -32,6 +33,8 @@ impl Styled for NavButton {
 }
 
 impl NavButton {
+    /// Use the main canvas contrast, without changing modal/toolbox colors.
+    pub fn canvas(mut self) -> Self { self.canvas = true; self }
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.enabled = !disabled;
         self
@@ -40,7 +43,7 @@ impl NavButton {
 
 impl RenderOnce for NavButton {
     fn render(self, _: &mut gpui::Window, cx: &mut gpui::App) -> impl gpui::IntoElement {
-        let theme = cx.global::<Theme>();
+        let theme = if self.canvas { crate::canvas_background::theme(cx) } else { cx.global::<Theme>() };
 
         let div = self
             .div
@@ -58,7 +61,7 @@ impl RenderOnce for NavButton {
                     .bg(theme.nav_button_active)
                     .border_color(theme.nav_button_active_border)
             })
-            .child(icon(self.icon).size(ICON_MD));
+            .child(icon(self.icon).size(ICON_MD).text_color(theme.text));
 
         if !self.enabled {
             return div.opacity(0.35).into_any_element();
@@ -75,5 +78,6 @@ pub fn nav_button(id: impl Into<ElementId>, icon: &'static str) -> NavButton {
         div: div().size(px(28.0)),
         icon,
         enabled: true,
+        canvas: false,
     }
 }

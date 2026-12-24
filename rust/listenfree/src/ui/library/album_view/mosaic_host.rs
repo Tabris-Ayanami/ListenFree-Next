@@ -29,7 +29,7 @@ pub(crate) fn dark_theme(cx: &App) -> bool {
 /// AppTheme.canvasText + canvasSecondaryText on the original dark wall.
 /// Do not change the global theme or tint unrelated dialogs.
 pub(crate) fn chrome_theme(cx: &App) -> Theme {
-    let mut t = cx.global::<Theme>().clone();
+    let mut t = meliora_ui_core::canvas_background::theme(cx).clone();
     if mosaic_active(cx) {
         t.background_primary = rgba(0x00000000); // one full-height tint over wall, below all chrome
         t.background_secondary = rgba(0x20262b38); // original idle search capsule tint (0.22 strength)

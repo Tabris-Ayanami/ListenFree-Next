@@ -256,7 +256,9 @@ impl InteractiveElement for SidebarItem {
 impl RenderOnce for SidebarItem {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let state = window.use_keyed_state(self.state_id.clone(), cx, |_, _| false);
-        let theme = cx.global::<Theme>();
+        let base = cx.global::<Theme>();
+        let theme = crate::canvas_background::theme(cx);
+        let canvas = crate::canvas_background::active(cx);
         let artwork = self.artwork_canvas;
         let bg = if artwork { rgba(0x00000000) } else { theme.background_primary };
         let text = if artwork { rgba(0xf9fbffff) } else { theme.text };
@@ -288,7 +290,7 @@ impl RenderOnce for SidebarItem {
                 this.bg(theme.nav_button_active)
                     .border_1()
                     .border_color(theme.nav_button_active_border)
-                    .text_color(theme.button_primary)
+                    .text_color(if canvas { theme.text } else { theme.button_primary })
                     .font_weight(FontWeight::SEMIBOLD)
                     .shadow_sm()
                     // 左侧精致发光微条（3px 品牌亮条）
@@ -321,7 +323,7 @@ impl RenderOnce for SidebarItem {
                         .size(ICON_MD)
                         .flex_shrink_0()
                         .min_w(px(18.0))
-                        .when(artwork, |el| el.text_color(text)),
+                        .when(artwork || canvas, |el| el.text_color(text)),
                 )
             })
             .when(!self.collapsed, |this| {
@@ -357,9 +359,9 @@ impl RenderOnce for SidebarItem {
                             .left_full()
                             .top_0()
                             .ml(px(8.0))
-                            .bg(theme.elevated_background)
+                            .bg(base.elevated_background)
                             .border_1()
-                            .border_color(theme.elevated_border_color)
+                            .border_color(base.elevated_border_color)
                             .rounded(px(theme.radius_md))
                             .shadow_md()
                             .px(px(12.0))
@@ -367,7 +369,7 @@ impl RenderOnce for SidebarItem {
                             .pb(px(6.0))
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text)
+                            .text_color(base.text)
                             .whitespace_nowrap()
                             .child(label_text),
                     ))

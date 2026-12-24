@@ -21,7 +21,8 @@ impl Default for ModalActive {
 }
 
 impl ModalActive {
-    fn mark(&self, window: WindowId) {
+    /// Mark a native controlled popup that provides its own modal overlay.
+    pub fn mark(&self, window: WindowId) {
         let mut active = self.0.lock_recovered();
         if !active.contains(&window) {
             active.push(window);

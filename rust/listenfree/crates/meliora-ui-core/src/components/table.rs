@@ -773,7 +773,7 @@ where
         let columns_read = self.columns.read(cx).clone();
         let table = cx.entity();
         let table_weak = table.downgrade();
-        let theme = cx.global::<Theme>();
+        let theme = crate::canvas_background::theme(cx);
         let border_color = theme.border_color;
         let text_secondary = theme.text_secondary;
         let text_disabled = theme.text_disabled;
@@ -1117,7 +1117,7 @@ where
             context("table-header-context")
                 .with(header)
                 .menu_on_open(move |_, cx| {
-                    let theme = cx.global::<Theme>();
+                    let theme = crate::canvas_background::theme(cx);
                     let columns_read = table.read(cx).columns.read(cx);
                     let mut column_menu = menu();
                     for col in C::all_columns() {

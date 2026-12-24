@@ -163,7 +163,7 @@ impl Render for TrackItem {
         let _render = crate::tally_render(crate::RenderedView::TrackRow);
         let track_id = self.track.id;
 
-        let theme = cx.global::<Theme>();
+        let theme = meliora_ui_core::canvas_background::theme(cx);
 
         let track_num_width = *self.max_track_num_width.get_or_insert_with(|| {
             self.max_track_num_str

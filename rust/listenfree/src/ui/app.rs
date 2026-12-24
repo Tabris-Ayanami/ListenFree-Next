@@ -88,6 +88,7 @@ pub(crate) struct MainWindow {
     pub toast_layer: Entity<ToastLayer>,
     pub track_editor: Option<Entity<super::library::track_editor::TrackEditorDialog>>,
     pub track_editor_generation: u64,
+    canvas_transition: meliora_ui_core::canvas_background::ColorTransition,
 }
 
 impl Render for MainWindow {
@@ -122,6 +123,8 @@ impl Render for MainWindow {
         let show_lyrics = *self.show_lyrics.read(cx);
         let show_sidebar = show_queue || show_lyrics;
         let mosaic = self.album_mosaic.read(cx).active();
+        let (canvas_color, animating) = self.canvas_transition.sample(cx,std::time::Instant::now());
+        if animating && !mosaic { window.request_animation_frame(); }
 
         div()
             .image_cache(self.image_cache.clone())
@@ -160,6 +163,8 @@ impl Render for MainWindow {
                     })
                     .overflow_hidden()
                     .size_full()
+                    .when_some(canvas_color, |d,color|d.bg(color))
+                    .text_color(meliora_ui_core::canvas_background::theme(cx).text)
                     .flex()
                     // 否则整个应用都得翻转过来，不然侧栏图标会压住菜单栏的菜单
                     .flex_col_reverse()
@@ -570,6 +575,7 @@ fn build_main_window(
         cx.set_global(MosaicHostGlobal(album_mosaic.downgrade()));
         cx.observe(&album_mosaic, |_, _, cx| cx.notify()).detach();
         MainWindow {
+            canvas_transition: Default::default(),
             album_mosaic,
             controls: timed_build("controls", &mut view_build_us, || {
                 Controls::new(cx, show_queue.clone(), show_lyrics.clone())
@@ -815,6 +821,7 @@ pub fn run() -> anyhow::Result<()> {
                 .block_on(preload_theme_options)
                 .expect("startup preload: theme options task failed"),
         );
+        meliora_ui_core::canvas_background::setup(cx);
         startup_step!("settings and theme ready");
         cx.set_global(Pool(pool.clone()));
 

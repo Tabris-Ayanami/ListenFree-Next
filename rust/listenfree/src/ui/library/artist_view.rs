@@ -213,7 +213,7 @@ fn artist_tile(row: &ArtistGridRow, navigation: &Entity<NavigationHistory>, them
 
 impl Render for ArtistView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.global::<Theme>().clone();
+        let theme = meliora_ui_core::canvas_background::theme(cx).clone();
         let rows = self.rows.clone();
         let count = rows.len();
         let nav = self.navigation.clone();

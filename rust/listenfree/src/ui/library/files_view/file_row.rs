@@ -306,7 +306,7 @@ impl Render for FileRowItem {
                 .as_ref()
                 .is_some_and(|current| current.get_path() == &*path);
 
-        let theme = cx.global::<Theme>();
+        let theme = meliora_ui_core::canvas_background::theme(cx);
         let bg = if is_selected {
             theme.queue_item_selected
         } else if is_current {

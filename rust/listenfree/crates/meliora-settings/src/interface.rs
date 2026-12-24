@@ -29,6 +29,23 @@ impl AlbumLayout {
     }
 }
 
+/// Five original background types; unsupported media types remain representable
+/// for portable profiles but are not exposed as active features until implemented.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum BackgroundMode {
+    #[default] AutoCover,
+    Image,
+    Color,
+    Video,
+    Wallpaper,
+}
+impl BackgroundMode {
+    pub const fn setting_value(self) -> &'static str {
+        match self { Self::AutoCover => "AutoCover", Self::Image => "Image", Self::Color => "Color", Self::Video => "Video", Self::Wallpaper => "Wallpaper" }
+    }
+}
+fn default_background_color() -> u32 { 0xc8bad9ff }
+
 fn default_ui_font_family() -> String { "SystemDefault".to_owned() }
 
 fn default_language() -> String {
@@ -83,6 +100,13 @@ pub struct InterfaceSettings {
     pub grid_min_item_width: f32,
     #[serde(default, deserialize_with = "crate::deserialize_lenient")]
     pub album_layout: AlbumLayout,
+    #[serde(default, deserialize_with = "crate::deserialize_lenient")]
+    pub background_mode: BackgroundMode,
+    /// Original QColor, packed RRGGBBAA (preserves non-percent alpha bytes).
+    #[serde(default = "default_background_color")]
+    pub background_color_rgba: u32,
+    #[serde(default)]
+    pub background_mask: u8,
     #[serde(default)]
     pub reduced_motion: bool,
     // Original SettingsPage.qml / LyricsPanel.qml defaults.
@@ -223,6 +247,9 @@ impl Default for InterfaceSettings {
             startup_library_view: StartupLibraryView::default(),
             grid_min_item_width: default_grid_min_item_width(),
             album_layout: AlbumLayout::default(),
+            background_mode: BackgroundMode::AutoCover,
+            background_color_rgba: default_background_color(),
+            background_mask: 0,
             reduced_motion: false,
             lyrics_text_size: default_lyric_text_size(),
             lyrics_alignment: default_lyric_center(),
@@ -252,6 +279,18 @@ impl Default for InterfaceSettings {
 #[cfg(test)]
 mod original_defaults {
     use super::*;
+    #[test]
+    fn original_background_defaults_and_exact_rgba_roundtrip() {
+        let default: InterfaceSettings=serde_json::from_str("{}").unwrap();
+        assert_eq!(default.background_mode,BackgroundMode::AutoCover);
+        assert_eq!(default.background_color_rgba,0xc8bad9ff);
+        assert_eq!(default.background_mask,0);
+        let s:InterfaceSettings=serde_json::from_str(r#"{"background_mode":"Color","background_color_rgba":270545023,"background_mask":40}"#).unwrap();
+        assert_eq!(s.background_mode,BackgroundMode::Color);
+        let restored:InterfaceSettings=serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(restored.background_color_rgba,s.background_color_rgba);
+        assert_eq!(restored.background_mask,40);
+    }
     #[test]
     fn original_ui_font_family_default_and_persistence() {
         let default: InterfaceSettings = serde_json::from_str("{}").unwrap();

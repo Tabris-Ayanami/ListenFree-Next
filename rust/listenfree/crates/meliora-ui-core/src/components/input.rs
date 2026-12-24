@@ -173,6 +173,8 @@ pub struct TextInput {
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    center_short_text: bool,
+    last_center_inset: Pixels,
     shaped_line: Option<ShapedLineCache>,
     is_selecting: bool,
     selection_drag_mode: SelectionDragMode,
@@ -470,7 +472,7 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        line.closest_index_for_x(position.x - bounds.left() - self.last_center_inset)
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -752,11 +754,11 @@ impl EntityInputHandler for TextInput {
         let range = self.range_from_utf16(&range_utf16);
         Some(Bounds::from_corners(
             point(
-                bounds.left() + last_layout.x_for_index(range.start),
+                bounds.left() + self.last_center_inset + last_layout.x_for_index(range.start),
                 bounds.top(),
             ),
             point(
-                bounds.left() + last_layout.x_for_index(range.end),
+                bounds.left() + self.last_center_inset + last_layout.x_for_index(range.end),
                 bounds.bottom(),
             ),
         ))
@@ -777,7 +779,10 @@ impl EntityInputHandler for TextInput {
         if last_layout.text != self.content {
             return None;
         }
-        let utf8_index = last_layout.index_for_x(point.x - line_point.x)?;
+        let local_x = if self.center_short_text {
+            point.x - self.last_bounds?.left() - self.last_center_inset
+        } else { point.x - line_point.x };
+        let utf8_index = last_layout.index_for_x(local_x)?;
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -787,6 +792,7 @@ struct TextElement {
 }
 
 struct PrepaintState {
+    center_inset: Pixels,
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
@@ -939,6 +945,9 @@ impl Element for TextElement {
         };
 
         let cursor_pos = line.x_for_index(cursor);
+        let center_inset = if self.input.read(cx).center_short_text {
+            ((bounds.size.width - line.width()) / 2.).max(px(0.))
+        } else { px(0.) };
 
         // 聚焦态每帧对账（失焦清组合态）+ 光标跟随横向滚动（A1+A2，R29 深审）。
         // 必须先于 theme 的不可变借用（cx.global），否则 update 的可变借用冲突。
@@ -963,7 +972,9 @@ impl Element for TextElement {
                     // 容器首帧 bounds 未就位时不猜。
                     let margin = px(16.0);
                     let mut offset_x = handle.offset().x;
-                    if cursor_pos < offset_x + margin {
+                    if input.center_short_text && line.width() <= viewport_width {
+                        offset_x = px(0.);
+                    } else if cursor_pos < offset_x + margin {
                         offset_x = cursor_pos - margin;
                     } else if cursor_pos > offset_x + viewport_width - margin {
                         offset_x = cursor_pos + margin - viewport_width;
@@ -982,7 +993,7 @@ impl Element for TextElement {
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top()),
+                        point(bounds.left() + center_inset + cursor_pos, bounds.top()),
                         size(px(1.), bounds.bottom() - bounds.top()),
                     ),
                     theme.caret_color,
@@ -993,11 +1004,11 @@ impl Element for TextElement {
                 Some(fill(
                     Bounds::from_corners(
                         point(
-                            bounds.left() + line.x_for_index(selected_range.start),
+                            bounds.left() + center_inset + line.x_for_index(selected_range.start),
                             bounds.top(),
                         ),
                         point(
-                            bounds.left() + line.x_for_index(selected_range.end),
+                            bounds.left() + center_inset + line.x_for_index(selected_range.end),
                             bounds.bottom(),
                         ),
                     ),
@@ -1007,6 +1018,7 @@ impl Element for TextElement {
             )
         };
         PrepaintState {
+            center_inset,
             line: Some(line),
             cursor,
             selection,
@@ -1034,7 +1046,7 @@ impl Element for TextElement {
         }
         let line = prepaint.line.take().unwrap();
         if let Err(e) = line.paint(
-            bounds.origin,
+            point(bounds.left() + prepaint.center_inset, bounds.top()),
             window.line_height(),
             gpui::TextAlign::Left,
             None,
@@ -1054,11 +1066,17 @@ impl Element for TextElement {
         self.input.update(cx, |input, _cx| {
             input.last_layout = Some(line);
             input.last_bounds = Some(bounds);
+            input.last_center_inset = prepaint.center_inset;
         });
     }
 }
 
 impl TextInput {
+    /// Original QML numeric fields center short values; ordinary fields remain left-aligned.
+    pub fn set_center_short_text(&mut self, center: bool, cx: &mut Context<Self>) {
+        self.center_short_text = center;
+        cx.notify();
+    }
     pub fn new(
         cx: &mut App,
         focus_handle: FocusHandle,
@@ -1080,6 +1098,8 @@ impl TextInput {
                 marked_range: None,
                 last_layout: None,
                 last_bounds: None,
+                center_short_text: false,
+                last_center_inset: px(0.),
                 shaped_line: None,
                 is_selecting: false,
                 selection_drag_mode: SelectionDragMode::Char,

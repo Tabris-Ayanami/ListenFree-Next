@@ -45,7 +45,7 @@ impl RightSidebar {
 
     /// 渲染可拖宽的右侧面板：队列与歌词采用全高度独立或分段呈现，避免挤压截断。
     pub fn render(&self, cx: &mut App, show_queue: bool, show_lyrics: bool) -> impl IntoElement {
-        let theme = cx.global::<Theme>();
+        let theme = meliora_ui_core::canvas_background::theme(cx);
         let queue_width = cx.global::<Models>().queue_width.clone();
         let show_queue_model = cx.global::<Models>().show_queue.clone();
         let show_lyrics_model = cx.global::<Models>().show_lyrics.clone();
@@ -110,7 +110,7 @@ impl RightSidebar {
                                                 .child(tr!("LYRICS")),
                                         )
                                         .child(
-                                            nav_button("close-lyrics", CROSS)
+                                            nav_button("close-lyrics", CROSS).canvas()
                                                 .on_click(move |_, _, cx| {
                                                     show_lyrics_model.update(cx, |v, cx| {
                                                         *v = false;
@@ -207,7 +207,7 @@ impl RightSidebar {
                                                     .justify_center()
                                                     .hover(|s| s.bg(theme.nav_button_hover))
                                                     .child(
-                                                        nav_button("close-sidebar", CROSS)
+                                                        nav_button("close-sidebar", CROSS).canvas()
                                                             .on_click(move |_, _, cx| {
                                                                 show_lyrics_model.update(
                                                                     cx,

@@ -112,7 +112,7 @@ where
                 return cell;
             }
         }
-        let theme = cx.global::<Theme>();
+        let theme = crate::canvas_background::theme(cx);
 
         let container = div()
             .w_full()

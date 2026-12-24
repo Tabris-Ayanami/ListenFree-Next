@@ -101,7 +101,7 @@ where
                 self.cached_count = (count, label);
             }
             let count_label = self.cached_count.1.clone();
-            let theme = cx.global::<Theme>();
+            let theme = meliora_ui_core::canvas_background::theme(cx);
 
             return div()
                 .w_full()
@@ -133,7 +133,7 @@ where
         }
 
         let count = self.table.read(cx).row_count();
-        let theme = cx.global::<Theme>();
+        let theme = meliora_ui_core::canvas_background::theme(cx);
 
         let table_ref = self.table.clone();
         let is_album = Table::<T,C>::get_table_key() == "albums";

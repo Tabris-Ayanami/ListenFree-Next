@@ -411,7 +411,7 @@ impl Render for QueueItem {
         let data_entity = queue_metadata::queue_ui_data(cx, &self.item);
         let ui_data = data_entity.read(cx);
         let metrics = listenfree_queue_layout::compute_row_metrics(self.last_layout_mode);
-        let theme = cx.global::<Theme>();
+        let theme = meliora_ui_core::canvas_background::theme(cx);
         let is_available = self.is_available;
         let is_selected = self.selection.read(cx).contains(self.idx);
         let is_hovered = self.is_hovered;
@@ -1878,7 +1878,7 @@ impl Render for Queue {
         );
 
         // 在上面最后一次使用 `&mut cx` 之后才借用主题；下面的逐元素样式只读 Copy 字段。
-        let theme = cx.global::<Theme>();
+        let theme = meliora_ui_core::canvas_background::theme(cx);
         let text_secondary = theme.text_secondary;
         let header_pad_x = layout_mode.header_pad_x();
         let divider_inset = layout_mode.divider_inset();
@@ -1959,7 +1959,7 @@ impl Render for Queue {
                 on_locate,
             ));
 
-        let close_btn = nav_button("close", CROSS)
+        let close_btn = nav_button("close", CROSS).canvas()
             .on_click(on_close)
             .tooltip(build_tooltip(close_tooltip));
 

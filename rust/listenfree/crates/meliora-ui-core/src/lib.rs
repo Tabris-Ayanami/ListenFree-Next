@@ -3,6 +3,7 @@
 pub mod assets;
 pub mod availability;
 pub mod caching;
+pub mod canvas_background;
 pub mod components;
 pub mod constants;
 pub mod design;
