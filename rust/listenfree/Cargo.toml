@@ -216,6 +216,7 @@ windows = { version = "0.62", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_System_WinRT",
+    "Win32_System_Com", # ITaskbarList3 activation on the dedicated COM worker
     "Win32_System_Power",
     "Win32_System_Recovery",
     # 系统托盘壳（Shell_NotifyIconW / NOTIFYICONDATAW，tray/windows.rs）。
