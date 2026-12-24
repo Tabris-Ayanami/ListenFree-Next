@@ -38,7 +38,7 @@ impl ViewHeader {
 
 impl RenderOnce for ViewHeader {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let theme = cx.global::<Theme>();
+        let theme = meliora_ui_core::canvas_background::theme(cx);
         let title = self.title;
 
         div()

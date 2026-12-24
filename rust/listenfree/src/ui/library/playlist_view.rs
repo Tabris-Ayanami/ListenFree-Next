@@ -938,7 +938,7 @@ impl Render for PlaylistView {
             self.focus_subscriptions.push(on_blur);
         }
 
-        let theme = cx.global::<Theme>().clone();
+        let theme = meliora_ui_core::canvas_background::theme(cx).clone();
         let full_width = crate::ui::util::full_width_enabled(cx);
 
         let (page_w, page_h) = self

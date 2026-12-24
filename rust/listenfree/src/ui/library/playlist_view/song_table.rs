@@ -87,6 +87,11 @@ const LISTENFREE_PLAY_NEXT: &str = "!bundled:icons/listenfree-playNext.svg";
 
 fn is_dark_theme(theme: &Theme) -> bool {
     let bg = theme.background_primary;
+    if bg.alpha == 0.0 {
+        // Original canvas text is white on dark backgrounds and dark on light.
+        let text = theme.text;
+        return 0.2126 * text.red + 0.7152 * text.green + 0.0722 * text.blue > 0.5;
+    }
     0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
 }
 
@@ -347,9 +352,6 @@ pub(crate) fn render_song_table_header(
         .h(px(metrics.header_height))
         .flex_shrink_0()
         .overflow_x_hidden()
-        .when(cfg!(target_os = "windows"), |this| {
-            this.font_family("Microsoft YaHei UI")
-        })
         .child(
             div()
                 .absolute()
@@ -627,7 +629,7 @@ impl Render for PlaylistSongRow {
         let _render = crate::tally_render(crate::RenderedView::TrackRow);
         let m = *self.table_layout.read(cx);
         let item_state = DragDropItemState::for_index(self.drag_drop_manager.read(cx), self.idx);
-        let theme = cx.global::<Theme>();
+        let theme = meliora_ui_core::canvas_background::theme(cx);
         let dark = is_dark_theme(theme);
         let text_colors = layout::song_table_text_colors(dark);
 
@@ -915,9 +917,6 @@ impl Render for PlaylistSongRow {
             .border_1()
             .border_color(border_color)
             .overflow_x_hidden()
-            .when(cfg!(target_os = "windows"), |this| {
-                this.font_family("Microsoft YaHei UI")
-            })
             .when_some(row_bg, |this, bg| this.bg(bg))
             .when(!self.is_available, |this| {
                 this.opacity(layout::ROW_UNAVAILABLE_OPACITY)

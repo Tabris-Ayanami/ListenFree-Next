@@ -976,7 +976,7 @@ impl MyListsView {
                 }
             })
             .menu_on_open(move |_, cx| {
-                let theme = cx.global::<Theme>();
+                let theme = meliora_ui_core::canvas_background::theme(cx);
                 let status_error = theme.status_error;
                 let elevated_bg = theme.elevated_background;
                 let nav_open = nav_menu.clone();
@@ -1190,7 +1190,7 @@ impl MyListsView {
             focus.focus(window, cx);
         }
 
-        let theme = cx.global::<Theme>();
+        let theme = meliora_ui_core::canvas_background::theme(cx);
         let title_color = theme.text;
         let popup_title: SharedString = if is_renaming {
             tr!("RENAME_PLAYLIST").into()
@@ -1317,8 +1317,8 @@ impl Render for MyListsView {
             &self.filter_text,
         );
 
-        let theme = cx.global::<Theme>().clone();
-        let is_dark = is_dark_theme(&theme);
+        let theme = meliora_ui_core::canvas_background::theme(cx).clone();
+        let is_dark = if meliora_ui_core::canvas_background::active(cx){meliora_ui_core::canvas_background::is_dark_canvas(cx)}else{is_dark_theme(&theme)};
         let count_text: SharedString = if self.collection_tab.is_radio() {
             trn!(
                 "MY_LISTS_RADIO_COUNT",

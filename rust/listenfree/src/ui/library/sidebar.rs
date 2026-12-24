@@ -507,6 +507,7 @@ impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render = crate::tally_render(crate::RenderedView::Sidebar);
         let theme = crate::ui::library::album_view::mosaic_host::chrome_theme(cx);
+        let sidebar_color = if crate::ui::library::album_view::mosaic_host::mosaic_active(cx) { theme.background_primary } else { meliora_ui_core::canvas_background::sidebar_tint(cx).unwrap_or(theme.background_primary) };
         let current_view = self.nav_model.read(cx).current();
         let two_column = two_column_enabled(cx);
 
@@ -588,7 +589,7 @@ impl Render for Sidebar {
             .id("main-sidebar")
             .h_full()
             .max_h_full()
-            .bg(theme.background_primary)
+            .bg(sidebar_color)
             .pt(px(if cfg!(target_os = "macos") { 8.0 } else { listenfree_navigation::SIDEBAR_BODY_TOP_INSET }))
             .pb(px(8.0))
             .px(px(SIDEBAR_CONTENT_MARGIN))

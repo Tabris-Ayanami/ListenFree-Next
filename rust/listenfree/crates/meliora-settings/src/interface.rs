@@ -29,6 +29,25 @@ impl AlbumLayout {
     }
 }
 
+/// Five original background types; unsupported media types remain representable
+/// for portable profiles but are not exposed as active features until implemented.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum BackgroundMode {
+    #[default] AutoCover,
+    Image,
+    Color,
+    Video,
+    Wallpaper,
+}
+impl BackgroundMode {
+    pub const fn setting_value(self) -> &'static str {
+        match self { Self::AutoCover => "AutoCover", Self::Image => "Image", Self::Color => "Color", Self::Video => "Video", Self::Wallpaper => "Wallpaper" }
+    }
+}
+fn default_background_color() -> u32 { 0xc8bad9ff }
+
+fn default_ui_font_family() -> String { "SystemDefault".to_owned() }
+
 fn default_language() -> String {
     "zh-CN".to_owned()
 }
@@ -61,8 +80,14 @@ pub fn clamp_grid_min_item_width(value: f32) -> f32 {
 pub struct InterfaceSettings {
     #[serde(default = "default_language")]
     pub language: String,
+    /// Original ui.fontFamily: SystemDefault or a real local font family.
+    #[serde(default = "default_ui_font_family")]
+    pub font_family: String,
     #[serde(default)]
     pub start_in_full_screen: bool,
+    /// Original ListenFree window.showTaskbarProgress, default enabled.
+    #[serde(default = "default_enabled")]
+    pub show_taskbar_progress: bool,
     #[serde(default)]
     pub theme: Option<String>,
     #[serde(default)]
@@ -75,6 +100,13 @@ pub struct InterfaceSettings {
     pub grid_min_item_width: f32,
     #[serde(default, deserialize_with = "crate::deserialize_lenient")]
     pub album_layout: AlbumLayout,
+    #[serde(default, deserialize_with = "crate::deserialize_lenient")]
+    pub background_mode: BackgroundMode,
+    /// Original QColor, packed RRGGBBAA (preserves non-percent alpha bytes).
+    #[serde(default = "default_background_color")]
+    pub background_color_rgba: u32,
+    #[serde(default)]
+    pub background_mask: u8,
     #[serde(default)]
     pub reduced_motion: bool,
     // Original SettingsPage.qml / LyricsPanel.qml defaults.
@@ -206,13 +238,18 @@ impl Default for InterfaceSettings {
     fn default() -> Self {
         Self {
             language: default_language(),
+            font_family: default_ui_font_family(),
             start_in_full_screen: false,
+            show_taskbar_progress: true,
             theme: None,
             full_width_library: false,
             two_column_library: false,
             startup_library_view: StartupLibraryView::default(),
             grid_min_item_width: default_grid_min_item_width(),
             album_layout: AlbumLayout::default(),
+            background_mode: BackgroundMode::AutoCover,
+            background_color_rgba: default_background_color(),
+            background_mask: 0,
             reduced_motion: false,
             lyrics_text_size: default_lyric_text_size(),
             lyrics_alignment: default_lyric_center(),
@@ -242,6 +279,36 @@ impl Default for InterfaceSettings {
 #[cfg(test)]
 mod original_defaults {
     use super::*;
+    #[test]
+    fn original_background_defaults_and_exact_rgba_roundtrip() {
+        let default: InterfaceSettings=serde_json::from_str("{}").unwrap();
+        assert_eq!(default.background_mode,BackgroundMode::AutoCover);
+        assert_eq!(default.background_color_rgba,0xc8bad9ff);
+        assert_eq!(default.background_mask,0);
+        let s:InterfaceSettings=serde_json::from_str(r#"{"background_mode":"Color","background_color_rgba":270545023,"background_mask":40}"#).unwrap();
+        assert_eq!(s.background_mode,BackgroundMode::Color);
+        let restored:InterfaceSettings=serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(restored.background_color_rgba,s.background_color_rgba);
+        assert_eq!(restored.background_mask,40);
+    }
+    #[test]
+    fn original_ui_font_family_default_and_persistence() {
+        let default: InterfaceSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(default.font_family, "SystemDefault");
+        assert_eq!(InterfaceSettings::default().font_family, "SystemDefault");
+        let chosen: InterfaceSettings = serde_json::from_str(r#"{"font_family":"Noto Sans CJK SC"}"#).unwrap();
+        let restored: InterfaceSettings = serde_json::from_str(&serde_json::to_string(&chosen).unwrap()).unwrap();
+        assert_eq!(restored.font_family, "Noto Sans CJK SC");
+    }
+    #[test]
+    fn original_taskbar_progress_default_and_persistence() {
+        let default: InterfaceSettings = serde_json::from_str("{}").unwrap();
+        assert!(default.show_taskbar_progress);
+        assert!(InterfaceSettings::default().show_taskbar_progress);
+        let disabled: InterfaceSettings = serde_json::from_str(r#"{"show_taskbar_progress":false}"#).unwrap();
+        let restored: InterfaceSettings = serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
+        assert!(!restored.show_taskbar_progress);
+    }
     #[test]
     fn original_close_action_and_language_are_consistent() {
         let missing: InterfaceSettings = serde_json::from_str("{}").unwrap();

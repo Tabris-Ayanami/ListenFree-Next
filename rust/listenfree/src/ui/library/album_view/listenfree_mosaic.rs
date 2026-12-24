@@ -516,9 +516,6 @@ impl ListenFreeAlbumMosaic {
                                 .text_size(px(layout::TILE_TITLE_FONT_SIZE))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.tile_title_rgb))
-                                .when(cfg!(target_os = "windows"), |el| {
-                                    el.font_family(layout::FONT_FAMILY_WINDOWS)
-                                })
                                 .child(title),
                         )
                         .child(
@@ -529,9 +526,6 @@ impl ListenFreeAlbumMosaic {
                                 .text_ellipsis()
                                 .text_size(px(layout::TILE_ARTIST_FONT_SIZE))
                                 .text_color(rgb(palette.tile_artist_rgb))
-                                .when(cfg!(target_os = "windows"), |el| {
-                                    el.font_family(layout::FONT_FAMILY_WINDOWS)
-                                })
                                 .child(artist),
                         ),
                 )
@@ -886,9 +880,6 @@ impl ListenFreeAlbumMosaic {
                     } else {
                         palette.row_muted_text_rgb
                     }))
-                    .when(cfg!(target_os = "windows"), |el| {
-                        el.font_family(layout::FONT_FAMILY_WINDOWS)
-                    })
                     .child(format!("{}", row_index + 1)),
             )
             // Hover play button
@@ -962,9 +953,6 @@ impl ListenFreeAlbumMosaic {
                             .text_size(px(m.title_font_size))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.row_primary_text_rgb))
-                            .when(cfg!(target_os = "windows"), |el| {
-                                el.font_family(layout::FONT_FAMILY_WINDOWS)
-                            })
                             .child(title_text),
                     )
                     .child(
@@ -975,9 +963,6 @@ impl ListenFreeAlbumMosaic {
                             .text_ellipsis()
                             .text_size(px(m.subtitle_font_size))
                             .text_color(rgb(palette.row_secondary_text_rgb))
-                            .when(cfg!(target_os = "windows"), |el| {
-                                el.font_family(layout::FONT_FAMILY_WINDOWS)
-                            })
                             .child(subtitle_text),
                     ),
             )
@@ -1069,9 +1054,6 @@ impl ListenFreeAlbumMosaic {
                         .text_ellipsis()
                         .text_size(px(m.album_font_size))
                         .text_color(rgb(palette.row_secondary_text_rgb))
-                        .when(cfg!(target_os = "windows"), |el| {
-                            el.font_family(layout::FONT_FAMILY_WINDOWS)
-                        })
                         .child(album_text),
                 )
             })
@@ -1088,9 +1070,6 @@ impl ListenFreeAlbumMosaic {
                     .justify_end()
                     .text_size(px(11.0))
                     .text_color(rgb(palette.row_muted_text_rgb))
-                    .when(cfg!(target_os = "windows"), |el| {
-                        el.font_family(layout::FONT_FAMILY_WINDOWS)
-                    })
                     .child(duration_text),
             )
             .into_any_element()
@@ -1215,9 +1194,6 @@ impl ListenFreeAlbumMosaic {
                             .text_size(px(layout::DETAIL_TITLE_FONT_SIZE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.detail_title_rgb))
-                            .when(cfg!(target_os = "windows"), |el| {
-                                el.font_family(layout::FONT_FAMILY_WINDOWS)
-                            })
                             .child(title),
                     )
                     .child(
@@ -1233,9 +1209,6 @@ impl ListenFreeAlbumMosaic {
                             .text_ellipsis()
                             .text_size(px(layout::DETAIL_SUBTITLE_FONT_SIZE))
                             .text_color(rgb(palette.detail_subtitle_rgb))
-                            .when(cfg!(target_os = "windows"), |el| {
-                                el.font_family(layout::FONT_FAMILY_WINDOWS)
-                            })
                             .child(subtitle),
                     )
                     .child(
@@ -1448,9 +1421,6 @@ impl ListenFreeAlbumMosaic {
                                 .text_ellipsis()
                                 .text_size(px(layout::MENU_ITEM_FONT_SIZE))
                                 .text_color(rgb(text_rgb))
-                                .when(cfg!(target_os = "windows"), |el| {
-                                    el.font_family(layout::FONT_FAMILY_WINDOWS)
-                                })
                                 .child(label),
                         ),
                 );
@@ -1681,18 +1651,12 @@ impl Render for ListenFreeAlbumMosaic {
                             div()
                                 .text_size(px(layout::EMPTY_TITLE_FONT_SIZE))
                                 .text_color(rgb(palette.empty_title_rgb))
-                                .when(cfg!(target_os = "windows"), |el| {
-                                    el.font_family(layout::FONT_FAMILY_WINDOWS)
-                                })
                                 .child(strings.empty_title),
                         )
                         .child(
                             div()
                                 .text_size(px(layout::EMPTY_BODY_FONT_SIZE))
                                 .text_color(rgb(palette.empty_body_rgb))
-                                .when(cfg!(target_os = "windows"), |el| {
-                                    el.font_family(layout::FONT_FAMILY_WINDOWS)
-                                })
                                 .child(empty_body),
                         ),
                 )

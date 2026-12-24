@@ -27,24 +27,20 @@
 //!   while keeping the reused owner SVG crisp (`!bundled:icons/listenfree-close.svg`).
 //!   `window.request_animation_frame()` is scheduled ONLY while animating.
 //! - **Numeric field alignment & live validators**: reuses `meliora_ui_core`'s
-//!   `TextInput`, which lacks internal horizontal text centering (so RGB numeric
-//!   fields align left instead of centered) and does not expose pre-keystroke
-//!   validators. `HEX` enforces `maximumLength: 7` on change; both `HEX` and
+//!   `TextInput` with opt-in centering for RGB numeric values; it does not
+//!   expose pre-keystroke validators. `HEX` enforces `maximumLength: 7` on change; both `HEX` and
 //!   `RGB` strictly validate on Enter or focus loss and revert invalid or
 //!   host-rejected text to the confirmed value.
 //! - **Static surface (NOT final Liquid Glass)**: renders the exact QML colors,
 //!   borders, gradients, and checkerboard without fabricating blur or refraction.
-//! - **ModalActive coordination**: `ModalActive::mark` is private to
-//!   `meliora-ui-core::components::modal`, so hosts should consult
-//!   [`Self::is_open`] when suppressing unrelated global shortcuts.
+//! - **ModalActive coordination**: the host marks the settings window only
+//!   while the picker is open, suppressing unrelated global shortcuts.
 //! - **Accessibility roles**: uses verified GPUI roles (`Role::Dialog`,
 //!   `Role::Button`, `Role::Group`, and `TextInput`'s `Role::TextInput`).
 //! - **Narrow viewport scrolling**: below `376×506`, horizontal and vertical
-//!   scrollbars expose the full popup without reflowing its original geometry.
-//! - **Verification status**: `model.rs` and `layout.rs` are verified
-//!   standalone via `rustc --edition=2024 --test -D warnings`. Full GPUI
-//!   workspace compilation and Windows visual checks require Dot's build
-//!   environment because `static.rust-lang.org` DNS was unreachable here.
+//!   wheel scrolling exposes the full popup without reflowing its original geometry.
+//! - **Verification**: `model.rs` and `layout.rs` have standalone tests;
+//!   the production host also exercises the integrated GPUI component.
 
 pub mod layout;
 pub mod model;
@@ -58,7 +54,7 @@ use gpui::{
     Element, ElementId, Entity, FocusHandle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior,
     InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Refineable, Render, Role,
-    SharedString, StatefulInteractiveElement, Style, StyleRefinement, Styled, WeakEntity, Window,
+    ScrollDelta, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Style, StyleRefinement, Styled, WeakEntity, Window,
     anchored, deferred, div, linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px,
     quad, relative, rgb, rgba, size,
 };
@@ -170,6 +166,7 @@ pub struct OriginalColorPicker {
     suppress_text_sync: bool,
     pending_open_focus: bool,
     close_scale: CloseScaleAnimator,
+    viewport_scroll: (f32, f32),
     origin_instant: Instant,
     on_intent: Option<ColorPickerIntentHandler>,
 }
@@ -270,6 +267,7 @@ impl OriginalColorPicker {
                 None,
                 Some(handler),
             );
+            input.update(cx, |input, cx| input.set_center_short_text(true, cx));
             cx.subscribe(
                 &input,
                 move |this: &mut Self, _, value: &SharedString, cx| {
@@ -302,6 +300,7 @@ impl OriginalColorPicker {
             suppress_text_sync: false,
             pending_open_focus: initial_open,
             close_scale: CloseScaleAnimator::new(),
+            viewport_scroll: (0., 0.),
             origin_instant: Instant::now(),
             on_intent: None,
         }
@@ -361,6 +360,7 @@ impl OriginalColorPicker {
         let changed = self.state.sync_snapshot(snapshot);
         if !was_open && self.state.is_open() {
             self.pending_open_focus = true;
+            self.viewport_scroll = (0., 0.);
             self.sync_inputs_from_model(cx);
         } else if prev_color != self.state.selected_color() || !self.state.is_open() {
             self.sync_inputs_from_model(cx);
@@ -712,9 +712,6 @@ impl OriginalColorPicker {
                             .text_size(px(layout::TITLE_FONT_SIZE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.text_primary_rgb))
-                            .when(cfg!(target_os = "windows"), |d| {
-                                d.font_family(layout::FONT_FAMILY_WINDOWS)
-                            })
                             .child(title),
                     ),
             )
@@ -852,9 +849,6 @@ impl OriginalColorPicker {
                             .text_size(px(layout::TAB_FONT_SIZE))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.text_primary_rgb))
-                            .when(cfg!(target_os = "windows"), |d| {
-                                d.font_family(layout::FONT_FAMILY_WINDOWS)
-                            })
                             .child(tab.label(chinese)),
                     ),
             );
@@ -1017,9 +1011,6 @@ impl OriginalColorPicker {
                             .items_center()
                             .text_size(px(layout::HEX_LABEL_FONT_SIZE))
                             .text_color(rgb(palette.text_secondary_rgb))
-                            .when(cfg!(target_os = "windows"), |d| {
-                                d.font_family(layout::FONT_FAMILY_WINDOWS)
-                            })
                             .child(TEXT_HEX_LABEL),
                     )
                     .child(
@@ -1042,7 +1033,7 @@ impl OriginalColorPicker {
                             .when(cfg!(target_os = "windows"), |d| {
                                 d.font_family(layout::HEX_FIELD_FONT_FAMILY_WINDOWS)
                             })
-                            .child(self.hex_input.clone()),
+                            .child(div().w_full().line_height(px(18.0)).child(self.hex_input.clone())),
                     ),
             );
 
@@ -1078,9 +1069,6 @@ impl OriginalColorPicker {
                             .items_center()
                             .text_size(px(layout::CHANNEL_LABEL_FONT_SIZE))
                             .text_color(rgb(palette.text_secondary_rgb))
-                            .when(cfg!(target_os = "windows"), |d| {
-                                d.font_family(layout::FONT_FAMILY_WINDOWS)
-                            })
                             .child(channel.label(chinese)),
                     )
                     .child(
@@ -1156,10 +1144,7 @@ impl OriginalColorPicker {
                             .items_center()
                             .text_size(px(layout::NUMBER_FIELD_FONT_SIZE))
                             .text_color(rgb(palette.text_primary_rgb))
-                            .when(cfg!(target_os = "windows"), |d| {
-                                d.font_family(layout::FONT_FAMILY_WINDOWS)
-                            })
-                            .child(self.rgb_inputs[idx].clone()),
+                            .child(div().w_full().line_height(px(18.0)).child(self.rgb_inputs[idx].clone())),
                     ),
             );
         }
@@ -1199,9 +1184,6 @@ impl OriginalColorPicker {
                     .text_size(px(layout::OPACITY_LABEL_FONT_SIZE))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.text_secondary_rgb))
-                    .when(cfg!(target_os = "windows"), |d| {
-                        d.font_family(layout::FONT_FAMILY_WINDOWS)
-                    })
                     .child(label),
             )
             .child(
@@ -1270,9 +1252,6 @@ impl OriginalColorPicker {
                     .top(px(layout::ALPHA_PERCENT_Y))
                     .text_size(px(layout::ALPHA_PERCENT_FONT_SIZE))
                     .text_color(rgb(palette.text_primary_rgb))
-                    .when(cfg!(target_os = "windows"), |d| {
-                        d.font_family(layout::FONT_FAMILY_WINDOWS)
-                    })
                     .child(format!("{percent}%")),
             )
             .into_any_element()
@@ -1451,8 +1430,12 @@ impl Render for OriginalColorPicker {
         let vp = window.viewport_size();
         let vw: f32 = vp.width.into();
         let vh: f32 = vp.height.into();
-        let placement = layout::compute_popup_placement(vw, vh);
-        let scrollable = placement.scroll_x || placement.scroll_y;
+        let max_x = (layout::POPUP_WIDTH - vw).max(0.);
+        let max_y = (layout::POPUP_HEIGHT - vh).max(0.);
+        self.viewport_scroll.0 = self.viewport_scroll.0.clamp(0., max_x);
+        self.viewport_scroll.1 = self.viewport_scroll.1.clamp(0., max_y);
+        let card_x = ((vw - layout::POPUP_WIDTH) * 0.5).max(0.) - self.viewport_scroll.0;
+        let card_y = ((vh - layout::POPUP_HEIGHT) * 0.5).max(0.) - self.viewport_scroll.1;
 
         let active_tab_body = match self.state.current_tab() {
             ColorPickerTab::Palette => self.render_palette_tab(palette, window, cx),
@@ -1462,7 +1445,9 @@ impl Render for OriginalColorPicker {
         let card = div()
             .id("backgroundColorPicker")
             .occlude()
-            .m_auto()
+            .absolute()
+            .left(px(card_x))
+            .top(px(card_y))
             .flex_shrink_0()
             .w(px(layout::POPUP_WIDTH))
             .h(px(layout::POPUP_HEIGHT))
@@ -1477,11 +1462,16 @@ impl Render for OriginalColorPicker {
             .on_any_mouse_down(|_, _, cx| {
                 cx.stop_propagation();
             })
-            .when(!scrollable, |d| {
-                d.on_scroll_wheel(|_, _, cx| {
-                    cx.stop_propagation();
-                })
-            })
+            .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, _, cx| {
+                let (dx, dy): (f32, f32) = match ev.delta {
+                    ScrollDelta::Pixels(p) => (p.x.into(), p.y.into()),
+                    ScrollDelta::Lines(p) => (p.x * 40., p.y * 40.),
+                };
+                let next = ((this.viewport_scroll.0 - if ev.modifiers.shift { dy } else { dx }).clamp(0., max_x),
+                            (this.viewport_scroll.1 - if ev.modifiers.shift { 0. } else { dy }).clamp(0., max_y));
+                if next != this.viewport_scroll { this.viewport_scroll = next; cx.notify(); }
+                cx.stop_propagation();
+            }))
             .on_action(cx.listener(|this, _: &CloseModal, window, cx| {
                 this.request_close(window, cx);
                 cx.stop_propagation();
@@ -1520,21 +1510,7 @@ impl Render for OriginalColorPicker {
                             this.request_close(window, cx);
                         }),
                     )
-                    .child(
-                        div()
-                            .id("color-picker-scroll-y")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .child(
-                                div()
-                                    .id("color-picker-scroll-x")
-                                    .w_full()
-                                    .min_h_full()
-                                    .overflow_x_scroll()
-                                    .flex()
-                                    .child(card),
-                            ),
-                    ),
+                    .child(div().relative().size_full().child(card)),
             ))
             .into_any_element()
     }

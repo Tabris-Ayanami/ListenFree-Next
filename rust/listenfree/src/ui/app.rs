@@ -88,6 +88,7 @@ pub(crate) struct MainWindow {
     pub toast_layer: Entity<ToastLayer>,
     pub track_editor: Option<Entity<super::library::track_editor::TrackEditorDialog>>,
     pub track_editor_generation: u64,
+    canvas_transition: meliora_ui_core::canvas_background::ColorTransition,
 }
 
 impl Render for MainWindow {
@@ -110,6 +111,7 @@ impl Render for MainWindow {
             // 跳过——全屏下系统装饰本来就没有。
             return div()
                 .image_cache(self.image_cache.clone())
+                .font_family(meliora_ui_core::ui_font::family(cx))
                 .key_context("app")
                 .capture_key_up(super::settings::shortcut_host::release)
                 .size_full()
@@ -121,9 +123,12 @@ impl Render for MainWindow {
         let show_lyrics = *self.show_lyrics.read(cx);
         let show_sidebar = show_queue || show_lyrics;
         let mosaic = self.album_mosaic.read(cx).active();
+        let (canvas_color, animating) = self.canvas_transition.sample(cx,std::time::Instant::now());
+        if animating && !mosaic { window.request_animation_frame(); }
 
         div()
             .image_cache(self.image_cache.clone())
+            .font_family(meliora_ui_core::ui_font::family(cx))
             .key_context("app")
             .capture_key_up(super::settings::shortcut_host::release)
             .size_full()
@@ -158,6 +163,8 @@ impl Render for MainWindow {
                     })
                     .overflow_hidden()
                     .size_full()
+                    .when_some(canvas_color, |d,color|d.bg(color))
+                    .text_color(meliora_ui_core::canvas_background::theme(cx).text)
                     .flex()
                     // 否则整个应用都得翻转过来，不然侧栏图标会压住菜单栏的菜单
                     .flex_col_reverse()
@@ -459,6 +466,8 @@ fn build_main_window(
     let window_root = cx.new(|cx| {
         cx.observe_window_activation(window, |_, window, cx| {
             if !window.is_window_active() { super::settings::shortcut_host::clear_pressed(cx); }
+            #[cfg(windows)]
+            if window.is_window_active() { crate::controllers::taskbar::refresh(cx); }
             // 33ms 档的 OR 条件：桌面歌词悬浮窗开着时，主窗口失焦也不降档
             // （其主场景恰是主窗失焦的逐字扫色）。
             let broadcast_active =
@@ -547,6 +556,8 @@ fn build_main_window(
         // 无托盘，悬浮窗自身无法重建主窗口），随后全部窗口关闭自然退出。
         // 退出兜底：防抖窗口内最后一笔设置（含悬浮窗位置）同步落盘。
         cx.on_release(|_: &mut MainWindow, cx| {
+            #[cfg(windows)]
+            crate::controllers::taskbar::retire(cx);
             crate::ui::desktop_lyrics::close(cx);
             meliora_settings::flush_pending_settings();
         })
@@ -564,6 +575,7 @@ fn build_main_window(
         cx.set_global(MosaicHostGlobal(album_mosaic.downgrade()));
         cx.observe(&album_mosaic, |_, _, cx| cx.notify()).detach();
         MainWindow {
+            canvas_transition: Default::default(),
             album_mosaic,
             controls: timed_build("controls", &mut view_build_us, || {
                 Controls::new(cx, show_queue.clone(), show_lyrics.clone())
@@ -638,6 +650,8 @@ fn ensure_main_window(
         build_main_window(window, cx, toast_layer)
     })?;
     focus_main_window(window, cx);
+    #[cfg(windows)]
+    let _ = window.update(cx, |_, window, cx| crate::controllers::taskbar::init(cx, window));
     Ok(window)
 }
 
@@ -687,7 +701,9 @@ pub fn run() -> anyhow::Result<()> {
     let pool_task = meliora_core::RUNTIME.spawn(create_pool(data_dir.join("library.db")));
 
     let platform_started_at = std::time::Instant::now();
-    let application = Application::with_platform(current_platform(false));
+    let platform = current_platform(false);
+    let font_platform = platform.text_system();
+    let application = Application::with_platform(platform);
     // 平台创建的耗时（D3D 设备 + DirectWrite + 字体系统）：gpui 在
     // `Application::run` 之前同步建好这些，之后 run() 只是直通调用闭包。
     // 与 "[startup] fonts registered" 的时间差即 run() prologue 的缺口。
@@ -723,6 +739,7 @@ pub fn run() -> anyhow::Result<()> {
 
         let fonts_started_at = std::time::Instant::now();
         find_fonts(cx).expect("unable to load fonts");
+        cx.set_global(meliora_ui_core::ui_font::UiFontCatalog::new(font_platform));
         // 启动关键路径上的同步工作：全部内嵌字体（子集化后实测 0.68MB / 7 个
         // 文件，e15da5d868 SIZE-1；此前的 2.75MB/10 文件是子集化前口径）在主
         // 线程注册。此前 `[startup]` 只有数据库池一个标记，"打开到能听/
@@ -804,6 +821,7 @@ pub fn run() -> anyhow::Result<()> {
                 .block_on(preload_theme_options)
                 .expect("startup preload: theme options task failed"),
         );
+        meliora_ui_core::canvas_background::setup(cx);
         startup_step!("settings and theme ready");
         cx.set_global(Pool(pool.clone()));
 

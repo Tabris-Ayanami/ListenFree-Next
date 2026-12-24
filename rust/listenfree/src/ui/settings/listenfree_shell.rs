@@ -275,9 +275,6 @@ pub(super) fn render_sidebar_title(palette: SettingsShellPalette) -> impl IntoEl
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(palette.canvas_text_rgb))
         .pb(px(layout::CATEGORY_TITLE_BOTTOM_PAD))
-        .when(cfg!(target_os = "windows"), |this| {
-            this.font_family("Microsoft YaHei UI")
-        })
         .child(tr!("SETTINGS"))
 }
 
@@ -345,9 +342,6 @@ pub(super) fn render_category_item(
                     FontWeight::NORMAL
                 })
                 .text_color(rgb(palette.canvas_text_rgb))
-                .when(cfg!(target_os = "windows"), |this| {
-                    this.font_family("Microsoft YaHei UI")
-                })
                 .child(category_label(category)),
         )
 }
@@ -400,9 +394,6 @@ pub(super) fn render_return_button(palette: SettingsShellPalette) -> impl IntoEl
                 .text_size(px(layout::RETURN_BUTTON_FONT_SIZE))
                 .text_color(rgb(palette.canvas_text_rgb))
                 .whitespace_nowrap()
-                .when(cfg!(target_os = "windows"), |this| {
-                    this.font_family("Microsoft YaHei UI")
-                })
                 .child(tr!("LF_SETTINGS_RETURN_TO_PLAYER", "Back to Player")),
         )
 }
@@ -426,9 +417,6 @@ pub(super) fn render_page_header(
                 .line_height(px(layout::PAGE_TITLE_LINE_HEIGHT))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.canvas_text_rgb))
-                .when(cfg!(target_os = "windows"), |this| {
-                    this.font_family("Microsoft YaHei UI")
-                })
                 .child(title),
         )
         .child(
@@ -438,9 +426,6 @@ pub(super) fn render_page_header(
                 .text_size(px(layout::PAGE_DESC_FONT_SIZE))
                 .line_height(px(layout::PAGE_DESC_LINE_HEIGHT))
                 .text_color(rgb(palette.canvas_secondary_rgb))
-                .when(cfg!(target_os = "windows"), |this| {
-                    this.font_family("Microsoft YaHei UI")
-                })
                 .child(description),
         )
 }
@@ -482,9 +467,6 @@ pub(super) fn render_unavailable_card(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.unavailable_title_rgb))
                 .text_center()
-                .when(cfg!(target_os = "windows"), |this| {
-                    this.font_family("Microsoft YaHei UI")
-                })
                 .child(title),
         )
         .child(
@@ -493,9 +475,6 @@ pub(super) fn render_unavailable_card(
                 .text_size(px(layout::UNAVAILABLE_DESC_FONT_SIZE))
                 .text_color(rgb(palette.unavailable_desc_rgb))
                 .text_center()
-                .when(cfg!(target_os = "windows"), |this| {
-                    this.font_family("Microsoft YaHei UI")
-                })
                 .child(description),
         )
         .into_any_element()

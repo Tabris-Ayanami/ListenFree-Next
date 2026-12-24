@@ -354,7 +354,7 @@ where
                 is_available,
             )
         });
-        let theme = cx.global::<Theme>();
+        let theme = crate::canvas_background::theme(cx);
         let drag_data = if is_available {
             self.drag_data.clone()
         } else {
@@ -790,7 +790,7 @@ where
                 is_available,
             )
         });
-        let theme = cx.global::<Theme>();
+        let theme = crate::canvas_background::theme(cx);
         let drag_data = if is_available {
             self.drag_data.clone()
         } else {

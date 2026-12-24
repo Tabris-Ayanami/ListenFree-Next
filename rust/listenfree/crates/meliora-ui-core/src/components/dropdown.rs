@@ -4,8 +4,8 @@ use crate::design::ICON_MD;
 use cntp_i18n::tr;
 use gpui::{
     Anchor, App, Div, ElementId, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    RenderOnce, SharedString, StatefulInteractiveElement, StyleRefinement, Styled, Window, actions,
-    anchored, deferred, div, prelude::FluentBuilder, px,
+    RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement, StyleRefinement, Styled,
+    Window, actions, anchored, deferred, div, prelude::FluentBuilder, px,
 };
 use smallvec::SmallVec;
 
@@ -102,6 +102,10 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Dropdown<T> {
         let is_open = window.use_keyed_state((self.id.clone(), "open"), cx, |_, _| false);
         let highlighted_index =
             window.use_keyed_state((self.id.clone(), "highlighted"), cx, |_, _| None::<usize>);
+        let scroll_handle = window
+            .use_keyed_state((self.id.clone(), "scroll"), cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
         let focus_handle = window
             .use_keyed_state((self.id.clone(), "focus"), cx, |_, cx| cx.focus_handle())
             .read(cx);
@@ -159,6 +163,7 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Dropdown<T> {
                 let is_open = is_open.clone();
                 let highlighted = highlighted_index.clone();
                 let focus_handle = focus_handle.clone();
+                let scroll_handle = scroll_handle.clone();
                 let selected_index = self
                     .selected
                     .as_ref()
@@ -171,7 +176,35 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Dropdown<T> {
 
                     is_open.write(cx, !was_open);
                     if !was_open {
-                        highlighted.write(cx, selected_index.filter(|&i| options[i].2));
+                        let selected = selected_index.filter(|&i| options[i].2);
+                        highlighted.write(cx, selected);
+                        if let Some(index) = selected {
+                            scroll_handle.scroll_to_item(index);
+                            // First prepaint can precede the scroll viewport's
+                            // geometry initialization. Reveal again once the
+                            // popup has been laid out, only on this opening and
+                            // only while the user has not moved the highlight.
+                            let scroll = scroll_handle.clone();
+                            let is_open = is_open.clone();
+                            let highlighted = highlighted.clone();
+                            window.on_next_frame(move |window, cx| {
+                                if *is_open.read(cx) && *highlighted.read(cx) == Some(index) {
+                                    // Frame callbacks run before paint, so the
+                                    // following frame is the first one with
+                                    // measured popup child/viewport bounds.
+                                    window.on_next_frame(move |window, cx| {
+                                        if *is_open.read(cx) && *highlighted.read(cx) == Some(index)
+                                        {
+                                            scroll.scroll_to_item(index);
+                                            window.refresh();
+                                        }
+                                    });
+                                    window.refresh();
+                                }
+                            });
+                        } else {
+                            scroll_handle.set_offset(gpui::point(px(0.), px(0.)));
+                        }
                         focus_handle.focus(window, cx);
                     }
                 }
@@ -189,6 +222,7 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Dropdown<T> {
                 .w(width.unwrap_or(px(150.0).into()))
                 .max_h(px(300.0))
                 .overflow_y_scroll()
+                .track_scroll(&scroll_handle)
                 .bg(theme.elevated_background)
                 .border_1()
                 .border_color(theme.elevated_border_color)
@@ -209,9 +243,13 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Dropdown<T> {
                 .on_action({
                     let highlighted = highlighted_index.clone();
                     let options = options.clone();
+                    let scroll = scroll_handle.clone();
                     move |_: &SelectNext, _, cx| {
                         highlighted.update(cx, |v, cx| {
                             *v = enabled_highlight(*v, &options, true);
+                            if let Some(index) = *v {
+                                scroll.scroll_to_item(index);
+                            }
                             cx.notify();
                         });
                     }
@@ -219,9 +257,13 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Dropdown<T> {
                 .on_action({
                     let highlighted = highlighted_index.clone();
                     let options = options.clone();
+                    let scroll = scroll_handle.clone();
                     move |_: &SelectPrev, _, cx| {
                         highlighted.update(cx, |v, cx| {
                             *v = enabled_highlight(*v, &options, false);
+                            if let Some(index) = *v {
+                                scroll.scroll_to_item(index);
+                            }
                             cx.notify();
                         });
                     }
@@ -229,15 +271,25 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Dropdown<T> {
                 .on_action({
                     let highlighted = highlighted_index.clone();
                     let options = options.clone();
+                    let scroll = scroll_handle.clone();
                     move |_: &SelectFirst, _, cx| {
-                        highlighted.write(cx, enabled_highlight(None, &options, true));
+                        let index = enabled_highlight(None, &options, true);
+                        highlighted.write(cx, index);
+                        if let Some(index) = index {
+                            scroll.scroll_to_item(index);
+                        }
                     }
                 })
                 .on_action({
                     let highlighted = highlighted_index.clone();
                     let options = options.clone();
+                    let scroll = scroll_handle.clone();
                     move |_: &SelectLast, _, cx| {
-                        highlighted.write(cx, enabled_highlight(None, &options, false));
+                        let index = enabled_highlight(None, &options, false);
+                        highlighted.write(cx, index);
+                        if let Some(index) = index {
+                            scroll.scroll_to_item(index);
+                        }
                     }
                 })
                 .on_action({

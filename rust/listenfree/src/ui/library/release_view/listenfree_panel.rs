@@ -670,9 +670,6 @@ pub(crate) fn render_album_meta_column(
         .gap(px(layout::LEFT_COLUMN_SPACING))
         .min_w(px(0.0))
         .w_full()
-        .when(cfg!(target_os = "windows"), |this| {
-            this.font_family("Microsoft YaHei UI")
-        })
         .child(
             div()
                 .id("release-album-title")
@@ -847,9 +844,6 @@ pub(crate) fn render_release_table_header(m: &ReleaseTableLayout) -> AnyElement 
         .flex_shrink_0()
         .w_full()
         .h(px(m.header_height))
-        .when(cfg!(target_os = "windows"), |this| {
-            this.font_family("Microsoft YaHei UI")
-        })
         .child(
             div()
                 .absolute()
@@ -1385,9 +1379,6 @@ impl Render for ReleaseTrackRow {
                 rgba(0x00_00_00_00)
             })
             .overflow_x_hidden()
-            .when(cfg!(target_os = "windows"), |this| {
-                this.font_family("Microsoft YaHei UI")
-            })
             .when_some(row_bg, |this, bg| this.bg(bg))
             .when(!is_available, |this| {
                 this.opacity(layout::ROW_UNAVAILABLE_OPACITY)

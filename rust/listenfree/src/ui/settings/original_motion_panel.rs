@@ -385,9 +385,6 @@ impl OriginalMotionPanel {
                         .text_size(px(layout::TAB_FONT_SIZE))
                         .font_weight(weight)
                         .text_color(rgb(text_rgb))
-                        .when(cfg!(target_os = "windows"), |this| {
-                            this.font_family(layout::FONT_FAMILY_WINDOWS)
-                        })
                         .child(label),
                 );
             row = row.child(cell);
@@ -466,9 +463,6 @@ impl OriginalMotionPanel {
                         .text_size(px(layout::ANIM_TITLE_FONT_SIZE))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.primary_text_rgb))
-                        .when(cfg!(target_os = "windows"), |d| {
-                            d.font_family(layout::FONT_FAMILY_WINDOWS)
-                        })
                         .child(title),
                 )
                 .child(
@@ -482,9 +476,6 @@ impl OriginalMotionPanel {
                         .text_ellipsis()
                         .text_size(px(layout::ANIM_DETAIL_FONT_SIZE))
                         .text_color(rgb(palette.secondary_text_rgb))
-                        .when(cfg!(target_os = "windows"), |d| {
-                            d.font_family(layout::FONT_FAMILY_WINDOWS)
-                        })
                         .child(detail),
                 )
                 .child(
@@ -626,9 +617,6 @@ impl OriginalMotionPanel {
                         .whitespace_nowrap()
                         .text_size(px(layout::REFRESH_BUTTON_FONT_SIZE))
                         .text_color(rgb(palette.primary_text_rgb))
-                        .when(cfg!(target_os = "windows"), |d| {
-                            d.font_family(layout::FONT_FAMILY_WINDOWS)
-                        })
                         .child(rate.label()),
                 );
 
@@ -660,9 +648,6 @@ impl OriginalMotionPanel {
                     .flex_shrink_0()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.primary_text_rgb))
-                    .when(cfg!(target_os = "windows"), |d| {
-                        d.font_family(layout::FONT_FAMILY_WINDOWS)
-                    })
                     .flex().items_center().justify_between()
                     .child(title)
                     .when(!enabled,|d| d.child(div().text_size(px(11.0)).font_weight(FontWeight::NORMAL)
@@ -679,9 +664,6 @@ impl OriginalMotionPanel {
                         d.h(px(14.0)).overflow_hidden().whitespace_nowrap().text_ellipsis()
                     })
                     .when(panel_layout.refresh_allow_wrap, |d| d.min_h(px(14.0)))
-                    .when(cfg!(target_os = "windows"), |d| {
-                        d.font_family(layout::FONT_FAMILY_WINDOWS)
-                    })
                     .child(detail),
             )
             .child(buttons)
@@ -725,9 +707,6 @@ impl Render for OriginalMotionPanel {
                 div()
                     .text_size(px(layout::SECTION_TITLE_FONT_SIZE))
                     .text_color(rgb(palette.section_text_rgb))
-                    .when(cfg!(target_os = "windows"), |d| {
-                        d.font_family(layout::FONT_FAMILY_WINDOWS)
-                    })
                     .child(section_title),
             )
             .when(vis.animation_card_visible, |this| {

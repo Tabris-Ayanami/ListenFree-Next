@@ -8,6 +8,7 @@ use super::{
     original_rows::{GROUPS, Kind, L, RowSpec},
     original_motion_panel::{OriginalMotionPanel, model::{MotionPanelSnapshot,MotionPanelIntent}},
     sources::SourceSettings,
+    original_color_picker::{OriginalColorPicker, model::{ColorPickerSnapshot, ColorPickerIntent, ColorRgba}},
     debounced_save::DebouncedSave,
     original_slider::{OriginalSlider, model::{BackgroundType, OriginalSliderKind, OriginalSliderSnapshot, OriginalSliderIntent}},
 };
@@ -32,7 +33,7 @@ use meliora_library::{
     Pool,
     scan::{ScanEvent, ScanInterface},
 };
-use meliora_settings::{Settings, SettingsGlobal, save_settings};
+use meliora_settings::{Settings, SettingsGlobal, save_settings, interface::BackgroundMode};
 
 pub(super) struct OriginalSettings {
     category: SettingsCategory,
@@ -47,6 +48,10 @@ pub(super) struct OriginalSettings {
     sliders: std::collections::HashMap<OriginalSliderKind, Entity<OriginalSlider>>,
     slider_save: DebouncedSave,
     motion_panel: Option<Entity<OriginalMotionPanel>>,
+    color_picker: Option<Entity<OriginalColorPicker>>,
+    color_picker_open: bool,
+    color_button_focus: FocusHandle,
+    dirty_canvas: bool,
 }
 
 fn zh(s: &Settings) -> bool {
@@ -84,10 +89,14 @@ fn bool_setting(key: &str, s: &Settings) -> Option<bool> {
         "playback.skipOnError" => Some(s.playback.skip_on_error),
         "playback.clearShuffleHistory" => Some(s.playback.clear_shuffle_history),
         "window.startInFullScreen" => Some(s.interface.start_in_full_screen),
+        #[cfg(windows)]
+        "window.showTaskbarProgress" => Some(s.interface.show_taskbar_progress),
         _ => None,
     }
 }
 fn toggle(key: &str, cx: &mut App) {
+    #[cfg(windows)]
+    if key == "window.showTaskbarProgress" && !crate::controllers::taskbar::available(cx) { return; }
     let s = cx.global::<SettingsGlobal>().model.read(cx);
     let Some(old) = bool_setting(key, s) else {
         return;
@@ -107,6 +116,8 @@ fn toggle(key: &str, cx: &mut App) {
         "playback.skipOnError" => s.playback.skip_on_error = !old,
         "playback.clearShuffleHistory" => s.playback.clear_shuffle_history = !old,
         "window.startInFullScreen" => s.interface.start_in_full_screen = !old,
+        #[cfg(windows)]
+        "window.showTaskbarProgress" => s.interface.show_taskbar_progress = !old,
         _ => {}
     });
     if key == "playback.preventSystemSleep" && cx.has_global::<crate::power::PowerManager>() {
@@ -124,6 +135,7 @@ fn select_value(key: &str, s: &Settings) -> Option<&'static str> {
         "lyrics.secondaryLineOrder" if s.interface.lyrics_show_translation && s.interface.lyrics_show_romanization =>
             Some(if s.interface.lyrics_romanization_first { "RomanizationFirst" } else { "TranslationFirst" }),
         "appearance.albumLayout" => Some(s.interface.album_layout.setting_value()),
+        "background.type" => Some(s.interface.background_mode.setting_value()),
         "appearance.mode" => Some(match s.interface.theme.as_deref() {
             None | Some("system") => "System",
             Some("light") => "Light",
@@ -186,6 +198,10 @@ fn select(key: &str, value: &str, cx: &mut App) {
             save(cx, |s| s.interface.album_layout = if value == "Mosaic" { AlbumLayout::Mosaic } else { AlbumLayout::Grid });
             cx.refresh_windows();
         }
+        ("background.type", "Color" | "AutoCover") => {
+            save(cx, |s| s.interface.background_mode = if value=="Color" {BackgroundMode::Color} else {BackgroundMode::AutoCover});
+            cx.refresh_windows();
+        }
         ("appearance.mode", "System" | "Light" | "Dark") => {
             let theme = match value {
                 "System" => "system",
@@ -218,6 +234,7 @@ impl OriginalSettings {
                 cx.notify();
             })
             .detach();
+            let color_button_focus = cx.focus_handle();
             let mut this = Self {
                 category,
                 settings,
@@ -231,7 +248,14 @@ impl OriginalSettings {
                 sliders: Default::default(),
                 slider_save: DebouncedSave::new(),
                 motion_panel: None,
+                color_picker: None,
+                color_picker_open: false,
+                color_button_focus,
+                dirty_canvas:false,
             };
+            cx.on_release(|this:&mut OriginalSettings,cx|{
+                if this.dirty_canvas {let s=this.settings.read(cx).clone();save_settings(cx,&s);meliora_settings::flush_pending_settings();}
+            }).detach();
             if category == SettingsCategory::Library {
                 this.reload_count(cx);
             }
@@ -273,6 +297,44 @@ impl OriginalSettings {
         });
         self.motion_panel=Some(panel.clone());
         panel
+    }
+
+    fn color_picker(&mut self, snapshot:ColorPickerSnapshot,cx:&mut Context<Self>)->Entity<OriginalColorPicker> {
+        if let Some(picker)=&self.color_picker {
+            if picker.read(cx).snapshot()!=&snapshot{picker.update(cx,|p,cx|p.sync_snapshot(snapshot,cx));}
+            return picker.clone();
+        }
+        let owner=cx.entity().downgrade();
+        let picker=cx.new(|cx| {
+            let mut picker=OriginalColorPicker::new(snapshot,cx);
+            let picker_weak=cx.entity().downgrade();
+            picker.set_on_intent(std::rc::Rc::new(move |intent,window,cx| {
+                let accepted=owner.update(cx,|this,cx| {
+                    if !this.color_picker_open || this.settings.read(cx).interface.background_mode!=BackgroundMode::Color{return None;}
+                    match intent {
+                        ColorPickerIntent::ColorEdited(color)=>{
+                            let value=color.to_gpui_rgba_u32();
+                            let changed=this.settings.update(cx,|s,cx|{if s.interface.background_color_rgba==value{return false;}s.interface.background_color_rgba=value;cx.notify();true});
+                            if changed{this.dirty_canvas=true;this.slider_save.schedule(&this.settings,cx);cx.notify();}
+                            Some((true,color))
+                        }
+                        ColorPickerIntent::Close=>{
+                            this.color_picker_open=false;
+                            let s=this.settings.read(cx).clone();save_settings(cx,&s);this.dirty_canvas=false;
+                            let [r,g,b,a]=s.interface.background_color_rgba.to_be_bytes();
+                            this.color_button_focus.focus(window,cx);cx.notify();Some((false,ColorRgba::new(r,g,b,a)))
+                        }
+                    }
+                }).ok().flatten();
+                if let Some((open,color))=accepted {
+                    // Acknowledge every ordered intent synchronously before
+                    // the next batched edit, keeping the picker controlled.
+                    let _=picker_weak.update(cx,|p,cx|{let next=ColorPickerSnapshot{open, selected_color:color, ..*p.snapshot()}; if p.snapshot()!=&next{p.sync_snapshot(next,cx);}});
+                }
+            }));
+            picker
+        });
+        self.color_picker=Some(picker.clone());picker
     }
 
     fn reload_count(&mut self, cx: &mut Context<Self>) {
@@ -353,6 +415,10 @@ impl OriginalSettings {
                     scanner.force_scan()
                 }
             }
+            "background.chooseColor" if self.settings.read(cx).interface.background_mode==BackgroundMode::Color => {
+                self.color_button_focus.focus(window,cx);
+                self.color_picker_open=true;cx.notify();
+            }
             "source.manage" => {
                 if self.source.is_none() {
                     self.source = Some(SourceSettings::new(cx));
@@ -378,51 +444,62 @@ impl OriginalSettings {
         &mut self, kind: OriginalSliderKind, s: &Settings, p: SettingsShellPalette,
         window: &mut Window, cx: &mut Context<Self>,
     ) -> AnyElement {
-        // Only the lyric backend is ready. Display the other original controls
-        // as disabled with an explicit label until GlobalBackground is ported.
+        let background = BackgroundType::from_setting_str(s.interface.background_mode.setting_value());
         let mut snapshot = OriginalSliderSnapshot::original_default(
-            kind, BackgroundType::AutoCover, Some(f64::from(f32::from(window.viewport_size().width))), p.is_dark,
+            kind, background, Some(f64::from(f32::from(window.viewport_size().width))), p.is_dark,
         );
         snapshot.reduced_motion = s.interface.reduced_motion;
         if kind == OriginalSliderKind::LyricTextSize {
             snapshot.value = f64::from(s.interface.lyric_display_options().text_size_px);
+        } else if kind == OriginalSliderKind::BackgroundMask {
+            snapshot.value = f64::from(s.interface.background_mask.min(100));
+            snapshot.host_enabled = background == BackgroundType::Color;
+            if !snapshot.host_enabled { snapshot.unavailable_reason = Some(L("全局背景待接入", "Global background not implemented").get(zh(s)).into()); }
         } else {
             snapshot.host_enabled = false;
-            snapshot.unavailable_reason = Some(L("全局背景待接入", "Global background not implemented").get(zh(s)).into());
+            snapshot.unavailable_reason = Some(if background == BackgroundType::Color { L("纯色无需模糊", "No blur for solid color") } else { L("全局背景待接入", "Global background not implemented") }.get(zh(s)).into());
         }
         let slider = self.sliders.entry(kind).or_insert_with(|| {
             let owner = cx.entity().downgrade();
             cx.new(|cx| {
                 let mut slider = OriginalSlider::new(snapshot.clone(), cx);
-                if kind == OriginalSliderKind::LyricTextSize {
+                if matches!(kind, OriginalSliderKind::LyricTextSize|OriginalSliderKind::BackgroundMask) {
                     let slider_weak = cx.entity().downgrade();
                     slider.set_on_intent(std::rc::Rc::new(move |intent, _, cx| {
-                        if matches!(intent, OriginalSliderIntent::InteractionEnded { key: "lyrics.textSize", .. }) {
+                        if matches!(intent, OriginalSliderIntent::InteractionEnded { key: "lyrics.textSize"|"background.mask", .. }) {
                             let _ = owner.update(cx, |this, cx| {
                                 let snapshot = this.settings.read(cx).clone();
                                 save_settings(cx, &snapshot);
+                                if kind==OriginalSliderKind::BackgroundMask {this.dirty_canvas=false;}
                             });
                             return;
                         }
-                        let OriginalSliderIntent::ValueChanged { key: "lyrics.textSize", value, .. } = intent else { return };
-                        if !value.is_finite() || !(16.0..=48.0).contains(&value) { return; }
+                        let OriginalSliderIntent::ValueChanged { key, value, .. } = intent else { return };
+                        if !value.is_finite() || !match (kind,key) { (OriginalSliderKind::LyricTextSize,"lyrics.textSize") => (16.0..=48.0).contains(&value), (OriginalSliderKind::BackgroundMask,"background.mask") => (0.0..=100.0).contains(&value), _=>false } { return; }
                         let value = value.round() as u32;
                         let dragging = slider_weak.read_with(cx, |slider, _| slider.is_dragging()).unwrap_or(false);
                         let applied = owner.update(cx, |this, cx| {
+                            if kind==OriginalSliderKind::BackgroundMask && this.settings.read(cx).interface.background_mode!=BackgroundMode::Color {return false;}
                             let changed = this.settings.update(cx, |s, cx| {
-                                if s.interface.lyrics_text_size == value { return false; }
-                                s.interface.lyrics_text_size = value;
+                                match kind {
+                                    OriginalSliderKind::LyricTextSize => {if s.interface.lyrics_text_size==value{return false;} s.interface.lyrics_text_size=value;},
+                                    OriginalSliderKind::BackgroundMask => {if s.interface.background_mode!=BackgroundMode::Color || u32::from(s.interface.background_mask)==value{return false;} s.interface.background_mask=value as u8;},
+                                    _=>return false,
+                                }
                                 cx.notify();
                                 true
                             });
                             if changed {
+                                if kind==OriginalSliderKind::BackgroundMask {this.dirty_canvas=true;}
                                 if dragging { this.slider_save.schedule(&this.settings, cx); }
                                 else {
                                     let snapshot = this.settings.read(cx).clone();
                                     save_settings(cx, &snapshot);
+                                    if kind==OriginalSliderKind::BackgroundMask {this.dirty_canvas=false;}
                                 }
                             }
-                        }).is_ok();
+                            true
+                        }).unwrap_or(false);
                         if applied {
                             // Acknowledge the actual host value synchronously, so a
                             // second wheel event before redraw does not reuse the old value.
@@ -440,12 +517,12 @@ impl OriginalSettings {
         if slider.read(cx).snapshot() != &snapshot {
             slider.update(cx, |slider, cx| { let _ = slider.sync_snapshot(snapshot, cx); });
         }
-        if kind == OriginalSliderKind::LyricTextSize {
+        if kind == OriginalSliderKind::LyricTextSize || (kind == OriginalSliderKind::BackgroundMask && background==BackgroundType::Color) {
             slider.into_any_element()
         } else {
             div().w_full().flex().flex_col().items_end().child(slider)
                 .child(div().text_size(px(10.)).text_color(rgb(p.canvas_secondary_rgb))
-                    .child(L("待接入", "Not implemented").get(zh(s)))).into_any_element()
+                    .child(if kind==OriginalSliderKind::BackgroundBlur && background==BackgroundType::Color { L("纯色无需模糊", "No blur for solid color").get(zh(s)) } else {L("待接入", "Not implemented").get(zh(s))})).into_any_element()
         }
     }
     fn row_control(
@@ -465,7 +542,30 @@ impl OriginalSettings {
             return self.slider_control(kind, s, p, window, cx);
         }
         let chinese = zh(s);
-        let toggle_value = bool_setting(r.key, s);
+        if r.key == "ui.fontFamily" {
+            use meliora_ui_core::ui_font::{UiFontCatalog, SYSTEM_DEFAULT};
+            if let Some(catalog) = cx.try_global::<UiFontCatalog>() {
+                let mut picker = dropdown::<SharedString>(r.key)
+                    .w(px(206.))
+                    .selected(catalog.selected(&s.interface.font_family))
+                    .option(SharedString::from(SYSTEM_DEFAULT), L("系统默认", "System default").get(chinese));
+                for name in catalog.families() {
+                    picker = picker.option(name.clone(), name.clone());
+                }
+                return picker.on_change(|value, _, cx| {
+                    if !cx.try_global::<UiFontCatalog>().is_some_and(|catalog| catalog.is_choice(value.as_ref())) { return; }
+                    save(cx, |s| s.interface.font_family = value.to_string());
+                    cx.refresh_windows();
+                }).into_any_element();
+            }
+        }
+        let toggle_value = bool_setting(r.key, s).filter(|_| {
+            #[cfg(windows)]
+            if r.key == "window.showTaskbarProgress" {
+                return crate::controllers::taskbar::available(cx);
+            }
+            true
+        });
         let select_value = select_value(r.key, s);
         if let Some(value) = toggle_value {
             let key = r.key;
@@ -508,11 +608,23 @@ impl OriginalSettings {
             for o in r.options {
                 d = if key == "appearance.albumLayout" && o.value == "Flow" {
                     d.disabled_option(o.value, L("轮转（待接入）", "Cover flow (pending)").get(chinese))
+                } else if key == "background.type" {
+                    match o.value {
+                        "Color" => d.option(o.value,o.label.get(chinese)),
+                        "AutoCover" => d.option(o.value,L("自动封面（默认背景）","Artwork (fallback)").get(chinese)),
+                        "Image" => d.disabled_option(o.value,L("自选图片（待接入）","Custom image (pending)").get(chinese)),
+                        "Video" => d.disabled_option(o.value,L("本地视频（待接入）","Local video (pending)").get(chinese)),
+                        _ => d.disabled_option(o.value,L("Wallpaper Engine（待接入）","Wallpaper Engine (pending)").get(chinese)),
+                    }
                 } else { d.option(o.value, o.label.get(chinese)) };
             }
             return d
                 .on_change(move |v, _, cx| select(key, v, cx))
                 .into_any_element();
+        }
+        if r.key=="background.chooseColor" && s.interface.background_mode==BackgroundMode::Color {
+            return div().id("color-picker-action-focus").track_focus(&self.color_button_focus).child(button().style(ButtonStyle::Regular).intent(ButtonIntent::Secondary).id(r.key)
+                .child(r.initial.get(chinese)).on_click(cx.listener(|this,_,window,cx|this.action("background.chooseColor",window,cx)))).into_any_element();
         }
         let info = match r.key {
             "overview.tracks" => Some(self.count.map(|n| n.to_string()).unwrap_or_else(|| {
@@ -586,7 +698,9 @@ impl OriginalSettings {
                 .collect::<Vec<_>>()
                 .join(" / ");
         }
-        let pending = L("待接入", "Not implemented").get(chinese);
+        let pending = if r.key == "window.showTaskbarProgress" {
+            L("当前系统不可用", "Unavailable on this system").get(chinese)
+        } else { L("待接入", "Not implemented").get(chinese) };
         let disabled = match r.kind {
             Kind::Toggle => div()
                 .flex()
@@ -601,7 +715,7 @@ impl OriginalSettings {
                         .flex()
                         .items_center()
                         .px(px(2.))
-                        .when(r.initial.0 == "开启", |d| d.justify_end())
+                        .when(if r.key == "window.showTaskbarProgress" { s.interface.show_taskbar_progress } else { r.initial.0 == "开启" }, |d| d.justify_end())
                         .opacity(0.55)
                         .child(div().size(px(22.)).rounded_full().bg(rgb(0xffffff))),
                 )
@@ -743,9 +857,9 @@ impl Render for OriginalSettings {
                 .flex_col();
             let mut n = 0;
             for r in g.rows {
-                // Background-specific picker rows are present but conditional
-                // on the original type. No backend yet => original AutoCover.
-                if !r.conditional.is_empty() {
+                // Preserve the original per-type row visibility, including
+                // missing backends in their original conditional positions.
+                if !r.conditional.is_empty() && r.conditional != s.interface.background_mode.setting_value() {
                     continue;
                 }
                 if !self.filter.trim().is_empty() && r.key != "library.removeFolder" {
@@ -807,7 +921,11 @@ impl Render for OriginalSettings {
                     r.title.get(chinese)
                 };
                 let control = self.row_control(r, &s, p, window, cx);
-                card = card.child(self.row(title, r.detail.get(chinese), control, p, compact));
+                let detail:SharedString=if r.key=="background.chooseColor" {
+                    let [r,g,b,a]=s.interface.background_color_rgba.to_be_bytes();
+                    if a==255 {format!("#{r:02x}{g:02x}{b:02x}").into()}else{format!("#{a:02x}{r:02x}{g:02x}{b:02x}").into()}
+                }else{r.detail.get(chinese).into()};
+                card = card.child(self.row(title, detail, control, p, compact));
                 n += 1;
             }
             if n == 0 {
@@ -827,6 +945,14 @@ impl Render for OriginalSettings {
                     )
                     .child(card),
             );
+        }
+        // The picker owns its original overlay; mark this particular settings
+        // window, never the independent player window, as modal.
+        if category==SettingsCategory::Appearance && (self.color_picker_open || self.color_picker.is_some()) {
+            let open=self.color_picker_open && s.interface.background_mode==BackgroundMode::Color;
+            let [r,g,b,a]=s.interface.background_color_rgba.to_be_bytes();
+            let picker=self.color_picker(ColorPickerSnapshot{open,selected_color:ColorRgba::new(r,g,b,a),dark_mode:p.is_dark,chinese,reduced_motion:s.interface.reduced_motion,motion_style_bright:false,overlay_corner_radius:if window.is_maximized(){0.}else{32.}},cx);
+            if open{cx.global::<crate::ui::components::modal::ModalActive>().mark(window.window_handle().window_id());page=page.child(picker);}
         }
         if self.manager_open
             && let Some(manager) = self.source.clone()

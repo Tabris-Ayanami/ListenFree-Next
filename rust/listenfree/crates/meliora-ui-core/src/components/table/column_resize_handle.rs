@@ -86,7 +86,7 @@ where
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let border_color = cx.global::<Theme>().border_color;
+        let border_color = crate::canvas_background::theme(cx).border_color;
 
         let mut element = div()
             .id(self.id.clone())

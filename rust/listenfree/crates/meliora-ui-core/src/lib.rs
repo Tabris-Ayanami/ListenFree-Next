@@ -3,6 +3,7 @@
 pub mod assets;
 pub mod availability;
 pub mod caching;
+pub mod canvas_background;
 pub mod components;
 pub mod constants;
 pub mod design;
@@ -14,6 +15,7 @@ pub mod queue_metadata;
 pub mod scroll_follow;
 pub mod storage_data;
 pub mod theme;
+pub mod ui_font;
 pub mod util;
 
 #[cfg(test)]

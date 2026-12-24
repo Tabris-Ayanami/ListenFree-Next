@@ -1,3 +1,7 @@
+#[cfg(any(windows, test))]
+mod taskbar_model;
+#[cfg(windows)]
+pub(crate) mod taskbar;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "linux")]

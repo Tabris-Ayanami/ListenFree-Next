@@ -158,9 +158,6 @@ fn render_tab_bar<T: Copy + 'static>(
                     .text_size(px(layout::TAB_FONT_SIZE))
                     .font_weight(weight)
                     .text_color(rgb(label_color))
-                    .when(cfg!(target_os = "windows"), |this| {
-                        this.font_family(layout::FONT_FAMILY_WINDOWS)
-                    })
                     .child(label_of(item)),
             );
 
@@ -545,9 +542,6 @@ impl Render for ListenFreeOnlineSearchFooter {
                         .text_size(px(button.kind.font_size()))
                         .font_weight(weight)
                         .text_color(rgb(palette.tab_text_rgb))
-                        .when(cfg!(target_os = "windows"), |this| {
-                            this.font_family(layout::FONT_FAMILY_WINDOWS)
-                        })
                         .child(button.kind.format_label()),
                 );
 
@@ -624,9 +618,6 @@ impl Render for ListenFreeOnlineSearchFooter {
             .text_ellipsis()
             .text_size(px(layout::FOOTER_RESULT_FONT_SIZE))
             .text_color(rgb(palette.canvas_secondary_rgb))
-            .when(cfg!(target_os = "windows"), |this| {
-                this.font_family(layout::FONT_FAMILY_WINDOWS)
-            })
             .child(self.state.result_count_text());
 
         div()

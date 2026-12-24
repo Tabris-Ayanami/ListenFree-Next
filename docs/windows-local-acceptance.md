@@ -103,3 +103,26 @@ Windows GNU x64 完整交叉链接通过（锁版本保持、AAC 兼容头临时
 按 SettingsPage.qml:584–715、SegmentedTabBar.qml、SettingsSwitch.qml、AppTheme.qml 逐组件接入正式设置页，不新增/删除键和档位。实际开关保留 original ui.motionEnabled 语义，关闭时节奏行隐藏、搜索命中时保留禁用。Elegant/Bright、60/90/120 Hz 的原位置与默认值可见且明确待接入；全局节奏/限帧真实后端见 #94，未接通前不可选择，不写设置，不修改显示器。
 
 本机验收：打开基本 → 显示设置，鼠标关闭动画且确保从已启用状态立即落位、节奏行收起，重启后保持关闭；打开应用动画，焦点 Enter/Space 切换时不启动暂停中的歌曲，键盘与鼠标状态一致。核对 900×600、640×420 容器滚动、深浅主题和中英文文字对齐，刷新率说明不能被挤掉。点击待接入的明快或90/120按钮无设置写入、无假成功。云端正式 Linux GPUI 实际深/浅主题、900×600/640×420、开关 On/Off 与重启持久化、Enter/Space 独立激活均已验证；修正实测发现的说明行裁切和全局 Space 键与播放器冲突。独立模型 8/8、正式 Linux 构建与根回归通过；最终 Windows GNU x64 完整链接 AMD64 PE32+，未在 Windows 上运行。Windows MSVC/实际高刷及功耗依旧待实机，不把原版 60/90/120 档当作新增 165Hz 承诺。
+
+### 原版任务栏播放进度（#95）
+
+原版 `SettingsPage.qml:807`、`src/qmlbridge/settings_schema.h:510`、`src/app/platform_settings.cpp:129–134,272–282`：设置 → 播放 → 音频输出 → 任务栏显示播放进度，默认开启。实际 Windows `ITaskbarList3` 仅针对主窗口：正常播放绿色、暂停黄色、停止/未知零时长/关闭开关隐藏，不改变浮岛时间轴。独立 COM 工作线程消费最新值而不是堆积逐帧事件；普通播放时间按既有 250 ms 显示节奏去重，暂停定位保留毫秒位置，任务栏状态和端点立即更新。主窗口再次激活、系统 `TaskbarButtonCreated` 通知会重新提交当前状态；窗口销毁终止工作线程，COM 资源在同一线程释放。非 Windows 或 COM 初始化失败时，该原版行留在原位并明确不可用。
+
+Windows 实机验收（不可用交叉构建代替）：在全新便携配置打开一首合法本地音频，播放到中间，检查任务栏实际绿色进度与浮岛同步；暂停应转黄且拖动定位后进度正确；恢复播放转绿；停止及关闭开关立刻隐藏，浮岛仍正常更新；重新开启立即恢复对应状态。换曲、正常退出重启（关闭值持久化）、最小化/托盘唤回、主窗口重建及 Explorer 重建任务栏后验证当前进度；关闭主窗口后不在任务栏残留。留意 Shell RPC 是否造成音频/界面阻塞。原版 QML 中没有额外颜色或频率设置，保持不添加。相关 API：[ITaskbarList3::SetProgressState](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-setprogressstate)、[SetProgressValue](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-setprogressvalue)。
+
+云端 Linux Debian 13 / Rust 1.100.1 正式 GPUI 实际运行：空白隔离便携配置 900×600 设置页面，原版任务栏行在「音频输出」第四项且显示「当前系统不可用」；点击灰显开关后该行像素完全相同、退出后 `show_taskbar_progress` 仍为 true，未产生虚假功能。独立任务栏状态和显示节奏回归 3/3，根回归 354 通过/7 忽略，设置 crate 回归 42/42（包含默认/关闭/序列化往返）。Windows 实际任务栏和声卡等仍必须按上述实机步骤验收。
+
+同一正式源树 Windows GNU x64 全量开发构建已链接通过；未启动该 PE，未测 Windows MSVC、Shell 显示、物理音频或硬件 GPU。实际 Windows 验收状态仍为待测。没有分发执行文件。
+
+### 原版全局字体（#98）
+
+设置 → 基本 → 语言与启动 → 字体：依据固定 `SettingsPage.qml:58–60,296–303,577`、`AppShell.qml:262–267`、`settings_schema.h:465`。默认 `SystemDefault`，通过 GPUI 原生系统 UI 字体别名应用；从真实 `PlatformTextSystem::all_font_names` 枚举当前平台字体族，首次需要时缓存目录，不引入额外下载字体。已迁移页面的局部硬编码 YaHei 替代原 AppTheme 全局字体的做法已取消，窗口外的 tooltip 和桌面歌词使用同一设置；现有字重/字号/排版/文本断行设置与明确独立技术字体保留。选择新族立即刷新全部窗口，GPUI 缓存文本样式变化时失效，不要求重启；选择列表以键盘 Home/End/方向键和滚轮定位，重开定位所选项，停在静止状态时不持续请求帧。已保存族在其他机器缺失时显示系统默认，不伪造可用字体、不静默迁移原设置。
+
+云端实际 GPUI 1000×660 主窗与 900×600 设置窗口：在空白隔离便携配置选真实 Bodoni Moda、Noto Serif CJK SC，主窗/设置/浮岛拉丁及中文（CJK 族）确实即时变更；正常退出重启 Noto Serif CJK SC，主窗标题像素精确匹配。菜单长列表 End/Home 自动滚动，重开定位 Noto Serif CJK SC，Home+Enter 恢复系统默认；隔离配置模拟缺失字体时实际主窗标题像素与默认相同，设置显示系统默认，保留原存储值。Linux 根回归/UI-core/设置 crate 通过。Windows 实机请验证 Windows Fonts 已安装族、简体中文和英文、选择显示/控件对齐、不同字重及文本省略、主窗/设置/详情/浮岛/工具提示、重启与缺失字体回退（100/125/150% DPI 及 2560×1600），确认未发生字形方框。Linux 渲染结果不是 Windows DirectWrite 实机证据。
+
+同一正式源树 Windows GNU x64 全量开发构建已链接通过；未测 Windows 字体实际名单、DirectWrite/字体 fallback、GPU、物理音频及高刷。未分发执行文件。
+
+### 原版全局纯色背景（#93、#100）
+- 外观→背景类型→自选颜色：默认 #c8bad9，显示原版取色器，验证调色盘、HEX/RGB、透明度、拖动与外部点击/ESC 收起；背景颜色应实时应用于主窗口，独立播放详情和设置主题不改变。
+- 原遮罩透明度 0/50/100%，滑动与保存重启测试；验证深浅主画布文字清晰、Color 模式模糊度明确禁用，切回 AutoCover 默认背景回退时隐藏取色行。其他未接通背景模式应显示待接入且不可选择。
+- 在本机不同 DPI、窗口大小与 165 Hz 下独立测量颜色过渡和静止重绘；不以云端合成或 Windows 交叉链接冒充实机验收。

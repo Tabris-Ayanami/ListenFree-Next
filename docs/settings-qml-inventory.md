@@ -290,3 +290,17 @@ Linux Debian 13 / Rust 1.100.1 的正式 GPUI 程序通过实际命令行队列�
 
 ### 原版基本设置「显示设置」两张卡片（#88 / #90）
 固定 SettingsPage.qml:584–715：应用动画开关与 Elegant/ Bright（优雅/明快）同卡片，原有刷新率上限独立 60、90、120 Hz 三档，60 默认；没有新建设置或增加 144/165 档。正式设置页已按 QML 卡片结构接入现有应用动画开关（持久化的逆向 reduced_motion），关闭时原版节奏行隐藏、命中相应设置搜索时保留禁用；鼠标、焦点 Enter/Space 可操作，Space 不触发播放器。全局动效节奏缩放和真实帧率限制调度尚未完整实装，两组原设置按钮仍原位明确标记待接入，不写入假持久化，不修改显示器刷新率。正式后端见 #94。
+
+### 任务栏播放进度（#95）
+
+仍为原版 L807 `window.showTaskbarProgress`，默认 true（`src/qmlbridge/settings_schema.h:510`）；实现依据 `src/app/platform_settings.cpp:272–282`，不新增设置项。正式 Rust 使用 Windows ITaskbarList3 与实际播放器位置及状态，细则见 [Windows 验收](windows-local-acceptance.md#原版任务栏播放进度95)。非 Windows/初始化失败时原位明确不可用；Windows 真实 Shell 验收仍须实机执行。
+
+### 字体（#98）
+
+原版 `SettingsPage.qml:58–60,296–303,577`、`src/qmlbridge/settings_schema.h:465`、`AppShell.qml:250,257,262–267`。保留 `ui.fontFamily` / `SystemDefault` 默认选项以及系统实际字体族；由 GPUI 平台文本系统真实枚举（不把 GPUI 自动补加的后备字体名伪装为已安装）。正式 AppTheme 等价字体作用于主窗、设置、详情与工具提示；已迁移组件统一继承，不再强制使用与设置冲突的固定 Windows 字体。缺失的已保存字体按原版选择索引回退系统默认，不擅自覆盖原值。未新增设置，详情见 [Windows 验收](windows-local-acceptance.md#原版全局字体98)。
+
+### 全局纯色背景与取色器（#93、#100）
+
+基准仍为固定原版 `SettingsPage.qml:850–856`、`GlobalBackground.qml`、`ColorPickerPopup.qml`、`BackgroundContrast` 与 `AppTheme.qml`。背景类型保持原序 AutoCover / Image / Color / Video / Wallpaper，不增加任何设置项；Color 模式显示原颜色选择行并禁用原模糊度；颜色导入采用精确 RGBA，默认 #c8bad9，遮罩 0–100%、默认 0。原版独立播放详情背景不受此设置影响。主窗口使用一个共享背景层，原透明颜色在原浅/深底色上合成，再覆盖黑色遮罩；按原亮度阈值投影主画布文字对比度，独立设置及弹窗保留主题。颜色层使用 150 ms 原版时长，已启用减弱动效时直接应用。颜色及遮罩经现有设置存储持久化。原 AutoCover 保留为明确标记的默认背景回退；实际封面模糊尚未接入，Image、Video、Wallpaper 仍明确不可用，不冒充已实现。无图片、音乐或用户私有资料进入任务提交。
+
+云端 Linux x64 / Rust 1.100.1 / GPUI Vulkan llvmpipe 正式程序复验：900×600 取色器和 640×420 小窗（往下滚动至快捷色并选中、往上恢复标题）、深浅主题、HEX/RGB 有效输入失焦时提交、无效输入回退、Alpha 滑动、ESC/外部点击关闭均实际操作。数值框修正过窄和左对齐问题，RGB 使用原居中规则，仍保留核心文本编辑/焦点语义；不将弹窗静态表面冒充最终液态玻璃。实际主画布像素：默认纯色 (200,186,217)，不透明黑色 (0,0,0)，黑色 Alpha 122 over 浅底 (128,128,129)，遮罩 50% (64,64,65)，自选色 #24364a 在深色主题的主曲库 (36,54,74)，遮罩 100% (0,0,0)，恢复 0% 时回到原输入像素；AutoCover 回退恢复正常主题且取色行隐藏。隔离配置退出/重启保存并恢复实际值；4 首合成静音 WAV 仅供曲库显示对照，深色/亮色主曲库和队列实际形成对比度，播放详情背景独立（未测试物理音频）。Windows GNU x64 完整链接通过，但未在 Windows 实机执行；无 Windows 实际功耗、GPU 帧时或 165 Hz 结论。
