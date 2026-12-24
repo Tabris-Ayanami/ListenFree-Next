@@ -61,6 +61,18 @@ pub fn start_broadcast(interface: &mut PlaybackInterface, app: &mut App) {
             // [`drain_backlog`]）。两者都是低频事件，不合并无性能代价。
             for event in drain_backlog(event, &mut events_rx) {
                 match event {
+                    PlaybackEvent::PlaybackFailed { consecutive, device } => {
+                        use cntp_i18n::tr;
+                        use meliora_core::toasts::{Toast, emit_toast};
+                        let message = if device {
+                            tr!("LF_OUTPUT_FAILURE", "Audio output failed. Check the audio device and retry.")
+                        } else if consecutive >= 5 {
+                            tr!("LF_PLAYBACK_FAILURE_LIMIT", "Five consecutive playback failures. Playback stopped.")
+                        } else {
+                            tr!("LF_PLAYBACK_FAILURE", "Playback failed. Playback stopped.")
+                        };
+                        emit_toast(Toast::error(message));
+                    }
                     PlaybackEvent::MetadataUpdate(v) => {
                         metadata_model.write(cx, *v);
                     }
@@ -246,7 +258,7 @@ fn drain_backlog(
     while let Ok(next) = rx.try_recv() {
         if matches!(
             next,
-            PlaybackEvent::SongChanged(_) | PlaybackEvent::StateChanged(_)
+            PlaybackEvent::SongChanged(_) | PlaybackEvent::StateChanged(_) | PlaybackEvent::PlaybackFailed { .. }
         ) {
             latest.push(next);
             continue;

@@ -147,6 +147,9 @@ pub struct PlaybackSettings {
     pub clear_shuffle_history: bool,
     #[serde(default, deserialize_with = "crate::deserialize_lenient")]
     pub default_mode: Option<PlaybackMode>,
+    /// Original playback.skipOnError: retry the next queue entry, bounded to five failures.
+    #[serde(default = "default_skip_on_error")]
+    pub skip_on_error: bool,
 
     /// 启用后，当前曲目播放完毕即从队列移除。
     ///
@@ -191,6 +194,7 @@ pub fn default_download_dir() -> PathBuf {
 
 fn default_restore_position() -> bool { true }
 fn default_clear_shuffle_history() -> bool { true }
+fn default_skip_on_error() -> bool { true }
 
 impl Default for PlaybackSettings {
     fn default() -> Self {
@@ -206,6 +210,7 @@ impl Default for PlaybackSettings {
             play_action_behavior: PlayActionBehavior::default(),
             clear_shuffle_history: default_clear_shuffle_history(),
             default_mode: None,
+            skip_on_error: default_skip_on_error(),
             consume: false,
             audio_cache_enabled: true,
             online_quality: OnlineQuality::default(),
@@ -256,6 +261,15 @@ mod tests {
         let disabled: PlaybackSettings = serde_json::from_str(r#"{"clear_shuffle_history":false}"#).unwrap();
         let restored: PlaybackSettings = serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
         assert!(!restored.clear_shuffle_history);
+    }
+
+    #[test]
+    fn original_skip_on_error_defaults_on_and_persists_off() {
+        let default: PlaybackSettings = serde_json::from_str("{}").unwrap();
+        assert!(default.skip_on_error);
+        let disabled: PlaybackSettings = serde_json::from_str(r#"{"skip_on_error":false}"#).unwrap();
+        let restored: PlaybackSettings = serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
+        assert!(!restored.skip_on_error);
     }
 
     #[test]
