@@ -1087,6 +1087,9 @@ fn drag_threshold_cancels_tile_click_and_details_or_menu_block_wall() {
     let drag_ev = state.update_wall_drag(250.0, 230.0);
     assert!(matches!(drag_ev[0], MosaicEvent::CameraChanged { .. }));
     assert_eq!(state.pan(), (pan_start.0 - 50.0, pan_start.1 - 30.0));
+    // GPUI bubble order can deliver click before the ancestor's mouse-up.
+    assert!(state.click_tile("0:0:1", 19.0).is_empty());
+    assert!(state.selection().is_none());
     assert!(state.end_wall_press());
     assert!(state.click_tile("0:0:1", 20.0).is_empty());
     assert!(state.selection().is_none());

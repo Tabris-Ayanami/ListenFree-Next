@@ -35,9 +35,7 @@
 //! - **Static overlay surfaces (NOT live Liquid Glass)**: the context menu uses
 //!   the exact QML surface/border/shadow colors without claiming live backdrop
 //!   refraction; Dot integrates shared glass backdrop layers in `AppShell`.
-//! - **Cursor & 2-line clamp notes**: uses verified `CursorStyle::PointingHand`
-//!   / `cursor_pointer()` rather than unverified `OpenHand`/`ClosedHand` enum
-//!   variants, and bounds mosaic tile titles to 2 lines via `max_h` + `overflow_hidden`.
+//! - **Cursor & title clamp**: GPUI CE OpenHand/ClosedHand and 2-line clamp follow the original QML.
 //! - **Zero idle redraws**: `window.request_animation_frame()` is called only
 //!   while camera pan, expansion/collapse, or round-button scale animators run.
 //! - **Full-window overlay coordinate assumption**: mirrors `AppShell.qml:809`
@@ -51,7 +49,7 @@ mod tests;
 use std::{path::Path, rc::Rc, time::Instant};
 
 use gpui::{
-    AnyElement, App, ClickEvent, ElementId, FocusHandle, Focusable, FontWeight, InteractiveElement,
+    AnyElement, App, AppContext, Context, StyledImage, ClickEvent, CursorStyle, ElementId, FocusHandle, Focusable, FontWeight, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ObjectFit, ParentElement, Render, ScrollWheelEvent, SharedString, StatefulInteractiveElement,
     Styled, UniformListScrollHandle, Window, div, img, linear_color_stop, linear_gradient, point,
@@ -434,7 +432,7 @@ impl ListenFreeAlbumMosaic {
             .h(px(tile.screen_rect.height.max(0.0)))
             .bg(rgb(palette.tile_bg_rgb))
             .overflow_hidden()
-            .cursor_pointer()
+            .cursor(if self.state.drag().is_active() { CursorStyle::ClosedHand } else { CursorStyle::OpenHand })
             .on_hover(cx.listener(move |this, hovered, _, cx| {
                 if *hovered {
                     if this.state.hovered_tile_key() != Some(hover_key.as_str()) {
@@ -447,7 +445,18 @@ impl ListenFreeAlbumMosaic {
                 }
             }))
             .when(!is_selected, |this| {
-                this.on_click(cx.listener(move |this, _, window, cx| {
+                this.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    // GPUI may dispatch the tile click before the ancestor's
+                    // mouse-up listener. Reject the gesture from its actual
+                    // press/release coordinates as well as the drag state.
+                    if let ClickEvent::Mouse(event) = event {
+                        let delta = event.up.position - event.down.position;
+                        if layout::exceeds_drag_threshold(f64::from(f32::from(delta.x)), f64::from(f32::from(delta.y))) {
+                            this.state.end_wall_press();
+                            cx.notify();
+                            return;
+                        }
+                    }
                     let events = this.state.click_tile_bound(&tile_binding, this.now_ms());
                     this.sync_scroll_reset();
                     this.emit_events(events, cx);
@@ -486,7 +495,8 @@ impl ListenFreeAlbumMosaic {
                             div()
                                 .w_full()
                                 .max_h(px(layout::TILE_TITLE_LINE_HEIGHT * 2.0))
-                                .overflow_hidden()
+                                .whitespace_normal()
+                                .line_clamp(2)
                                 .text_ellipsis()
                                 .line_height(px(layout::TILE_TITLE_LINE_HEIGHT))
                                 .text_size(px(layout::TILE_TITLE_FONT_SIZE))
@@ -1593,14 +1603,16 @@ impl Render for ListenFreeAlbumMosaic {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, _| {
-                    this.state.end_wall_press();
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.state.end_wall_press() { cx.notify(); }
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, _| {
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    let active = this.state.drag().is_active();
                     this.state.cancel_wall_drag();
+                    if active { cx.notify(); }
                 }),
             )
             .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, window, cx| {

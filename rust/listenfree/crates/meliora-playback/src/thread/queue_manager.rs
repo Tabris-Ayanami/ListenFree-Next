@@ -544,15 +544,29 @@ impl QueueManager {
             // 列表循环回绕。随机播放开启时先重排整个队列：这里对本地副本洗牌、
             // 下面再写回（`replace_queue` 的 快照 → 锁外运算 → 写回 模式）。
             // 可播性与顺序无关，所以落点扫描在那份副本上做，不必在写锁里重新 stat。
-            let new_queue = if self.shuffle {
+            let new_queue = if self.shuffle && self.playback_settings.clear_shuffle_history {
                 let mut reshuffled = (*queue).clone();
-                reshuffled.shuffle(&mut rng());
+                // Original qmmp shuffle-history-cycle patch counts the track
+                // ending this cycle as the first track of the new sequence.
+                // Keep its exact occurrence at the head and advance past it.
+                if let Some(current) = Self::cursor_index(queue.len(), queue_next) {
+                    reshuffled.swap(0, current);
+                    reshuffled[1..].shuffle(&mut rng());
+                } else {
+                    reshuffled.shuffle(&mut rng());
+                }
                 Some(Arc::new(reshuffled))
             } else {
                 None
             };
-            let landing = Self::first_playable_index_in(new_queue.as_deref().unwrap_or(&queue))
-                .map(|index| (index, Self::reshuffle_state(self.shuffle)));
+            let target_queue = new_queue.as_deref().unwrap_or(&queue);
+            let reshuffled = new_queue.is_some();
+            let landing = if reshuffled && Self::cursor_index(queue.len(), queue_next).is_some() {
+                Self::next_playable_from(target_queue, 1)
+                    .or_else(|| Self::first_playable_index_in(target_queue))
+            } else {
+                Self::first_playable_index_in(target_queue)
+            }.map(|index| (index, Self::reshuffle_state(reshuffled)));
             (new_queue, landing)
         } else {
             (None, None)
@@ -593,18 +607,20 @@ impl QueueManager {
     }
 
     /// `peek_next_path` 解析到的队列槽位，判定基于给定的队列快照：单曲循环生效时
-    /// 取单曲循环目标的槽位，否则取下一个可播项，再否则（随机播放关闭时）取列表
+    /// 取单曲循环目标的槽位，否则取下一个可播项，再否则（非随机或保留随机顺序时）取列表
     /// 循环回绕的落点槽位（首个可播项）。与 `next(false)` 的落点判定保持同步，
     /// 这样无缝预开请求、它的 URL 刷新钩子与刷新后路径的写回指向同一条目。
-    /// 前进不可预测时返回 `None`（无循环时到队列末尾；随机播放的回绕要重排）。
+    /// 前进不可预测时返回 `None`（无循环时到队列末尾；随机播放回绕且清理历史）。
     fn peek_next_index(&self, queue: &[QueueItemData]) -> Option<usize> {
         Self::repeat_one_target(self.repeat, queue, self.queue_next)
             .or_else(|| Self::next_playable_from(queue, self.queue_next))
-            // 随机播放关闭的列表循环回绕：`next(false)` 不重排任何东西、落在首个
+            // 非随机或保留随机顺序的列表循环回绕：`next(false)` 不重排任何东西、落在首个
             // 可播槽位，所以这次前进可预测，无缝预开也必须覆盖它——回绕以前会掉进
             // 冷打开，用的持久化 URL 可能已过期，那是在线播放里唯一残留的可闻曲目间隙。
             .or_else(|| {
-                if self.repeat == RepeatState::Repeating && !self.shuffle {
+                if self.repeat == RepeatState::Repeating
+                    && (!self.shuffle || !self.playback_settings.clear_shuffle_history)
+                {
                     Self::first_playable_index_in(queue)
                 } else {
                     None
@@ -652,17 +668,21 @@ impl QueueManager {
         {
             (None, Some((index, Reshuffled::NotReshuffled)))
         } else if self.repeat == RepeatState::Repeating && !queue.is_empty() {
-            let new_queue = if self.shuffle {
+            let new_queue = if self.shuffle && self.playback_settings.clear_shuffle_history {
                 let mut reshuffled = (*queue).clone();
-                reshuffled.shuffle(&mut rng());
+                if let Some(current) = Self::cursor_index(queue.len(), queue_next) {
+                    reshuffled.swap(0, current);
+                    reshuffled[1..].shuffle(&mut rng());
+                } else {
+                    reshuffled.shuffle(&mut rng());
+                }
                 Some(Arc::new(reshuffled))
             } else {
                 None
             };
-            // 与 `next()` 里回绕同样的 undo 过期问题：已记录的下标指向洗牌前的
-            // 顺序。在应用阶段随写回一起清空。
+            // Preserve undo history if repeat wraps the existing order.
             let landing = Self::last_playable_index(new_queue.as_deref().unwrap_or(&queue))
-                .map(|index| (index, Self::reshuffle_state(self.shuffle)));
+                .map(|index| (index, Self::reshuffle_state(new_queue.is_some())));
             (new_queue, landing)
         } else {
             (None, None)
@@ -2347,4 +2367,79 @@ mod tests {
         // 重洗后的落点顺序不可预测
         assert!(manager.peek_next_path().is_none());
     }
+    #[test]
+    fn original_shuffle_history_disabled_preserves_cycle_and_predicts_next() {
+        let dir = TestDir::new("listenfree-shuffle-retain");
+        let mut manager = manager_with_queue(playable_items(&dir, &[1, 2, 3, 4]));
+        manager.set_repeat(RepeatState::Repeating);
+        manager.toggle_shuffle();
+        let mut settings = PlaybackSettings::default();
+        settings.clear_shuffle_history = false;
+        manager.update_settings(settings);
+        let order = queue_ids(&manager);
+        manager.set_position(3);
+        let first = manager.peek_next_path().expect("stable wrap is predictable");
+        assert!(matches!(manager.next(false), QueueNavigationResult::Changed {
+            index: 0, path, reshuffled: Reshuffled::NotReshuffled
+        } if path == first));
+        assert_eq!(queue_ids(&manager), order);
+        assert!(matches!(manager.previous(), QueueNavigationResult::Changed {
+            index: 3, reshuffled: Reshuffled::NotReshuffled, ..
+        }));
+        assert_eq!(queue_ids(&manager), order);
+        for _ in 0..8 { manager.next(false); }
+        assert_eq!(queue_ids(&manager), order);
+    }
+
+    #[test]
+    fn original_shuffle_history_enabled_counts_previous_song_once() {
+        let dir = TestDir::new("listenfree-shuffle-new-cycle");
+        let mut manager = manager_with_queue(playable_items(&dir, &[1, 2, 3, 4]));
+        manager.set_repeat(RepeatState::Repeating);
+        manager.toggle_shuffle();
+        manager.set_position(3);
+        let last = queue_ids(&manager)[3];
+        assert!(manager.peek_next_path().is_none());
+        assert!(matches!(manager.next(false), QueueNavigationResult::Changed {
+            index: 1, reshuffled: Reshuffled::Reshuffled, ..
+        }));
+        let new_order = queue_ids(&manager);
+        assert_eq!(new_order[0], last);
+        assert_ne!(new_order[1], last);
+        let mut heard = vec![last, new_order[1]];
+        for _ in 0..2 {
+            manager.next(false);
+            heard.push(queue_ids(&manager)[manager.current_position().unwrap()]);
+        }
+        heard.sort_unstable();
+        assert_eq!(heard, vec![1, 2, 3, 4]);
+        manager.set_position(0);
+        let first = queue_ids(&manager)[0];
+        assert!(matches!(manager.previous(), QueueNavigationResult::Changed {
+            index: 3, reshuffled: Reshuffled::Reshuffled, ..
+        }));
+        assert_eq!(queue_ids(&manager)[0], first);
+        assert_ne!(queue_ids(&manager)[3], first);
+    }
+
+    #[test]
+    fn original_shuffle_history_wrap_handles_one_playable_song() {
+        let dir = TestDir::new("listenfree-shuffle-single");
+        let mut manager = manager_with_queue(playable_items(&dir, &[1]));
+        manager.set_repeat(RepeatState::Repeating);
+        manager.toggle_shuffle();
+        manager.set_position(0);
+        assert!(matches!(manager.next(false), QueueNavigationResult::Changed {
+            index: 0, reshuffled: Reshuffled::Reshuffled, ..
+        }));
+        assert_eq!(queue_ids(&manager), vec![1]);
+        let mut settings = PlaybackSettings::default();
+        settings.clear_shuffle_history = false;
+        manager.update_settings(settings);
+        assert!(manager.peek_next_path().is_some());
+        assert!(matches!(manager.next(false), QueueNavigationResult::Changed {
+            index: 0, reshuffled: Reshuffled::NotReshuffled, ..
+        }));
+    }
+
 }

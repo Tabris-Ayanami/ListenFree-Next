@@ -1230,7 +1230,7 @@ impl MosaicState {
     /// Click handler on a tile: suppressed immediately after a drag gesture or
     /// while `SongContextMenu` is open.
     pub fn click_tile(&mut self, tile_key: &str, now_ms: f64) -> Vec<MosaicEvent> {
-        if self.drag.take_click_suppression() || self.context_menu.is_some() {
+        if self.drag.is_active() || self.drag.take_click_suppression() || self.context_menu.is_some() {
             return Vec::new();
         }
         self.open_tile_by_key(tile_key, now_ms)
@@ -1244,7 +1244,7 @@ impl MosaicState {
         binding: &MosaicTileBinding,
         now_ms: f64,
     ) -> Vec<MosaicEvent> {
-        if self.drag.take_click_suppression() || self.context_menu.is_some() {
+        if self.drag.is_active() || self.drag.take_click_suppression() || self.context_menu.is_some() {
             return Vec::new();
         }
         if binding.generation != self.snapshot.generation {
@@ -1544,6 +1544,7 @@ impl MosaicState {
 
     fn clear_selection_immediately(&mut self) -> Option<i64> {
         let prev = self.selection.take().map(|s| s.album_id);
+        self.details_hovered = false;
         self.invalidate_tracks();
         prev
     }
