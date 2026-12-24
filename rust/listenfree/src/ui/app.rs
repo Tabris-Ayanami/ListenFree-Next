@@ -1261,8 +1261,11 @@ fn apply_settings_side_effects(
     // 把外部编辑派发给播放线程与扫描器；save_settings 自己会推送，
     // 且它的 reload diff 是空的
     if current.playback != settings.playback && cx.has_global::<PlaybackInterface>() {
-        cx.global::<PlaybackInterface>()
-            .update_settings(settings.playback.clone());
+        let playback = cx.global::<PlaybackInterface>();
+        if current.playback.default_mode != settings.playback.default_mode {
+            playback.set_playback_mode(settings.playback.default_mode.unwrap_or_default());
+        }
+        playback.update_settings(settings.playback.clone());
     }
     if current.scanning != settings.scanning && cx.has_global::<ScanInterface>() {
         cx.global::<ScanInterface>()

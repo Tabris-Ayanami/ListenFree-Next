@@ -56,11 +56,11 @@ use gpui::{
 };
 
 use self::listenfree_layout::{
-    ClassicModeIconKind, ClassicRepeatKind, active_line_by, any_word_progress_changed_by,
-    classic_mode_icon_kind, classic_round_glyph_size, classic_volume_icon_level,
+    active_line_by, any_word_progress_changed_by,
+    classic_round_glyph_size, classic_volume_icon_level,
     compute_classic_layout, compute_lyric_scroll_target, discrete_classic_lyric_font_size,
     format_artist_album, format_elapsed_and_remaining, format_mm_ss, is_single_word_active,
-    next_playback_mode_flags, progress_fraction, should_notify_classic_lyrics,
+    progress_fraction, should_notify_classic_lyrics,
     should_notify_classic_progress, snapped_emphasis_step,
 };
 #[cfg(feature = "kugou")]
@@ -71,26 +71,23 @@ use crate::ui::kugou::{
 use crate::ui::{
     app::Pool,
     components::{
-        context::context,
         icons::{
             CHEVRON_DOWN, DISC, GRID, HEART, HEART_FILLED, LISTENFREE_NEXT, LISTENFREE_PAUSE,
-            LISTENFREE_PLAY, LISTENFREE_PREVIOUS, LISTENFREE_REPEAT, LISTENFREE_REPEAT_ONE,
-            LISTENFREE_SEQUENTIAL, LISTENFREE_SHUFFLE, LISTENFREE_VOLUME_0, LISTENFREE_VOLUME_1,
+            LISTENFREE_PLAY, LISTENFREE_PREVIOUS, LISTENFREE_VOLUME_0, LISTENFREE_VOLUME_1,
             LISTENFREE_VOLUME_2, LYRICS, MICROPHONE, MINIMIZE, MUSIC, NEXT_TRACK, PAUSE, PLAY,
-            PLAYLIST, PREV_TRACK, REPEAT, REPEAT_OFF, REPEAT_ONCE, VOLUME, icon,
+            PLAYLIST, PREV_TRACK, VOLUME, icon,
         },
         managed_image::{
             ImageCacheMode, ManagedImageKey, RENDER_CACHE_PRESSURE_KEEP, backdrop_cache_contains,
             backdrop_cache_shrink, backdrop_decode_allowed, managed_image, memory_pressure,
             render_cache_shrink,
         },
-        menu::{menu, menu_check_item, menu_item},
         scrollbar::{ScrollableHandle, floating_scrollbar},
         slider::slider,
         tooltip::build_tooltip,
     },
     equalizer::spectrum::{SpectrumData, SpectrumState, ensure_analyzer},
-    global_actions::{OpenEqualizer, StopAfterCurrent},
+    global_actions::OpenEqualizer,
     library::context_menus::navigate_to_track_album_and_reveal,
     lyrics::{Lyrics, lerp_color, word_progress},
     models::{
@@ -107,7 +104,7 @@ use crate::ui::{
 };
 use meliora_core::sync::RecoveredRwLock;
 use meliora_library::types::Track;
-use meliora_playback::{events::RepeatState, interface::PlaybackInterface, thread::PlaybackState};
+use meliora_playback::{interface::PlaybackInterface, thread::PlaybackState};
 use meliora_settings::SettingsGlobal;
 
 /// 圆盘标签封面的解码尺寸——小图，走渲染缓存。
@@ -158,22 +155,6 @@ pub enum ImmersiveStageMode {
     Classic,
     PosterWall,
     KineticLyrics,
-}
-
-fn repeat_state_to_kind(state: RepeatState) -> ClassicRepeatKind {
-    match state {
-        RepeatState::NotRepeating => ClassicRepeatKind::Off,
-        RepeatState::Repeating => ClassicRepeatKind::All,
-        RepeatState::RepeatingOne => ClassicRepeatKind::One,
-    }
-}
-
-fn kind_to_repeat_state(kind: ClassicRepeatKind) -> RepeatState {
-    match kind {
-        ClassicRepeatKind::Off => RepeatState::NotRepeating,
-        ClassicRepeatKind::All => RepeatState::Repeating,
-        ClassicRepeatKind::One => RepeatState::RepeatingOne,
-    }
 }
 
 /// crossfade 槽位内容：`(封面键, 元素 id 代数, 该图解码时的设备像素目标尺寸)`。
@@ -1222,10 +1203,7 @@ pub struct ImmersiveView {
     position: Entity<u64>,
     duration: Entity<u64>,
     sample_rate: Entity<u32>,
-    shuffling: Entity<bool>,
-    repeating: Entity<RepeatState>,
-    stop_after_current: Entity<bool>,
-    always_repeat_cached: bool,
+    mode_cached: meliora_settings::playback::PlaybackMode,
     lyrics_stage_options: meliora_settings::interface::LyricDisplayOptions,
     prev_volume: Entity<f64>,
     spectrum_data: Option<Entity<SpectrumData>>,
@@ -1349,7 +1327,7 @@ impl ImmersiveView {
             let queue = cx.global::<Models>().queue.clone();
             let metadata_model = cx.global::<Models>().metadata.clone();
             let settings_model = cx.global::<SettingsGlobal>().model.clone();
-            let always_repeat_cached = settings_model.read(cx).playback.always_repeat;
+            let mode_cached = settings_model.read(cx).playback.default_mode.unwrap_or_default();
             let lyrics_stage_options = settings_model.read(cx).interface.lyric_display_options();
             let initial_playing = *info.playback_state.read(cx) == PlaybackState::Playing;
             let initial_position_ms = *info.position.read(cx);
@@ -1412,27 +1390,6 @@ impl ImmersiveView {
             })
             .detach();
 
-            cx.observe(&info.shuffling, |this, _, cx| {
-                if this.active && this.stage_mode == ImmersiveStageMode::Classic {
-                    cx.notify();
-                }
-            })
-            .detach();
-
-            cx.observe(&info.repeating, |this, _, cx| {
-                if this.active && this.stage_mode == ImmersiveStageMode::Classic {
-                    cx.notify();
-                }
-            })
-            .detach();
-
-            cx.observe(&info.stop_after_current, |this, _, cx| {
-                if this.active && this.stage_mode == ImmersiveStageMode::Classic {
-                    cx.notify();
-                }
-            })
-            .detach();
-
             cx.observe(&info.sample_rate, |this, _, cx| {
                 if this.active && this.stage_mode != ImmersiveStageMode::PosterWall {
                     cx.notify();
@@ -1441,14 +1398,14 @@ impl ImmersiveView {
             .detach();
 
             cx.observe(&settings_model, |this: &mut ImmersiveView, model, cx| {
-                let next = model.read(cx).playback.always_repeat;
+                let next = model.read(cx).playback.default_mode.unwrap_or_default();
                 let next_lyrics = model.read(cx).interface.lyric_display_options();
                 if next_lyrics != this.lyrics_stage_options {
                     this.lyrics_stage_options = next_lyrics;
                     if this.active && this.stage_mode == ImmersiveStageMode::KineticLyrics { cx.notify(); }
                 }
-                if next != this.always_repeat_cached {
-                    this.always_repeat_cached = next;
+                if next != this.mode_cached {
+                    this.mode_cached = next;
                     if this.active && this.stage_mode == ImmersiveStageMode::Classic {
                         cx.notify();
                     }
@@ -1539,10 +1496,7 @@ impl ImmersiveView {
                 position: info.position.clone(),
                 duration: info.duration.clone(),
                 sample_rate: info.sample_rate.clone(),
-                shuffling: info.shuffling.clone(),
-                repeating: info.repeating.clone(),
-                stop_after_current: info.stop_after_current.clone(),
-                always_repeat_cached,
+                mode_cached,
                 lyrics_stage_options,
                 prev_volume: info.prev_volume.clone(),
                 spectrum_data,
@@ -2838,6 +2792,7 @@ impl ImmersiveView {
         sample_rate: u32,
         duration_ms: u64,
         playing: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let layout = compute_classic_layout(viewport_w, viewport_h);
@@ -2845,10 +2800,6 @@ impl ImmersiveView {
         let has_current_track =
             state != PlaybackState::Stopped && self.current_track.read(cx).is_some();
         let (has_like_track, is_liked_filled) = self.favorite_state(cx);
-        let shuffling = *self.shuffling.read(cx);
-        let repeating = *self.repeating.read(cx);
-        let stop_after_current = *self.stop_after_current.read(cx);
-        let always_repeat = self.always_repeat_cached;
         let prev_volume = *self.prev_volume.read(cx);
         let (volume_target, _) = volume_toggle_target(volume, prev_volume);
         let classic_vol_icon = Self::classic_volume_icon(volume);
@@ -2856,15 +2807,9 @@ impl ImmersiveView {
         let image_gen = self.image_element_key;
         let image_key = has_current_track.then(|| self.image_key.clone()).flatten();
 
-        let (liked_color, elevated_bg, toggled_color, repeat_one_color, stop_dot_color) = {
+        let liked_color = {
             let theme = cx.global::<Theme>();
-            (
-                theme.liked_song,
-                theme.elevated_background,
-                theme.playback_button_toggled,
-                theme.playback_button_repeat_one,
-                theme.stop_after_current_indicator,
-            )
+            theme.liked_song
         };
 
         let title_text: SharedString = if !has_current_track {
@@ -2883,42 +2828,6 @@ impl ImmersiveView {
                 fallback_artist.as_ref(),
                 self.album_name.as_deref(),
             ))
-        };
-
-        let mode_icon = match classic_mode_icon_kind(shuffling, repeat_state_to_kind(repeating)) {
-            ClassicModeIconKind::Shuffle => LISTENFREE_SHUFFLE,
-            ClassicModeIconKind::RepeatOne => LISTENFREE_REPEAT_ONE,
-            ClassicModeIconKind::Repeat => LISTENFREE_REPEAT,
-            ClassicModeIconKind::Sequential => LISTENFREE_SEQUENTIAL,
-        };
-        let (mode_color, mode_tooltip): (Rgba, SharedString) = if shuffling {
-            let tip = match repeating {
-                RepeatState::RepeatingOne => {
-                    "Shuffle + Repeat One (right-click for options; endless mode not yet available)"
-                }
-                RepeatState::Repeating => {
-                    "Shuffle + Repeat (right-click for options; endless mode not yet available)"
-                }
-                RepeatState::NotRepeating => {
-                    "Shuffle (right-click for options; endless mode not yet available)"
-                }
-            };
-            (toggled_color, tip.into())
-        } else {
-            match repeating {
-                RepeatState::RepeatingOne => (
-                    repeat_one_color,
-                    "Repeat One (right-click for options; endless mode not yet available)".into(),
-                ),
-                RepeatState::Repeating => (
-                    toggled_color,
-                    "Repeat All (right-click for options; endless mode not yet available)".into(),
-                ),
-                RepeatState::NotRepeating => (
-                    Rgba::new(0.957, 0.945, 0.949, 0.92),
-                    "Repeat Off (right-click for options; endless mode not yet available)".into(),
-                ),
-            }
         };
 
         let icon_white = Rgba::new(0.98, 0.98, 0.98, 0.96);
@@ -3084,105 +2993,12 @@ impl ImmersiveView {
                     .child(media_info_button),
             );
 
-        let mode_button = context("classic-np-mode-context")
-            .with(
-                Self::classic_round_button("classic-np-mode-button", layout.mode_button_size, true)
-                    .relative()
-                    .child(
-                        icon(mode_icon)
-                            .size(px(classic_round_glyph_size(layout.mode_button_size)))
-                            .text_color(mode_color),
-                    )
-                    .when(stop_after_current, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .top(px(5.0))
-                                .right(px(5.0))
-                                .size(px(6.0))
-                                .rounded_full()
-                                .bg(stop_dot_color),
-                        )
-                    })
-                    .when(shuffling && repeating == RepeatState::RepeatingOne, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .bottom(px(5.0))
-                                .right(px(5.0))
-                                .size(px(5.0))
-                                .rounded_full()
-                                .bg(repeat_one_color),
-                        )
-                    })
-                    .tooltip(build_tooltip(mode_tooltip))
-                    .on_click(move |_, _, cx| {
-                        let (next_shuffle, next_repeat) = next_playback_mode_flags(
-                            shuffling,
-                            repeat_state_to_kind(repeating),
-                            always_repeat,
-                        );
-                        let target_repeat = kind_to_repeat_state(next_repeat);
-                        let interface = cx.global::<PlaybackInterface>();
-                        if next_shuffle != shuffling {
-                            interface.toggle_shuffle();
-                        }
-                        if target_repeat != repeating {
-                            interface.set_repeat(target_repeat);
-                        }
-                    }),
-            )
-            .child(
-                div().bg(elevated_bg).child(
-                    menu()
-                        .text_color(cx.global::<Theme>().text)
-                        .item(menu_check_item(
-                            "classic-mode-shuffle",
-                            shuffling,
-                            tr!("SHUFFLE"),
-                            |_, _, cx| {
-                                cx.global::<PlaybackInterface>().toggle_shuffle();
-                            },
-                        ))
-                        .when(!always_repeat, |m| {
-                            m.item(menu_item(
-                                "classic-mode-repeat-off",
-                                Some(REPEAT_OFF),
-                                tr!("REPEAT_OFF"),
-                                |_, _, cx| {
-                                    cx.global::<PlaybackInterface>()
-                                        .set_repeat(RepeatState::NotRepeating);
-                                },
-                            ))
-                        })
-                        .item(menu_item(
-                            "classic-mode-repeat-all",
-                            Some(REPEAT),
-                            tr!("REPEAT"),
-                            |_, _, cx| {
-                                cx.global::<PlaybackInterface>()
-                                    .set_repeat(RepeatState::Repeating);
-                            },
-                        ))
-                        .item(menu_item(
-                            "classic-mode-repeat-one",
-                            Some(REPEAT_ONCE),
-                            tr!("REPEAT_ONE"),
-                            |_, _, cx| {
-                                cx.global::<PlaybackInterface>()
-                                    .set_repeat(RepeatState::RepeatingOne);
-                            },
-                        ))
-                        .item(menu_check_item(
-                            "classic-mode-stop-after-current",
-                            stop_after_current,
-                            tr!("ACTION_STOP_AFTER_CURRENT"),
-                            |_, window, cx| {
-                                window.dispatch_action(Box::new(StopAfterCurrent), cx);
-                            },
-                        )),
-                ),
-            );
+        let mode_base = div().id("classic-np-mode-button").size(px(layout.mode_button_size)).rounded_full()
+            .flex().items_center().justify_center().flex_shrink_0().cursor_pointer()
+            .hover(|s|s.bg(Rgba::new(1.0,1.0,1.0,0.14))).active(|s|s.bg(Rgba::new(1.0,1.0,1.0,0.24)));
+        let mode_button = crate::ui::controls::original_mode_button::original_mode_button(
+            mode_base,"classic-np-mode-button",layout.mode_button_size,
+            classic_round_glyph_size(layout.mode_button_size), Rgba::new(0.957,0.945,0.949,1.), true, window,cx);
 
         // ListenFree Classic 走带顺序：模式 → 上首 → 播放/暂停 → 下首 → 音效。
         let transport_row = div()
@@ -4584,6 +4400,7 @@ impl Render for ImmersiveView {
                     sample_rate,
                     duration_ms,
                     playing,
+                    window,
                     cx,
                 );
                 return root.child(stage);

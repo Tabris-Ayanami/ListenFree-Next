@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use meliora_core::media::metadata::Metadata;
-use meliora_settings::{equalizer::EqualizerSettings, playback::PlaybackSettings};
+use meliora_settings::{equalizer::EqualizerSettings, playback::{PlaybackMode, PlaybackSettings}};
 
 use super::{queue::QueueItemData, thread::PlaybackState};
 use std::{path::PathBuf, sync::Arc};
@@ -76,6 +76,10 @@ pub enum PlaybackCommand {
     SetShuffle(bool),
     /// 请求把循环播放设置设为指定的 RepeatState。
     SetRepeat(RepeatState),
+    SetPlaybackMode(PlaybackMode),
+    CyclePlaybackMode,
+    ToggleEndless,
+    EndlessCandidate { ticket: u64, item: Option<QueueItemData> },
     /// 请求把给定索引处的条目从队列移除。
     RemoveItem(usize),
     /// 请求把给定索引列表处的条目从队列移除。
@@ -126,6 +130,9 @@ pub enum PlaybackEvent {
     ShuffleToggled(bool),
     /// 循环播放状态已变更。
     RepeatChanged(RepeatState),
+    PlaybackModeChanged(PlaybackMode),
+    EndlessCandidateRequested { ticket: u64, current: Option<PathBuf> },
+    EndlessCandidateCancelled(u64),
     /// 音量已变更。f64 是新音量，取值 0.0 到 1.0。
     VolumeChanged(f64),
     /// "播完当前曲目即停止"被置位或清除。

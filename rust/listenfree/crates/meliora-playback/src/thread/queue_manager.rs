@@ -12,7 +12,7 @@ use smallvec::{SmallVec, smallvec};
 
 use crate::{events::RepeatState, queue::QueueItemData, session_storage::PlaybackSessionData};
 use meliora_core::sync::RecoveredRwLock;
-use meliora_settings::playback::PlaybackSettings;
+use meliora_settings::playback::{PlaybackMode, PlaybackSettings};
 // 唯一消费者 `current_display` 为 online_sources gated，与 queue.rs 里该类型
 // 的 gate 保持一致。use 树嵌套段上不能挂 `#[cfg]`（rustc 判为解析错误），
 // 故按全仓惯例拆为独立 use 语句。
@@ -381,7 +381,6 @@ impl QueueManager {
     }
 
     /// 当前播放条目的路径（若有）。
-    #[cfg(feature = "online_sources")]
     pub fn current_path(&self) -> Option<PathBuf> {
         let position = self.current_position()?;
         let queue = self.queue.read_recovered();
@@ -512,6 +511,12 @@ impl QueueManager {
         }
     }
 
+    fn repeat_list_boundary(&self) -> bool {
+        self.repeat == RepeatState::Repeating
+            || (self.repeat == RepeatState::RepeatingOne
+                && self.playback_settings.default_mode == Some(PlaybackMode::LoopOne))
+    }
+
     /// 前进到队列里的下一首。
     ///
     /// 返回接下来该播哪一首、或者应当停止播放的信息。
@@ -540,7 +545,7 @@ impl QueueManager {
         let (new_queue, landing) = if let Some(index) = Self::next_playable_from(&queue, queue_next)
         {
             (None, Some((index, Reshuffled::NotReshuffled)))
-        } else if self.repeat == RepeatState::Repeating {
+        } else if self.repeat_list_boundary() {
             // 列表循环回绕。随机播放开启时先重排整个队列：这里对本地副本洗牌、
             // 下面再写回（`replace_queue` 的 快照 → 锁外运算 → 写回 模式）。
             // 可播性与顺序无关，所以落点扫描在那份副本上做，不必在写锁里重新 stat。
@@ -618,7 +623,7 @@ impl QueueManager {
             // 可播槽位，所以这次前进可预测，无缝预开也必须覆盖它——回绕以前会掉进
             // 冷打开，用的持久化 URL 可能已过期，那是在线播放里唯一残留的可闻曲目间隙。
             .or_else(|| {
-                if self.repeat == RepeatState::Repeating
+                if self.repeat_list_boundary()
                     && (!self.shuffle || !self.playback_settings.clear_shuffle_history)
                 {
                     Self::first_playable_index_in(queue)
@@ -667,7 +672,7 @@ impl QueueManager {
             && let Some(index) = Self::prev_playable_before(&queue, queue_next - 1)
         {
             (None, Some((index, Reshuffled::NotReshuffled)))
-        } else if self.repeat == RepeatState::Repeating && !queue.is_empty() {
+        } else if self.repeat_list_boundary() && !queue.is_empty() {
             let new_queue = if self.shuffle && self.playback_settings.clear_shuffle_history {
                 let mut reshuffled = (*queue).clone();
                 if let Some(current) = Self::cursor_index(queue.len(), queue_next) {
@@ -1489,6 +1494,11 @@ impl QueueManager {
         });
     }
 
+    pub fn clear_undo_for_mode_change(&mut self) {
+        // Undo actions from another shuffle order cannot restore the previous
+        // random mode behind the original five-mode settings state.
+        self.undo_stack.clear();
+    }
     /// 随机播放当前是否开启。
     pub fn shuffled(&self) -> bool {
         self.shuffle
@@ -1541,9 +1551,8 @@ impl QueueManager {
 
                 let new_position = current_item
                     .and_then(|target_item| {
-                        self.original_queue
-                            .iter()
-                            .position(|item| item == &target_item)
+                        self.original_queue.iter().position(|item| item.uid() == target_item.uid())
+                            .or_else(|| self.original_queue.iter().position(|item| item == &target_item))
                     })
                     .unwrap_or(0);
 

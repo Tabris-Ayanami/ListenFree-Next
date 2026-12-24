@@ -1,6 +1,7 @@
 mod info_section;
 mod listenfree_island_geometry;
 mod replaygain;
+pub(crate) mod original_mode_button;
 
 pub use info_section::InfoSection;
 
@@ -17,11 +18,10 @@ use crate::ui::{
             DOTS_VERTICAL, LISTENFREE_CHEVRON_LEFT, LISTENFREE_CHEVRON_RIGHT, LISTENFREE_HEART,
             LISTENFREE_HEART_FILLED, LISTENFREE_NEXT, LISTENFREE_PAUSE, LISTENFREE_PLAY,
             LISTENFREE_PREVIOUS,
-            LISTENFREE_QUEUE, LISTENFREE_REPEAT, LISTENFREE_REPEAT_ONE, LISTENFREE_SEQUENTIAL,
-            LISTENFREE_SHUFFLE, LISTENFREE_VOLUME_0, LISTENFREE_VOLUME_1, LISTENFREE_VOLUME_2,
-            LYRICS, MAXIMIZE, MICROPHONE, REPEAT, REPEAT_OFF, REPEAT_ONCE, icon,
+            LISTENFREE_QUEUE, LISTENFREE_VOLUME_0, LISTENFREE_VOLUME_1, LISTENFREE_VOLUME_2,
+            LYRICS, MAXIMIZE, MICROPHONE, icon,
         },
-        menu::{menu, menu_check_item, menu_item},
+        menu::{menu, menu_check_item},
         modal::ModalActive,
         popover::ClosePopover,
         slider::{SLIDER_CHANGE_INTERVAL, slider},
@@ -35,7 +35,7 @@ use crate::ui::{
 };
 use cntp_i18n::tr;
 use gpui::{InteractiveElement, prelude::FluentBuilder, *};
-use meliora_playback::{events::RepeatState, interface::PlaybackInterface, thread::PlaybackState};
+use meliora_playback::{interface::PlaybackInterface, thread::PlaybackState};
 use meliora_settings::{SettingsGlobal, replaygain::ReplayGainMode};
 
 use self::listenfree_island_geometry::{
@@ -59,30 +59,6 @@ fn listenfree_volume_icon(volume: f64) -> &'static str {
         LISTENFREE_VOLUME_2
     } else {
         LISTENFREE_VOLUME_1
-    }
-}
-
-/// 播放模式按钮左键循环状态机：
-/// 列表循环 → 单曲循环 → 随机 → 关闭（若 always_repeat 则回到列表循环）。
-/// 返回目标 `(next_shuffling, next_repeating)`；所有 Meliora 原生状态均可达且可逆。
-fn next_playback_mode(
-    shuffling: bool,
-    repeating: RepeatState,
-    always_repeat: bool,
-) -> (bool, RepeatState) {
-    if shuffling {
-        let next_repeat = if always_repeat {
-            RepeatState::Repeating
-        } else {
-            RepeatState::NotRepeating
-        };
-        return (false, next_repeat);
-    }
-
-    match repeating {
-        RepeatState::NotRepeating => (false, RepeatState::Repeating),
-        RepeatState::Repeating => (false, RepeatState::RepeatingOne),
-        RepeatState::RepeatingOne => (true, RepeatState::Repeating),
     }
 }
 
@@ -157,15 +133,6 @@ fn play_pause_tooltip(is_playing: bool) -> SharedString {
     } else {
         tr!("PLAY", "Play").into()
     }
-}
-
-/// 播完当前曲停止提示文案；保持 `STOP_AFTER_CURRENT_TOOLTIP` 的单一定义。
-fn stop_after_current_tooltip() -> SharedString {
-    tr!(
-        "STOP_AFTER_CURRENT_TOOLTIP",
-        "Will stop after current track"
-    )
-    .into()
 }
 
 /// 静音/取消静音按钮文案；保持 `UNMUTE` / `MUTE` 的单一定义。
@@ -408,19 +375,7 @@ impl Controls {
                     .tooltip(build_tooltip(play_pause_tooltip(
                         state == PlaybackState::Playing,
                     )))
-                    .when(stop_after_current, |this| {
-                        this.child(
-                            div()
-                                .id("collapsed-stop-after-current-indicator")
-                                .absolute()
-                                .top(px(3.0))
-                                .right(px(3.0))
-                                .size(px(6.0))
-                                .rounded_full()
-                                .bg(theme.stop_after_current_indicator)
-                                .tooltip(build_tooltip(stop_after_current_tooltip())),
-                        )
-                    }),
+                    ,
             )
             .child(menu().item(menu_check_item(
                 "collapsed-stop-after-current-menu-item",
@@ -692,19 +647,7 @@ impl Render for PlaybackSection {
                             .tooltip(build_tooltip(play_pause_tooltip(
                                 state == PlaybackState::Playing,
                             )))
-                            .when(stop_after_current, |this| {
-                                this.child(
-                                    div()
-                                        .id("stop-after-current-indicator")
-                                        .absolute()
-                                        .top(px(2.0))
-                                        .right(px(2.0))
-                                        .size(px(6.0))
-                                        .rounded_full()
-                                        .bg(theme.stop_after_current_indicator)
-                                        .tooltip(build_tooltip(stop_after_current_tooltip())),
-                                )
-                            }),
+                            ,
                     )
                     .child(menu().item(menu_check_item(
                         "stop-after-current-menu-item",
@@ -1338,7 +1281,7 @@ pub struct SecondaryControls {
     collapsed: Entity<bool>,
     immersive: Entity<bool>,
     owner_window_id: Option<WindowId>,
-    always_repeat_cached: bool,
+    mode_cached: meliora_settings::playback::PlaybackMode,
     volume_button_hovered: bool,
     volume_capsule_hovered: bool,
     volume_dragging: bool,
@@ -1402,11 +1345,11 @@ impl SecondaryControls {
             });
 
             let settings = cx.global::<SettingsGlobal>().model.clone();
-            let always_repeat_cached = settings.read(cx).playback.always_repeat;
+            let mode_cached = settings.read(cx).playback.default_mode.unwrap_or_default();
             cx.observe(&settings, |this: &mut Self, model, cx| {
-                let next = model.read(cx).playback.always_repeat;
-                if next != this.always_repeat_cached {
-                    this.always_repeat_cached = next;
+                let next = model.read(cx).playback.default_mode.unwrap_or_default();
+                if next != this.mode_cached {
+                    this.mode_cached = next;
                     cx.notify();
                 }
             })
@@ -1420,7 +1363,7 @@ impl SecondaryControls {
                 collapsed,
                 immersive,
                 owner_window_id: None,
-                always_repeat_cached,
+                mode_cached,
                 volume_button_hovered: false,
                 volume_capsule_hovered: false,
                 volume_dragging: false,
@@ -1627,10 +1570,6 @@ impl Render for SecondaryControls {
         let icon_size = px(geom.button_glyph_size);
 
         let (has_track, is_liked_filled) = self.info_section.read(cx).favorite_state(cx);
-        let shuffling = *self.info.shuffling.read(cx);
-        let repeating = *self.info.repeating.read(cx);
-        let stop_after_current = *self.info.stop_after_current.read(cx);
-        let always_repeat = self.always_repeat_cached;
 
         let volume = *self.info.volume.read(cx);
         let prev_volume = *self.info.prev_volume.read(cx);
@@ -1677,121 +1616,16 @@ impl Render for SecondaryControls {
                 })
             });
 
-        // 2. 播放模式按钮（左键循环，右键保留 Meliora 完整模式与播完停止选项）
-        let (mode_icon, mode_color, mode_tooltip): (&'static str, Rgba, SharedString) = if shuffling
-        {
-            let tip = match repeating {
-                RepeatState::RepeatingOne => "Shuffle + Repeat One (right-click for options)",
-                RepeatState::Repeating => "Shuffle + Repeat (right-click for options)",
-                RepeatState::NotRepeating => "Shuffle (right-click for options)",
-            };
-            (
-                LISTENFREE_SHUFFLE,
-                theme.playback_button_toggled,
-                tip.into(),
-            )
-        } else {
-            match repeating {
-                RepeatState::RepeatingOne => (
-                    LISTENFREE_REPEAT_ONE,
-                    theme.playback_button_repeat_one,
-                    "Repeat One (right-click for options)".into(),
-                ),
-                RepeatState::Repeating => (
-                    LISTENFREE_REPEAT,
-                    theme.playback_button_toggled,
-                    "Repeat All (right-click for options)".into(),
-                ),
-                RepeatState::NotRepeating => (
-                    LISTENFREE_SEQUENTIAL,
-                    theme.text,
-                    "Repeat Off (right-click for options)".into(),
-                ),
-            }
-        };
-
-        let mode_button = context("mode-context")
-            .with(
-                island_round_button("floating-mode-button", geom.button_size, true, theme)
-                    .relative()
-                    .child(icon(mode_icon).size(icon_size).text_color(mode_color))
-                    .when(
-                        shuffling && repeating == RepeatState::RepeatingOne,
-                        |this| {
-                            this.child(
-                                div()
-                                    .absolute()
-                                    .top(px(4.0))
-                                    .right(px(4.0))
-                                    .size(px(5.0))
-                                    .rounded_full()
-                                    .bg(theme.playback_button_repeat_one),
-                            )
-                        },
-                    )
-                    .tooltip(build_tooltip(mode_tooltip))
-                    .on_click(move |_, _, cx| {
-                        let (next_shuffle, next_repeat) =
-                            next_playback_mode(shuffling, repeating, always_repeat);
-                        let interface = cx.global::<PlaybackInterface>();
-                        if next_shuffle != shuffling {
-                            interface.toggle_shuffle();
-                        }
-                        if next_repeat != repeating {
-                            interface.set_repeat(next_repeat);
-                        }
-                    }),
-            )
-            .child(
-                div().bg(theme.elevated_background).child(
-                    menu()
-                        .item(menu_check_item(
-                            "mode-shuffle-item",
-                            shuffling,
-                            tr!("SHUFFLE", "Shuffle"),
-                            |_, _, cx| {
-                                cx.global::<PlaybackInterface>().toggle_shuffle();
-                            },
-                        ))
-                        .when(!always_repeat, |menu| {
-                            menu.item(menu_item(
-                                "repeat-not-repeat",
-                                Some(REPEAT_OFF),
-                                tr!("REPEAT_OFF", "Off"),
-                                |_, _, cx| {
-                                    cx.global::<PlaybackInterface>()
-                                        .set_repeat(RepeatState::NotRepeating);
-                                },
-                            ))
-                        })
-                        .item(menu_item(
-                            "repeat-repeat",
-                            Some(REPEAT),
-                            tr!("REPEAT", "Repeat"),
-                            |_, _, cx| {
-                                cx.global::<PlaybackInterface>()
-                                    .set_repeat(RepeatState::Repeating);
-                            },
-                        ))
-                        .item(menu_item(
-                            "repeat-repeat-one",
-                            Some(REPEAT_ONCE),
-                            tr!("REPEAT_ONE", "Repeat One"),
-                            |_, _, cx| {
-                                cx.global::<PlaybackInterface>()
-                                    .set_repeat(RepeatState::RepeatingOne);
-                            },
-                        ))
-                        .item(menu_check_item(
-                            "mode-stop-after-current-item",
-                            stop_after_current,
-                            tr!("ACTION_STOP_AFTER_CURRENT"),
-                            |_, window, cx| {
-                                window.dispatch_action(Box::new(StopAfterCurrent), cx);
-                            },
-                        )),
-                ),
-            );
+        // Original RoundIconButton: short cycle, hold 700 ms for Endless.
+        let mode_base = div().id("floating-mode-button").size(px(geom.button_size))
+            .rounded_full().border_1().border_color(theme.playback_button_border)
+            .bg(theme.playback_button).flex().items_center().justify_center().flex_shrink_0()
+            .cursor_pointer().hover(|s|s.bg(theme.playback_button_hover)).active(|s|s.bg(theme.playback_button_active));
+        let bg = theme.background_primary;
+        let dark = (0.2126*bg.red + 0.7152*bg.green + 0.0722*bg.blue) < 0.5;
+        let mode_button = original_mode_button::original_mode_button(mode_base, "floating-mode-button",
+            geom.button_size, geom.button_glyph_size, if dark { rgb(0xeef2f5) } else { rgb(0x394149) }, dark, window, cx);
+        let theme = cx.global::<Theme>();
 
         // 3. 队列按钮（保持与右侧歌词面板互斥）
         let queue_button = island_round_button("queue-button", geom.button_size, true, theme)
@@ -2341,45 +2175,6 @@ mod tests {
         let neg_geom = compute_expanded_geometry(-100.0, IslandExtrasPolicy::None);
         assert_eq!(neg_geom.tier, IslandLayoutTier::FallbackCompact);
         assert_eq!(neg_geom.island_width, 0.0);
-    }
-
-    #[::core::prelude::v1::test]
-    fn playback_mode_cycle_covers_all_states_and_respects_always_repeat() {
-        // always_repeat = false: Off -> Repeat -> RepeatOne -> Shuffle -> Off
-        assert_eq!(
-            next_playback_mode(false, RepeatState::NotRepeating, false),
-            (false, RepeatState::Repeating)
-        );
-        assert_eq!(
-            next_playback_mode(false, RepeatState::Repeating, false),
-            (false, RepeatState::RepeatingOne)
-        );
-        assert_eq!(
-            next_playback_mode(false, RepeatState::RepeatingOne, false),
-            (true, RepeatState::Repeating)
-        );
-        assert_eq!(
-            next_playback_mode(true, RepeatState::Repeating, false),
-            (false, RepeatState::NotRepeating)
-        );
-        assert_eq!(
-            next_playback_mode(true, RepeatState::RepeatingOne, false),
-            (false, RepeatState::NotRepeating)
-        );
-
-        // always_repeat = true: never returns NotRepeating when exiting Shuffle
-        assert_eq!(
-            next_playback_mode(true, RepeatState::Repeating, true),
-            (false, RepeatState::Repeating)
-        );
-        assert_eq!(
-            next_playback_mode(false, RepeatState::Repeating, true),
-            (false, RepeatState::RepeatingOne)
-        );
-        assert_eq!(
-            next_playback_mode(false, RepeatState::RepeatingOne, true),
-            (true, RepeatState::Repeating)
-        );
     }
 
     #[::core::prelude::v1::test]
