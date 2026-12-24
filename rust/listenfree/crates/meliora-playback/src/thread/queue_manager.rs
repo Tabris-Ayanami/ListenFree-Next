@@ -463,19 +463,19 @@ impl QueueManager {
     /// 首个可播条目的路径与下标，不 clone 条目本身。
     pub fn first_playable_path(&self) -> Option<(PathBuf, usize)> {
         let queue = self.queue.read_recovered();
-        Self::first_playable_index_in(&queue).map(|index| (queue[index].get_path().clone(), index))
+        self.first_candidate(&queue).map(|index| (queue[index].get_path().clone(), index))
     }
 
     /// 最后一个可播条目的路径与下标，不 clone 条目本身。
     pub fn last_playable_path(&self) -> Option<(PathBuf, usize)> {
         let queue = self.queue.read_recovered();
-        Self::last_playable_index(&queue).map(|index| (queue[index].get_path().clone(), index))
+        self.last_candidate(&queue).map(|index| (queue[index].get_path().clone(), index))
     }
 
     /// 首个可播条目的下标，给只要槽位的调用方用。
     pub fn first_playable_index(&self) -> Option<usize> {
         let queue = self.queue.read_recovered();
-        Self::first_playable_index_in(&queue)
+        self.first_candidate(&queue)
     }
 
     /// 直接设置队列位置（打开曲目之后使用）。
@@ -511,6 +511,30 @@ impl QueueManager {
         }
     }
 
+    fn original_navigation(&self) -> bool { self.playback_settings.default_mode.is_some() }
+    fn first_candidate(&self, queue: &[QueueItemData]) -> Option<usize> {
+        if self.original_navigation() { (!queue.is_empty()).then_some(0) }
+        else { Self::first_playable_index_in(queue) }
+    }
+    fn last_candidate(&self, queue: &[QueueItemData]) -> Option<usize> {
+        if self.original_navigation() { queue.len().checked_sub(1) }
+        else { Self::last_playable_index(queue) }
+    }
+    fn next_candidate(&self, queue: &[QueueItemData], start: usize) -> Option<usize> {
+        if self.original_navigation() { (start < queue.len()).then_some(start) }
+        else { Self::next_playable_from(queue, start) }
+    }
+    fn previous_candidate(&self, queue: &[QueueItemData], end: usize) -> Option<usize> {
+        if self.original_navigation() { end.min(queue.len()).checked_sub(1) }
+        else { Self::prev_playable_before(queue, end) }
+    }
+    fn repeat_candidate(&self, queue: &[QueueItemData], next: usize) -> Option<usize> {
+        if self.original_navigation() && self.repeat == RepeatState::RepeatingOne {
+            return Self::cursor_index(queue.len(), next);
+        }
+        Self::repeat_one_target(self.repeat, queue, next)
+    }
+
     fn repeat_list_boundary(&self) -> bool {
         self.repeat == RepeatState::Repeating
             || (self.repeat == RepeatState::RepeatingOne
@@ -534,7 +558,7 @@ impl QueueManager {
 
         // 在所有锁之外判定。
         if !user_initiated
-            && let Some(index) = Self::repeat_one_target(self.repeat, &queue, queue_next)
+            && let Some(index) = self.repeat_candidate(&queue, queue_next)
         {
             return QueueNavigationResult::Unchanged {
                 path: queue[index].get_path().clone(),
@@ -542,7 +566,7 @@ impl QueueManager {
         }
 
         // （落点下标 + 结果重排标志，外加一份待在应用阶段写回的重排后队列）
-        let (new_queue, landing) = if let Some(index) = Self::next_playable_from(&queue, queue_next)
+        let (new_queue, landing) = if let Some(index) = self.next_candidate(&queue, queue_next)
         {
             (None, Some((index, Reshuffled::NotReshuffled)))
         } else if self.repeat_list_boundary() {
@@ -567,10 +591,10 @@ impl QueueManager {
             let target_queue = new_queue.as_deref().unwrap_or(&queue);
             let reshuffled = new_queue.is_some();
             let landing = if reshuffled && Self::cursor_index(queue.len(), queue_next).is_some() {
-                Self::next_playable_from(target_queue, 1)
-                    .or_else(|| Self::first_playable_index_in(target_queue))
+                self.next_candidate(target_queue, 1)
+                    .or_else(|| self.first_candidate(target_queue))
             } else {
-                Self::first_playable_index_in(target_queue)
+                self.first_candidate(target_queue)
             }.map(|index| (index, Self::reshuffle_state(reshuffled)));
             (new_queue, landing)
         } else {
@@ -617,8 +641,8 @@ impl QueueManager {
     /// 这样无缝预开请求、它的 URL 刷新钩子与刷新后路径的写回指向同一条目。
     /// 前进不可预测时返回 `None`（无循环时到队列末尾；随机播放回绕且清理历史）。
     fn peek_next_index(&self, queue: &[QueueItemData]) -> Option<usize> {
-        Self::repeat_one_target(self.repeat, queue, self.queue_next)
-            .or_else(|| Self::next_playable_from(queue, self.queue_next))
+        self.repeat_candidate(queue, self.queue_next)
+            .or_else(|| self.next_candidate(queue, self.queue_next))
             // 非随机或保留随机顺序的列表循环回绕：`next(false)` 不重排任何东西、落在首个
             // 可播槽位，所以这次前进可预测，无缝预开也必须覆盖它——回绕以前会掉进
             // 冷打开，用的持久化 URL 可能已过期，那是在线播放里唯一残留的可闻曲目间隙。
@@ -626,7 +650,7 @@ impl QueueManager {
                 if self.repeat_list_boundary()
                     && (!self.shuffle || !self.playback_settings.clear_shuffle_history)
                 {
-                    Self::first_playable_index_in(queue)
+                    self.first_candidate(queue)
                 } else {
                     None
                 }
@@ -669,7 +693,7 @@ impl QueueManager {
         };
 
         let (new_queue, landing) = if queue_next > 1
-            && let Some(index) = Self::prev_playable_before(&queue, queue_next - 1)
+            && let Some(index) = self.previous_candidate(&queue, queue_next - 1)
         {
             (None, Some((index, Reshuffled::NotReshuffled)))
         } else if self.repeat_list_boundary() && !queue.is_empty() {
@@ -686,7 +710,7 @@ impl QueueManager {
                 None
             };
             // Preserve undo history if repeat wraps the existing order.
-            let landing = Self::last_playable_index(new_queue.as_deref().unwrap_or(&queue))
+            let landing = self.last_candidate(new_queue.as_deref().unwrap_or(&queue))
                 .map(|index| (index, Self::reshuffle_state(new_queue.is_some())));
             (new_queue, landing)
         } else {
@@ -728,7 +752,7 @@ impl QueueManager {
     pub fn jump(&mut self, index: usize) -> JumpResult {
         let queue = self.queue.read_recovered();
 
-        if index < queue.len() && Self::item_is_playable(&queue[index]) {
+        if index < queue.len() && (self.original_navigation() || Self::item_is_playable(&queue[index])) {
             let path = queue[index].get_path().clone();
             drop(queue);
             self.queue_next = index + 1;
@@ -1417,7 +1441,7 @@ impl QueueManager {
         };
         // 只判有没有可播条目，不克隆条目本体——首槽下标由调用方自行扫描，
         // 两侧判定共享同一谓词恒等价。
-        let has_playable = Self::first_playable_index_in(&new_queue).is_some();
+        let has_playable = self.first_candidate(&new_queue).is_some();
 
         let mut queue = self.queue.write_recovered();
 

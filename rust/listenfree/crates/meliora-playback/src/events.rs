@@ -131,6 +131,8 @@ pub enum PlaybackEvent {
     /// 循环播放状态已变更。
     RepeatChanged(RepeatState),
     PlaybackModeChanged(PlaybackMode),
+    /// Terminal playback error, never a raw media path or signed URL.
+    PlaybackFailed { consecutive: u8, device: bool },
     EndlessCandidateRequested { ticket: u64, current: Option<PathBuf> },
     EndlessCandidateCancelled(u64),
     /// 音量已变更。f64 是新音量，取值 0.0 到 1.0。
