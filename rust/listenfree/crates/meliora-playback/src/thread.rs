@@ -156,6 +156,7 @@ pub struct PlaybackThread {
     no_progress_cycles: u32,
     consecutive_failures: u8,
     error_skip_at: Option<Instant>,
+    error_waiting_endless: bool,
     /// 空闲等待挂起期间从通道取出的命令，交给下一次 `command_intake`，
     /// 因此唤醒它的那条命令绝不会丢。
     pending_command: Option<PlaybackCommand>,
@@ -362,6 +363,7 @@ impl PlaybackThread {
                     no_progress_cycles: 0,
                     consecutive_failures: 0,
                     error_skip_at: None,
+                    error_waiting_endless: false,
                     pending_command: None,
                     command_batch: Vec::new(),
                     #[cfg(feature = "online_sources")]
@@ -1715,6 +1717,7 @@ impl PlaybackThread {
     /// 停止当前播放。
     fn stop(&mut self) {
         self.error_skip_at = None;
+        self.error_waiting_endless = false;
         self.invalidate_endless();
         self.set_stop_after_current(false);
         self.engine.stop();
@@ -1734,6 +1737,9 @@ impl PlaybackThread {
     }
     fn reset_error_sequence(&mut self) {
         self.error_skip_at = None;
+        if std::mem::take(&mut self.error_waiting_endless) {
+            self.invalidate_endless();
+        }
         self.consecutive_failures = 0;
     }
     fn fail_open_error(&mut self, error: &PlaybackStartError) {
@@ -1759,6 +1765,8 @@ impl PlaybackThread {
             // Like PortableSession::next(), bypass a failed single-track repeat.
             let previous_failures = self.consecutive_failures;
             self.next(true, false);
+            self.error_waiting_endless = self.endless.waiting_next
+                && self.state() == PlaybackState::Stopped;
             if self.state() == PlaybackState::Stopped && self.error_skip_at.is_none()
                 && self.consecutive_failures == previous_failures
                 && !self.endless.waiting_next && self.queue.current_path().is_some() {
@@ -1835,14 +1843,24 @@ impl PlaybackThread {
         if self.current_mode() != PlaybackMode::Endless
             || !self.endless.requested || self.endless.ticket != ticket { return; }
         self.endless.requested = false;
+        let from_error = std::mem::take(&mut self.error_waiting_endless);
+        let previous_failures = self.consecutive_failures;
         if self.queue.peek_next_path().is_some() {
             if std::mem::take(&mut self.endless.waiting_next) { self.next(false,false); }
-            return;
+        } else {
+            self.endless.candidate = item.filter(|i| i.get_db_id().is_some() && i.get_path().is_absolute());
+            self.endless.exhausted = self.endless.candidate.is_none();
+            if std::mem::take(&mut self.endless.waiting_next) {
+                self.next(false, false);
+            }
         }
-        self.endless.candidate = item.filter(|i| i.get_db_id().is_some() && i.get_path().is_absolute());
-        self.endless.exhausted = self.endless.candidate.is_none();
-        if std::mem::take(&mut self.endless.waiting_next) {
-            self.next(false, false);
+        if from_error {
+            self.error_waiting_endless = self.endless.waiting_next
+                && self.state() == PlaybackState::Stopped;
+            if self.state() == PlaybackState::Stopped && self.error_skip_at.is_none()
+                && !self.error_waiting_endless && self.consecutive_failures == previous_failures {
+                self.send_event(PlaybackEvent::PlaybackFailed { consecutive: self.consecutive_failures, device: false });
+            }
         }
     }
 
@@ -1929,8 +1947,13 @@ impl PlaybackThread {
         self.engine.update_settings(&settings);
         self.queue.update_settings(settings.clone());
         self.playback_settings = settings;
-        if !self.playback_settings.skip_on_error && self.error_skip_at.take().is_some() {
-            self.send_event(PlaybackEvent::PlaybackFailed { consecutive: self.consecutive_failures, device: false });
+        if !self.playback_settings.skip_on_error {
+            let timer_cancelled = self.error_skip_at.take().is_some();
+            let lookup_cancelled = std::mem::take(&mut self.error_waiting_endless);
+            if lookup_cancelled { self.invalidate_endless(); }
+            if timer_cancelled || lookup_cancelled {
+                self.send_event(PlaybackEvent::PlaybackFailed { consecutive: self.consecutive_failures, device: false });
+            }
         }
         if shuffle_history_changed {
             // At a shuffled cycle boundary, a retained order has a known next;
@@ -2115,6 +2138,7 @@ mod tests {
             no_progress_cycles: 0,
             consecutive_failures: 0,
             error_skip_at: None,
+            error_waiting_endless: false,
             pending_command: None,
             command_batch: Vec::new(),
             #[cfg(feature = "online_sources")]
@@ -2476,6 +2500,39 @@ mod tests {
         assert!(thread.error_skip_at.is_none());
         assert!(std::iter::from_fn(|| rx.try_recv().ok())
             .any(|e| e == PlaybackEvent::PlaybackFailed { consecutive: 1, device: false }));
+    }
+
+    #[test]
+    fn original_error_endless_lookup_cancels_on_disable_and_reports_exhaustion() {
+        let _guard = engine_lock();
+        register_test_media_providers();
+        configure_dummy_device(44_100, "S16", 2);
+        for disable in [false, true] {
+            let dir = TestDir::new("lf-original-endless-error");
+            let items = (0..2).map(|i| QueueItemData::new(dir.join(&format!("missing-{i}.wav")),None,None)).collect();
+            let (mut thread, mut rx) = thread_with_queue(items);
+            thread.engine.initialize().unwrap();
+            thread.set_playback_mode(PlaybackMode::Endless);
+            thread.jump(1);
+            thread.service_error_skip(thread.error_skip_at.unwrap());
+            assert!(thread.error_waiting_endless);
+            let ticket = thread.endless.ticket;
+            if disable {
+                let mut settings = thread.playback_settings.clone();
+                settings.skip_on_error = false;
+                thread.settings_changed(settings);
+                assert!(!thread.endless.requested);
+            }
+            // An empty valid reply terminates once; a revoked reply is ignored.
+            thread.receive_endless(ticket, None);
+            assert_eq!(thread.state(), PlaybackState::Stopped);
+            assert!(!thread.error_waiting_endless);
+            assert_eq!(thread.queue.len(), 2);
+            assert_eq!(thread.queue.current_position(), Some(1));
+            let failures: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|e| matches!(e, PlaybackEvent::PlaybackFailed { .. })).collect();
+            assert_eq!(failures, vec![PlaybackEvent::PlaybackFailed { consecutive: 1, device: false }]);
+        }
     }
 
     #[test]
