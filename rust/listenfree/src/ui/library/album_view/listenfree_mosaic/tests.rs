@@ -410,6 +410,21 @@ fn selection_pending_switch_queue_420ms_easing_and_reduced_motion() {
     assert_eq!(effective_duration_ms(420.0, true, false, true), 0.0);
 }
 
+fn extract_album_selected(events: &[MosaicEvent]) -> (i64, u64, u64) {
+    events
+        .iter()
+        .find_map(|e| match e {
+            MosaicEvent::AlbumSelected {
+                album_id,
+                generation,
+                request_token,
+                ..
+            } => Some((*album_id, *generation, *request_token)),
+            _ => None,
+        })
+        .expect("expected AlbumSelected event")
+}
+
 #[test]
 fn same_name_albums_use_stable_id_and_stale_snapshots_are_rejected() {
     let albums: Arc<[MosaicAlbumItem]> = Arc::from(vec![
@@ -438,21 +453,37 @@ fn same_name_albums_use_stable_id_and_stale_snapshots_are_rejected() {
         ..MosaicConfig::default()
     };
     let mut state = MosaicState::new(snap, cfg, 0.0, 0.0);
-    let _ = state.open_tile_by_key("0:0:0", 0.0);
-    assert_eq!(state.selection().unwrap().album_id, 42);
+    let (sel_id, sel_gen, tok) = extract_album_selected(&state.open_tile_by_key("0:0:0", 0.0));
+    assert_eq!((sel_id, sel_gen), (42, 7));
+    assert_ne!(tok, 0);
 
-    // Reject tracks from wrong album_id or old generation.
+    // Reject tracks from wrong album_id, old generation, or wrong/zero request token.
     assert!(!state.sync_tracks(MosaicTrackSnapshot {
         generation: 7,
         album_id: 99,
+        request_token: tok,
         tracks: make_tracks(99, 500, 3, true),
     }));
     assert!(!state.sync_tracks(MosaicTrackSnapshot {
         generation: 6,
         album_id: 42,
+        request_token: tok,
+        tracks: make_tracks(42, 100, 3, true),
+    }));
+    assert!(!state.sync_tracks(MosaicTrackSnapshot {
+        generation: 7,
+        album_id: 42,
+        request_token: tok + 1,
+        tracks: make_tracks(42, 100, 3, true),
+    }));
+    assert!(!state.sync_tracks(MosaicTrackSnapshot {
+        generation: 7,
+        album_id: 42,
+        request_token: 0,
         tracks: make_tracks(42, 100, 3, true),
     }));
     assert!(state.selected_tracks().is_empty());
+    assert!(!state.has_valid_tracks());
 
     // Mixed snapshot filters strictly to selected album_id.
     let mut mixed = make_tracks(42, 100, 2, true).to_vec();
@@ -460,8 +491,10 @@ fn same_name_albums_use_stable_id_and_stale_snapshots_are_rejected() {
     assert!(state.sync_tracks(MosaicTrackSnapshot {
         generation: 7,
         album_id: 42,
+        request_token: tok,
         tracks: Arc::from(mixed),
     }));
+    assert!(state.has_valid_tracks());
     assert_eq!(state.selected_tracks().len(), 2);
     assert!(state.selected_tracks().iter().all(|t| t.album_id == 42));
 
@@ -483,22 +516,31 @@ fn same_name_albums_use_stable_id_and_stale_snapshots_are_rejected() {
     )));
     assert!(state.selection().is_none());
     assert!(state.selected_tracks().is_empty());
+    assert!(!state.has_valid_tracks());
     assert!(state.context_menu().is_none());
     assert_eq!(state.pan(), (0.0, 0.0));
 }
 
 #[test]
-fn metadata_refresh_with_same_filter_invalidates_only_when_slot_changes() {
+fn metadata_refresh_with_same_filter_reissues_reload_and_invalidates_old_state() {
     let cfg = MosaicConfig {
         reduced_motion: true,
         ..MosaicConfig::default()
     };
     let mut state = MosaicState::new(snapshot_with(1, "", 16), cfg, 0.0, 0.0);
-    state.open_tile_by_key("0:0:0", 0.0);
+    let (_, _, tok1) = extract_album_selected(&state.open_tile_by_key("0:0:0", 0.0));
     assert_eq!(state.selection().unwrap().album_id, 1000);
+    assert!(state.sync_tracks(MosaicTrackSnapshot {
+        generation: 1,
+        album_id: 1000,
+        request_token: tok1,
+        tracks: make_tracks(1000, 7, 1, true),
+    }));
+    assert!(state.open_context_menu(0, 120.0, 140.0));
     let pan_before = state.pan();
 
-    // Same count & same album_id at slot keeps selection & pan.
+    // Same count & same album_id at slot keeps selection & pan, invalidates old
+    // tracks/menu immediately, rotates request_token, and re-emits AlbumSelected.
     let mut updated_albums = make_albums(16).to_vec();
     updated_albums[0].title = "Renamed Album".to_owned();
     let ev_same = state.sync_snapshot(MosaicSnapshot {
@@ -506,11 +548,82 @@ fn metadata_refresh_with_same_filter_invalidates_only_when_slot_changes() {
         filter_text: String::new(),
         albums: Arc::from(updated_albums),
     });
-    assert!(ev_same.is_empty());
+    let (reload_id, reload_gen, tok2) = extract_album_selected(&ev_same);
+    assert_eq!((reload_id, reload_gen), (1000, 2));
+    assert_ne!(tok2, tok1);
     assert_eq!(state.selected_album().unwrap().title, "Renamed Album");
     assert_eq!(state.pan(), pan_before);
+    assert!(state.selected_tracks().is_empty());
+    assert!(state.context_menu().is_none());
+    assert!(!state.has_valid_tracks());
 
-    // Count change shifts tile indices → selection clears safely.
+    // Every track action (including Play All and dangerous delete commands) fails closed
+    // until fresh tracks for (album_id=1000, generation=2, token=tok2) arrive.
+    assert!(state.activate_track_row(0).is_none());
+    assert!(state.request_play_all().is_none());
+    assert!(
+        state
+            .trigger_track_command(MosaicTrackCommand::DeleteFromDisk, 0)
+            .is_none()
+    );
+    assert!(
+        state
+            .trigger_menu_command(MosaicTrackCommand::DeleteFromDisk)
+            .is_none()
+    );
+    assert!(!state.open_context_menu(0, 120.0, 140.0));
+    assert!(!state.select_track_row(0));
+
+    // Late or mixed generation/token payloads are rejected.
+    assert!(!state.sync_tracks(MosaicTrackSnapshot {
+        generation: 1,
+        album_id: 1000,
+        request_token: tok1,
+        tracks: make_tracks(1000, 7, 1, true),
+    }));
+    assert!(!state.sync_tracks(MosaicTrackSnapshot {
+        generation: 2,
+        album_id: 1000,
+        request_token: tok1,
+        tracks: make_tracks(1000, 7, 1, true),
+    }));
+    assert!(!state.sync_tracks(MosaicTrackSnapshot {
+        generation: 1,
+        album_id: 1000,
+        request_token: tok2,
+        tracks: make_tracks(1000, 7, 1, true),
+    }));
+
+    // Accepting the fresh snapshot restores actions stamped with (gen=2, token=tok2).
+    assert!(state.sync_tracks(MosaicTrackSnapshot {
+        generation: 2,
+        album_id: 1000,
+        request_token: tok2,
+        tracks: make_tracks(1000, 88, 2, true),
+    }));
+    assert!(state.has_valid_tracks());
+    assert_eq!(
+        state.activate_track_row(0),
+        Some(MosaicEvent::TrackActivated {
+            album_id: 1000,
+            track_id: 88,
+            row_index: 0,
+            context_track_ids: vec![88, 89],
+            generation: 2,
+            request_token: tok2,
+        })
+    );
+    assert_eq!(
+        state.request_play_all(),
+        Some(MosaicEvent::PlayAllRequested {
+            album_id: 1000,
+            track_ids: vec![88, 89],
+            generation: 2,
+            request_token: tok2,
+        })
+    );
+
+    // Count change shifts tile indices -> selection clears safely.
     let ev_diff = state.sync_snapshot(snapshot_with(3, "", 15));
     assert!(ev_diff.iter().any(|e| matches!(
         e,
@@ -519,6 +632,433 @@ fn metadata_refresh_with_same_filter_invalidates_only_when_slot_changes() {
         }
     )));
     assert!(state.selection().is_none());
+}
+
+#[test]
+fn dot_counterexample_generation_bump_never_relabels_stale_tracks() {
+    let mut albums = make_albums(8).to_vec();
+    albums[0].album_id = 42;
+    let cfg = MosaicConfig {
+        reduced_motion: true,
+        ..MosaicConfig::default()
+    };
+    let mut state = MosaicState::new(
+        MosaicSnapshot {
+            generation: 1,
+            filter_text: "filter".to_owned(),
+            albums: Arc::from(albums.clone()),
+        },
+        cfg,
+        0.0,
+        0.0,
+    );
+    let (_, _, tok1) = extract_album_selected(&state.open_tile_by_key("0:0:0", 0.0));
+    assert!(state.sync_tracks(MosaicTrackSnapshot {
+        generation: 1,
+        album_id: 42,
+        request_token: tok1,
+        tracks: make_tracks(42, 7, 1, true),
+    }));
+    assert!(state.open_context_menu(0, 100.0, 100.0));
+
+    let ev = state.sync_snapshot(MosaicSnapshot {
+        generation: 2,
+        filter_text: "filter".to_owned(),
+        albums: Arc::from(albums),
+    });
+    let (id, generation, tok2) = extract_album_selected(&ev);
+    assert_eq!((id, generation), (42, 2));
+    assert_ne!(tok2, tok1);
+    assert!(state.selected_tracks().is_empty());
+    assert!(state.context_menu().is_none());
+    assert!(state.activate_track_row(0).is_none());
+    assert!(state.request_play_all().is_none());
+    assert!(
+        state
+            .trigger_track_command(MosaicTrackCommand::DeleteFromDisk, 0)
+            .is_none()
+    );
+    assert!(
+        state
+            .trigger_menu_command(MosaicTrackCommand::DeleteFromDisk)
+            .is_none()
+    );
+}
+
+#[test]
+fn a_b_a_switch_reopen_and_generation_reset_reject_late_tokens() {
+    let cfg = MosaicConfig {
+        reduced_motion: true,
+        ..MosaicConfig::default()
+    };
+    let mut state = MosaicState::new(snapshot_with(1, "", 16), cfg, 0.0, 0.0);
+
+    // Open A (gen=1) -> tok_a1.
+    let (id_a1, gen_a1, tok_a1) = extract_album_selected(&state.open_tile_by_key("0:0:0", 0.0));
+    assert_eq!((id_a1, gen_a1), (1000, 1));
+
+    // Switch to B (gen=1) -> tok_b; late A response rejected.
+    let (id_b, gen_b, tok_b) = extract_album_selected(&state.open_tile_by_key("0:0:1", 10.0));
+    assert_eq!((id_b, gen_b), (1001, 1));
+    assert_ne!(tok_b, tok_a1);
+    assert!(!state.sync_tracks(MosaicTrackSnapshot {
+        generation: 1,
+        album_id: 1000,
+        request_token: tok_a1,
+        tracks: make_tracks(1000, 10, 2, true),
+    }));
+
+    // Switch back to A (still gen=1) -> tok_a2; stale tok_a1 MUST be rejected!
+    let (id_a2, gen_a2, tok_a2) = extract_album_selected(&state.open_tile_by_key("0:0:0", 20.0));
+    assert_eq!((id_a2, gen_a2), (1000, 1));
+    assert_ne!(tok_a2, tok_a1);
+    assert_ne!(tok_a2, tok_b);
+    assert!(!state.sync_tracks(MosaicTrackSnapshot {
+        generation: 1,
+        album_id: 1000,
+        request_token: tok_a1,
+        tracks: make_tracks(1000, 10, 2, true),
+    }));
+    assert!(state.sync_tracks(MosaicTrackSnapshot {
+        generation: 1,
+        album_id: 1000,
+        request_token: tok_a2,
+        tracks: make_tracks(1000, 20, 2, true),
+    }));
+    assert_eq!(state.selected_tracks()[0].track_id, 20);
+
+    // Close and reopen A at same generation -> tok_a3 rejects tok_a2.
+    state.close_album(30.0);
+    let (_, _, tok_a3) = extract_album_selected(&state.open_tile_by_key("0:0:0", 40.0));
+    assert_ne!(tok_a3, tok_a2);
+    assert!(!state.sync_tracks(MosaicTrackSnapshot {
+        generation: 1,
+        album_id: 1000,
+        request_token: tok_a2,
+        tracks: make_tracks(1000, 20, 2, true),
+    }));
+
+    // Even if host generation wraps/resets 1 -> 2 -> 1, earlier token stays rejected.
+    let ev_g2 = state.sync_snapshot(snapshot_with(2, "", 16));
+    let (_, _, tok_g2) = extract_album_selected(&ev_g2);
+    let ev_g1_again = state.sync_snapshot(snapshot_with(1, "", 16));
+    let (_, _, tok_g1_again) = extract_album_selected(&ev_g1_again);
+    assert_ne!(tok_g1_again, tok_a1);
+    assert_ne!(tok_g1_again, tok_a3);
+    assert_ne!(tok_g1_again, tok_g2);
+    assert!(!state.sync_tracks(MosaicTrackSnapshot {
+        generation: 1,
+        album_id: 1000,
+        request_token: tok_a3,
+        tracks: make_tracks(1000, 30, 1, true),
+    }));
+    assert!(state.sync_tracks(MosaicTrackSnapshot {
+        generation: 1,
+        album_id: 1000,
+        request_token: tok_g1_again,
+        tracks: make_tracks(1000, 40, 1, true),
+    }));
+}
+
+#[test]
+fn pending_selection_invalidates_on_same_filter_slot_or_id_change() {
+    let cfg = MosaicConfig {
+        motion_enabled: true,
+        reduced_motion: false,
+        ..MosaicConfig::default()
+    };
+    let mut state = MosaicState::new(snapshot_with(1, "rock", 16), cfg, 0.0, 0.0);
+    let (_, _, tok_a) = extract_album_selected(&state.open_tile_by_key("0:0:0", 0.0));
+    let _ = state.tick(420.0);
+    assert!(state.sync_tracks(MosaicTrackSnapshot {
+        generation: 1,
+        album_id: 1000,
+        request_token: tok_a,
+        tracks: make_tracks(1000, 1, 2, true),
+    }));
+    // Queue B (index 1, album_id 1001).
+    assert!(state.open_tile_by_key("0:0:1", 500.0).is_empty());
+
+    // Refresh with same filter & same count, keeping A at index 0 but replacing B at index 1 with C (9999).
+    let mut replaced = make_albums(16).to_vec();
+    replaced[1].album_id = 9999;
+    let ev_refresh = state.sync_snapshot(MosaicSnapshot {
+        generation: 2,
+        filter_text: "rock".to_owned(),
+        albums: Arc::from(replaced),
+    });
+    // A is collapsing, so no spurious reload is emitted and stale tracks are cleared immediately.
+    assert!(ev_refresh.is_empty());
+    assert!(state.selected_tracks().is_empty());
+    assert!(state.request_play_all().is_none());
+
+    // When collapse finishes, pending B MUST have been dropped (neither 1001 nor 9999 activates).
+    let (_, ev_done) = state.tick(920.0);
+    assert!(ev_done.iter().any(|e| matches!(
+        e,
+        MosaicEvent::SelectionCleared {
+            previous_album_id: 1000
+        }
+    )));
+    assert!(
+        !ev_done
+            .iter()
+            .any(|e| matches!(e, MosaicEvent::AlbumSelected { .. }))
+    );
+    assert!(state.selection().is_none());
+
+    // Pending B that still matches its slot/ID after a metadata refresh DOES activate with gen=3 & fresh token.
+    let mut state2 = MosaicState::new(snapshot_with(1, "rock", 16), cfg, 0.0, 0.0);
+    let _ = state2.open_tile_by_key("0:0:0", 0.0);
+    let _ = state2.tick(420.0);
+    assert!(state2.open_tile_by_key("0:0:1", 500.0).is_empty());
+    let mut renamed = make_albums(16).to_vec();
+    renamed[1].title = "B Renamed".to_owned();
+    let _ = state2.sync_snapshot(MosaicSnapshot {
+        generation: 3,
+        filter_text: "rock".to_owned(),
+        albums: Arc::from(renamed),
+    });
+    let (_, ev_b) = state2.tick(920.0);
+    let (id_b, gen_b, tok_b) = extract_album_selected(&ev_b);
+    assert_eq!((id_b, gen_b), (1001, 3));
+    assert_ne!(tok_b, 0);
+}
+
+#[test]
+fn render_time_bindings_reject_reordering_staleness_and_gate_commands() {
+    let cfg = MosaicConfig {
+        reduced_motion: true,
+        playlist_mode: false,
+        ..MosaicConfig::default()
+    };
+    let mut state = MosaicState::new(snapshot_with(1, "", 16), cfg, 0.0, 0.0);
+
+    // Tile binding rejects stale generation or replaced album at same tile_key.
+    let tile_bind = state.tile_binding("0:0:0").unwrap();
+    let mut swapped = make_albums(16).to_vec();
+    swapped[0].album_id = 7777;
+    state.sync_snapshot(MosaicSnapshot {
+        generation: 2,
+        filter_text: String::new(),
+        albums: Arc::from(swapped),
+    });
+    assert!(state.click_tile_bound(&tile_bind, 0.0).is_empty());
+    assert!(state.selection().is_none());
+
+    let fresh_tile = state.tile_binding("0:0:0").unwrap();
+    let (_, _, tok) = extract_album_selected(&state.click_tile_bound(&fresh_tile, 0.0));
+    let mut tracks = make_tracks(7777, 100, 2, true).to_vec();
+    tracks[0].available = true; // track 100 (local)
+    tracks[1].local_path = None;
+    tracks[1].source = "wy".to_owned(); // track 101 (online)
+    assert!(state.sync_tracks(MosaicTrackSnapshot {
+        generation: 2,
+        album_id: 7777,
+        request_token: tok,
+        tracks: Arc::from(tracks.clone()),
+    }));
+
+    // Capture row 0 binding (track 100) and open its menu.
+    let bind_t100 = state.track_binding(0).unwrap();
+    let bind_t101 = state.track_binding(1).unwrap();
+    assert!(state.open_context_menu_bound(bind_t100, 10.0, 10.0));
+
+    // Reorder [100, 101] -> [101, 100] between render and pointer release.
+    let reordered = vec![tracks[1].clone(), tracks[0].clone()];
+    assert!(state.sync_tracks(MosaicTrackSnapshot {
+        generation: 2,
+        album_id: 7777,
+        request_token: tok,
+        tracks: Arc::from(reordered.clone()),
+    }));
+    // Stale row 0 callback bound to track 100 resolves track 100 at new index 1 (never track 101).
+    assert_eq!(
+        state.activate_track_bound(bind_t100),
+        Some(MosaicEvent::TrackActivated {
+            album_id: 7777,
+            track_id: 100,
+            row_index: 1,
+            context_track_ids: vec![101, 100],
+            generation: 2,
+            request_token: tok,
+        })
+    );
+    // Live command gate allows DeleteFromDisk on local track 100, rejects Download on local track 100.
+    assert!(
+        state
+            .trigger_track_command_bound(MosaicTrackCommand::Download, bind_t100)
+            .is_none()
+    );
+    assert!(
+        state
+            .trigger_track_command_bound(MosaicTrackCommand::DeleteFromDisk, bind_t101)
+            .is_none()
+    );
+    assert!(state.context_menu().is_some());
+    // Menu item bound to track 101 cannot clobber open menu for track 100.
+    assert!(
+        state
+            .trigger_menu_command_bound(MosaicTrackCommand::Favorite, bind_t101)
+            .is_none()
+    );
+    assert!(state.context_menu().is_some());
+    // Flipping track 100 from local to online closes its menu and immediately revokes DeleteFromDisk.
+    let mut track100_online = tracks[0].clone();
+    track100_online.local_path = None;
+    track100_online.source = "wy".to_owned();
+    assert!(state.sync_tracks(MosaicTrackSnapshot {
+        generation: 2,
+        album_id: 7777,
+        request_token: tok,
+        tracks: Arc::from(vec![tracks[1].clone(), track100_online]),
+    }));
+    assert!(state.context_menu().is_none());
+    assert!(
+        state
+            .trigger_track_command_bound(MosaicTrackCommand::DeleteFromDisk, bind_t100)
+            .is_none()
+    );
+    assert!(state.open_context_menu_bound(bind_t100, 10.0, 10.0));
+    // Removing track 100 closes its menu and rejects its stale binding cleanly.
+    assert!(state.sync_tracks(MosaicTrackSnapshot {
+        generation: 2,
+        album_id: 7777,
+        request_token: tok,
+        tracks: Arc::from(vec![tracks[1].clone()]),
+    }));
+    assert!(state.context_menu().is_none());
+    assert!(state.activate_track_bound(bind_t100).is_none());
+    assert!(
+        state
+            .trigger_track_command_bound(MosaicTrackCommand::Favorite, bind_t100)
+            .is_none()
+    );
+
+    // Turning online track unavailable blocks PlayNow via command gate too.
+    let mut unavail = tracks[1].clone();
+    unavail.available = false;
+    assert!(state.sync_tracks(MosaicTrackSnapshot {
+        generation: 2,
+        album_id: 7777,
+        request_token: tok,
+        tracks: Arc::from(vec![unavail]),
+    }));
+    assert!(state.open_context_menu_bound(bind_t101, 10.0, 10.0));
+    assert!(
+        state
+            .trigger_menu_command_bound(MosaicTrackCommand::PlayNow, bind_t101)
+            .is_none()
+    );
+
+    // Toggling playlist_mode closes open menu and flips Remove command gate.
+    assert!(state.open_context_menu_bound(bind_t101, 10.0, 10.0));
+    let mut playlist_cfg = cfg;
+    playlist_cfg.playlist_mode = true;
+    state.sync_config(playlist_cfg);
+    assert!(state.context_menu().is_none());
+    assert!(
+        state
+            .trigger_track_command_bound(MosaicTrackCommand::RemoveFromLibrary, bind_t101)
+            .is_none()
+    );
+    assert!(matches!(
+        state.trigger_track_command_bound(MosaicTrackCommand::RemoveFromPlaylist, bind_t101),
+        Some(MosaicEvent::TrackCommandRequested {
+            command: MosaicTrackCommand::RemoveFromPlaylist,
+            track_id: 101,
+            ..
+        })
+    ));
+    // Stale Play All binding rejected if generation/token mismatch.
+    assert!(state.request_play_all_bound(7777, 1, tok).is_none());
+    assert!(state.request_play_all_bound(7777, 2, tok + 1).is_none());
+    assert!(state.request_play_all_bound(7777, 2, tok).is_some());
+}
+
+#[test]
+fn collapsing_overlay_rejects_track_actions_and_late_sync() {
+    let cfg = MosaicConfig {
+        motion_enabled: true,
+        reduced_motion: false,
+        ..MosaicConfig::default()
+    };
+    let mut state = MosaicState::new(snapshot_with(1, "", 16), cfg, 0.0, 0.0);
+    let (_, _, tok) = extract_album_selected(&state.open_tile_by_key("0:0:0", 0.0));
+    let _ = state.tick(420.0);
+    assert!(state.sync_tracks(MosaicTrackSnapshot {
+        generation: 1,
+        album_id: 1000,
+        request_token: tok,
+        tracks: make_tracks(1000, 10, 2, true),
+    }));
+    let bind = state.track_binding(0).unwrap();
+
+    // Start animated collapse: overlay keeps fading tracks visually, but all actions fail closed.
+    let _ = state.close_album(500.0);
+    assert!(!state.has_valid_tracks());
+    assert!(state.request_play_all().is_none());
+    assert!(state.activate_track_bound(bind).is_none());
+    assert!(!state.open_context_menu(0, 10.0, 10.0));
+    assert!(!state.sync_tracks(MosaicTrackSnapshot {
+        generation: 1,
+        album_id: 1000,
+        request_token: tok,
+        tracks: make_tracks(1000, 99, 1, true),
+    }));
+    let _ = state.tick(920.0);
+    assert!(state.selected_tracks().is_empty());
+}
+
+#[test]
+fn selected_album_100k_uses_o1_index_and_checks_stable_id() {
+    let count = 100_000;
+    let last_index = count - 1;
+    let albums = make_albums(count);
+    let last_album_id = albums[last_index].album_id;
+    // With count=100_000, stride=ceil(sqrt(12500))=112; ((111*112+67)*8+7)=99_999.
+    assert_eq!(mosaic_album_index(67, 111, 7, count), last_index);
+    let key = tile_key(67, 111, 7);
+    let rect = tile_world_rect(67, 111, 7);
+    let cfg = MosaicConfig {
+        viewport_width: 2560.0,
+        viewport_height: 1600.0,
+        reduced_motion: true,
+        ..MosaicConfig::default()
+    };
+    let mut state = MosaicState::new(
+        MosaicSnapshot {
+            generation: 1,
+            filter_text: String::new(),
+            albums: albums.clone(),
+        },
+        cfg,
+        rect.x - 100.0,
+        rect.y - 100.0,
+    );
+    assert!(state.projected_tiles().len() < 200);
+    let (sel_id, _, _) = extract_album_selected(&state.open_tile_by_key(&key, 0.0));
+    assert_eq!(sel_id, last_album_id);
+    assert_eq!(state.selection().unwrap().album_index, last_index);
+    assert_eq!(state.selected_album().unwrap().album_id, last_album_id);
+
+    // Move last_album_id to index 0 and replace index 99_999: O(1) slot+ID check
+    // detects the mismatch immediately instead of scanning all 100k entries.
+    let mut moved = albums.to_vec();
+    moved[0].album_id = last_album_id;
+    moved[last_index].album_id = 9_999_999;
+    let ev = state.sync_snapshot(MosaicSnapshot {
+        generation: 2,
+        filter_text: String::new(),
+        albums: Arc::from(moved),
+    });
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        MosaicEvent::SelectionCleared {
+            previous_album_id
+        } if *previous_album_id == last_album_id
+    )));
+    assert!(state.selected_album().is_none());
 }
 
 #[test]
@@ -558,12 +1098,13 @@ fn drag_threshold_cancels_tile_click_and_details_or_menu_block_wall() {
     state.set_details_hovered(false);
 
     // Open context menu blocks wall drag & wheel, and Escape closes menu before album.
-    state.open_tile_by_key("0:0:0", 30.0);
-    state.sync_tracks(MosaicTrackSnapshot {
+    let (_, _, tok) = extract_album_selected(&state.open_tile_by_key("0:0:0", 30.0));
+    assert!(state.sync_tracks(MosaicTrackSnapshot {
         generation: 1,
         album_id: 1000,
+        request_token: tok,
         tracks: make_tracks(1000, 10, 3, true),
-    });
+    }));
     assert!(state.open_context_menu(0, 100.0, 100.0));
     assert!(!state.begin_wall_press(50.0, 50.0));
     assert!(state.apply_wall_wheel_delta(20.0, 20.0).is_empty());

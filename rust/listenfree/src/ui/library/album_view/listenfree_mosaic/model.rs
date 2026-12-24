@@ -82,12 +82,14 @@ impl MosaicTrackItem {
     }
 }
 
-/// Tracks snapshot for the selected album, bound to both `album_id` and `generation`
-/// so stale async responses from an earlier selection or filter can never leak in.
+/// Tracks snapshot for the selected album, bound to `album_id`, `generation`,
+/// and the unique per-selection `request_token` so stale async responses from
+/// an earlier selection, A->B->A switch, or filter refresh can never leak in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MosaicTrackSnapshot {
     pub generation: u64,
     pub album_id: i64,
+    pub request_token: u64,
     pub tracks: Arc<[MosaicTrackItem]>,
 }
 
@@ -135,11 +137,14 @@ impl MosaicConfig {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum MosaicEvent {
-    /// Emitted when an album tile becomes active so the host loads its real tracks.
+    /// Emitted when an album tile becomes active or requires a fresh reload
+    /// after a snapshot `generation` change. Hosts must echo `request_token`
+    /// back in [`MosaicTrackSnapshot`].
     AlbumSelected {
         album_id: i64,
         tile_key: String,
         generation: u64,
+        request_token: u64,
     },
     /// Emitted once an album selection finishes closing or is invalidated.
     SelectionCleared { previous_album_id: i64 },
@@ -150,6 +155,7 @@ pub enum MosaicEvent {
         album_id: i64,
         track_ids: Vec<i64>,
         generation: u64,
+        request_token: u64,
     },
     /// Emitted on row double-click or play button click.
     TrackActivated {
@@ -158,6 +164,7 @@ pub enum MosaicEvent {
         row_index: usize,
         context_track_ids: Vec<i64>,
         generation: u64,
+        request_token: u64,
     },
     /// Emitted from `SongRow` hover actions or `SongContextMenu` entries.
     TrackCommandRequested {
@@ -167,6 +174,7 @@ pub enum MosaicEvent {
         row_index: usize,
         context_track_ids: Vec<i64>,
         generation: u64,
+        request_token: u64,
     },
 }
 
@@ -507,6 +515,26 @@ pub struct MosaicSelection {
     pub tile_key: String,
     pub base_rect: RectF64,
     pub album_index: usize,
+    pub request_token: u64,
+}
+
+/// Stable tile identity captured at render time so a click delivered after a
+/// snapshot update cannot open a different album occupying the same slot key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MosaicTileBinding {
+    pub tile_key: String,
+    pub album_id: i64,
+    pub generation: u64,
+}
+
+/// Stable track identity captured at render time so pointer/menu callbacks
+/// never silently target a different track after reordering or snapshot refresh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MosaicTrackBinding {
+    pub album_id: i64,
+    pub track_id: i64,
+    pub generation: u64,
+    pub request_token: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -583,6 +611,8 @@ impl MosaicDragState {
 pub struct MosaicContextMenuState {
     pub track_id: i64,
     pub album_id: i64,
+    pub generation: u64,
+    pub request_token: u64,
     pub row_index: usize,
     pub cursor_x: f32,
     pub cursor_y: f32,
@@ -603,9 +633,11 @@ pub struct MosaicState {
     tile_model: MosaicTileModel,
     selection: Option<MosaicSelection>,
     pending: Option<PendingSelection>,
+    next_request_token: u64,
     selected_tracks: Arc<[MosaicTrackItem]>,
     selected_tracks_album_id: Option<i64>,
     selected_tracks_generation: Option<u64>,
+    selected_tracks_request_token: Option<u64>,
     selected_track_id: Option<i64>,
     hovered_tile_key: Option<String>,
     details_hovered: bool,
@@ -643,9 +675,11 @@ impl MosaicState {
             tile_model: MosaicTileModel::new(),
             selection: None,
             pending: None,
+            next_request_token: 1,
             selected_tracks: Arc::from([]),
             selected_tracks_album_id: None,
             selected_tracks_generation: None,
+            selected_tracks_request_token: None,
             selected_track_id: None,
             hovered_tile_key: None,
             details_hovered: false,
@@ -678,16 +712,50 @@ impl MosaicState {
         self.selection.as_ref()
     }
 
+    /// O(1) lookup via the cached `selection.album_index`, verified against the
+    /// stable `album_id` so large libraries never linearly scan per frame and a
+    /// stale index never resolves a different album.
     pub fn selected_album(&self) -> Option<&MosaicAlbumItem> {
         let sel = self.selection.as_ref()?;
         self.snapshot
             .albums
-            .iter()
-            .find(|a| a.album_id == sel.album_id)
+            .get(sel.album_index)
+            .filter(|a| a.album_id == sel.album_id)
     }
 
     pub fn selected_tracks(&self) -> &[MosaicTrackItem] {
         &self.selected_tracks
+    }
+
+    /// Returns `true` only when the loaded tracks snapshot matches the active
+    /// selection's `album_id`, current `generation`, and `request_token`, and
+    /// the detail overlay is not collapsing away.
+    pub fn has_valid_tracks(&self) -> bool {
+        self.valid_selection_for_tracks().is_some()
+    }
+
+    pub fn tile_binding(&self, tile_key: &str) -> Option<MosaicTileBinding> {
+        let tile = self.tile_model.tile_by_key(tile_key)?;
+        let album = self.snapshot.albums.get(tile.album_index)?;
+        Some(MosaicTileBinding {
+            tile_key: tile.key.clone(),
+            album_id: album.album_id,
+            generation: self.snapshot.generation,
+        })
+    }
+
+    pub fn track_binding(&self, row_index: usize) -> Option<MosaicTrackBinding> {
+        let sel = self.valid_selection_for_tracks()?;
+        let track = self.selected_tracks.get(row_index)?;
+        if track.album_id != sel.album_id {
+            return None;
+        }
+        Some(MosaicTrackBinding {
+            album_id: sel.album_id,
+            track_id: track.track_id,
+            generation: self.snapshot.generation,
+            request_token: sel.request_token,
+        })
     }
 
     pub fn selected_track_id(&self) -> Option<i64> {
@@ -830,41 +898,70 @@ impl MosaicState {
                     pan_y: 0.0,
                 });
             }
-        } else if let Some(sel) = self.selection.clone() {
-            let expected_album = self
-                .snapshot
-                .albums
-                .get(sel.album_index)
-                .map(|a| a.album_id);
-            let still_matches = !count_changed && expected_album == Some(sel.album_id);
-            if !still_matches {
-                self.context_menu = None;
-                self.details_hovered = false;
-                self.pending = None;
-                if let Some(prev) = self.clear_selection_immediately() {
-                    events.push(MosaicEvent::SelectionCleared {
-                        previous_album_id: prev,
-                    });
+        } else {
+            if let Some(p) = &self.pending {
+                let pending_expected = self.snapshot.albums.get(p.album_index).map(|a| a.album_id);
+                if count_changed || pending_expected != Some(p.album_id) {
+                    self.pending = None;
+                }
+            }
+
+            if let Some(sel) = self.selection.clone() {
+                let expected_album = self
+                    .snapshot
+                    .albums
+                    .get(sel.album_index)
+                    .map(|a| a.album_id);
+                let still_matches = !count_changed && expected_album == Some(sel.album_id);
+                if !still_matches {
+                    self.context_menu = None;
+                    self.details_hovered = false;
+                    self.pending = None;
+                    if let Some(prev) = self.clear_selection_immediately() {
+                        events.push(MosaicEvent::SelectionCleared {
+                            previous_album_id: prev,
+                        });
+                    }
+                } else if prev_generation != self.snapshot.generation {
+                    // Invalidate stale tracks, selection row, scroll offset, and open menus
+                    // immediately, mint a new request token, and ask the host to reload
+                    // (unless the overlay is already collapsing closed or switching away).
+                    self.invalidate_tracks();
+                    let request_token = self.allocate_request_token();
+                    if let Some(active) = self.selection.as_mut() {
+                        active.request_token = request_token;
+                    }
+                    if self.expansion.target() > 0.0 {
+                        events.push(MosaicEvent::AlbumSelected {
+                            album_id: sel.album_id,
+                            tile_key: sel.tile_key,
+                            generation: self.snapshot.generation,
+                            request_token,
+                        });
+                    }
                 }
             } else if prev_generation != self.snapshot.generation {
-                // Keep selection open, but wait for the refreshed tracks snapshot for the new generation.
-                self.selected_tracks_generation = None;
+                self.context_menu = None;
             }
-        } else if prev_generation != self.snapshot.generation {
-            self.context_menu = None;
         }
 
         self.rebuild_tiles();
         events
     }
 
-    /// Accepts a tracks snapshot only if it matches the currently selected `album_id`
-    /// and current snapshot `generation`.
+    /// Accepts a tracks snapshot only if it matches the currently selected `album_id`,
+    /// current snapshot `generation`, and active per-selection `request_token`, while
+    /// the detail overlay is not collapsing away.
     pub fn sync_tracks(&mut self, incoming: MosaicTrackSnapshot) -> bool {
         let Some(sel) = &self.selection else {
             return false;
         };
-        if incoming.album_id != sel.album_id || incoming.generation != self.snapshot.generation {
+        if self.expansion.target() <= 0.0
+            || sel.request_token == 0
+            || incoming.album_id != sel.album_id
+            || incoming.generation != self.snapshot.generation
+            || incoming.request_token != sel.request_token
+        {
             return false;
         }
         // Extra safety: never mix tracks belonging to a different album ID.
@@ -880,20 +977,32 @@ impl MosaicState {
         {
             self.selected_track_id = None;
         }
-        if let Some(menu) = &self.context_menu
-            && !next_tracks.iter().any(|t| t.track_id == menu.track_id)
-        {
-            self.context_menu = None;
+        if let Some(menu) = &self.context_menu {
+            let still_compatible = menu.album_id == sel.album_id
+                && menu.generation == self.snapshot.generation
+                && menu.request_token == sel.request_token
+                && next_tracks.iter().any(|t| {
+                    t.track_id == menu.track_id
+                        && t.is_local() == menu.is_local
+                        && t.is_radio == menu.is_radio
+                });
+            if !still_compatible {
+                self.context_menu = None;
+            }
         }
         self.selected_tracks = next_tracks;
         self.selected_tracks_album_id = Some(sel.album_id);
         self.selected_tracks_generation = Some(incoming.generation);
+        self.selected_tracks_request_token = Some(incoming.request_token);
         true
     }
 
     pub fn sync_config(&mut self, next: MosaicConfig) -> Vec<MosaicEvent> {
         let mut events = Vec::new();
         let motion_disabled = !next.motion_active();
+        if next.playlist_mode != self.config.playlist_mode {
+            self.context_menu = None;
+        }
         self.config = next;
         if motion_disabled && self.is_animating() {
             let (pan_x, _) = self.camera_x.advance(f64::INFINITY);
@@ -908,21 +1017,7 @@ impl MosaicState {
             }
             self.expansion.snap(self.expansion.target());
             if self.expansion.value() == 0.0 {
-                let pending = self.pending.take();
-                if let Some(prev) = self.clear_selection_immediately() {
-                    events.push(MosaicEvent::SelectionCleared {
-                        previous_album_id: prev,
-                    });
-                }
-                if let Some(p) = pending {
-                    events.extend(self.activate_album_internal(
-                        p.album_id,
-                        p.tile_key,
-                        p.base_rect,
-                        p.album_index,
-                        0.0,
-                    ));
-                }
+                events.extend(self.finish_collapse_transition(0.0));
             }
         }
         self.rebuild_tiles();
@@ -1141,6 +1236,35 @@ impl MosaicState {
         self.open_tile_by_key(tile_key, now_ms)
     }
 
+    /// Click handler bound to the tile identity captured at render time.
+    /// Rejects stale clicks if the snapshot generation changed or the slot now
+    /// maps to a different album.
+    pub fn click_tile_bound(
+        &mut self,
+        binding: &MosaicTileBinding,
+        now_ms: f64,
+    ) -> Vec<MosaicEvent> {
+        if self.drag.take_click_suppression() || self.context_menu.is_some() {
+            return Vec::new();
+        }
+        if binding.generation != self.snapshot.generation {
+            return Vec::new();
+        }
+        let Some(tile) = self.tile_model.tile_by_key(&binding.tile_key) else {
+            return Vec::new();
+        };
+        if self
+            .snapshot
+            .albums
+            .get(tile.album_index)
+            .map(|a| a.album_id)
+            != Some(binding.album_id)
+        {
+            return Vec::new();
+        }
+        self.open_tile_by_key(&binding.tile_key, now_ms)
+    }
+
     pub fn apply_wall_wheel_delta(&mut self, pan_dx: f64, pan_dy: f64) -> Vec<MosaicEvent> {
         if self.details_hovered || self.context_menu.is_some() {
             return Vec::new();
@@ -1168,56 +1292,100 @@ impl MosaicState {
     // -- Track rows & context menu actions --
 
     pub fn request_play_all(&self) -> Option<MosaicEvent> {
-        let sel = self.selection.as_ref()?;
+        let sel = self.valid_selection_for_tracks()?;
         Some(MosaicEvent::PlayAllRequested {
             album_id: sel.album_id,
             track_ids: self.context_track_ids(),
             generation: self.snapshot.generation,
+            request_token: sel.request_token,
         })
     }
 
+    pub fn request_play_all_bound(
+        &self,
+        album_id: i64,
+        generation: u64,
+        request_token: u64,
+    ) -> Option<MosaicEvent> {
+        let sel = self.valid_selection_for_tracks()?;
+        if sel.album_id != album_id
+            || self.snapshot.generation != generation
+            || sel.request_token != request_token
+        {
+            return None;
+        }
+        self.request_play_all()
+    }
+
     pub fn select_track_row(&mut self, row_index: usize) -> bool {
-        let Some(track) = self.selected_tracks.get(row_index) else {
+        let Some(binding) = self.track_binding(row_index) else {
             return false;
         };
-        if self.selected_track_id == Some(track.track_id) {
+        self.select_track_bound(binding)
+    }
+
+    pub fn select_track_bound(&mut self, binding: MosaicTrackBinding) -> bool {
+        let Some((_, track)) = self.resolve_bound_track(binding) else {
+            return false;
+        };
+        let track_id = track.track_id;
+        if self.selected_track_id == Some(track_id) {
             return false;
         }
-        self.selected_track_id = Some(track.track_id);
+        self.selected_track_id = Some(track_id);
         true
     }
 
     pub fn activate_track_row(&self, row_index: usize) -> Option<MosaicEvent> {
-        let sel = self.selection.as_ref()?;
-        let track = self.selected_tracks.get(row_index)?;
+        let binding = self.track_binding(row_index)?;
+        self.activate_track_bound(binding)
+    }
+
+    pub fn activate_track_bound(&self, binding: MosaicTrackBinding) -> Option<MosaicEvent> {
+        let (row_index, track) = self.resolve_bound_track(binding)?;
         if !track.available {
             return None;
         }
         Some(MosaicEvent::TrackActivated {
-            album_id: sel.album_id,
+            album_id: binding.album_id,
             track_id: track.track_id,
             row_index,
             context_track_ids: self.context_track_ids(),
-            generation: self.snapshot.generation,
+            generation: binding.generation,
+            request_token: binding.request_token,
         })
     }
 
     pub fn open_context_menu(&mut self, row_index: usize, cursor_x: f32, cursor_y: f32) -> bool {
-        let Some(sel) = self.selection.as_ref() else {
+        let Some(binding) = self.track_binding(row_index) else {
             return false;
         };
-        let Some(track) = self.selected_tracks.get(row_index) else {
+        self.open_context_menu_bound(binding, cursor_x, cursor_y)
+    }
+
+    pub fn open_context_menu_bound(
+        &mut self,
+        binding: MosaicTrackBinding,
+        cursor_x: f32,
+        cursor_y: f32,
+    ) -> bool {
+        let Some((row_index, track)) = self.resolve_bound_track(binding) else {
             return false;
         };
+        let track_id = track.track_id;
+        let is_local = track.is_local();
+        let is_radio = track.is_radio;
         self.drag.cancel();
         self.context_menu = Some(MosaicContextMenuState {
-            track_id: track.track_id,
-            album_id: sel.album_id,
+            track_id,
+            album_id: binding.album_id,
+            generation: binding.generation,
+            request_token: binding.request_token,
             row_index,
             cursor_x,
             cursor_y,
-            is_local: track.is_local(),
-            is_radio: track.is_radio,
+            is_local,
+            is_radio,
         });
         true
     }
@@ -1231,41 +1399,143 @@ impl MosaicState {
         command: MosaicTrackCommand,
         row_index: usize,
     ) -> Option<MosaicEvent> {
-        let sel = self.selection.as_ref()?;
-        let track = self.selected_tracks.get(row_index)?;
+        let binding = self.track_binding(row_index)?;
+        self.trigger_track_command_bound(command, binding)
+    }
+
+    pub fn trigger_track_command_bound(
+        &self,
+        command: MosaicTrackCommand,
+        binding: MosaicTrackBinding,
+    ) -> Option<MosaicEvent> {
+        let (row_index, track) = self.resolve_bound_track(binding)?;
+        if !layout::is_track_command_enabled(
+            command,
+            track.is_local(),
+            track.is_radio,
+            self.config.playlist_mode,
+        ) {
+            return None;
+        }
+        if command == MosaicTrackCommand::PlayNow && !track.available {
+            return None;
+        }
         Some(MosaicEvent::TrackCommandRequested {
             command,
-            album_id: sel.album_id,
+            album_id: binding.album_id,
             track_id: track.track_id,
             row_index,
             context_track_ids: self.context_track_ids(),
-            generation: self.snapshot.generation,
+            generation: binding.generation,
+            request_token: binding.request_token,
         })
     }
 
     pub fn trigger_menu_command(&mut self, command: MosaicTrackCommand) -> Option<MosaicEvent> {
         let menu = self.context_menu.take()?;
-        let sel = self.selection.as_ref()?;
-        if menu.album_id != sel.album_id {
+        let binding = MosaicTrackBinding {
+            album_id: menu.album_id,
+            track_id: menu.track_id,
+            generation: menu.generation,
+            request_token: menu.request_token,
+        };
+        let (row_index, track) = self.resolve_bound_track(binding)?;
+        if !layout::is_track_command_enabled(
+            command,
+            track.is_local(),
+            track.is_radio,
+            self.config.playlist_mode,
+        ) {
             return None;
         }
-        let track = self
-            .selected_tracks
-            .iter()
-            .enumerate()
-            .find(|(_, t)| t.track_id == menu.track_id);
-        let (row_index, _) = track?;
+        if command == MosaicTrackCommand::PlayNow && !track.available {
+            return None;
+        }
+        let track_id = track.track_id;
         Some(MosaicEvent::TrackCommandRequested {
             command,
-            album_id: sel.album_id,
-            track_id: menu.track_id,
+            album_id: binding.album_id,
+            track_id,
             row_index,
             context_track_ids: self.context_track_ids(),
-            generation: self.snapshot.generation,
+            generation: binding.generation,
+            request_token: binding.request_token,
         })
     }
 
+    pub fn trigger_menu_command_bound(
+        &mut self,
+        command: MosaicTrackCommand,
+        binding: MosaicTrackBinding,
+    ) -> Option<MosaicEvent> {
+        let menu = self.context_menu.as_ref()?;
+        if menu.album_id != binding.album_id
+            || menu.track_id != binding.track_id
+            || menu.generation != binding.generation
+            || menu.request_token != binding.request_token
+        {
+            return None;
+        }
+        self.trigger_menu_command(command)
+    }
+
     // -- Internal helpers --
+
+    fn allocate_request_token(&mut self) -> u64 {
+        let token = if self.next_request_token == 0 {
+            1
+        } else {
+            self.next_request_token
+        };
+        self.next_request_token = token.wrapping_add(1);
+        if self.next_request_token == 0 {
+            self.next_request_token = 1;
+        }
+        token
+    }
+
+    fn valid_selection_for_tracks(&self) -> Option<&MosaicSelection> {
+        let sel = self.selection.as_ref()?;
+        if self.expansion.target() <= 0.0 || sel.request_token == 0 {
+            return None;
+        }
+        if self.selected_tracks_album_id == Some(sel.album_id)
+            && self.selected_tracks_generation == Some(self.snapshot.generation)
+            && self.selected_tracks_request_token == Some(sel.request_token)
+        {
+            Some(sel)
+        } else {
+            None
+        }
+    }
+
+    fn resolve_bound_track(
+        &self,
+        binding: MosaicTrackBinding,
+    ) -> Option<(usize, &MosaicTrackItem)> {
+        let sel = self.valid_selection_for_tracks()?;
+        if binding.album_id != sel.album_id
+            || binding.generation != self.snapshot.generation
+            || binding.request_token != sel.request_token
+        {
+            return None;
+        }
+        self.selected_tracks
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.track_id == binding.track_id && t.album_id == sel.album_id)
+    }
+
+    fn invalidate_tracks(&mut self) {
+        self.selected_tracks = Arc::from([]);
+        self.selected_tracks_album_id = None;
+        self.selected_tracks_generation = None;
+        self.selected_tracks_request_token = None;
+        self.selected_track_id = None;
+        self.context_menu = None;
+        self.tracks_scroll_offset_y = 0.0;
+        self.tracks_scroll_reset_serial = self.tracks_scroll_reset_serial.wrapping_add(1);
+    }
 
     fn stop_camera(&mut self) {
         self.camera_x.snap(self.pan_x);
@@ -1274,12 +1544,7 @@ impl MosaicState {
 
     fn clear_selection_immediately(&mut self) -> Option<i64> {
         let prev = self.selection.take().map(|s| s.album_id);
-        self.selected_tracks = Arc::from([]);
-        self.selected_tracks_album_id = None;
-        self.selected_tracks_generation = None;
-        self.selected_track_id = None;
-        self.tracks_scroll_offset_y = 0.0;
-        self.tracks_scroll_reset_serial = self.tracks_scroll_reset_serial.wrapping_add(1);
+        self.invalidate_tracks();
         prev
     }
 
@@ -1292,7 +1557,13 @@ impl MosaicState {
             });
         }
         self.rebuild_tiles();
-        if let Some(next) = pending {
+        if let Some(next) = pending
+            && self
+                .snapshot
+                .albums
+                .get(next.album_index)
+                .is_some_and(|a| a.album_id == next.album_id)
+        {
             events.extend(self.activate_album_internal(
                 next.album_id,
                 next.tile_key,
@@ -1314,19 +1585,15 @@ impl MosaicState {
     ) -> Vec<MosaicEvent> {
         let mut events = Vec::new();
         self.stop_camera();
-        self.context_menu = None;
-        self.selected_tracks = Arc::from([]);
-        self.selected_tracks_album_id = Some(album_id);
-        self.selected_tracks_generation = None;
-        self.selected_track_id = None;
-        self.tracks_scroll_offset_y = 0.0;
-        self.tracks_scroll_reset_serial = self.tracks_scroll_reset_serial.wrapping_add(1);
+        self.invalidate_tracks();
+        let request_token = self.allocate_request_token();
 
         self.selection = Some(MosaicSelection {
             album_id,
             tile_key: tile_key.clone(),
             base_rect,
             album_index,
+            request_token,
         });
         self.expansion.snap(0.0);
         self.rebuild_tiles();
@@ -1335,6 +1602,7 @@ impl MosaicState {
             album_id,
             tile_key,
             generation: self.snapshot.generation,
+            request_token,
         });
 
         let (cam_x_to, cam_y_to) = layout::compute_camera_target(

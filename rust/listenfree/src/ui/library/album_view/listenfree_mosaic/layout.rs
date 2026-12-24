@@ -1135,6 +1135,29 @@ pub struct MosaicMenuLayout {
     pub items: Vec<MosaicMenuItemLayout>,
 }
 
+/// Single source of truth for `SongContextMenu.qml:18-32` command enabling rules.
+pub fn is_track_command_enabled(
+    command: MosaicTrackCommand,
+    is_local: bool,
+    is_radio: bool,
+    playlist_mode: bool,
+) -> bool {
+    match command {
+        MosaicTrackCommand::PlayNow
+        | MosaicTrackCommand::PlayNext
+        | MosaicTrackCommand::Favorite
+        | MosaicTrackCommand::AddToQueue => true,
+        MosaicTrackCommand::AddToPlaylist => !is_radio,
+        MosaicTrackCommand::Download => !is_local && !is_radio,
+        MosaicTrackCommand::EditTags
+        | MosaicTrackCommand::ShowInExplorer
+        | MosaicTrackCommand::DeleteFromDisk => is_local,
+        MosaicTrackCommand::RemoveFromPlaylist => playlist_mode,
+        MosaicTrackCommand::RemoveFromLibrary => !playlist_mode,
+        MosaicTrackCommand::RemoveQueue => false,
+    }
+}
+
 /// Computes the exact 10-item `SongContextMenu.qml` specification and clamps its
 /// popup bounds inside `[8, viewport - size - 8]` (`ContextMenu.qml:59-62`).
 pub fn compute_menu_layout(
@@ -1148,54 +1171,27 @@ pub fn compute_menu_layout(
     locale: MosaicLocale,
 ) -> MosaicMenuLayout {
     let s = MosaicStrings::for_locale(locale);
-    let specs: [(MosaicTrackCommand, &'static str, bool, bool, bool); 10] = [
-        (MosaicTrackCommand::PlayNow, s.play_now, true, false, false),
-        (
-            MosaicTrackCommand::PlayNext,
-            s.play_next,
-            true,
-            false,
-            false,
-        ),
+    let specs: [(MosaicTrackCommand, &'static str, bool, bool); 10] = [
+        (MosaicTrackCommand::PlayNow, s.play_now, false, false),
+        (MosaicTrackCommand::PlayNext, s.play_next, false, false),
         (
             MosaicTrackCommand::Favorite,
             s.favorite_toggle,
-            true,
             false,
             false,
         ),
-        (
-            MosaicTrackCommand::AddToQueue,
-            s.add_to_queue,
-            true,
-            false,
-            false,
-        ),
+        (MosaicTrackCommand::AddToQueue, s.add_to_queue, false, false),
         (
             MosaicTrackCommand::AddToPlaylist,
             s.add_to_playlist,
-            !is_radio,
             false,
             false,
         ),
-        (
-            MosaicTrackCommand::Download,
-            s.download_track,
-            !is_local && !is_radio,
-            false,
-            false,
-        ),
-        (
-            MosaicTrackCommand::EditTags,
-            s.edit_tags,
-            is_local,
-            false,
-            true,
-        ),
+        (MosaicTrackCommand::Download, s.download_track, false, false),
+        (MosaicTrackCommand::EditTags, s.edit_tags, false, true),
         (
             MosaicTrackCommand::ShowInExplorer,
             s.show_in_explorer,
-            is_local,
             false,
             false,
         ),
@@ -1203,7 +1199,6 @@ pub fn compute_menu_layout(
             (
                 MosaicTrackCommand::RemoveFromPlaylist,
                 s.remove_from_playlist,
-                true,
                 false,
                 true,
             )
@@ -1211,7 +1206,6 @@ pub fn compute_menu_layout(
             (
                 MosaicTrackCommand::RemoveFromLibrary,
                 s.remove_from_library,
-                true,
                 false,
                 true,
             )
@@ -1219,7 +1213,6 @@ pub fn compute_menu_layout(
         (
             MosaicTrackCommand::DeleteFromDisk,
             s.delete_from_disk,
-            is_local,
             true,
             false,
         ),
@@ -1227,7 +1220,8 @@ pub fn compute_menu_layout(
 
     let mut items = Vec::with_capacity(specs.len());
     let mut y = 0.0_f32;
-    for (command, label, enabled, destructive, separator_before) in specs {
+    for (command, label, destructive, separator_before) in specs {
+        let enabled = is_track_command_enabled(command, is_local, is_radio, playlist_mode);
         let row_height = if separator_before {
             MENU_SEPARATOR_SPACE + MENU_ITEM_HEIGHT
         } else {

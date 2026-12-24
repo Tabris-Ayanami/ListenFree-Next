@@ -19,8 +19,11 @@
 //!   hosts inject [`MosaicSnapshot`], [`MosaicTrackSnapshot`], [`MosaicConfig`],
 //!   and initial/controlled camera pan, and handle [`MosaicEvent`] via
 //!   `set_on_event`. Does not edit `album_view.rs`, `Cargo.toml`, or global state.
-//! - **Stable ID grouping**: selection and tracks snapshots are keyed strictly by
-//!   stable `album_id` + `generation` rather than QML's title/artist string match.
+//! - **Stable ID & request-token contract**: selection, tracks snapshots, render-time
+//!   row/tile/menu bindings, and events are keyed strictly by stable `album_id` /
+//!   `track_id`, `generation`, and a unique per-selection `request_token` rather than
+//!   title/artist strings or raw row indices. `selected_album()` resolves in O(1) via
+//!   `selection.album_index` verified against `album_id`.
 //! - **No network cover fetches**: `http(s)://` / `image://` URIs fall back to the
 //!   placeholder surface; local DB albums reuse `ManagedImageKey::Album(id)`,
 //!   local paths use `ManagedImageKey::track_file`, and `!db://` / `!bundled:`
@@ -65,8 +68,9 @@ use self::layout::{CoverTarget, MosaicPalette, MosaicStrings};
 pub use self::layout::{MosaicLocale, MosaicTrackCommand};
 pub use self::model::{
     EasingKind, MosaicAlbumItem, MosaicConfig, MosaicContextMenuState, MosaicDragState,
-    MosaicEvent, MosaicSelection, MosaicSnapshot, MosaicState, MosaicTile, MosaicTileDiff,
-    MosaicTileModel, MosaicTrackItem, MosaicTrackSnapshot, ProjectedTile, ValueAnimator,
+    MosaicEvent, MosaicSelection, MosaicSnapshot, MosaicState, MosaicTile, MosaicTileBinding,
+    MosaicTileDiff, MosaicTileModel, MosaicTrackBinding, MosaicTrackItem, MosaicTrackSnapshot,
+    ProjectedTile, ValueAnimator,
 };
 
 // Byte-identical original ListenFree QML SVG icons bundled in `assets/icons/`.
@@ -414,7 +418,11 @@ impl ListenFreeAlbumMosaic {
             .max(0.0);
         let hover_key = tile.key.clone();
         let hover_key_out = tile.key.clone();
-        let click_key = tile.key.clone();
+        let tile_binding = MosaicTileBinding {
+            tile_key: tile.key.clone(),
+            album_id: album.album_id,
+            generation: self.state.snapshot().generation,
+        };
         let is_selected = tile.is_selected;
 
         div()
@@ -440,7 +448,7 @@ impl ListenFreeAlbumMosaic {
             }))
             .when(!is_selected, |this| {
                 this.on_click(cx.listener(move |this, _, window, cx| {
-                    let events = this.state.click_tile(&click_key, this.now_ms());
+                    let events = this.state.click_tile_bound(&tile_binding, this.now_ms());
                     this.sync_scroll_reset();
                     this.emit_events(events, cx);
                     if this.state.selection().is_some() {
@@ -525,6 +533,7 @@ impl ListenFreeAlbumMosaic {
         scale: f32,
         palette: MosaicPalette,
         is_play_all: bool,
+        play_all_binding: Option<(i64, u64, u64)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let d = layout::DETAIL_BUTTON_DIAMETER * scale;
@@ -622,8 +631,12 @@ impl ListenFreeAlbumMosaic {
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 if is_play_all {
-                    let event = this.state.request_play_all();
-                    this.emit_one(event, cx);
+                    if let Some((album_id, generation, request_token)) = play_all_binding {
+                        let event =
+                            this.state
+                                .request_play_all_bound(album_id, generation, request_token);
+                        this.emit_one(event, cx);
+                    }
                 } else {
                     let events = this.state.close_album(this.now_ms());
                     this.sync_scroll_reset();
@@ -653,6 +666,7 @@ impl ListenFreeAlbumMosaic {
     fn render_song_row(
         &self,
         row_index: usize,
+        binding: Option<MosaicTrackBinding>,
         track: &MosaicTrackItem,
         album: &MosaicAlbumItem,
         row_width: f32,
@@ -798,25 +812,35 @@ impl ListenFreeAlbumMosaic {
             .on_click(move |ev: &ClickEvent, _, cx| {
                 let double_click = ev.click_count() >= 2;
                 let _ = e_click.update(cx, |this, cx| {
-                    this.state.select_track_row(row_index);
-                    if double_click {
-                        let ev = this.state.activate_track_row(row_index);
-                        this.emit_one(ev, cx);
+                    if let Some(binding) = binding {
+                        let selected = this.state.select_track_bound(binding);
+                        if double_click {
+                            let ev = this.state.activate_track_bound(binding);
+                            this.emit_one(ev, cx);
+                        }
+                        if selected || double_click {
+                            cx.notify();
+                        }
                     }
                     cx.stop_propagation();
-                    cx.notify();
                 });
             })
             .on_aux_click(move |ev: &ClickEvent, window, cx| {
                 if ev.is_right_click() {
                     let pos = ev.position();
                     let _ = e_aux.update(cx, |this, cx| {
-                        this.state.select_track_row(row_index);
-                        this.state
-                            .open_context_menu(row_index, pos.x.into(), pos.y.into());
-                        this.focus_handle.focus(window, cx);
+                        if let Some(binding) = binding
+                            && this.state.open_context_menu_bound(
+                                binding,
+                                pos.x.into(),
+                                pos.y.into(),
+                            )
+                        {
+                            let _ = this.state.select_track_bound(binding);
+                            this.focus_handle.focus(window, cx);
+                            cx.notify();
+                        }
                         cx.stop_propagation();
-                        cx.notify();
                     });
                 }
             })
@@ -861,8 +885,10 @@ impl ListenFreeAlbumMosaic {
                     .tooltip(build_tooltip(strings.play_now))
                     .on_click(move |_, _, cx| {
                         let _ = e_play.update(cx, |this, cx| {
-                            let ev = this.state.activate_track_row(row_index);
-                            this.emit_one(ev, cx);
+                            if let Some(binding) = binding {
+                                let ev = this.state.activate_track_bound(binding);
+                                this.emit_one(ev, cx);
+                            }
                             cx.stop_propagation();
                         });
                     })
@@ -953,11 +979,13 @@ impl ListenFreeAlbumMosaic {
                             false,
                             Box::new(move |cx| {
                                 let _ = e_download.update(cx, |this, cx| {
-                                    let ev = this.state.trigger_track_command(
-                                        MosaicTrackCommand::Download,
-                                        row_index,
-                                    );
-                                    this.emit_one(ev, cx);
+                                    if let Some(binding) = binding {
+                                        let ev = this.state.trigger_track_command_bound(
+                                            MosaicTrackCommand::Download,
+                                            binding,
+                                        );
+                                        this.emit_one(ev, cx);
+                                    }
                                 });
                             }),
                         ))
@@ -971,10 +999,13 @@ impl ListenFreeAlbumMosaic {
                         track.liked,
                         Box::new(move |cx| {
                             let _ = e_favorite.update(cx, |this, cx| {
-                                let ev = this
-                                    .state
-                                    .trigger_track_command(MosaicTrackCommand::Favorite, row_index);
-                                this.emit_one(ev, cx);
+                                if let Some(binding) = binding {
+                                    let ev = this.state.trigger_track_command_bound(
+                                        MosaicTrackCommand::Favorite,
+                                        binding,
+                                    );
+                                    this.emit_one(ev, cx);
+                                }
                             });
                         }),
                     ))
@@ -987,10 +1018,13 @@ impl ListenFreeAlbumMosaic {
                         false,
                         Box::new(move |cx| {
                             let _ = e_next.update(cx, |this, cx| {
-                                let ev = this
-                                    .state
-                                    .trigger_track_command(MosaicTrackCommand::PlayNext, row_index);
-                                this.emit_one(ev, cx);
+                                if let Some(binding) = binding {
+                                    let ev = this.state.trigger_track_command_bound(
+                                        MosaicTrackCommand::PlayNext,
+                                        binding,
+                                    );
+                                    this.emit_one(ev, cx);
+                                }
                             });
                         }),
                     )),
@@ -1075,7 +1109,18 @@ impl ListenFreeAlbumMosaic {
         let scroll_handle = self.tracks_scroll_handle.clone();
         let wheel_scroll_handle = self.tracks_scroll_handle.clone();
         let show_download = self.state.config().show_download;
-        let album_for_list = album.clone();
+        let selected_album_id = album.album_id;
+        let selected_generation = self.state.snapshot().generation;
+        let selected_request_token = self.state.selection().map(|s| s.request_token).unwrap_or(0);
+        let play_all_binding = if self.state.has_valid_tracks() {
+            Some((
+                selected_album_id,
+                selected_generation,
+                selected_request_token,
+            ))
+        } else {
+            None
+        };
 
         let play_btn = self.render_round_icon_button(
             "mosaic-play-all",
@@ -1084,6 +1129,7 @@ impl ListenFreeAlbumMosaic {
             play_scale,
             palette,
             true,
+            play_all_binding,
             cx,
         );
         let close_btn = self.render_round_icon_button(
@@ -1093,6 +1139,7 @@ impl ListenFreeAlbumMosaic {
             close_scale,
             palette,
             false,
+            None,
             cx,
         );
 
@@ -1221,14 +1268,30 @@ impl ListenFreeAlbumMosaic {
                                     track_count,
                                     move |range, _, cx| {
                                         let Ok(rows) = entity_list.update(cx, |this, _| {
+                                            let Some(sel) = this.state.selection() else {
+                                                return Vec::new();
+                                            };
+                                            if sel.album_id != selected_album_id
+                                                || this.state.snapshot().generation
+                                                    != selected_generation
+                                                || sel.request_token != selected_request_token
+                                            {
+                                                return Vec::new();
+                                            }
+                                            let Some(live_album) = this.state.selected_album()
+                                            else {
+                                                return Vec::new();
+                                            };
                                             let tracks = this.state.selected_tracks();
                                             let mut items = Vec::with_capacity(range.len());
                                             for idx in range {
                                                 if let Some(track) = tracks.get(idx) {
+                                                    let binding = this.state.track_binding(idx);
                                                     items.push(this.render_song_row(
                                                         idx,
+                                                        binding,
                                                         track,
-                                                        &album_for_list,
+                                                        live_album,
                                                         tracks_w,
                                                         thumb_px,
                                                         palette,
@@ -1281,6 +1344,12 @@ impl ListenFreeAlbumMosaic {
             cfg.locale,
         );
 
+        let menu_binding = MosaicTrackBinding {
+            album_id: menu.album_id,
+            track_id: menu.track_id,
+            generation: menu.generation,
+            request_token: menu.request_token,
+        };
         let mut list = div().w_full().flex().flex_col();
 
         for (idx, item) in m.items.iter().enumerate() {
@@ -1335,7 +1404,8 @@ impl ListenFreeAlbumMosaic {
                             this.cursor_pointer()
                                 .hover(move |s| s.bg(rgba(hover_rgba)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let ev = this.state.trigger_menu_command(cmd);
+                                    let ev =
+                                        this.state.trigger_menu_command_bound(cmd, menu_binding);
                                     this.emit_one(ev, cx);
                                     cx.stop_propagation();
                                     cx.notify();
