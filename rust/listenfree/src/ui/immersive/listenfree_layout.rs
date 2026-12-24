@@ -486,16 +486,17 @@ pub(super) fn snapped_emphasis_step(emphasis: f32) -> f32 {
     (emphasis.clamp(0.0, 1.0) * 3.0).round() / 3.0
 }
 
-/// Compute discrete integer-pixel lyric font size from snapped emphasis.
+/// Four fixed sizes per user-selected size, including the 97% source target.
+/// Do not round that target away at the smallest supported font size.
 pub(super) fn discrete_classic_lyric_font_size(base: f32, active: f32, emphasis: f32) -> f32 {
     let step = snapped_emphasis_step(emphasis);
-    (base + (active - base) * step).round()
+    base + (active - base) * step
 }
 
 /// Compute clamped target scroll-top offset to place an active lyric line at
 /// `anchor_ratio` within the viewport (0.5 = vertical center). Returns `None`
 /// if layout is unavailable or delta is sub-pixel (`<= 0.1px`).
-pub(super) fn compute_lyric_scroll_target(
+pub(crate) fn compute_lyric_scroll_target(
     item_top: f32,
     item_height: f32,
     viewport_top: f32,
@@ -805,6 +806,10 @@ mod tests {
             compute_lyric_scroll_target(300.0, 40.0, 100.0, 400.0, 200.0, 500.0, 0.5),
             Some(220.0)
         );
+        // Original three anchors (0.30, 0.50, 0.70) on the same real item.
+        assert_eq!(compute_lyric_scroll_target(300., 40., 100., 400., 200., 500., 0.30), Some(300.));
+        assert_eq!(compute_lyric_scroll_target(300., 40., 100., 400., 200., 500., 0.70), Some(140.));
+        assert!((discrete_classic_lyric_font_size(16. * 0.97, 16., 0.) - 15.52).abs() < 1e-5);
         // Sub-pixel delta suppressed.
         assert_eq!(
             compute_lyric_scroll_target(280.0, 40.0, 100.0, 400.0, 200.0, 500.0, 0.5),

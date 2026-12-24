@@ -64,6 +64,12 @@ pub struct InterfaceSettings {
     // Original SettingsPage.qml / LyricsPanel.qml defaults.
     #[serde(default = "default_lyric_text_size")]
     pub lyrics_text_size: u32,
+    #[serde(default = "default_lyric_center")]
+    pub lyrics_alignment: String,
+    #[serde(default = "default_lyric_center")]
+    pub lyrics_current_line_anchor: String,
+    #[serde(default = "default_enabled")]
+    pub lyrics_current_line_scale: bool,
     #[serde(default = "default_enabled")]
     pub lyrics_show_translation: bool,
     #[serde(default)]
@@ -121,6 +127,9 @@ fn default_remember_scroll_position() -> bool {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct LyricDisplayOptions {
     pub text_size_px: u32,
+    pub alignment: &'static str,
+    pub anchor: &'static str,
+    pub scale_enabled: bool,
     pub translation: bool,
     pub romanization: bool,
     pub romanization_first: bool,
@@ -128,12 +137,13 @@ pub struct LyricDisplayOptions {
     pub karaoke: bool,
 }
 fn default_lyric_text_size() -> u32 { 28 }
+fn default_lyric_center() -> String { "Center".to_owned() }
 
 impl LyricDisplayOptions {
     pub fn primary_size(self) -> f32 { self.text_size_px as f32 }
     // Original LyricsPanel.qml:662. Secondary text has a 12px floor.
     pub fn secondary_size(self) -> f32 { (self.primary_size() * 0.54).round().max(12.) }
-    pub fn primary_inactive_size(self) -> f32 { self.primary_size() * 0.97 }
+    pub fn primary_inactive_size(self) -> f32 { self.primary_size() * if self.scale_enabled { 0.97 } else { 1.0 } }
     pub fn secondary_lines<'a, T>(&self, translation: Option<&'a T>, romanization: Option<&'a T>) -> [Option<&'a T>; 2] {
         let translation = translation.filter(|_| self.translation);
         let romanization = romanization.filter(|_| self.romanization);
@@ -145,6 +155,17 @@ impl InterfaceSettings {
     pub fn lyric_display_options(&self) -> LyricDisplayOptions {
         LyricDisplayOptions {
             text_size_px: self.lyrics_text_size.clamp(16, 48),
+            alignment: match self.lyrics_alignment.as_str() {
+                "Left" => "Left",
+                "Right" => "Right",
+                _ => "Center",
+            },
+            anchor: match self.lyrics_current_line_anchor.as_str() {
+                "Upper" => "Upper",
+                "Lower" => "Lower",
+                _ => "Center",
+            },
+            scale_enabled: self.lyrics_current_line_scale,
             translation: self.lyrics_show_translation,
             romanization: self.lyrics_show_romanization,
             romanization_first: self.lyrics_romanization_first,
@@ -177,6 +198,9 @@ impl Default for InterfaceSettings {
             grid_min_item_width: default_grid_min_item_width(),
             reduced_motion: false,
             lyrics_text_size: default_lyric_text_size(),
+            lyrics_alignment: default_lyric_center(),
+            lyrics_current_line_anchor: default_lyric_center(),
+            lyrics_current_line_scale: true,
             lyrics_show_translation: true,
             lyrics_show_romanization: false,
             lyrics_romanization_first: false,
@@ -219,6 +243,15 @@ mod lyric_option_tests {
     fn original_lyric_preferences_default_and_round_trip() {
         let mut s: InterfaceSettings = serde_json::from_str("{}").unwrap();
         assert!(s.lyric_display_options().translation);
+        assert_eq!(s.lyric_display_options().alignment, "Center");
+        assert_eq!(s.lyric_display_options().anchor, "Center");
+        assert!(s.lyric_display_options().scale_enabled);
+        s.lyrics_alignment = "Right".into();
+        s.lyrics_current_line_anchor = "Upper".into();
+        s.lyrics_current_line_scale = false;
+        assert_eq!(s.lyric_display_options().alignment, "Right");
+        assert_eq!(s.lyric_display_options().anchor, "Upper");
+        assert_eq!(s.lyric_display_options().primary_inactive_size(), 28.);
         assert_eq!(s.lyric_display_options().primary_size(), 28.);
         assert_eq!(s.lyric_display_options().secondary_size(), 15.);
         s.lyrics_text_size = 16;

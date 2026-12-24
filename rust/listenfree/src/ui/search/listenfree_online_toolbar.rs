@@ -23,10 +23,8 @@
 //!   split, and exact `28px`/`36px`/`4px` geometry.
 //! - **Zero idle redraws**: `window.request_animation_frame()` is scheduled only
 //!   while a tab indicator slide or pagination button press scale is active.
-//! - **Verification status**: `layout.rs` and `tests.rs` are verified standalone
-//!   under `rustc --edition=2024 --test -D warnings`. This GPUI module has NOT
-//!   been compiled in this offline environment (no crates.io/rustup access or
-//!   cargo cache) and requires Dot's workspace / Windows MSVC build.
+//! - Host supplies locale and current motion setting in the controlled state.
+//!   The widget does not independently read settings or enable a provider.
 
 pub mod layout;
 #[cfg(test)]
@@ -40,12 +38,10 @@ use gpui::{
     div, prelude::FluentBuilder, px, rgb, rgba,
 };
 
-use crate::ui::util::reduced_motion_enabled;
-
 use self::layout::ValueAnimator;
 pub use self::layout::{
     OnlineSearchPalette, OnlineSearchToolbarState, PageButton, PageButtonKind, PlatformNameStyle,
-    SearchCategory, SearchPlatform, TabBarGeometry, ToolbarsGeometry,
+    SearchCategory, SearchLocale, SearchPlatform, TabBarGeometry, ToolbarsGeometry,
 };
 
 /// Controlled events emitted upward to Dot's online search host.
@@ -269,7 +265,7 @@ impl ListenFreeOnlineSearchToolbars {
         let next_c_count = next.visible_categories().len();
         let next_c_idx = next.selected_category_index();
 
-        let motion_active = next.motion_active() && !reduced_motion_enabled(cx);
+        let motion_active = next.motion_active();
         let now_ms = self.now_ms();
         let bright = next.bright_motion_style;
 
@@ -315,9 +311,10 @@ impl Render for ListenFreeOnlineSearchToolbars {
         let geom = layout::compute_toolbars_geometry(page_width, &self.state);
         let palette = self.state.palette();
         let name_style = self.state.name_style;
+        let locale = self.state.locale;
         let controls_enabled = self.state.controls_enabled;
 
-        let motion_active = self.state.motion_active() && !reduced_motion_enabled(cx);
+        let motion_active = self.state.motion_active();
         if !motion_active {
             self.platform_anim
                 .snap(geom.platforms.selected_index as f32);
@@ -337,7 +334,7 @@ impl Render for ListenFreeOnlineSearchToolbars {
             "lf-search-platform",
             geom.platforms,
             self.state.visible_platforms(),
-            move |p| p.label(name_style),
+            move |p| p.label(name_style, locale),
             palette,
             geom.platforms.indicator_x_for(p_visual),
             controls_enabled,
@@ -353,7 +350,7 @@ impl Render for ListenFreeOnlineSearchToolbars {
             "lf-search-category",
             geom.categories,
             self.state.visible_categories(),
-            SearchCategory::label,
+            move |c| c.label(locale),
             palette,
             geom.categories.indicator_x_for(c_visual),
             controls_enabled,
@@ -424,9 +421,9 @@ impl ListenFreeOnlineSearchFooter {
         let prev_buttons =
             layout::compute_pagination_items(self.state.current_page, self.state.page_count);
         let next_buttons = layout::compute_pagination_items(next.current_page, next.page_count);
-        let motion_active = next.motion_active() && !reduced_motion_enabled(cx);
+        let motion_active = next.motion_active();
 
-        if prev_buttons != next_buttons || !next.controls_enabled || !motion_active {
+        if prev_buttons != next_buttons || !next.controls_enabled || !next.has_query || !motion_active {
             self.pressed_index = None;
             for anim in &mut self.scale_anims {
                 anim.snap(1.0);
@@ -458,7 +455,7 @@ impl ListenFreeOnlineSearchFooter {
         };
         let motion_enabled = self.state.motion_enabled;
         let bright = self.state.bright_motion_style;
-        let reduced = self.state.reduced_motion || reduced_motion_enabled(cx);
+        let reduced = self.state.reduced_motion;
         let _ = self.scale_anims[idx].set_target(
             target,
             self.now_ms(),
@@ -482,7 +479,7 @@ impl Render for ListenFreeOnlineSearchFooter {
         let footer = layout::compute_footer_geometry(page_width, &self.state);
         let palette = self.state.palette();
         let controls_enabled = self.state.controls_enabled;
-        let motion_active = self.state.motion_active() && !reduced_motion_enabled(cx);
+        let motion_active = self.state.motion_active();
 
         let now_ms = self.now_ms();
         let mut still_animating = false;
@@ -530,7 +527,6 @@ impl Render for ListenFreeOnlineSearchFooter {
             let hover_bg = palette.pager_hover_bg_rgba;
 
             let pill = div()
-                .id(ElementId::named_usize("lf-search-page-btn", i))
                 .w(px(visual_size))
                 .h(px(visual_size))
                 .rounded(px(visual_size * 0.5))
@@ -541,40 +537,8 @@ impl Render for ListenFreeOnlineSearchFooter {
                 .when(button.selected, |this| {
                     this.bg(rgba(palette.pager_selected_bg_rgba))
                 })
-                .when(interactive, |this| {
-                    this.cursor_pointer()
-                        .when(!button.selected, |this| {
-                            this.hover(move |s| s.bg(rgba(hover_bg)))
-                        })
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            let _ = entity_down.update(cx, |this, cx| {
-                                this.set_pressed_slot(i, true, cx);
-                            });
-                        })
-                        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-                            let _ = entity_up.update(cx, |this, cx| {
-                                this.set_pressed_slot(i, false, cx);
-                            });
-                        })
-                        .on_hover(move |hovered, _, cx| {
-                            if !*hovered {
-                                let _ = entity_hover.update(cx, |this, cx| {
-                                    if this.pressed_index == Some(i) {
-                                        this.set_pressed_slot(i, false, cx);
-                                    }
-                                });
-                            }
-                        })
-                        .on_click(move |_, window, cx| {
-                            let Ok(Some((handler, event))) = entity_click.update(cx, |this, _| {
-                                let dest = this.state.resolve_page_click(button)?;
-                                let handler = this.on_event.clone()?;
-                                Some((handler, OnlineSearchToolbarEvent::PageRequested(dest)))
-                            }) else {
-                                return;
-                            };
-                            handler(event, window, cx);
-                        })
+                .when(interactive && !button.selected, |this| {
+                    this.group_hover("lf-search-page-slot", move |s| s.bg(rgba(hover_bg)))
                 })
                 .child(
                     div()
@@ -595,6 +559,40 @@ impl Render for ListenFreeOnlineSearchFooter {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .id(ElementId::named_usize("lf-search-page-btn", i))
+                    .group("lf-search-page-slot")
+                    .when(interactive, |this| {
+                        this.cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _ = entity_down.update(cx, |this, cx| {
+                                    this.set_pressed_slot(i, true, cx);
+                                });
+                            })
+                            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                                let _ = entity_up.update(cx, |this, cx| {
+                                    this.set_pressed_slot(i, false, cx);
+                                });
+                            })
+                            .on_hover(move |hovered, _, cx| {
+                                if !*hovered {
+                                    let _ = entity_hover.update(cx, |this, cx| {
+                                        if this.pressed_index == Some(i) {
+                                            this.set_pressed_slot(i, false, cx);
+                                        }
+                                    });
+                                }
+                            })
+                            .on_click(move |_, window, cx| {
+                                let Ok(Some((handler, event))) = entity_click.update(cx, |this, _| {
+                                    let dest = this.state.resolve_page_click(button)?;
+                                    let handler = this.on_event.clone()?;
+                                    Some((handler, OnlineSearchToolbarEvent::PageRequested(dest)))
+                                }) else {
+                                    return;
+                                };
+                                handler(event, window, cx);
+                            })
+                    })
                     .child(pill),
             );
         }

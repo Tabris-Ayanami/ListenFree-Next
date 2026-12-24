@@ -36,7 +36,7 @@ fn platform_order_bilibili_gating_and_name_styles() {
 
     let orig_labels: Vec<&str> = SearchPlatform::visible(true)
         .iter()
-        .map(|p| p.label(PlatformNameStyle::Original))
+        .map(|p| p.label(PlatformNameStyle::Original, SearchLocale::Chinese))
         .collect();
     assert_eq!(
         orig_labels,
@@ -45,7 +45,7 @@ fn platform_order_bilibili_gating_and_name_styles() {
 
     let alias_labels: Vec<&str> = SearchPlatform::visible(true)
         .iter()
-        .map(|p| p.label(PlatformNameStyle::Alias))
+        .map(|p| p.label(PlatformNameStyle::Alias, SearchLocale::Chinese))
         .collect();
     assert_eq!(
         alias_labels,
@@ -75,9 +75,9 @@ fn platform_order_bilibili_gating_and_name_styles() {
         Some(SearchCategory::Albums)
     );
     assert_eq!(SearchCategory::from_id("videos"), None);
-    assert_eq!(SearchCategory::Songs.label(), "歌曲");
-    assert_eq!(SearchCategory::Playlists.label(), "歌单");
-    assert_eq!(SearchCategory::Albums.label(), "专辑");
+    assert_eq!(SearchCategory::Songs.label(SearchLocale::Chinese), "歌曲");
+    assert_eq!(SearchCategory::Playlists.label(SearchLocale::Chinese), "歌单");
+    assert_eq!(SearchCategory::Albums.label(SearchLocale::Chinese), "专辑");
 
     // Disabled Bilibili collapses stale selection back to Kw and blocks click.
     let mut stale = OnlineSearchToolbarState::new(SearchPlatform::Bili, SearchCategory::Albums);
@@ -195,7 +195,9 @@ fn pagination_window_first_middle_last_single_and_extremes() {
     assert!(!p1[0].enabled && p1[0].opacity == 0.3);
     assert!(p1[1].selected && p1[1].enabled && p1[1].opacity == 1.0);
     assert!(!p1[2].enabled && p1[2].opacity == 0.3);
-    assert_eq!(codes(&compute_pagination_items(0, 0)), vec![-1, 1, -2]);
+    let empty = compute_pagination_items(0, 0);
+    assert_eq!(codes(&empty), vec![-1, 1, -2]);
+    assert!(empty.iter().all(|b| !b.enabled && b.opacity == 0.3));
 
     // 5 pages, page 1.
     let p5 = compute_pagination_items(1, 5);
@@ -420,4 +422,40 @@ fn tab_bar_indicator_helper_tracks_visual_index() {
     assert_eq!(st.effective_current_page(), 1);
     assert!(st.motion_active());
     assert_eq!(st.name_style, PlatformNameStyle::Alias);
+}
+
+#[test]
+fn original_locale_is_independent_of_name_style_and_busy_state() {
+    let labels = |style| SearchPlatform::visible(true).iter()
+        .map(|p| p.label(style, SearchLocale::English)).collect::<Vec<_>>();
+    assert_eq!(labels(PlatformNameStyle::Original), ["Kuwo", "Kugou", "QQ", "NetEase", "Migu", "Bilibili"]);
+    assert_eq!(labels(PlatformNameStyle::Alias), ["Wo", "Gou", "Qiu", "Yun", "Mi", "Bilibili"]);
+    assert_eq!(SearchCategory::visible(false).iter().map(|c| c.label(SearchLocale::English)).collect::<Vec<_>>(),
+        ["Tracks", "Playlists", "Albums"]);
+    let mut st = OnlineSearchToolbarState::default();
+    st.locale = SearchLocale::English;
+    st.busy = true;
+    assert_eq!(st.result_count_text(), "Searching…");
+    st.busy = false;
+    assert_eq!(st.result_count_text(), "0 results");
+    st.total_results = Some(13);
+    assert_eq!(st.result_count_text(), "13 results");
+    st.locale = SearchLocale::Chinese;
+    assert_eq!(st.result_count_text(), "13 条结果");
+}
+
+#[test]
+fn stale_page_buttons_and_empty_queries_cannot_dispatch() {
+    let mut st = OnlineSearchToolbarState::default();
+    st.current_page = 2;
+    st.page_count = 10;
+    let previous = compute_pagination_items(2, 10)[0];
+    assert_eq!(st.resolve_page_click(previous), None);
+    st.has_query = true;
+    assert_eq!(st.resolve_page_click(previous), Some(1));
+    st.current_page = 4;
+    assert_eq!(st.resolve_page_click(previous), None);
+    st.page_count = 0;
+    let button = compute_pagination_items(1, 0)[1];
+    assert_eq!(st.resolve_page_click(button), None);
 }

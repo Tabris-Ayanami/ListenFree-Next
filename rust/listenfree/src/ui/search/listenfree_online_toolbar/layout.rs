@@ -129,6 +129,14 @@ impl PlatformNameStyle {
     }
 }
 
+/// Original ListenFree language choice, independent of platform name style.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SearchLocale {
+    #[default]
+    Chinese,
+    English,
+}
+
 /// Online search platform order matching `SearchPage.qml:16` strictly:
 /// `kw`, `kg`, `tx`, `wy`, `mg`, plus `bili` only when backend enables it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -167,19 +175,30 @@ impl SearchPlatform {
     }
 
     /// Label matching `AppShell.qml:271-272` and `SearchPage.qml:13, 17`.
-    pub const fn label(self, style: PlatformNameStyle) -> &'static str {
-        match (self, style) {
-            (Self::Kw, PlatformNameStyle::Original) => "酷我",
-            (Self::Kg, PlatformNameStyle::Original) => "酷狗",
-            (Self::Tx, PlatformNameStyle::Original) => "QQ",
-            (Self::Wy, PlatformNameStyle::Original) => "网易云",
-            (Self::Mg, PlatformNameStyle::Original) => "咪咕",
-            (Self::Kw, PlatformNameStyle::Alias) => "小蜗",
-            (Self::Kg, PlatformNameStyle::Alias) => "小枸",
-            (Self::Tx, PlatformNameStyle::Alias) => "小秋",
-            (Self::Wy, PlatformNameStyle::Alias) => "小芸",
-            (Self::Mg, PlatformNameStyle::Alias) => "小蜜",
-            (Self::Bili, _) => "哔哩哔哩",
+    pub const fn label(self, style: PlatformNameStyle, locale: SearchLocale) -> &'static str {
+        // Original translation values: music_player_desktop/translations/en_US.tsv.
+        match (self, style, locale) {
+            (Self::Kw, PlatformNameStyle::Original, SearchLocale::English) => "Kuwo",
+            (Self::Kg, PlatformNameStyle::Original, SearchLocale::English) => "Kugou",
+            (Self::Tx, PlatformNameStyle::Original, _) => "QQ",
+            (Self::Wy, PlatformNameStyle::Original, SearchLocale::English) => "NetEase",
+            (Self::Mg, PlatformNameStyle::Original, SearchLocale::English) => "Migu",
+            (Self::Kw, PlatformNameStyle::Alias, SearchLocale::English) => "Wo",
+            (Self::Kg, PlatformNameStyle::Alias, SearchLocale::English) => "Gou",
+            (Self::Tx, PlatformNameStyle::Alias, SearchLocale::English) => "Qiu",
+            (Self::Wy, PlatformNameStyle::Alias, SearchLocale::English) => "Yun",
+            (Self::Mg, PlatformNameStyle::Alias, SearchLocale::English) => "Mi",
+            (Self::Bili, _, SearchLocale::English) => "Bilibili",
+            (Self::Kw, PlatformNameStyle::Original, _) => "酷我",
+            (Self::Kg, PlatformNameStyle::Original, _) => "酷狗",
+            (Self::Wy, PlatformNameStyle::Original, _) => "网易云",
+            (Self::Mg, PlatformNameStyle::Original, _) => "咪咕",
+            (Self::Kw, PlatformNameStyle::Alias, _) => "小蜗",
+            (Self::Kg, PlatformNameStyle::Alias, _) => "小枸",
+            (Self::Tx, PlatformNameStyle::Alias, _) => "小秋",
+            (Self::Wy, PlatformNameStyle::Alias, _) => "小芸",
+            (Self::Mg, PlatformNameStyle::Alias, _) => "小蜜",
+            (Self::Bili, _, _) => "哔哩哔哩",
         }
     }
 
@@ -219,11 +238,14 @@ impl SearchCategory {
         }
     }
 
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Songs => "歌曲",
-            Self::Playlists => "歌单",
-            Self::Albums => "专辑",
+    pub const fn label(self, locale: SearchLocale) -> &'static str {
+        match (self, locale) {
+            (Self::Songs, SearchLocale::English) => "Tracks",
+            (Self::Playlists, SearchLocale::English) => "Playlists",
+            (Self::Albums, SearchLocale::English) => "Albums",
+            (Self::Songs, _) => "歌曲",
+            (Self::Playlists, _) => "歌单",
+            (Self::Albums, _) => "专辑",
         }
     }
 
@@ -322,6 +344,7 @@ pub struct OnlineSearchToolbarState {
     pub bilibili_enabled: bool,
     pub category: SearchCategory,
     pub name_style: PlatformNameStyle,
+    pub locale: SearchLocale,
     /// Matches `SearchPage.qml:19`: `query.trim().length > 0`.
     pub has_query: bool,
     pub current_page: u32,
@@ -336,6 +359,7 @@ pub struct OnlineSearchToolbarState {
     pub canvas_dark: bool,
     pub motion_enabled: bool,
     pub bright_motion_style: bool,
+    /// The host injects the current application reduced-motion setting.
     pub reduced_motion: bool,
 }
 
@@ -352,6 +376,7 @@ impl OnlineSearchToolbarState {
             bilibili_enabled: false,
             category,
             name_style: PlatformNameStyle::default(),
+            locale: SearchLocale::default(),
             has_query: false,
             current_page: 1,
             page_count: 1,
@@ -422,11 +447,18 @@ impl OnlineSearchToolbarState {
     /// Mirrors `SearchPage.qml:135`.
     pub fn result_count_text(&self) -> String {
         if self.busy {
-            "搜索中…".to_string()
-        } else if let Some(total) = self.total_results {
-            format!("{total} 条结果")
-        } else {
-            format!("{} 条结果", self.result_len)
+            return match self.locale {
+                SearchLocale::Chinese => "搜索中…",
+                SearchLocale::English => "Searching…",
+            }.to_string();
+        }
+        let suffix = match self.locale {
+            SearchLocale::Chinese => " 条结果",
+            SearchLocale::English => " results",
+        };
+        match self.total_results {
+            Some(total) => format!("{total}{suffix}"),
+            None => format!("{}{suffix}", self.result_len),
         }
     }
 
@@ -459,10 +491,14 @@ impl OnlineSearchToolbarState {
     }
 
     pub fn resolve_page_click(&self, button: PageButton) -> Option<u32> {
-        if !self.controls_enabled || !button.enabled {
+        if !self.controls_enabled || !self.has_query || self.page_count == 0 || !button.enabled {
             return None;
         }
-        button.destination
+        // A page switch or result refresh can invalidate an already painted button.
+        compute_pagination_items(self.current_page, self.page_count)
+            .iter()
+            .find(|candidate| **candidate == button)
+            .and_then(|candidate| candidate.destination)
     }
 }
 
@@ -752,8 +788,8 @@ pub fn compute_pagination_items(raw_current_page: u32, raw_page_count: u32) -> P
         len: 0,
     };
 
-    out.push(make_button(PageButtonKind::Prev, current, page_count));
-    out.push(make_button(PageButtonKind::Page(1), current, page_count));
+    out.push(make_button(PageButtonKind::Prev, current, raw_page_count));
+    out.push(make_button(PageButtonKind::Page(1), current, raw_page_count));
     if first > 2 {
         out.push(make_button(PageButtonKind::Ellipsis, current, page_count));
     }
