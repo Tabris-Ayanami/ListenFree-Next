@@ -32,7 +32,7 @@ mod queue;
 pub use meliora_ui_core::queue_metadata;
 mod right_sidebar;
 pub use meliora_ui_core::scroll_follow;
-mod search;
+pub mod search;
 pub mod storage;
 // crate 内可见（非 pub）：托盘菜单需要打开设置窗口（tray.rs 在 crate 根，
 // 私有模块对它不可见）。
