@@ -1691,9 +1691,16 @@ impl PlaybackThread {
 
     /// 处理播放设置发生变更。
     fn settings_changed(&mut self, settings: PlaybackSettings) {
+        let shuffle_history_changed = self.playback_settings.clear_shuffle_history != settings.clear_shuffle_history;
         self.engine.update_settings(&settings);
         self.queue.update_settings(settings.clone());
         self.playback_settings = settings;
+        if shuffle_history_changed {
+            // At a shuffled cycle boundary, a retained order has a known next;
+            // a new cycle does not. Invalidate the exact old prepared target.
+            self.drop_stale_prepared_after_navigation();
+            self.engine.clear_prepare_failure_cooldown();
+        }
         self.send_event(PlaybackEvent::RepeatChanged(self.queue.repeat_state()));
         // 补算 hint：非 Auto 档它长期短路在 Off 上，切进 Auto 的瞬间必须
         // 有一次真实值，否则 reapply 会按上一次离开 Auto 时的陈旧 hint 取增益。
@@ -2124,6 +2131,39 @@ mod tests {
             Some(0),
             "device backoff must not advance the queue"
         );
+        thread.engine.stop();
+    }
+
+    #[test]
+    fn original_shuffle_history_setting_invalidates_prepared_wrap() {
+        register_test_media_providers();
+        let (_dir, items) = wav_dir_items("listenfree-shuffle-history-prepared", 4);
+        let (mut thread, _events_rx) = thread_with_queue(items);
+        thread.set_repeat(RepeatState::Repeating);
+        thread.toggle_shuffle();
+        thread.jump(3);
+        thread.duration_ms = Some(1000);
+        thread.last_timestamp = 0;
+        assert!(thread.queue.peek_next_path().is_none());
+
+        let mut settings = thread.playback_settings.clone();
+        settings.clear_shuffle_history = false;
+        thread.settings_changed(settings.clone());
+        assert!(thread.queue.peek_next_path().is_some());
+        thread.maybe_prepare_next();
+        assert!(thread.engine.is_next_prepared());
+
+        // A previously predictable next track is no longer the boundary
+        // target after enabling a freshly shuffled cycle.
+        let current = thread.queue.current_path();
+        settings.clear_shuffle_history = true;
+        thread.settings_changed(settings);
+        assert!(thread.queue.peek_next_path().is_none());
+        assert!(!thread.engine.is_next_prepared());
+        assert_eq!(thread.queue.current_path(), current);
+        assert_eq!(thread.queue.current_position(), Some(3));
+        thread.next(false, false);
+        assert_ne!(thread.queue.current_path(), current);
         thread.engine.stop();
     }
 
