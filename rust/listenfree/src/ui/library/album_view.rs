@@ -11,6 +11,8 @@ use super::ViewSwitchMessage;
 pub(crate) mod listenfree_album_tile;
 #[allow(dead_code, unused_imports)]
 pub(crate) mod listenfree_mosaic;
+#[allow(dead_code, unused_imports)]
+pub(crate) mod listenfree_flow;
 
 #[derive(Clone)]
 pub struct AlbumView {

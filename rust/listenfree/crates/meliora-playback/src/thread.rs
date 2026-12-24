@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
     thread::sleep,
+    time::{Duration, Instant},
 };
 
 use tokio::sync::{
@@ -47,6 +48,9 @@ const BACKGROUND_POSITION_BROADCAST_INTERVAL_MS: u64 = 250;
 
 /// 播放中连续多少个无进展周期之后跳过当前曲目。
 const MAX_NO_PROGRESS_CYCLES: u32 = 50;
+// PortableSession::fail: 600ms before another attempt; stop at five.
+const ERROR_SKIP_DELAY: Duration = Duration::from_millis(600);
+const MAX_CONSECUTIVE_FAILURES: u8 = 5;
 
 /// 设备重建退避窗内的轮询间隔：窗口 2-15 s，100 ms 轮询 = 每窗 20-150 次
 /// 重试探询，设备恢复后额外延迟 ≤100 ms（音频已死秒级，无感）。
@@ -150,6 +154,9 @@ pub struct PlaybackThread {
     endless: EndlessState,
     /// 播放中连续的无进展周期数；驱动退避与跳过。
     no_progress_cycles: u32,
+    consecutive_failures: u8,
+    error_skip_at: Option<Instant>,
+    error_waiting_endless: bool,
     /// 空闲等待挂起期间从通道取出的命令，交给下一次 `command_intake`，
     /// 因此唤醒它的那条命令绝不会丢。
     pending_command: Option<PlaybackCommand>,
@@ -354,6 +361,9 @@ impl PlaybackThread {
                     stop_after_current: false,
                     endless: EndlessState::default(),
                     no_progress_cycles: 0,
+                    consecutive_failures: 0,
+                    error_skip_at: None,
+                    error_waiting_endless: false,
                     pending_command: None,
                     command_batch: Vec::new(),
                     #[cfg(feature = "online_sources")]
@@ -392,6 +402,7 @@ impl PlaybackThread {
     /// 收取命令并运行音频播放循环。
     pub fn main_loop(&mut self) {
         self.command_intake();
+        self.service_error_skip(Instant::now());
 
         // 先把设备的延后工作收尾（例如异步暂停淡出），但不因此阻塞命令收取。
         self.engine.poll();
@@ -426,7 +437,7 @@ impl PlaybackThread {
                         self.no_progress_cycles
                     );
                     self.no_progress_cycles = 0;
-                    if self.should_stop_after_current() { self.stop(); } else { self.next(false, false); }
+                    self.fail_track(false, true);
                 } else {
                     // 我们没有阻塞等待设备，所以必须在这里休眠
                     sleep(no_progress_backoff(self.no_progress_cycles));
@@ -443,7 +454,10 @@ impl PlaybackThread {
 
         // 没有播放时让线程挂起；放在会话冲刷之后，脏快照才不会被搁在挂起后面。
         // 旧的 10 ms 节奏只在 idle_wait 内、设备延后工作（暂停淡出截止）仍未完成时保留。
-        if self.engine.state() != EngineState::Playing {
+        if let Some(deadline) = self.error_skip_at {
+            // Only during the original 600ms error transition, never while idle.
+            sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(10)));
+        } else if self.engine.state() != EngineState::Playing {
             self.idle_wait();
         }
     }
@@ -482,6 +496,25 @@ impl PlaybackThread {
         collapse_commands(&mut batch);
 
         for command in batch.drain(..) {
+            if matches!(&command,
+                PlaybackCommand::Play | PlaybackCommand::Pause | PlaybackCommand::Next |
+                PlaybackCommand::Previous | PlaybackCommand::ClearQueue | PlaybackCommand::Jump(_) |
+                PlaybackCommand::RestoreSession { .. } | PlaybackCommand::ActivateTrack { .. } |
+                PlaybackCommand::ReplaceQueue(_) | PlaybackCommand::ReplaceQueueWithIndex(_, _) |
+                PlaybackCommand::RemoveItem(_) | PlaybackCommand::RemoveItems(_) |
+                PlaybackCommand::MoveItem { .. } | PlaybackCommand::MoveItems { .. } |
+                PlaybackCommand::Undo | PlaybackCommand::Queue(_) | PlaybackCommand::QueueList(_) |
+                PlaybackCommand::InsertAt { .. } | PlaybackCommand::InsertListAt { .. } |
+                PlaybackCommand::Seek(_) | PlaybackCommand::SetPlaybackMode(_) |
+                PlaybackCommand::CyclePlaybackMode | PlaybackCommand::ToggleEndless |
+                PlaybackCommand::ToggleShuffle | PlaybackCommand::SetShuffle(_) |
+                PlaybackCommand::SetRepeat(_) | PlaybackCommand::StopAfterCurrent) {
+                self.reset_error_sequence();
+            }
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            if matches!(&command, PlaybackCommand::Stop) { self.reset_error_sequence(); }
+            #[cfg(not(target_os = "windows"))]
+            if matches!(&command, PlaybackCommand::TogglePlayPause) { self.reset_error_sequence(); }
             match command {
                 PlaybackCommand::Play => self.play(),
                 PlaybackCommand::Pause => self.pause(),
@@ -585,7 +618,6 @@ impl PlaybackThread {
         // StopAfterCurrent/Stop, not the first item of an unrelated queue.
         let selected = if self.playback_settings.default_mode.is_some() {
             self.queue.current_position().zip(self.queue.current_path())
-                .filter(|(_, path)| path_playable(path))
                 .map(|(index,path)| (path,index))
         } else { None };
         if current_state == PlaybackState::Stopped
@@ -615,6 +647,7 @@ impl PlaybackThread {
                 ?err,
                 "Unable to open file: {err}"
             );
+            self.fail_open_error(&err);
         }
     }
 
@@ -627,6 +660,7 @@ impl PlaybackThread {
                 ?err,
                 "Unable to open file: {err}"
             );
+            self.fail_open_error(&err);
         }
     }
 
@@ -1146,7 +1180,7 @@ impl PlaybackThread {
                 // the selected track (PortableSession::previous target=current).
                 if self.playback_settings.default_mode.is_some()
                     && let Some(path) = self.queue.current_path()
-                    && path_playable(&path) {
+                    && self.path_selectable(&path) {
                     self.open_or_log(&path);
                 }
             }
@@ -1156,7 +1190,7 @@ impl PlaybackThread {
     /// 若当前没在播任何东西，就打开并开始播放刚插入到 `first_index` 的那个条目。
     /// 不可播的路径会被跳过；无论如何调用方随后那条 QueueUpdated 仍会播报队列变更。
     fn start_playing_inserted_if_stopped(&mut self, item: &QueueItemData, first_index: usize) {
-        if self.state() != PlaybackState::Stopped || !path_playable(item.get_path()) {
+        if self.state() != PlaybackState::Stopped || !self.path_selectable(item.get_path()) {
             return;
         }
         let path = item.get_path();
@@ -1221,7 +1255,7 @@ impl PlaybackThread {
                 items
                     .iter()
                     .enumerate()
-                    .find(|(_, item)| path_playable(item.get_path()))
+                    .find(|(_, item)| self.path_selectable(item.get_path()))
                     .map(|(idx, item)| (idx, item.clone()))
             })
             .flatten();
@@ -1439,7 +1473,7 @@ impl PlaybackThread {
                 items
                     .iter()
                     .enumerate()
-                    .find(|(_, item)| path_playable(item.get_path()))
+                    .find(|(_, item)| self.path_selectable(item.get_path()))
                     .map(|(idx, item)| (idx, item.clone()))
             })
             .flatten();
@@ -1515,7 +1549,7 @@ impl PlaybackThread {
         self.drop_stale_prepared_after_navigation();
         if let Err(error) = self.open(&path) {
             warn!(?error, "Unable to restore saved queue entry");
-            if !autoplay { self.stop(); }
+            if autoplay { self.fail_open_error(&error); } else { self.fail_track(false, false); }
             self.send_event(PlaybackEvent::QueuePositionChanged(index));
             return;
         }
@@ -1570,7 +1604,7 @@ impl PlaybackThread {
     /// Original AppShell.playTrack / PortableSession::openTrack. Lookup,
     /// append and actual navigation happen inside a single playback command.
     fn activate_track(&mut self, item: QueueItemData, replacement: Option<Vec<QueueItemData>>) {
-        if item.song_identity().is_none() || !path_playable(item.get_path()) {
+        if item.song_identity().is_none() || !self.path_selectable(item.get_path()) {
             warn!("Activation refused: selected song has no playable path");
             return;
         }
@@ -1682,6 +1716,8 @@ impl PlaybackThread {
 
     /// 停止当前播放。
     fn stop(&mut self) {
+        self.error_skip_at = None;
+        self.error_waiting_endless = false;
         self.invalidate_endless();
         self.set_stop_after_current(false);
         self.engine.stop();
@@ -1694,6 +1730,49 @@ impl PlaybackThread {
 
         self.send_event(PlaybackEvent::StateChanged(PlaybackState::Stopped));
         self.queue.set_session_playing(false);
+    }
+
+    fn path_selectable(&self, path: &Path) -> bool {
+        self.playback_settings.default_mode.is_some() || path_playable(path)
+    }
+    fn reset_error_sequence(&mut self) {
+        self.error_skip_at = None;
+        if std::mem::take(&mut self.error_waiting_endless) {
+            self.invalidate_endless();
+        }
+        self.consecutive_failures = 0;
+    }
+    fn fail_open_error(&mut self, error: &PlaybackStartError) {
+        let device = matches!(error, PlaybackStartError::StreamError(_));
+        let denied = matches!(error, PlaybackStartError::MediaError(msg) if msg == "media access denied");
+        self.fail_track(device, !device && !denied);
+    }
+    fn fail_track(&mut self, device: bool, skip_eligible: bool) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let can_skip = skip_eligible && self.playback_settings.skip_on_error
+            && self.consecutive_failures < MAX_CONSECUTIVE_FAILURES
+            && self.queue.len() > 1 && !self.should_stop_after_current();
+        self.stop();
+        if can_skip {
+            self.error_skip_at = Some(Instant::now() + ERROR_SKIP_DELAY);
+        } else {
+            self.send_event(PlaybackEvent::PlaybackFailed { consecutive: self.consecutive_failures, device });
+        }
+    }
+    fn service_error_skip(&mut self, now: Instant) {
+        if self.error_skip_at.is_some_and(|deadline| now >= deadline) {
+            self.error_skip_at = None;
+            // Like PortableSession::next(), bypass a failed single-track repeat.
+            let previous_failures = self.consecutive_failures;
+            self.next(true, false);
+            self.error_waiting_endless = self.endless.waiting_next
+                && self.state() == PlaybackState::Stopped;
+            if self.state() == PlaybackState::Stopped && self.error_skip_at.is_none()
+                && self.consecutive_failures == previous_failures
+                && !self.endless.waiting_next && self.queue.current_path().is_some() {
+                self.send_event(PlaybackEvent::PlaybackFailed { consecutive: self.consecutive_failures, device: false });
+            }
+        }
     }
 
     fn consume_current_track(&mut self) {
@@ -1764,14 +1843,24 @@ impl PlaybackThread {
         if self.current_mode() != PlaybackMode::Endless
             || !self.endless.requested || self.endless.ticket != ticket { return; }
         self.endless.requested = false;
+        let from_error = std::mem::take(&mut self.error_waiting_endless);
+        let previous_failures = self.consecutive_failures;
         if self.queue.peek_next_path().is_some() {
             if std::mem::take(&mut self.endless.waiting_next) { self.next(false,false); }
-            return;
+        } else {
+            self.endless.candidate = item.filter(|i| i.get_db_id().is_some() && i.get_path().is_absolute());
+            self.endless.exhausted = self.endless.candidate.is_none();
+            if std::mem::take(&mut self.endless.waiting_next) {
+                self.next(false, false);
+            }
         }
-        self.endless.candidate = item.filter(|i| i.get_db_id().is_some() && i.get_path().is_absolute());
-        self.endless.exhausted = self.endless.candidate.is_none();
-        if std::mem::take(&mut self.endless.waiting_next) {
-            self.next(false, false);
+        if from_error {
+            self.error_waiting_endless = self.endless.waiting_next
+                && self.state() == PlaybackState::Stopped;
+            if self.state() == PlaybackState::Stopped && self.error_skip_at.is_none()
+                && !self.error_waiting_endless && self.consecutive_failures == previous_failures {
+                self.send_event(PlaybackEvent::PlaybackFailed { consecutive: self.consecutive_failures, device: false });
+            }
         }
     }
 
@@ -1858,6 +1947,14 @@ impl PlaybackThread {
         self.engine.update_settings(&settings);
         self.queue.update_settings(settings.clone());
         self.playback_settings = settings;
+        if !self.playback_settings.skip_on_error {
+            let timer_cancelled = self.error_skip_at.take().is_some();
+            let lookup_cancelled = std::mem::take(&mut self.error_waiting_endless);
+            if lookup_cancelled { self.invalidate_endless(); }
+            if timer_cancelled || lookup_cancelled {
+                self.send_event(PlaybackEvent::PlaybackFailed { consecutive: self.consecutive_failures, device: false });
+            }
+        }
         if shuffle_history_changed {
             // At a shuffled cycle boundary, a retained order has a known next;
             // a new cycle does not. Invalidate the exact old prepared target.
@@ -1887,6 +1984,7 @@ impl PlaybackThread {
         match self.engine.process_cycle() {
             EngineCycleResult::Continue => {
                 self.update_ts(false);
+                if self.last_timestamp != u64::MAX && self.last_timestamp > 5000 { self.consecutive_failures = 0; }
                 true
             }
             EngineCycleResult::Eof => {
@@ -1901,14 +1999,15 @@ impl PlaybackThread {
                 true
             }
             EngineCycleResult::FatalError(msg) => {
-                if self.should_stop_after_current() {
-                    error!("Fatal error in audio engine: {}, stopping playback", msg);
-                    self.consume_current_track();
-                    self.stop();
-                } else {
-                    error!("Fatal error in audio engine: {}, moving to next song", msg);
-                    self.next(false, false);
-                }
+                error!("Fatal media error in audio engine: {}", msg);
+                self.fail_track(false, true);
+                true
+            }
+            EngineCycleResult::DeviceFatalError(msg) => {
+                error!("Fatal output error in audio engine: {}", msg);
+                // Even during a previously active recovery window, the cause
+                // comes from the engine's typed result, not a timing heuristic.
+                self.fail_track(true, false);
                 true
             }
             EngineCycleResult::NothingToDo => false,
@@ -2042,6 +2141,9 @@ mod tests {
             stop_after_current: false,
             endless: EndlessState::default(),
             no_progress_cycles: 0,
+            consecutive_failures: 0,
+            error_skip_at: None,
+            error_waiting_endless: false,
             pending_command: None,
             command_batch: Vec::new(),
             #[cfg(feature = "online_sources")]
@@ -2302,6 +2404,163 @@ mod tests {
             "device backoff must not advance the queue"
         );
         thread.engine.stop();
+    }
+
+    #[test]
+    fn original_skip_error_stops_after_five_actual_failed_opens() {
+        let _guard = engine_lock();
+        register_test_media_providers();
+        configure_dummy_device(44_100, "S16", 2);
+        let dir = TestDir::new("lf-original-error-five");
+        let items = (0..6).map(|i| {
+            let path = dir.join(&format!("broken-{i}.wav"));
+            if i % 2 == 0 { std::fs::write(&path, b"not an audio container").unwrap(); }
+            QueueItemData::new(path, None, None)
+        }).collect();
+        let (mut thread, mut rx) = thread_with_queue(items);
+        thread.engine.initialize().unwrap();
+        thread.set_playback_mode(PlaybackMode::LoopAll);
+        thread.play();
+        for i in 0..5 {
+            assert_eq!(thread.queue.current_position(), Some(i));
+            assert_eq!(usize::from(thread.consecutive_failures), i+1);
+            assert_eq!(thread.state(), PlaybackState::Stopped);
+            if i < 4 {
+                let deadline = thread.error_skip_at.unwrap();
+                thread.service_error_skip(deadline - Duration::from_millis(1));
+                assert_eq!(thread.queue.current_position(), Some(i));
+                thread.service_error_skip(deadline);
+            }
+        }
+        assert!(thread.error_skip_at.is_none());
+        let failures: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|e| matches!(e, PlaybackEvent::PlaybackFailed { .. })).collect();
+        assert_eq!(failures, vec![PlaybackEvent::PlaybackFailed { consecutive: 5, device: false }]);
+    }
+
+    #[test]
+    fn original_skip_error_toggle_applies_and_real_next_decodes() {
+        let _guard = engine_lock();
+        register_test_media_providers();
+        configure_dummy_device(44_100, "S16", 2);
+        let dir = TestDir::new("lf-original-error-toggle");
+        let bad = QueueItemData::new(dir.join("missing.wav"), None, None);
+        let good_path = dir.join("good.wav");
+        write_wav_i16(&good_path, 44_100, 2, &vec![800_i16; 44_100 * 2 * 7]);
+        let good = QueueItemData::new(good_path, None, None);
+        let (mut thread, mut rx) = thread_with_queue(vec![bad, good]);
+        thread.engine.initialize().unwrap();
+        thread.set_playback_mode(PlaybackMode::LoopOne);
+        let mut settings = thread.playback_settings.clone();
+        settings.skip_on_error = false;
+        thread.settings_changed(settings.clone());
+        thread.play();
+        assert_eq!(thread.queue.current_position(), Some(0));
+        assert!(thread.error_skip_at.is_none());
+        assert!(std::iter::from_fn(|| rx.try_recv().ok())
+            .any(|e| e == PlaybackEvent::PlaybackFailed { consecutive: 1, device: false }));
+        thread.reset_error_sequence();
+        settings.skip_on_error = true;
+        thread.settings_changed(settings);
+        thread.play();
+        let deadline = thread.error_skip_at.unwrap();
+        thread.service_error_skip(deadline);
+        assert_eq!(thread.queue.current_position(), Some(1));
+        assert_eq!(thread.state(), PlaybackState::Playing);
+        let capture = meliora_core::devices::dummy::install_capture();
+        for _ in 0..100_000 {
+            assert!(thread.play_audio());
+            if thread.last_timestamp > 5000 && thread.last_timestamp != u64::MAX { break; }
+        }
+        thread.engine.stop();
+        meliora_core::devices::dummy::uninstall_capture();
+        assert_eq!(thread.consecutive_failures, 0);
+        assert!(capture.lock().unwrap()[0].iter().any(|s| s.abs() > 0.0));
+    }
+
+    #[test]
+    fn original_error_pending_canceled_by_pausing_or_disabling() {
+        let _guard = engine_lock();
+        register_test_media_providers();
+        configure_dummy_device(44_100, "S16", 2);
+        let dir = TestDir::new("lf-original-error-cancel");
+        let items = (0..2).map(|i| QueueItemData::new(dir.join(&format!("missing-{i}.wav")),None,None)).collect();
+        let (mut thread, mut rx) = thread_with_queue(items);
+        thread.engine.initialize().unwrap();
+        thread.set_playback_mode(PlaybackMode::LoopAll);
+        thread.play();
+        let deadline = thread.error_skip_at.unwrap();
+        thread.pending_command = Some(PlaybackCommand::Pause);
+        thread.command_intake();
+        thread.service_error_skip(deadline);
+        assert_eq!(thread.queue.current_position(), Some(0));
+        assert!(thread.error_skip_at.is_none());
+        thread.play();
+        let deadline = thread.error_skip_at.unwrap();
+        let mut settings = thread.playback_settings.clone();
+        settings.skip_on_error = false;
+        thread.settings_changed(settings);
+        thread.service_error_skip(deadline);
+        assert_eq!(thread.queue.current_position(), Some(0));
+        assert!(thread.error_skip_at.is_none());
+        assert!(std::iter::from_fn(|| rx.try_recv().ok())
+            .any(|e| e == PlaybackEvent::PlaybackFailed { consecutive: 1, device: false }));
+    }
+
+    #[test]
+    fn original_error_endless_lookup_cancels_on_disable_and_reports_exhaustion() {
+        let _guard = engine_lock();
+        register_test_media_providers();
+        configure_dummy_device(44_100, "S16", 2);
+        for disable in [false, true] {
+            let dir = TestDir::new("lf-original-endless-error");
+            let items = (0..2).map(|i| QueueItemData::new(dir.join(&format!("missing-{i}.wav")),None,None)).collect();
+            let (mut thread, mut rx) = thread_with_queue(items);
+            thread.engine.initialize().unwrap();
+            thread.set_playback_mode(PlaybackMode::Endless);
+            thread.jump(1);
+            thread.service_error_skip(thread.error_skip_at.unwrap());
+            assert!(thread.error_waiting_endless);
+            let ticket = thread.endless.ticket;
+            if disable {
+                let mut settings = thread.playback_settings.clone();
+                settings.skip_on_error = false;
+                thread.settings_changed(settings);
+                assert!(!thread.endless.requested);
+            }
+            // An empty valid reply terminates once; a revoked reply is ignored.
+            thread.receive_endless(ticket, None);
+            assert_eq!(thread.state(), PlaybackState::Stopped);
+            assert!(!thread.error_waiting_endless);
+            assert_eq!(thread.queue.len(), 2);
+            assert_eq!(thread.queue.current_position(), Some(1));
+            let failures: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|e| matches!(e, PlaybackEvent::PlaybackFailed { .. })).collect();
+            assert_eq!(failures, vec![PlaybackEvent::PlaybackFailed { consecutive: 1, device: false }]);
+        }
+    }
+
+    #[test]
+    fn original_skip_error_does_not_jump_on_real_device_fault() {
+        let _guard = engine_lock();
+        register_test_media_providers();
+        configure_dummy_device(44_100, "S16", 2);
+        unsafe { std::env::set_var("HB_DUMMY_PERSISTENT_FAULT", "1"); }
+        let (_dir, items) = wav_dir_items("lf-skip-device-fault", 2);
+        let (mut thread, mut rx) = thread_with_queue(items);
+        thread.engine.initialize().unwrap();
+        thread.set_playback_mode(PlaybackMode::LoopAll);
+        thread.play();
+        for _ in 0..50 {
+            if thread.state() == PlaybackState::Stopped { break; }
+            thread.play_audio();
+        }
+        unsafe { std::env::remove_var("HB_DUMMY_PERSISTENT_FAULT"); }
+        assert_eq!(thread.state(), PlaybackState::Stopped);
+        assert_eq!(thread.queue.current_position(), Some(0));
+        assert!(thread.error_skip_at.is_none());
+        assert!(std::iter::from_fn(|| rx.try_recv().ok())
+            .any(|e| e == PlaybackEvent::PlaybackFailed { consecutive: 1, device: true }));
     }
 
     #[test]

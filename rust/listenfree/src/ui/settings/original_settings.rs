@@ -79,6 +79,7 @@ fn bool_setting(key: &str, s: &Settings) -> Option<bool> {
         "list.rememberScrollPosition" => Some(s.interface.remember_scroll_position),
         "playback.autoPlayOnLaunch" => Some(s.playback.auto_play_on_launch),
         "playback.restorePosition" => Some(s.playback.restore_position),
+        "playback.skipOnError" => Some(s.playback.skip_on_error),
         "playback.clearShuffleHistory" => Some(s.playback.clear_shuffle_history),
         "window.startInFullScreen" => Some(s.interface.start_in_full_screen),
         _ => None,
@@ -101,6 +102,7 @@ fn toggle(key: &str, cx: &mut App) {
         "list.rememberScrollPosition" => s.interface.remember_scroll_position = !old,
         "playback.autoPlayOnLaunch" => s.playback.auto_play_on_launch = !old,
         "playback.restorePosition" => s.playback.restore_position = !old,
+        "playback.skipOnError" => s.playback.skip_on_error = !old,
         "playback.clearShuffleHistory" => s.playback.clear_shuffle_history = !old,
         "window.startInFullScreen" => s.interface.start_in_full_screen = !old,
         _ => {}

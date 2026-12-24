@@ -196,7 +196,7 @@ fn backoff_window_cycle_is_device_backoff_not_no_progress() {
     engine.stop();
 
     assert!(
-        matches!(first, EngineCycleResult::FatalError(_)),
+        matches!(first, EngineCycleResult::DeviceFatalError(_)),
         "first fault is outside the backoff window: {first:?}"
     );
     assert_eq!(in_window, EngineCycleResult::DeviceBackoff);

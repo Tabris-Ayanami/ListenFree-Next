@@ -235,11 +235,11 @@ pub enum FlowEvent {
         source_artwork: RectF32,
         flat_source_frame: RectF32,
         flat_source_artwork: RectF32,
-        /// 4-corner AABB enclosing the projected card quad in page coordinates
-        /// (matches `projected_frame_corners.mapped_diagonal_rect().x/width` while
-        /// avoiding clipping the closer corner on tilted cards).
+        /// Original LibraryPage.qml:132–137 maps only the top-left and
+        /// bottom-right endpoints. The full quad remains available separately
+        /// for actual GPU rendering, clipping and hit testing.
         projected_source_frame: RectF32,
-        /// 4-corner AABB enclosing the projected artwork quad in page coordinates.
+        /// Original mappedRect of the artwork's two projected diagonal endpoints.
         projected_source_artwork: RectF32,
         projected_frame_corners: FlowQuad,
         projected_artwork_corners: FlowQuad,
@@ -1510,10 +1510,10 @@ impl FlowState {
         let projected_frame_corners = projected_local_corners.offset_y(self.metrics.flow_y);
         let projected_artwork_corners = projected_local_art_corners.offset_y(self.metrics.flow_y);
         let projected_source_frame = projected_local_corners
-            .bounding_rect()
+            .mapped_diagonal_rect()
             .offset_y(self.metrics.flow_y);
         let projected_source_artwork = projected_local_art_corners
-            .bounding_rect()
+            .mapped_diagonal_rect()
             .offset_y(self.metrics.flow_y);
         let (source_frame, source_artwork) = match mode {
             FlowGeometryMode::FlatFallback => (flat_source_frame, flat_source_artwork),

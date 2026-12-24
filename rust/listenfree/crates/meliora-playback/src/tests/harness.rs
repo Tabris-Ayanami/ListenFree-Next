@@ -95,7 +95,7 @@ pub fn run_to_eof(engine: &mut AudioEngine, max_cycles: usize) -> usize {
             EngineCycleResult::Continue
             | EngineCycleResult::NothingToDo
             | EngineCycleResult::DeviceBackoff => {}
-            EngineCycleResult::FatalError(msg) => panic!("fatal engine error: {msg}"),
+            EngineCycleResult::FatalError(msg) | EngineCycleResult::DeviceFatalError(msg) => panic!("fatal engine error: {msg}"),
         }
     }
     panic!("engine did not reach EOF within {max_cycles} cycles");

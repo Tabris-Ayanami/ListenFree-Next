@@ -913,11 +913,13 @@ fn open_event_uses_live_delegate_geometry_mid_transition() {
     let active = frame.cards.iter().find(|c| c.is_active).unwrap();
     assert!(approx_eq(active.angle_deg, -18.666666, 1e-4));
     assert!(active.unprojected_bounds.x > frame.metrics.card_base_x);
-    let expected_proj_frame = active.corners.bounding_rect().offset_y(FLOW_TOP_Y);
+    let expected_proj_frame = active.corners.mapped_diagonal_rect().offset_y(FLOW_TOP_Y);
     let expected_proj_diag = active.corners.mapped_diagonal_rect().offset_y(FLOW_TOP_Y);
-    let expected_proj_art = active.artwork_corners.bounding_rect().offset_y(FLOW_TOP_Y);
+    let expected_proj_art = active.artwork_corners.mapped_diagonal_rect().offset_y(FLOW_TOP_Y);
     assert!(expected_proj_frame.x > active.unprojected_bounds.x);
-    assert!(approx_eq(expected_proj_frame.x, expected_proj_diag.x, 1e-4));
+    assert_eq!(expected_proj_frame, expected_proj_diag);
+    // Original diagonal rectangle is deliberately not the quad AABB.
+    assert!(active.corners.bounding_rect().height > expected_proj_diag.height);
 
     // FlatFallback mode resolves `source_frame` to flat unprojected bounds while
     // also supplying the exact projected bounds/quads.
@@ -957,7 +959,7 @@ fn open_event_uses_live_delegate_geometry_mid_transition() {
     }
 
     // Projected3D mode resolves `source_frame` / `source_artwork` to the live
-    // projected quad AABB (starting at the receding left edge x ≈ 542.6785,
+    // projected mappedRect diagonal (starting at the receding left edge x ≈ 542.6785,
     // matching `mapped_diagonal_rect().x` without jumping back to 531.07666).
     state.set_geometry_mode(FlowGeometryMode::Projected3D);
     match state.activate_selected().unwrap() {
@@ -975,6 +977,8 @@ fn open_event_uses_live_delegate_geometry_mid_transition() {
             assert!(approx_eq(angle_deg, -18.666666, 1e-4));
             assert_eq!(source_frame, projected_source_frame);
             assert_eq!(source_artwork, projected_source_artwork);
+            assert_eq!(source_frame, expected_proj_diag);
+            assert_eq!(source_artwork, expected_proj_art);
             assert!(approx_eq(source_frame.x, expected_proj_diag.x, 1e-4));
             assert!(approx_eq(source_frame.x, 542.6785, 1e-3));
             assert!(approx_eq(flat_source_frame.x, 531.07666, 1e-3));
