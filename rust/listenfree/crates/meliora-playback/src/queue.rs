@@ -1,5 +1,8 @@
 use std::fmt::Display;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+mod song_identity;
+pub(crate) use song_identity::deduplicate_for_selection;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
@@ -282,6 +285,11 @@ impl QueueItemData {
     }
 
     /// 返回队列条目的文件路径。
+    /// Product song identity, not queue occurrence identity.
+    pub(crate) fn song_identity(&self) -> Option<song_identity::SongIdentity> {
+        song_identity::key(self)
+    }
+
     pub fn get_path(&self) -> &PathBuf {
         &self.path
     }

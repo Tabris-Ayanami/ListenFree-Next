@@ -29,6 +29,9 @@ pub enum PlaybackCommand {
     /// 请求播放线程把指定文件排在当前文件之后播放。若无正在播放的文件，
     /// 该文件立即播放。
     Queue(QueueItemData),
+    /// Resolve the selected song and apply its optional whole-list context on
+    /// the playback thread; never rely on a possibly stale UI queue length.
+    ActivateTrack { item: QueueItemData, replacement: Option<Vec<QueueItemData>> },
     /// 请求播放线程把一批文件依次排在当前文件之后播放。若无正在播放的文件，
     /// 列表第一个文件立即播放。
     QueueList(Vec<QueueItemData>),

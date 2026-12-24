@@ -40,6 +40,23 @@ impl OnlineQuality {
     }
 }
 
+/// Original SettingsPage.qml:784. Affects song activation only, not Play All.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PlayActionBehavior {
+    #[default]
+    AppendToQueue,
+    ReplaceCurrentList,
+}
+
+impl PlayActionBehavior {
+    pub const fn as_setting_value(self) -> &'static str {
+        match self {
+            Self::AppendToQueue => "AppendToQueue",
+            Self::ReplaceCurrentList => "ReplaceCurrentList",
+        }
+    }
+}
+
 /// 用户设置的播放选项，会传给播放线程。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PlaybackSettings {
@@ -90,6 +107,8 @@ pub struct PlaybackSettings {
     /// Original playback.restorePosition, independent from autoplay.
     #[serde(default = "default_restore_position")]
     pub restore_position: bool,
+    #[serde(default, deserialize_with = "crate::deserialize_lenient")]
+    pub play_action_behavior: PlayActionBehavior,
 
     /// 启用后，当前曲目播放完毕即从队列移除。
     ///
@@ -145,6 +164,7 @@ impl Default for PlaybackSettings {
             prevent_idle: default_prevent_idle(),
             auto_play_on_launch: false,
             restore_position: default_restore_position(),
+            play_action_behavior: PlayActionBehavior::default(),
             consume: false,
             audio_cache_enabled: true,
             online_quality: OnlineQuality::default(),
@@ -155,7 +175,19 @@ impl Default for PlaybackSettings {
 
 #[cfg(test)]
 mod tests {
-    use super::PlaybackSettings;
+    use super::{PlaybackSettings, PlayActionBehavior};
+
+    #[test]
+    fn original_play_action_behavior_default_and_persistence() {
+        let missing: PlaybackSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(missing.play_action_behavior, PlayActionBehavior::AppendToQueue);
+        let chosen: PlaybackSettings = serde_json::from_str(r#"{"play_action_behavior":"ReplaceCurrentList"}"#).unwrap();
+        let restored: PlaybackSettings = serde_json::from_str(&serde_json::to_string(&chosen).unwrap()).unwrap();
+        assert_eq!(restored.play_action_behavior, PlayActionBehavior::ReplaceCurrentList);
+        let unknown: PlaybackSettings = serde_json::from_str(r#"{"play_action_behavior":"unknown","restore_position":false}"#).unwrap();
+        assert_eq!(unknown.play_action_behavior, PlayActionBehavior::AppendToQueue);
+        assert!(!unknown.restore_position);
+    }
 
     #[test]
     fn original_restore_position_default_is_independent_from_autoplay() {

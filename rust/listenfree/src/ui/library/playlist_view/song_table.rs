@@ -46,7 +46,7 @@ use meliora_library::{
     db::{PlaylistTrackRow, PlaylistTrackSortMethod},
     types::Track,
 };
-use meliora_playback::interface::PlaybackInterface;
+use meliora_playback::{interface::PlaybackInterface, queue::QueueItemData};
 
 use crate::ui::{
     availability::{is_online_path, is_track_available},
@@ -161,7 +161,7 @@ pub(crate) fn next_sort_method_for_column(
     table_state_to_sort_method(layout::cycle_column_sort(current_state, clicked))
 }
 
-/// Start at the actual playlist occurrence, not the first matching path.
+/// Identify the selected row before applying the original song activation behavior.
 pub(crate) fn play_from_playlist_item(
     cx: &mut App,
     track: &Track,
@@ -177,8 +177,11 @@ pub(crate) fn play_from_playlist_item(
     else {
         return;
     };
-    cx.global::<PlaybackInterface>()
-        .replace_queue_with_index(queue_items_from_playlist_rows(rows), index);
+    let row = &rows[index];
+    let item = QueueItemData::new(row.location.clone().into(), Some(row.track_id), Some(row.album_id));
+    let replacement = crate::ui::library::context_menus::replace_on_track_activation(cx)
+        .then(|| queue_items_from_playlist_rows(rows));
+    cx.global::<PlaybackInterface>().activate_track(item, replacement);
 }
 
 fn row_cover_layer(

@@ -78,7 +78,11 @@ impl RenderOnce for TrackContextMenu {
         menu()
             .item(
                 menu_item("track_play", Some(PLAY), tr!("PLAY"), move |_, _, cx| {
-                    play_track_now(cx, &track_for_play);
+                    if let Some(play_selected) = &play_from_here {
+                        play_selected(cx, &track_for_play);
+                    } else {
+                        play_track_now(cx, &track_for_play);
+                    }
                 })
                 .disabled(!is_available),
             )
@@ -93,17 +97,6 @@ impl RenderOnce for TrackContextMenu {
                 )
                 .disabled(!is_available),
             )
-            .when_some(play_from_here, |menu, play_from_here| {
-                menu.item(
-                    menu_item(
-                        "track_play_from_here",
-                        None::<&str>,
-                        tr!("PLAY_FROM_HERE", "Play from here"),
-                        move |_, _, cx| play_from_here(cx, &track),
-                    )
-                    .disabled(!is_available),
-                )
-            })
             .item(
                 menu_item(
                     "track_add_to_queue",

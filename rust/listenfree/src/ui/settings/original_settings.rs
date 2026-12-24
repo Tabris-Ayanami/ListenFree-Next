@@ -110,6 +110,7 @@ fn toggle(key: &str, cx: &mut App) {
 }
 fn select_value(key: &str, s: &Settings) -> Option<&'static str> {
     match key {
+        "playback.playActionBehavior" => Some(s.playback.play_action_behavior.as_setting_value()),
         "ui.language" => Some(if zh(s) { "ZhCn" } else { "EnUs" }),
         "lyrics.alignment" => Some(s.interface.lyric_display_options().alignment),
         "lyrics.currentLineAnchor" => Some(s.interface.lyric_display_options().anchor),
@@ -138,6 +139,14 @@ fn select(key: &str, value: &str, cx: &mut App) {
             cntp_i18n::I18N_MANAGER.clear_cache();
             save(cx, |s| s.interface.language = locale.to_string());
             cx.refresh_windows();
+        }
+        ("playback.playActionBehavior", "AppendToQueue" | "ReplaceCurrentList") => {
+            use meliora_settings::playback::PlayActionBehavior;
+            save(cx, |s| s.playback.play_action_behavior = if value == "ReplaceCurrentList" {
+                PlayActionBehavior::ReplaceCurrentList
+            } else {
+                PlayActionBehavior::AppendToQueue
+            });
         }
         ("lyrics.alignment", "Left" | "Center" | "Right") => {
             save(cx, |s| s.interface.lyrics_alignment = value.to_owned());
