@@ -10,6 +10,8 @@ use super::{
     sources::SourceSettings,
     original_color_picker::{OriginalColorPicker, model::{ColorPickerSnapshot, ColorPickerIntent, ColorRgba}},
     debounced_save::DebouncedSave,
+    original_transfer_dialog::{OriginalTransferDialog, TransferCategory, TransferLocale, TransferMotionStyle, TransferOperation, TransferTheme, model::{TransferSnapshot, TransferIntent}},
+    transfer_backend as transfer,
     original_slider::{OriginalSlider, model::{BackgroundType, OriginalSliderKind, OriginalSliderSnapshot, OriginalSliderIntent}},
 };
 use crate::ui::{
@@ -18,6 +20,7 @@ use crate::ui::{
         dropdown::dropdown,
         modal::{CloseModal, modal},
         tooltip::build_tooltip,
+        textbox::Textbox,
     },
     models::Models,
     theme::Theme,
@@ -35,6 +38,20 @@ use meliora_library::{
 };
 use meliora_settings::{Settings, SettingsGlobal, save_settings, interface::BackgroundMode};
 
+// Platform-only fallback when GPUI reports the native file chooser is unavailable.
+// Not a new setting: the original import/export flow still requires the same
+// explicit local selection and, for import, the same preview and confirmation.
+#[derive(Clone)]
+enum ManualTransfer {
+    Import,
+    Export(Vec<u8>),
+}
+struct ManualTransferPicker {
+    request: ManualTransfer,
+    input: Entity<Textbox>,
+    focus_pending: bool,
+    error: String,
+}
 pub(super) struct OriginalSettings {
     category: SettingsCategory,
     settings: Entity<Settings>,
@@ -52,6 +69,12 @@ pub(super) struct OriginalSettings {
     color_picker_open: bool,
     color_button_focus: FocusHandle,
     dirty_canvas: bool,
+    transfer_dialog: Option<Entity<OriginalTransferDialog>>,
+    transfer_snapshot: TransferSnapshot,
+    transfer_pending: Option<transfer::Pending>,
+    transfer_notice: String,
+    transfer_manual: Option<ManualTransferPicker>,
+
 }
 
 fn zh(s: &Settings) -> bool {
@@ -252,6 +275,12 @@ impl OriginalSettings {
                 color_picker_open: false,
                 color_button_focus,
                 dirty_canvas:false,
+                transfer_dialog:None,
+                transfer_snapshot:TransferSnapshot::default(),
+                transfer_pending:None,
+                transfer_notice:String::new(),
+                transfer_manual:None,
+
             };
             cx.on_release(|this:&mut OriginalSettings,cx|{
                 if this.dirty_canvas {let s=this.settings.read(cx).clone();save_settings(cx,&s);meliora_settings::flush_pending_settings();}
@@ -403,8 +432,429 @@ impl OriginalSettings {
         })
         .detach();
     }
+    fn show_transfer(&mut self, operation: TransferOperation, cx: &mut Context<Self>) {
+        let s = self.settings.read(cx);
+        let chinese = zh(s);
+        let categories = transfer::CATEGORIES
+            .iter()
+            .map(|(id, cn, en)| TransferCategory::new(*id, if chinese { *cn } else { *en }))
+            .collect();
+        if let Some(pending)=&mut self.transfer_pending {
+            pending.retain_available_font(|name|name=="SystemDefault"||cx.try_global::<meliora_ui_core::ui_font::UiFontCatalog>().is_some_and(|catalog|catalog.is_choice(name)));
+        }
+        let preview = self
+            .transfer_pending
+            .as_ref()
+            .map(|p| p.preview(chinese))
+            .unwrap_or_default();
+        self.transfer_snapshot = TransferSnapshot::for_begin(
+            operation,
+            categories,
+            preview,
+            true,
+            TransferLocale::from_is_chinese(chinese),
+            TransferTheme::from_dark_mode(is_dark_theme(cx.global::<Theme>())),
+            s.interface.reduced_motion,
+            TransferMotionStyle::Elegant,
+        );
+        cx.notify();
+    }
+
+    fn open_transfer(&mut self, operation: TransferOperation, cx: &mut Context<Self>) {
+        if self.transfer_snapshot.busy
+            || self.transfer_snapshot.open
+            || self.transfer_manual.is_some()
+        {
+            return;
+        }
+        self.transfer_notice.clear();
+        self.transfer_pending = None;
+        if operation != TransferOperation::Import {
+            self.show_transfer(operation, cx);
+            return;
+        }
+        self.transfer_snapshot.busy = true;
+        let future = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("导入 ListenFree 设置 / Import ListenFree settings".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = match future.await {
+                Ok(Ok(Some(paths))) if paths.len() == 1 => {
+                    let path = paths.into_iter().next().unwrap();
+                    meliora_core::RUNTIME
+                        .spawn_blocking(move || transfer::inspect_file(&path))
+                        .await
+                        .ok()
+                        .or(Some(Err("backup I/O failed")))
+                }
+                Ok(Ok(_)) => None,
+                _ => Some(Err("cannot open backup picker")),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.transfer_snapshot.busy = false;
+                match result {
+                    Some(Ok(pending)) => {
+                        this.transfer_pending = Some(pending);
+                        this.show_transfer(operation, cx);
+                    }
+                    Some(Err("cannot open backup picker")) => {
+                        this.begin_manual_transfer(ManualTransfer::Import, cx);
+                    }
+                    Some(Err(_)) => {
+                        this.transfer_notice = L(
+                            "无法读取有效的设置备份；未修改任何设置。",
+                            "Cannot read a valid settings backup; no settings changed.",
+                        )
+                        .get(zh(this.settings.read(cx)))
+                        .into()
+                    }
+                    None => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn begin_manual_transfer(&mut self, request: ManualTransfer, cx: &mut Context<Self>) {
+        self.transfer_snapshot.open = false;
+        self.transfer_snapshot.busy = false;
+        let owner = cx.entity().downgrade();
+        let input = Textbox::new_with_submit(cx, Default::default(), move |cx| {
+            let _ = owner.update(cx, |this, cx| this.submit_manual_transfer(cx));
+        });
+        self.transfer_manual = Some(ManualTransferPicker {
+            request,
+            input,
+            focus_pending: true,
+            error: String::new(),
+        });
+        cx.notify();
+    }
+    fn close_manual_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.transfer_snapshot.busy {
+            return;
+        }
+        self.transfer_manual = None;
+        self.modal_focus.focus(window, cx);
+        cx.notify();
+    }
+    fn submit_manual_transfer(&mut self, cx: &mut Context<Self>) {
+        if self.transfer_snapshot.busy {
+            return;
+        }
+        let Some(manual) = &mut self.transfer_manual else {
+            return;
+        };
+        let path = std::path::PathBuf::from(manual.input.read(cx).value(cx).as_ref().trim());
+        let chinese = zh(self.settings.read(cx));
+        if !path.is_absolute() {
+            manual.error = L(
+                "请输入本机文件的绝对路径。",
+                "Enter an absolute local file path.",
+            )
+            .get(chinese)
+            .into();
+            cx.notify();
+            return;
+        }
+        manual.error.clear();
+        let request = manual.request.clone();
+        let profile = cx.global::<SettingsGlobal>().path.clone();
+        self.transfer_snapshot.busy = true;
+        cx.notify();
+        cx.spawn(async move |this,cx| {
+            let result=meliora_core::RUNTIME.spawn_blocking(move||match request {
+                ManualTransfer::Import=>transfer::inspect_file(&path).map(Some),
+                ManualTransfer::Export(bytes)=>transfer::export_file_checked(&path,&bytes,&profile).map(|_|None),
+            }).await.unwrap_or(Err("backup I/O failed"));
+            let _=this.update(cx,|this,cx|{
+                this.transfer_snapshot.busy=false;
+                match result{
+                    Ok(Some(pending))=>{
+                        this.transfer_manual=None; this.transfer_pending=Some(pending);
+                        this.show_transfer(TransferOperation::Import,cx);
+                    }
+                    Ok(None)=>{
+                        this.transfer_manual=None;
+                        this.transfer_notice=L("已导出所选分类中已接入的设置。","Exported implemented settings in selected categories.").get(zh(this.settings.read(cx))).into();
+                    }
+                    Err(_)=>{
+                        if let Some(manual)=&mut this.transfer_manual{
+                            manual.error=L("文件无效或无法保存；请检查路径，导出请选择尚不存在的 .json 文件。","Invalid file or save failed; check the path, and choose a new .json file when exporting.").get(zh(this.settings.read(cx))).into();
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+    fn manual_transfer_picker(
+        &mut self,
+        p: SettingsShellPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let manual = self.transfer_manual.as_mut()?;
+        let chinese = zh(self.settings.read(cx));
+        if manual.focus_pending {
+            manual.focus_pending = false;
+            let handle = manual.input.read(cx).focus_handle();
+            window.defer(cx, move |window, cx| handle.focus(window, cx));
+        }
+        let title = if matches!(manual.request, ManualTransfer::Import) {
+            L("导入 ListenFree 设置", "Import ListenFree settings")
+        } else {
+            L("导出 ListenFree 设置", "Export ListenFree settings")
+        };
+        let busy = self.transfer_snapshot.busy;
+        let owner = cx.entity().downgrade();
+        Some(modal().on_exit(move|window,cx|{let _=owner.update(cx,|this,cx|this.close_manual_transfer(window,cx));})
+            .child(div().id("settings-path-fallback").w(px(460.)).max_w_full().p(px(24.))
+              .flex().flex_col().gap(px(12.)).rounded(px(22.)).bg(rgb(p.surface_rgb))
+              .on_action(cx.listener(|this,_:&crate::ui::global_actions::CloseWindow,window,cx|this.close_manual_transfer(window,cx)))
+              .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child(title.get(chinese)))
+              .child(div().text_size(px(13.)).child(L("系统文件选择器不可用。请输入本机 JSON 文件的绝对路径。","The system file chooser is unavailable. Enter the absolute path of a local JSON file.").get(chinese)))
+              .child(manual.input.clone())
+              .when(!manual.error.is_empty(),|d|d.child(div().text_size(px(12.)).child(manual.error.clone())))
+              .child(div().flex().justify_end().gap(px(10.))
+                 .child(button().style(ButtonStyle::Regular).id("transfer-path-cancel")
+                    .child(L("取消","Cancel").get(chinese)).when(!busy,|b|b.on_click(cx.listener(|this,_,window,cx|this.close_manual_transfer(window,cx)))))
+                 .child(button().style(ButtonStyle::Regular).id("transfer-path-confirm")
+                    .child(if busy {L("处理中…","Working…").get(chinese)}else{L("确定","OK").get(chinese)})
+                    .when(!busy,|b|b.on_click(cx.listener(|this,_,_,cx|this.submit_manual_transfer(cx)))))))
+            .into_any_element())
+    }
+
+    fn transfer_view(&mut self, cx: &mut Context<Self>) -> Entity<OriginalTransferDialog> {
+        let snapshot = self.transfer_snapshot.clone();
+        if let Some(view) = &self.transfer_dialog {
+            if view.read(cx).snapshot() != &snapshot {
+                view.update(cx, |view, cx| view.sync_snapshot(snapshot, cx));
+            }
+            return view.clone();
+        }
+        let owner = cx.entity().downgrade();
+        let view = cx.new(|cx| {
+            let mut view = OriginalTransferDialog::new(snapshot, cx);
+            view.set_on_intent(std::rc::Rc::new(move |intent, window, cx| {
+                let _ = owner.update(cx, |this, cx| this.transfer_intent(intent, window, cx));
+            }));
+            view
+        });
+        self.transfer_dialog = Some(view.clone());
+        view
+    }
+
+    fn transfer_error(&mut self, error: &str, cx: &mut Context<Self>) {
+        // Do not display potentially sensitive paths/values from an input file.
+        self.transfer_snapshot.busy = false;
+        self.transfer_snapshot.error = if zh(self.settings.read(cx)) {
+            match error {
+                "no implemented settings in selection" => "所选分类没有已接入的设置。",
+                "conflicting shortcuts" => "快捷键冲突，未应用任何设置。",
+                "choose a new .json file" => "请选择一个尚不存在的 .json 文件。",
+                "Stop library scanning before applying settings" => "请先结束资料库扫描。",
+                "Settings save failed; original settings retained" => {
+                    "设置保存失败，原设置保持不变。"
+                }
+                _ => "设置操作失败；没有修改现有文件或设置。",
+            }
+            .to_owned()
+        } else {
+            error.to_owned()
+        };
+        if let Some(view) = &self.transfer_dialog {
+            view.update(cx, |v, cx| {
+                v.sync_snapshot(self.transfer_snapshot.clone(), cx);
+                v.clear_submit_guard(cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn transfer_intent(
+        &mut self,
+        intent: TransferIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.transfer_snapshot.open || self.transfer_snapshot.busy {
+            return;
+        }
+        // Accept only the currently acknowledged category selection, never
+        // a stale queued confirmation from an earlier component snapshot.
+        if let TransferIntent::RequestExport(ids)
+        | TransferIntent::RequestApplyImport(ids)
+        | TransferIntent::RequestReset(ids) = &intent
+            && ids != &self.transfer_snapshot.selected_ids
+        {
+            self.transfer_error("selection changed; confirm again", cx);
+            return;
+        }
+        match intent {
+            TransferIntent::ToggleCategory(id) => {
+                if !self.transfer_snapshot.categories.iter().any(|c| c.id == id) {
+                    return;
+                }
+                if self.transfer_snapshot.selected_ids.contains(&id) {
+                    self.transfer_snapshot.selected_ids.retain(|s| s != &id);
+                } else {
+                    self.transfer_snapshot.selected_ids.push(id);
+                }
+                self.transfer_snapshot.selected_ids =
+                    super::original_transfer_dialog::model::sanitize_selected_ids(
+                        &self.transfer_snapshot.categories,
+                        &self.transfer_snapshot.selected_ids,
+                    );
+                self.transfer_snapshot.error.clear();
+            }
+            TransferIntent::Cancel => {
+                self.transfer_snapshot.open = false;
+                self.transfer_pending = None;
+                self.modal_focus.focus(window, cx);
+            }
+            TransferIntent::RequestExport(ids)
+                if self.transfer_snapshot.operation == TransferOperation::Export =>
+            {
+                let settings=self.settings.read(cx);
+                let font_available=settings.interface.font_family=="SystemDefault"||cx.try_global::<meliora_ui_core::ui_font::UiFontCatalog>().is_some_and(|catalog|catalog.is_choice(&settings.interface.font_family));
+                let bytes = match transfer::export_bytes(settings, &ids, font_available) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        self.transfer_error(e, cx);
+                        return;
+                    }
+                };
+                let start = directories::UserDirs::new()
+                    .map(|d| d.document_dir().unwrap_or(d.home_dir()).to_path_buf());
+                let Some(start) = start else {
+                    self.transfer_error("No document directory", cx);
+                    return;
+                };
+                self.transfer_snapshot.busy = true;
+                let profile = cx.global::<SettingsGlobal>().path.clone();
+                let future = cx.prompt_for_new_path(&start, Some("ListenFree-settings.json"));
+                cx.spawn(async move |this, cx| {
+                    let result = match future.await {
+                        Ok(Ok(Some(path))) => meliora_core::RUNTIME
+                            .spawn_blocking(move || {
+                                transfer::export_file_checked(&path, &bytes, &profile)
+                            })
+                            .await
+                            .ok()
+                            .or(Some(Err("backup I/O failed"))),
+                        Ok(Ok(None)) => None,
+                        _ => {
+                            let _ = this.update(cx, |this, cx| {
+                                this.begin_manual_transfer(ManualTransfer::Export(bytes), cx)
+                            });
+                            return;
+                        }
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.transfer_snapshot.busy = false;
+                        match result {
+                            Some(Ok(())) => {
+                                this.transfer_snapshot.open = false;
+                                this.transfer_notice = L(
+                                    "已导出所选分类中已接入的设置。",
+                                    "Exported implemented settings in selected categories.",
+                                )
+                                .get(zh(this.settings.read(cx)))
+                                .into();
+                            }
+                            Some(Err(e)) => {
+                                this.transfer_error(e, cx);
+                                return;
+                            }
+                            None => {
+                                if let Some(view) = &this.transfer_dialog {
+                                    view.update(cx, |v, cx| {
+                                        v.sync_snapshot(this.transfer_snapshot.clone(), cx);
+                                        v.clear_submit_guard(cx);
+                                    });
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            TransferIntent::RequestApplyImport(ids)
+                if self.transfer_snapshot.operation == TransferOperation::Import =>
+            {
+                self.apply_transfer(true, ids, window, cx);
+            }
+            TransferIntent::RequestReset(ids)
+                if self.transfer_snapshot.operation == TransferOperation::Reset =>
+            {
+                self.apply_transfer(false, ids, window, cx);
+            }
+            _ => return,
+        }
+        // Acknowledge each ordered intent before another queued input can see
+        // stale model state (not only in the parent's next render).
+        if let Some(view) = &self.transfer_dialog {
+            view.update(cx, |v, cx| {
+                v.sync_snapshot(self.transfer_snapshot.clone(), cx)
+            });
+        }
+        cx.notify();
+    }
+    fn apply_transfer(
+        &mut self,
+        importing: bool,
+        ids: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let chinese = zh(self.settings.read(cx));
+        if scanning(cx.global::<Models>().scan_state.read(cx)) {
+            self.transfer_error("Stop library scanning before applying settings", cx);
+            return;
+        }
+        let current = self.settings.read(cx).clone();
+        let next = if importing {
+            self.transfer_pending
+                .as_ref()
+                .ok_or("no import preview")
+                .and_then(|p| p.apply(&current, &ids))
+        } else if self.transfer_snapshot.operation == TransferOperation::Reset {
+            transfer::reset(&current, &ids)
+        } else {
+            return;
+        };
+        match next {
+            Ok(next) => match meliora_settings::replace_settings_confirmed(cx, next) {
+                Ok(()) => {
+                    self.transfer_snapshot.open = false;
+                    self.transfer_pending = None;
+                    self.transfer_notice=L("已应用所选分类中已接入的设置；其他设置未改动。","Applied implemented settings in selected categories; other settings unchanged.").get(chinese).into();
+                    self.modal_focus.focus(window, cx);
+                }
+                Err(_) => {
+                    self.transfer_error("Settings save failed; original settings retained", cx);
+                    return;
+                }
+            },
+            Err(e) => {
+                self.transfer_error(e, cx);
+                return;
+            }
+        }
+    }
+
     fn action(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         match key {
+            "settingsBackup.export"=>self.open_transfer(TransferOperation::Export,cx),
+            "settingsBackup.import"=>self.open_transfer(TransferOperation::Import,cx),
+            "settings.resetDefaults"=>self.open_transfer(TransferOperation::Reset,cx),
             "library.addFolder" => self.add_folder(cx),
             "library.rescan" => {
                 let state = cx.global::<Models>().scan_state.read(cx);
@@ -663,6 +1113,7 @@ impl OriginalSettings {
                 | "source.manage"
                 | "diagnostics.copy"
                 | "updates.openReleasePage"
+                | "settingsBackup.export" | "settingsBackup.import" | "settings.resetDefaults"
         ) {
             let key = r.key;
             let label =
@@ -835,8 +1286,15 @@ impl Render for OriginalSettings {
         let s = self.settings.read(cx).clone();
         let chinese = zh(&s);
         let compact = f32::from(window.viewport_size().width) < 760.;
-        let mut page = div().w_full().flex().flex_col().gap(px(13.));
+        let mut page = div().id("original-settings-page").when(self.category==SettingsCategory::Backup,|d|d.track_focus(&self.modal_focus)).w_full().flex().flex_col().gap(px(13.));
         let category = self.category;
+        if category==SettingsCategory::Backup {
+            page=page.child(div().text_size(px(12.)).text_color(rgb(p.canvas_secondary_rgb))
+              .child(L("此版本处理已接入的可移植原版设置；本机路径及待接入项不导出、不修改。","This version transfers implemented portable original settings; device paths and pending settings are not exported or changed.").get(chinese)));
+            if !self.transfer_notice.is_empty(){
+                page=page.child(div().text_size(px(12.)).text_color(rgb(p.canvas_secondary_rgb)).child(self.transfer_notice.clone()));
+            }
+        }
         for g in GROUPS.iter().filter(|g| g.category == category) {
             // The original QML display settings are two custom cards, not
             // generic SettingsRows. Keep the inventory intact, render once.
@@ -946,6 +1404,15 @@ impl Render for OriginalSettings {
                     .child(card),
             );
         }
+        if category==SettingsCategory::Backup && (self.transfer_snapshot.open || self.transfer_dialog.is_some()) {
+            self.transfer_snapshot.theme=TransferTheme::from_dark_mode(p.is_dark);
+            self.transfer_snapshot.locale=TransferLocale::from_is_chinese(chinese);
+            self.transfer_snapshot.reduced_motion=s.interface.reduced_motion;
+            self.transfer_snapshot.overlay_corner_radius=if window.is_maximized(){0.}else{32.};
+            let view=self.transfer_view(cx);
+            page=page.child(view);
+        }
+        if category==SettingsCategory::Backup && let Some(picker)=self.manual_transfer_picker(p,window,cx){page=page.child(picker);}
         // The picker owns its original overlay; mark this particular settings
         // window, never the independent player window, as modal.
         if category==SettingsCategory::Appearance && (self.color_picker_open || self.color_picker.is_some()) {

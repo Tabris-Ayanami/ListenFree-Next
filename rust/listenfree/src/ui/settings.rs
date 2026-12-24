@@ -15,6 +15,8 @@ mod original_settings;
 mod original_slider;
 mod original_motion_panel;
 mod original_color_picker;
+mod original_transfer_dialog;
+mod transfer_backend;
 mod playback;
 mod source_review;
 pub(crate) mod shortcut_capture;

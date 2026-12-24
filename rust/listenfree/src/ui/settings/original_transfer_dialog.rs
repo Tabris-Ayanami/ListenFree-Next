@@ -24,8 +24,9 @@
 //! - **Global font inheritance**: no hardcoded font family (e.g. YaHei) is
 //!   applied here; every text node inherits the active application font (#98).
 //! - **Static surface (NOT final Liquid Glass)**: paints exact QML `cardStrong`
-//!   and attenuated `border` colors with `shadow_lg()` without fabricating
-//!   backdrop blur, refraction, or frosted-glass shaders.
+//!   RGB and attenuated `border` colors with `shadow_lg()`. The card is opaque until
+//!   real backdrop sampling is available, preventing underlying text ghosts. No
+//!   fabricated backdrop blur, refraction, or frosted-glass shaders.
 //! - **Dark-mode checkbox contrast note**: `SettingsTransferDialog.qml:32`
 //!   omitted `darkMode: AppTheme.darkMode` on `SettingsCheckBox`. This widget
 //!   forwards `dark_mode` so unchecked boxes render `#46515a` in dark mode
@@ -820,7 +821,7 @@ impl Render for OriginalTransferDialog {
             .p(px(card_inner_pad))
             .rounded(px(layout::DIALOG_CARD_RADIUS))
             .overflow_hidden()
-            .bg(rgba(palette.card_bg_rgba))
+            .bg(rgba(palette.card_bg_rgba | 0xff)) // Opaque fallback until real backdrop blur; never show ghosted underlying text.
             .border_1()
             .border_color(rgba(palette.card_edge_rgba))
             .shadow_lg()

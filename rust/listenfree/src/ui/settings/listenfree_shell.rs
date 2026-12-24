@@ -14,8 +14,8 @@
 //!   fabricating fake glass or blur.
 //! - **Typography delta**: GPUI CE `Div` does not expose `.letter_spacing(...)`,
 //!   so QML's `font.letterSpacing: -0.4` on the 28px page title is omitted.
-//! - **No fake settings**: `Downloads`, `Accounts`, `Shortcuts`, and `Backup`
-//!   render honest `UnavailableCard` notices until backend support lands.
+//! - **No fake settings**: pending original rows remain explicitly unavailable;
+//!   Backup transfers the supported portable subset and never private paths.
 //! - **Scrollable `categoryPane`**: unlike QML's fixed `Column`, the 223px
 //!   sidebar scrolls vertically when window height cannot fit every category
 //!   and the return pill (for example `640×420` and `900×600`).
