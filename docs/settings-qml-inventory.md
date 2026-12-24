@@ -294,3 +294,7 @@ Linux Debian 13 / Rust 1.100.1 的正式 GPUI 程序通过实际命令行队列�
 ### 任务栏播放进度（#95）
 
 仍为原版 L807 `window.showTaskbarProgress`，默认 true（`src/qmlbridge/settings_schema.h:510`）；实现依据 `src/app/platform_settings.cpp:272–282`，不新增设置项。正式 Rust 使用 Windows ITaskbarList3 与实际播放器位置及状态，细则见 [Windows 验收](windows-local-acceptance.md#原版任务栏播放进度95)。非 Windows/初始化失败时原位明确不可用；Windows 真实 Shell 验收仍须实机执行。
+
+### 字体（#98）
+
+原版 `SettingsPage.qml:58–60,296–303,577`、`src/qmlbridge/settings_schema.h:465`、`AppShell.qml:250,257,262–267`。保留 `ui.fontFamily` / `SystemDefault` 默认选项以及系统实际字体族；由 GPUI 平台文本系统真实枚举（不把 GPUI 自动补加的后备字体名伪装为已安装）。正式 AppTheme 等价字体作用于主窗、设置、详情与工具提示；已迁移组件统一继承，不再强制使用与设置冲突的固定 Windows 字体。缺失的已保存字体按原版选择索引回退系统默认，不擅自覆盖原值。未新增设置，详情见 [Windows 验收](windows-local-acceptance.md#原版全局字体98)。

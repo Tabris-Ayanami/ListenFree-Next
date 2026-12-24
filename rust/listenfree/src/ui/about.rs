@@ -124,7 +124,6 @@ impl RenderOnce for AboutDialog {
                                     .child(
                                         div()
                                             .font_weight(FontWeight::BOLD)
-                                            .font_family("Lexend")
                                             .text_size(px(32.0))
                                             .line_height(px(34.0))
                                             .text_color(theme.text)

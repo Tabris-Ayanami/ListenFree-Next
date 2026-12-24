@@ -597,6 +597,7 @@ impl Render for DesktopLyricsView {
 
         div()
             .size_full()
+            .font_family(meliora_ui_core::ui_font::family(cx))
             .bg(transparent_black())
             .flex()
             .items_center()

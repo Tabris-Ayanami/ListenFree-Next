@@ -479,9 +479,6 @@ impl ListenFreeAlbumFlow {
                     .text_size(px(title_font_px))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.card_title_rgb))
-                    .when(cfg!(target_os = "windows"), |el| {
-                        el.font_family(layout::FONT_FAMILY_WINDOWS)
-                    })
                     .child(SharedString::from(payload.title.clone())),
             )
             // Artist (`LibraryPage.qml:346-357`).
@@ -497,9 +494,6 @@ impl ListenFreeAlbumFlow {
                     .text_center()
                     .text_size(px(artist_font_px))
                     .text_color(rgb(artist_color))
-                    .when(cfg!(target_os = "windows"), |el| {
-                        el.font_family(layout::FONT_FAMILY_WINDOWS)
-                    })
                     .child(SharedString::from(payload.artist.clone())),
             )
             // CoverArt (`LibraryPage.qml:318-330`, `CoverArt.qml:69-75`).
@@ -682,9 +676,6 @@ impl Render for ListenFreeAlbumFlow {
                             .text_size(px(layout::HEADER_TITLE_FONT_SIZE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.header_title_rgb))
-                            .when(cfg!(target_os = "windows"), |el| {
-                                el.font_family(layout::FONT_FAMILY_WINDOWS)
-                            })
                             .child(frame.header_title),
                     )
                     .child(
@@ -692,9 +683,6 @@ impl Render for ListenFreeAlbumFlow {
                             .mt(px(layout::HEADER_COUNT_OFFSET_Y))
                             .text_size(px(layout::HEADER_COUNT_FONT_SIZE))
                             .text_color(rgb(palette.header_count_rgb))
-                            .when(cfg!(target_os = "windows"), |el| {
-                                el.font_family(layout::FONT_FAMILY_WINDOWS)
-                            })
                             .child(SharedString::from(frame.header_count_text)),
                     ),
             )
@@ -873,9 +861,6 @@ impl Render for ListenFreeAlbumFlow {
                             div()
                                 .text_size(px(layout::EMPTY_SEARCH_FONT_SIZE))
                                 .text_color(rgb(palette.empty_search_rgb))
-                                .when(cfg!(target_os = "windows"), |el| {
-                                    el.font_family(layout::FONT_FAMILY_WINDOWS)
-                                })
                                 .child(SharedString::from(text)),
                         ),
                 )

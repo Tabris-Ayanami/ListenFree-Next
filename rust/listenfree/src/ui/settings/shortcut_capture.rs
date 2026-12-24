@@ -794,9 +794,6 @@ impl ShortcutSettingsSection {
                             .text_size(px(layout::ROW_TITLE_FONT_SIZE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.primary_text_rgb))
-                            .when(cfg!(target_os = "windows"), |this| {
-                                this.font_family("Microsoft YaHei UI")
-                            })
                             .child(title),
                     )
                     .child(
@@ -809,9 +806,6 @@ impl ShortcutSettingsSection {
                             .text_size(px(layout::ROW_DETAIL_FONT_SIZE))
                             .text_color(rgb(detail_color))
                             .tooltip(build_tooltip(detail_tooltip))
-                            .when(cfg!(target_os = "windows"), |this| {
-                                this.font_family("Microsoft YaHei UI")
-                            })
                             .child(detail),
                     ),
             )
@@ -977,9 +971,6 @@ impl ShortcutSettingsSection {
                     .text_size(px(layout::PILL_FONT_SIZE))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(pill_text_color))
-                    .when(cfg!(target_os = "windows"), |this| {
-                        this.font_family("Microsoft YaHei UI")
-                    })
                     .child(binding_label),
             );
 
@@ -1096,9 +1087,6 @@ impl ShortcutSettingsSection {
                     } else {
                         palette.primary_text_rgb
                     }))
-                    .when(cfg!(target_os = "windows"), |this| {
-                        this.font_family("Microsoft YaHei UI")
-                    })
                     .child(label),
             )
             .into_any_element()
@@ -1159,9 +1147,6 @@ impl ShortcutSettingsSection {
                         FontWeight::MEDIUM
                     })
                     .text_color(rgb(palette.dialog_title_rgb))
-                    .when(cfg!(target_os = "windows"), |this| {
-                        this.font_family("Microsoft YaHei UI")
-                    })
                     .child(label),
             )
             .into_any_element()
@@ -1298,9 +1283,6 @@ impl ShortcutSettingsSection {
                                     .text_size(px(layout::DIALOG_TITLE_FONT_SIZE))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.dialog_title_rgb))
-                                    .when(cfg!(target_os = "windows"), |this| {
-                                        this.font_family("Microsoft YaHei UI")
-                                    })
                                     .child(ShortcutGroup::reset_dialog_title(chinese)),
                             )
                             .child(
@@ -1310,9 +1292,6 @@ impl ShortcutSettingsSection {
                                     .text_size(px(layout::DIALOG_MESSAGE_FONT_SIZE))
                                     .line_height(px(layout::DIALOG_MESSAGE_LINE_HEIGHT))
                                     .text_color(rgb(palette.dialog_message_rgb))
-                                    .when(cfg!(target_os = "windows"), |this| {
-                                        this.font_family("Microsoft YaHei UI")
-                                    })
                                     .child(group.reset_dialog_message(chinese)),
                             )
                             .child(
@@ -1487,9 +1466,6 @@ impl Render for ShortcutSettingsSection {
                         div()
                             .text_size(px(layout::GROUP_SECTION_FONT_SIZE))
                             .text_color(rgb(palette.section_text_rgb))
-                            .when(cfg!(target_os = "windows"), |this| {
-                                this.font_family("Microsoft YaHei UI")
-                            })
                             .child(group.section_title(chinese).to_uppercase()),
                     )
                     .child(card),

@@ -471,6 +471,23 @@ impl OriginalSettings {
             return self.slider_control(kind, s, p, window, cx);
         }
         let chinese = zh(s);
+        if r.key == "ui.fontFamily" {
+            use meliora_ui_core::ui_font::{UiFontCatalog, SYSTEM_DEFAULT};
+            if let Some(catalog) = cx.try_global::<UiFontCatalog>() {
+                let mut picker = dropdown::<SharedString>(r.key)
+                    .w(px(206.))
+                    .selected(catalog.selected(&s.interface.font_family))
+                    .option(SharedString::from(SYSTEM_DEFAULT), L("系统默认", "System default").get(chinese));
+                for name in catalog.families() {
+                    picker = picker.option(name.clone(), name.clone());
+                }
+                return picker.on_change(|value, _, cx| {
+                    if !cx.try_global::<UiFontCatalog>().is_some_and(|catalog| catalog.is_choice(value.as_ref())) { return; }
+                    save(cx, |s| s.interface.font_family = value.to_string());
+                    cx.refresh_windows();
+                }).into_any_element();
+            }
+        }
         let toggle_value = bool_setting(r.key, s).filter(|_| {
             #[cfg(windows)]
             if r.key == "window.showTaskbarProgress" {

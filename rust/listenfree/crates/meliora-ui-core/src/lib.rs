@@ -14,6 +14,7 @@ pub mod queue_metadata;
 pub mod scroll_follow;
 pub mod storage_data;
 pub mod theme;
+pub mod ui_font;
 pub mod util;
 
 #[cfg(test)]

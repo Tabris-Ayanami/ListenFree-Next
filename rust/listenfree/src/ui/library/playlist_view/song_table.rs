@@ -347,9 +347,6 @@ pub(crate) fn render_song_table_header(
         .h(px(metrics.header_height))
         .flex_shrink_0()
         .overflow_x_hidden()
-        .when(cfg!(target_os = "windows"), |this| {
-            this.font_family("Microsoft YaHei UI")
-        })
         .child(
             div()
                 .absolute()
@@ -915,9 +912,6 @@ impl Render for PlaylistSongRow {
             .border_1()
             .border_color(border_color)
             .overflow_x_hidden()
-            .when(cfg!(target_os = "windows"), |this| {
-                this.font_family("Microsoft YaHei UI")
-            })
             .when_some(row_bg, |this, bg| this.bg(bg))
             .when(!self.is_available, |this| {
                 this.opacity(layout::ROW_UNAVAILABLE_OPACITY)

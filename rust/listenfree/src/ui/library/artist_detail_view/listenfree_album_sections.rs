@@ -279,9 +279,6 @@ pub(crate) fn render_section_header(
         .items_center()
         .gap(px(layout::SECTION_HEADER_GAP))
         .overflow_hidden()
-        .when(cfg!(target_os = "windows"), |this| {
-            this.font_family("Microsoft YaHei UI")
-        })
         .when_some(album_id, |this, id| {
             this.cursor_pointer()
                 .hover(|s| s.bg(rgba(layout::SECTION_HEADER_HOVER_BG_RGBA)))
@@ -771,9 +768,6 @@ impl Render for ArtistTrackCell {
             .border_1()
             .border_color(border_color)
             .overflow_x_hidden()
-            .when(cfg!(target_os = "windows"), |this| {
-                this.font_family("Microsoft YaHei UI")
-            })
             .when_some(row_bg, |this, bg| this.bg(bg))
             .when(!is_available, |this| {
                 this.opacity(layout::SONG_ROW_UNAVAILABLE_OPACITY)

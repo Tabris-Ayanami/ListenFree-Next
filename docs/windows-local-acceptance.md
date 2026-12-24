@@ -113,3 +113,11 @@ Windows 实机验收（不可用交叉构建代替）：在全新便携配置打
 云端 Linux Debian 13 / Rust 1.100.1 正式 GPUI 实际运行：空白隔离便携配置 900×600 设置页面，原版任务栏行在「音频输出」第四项且显示「当前系统不可用」；点击灰显开关后该行像素完全相同、退出后 `show_taskbar_progress` 仍为 true，未产生虚假功能。独立任务栏状态和显示节奏回归 3/3，根回归 354 通过/7 忽略，设置 crate 回归 42/42（包含默认/关闭/序列化往返）。Windows 实际任务栏和声卡等仍必须按上述实机步骤验收。
 
 同一正式源树 Windows GNU x64 全量开发构建已链接通过；未启动该 PE，未测 Windows MSVC、Shell 显示、物理音频或硬件 GPU。实际 Windows 验收状态仍为待测。没有分发执行文件。
+
+### 原版全局字体（#98）
+
+设置 → 基本 → 语言与启动 → 字体：依据固定 `SettingsPage.qml:58–60,296–303,577`、`AppShell.qml:262–267`、`settings_schema.h:465`。默认 `SystemDefault`，通过 GPUI 原生系统 UI 字体别名应用；从真实 `PlatformTextSystem::all_font_names` 枚举当前平台字体族，首次需要时缓存目录，不引入额外下载字体。已迁移页面的局部硬编码 YaHei 替代原 AppTheme 全局字体的做法已取消，窗口外的 tooltip 和桌面歌词使用同一设置；现有字重/字号/排版/文本断行设置与明确独立技术字体保留。选择新族立即刷新全部窗口，GPUI 缓存文本样式变化时失效，不要求重启；选择列表以键盘 Home/End/方向键和滚轮定位，重开定位所选项，停在静止状态时不持续请求帧。已保存族在其他机器缺失时显示系统默认，不伪造可用字体、不静默迁移原设置。
+
+云端实际 GPUI 1000×660 主窗与 900×600 设置窗口：在空白隔离便携配置选真实 Bodoni Moda、Noto Serif CJK SC，主窗/设置/浮岛拉丁及中文（CJK 族）确实即时变更；正常退出重启 Noto Serif CJK SC，主窗标题像素精确匹配。菜单长列表 End/Home 自动滚动，重开定位 Noto Serif CJK SC，Home+Enter 恢复系统默认；隔离配置模拟缺失字体时实际主窗标题像素与默认相同，设置显示系统默认，保留原存储值。Linux 根回归/UI-core/设置 crate 通过。Windows 实机请验证 Windows Fonts 已安装族、简体中文和英文、选择显示/控件对齐、不同字重及文本省略、主窗/设置/详情/浮岛/工具提示、重启与缺失字体回退（100/125/150% DPI 及 2560×1600），确认未发生字形方框。Linux 渲染结果不是 Windows DirectWrite 实机证据。
+
+同一正式源树 Windows GNU x64 全量开发构建已链接通过；未测 Windows 字体实际名单、DirectWrite/字体 fallback、GPU、物理音频及高刷。未分发执行文件。

@@ -99,7 +99,7 @@ impl Render for ModeTooltip {
         let zh =
             settings.interface.language.is_empty() || settings.interface.language.starts_with("zh");
         let (_, label) = icon_label(mode, zh);
-        tooltip_container(cx.global::<Theme>())
+        tooltip_container(cx.global::<Theme>(), cx)
             .max_w(px(260.))
             .child(label)
     }

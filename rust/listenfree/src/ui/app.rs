@@ -110,6 +110,7 @@ impl Render for MainWindow {
             // 跳过——全屏下系统装饰本来就没有。
             return div()
                 .image_cache(self.image_cache.clone())
+                .font_family(meliora_ui_core::ui_font::family(cx))
                 .key_context("app")
                 .capture_key_up(super::settings::shortcut_host::release)
                 .size_full()
@@ -124,6 +125,7 @@ impl Render for MainWindow {
 
         div()
             .image_cache(self.image_cache.clone())
+            .font_family(meliora_ui_core::ui_font::family(cx))
             .key_context("app")
             .capture_key_up(super::settings::shortcut_host::release)
             .size_full()
@@ -693,7 +695,9 @@ pub fn run() -> anyhow::Result<()> {
     let pool_task = meliora_core::RUNTIME.spawn(create_pool(data_dir.join("library.db")));
 
     let platform_started_at = std::time::Instant::now();
-    let application = Application::with_platform(current_platform(false));
+    let platform = current_platform(false);
+    let font_platform = platform.text_system();
+    let application = Application::with_platform(platform);
     // 平台创建的耗时（D3D 设备 + DirectWrite + 字体系统）：gpui 在
     // `Application::run` 之前同步建好这些，之后 run() 只是直通调用闭包。
     // 与 "[startup] fonts registered" 的时间差即 run() prologue 的缺口。
@@ -729,6 +733,7 @@ pub fn run() -> anyhow::Result<()> {
 
         let fonts_started_at = std::time::Instant::now();
         find_fonts(cx).expect("unable to load fonts");
+        cx.set_global(meliora_ui_core::ui_font::UiFontCatalog::new(font_platform));
         // 启动关键路径上的同步工作：全部内嵌字体（子集化后实测 0.68MB / 7 个
         // 文件，e15da5d868 SIZE-1；此前的 2.75MB/10 文件是子集化前口径）在主
         // 线程注册。此前 `[startup]` 只有数据库池一个标记，"打开到能听/

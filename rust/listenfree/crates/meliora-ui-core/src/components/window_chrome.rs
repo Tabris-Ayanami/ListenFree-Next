@@ -110,7 +110,7 @@ impl RenderOnce for WindowChrome {
             .size_full()
             .child(
                 div()
-                    .font_family("Inter")
+                    .font_family(crate::ui_font::family(cx))
                     .text_color(theme.text)
                     .cursor(CursorStyle::Arrow)
                     .map(|div| match decorations {
