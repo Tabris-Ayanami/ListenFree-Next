@@ -34,7 +34,7 @@ actions!(
 #[derive(IntoElement)]
 pub struct Dropdown<T: Clone + PartialEq + 'static> {
     id: ElementId,
-    options: SmallVec<[(T, SharedString); 10]>,
+    options: SmallVec<[(T, SharedString, bool); 10]>,
     selected: Option<T>,
     on_change: Option<Rc<ChangeHandler<T>>>,
     div: Div,
@@ -47,7 +47,12 @@ impl<T: Clone + PartialEq + 'static> Dropdown<T> {
     }
 
     pub fn option(mut self, value: T, label: impl Into<SharedString>) -> Self {
-        self.options.push((value, label.into()));
+        self.options.push((value, label.into(), true));
+        self
+    }
+
+    pub fn disabled_option(mut self, value: T, label: impl Into<SharedString>) -> Self {
+        self.options.push((value, label.into(), false));
         self
     }
 
@@ -64,6 +69,24 @@ impl<T: Clone + PartialEq + 'static> Styled for Dropdown<T> {
 }
 
 /// 高亮选项的键盘导航：前后一步并环绕；`None`（尚未高亮任何东西）时从列表对应的一端进入。
+fn enabled_highlight<T>(
+    current: Option<usize>,
+    options: &[(T, SharedString, bool)],
+    forward: bool,
+) -> Option<usize> {
+    if options.is_empty() {
+        return None;
+    }
+    let mut next = current.filter(|&i| i < options.len());
+    for _ in 0..options.len() {
+        next = cycled_highlight(next, options.len(), forward);
+        if next.is_some_and(|i| options[i].2) {
+            return next;
+        }
+    }
+    None
+}
+
 fn cycled_highlight(current: Option<usize>, option_count: usize, forward: bool) -> Option<usize> {
     let last = option_count.saturating_sub(1);
     match (current, forward) {
@@ -92,8 +115,8 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Dropdown<T> {
         let display_text = if let Some(option) = &self.selected {
             options
                 .iter()
-                .find(|(v, _)| v == option)
-                .map(|(_, l)| l.clone())
+                .find(|(v, _, _)| v == option)
+                .map(|(_, l, _)| l.clone())
                 .unwrap_or_else(|| tr!("DROPDOWN_PLACEHOLDER").into())
         } else {
             tr!("DROPDOWN_PLACEHOLDER", "Select...").into()
@@ -139,15 +162,16 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Dropdown<T> {
                 let selected_index = self
                     .selected
                     .as_ref()
-                    .and_then(|v| options.iter().position(|(x, _)| x == v));
+                    .and_then(|v| options.iter().position(|(x, _, _)| x == v));
 
+                let options = options.clone();
                 move |_, window, cx| {
                     cx.stop_propagation();
                     window.prevent_default();
 
                     is_open.write(cx, !was_open);
                     if !was_open {
-                        highlighted.write(cx, selected_index);
+                        highlighted.write(cx, selected_index.filter(|&i| options[i].2));
                         focus_handle.focus(window, cx);
                     }
                 }
@@ -156,7 +180,7 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Dropdown<T> {
         let popup = if *is_open.read(cx) {
             let selected_index = self
                 .selected
-                .and_then(|i| options.iter().position(|(v, _)| v == &i));
+                .and_then(|i| options.iter().position(|(v, _, _)| v == &i));
             let highlighted = *highlighted_index.read(cx);
 
             let popup_content = div()
@@ -187,7 +211,7 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Dropdown<T> {
                     let options = options.clone();
                     move |_: &SelectNext, _, cx| {
                         highlighted.update(cx, |v, cx| {
-                            *v = cycled_highlight(*v, options.len(), true);
+                            *v = enabled_highlight(*v, &options, true);
                             cx.notify();
                         });
                     }
@@ -197,22 +221,23 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Dropdown<T> {
                     let options = options.clone();
                     move |_: &SelectPrev, _, cx| {
                         highlighted.update(cx, |v, cx| {
-                            *v = cycled_highlight(*v, options.len(), false);
+                            *v = enabled_highlight(*v, &options, false);
                             cx.notify();
                         });
                     }
                 })
                 .on_action({
                     let highlighted = highlighted_index.clone();
+                    let options = options.clone();
                     move |_: &SelectFirst, _, cx| {
-                        highlighted.write(cx, Some(0));
+                        highlighted.write(cx, enabled_highlight(None, &options, true));
                     }
                 })
                 .on_action({
                     let highlighted = highlighted_index.clone();
                     let options = options.clone();
                     move |_: &SelectLast, _, cx| {
-                        highlighted.write(cx, Some(options.len().saturating_sub(1)));
+                        highlighted.write(cx, enabled_highlight(None, &options, false));
                     }
                 })
                 .on_action({
@@ -222,6 +247,7 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Dropdown<T> {
                     let on_change = self.on_change.clone();
                     move |_: &Confirm, window, cx| {
                         if let Some(option) = highlighted.read(cx).and_then(|i| options.get(i))
+                            && option.2
                             && let Some(on_change) = &on_change
                         {
                             (on_change)(&option.0, window, cx);
@@ -237,7 +263,8 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Dropdown<T> {
                 })
                 .children(options.iter().enumerate().map(|(idx, option)| {
                     let is_selected = selected_index.is_some_and(|v| v == idx);
-                    let is_highlighted = highlighted.is_some_and(|v| v == idx);
+                    let enabled = option.2;
+                    let is_highlighted = enabled && highlighted.is_some_and(|v| v == idx);
                     let label = option.1.clone();
 
                     div()
@@ -245,7 +272,7 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Dropdown<T> {
                         .px(px(6.0))
                         .py(px(5.0))
                         .rounded(px(theme.radius_sm))
-                        .cursor_pointer()
+                        .when(enabled, |el| el.cursor_pointer())
                         .flex()
                         .items_center()
                         .gap(px(7.0))
@@ -274,7 +301,11 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Dropdown<T> {
                                 .flex_grow(1.0)
                                 .overflow_hidden()
                                 .text_ellipsis()
-                                .text_color(theme.text)
+                                .text_color(if enabled {
+                                    theme.text
+                                } else {
+                                    theme.text_disabled
+                                })
                                 .child(label),
                         )
                         .on_click({
@@ -284,6 +315,9 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Dropdown<T> {
                             let value = option.0.clone();
 
                             move |_, window, cx| {
+                                if !enabled {
+                                    return;
+                                }
                                 highlighted.write(cx, Some(idx));
                                 if let Some(on_change) = &on_change {
                                     (on_change)(&value, window, cx);
@@ -328,5 +362,25 @@ pub fn dropdown<T: Clone + PartialEq + 'static>(id: impl Into<ElementId>) -> Dro
             .justify_between()
             .gap(px(8.0))
             .w(px(150.0)),
+    }
+}
+
+#[cfg(test)]
+mod disabled_tests {
+    use super::*;
+    #[test]
+    fn disabled_choices_are_skipped_by_keyboard_navigation() {
+        let options = [
+            ("Flow", "Flow".into(), false),
+            ("Grid", "Grid".into(), true),
+            ("Mosaic", "Mosaic".into(), true),
+        ];
+        assert_eq!(enabled_highlight(None, &options, true), Some(1));
+        assert_eq!(enabled_highlight(None, &options, false), Some(2));
+        assert_eq!(enabled_highlight(Some(2), &options, true), Some(1));
+        assert_eq!(enabled_highlight(Some(1), &options, false), Some(2));
+        assert_eq!(enabled_highlight(None, &options[..1], true), None);
+        assert_eq!(enabled_highlight(None, &options[..0], false), None);
+        assert_eq!(enabled_highlight(Some(99), &options, false), Some(2));
     }
 }

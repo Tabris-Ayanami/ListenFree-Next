@@ -194,6 +194,8 @@ impl Sidebar {
     pub fn new(cx: &mut App, nav_model: Entity<NavigationHistory>) -> Entity<Self> {
         cx.new(|cx| {
             cx.observe(&nav_model, |_, _, cx| cx.notify()).detach();
+            let s=cx.global::<meliora_settings::SettingsGlobal>().model.clone();
+            cx.observe(&s,|_,_,cx|cx.notify()).detach();
 
             let sidebar_width = cx.global::<Models>().sidebar_width.clone();
             cx.observe(&sidebar_width, |_, _, cx| cx.notify()).detach();
@@ -504,7 +506,7 @@ impl Sidebar {
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render = crate::tally_render(crate::RenderedView::Sidebar);
-        let theme = cx.global::<Theme>().clone();
+        let theme = crate::ui::library::album_view::mosaic_host::chrome_theme(cx);
         let current_view = self.nav_model.read(cx).current();
         let two_column = two_column_enabled(cx);
 
@@ -744,7 +746,7 @@ impl Render for Sidebar {
                 .w(animated_width)
                 .h_full()
                 .flex_shrink_0()
-                .bg(theme.background_primary)
+                .when(!crate::ui::library::album_view::mosaic_host::mosaic_active(cx), |el|el.bg(theme.background_primary))
                 .border_r_1()
                 .border_color(theme.border_color)
                 .child(sidebar_content)

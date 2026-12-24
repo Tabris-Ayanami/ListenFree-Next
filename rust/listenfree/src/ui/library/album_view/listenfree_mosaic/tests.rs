@@ -1265,3 +1265,28 @@ fn song_row_context_menu_cover_resolver_and_localization() {
         "The Beach Boys · 13 tracks"
     );
 }
+
+#[test]
+fn resize_keeps_expanded_detail_centered_without_changing_selection_identity() {
+    let cfg=MosaicConfig {reduced_motion:true,viewport_width:1024.,viewport_height:700.,sidebar_width:216.,..Default::default()};
+    let mut state=MosaicState::new(snapshot_with(1,"",24),cfg,0.,0.);
+    let key=tile_key(0,0,0);
+    state.open_tile_by_key(&key,0.);
+    let sel=state.selection().unwrap().clone();
+    let events=state.set_viewport(800.,600.);
+    let expected=compute_camera_target(sel.base_rect,800.,600.,216.);
+    assert_eq!(state.pan(),expected);
+    assert_eq!(events,vec![MosaicEvent::CameraChanged{pan_x:expected.0,pan_y:expected.1}]);
+    assert_eq!(state.selection().unwrap().request_token,sel.request_token);
+    let active=state.projected_tiles().into_iter().find(|tile|tile.is_selected).unwrap();
+    assert!(active.screen_rect.x>=216.);
+    assert!(active.screen_rect.x+active.screen_rect.width<=800.);
+    let mut config=state.config();
+    config.sidebar_width=76.;
+    state.sync_config(config);
+    assert_eq!(state.pan(),compute_camera_target(sel.base_rect,800.,600.,76.));
+    state.close_album(10.);
+    let pan=state.pan();
+    assert!(state.set_viewport(1400.,900.).is_empty());
+    assert_eq!(state.pan(),pan);
+}
