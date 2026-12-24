@@ -29,6 +29,8 @@ impl AlbumLayout {
     }
 }
 
+fn default_ui_font_family() -> String { "SystemDefault".to_owned() }
+
 fn default_language() -> String {
     "zh-CN".to_owned()
 }
@@ -61,6 +63,9 @@ pub fn clamp_grid_min_item_width(value: f32) -> f32 {
 pub struct InterfaceSettings {
     #[serde(default = "default_language")]
     pub language: String,
+    /// Original ui.fontFamily: SystemDefault or a real local font family.
+    #[serde(default = "default_ui_font_family")]
+    pub font_family: String,
     #[serde(default)]
     pub start_in_full_screen: bool,
     /// Original ListenFree window.showTaskbarProgress, default enabled.
@@ -209,6 +214,7 @@ impl Default for InterfaceSettings {
     fn default() -> Self {
         Self {
             language: default_language(),
+            font_family: default_ui_font_family(),
             start_in_full_screen: false,
             show_taskbar_progress: true,
             theme: None,
@@ -246,6 +252,15 @@ impl Default for InterfaceSettings {
 #[cfg(test)]
 mod original_defaults {
     use super::*;
+    #[test]
+    fn original_ui_font_family_default_and_persistence() {
+        let default: InterfaceSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(default.font_family, "SystemDefault");
+        assert_eq!(InterfaceSettings::default().font_family, "SystemDefault");
+        let chosen: InterfaceSettings = serde_json::from_str(r#"{"font_family":"Noto Sans CJK SC"}"#).unwrap();
+        let restored: InterfaceSettings = serde_json::from_str(&serde_json::to_string(&chosen).unwrap()).unwrap();
+        assert_eq!(restored.font_family, "Noto Sans CJK SC");
+    }
     #[test]
     fn original_taskbar_progress_default_and_persistence() {
         let default: InterfaceSettings = serde_json::from_str("{}").unwrap();

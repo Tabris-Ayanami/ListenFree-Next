@@ -536,9 +536,6 @@ pub(crate) fn render_artist_sticky_hero(
                     .items_center()
                     .justify_center()
                     .overflow_hidden()
-                    .when(cfg!(target_os = "windows"), |this| {
-                        this.font_family("Microsoft YaHei UI")
-                    })
                     .child(
                         div()
                             .w_full()

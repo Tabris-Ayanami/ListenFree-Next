@@ -330,9 +330,6 @@ impl Render for OriginalSlider {
             .whitespace_nowrap()
             .text_size(px(layout::VALUE_LABEL_FONT_SIZE))
             .text_color(rgb(palette.value_text_rgb))
-            .when(cfg!(target_os = "windows"), |this| {
-                this.font_family(layout::VALUE_LABEL_FONT_FAMILY)
-            })
             .child(value_text);
 
         div()

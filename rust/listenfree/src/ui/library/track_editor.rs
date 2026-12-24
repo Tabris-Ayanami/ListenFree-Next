@@ -1930,9 +1930,6 @@ impl TrackEditorDialog {
                             })
                             .text_color(rgb(palette.primary_text_rgb))
                             .whitespace_nowrap()
-                            .when(cfg!(target_os = "windows"), |this| {
-                                this.font_family("Microsoft YaHei UI")
-                            })
                             .child(label),
                     ),
             )
@@ -2121,9 +2118,6 @@ impl TrackEditorDialog {
                                     } else {
                                         palette.primary_text_rgb
                                     }))
-                                    .when(cfg!(target_os = "windows"), |this| {
-                                        this.font_family("Microsoft YaHei UI")
-                                    })
                                     .child(ch)
                             }))
                     })),
@@ -2152,9 +2146,6 @@ impl TrackEditorDialog {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .overflow_hidden()
-                    .when(cfg!(target_os = "windows"), |this| {
-                        this.font_family("Microsoft YaHei UI")
-                    })
                     .child(label),
             )
             .child(
@@ -2170,9 +2161,6 @@ impl TrackEditorDialog {
                     .text_size(px(layout::FIELD_INPUT_FONT_SIZE))
                     .line_height(px(18.0))
                     .text_color(rgb(palette.primary_text_rgb))
-                    .when(cfg!(target_os = "windows"), |this| {
-                        this.font_family("Microsoft YaHei UI")
-                    })
                     // TextInput's root is flex/intrinsic; a definite width is
                     // required by its 100%-wide TextElement. Without this wrapper
                     // GPUI lays out a near-zero width input inside the flex row.
@@ -2201,9 +2189,6 @@ impl TrackEditorDialog {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .overflow_hidden()
-                    .when(cfg!(target_os = "windows"), |this| {
-                        this.font_family("Microsoft YaHei UI")
-                    })
                     .child(label),
             )
             .child(
@@ -2226,9 +2211,6 @@ impl TrackEditorDialog {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .overflow_hidden()
-                            .when(cfg!(target_os = "windows"), |this| {
-                                this.font_family("Microsoft YaHei UI")
-                            })
                             .child(value),
                     ),
             )
@@ -2329,9 +2311,6 @@ impl TrackEditorDialog {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .overflow_hidden()
-                            .when(cfg!(target_os = "windows"), |this| {
-                                this.font_family("Microsoft YaHei UI")
-                            })
                             .child(search_hint),
                     ),
             );
@@ -2421,9 +2400,6 @@ impl TrackEditorDialog {
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(palette.primary_text_rgb))
                     .whitespace_nowrap()
-                    .when(cfg!(target_os = "windows"), |this| {
-                        this.font_family("Microsoft YaHei UI")
-                    })
                     .child(tr!(
                         "LF_TRACK_EDITOR_LYRICS_TITLE",
                         "Current Lyrics · Editable"
@@ -2487,9 +2463,6 @@ impl TrackEditorDialog {
                     .text_size(px(layout::LYRICS_FONT_SIZE))
                     .line_height(px(layout::LYRICS_LINE_HEIGHT))
                     .text_color(rgb(palette.primary_text_rgb))
-                    .when(cfg!(target_os = "windows"), |this| {
-                        this.font_family("Microsoft YaHei UI")
-                    })
                     .child(self.lyrics_editor.clone()),
             )
     }
@@ -2612,9 +2585,6 @@ impl TrackEditorDialog {
                         .line_height(px(layout::FIELD_LABEL_LINE_HEIGHT))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.secondary_text_rgb))
-                        .when(cfg!(target_os = "windows"), |this| {
-                            this.font_family("Microsoft YaHei UI")
-                        })
                         .child(tr!("LF_TRACK_EDITOR_PROP_PATH", "File Path")),
                 )
                 .child(
@@ -2631,9 +2601,6 @@ impl TrackEditorDialog {
                         .overflow_hidden()
                         .text_size(px(layout::FIELD_INPUT_FONT_SIZE))
                         .text_color(rgb(palette.secondary_text_rgb))
-                        .when(cfg!(target_os = "windows"), |this| {
-                            this.font_family("Microsoft YaHei UI")
-                        })
                         .child(self.path_field.clone()),
                 ),
         );
@@ -2817,9 +2784,6 @@ impl Render for TrackEditorDialog {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .overflow_hidden()
-                            .when(cfg!(target_os = "windows"), |this| {
-                                this.font_family("Microsoft YaHei UI")
-                            })
                             .child(header_title),
                     )
                     .child(
@@ -2830,9 +2794,6 @@ impl Render for TrackEditorDialog {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .overflow_hidden()
-                            .when(cfg!(target_os = "windows"), |this| {
-                                this.font_family("Microsoft YaHei UI")
-                            })
                             .child(header_artist),
                     ),
             )
@@ -2900,9 +2861,6 @@ impl Render for TrackEditorDialog {
                                 .whitespace_nowrap()
                                 .text_ellipsis()
                                 .overflow_hidden()
-                                .when(cfg!(target_os = "windows"), |this| {
-                                    this.font_family("Microsoft YaHei UI")
-                                })
                                 .child(msg),
                         ),
                 )

@@ -8,12 +8,12 @@ use crate::theme::Theme;
 const TOOLTIP_MAX_WIDTH: f32 = 260.0;
 
 /// 所有 tooltip 容器共用的样式。
-pub fn tooltip_container(theme: &Theme) -> Div {
+pub fn tooltip_container(theme: &Theme, cx: &App) -> Div {
     div()
         .text_sm()
         .rounded(px(theme.radius_md))
         .border_1()
-        .font_family("Inter")
+        .font_family(crate::ui_font::family(cx))
         .border_color(theme.elevated_border_color)
         .bg(theme.elevated_background)
         .backdrop_blur(px(12.0))
@@ -32,7 +32,7 @@ pub struct TooltipContent {
 impl Render for TooltipContent {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<Theme>();
-        tooltip_container(theme)
+        tooltip_container(theme, cx)
             .max_w(px(TOOLTIP_MAX_WIDTH))
             .child(self.text.clone())
     }
@@ -58,7 +58,7 @@ pub struct ComplexTooltipContent {
 impl Render for ComplexTooltipContent {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<Theme>();
-        tooltip_container(theme).child((self.build_children)(window, cx))
+        tooltip_container(theme, cx).child((self.build_children)(window, cx))
     }
 }
 

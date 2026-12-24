@@ -147,9 +147,6 @@ fn render_title_block(
         .gap(px(layout::TITLE_BLOCK_GAP))
         .w_full()
         // AppTheme.fontFamily on Windows; other platforms retain system fallback.
-        .when(cfg!(target_os = "windows"), |this| {
-            this.font_family("Microsoft YaHei UI")
-        })
         .overflow_hidden()
         .child(
             div()
