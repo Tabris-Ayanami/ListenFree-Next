@@ -143,6 +143,60 @@ pub struct FlowCardBinding {
     pub snapshot_token: u64,
 }
 
+/// Geometry space actively rendered for a Cover Flow card.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FlowGeometryMode {
+    /// Planar unprojected GPUI fallback (`unprojected_bounds` / `artwork_unprojected_rect`).
+    #[default]
+    FlatFallback,
+    /// True Y-axis 3D perspective quad (`corners` / `artwork_corners`).
+    Projected3D,
+}
+
+/// Compact hit-test entry for one interactive card in `#albumFlow`-local coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlowCardHitTarget {
+    pub binding: FlowCardBinding,
+    pub z_index: i32,
+    pub interactive: bool,
+    pub clip_rect: RectF32,
+    pub geometry_mode: FlowGeometryMode,
+    pub unprojected_bounds: RectF32,
+    pub projected_corners: FlowQuad,
+}
+
+impl FlowCardHitTarget {
+    /// Returns `true` when `point` falls inside `#albumFlow`'s clip bounds and
+    /// inside this interactive card's active geometry (projected quad or flat rect).
+    pub fn contains_point(self, point: PointF32) -> bool {
+        if !self.interactive || !self.clip_rect.contains_point(point) {
+            return false;
+        }
+        match self.geometry_mode {
+            FlowGeometryMode::FlatFallback => self.unprojected_bounds.contains_point(point),
+            FlowGeometryMode::Projected3D => self.projected_corners.contains_point(point),
+        }
+    }
+}
+
+/// Returns the topmost interactive hit target containing `point`, matching the
+/// exact reverse of back-to-front paint order `(z_index, album_index)`.
+///
+/// Independent of slice ordering so callers never rely on pre-sorted inputs.
+pub fn hit_test_targets(targets: &[FlowCardHitTarget], point: PointF32) -> Option<FlowCardHitTarget> {
+    let mut best: Option<FlowCardHitTarget> = None;
+    for &target in targets {
+        if !target.contains_point(point) {
+            continue;
+        }
+        let key = (target.z_index, target.binding.album_index);
+        if best.is_none_or(|prev| key > (prev.z_index, prev.binding.album_index)) {
+            best = Some(target);
+        }
+    }
+    best
+}
+
 /// Events emitted by [`FlowState`] toward the host (always dispatched via `cx.defer`
 /// inside `ListenFreeAlbumFlow`).
 #[derive(Clone, Debug, PartialEq)]
@@ -161,8 +215,13 @@ pub enum FlowEvent {
         is_filtered: bool,
     },
     /// Mirrors `prepareCollectionTransition("Album", ...)` (`LibraryPage.qml:139-151, 365-370`).
-    /// `source_frame` and `source_artwork` are expressed in page coordinates (including
+    ///
+    /// All rectangles and quads are expressed in page coordinates (including
     /// `FLOW_TOP_Y = 82.0`), matching `mappedRect(item)` relative to `LibraryPage`.
+    /// Both flat fallback and true perspective-projected geometries are always
+    /// supplied; `source_frame` and `source_artwork` resolve to whichever mode
+    /// matches `geometry_mode` so neither flat fallback nor GPU perspective jumps
+    /// on transition start (including mid-animation opens).
     OpenAlbumRequested {
         binding: FlowCardBinding,
         title: String,
@@ -170,8 +229,20 @@ pub enum FlowEvent {
         tint_rgb: u32,
         cover_target: CoverTarget,
         cover_pixel_size: u32,
+        geometry_mode: FlowGeometryMode,
+        angle_deg: f32,
         source_frame: RectF32,
         source_artwork: RectF32,
+        flat_source_frame: RectF32,
+        flat_source_artwork: RectF32,
+        /// 4-corner AABB enclosing the projected card quad in page coordinates
+        /// (matches `projected_frame_corners.mapped_diagonal_rect().x/width` while
+        /// avoiding clipping the closer corner on tilted cards).
+        projected_source_frame: RectF32,
+        /// 4-corner AABB enclosing the projected artwork quad in page coordinates.
+        projected_source_artwork: RectF32,
+        projected_frame_corners: FlowQuad,
+        projected_artwork_corners: FlowQuad,
     },
 }
 
@@ -278,6 +349,58 @@ pub struct FlowRenderFrame {
     pub empty_search_text: Option<String>,
     pub cards: Vec<FlowCardRenderPayload>,
     pub reflections: Vec<FlowReflectionRenderPayload>,
+}
+
+impl FlowCardRenderPayload {
+    /// Builds a compact hit-test target using the geometry mode actually rendered
+    /// for this card (`Projected3D` quad or `FlatFallback` axis-aligned rect).
+    pub fn hit_target(&self, mode: FlowGeometryMode) -> FlowCardHitTarget {
+        FlowCardHitTarget {
+            binding: self.binding,
+            z_index: self.z_index,
+            interactive: self.interactive,
+            clip_rect: self.clip_rect,
+            geometry_mode: mode,
+            unprojected_bounds: self.unprojected_bounds,
+            projected_corners: self.corners,
+        }
+    }
+
+    /// Axis-aligned bounds representing this card under `mode`.
+    pub fn hit_bounds(&self, mode: FlowGeometryMode) -> RectF32 {
+        match mode {
+            FlowGeometryMode::FlatFallback => self.unprojected_bounds,
+            FlowGeometryMode::Projected3D => self.corners.bounding_rect(),
+        }
+    }
+
+    /// Returns `true` if `point` (in `#albumFlow`-local coordinates) hits this card.
+    pub fn hit_test_point(&self, point: PointF32, mode: FlowGeometryMode) -> bool {
+        self.hit_target(mode).contains_point(point)
+    }
+}
+
+impl FlowRenderFrame {
+    /// Hit-tests `point` (in `#albumFlow`-local coordinates) front-to-back across
+    /// interactive cards using `mode`, respecting `z_index` and `#albumFlow` clipping.
+    pub fn hit_test_point(
+        &self,
+        point: PointF32,
+        mode: FlowGeometryMode,
+    ) -> Option<FlowCardBinding> {
+        let mut best: Option<FlowCardHitTarget> = None;
+        for card in &self.cards {
+            let target = card.hit_target(mode);
+            if !target.contains_point(point) {
+                continue;
+            }
+            let key = (target.z_index, target.binding.album_index);
+            if best.is_none_or(|prev| key > (prev.z_index, prev.binding.album_index)) {
+                best = Some(target);
+            }
+        }
+        best.map(|target| target.binding)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -549,6 +672,9 @@ pub struct FlowState {
     selected_album_id: Option<i64>,
     position_restored: bool,
     last_persisted_index: Option<usize>,
+    /// Active geometry mode used by default for `OpenAlbumRequested` and point hit-testing.
+    /// Defaults to `FlatFallback` until a GPU perspective renderer is attached.
+    geometry_mode: FlowGeometryMode,
     /// Bounded window of at most `2 * DELEGATE_WINDOW_RADIUS + 1` (9) live delegates.
     delegates: Vec<FlowDelegateState>,
 }
@@ -574,8 +700,17 @@ impl FlowState {
             selected_album_id: None,
             position_restored: false,
             last_persisted_index: None,
+            geometry_mode: FlowGeometryMode::FlatFallback,
             delegates: Vec::new(),
         }
+    }
+
+    pub fn geometry_mode(&self) -> FlowGeometryMode {
+        self.geometry_mode
+    }
+
+    pub fn set_geometry_mode(&mut self, mode: FlowGeometryMode) {
+        self.geometry_mode = mode;
     }
 
     fn allocate_token(&mut self) -> u64 {
@@ -883,6 +1018,17 @@ impl FlowState {
     /// - adjacent card (`distance == 1 || distance == 2`): select first (no open);
     /// - center card (`distance == 0`): emit `OpenAlbumRequested`.
     pub fn click_card_bound(&mut self, binding: FlowCardBinding, now_ms: f64) -> Vec<FlowEvent> {
+        self.click_card_bound_with_mode(binding, self.geometry_mode, now_ms)
+    }
+
+    /// Mode-explicit variant of [`Self::click_card_bound`] so callers tracking
+    /// per-card GPU vs flat fallback rendering emit matching open geometry.
+    pub fn click_card_bound_with_mode(
+        &mut self,
+        binding: FlowCardBinding,
+        mode: FlowGeometryMode,
+        now_ms: f64,
+    ) -> Vec<FlowEvent> {
         if !self.validate_binding(binding) {
             return Vec::new();
         }
@@ -894,16 +1040,124 @@ impl FlowState {
         if dist > 0 {
             return self.apply_selection_index(binding.album_index, now_ms, false);
         }
-        self.build_open_event(binding).into_iter().collect()
+        self.build_open_event(binding, mode).into_iter().collect()
     }
 
     /// Activates the currently selected center card (e.g., keyboard `Enter` / `Space`).
     pub fn activate_selected(&self) -> Option<FlowEvent> {
+        self.activate_selected_with_mode(self.geometry_mode)
+    }
+
+    /// Mode-explicit variant of [`Self::activate_selected`].
+    pub fn activate_selected_with_mode(&self, mode: FlowGeometryMode) -> Option<FlowEvent> {
         if !self.config.flow_enabled {
             return None;
         }
         let binding = self.current_binding()?;
-        self.build_open_event(binding)
+        self.build_open_event(binding, mode)
+    }
+
+    /// Zero-allocation hit-test in `#albumFlow`-local coordinates using `self.geometry_mode`.
+    pub fn hit_test_point(&self, point: PointF32) -> Option<FlowCardHitTarget> {
+        self.hit_test_point_with_mode(point, self.geometry_mode)
+    }
+
+    /// Zero-allocation hit-test in `#albumFlow`-local coordinates matching exact
+    /// back-to-front paint order (`(z_index, album_index)` descending).
+    pub fn hit_test_point_with_mode(
+        &self,
+        point: PointF32,
+        mode: FlowGeometryMode,
+    ) -> Option<FlowCardHitTarget> {
+        if !self.config.flow_enabled || self.snapshot.albums.is_empty() {
+            return None;
+        }
+        let clip_rect = RectF32::new(0.0, 0.0, self.metrics.flow_width, self.metrics.flow_height);
+        if !clip_rect.contains_point(point) {
+            return None;
+        }
+        let mut best: Option<FlowCardHitTarget> = None;
+        for delegate in &self.delegates {
+            let Some(album) = self
+                .snapshot
+                .albums
+                .get(delegate.album_index)
+                .filter(|a| a.album_id == delegate.album_id)
+            else {
+                continue;
+            };
+            let rel = relative_index(delegate.album_index, self.selected_album_index);
+            let dist = rel.unsigned_abs() as usize;
+            if dist > INTERACTIVE_RADIUS {
+                continue;
+            }
+            let ox = delegate.offset_x.current as f32;
+            let oy = delegate.offset_y.current as f32;
+            let effective_scale = (delegate.scale.current * delegate.hover_scale.current) as f32;
+            let angle_deg = delegate.angle_deg.current as f32;
+            let unprojected_bounds =
+                layout::scaled_card_rect(&self.metrics, ox, oy, effective_scale);
+            let projected_corners = layout::project_y_axis_quad(
+                unprojected_bounds.center(),
+                SizeF32::new(unprojected_bounds.width, unprojected_bounds.height),
+                angle_deg,
+                self.config.perspective_distance_px,
+            );
+            let target = FlowCardHitTarget {
+                binding: FlowCardBinding {
+                    album_id: album.album_id,
+                    album_index: delegate.album_index,
+                    generation: self.snapshot.generation,
+                    snapshot_token: self.snapshot_token,
+                },
+                z_index: layout::z_index(dist),
+                interactive: true,
+                clip_rect,
+                geometry_mode: mode,
+                unprojected_bounds,
+                projected_corners,
+            };
+            if !target.contains_point(point) {
+                continue;
+            }
+            let key = (target.z_index, target.binding.album_index);
+            if best.is_none_or(|prev| key > (prev.z_index, prev.binding.album_index)) {
+                best = Some(target);
+            }
+        }
+        best
+    }
+
+    pub fn click_point(&mut self, point: PointF32, now_ms: f64) -> Vec<FlowEvent> {
+        self.click_point_with_mode(point, self.geometry_mode, now_ms)
+    }
+
+    pub fn click_point_with_mode(
+        &mut self,
+        point: PointF32,
+        mode: FlowGeometryMode,
+        now_ms: f64,
+    ) -> Vec<FlowEvent> {
+        let Some(target) = self.hit_test_point_with_mode(point, mode) else {
+            return Vec::new();
+        };
+        self.click_card_bound_with_mode(target.binding, mode, now_ms)
+    }
+
+    pub fn hover_point(&mut self, point: Option<PointF32>, now_ms: f64) -> bool {
+        self.hover_point_with_mode(point, self.geometry_mode, now_ms)
+    }
+
+    pub fn hover_point_with_mode(
+        &mut self,
+        point: Option<PointF32>,
+        mode: FlowGeometryMode,
+        now_ms: f64,
+    ) -> bool {
+        let Some(target) = point.and_then(|pt| self.hit_test_point_with_mode(pt, mode)) else {
+            return self.clear_hover(now_ms);
+        };
+        self.set_card_hovered(target.binding, true, now_ms)
     }
 
     pub fn set_card_hovered(
@@ -1206,7 +1460,7 @@ impl FlowState {
         })
     }
 
-    fn build_open_event(&self, binding: FlowCardBinding) -> Option<FlowEvent> {
+    fn build_open_event(&self, binding: FlowCardBinding, mode: FlowGeometryMode) -> Option<FlowEvent> {
         if !self.validate_binding(binding) {
             return None;
         }
@@ -1216,7 +1470,7 @@ impl FlowState {
         }
         let rel = relative_index(binding.album_index, self.selected_album_index);
         let dist = rel.unsigned_abs() as usize;
-        let (ox, oy, scale) = if let Some(d) = self
+        let (ox, oy, scale, angle_deg) = if let Some(d) = self
             .delegates
             .iter()
             .find(|d| d.album_index == binding.album_index && d.album_id == binding.album_id)
@@ -1225,16 +1479,46 @@ impl FlowState {
                 d.offset_x.current as f32,
                 d.offset_y.current as f32,
                 (d.scale.current * d.hover_scale.current) as f32,
+                d.angle_deg.current as f32,
             )
         } else {
             (
                 layout::album_offset_x(rel, self.metrics.layout_scale),
                 layout::vertical_offset_y(dist, self.metrics.layout_scale),
                 layout::spatial_scale(dist),
+                layout::rotation_angle_deg(rel),
             )
         };
         let local_frame = layout::scaled_card_rect(&self.metrics, ox, oy, scale);
+        let center = local_frame.center();
+        let local_size = SizeF32::new(local_frame.width, local_frame.height);
         let local_art = layout::cover_rect_for_card(local_frame, self.metrics.layout_scale);
+        let projected_local_corners = layout::project_y_axis_quad(
+            center,
+            local_size,
+            angle_deg,
+            self.config.perspective_distance_px,
+        );
+        let projected_local_art_corners = layout::project_subrect_on_y_axis_plane(
+            center,
+            local_art,
+            angle_deg,
+            self.config.perspective_distance_px,
+        );
+        let flat_source_frame = local_frame.offset_y(self.metrics.flow_y);
+        let flat_source_artwork = local_art.offset_y(self.metrics.flow_y);
+        let projected_frame_corners = projected_local_corners.offset_y(self.metrics.flow_y);
+        let projected_artwork_corners = projected_local_art_corners.offset_y(self.metrics.flow_y);
+        let projected_source_frame = projected_local_corners
+            .bounding_rect()
+            .offset_y(self.metrics.flow_y);
+        let projected_source_artwork = projected_local_art_corners
+            .bounding_rect()
+            .offset_y(self.metrics.flow_y);
+        let (source_frame, source_artwork) = match mode {
+            FlowGeometryMode::FlatFallback => (flat_source_frame, flat_source_artwork),
+            FlowGeometryMode::Projected3D => (projected_source_frame, projected_source_artwork),
+        };
         let cover_target = layout::resolve_cover_target(
             album.album_id,
             album.cover_uri.as_deref(),
@@ -1247,8 +1531,16 @@ impl FlowState {
             tint_rgb: album.color_rgb.unwrap_or(DEFAULT_COLLECTION_TINT_RGB),
             cover_target,
             cover_pixel_size: layout::artwork_large_pixels(self.config.dpr),
-            source_frame: local_frame.offset_y(self.metrics.flow_y),
-            source_artwork: local_art.offset_y(self.metrics.flow_y),
+            geometry_mode: mode,
+            angle_deg,
+            source_frame,
+            source_artwork,
+            flat_source_frame,
+            flat_source_artwork,
+            projected_source_frame,
+            projected_source_artwork,
+            projected_frame_corners,
+            projected_artwork_corners,
         })
     }
 

@@ -15,8 +15,8 @@ use super::layout::{
     REFLECTION_TOP_OFFSET, RectF32, SizeF32, VERTICAL_STEP_Y, Z_BASE,
 };
 use super::model::{
-    FlowAlbumItem, FlowCardBinding, FlowConfig, FlowEvent, FlowNavigationState, FlowSnapshot,
-    FlowState,
+    self, FlowAlbumItem, FlowCardBinding, FlowConfig, FlowEvent, FlowGeometryMode,
+    FlowNavigationState, FlowSnapshot, FlowState,
 };
 
 fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
@@ -258,8 +258,16 @@ fn adjacent_click_selects_first_and_center_click_opens_with_page_coords() {
             tint_rgb,
             cover_target,
             cover_pixel_size,
+            geometry_mode,
+            angle_deg,
             source_frame,
             source_artwork,
+            flat_source_frame,
+            flat_source_artwork,
+            projected_source_frame,
+            projected_source_artwork,
+            projected_frame_corners,
+            projected_artwork_corners,
         } => {
             assert_eq!(binding.album_id, 12);
             assert_eq!(title, "Album 2");
@@ -267,6 +275,8 @@ fn adjacent_click_selects_first_and_center_click_opens_with_page_coords() {
             assert_eq!(*tint_rgb, 0x12_34_56);
             assert_eq!(*cover_target, CoverTarget::LibraryAlbum(12));
             assert_eq!(*cover_pixel_size, 960); // ceil(640 * 1.5)
+            assert_eq!(*geometry_mode, FlowGeometryMode::FlatFallback);
+            assert!(approx_eq(*angle_deg, 0.0, 1e-4));
             // Page coordinates add FLOW_TOP_Y = 82.0 to flow-local y.
             assert!(approx_eq(
                 source_frame.y,
@@ -278,6 +288,34 @@ fn adjacent_click_selects_first_and_center_click_opens_with_page_coords() {
                 center.artwork_unprojected_rect.y + FLOW_TOP_Y,
                 1e-3
             ));
+            assert_eq!(source_frame, flat_source_frame);
+            assert_eq!(source_artwork, flat_source_artwork);
+            // At settled 0° angle, flat and projected rects agree exactly.
+            assert!(approx_eq(projected_source_frame.x, flat_source_frame.x, 1e-3));
+            assert!(approx_eq(projected_source_frame.y, flat_source_frame.y, 1e-3));
+            assert!(approx_eq(
+                projected_source_frame.width,
+                flat_source_frame.width,
+                1e-3
+            ));
+            assert!(approx_eq(
+                projected_source_frame.height,
+                flat_source_frame.height,
+                1e-3
+            ));
+            assert!(approx_eq(
+                projected_source_artwork.x,
+                flat_source_artwork.x,
+                1e-3
+            ));
+            assert_eq!(
+                *projected_frame_corners,
+                center.corners.offset_y(FLOW_TOP_Y)
+            );
+            assert_eq!(
+                *projected_artwork_corners,
+                center.artwork_corners.offset_y(FLOW_TOP_Y)
+            );
         }
         other => panic!("expected OpenAlbumRequested, got {other:?}"),
     }
@@ -861,26 +899,350 @@ fn duplicate_ids_and_glass_lightness_scaling_stay_sound() {
 
 #[test]
 fn open_event_uses_live_delegate_geometry_mid_transition() {
+    // Reproduces Dot's PR #87 mid-transition case:
+    // 5 albums, initial index=1, select index=2 at 100ms, tick to 180ms, open immediately.
     let mut state = FlowState::new(FlowConfig::default());
     let albums: Vec<_> = (0..5)
         .map(|i| make_album(i + 1, &format!("A{i}"), "Ar"))
         .collect();
     state.sync_snapshot(make_snapshot(1, "", albums), 0.0);
-    // Select index 2 and catch mid-flight before settling.
     state.select_index(2, 100.0);
     assert!(state.tick(180.0));
+
     let frame = state.build_render_frame();
     let active = frame.cards.iter().find(|c| c.is_active).unwrap();
+    assert!(approx_eq(active.angle_deg, -18.666666, 1e-4));
     assert!(active.unprojected_bounds.x > frame.metrics.card_base_x);
+    let expected_proj_frame = active.corners.bounding_rect().offset_y(FLOW_TOP_Y);
+    let expected_proj_diag = active.corners.mapped_diagonal_rect().offset_y(FLOW_TOP_Y);
+    let expected_proj_art = active.artwork_corners.bounding_rect().offset_y(FLOW_TOP_Y);
+    assert!(expected_proj_frame.x > active.unprojected_bounds.x);
+    assert!(approx_eq(expected_proj_frame.x, expected_proj_diag.x, 1e-4));
+
+    // FlatFallback mode resolves `source_frame` to flat unprojected bounds while
+    // also supplying the exact projected bounds/quads.
     match state.activate_selected().unwrap() {
-        FlowEvent::OpenAlbumRequested { source_frame, .. } => {
+        FlowEvent::OpenAlbumRequested {
+            geometry_mode,
+            angle_deg,
+            source_frame,
+            source_artwork,
+            flat_source_frame,
+            flat_source_artwork,
+            projected_source_frame,
+            projected_source_artwork,
+            projected_frame_corners,
+            projected_artwork_corners,
+            ..
+        } => {
+            assert_eq!(geometry_mode, FlowGeometryMode::FlatFallback);
+            assert!(approx_eq(angle_deg, -18.666666, 1e-4));
             assert!(approx_eq(source_frame.x, active.unprojected_bounds.x, 1e-3));
             assert!(approx_eq(
                 source_frame.y,
                 active.unprojected_bounds.y + FLOW_TOP_Y,
                 1e-3
             ));
+            assert_eq!(source_frame, flat_source_frame);
+            assert_eq!(source_artwork, flat_source_artwork);
+            assert_eq!(projected_source_frame, expected_proj_frame);
+            assert_eq!(projected_source_artwork, expected_proj_art);
+            assert_eq!(projected_frame_corners, active.corners.offset_y(FLOW_TOP_Y));
+            assert_eq!(
+                projected_artwork_corners,
+                active.artwork_corners.offset_y(FLOW_TOP_Y)
+            );
         }
         other => panic!("expected OpenAlbumRequested, got {other:?}"),
     }
+
+    // Projected3D mode resolves `source_frame` / `source_artwork` to the live
+    // projected quad AABB (starting at the receding left edge x ≈ 542.6785,
+    // matching `mapped_diagonal_rect().x` without jumping back to 531.07666).
+    state.set_geometry_mode(FlowGeometryMode::Projected3D);
+    match state.activate_selected().unwrap() {
+        FlowEvent::OpenAlbumRequested {
+            geometry_mode,
+            angle_deg,
+            source_frame,
+            source_artwork,
+            flat_source_frame,
+            projected_source_frame,
+            projected_source_artwork,
+            ..
+        } => {
+            assert_eq!(geometry_mode, FlowGeometryMode::Projected3D);
+            assert!(approx_eq(angle_deg, -18.666666, 1e-4));
+            assert_eq!(source_frame, projected_source_frame);
+            assert_eq!(source_artwork, projected_source_artwork);
+            assert!(approx_eq(source_frame.x, expected_proj_diag.x, 1e-4));
+            assert!(approx_eq(source_frame.x, 542.6785, 1e-3));
+            assert!(approx_eq(flat_source_frame.x, 531.07666, 1e-3));
+            assert!(source_frame.x > flat_source_frame.x);
+        }
+        other => panic!("expected OpenAlbumRequested, got {other:?}"),
+    }
+}
+
+#[test]
+fn nonzero_angle_quad_bounds_and_diagonal_vs_aabb_symmetry() {
+    let center = PointF32::new(500.0, 300.0);
+    let size = SizeF32::new(290.0, 365.0);
+    let d = DEFAULT_PERSPECTIVE_DISTANCE_PX;
+
+    let flat = RectF32::new(center.x - 145.0, center.y - 182.5, size.width, size.height);
+    let center_q = layout::project_y_axis_quad(center, size, 0.0, d);
+    assert_eq!(center_q.bounding_rect(), center_q.mapped_diagonal_rect());
+    assert!(approx_eq(center_q.bounding_rect().x, flat.x, 1e-3));
+    assert!(approx_eq(center_q.bounding_rect().y, flat.y, 1e-3));
+
+    // Left card (+28°): left edge is closer (taller), right edge recedes (shorter).
+    let left_q = layout::project_y_axis_quad(center, size, 28.0, d);
+    let left_aabb = left_q.bounding_rect();
+    let left_diag = left_q.mapped_diagonal_rect();
+    assert!(approx_eq(left_aabb.x, left_diag.x, 1e-4));
+    assert!(approx_eq(left_aabb.width, left_diag.width, 1e-4));
+    // Literal QML diagonal (tl, br) omits the taller closer `bottom_left` corner.
+    assert!(left_q.bottom_left.y > left_diag.y + left_diag.height);
+    assert!(left_aabb.contains_point(left_q.bottom_left));
+    assert!(left_aabb.contains_point(left_q.top_right));
+
+    // Right card (-28°): right edge is closer (taller), left edge recedes (shorter).
+    let right_q = layout::project_y_axis_quad(center, size, -28.0, d);
+    let right_aabb = right_q.bounding_rect();
+    let right_diag = right_q.mapped_diagonal_rect();
+    assert!(approx_eq(right_aabb.x, right_diag.x, 1e-4));
+    assert!(approx_eq(right_aabb.width, right_diag.width, 1e-4));
+    // Literal QML diagonal (tl, br) omits the taller closer `top_right` corner.
+    assert!(right_q.top_right.y < right_diag.y);
+    assert!(right_aabb.contains_point(right_q.top_right));
+    assert!(right_aabb.contains_point(right_q.bottom_left));
+
+    // AABB heights are mirror-symmetric across +28° and -28°.
+    assert!(approx_eq(left_aabb.height, right_aabb.height, 1e-3));
+}
+
+#[test]
+fn nonzero_angle_edge_clip_and_degenerate_quad_hit_testing() {
+    let mut state = FlowState::new(FlowConfig {
+        viewport_width: 1000.0,
+        viewport_height: 700.0,
+        ..FlowConfig::default()
+    });
+    let albums: Vec<_> = (0..5)
+        .map(|i| make_album(i + 1, &format!("A{i}"), "Ar"))
+        .collect();
+    state.sync_snapshot(make_snapshot(1, "", albums), 0.0);
+    let frame = state.build_render_frame();
+    let right_card = frame
+        .cards
+        .iter()
+        .find(|c| c.relative_index == 1)
+        .unwrap();
+    assert!(approx_eq(right_card.angle_deg, -28.0, 1e-4));
+
+    let q = right_card.corners;
+    // Dead corner inside BOTH `unprojected_bounds` and `bounding_rect()`, strictly
+    // above the receding top-left edge (`unprojected_bounds.y < q.top_left.y`).
+    let dead_corner = PointF32::new(q.top_left.x + 2.0, right_card.unprojected_bounds.y + 1.0);
+    assert!(right_card.unprojected_bounds.y < q.top_left.y);
+    assert!(right_card.unprojected_bounds.contains_point(dead_corner));
+    assert!(q.bounding_rect().contains_point(dead_corner));
+    assert!(right_card.hit_test_point(dead_corner, FlowGeometryMode::FlatFallback));
+    assert!(!right_card.hit_test_point(dead_corner, FlowGeometryMode::Projected3D));
+
+    // Horizontal foreshortening dead zone: inside `unprojected_bounds` to the left
+    // of the receding left edge (`cos(28°) ≈ 0.883`).
+    let foreshortened_dead = PointF32::new(right_card.unprojected_bounds.x + 2.0, right_card.center.y);
+    assert!(foreshortened_dead.x < q.top_left.x);
+    assert!(right_card.unprojected_bounds.contains_point(foreshortened_dead));
+    assert!(right_card.hit_test_point(foreshortened_dead, FlowGeometryMode::FlatFallback));
+    assert!(!right_card.hit_test_point(foreshortened_dead, FlowGeometryMode::Projected3D));
+
+    // Midpoints on slanted top/bottom edges and vertical left/right edges count as hits,
+    // while points 0.05px outside are rejected.
+    let top_mid = PointF32::new(
+        (q.top_left.x + q.top_right.x) * 0.5,
+        (q.top_left.y + q.top_right.y) * 0.5,
+    );
+    let bot_mid = PointF32::new(
+        (q.bottom_left.x + q.bottom_right.x) * 0.5,
+        (q.bottom_left.y + q.bottom_right.y) * 0.5,
+    );
+    let left_mid = PointF32::new(q.top_left.x, (q.top_left.y + q.bottom_left.y) * 0.5);
+    assert!(q.contains_point(top_mid));
+    assert!(q.contains_point(bot_mid));
+    assert!(q.contains_point(left_mid));
+    assert!(q.contains_point(q.top_left));
+    assert!(q.contains_point(q.bottom_right));
+    assert!(!q.contains_point(PointF32::new(top_mid.x, top_mid.y - 0.05)));
+    assert!(!q.contains_point(PointF32::new(bot_mid.x, bot_mid.y + 0.05)));
+    assert!(!q.contains_point(PointF32::new(left_mid.x - 0.05, left_mid.y)));
+
+    // Dead corner on `right_card` above its receding top-left edge lies behind `center`
+    // (`z=30`), so in `Projected3D` it falls through to `center` rather than hitting `right_card`.
+    let center_card = frame.cards.iter().find(|c| c.is_active).unwrap();
+    assert_eq!(
+        state
+            .hit_test_point_with_mode(dead_corner, FlowGeometryMode::Projected3D)
+            .unwrap()
+            .binding
+            .album_id,
+        center_card.binding.album_id
+    );
+
+    // Unobstructed dead corner (strictly right of `center` yet still left of `right_card.center.x`,
+    // inside `unprojected_bounds` above the receding top edge): misses completely in Projected3D
+    // and hits `right_card` in FlatFallback.
+    let unobstructed_dead = PointF32::new(
+        center_card.unprojected_bounds.x + center_card.unprojected_bounds.width + 2.0,
+        right_card.unprojected_bounds.y + 0.5,
+    );
+    assert!(unobstructed_dead.x < right_card.center.x);
+    assert!(right_card.unprojected_bounds.contains_point(unobstructed_dead));
+    assert!(!right_card.corners.contains_point(unobstructed_dead));
+    assert!(!center_card.corners.contains_point(unobstructed_dead));
+    assert!(!state.hover_point_with_mode(
+        Some(unobstructed_dead),
+        FlowGeometryMode::Projected3D,
+        10.0
+    ));
+    assert!(
+        state
+            .click_point_with_mode(unobstructed_dead, FlowGeometryMode::Projected3D, 10.0)
+            .is_empty()
+    );
+    assert!(state.hover_point_with_mode(
+        Some(unobstructed_dead),
+        FlowGeometryMode::FlatFallback,
+        20.0
+    ));
+    assert!(state.hover_point_with_mode(None, FlowGeometryMode::FlatFallback, 30.0));
+
+    // Clipping rejects points outside `#albumFlow` even if inside the card geometry.
+    let mut clipped = right_card.hit_target(FlowGeometryMode::Projected3D);
+    clipped.clip_rect = RectF32::new(0.0, 0.0, q.top_left.x + 1.0, 618.0);
+    assert!(!clipped.contains_point(top_mid));
+
+    // Non-finite points and degenerate 90° edge-on quads always miss.
+    assert!(!q.contains_point(PointF32::new(f32::NAN, 300.0)));
+    assert!(!q.contains_point(PointF32::new(500.0, f32::INFINITY)));
+    let degenerate = layout::project_y_axis_quad(
+        PointF32::new(500.0, 300.0),
+        SizeF32::new(290.0, 365.0),
+        90.0,
+        DEFAULT_PERSPECTIVE_DISTANCE_PX,
+    );
+    assert!(!degenerate.contains_point(PointF32::new(500.0, 300.0)));
+}
+
+#[test]
+fn overlapping_cards_z_order_fallthrough_and_mixed_mode_hit_testing() {
+    let mut state = FlowState::new(FlowConfig {
+        viewport_width: 800.0,
+        viewport_height: 600.0,
+        ..FlowConfig::default()
+    });
+    let albums: Vec<_> = (0..7)
+        .map(|i| make_album(i + 1, &format!("A{i}"), "Ar"))
+        .collect();
+    state.sync_snapshot(make_snapshot(1, "", albums), 0.0);
+    state.select_index(3, 0.0);
+    state.tick(500.0);
+
+    let frame = state.build_render_frame();
+    let center = frame.cards.iter().find(|c| c.relative_index == 0).unwrap();
+    let left_1 = frame.cards.iter().find(|c| c.relative_index == -1).unwrap();
+    let right_1 = frame.cards.iter().find(|c| c.relative_index == 1).unwrap();
+    let right_3 = frame.cards.iter().find(|c| c.relative_index == 3).unwrap();
+    assert!(!right_3.interactive);
+
+    // Interior overlap between center (z=30) and right_1 (z=29) always hits center.
+    let overlap_pt = PointF32::new(center.corners.top_right.x - 4.0, center.center.y);
+    assert!(center.hit_test_point(overlap_pt, FlowGeometryMode::Projected3D));
+    assert!(right_1.hit_test_point(overlap_pt, FlowGeometryMode::Projected3D));
+    assert_eq!(
+        frame
+            .hit_test_point(overlap_pt, FlowGeometryMode::Projected3D)
+            .unwrap()
+            .album_id,
+        center.binding.album_id
+    );
+    assert_eq!(
+        state
+            .hit_test_point_with_mode(overlap_pt, FlowGeometryMode::Projected3D)
+            .unwrap()
+            .binding
+            .album_id,
+        center.binding.album_id
+    );
+
+    // Distance 3 card is never hit directly even at its own center.
+    assert_ne!(
+        frame
+            .hit_test_point(right_3.center, FlowGeometryMode::Projected3D)
+            .map(|b| b.album_id),
+        Some(right_3.binding.album_id)
+    );
+
+    // Dead corner fallthrough: synthesize an overlapping front angled card (`z=30`,
+    // right-tilted `-28°`) over a flat fallback neighbor (`z=29`). A point inside the
+    // front card's unprojected rect above its receding top-left edge is swallowed by
+    // the front card in FlatFallback, but falls through to the neighbor in Projected3D.
+    let front_target = center.hit_target(FlowGeometryMode::Projected3D);
+    let mut front_proj = right_1.hit_target(FlowGeometryMode::Projected3D);
+    front_proj.z_index = 30;
+    let dead_pt = PointF32::new(
+        front_proj.projected_corners.top_left.x + 2.0,
+        front_proj.unprojected_bounds.y + 1.0,
+    );
+    assert!(front_proj.unprojected_bounds.contains_point(dead_pt));
+    assert!(front_proj.projected_corners.bounding_rect().contains_point(dead_pt));
+    assert!(!front_proj.projected_corners.contains_point(dead_pt));
+
+    let mut back_flat = front_target;
+    back_flat.binding.album_id = 99;
+    back_flat.binding.album_index = 0;
+    back_flat.z_index = 29;
+    back_flat.geometry_mode = FlowGeometryMode::FlatFallback;
+    back_flat.unprojected_bounds = RectF32::new(dead_pt.x - 10.0, dead_pt.y - 10.0, 40.0, 40.0);
+
+    // Mixed mode (front Projected3D, back FlatFallback) falls through cleanly,
+    // regardless of slice order.
+    let mixed = [front_proj, back_flat];
+    assert_eq!(
+        model::hit_test_targets(&mixed, dead_pt)
+            .unwrap()
+            .binding
+            .album_id,
+        99
+    );
+
+    // Same point blocked if front card uses FlatFallback.
+    let mut front_flat = front_proj;
+    front_flat.geometry_mode = FlowGeometryMode::FlatFallback;
+    let blocked = [back_flat, front_flat];
+    assert_eq!(
+        model::hit_test_targets(&blocked, dead_pt)
+            .unwrap()
+            .binding
+            .album_id,
+        right_1.binding.album_id
+    );
+
+    // Equal z_index tie-break (z=29): higher `album_index` wins, matching the
+    // exact reverse of back-to-front `(z_index, album_index)` paint order.
+    let mut tie_low = left_1.hit_target(FlowGeometryMode::FlatFallback);
+    tie_low.unprojected_bounds = RectF32::new(100.0, 100.0, 80.0, 80.0);
+    let mut tie_high = right_1.hit_target(FlowGeometryMode::FlatFallback);
+    tie_high.unprojected_bounds = RectF32::new(100.0, 100.0, 80.0, 80.0);
+    assert_eq!(tie_low.z_index, tie_high.z_index);
+    assert!(tie_high.binding.album_index > tie_low.binding.album_index);
+    assert_eq!(
+        model::hit_test_targets(&[tie_high, tie_low], PointF32::new(140.0, 140.0))
+            .unwrap()
+            .binding
+            .album_id,
+        tie_high.binding.album_id
+    );
 }

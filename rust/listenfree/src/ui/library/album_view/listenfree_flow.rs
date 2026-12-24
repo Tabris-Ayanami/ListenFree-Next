@@ -22,11 +22,16 @@
 //!   [`Self::set_perspective_renderer`] receives [`FlowCardRenderPayload`] with
 //!   exact 3D-projected `corners`, `artwork_corners`, `angle_deg`, `center`,
 //!   `clip_rect`, and shared `cover_target` / `cover_pixel_size` in
-//!   `#albumFlow`-local logical coordinates. When unset, this component renders
-//!   honest flat GPUI card chrome (exact `GlassSurface` gradient, border, shadow,
-//!   cover placeholder/image, typography, scale, opacity, offsets, and z-order)
-//!   with **NO** fake 2D skew/shear or horizontal squash masquerading as 3D
-//!   perspective.
+//!   `#albumFlow`-local logical coordinates. While attached, pointer hover/click
+//!   hit-testing runs at stage level across each interactive card's actual
+//!   projected 4-corner quad (or flat rect on per-card fallback) in reverse
+//!   `(z_index, album_index)` order, and `OpenAlbumRequested` resolves
+//!   `source_frame`/`source_artwork` to projected geometry while also supplying
+//!   flat fallback geometry. When unset, this component renders honest flat GPUI
+//!   card chrome (exact `GlassSurface` gradient, border, shadow, cover
+//!   placeholder/image, typography, scale, opacity, offsets, and z-order) with
+//!   flat rectangular hitboxes and **NO** fake 2D skew/shear or horizontal
+//!   squash masquerading as 3D perspective.
 //! - **Vertically flipped artwork reflection requires Dot's GPU callback**:
 //!   [`Self::set_reflection_renderer`] receives [`FlowReflectionRenderPayload`]
 //!   (`274 * layoutScale`, `flip_y = true`, `layer_opacity = 0.18`,
@@ -52,13 +57,14 @@ pub mod model;
 #[cfg(test)]
 mod tests;
 
-use std::{path::Path, rc::Rc, time::Instant};
+use std::{cell::Cell, path::Path, rc::Rc, time::Instant};
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, ElementId, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollWheelEvent,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
-    linear_color_stop, linear_gradient, prelude::FluentBuilder, px, rgb, rgba,
+    AnyElement, App, ClickEvent, Context, CursorStyle, ElementId, FocusHandle, Focusable,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollWheelEvent, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img, linear_color_stop,
+    linear_gradient, prelude::FluentBuilder, px, rgb, rgba,
 };
 
 use crate::ui::components::{
@@ -69,8 +75,9 @@ use crate::ui::components::{
 use self::layout::{CoverTarget, FlowPalette};
 pub use self::layout::{FlowLocale, FlowMetrics, FlowQuad, PointF32, RectF32, SizeF32};
 pub use self::model::{
-    FlowAlbumItem, FlowCardBinding, FlowCardRenderPayload, FlowConfig, FlowEvent,
-    FlowNavigationState, FlowReflectionRenderPayload, FlowRenderFrame, FlowSnapshot, FlowState,
+    FlowAlbumItem, FlowCardBinding, FlowCardHitTarget, FlowCardRenderPayload, FlowConfig,
+    FlowEvent, FlowGeometryMode, FlowNavigationState, FlowReflectionRenderPayload, FlowRenderFrame,
+    FlowSnapshot, FlowState,
 };
 
 /// Host event callback always invoked through `cx.defer` to avoid re-entrancy.
@@ -184,6 +191,13 @@ pub struct ListenFreeAlbumFlow {
     on_event: Option<FlowEventHandler>,
     perspective_renderer: Option<FlowPerspectiveCardRenderer>,
     reflection_renderer: Option<FlowReflectionRenderer>,
+    /// Window-space logical origin of `#library-album-flow`, updated in `canvas` prepaint.
+    stage_origin: Rc<Cell<Option<(f32, f32)>>>,
+    /// Per-card hit targets matching the exact geometry rendered in the last frame
+    /// (bounded to `<= 5` interactive cards). Used in GPU mode for quad + z-order hits.
+    hit_targets: Vec<FlowCardHitTarget>,
+    pointer_over_interactive: bool,
+    pressed_binding: Option<FlowCardBinding>,
 }
 
 impl ListenFreeAlbumFlow {
@@ -197,6 +211,10 @@ impl ListenFreeAlbumFlow {
             on_event: None,
             perspective_renderer: None,
             reflection_renderer: None,
+            stage_origin: Rc::new(Cell::new(None)),
+            hit_targets: Vec::with_capacity(layout::INTERACTIVE_RADIUS * 2 + 1),
+            pointer_over_interactive: false,
+            pressed_binding: None,
         }
     }
 
@@ -206,7 +224,40 @@ impl ListenFreeAlbumFlow {
 
     /// Attaches Dot's GPU renderer for true ±28° Y-axis perspective cards.
     pub fn set_perspective_renderer(&mut self, renderer: Option<FlowPerspectiveCardRenderer>) {
+        let mode = if renderer.is_some() {
+            FlowGeometryMode::Projected3D
+        } else {
+            FlowGeometryMode::FlatFallback
+        };
         self.perspective_renderer = renderer;
+        self.state.set_geometry_mode(mode);
+        self.hit_targets.clear();
+        self.pointer_over_interactive = false;
+        self.pressed_binding = None;
+    }
+
+    fn local_stage_point(&self, window_x: f32, window_y: f32) -> Option<PointF32> {
+        let (ox, oy) = self.stage_origin.get()?;
+        let lx = window_x - ox;
+        let ly = window_y - oy;
+        if lx.is_finite() && ly.is_finite() {
+            Some(PointF32::new(lx, ly))
+        } else {
+            None
+        }
+    }
+
+    fn selected_rendered_mode(&self) -> FlowGeometryMode {
+        self.state
+            .selected_album_id()
+            .and_then(|id| {
+                let idx = self.state.selected_album_index();
+                self.hit_targets
+                    .iter()
+                    .find(|t| t.binding.album_index == idx && t.binding.album_id == id)
+                    .map(|t| t.geometry_mode)
+            })
+            .unwrap_or_else(|| self.state.geometry_mode())
     }
 
     /// Attaches Dot's GPU renderer for vertically flipped artwork reflections.
@@ -320,7 +371,8 @@ impl ListenFreeAlbumFlow {
                 changed
             }
             "enter" | "space" => {
-                if let Some(open_ev) = self.state.activate_selected() {
+                let mode = self.selected_rendered_mode();
+                if let Some(open_ev) = self.state.activate_selected_with_mode(mode) {
                     self.emit_events(vec![open_ev], cx);
                     true
                 } else {
@@ -468,6 +520,8 @@ impl ListenFreeAlbumFlow {
             .into_any_element()
     }
 
+    /// Flat fallback rectangular hitbox used ONLY when no interactive card is
+    /// rendered through Dot's GPU perspective callback.
     fn render_card_hitbox(
         &self,
         payload: &FlowCardRenderPayload,
@@ -498,7 +552,11 @@ impl ListenFreeAlbumFlow {
                         }
                     }))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let events = this.state.click_card_bound(binding, this.now_ms());
+                        let events = this.state.click_card_bound_with_mode(
+                            binding,
+                            FlowGeometryMode::FlatFallback,
+                            this.now_ms(),
+                        );
                         this.focus_handle.focus(window, cx);
                         this.emit_events(events, cx);
                         cx.stop_propagation();
@@ -540,20 +598,48 @@ impl Render for ListenFreeAlbumFlow {
         let frame = self.state.build_render_frame();
         let metrics = frame.metrics;
 
-        // Build visual layers (back-to-front by ascending z_index).
+        // Build visual layers (back-to-front by ascending z_index) and record
+        // exact per-card rendered geometry modes for hit-testing and open events.
+        self.hit_targets.clear();
+        let mut has_projected_interactive = false;
         let mut visual_elements = Vec::with_capacity(frame.cards.len());
-        let mut hitbox_elements = Vec::with_capacity(frame.cards.len());
+        let mut flat_hitbox_cards = Vec::with_capacity(frame.cards.len());
         for card in &frame.cards {
             if !card.visual_loaded {
                 continue;
             }
-            let visual = self
+            let projected_visual = self
                 .perspective_renderer
                 .as_ref()
-                .and_then(|renderer| renderer(card, &metrics, window, cx))
+                .and_then(|renderer| renderer(card, &metrics, window, cx));
+            let card_mode = if projected_visual.is_some() {
+                FlowGeometryMode::Projected3D
+            } else {
+                FlowGeometryMode::FlatFallback
+            };
+            let visual = projected_visual
                 .unwrap_or_else(|| self.render_flat_card_visual(card, &metrics, palette, cfg.dpr));
             visual_elements.push(visual);
             if card.interactive {
+                self.hit_targets.push(card.hit_target(card_mode));
+                if card_mode == FlowGeometryMode::Projected3D {
+                    has_projected_interactive = true;
+                } else {
+                    flat_hitbox_cards.push(card);
+                }
+            }
+        }
+
+        // Only mount axis-aligned per-card hitbox divs in pure flat fallback mode.
+        // When any interactive card renders with true perspective, pointer hit-testing
+        // runs on `#library-album-flow` across `self.hit_targets` using each card's
+        // actual geometry (4-corner projected quad or flat fallback rect) and z-order.
+        let mut hitbox_elements = Vec::new();
+        if !has_projected_interactive {
+            self.pointer_over_interactive = false;
+            self.pressed_binding = None;
+            hitbox_elements.reserve(flat_hitbox_cards.len());
+            for card in flat_hitbox_cards {
                 hitbox_elements.push(self.render_card_hitbox(card, cx));
             }
         }
@@ -571,6 +657,7 @@ impl Render for ListenFreeAlbumFlow {
 
         let stops = palette.reflection_stops();
         let empty_search = frame.empty_search_text;
+        let origin_cell = self.stage_origin.clone();
 
         div()
             .id(self.id.clone())
@@ -632,6 +719,105 @@ impl Render for ListenFreeAlbumFlow {
                                 cx.notify();
                             }
                         }))
+                        .when(has_projected_interactive, |stage| {
+                            stage
+                                .cursor(if self.pointer_over_interactive {
+                                    CursorStyle::PointingHand
+                                } else {
+                                    CursorStyle::Arrow
+                                })
+                                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                                    let wx: f32 = ev.position.x.into();
+                                    let wy: f32 = ev.position.y.into();
+                                    let hit = this
+                                        .local_stage_point(wx, wy)
+                                        .and_then(|pt| model::hit_test_targets(&this.hit_targets, pt));
+                                    let now_ms = this.now_ms();
+                                    let over = hit.is_some();
+                                    let hover_changed = match hit {
+                                        Some(target) => {
+                                            this.state.set_card_hovered(target.binding, true, now_ms)
+                                        }
+                                        None => this.state.clear_hover(now_ms),
+                                    };
+                                    if over != this.pointer_over_interactive || hover_changed {
+                                        this.pointer_over_interactive = over;
+                                        cx.notify();
+                                    }
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                        let wx: f32 = ev.position.x.into();
+                                        let wy: f32 = ev.position.y.into();
+                                        let hit = this.local_stage_point(wx, wy).and_then(|pt| {
+                                            model::hit_test_targets(&this.hit_targets, pt)
+                                        });
+                                        if let Some(target) = hit {
+                                            this.pressed_binding = Some(target.binding);
+                                            this.focus_handle.focus(window, cx);
+                                            cx.stop_propagation();
+                                        } else {
+                                            this.pressed_binding = None;
+                                        }
+                                    }),
+                                )
+                                .on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                                        let Some(pressed) = this.pressed_binding.take() else {
+                                            return;
+                                        };
+                                        let wx: f32 = ev.position.x.into();
+                                        let wy: f32 = ev.position.y.into();
+                                        let hit = this.local_stage_point(wx, wy).and_then(|pt| {
+                                            model::hit_test_targets(&this.hit_targets, pt)
+                                        });
+                                        if let Some(target) = hit
+                                            && target.binding == pressed
+                                        {
+                                            let events = this.state.click_card_bound_with_mode(
+                                                pressed,
+                                                target.geometry_mode,
+                                                this.now_ms(),
+                                            );
+                                            this.emit_events(events, cx);
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                                .on_mouse_up_out(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _: &MouseUpEvent, _, _| {
+                                        this.pressed_binding = None;
+                                    }),
+                                )
+                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                    if !*hovered {
+                                        let hover_changed = this.state.clear_hover(this.now_ms());
+                                        if this.pointer_over_interactive || hover_changed {
+                                            this.pointer_over_interactive = false;
+                                            cx.notify();
+                                        }
+                                    }
+                                }))
+                                .child(
+                                    div().absolute().inset_0().child(
+                                        canvas(
+                                            move |bounds, _, _| {
+                                                let ox: f32 = bounds.origin.x.into();
+                                                let oy: f32 = bounds.origin.y.into();
+                                                if ox.is_finite() && oy.is_finite() {
+                                                    origin_cell.set(Some((ox, oy)));
+                                                }
+                                            },
+                                            |_, (), _, _| {},
+                                        )
+                                        .size_full(),
+                                    ),
+                                )
+                        })
                         // Reflection clip slot at z = 0 behind cards (`LibraryPage.qml:378-448`;
                         // cards have `z = 26..=30`). When `reflection_renderer` is unattached,
                         // keep the slot empty rather than painting an unflipped copy or mask slab.
@@ -670,7 +856,7 @@ impl Render for ListenFreeAlbumFlow {
                         )
                         // Visual cards back-to-front (`z = 26..=30`).
                         .children(visual_elements)
-                        // Interactive hitboxes for `distance <= 2` (`LibraryPage.qml:265`).
+                        // Flat fallback hitboxes only; empty in GPU true-perspective mode.
                         .children(hitbox_elements),
                 )
             })

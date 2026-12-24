@@ -197,6 +197,29 @@ impl RectF32 {
             ..self
         }
     }
+
+    /// Returns `true` when `point` lies inside or on the boundary of a finite,
+    /// positive-area rectangle.
+    pub fn contains_point(self, point: PointF32) -> bool {
+        if !self.x.is_finite()
+            || !self.y.is_finite()
+            || !self.width.is_finite()
+            || !self.height.is_finite()
+            || !point.x.is_finite()
+            || !point.y.is_finite()
+            || self.width <= 0.0
+            || self.height <= 0.0
+        {
+            return false;
+        }
+        let px = point.x as f64;
+        let py = point.y as f64;
+        let left = self.x as f64;
+        let top = self.y as f64;
+        let right = left + self.width as f64;
+        let bottom = top + self.height as f64;
+        px >= left && px <= right && py >= top && py <= bottom
+    }
 }
 
 /// Perspective-projected four corners of a card or inner artwork quad on a
@@ -231,6 +254,119 @@ impl FlowQuad {
         ]
         .into_iter()
         .all(f32::is_finite)
+    }
+
+    /// Translates all four corners vertically by `dy`.
+    pub fn offset_y(self, dy: f32) -> Self {
+        Self {
+            top_left: PointF32::new(self.top_left.x, self.top_left.y + dy),
+            top_right: PointF32::new(self.top_right.x, self.top_right.y + dy),
+            bottom_right: PointF32::new(self.bottom_right.x, self.bottom_right.y + dy),
+            bottom_left: PointF32::new(self.bottom_left.x, self.bottom_left.y + dy),
+        }
+    }
+
+    /// Axis-aligned bounding rectangle enclosing all four projected corners.
+    ///
+    /// For Y-axis rotation this matches `mapped_diagonal_rect().x/width` exactly
+    /// while enclosing both the receding and closer vertical edges symmetrically
+    /// for both positive (`+28°`) and negative (`-28°`) angles.
+    pub fn bounding_rect(self) -> RectF32 {
+        if !self.is_finite() {
+            return RectF32::default();
+        }
+        let min_x = self
+            .top_left
+            .x
+            .min(self.top_right.x)
+            .min(self.bottom_right.x)
+            .min(self.bottom_left.x);
+        let max_x = self
+            .top_left
+            .x
+            .max(self.top_right.x)
+            .max(self.bottom_right.x)
+            .max(self.bottom_left.x);
+        let min_y = self
+            .top_left
+            .y
+            .min(self.top_right.y)
+            .min(self.bottom_right.y)
+            .min(self.bottom_left.y);
+        let max_y = self
+            .top_left
+            .y
+            .max(self.top_right.y)
+            .max(self.bottom_right.y)
+            .max(self.bottom_left.y);
+        RectF32::new(min_x, min_y, max_x - min_x, max_y - min_y)
+    }
+
+    /// Two-corner diagonal rectangle matching literal QML `mappedRect(item)`
+    /// (`LibraryPage.qml:132-137`, mapping only `topLeft` and `bottomRight`).
+    /// Note: when `angle_deg != 0`, the closer off-diagonal corner (`top_right`
+    /// for negative angle, `bottom_left` for positive angle) extends outside this rect.
+    pub fn mapped_diagonal_rect(self) -> RectF32 {
+        if !self.is_finite() {
+            return RectF32::default();
+        }
+        let min_x = self.top_left.x.min(self.bottom_right.x);
+        let max_x = self.top_left.x.max(self.bottom_right.x);
+        let min_y = self.top_left.y.min(self.bottom_right.y);
+        let max_y = self.top_left.y.max(self.bottom_right.y);
+        RectF32::new(min_x, min_y, max_x - min_x, max_y - min_y)
+    }
+
+    /// Winding-independent point-in-convex-quad test computed in `f64` precision.
+    ///
+    /// Rejects non-finite inputs and degenerate zero-area/collapsed quads. Uses a
+    /// perpendicular tolerance scaled by edge length (`1e-4 px`) so `f32`-rounded
+    /// points lying on slanted projected edges are classified consistently inside.
+    pub fn contains_point(self, point: PointF32) -> bool {
+        if !self.is_finite() || !point.x.is_finite() || !point.y.is_finite() {
+            return false;
+        }
+        let verts = [
+            (self.top_left.x as f64, self.top_left.y as f64),
+            (self.top_right.x as f64, self.top_right.y as f64),
+            (self.bottom_right.x as f64, self.bottom_right.y as f64),
+            (self.bottom_left.x as f64, self.bottom_left.y as f64),
+        ];
+        let mut twice_area = 0.0_f64;
+        for i in 0..4 {
+            let (x0, y0) = verts[i];
+            let (x1, y1) = verts[(i + 1) % 4];
+            twice_area += x0 * y1 - x1 * y0;
+        }
+        if twice_area.abs() <= 1e-3 {
+            return false;
+        }
+
+        let px = point.x as f64;
+        let py = point.y as f64;
+        let mut has_pos = false;
+        let mut has_neg = false;
+        for i in 0..4 {
+            let (x0, y0) = verts[i];
+            let (x1, y1) = verts[(i + 1) % 4];
+            let ex = x1 - x0;
+            let ey = y1 - y0;
+            let edge_len = ex.hypot(ey);
+            if edge_len <= 1e-6 {
+                return false;
+            }
+            let cross = ex * (py - y0) - ey * (px - x0);
+            let tol = 1e-4 * edge_len;
+            if cross > tol {
+                has_pos = true;
+            } else if cross < -tol {
+                has_neg = true;
+            }
+            if has_pos && has_neg {
+                return false;
+            }
+        }
+        true
     }
 }
 
