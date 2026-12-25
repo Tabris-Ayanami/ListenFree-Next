@@ -49,6 +49,11 @@ impl LocalClientSession {
             response.accepted && response.snapshot.is_some(),
             "core did not provide a reconnect snapshot"
         );
+        // Reject before touching the live GUI queue, not only before emitting
+        // events. A restarted core must not silently adopt a different source
+        // profile/capability.
+        ensure!(response.snapshot.as_ref().unwrap().authorized_source_profile
+            == self.snapshot().authorized_source_profile, "core source profile changed on reconnect");
         let update = self.ingest(response)?;
         self.client = replacement;
         Ok(update)

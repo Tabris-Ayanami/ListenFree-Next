@@ -87,3 +87,45 @@ the ordinary GUI and independent core. Audio samples never cross IPC. Only
 the bounded 240-point pre/post dB displays and clipping state travel over an
 authenticated EQ viewer connection, and the last viewer disconnect releases
 the FFT scratch and parks its original decoder tap.
+
+## Optional Windows authorized LX core
+
+The ordinary core CLI `serve` remains local-only. On Windows, an explicitly
+started `serve-authorized` core can own the existing approved LuoXue JS
+playback queue (including mixed local entries). It must be the
+`listenfree-core.exe` in the **same verified portable bundle** as
+`ListenFreeNext.exe` and the official sibling `listenfree-sourcehost.exe`.
+The core session profile is still a different absolute directory from the
+GUI data folder. The core never accepts a script body, cookie, signed audio
+URL or arbitrary origin over IPC. The exact selected source generation and
+durable origin approval are checked at the queue boundary and again by the
+existing Windows LPAC SourceHost and HTTPS broker on actual resolve, seek,
+next-track pre-opening and refresh. Revocation remains effective in the
+core even if the GUI is closed.
+
+Use the existing source-manager workflow inside the portable GUI to import
+your own lawful source, approve the exact origins and explicitly reconnect.
+Do not send source scripts or credentials to anyone. Quit the ordinary GUI,
+then in the same portable directory:
+
+```powershell
+# Terminal A; choose an isolated directory, not the GUI's data directory.
+$coreProfile = Join-Path $env:TEMP "ListenFreeAuthorizedCoreAcceptance"
+New-Item -ItemType Directory -Force $coreProfile | Out-Null
+.\listenfree-core.exe serve-authorized $coreProfile
+
+# Terminal B; same verified bundle and absolute core session directory.
+$env:LISTENFREE_CORE_PROFILE = Join-Path $env:TEMP "ListenFreeAuthorizedCoreAcceptance"
+.\ListenFreeNext.exe
+```
+
+A fresh GUI must still explicitly reconnect the selected source in Settings
+to enable the existing catalog and lyric controls. Core playback itself
+uses its durable approved identity, independently of a live GUI probe.
+If the source changes, prior queue occurrences remain visible but old
+authorization cannot be reused. Other provider identities, arbitrary HTTP
+URLs and Endless catalog mode are not accepted by this core route.
+Linux explicitly rejects `serve-authorized`; no unsandboxed source execution
+fallback is provided. Explicit Windows runtime verification of the LPAC and
+actual authorized source is required; cloud tests use synthetic identity,
+grant, local files and rejection tests only, never external protected music.

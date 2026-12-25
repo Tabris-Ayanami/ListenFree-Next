@@ -7,6 +7,8 @@ pub mod client_session;
 mod endpoint;
 pub mod local_control;
 pub mod mirror;
+#[cfg(feature = "online_sources")]
+pub mod source_control;
 mod spectrum_service;
 use crate::{
     core_control::{CoreReply, CoreRequest},
@@ -121,6 +123,9 @@ pub struct QueueEntry {
     pub db_id: Option<i64>,
     pub album_id: Option<i64>,
     pub duration_s: Option<i64>,
+    #[cfg(feature = "online_sources")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorized: Option<source_control::AuthorizedCoreQueue>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CorePlaybackFailure {
@@ -156,6 +161,9 @@ pub struct Snapshot {
     pub position_broadcast_active: bool,
     #[serde(default)]
     pub spectrum_active: bool,
+    /// Hash of the explicitly bound portable GUI data profile; no path or credential is sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorized_source_profile: Option<[u8; 32]>,
     pub metadata: Option<DisplayMetadata>,
     pub last_error: Option<String>,
     #[serde(default)]
@@ -486,6 +494,7 @@ struct Host {
     running: AtomicBool,
     active_viewers: AtomicUsize,
     spectrum: SpectrumService,
+    authorized_source_profile: Option<[u8; 32]>,
     endpoint: Endpoint,
     address: SocketAddrV4,
 }
@@ -529,6 +538,10 @@ impl Host {
                     db_id: row.get_db_id(),
                     album_id: row.get_db_album_id(),
                     duration_s: row.known_duration(),
+                    #[cfg(feature = "online_sources")]
+                    authorized: source_control::AuthorizedCoreQueue::from_item(row)
+                        .ok()
+                        .flatten(),
                 })
                 .collect()
         });
@@ -549,6 +562,7 @@ impl Host {
             sample_rate,
             position_broadcast_active: self.active_viewers.load(Ordering::Acquire) > 0,
             spectrum_active: self.spectrum.active(),
+            authorized_source_profile: self.authorized_source_profile,
             metadata,
             last_error,
             failure,
@@ -716,7 +730,9 @@ impl Host {
                     self.active_viewers.load(Ordering::Acquire) > 0,
                 ))
             }
-            Action::Local { control } => Some(control.resolve()?),
+            Action::Local { control } => {
+                Some(control.resolve(self.authorized_source_profile.is_some())?)
+            }
 
             Action::Spectrum { .. } => unreachable!("spectrum handled before command gate"),
             Action::Shutdown => Some(PlaybackCommand::Pause),
@@ -838,7 +854,7 @@ fn state_file(path: &Path, max: u64) -> Result<Option<fs::File>> {
     }
     Ok(Some(options.open(path)?))
 }
-fn load_session(path: &Path) -> Result<PlaybackSessionData> {
+fn load_session(path: &Path, allow_authorized: bool) -> Result<PlaybackSessionData> {
     let Some(file) = state_file(path, FRAME_MAX as u64)? else {
         return Ok(PlaybackSessionData::default());
     };
@@ -853,11 +869,13 @@ fn load_session(path: &Path) -> Result<PlaybackSessionData> {
             .all(|row| {
                 #[cfg(feature = "online_sources")]
                 if row.online_identity().is_some() {
-                    return false;
+                    return allow_authorized
+                        && source_control::AuthorizedCoreQueue::from_item(row)
+                            .is_ok_and(|value| value.is_some());
                 }
                 is_local_path(row.get_path())
             }),
-        "standalone local playback core cannot restore an online-only queue"
+        "core session contains an online entry outside its explicitly authorized profile"
     );
     Ok(session)
 }
@@ -910,19 +928,94 @@ fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 /// Run a real playback core for an explicitly chosen local profile. The process
 /// keeps the decoder, device, queue and persistence alive on client disconnect.
 /// This local milestone does not yet replace the normal GUI playback endpoint.
+pub fn source_profile_identity(data_dir: &Path) -> Result<[u8; 32]> {
+    use sha2::Digest;
+    let canonical = data_dir
+        .canonicalize()
+        .context("source profile unavailable")?;
+    ensure!(canonical.is_dir(), "source profile must be a directory");
+    Ok(Sha256::new()
+        .chain_update(b"ListenFreeNext/CoreSourceProfile/v1\0")
+        .chain_update(canonical.to_string_lossy().as_bytes())
+        .finalize()
+        .into())
+}
+
 pub fn serve(profile: &Path) -> Result<()> {
+    serve_bound(profile, None)
+}
+
+/// The user's explicit opt-in: access only the existing approved LX store in
+/// the *same portable bundle's* validated GUI profile. Windows LPAC is mandatory.
+/// No alternate sandbox, source script, URL or credential is received over IPC.
+pub fn serve_authorized(profile: &Path) -> Result<()> {
+    #[cfg(all(windows, feature = "online_sources"))]
+    {
+        let executable = std::env::current_exe()?;
+        use std::os::windows::fs::MetadataExt;
+        let sourcehost = executable.with_file_name("listenfree-sourcehost.exe");
+        let metadata = std::fs::symlink_metadata(&sourcehost)
+            .context("trusted sibling SourceHost is missing")?;
+        ensure!(
+            metadata.is_file()
+                && !metadata.file_type().is_symlink()
+                && metadata.file_attributes() & 0x400 == 0,
+            "trusted sibling SourceHost is redirected or invalid"
+        );
+        meliora_core::paths::initialize_preview_paths(&executable)?;
+        ensure!(
+            meliora_core::paths::portable_preview_root().is_some(),
+            "authorized mode requires the same verified portable GUI bundle"
+        );
+        let data_dir = meliora_core::paths::data_dir();
+        let canonical = data_dir.canonicalize()?;
+        let core_profile = profile.canonicalize()?;
+        ensure!(
+            core_profile != canonical && !core_profile.starts_with(&canonical),
+            "core session profile must be distinct from the GUI source profile"
+        );
+        serve_bound(&core_profile, Some(source_profile_identity(&canonical)?))
+    }
+    #[cfg(not(all(windows, feature = "online_sources")))]
+    {
+        let _ = profile;
+        bail!(
+            "authorized LX core mode requires Windows SourceHost isolation; no unsandboxed fallback"
+        )
+    }
+}
+
+fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>) -> Result<()> {
     let dir = endpoint::state_directory(profile, true)?;
     let _lock = endpoint::acquire_host_lock(&dir)?;
     let session_path = dir.join("playback-session.json");
     let last_path = dir.join("last-playback.json");
-    let session = load_session(&session_path)?;
+    let session = load_session(&session_path, authorized_source_profile.is_some())?;
     let last = last_playback(&last_path);
     let initial_position = session.queue_position;
     let initial_path = initial_position
         .and_then(|index| session.queue.get(index))
         .map(|item| item.get_path().clone());
-    let mut settings = PlaybackSettings::default();
-    settings.default_mode = last.mode.filter(|mode| *mode != PlaybackMode::Endless);
+    let mut settings = if authorized_source_profile.is_some() {
+        // Honor the already persisted playback policy and quality in the
+        // bound profile before any online preparation/restore. Never write
+        // the GUI's settings or adopt defaults on corrupt approval profile.
+        let settings_path = meliora_core::paths::data_dir().join("settings.json");
+        let _ = state_file(&settings_path, 2 * 1024 * 1024)?;
+        match meliora_settings::create_settings(&settings_path) {
+            meliora_settings::SettingsLoadOutcome::Loaded(settings) => settings.playback,
+            meliora_settings::SettingsLoadOutcome::Corrupt { .. } => {
+                bail!("bound GUI playback settings require recovery")
+            }
+        }
+    } else {
+        PlaybackSettings::default()
+    };
+    settings.default_mode = last
+        .mode
+        .or(settings.default_mode)
+        .filter(|mode| *mode != PlaybackMode::Endless);
+    let restore_position = settings.restore_position;
     let queue = Arc::new(RwLock::new(session.queue.clone()));
     let (storage_tx, storage_rx) = tokio::sync::watch::channel(session.clone());
     let storage_final = storage_rx.clone();
@@ -1007,11 +1100,15 @@ pub fn serve(profile: &Path) -> Result<()> {
         running: AtomicBool::new(true),
         active_viewers: AtomicUsize::new(0),
         spectrum,
+        authorized_source_profile,
         endpoint,
         address,
     });
     if let Some(index) = initial_position {
-        let offset = if last.position_index == Some(index) && last.track_path == initial_path {
+        let offset = if restore_position
+            && last.position_index == Some(index)
+            && last.track_path == initial_path
+        {
             last.duration_ms
                 .filter(|duration| last.position_ms <= *duration)
                 .map(|duration| (last.position_ms, duration))

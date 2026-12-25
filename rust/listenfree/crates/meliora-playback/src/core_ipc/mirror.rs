@@ -37,6 +37,10 @@ impl LocalMirror {
         self.last.as_ref()
     }
     pub fn ingest(&mut self, mut current: Snapshot) -> Result<Vec<PlaybackEvent>> {
+        if let Some(last) = &self.last {
+            ensure!(last.authorized_source_profile == current.authorized_source_profile,
+                "core source profile changed");
+        }
         let same_host = self
             .last
             .as_ref()
@@ -62,6 +66,19 @@ impl LocalMirror {
             ensure!(entries.len() <= super::MAX_ENTRIES, "oversized core queue");
             let mut ids = HashSet::with_capacity(entries.len());
             for entry in &entries {
+                #[cfg(feature = "online_sources")]
+                if let Some(authorized) = &entry.authorized {
+                    ensure!(
+                        current.authorized_source_profile.is_some()
+                            && entry.db_id.is_none()
+                            && entry.album_id.is_none()
+                            && entry.path == authorized.track.queue_marker(),
+                        "unbound source identity in core queue"
+                    );
+                    authorized.validate()?;
+                    ensure!(ids.insert(entry.uid), "duplicate remote queue identity");
+                    continue;
+                }
                 ensure!(
                     is_local_path(&entry.path),
                     "unexpected non-local mirrored item"
@@ -98,8 +115,20 @@ impl LocalMirror {
                         .cloned()
                 } else {
                     None
-                }
-                .unwrap_or_else(|| QueueItemData::new(entry.path, entry.db_id, entry.album_id));
+                };
+                let item = match item {
+                    Some(item) => item,
+                    None => {
+                        #[cfg(feature = "online_sources")]
+                        if let Some(authorized) = entry.authorized {
+                            authorized.restore_display()?
+                        } else {
+                            QueueItemData::new(entry.path, entry.db_id, entry.album_id)
+                        }
+                        #[cfg(not(feature = "online_sources"))]
+                        QueueItemData::new(entry.path, entry.db_id, entry.album_id)
+                    }
+                };
                 item.set_known_duration(entry.duration_s);
                 new_order.push(entry.uid);
                 new_rows.insert(entry.uid, item.clone());
@@ -245,6 +274,7 @@ mod tests {
             sample_rate: 48000,
             position_broadcast_active: false,
             spectrum_active: false,
+            authorized_source_profile: None,
             metadata: Some(DisplayMetadata {
                 title: Some("diagnostic".into()),
                 artist: None,
@@ -261,6 +291,8 @@ mod tests {
             db_id: Some(uid as i64 + 1),
             album_id: Some(1),
             duration_s: Some(5),
+            #[cfg(feature = "online_sources")]
+            authorized: None,
         }
     }
     #[test]
