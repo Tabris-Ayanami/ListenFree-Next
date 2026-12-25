@@ -357,6 +357,9 @@ impl QueueManager {
         queue.iter().position(|item| item.song_identity().as_ref() == Some(&key))
     }
 
+    /// Cheap immutable COW snapshot for an authenticated core client.
+    pub(super) fn core_queue_snapshot(&self)->Arc<Vec<QueueItemData>>{Arc::clone(&self.queue.read_recovered())}
+
     /// 当前队列位置（0 起始）；没在播放时返回 None。
     pub fn current_position(&self) -> Option<usize> {
         Self::cursor_index(self.len(), self.queue_next)

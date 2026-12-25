@@ -88,7 +88,7 @@ fn path_playable(path: &Path) -> bool {
     path.exists()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize,serde::Deserialize)]
 pub enum PlaybackState {
     Stopped,
     Playing,
@@ -139,6 +139,8 @@ pub struct PlaybackThread {
     queue: QueueManager,
     /// 启动时要应用的音量（从持久化设置恢复）。
     initial_volume: f64,
+    core_revision:u64,
+    core_volume:f64,
     /// ReplayGain 自动模式当前的取向提示。
     rg_auto_hint: ReplayGainAutoHint,
     /// 上次元数据更新缓存下来的曲目增益。
@@ -354,6 +356,8 @@ impl PlaybackThread {
                     engine: AudioEngine::new(engine_events_tx, tap),
                     queue: queue_manager,
                     initial_volume: last_volume,
+                    core_revision:1,
+                    core_volume:last_volume,
                     rg_auto_hint: ReplayGainAutoHint::PreferTrack,
                     last_track_gain: None,
                     last_album_gain: None,
@@ -504,9 +508,24 @@ impl PlaybackThread {
         collapse_commands(&mut batch);
 
         for command in batch.drain(..) {
+            let (command, core_reply)=match command {
+                PlaybackCommand::CoreRequest(mut req)=>{
+                    let guarded=req.expected_revision.is_none_or(|r|r==self.core_revision)
+                        && req.expected_track.is_none_or(|uid|self.core_current_uid()==Some(uid));
+                    let Some(inner)=req.command.take() else {
+                        self.finish_core_request(req,guarded);continue;
+                    };
+                    if !guarded || matches!(&*inner,PlaybackCommand::CoreRequest(_)) || !self.core_command_valid(&inner) {
+                        self.finish_core_request(req,false);continue;
+                    }
+                    (*inner,Some(req))
+                }
+                command=>(command,None)
+            };
             #[cfg(feature = "online_sources")]
             if matches!(&command, PlaybackCommand::Play | PlaybackCommand::Seek(_))
                 && !self.check_source_authorization() {
+                if let Some(req)=core_reply{self.finish_core_request(req,false);}
                 continue;
             }
             if matches!(&command,
@@ -529,6 +548,7 @@ impl PlaybackThread {
             #[cfg(not(target_os = "windows"))]
             if matches!(&command, PlaybackCommand::TogglePlayPause) { self.reset_error_sequence(); }
             match command {
+                PlaybackCommand::CoreRequest(_) => unreachable!("nested remote command rejected"),
                 #[cfg(feature = "online_sources")]
                 PlaybackCommand::SourceAuthorizationChanged => {
                     if self.check_source_authorization() { self.engine.invalidate_source_preparations(); }
@@ -581,9 +601,44 @@ impl PlaybackThread {
                 }
                 PlaybackCommand::StopAfterCurrent => self.set_playback_mode(if self.current_mode() == PlaybackMode::StopAfterCurrent { PlaybackMode::LoopAll } else { PlaybackMode::StopAfterCurrent }),
             }
+            if let Some(req)=core_reply{self.finish_core_request(req,true);}
         }
         // drain 后容量仍在，归还给下一个周期继续复用。
         self.command_batch = batch;
+    }
+
+    fn core_current_uid(&self)->Option<u64>{
+        if self.state()==PlaybackState::Stopped{return None;}
+        self.queue.core_queue_snapshot().get(self.queue.current_position()?).map(|item|item.uid())
+    }
+    fn core_command_valid(&self, command:&PlaybackCommand)->bool{
+        let len=self.queue.len();
+        match command{
+            PlaybackCommand::Jump(idx)|PlaybackCommand::RemoveItem(idx)=>*idx<len,
+            PlaybackCommand::RemoveItems(indices)=>!indices.is_empty() && indices.iter().all(|idx|*idx<len),
+            PlaybackCommand::MoveItem{from,to}=>*from<len && *to<len,
+            PlaybackCommand::MoveItems{indices,to}=>!indices.is_empty() && *to<len && indices.iter().all(|idx|*idx<len),
+            PlaybackCommand::ReplaceQueueWithIndex(items,idx)=>*idx<items.len(),
+            PlaybackCommand::Seek(pos)=>pos.is_finite() && *pos>=0.0 && self.state()!=PlaybackState::Stopped,
+            PlaybackCommand::SetVolume(v)=>v.is_finite() && (0.0..=1.0).contains(v),
+            _=>true
+        }
+    }
+    fn finish_core_request(&mut self, request:crate::core_control::CoreRequest,accepted:bool){
+        self.queue.flush_pending_session();
+        let playback_state=self.state();
+        let position=self.queue.current_position();
+        let queue=self.queue.core_queue_snapshot();
+        let current_uid=if playback_state==PlaybackState::Stopped{None}else{position.and_then(|idx|queue.get(idx)).map(|item|item.uid())};
+        // A local core snapshot is a cheap shared queue, not JSON or audio.
+        // Serialization is performed later on the transport thread.
+        let current_path=if current_uid.is_some(){position.and_then(|idx|queue.get(idx)).map(|item|item.get_path().clone())}else{None};
+        request.finish(crate::core_control::CoreReply{
+            accepted,queue_revision:self.core_revision,queue,position,current_uid,current_path,playback_state,
+            position_ms:if playback_state==PlaybackState::Stopped{0}else{self.engine.position_ms().unwrap_or(0)},
+            duration_ms:if playback_state==PlaybackState::Stopped{None}else{self.duration_ms},
+            volume:self.core_volume,mode:self.current_mode(),
+        });
     }
 
     #[cfg(feature = "online_sources")]
@@ -1974,6 +2029,7 @@ impl PlaybackThread {
             warn!("Failed to set volume: {:?}", e);
         }
 
+        self.core_volume=volume;
         self.send_event(PlaybackEvent::VolumeChanged(volume));
     }
 
@@ -2138,6 +2194,7 @@ impl PlaybackThread {
     }
 
     fn send_event(&mut self, event: PlaybackEvent) {
+        if matches!(event,PlaybackEvent::QueueUpdated){self.core_revision=self.core_revision.wrapping_add(1);}
         if matches!(event, PlaybackEvent::QueueUpdated | PlaybackEvent::QueuePositionChanged(_) | PlaybackEvent::SongChanged(_)) {
             let canceled_wait = self.endless.waiting_next;
             self.invalidate_endless();
@@ -2196,6 +2253,8 @@ mod tests {
             engine: AudioEngine::new(events_tx, spectrum_tap().0),
             queue: queue_manager,
             initial_volume: 1.0,
+            core_revision:1,
+            core_volume:1.0,
             rg_auto_hint: ReplayGainAutoHint::PreferTrack,
             last_track_gain: None,
             last_album_gain: None,
@@ -2230,6 +2289,30 @@ mod tests {
             })
             .collect();
         (dir, items)
+    }
+
+    #[test]
+    fn core_queue_revision_is_checked_by_playback_thread_before_index_mutation(){
+        use crate::core_control::CoreRequest;
+        let (_dir,items)=wav_dir_items("lf-core-revision",3);
+        let original_uids:Vec<_>=items.iter().map(|item|item.uid()).collect();
+        let (mut thread,_events)=thread_with_queue(items);
+        let (tx,rx)=unbounded_channel();thread.commands_rx=rx;
+        let mut request=|thread:&mut PlaybackThread,revision,command|{
+            let (req,result)=CoreRequest::new(revision,None,command);
+            tx.send(PlaybackCommand::CoreRequest(req)).unwrap();
+            thread.command_intake();result.recv_timeout(Duration::from_secs(1)).unwrap()
+        };
+        let before=request(&mut thread,None,None);
+        assert_eq!(before.queue_revision,1);assert_eq!(before.queue.len(),3);
+        let removed=request(&mut thread,Some(before.queue_revision),Some(PlaybackCommand::RemoveItem(1)));
+        assert!(removed.accepted);assert!(removed.queue_revision>before.queue_revision);
+        assert_eq!(removed.queue.iter().map(|q|q.uid()).collect::<Vec<_>>(),vec![original_uids[0],original_uids[2]]);
+        let stale=request(&mut thread,Some(before.queue_revision),Some(PlaybackCommand::RemoveItem(0)));
+        assert!(!stale.accepted);assert_eq!(stale.queue_revision,removed.queue_revision);
+        assert_eq!(stale.queue.iter().map(|q|q.uid()).collect::<Vec<_>>(),vec![original_uids[0],original_uids[2]]);
+        // A reconnect receives the authoritative queue and not a caller-side copy.
+        let reconnected=request(&mut thread,None,None);assert_eq!(reconnected.queue_revision,removed.queue_revision);
     }
 
     #[cfg(feature = "listenfree_source_smoke")]
