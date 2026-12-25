@@ -6,8 +6,35 @@
 
 1. 在 Windows x64 安装 Git、Rustup、CMake、Visual Studio 2026 或兼容的 MSVC C++ 生成工具（含 x64 工具及 Windows SDK）。已有环境无需重装。在 x64 Developer PowerShell 执行 `rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal` 和 `rustup target add x86_64-pc-windows-msvc --toolchain 1.100.1-x86_64-pc-windows-msvc`。这些是用户自行执行的先决条件，不由 Dot 安装或改权限。
 2. 克隆私有仓库的 `dot/rust-gpui`（正式源码迁移合并后；候选期间可以单独 checkout #25 任务分支），不要修改旧 ListenFree 或 main。工作区 `rust/listenfree`，不需要重放 patch。不要复制旧 `.env`。
-3. 在仓库根运行 `./scripts/build-listenfree-windows.ps1 -Profile release -Jobs 2`（在 x64 Developer PowerShell 中，不改变系统执行策略）。如已缓存依赖可加 `-Offline`；若需要冷缓存先 `cd rust/listenfree; cargo +1.100.1-x86_64-pc-windows-msvc fetch --locked --target x86_64-pc-windows-msvc`。低内存可 `-Jobs 1`；快速开发版 `-Profile dev`；需要单元测试加 `-RunTests`。
-4. 脚本在成功链接后才生成全新便携目录、`ListenFreeNext.exe` 与精确 `ListenFreeNext.portable` 标记；不自动运行、不自动扫音乐、不上传、不发布。开发构建不得重新分发，依赖和 AAC 等许可核对仍需完成。可自行双击可执行文件。
+3. 在仓库根运行 `./scripts/build-listenfree-windows.ps1 -Profile release -Jobs 2`（在 x64 Developer PowerShell 中，不改变系统执行策略）。首次联网构建不要加 `-Offline`；如需离线构建，先在联网时从仓库根预取两个独立锁文件的依赖：
+
+   ```powershell
+   cargo +1.100.1-x86_64-pc-windows-msvc fetch --locked --target x86_64-pc-windows-msvc --manifest-path rust/sourcehost/Cargo.toml
+   cargo +1.100.1-x86_64-pc-windows-msvc fetch --locked --target x86_64-pc-windows-msvc --manifest-path rust/listenfree/Cargo.toml
+   ./scripts/build-listenfree-windows.ps1 -Profile release -Jobs 2 -Offline
+   ```
+
+   仅缓存播放器工作区不足以离线构建 SourceHost。低内存可 `-Jobs 1`；快速开发版 `-Profile dev`；需要单元测试加 `-RunTests`。
+4. 脚本在成功链接后才生成全新便携目录，其中包括 `ListenFreeNext.exe`、同目录的 `listenfree-sourcehost.exe`、精确 `ListenFreeNext.portable` 标记、`BUILD.txt`（记录两份 EXE 的 SHA-256）及许可声明；不自动运行、不自动扫音乐、不上传、不发布。便携目录应整体保留。开发构建不得重新分发，依赖和 AAC 等许可核对仍需完成。可自行双击播放器 EXE。
+
+## 最小本机冒烟验收（#28）
+
+使用新便携目录与独立测试目录，不复制旧版配置、私人音乐或音源。仓库自带 [New-SmokeWave.ps1](../scripts/New-SmokeWave.ps1) 可生成三个低音量的诊断正弦波 WAV，不覆盖已存在文件：
+
+```powershell
+$smoke = Join-Path $env:TEMP ('ListenFreeNext-Smoke-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $smoke | Out-Null
+./scripts/New-SmokeWave.ps1 -Path (Join-Path $smoke '01.wav') -Seconds 15 -Hz 330
+./scripts/New-SmokeWave.ps1 -Path (Join-Path $smoke '02.wav') -Seconds 15 -Hz 440
+./scripts/New-SmokeWave.ps1 -Path (Join-Path $smoke '03.wav') -Seconds 15 -Hz 550
+```
+
+1. 双击新便携播放器，确认首启 0 首，并且没有自动扫描用户音乐目录。
+2. 只导入上述临时目录；确认曲库出现 3 首且可操作。
+3. 双击第一首，确认 Windows 默认物理音频端点实际发声；测试暂停、拖动定位、下一首，并观察切换后的曲名和实际声音。
+4. 正常退出后重启，确认曲库保留、播放状态符合当前原版设置。记录 `BUILD.txt` 中的源代码 SHA、实际观察结果及失败日志。
+
+这是本地音乐的首轮快速验收，不表示完整界面、音频、性能或 SourceHost 隔离验收已通过；下列清单继续单独执行。
 
 ## 实机首版验收清单
 
