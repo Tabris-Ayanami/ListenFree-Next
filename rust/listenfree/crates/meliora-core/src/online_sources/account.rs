@@ -8,6 +8,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 mod weapi;
+mod bili_grant;
+pub(crate) use bili_grant::BiliGrant;
 
 const MAX_COOKIE: usize = 16 * 1024;
 #[cfg(windows)]
@@ -334,6 +336,7 @@ impl AccountStore {
         }
         let epoch = epoch(provider);
         let _guard = epoch.lock.lock().map_err(|_| AccountError::Storage)?;
+        if provider == Provider::Bilibili { bili_grant::revoke(&self.root)?; }
         platform_save(&self.root, &self.file(provider), provider, &account.secret)?;
         epoch.revoke();
         Ok(())
@@ -350,6 +353,7 @@ impl AccountStore {
         let epoch = epoch(provider);
         let _guard = epoch.lock.lock().map_err(|_| AccountError::Storage)?;
         epoch.revoke();
+        if provider == Provider::Bilibili { bili_grant::revoke(&self.root)?; }
         platform_logout(&self.root, &self.file(provider))
     }
 }
@@ -452,6 +456,78 @@ impl BiliCatalogSession {
         result
     }
 }
+/// Separate, grant-bound playback session. It cannot be used by the metadata
+/// catalog, SourceHost, or an arbitrary URL consumer. Never sends the account
+/// Cookie to a media origin.
+pub(super) struct BiliPlaybackSession {
+    grant: BiliGrant,
+    secret: CookieSecret,
+    generation: tokio::sync::watch::Receiver<u64>,
+}
+impl BiliPlaybackSession {
+    pub(super) fn new(track: &super::bilibili_playback::AuthorizedBiliTrack) -> Result<Self, AccountError> {
+        if !track.valid() { return Err(AccountError::Invalid); }
+        let ep=epoch(Provider::Bilibili);
+        let _lock=ep.lock.lock().map_err(|_| AccountError::Storage)?;
+        let store=AccountStore::profile();
+        let grant=store.capture_bili_grant(track.grant_revision()).ok_or(AccountError::Unverified)?;
+        let secret=platform_load(&store.root,&store.file(Provider::Bilibili),Provider::Bilibili)?
+            .ok_or(AccountError::Unverified)?;
+        if !grant.current() {return Err(AccountError::Unverified);}
+        Ok(Self{grant,secret,generation:ep.generation.subscribe()})
+    }
+    fn current(&self)->bool {
+        !self.generation.has_changed().unwrap_or(true) && self.grant.current()
+    }
+    async fn get(&self, url: url::Url) -> Result<Value,AccountError> {
+        if !self.current() || url.scheme()!="https" || url.host_str()!=Some("api.bilibili.com")
+            || url.port_or_known_default()!=Some(443) || !url.username().is_empty()
+            || url.password().is_some() || url.fragment().is_some()
+            || !matches!(url.path(),"/x/web-interface/nav"|"/x/player/wbi/playurl") {
+            return Err(AccountError::Unverified);
+        }
+        let client=super::lx_https::pinned_public_https(&url,Some(std::time::Duration::from_secs(12)))
+            .await.map_err(|_|AccountError::Network)?;
+        if !self.current() {return Err(AccountError::Unverified);}
+        let mut header=zed_reqwest::header::HeaderValue::from_bytes(self.secret.header())
+            .map_err(|_| AccountError::Invalid)?;
+        header.set_sensitive(true);
+        let request=client.get(url)
+            .header("User-Agent","ListenFree Next")
+            .header("Referer","https://www.bilibili.com/")
+            .header("Accept","application/json")
+            .header("Cookie",header);
+        let mut generation=self.generation.clone();
+        let result=tokio::select! {
+            biased;
+            _=generation.changed()=>Err(AccountError::Unverified),
+            data=async {
+                let mut response=request.send().await.map_err(|_|AccountError::Network)?;
+                if !response.status().is_success() {return Err(AccountError::Unverified);}
+                const LIMIT:usize=2*1024*1024;
+                if response.content_length().is_some_and(|n|n>LIMIT as u64){return Err(AccountError::Protocol);}
+                let mut body=Zeroizing::new(Vec::new());
+                while let Some(chunk)=response.chunk().await.map_err(|_|AccountError::Network)? {
+                    if !self.current() {return Err(AccountError::Unverified);}
+                    if chunk.len()>LIMIT.saturating_sub(body.len()){return Err(AccountError::Protocol);}
+                    body.extend_from_slice(&chunk);
+                }
+                serde_json::from_slice(&body).map_err(|_|AccountError::Protocol)
+            }=>data
+        };
+        if !self.current(){return Err(AccountError::Unverified);}
+        result
+    }
+    pub(super) async fn resolve(&self,key:&super::bilibili_playback::BiliCatalogKey,quality:super::bilibili_playback::BiliQuality)
+      ->Result<super::bilibili_playback::ResolvedBiliAudio,AccountError> {
+        let nav=self.get(url::Url::parse("https://api.bilibili.com/x/web-interface/nav").expect("fixed Bili navigation")).await?;
+        parse_profile(Provider::Bilibili,&nav)?;
+        let endpoint=super::bilibili_playback::playback_endpoint(key,&nav).ok_or(AccountError::Protocol)?;
+        let reply=self.get(endpoint).await?;
+        super::bilibili_playback::select_audio(&reply,quality).ok_or(AccountError::Unverified)
+    }
+}
+
 /// One fixed NetEase search or collection metadata operation. Capture the
 /// saved credential and revocation watch under the same lock; if the account
 /// changes, never silently downgrade to anonymous or mix batch identities.

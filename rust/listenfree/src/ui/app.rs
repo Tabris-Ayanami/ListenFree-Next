@@ -1016,6 +1016,14 @@ pub fn run() -> anyhow::Result<()> {
                 // cntp_i18n caches default-locale lookups by call site, not locale.
                 I18N_MANAGER.clear_cache();
             }
+            #[cfg(all(windows,feature = "online_sources"))]
+            if rendered_settings.interface.bilibili_source_enabled && !current.interface.bilibili_source_enabled {
+                // Backup restore and external settings edits use the same
+                // cross-process revocation as the original switch.
+                if meliora_core::online_sources::account::AccountStore::profile().revoke_bili_playback().is_err() {
+                    tracing::warn!("Bilibili playback grant could not be removed");
+                }
+            }
             let refresh_changed=current.interface.animation_refresh_rate != rendered_settings.interface.animation_refresh_rate;
             rendered_settings = current.clone();
             if refresh_changed {

@@ -159,6 +159,15 @@ impl ApprovedHttpsBroker {
     }
 
     async fn pinned_client(&self, u: &Url, total_timeout: Option<Duration>) -> Result<Client> {
+        let client = pinned_public_https(u, total_timeout).await?;
+        self.check_grant()?;
+        Ok(client)
+    }
+}
+
+/// Shared bounded public-DNS HTTPS primitive. Callers separately validate exact authority.
+pub(crate) async fn pinned_public_https(u: &Url, total_timeout: Option<Duration>) -> Result<Client> {
+    if u.scheme() != "https" || u.port_or_known_default() != Some(443) || !u.username().is_empty() || u.password().is_some() || u.fragment().is_some() { return Err(HostError::NetworkPolicy); }
         let host = u.host_str().ok_or(HostError::NetworkPolicy)?;
         // Resolve once, validate each answer, then pin that exact validated
         // set to the HTTP client. No second DNS or proxy resolution.
@@ -168,7 +177,6 @@ impl ApprovedHttpsBroker {
             .map_err(|_| HostError::NetworkPolicy)?;
         let answers: Vec<SocketAddr> = answers.take(MAX_DNS_ANSWERS + 1).collect();
         validate_dns_answers(&answers)?;
-        self.check_grant()?;
         let builder = Client::builder()
             .no_proxy()
             .redirect_policy(zed_reqwest::redirect::Policy::none())
@@ -180,7 +188,6 @@ impl ApprovedHttpsBroker {
             None => builder,
         };
         builder.build().map_err(|_| HostError::NetworkPolicy)
-    }
 }
 
 /// Canonical origin for the explicit one-shot import; no DNS or HTTP here.

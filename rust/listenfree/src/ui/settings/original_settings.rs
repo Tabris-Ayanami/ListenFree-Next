@@ -140,6 +140,15 @@ fn toggle(key: &str, cx: &mut App) {
     let Some(old) = bool_setting(key, s) else {
         return;
     };
+    #[cfg(all(windows,feature = "online_sources"))]
+    if key == "account.bilibili.sourceEnabled" && old {
+        // The independent core must see revocation before debounced settings
+        // persistence. If the marker cannot be removed, save the disabled
+        // setting synchronously as a second fail-closed boundary.
+        if meliora_core::online_sources::account::AccountStore::profile().revoke_bili_playback().is_err() {
+            tracing::warn!("Bilibili playback grant could not be removed");
+        }
+    }
     save(cx, |s| match key {
         "ui.motionEnabled" => s.interface.reduced_motion = old,
         #[cfg(feature = "online_sources")]
@@ -162,6 +171,10 @@ fn toggle(key: &str, cx: &mut App) {
         "window.showTaskbarProgress" => s.interface.show_taskbar_progress = !old,
         _ => {}
     });
+    #[cfg(all(windows,feature = "online_sources"))]
+    if key == "account.bilibili.sourceEnabled" {
+        meliora_settings::flush_pending_settings();
+    }
     if key == "playback.preventSystemSleep" && cx.has_global::<crate::power::PowerManager>() {
         let power = cx.global::<crate::power::PowerManager>().clone();
         power.set_prevent_idle(cx, !old);

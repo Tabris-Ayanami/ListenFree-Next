@@ -261,3 +261,26 @@ mod tests {
         assert!(select_audio(&denied, BiliQuality::High).is_none());
     }
 }
+
+/// The account grant is issued during explicit playback selection only.
+pub fn authorize_catalog(item: &CatalogItem) -> Option<AuthorizedBiliTrack> {
+    let key = BiliCatalogKey::from_catalog(item)?;
+    let grant = super::account::AccountStore::profile().issue_bili_grant().ok()?;
+    AuthorizedBiliTrack::new(key, grant.revision().to_owned())
+}
+
+/// Playback API endpoint, constructed exclusively from a canonical catalog
+/// key and a provider-issued navigation signature. No caller-defined request
+/// URL, arbitrary query parameter, or alternate endpoint is accepted.
+pub(super) fn playback_endpoint(key: &BiliCatalogKey, nav: &Value) -> Option<Url> {
+    if !key.valid() { return None; }
+    let mixin = super::bilibili_catalog::mixin(nav)?;
+    let wts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let params = std::collections::BTreeMap::from([
+        ("bvid",key.bvid().to_owned()),
+        ("cid",key.cid().to_string()),
+        ("fnval","16".to_owned()),
+        ("wts",wts.to_string()),
+    ]);
+    Some(super::bilibili_catalog::sign_query("/x/player/wbi/playurl",params,&mixin))
+}

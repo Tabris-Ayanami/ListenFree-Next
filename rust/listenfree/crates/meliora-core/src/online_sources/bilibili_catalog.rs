@@ -34,7 +34,7 @@ fn fixed_endpoint(path: &str) -> Url {
     Url::parse(&format!("https://api.bilibili.com{path}"))
         .expect("fixed Bilibili metadata endpoint")
 }
-fn mixin(nav: &Value) -> Option<String> {
+pub(super) fn mixin(nav: &Value) -> Option<String> {
     fn key(v: &Value) -> Option<String> {
         let url = Url::parse(v.as_str()?).ok()?;
         if url.scheme() != "https"
@@ -77,7 +77,7 @@ fn percent(value: &str) -> String {
     out
 }
 fn signed_search(query: &str, page: u32, mixin: &str, wts: u64) -> Url {
-    let mut sorted = BTreeMap::from([
+    let sorted = BTreeMap::from([
         ("keyword", query.to_owned()),
         ("search_type", "video".to_owned()),
         ("order", "totalrank".to_owned()),
@@ -85,6 +85,9 @@ fn signed_search(query: &str, page: u32, mixin: &str, wts: u64) -> Url {
         ("page", page.to_string()),
         ("wts", wts.to_string()),
     ]);
+    sign_query("/x/web-interface/wbi/search/type", sorted, mixin)
+}
+pub(super) fn sign_query(path: &str, mut sorted: BTreeMap<&str,String>, mixin: &str) -> Url {
     for v in sorted.values_mut() {
         v.retain(|c| !matches!(c, '!' | '\'' | '(' | ')' | '*'));
     }
@@ -100,7 +103,7 @@ fn signed_search(query: &str, page: u32, mixin: &str, wts: u64) -> Url {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    let mut url = fixed_endpoint("/x/web-interface/wbi/search/type");
+    let mut url = fixed_endpoint(path);
     url.set_query(Some(&format!("{query}&w_rid={signature}")));
     url
 }
