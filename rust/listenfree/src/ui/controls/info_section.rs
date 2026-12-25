@@ -83,6 +83,7 @@ pub struct InfoSection {
     #[cfg(feature = "kugou")]
     is_online_liked: bool,
     queue_item_data: Option<Entity<Option<QueueItemUIData>>>,
+    queue_artwork_path: Option<PathBuf>,
     queue_item_subscription: Option<Subscription>,
 }
 
@@ -164,6 +165,7 @@ impl InfoSection {
                 #[cfg(feature = "kugou")]
                 is_online_liked: false,
                 queue_item_data: None,
+                queue_artwork_path: None,
                 queue_item_subscription: None,
             };
             info_section.update_track_metadata(&initial_metadata);
@@ -213,6 +215,7 @@ impl InfoSection {
         // 观察者（还让它继续触发）。
         drop(self.queue_item_subscription.take());
         self.queue_item_data = None;
+        self.queue_artwork_path = None;
 
         let queue = cx.global::<Models>().queue.read(cx);
         let position = queue.position;
@@ -227,6 +230,7 @@ impl InfoSection {
         // 与下面的订阅都不可能过期。
         let data = queue_metadata::queue_ui_data(cx, &item);
         self.queue_item_data = Some(data.clone());
+        self.queue_artwork_path = Some(item.get_path().clone());
 
         // SongChanged 先于 QueuePositionChanged 广播，所以这段可能在 UI 位置还指向
         // 上一首时运行。只从真正装着那首刚开始曲目的槽位填名字——从过期槽位填会把
@@ -490,11 +494,18 @@ impl InfoSection {
     }
 
     fn current_image_key(&self, cx: &App) -> Option<ManagedImageKey> {
-        // 在线曲目没有音乐库曲目；复用当前队列条目存好的 cover_url，与队列
-        // 缩略图的做法完全一致。默认集无在线源，本地曲目键直接短路。
+        // Queue position zero is also the stopped sentinel. Never display a
+        // queued cover as the current song when playback has not opened one.
+        if *self.playback_info.playback_state.read(cx)==PlaybackState::Stopped || self.current_track_path.is_none(){return None;}
         #[cfg(feature = "online_sources")]
         let online_cover_key = self.queue_item_data.as_ref().and_then(|data| {
-            data.read(cx).as_ref().and_then(|data| ManagedImageKey::queue_cover(data, false))
+            data.read(cx).as_ref().and_then(|data| {
+                // A catalog item has a stable identity marker. SongChanged can
+                // precede QueuePositionChanged; don't flash the prior cover.
+                // Legacy remote providers retain their URL-refresh contract.
+                if data.catalog_cover.is_some() && self.queue_artwork_path != self.current_track_path { return None; }
+                ManagedImageKey::queue_cover(data, false)
+            })
         });
         #[cfg(not(feature = "online_sources"))]
         let online_cover_key: Option<ManagedImageKey> = {
