@@ -9,6 +9,7 @@ static COUNTING_ALLOCATOR: meliora_test_support::alloc_guard::CountingAllocator 
 
 pub mod playlist;
 pub mod mixed_playlist;
+pub mod search_history;
 
 pub mod scan;
 /// 库域测试助手（doc-hidden，见 testing.rs 头注释）。

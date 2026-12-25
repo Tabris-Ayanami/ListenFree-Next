@@ -22,6 +22,7 @@ use meliora_core::online_sources::catalog_search::{
     HomeCollection, PAGE_SIZE,
 };
 use meliora_settings::SettingsGlobal;
+use meliora_library::search_history::{self,Command as HistoryCommand,Update as HistoryUpdate};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc, time::Instant};
 
 #[derive(Clone)]
@@ -109,6 +110,29 @@ pub(crate) fn submit(query: &str, cx: &mut App) {
     host(cx).update(cx, |this, cx| this.submit(query, cx));
     let nav = cx.global::<Models>().switcher_model.clone();
     nav.update(cx, |_, cx| cx.emit(ViewSwitchMessage::OnlineSearch));
+}
+
+fn search_provider_hint(query:&str)->Option<SearchPlatform>{
+    let url=url::Url::parse(query).ok()?;
+    if !matches!(url.scheme(),"http"|"https") || !url.username().is_empty() || url.password().is_some()
+        || url.port().is_some(){return None;}
+    match url.host_str()?{
+        "music.163.com"=>Some(SearchPlatform::Wy),
+        "kuwo.cn"|"www.kuwo.cn"|"m.kuwo.cn"=>Some(SearchPlatform::Kw),
+        _=>None,
+    }
+}
+#[cfg(test)]
+mod history_provider_tests {
+    use super::{search_provider_hint,SearchPlatform};
+    #[test]
+    fn pasted_service_link_uses_exact_original_provider(){
+        assert_eq!(search_provider_hint("https://music.163.com/#/playlist?id=123"),Some(SearchPlatform::Wy));
+        assert_eq!(search_provider_hint("https://www.kuwo.cn/playlist_detail/42"),Some(SearchPlatform::Kw));
+        assert_eq!(search_provider_hint("https://music.163.com.other.invalid/"),None);
+        assert_eq!(search_provider_hint("https://user@music.163.com/"),None);
+        assert_eq!(search_provider_hint("ordinary search"),None);
+    }
 }
 
 fn language(cx: &App) -> bool {
@@ -216,6 +240,7 @@ pub struct OnlineCatalog {
     generation: u64,
     pending: Option<tokio::task::AbortHandle>,
     history: Vec<String>,
+    history_writer: tokio::sync::mpsc::Sender<HistoryCommand>,
     width: f32,
     song_scroll: ScrollHandle,
     song_menu: Entity<ListenFreeSongContextMenu>,
@@ -389,8 +414,7 @@ impl OnlineCatalog {
                             DiscoverEvent::ClearHistory { generation }
                                 if generation == this.home_generation =>
                             {
-                                this.history.clear();
-                                this.sync(cx);
+                                this.history_command(HistoryCommand::Clear,cx);
                             }
                             DiscoverEvent::Refresh { generation }
                                 if generation == this.home_generation =>
@@ -494,6 +518,27 @@ impl OnlineCatalog {
         }).detach();
         let saved_catalog = saved_catalog::host(cx);
         cx.observe(&saved_catalog, |_,_,cx| cx.notify()).detach();
+        let pool=cx.global::<meliora_library::Pool>().0.clone();
+        let (history_writer,mut history_updates)=search_history::start(pool);
+        cx.spawn(async move|this,cx|{
+            while history_updates.changed().await.is_ok(){
+                let update=history_updates.borrow_and_update().clone();
+                if this.update(cx,|this,cx|match update{
+                    HistoryUpdate::Rows(rows)=>{
+                        if rows!=this.history {
+                            this.history=rows;
+                            // Don't invalidate a search result's open song menu
+                            // merely because its private history committed.
+                            if cx.global::<Models>().switcher_model.read(cx).current()==ViewSwitchMessage::OnlineDiscover {
+                                this.sync(cx);
+                            }
+                        }
+                    }
+                    HistoryUpdate::Failed=>this.history_failed(cx),
+                    HistoryUpdate::Pending=>{},
+                }).is_err(){break;}
+            }
+        }).detach();
         Self {
             saved_catalog,
             toolbar,
@@ -509,6 +554,7 @@ impl OnlineCatalog {
             generation: 0,
             pending: None,
             history: Vec::new(),
+            history_writer,
             width: 700.,
             song_scroll: ScrollHandle::new(),
             song_menu,
@@ -744,13 +790,21 @@ impl OnlineCatalog {
         }
         self.request(cx);
     }
+    fn history_failed(&self,cx:&App){
+        meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(
+            localized(language(cx),"搜索历史无法保存或读取，请重试。","Could not read or save search history. Please retry.").into()));
+    }
+    fn history_command(&self,command:HistoryCommand,cx:&App){
+        if self.history_writer.try_send(command).is_err(){self.history_failed(cx);}
+    }
     fn submit(&mut self, query: &str, cx: &mut Context<Self>) {
         self.query = query.chars().take(201).collect();
-        if query.chars().count() <= 200 && !query.chars().any(char::is_control) {
-            self.history.retain(|s| s != query);
-            self.history.insert(0, query.to_owned());
-            self.history.truncate(30);
+        if let Some(command)=HistoryCommand::record(query){
+            self.history_command(command,cx);
         }
+        // Original PortableSession selects the provider on a pasted service
+        // link. Only an exact public host may affect the selection.
+        if let Some(platform)=search_provider_hint(query){self.state.platform=platform;}
         self.state.current_page = 1;
         self.request(cx);
     }
