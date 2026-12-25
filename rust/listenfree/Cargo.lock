@@ -4458,22 +4458,29 @@ dependencies = [
 name = "meliora-playback"
 version = "0.0.9"
 dependencies = [
+ "anyhow",
  "cntp_i18n",
  "cntp_i18n_gen",
  "gpui-unofficial",
+ "hmac 0.13.0",
  "intx",
+ "libc",
  "meliora-core",
  "meliora-library",
  "meliora-settings",
  "meliora-test-support",
+ "mimalloc",
  "rand 0.9.5",
+ "ring",
  "rtrb",
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "smallvec",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

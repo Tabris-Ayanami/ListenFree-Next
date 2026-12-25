@@ -18,6 +18,8 @@ pub enum RepeatState {
 /// 或延后的设备任务到达。
 #[derive(Debug, PartialEq, Clone)]
 pub enum PlaybackCommand {
+    /// Authorized local core transport command with authoritative revision checks.
+    CoreRequest(crate::core_control::CoreRequest),
     #[cfg(feature = "online_sources")]
     SourceAuthorizationChanged,
     /// 请求播放线程开始播放。
