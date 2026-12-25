@@ -605,6 +605,7 @@ mod tests {
         s.interface.background_color_rgba = 0x22334480;
         s.interface.background_mask = 51;
         s.interface.background_mode = BackgroundMode::Color;
+        s.interface.now_playing_background = meliora_settings::interface::NowPlayingBackgroundStyle::DynamicFlow;
         s.interface.album_layout = AlbumLayout::Mosaic;
         s.interface.language = "en".into();
         s.scanning.paths.push("/private/test-music".into());
@@ -618,6 +619,9 @@ mod tests {
         assert_eq!(imported.interface.background_color_rgba, 0x22334480);
         assert_eq!(imported.interface.background_mask, 51);
         assert_eq!(imported.interface.background_mode, BackgroundMode::Color);
+        assert_eq!(imported.interface.now_playing_background, meliora_settings::interface::NowPlayingBackgroundStyle::DynamicFlow);
+        assert_eq!(reset(&imported, &ids(&["appearance"])).unwrap().interface.now_playing_background,
+            meliora_settings::interface::NowPlayingBackgroundStyle::SolidMaterial);
         assert_eq!(imported.interface.album_layout, AlbumLayout::Mosaic);
         assert_eq!(imported.interface.language, current.interface.language);
         assert_eq!(imported.scanning, current.scanning);

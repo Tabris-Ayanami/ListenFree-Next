@@ -299,6 +299,20 @@ impl Default for InterfaceSettings {
 mod original_defaults {
     use super::*;
     #[test]
+    fn original_now_playing_background_values_and_defaults() {
+        let default: InterfaceSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(default.now_playing_background, NowPlayingBackgroundStyle::SolidMaterial);
+        for style in [NowPlayingBackgroundStyle::SolidMaterial,
+            NowPlayingBackgroundStyle::BlurredArtwork, NowPlayingBackgroundStyle::DynamicFlow] {
+            let value = style.setting_value();
+            assert_eq!(NowPlayingBackgroundStyle::parse(value), style);
+            let mut setting = InterfaceSettings::default();
+            setting.now_playing_background = style;
+            let restored: InterfaceSettings = serde_json::from_str(&serde_json::to_string(&setting).unwrap()).unwrap();
+            assert_eq!(restored.now_playing_background, style);
+        }
+    }
+    #[test]
     fn original_background_defaults_and_exact_rgba_roundtrip() {
         let default: InterfaceSettings=serde_json::from_str("{}").unwrap();
         assert_eq!(default.background_mode,BackgroundMode::AutoCover);

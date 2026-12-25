@@ -122,7 +122,7 @@ fn ambient_cover_palette(image: &gpui::RenderImage) -> Option<[Rgba; 3]> {
     let pixels = bytes.len()/4;
     if pixels == 0 { return None; }
     let mut buckets = [[0u64; 4]; 64];
-    let stride = (pixels/2048).max(1);
+    let stride = pixels.div_ceil(2048).max(1);
     let mut average = [0u64; 4];
     for v in bytes.chunks_exact(4).step_by(stride) {
         if v[3] < 128 { continue; }
@@ -1382,13 +1382,17 @@ impl ImmersiveView {
                     return;
                 }
                 let pos_ms = *pos.read(cx);
+                let phase_changed = this.current_position_ms != pos_ms
+                    && this.background_style == NowPlayingBackgroundStyle::DynamicFlow
+                    && !reduced_motion_enabled(cx);
                 this.current_position_ms = pos_ms;
                 // Classic 模式下进度与歌词由各自子视图独立刷新，不重建整个 ImmersiveView。
                 if this.stage_mode == ImmersiveStageMode::Classic {
                     let _ = this.track_lyric_line(pos_ms);
+                    if phase_changed { cx.notify(); }
                     return;
                 }
-                let mut needs_repaint = this.track_lyric_line(pos_ms);
+                let mut needs_repaint = this.track_lyric_line(pos_ms) || phase_changed;
                 // 仅当切行或当前行存在活跃飞行的逐字变色时才重绘；
                 // 纯文本行、字间呼吸停顿或尾音结束后的间奏期，各字形像素完全静止，直接停火。
                 if !needs_repaint && this.has_active_lyric_animation() {
@@ -1441,6 +1445,12 @@ impl ImmersiveView {
                     this.backdrop_task = None;
                     if let Some(task) = this.prefetch_task.take() { task.abort(); }
                     this.prefetched_art = None;
+                    this.backdrop_layers = [None, None];
+                    this.ambient_palettes = [None, None];
+                    this.backdrop_fade_started = None;
+                    if next_background != NowPlayingBackgroundStyle::BlurredArtwork {
+                        backdrop_cache_shrink(1);
+                    }
                     if this.active {
                         this.arm_backdrop(cx);
                         cx.notify();
@@ -2158,7 +2168,7 @@ impl ImmersiveView {
             // 无封面曲目：立即失显（渲染以槽位图层为准，两槽都要清）。
             self.backdrop_key = None;
             self.backdrop_layers = [None, None];
-        self.ambient_palettes = [None, None];
+            self.ambient_palettes = [None, None];
             self.backdrop_fade_started = None;
             return;
         };
@@ -2235,10 +2245,12 @@ impl ImmersiveView {
                     if !promote {
                         return;
                     }
-                    let palette = match &decoded {
-                        Ok(Ok(Some(image))) => ambient_cover_palette(image),
-                        _ => None,
-                    };
+                    let palette = if ambient {
+                        match &decoded {
+                            Ok(Ok(Some(image))) => ambient_cover_palette(image),
+                            _ => None,
+                        }
+                    } else { None };
                     this.update(cx, |this, cx| {
                         if !this.is_showing(&key, track_epoch) || (this.background_style == NowPlayingBackgroundStyle::DynamicFlow) != ambient || this.background_style == NowPlayingBackgroundStyle::SolidMaterial {
                             return;
@@ -4509,6 +4521,21 @@ impl Render for ImmersiveView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn ambient_palette_uses_bgra_cover_colors_and_ignores_transparency() {
+        let mut image = image::RgbaImage::from_pixel(32, 32, image::Rgba([0, 0, 255, 0]));
+        for x in 0..12 { for y in 0..32 { image.put_pixel(x, y, image::Rgba([15, 25, 245, 255])); }}
+        for x in 12..20 { for y in 0..32 { image.put_pixel(x, y, image::Rgba([15, 235, 25, 255])); }}
+        let render = gpui::RenderImage::new(smallvec::smallvec![image::Frame::new(image)]);
+        let [base, a, b] = ambient_cover_palette(&render).unwrap();
+        assert!(a.red > a.green * 3.0);
+        assert!(b.green > b.red * 3.0);
+        assert!(base.blue < base.red && base.blue < base.green);
+        assert!(a.red < 0.65 && b.green < 0.65);
+        let transparent = gpui::RenderImage::new(smallvec::smallvec![image::Frame::new(image::RgbaImage::new(2, 2))]);
+        assert!(ambient_cover_palette(&transparent).is_none());
+    }
 
     /// 卡片解码尺寸跟随实际设备像素宽度：1080p 用 320（而不是旧的固定 512），
     /// 4K 仍封顶 512，低分辨率不低于缩略图下限 256。
