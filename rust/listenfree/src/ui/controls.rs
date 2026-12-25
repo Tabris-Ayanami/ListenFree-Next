@@ -56,7 +56,9 @@ const VOLUME_HITBOX_PAD_X: Pixels = px(7.0);
 /// prior scene and composites refraction before drawing sharp buttons and text.
 pub(super) fn island_glass_filters() -> Vec<Filter> {
     vec![Filter::LiquidGlass {
-        blur: px(4.2),
+        // The independent glossy bevel now keeps edge definition; the body
+        // can provide a stronger regular-glass diffusion behind text.
+        blur: px(6.0),
         edge: px(15.0),
         thickness: px(24.0),
         reflection: 0.84,

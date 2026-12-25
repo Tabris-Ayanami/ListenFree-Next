@@ -102,12 +102,11 @@ where
         })
 }
 
-/// 在标准elevated-background容器里承载已构建好的右键菜单树。全应用的 `menu_on_open`
-/// 包装都把菜单渲染进这同一个宿主 div（表格行、网格项、曲目行、文件行），因此各处绘制
-/// 完全一致。
+/// 所有调用点都位于 `ContextMenu` 的带玻璃承载层中。原来这里覆盖第二层不透明背景，
+/// 会彻底遮住已采样的真实玻璃；只保留独立的主题前景色，不重复绘制表面。
 pub fn elevated_menu_element(cx: &App, menu: impl IntoElement) -> AnyElement {
     div()
-        .bg(cx.global::<Theme>().elevated_background)
+        .text_color(cx.global::<Theme>().text)
         .child(menu)
         .into_any_element()
 }

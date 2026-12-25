@@ -31,8 +31,8 @@ impl Material {
         let [r, g, b, a] = source.to_be_bytes();
         let dark = (r as u32 * 2126 + g as u32 * 7152 + b as u32 * 722) < 128 * 10_000;
         let cap = match (self, dark) {
-            (Self::Popover, false) => 0xdc,
-            (Self::Popover, true) => 0xdf,
+            (Self::Popover, false) => 0xcc,
+            (Self::Popover, true) => 0xb8,
             (Self::Sheet, false) => 0xe6,
             (Self::Sheet, true) => 0xe3,
         };
@@ -42,8 +42,8 @@ impl Material {
     pub fn tint_color(self, mut source: Rgba) -> Rgba {
         let dark = source.red * 0.2126 + source.green * 0.7152 + source.blue * 0.0722 < 0.5;
         let cap = match (self, dark) {
-            (Self::Popover, false) => 0xdc,
-            (Self::Popover, true) => 0xdf,
+            (Self::Popover, false) => 0xcc,
+            (Self::Popover, true) => 0xb8,
             (Self::Sheet, false) => 0xe6,
             (Self::Sheet, true) => 0xe3,
         };
@@ -64,6 +64,6 @@ mod tests {
         assert_eq!(Material::Sheet.tint_rgba(0x252d36ff), 0x252d36e3);
         assert_eq!(Material::Sheet.tint_rgba(0xf7f8fbff), 0xf7f8fbe6);
         assert_eq!(Material::Popover.tint_rgba(0x11223344), 0x11223344);
-        assert_eq!(Material::Popover.tint_rgba(0xffffffff), 0xffffffdc);
+        assert_eq!(Material::Popover.tint_rgba(0xffffffff), 0xffffffcc);
     }
 }

@@ -22,3 +22,12 @@ component, rather than using an exclusively white edge. Normal blur uses the
 original two targets; the macOS material continues its existing blur fallback.
 At 2560×1600 the additional BGRA8/RGBA8 half-resolution allocation is about
 3.91 MiB per optical window (calculation, not measured GPU memory).
+
+Visual reference (not copied code or proprietary shader): Apple's
+[Meet Liquid Glass WWDC25 session](https://developer.apple.com/videos/play/wwdc2025/219/)
+emphasizes edge lensing, environmental color and preserving content focus;
+[Human Interface Guidelines: Materials](https://developer.apple.com/design/human-interface-guidelines/materials)
+distinguishes optical controls/navigation from denser content materials.
+Accordingly the player uses a clearer curved bevel over a regular/frosted body,
+and a more protective optical sheet/popup tint for dense text. Existing
+ListenFree QML geometry, controls and interaction remain the product baseline.
