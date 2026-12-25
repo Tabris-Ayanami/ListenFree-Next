@@ -123,6 +123,15 @@ impl Render for MainWindow {
         let show_lyrics = *self.show_lyrics.read(cx);
         let show_sidebar = show_queue || show_lyrics;
         let mosaic = self.album_mosaic.read(cx).active();
+        // The initial optical milestone is the original songs list. Its table owns
+        // a virtual trailing scroll clearance; other routes keep their prior dock
+        // layout until their own scrolling/selection contract is migrated.
+        let float_over_songs = !mosaic && matches!(
+            cx.global::<Models>().switcher_model.read(cx).current(),
+            super::library::ViewSwitchMessage::Tracks
+        );
+        let dock_height = self.controls.read(cx).dock_height(cx);
+
         let (canvas_color, animating) = self.canvas_transition.sample(cx,std::time::Instant::now());
         if animating && !mosaic { window.request_animation_frame(); }
 
@@ -172,7 +181,7 @@ impl Render for MainWindow {
                     .max_h_full()
                     .relative()
                     .when(mosaic, |el| el.child(div().absolute().inset_0().child(self.album_mosaic.clone())))
-                    .child(
+                    .when(!float_over_songs, |root| root.child(
                         // ListenFree 浮岛 dock：跨越左侧栏与内容区，底部独立悬浮且不遮挡侧栏底部按钮。
                         // 不固定 68px 且不包 cached，以便展开(80+margin)/收起(62+margin)高度变化即时生效。
                         div()
@@ -181,7 +190,7 @@ impl Render for MainWindow {
                             .flex_shrink_0()
                             .when(mosaic, |el|el.occlude())
                             .child(self.controls.clone()),
-                    )
+                    ))
                     .child(
                         // 侧边栏与主内容区共享浮岛上方全部高度
                         div()
@@ -189,7 +198,9 @@ impl Render for MainWindow {
                             .flex_grow(1.0)
                             .min_h(px(0.0))
                             .w_full()
-                            .child(self.sidebar.clone())
+                            .child(div().h_full().flex_shrink_0()
+                                .when(float_over_songs, |d| d.pb(dock_height))
+                                .child(self.sidebar.clone()))
                             .child(
                                 div()
                                     .w_full()
@@ -212,14 +223,18 @@ impl Render for MainWindow {
                                         ),
                                     ))
                                     .when(show_sidebar, |this| {
-                                        this.child(self.right_sidebar.render(
-                                            cx,
-                                            show_queue,
-                                            show_lyrics,
-                                        ))
+                                        this.child(
+                                            div().h_full().flex_shrink_0()
+                                                .when(float_over_songs, |d| d.pb(dock_height))
+                                                .child(self.right_sidebar.render(cx, show_queue, show_lyrics)),
+                                        )
                                     }),
                             ),
                     )
+                    .when(float_over_songs, |root| {
+                        root.child(div().absolute().left_0().right_0().bottom_0()
+                            .child(self.controls.clone()))
+                    })
                     .child(self.header.clone())
                     .child(self.search.clone())
                     .child(self.artist_picker.clone())
@@ -571,12 +586,20 @@ fn build_main_window(
         let album_mosaic = AlbumMosaicHost::new(cx);
         cx.set_global(MosaicHostGlobal(album_mosaic.downgrade()));
         cx.observe(&album_mosaic, |_, _, cx| cx.notify()).detach();
+        let controls = timed_build("controls", &mut view_build_us, || {
+            Controls::new(cx, show_queue.clone(), show_lyrics.clone())
+        });
+        cx.observe(&controls.read(cx).collapsed_state(), |_, _, cx| cx.notify()).detach();
+        let nav = cx.global::<Models>().switcher_model.clone();
+        let mut tracks = matches!(nav.read(cx).current(), super::library::ViewSwitchMessage::Tracks);
+        cx.observe(&nav, move |_, nav, cx| {
+            let now = matches!(nav.read(cx).current(), super::library::ViewSwitchMessage::Tracks);
+            if tracks != now { tracks = now; cx.notify(); }
+        }).detach();
         MainWindow {
             canvas_transition: Default::default(),
             album_mosaic,
-            controls: timed_build("controls", &mut view_build_us, || {
-                Controls::new(cx, show_queue.clone(), show_lyrics.clone())
-            }),
+            controls,
             sidebar: timed_build("sidebar", &mut view_build_us, || {
                 let nav_model = cx.global::<Models>().switcher_model.clone();
                 Sidebar::new(cx, nav_model)

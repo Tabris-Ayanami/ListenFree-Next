@@ -25,6 +25,7 @@ foreach ($program in @('git.exe','rustup.exe','cargo.exe','cl.exe','rc.exe','cma
     if (-not (Get-Command $program -ErrorAction SilentlyContinue)) { throw "Missing $program. Use x64 Developer PowerShell with MSVC, Windows SDK, CMake, Git and Rustup installed." }
 }
 if ($env:VSCMD_ARG_TGT_ARCH -and $env:VSCMD_ARG_TGT_ARCH -ne 'x64') { throw 'Use an x64 developer shell, not x86/ARM64.' }
+& (Join-Path $PSScriptRoot 'prepare-listenfree-gpui.ps1') -Offline:$Offline
 $target = 'x86_64-pc-windows-msvc'
 $toolchain = '1.100.1-x86_64-pc-windows-msvc'
 $installed = & rustup.exe toolchain list
@@ -104,6 +105,8 @@ try {
         $noticeName = $file.Replace('/','-')
         Copy-Item -LiteralPath (Join-Path $source $file) -Destination (Join-Path $notices $noticeName)
     }
+    Copy-Item -LiteralPath (Join-Path $source "vendor/gpui-ce/LICENSE.md") -Destination (Join-Path $notices "GPUI-CE-LICENSE.md")
+    Copy-Item -LiteralPath (Join-Path $source "vendor/gpui-ce-optics/README.md") -Destination (Join-Path $notices "GPUI-CE-OPTICS.md")
     Copy-Item -LiteralPath (Join-Path $hostSource "DEPENDENCIES.md") -Destination (Join-Path $notices "SourceHost-DEPENDENCIES.md")
     [IO.File]::WriteAllText((Join-Path $out 'BUILD.txt'), "Source: $sha`nTarget: $target`nProfile: $Profile`nSHA256: $((Get-FileHash -Algorithm SHA256 -LiteralPath $destination).Hash)`nSourceHost SHA256: $((Get-FileHash -Algorithm SHA256 -LiteralPath $hostDestination).Hash)`nPrivate developer build; no redistribution clearance.`n", (New-Object Text.UTF8Encoding($false)))
     Write-Host "Built $destination. No application was launched. See docs/windows-local-acceptance.md."

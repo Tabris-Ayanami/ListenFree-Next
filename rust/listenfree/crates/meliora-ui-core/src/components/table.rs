@@ -739,6 +739,13 @@ where
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let song_layout = T::song_row_layout(self.song_layout_compact);
         let is_song_layout = song_layout.is_some();
+        // Keep the virtual rows drawable beneath the floating island, while the
+        // final song can scroll completely above it (80px island + 18px clearance).
+        let island_clearance = if is_song_layout && matches!(
+            cx.global::<Models>().switcher_model.read(cx).current(),
+            crate::navigation::ViewSwitchMessage::Tracks
+        ) { px(98.0) } else { Pixels::ZERO };
+
         let header_height = song_layout.map_or(TABLE_HEADER_HEIGHT, |l| l.header_height);
         let row_height = song_layout.map_or(ROW_HEIGHT, |l| l.row_height);
 
@@ -1319,6 +1326,7 @@ where
                                             },
                                         )
                                         .track_scroll(&list_vertical_scroll_handle)
+                                        .trailing_clearance(island_clearance)
                                         .w_full()
                                         .h_full();
                                         // 否则 GPUI 会把水平手势映射到这个列表唯一的可滚轴（Y）。

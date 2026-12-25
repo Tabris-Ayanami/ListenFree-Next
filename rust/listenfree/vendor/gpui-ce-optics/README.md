@@ -1,0 +1,9 @@
+# ListenFree optical GPUI dependency
+
+Single upstream revision: https://github.com/gpui-ce/gpui-ce/tree/ae7c41157feb180ce096cd1afdb2d6b48850b539 (upstream license retained verbatim from its checkout). The checked-in dependency diff adds typed backdrop-only optical parameters, HLSL/WGSL compositing, and virtual-list trailing clearance. It is a narrowly scoped dependency companion, not a product-page patch replay system. The product UI is directly maintained Rust code.
+
+Optical formulation is independently authored in this project: rounded SDF gradient, convex bevel, Snell refraction with glass IOR, small edge dispersion, Schlick Fresnel and directional reflection. Apple Liquid Glass is the experiential reference, not copied Apple source. GPUI Fusion and its documentation were consulted for architectural context; no Fusion or Apple shader/assets incorporated. macOS Metal deliberately retains ordinary blur; target here is Windows D3D11 and Linux WGPU.
+
+Run `scripts/prepare-listenfree-gpui.sh` on Linux or `scripts/prepare-listenfree-gpui.ps1` on Windows (automatically invoked by the Windows build script). The single isolated checkout is ignored and verified against the committed exact source blob manifest. Offline mode requires the hydrated source. No modification of shared Cargo cache or legacy ListenFree. If source differs, the scripts fail safely rather than overwrite local changes. With `Cargo.lock` pinned, build from `rust/listenfree/`.
+
+GPU renderer tests must distinguish actual Linux WGPU and Windows hardware/native HLSL runtime; cross-linking does not certify Windows runtime. Initial optical implementation uses half-resolution blur and full-resolution refractive composite; further raw/blur mix, material adaptation and local GPU resource reuse will be driven by real viewport and image evidence.

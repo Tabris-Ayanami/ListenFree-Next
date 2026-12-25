@@ -49,6 +49,32 @@ const VOLUME_ECHO_GRACE: Duration = Duration::from_millis(600);
 const VOLUME_ECHO_EPSILON: f32 = 0.005;
 const VOLUME_WHEEL_SCALE: f64 = 0.01666666;
 const VOLUME_HITBOX_PAD_X: Pixels = px(7.0);
+/// Optical material parameters, in logical pixels. The GPU captures the current
+/// prior scene and composites refraction before drawing sharp buttons and text.
+fn island_glass_filters() -> Vec<Filter> {
+    vec![Filter::LiquidGlass {
+        blur: px(4.2),
+        edge: px(15.0),
+        thickness: px(24.0),
+        reflection: 0.84,
+    }]
+}
+
+fn island_tint(theme: &Theme) -> Rgba {
+    let base = theme.background_secondary;
+    let dark = 0.2126 * base.red + 0.7152 * base.green + 0.0722 * base.blue < 0.5;
+    // Maintain ambient color while giving white text a more protective dark tint.
+    base.opacity(if dark { 0.44 } else { 0.24 })
+}
+
+fn optical_contact_shadow() -> Vec<BoxShadow> {
+    // GPUI paints box shadow before capture, so a conventional opaque elevation
+    // shadow would darken its own glass. Use a single soft, low-alpha contact shadow.
+    vec![BoxShadow::new(px(0.0), px(5.0), hsla(0.0, 0.0, 0.0, 0.065))
+        .blur_radius(px(9.0))
+        .spread_radius(px(-2.0))]
+}
+
 /// Maps volume in `[0.0, 1.0]` to ListenFree's `volume0`/`volume1`/`volume2` SVGs,
 /// matching `FloatingPlayer.qml` (`volumeValue <= 0 ? 0 : Math.max(1, Math.round(volumeValue * 3))`)
 /// clamped by `IconGlyph.qml` (`Math.min(2, Math.max(0, volumeLevel))`).
@@ -323,6 +349,18 @@ impl Controls {
         })
     }
 
+    pub(crate) fn collapsed_state(&self) -> Entity<bool> {
+        self.collapsed.clone()
+    }
+
+    pub(crate) fn dock_height(&self, cx: &App) -> Pixels {
+        px(if *self.collapsed.read(cx) {
+            listenfree_island_geometry::HEIGHT_COLLAPSED
+        } else {
+            listenfree_island_geometry::HEIGHT_EXPANDED
+        } + listenfree_island_geometry::EDGE_MARGIN + 2.0)
+    }
+
     fn render_collapsed_pill(&self, pill: IslandCollapsedGeometry, cx: &mut Context<Self>) -> Div {
         let theme = cx.global::<Theme>();
         let state = *self.playback_info.playback_state.read(cx);
@@ -413,10 +451,12 @@ impl Controls {
                     .w(px(pill.width))
                     .h(px(pill.height))
                     .rounded(px(pill.corner_radius))
-                    .bg(theme.background_secondary)
+                    .backdrop_filter(island_glass_filters())
+                    .bg(island_tint(theme))
+                    .occlude()
                     .border_1()
                     .border_color(theme.elevated_border_color)
-                    .shadow_md()
+                    .shadow(optical_contact_shadow())
                     .flex()
                     .items_center()
                     .on_any_mouse_down(|_, _, cx| {
@@ -483,10 +523,12 @@ impl Render for Controls {
                     .w_full()
                     .h(px(geom.island_height))
                     .rounded(px(geom.corner_radius))
-                    .bg(theme.background_secondary)
+                    .backdrop_filter(island_glass_filters())
+                    .bg(island_tint(theme))
+                    .occlude()
                     .border_1()
                     .border_color(theme.elevated_border_color)
-                    .shadow_md()
+                    .shadow(optical_contact_shadow())
                     .on_any_mouse_down(|_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -1703,6 +1745,7 @@ impl Render for SecondaryControls {
             .child(
                 island_round_button("volume-button", geom.button_size, true, theme)
                     .child(icon(volume_icon).size(icon_size))
+                    .when(volume_expanded, |button| button.opacity(0.0))
                     .on_click(move |_, _, cx| {
                         let _ =
                             weak_for_button_mute.update(cx, |this, cx| this.cancel_volume_drag(cx));
@@ -1722,10 +1765,14 @@ impl Render for SecondaryControls {
                         .w(px(capsule_w))
                         .h(px(capsule.expanded_height))
                         .rounded(px(capsule.corner_radius))
-                        .bg(theme.elevated_background)
+                        .backdrop_filter(vec![Filter::LiquidGlass {
+                            blur: px(6.0), edge: px(9.0),
+                            thickness: px(13.0), reflection: 0.72,
+                        }])
+                        .bg(theme.elevated_background.opacity(0.38))
                         .border_1()
                         .border_color(theme.elevated_border_color)
-                        .shadow_lg()
+                        .shadow(optical_contact_shadow())
                         .occlude()
                         .flex()
                         .flex_col()

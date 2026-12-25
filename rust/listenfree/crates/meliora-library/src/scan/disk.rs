@@ -251,18 +251,26 @@ mod tests {
         std::fs::create_dir_all(&p1).unwrap();
         std::fs::create_dir_all(&p2).unwrap();
 
-        let (groups, mounts, mount_to_channel) = group_paths_by_disk(&[p1, p2]);
+        let expected = [p1, p2];
+        let (groups, mounts, mount_to_channel) = group_paths_by_disk(&expected);
 
         assert_eq!(groups.len(), 1, "expected 1 group, got {groups:?}");
-        let paths = groups.into_iter().next().unwrap();
-        assert_eq!(paths.len(), 2);
+        assert_eq!(groups[0].as_slice(), expected.as_slice());
 
-        assert!(
-            !mount_to_channel.is_empty(),
-            "expected non-empty mount_to_channel"
-        );
-        // sysinfo 可能列出没有分配任何路径的挂载点
-        assert!(mount_to_channel.len() <= mounts.len());
+        // A container may expose no matching sysinfo disk. That is an explicit
+        // supported fallback to channel zero, not a failed grouping. Whenever a
+        // real mount is discovered for an input, still require the routing map.
+        for path in &expected {
+            let canonical = path.canonicalize_utf8().unwrap_or_else(|_| path.clone());
+            if let Some(mount) = mounts.iter().find(|mount| {
+                path_is_under_mount(canonical.as_std_path(), mount.as_std_path())
+            }) {
+                assert_eq!(mount_to_channel.get(mount), Some(&0));
+            }
+        }
+        assert!(mount_to_channel.iter().all(|(mount, channel)| {
+            mounts.contains(mount) && *channel == 0
+        }));
     }
 
     #[test]
