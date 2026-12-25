@@ -79,3 +79,7 @@ central body, foreground title/subtitle region and the scene above the island
 were pixel-identical. The same dark scrolling scene was pixel-identical in
 full. Expanded and collapsed actual controls were exercised; no GPU timing,
 Windows physical renderer or Apple equivalence is claimed by this image test.
+
+## Collapsed cover disc
+
+The original FloatingPlayer.qml:124–149 uses a 30-second revolution, frozen when paused and reset when expanded, in the artwork transition, or reduced-motion. The product's current artwork remains one 256px decode and one existing atlas tile; an existing 32-bit padding slot now carries a UV rotation angle, applied only at the four sprite vertices. Unchanged rounded geometry and texel-center clamping preserve the circular crop. No new texture, shader pass, per-frame image decode, or timer. Actual Linux WGPU showed roughly a quarter turn across 7.5 seconds and unchanged pixels when paused, expanded, or reduced-motion. D3D11 and Metal use the same inverse UV rotation; Windows physical GPU execution remains a separate acceptance test.

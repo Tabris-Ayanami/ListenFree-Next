@@ -1,5 +1,5 @@
 diff --git a/crates/gpui/src/app.rs b/crates/gpui/src/app.rs
-index c41ffd859dedb8377e0094c5625738fd51056dd4..8599fd9999ae6ab7578463c3b70eb49d204f4349 100644
+index c41ffd8..8599fd9 100644
 --- a/crates/gpui/src/app.rs
 +++ b/crates/gpui/src/app.rs
 @@ -764,6 +764,7 @@ pub struct App {
@@ -42,7 +42,7 @@ index c41ffd859dedb8377e0094c5625738fd51056dd4..8599fd9999ae6ab7578463c3b70eb49d
      /// multiple times in an update cycle and still result in a single redraw.
      pub fn refresh_windows(&mut self) {
 diff --git a/crates/gpui/src/app/context.rs b/crates/gpui/src/app/context.rs
-index 30675a173383c0ef3d7f0ae0941cb0293c6264e5..c142f4609f9526504db009b87784045c870822c0 100644
+index 30675a1..c142f46 100644
 --- a/crates/gpui/src/app/context.rs
 +++ b/crates/gpui/src/app/context.rs
 @@ -300,6 +300,22 @@ impl<'a, T: 'static> Context<'a, T> {
@@ -69,7 +69,7 @@ index 30675a173383c0ef3d7f0ae0941cb0293c6264e5..c142f4609f9526504db009b87784045c
      /// that are currently on the stack to be returned to the app.
      pub fn defer_in(
 diff --git a/crates/gpui/src/color.rs b/crates/gpui/src/color.rs
-index 4b713f0e6fc645cf77b33a46c9694786a94a69f8..7760f08762d3c8cbf338a953883c47f7504cafd2 100644
+index 4b713f0..7760f08 100644
 --- a/crates/gpui/src/color.rs
 +++ b/crates/gpui/src/color.rs
 @@ -236,6 +236,7 @@ pub(crate) enum BackgroundTag {
@@ -115,7 +115,7 @@ index 4b713f0e6fc645cf77b33a46c9694786a94a69f8..7760f08762d3c8cbf338a953883c47f7
      }
  }
 diff --git a/crates/gpui/src/elements/uniform_list.rs b/crates/gpui/src/elements/uniform_list.rs
-index 94ac0021ec8d96a24c4d758262853e02a4e937db..0f14b3f15cbc0646c8429eefcd2728fdc0ce88f5 100644
+index 94ac002..0f14b3f 100644
 --- a/crates/gpui/src/elements/uniform_list.rs
 +++ b/crates/gpui/src/elements/uniform_list.rs
 @@ -41,6 +41,7 @@ where
@@ -217,8 +217,22 @@ index 94ac0021ec8d96a24c4d758262853e02a4e937db..0f14b3f15cbc0646c8429eefcd2728fd
                          ..cmp::min(last_visible_element_ix, self.item_count);
  
                      let items = if y_flipped {
+diff --git a/crates/gpui/src/scene.rs b/crates/gpui/src/scene.rs
+index 0a8205c..637cced 100644
+--- a/crates/gpui/src/scene.rs
++++ b/crates/gpui/src/scene.rs
+@@ -953,7 +953,8 @@ impl From<SubpixelSprite> for Primitive {
+ #[expect(missing_docs)]
+ pub struct PolychromeSprite {
+     pub order: DrawOrder,
+-    pub pad: u32,
++    /// Angle of the image content within its unchanged bounds (radians).
++    pub uv_rotation: f32,
+     pub grayscale: PaddedBool32,
+     pub opacity: f32,
+     pub bounds: Bounds<ScaledPixels>,
 diff --git a/crates/gpui/src/style.rs b/crates/gpui/src/style.rs
-index 63fb97375d72d992978fdb188ef4b7e29e866029..035c82fd084054c69683231f35179d493781ee09 100644
+index 63fb973..035c82f 100644
 --- a/crates/gpui/src/style.rs
 +++ b/crates/gpui/src/style.rs
 @@ -401,6 +401,18 @@ impl BoxShadow {
@@ -301,7 +315,7 @@ index 63fb97375d72d992978fdb188ef4b7e29e866029..035c82fd084054c69683231f35179d49
                          BackgroundTag::LinearGradient => color
                              .colors
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index dfacb4f69f353cd8d2862acf6e0dda2d5897958f..798332d3086581b0ab4b590061e9f5829e5824d3 100644
+index dfacb4f..628db3d 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
 @@ -1070,6 +1070,88 @@ enum InputModality {
@@ -571,8 +585,53 @@ index dfacb4f69f353cd8d2862acf6e0dda2d5897958f..798332d3086581b0ab4b590061e9f582
              .map(|filter| filter.scale(scale_factor))
              .collect();
          if filters.is_empty() {
+@@ -4426,7 +4589,7 @@ impl Window {
+ 
+             self.next_frame.scene.insert_primitive(PolychromeSprite {
+                 order: 0,
+-                pad: 0,
++                uv_rotation: 0.0,
+                 grayscale: false.into(),
+                 bounds,
+                 corner_radii: Default::default(),
+@@ -4519,8 +4682,26 @@ impl Window {
+         data: Arc<RenderImage>,
+         frame_index: usize,
+         grayscale: bool,
++    ) -> Result<()> {
++        self.paint_image_with_uv_rotation(bounds,image_bounds,corner_radii,data,frame_index,grayscale,0.0)
++    }
++
++    /// Paint a rotated image texture inside unchanged, rounded destination bounds.
++    /// Intended for circular, center-cropped covers: geometry, clipping and the
++    /// atlas key are unchanged; only the four vertex UVs rotate. The shader
++    /// continues clamping to the selected atlas sub-tile's texel centers.
++    pub fn paint_image_with_uv_rotation(
++        &mut self,
++        bounds: Bounds<Pixels>,
++        image_bounds: Bounds<Pixels>,
++        corner_radii: Corners<Pixels>,
++        data: Arc<RenderImage>,
++        frame_index: usize,
++        grayscale: bool,
++        uv_rotation: f32,
+     ) -> Result<()> {
+         self.invalidator.debug_assert_paint();
++        let uv_rotation=if uv_rotation.is_finite(){uv_rotation}else{0.0};
+ 
+         let visible_bounds = bounds.intersect(&image_bounds);
+         if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
+@@ -4598,7 +4779,7 @@ impl Window {
+ 
+         self.next_frame.scene.insert_primitive(PolychromeSprite {
+             order: 0,
+-            pad: 0,
++            uv_rotation,
+             grayscale: grayscale.into(),
+             bounds: visible_bounds_snapped,
+             content_mask,
 diff --git a/crates/gpui_macos/src/metal_renderer.rs b/crates/gpui_macos/src/metal_renderer.rs
-index 7c5aef65f6eac2c3041817e9430feb20a81c2da9..a8b9f3f5401b887a2c7a824641ba1e187524c3c0 100644
+index 7c5aef6..a8b9f3f 100644
 --- a/crates/gpui_macos/src/metal_renderer.rs
 +++ b/crates/gpui_macos/src/metal_renderer.rs
 @@ -21,6 +21,7 @@ use gpui::{
@@ -584,10 +643,26 @@ index 7c5aef65f6eac2c3041817e9430feb20a81c2da9..a8b9f3f5401b887a2c7a824641ba1e18
  }
  #[cfg(any(test, feature = "test-support"))]
 diff --git a/crates/gpui_macos/src/shaders.metal b/crates/gpui_macos/src/shaders.metal
-index 155ceae162b9fe568f5319f39ad7bdde943f9da8..590d54ba134ffc4af9c7df62680b4a94b533a05c 100644
+index 155ceae..72145fb 100644
 --- a/crates/gpui_macos/src/shaders.metal
 +++ b/crates/gpui_macos/src/shaders.metal
-@@ -715,8 +715,14 @@ fragment float4 polychrome_sprite_fragment(
+@@ -700,7 +700,14 @@ vertex PolychromeSpriteVertexOutput polychrome_sprite_vertex(
+       to_device_position(unit_vertex, sprite.bounds, viewport_size);
+   float4 clip_distance = distance_from_clip_rect(unit_vertex, sprite.bounds,
+                                                  sprite.content_mask.bounds);
+-  float2 tile_position = to_tile_position(unit_vertex, sprite.tile, atlas_size);
++  float2 image_uv = unit_vertex;
++  if (sprite.uv_rotation != 0.0) {
++    const float sn = sin(sprite.uv_rotation);
++    const float cs = cos(sprite.uv_rotation);
++    const float2 p = unit_vertex - 0.5;
++    image_uv = float2(cs * p.x + sn * p.y, -sn * p.x + cs * p.y) + 0.5;
++  }
++  float2 tile_position = to_tile_position(image_uv, sprite.tile, atlas_size);
+   return PolychromeSpriteVertexOutput{
+       device_position,
+       tile_position,
+@@ -715,8 +722,14 @@ fragment float4 polychrome_sprite_fragment(
    PolychromeSprite sprite = sprites[input.sprite_id];
    constexpr sampler atlas_texture_sampler(mag_filter::linear,
                                            min_filter::linear);
@@ -604,7 +679,7 @@ index 155ceae162b9fe568f5319f39ad7bdde943f9da8..590d54ba134ffc4af9c7df62680b4a94
    float distance =
        quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
  
-@@ -1155,6 +1161,10 @@ GradientColor prepare_fill_color(uint tag, uint color_space, Hsla solid,
+@@ -1155,6 +1168,10 @@ GradientColor prepare_fill_color(uint tag, uint color_space, Hsla solid,
    GradientColor out;
    if (tag == 0 || tag == 2 || tag == 3) {
      out.solid = hsla_to_rgba(solid);
@@ -615,7 +690,7 @@ index 155ceae162b9fe568f5319f39ad7bdde943f9da8..590d54ba134ffc4af9c7df62680b4a94
    } else if (tag == 1) {
      out.color0 = hsla_to_rgba(color0);
      out.color1 = hsla_to_rgba(color1);
-@@ -1260,6 +1270,17 @@ float4 fill_color(Background background,
+@@ -1260,6 +1277,17 @@ float4 fill_color(Background background,
          color.a *= saturate(0.5 - distance);
          break;
      }
@@ -634,7 +709,7 @@ index 155ceae162b9fe568f5319f39ad7bdde943f9da8..590d54ba134ffc4af9c7df62680b4a94
          // checkerboard
          float size = background.gradient_angle_or_pattern_height;
 diff --git a/crates/gpui_wgpu/src/shaders.wgsl b/crates/gpui_wgpu/src/shaders.wgsl
-index 18e9a1f74189c3905fb5b48e71c804e7e6b83432..4b79a5fa605173457724f80058b51432867ad470 100644
+index 18e9a1f..3aa5b1f 100644
 --- a/crates/gpui_wgpu/src/shaders.wgsl
 +++ b/crates/gpui_wgpu/src/shaders.wgsl
 @@ -407,6 +407,10 @@ fn prepare_gradient_color(tag: u32, color_space: u32,
@@ -667,7 +742,32 @@ index 18e9a1f74189c3905fb5b48e71c804e7e6b83432..4b79a5fa605173457724f80058b51432
          case 3u: {
              // checkerboard
              let size = background.gradient_angle_or_pattern_height;
-@@ -1295,13 +1311,21 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
+@@ -1263,7 +1279,7 @@ fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
+ 
+ struct PolychromeSprite {
+     order: u32,
+-    pad: u32,
++    uv_rotation: f32,
+     grayscale: u32,
+     opacity: f32,
+     bounds: Bounds,
+@@ -1287,7 +1303,14 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
+ 
+     var out = PolySpriteVarying();
+     out.position = to_device_position(unit_vertex, sprite.bounds);
+-    out.tile_position = to_tile_position(unit_vertex, sprite.tile);
++    var image_uv = unit_vertex;
++    if (sprite.uv_rotation != 0.0) {
++        let sn = sin(sprite.uv_rotation);
++        let cs = cos(sprite.uv_rotation);
++        let p = unit_vertex - vec2<f32>(0.5);
++        image_uv = vec2<f32>(cs * p.x + sn * p.y, -sn * p.x + cs * p.y) + vec2<f32>(0.5);
++    }
++    out.tile_position = to_tile_position(image_uv, sprite.tile);
+     out.sprite_id = instance_id;
+     out.clip_distances = distance_from_clip_rect(unit_vertex, sprite.bounds, sprite.content_mask);
+     return out;
+@@ -1295,13 +1318,21 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
  
  @fragment
  fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
@@ -691,7 +791,7 @@ index 18e9a1f74189c3905fb5b48e71c804e7e6b83432..4b79a5fa605173457724f80058b51432
      let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
  
      var color = sample;
-@@ -1382,11 +1406,13 @@ struct BlurParams {
+@@ -1382,11 +1413,13 @@ struct BlurParams {
      // 1.0 = snapped 2:1 box downsample (anchor the half-res grid to a fixed 2px grid at the origin
      // so a stationary element blurs identically at every window size); 0.0 = 1:1 copy (scene blit).
      downsample: f32,
@@ -705,7 +805,7 @@ index 18e9a1f74189c3905fb5b48e71c804e7e6b83432..4b79a5fa605173457724f80058b51432
  
  struct BlurVarying {
      @builtin(position) position: vec4<f32>,
-@@ -1460,7 +1486,7 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
+@@ -1460,7 +1493,7 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
      // texel p/2 at every window size, so the composite stays put rather than wobbling on resize.
      let blur_span = 2.0 * floor(globals.viewport_size * 0.5);
      let uv = input.position.xy / blur_span;
@@ -714,7 +814,7 @@ index 18e9a1f74189c3905fb5b48e71c804e7e6b83432..4b79a5fa605173457724f80058b51432
  
      let corner_radii = Corners(
          blur_locals.corner_radii.x,
-@@ -1473,6 +1499,56 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
+@@ -1473,6 +1506,56 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
      // isn't sharply truncated at the edge; its shape comes from the blurred group's own alpha.
      let distance = quad_sdf(input.position.xy, blur_locals.bounds, corner_radii);
      let coverage = select(1.0, saturate(0.5 - distance), blur_locals.clip_rounded > 0.5);
@@ -772,7 +872,7 @@ index 18e9a1f74189c3905fb5b48e71c804e7e6b83432..4b79a5fa605173457724f80058b51432
      // The blurred sample is premultiplied (blurring against the transparent, rgb=0 surround scales
      // rgb with the fading alpha), so output premultiplied and let the pipeline blend premultiplied.
 diff --git a/crates/gpui_wgpu/src/wgpu_renderer.rs b/crates/gpui_wgpu/src/wgpu_renderer.rs
-index fb63e9aabf78a700124d9197f4116e23f322b81d..e2167915ffee7dbbcf1f8f9d2a0be7380fc278d1 100644
+index fb63e9a..e216791 100644
 --- a/crates/gpui_wgpu/src/wgpu_renderer.rs
 +++ b/crates/gpui_wgpu/src/wgpu_renderer.rs
 @@ -17,6 +17,7 @@ use log::warn;
@@ -1009,7 +1109,7 @@ index fb63e9aabf78a700124d9197f4116e23f322b81d..e2167915ffee7dbbcf1f8f9d2a0be738
          let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
              label: Some("scene_blit"),
 diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
-index ba71c34ddf0587c60f4445a647e29f89df93d3cf..bbba0581f2d5c20f681c9c20201932185509b59b 100644
+index ba71c34..bbba058 100644
 --- a/crates/gpui_windows/src/directx_renderer.rs
 +++ b/crates/gpui_windows/src/directx_renderer.rs
 @@ -7,7 +7,7 @@ use anyhow::{Context, Result};
@@ -1347,7 +1447,7 @@ index ba71c34ddf0587c60f4445a647e29f89df93d3cf..bbba0581f2d5c20f681c9c2020193218
      Ok(())
  }
 diff --git a/crates/gpui_windows/src/shaders.hlsl b/crates/gpui_windows/src/shaders.hlsl
-index 579ac8dabec37eea9c1e31d06ed1a53743847de2..fe90d85aaa1f3697435006732a9cefada8cabe96 100644
+index 579ac8d..de50073 100644
 --- a/crates/gpui_windows/src/shaders.hlsl
 +++ b/crates/gpui_windows/src/shaders.hlsl
 @@ -10,6 +10,7 @@ cbuffer GlobalParams: register(b0) {
@@ -1387,7 +1487,32 @@ index 579ac8dabec37eea9c1e31d06ed1a53743847de2..fe90d85aaa1f3697435006732a9cefad
          case 3: {
              // checkerboard
              float size = background.gradient_angle_or_pattern_height;
-@@ -1245,7 +1261,16 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
+@@ -1203,7 +1219,7 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
+ 
+ struct PolychromeSprite {
+     uint order;
+-    uint pad;
++    float uv_rotation;
+     uint grayscale;
+     float opacity;
+     Bounds bounds;
+@@ -1233,7 +1249,14 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
+     float4 device_position = to_device_position(unit_vertex, sprite.bounds);
+     float4 clip_distance = distance_from_clip_rect(unit_vertex, sprite.bounds,
+                                                     sprite.content_mask);
+-    float2 tile_position = to_tile_position(unit_vertex, sprite.tile);
++    float2 image_uv = unit_vertex;
++    if (sprite.uv_rotation != 0.0) {
++        float sn, cs;
++        sincos(sprite.uv_rotation, sn, cs);
++        float2 p = unit_vertex - 0.5;
++        image_uv = float2(cs * p.x + sn * p.y, -sn * p.x + cs * p.y) + 0.5;
++    }
++    float2 tile_position = to_tile_position(image_uv, sprite.tile);
+ 
+     PolychromeSpriteVertexOutput output;
+     output.position = device_position;
+@@ -1245,7 +1268,16 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
  
  float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
      PolychromeSprite sprite = poly_sprites[input.sprite_id];
@@ -1405,7 +1530,7 @@ index 579ac8dabec37eea9c1e31d06ed1a53743847de2..fe90d85aaa1f3697435006732a9cefad
      float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
  
      float4 color = sample;
-@@ -1281,6 +1306,7 @@ cbuffer BlurParams: register(b1) {
+@@ -1281,6 +1313,7 @@ cbuffer BlurParams: register(b1) {
      // Spacing between taps in pixels (gaussian passes only); >1 lets `blur_tap_count` taps span
      // very large radii without truncating the gaussian.
      float blur_tap_step;
@@ -1413,7 +1538,7 @@ index 579ac8dabec37eea9c1e31d06ed1a53743847de2..fe90d85aaa1f3697435006732a9cefad
  };
  
  struct BlurVertexOutput {
-@@ -1368,6 +1394,49 @@ float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
+@@ -1368,6 +1401,49 @@ float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
      // Backdrop clips to the rounded rect (the panel has a defined shape); content blur bleeds past
      // its bounds like CSS `filter: blur`, so its shape comes from the blurred group's own alpha.
      float coverage = blur_clip_rounded > 0.5 ? saturate(0.5 - distance) : 1.0;

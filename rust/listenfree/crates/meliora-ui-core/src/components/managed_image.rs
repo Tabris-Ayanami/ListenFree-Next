@@ -1306,6 +1306,7 @@ pub struct ManagedImage {
     cache: ImageCacheMode,
     capture_current: Option<CurrentArtwork>,
     fallback_frame: Option<Arc<RenderImage>>,
+    disc_texture: Option<(f32,bool)>,
 }
 
 impl ManagedImage {
@@ -1317,6 +1318,14 @@ impl ManagedImage {
     pub fn fallback_frame(mut self, frame: Option<Arc<RenderImage>>) -> Self {
         self.fallback_frame=frame; self
     }
+    /// Circular cover with GPU UV rotation. Request the next animation frame
+    /// only after actual artwork is available, so missing covers never spin
+    /// a placeholder or trigger a redraw loop.
+    pub fn disc_texture(mut self, angle:f32, animate:bool)->Self {
+        self.disc_texture=Some((angle,animate));
+        self
+    }
+
     pub fn object_fit(mut self, object_fit: ObjectFit) -> Self {
         self.object_fit = object_fit;
         self
@@ -1494,11 +1503,15 @@ impl Element for ManagedImage {
             let mut corners = Corners::default();
             corners.refine(&self.style.corner_radii);
             let corner_radii = corners.to_pixels(window.rem_size());
-            if let Err(e) =
-                window.paint_image(new_bounds, new_bounds, corner_radii, image, 0, false)
-            {
-                error!("Failed to paint image: {:?}", e);
-            }
+            let painted=if let Some((angle,animate))=self.disc_texture {
+                let result=window.paint_image_with_uv_rotation(bounds,new_bounds,corner_radii,image,0,false,angle);
+                if animate && result.is_ok() { window.request_animation_frame(); }
+                result
+            } else {
+                window.paint_image(new_bounds,new_bounds,corner_radii,image,0,false)
+            };
+            if let Err(e)=painted {error!("Failed to paint image: {:?}",e);}
+
         }
     }
 }
@@ -1513,6 +1526,7 @@ pub fn managed_image(id: impl Into<ElementId>, key: ManagedImageKey) -> ManagedI
         cache: ImageCacheMode::RenderCache,
         capture_current: None,
         fallback_frame: None,
+        disc_texture: None,
     }
 }
 

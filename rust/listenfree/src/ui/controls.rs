@@ -1,5 +1,6 @@
 mod info_section;
 mod island_motion;
+mod disc_motion;
 mod listenfree_island_geometry;
 mod replaygain;
 pub(crate) mod original_mode_button;
@@ -296,6 +297,7 @@ pub struct Controls {
     extras_controls: Entity<ExtrasControls>,
     collapsed: Entity<bool>,
     surface_motion: MotionValue,
+    disc_motion: disc_motion::DiscMotion,
     cover_motion: MotionValue,
     island_content_motion: MotionValue,
     detail_in_transition: bool,
@@ -340,6 +342,7 @@ impl Controls {
                 extras_controls,
                 collapsed,
                 surface_motion: MotionValue::new(false),
+                disc_motion: disc_motion::DiscMotion::default(),
                 cover_motion: MotionValue::new(false),
                 island_content_motion: MotionValue::new(false),
                 detail_in_transition: false,
@@ -379,6 +382,7 @@ impl Controls {
     pub(super) fn set_detail_transition(&mut self, value: bool, cx: &mut Context<Self>) {
         if self.detail_in_transition != value {
             self.detail_in_transition = value;
+            if value { self.disc_motion.reset(); }
             cx.notify();
         }
     }
@@ -421,6 +425,7 @@ impl Controls {
         pill: IslandCollapsedGeometry,
         transition: Option<(IslandExpandedGeometry, f32)>,
         target_collapsed: bool,
+        disc:Option<(f32,bool)>,
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = meliora_ui_core::canvas_background::glass_theme(cx);
@@ -433,6 +438,7 @@ impl Controls {
             pill.cover.width,
             pill.cover_corner_radius,
             true,
+            disc,
             cx,
         );
 
@@ -589,6 +595,9 @@ impl Render for Controls {
         let target_collapsed = *self.collapsed.read(cx);
         let reduced = crate::ui::util::reduced_motion_enabled(cx);
         let now = Instant::now();
+        let playing=*self.playback_info.playback_state.read(cx)==PlaybackState::Playing;
+        let disc_enabled=target_collapsed && !reduced && !self.detail_in_transition;
+        let disc=self.disc_motion.sample(now,disc_enabled,playing);
         let (shape_t, shape_active) = self.surface_motion.update(now, target_collapsed, reduced, 280, Curve::Island);
         let (cover_t, cover_active) = self.cover_motion.update(now, target_collapsed, reduced, 280, Curve::CubicInOut);
         let (content_t, content_active) = self.island_content_motion.update(now, target_collapsed, reduced, 150, Curve::CubicOut);
@@ -619,10 +628,10 @@ impl Render for Controls {
                 expand_glyph_size: lerp(geom.button_glyph_size,collapsed.expand_glyph_size,shape_t),
             };
             let fade = (1.0-content_t).min((1.0 - shape_t * 3.5).clamp(0.0, 1.0));
-            return self.render_collapsed_pill(pill, Some((geom,fade)), target_collapsed, cx);
+            return self.render_collapsed_pill(pill, Some((geom,fade)), target_collapsed, (target_collapsed && cover_t>0.98).then(||disc.unwrap_or((0.0,false))), cx);
         }
         if target_collapsed {
-            return self.render_collapsed_pill(compute_collapsed_geometry(), None, true, cx);
+            return self.render_collapsed_pill(compute_collapsed_geometry(), None, true, Some(disc.unwrap_or((0.0,false))), cx);
         }
 
         let theme = meliora_ui_core::canvas_background::glass_theme(cx);
@@ -631,6 +640,7 @@ impl Render for Controls {
             geom.cover.width,
             geom.cover_corner_radius,
             true,
+            None,
             cx,
         );
         let track_info = self

@@ -608,6 +608,7 @@ impl InfoSection {
         cover_size: f32,
         corner_radius: f32,
         floating_island: bool,
+        disc:Option<(f32,bool)>,
         cx: &App,
     ) -> AnyElement {
         let image_key = self.current_image_key(cx);
@@ -678,8 +679,13 @@ impl InfoSection {
                             .h(px(cover_size))
                             .object_fit(ObjectFit::Cover)
                             .rounded(px(corner_radius))
-                            .thumb().uncached();
-                        if floating_island { art.capture_current(self.current_artwork.clone()) } else { art }
+                            .uncached();
+                        if floating_island {
+                            // FloatingPlayer.qml sourcePixelSize: 256, independent of the
+                            // 46/52 logical px geometry (also sharp at high DPI).
+                            let art=art.thumb_max(256).capture_current(self.current_artwork.clone());
+                            if let Some((angle,animate))=disc {art.disc_texture(angle,animate)}else{art}
+                        } else { art.thumb() }
                     },
                 )
             });
@@ -906,7 +912,7 @@ impl Render for InfoSection {
             .px(px(12.0))
             .gap(px(10.0))
             .overflow_x_hidden()
-            .child(self.render_cover_slot(cx.entity().downgrade(), 36.0, theme.radius_sm, false, cx))
+            .child(self.render_cover_slot(cx.entity().downgrade(), 36.0, theme.radius_sm, false, None, cx))
             .child(
                 div()
                     .flex_1()
