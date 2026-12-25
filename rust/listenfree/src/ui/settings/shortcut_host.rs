@@ -405,10 +405,12 @@ fn dispatch(
                 window.dispatch_action(Box::new(CloseModal), cx);
             } else if settings_window {
                 window.dispatch_action(Box::new(global_actions::CloseWindow), cx);
+            } else if *cx.global::<Models>().immersive.read(cx) {
+                if *cx.global::<Models>().detail_show_queue.read(cx) {
+                    cx.global::<Models>().detail_show_queue.clone().write(cx,false);
+                } else { crate::ui::immersive::set_immersive(false, cx); }
             } else if *cx.global::<Models>().show_queue.read(cx) {
                 cx.global::<Models>().show_queue.clone().write(cx, false);
-            } else if *cx.global::<Models>().immersive.read(cx) {
-                crate::ui::immersive::set_immersive(false, cx);
             } else {
                 window.dispatch_action(Box::new(library::EscapeBack), cx);
             }

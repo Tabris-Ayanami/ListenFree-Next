@@ -1568,6 +1568,15 @@ pub struct Queue {
 }
 
 impl Queue {
+    /// Move the existing virtualized queue to the visible presentation instead
+    /// of creating a second observer/list/selection for the same playback core.
+    pub(super) fn set_visibility_model(&mut self, model:Entity<bool>,cx:&mut Context<Self>) {
+        if self.show_queue != model {
+            self.show_queue=model;
+            self.scroll_follow.cancel();
+            cx.notify();
+        }
+    }
     pub fn new(cx: &mut App, show_queue: Entity<bool>) -> Entity<Self> {
         cx.new(|cx| {
             let views_model = cx.new(|_| FxHashMap::default());

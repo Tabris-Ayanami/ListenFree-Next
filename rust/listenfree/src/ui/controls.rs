@@ -7,7 +7,7 @@ pub(crate) mod original_mode_button;
 pub use info_section::InfoSection;
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -45,6 +45,7 @@ use self::listenfree_island_geometry::{
 };
 use self::replaygain::ReplayGainButton;
 use self::island_motion::{Curve, MotionValue};
+use super::now_playing_morph::{Frame as MorphFrame, Source as MorphSource};
 
 const VOLUME_CLOSE_GRACE: Duration = Duration::from_millis(140);
 const VOLUME_ECHO_GRACE: Duration = Duration::from_millis(600);
@@ -53,7 +54,7 @@ const VOLUME_WHEEL_SCALE: f64 = 0.01666666;
 const VOLUME_HITBOX_PAD_X: Pixels = px(7.0);
 /// Optical material parameters, in logical pixels. The GPU captures the current
 /// prior scene and composites refraction before drawing sharp buttons and text.
-fn island_glass_filters() -> Vec<Filter> {
+pub(super) fn island_glass_filters() -> Vec<Filter> {
     vec![Filter::LiquidGlass {
         blur: px(4.2),
         edge: px(15.0),
@@ -62,7 +63,7 @@ fn island_glass_filters() -> Vec<Filter> {
     }]
 }
 
-fn island_tint(theme: &Theme) -> Rgba {
+pub(super) fn island_tint(theme: &Theme) -> Rgba {
     let base = theme.background_secondary;
     let dark = 0.2126 * base.red + 0.7152 * base.green + 0.0722 * base.blue < 0.5;
     // Maintain ambient color while giving white text a more protective dark tint.
@@ -295,6 +296,8 @@ pub struct Controls {
     surface_motion: MotionValue,
     cover_motion: MotionValue,
     island_content_motion: MotionValue,
+    detail_in_transition: bool,
+    last_morph_source: Rc<Cell<Option<MorphSource>>>,
     playback_info: PlaybackInfo,
     #[allow(dead_code)]
     left_width: Entity<Pixels>,
@@ -337,6 +340,8 @@ impl Controls {
                 surface_motion: MotionValue::new(false),
                 cover_motion: MotionValue::new(false),
                 island_content_motion: MotionValue::new(false),
+                detail_in_transition: false,
+                last_morph_source: Rc::new(Cell::new(None)),
                 playback_info,
                 left_width,
                 right_width,
@@ -367,6 +372,46 @@ impl Controls {
         } else {
             listenfree_island_geometry::HEIGHT_EXPANDED
         } + listenfree_island_geometry::EDGE_MARGIN + 2.0)
+    }
+
+    pub(super) fn set_detail_transition(&mut self, value: bool, cx: &mut Context<Self>) {
+        if self.detail_in_transition != value {
+            self.detail_in_transition = value;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn morph_source(&self, w: f32, h: f32, cx: &App) -> MorphSource {
+        if let Some(source) = self.last_morph_source.get() { return source.resized(w,h); }
+        let collapsed = *self.collapsed.read(cx);
+        let wide = compute_expanded_geometry(w, IslandExtrasPolicy::MelioraRetained);
+        let pill = compute_collapsed_geometry();
+        let (edge,sw,sh,r,c,cr)=if collapsed {
+            (pill.edge_margin,pill.width,pill.height,pill.corner_radius,pill.cover,pill.cover_corner_radius)
+        } else {
+            (wide.edge_margin,wide.island_width,wide.island_height,wide.corner_radius,wide.cover,wide.cover_corner_radius)
+        };
+        let y=h-sh-edge;
+        MorphSource{surface:MorphFrame::new(edge,y,sw,sh,r),
+            cover:MorphFrame::new(edge+c.x,y+c.y,c.width,c.height,cr),
+            edge_margin:edge,viewport:(w,h),expanded:!collapsed}
+    }
+
+    fn morph_source_probe(&self, radius: f32, cover: IslandRect, cover_radius: f32, edge: f32, expanded: bool) -> impl IntoElement {
+        let saved = self.last_morph_source.clone();
+        canvas(|_,_,_| (), move |bounds,_,window,_| {
+            let (x,y,w,h)=(bounds.origin.x.as_f32(),bounds.origin.y.as_f32(),bounds.size.width.as_f32(),bounds.size.height.as_f32());
+            let vp=window.viewport_size();
+            saved.set(Some(MorphSource {
+                surface:MorphFrame::new(x,y,w,h,radius),
+                cover:MorphFrame::new(x+cover.x,y+cover.y,cover.width,cover.height,cover_radius),
+                viewport:(vp.width.as_f32(),vp.height.as_f32()),expanded,edge_margin:edge
+            }));
+        }).absolute().inset_0()
+    }
+
+    pub(super) fn morph_cover(&self, frame:MorphFrame,cx:&App)->AnyElement {
+        self.info_section.read(cx).render_morph_cover(frame.w,frame.radius,cx)
     }
 
     fn render_collapsed_pill(
@@ -465,12 +510,11 @@ impl Controls {
                     .w(px(pill.width))
                     .h(px(pill.height))
                     .rounded(px(pill.corner_radius))
-                    .backdrop_filter(island_glass_filters())
-                    .bg(island_tint(theme))
+                    .when(!self.detail_in_transition, |d| d.backdrop_filter(island_glass_filters())
+                        .bg(island_tint(theme)).border_color(theme.elevated_border_color)
+                        .shadow(optical_contact_shadow()))
                     .occlude()
                     .border_1()
-                    .border_color(theme.elevated_border_color)
-                    .shadow(optical_contact_shadow())
                     .flex()
                     .items_center()
                     .when(transition.is_some(), |d| d.overflow_hidden())
@@ -511,13 +555,14 @@ impl Controls {
                                 .h(px(wide.active_scrubber_row.height)).overflow_hidden().opacity(fade)
                                 .child(self.scrubber.clone()))
                     })
-                    .child(
+                    .when(!self.detail_in_transition, |d| d.child(self.morph_source_probe(pill.corner_radius,pill.cover,pill.cover_corner_radius,pill.edge_margin,!target_collapsed)))
+                    .when(!self.detail_in_transition, |d| d.child(
                         div()
                             .absolute()
                             .left(px(pill.cover.x))
                             .top(px(pill.cover.y))
                             .child(cover),
-                    )
+                    ))
                     .child(
                         div()
                             .absolute()
@@ -604,12 +649,11 @@ impl Render for Controls {
                     .w_full()
                     .h(px(geom.island_height))
                     .rounded(px(geom.corner_radius))
-                    .backdrop_filter(island_glass_filters())
-                    .bg(island_tint(theme))
+                    .when(!self.detail_in_transition, |d| d.backdrop_filter(island_glass_filters())
+                        .bg(island_tint(theme)).border_color(theme.elevated_border_color)
+                        .shadow(optical_contact_shadow()))
                     .occlude()
                     .border_1()
-                    .border_color(theme.elevated_border_color)
-                    .shadow(optical_contact_shadow())
                     .on_any_mouse_down(|_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -679,13 +723,14 @@ impl Render for Controls {
                         )
                     })
                     // 封面独立锚定在浮岛左侧 (14,14)，保持单击打开播放详情及右键菜单不受行容器遮挡。
-                    .child(
+                    .when(!self.detail_in_transition, |d| d.child(self.morph_source_probe(geom.corner_radius,geom.cover,geom.cover_corner_radius,geom.edge_margin,true)))
+                    .when(!self.detail_in_transition, |d| d.child(
                         div()
                             .absolute()
                             .left(px(geom.cover.x))
                             .top(px(geom.cover.y))
                             .child(cover),
-                    ),
+                    )),
             )
     }
 }
