@@ -122,6 +122,7 @@ pub mod lx_fixture;
 pub mod lx_host;
 pub mod catalog_search;
 pub mod metadata_catalog;
+pub mod account;
 pub mod radio_catalog;
 pub mod playlist_catalog;
 

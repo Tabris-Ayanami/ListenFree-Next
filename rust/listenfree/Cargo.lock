@@ -4412,6 +4412,7 @@ dependencies = [
  "url",
  "windows 0.62.2",
  "zed-reqwest",
+ "zeroize",
 ]
 
 [[package]]
