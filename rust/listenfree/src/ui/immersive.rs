@@ -1437,6 +1437,10 @@ impl ImmersiveView {
                 let next_background = model.read(cx).interface.now_playing_background;
                 if next_background != this.background_style {
                     this.background_style = next_background;
+                    this.backdrop_key = None;
+                    this.backdrop_task = None;
+                    if let Some(task) = this.prefetch_task.take() { task.abort(); }
+                    this.prefetched_art = None;
                     if this.active {
                         this.arm_backdrop(cx);
                         cx.notify();
@@ -2027,6 +2031,8 @@ impl ImmersiveView {
     /// 抢当前 swap 的道；`(键, 目标尺寸)` 记忆去重，队列末尾、下一首即
     /// 当前曲目时跳过。
     fn prefetch_next_track_art(&mut self, cx: &mut Context<Self>) {
+        if self.background_style != NowPlayingBackgroundStyle::BlurredArtwork { return; }
+
         if !self.active {
             return;
         }
@@ -2102,7 +2108,7 @@ impl ImmersiveView {
         self.ambient_palettes[incoming] = None;
         self.backdrop_key = None;
         self.backdrop_active = incoming;
-        if reduced_motion_enabled(cx) || self.backdrop_layers[outgoing].is_none() {
+        if reduced_motion_enabled(cx) || (self.backdrop_layers[outgoing].is_none() && self.ambient_palettes[outgoing].is_none()) {
             self.backdrop_layers[outgoing] = None;
             self.ambient_palettes[outgoing] = None;
             self.backdrop_fade_started = None;
@@ -2158,6 +2164,7 @@ impl ImmersiveView {
         };
         let pool = cx.global::<Pool>().0.clone();
         let armed_key = key.clone();
+        let ambient = self.background_style == NowPlayingBackgroundStyle::DynamicFlow;
         self.backdrop_task = Some((
             armed_key,
             track_epoch,
@@ -2167,7 +2174,7 @@ impl ImmersiveView {
                     // 缓存命中（预取/回跳）不产生新解码，直接绕过背压阀门：
                     // 连跳时阀门按 1s/套排水（2026-11-04 决议），不能把已经渲
                     // 染好的下一首也拖住（"换了歌还是之前的图"的主因）。
-                    let cached = backdrop_cache_contains(&key, target_w, target_h);
+                    let cached = ambient || backdrop_cache_contains(&key, target_w, target_h);
                     if !cached && !backdrop_decode_allowed() {
                         cx.background_executor().timer(BACKDROP_RETRY).await;
                         let still = this
@@ -2187,12 +2194,12 @@ impl ImmersiveView {
                             // 之后只做一次 Lanczos 裁剪重采样。
                             let bound = (target_w.max(target_h) * 5 / 4).clamp(2048, 3200);
                             async move {
-                                key.retrieve(
-                                    pool,
-                                    bound,
-                                    ImageCacheMode::Backdrop(Some((target_w, target_h))),
-                                )
-                                .await
+                                if ambient {
+                                    // Palette only: no full-window artwork texture is allocated for dynamic flow.
+                                    key.retrieve(pool, 128, ImageCacheMode::RenderCache).await
+                                } else {
+                                    key.retrieve(pool, bound, ImageCacheMode::Backdrop(Some((target_w, target_h)))).await
+                                }
                             }
                         })
                         .await;
@@ -2233,7 +2240,7 @@ impl ImmersiveView {
                         _ => None,
                     };
                     this.update(cx, |this, cx| {
-                        if !this.is_showing(&key, track_epoch) {
+                        if !this.is_showing(&key, track_epoch) || (this.background_style == NowPlayingBackgroundStyle::DynamicFlow) != ambient || this.background_style == NowPlayingBackgroundStyle::SolidMaterial {
                             return;
                         }
                         let reduced_motion = reduced_motion_enabled(cx);
@@ -2251,8 +2258,9 @@ impl ImmersiveView {
                             this.backdrop_fade_started = Some(Instant::now());
                         }
                         this.backdrop_gen += 1;
-                        this.backdrop_layers[incoming] =
-                            Some((key.clone(), this.backdrop_gen, (target_w, target_h)));
+                        this.backdrop_layers[incoming] = if ambient { None } else {
+                            Some((key.clone(), this.backdrop_gen, (target_w, target_h)))
+                        };
                         this.ambient_palettes[incoming] = palette;
                         this.backdrop_key = Some(key);
                         cx.notify();
@@ -2277,7 +2285,7 @@ impl ImmersiveView {
             .inset_0()
             .opacity(opacity)
             .when(self.background_style == NowPlayingBackgroundStyle::DynamicFlow, |el| {
-                let [base,a,b] = self.ambient_palettes[index].unwrap_or([rgb(0x151820),rgb(0x2b3647),rgb(0x34303d)]);
+                let [base,a,b] = self.ambient_palettes[index].unwrap_or([gpui::rgb(0x151820),gpui::rgb(0x2b3647),gpui::rgb(0x34303d)]);
                 el.bg(gpui::ambient_flow(phase, base, a, b))
             })
             .when_some(layer.filter(|_| self.background_style == NowPlayingBackgroundStyle::BlurredArtwork), move |el, (key, gen_id, (w, h))| {
