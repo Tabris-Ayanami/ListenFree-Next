@@ -848,8 +848,20 @@ impl Render for ScanStatus {
 }
 
 fn search_bar_sized(cx: &App, width: f32, show_shortcut_hint: bool) -> impl IntoElement {
-    let theme = cx.global::<Theme>();
+    use meliora_ui_core::{canvas_background as canvas, glass::Material};
+    let projected = canvas::active(cx);
+    let optical = canvas::artwork_panel_glass(cx);
+    let theme = if projected { canvas::glass_theme(cx) } else { cx.global::<Theme>() };
     let hint=show_shortcut_hint.then(||super::settings::shortcut_host::search_hint(cx)).flatten();
+    let idle = if optical { Material::Panel.tint_color(theme.elevated_background) }
+        else if projected { theme.elevated_background.opacity(0.70) }
+        else { theme.background_secondary };
+    let border = if projected { theme.elevated_border_color } else { theme.border_color };
+    let hover = if projected { theme.elevated_background.opacity(0.72) }
+        else { theme.elevated_background };
+    let hover_border = theme.button_primary_border;
+    let hint_bg = if projected { theme.background_primary.opacity(0.55) }
+        else { theme.background_primary };
 
     div()
         .id("search-bar")
@@ -864,14 +876,11 @@ fn search_bar_sized(cx: &App, width: f32, show_shortcut_hint: bool) -> impl Into
         .px(px(12.0))
         .rounded(px(10.0))
         .border_1()
-        .border_color(theme.border_color)
-        .bg(theme.background_secondary)
+        .border_color(border)
+        .when(optical, |el| el.backdrop_filter(Material::Panel.filters()))
+        .bg(idle)
         .cursor(CursorStyle::PointingHand)
-        .hover(|style: StyleRefinement| {
-            style
-                .bg(theme.elevated_background)
-                .border_color(theme.button_primary_border)
-        })
+        .hover(move |style: StyleRefinement| style.bg(hover).border_color(hover_border))
         .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
         .on_click(|_, window, cx| {
             window.dispatch_action(Box::new(Search), cx);
@@ -908,8 +917,8 @@ fn search_bar_sized(cx: &App, width: f32, show_shortcut_hint: bool) -> impl Into
                     .py(px(1.5))
                     .rounded_sm()
                     .border_1()
-                    .border_color(theme.border_color)
-                    .bg(theme.background_primary)
+                    .border_color(border)
+                    .bg(hint_bg)
                     .text_color(theme.text_secondary)
                     .text_size(px(10.0))
                     .font_weight(FontWeight::MEDIUM)

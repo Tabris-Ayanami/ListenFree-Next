@@ -530,7 +530,7 @@ impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render = crate::tally_render(crate::RenderedView::Sidebar);
         let theme = crate::ui::library::album_view::mosaic_host::chrome_theme(cx);
-        let sidebar_color = if crate::ui::library::album_view::mosaic_host::mosaic_active(cx) { theme.background_primary } else { meliora_ui_core::canvas_background::sidebar_tint(cx).unwrap_or(theme.background_primary) };
+        let sidebar_color = theme.background_primary; // projected canvas is transparent over its optical underlay
         let current_view = self.nav_model.read(cx).current();
         let two_column = two_column_enabled(cx);
 
@@ -769,6 +769,26 @@ impl Render for Sidebar {
             sidebar_content = sidebar_content.child(account_row);
         }
 
+        // One uninterrupted surface beneath both brand/header and the actual
+        // navigation body. It is laid out by this SAME animated sidebar, not
+        // a sibling observing the width a frame later. Extend only the paint
+        // layer upward by the existing toolbar height; no layout or hitbox
+        // changes and no MainWindow-level animation invalidation.
+        use meliora_ui_core::{canvas_background as canvas, glass::Material};
+        let optical = canvas::artwork_panel_glass(cx);
+        let tint = if optical {
+            Material::Panel.tint_color(canvas::glass_theme(cx).background_secondary)
+        } else {
+            canvas::sidebar_tint(cx).unwrap_or(gpui::rgba(0x00000000))
+        };
+        let sidebar_content = div().relative().w(animated_width).h_full()
+            .when(canvas::active(cx), |el| el.child(
+                div().absolute().top(px(-listenfree_navigation::TOOLBAR_HEIGHT))
+                    .left_0().right_0().bottom_0()
+                    .when(optical, |d| d.backdrop_filter(Material::Panel.filters()))
+                    .bg(tint)
+            ))
+            .child(sidebar_content);
         if collapsed || self.width_tween.is_some() {
             div()
                 .w(animated_width)

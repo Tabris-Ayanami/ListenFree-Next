@@ -54,6 +54,12 @@ impl RightSidebar {
     /// 渲染可拖宽的右侧面板：队列与歌词采用全高度独立或分段呈现，避免挤压截断。
     pub fn render(&self, cx: &mut App, show_queue: bool, show_lyrics: bool) -> impl IntoElement {
         let theme = meliora_ui_core::canvas_background::theme(cx);
+        use meliora_ui_core::{canvas_background as canvas, glass::Material};
+        let optical = canvas::artwork_panel_glass(cx);
+        let panel_tint = if optical {
+            Material::Panel.tint_color(canvas::glass_theme(cx).background_secondary)
+        } else { theme.background_secondary };
+
         let queue_width = cx.global::<Models>().queue_width.clone();
         let show_queue_model = cx.global::<Models>().show_queue.clone();
         let show_lyrics_model = cx.global::<Models>().show_lyrics.clone();
@@ -73,7 +79,8 @@ impl RightSidebar {
                     .w_full()
                     .min_w(px(0.0))
                     .min_h(px(0.0))
-                    .bg(theme.background_secondary)
+                    .when(optical, |el| el.backdrop_filter(Material::Panel.filters()))
+                    .bg(panel_tint)
                     .when(crate::ui::library::album_view::mosaic_host::mosaic_active(cx), |el|el.occlude())
                     .flex()
                     .flex_col()

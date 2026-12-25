@@ -141,6 +141,15 @@ pub fn is_dark_canvas(cx: &App) -> bool {
         0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
     }
 }
+/// Only sample the GPU backdrop when an actual non-uniform artwork layer is
+/// available. Solid color / missing artwork / full black mask need no extra
+/// panel capture, even if the projected palette remains enabled.
+pub fn artwork_panel_glass(cx: &App) -> bool {
+    regular_canvas(cx) && cx.try_global::<CanvasBackground>().is_some_and(|v| {
+        matches!(v.spec.mode, BackgroundMode::AutoCover | BackgroundMode::Image)
+            && v.artwork_rgb.is_some() && v.spec.mask < 100
+    })
+}
 pub fn sidebar_tint(cx: &App) -> Option<Rgba> {
     cx.try_global::<CanvasBackground>()
         .filter(|v| regular_canvas(cx) && v.projected.is_some())

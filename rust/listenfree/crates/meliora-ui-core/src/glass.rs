@@ -9,12 +9,15 @@ use gpui::{Filter, Rgba, px, rgba};
 pub enum Material {
     Popover,
     Sheet,
+    /// Continuous navigation/queue panels: restrained bevel, no heavy sheet blur.
+    Panel,
 }
 impl Material {
     pub fn filters(self) -> Vec<Filter> {
         let (blur, edge, thickness, reflection) = match self {
             Self::Popover => (12., 9., 11., 0.60),
             Self::Sheet => (18., 14., 9., 0.48),
+            Self::Panel => (10., 7., 8., 0.38),
         };
         vec![Filter::LiquidGlass {
             blur: px(blur),
@@ -35,6 +38,8 @@ impl Material {
             (Self::Popover, true) => 0xb8,
             (Self::Sheet, false) => 0xe6,
             (Self::Sheet, true) => 0xe3,
+            (Self::Panel, false) => 0x50,
+            (Self::Panel, true) => 0x66,
         };
         (source & 0xffff_ff00) | if a < cap { a as u32 } else { cap as u32 }
     }
@@ -46,6 +51,8 @@ impl Material {
             (Self::Popover, true) => 0xb8,
             (Self::Sheet, false) => 0xe6,
             (Self::Sheet, true) => 0xe3,
+            (Self::Panel, false) => 0x50,
+            (Self::Panel, true) => 0x66,
         };
         source.alpha = source.alpha.min(cap as f32 / 255.);
         source
@@ -65,5 +72,7 @@ mod tests {
         assert_eq!(Material::Sheet.tint_rgba(0xf7f8fbff), 0xf7f8fbe6);
         assert_eq!(Material::Popover.tint_rgba(0x11223344), 0x11223344);
         assert_eq!(Material::Popover.tint_rgba(0xffffffff), 0xffffffcc);
+        assert_eq!(Material::Panel.tint_rgba(0x20242aff), 0x20242a66);
+        assert_eq!(Material::Panel.tint_rgba(0xf6f7faff), 0xf6f7fa50);
     }
 }
