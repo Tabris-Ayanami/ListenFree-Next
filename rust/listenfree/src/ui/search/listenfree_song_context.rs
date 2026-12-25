@@ -310,7 +310,7 @@ impl ListenFreeSongContextMenu {
         opacity: f32,
         is_open: bool,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         let active_target = self.model.active_target().cloned();
         let open_token = self.model.open_token();
         let highlighted = self.model.highlighted_index();
