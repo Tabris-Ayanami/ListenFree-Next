@@ -871,7 +871,9 @@ impl OriginalSettings {
             }
             "source.manage" => {
                 if self.source.is_none() {
-                    self.source = Some(SourceSettings::new(cx));
+                    let source = SourceSettings::new(cx);
+                    cx.observe(&source, |_, _, cx| cx.notify()).detach();
+                    self.source = Some(source);
                 }
                 self.manager_open = true;
                 self.modal_focus.focus(window, cx);
@@ -1288,6 +1290,11 @@ impl Render for OriginalSettings {
         let compact = f32::from(window.viewport_size().width) < 760.;
         let mut page = div().id("original-settings-page").when(self.category==SettingsCategory::Backup,|d|d.track_focus(&self.modal_focus)).w_full().flex().flex_col().gap(px(13.));
         let category = self.category;
+        if category == SettingsCategory::Sources && self.source.is_none() {
+            let source = SourceSettings::new(cx);
+            cx.observe(&source, |_, _, cx| cx.notify()).detach();
+            self.source = Some(source);
+        }
         if category==SettingsCategory::Backup {
             page=page.child(div().text_size(px(12.)).text_color(rgb(p.canvas_secondary_rgb))
               .child(L("此版本处理已接入的可移植原版设置；本机路径及待接入项不导出、不修改。","This version transfers implemented portable original settings; device paths and pending settings are not exported or changed.").get(chinese)));
@@ -1373,10 +1380,12 @@ impl Render for OriginalSettings {
                 if n > 0 {
                     card = card.child(div().h(px(1.)).bg(rgba(p.divider_rgba)));
                 }
-                let title = if r.key == "source.manage" {
-                    L("当前音源 · 未启用", "Current source · none enabled").get(chinese)
+                let title: SharedString = if r.key == "source.manage" {
+                    self.source.as_ref()
+                        .map(|source| source.read(cx).selection_summary(chinese))
+                        .unwrap_or_else(|| L("当前音源 · 读取中", "Current source · loading").get(chinese).into())
                 } else {
-                    r.title.get(chinese)
+                    r.title.get(chinese).into()
                 };
                 let control = self.row_control(r, &s, p, window, cx);
                 let detail:SharedString=if r.key=="background.chooseColor" {

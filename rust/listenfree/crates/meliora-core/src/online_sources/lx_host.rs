@@ -242,6 +242,58 @@ impl Drop for HostChild {
 /// Owned single-operation child: a timed-out, cancelled, or failed operation
 /// can never reuse an old JS context. Dropping the future kills the child and
 /// aborts every pending broker task. stderr is never captured or logged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeclaredSource {
+    pub platform: String,
+    pub actions: Vec<String>,
+    pub qualities: Vec<String>,
+}
+fn parse_declarations(value: &Value) -> Result<Vec<DeclaredSource>> {
+    let rows = value["sources"].as_object().ok_or(HostError::Protocol)?;
+    if rows.is_empty() || rows.len() > 6 {
+        return Err(HostError::Protocol);
+    }
+    let mut out = Vec::new();
+    for (key, v) in rows {
+        if !matches!(key.as_str(), "kw" | "kg" | "tx" | "wy" | "mg" | "local")
+            || v["type"].as_str() != Some("music")
+        {
+            return Err(HostError::Protocol);
+        }
+        let actions = v["actions"].as_array().ok_or(HostError::Protocol)?;
+        let qualities = v["qualitys"].as_array().ok_or(HostError::Protocol)?;
+        if actions.len() > 32 || qualities.len() > 32 {
+            return Err(HostError::Limit);
+        }
+        let mut actions: Vec<_> = actions
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|s| matches!(*s, "musicUrl" | "pic" | "lyric"))
+            .map(str::to_owned)
+            .collect();
+        let mut qualities: Vec<_> = qualities
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|s| matches!(*s, "128k" | "320k" | "flac" | "flac24bit"))
+            .map(str::to_owned)
+            .collect();
+        actions.sort();
+        actions.dedup();
+        qualities.sort();
+        qualities.dedup();
+        out.push(DeclaredSource {
+            platform: key.clone(),
+            actions,
+            qualities,
+        });
+    }
+    Ok(out)
+}
+pub struct ApprovedResult {
+    pub value: Value,
+    pub broker: std::sync::Arc<super::lx_https::ApprovedHttpsBroker>,
+}
+
 pub struct Session {
     _child: HostChild,
     input: ChildStdin,
@@ -288,21 +340,87 @@ impl Session {
             .map_err(|_| HostError::Protocol)
     }
 
+    #[cfg(any(test, feature = "listenfree_source_smoke"))]
     pub async fn run_trusted_fixture(
         exe: &Path,
         broker: std::sync::Arc<dyn SourceHostTransport>,
         script: &str,
         event: Value,
     ) -> Result<Value> {
-        // This is a trusted synthetic-script entry point only; no automatic
-        // script discovery. OS sandboxing must gate any real user input.
+        Self::run_session(exe, broker, script, Some(event)).await
+    }
+
+    /// Capture the user's explicitly selected script and exact current
+    /// grant; launch only through the verified Windows LPAC Job wrapper.
+    /// The executable is the app's packaged sibling, not a selected path
+    /// or an environment-variable override. No Linux unsandboxed fallback.
+    pub async fn run_approved(
+        store: &Path,
+        selection: &crate::source_store::SourceSelection,
+        event: Value,
+    ) -> Result<ApprovedResult> {
+        Self::run_approved_session(store, selection, Some(event)).await
+    }
+    /// The original source-manager reconnect action initializes a selected
+    /// source but does not resolve, play or download a track.
+    pub async fn probe_approved(
+        store: &Path,
+        selection: &crate::source_store::SourceSelection,
+    ) -> Result<Vec<DeclaredSource>> {
+        let result = Self::run_approved_session(store, selection, None).await?;
+        parse_declarations(&result.value)
+    }
+    async fn run_approved_session(
+        store: &Path,
+        selection: &crate::source_store::SourceSelection,
+        event: Option<Value>,
+    ) -> Result<ApprovedResult> {
+        #[cfg(not(windows))]
+        {
+            let _ = (store, selection, event);
+            Err(HostError::Launch)
+        }
+        #[cfg(windows)]
+        {
+            use super::lx_https::ApprovedHttpsBroker;
+            use crate::source_store::ApprovedSource;
+            let approved = ApprovedSource::capture_for_selection(store, selection)
+                .map_err(|_| HostError::NetworkPolicy)?;
+            let exe = std::env::current_exe()
+                .map_err(|_| HostError::Launch)?
+                .with_file_name("listenfree-sourcehost.exe");
+            let md = std::fs::symlink_metadata(&exe).map_err(|_| HostError::Launch)?;
+            use std::os::windows::fs::MetadataExt;
+            if !md.is_file() || md.file_type().is_symlink() || md.file_attributes() & 0x400 != 0 {
+                return Err(HostError::Launch);
+            }
+            let broker =
+                std::sync::Arc::new(ApprovedHttpsBroker::from_grant(approved.grant().clone())?);
+            let result = Self::run_session(&exe, broker.clone(), approved.script(), event).await?;
+            if !approved.grant().is_current() {
+                return Err(HostError::NetworkPolicy);
+            }
+            Ok(ApprovedResult {
+                value: result,
+                broker,
+            })
+        }
+    }
+
+    async fn run_session(
+        exe: &Path,
+        broker: std::sync::Arc<dyn SourceHostTransport>,
+        script: &str,
+        event: Option<Value>,
+    ) -> Result<Value> {
         if !exe.is_absolute() || script.len() > 1024 * 1024 {
             return Err(HostError::Limit);
         }
-        let action = match event["action"].as_str() {
-            Some("musicUrl") => "musicUrl",
-            Some("pic") => "pic",
-            Some("lyric") => "lyric",
+        let action = match event.as_ref().map(|v| v["action"].as_str()) {
+            None => None,
+            Some(Some("musicUrl")) => Some("musicUrl"),
+            Some(Some("pic")) => Some("pic"),
+            Some(Some("lyric")) => Some("lyric"),
             _ => return Err(HostError::Protocol),
         };
         broker.check_authorization()?;
@@ -363,20 +481,24 @@ impl Session {
         }
         s.broker.check_authorization()?;
         s.send(json!({"type":"load","script":script})).await?;
-        s.drive(true).await?;
+        let initialized = s.drive(true).await?;
         s.broker.check_authorization()?;
-        s.send(json!({"type":"call","id":"resolve-1","event":event}))
-            .await?;
-        let result = s.drive(false).await?;
-        s.broker.check_authorization()?;
-        // This is a distinct result, not trust inherited from the child.
-        match action {
-            "musicUrl" | "pic" => s
-                .broker
-                .validate_result_url(result.as_str().ok_or(HostError::Protocol)?)?,
-            "lyric" if result["lyric"].is_string() => {}
-            _ => return Err(HostError::Protocol),
-        }
+        let result = if let Some(event) = event {
+            s.send(json!({"type":"call","id":"resolve-1","event":event}))
+                .await?;
+            let result = s.drive(false).await?;
+            s.broker.check_authorization()?;
+            match action {
+                Some("musicUrl" | "pic") => s
+                    .broker
+                    .validate_result_url(result.as_str().ok_or(HostError::Protocol)?)?,
+                Some("lyric") if result["lyric"].is_string() => {}
+                _ => return Err(HostError::Protocol),
+            }
+            result
+        } else {
+            initialized
+        };
         s.jobs.abort_all();
         s.live.clear();
         s.send(json!({"type":"shutdown"})).await?;
@@ -642,4 +764,55 @@ mod tests {
         );
         assert_eq!(hits.load(Ordering::Acquire), 1);
     }
+}
+
+#[cfg(all(test, not(windows)))]
+#[tokio::test]
+async fn real_sources_never_launch_on_unsandboxed_linux() {
+    let selection: crate::source_store::SourceSelection =
+        serde_json::from_value(serde_json::json!({"digest":"fixture","activation":"fixture"}))
+            .unwrap();
+    let result = Session::run_approved(
+        std::path::Path::new("/nonexistent"),
+        &selection,
+        serde_json::json!({"action":"musicUrl"}),
+    )
+    .await;
+    assert!(matches!(result, Err(HostError::Launch)));
+}
+
+#[cfg(test)]
+#[test]
+fn declaration_allowlist_discards_untrusted_metadata() {
+    let v = json!({"sources":{"kw":{"type":"music","name":"private","actions":["musicUrl","unknown"],"qualitys":["flac","token"]}}});
+    assert_eq!(
+        parse_declarations(&v).unwrap(),
+        vec![DeclaredSource {
+            platform: "kw".into(),
+            actions: vec!["musicUrl".into()],
+            qualities: vec!["flac".into()]
+        }]
+    );
+    assert!(
+        parse_declarations(
+            &json!({"sources":{"evil":{"type":"music","actions":[],"qualitys":[]}}})
+        )
+        .is_err()
+    );
+}
+#[cfg(all(test, not(windows)))]
+#[tokio::test]
+async fn trusted_child_initialization_declares_capabilities_without_track_request() {
+    let Some(exe) = std::env::var_os("LISTENFREE_TEST_SOURCEHOST") else {
+        return;
+    };
+    let exe = std::path::PathBuf::from(exe);
+    let broker = std::sync::Arc::new(FixtureBroker::new("http://127.0.0.1:12345").unwrap());
+    let script = r#"lx.on('request',()=>{throw new Error('track request forbidden in probe')});lx.send('inited',{sources:{kw:{name:'Synthetic',type:'music',actions:['musicUrl'],qualitys:['flac']}}});"#;
+    let value = Session::run_session(&exe, broker, script, None)
+        .await
+        .unwrap();
+    let declared = parse_declarations(&value).unwrap();
+    assert_eq!(declared[0].platform, "kw");
+    assert_eq!(declared[0].qualities, vec!["flac"]);
 }
