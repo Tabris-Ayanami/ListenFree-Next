@@ -15,6 +15,7 @@ use std::path::Path;
 /// 建键：字段全为 String/i64，派生与手写 PartialEq 同语义，无行为变化。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum OnlineIdentity {
+    AuthorizedLx(lx_resolver::AuthorizedLxTrack),
     /// Stable identity, independent of transient signed media URLs.
     ListenFreeSource {
         script_id: String,
@@ -92,6 +93,7 @@ pub fn identify_path(path: &Path) -> Option<OnlineTrackMatch> {
 pub fn media_access(identity: &OnlineIdentity) -> crate::media::http_source::MediaAccess {
     use crate::media::http_source::MediaAccess;
     match identity {
+        OnlineIdentity::AuthorizedLx(track) => track.capture_access(&crate::source_store::profile_store()),
         OnlineIdentity::ListenFreeSource { .. } => {
             #[cfg(feature = "listenfree_source_smoke")]
             if let Some(access) = lx_fixture::media_access(identity) {
@@ -125,3 +127,10 @@ pub mod playlist_catalog;
 pub mod lx_https;
 
 pub mod lx_resolver;
+
+/// Reserve the entire marker host, not just well-formed queue keys.
+pub fn is_reserved_queue_path(path: &Path) -> bool {
+    path.to_str().and_then(|raw| url::Url::parse(raw).ok())
+        .and_then(|url| url.host_str().map(|host| host.trim_end_matches('.').eq_ignore_ascii_case("listenfree.invalid")))
+        .unwrap_or(false)
+}

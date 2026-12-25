@@ -21,6 +21,9 @@ pub enum LxQuality {
     Standard,
 }
 impl LxQuality {
+    pub fn from_setting_value(value: &str) -> Self {
+        match value { "320k" => Self::High, "128k" => Self::Standard, _ => Self::Lossless }
+    }
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Lossless => "flac",
@@ -59,6 +62,10 @@ pub struct AuthorizedLxTrack {
     platform: LxCatalogPlatform,
     track_id: String,
     quality: LxQuality,
+    #[serde(default)]
+    album: String,
+    #[serde(default)]
+    album_id: Option<String>,
 }
 impl std::fmt::Debug for AuthorizedLxTrack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -83,6 +90,8 @@ impl AuthorizedLxTrack {
             platform: LxCatalogPlatform::from_catalog(item.provider),
             track_id: item.id.clone(),
             quality,
+            album: bounded_text(&item.album),
+            album_id: item.album_id.as_ref().filter(|s| valid_id(s)).cloned(),
         })
     }
     pub fn selection(&self) -> &SourceSelection {
@@ -96,6 +105,52 @@ impl AuthorizedLxTrack {
     }
     pub fn quality(&self) -> LxQuality {
         self.quality
+    }
+    pub fn album(&self) -> &str { &self.album }
+    pub fn with_quality(mut self, quality: LxQuality) -> Self {
+        self.quality = quality;
+        self
+    }
+
+    /// Stable queue key only; cannot be used for a network or local file open.
+    pub fn queue_marker(&self) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let key = serde_json::to_vec(&(&self.selection, self.platform, &self.track_id))
+            .expect("serializing fixed identity");
+        let hash = Sha256::digest(key).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        PathBuf::from(format!("https://listenfree.invalid/lx-v1/{hash}"))
+    }
+
+    pub fn catalog_from_display(&self, display: &super::OnlineDisplay) -> CatalogItem {
+        CatalogItem {
+            provider: match self.platform {
+                LxCatalogPlatform::Kuwo => CatalogProvider::Kuwo,
+                LxCatalogPlatform::Netease => CatalogProvider::Netease,
+            },
+            category: CatalogCategory::Songs,
+            id: self.track_id.clone(),
+            title: display.0.clone().unwrap_or_default(),
+            artist: display.1.clone().unwrap_or_default(),
+            album: self.album.clone(),
+            album_id: self.album_id.clone(),
+            duration_ms: display.2.and_then(|secs| u64::try_from(secs).ok())
+                .map(|secs| secs.saturating_mul(1000)),
+            count: None,
+            artwork: None, // Media authority must never come from artwork.
+        }
+    }
+
+    pub fn capture_access(&self, store: &Path) -> MediaAccess {
+        let Ok(approved) = crate::source_store::ApprovedSource::capture_for_selection(store, &self.selection) else {
+            return MediaAccess::Denied;
+        };
+        let Ok(broker) = super::lx_https::ApprovedHttpsBroker::from_grant(approved.grant().clone()) else {
+            return MediaAccess::Denied;
+        };
+        MediaAccess::Approved {
+            script_id: self.selection.digest().to_owned(),
+            broker: std::sync::Arc::new(broker),
+        }
     }
 
     /// Original platform_catalog.cpp sourceMusicInfo mapping. Display fields
@@ -178,6 +233,48 @@ fn bounded_text(s: &str) -> String {
         .collect()
 }
 
+// A successful explicit Settings reconnect is session-only evidence of
+// actual sandbox initialization, not a persistent grant and never media data.
+struct Probe {
+    selection: SourceSelection,
+    declarations: Vec<super::lx_host::DeclaredSource>,
+}
+static PROBE: std::sync::Mutex<Option<Probe>> = std::sync::Mutex::new(None);
+
+pub fn forget_probe() {
+    if let Ok(mut probe) = PROBE.lock() { *probe = None; }
+}
+pub fn remember_probe(selection: SourceSelection, declarations: Vec<super::lx_host::DeclaredSource>) -> bool {
+    if !cfg!(windows) { return false; }
+    if crate::source_store::current_selection(&crate::source_store::profile_store())
+        .ok().flatten().as_ref() != Some(&selection) { return false; }
+    let Ok(mut probe) = PROBE.lock() else { return false; };
+    *probe = Some(Probe { selection, declarations });
+    true
+}
+fn supports(declarations: &[super::lx_host::DeclaredSource], provider: CatalogProvider) -> bool {
+    declarations.iter().any(|source| source.platform == provider.id()
+        && source.actions.iter().any(|action| action == "musicUrl")
+        && source.qualities.iter().any(|quality| matches!(quality.as_str(), "flac" | "320k" | "128k" | "flac24bit")))
+}
+/// Cheap display capability; this is not authority and can never execute a script.
+pub fn probe_supports(provider: CatalogProvider) -> bool {
+    cfg!(windows) && PROBE.lock().ok().and_then(|p| p.as_ref().map(|p| supports(&p.declarations, provider))).unwrap_or(false)
+}
+/// Click-time revalidation. Every actual resolve and transport open still
+/// verifies the current generation and exact declaration independently.
+pub fn selection_for_play(provider: CatalogProvider) -> Option<SourceSelection> {
+    if !cfg!(windows) { return None; }
+    let selection = {
+        let guard = PROBE.lock().ok()?;
+        let probe = guard.as_ref()?;
+        if !supports(&probe.declarations, provider) { return None; }
+        probe.selection.clone()
+    };
+    (crate::source_store::current_selection(&crate::source_store::profile_store())
+        .ok().flatten().as_ref() == Some(&selection)).then_some(selection)
+}
+
 /// Deliberately neither Debug nor serde: signed media URLs are ephemeral.
 /// The decoder integration consumes URL and its inseparable authorization.
 pub struct ResolvedLxMedia {
@@ -199,6 +296,38 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+    #[test]
+    fn marker_and_grant_are_bound_to_selection_not_transient_url() {
+        let (root, selection) = selected();
+        let store = root.0.join("store");
+        let item = track(CatalogProvider::Netease);
+        let old = AuthorizedLxTrack::from_catalog(selection.clone(), &item, LxQuality::Lossless).unwrap();
+        let access = old.capture_access(&store);
+        assert!(access.is_authorized());
+        let marker = old.queue_marker();
+        assert!(crate::online_sources::is_reserved_queue_path(&marker));
+        assert_eq!(marker, old.clone().with_quality(LxQuality::High).queue_marker());
+        assert!(!access.validate_path(&marker));
+        assert!(!MediaAccess::Legacy.validate_path(&marker));
+        assert!(crate::media::audio_cache::audio_cache_key_for_path(&marker).is_none());
+        assert!(crate::media::http_source::open_http_media(&marker, None).is_err());
+        select_source(&store, selection.digest()).unwrap();
+        let next = current_selection(&store).unwrap().unwrap();
+        let new = AuthorizedLxTrack::from_catalog(next, &item, LxQuality::Lossless).unwrap();
+        assert_ne!(marker, new.queue_marker());
+        assert_eq!(old.capture_access(&store), MediaAccess::Denied);
+        assert!(!access.is_authorized());
+        assert!(new.capture_access(&store).is_authorized());
+    }
+    #[test]
+    fn playback_capability_requires_declared_platform_action_and_quality() {
+        use super::super::lx_host::DeclaredSource;
+        let declaration = DeclaredSource { platform: "wy".into(), actions: vec!["musicUrl".into()], qualities: vec!["flac24bit".into()] };
+        assert!(supports(&[declaration.clone()], CatalogProvider::Netease));
+        assert!(!supports(&[declaration.clone()], CatalogProvider::Kuwo));
+        assert!(!supports(&[DeclaredSource { actions: vec!["lyric".into()], ..declaration.clone() }], CatalogProvider::Netease));
+        assert!(!supports(&[DeclaredSource { qualities: vec!["unknown".into()], ..declaration }], CatalogProvider::Netease));
     }
     fn selected() -> (Scratch, SourceSelection) {
         let root = Scratch(std::env::temp_dir().join(format!(

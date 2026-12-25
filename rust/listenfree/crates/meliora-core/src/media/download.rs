@@ -90,6 +90,7 @@ pub async fn http_download_to_file(
     dest: &Path,
     extra_headers: &[(&'static str, String)],
 ) -> Result<u64, String> {
+    if crate::online_sources::is_reserved_queue_path(Path::new(url)) { return Err("reserved queue marker".into()); }
     let mut request = shared_http_client().get(url);
     for (name, value) in extra_headers {
         request = request.header(*name, value.as_str());

@@ -1175,6 +1175,7 @@ fn refresh_restored_online_urls(
             meliora_core::media::is_http_path(item.get_path())
                 .then(|| item.online_identity().cloned())
                 .flatten()
+                .filter(|identity| !matches!(identity, meliora_core::online_sources::OnlineIdentity::AuthorizedLx(_)))
                 .map(|identity| (idx, identity))
         })
         .collect();

@@ -78,7 +78,7 @@ fn category(key: &str) -> Option<&'static str> {
     }
     match key {
         "ui.language" | "ui.motionEnabled" | "ui.fontFamily" => Some("general"),
-        "playback.defaultMode" | "playback.playActionBehavior" | "window.showTaskbarProgress" => {
+        "playback.defaultMode" | "playback.playActionBehavior" | "playback.quality" | "window.showTaskbarProgress" => {
             Some("playback")
         }
         "appearance.albumLayout"
@@ -151,6 +151,7 @@ fn values(s: &Settings) -> Values {
         "playback.playActionBehavior",
         json!(s.playback.play_action_behavior.as_setting_value()),
     );
+    add("playback.quality", json!(s.playback.lx_streaming_quality.as_setting_value()));
     add(
         "window.showTaskbarProgress",
         json!(s.interface.show_taskbar_progress),
@@ -310,6 +311,11 @@ fn set(s: &mut Settings, key: &str, v: &Value) -> Result<()> {
                 } else {
                     PlayActionBehavior::AppendToQueue
                 }
+        }
+        "playback.quality" => {
+            s.playback.lx_streaming_quality = meliora_settings::playback::LxStreamingQuality::from_setting_value(
+                enum_text(v, &["flac", "320k", "128k"])?
+            ).ok_or("invalid quality")?;
         }
         "window.showTaskbarProgress" => s.interface.show_taskbar_progress = b()?,
         "lyrics.alignment" => {

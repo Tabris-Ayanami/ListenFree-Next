@@ -8,6 +8,8 @@ publish = false
 [features]
 # queue.rs/thread.rs 的在线流与酷狗门控（实际被调方在 meliora-core，根转发即可）。
 online_sources = []
+# Explicit diagnostic-only transport tests; not in product defaults.
+listenfree_source_smoke = ["online_sources", "meliora-core/listenfree_source_smoke"]
 kugou = []
 # tests/alloc_guard 两条零分配不变量测试的门控（豁免钩子在 meliora-core，根转发）。
 alloc-guard = []

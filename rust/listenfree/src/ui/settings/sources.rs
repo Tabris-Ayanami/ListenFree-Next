@@ -29,7 +29,7 @@ use meliora_core::source_store::{select_source, selected_digest};
 use std::{rc::Rc, sync::Arc};
 
 fn store() -> std::path::PathBuf {
-    meliora_core::paths::data_dir().join("pending-lx-sources")
+    meliora_core::source_store::profile_store()
 }
 
 fn load_sources(
@@ -127,7 +127,7 @@ impl SourceSettings {
     }
     pub(super) fn open_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.opened = true;
-        self.host_available = cfg!(windows)
+        self.host_available = cfg!(all(windows, feature = "online_sources"))
             && std::env::current_exe()
                 .ok()
                 .is_some_and(|p| p.with_file_name("listenfree-sourcehost.exe").is_file());
@@ -572,6 +572,14 @@ impl SourceSettings {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.busy = false;
+                #[cfg(feature = "online_sources")]
+                {
+                    meliora_core::online_sources::lx_resolver::forget_probe();
+                    if let Some(playback) = cx.try_global::<meliora_playback::interface::PlaybackInterface>() {
+                        playback.source_authorization_changed();
+                    }
+                }
+                cx.refresh_windows();
                 match result {
                     Ok(Ok((rows, selected, invalid))) => {
                         view.sources = rows;
@@ -587,6 +595,10 @@ impl SourceSettings {
         .detach();
     }
 
+    #[cfg(not(feature = "online_sources"))]
+    fn reconnect(&mut self, _cx: &mut Context<Self>) {}
+
+    #[cfg(feature = "online_sources")]
     fn reconnect(&mut self, cx: &mut Context<Self>) {
         if self.busy || !cfg!(windows) || self.selection_invalid {
             return;
@@ -596,6 +608,7 @@ impl SourceSettings {
         };
         self.busy = true;
         self.probe_status = None;
+        meliora_core::online_sources::lx_resolver::forget_probe();
         cx.notify();
         let path = store();
         let language = &cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.language;
@@ -609,11 +622,11 @@ impl SourceSettings {
                     if selection.digest() != expected {
                         return None;
                     }
-                    meliora_core::online_sources::lx_host::Session::probe_approved(
+                    let sources = meliora_core::online_sources::lx_host::Session::probe_approved(
                         &path, &selection,
-                    )
-                    .await
-                    .ok()
+                    ).await.ok()?;
+                    meliora_core::online_sources::lx_resolver::remember_probe(selection, sources.clone())
+                        .then_some(sources)
                 })
                 .await
                 .ok()
@@ -640,6 +653,7 @@ impl SourceSettings {
                         "Reconnect failed; verify source authorization and Windows isolation."
                     }),
                 });
+                cx.refresh_windows();
                 cx.notify();
             });
         })
@@ -663,6 +677,14 @@ impl SourceSettings {
                 .await;
             let _ = this.update(cx, |v, cx| {
                 v.busy = false;
+                #[cfg(feature = "online_sources")]
+                {
+                    meliora_core::online_sources::lx_resolver::forget_probe();
+                    if let Some(playback) = cx.try_global::<meliora_playback::interface::PlaybackInterface>() {
+                        playback.source_authorization_changed();
+                    }
+                }
+                cx.refresh_windows();
                 match result {
                     Ok(Ok((rows, selected, invalid))) => {
                         v.sources = rows;
@@ -704,6 +726,14 @@ impl SourceSettings {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.busy = false;
+                #[cfg(feature = "online_sources")]
+                {
+                    meliora_core::online_sources::lx_resolver::forget_probe();
+                    if let Some(playback) = cx.try_global::<meliora_playback::interface::PlaybackInterface>() {
+                        playback.source_authorization_changed();
+                    }
+                }
+                cx.refresh_windows();
                 match result {
                     Ok(Ok((sources, selected, invalid))) => {
                         view.sources = sources;

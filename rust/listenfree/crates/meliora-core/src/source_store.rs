@@ -597,6 +597,9 @@ impl SourceSelection {
         &self.digest
     }
 }
+pub fn profile_store() -> std::path::PathBuf {
+    crate::paths::data_dir().join("pending-lx-sources")
+}
 pub fn current_selection(store: &Path) -> Result<Option<SourceSelection>> {
     let Some(r) = read_active(store)? else {
         return Ok(None);

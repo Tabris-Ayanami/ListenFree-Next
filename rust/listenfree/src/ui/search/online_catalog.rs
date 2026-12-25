@@ -1,6 +1,7 @@
-//! Original Discover/Search/Collection routes. Public metadata only;
-//! playback/download require a separate authorized source chain. The Discover
-//! refresh mirrors the original fixed public metadata endpoints.
+//! Original Discover/Search/Collection routes. Search/collection playback
+//! requires an explicitly reconnected, generation-bound Windows LX source.
+//! Metadata remains public; downloads and account actions remain separate.
+//! Discover refresh mirrors the original fixed public metadata endpoints.
 use super::listenfree_collection_results::*;
 use super::listenfree_discover::*;
 use super::listenfree_online_toolbar::{
@@ -9,6 +10,7 @@ use super::listenfree_online_toolbar::{
 };
 use super::listenfree_song_context::{
     ListenFreeSongContextMenu, ProviderId as SongProviderId, SongContextCapabilities,
+    ActionCapability, SongContextCommand, SongContextEvent,
     SongContextLocale, SongContextSnapshot, SongContextTarget, SongContextTheme, SongTrackFlags,
     TrackStableId,
 };
@@ -71,6 +73,16 @@ fn language(cx: &App) -> bool {
 }
 fn localized(zh: bool, a: &'static str, b: &'static str) -> &'static str {
     if zh { a } else { b }
+}
+
+fn catalog_menu_capabilities(locale: SongContextLocale, provider: CatalogProvider) -> SongContextCapabilities {
+    let mut capabilities = SongContextCapabilities::online_metadata_only(locale);
+    if meliora_core::online_sources::lx_resolver::probe_supports(provider) {
+        capabilities.play_now = ActionCapability::Enabled;
+        capabilities.play_next = ActionCapability::Enabled;
+        capabilities.add_to_queue = ActionCapability::Enabled;
+    }
+    capabilities
 }
 
 type CoverMap = Rc<RefCell<BTreeMap<String, String>>>;
@@ -138,8 +150,17 @@ impl OnlineCatalog {
         let song_menu_focus = cx.focus_handle();
         let song_menu = cx
             .new(|cx| ListenFreeSongContextMenu::new(Arc::new(SongContextSnapshot::default()), cx));
+        let catalog_weak = cx.entity().downgrade();
         song_menu.update(cx, |m, _| {
-            m.set_return_focus_handle(Some(song_menu_focus.clone()))
+            m.set_return_focus_handle(Some(song_menu_focus.clone()));
+            m.set_on_event(Rc::new(move |event, _, cx| {
+                if let SongContextEvent::CommandRequested {command, context, ..} = event {
+                    let _ = catalog_weak.update(cx, |catalog, cx| {
+                        catalog.catalog_command(context.generation, context.row_index,
+                            context.provider.as_str(), context.track_id.as_str(), command, false, cx);
+                    });
+                }
+            }));
         });
         let toolbar = cx.new(|cx| ListenFreeOnlineSearchToolbars::new(state.clone(), cx));
         let footer = cx.new(|cx| ListenFreeOnlineSearchFooter::new(state.clone(), cx));
@@ -1002,6 +1023,51 @@ impl OnlineCatalog {
             .update(cx, |v, cx| v.set_page_width(Some(w), cx));
         cx.notify();
     }
+    fn visible_song_rows(&self, cx: &App) -> &[CatalogItem] {
+        match cx.global::<Models>().switcher_model.read(cx).current() {
+            ViewSwitchMessage::OnlineSearch => &self.rows,
+            ViewSwitchMessage::OnlineCollection(id) => self.details.get(&id)
+                .and_then(|entry| entry.result.as_ref())
+                .and_then(|result| result.as_ref().ok())
+                .map(|detail| detail.tracks.as_slice()).unwrap_or(&[]),
+            _ => &[],
+        }
+    }
+
+    fn catalog_command(&self, generation: u64, row_index: usize, provider: &str, id: &str,
+        command: SongContextCommand, from_double_click: bool, cx: &mut Context<Self>) {
+        use meliora_core::online_sources::lx_resolver::{self, AuthorizedLxTrack, LxQuality};
+        use meliora_playback::queue::QueueItemData;
+        if generation != self.menu_generation { return; }
+        let rows = self.visible_song_rows(cx);
+        let Some(item) = rows.get(row_index).filter(|row| row.provider.id() == provider && row.id == id && row.category == CatalogCategory::Songs) else { return; };
+        let Some(selection) = lx_resolver::selection_for_play(item.provider) else {
+            let message = localized(language(cx),
+                "请先在音源管理中选择已授权音源并重新连接；当前未验证此平台的播放能力。",
+                "Select and reconnect an authorized source first; playback for this platform is not verified.");
+            meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(message.into()));
+            return;
+        };
+        let quality = LxQuality::from_setting_value(cx.global::<SettingsGlobal>().model.read(cx).playback.lx_streaming_quality.as_setting_value());
+        let make = |row: &CatalogItem| -> Option<QueueItemData> {
+            if row.provider != item.provider { return None; }
+            let track = AuthorizedLxTrack::from_catalog(selection.clone(), row, quality).ok()?;
+            QueueItemData::from_authorized_catalog(track, row).ok()
+        };
+        let Some(data) = make(item) else { return; };
+        use crate::ui::library::context_menus;
+        match command {
+            SongContextCommand::PlayNow if from_double_click => {
+                let replacement = context_menus::replace_on_track_activation(cx).then(|| rows.iter().filter_map(make).collect());
+                cx.global::<meliora_playback::interface::PlaybackInterface>().activate_track(data, replacement);
+            }
+            SongContextCommand::PlayNow => context_menus::play_now(cx, data),
+            SongContextCommand::PlayNext => context_menus::play_next(cx, data),
+            SongContextCommand::AddToQueue => context_menus::queue_item(cx, data),
+            _ => {}
+        }
+    }
+
     fn songs(&self, detail: Option<&DetailEntry>, cx: &mut Context<Self>) -> AnyElement {
         let rows = if let Some(entry) = detail {
             entry
@@ -1117,8 +1183,17 @@ impl OnlineCatalog {
             SongContextLocale::English
         };
         let dark = self.state.dark_mode;
+        let weak = cx.entity().downgrade();
         let row_view = move |i: usize, row: &CatalogItem, fallback: Option<&str>| {
             let menu = menu.clone();
+            let weak = weak.clone();
+            let provider = row.provider;
+            let track_id = row.id.clone();
+            let activate_id = track_id.clone();
+            let activate_weak = weak.clone();
+            let next_id = track_id.clone();
+            let next_weak = weak.clone();
+            let playback_ready = meliora_core::online_sources::lx_resolver::probe_supports(provider);
             let target = SongContextTarget::new(
                 SongProviderId::new(row.provider.id()),
                 TrackStableId::new(row.id.clone()),
@@ -1165,7 +1240,7 @@ impl OnlineCatalog {
                                 generation,
                                 locale,
                                 theme: SongContextTheme { dark_mode: dark },
-                                capabilities: SongContextCapabilities::online_metadata_only(locale),
+                                capabilities: catalog_menu_capabilities(locale, provider),
                                 ..Default::default()
                             };
                             m.sync_snapshot(Arc::new(snapshot), cx);
@@ -1176,13 +1251,10 @@ impl OnlineCatalog {
                         window.refresh();
                     },
                 )
-                .on_click(|event: &ClickEvent, _, _| {
+                .on_click(move |event: &ClickEvent, _, cx| {
                     if event.click_count() > 1 {
-                        meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(
-                            cntp_i18n::tr!(
-                                "LISTENFREE_CATALOG_METADATA_ONLY",
-                                "Metadata only; authorized online playback is not yet connected."
-                            ),
+                        let _ = weak.update(cx, |catalog, cx| catalog.catalog_command(
+                            generation, i, provider.id(), &track_id, SongContextCommand::PlayNow, true, cx
                         ));
                     }
                 })
@@ -1202,6 +1274,7 @@ impl OnlineCatalog {
                 )
                 .child(
                     div()
+                        .id(("lf-online-row-play", i))
                         .absolute()
                         .left_0()
                         .h_full()
@@ -1211,6 +1284,13 @@ impl OnlineCatalog {
                         .justify_center()
                         .opacity(0.)
                         .group_hover(group.clone(), |v| v.opacity(0.3))
+                        .when(playback_ready, |el| el.cursor_pointer())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            let _ = activate_weak.update(cx, |catalog, cx| catalog.catalog_command(
+                                generation, i, provider.id(), &activate_id, SongContextCommand::PlayNow, true, cx
+                            ));
+                        })
                         .child(icon(LISTENFREE_PLAY).size(px(16.)).text_color(primary)),
                 )
                 .child(
@@ -1282,12 +1362,22 @@ impl OnlineCatalog {
                                 "!bundled:icons/listenfree-playNext.svg",
                             ]
                             .map(|glyph| {
+                                let eligible = glyph == "!bundled:icons/listenfree-playNext.svg" && playback_ready;
+                                let weak = next_weak.clone();
+                                let track = next_id.clone();
                                 div()
+                                    .id(SharedString::from(format!("lf-online-row-action-{i}-{glyph}")))
                                     .w(px(m.action_width / 3.))
                                     .h(px(34.))
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .when(eligible, |div| div.cursor_pointer().on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = weak.update(cx, |catalog, cx| catalog.catalog_command(
+                                            generation, i, provider.id(), &track, SongContextCommand::PlayNext, false, cx
+                                        ));
+                                    }))
                                     .child(icon(glyph).size(px(18.)).text_color(secondary))
                             }),
                         ),
