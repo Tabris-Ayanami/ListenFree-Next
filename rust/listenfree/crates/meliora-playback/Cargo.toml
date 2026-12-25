@@ -27,6 +27,7 @@ meliora-core = { path = "../meliora-core" }
 meliora-settings = { path = "../meliora-settings" }
 rand = "0.9"
 rtrb = "0.3"
+realfft = "3"
 rustc-hash = "2"
 serde = { version = "1", features = ["derive","rc"] }
 serde_json = "1"

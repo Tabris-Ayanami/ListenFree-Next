@@ -7,6 +7,7 @@ pub mod client_session;
 mod endpoint;
 pub mod local_control;
 pub mod mirror;
+mod spectrum_service;
 use crate::{
     core_control::{CoreReply, CoreRequest},
     events::{PlaybackCommand, PlaybackEvent},
@@ -23,6 +24,8 @@ use meliora_settings::playback::{PlaybackMode, PlaybackSettings};
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::Sha256;
+pub use spectrum_service::SpectrumFrame;
+use spectrum_service::SpectrumService;
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
@@ -63,6 +66,7 @@ pub enum Action {
     Volume { value: f64 },
     Mode { mode: PlaybackMode },
     Local { control: LocalControl },
+    Spectrum { active: bool, after: Option<u64> },
     Shutdown,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,6 +154,8 @@ pub struct Snapshot {
     /// Active GUI subscription lease; goes false when the last viewer disconnects.
     #[serde(default)]
     pub position_broadcast_active: bool,
+    #[serde(default)]
+    pub spectrum_active: bool,
     pub metadata: Option<DisplayMetadata>,
     pub last_error: Option<String>,
     #[serde(default)]
@@ -161,6 +167,8 @@ pub struct Response {
     pub accepted: bool,
     pub message: Option<String>,
     pub snapshot: Option<Snapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spectrum: Option<SpectrumFrame>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -444,6 +452,22 @@ impl CoreClient {
         }
         Ok(answer)
     }
+    /// Dedicated EQ viewer connection. Only display curves leave the core.
+    pub fn spectrum(&mut self, active: bool, after: Option<u64>) -> Result<Option<SpectrumFrame>> {
+        let response = self.request(&Request {
+            action: Action::Spectrum { active, after },
+            known_revision: None,
+            expected_instance: Some(self.instance),
+            expected_revision: None,
+            expected_uid: None,
+        })?;
+        ensure!(response.accepted, "core spectrum unavailable");
+        ensure!(
+            response.spectrum.as_ref().is_none_or(SpectrumFrame::valid),
+            "invalid core spectrum frame"
+        );
+        Ok(response.spectrum)
+    }
 }
 
 #[derive(Default)]
@@ -461,6 +485,7 @@ struct Host {
     gate: Mutex<()>,
     running: AtomicBool,
     active_viewers: AtomicUsize,
+    spectrum: SpectrumService,
     endpoint: Endpoint,
     address: SocketAddrV4,
 }
@@ -523,13 +548,38 @@ impl Host {
             mode: reply.mode,
             sample_rate,
             position_broadcast_active: self.active_viewers.load(Ordering::Acquire) > 0,
+            spectrum_active: self.spectrum.active(),
             metadata,
             last_error,
             failure,
         }
     }
-    fn request(&self, request: Request, viewer: &mut bool) -> Result<Response> {
+    fn request(
+        &self,
+        request: Request,
+        viewer: &mut bool,
+        spectrum_viewer: &mut bool,
+    ) -> Result<Response> {
         let same_instance = request.expected_instance == Some(self.endpoint.instance);
+        // Spectrum computation has its own lock and never holds the command
+        // gate or touches the playback thread. No reads of raw PCM over IPC.
+        if let Action::Spectrum { active, after } = &request.action {
+            ensure!(
+                same_instance
+                    && self.running.load(Ordering::Acquire)
+                    && request.expected_revision.is_none()
+                    && request.expected_uid.is_none(),
+                "invalid core spectrum subscription"
+            );
+            let rate = self.sequence.0.lock_recovered().sample_rate;
+            let spectrum = self.spectrum.query(spectrum_viewer, *active, *after, rate);
+            return Ok(Response {
+                accepted: true,
+                message: None,
+                snapshot: None,
+                spectrum,
+            });
+        }
         let known = if same_instance {
             request.known_revision
         } else {
@@ -582,6 +632,7 @@ impl Host {
                 accepted: false,
                 message: Some("host instance changed or missing; refresh snapshot".into()),
                 snapshot: Some(self.snapshot(None, self.reply(None, None, None)?)),
+                spectrum: None,
             });
         }
         if needs_rev && request.expected_revision.is_none() {
@@ -589,6 +640,7 @@ impl Host {
                 accepted: false,
                 message: Some("queue revision required".into()),
                 snapshot: Some(self.snapshot(known, self.reply(None, None, None)?)),
+                spectrum: None,
             });
         }
         if seeks && request.expected_uid.is_none() {
@@ -596,6 +648,7 @@ impl Host {
                 accepted: false,
                 message: Some("current queue item identity required".into()),
                 snapshot: Some(self.snapshot(known, self.reply(None, None, None)?)),
+                spectrum: None,
             });
         }
         let shutdown = matches!(&request.action, Action::Shutdown);
@@ -665,6 +718,7 @@ impl Host {
             }
             Action::Local { control } => Some(control.resolve()?),
 
+            Action::Spectrum { .. } => unreachable!("spectrum handled before command gate"),
             Action::Shutdown => Some(PlaybackCommand::Pause),
         };
         let reply = self.reply(request.expected_revision, request.expected_uid, command)?;
@@ -675,6 +729,7 @@ impl Host {
                 "stale queue revision, track identity or invalid command; refresh snapshot".into()
             }),
             snapshot: Some(self.snapshot(known, reply)),
+            spectrum: None,
         };
         if shutdown && accepted {
             self.running.store(false, Ordering::Release);
@@ -731,22 +786,25 @@ fn connection(io: TcpStream, host: Arc<Host>) {
         return;
     };
     let mut viewer = false;
+    let mut spectrum_viewer = false;
     while host.running.load(Ordering::Acquire) {
         let request = match io.read() {
             Ok(Some(request)) => request,
             _ => break,
         };
         let reply = host
-            .request(request, &mut viewer)
+            .request(request, &mut viewer, &mut spectrum_viewer)
             .unwrap_or_else(|e| Response {
                 accepted: false,
                 message: Some(format!("{e:#}")),
                 snapshot: None,
+                spectrum: None,
             });
         if io.write(&reply).is_err() {
             break;
         }
     }
+    host.spectrum.release(&mut spectrum_viewer);
     host.release_viewer(viewer);
     if !host.running.load(Ordering::Acquire) {
         let _ = TcpStream::connect(host.address);
@@ -880,7 +938,13 @@ pub fn serve(profile: &Path) -> Result<()> {
     let mut events = interface
         .take_events_rx()
         .context("core event receiver unavailable")?;
-    // The GUI spectrum tap is not subscribed in a headless process.
+    // Retain the real engine tap, but allocate no analyzer and produce no
+    // samples until an authenticated EQ viewer opens its graph.
+    let spectrum = SpectrumService::new(
+        interface
+            .take_spectrum_tap()
+            .context("core spectrum tap unavailable")?,
+    );
     drop(interface);
     let sequence = Arc::new((Mutex::new(EventState::default()), Condvar::new()));
     let seq = sequence.clone();
@@ -942,6 +1006,7 @@ pub fn serve(profile: &Path) -> Result<()> {
         gate: Mutex::new(()),
         running: AtomicBool::new(true),
         active_viewers: AtomicUsize::new(0),
+        spectrum,
         endpoint,
         address,
     });
@@ -1068,6 +1133,7 @@ mod tests {
                     accepted: true,
                     message: None,
                     snapshot: None,
+                    spectrum: None,
                 })
                 .unwrap();
         });

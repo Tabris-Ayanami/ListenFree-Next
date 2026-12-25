@@ -71,7 +71,7 @@ An explicit core shutdown persists its isolated session; reconnect to a newly
 started host resets its instance identity. Use the normal application without
 the variable for online sources or features not yet integrated in the core
 (such as source authorization/Endless, system media controls and history when
-no GUI is running, and remote spectrum display).
+no GUI is running, and other not-yet-integrated services).
 
 Cloud actual Linux GPUI/PulseAudio acceptance covers three generated local
 FLAC diagnostics, embedded cover/text tags, real pause/seek/volume, queue
@@ -79,3 +79,11 @@ identity, playback across all GUI clients exiting, actual virtual PCM,
 automatic next track, first command after >20s idle, reopening the GUI and
 reconnecting to a restarted core. Windows GNU x64 link is a cross-build;
 Windows MSVC, DPAPI and physical WASAPI/D3D11 runtime require local acceptance.
+
+
+The independent core now also supplies the existing EQ graph's actual input
+and output frequency curves. The same production FFT analyzer is shared by
+the ordinary GUI and independent core. Audio samples never cross IPC. Only
+the bounded 240-point pre/post dB displays and clipping state travel over an
+authenticated EQ viewer connection, and the last viewer disconnect releases
+the FFT scratch and parks its original decoder tap.

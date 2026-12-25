@@ -2,3 +2,4 @@
 
 pub mod equalizer;
 pub mod spectrum;
+pub mod spectrum_analysis;
