@@ -36,6 +36,8 @@
 //!   降级，而不是静默把 256px 缩略图铺满整屏。
 
 pub(crate) mod listenfree_layout;
+mod ambient_field;
+use self::ambient_field::{AmbientField, Surface as AmbientSurface};
 use crate::ui::lyrics::{lyric_text_align, lyric_flow_align, lyric_anchor_ratio};
 
 use std::{
@@ -410,6 +412,7 @@ impl ClassicProgressView {
 
 impl Render for ClassicProgressView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _render = crate::tally_render(crate::RenderedView::ClassicProgress);
         let vp = window.viewport_size();
         let layout = compute_classic_layout(vp.width.as_f32(), vp.height.as_f32());
         let state = *self.playback_state.read(cx);
@@ -983,6 +986,7 @@ impl ClassicLyricsView {
 
 impl Render for ClassicLyricsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _render = crate::tally_render(crate::RenderedView::ClassicLyrics);
         let reduced_motion = reduced_motion_enabled(cx);
         let viewport_signature = (window.viewport_size(), px(0.0));
         let geometry_changed = self.lyric_viewport_signature != Some(viewport_signature);
@@ -1297,6 +1301,7 @@ pub struct ImmersiveView {
     /// 漂移。
     backdrop_layers: [Option<BackdropLayer>; 2],
     ambient_palettes: [Option<[Rgba; 3]>; 2],
+    ambient_field: Entity<AmbientField>,
     background_style: NowPlayingBackgroundStyle,
     /// 当前背景所在的槽位 index（0/1），每次晋升翻转。
     backdrop_active: usize,
@@ -1378,6 +1383,7 @@ impl ImmersiveView {
             let background_style = settings_model.read(cx).interface.now_playing_background;
             let initial_playing = *info.playback_state.read(cx) == PlaybackState::Playing;
             let initial_position_ms = *info.position.read(cx);
+            let ambient_field = cx.new(|cx| AmbientField::new(&info, cx));
 
             subscribe_liked_updates(cx, |this: &Self| {
                 this.current_library_track.as_ref().map(|t| t.id)
@@ -1395,17 +1401,13 @@ impl ImmersiveView {
                     return;
                 }
                 let pos_ms = *pos.read(cx);
-                let phase_changed = this.current_position_ms != pos_ms
-                    && this.background_style == NowPlayingBackgroundStyle::DynamicFlow
-                    && !reduced_motion_enabled(cx);
                 this.current_position_ms = pos_ms;
                 // Classic 模式下进度与歌词由各自子视图独立刷新，不重建整个 ImmersiveView。
                 if this.stage_mode == ImmersiveStageMode::Classic {
                     let _ = this.track_lyric_line(pos_ms);
-                    if phase_changed { cx.notify(); }
                     return;
                 }
-                let mut needs_repaint = this.track_lyric_line(pos_ms) || phase_changed;
+                let mut needs_repaint = this.track_lyric_line(pos_ms);
                 // 仅当切行或当前行存在活跃飞行的逐字变色时才重绘；
                 // 纯文本行、字间呼吸停顿或尾音结束后的间奏期，各字形像素完全静止，直接停火。
                 if !needs_repaint && this.has_active_lyric_animation() {
@@ -1607,6 +1609,7 @@ impl ImmersiveView {
                 backdrop_key: None,
                 backdrop_layers: [None, None],
                 ambient_palettes: [None, None],
+                ambient_field,
                 background_style,
                 backdrop_active: 0,
                 backdrop_gen: 0,
@@ -1736,6 +1739,7 @@ impl ImmersiveView {
     }
 
     fn deactivate(&mut self, cx: &mut Context<Self>) {
+        self.ambient_field.update(cx, |field, cx| field.hide(cx));
         self.media_info_open = false;
         self.sync_spectrum_viewers();
         self.sync_classic_visible(cx);
@@ -2323,17 +2327,13 @@ impl ImmersiveView {
     /// wrapper div 的 `opacity()` 设置，gpui 的 element_opacity 栈在绘制
     /// 时乘进子 `ManagedImage` 的精灵。纹理按该层晋升时的设备像素尺寸
     /// 精确重采样，绘制时 GPU 1:1 取样。
-    fn backdrop_layer(&self, index: usize, opacity: f32, phase: f32) -> impl IntoElement {
+    fn backdrop_layer(&self, index: usize, opacity: f32) -> impl IntoElement {
         let layer = self.backdrop_layers[index].clone();
         div()
             .id(("immersive-bg-layer", index as u64))
             .absolute()
             .inset_0()
             .opacity(opacity)
-            .when(self.background_style == NowPlayingBackgroundStyle::DynamicFlow, |el| {
-                let [base,a,b] = self.ambient_palettes[index].unwrap_or([gpui::rgb(0x151820),gpui::rgb(0x2b3647),gpui::rgb(0x34303d)]);
-                el.bg(gpui::ambient_flow(phase, base, a, b))
-            })
             .when_some(layer.filter(|_| self.background_style == NowPlayingBackgroundStyle::BlurredArtwork), move |el, (key, gen_id, (w, h))| {
                 // 用层自己的目标尺寸，而不是当前 `backdrop_target`：后者在
                 // 进入 OS 全屏的头几帧会从窗口尺寸跳到全屏尺寸，元素的
@@ -3283,7 +3283,11 @@ impl ImmersiveView {
                 div()
                     .mt(px(layout.progress_top_gap))
                     .w(px(layout.controls_width))
-                    .child(self.classic_progress.clone()),
+                    .child(gpui::AnyView::from(self.classic_progress.clone()).cached(
+                        gpui::StyleRefinement::default().w_full().h(px(
+                            layout.progress_height + layout.time_top_gap + layout.time_height,
+                        )),
+                    )),
             )
             .child(transport_row)
             .child(volume_row);
@@ -3296,7 +3300,9 @@ impl ImmersiveView {
             .w(px(layout.lyrics_width))
             .h(px(layout.lyrics_height))
             .overflow_hidden()
-            .child(self.classic_lyrics.clone());
+            .child(gpui::AnyView::from(self.classic_lyrics.clone()).cached(
+                gpui::StyleRefinement::default().w_full().h_full(),
+            ));
 
         let top_controls = div()
             .id("classic-np-top-controls")
@@ -3519,10 +3525,6 @@ impl Render for ImmersiveView {
             }
         }
 
-        let theme = cx.global::<Theme>();
-        let text = theme.text;
-        let text_secondary = theme.text_secondary;
-        let image_gen = self.image_element_key;
 
         // PlaybackInfo 的位置用毫秒。底栏时间标签与悬浮进度条在这里读取。
         let position_ms = *self.position.read(cx);
@@ -3559,18 +3561,34 @@ impl Render for ImmersiveView {
         let fade_progress = self.backdrop_fade_started.map_or(1.0, |started| {
             ease_out_cubic((started.elapsed().as_secs_f32() / BACKDROP_FADE.as_secs_f32()).min(1.0))
         });
-        // A slow cover-derived GPU field, never a recognizable moving cover.
-        // Reuse the playback clock; reduced motion is a static field, with no new timer.
-        let phase = if reduced_motion { 0.0 } else { (position_ms as f64 * 0.000085).rem_euclid(std::f64::consts::TAU) as f32 };
+        // The actual GPU field has its own entity, bounded visual clock,
+        // and paced redraw requests. Audio and the lyric timestamps remain
+        // authoritative; incoming audio samples no longer directly invalidate the whole page for ambience.
+        let dynamic = self.background_style == NowPlayingBackgroundStyle::DynamicFlow;
+        let surface = (dynamic && self.active).then_some(AmbientSurface {
+            palettes: self.ambient_palettes,
+            active_slot: self.backdrop_active,
+            fade_started: self.backdrop_fade_started,
+        });
+        if self.ambient_field.read(cx).surface != surface {
+            self.ambient_field.update(cx, |field, cx| field.sync_surface(surface, position_ms, playing, cx));
+        }
+        let theme = cx.global::<Theme>();
+        let text = theme.text;
+        let text_secondary = theme.text_secondary;
+        let image_gen = self.image_element_key;
+
         let backdrop = div()
             .absolute()
             .inset_0()
             .overflow_hidden()
-            .child(self.backdrop_layer(
-                1 - self.backdrop_active,
-                (1.0 - fade_progress).clamp(0.0, 1.0), phase,
-            ))
-            .child(self.backdrop_layer(self.backdrop_active, fade_progress.clamp(0.0, 1.0), phase))
+            .when(dynamic, |surface| surface.child(self.ambient_field.clone()))
+            .when(!dynamic, |surface| {
+                surface.child(self.backdrop_layer(
+                    1 - self.backdrop_active,
+                    (1.0 - fade_progress).clamp(0.0, 1.0),
+                )).child(self.backdrop_layer(self.backdrop_active, fade_progress.clamp(0.0, 1.0)))
+            })
             .when(self.background_style == NowPlayingBackgroundStyle::BlurredArtwork, |surface| {
                 surface.child(div().absolute().inset_0().backdrop_blur(px(22.0)))
             });

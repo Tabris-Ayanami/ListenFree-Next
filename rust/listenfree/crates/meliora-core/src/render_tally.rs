@@ -25,6 +25,9 @@ pub enum RenderedView {
     TableItem,
     GridItem,
     Immersive,
+    AmbientField,
+    ClassicProgress,
+    ClassicLyrics,
     DesktopLyrics,
     Search,
     Equalizer,
@@ -32,7 +35,7 @@ pub enum RenderedView {
 }
 
 impl RenderedView {
-    const LABELS: [&'static str; 19] = [
+    const LABELS: [&'static str; 22] = [
         "main",
         "library",
         "sidebar",
@@ -48,6 +51,9 @@ impl RenderedView {
         "table-item",
         "grid-item",
         "immersive",
+        "ambient-field",
+        "classic-progress",
+        "classic-lyrics",
         "desk-lyrics",
         "search",
         "eq",
