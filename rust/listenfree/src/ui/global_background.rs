@@ -30,7 +30,8 @@ use std::{
 };
 
 const DEBOUNCE: Duration = Duration::from_millis(100);
-const FADE: Duration = Duration::from_millis(150);
+// GlobalBackground.qml:56–64: keep the outgoing image opaque under a 500 ms spline.
+const FADE: Duration = Duration::from_millis(500);
 static BLUR_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +46,7 @@ struct Request {
 struct Layer {
     frame: Arc<RenderImage>,
     rgb: u32,
+    stamp: (ManagedImageKey, u64),
 }
 // GPUI RenderImage stores BGRA bytes. Average the actual cover crop; partial
 // transparency is composited against the same base palette as GlobalBackground.
@@ -88,7 +90,11 @@ fn cover_sample(image: &RenderImage, request: &Request) -> Option<u32> {
 fn build_layer(source: Arc<RenderImage>, request: &Request) -> Option<Layer> {
     let rgb = cover_sample(&source, request)?;
     if request.blur == 0 {
-        return Some(Layer { frame: source, rgb });
+        return Some(Layer {
+            frame: source,
+            rgb,
+            stamp: (request.key.clone(), request.revision),
+        });
     }
     let size = source.size(0);
     let (sw, sh) = (size.width.0 as u32, size.height.0 as u32);
@@ -118,7 +124,11 @@ fn build_layer(source: Arc<RenderImage>, request: &Request) -> Option<Layer> {
     let sigma = (request.blur as f32 / factor as f32).max(0.1);
     let result = image::imageops::blur(&resized, sigma);
     let frame = Arc::new(RenderImage::new(smallvec![Frame::new(result)]));
-    Some(Layer { frame, rgb })
+    Some(Layer {
+        frame,
+        rgb,
+        stamp: (request.key.clone(), request.revision),
+    })
 }
 
 pub(super) struct GlobalBackground {
@@ -128,6 +138,7 @@ pub(super) struct GlobalBackground {
     current: Option<Layer>,
     previous: Option<Layer>,
     fade: Option<Instant>,
+    palette_pending: bool,
     task: Option<Task<()>>,
     serial: Arc<AtomicU64>,
 }
@@ -161,6 +172,7 @@ impl GlobalBackground {
             current: None,
             previous: None,
             fade: None,
+            palette_pending: false,
             task: None,
             serial: Arc::new(AtomicU64::new(0)),
         }
@@ -205,6 +217,7 @@ impl GlobalBackground {
         self.source = None;
         self.serial.fetch_add(1, Ordering::AcqRel);
         self.fade = None;
+        self.palette_pending = false;
         Self::retire(self.previous.take());
         Self::retire(self.current.take());
         canvas_background::set_artwork_rgb(cx, None);
@@ -322,6 +335,7 @@ impl GlobalBackground {
                     Self::retire(this.previous.take());
                     Self::retire(this.current.take());
                     this.fade = None;
+                    this.palette_pending = false;
                     canvas_background::set_artwork_rgb(cx, None);
                     cx.notify();
                     return;
@@ -339,21 +353,44 @@ impl GlobalBackground {
                     .read(cx)
                     .interface
                     .reduced_motion;
-                if this
+                // Parameter changes within the same source should update as soon as the
+                // prefilter completes, not restart the song-cover crossfade on every slider edit.
+                let same_source = this
                     .current
                     .as_ref()
-                    .is_some_and(|old| Arc::ptr_eq(&old.frame, &layer.frame))
-                {
+                    .is_some_and(|old| old.stamp == layer.stamp);
+                let same_frame = this
+                    .current
+                    .as_ref()
+                    .is_some_and(|old| Arc::ptr_eq(&old.frame, &layer.frame));
+                if same_frame {
                     this.current = Some(layer);
                     this.fade = None;
-                } else if reduced {
+                    this.palette_pending = false;
+                    canvas_background::set_artwork_rgb(cx, Some(rgb));
+                } else if reduced || same_source {
                     Self::retire(this.current.replace(layer));
                     this.fade = None;
+                    this.palette_pending = false;
+                    canvas_background::set_artwork_rgb(cx, Some(rgb));
                 } else {
                     this.previous = this.current.replace(layer);
                     this.fade = Some(Instant::now());
+                    this.palette_pending = true;
+                    // Activate the transparent canvas immediately even if its outgoing
+                    // surface was the default base. Otherwise the opaque table would
+                    // hide the first half of the initial cover arrival.
+                    let old_rgb =
+                        this.previous
+                            .as_ref()
+                            .map(|l| l.rgb)
+                            .unwrap_or(if request.dark_base {
+                                0x171d23
+                            } else {
+                                0xf5f6f8
+                            });
+                    canvas_background::set_artwork_rgb(cx, Some(old_rgb));
                 }
-                canvas_background::set_artwork_rgb(cx, Some(rgb));
                 cx.notify();
             });
         }));
@@ -388,14 +425,21 @@ impl Render for GlobalBackground {
         let draw = s.background_mode == BackgroundMode::AutoCover;
         let mask = f32::from(s.background_mask.min(100)) / 100.0;
         let reduced = s.reduced_motion;
-        let p = if reduced {
+        let linear = if reduced {
             1.0
         } else {
             self.fade
                 .map(|t| (t.elapsed().as_secs_f32() / FADE.as_secs_f32()).clamp(0.0, 1.0))
                 .unwrap_or(1.0)
         };
-        if p < 1.0 && draw {
+        let p = super::now_playing_morph::spline(linear, 0.645, 0.045, 0.355, 1.0);
+        // Switch contrast once near the visual midpoint, avoiding a global palette
+        // rebuild for every animation frame and a bright/dark flash at t=0.
+        if self.palette_pending && p >= 0.5 {
+            self.palette_pending = false;
+            canvas_background::set_artwork_rgb(cx, self.current.as_ref().map(|l| l.rgb));
+        }
+        if linear < 1.0 && draw {
             window.request_animation_frame();
         } else if self.fade.take().is_some() {
             Self::retire(self.previous.take());
@@ -448,6 +492,18 @@ mod tests {
     use meliora_ui_core::components::managed_image::ManagedImageKey;
     use smallvec::smallvec;
     use std::sync::Arc;
+    #[test]
+    fn qml_cover_crossfade_is_500ms_and_monotonic() {
+        use crate::ui::now_playing_morph::spline;
+        assert_eq!(super::FADE.as_millis(), 500);
+        let mut last = 0.0;
+        for step in 0..=100 {
+            let p = spline(step as f32 / 100.0, 0.645, 0.045, 0.355, 1.0);
+            assert!(p >= last && p <= 1.0);
+            last = p;
+        }
+        assert_eq!(last, 1.0);
+    }
     #[test]
     fn blur_sampling_matches_full_grid_reference() {
         // Deliberate hard color boundaries and gradients. This checks the
