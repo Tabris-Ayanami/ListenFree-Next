@@ -22,6 +22,7 @@ mod source_review;
 pub(crate) mod shortcut_capture;
 pub(crate) mod shortcut_host;
 mod sources;
+mod listenfree_source_manager;
 mod stats;
 
 use std::collections::HashMap;
