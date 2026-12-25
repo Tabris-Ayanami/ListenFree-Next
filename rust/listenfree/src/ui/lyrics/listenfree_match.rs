@@ -46,7 +46,7 @@ mod tests;
 use std::{rc::Rc, sync::Arc, time::Instant};
 
 use gpui::{
-    AnyElement, App, ElementId, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
+    AnyElement, App, AppContext, Context, ElementId, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
     KeyDownEvent, ListAlignment, ListState, MouseButton, ParentElement, Render, Role, ScrollDelta,
     ScrollHandle, ScrollStrategy, ScrollWheelEvent, SharedString, StatefulInteractiveElement,
     Styled, Subscription, UniformListScrollHandle, Window, anchored, deferred, div, list, point,

@@ -5,6 +5,7 @@ pub use meliora_ui_core::assets;
 pub use meliora_ui_core::availability;
 pub use meliora_ui_core::caching;
 mod command_palette;
+pub(crate) mod close_request;
 pub use meliora_ui_core::components;
 pub use meliora_ui_core::constants;
 mod controls;

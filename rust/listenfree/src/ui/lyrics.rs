@@ -1,5 +1,7 @@
 pub(crate) mod krc;
 pub(crate) mod lrc;
+#[allow(dead_code, unused_imports)] // Controlled component; real authorized match/save host not yet attached.
+pub(crate) mod listenfree_match;
 // Remaining original spring and blur intents are reviewed but not yet wired.
 #[allow(dead_code)]
 pub(crate) mod original_presentation;

@@ -6,6 +6,7 @@ mod interface;
 #[cfg(feature = "kugou")]
 mod kugou;
 mod library;
+mod launch_at_login;
 mod listenfree_shell;
 mod listenfree_shell_layout;
 #[cfg(feature = "kugou")]
@@ -464,6 +465,9 @@ impl Render for SettingsWindow {
             self.first_render = false;
             self.focus_handle.focus(window, cx);
             cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() && let Some(SettingsSection::Original(view)) = &this.active {
+                    view.update(cx, |view,cx| view.refresh_startup_registration(cx));
+                }
                 if !window.is_window_active() { shortcut_host::clear_pressed(cx); }
                 if !window.is_window_active() && let Some(SettingsSection::Shortcuts(view)) = &this.active {
                     view.update(cx, |view,cx| view.on_window_deactivated(window,cx));

@@ -24,8 +24,8 @@ static COUNTING_ALLOCATOR: meliora_test_support::alloc_guard::CountingAllocator 
     meliora_test_support::alloc_guard::CountingAllocator;
 
 /// 托盘关闭决策的注册钩子（B5 反转：窗口关闭按钮在 member，托盘决策在 bin）。
-/// bin 启动期在 Windows/macOS 注册 `tray::request_close`；未注册（Linux 无托盘）
-/// 时就地回退为退出——与原 window_header 的 cfg 回退语义一致。
+/// bin 启动期注册原版统一关闭控制；Windows/macOS 支持托盘隐藏，
+/// 未注册的独立组件宿主才回退为直接退出。
 pub struct TrayCloseHook(pub Option<fn(&mut gpui::Window, &mut gpui::App)>);
 
 impl gpui::Global for TrayCloseHook {}
