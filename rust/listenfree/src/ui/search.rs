@@ -3,6 +3,8 @@ pub mod listenfree_collection_results;
 pub mod listenfree_discover;
 #[cfg(feature = "online_sources")]
 pub mod online_catalog;
+#[cfg(feature = "online_sources")]
+pub mod listenfree_song_context;
 pub mod listenfree_online_toolbar;
 pub mod model;
 pub mod search_item;

@@ -7,6 +7,11 @@ use super::listenfree_online_toolbar::{
     ListenFreeOnlineSearchFooter, ListenFreeOnlineSearchToolbars, OnlineSearchToolbarEvent,
     OnlineSearchToolbarState, SearchCategory, SearchLocale, SearchPlatform,
 };
+use super::listenfree_song_context::{
+    ListenFreeSongContextMenu, ProviderId as SongProviderId, SongContextCapabilities,
+    SongContextLocale, SongContextSnapshot, SongContextTarget, SongContextTheme, SongTrackFlags,
+    TrackStableId,
+};
 use crate::ui::{library::ViewSwitchMessage, models::Models, theme::Theme};
 use gpui::{prelude::FluentBuilder, *};
 use meliora_core::online_sources::catalog_search::{
@@ -28,7 +33,9 @@ pub(crate) fn host(cx: &mut App) -> Entity<OnlineCatalog> {
     cx.set_global(CatalogHost(entity.clone()));
     entity
 }
-pub(crate) fn open_collection(item:CatalogItem,cx:&mut App){host(cx).update(cx,|h,cx|h.open_detail(item,cx));}
+pub(crate) fn open_collection(item: CatalogItem, cx: &mut App) {
+    host(cx).update(cx, |h, cx| h.open_detail(item, cx));
+}
 pub(crate) fn is_scope(cx: &App) -> bool {
     matches!(
         cx.global::<Models>().switcher_model.read(cx).current(),
@@ -111,6 +118,9 @@ pub struct OnlineCatalog {
     history: Vec<String>,
     width: f32,
     song_scroll: ScrollHandle,
+    song_menu: Entity<ListenFreeSongContextMenu>,
+    song_menu_focus: FocusHandle,
+    menu_generation: u64,
     home: Option<CatalogHome>,
     home_busy: bool,
     home_partial_error: bool,
@@ -125,6 +135,12 @@ pub struct OnlineCatalog {
 impl OnlineCatalog {
     fn new(cx: &mut Context<Self>) -> Self {
         let state = OnlineSearchToolbarState::default();
+        let song_menu_focus = cx.focus_handle();
+        let song_menu = cx
+            .new(|cx| ListenFreeSongContextMenu::new(Arc::new(SongContextSnapshot::default()), cx));
+        song_menu.update(cx, |m, _| {
+            m.set_return_focus_handle(Some(song_menu_focus.clone()))
+        });
         let toolbar = cx.new(|cx| ListenFreeOnlineSearchToolbars::new(state.clone(), cx));
         let footer = cx.new(|cx| ListenFreeOnlineSearchFooter::new(state.clone(), cx));
         let grid = cx.new(|cx| {
@@ -223,11 +239,12 @@ impl OnlineCatalog {
         });
         let weak = cx.weak_entity();
         discover.update(cx, |v, _| {
-            v.set_on_event(Rc::new(move |event, _, cx| {
+            v.set_on_event(Rc::new(move |event, window, cx| {
+                let context_pos = window.mouse_position();
                 // The child is still in its click callback: defer so syncing its
                 // snapshot never tries to update an already borrowed entity.
                 let weak = weak.clone();
-                cx.defer(move |cx| {
+                window.defer(cx, move |window, cx| {
                     let _ = weak.update(cx, |this, cx| {
                         if cx.global::<Models>().switcher_model.read(cx).current()
                             != ViewSwitchMessage::OnlineDiscover
@@ -254,6 +271,74 @@ impl OnlineCatalog {
                                 if generation == this.home_generation =>
                             {
                                 this.refresh_home(cx)
+                            }
+                            DiscoverEvent::TrackCommand {
+                                command: DiscoverTrackCommand::OpenContextMenu { .. },
+                                track_id,
+                                row_index,
+                                context,
+                                generation,
+                            } if generation == this.home_generation => {
+                                let exact = this
+                                    .home
+                                    .as_ref()
+                                    .and_then(|h| match &context {
+                                        DiscoverTrackContext::DailyRecommendations => h
+                                            .daily
+                                            .as_ref()
+                                            .ok()
+                                            .and_then(|(rows, _)| rows.get(row_index)),
+                                        DiscoverTrackContext::ChartPreview { chart_id } => h
+                                            .previews
+                                            .iter()
+                                            .filter_map(|p| p.as_ref().ok())
+                                            .find(|p| p.collection.id == chart_id.id)
+                                            .and_then(|p| p.tracks.get(row_index)),
+                                    })
+                                    .is_some_and(|r| {
+                                        r.id == track_id.id
+                                            && track_id.provider.as_str() == r.provider.id()
+                                            && track_id.sub_id.is_none()
+                                    });
+                                if exact {
+                                    let generation = this.menu_generation;
+                                    let locale = if language(cx) {
+                                        SongContextLocale::Chinese
+                                    } else {
+                                        SongContextLocale::English
+                                    };
+                                    let dark = this.state.dark_mode;
+                                    let target = SongContextTarget::new(
+                                        SongProviderId::new(track_id.provider.as_str()),
+                                        TrackStableId::new(track_id.id),
+                                        row_index,
+                                        generation,
+                                        SongTrackFlags::online(),
+                                    );
+                                    this.song_menu.update(cx, |m, cx| {
+                                        m.sync_snapshot(
+                                            Arc::new(SongContextSnapshot {
+                                                generation,
+                                                locale,
+                                                theme: SongContextTheme { dark_mode: dark },
+                                                capabilities:
+                                                    SongContextCapabilities::online_metadata_only(
+                                                        locale,
+                                                    ),
+                                                ..Default::default()
+                                            }),
+                                            cx,
+                                        );
+                                        if m.open_at(
+                                            context_pos.x.into(),
+                                            context_pos.y.into(),
+                                            target,
+                                            cx,
+                                        ).is_ok() {
+                                            m.focus_handle().focus(window, cx);
+                                        }
+                                    });
+                                }
                             }
                             DiscoverEvent::CollectionActivated {
                                 item_id,
@@ -292,6 +377,9 @@ impl OnlineCatalog {
             history: Vec::new(),
             width: 700.,
             song_scroll: ScrollHandle::new(),
+            song_menu,
+            song_menu_focus,
+            menu_generation: 1,
             home: None,
             home_busy: false,
             home_partial_error: false,
@@ -305,6 +393,7 @@ impl OnlineCatalog {
         }
     }
     fn on_route(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_song_menu(cx);
         let route = cx.global::<Models>().switcher_model.read(cx).current();
         if let Some((id, _, task)) = self.detail_request.as_ref() {
             if route != ViewSwitchMessage::OnlineCollection(*id) {
@@ -624,7 +713,21 @@ impl OnlineCatalog {
         })
         .detach();
     }
+    fn invalidate_song_menu(&mut self, cx: &mut Context<Self>) {
+        self.menu_generation = self.menu_generation.wrapping_add(1);
+        let generation = self.menu_generation;
+        self.song_menu.update(cx, |m, cx| {
+            m.sync_snapshot(
+                Arc::new(SongContextSnapshot {
+                    generation,
+                    ..Default::default()
+                }),
+                cx,
+            );
+        });
+    }
     fn sync(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_song_menu(cx);
         let zh = language(cx);
         let settings = &cx.global::<SettingsGlobal>().model.read(cx).interface;
         let bg = cx.global::<Theme>().background_primary;
@@ -876,7 +979,7 @@ impl OnlineCatalog {
                 allow_track_download: false,
                 allow_track_favorite: false,
                 allow_track_play_next: false,
-                allow_track_context_menu: false,
+                allow_track_context_menu: true,
             },
             ..DiscoverSnapshot::default()
         };
@@ -1006,7 +1109,23 @@ impl OnlineCatalog {
                 }
             })
         };
+        let menu = self.song_menu.clone();
+        let generation = self.menu_generation;
+        let locale = if zh {
+            SongContextLocale::Chinese
+        } else {
+            SongContextLocale::English
+        };
+        let dark = self.state.dark_mode;
         let row_view = move |i: usize, row: &CatalogItem, fallback: Option<&str>| {
+            let menu = menu.clone();
+            let target = SongContextTarget::new(
+                SongProviderId::new(row.provider.id()),
+                TrackStableId::new(row.id.clone()),
+                i,
+                generation,
+                SongTrackFlags::online(),
+            );
             let d = row
                 .duration_ms
                 .map(|ms| format!("{}:{:02}", ms / 60000, ms / 1000 % 60))
@@ -1032,6 +1151,31 @@ impl OnlineCatalog {
                 .rounded(px(m.row_radius))
                 .text_color(primary)
                 .hover(|v| v.bg(hover))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    move |event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        let pos = event.position;
+                        let target = target.clone();
+                        menu.update(cx, |m, cx| {
+                            if m.snapshot().generation != generation {
+                                return;
+                            }
+                            let snapshot = SongContextSnapshot {
+                                generation,
+                                locale,
+                                theme: SongContextTheme { dark_mode: dark },
+                                capabilities: SongContextCapabilities::online_metadata_only(locale),
+                                ..Default::default()
+                            };
+                            m.sync_snapshot(Arc::new(snapshot), cx);
+                            if m.open_at(pos.x.into(), pos.y.into(), target, cx).is_ok() {
+                                m.focus_handle().focus(window, cx);
+                            }
+                        });
+                        window.refresh();
+                    },
+                )
                 .on_click(|event: &ClickEvent, _, _| {
                     if event.click_count() > 1 {
                         meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(
@@ -1435,7 +1579,13 @@ impl Render for OnlineCatalog {
         if cx.global::<Models>().switcher_model.read(cx).current()
             == ViewSwitchMessage::OnlineDiscover
         {
-            return self.discover.clone().into_any_element();
+            return div()
+                .size_full()
+                .relative()
+                .track_focus(&self.song_menu_focus)
+                .child(self.discover.clone())
+                .child(div().absolute().inset_0().child(self.song_menu.clone()))
+                .into_any_element();
         }
         let weak = cx.weak_entity();
         let (width, height) = (self.width, self.height);
@@ -1460,7 +1610,9 @@ impl Render for OnlineCatalog {
                 .size_full()
                 .relative()
                 .child(probe)
+                .track_focus(&self.song_menu_focus)
                 .child(self.detail_view(id, cx))
+                .child(div().absolute().inset_0().child(self.song_menu.clone()))
                 .into_any_element();
         }
         let content = if self.state.category == SearchCategory::Songs {
@@ -1473,7 +1625,9 @@ impl Render for OnlineCatalog {
             .size_full()
             .overflow_hidden()
             .child(probe)
+            .track_focus(&self.song_menu_focus)
             .child(content)
+            .child(div().absolute().inset_0().child(self.song_menu.clone()))
             .child(
                 div()
                     .absolute()
