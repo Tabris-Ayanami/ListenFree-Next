@@ -35,8 +35,7 @@
 //!   so the host controls image decoding, caching, and tile lifetime.
 //! - **No visible scrollbars**: the candidate list intentionally omits its
 //!   vertical scrollbar to match `MetadataMatchPopup.qml:115` (`AlwaysOff`, `width: 0`).
-//! - **Static opaque fallback**: paints `card_bg_rgba` until shared backdrop
-//!   sampling / Liquid Glass is connected; no fake blur claimed.
+//! - **Surface material**: uses shared GPU optical sampling and palette tint.
 //! - **Zero idle redraws**: `window.request_animation_frame()` is called only
 //!   while open/close or close-button scale animations are active.
 //! - **Offline verification status**: `layout.rs`, `model.rs`, and `tests.rs`
@@ -1954,7 +1953,8 @@ impl Render for ListenFreeMetadataMatchDialog {
             .h(px(scaled_h))
             .rounded(px(layout::POPUP_RADIUS))
             .overflow_hidden()
-            .bg(rgba(palette.card_bg_rgba))
+            .backdrop_filter(meliora_ui_core::glass::Material::Sheet.filters())
+            .bg(meliora_ui_core::glass::Material::Sheet.tint(palette.card_bg_rgba))
             .border_1()
             .border_color(rgba(palette.border_rgba))
             .shadow_lg()

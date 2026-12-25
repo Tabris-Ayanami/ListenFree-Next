@@ -21,10 +21,8 @@
 //!   and Windows `SourceHost` reconnection.
 //! - **Global font inheritance**: no hardcoded font family is applied so every
 //!   text node inherits the active application font (#98).
-//! - **Static surface (NOT final Liquid Glass)**: paints exact QML RGB/composited
-//!   surface tokens as opaque modal/list surfaces to avoid underlying text
-//!   ghosting until real shared backdrop sampling is wired. No fake blur or
-//!   refraction shader is claimed.
+//! - **Shared optical surface**: real GPU backdrop sampling beneath the original
+//!   QML palette tint. Text and controls are painted separately at full resolution.
 //! - **Dark-mode checkbox contrast note**: `SettingsCheckBox.qml:24, 33` paints
 //!   white `"✓"` over dark `AppTheme.accent` (`#b5bdc5`, ~1.88:1). Preserved
 //!   verbatim from QML and documented for owner review rather than overridden
@@ -1412,8 +1410,9 @@ impl Render for ListenFreeSourceManager {
             .h(px(scaled_h))
             .rounded(px(layout::DIALOG_CARD_RADIUS))
             .overflow_hidden()
-            // Opaque fallback RGB until real backdrop sampling exists.
-            .bg(rgba(palette.card_opaque_rgba()))
+            // Shared GPU glass; dense controls retain a protective palette tint.
+            .backdrop_filter(meliora_ui_core::glass::Material::Sheet.filters())
+            .bg(meliora_ui_core::glass::Material::Sheet.tint(palette.card_opaque_rgba()))
             .border_1()
             .border_color(rgb(palette.card_border_rgb))
             .shadow_lg()

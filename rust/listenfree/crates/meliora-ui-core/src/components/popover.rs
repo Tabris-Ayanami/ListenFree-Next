@@ -74,8 +74,8 @@ impl RenderOnce for Popover {
         let content = self
             .div
             .occlude()
-            .bg(theme.elevated_background)
-            .backdrop_blur(px(16.0))
+            .bg(crate::glass::Material::Popover.tint_color(theme.elevated_background))
+            .backdrop_filter(crate::glass::Material::Popover.filters())
             .border_1()
             .border_color(theme.elevated_border_color)
             .rounded(px(theme.radius_md))

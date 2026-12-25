@@ -9,3 +9,25 @@ Run `scripts/prepare-listenfree-gpui.sh` on Linux or `scripts/prepare-listenfree
 GPU renderer tests must distinguish actual Linux WGPU and Windows hardware/native HLSL runtime; cross-linking does not certify Windows runtime. Initial optical implementation uses half-resolution blur and full-resolution refractive composite; further raw/blur mix, material adaptation and local GPU resource reuse will be driven by real viewport and image evidence.
 
 The Now Playing ambient field uses the same GPU color-quad ABI with a separate procedural tag: a small album-derived palette, slow playback-clock phase, soft moving lobes, no moving or enlarged artwork texture, no extra render pass or timer. Reduced-motion mode fixes phase. The original layout and selectable background setting remain product code; the optical implementation is independent of the earlier QML shader.
+
+## Clear optical rim and environmental reflection
+
+For the Windows D3D11 and WGPU optical path, the new variant retains the original
+half-resolution downsample in one lazy reusable capture texture; horizontal and
+vertical diffusion still use the existing pong/ping targets. No extra render pass,
+desktop capture, or full-resolution copy. Rounded SDF/Snell refraction samples
+the higher-frequency capture only in the bevel, mixing into the frosted body.
+Reflection also samples the actual surrounding scene and retains a directional
+component, rather than using an exclusively white edge. Normal blur uses the
+original two targets; the macOS material continues its existing blur fallback.
+At 2560×1600 the additional BGRA8/RGBA8 half-resolution allocation is about
+3.91 MiB per optical window (calculation, not measured GPU memory).
+
+Visual reference (not copied code or proprietary shader): Apple's
+[Meet Liquid Glass WWDC25 session](https://developer.apple.com/videos/play/wwdc2025/219/)
+emphasizes edge lensing, environmental color and preserving content focus;
+[Human Interface Guidelines: Materials](https://developer.apple.com/design/human-interface-guidelines/materials)
+distinguishes optical controls/navigation from denser content materials.
+Accordingly the player uses a clearer curved bevel over a regular/frosted body,
+and a more protective optical sheet/popup tint for dense text. Existing
+ListenFree QML geometry, controls and interaction remain the product baseline.

@@ -29,8 +29,7 @@
 //!   under candidate B's title during fast switching or out-of-order replies.
 //! - **No visible scrollbars**: both candidate and preview lists intentionally
 //!   omit scrollbars to match `StableScrollBar { policy: AlwaysOff; visible: false; width: 0 }`.
-//! - **Static surface fallback**: paints `card_opaque_rgba()` until shared
-//!   backdrop sampling / Liquid Glass is connected; no fake blur shader claimed.
+//! - **Surface material**: uses a GPU backdrop filter and palette tint; dimensions remain QML-derived.
 //! - **Zero idle redraws**: `window.request_animation_frame()` is called only
 //!   while open/close opacity/scale transitions are actively animating.
 //! - **Offline verification status**: `layout.rs`, `model.rs`, and `tests.rs`
@@ -1859,8 +1858,9 @@ impl Render for ListenFreeLyricsMatchDialog {
             .h(px(scaled_h))
             .rounded(px(layout::POPUP_RADIUS))
             .overflow_hidden()
-            // Static opaque fallback until shared backdrop sampling / Liquid Glass is wired.
-            .bg(rgba(palette.card_opaque_rgba()))
+            // Shared GPU glass; foreground stays sharp and separate from the sampled backdrop.
+            .backdrop_filter(meliora_ui_core::glass::Material::Sheet.filters())
+            .bg(meliora_ui_core::glass::Material::Sheet.tint(palette.card_opaque_rgba()))
             .border_1()
             .border_color(rgba(palette.card_border_rgba))
             .shadow_lg()

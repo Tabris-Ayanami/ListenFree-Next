@@ -20,10 +20,8 @@
 //! - **Privacy & logs**: target metadata stores only structured `provider`, `track_id`,
 //!   `row_index`, `generation`, and boolean local/radio flags — never raw file paths,
 //!   media URLs, credentials, or user data. No track data is logged.
-//! - **Material / Glass**: renders exact QML `cardStrong` opaque RGB fallback
-//!   (`| 0xff`), `1px` `border` edge, and `shadowOpacity: 0.16` `BoxShadow` until
-//!   the shared GPU backdrop sampling / liquid glass layer is wired. Does not fake
-//!   refraction shaders.
+//! - **Material / Glass**: shared optical backdrop filter, exact QML
+//!   palette RGB and original border and shadow geometry; crisp foreground.
 //! - **Global font inheritance**: no hardcoded font family is applied so every row
 //!   inherits the active application font (#98).
 //! - **Accessibility roles**: uses verified GPUI roles (`Role::Menu` on the popup
@@ -435,8 +433,9 @@ impl ListenFreeSongContextMenu {
             .h(px(menu_layout.popup.height))
             .opacity(opacity.clamp(0.0, 1.0))
             .rounded(px(layout::POPUP_RADIUS))
-            // Opaque fallback prevents ghosted SongTable text until shared GPU glass is wired.
-            .bg(rgba(palette.surface_fallback_rgba))
+            // Sample the already-painted scene before drawing crisp menu foreground.
+            .backdrop_filter(meliora_ui_core::glass::Material::Popover.filters())
+            .bg(meliora_ui_core::glass::Material::Popover.tint(palette.surface_fallback_rgba))
             .border_1()
             .border_color(rgba(palette.edge_rgba))
             .shadow(vec![BoxShadow {
