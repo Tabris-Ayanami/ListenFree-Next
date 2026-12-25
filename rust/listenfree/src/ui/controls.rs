@@ -216,7 +216,7 @@ fn transport_button(
         .active(|style| style.bg(theme.playback_button_active))
         .on_mouse_down(MouseButton::Left, swallow_press)
         .on_click(move |_, window, cx| action.dispatch(window, cx))
-        .child(icon(icon_path).size(px(glyph_size)))
+        .child(icon(icon_path).size(px(glyph_size)).text_color(theme.text))
         .tooltip(tooltip)
         .into_transition(theme.playback_button, theme.playback_button_hover)
 }
@@ -489,7 +489,7 @@ impl Controls {
         // static right SVG; upstream observed DirectX runtime-transform displacement.
         let expand_button =
             island_round_button("floating-expand-button", pill.expand.width, true, theme)
-                .child(icon(if target_collapsed { LISTENFREE_CHEVRON_RIGHT } else { LISTENFREE_CHEVRON_LEFT }).size(px(pill.expand_glyph_size)))
+                .child(icon(if target_collapsed { LISTENFREE_CHEVRON_RIGHT } else { LISTENFREE_CHEVRON_LEFT }).size(px(pill.expand_glyph_size)).text_color(theme.text))
                 .tooltip(build_tooltip(if target_collapsed { tr!("EXPAND_PLAYER", "Expand Player") } else { tr!("COLLAPSE_PLAYER", "Collapse Player") }))
                 .on_click(move |_, _, cx| {
                     collapsed.update(cx, |v, cx| {
@@ -1886,7 +1886,7 @@ impl Render for SecondaryControls {
             })
             .child(
                 island_round_button("volume-button", geom.button_size, true, theme)
-                    .child(icon(volume_icon).size(icon_size))
+                    .child(icon(volume_icon).size(icon_size).text_color(theme.text))
                     .when(capsule_visible, |button| button.opacity(0.0))
                     .on_click(move |_, _, cx| {
                         let _ =
@@ -2014,7 +2014,7 @@ impl Render for SecondaryControls {
                                     cx.global::<PlaybackInterface>().set_volume(volume_target);
                                 })
                                 .tooltip(build_tooltip(volume_mute_tooltip(volume <= 0.0)))
-                                .child(icon(volume_icon).size(icon_size)),
+                                .child(icon(volume_icon).size(icon_size).text_color(theme.text)),
                         ),
                 ))
             });
@@ -2023,7 +2023,7 @@ impl Render for SecondaryControls {
         // QML chevronDown +90° about (12,12) pre-rotated in the derived SVG.
         let collapse_button =
             island_round_button("floating-collapse-button", geom.button_size, true, theme)
-                .child(icon(LISTENFREE_CHEVRON_LEFT).size(icon_size))
+                .child(icon(LISTENFREE_CHEVRON_LEFT).size(icon_size).text_color(theme.text))
                 .tooltip(build_tooltip(tr!("COLLAPSE_PLAYER", "Collapse Player")))
                 .on_click(move |_, _, cx| {
                     collapsed.update(cx, |v, cx| {

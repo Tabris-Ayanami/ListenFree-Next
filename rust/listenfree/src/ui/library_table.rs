@@ -636,7 +636,7 @@ impl TableData<AlbumColumn> for Album {
         let on_middle_click = Rc::new(move |_: &mut Window, cx: &mut App, _: i64| {
             play_album_next(cx, &album);
         });
-        let theme = cx.global::<crate::ui::theme::Theme>().clone();
+        let theme = meliora_ui_core::canvas_background::theme(cx).clone();
         Some(listenfree_album_tile(
             AlbumTileItem {
                 album_id: row.id,

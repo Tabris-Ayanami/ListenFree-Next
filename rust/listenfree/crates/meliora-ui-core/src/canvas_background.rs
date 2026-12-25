@@ -170,6 +170,8 @@ fn project(base: &Theme, spec: Spec, pixel: u32) -> Theme {
     };
     t.text = rgb(if dark { 0xf9fbff } else { 0x20262b }).into();
     t.text_secondary = rgb(if dark { 0xd4dce5 } else { 0x4e5864 }).into();
+    t.text_link = rgb(if dark { 0xd1d2ff } else { 0x3730a3 }).into();
+    t.liked_song = t.text_link;
     t.text_disabled = if dark {
         rgba(0xd4dce57a)
     } else {
@@ -309,6 +311,24 @@ mod tests {
         assert_eq!(composite(0xff0000ff, 50, false), 0x800000);
         assert!(canvas_dark(0));
         assert!(!canvas_dark(0xffffff));
+    }
+    #[test]
+    fn artwork_glass_chooses_matching_contrast_without_changing_the_user_theme() {
+        let base = Theme::light();
+        let spec = Spec {mode: BackgroundMode::AutoCover, color: 0, mask: 0, theme_dark: false, reduced: false};
+        assert!(projected_theme(&base, spec, None).is_none());
+        let dark = projected_theme(&base, spec, Some(0x242d55)).unwrap();
+        let dark_glass = glass_projection(&base, &dark);
+        assert!(dark_glass.text.red > 0.9 && dark_glass.text_secondary.red > 0.8);
+        assert!(dark_glass.background_secondary.red < 0.15);
+        assert_eq!(dark_glass.background_secondary.alpha, 1.0);
+        let light = projected_theme(&base, spec, Some(0xefdfcf)).unwrap();
+        let light_glass = glass_projection(&base, &light);
+        assert!(light_glass.text.red < 0.2 && light_glass.background_secondary.red > 0.9);
+        assert_eq!(light_glass.button_primary, base.button_primary);
+        assert!(base.text.red < 0.2);
+        let masked = projected_theme(&base, Spec {mask:100,..spec}, None).unwrap();
+        assert!(masked.text.red > 0.9);
     }
     #[test]
     fn interpolates_all_rgba_channels_exact_endpoints() {

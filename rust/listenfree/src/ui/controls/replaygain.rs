@@ -62,6 +62,7 @@ impl ReplayGainButton {
 impl Render for ReplayGainButton {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<Theme>();
+        let glass = meliora_ui_core::canvas_background::glass_theme(cx);
         let rg_settings = self.settings.read(cx).playback.replaygain;
         let rg_mode = rg_settings.mode;
         let settings = self.settings.clone();
@@ -70,7 +71,7 @@ impl Render for ReplayGainButton {
         div()
             .relative()
             .child(
-                playback_toggle_button(div().id("rg-button"), meliora_ui_core::canvas_background::glass_theme(cx))
+                playback_toggle_button(div().id("rg-button"), glass)
                     .tooltip(build_tooltip(tr!("REPLAY_GAIN", "ReplayGain")))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -85,8 +86,9 @@ impl Render for ReplayGainButton {
                     .child(
                         icon(ADJUSTMENTS)
                             .size(ICON_SM)
+                            .text_color(glass.text)
                             .when(rg_mode != ReplayGainMode::Off, |this| {
-                                this.text_color(theme.playback_button_toggled)
+                                this.text_color(glass.playback_button_toggled)
                             }),
                     ),
             )

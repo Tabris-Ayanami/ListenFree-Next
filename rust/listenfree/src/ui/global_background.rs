@@ -442,7 +442,12 @@ impl Render for GlobalBackground {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Request, build_layer};
+    use gpui::RenderImage;
+    use image::{Frame, RgbaImage, imageops::FilterType};
+    use meliora_ui_core::components::managed_image::ManagedImageKey;
+    use smallvec::smallvec;
+    use std::sync::Arc;
     #[test]
     fn blur_sampling_matches_full_grid_reference() {
         // Deliberate hard color boundaries and gradients. This checks the
