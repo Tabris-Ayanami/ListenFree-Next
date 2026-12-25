@@ -23,6 +23,8 @@ pub(crate) mod shortcut_capture;
 pub(crate) mod shortcut_host;
 mod sources;
 mod listenfree_source_manager;
+#[allow(dead_code, unused_imports)] // Secure account backend is not connected yet; do not expose inputs.
+mod listenfree_account_cookie;
 mod stats;
 
 use std::collections::HashMap;
