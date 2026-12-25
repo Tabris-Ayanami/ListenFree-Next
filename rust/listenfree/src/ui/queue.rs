@@ -524,7 +524,7 @@ impl Render for QueueItem {
             let primary_color = theme.text;
             let secondary_color = theme.text_secondary;
             let placeholder_color = theme.text_disabled;
-            let accent_color = theme.button_primary;
+            let accent_color = if meliora_ui_core::canvas_background::active(cx) {theme.text_link} else {theme.button_primary};
             let accent_text = theme.button_primary_text;
             let liked_color = theme.liked_song;
             let cover_bg = theme.album_art_background;

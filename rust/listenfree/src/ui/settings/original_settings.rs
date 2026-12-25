@@ -977,57 +977,66 @@ impl OriginalSettings {
         window: &mut Window, cx: &mut Context<Self>,
     ) -> AnyElement {
         let background = BackgroundType::from_setting_str(s.interface.background_mode.setting_value());
+        let main_width = cx.global::<Models>().window_information.read(cx).as_ref()
+            .map(|info| f32::from(info.size.width)).unwrap_or_else(|| f32::from(window.viewport_size().width));
         let mut snapshot = OriginalSliderSnapshot::original_default(
-            kind, background, Some(f64::from(f32::from(window.viewport_size().width))), p.is_dark,
+            kind, background, Some(f64::from(main_width)), p.is_dark,
         );
         snapshot.reduced_motion = s.interface.reduced_motion;
         if kind == OriginalSliderKind::LyricTextSize {
             snapshot.value = f64::from(s.interface.lyric_display_options().text_size_px);
         } else if kind == OriginalSliderKind::BackgroundMask {
             snapshot.value = f64::from(s.interface.background_mask.min(100));
-            snapshot.host_enabled = background == BackgroundType::Color;
+            snapshot.host_enabled = matches!(background, BackgroundType::Color | BackgroundType::AutoCover);
             if !snapshot.host_enabled { snapshot.unavailable_reason = Some(L("全局背景待接入", "Global background not implemented").get(zh(s)).into()); }
+        } else if kind == OriginalSliderKind::BackgroundBlur && background == BackgroundType::AutoCover {
+            snapshot.value = f64::from(s.interface.auto_background_blur_px(main_width));
+            snapshot.host_enabled = true;
         } else {
             snapshot.host_enabled = false;
             snapshot.unavailable_reason = Some(if background == BackgroundType::Color { L("纯色无需模糊", "No blur for solid color") } else { L("全局背景待接入", "Global background not implemented") }.get(zh(s)).into());
         }
+        let is_live = snapshot.host_enabled;
         let slider = self.sliders.entry(kind).or_insert_with(|| {
             let owner = cx.entity().downgrade();
             cx.new(|cx| {
                 let mut slider = OriginalSlider::new(snapshot.clone(), cx);
-                if matches!(kind, OriginalSliderKind::LyricTextSize|OriginalSliderKind::BackgroundMask) {
+                if matches!(kind, OriginalSliderKind::LyricTextSize|OriginalSliderKind::BackgroundMask|OriginalSliderKind::BackgroundBlur) {
                     let slider_weak = cx.entity().downgrade();
                     slider.set_on_intent(std::rc::Rc::new(move |intent, _, cx| {
-                        if matches!(intent, OriginalSliderIntent::InteractionEnded { key: "lyrics.textSize"|"background.mask", .. }) {
+                        if matches!(intent, OriginalSliderIntent::InteractionEnded { key: "lyrics.textSize"|"background.mask"|"background.autoBlurPx", .. }) {
                             let _ = owner.update(cx, |this, cx| {
                                 let snapshot = this.settings.read(cx).clone();
                                 save_settings(cx, &snapshot);
-                                if kind==OriginalSliderKind::BackgroundMask {this.dirty_canvas=false;}
+                                if matches!(kind,OriginalSliderKind::BackgroundMask|OriginalSliderKind::BackgroundBlur) {this.dirty_canvas=false;}
                             });
                             return;
                         }
                         let OriginalSliderIntent::ValueChanged { key, value, .. } = intent else { return };
-                        if !value.is_finite() || !match (kind,key) { (OriginalSliderKind::LyricTextSize,"lyrics.textSize") => (16.0..=48.0).contains(&value), (OriginalSliderKind::BackgroundMask,"background.mask") => (0.0..=100.0).contains(&value), _=>false } { return; }
+                        if !value.is_finite() || !match (kind,key) { (OriginalSliderKind::LyricTextSize,"lyrics.textSize") => (16.0..=48.0).contains(&value), (OriginalSliderKind::BackgroundMask,"background.mask") => (0.0..=100.0).contains(&value), (OriginalSliderKind::BackgroundBlur,"background.autoBlurPx") => (0.0..=192.0).contains(&value), _=>false } { return; }
                         let value = value.round() as u32;
                         let dragging = slider_weak.read_with(cx, |slider, _| slider.is_dragging()).unwrap_or(false);
                         let applied = owner.update(cx, |this, cx| {
-                            if kind==OriginalSliderKind::BackgroundMask && this.settings.read(cx).interface.background_mode!=BackgroundMode::Color {return false;}
+                            let mode = this.settings.read(cx).interface.background_mode;
+                            if kind==OriginalSliderKind::BackgroundMask && !matches!(mode,BackgroundMode::Color|BackgroundMode::AutoCover) {return false;}
+                            if kind==OriginalSliderKind::BackgroundBlur && mode!=BackgroundMode::AutoCover {return false;}
                             let changed = this.settings.update(cx, |s, cx| {
                                 match kind {
                                     OriginalSliderKind::LyricTextSize => {if s.interface.lyrics_text_size==value{return false;} s.interface.lyrics_text_size=value;},
-                                    OriginalSliderKind::BackgroundMask => {if s.interface.background_mode!=BackgroundMode::Color || u32::from(s.interface.background_mask)==value{return false;} s.interface.background_mask=value as u8;},
+                                    OriginalSliderKind::BackgroundMask => {if u32::from(s.interface.background_mask)==value{return false;} s.interface.background_mask=value as u8;},
+                                    OriginalSliderKind::BackgroundBlur => {if s.interface.background_auto_blur_px==Some(value as u16){return false;} s.interface.background_auto_blur_px=Some(value as u16);},
                                     _=>return false,
                                 }
                                 cx.notify();
                                 true
                             });
                             if changed {
-                                if kind==OriginalSliderKind::BackgroundMask {this.dirty_canvas=true;}
+                                if matches!(kind,OriginalSliderKind::BackgroundMask|OriginalSliderKind::BackgroundBlur) {this.dirty_canvas=true;}
                                 if dragging { this.slider_save.schedule(&this.settings, cx); }
                                 else {
                                     let snapshot = this.settings.read(cx).clone();
                                     save_settings(cx, &snapshot);
-                                    if kind==OriginalSliderKind::BackgroundMask {this.dirty_canvas=false;}
+                                    if matches!(kind,OriginalSliderKind::BackgroundMask|OriginalSliderKind::BackgroundBlur) {this.dirty_canvas=false;}
                                 }
                             }
                             true
@@ -1049,7 +1058,7 @@ impl OriginalSettings {
         if slider.read(cx).snapshot() != &snapshot {
             slider.update(cx, |slider, cx| { let _ = slider.sync_snapshot(snapshot, cx); });
         }
-        if kind == OriginalSliderKind::LyricTextSize || (kind == OriginalSliderKind::BackgroundMask && background==BackgroundType::Color) {
+        if is_live {
             slider.into_any_element()
         } else {
             div().w_full().flex().flex_col().items_end().child(slider)
@@ -1155,7 +1164,7 @@ impl OriginalSettings {
                 } else if key == "background.type" {
                     match o.value {
                         "Color" => d.option(o.value,o.label.get(chinese)),
-                        "AutoCover" => d.option(o.value,L("自动封面（默认背景）","Artwork (fallback)").get(chinese)),
+                        "AutoCover" => d.option(o.value,o.label.get(chinese)),
                         "Image" => d.disabled_option(o.value,L("自选图片（待接入）","Custom image (pending)").get(chinese)),
                         "Video" => d.disabled_option(o.value,L("本地视频（待接入）","Local video (pending)").get(chinese)),
                         _ => d.disabled_option(o.value,L("Wallpaper Engine（待接入）","Wallpaper Engine (pending)").get(chinese)),

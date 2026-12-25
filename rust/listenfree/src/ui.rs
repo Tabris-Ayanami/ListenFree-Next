@@ -13,6 +13,7 @@ pub use meliora_ui_core::design;
 pub mod desktop_lyrics;
 mod equalizer;
 mod global_actions;
+mod global_background;
 mod header;
 mod immersive;
 mod now_playing_morph;

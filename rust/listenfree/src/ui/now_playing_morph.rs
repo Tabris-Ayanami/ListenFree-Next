@@ -66,7 +66,7 @@ fn axis(t:f32,a:f32,b:f32)->f32 {
     let u=1.0-t;
     3.0*u*u*t*a+3.0*u*t*t*b+t*t*t
 }
-fn spline(x:f32,x1:f32,y1:f32,x2:f32,y2:f32)->f32 {
+pub(super) fn spline(x:f32,x1:f32,y1:f32,x2:f32,y2:f32)->f32 {
     if x<=0.0 {return 0.0}
     if x>=1.0 {return 1.0}
     let (mut lo,mut hi)=(0.0,1.0);
