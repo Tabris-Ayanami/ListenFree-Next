@@ -16,7 +16,7 @@ impl Material {
     pub fn filters(self) -> Vec<Filter> {
         let (blur, edge, thickness, reflection) = match self {
             Self::Popover => (12., 9., 11., 0.60),
-            Self::Sheet => (18., 14., 9., 0.48),
+            Self::Sheet => (16., 12., 14., 0.64),
             Self::Panel => (10., 7., 8., 0.38),
         };
         vec![Filter::LiquidGlass {
@@ -36,8 +36,8 @@ impl Material {
         let cap = match (self, dark) {
             (Self::Popover, false) => 0xcc,
             (Self::Popover, true) => 0xb8,
-            (Self::Sheet, false) => 0xe6,
-            (Self::Sheet, true) => 0xe3,
+            (Self::Sheet, false) => 0xd4,
+            (Self::Sheet, true) => 0xd6,
             (Self::Panel, false) => 0x50,
             (Self::Panel, true) => 0x66,
         };
@@ -49,8 +49,8 @@ impl Material {
         let cap = match (self, dark) {
             (Self::Popover, false) => 0xcc,
             (Self::Popover, true) => 0xb8,
-            (Self::Sheet, false) => 0xe6,
-            (Self::Sheet, true) => 0xe3,
+            (Self::Sheet, false) => 0xd4,
+            (Self::Sheet, true) => 0xd6,
             (Self::Panel, false) => 0x50,
             (Self::Panel, true) => 0x66,
         };
@@ -68,8 +68,8 @@ mod tests {
     use super::*;
     #[test]
     fn palette_rgb_and_existing_alpha_are_preserved() {
-        assert_eq!(Material::Sheet.tint_rgba(0x252d36ff), 0x252d36e3);
-        assert_eq!(Material::Sheet.tint_rgba(0xf7f8fbff), 0xf7f8fbe6);
+        assert_eq!(Material::Sheet.tint_rgba(0x252d36ff), 0x252d36d6);
+        assert_eq!(Material::Sheet.tint_rgba(0xf7f8fbff), 0xf7f8fbd4);
         assert_eq!(Material::Popover.tint_rgba(0x11223344), 0x11223344);
         assert_eq!(Material::Popover.tint_rgba(0xffffffff), 0xffffffcc);
         assert_eq!(Material::Panel.tint_rgba(0x20242aff), 0x20242a66);

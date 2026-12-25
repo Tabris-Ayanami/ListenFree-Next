@@ -292,6 +292,7 @@ pub struct MyListsView {
     pending_delete_playlist: Option<i64>,
     name_popup: Option<NamePopupState>,
     name_input: Entity<Textbox>,
+    page_focus: FocusHandle,
 }
 
 impl MyListsView {
@@ -352,6 +353,7 @@ impl MyListsView {
                 pending_delete_playlist: None,
                 name_popup: None,
                 name_input,
+                page_focus: cx.focus_handle().tab_stop(false),
             };
             this.reload(cx);
             this
@@ -652,7 +654,29 @@ impl MyListsView {
 
     fn close_name_popup(&mut self, cx: &mut Context<Self>) {
         if self.name_popup.take().is_some() {
+            let focus = self.name_input.read(cx).focus_handle();
             self.name_input.update(cx, |input, cx| input.reset(cx));
+            // The textbox entity remains alive after the sheet leaves the
+            // dispatch tree. Release its stale focus so window-level keyboard
+            // actions work again, but never steal focus from a new popup.
+            let owner = cx.entity().downgrade();
+            let page = self.page_focus.clone();
+            cx.defer(move |cx| {
+                if !owner.upgrade().is_some_and(|view| {
+                    let view = view.read(cx);
+                    view.name_popup.is_none()
+                        && view.navigation.read(cx).current() == ViewSwitchMessage::MyLists
+                }) {
+                    return;
+                }
+                if let Some(main) = crate::ui::app::find_main_window(cx) {
+                    let _ = main.update(cx, |_, window, cx| {
+                        if focus.is_focused(window) || window.focused(cx).is_none() {
+                            page.focus(window, cx);
+                        }
+                    });
+                }
+            });
             cx.notify();
         }
     }
@@ -681,8 +705,7 @@ impl MyListsView {
                     Ok(()) => {
                         let tracker = cx.global::<Models>().playlist_tracker.clone();
                         announce_playlist_update(&tracker, cx, pl_id);
-                        self.name_popup = None;
-                        self.name_input.update(cx, |input, cx| input.reset(cx));
+                        self.close_name_popup(cx);
                     }
                     Err(err) => {
                         if is_duplicate_playlist_name(&err) {
@@ -697,8 +720,7 @@ impl MyListsView {
                 Ok(id) => {
                     let tracker = cx.global::<Models>().playlist_tracker.clone();
                     announce_playlist_update(&tracker, cx, id);
-                    self.name_popup = None;
-                    self.name_input.update(cx, |input, cx| input.reset(cx));
+                    self.close_name_popup(cx);
                 }
                 Err(err) => {
                     if is_duplicate_playlist_name(&err) {
@@ -1190,8 +1212,9 @@ impl MyListsView {
             focus.focus(window, cx);
         }
 
-        let theme = meliora_ui_core::canvas_background::theme(cx);
-        let title_color = theme.text;
+        // The modal sheet is an independent base-theme surface, not the
+        // bright/dark palette projected onto the surrounding music canvas.
+        let title_color = cx.global::<Theme>().text;
         let popup_title: SharedString = if is_renaming {
             tr!("RENAME_PLAYLIST").into()
         } else {
@@ -1370,6 +1393,7 @@ impl Render for MyListsView {
         let name_popup = self.render_name_popup(window, cx);
 
         div()
+            .track_focus(&self.page_focus)
             .relative()
             .flex()
             .flex_col()
@@ -1426,11 +1450,13 @@ impl Render for MyListsView {
                                         .gap(px(layout::CREATE_BUTTON_GAP))
                                         .text_size(px(layout::CREATE_BUTTON_FONT_SIZE))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.text)
+                                        // Button's background/hover use the base theme,
+                                        // independent of the projected canvas.
+                                        .text_color(cx.global::<Theme>().text)
                                         .child(
                                             icon(PLUS)
                                                 .size(px(layout::CREATE_BUTTON_ICON_SIZE))
-                                                .text_color(theme.text),
+                                                .text_color(cx.global::<Theme>().text),
                                         )
                                         .child(tr!("MY_LISTS_CREATE_BUTTON", "New Playlist"))
                                         .on_click(cx.listener(|this, _, _, cx| {

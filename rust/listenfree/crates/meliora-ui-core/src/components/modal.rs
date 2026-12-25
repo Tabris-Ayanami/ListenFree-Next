@@ -5,7 +5,7 @@ use gpui::*;
 use prelude::FluentBuilder;
 use smallvec::SmallVec;
 
-use crate::{constants::APP_SHADOW_SIZE, theme::Theme};
+use crate::{constants::APP_SHADOW_SIZE, glass::Material, theme::Theme};
 use meliora_core::sync::RecoveredMutex;
 
 use super::window_chrome::round_untiled_corners;
@@ -107,8 +107,10 @@ impl RenderOnce for Modal {
                 .flex()
                 .w(size.width)
                 .h(size.height)
+                // A dim, input-blocking scrim leaves the scene available for
+                // the *sheet's* regional optical capture. Do not Gaussian-blur
+                // the entire window before sampling the glass again.
                 .bg(theme.modal_overlay_bg)
-                .backdrop_blur(px(14.0))
                 .id("modal-bg")
                 .map(|div| match decorations {
                     Decorations::Server => div,
@@ -134,8 +136,13 @@ impl RenderOnce for Modal {
                         .shadow_lg()
                         .border_color(theme.elevated_border_color)
                         .border_1()
-                        .bg(theme.elevated_background)
                         .rounded(px(theme.radius_lg))
+                        .backdrop_filter(Material::Sheet.filters())
+                        .bg(Material::Sheet.tint_color(theme.elevated_background))
+                        // A bright custom canvas can project dark inherited
+                        // text even in the dark app theme. The independent
+                        // sheet palette and text must agree in both directions.
+                        .text_color(theme.text)
                         .flex_col()
                         .on_any_mouse_down(|_, _, cx| {
                             cx.stop_propagation();
