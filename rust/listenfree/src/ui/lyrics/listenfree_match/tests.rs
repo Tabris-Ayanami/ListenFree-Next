@@ -627,9 +627,22 @@ fn stale_snapshots_stale_previews_and_mismatched_keys_are_blocked() {
         "pre-search preview gen 4 rejected after Search"
     );
 
-    // Host responds with fresh preview gen 5 for `wy:1` and `into_editor = true`.
+    // Same-generation target switch (`into_editor` false -> true) is rejected so
+    // existing candidates/previews cannot silently rebind to a different target.
+    let mut bad_target = snap.clone();
+    bad_target.into_editor = true;
+    bad_target.preview = LyricMatchPreview {
+        generation: LyricPreviewGeneration(5),
+        candidate_key: Some("wy:1".to_string()),
+        has_applicable_lyrics: true,
+        lines: sample_lines(2),
+    };
+    assert!(!model.sync_snapshot(bad_target).accepted);
+    assert!(!model.snapshot().into_editor);
+    assert!(!model.can_apply());
+
+    // Host responds with fresh preview gen 5 for `wy:1` in the same session.
     let mut fresh = snap.clone();
-    fresh.into_editor = true;
     fresh.preview = LyricMatchPreview {
         generation: LyricPreviewGeneration(5),
         candidate_key: Some("wy:1".to_string()),
@@ -644,7 +657,7 @@ fn stale_snapshots_stale_previews_and_mismatched_keys_are_blocked() {
             key: "wy:1".to_string(),
             preview_generation: LyricPreviewGeneration(5),
             generation: LyricMatchGeneration(5),
-            into_editor: true,
+            into_editor: false,
         })
     );
     // Double-click Accept suppressed until snapshot changes.
@@ -654,15 +667,16 @@ fn stale_snapshots_stale_previews_and_mismatched_keys_are_blocked() {
             .is_none()
     );
 
-    // Track switch (host generation bump 5 -> 6) resets selection, filter, query & preview.
+    // Track/target switch (host generation bump 5 -> 6, into_editor = true) resets state.
     let mut next_song = base_open_snapshot(6);
+    next_song.into_editor = true;
     next_song.seed = LyricMatchSeed {
         title: "Next Song".to_string(),
         artist: "Another".to_string(),
         query: String::new(),
         query_from_filename: false,
     };
-    let fx_switch = model.sync_snapshot(next_song);
+    let fx_switch = model.sync_snapshot(next_song.clone());
     assert!(
         fx_switch.generation_changed
             && fx_switch.reset_candidate_scroll
@@ -672,6 +686,25 @@ fn stale_snapshots_stale_previews_and_mismatched_keys_are_blocked() {
     assert_eq!(*model.source_filter(), SourceFilter::All);
     assert!(model.selected_key().is_none());
     assert!(!model.can_apply());
+
+    // Fresh session gen 6 carries `into_editor: true` on Accept.
+    model.select_candidate("wy:1", LyricMatchGeneration(6));
+    next_song.preview = LyricMatchPreview {
+        generation: LyricPreviewGeneration(1),
+        candidate_key: Some("wy:1".to_string()),
+        has_applicable_lyrics: true,
+        lines: sample_lines(2),
+    };
+    assert!(model.sync_snapshot(next_song).accepted);
+    assert_eq!(
+        model.request_apply(LyricMatchGeneration(6), LyricPreviewGeneration(1), "wy:1"),
+        Some(LyricMatchEvent::Accept {
+            key: "wy:1".to_string(),
+            preview_generation: LyricPreviewGeneration(1),
+            generation: LyricMatchGeneration(6),
+            into_editor: true,
+        })
+    );
 }
 
 #[test]
@@ -876,4 +909,351 @@ fn formatting_sanitization_keyboard_nav_and_copy_match_spec() {
     over.candidates.push(c);
     model.sync_snapshot(over);
     assert_eq!(model.snapshot().candidates[1].score, 100);
+}
+
+// ---------------------------------------------------------------------------
+// 4. PR #122 review regressions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn closed_generation_cannot_resurrect_and_same_gen_track_or_target_switch_rejected() {
+    // Dot's exact counterexample: open A(10) -> close A(10) -> late open A(10) rejected.
+    let a = LyricMatchSnapshot {
+        open: true,
+        generation: LyricMatchGeneration(10),
+        ..Default::default()
+    };
+    let mut m = LyricMatchModel::new(a.clone());
+    let mut close = a.clone();
+    close.open = false;
+    assert!(m.sync_snapshot(close).closed);
+    assert!(!m.sync_snapshot(a).accepted);
+    assert!(!m.is_open());
+    assert!(m.query_input_binding().is_none());
+
+    // Starting closed at gen 10 also rejects opening at gen 10; reopen must strictly increment.
+    let closed_10 = LyricMatchSnapshot {
+        open: false,
+        generation: LyricMatchGeneration(10),
+        candidates: vec![sample_candidate("leak:1", "wy", "Leak", 88)],
+        capabilities: all_enabled(),
+        ..Default::default()
+    };
+    let mut m2 = LyricMatchModel::new(closed_10.clone());
+    assert!(!m2.is_open());
+    assert_eq!(
+        m2.snapshot().capabilities,
+        LyricMatchCapabilities::all_disabled()
+    );
+    assert!(m2.snapshot().candidates.is_empty());
+
+    let mut open_10 = base_open_snapshot(10);
+    assert!(!m2.sync_snapshot(open_10.clone()).accepted);
+
+    // Closed -> closed bump to 11 strips capabilities/candidates and forbids opening at 11.
+    let mut close_11 = base_open_snapshot(11);
+    close_11.open = false;
+    let fx_c11 = m2.sync_snapshot(close_11);
+    assert!(fx_c11.accepted && !fx_c11.opened && !fx_c11.closed);
+    assert_eq!(
+        m2.snapshot().capabilities,
+        LyricMatchCapabilities::all_disabled()
+    );
+    assert!(m2.snapshot().candidates.is_empty());
+
+    let open_11 = base_open_snapshot(11);
+    assert!(!m2.sync_snapshot(open_11).accepted);
+
+    let open_12 = base_open_snapshot(12);
+    let fx_o12 = m2.sync_snapshot(open_12.clone());
+    assert!(fx_o12.accepted && fx_o12.opened && fx_o12.generation_changed);
+    assert!(m2.is_open());
+
+    // Select candidate & commit preview on gen 12.
+    m2.select_candidate("wy:1", LyricMatchGeneration(12));
+    let mut with_preview = open_12.clone();
+    with_preview.preview = LyricMatchPreview {
+        generation: LyricPreviewGeneration(1),
+        candidate_key: Some("wy:1".to_string()),
+        has_applicable_lyrics: true,
+        lines: sample_lines(3),
+    };
+    assert!(m2.sync_snapshot(with_preview.clone()).accepted);
+    assert!(m2.can_apply());
+
+    // Same-generation seed changes (title/artist/query/query_from_filename) or into_editor
+    // flips are rejected so old candidates/previews can never bind to a new track/target.
+    let mut new_title = with_preview.clone();
+    new_title.seed.title = "Different Track".to_string();
+    assert!(!m2.sync_snapshot(new_title).accepted);
+    assert_eq!(m2.snapshot().seed.title, "Demo Track");
+
+    let mut new_artist = with_preview.clone();
+    new_artist.seed.artist = "Different Singer".to_string();
+    assert!(!m2.sync_snapshot(new_artist).accepted);
+    assert_eq!(m2.snapshot().seed.artist, "Demo Singer");
+
+    let mut new_query = with_preview.clone();
+    new_query.seed.query = "Other Query".to_string();
+    assert!(!m2.sync_snapshot(new_query).accepted);
+    assert_eq!(m2.snapshot().seed.query, "");
+
+    let mut new_flag = with_preview.clone();
+    new_flag.seed.query_from_filename = true;
+    assert!(!m2.sync_snapshot(new_flag).accepted);
+    assert!(!m2.snapshot().seed.query_from_filename);
+
+    let mut flipped_target = with_preview;
+    flipped_target.into_editor = true;
+    assert!(!m2.sync_snapshot(flipped_target).accepted);
+    assert!(!m2.snapshot().into_editor);
+
+    // Ensure old variable was never accepted either.
+    open_10.generation = LyricMatchGeneration(10);
+    assert!(!m2.sync_snapshot(open_10).accepted);
+}
+
+#[test]
+fn stale_input_session_callbacks_and_focus_cannot_affect_new_session() {
+    let mut model = LyricMatchModel::new(base_open_snapshot(10));
+    let binding_a = model.query_input_binding().expect("session A binding");
+    assert!(model.can_focus_for_binding(binding_a));
+    assert_eq!(
+        model
+            .set_query_draft_for_binding(binding_a, "Track A Query")
+            .as_deref(),
+        Some("Track A Query")
+    );
+
+    // Direct open-A(10) -> open-B(11) switch rotates binding/session_id.
+    let mut snap_b = base_open_snapshot(11);
+    snap_b.seed = LyricMatchSeed {
+        title: "Track B".to_string(),
+        artist: "Artist B".to_string(),
+        query: String::new(),
+        query_from_filename: false,
+    };
+    let fx_b = model.sync_snapshot(snap_b);
+    assert!(fx_b.accepted && fx_b.generation_changed);
+    let binding_b = model.query_input_binding().expect("session B binding");
+    assert_ne!(binding_a, binding_b);
+    assert_ne!(binding_a.session_id, binding_b.session_id);
+    assert_eq!(model.query_draft(), "Track B Artist B");
+    assert!(
+        model
+            .select_candidate("wy:1", LyricMatchGeneration(11))
+            .is_some()
+    );
+
+    // Invoking A's captured callbacks against B must fail closed without touching B.
+    assert!(
+        model
+            .set_query_draft_for_binding(binding_a, "Hijacked Query")
+            .is_none()
+    );
+    assert_eq!(model.query_draft(), "Track B Artist B");
+    assert!(model.submit_search_for_binding(binding_a).is_none());
+    assert_eq!(model.selected_key(), Some("wy:1"));
+    assert!(!model.can_focus_for_binding(binding_a));
+    assert!(model.can_focus_for_binding(binding_b));
+    assert!(!model.can_return_focus_for_generation(LyricMatchGeneration(10)));
+
+    // B's own binding works normally.
+    assert_eq!(
+        model
+            .set_query_draft_for_binding(binding_b, "Track B Refined")
+            .as_deref(),
+        Some("Track B Refined")
+    );
+    let (ticket_b, ev_b) = model
+        .submit_search_for_binding(binding_b)
+        .expect("search B");
+    assert!(model.authorize_deferred_event(&ev_b, ticket_b));
+    assert_eq!(
+        ev_b,
+        LyricMatchEvent::Search {
+            query: "Track B Refined".to_string(),
+            generation: LyricMatchGeneration(11),
+        }
+    );
+
+    // Close B(11): return focus only valid while closed at 11, invalidated after reopen C(12).
+    let mut close_b = base_open_snapshot(11);
+    close_b.open = false;
+    assert!(model.sync_snapshot(close_b).closed);
+    assert!(model.can_return_focus_for_generation(LyricMatchGeneration(11)));
+    assert!(model.query_input_binding().is_none());
+    assert!(!model.can_focus_for_binding(binding_b));
+    assert!(
+        model
+            .set_query_draft_for_binding(binding_b, "Late Edit")
+            .is_none()
+    );
+    assert!(model.submit_search_for_binding(binding_b).is_none());
+
+    assert!(model.sync_snapshot(base_open_snapshot(12)).opened);
+    assert!(!model.can_return_focus_for_generation(LyricMatchGeneration(11)));
+}
+
+#[test]
+fn deferred_emit_revalidates_events_without_stale_callbacks_revoking_new_ones() {
+    let mut snap = base_open_snapshot(1);
+    snap.busy = true;
+    snap.candidates[0].community_source_url =
+        Some("https://example.invalid/community/1".to_string());
+    snap.candidates
+        .push(sample_candidate("kw:2", "kw", "Second", 80));
+    snap.preview = LyricMatchPreview {
+        generation: LyricPreviewGeneration(2),
+        candidate_key: Some("wy:1".to_string()),
+        has_applicable_lyrics: true,
+        lines: sample_lines(4),
+    };
+    let mut model = LyricMatchModel::new(snap.clone());
+
+    // 1. Preview race: A -> B -> A drops stale first A, allows latest A.
+    let (tp_a1, ep_a1) = model
+        .select_candidate_ticketed("wy:1", LyricMatchGeneration(1))
+        .unwrap();
+    let (tp_b, ep_b) = model
+        .select_candidate_ticketed("kw:2", LyricMatchGeneration(1))
+        .unwrap();
+    assert!(!model.authorize_deferred_event(&ep_a1, tp_a1));
+    let (tp_a2, ep_a2) = model
+        .select_candidate_ticketed("wy:1", LyricMatchGeneration(1))
+        .unwrap();
+    assert!(!model.authorize_deferred_event(&ep_b, tp_b));
+    assert!(model.authorize_deferred_event(&ep_a2, tp_a2));
+    assert!(!model.authorize_deferred_event(&ep_a2, tp_a2));
+
+    // 2. Accept survives benign candidate reorder & stale preview gen < 2.
+    let (ta1, ea1) = model
+        .request_apply_ticketed(LyricMatchGeneration(1), LyricPreviewGeneration(2), "wy:1")
+        .unwrap();
+    let mut reorder = snap.clone();
+    reorder.candidates.reverse();
+    assert!(model.sync_snapshot(reorder).accepted);
+    let mut stale_prev = snap.clone();
+    stale_prev.preview.generation = LyricPreviewGeneration(1);
+    assert!(model.sync_snapshot(stale_prev).stale_preview_ignored);
+    assert!(model.authorize_deferred_event(&ea1, ta1));
+    assert!(!model.authorize_deferred_event(&ea1, ta1));
+
+    // 3. Error unlocks Apply; stale ta1 must NOT revoke newly armed ta2.
+    let mut err_snap = snap.clone();
+    err_snap.error = Some("save failed".to_string());
+    assert!(model.sync_snapshot(err_snap).accepted);
+    let (ta2, ea2) = model
+        .request_apply_ticketed(LyricMatchGeneration(1), LyricPreviewGeneration(2), "wy:1")
+        .unwrap();
+    assert!(!model.authorize_deferred_event(&ea1, ta1));
+    assert!(!model.revoke_pending_ticket(ta1));
+    assert!(model.authorize_deferred_event(&ea2, ta2));
+
+    // 4. Replacing preview (new gen OR modified lines at same gen) drops undispatched Accept.
+    let mut pgen3 = snap.clone();
+    pgen3.preview.generation = LyricPreviewGeneration(3);
+    assert!(model.sync_snapshot(pgen3.clone()).accepted);
+    let (ta3, ea3) = model
+        .request_apply_ticketed(LyricMatchGeneration(1), LyricPreviewGeneration(3), "wy:1")
+        .unwrap();
+    let mut pgen3_changed = pgen3.clone();
+    pgen3_changed.preview.lines = sample_lines(2);
+    assert!(model.sync_snapshot(pgen3_changed.clone()).preview_changed);
+    assert!(!model.authorize_deferred_event(&ea3, ta3));
+
+    // Revoking `apply` capability or removing candidate also drops undispatched Accept.
+    let (ta4, ea4) = model
+        .request_apply_ticketed(LyricMatchGeneration(1), LyricPreviewGeneration(3), "wy:1")
+        .unwrap();
+    let mut no_apply = pgen3_changed.clone();
+    no_apply.capabilities.apply = false;
+    assert!(model.sync_snapshot(no_apply).accepted);
+    assert!(!model.authorize_deferred_event(&ea4, ta4));
+
+    assert!(model.sync_snapshot(pgen3_changed.clone()).accepted);
+    let (ta5, ea5) = model
+        .request_apply_ticketed(LyricMatchGeneration(1), LyricPreviewGeneration(3), "wy:1")
+        .unwrap();
+    let mut removed = pgen3_changed.clone();
+    removed.candidates.retain(|c| c.key != "wy:1");
+    assert!(model.sync_snapshot(removed).accepted);
+    assert!(!model.authorize_deferred_event(&ea5, ta5));
+
+    // 5. Restore preview; verify Search/Stop/Community re-validation.
+    assert!(model.sync_snapshot(pgen3_changed.clone()).accepted);
+    model.select_candidate("wy:1", LyricMatchGeneration(1));
+    let (t_comm, e_comm) = model
+        .request_open_community_original_ticketed(LyricMatchGeneration(1), "wy:1")
+        .unwrap();
+    let (t_stop, e_stop) = model
+        .request_stop_ticketed(LyricMatchGeneration(1))
+        .unwrap();
+    let (t_s1, e_s1) = model
+        .submit_search_ticketed(LyricMatchGeneration(1))
+        .unwrap();
+    // Pre-search Stop and Community clicks are invalidated by Search.
+    assert!(!model.authorize_deferred_event(&e_stop, t_stop));
+    assert!(!model.authorize_deferred_event(&e_comm, t_comm));
+    // Rapid second Search drops first Search without losing second Search.
+    let (t_s2, e_s2) = model
+        .submit_search_ticketed(LyricMatchGeneration(1))
+        .unwrap();
+    assert!(!model.authorize_deferred_event(&e_s1, t_s1));
+    assert!(model.authorize_deferred_event(&e_s2, t_s2));
+
+    // Stop drops if busy becomes false before defer runs.
+    let (t_stop2, e_stop2) = model
+        .request_stop_ticketed(LyricMatchGeneration(1))
+        .unwrap();
+    let mut idle = pgen3_changed.clone();
+    idle.busy = false;
+    assert!(model.sync_snapshot(idle).accepted);
+    assert!(!model.authorize_deferred_event(&e_stop2, t_stop2));
+
+    // Legitimate Stop while busy && capabilities.stop succeeds once.
+    assert!(model.sync_snapshot(pgen3_changed.clone()).accepted);
+    let (t_stop3, e_stop3) = model
+        .request_stop_ticketed(LyricMatchGeneration(1))
+        .unwrap();
+    assert!(model.authorize_deferred_event(&e_stop3, t_stop3));
+    assert!(!model.authorize_deferred_event(&e_stop3, t_stop3));
+
+    // 6. Dismiss survives benign progress snapshot while undispatched; dispatched
+    //    Dismiss unlocks on next open snapshot without letting old td1 revoke td2.
+    let (td1, ed1) = model
+        .request_dismiss_ticketed(LyricMatchGeneration(1))
+        .unwrap();
+    let mut benign = pgen3_changed.clone();
+    benign.sources[1].done = true;
+    assert!(model.sync_snapshot(benign).accepted);
+    assert!(model.authorize_deferred_event(&ed1, td1));
+    assert!(!model.authorize_deferred_event(&ed1, td1));
+    assert!(model.sync_snapshot(pgen3_changed).accepted);
+    let (td2, ed2) = model
+        .request_dismiss_ticketed(LyricMatchGeneration(1))
+        .unwrap();
+    assert!(!model.authorize_deferred_event(&ed1, td1));
+    assert!(!model.revoke_pending_ticket(td1));
+    assert!(model.authorize_deferred_event(&ed2, td2));
+
+    // Switching to session B invalidates any undispatched ticket from session A.
+    let mut snap_b = base_open_snapshot(2);
+    snap_b.preview = LyricMatchPreview {
+        generation: LyricPreviewGeneration(1),
+        candidate_key: Some("wy:1".to_string()),
+        has_applicable_lyrics: true,
+        lines: sample_lines(2),
+    };
+    assert!(model.sync_snapshot(snap_b).generation_changed);
+    assert!(
+        model
+            .select_candidate("wy:1", LyricMatchGeneration(2))
+            .is_some()
+    );
+    let (td_b, ed_b) = model
+        .request_dismiss_ticketed(LyricMatchGeneration(2))
+        .unwrap();
+    assert!(!model.authorize_deferred_event(&ed2, td2));
+    assert!(model.authorize_deferred_event(&ed_b, td_b));
 }

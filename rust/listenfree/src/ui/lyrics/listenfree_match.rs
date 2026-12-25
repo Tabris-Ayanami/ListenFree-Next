@@ -49,7 +49,7 @@ use gpui::{
     AnyElement, App, ElementId, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
     KeyDownEvent, ListAlignment, ListState, MouseButton, ParentElement, Render, Role, ScrollDelta,
     ScrollHandle, ScrollStrategy, ScrollWheelEvent, SharedString, StatefulInteractiveElement,
-    Styled, UniformListScrollHandle, Window, anchored, deferred, div, list, point,
+    Styled, Subscription, UniformListScrollHandle, Window, anchored, deferred, div, list, point,
     prelude::FluentBuilder, px, rgb, rgba, uniform_list,
 };
 
@@ -70,8 +70,9 @@ use self::{
         compute_layout, estimate_ui_button_width, horizontal_wheel_scroll,
     },
     model::{
-        LyricCandidate, LyricMatchEvent, LyricMatchGeneration, LyricMatchModel, LyricMatchSnapshot,
-        LyricPreviewGeneration, LyricPreviewLine, LyricSourceStatus, SourceFilter,
+        LyricCandidate, LyricMatchEvent, LyricMatchEventTicket, LyricMatchGeneration,
+        LyricMatchModel, LyricMatchSnapshot, LyricPreviewGeneration, LyricPreviewLine,
+        LyricSourceStatus, QueryInputBinding, SourceFilter,
     },
 };
 
@@ -90,6 +91,15 @@ gpui::actions!(listenfree_lyrics_match, [Activate]);
 /// Host callback invoked via `window.defer` so Dot may safely call
 /// [`ListenFreeLyricsMatchDialog::sync_snapshot`] without re-entrant borrow panics.
 pub type LyricMatchEventHandler = Rc<dyn Fn(LyricMatchEvent, &mut Window, &mut App) + 'static>;
+
+/// Per-session input entity, focus handle, and subscription bound immutably to
+/// a single `(generation, session_id)`. Retired immediately when closed or switched.
+struct QueryInputSession {
+    binding: QueryInputBinding,
+    entity: Entity<TextInput>,
+    focus: FocusHandle,
+    subscription: Subscription,
+}
 
 /// Converts an existing [`super::lrc::LrcLine`] into a [`LyricPreviewLine`]
 /// without fabricating word-by-word timing data.
@@ -116,7 +126,7 @@ pub struct ListenFreeLyricsMatchDialog {
     model: LyricMatchModel,
     motion: LyricMatchMotionState,
     dialog_focus: FocusHandle,
-    query_input_focus: FocusHandle,
+    stale_focus_handles: Vec<FocusHandle>,
     search_focus: FocusHandle,
     stop_focus: FocusHandle,
     close_focus: FocusHandle,
@@ -124,7 +134,7 @@ pub struct ListenFreeLyricsMatchDialog {
     cancel_focus: FocusHandle,
     apply_focus: FocusHandle,
     return_focus: Option<FocusHandle>,
-    query_input: Entity<TextInput>,
+    query_input: Option<QueryInputSession>,
     suppress_query_sync: bool,
     last_placeholder: SharedString,
     source_tabs_scroll: ScrollHandle,
@@ -144,50 +154,6 @@ impl ListenFreeLyricsMatchDialog {
         let motion = LyricMatchMotionState::new(model.is_open());
         let initial_placeholder =
             SharedString::from(model.snapshot().locale.copy().query_placeholder);
-        let initial_query = SharedString::from(model.query_draft().to_string());
-
-        let query_input_focus = cx.focus_handle();
-        let weak = cx.entity().downgrade();
-        let handler = Box::new(
-            move |action: EnrichedInputAction, window: &mut Window, cx: &mut App| {
-                if !matches!(action, EnrichedInputAction::Accept) {
-                    return;
-                }
-                let weak = weak.clone();
-                window.defer(cx, move |window, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        let generation = this.model.generation();
-                        this.handle_search(generation, window, cx);
-                    });
-                });
-            },
-        );
-
-        let query_input = TextInput::new(
-            cx,
-            query_input_focus.clone(),
-            (!initial_query.is_empty()).then_some(initial_query),
-            Some(initial_placeholder.clone()),
-            Some(handler),
-        );
-        cx.subscribe(
-            &query_input,
-            |this: &mut Self, input_entity, value: &SharedString, cx| {
-                if this.suppress_query_sync || !this.model.is_open() {
-                    return;
-                }
-                let cleaned = this.model.set_query_draft(value.as_ref());
-                if cleaned != value.as_ref() {
-                    this.suppress_query_sync = true;
-                    input_entity.update(cx, |input, cx| {
-                        input.set_value(cx, SharedString::from(cleaned));
-                    });
-                    this.suppress_query_sync = false;
-                }
-                cx.notify();
-            },
-        )
-        .detach();
 
         let preview_len = model.preview_lines().len();
         let mut preview_list_state = ListState::new(
@@ -200,12 +166,12 @@ impl ListenFreeLyricsMatchDialog {
                 .reset_with_uniform_height(preview_len, px(layout::PREVIEW_LINE_HEIGHT_HINT));
         }
 
-        Self {
+        let mut this = Self {
             id: ElementId::Name(SharedString::from("lyricsMatchPopup")),
             model,
             motion,
             dialog_focus: cx.focus_handle(),
-            query_input_focus,
+            stale_focus_handles: Vec::new(),
             search_focus: cx.focus_handle(),
             stop_focus: cx.focus_handle(),
             close_focus: cx.focus_handle(),
@@ -213,7 +179,7 @@ impl ListenFreeLyricsMatchDialog {
             cancel_focus: cx.focus_handle(),
             apply_focus: cx.focus_handle(),
             return_focus: None,
-            query_input,
+            query_input: None,
             suppress_query_sync: false,
             last_placeholder: initial_placeholder,
             source_tabs_scroll: ScrollHandle::new(),
@@ -224,6 +190,111 @@ impl ListenFreeLyricsMatchDialog {
             hovered_button: None,
             pressed_button: None,
             on_event: None,
+        };
+        if this.model.is_open() {
+            this.query_input = this.spawn_query_input(cx);
+        }
+        this
+    }
+
+    fn matches_query_binding(&self, binding: QueryInputBinding) -> bool {
+        binding.is_valid_for(&self.model)
+            && self
+                .query_input
+                .as_ref()
+                .is_some_and(|session| session.binding == binding)
+    }
+
+    fn spawn_query_input(&mut self, cx: &mut Context<Self>) -> Option<QueryInputSession> {
+        let binding = self.model.query_input_binding()?;
+        let query_input_focus = cx.focus_handle();
+        let initial_placeholder =
+            SharedString::from(self.model.snapshot().locale.copy().query_placeholder);
+        let initial_query = SharedString::from(self.model.query_draft().to_string());
+        let pal = LyricMatchPalette::for_theme(self.model.snapshot().theme.is_dark());
+        let muted = palette::IntoColor::into_color(rgb(pal.text_muted_rgb));
+
+        let weak = cx.entity().downgrade();
+        let handler = Box::new(
+            move |action: EnrichedInputAction, window: &mut Window, cx: &mut App| {
+                if !matches!(action, EnrichedInputAction::Accept) {
+                    return;
+                }
+                let weak = weak.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if !this.matches_query_binding(binding) {
+                            return;
+                        }
+                        this.handle_search_for_binding(binding, window, cx);
+                    });
+                });
+            },
+        );
+
+        let entity = TextInput::new(
+            cx,
+            query_input_focus.clone(),
+            (!initial_query.is_empty()).then_some(initial_query),
+            Some(initial_placeholder.clone()),
+            Some(handler),
+        );
+        entity.update(cx, |input, cx| {
+            input.set_placeholder_contrast(muted, muted, cx);
+        });
+        let subscription = cx.subscribe(
+            &entity,
+            move |this: &mut Self, _input_entity, value: &SharedString, cx| {
+                if this.suppress_query_sync || !this.matches_query_binding(binding) {
+                    return;
+                }
+                let Some(cleaned) = this
+                    .model
+                    .set_query_draft_for_binding(binding, value.as_ref())
+                else {
+                    return;
+                };
+                if cleaned != value.as_ref() {
+                    if let Some(active_entity) = this.query_input.as_ref().map(|s| s.entity.clone())
+                    {
+                        this.suppress_query_sync = true;
+                        active_entity.update(cx, |input, cx| {
+                            input.set_value(cx, SharedString::from(cleaned));
+                        });
+                        this.suppress_query_sync = false;
+                    }
+                }
+                cx.notify();
+            },
+        );
+
+        self.last_placeholder = initial_placeholder;
+        Some(QueryInputSession {
+            binding,
+            entity,
+            focus: query_input_focus,
+            subscription,
+        })
+    }
+
+    /// Drops the old input subscription immediately and rotates both input and
+    /// dialog focus handles so stale entities or deferred focus calls from a
+    /// previous session can never touch or steal focus from a newer session.
+    fn retire_session_handles(&mut self, queue_blur: bool, cx: &mut Context<Self>) {
+        if let Some(QueryInputSession {
+            focus,
+            subscription,
+            ..
+        }) = self.query_input.take()
+        {
+            drop(subscription);
+            if queue_blur {
+                self.stale_focus_handles.push(focus);
+            }
+        }
+        let old_dialog_focus = std::mem::replace(&mut self.dialog_focus, cx.focus_handle());
+        if queue_blur {
+            self.stale_focus_handles.push(old_dialog_focus);
         }
     }
 
@@ -252,42 +323,66 @@ impl ListenFreeLyricsMatchDialog {
         self.model.snapshot()
     }
 
-    /// Synchronizes an authoritative host snapshot. Stale generations and
-    /// stale previews are rejected inside [`LyricMatchModel::sync_snapshot`].
+    /// Synchronizes an authoritative host snapshot. Closed-generation replays,
+    /// same-generation track/target switches, stale generations, and stale
+    /// previews are rejected inside [`LyricMatchModel::sync_snapshot`].
     pub fn sync_snapshot(&mut self, snapshot: Arc<LyricMatchSnapshot>, cx: &mut Context<Self>) {
+        let was_open = self.model.is_open();
         let prev_dark = self.model.snapshot().theme.is_dark();
         let fx = self.model.sync_snapshot((*snapshot).clone());
         if !fx.accepted {
             return;
-        }
-        let next_dark = self.model.snapshot().theme.is_dark();
-        if next_dark != prev_dark {
-            let pal = LyricMatchPalette::for_theme(next_dark);
-            let muted = palette::IntoColor::into_color(rgb(pal.text_muted_rgb));
-            self.query_input.update(cx, |input, cx| {
-                input.set_placeholder_contrast(muted, muted, cx);
-            });
-        }
-        let next_placeholder =
-            SharedString::from(self.model.snapshot().locale.copy().query_placeholder);
-        if next_placeholder != self.last_placeholder {
-            self.last_placeholder = next_placeholder.clone();
-            self.query_input.update(cx, |input, cx| {
-                input.set_placeholder(cx, next_placeholder);
-            });
-        }
-        if let Some(q) = fx.query_sync {
-            self.suppress_query_sync = true;
-            self.query_input.update(cx, |input, cx| {
-                input.set_value(cx, SharedString::from(q));
-            });
-            self.suppress_query_sync = false;
         }
         if fx.opened || fx.closed || fx.generation_changed {
             self.hovered_button = None;
             self.pressed_button = None;
             self.motion.release_close_press();
             self.source_tabs_scroll.set_offset(point(px(0.0), px(0.0)));
+            self.retire_session_handles(was_open, cx);
+            if self.model.is_open() {
+                self.query_input = self.spawn_query_input(cx);
+            }
+        } else if self.model.is_open() {
+            let expected_binding = self.model.query_input_binding();
+            let needs_respawn = self
+                .query_input
+                .as_ref()
+                .map(|s| Some(s.binding) != expected_binding)
+                .unwrap_or(true);
+            if needs_respawn {
+                self.retire_session_handles(was_open, cx);
+                self.query_input = self.spawn_query_input(cx);
+            } else {
+                let next_dark = self.model.snapshot().theme.is_dark();
+                if next_dark != prev_dark {
+                    let pal = LyricMatchPalette::for_theme(next_dark);
+                    let muted = palette::IntoColor::into_color(rgb(pal.text_muted_rgb));
+                    if let Some(session) = self.query_input.as_ref() {
+                        session.entity.update(cx, |input, cx| {
+                            input.set_placeholder_contrast(muted, muted, cx);
+                        });
+                    }
+                }
+                let next_placeholder =
+                    SharedString::from(self.model.snapshot().locale.copy().query_placeholder);
+                if next_placeholder != self.last_placeholder {
+                    self.last_placeholder = next_placeholder.clone();
+                    if let Some(session) = self.query_input.as_ref() {
+                        session.entity.update(cx, |input, cx| {
+                            input.set_placeholder(cx, next_placeholder);
+                        });
+                    }
+                }
+                if let Some(q) = fx.query_sync {
+                    if let Some(entity) = self.query_input.as_ref().map(|s| s.entity.clone()) {
+                        self.suppress_query_sync = true;
+                        entity.update(cx, |input, cx| {
+                            input.set_value(cx, SharedString::from(q));
+                        });
+                        self.suppress_query_sync = false;
+                    }
+                }
+            }
         }
         if fx.reset_candidate_scroll {
             self.candidates_scroll
@@ -310,37 +405,68 @@ impl ListenFreeLyricsMatchDialog {
         self.origin_instant.elapsed().as_millis() as u64
     }
 
-    fn emit(&self, event: LyricMatchEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(handler) = self.on_event.clone() {
-            window.defer(cx, move |window, cx| {
-                handler(event, window, cx);
-            });
-        }
-    }
-
-    fn handle_search(
+    /// Defers delivery to the host handler and re-validates open state, session,
+    /// generation, capabilities, active preview key/generation, and one-shot
+    /// pending tickets right before invoking the live handler.
+    fn emit_authorized(
         &mut self,
-        expected_gen: LyricMatchGeneration,
+        ticket: LyricMatchEventTicket,
+        event: LyricMatchEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(ev) = self.model.submit_search(expected_gen) {
+        if self.on_event.is_none() {
+            self.model.revoke_pending_ticket(ticket);
+            return;
+        }
+        let weak = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let live_handler = weak
+                .update(cx, |this, _| {
+                    let Some(handler) = this.on_event.clone() else {
+                        this.model.revoke_pending_ticket(ticket);
+                        return None;
+                    };
+                    if this.model.authorize_deferred_event(&event, ticket) {
+                        Some((handler, event))
+                    } else {
+                        None
+                    }
+                })
+                .ok()
+                .flatten();
+            if let Some((handler, ev)) = live_handler {
+                handler(ev, window, cx);
+            }
+        });
+    }
+
+    fn handle_search_for_binding(
+        &mut self,
+        binding: QueryInputBinding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((ticket, ev)) = self.model.submit_search_for_binding(binding) {
             self.candidates_scroll
                 .scroll_to_item(0, ScrollStrategy::Nearest);
             self.reset_preview_list(0);
-            self.emit(ev, window, cx);
+            self.emit_authorized(ticket, ev, window, cx);
             cx.notify();
         }
     }
 
     fn handle_stop(
         &mut self,
-        expected_gen: LyricMatchGeneration,
+        binding: QueryInputBinding,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(ev) = self.model.request_stop(expected_gen) {
-            self.emit(ev, window, cx);
+        if !binding.is_valid_for(&self.model) {
+            return;
+        }
+        if let Some((ticket, ev)) = self.model.request_stop_ticketed(binding.generation) {
+            self.emit_authorized(ticket, ev, window, cx);
             cx.notify();
         }
     }
@@ -348,87 +474,109 @@ impl ListenFreeLyricsMatchDialog {
     fn handle_select_candidate(
         &mut self,
         key: &str,
-        expected_gen: LyricMatchGeneration,
+        binding: QueryInputBinding,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(ev) = self.model.select_candidate(key, expected_gen) {
+        if !binding.is_valid_for(&self.model) {
+            return;
+        }
+        if let Some((ticket, ev)) = self
+            .model
+            .select_candidate_ticketed(key, binding.generation)
+        {
             let active_len = self.model.preview_lines().len();
             if active_len != self.last_preview_len {
                 self.reset_preview_list(active_len);
             }
-            self.emit(ev, window, cx);
+            self.emit_authorized(ticket, ev, window, cx);
             cx.notify();
         }
     }
 
     fn handle_apply(
         &mut self,
-        expected_gen: LyricMatchGeneration,
+        binding: QueryInputBinding,
         expected_preview_gen: LyricPreviewGeneration,
         expected_key: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(ev) = self
-            .model
-            .request_apply(expected_gen, expected_preview_gen, expected_key)
-        {
-            self.emit(ev, window, cx);
+        if !binding.is_valid_for(&self.model) {
+            return;
+        }
+        if let Some((ticket, ev)) = self.model.request_apply_ticketed(
+            binding.generation,
+            expected_preview_gen,
+            expected_key,
+        ) {
+            self.emit_authorized(ticket, ev, window, cx);
             cx.notify();
         }
     }
 
     fn handle_open_community(
         &mut self,
-        expected_gen: LyricMatchGeneration,
+        binding: QueryInputBinding,
         expected_key: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(ev) = self
+        if !binding.is_valid_for(&self.model) {
+            return;
+        }
+        if let Some((ticket, ev)) = self
             .model
-            .request_open_community_original(expected_gen, expected_key)
+            .request_open_community_original_ticketed(binding.generation, expected_key)
         {
-            self.emit(ev, window, cx);
+            self.emit_authorized(ticket, ev, window, cx);
             cx.notify();
         }
     }
 
     fn handle_dismiss(
         &mut self,
-        expected_gen: LyricMatchGeneration,
+        binding: QueryInputBinding,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(ev) = self.model.request_dismiss(expected_gen) {
-            self.emit(ev, window, cx);
+        if !binding.is_valid_for(&self.model) {
+            return;
+        }
+        if let Some((ticket, ev)) = self.model.request_dismiss_ticketed(binding.generation) {
+            self.emit_authorized(ticket, ev, window, cx);
             cx.notify();
         }
     }
 
     fn handle_key_down(
         &mut self,
-        expected_gen: LyricMatchGeneration,
+        binding: QueryInputBinding,
         ev: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.model.is_open() || self.model.generation() != expected_gen {
+        if !binding.is_valid_for(&self.model) {
             return;
         }
         let key = ev.keystroke.key.as_str();
         if key.eq_ignore_ascii_case("escape") {
             cx.stop_propagation();
-            self.handle_dismiss(expected_gen, window, cx);
+            self.handle_dismiss(binding, window, cx);
             return;
         }
-        if self.query_input_focus.is_focused(window) {
+        if self
+            .query_input
+            .as_ref()
+            .is_some_and(|session| session.focus.is_focused(window))
+        {
             return;
         }
         if key.eq_ignore_ascii_case("down") || key.eq_ignore_ascii_case("up") {
             let down = key.eq_ignore_ascii_case("down");
-            if let Some((idx, preview_ev)) = self.model.step_candidate_selection(down, expected_gen)
+            if let Some((idx, ticket, preview_ev)) = self
+                .model
+                .step_candidate_selection_ticketed(down, binding.generation)
             {
                 cx.stop_propagation();
                 self.candidates_scroll
@@ -437,7 +585,7 @@ impl ListenFreeLyricsMatchDialog {
                 if active_len != self.last_preview_len {
                     self.reset_preview_list(active_len);
                 }
-                self.emit(preview_ev, window, cx);
+                self.emit_authorized(ticket, preview_ev, window, cx);
                 cx.notify();
             }
             return;
@@ -455,34 +603,34 @@ impl ListenFreeLyricsMatchDialog {
             return;
         }
         if is_enter_key(key) || is_space_key(key) {
-            self.activate_focused(expected_gen, window, cx);
+            self.activate_focused(binding, window, cx);
         }
     }
 
     fn activate_focused(
         &mut self,
-        expected_gen: LyricMatchGeneration,
+        binding: QueryInputBinding,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.model.is_open() || self.model.generation() != expected_gen {
+        if !binding.is_valid_for(&self.model) {
             return;
         }
         if self.close_focus.is_focused(window) || self.cancel_focus.is_focused(window) {
-            self.handle_dismiss(expected_gen, window, cx);
+            self.handle_dismiss(binding, window, cx);
         } else if self.search_focus.is_focused(window) {
-            self.handle_search(expected_gen, window, cx);
+            self.handle_search_for_binding(binding, window, cx);
         } else if self.stop_focus.is_focused(window) {
-            self.handle_stop(expected_gen, window, cx);
+            self.handle_stop(binding, window, cx);
         } else if self.community_focus.is_focused(window) {
             if let Some(key) = self.model.selected_key().map(str::to_string) {
-                self.handle_open_community(expected_gen, &key, window, cx);
+                self.handle_open_community(binding, &key, window, cx);
             }
         } else if self.apply_focus.is_focused(window) {
             if let Some(preview) = self.model.active_preview() {
                 let pgen = preview.generation;
                 if let Some(key) = preview.candidate_key.clone() {
-                    self.handle_apply(expected_gen, pgen, &key, window, cx);
+                    self.handle_apply(binding, pgen, &key, window, cx);
                 }
             }
         }
@@ -501,7 +649,7 @@ impl ListenFreeLyricsMatchDialog {
         focus: Option<&FocusHandle>,
         palette: LyricMatchPalette,
         interactive: bool,
-        generation: LyricMatchGeneration,
+        binding: Option<QueryInputBinding>,
         on_press: Option<Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -547,58 +695,63 @@ impl ListenFreeLyricsMatchDialog {
             .child(label);
 
         if interactive && enabled {
-            if let Some(fh) = focus {
-                btn = btn.track_focus(fh).tab_index(0);
-            }
-            btn = btn
-                .cursor_pointer()
-                .on_hover(cx.listener(move |this, yes: &bool, _, cx| {
-                    if !this.model.is_open() || this.model.generation() != generation {
-                        return;
-                    }
-                    if *yes {
-                        this.hovered_button = Some(btn_key);
-                    } else if this.hovered_button == Some(btn_key) {
-                        this.hovered_button = None;
-                        if this.pressed_button == Some(btn_key) {
-                            this.pressed_button = None;
+            if let Some(binding) = binding {
+                if let Some(fh) = focus {
+                    btn = btn.track_focus(fh).tab_index(0);
+                }
+                btn = btn
+                    .cursor_pointer()
+                    .on_hover(cx.listener(move |this, yes: &bool, _, cx| {
+                        if !binding.is_valid_for(&this.model) {
+                            return;
                         }
-                    }
-                    cx.notify();
-                }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
+                        if *yes {
+                            this.hovered_button = Some(btn_key);
+                        } else if this.hovered_button == Some(btn_key) {
+                            this.hovered_button = None;
+                            if this.pressed_button == Some(btn_key) {
+                                this.pressed_button = None;
+                            }
+                        }
+                        cx.notify();
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if binding.is_valid_for(&this.model) {
+                                this.pressed_button = Some(btn_key);
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if binding.is_valid_for(&this.model)
+                                && this.pressed_button == Some(btn_key)
+                            {
+                                this.pressed_button = None;
+                                cx.notify();
+                            }
+                        }),
+                    );
+                if let Some(action) = on_press {
+                    btn = btn.on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        if this.model.is_open() && this.model.generation() == generation {
-                            this.pressed_button = Some(btn_key);
-                            cx.notify();
+                        if binding.is_valid_for(&this.model) {
+                            action(this, window, cx);
                         }
-                    }),
-                )
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        if this.pressed_button == Some(btn_key) {
-                            this.pressed_button = None;
-                            cx.notify();
-                        }
-                    }),
-                );
-            if let Some(action) = on_press {
-                btn = btn.on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    if this.model.is_open() && this.model.generation() == generation {
-                        action(this, window, cx);
-                    }
-                }));
+                    }));
+                }
             }
         }
 
         btn.into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_candidate_card(
         row: &LyricCandidate,
         selected: bool,
@@ -606,6 +759,7 @@ impl ListenFreeLyricsMatchDialog {
         palette: LyricMatchPalette,
         interactive: bool,
         generation: LyricMatchGeneration,
+        binding: Option<QueryInputBinding>,
         has_bottom_gap: bool,
         weak: gpui::WeakEntity<Self>,
     ) -> AnyElement {
@@ -709,12 +863,14 @@ impl ListenFreeLyricsMatchDialog {
             );
 
         if interactive && can_preview {
-            card = card.on_click(move |_, window, cx| {
-                cx.stop_propagation();
-                let _ = weak.update(cx, |this, cx| {
-                    this.handle_select_candidate(&key_owned, generation, window, cx);
+            if let Some(binding) = binding {
+                card = card.on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    let _ = weak.update(cx, |this, cx| {
+                        this.handle_select_candidate(&key_owned, binding, window, cx);
+                    });
                 });
-            });
+            }
         }
 
         div()
@@ -805,6 +961,7 @@ impl ListenFreeLyricsMatchDialog {
         palette: LyricMatchPalette,
         interactive: bool,
         generation: LyricMatchGeneration,
+        binding: Option<QueryInputBinding>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut row = div()
@@ -846,17 +1003,19 @@ impl ListenFreeLyricsMatchDialog {
                 .when(interactive, |d| {
                     d.cursor_pointer()
                         .when_some(tooltip, |d, tip| d.tooltip(build_tooltip(tip)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            if !this.model.is_open() || this.model.generation() != generation {
-                                return;
-                            }
-                            if this.model.set_source_filter(SourceFilter::from_id(&tab_id)) {
-                                this.candidates_scroll
-                                    .scroll_to_item(0, ScrollStrategy::Nearest);
-                            }
-                            cx.notify();
-                        }))
+                        .when_some(binding, |d, binding| {
+                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if !binding.is_valid_for(&this.model) {
+                                    return;
+                                }
+                                if this.model.set_source_filter(SourceFilter::from_id(&tab_id)) {
+                                    this.candidates_scroll
+                                        .scroll_to_item(0, ScrollStrategy::Nearest);
+                                }
+                                cx.notify();
+                            }))
+                        })
                 })
                 .child(label);
             if !interactive {
@@ -880,25 +1039,27 @@ impl ListenFreeLyricsMatchDialog {
             .overflow_x_scroll()
             .track_scroll(&self.source_tabs_scroll)
             .when(interactive, |d| {
-                d.on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, _, cx| {
-                    if !this.model.is_open() || this.model.generation() != generation {
-                        return;
-                    }
-                    let max_x: f32 = this.source_tabs_scroll.max_offset().x.max(px(0.0)).into();
-                    if max_x <= 0.0 {
-                        return;
-                    }
-                    let (px_x, px_y, ln_x, ln_y) = wheel_deltas(ev);
-                    let delta = horizontal_wheel_scroll(px_x, ln_x, px_y, ln_y);
-                    if delta.abs() > 0.0 {
-                        let current_x: f32 = (-this.source_tabs_scroll.offset().x).into();
-                        let clamped = (current_x + delta).clamp(0.0, max_x);
-                        this.source_tabs_scroll
-                            .set_offset(point(px(-clamped), px(0.0)));
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }))
+                d.when_some(binding, |d, binding| {
+                    d.on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, _, cx| {
+                        if !binding.is_valid_for(&this.model) {
+                            return;
+                        }
+                        let max_x: f32 = this.source_tabs_scroll.max_offset().x.max(px(0.0)).into();
+                        if max_x <= 0.0 {
+                            return;
+                        }
+                        let (px_x, px_y, ln_x, ln_y) = wheel_deltas(ev);
+                        let delta = horizontal_wheel_scroll(px_x, ln_x, px_y, ln_y);
+                        if delta.abs() > 0.0 {
+                            let current_x: f32 = (-this.source_tabs_scroll.offset().x).into();
+                            let clamped = (current_x + delta).clamp(0.0, max_x);
+                            this.source_tabs_scroll
+                                .set_offset(point(px(-clamped), px(0.0)));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
+                })
             })
             .child(row)
             .into_any_element()
@@ -922,7 +1083,14 @@ impl ListenFreeLyricsMatchDialog {
     ) -> AnyElement {
         let copy = snap.locale.copy();
         let generation = snap.generation;
-        let query_focused = interactive && self.query_input_focus.is_focused(window);
+        let binding = interactive
+            .then(|| self.model.query_input_binding())
+            .flatten();
+        let query_focused = interactive
+            && self
+                .query_input
+                .as_ref()
+                .is_some_and(|session| session.focus.is_focused(window));
 
         // Close button (`RoundIconButton`, 30×30 transparent surface).
         let close_w = layout_m.close_button.width * frame.close_scale;
@@ -948,40 +1116,44 @@ impl ListenFreeLyricsMatchDialog {
             .items_center()
             .justify_center()
             .when(interactive, |d| {
-                d.track_focus(&self.close_focus)
-                    .tab_index(0)
-                    .cursor_pointer()
-                    .tooltip(build_tooltip(copy.close_tooltip))
-                    .on_hover(cx.listener(move |this, yes: &bool, _, cx| {
-                        if this.model.is_open() && this.model.generation() == generation {
-                            this.motion.set_close_pointer(*yes, false);
-                            cx.notify();
-                        }
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            if this.model.is_open() && this.model.generation() == generation {
-                                this.motion.set_close_pointer(true, true);
+                d.when_some(binding, |d, binding| {
+                    d.track_focus(&self.close_focus)
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .tooltip(build_tooltip(copy.close_tooltip))
+                        .on_hover(cx.listener(move |this, yes: &bool, _, cx| {
+                            if binding.is_valid_for(&this.model) {
+                                this.motion.set_close_pointer(*yes, false);
                                 cx.notify();
                             }
-                        }),
-                    )
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if binding.is_valid_for(&this.model) {
+                                    this.motion.set_close_pointer(true, true);
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if binding.is_valid_for(&this.model) {
+                                    this.motion.release_close_press();
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.motion.release_close_press();
-                            cx.notify();
-                        }),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        if this.model.is_open() && this.model.generation() == generation {
-                            this.handle_dismiss(generation, window, cx);
-                        }
-                    }))
+                            if binding.is_valid_for(&this.model) {
+                                this.handle_dismiss(binding, window, cx);
+                            }
+                        }))
+                })
             })
             .child(
                 icon(LISTENFREE_CLOSE_ICON)
@@ -1029,7 +1201,12 @@ impl ListenFreeLyricsMatchDialog {
                 div()
                     .w_full()
                     .overflow_hidden()
-                    .when(interactive, |d| d.child(self.query_input.clone()))
+                    .when_some(
+                        interactive
+                            .then(|| self.query_input.as_ref().map(|s| s.entity.clone()))
+                            .flatten(),
+                        |d, input| d.child(input),
+                    )
                     .when(!interactive, |d| {
                         d.whitespace_nowrap()
                             .text_ellipsis()
@@ -1058,10 +1235,15 @@ impl ListenFreeLyricsMatchDialog {
             Some(&self.search_focus),
             palette,
             interactive,
-            generation,
-            Some(Box::new(move |this, window, cx| {
-                this.handle_search(generation, window, cx);
-            })),
+            binding,
+            binding.map(|binding| {
+                Box::new(
+                    move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                        this.handle_search_for_binding(binding, window, cx);
+                    },
+                )
+                    as Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static>
+            }),
             cx,
         );
 
@@ -1078,10 +1260,15 @@ impl ListenFreeLyricsMatchDialog {
                 Some(&self.stop_focus),
                 palette,
                 interactive,
-                generation,
-                Some(Box::new(move |this, window, cx| {
-                    this.handle_stop(generation, window, cx);
-                })),
+                binding,
+                binding.map(|binding| {
+                    Box::new(
+                        move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                            this.handle_stop(binding, window, cx);
+                        },
+                    )
+                        as Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static>
+                }),
                 cx,
             )
         });
@@ -1112,6 +1299,7 @@ impl ListenFreeLyricsMatchDialog {
             palette,
             interactive,
             generation,
+            binding,
             cx,
         );
 
@@ -1147,6 +1335,9 @@ impl ListenFreeLyricsMatchDialog {
                 visible_count,
                 move |range, _window, cx| {
                     let this = entity.read(cx);
+                    if binding.is_some_and(|b| !b.is_valid_for(&this.model)) {
+                        return Vec::new();
+                    }
                     let can_preview = this.model.can_preview();
                     let sel_key = this.model.selected_key();
                     let visible = this.model.visible_candidates();
@@ -1164,6 +1355,7 @@ impl ListenFreeLyricsMatchDialog {
                                 palette,
                                 true,
                                 generation,
+                                binding,
                                 idx + 1 < total,
                                 weak.clone(),
                             )
@@ -1198,6 +1390,7 @@ impl ListenFreeLyricsMatchDialog {
                     palette,
                     false,
                     generation,
+                    None,
                     idx + 1 < total,
                     weak.clone(),
                 ));
@@ -1222,6 +1415,9 @@ impl ListenFreeLyricsMatchDialog {
             let entity = cx.entity();
             list(self.preview_list_state.clone(), move |idx, _window, cx| {
                 let this = entity.read(cx);
+                if binding.is_some_and(|b| !b.is_valid_for(&this.model)) {
+                    return div().into_any_element();
+                }
                 let lines = this.model.preview_lines();
                 let Some(line) = lines.get(idx) else {
                     return div().into_any_element();
@@ -1341,10 +1537,15 @@ impl ListenFreeLyricsMatchDialog {
                 Some(&self.community_focus),
                 palette,
                 interactive,
-                generation,
-                Some(Box::new(move |this, window, cx| {
-                    this.handle_open_community(generation, &key_for_comm, window, cx);
-                })),
+                binding,
+                binding.map(|binding| {
+                    Box::new(
+                        move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                            this.handle_open_community(binding, &key_for_comm, window, cx);
+                        },
+                    )
+                        as Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static>
+                }),
                 cx,
             )
         });
@@ -1381,17 +1582,24 @@ impl ListenFreeLyricsMatchDialog {
             Some(&self.cancel_focus),
             palette,
             interactive,
-            generation,
-            Some(Box::new(move |this, window, cx| {
-                this.handle_dismiss(generation, window, cx);
-            })),
+            binding,
+            binding.map(|binding| {
+                Box::new(
+                    move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                        this.handle_dismiss(binding, window, cx);
+                    },
+                )
+                    as Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static>
+            }),
             cx,
         );
 
         let active_apply_token = if interactive && self.model.can_apply() {
-            self.model
-                .active_preview()
-                .and_then(|p| p.candidate_key.clone().map(|k| (p.generation, k)))
+            binding.and_then(|binding| {
+                self.model
+                    .active_preview()
+                    .and_then(|p| p.candidate_key.clone().map(|k| (binding, p.generation, k)))
+            })
         } else {
             None
         };
@@ -1407,11 +1615,11 @@ impl ListenFreeLyricsMatchDialog {
             Some(&self.apply_focus),
             palette,
             interactive,
-            generation,
-            active_apply_token.map(|(pgen, key)| {
+            binding,
+            active_apply_token.map(|(binding, pgen, key)| {
                 Box::new(
                     move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-                        this.handle_apply(generation, pgen, &key, window, cx);
+                        this.handle_apply(binding, pgen, &key, window, cx);
                     },
                 )
                     as Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static>
@@ -1514,25 +1722,46 @@ impl Render for ListenFreeLyricsMatchDialog {
             self.model.release_exit_visual();
         }
 
+        if !self.stale_focus_handles.is_empty() {
+            let stale = std::mem::take(&mut self.stale_focus_handles);
+            window.defer(cx, move |window, _| {
+                if stale.iter().any(|h| h.is_focused(window)) {
+                    window.blur();
+                }
+            });
+        }
+
         if is_open {
             if let Some(modal_active) = cx.try_global::<ModalActive>() {
                 modal_active.mark(window.window_handle().window_id());
             }
             if self.model.take_pending_open_focus() {
-                let focus = self.dialog_focus.clone();
-                let pal = LyricMatchPalette::for_theme(self.model.snapshot().theme.is_dark());
-                let muted = palette::IntoColor::into_color(rgb(pal.text_muted_rgb));
-                self.query_input.update(cx, |input, cx| {
-                    input.set_placeholder_contrast(muted, muted, cx);
-                });
-                window.defer(cx, move |window, cx| {
-                    focus.focus(window, cx);
-                });
+                if let Some(binding) = self.model.query_input_binding() {
+                    let focus = self.dialog_focus.clone();
+                    let weak = cx.entity().downgrade();
+                    window.defer(cx, move |window, cx| {
+                        let still_valid = weak
+                            .update(cx, |this, _| this.model.can_focus_for_binding(binding))
+                            .unwrap_or(false);
+                        if still_valid {
+                            focus.focus(window, cx);
+                        }
+                    });
+                }
             }
         } else if self.model.take_pending_return_focus() {
             if let Some(ret) = self.return_focus.clone() {
+                let closed_gen = self.model.generation();
+                let weak = cx.entity().downgrade();
                 window.defer(cx, move |window, cx| {
-                    ret.focus(window, cx);
+                    let still_closed = weak
+                        .update(cx, |this, _| {
+                            this.model.can_return_focus_for_generation(closed_gen)
+                        })
+                        .unwrap_or(false);
+                    if still_closed {
+                        ret.focus(window, cx);
+                    }
                 });
             }
         }
@@ -1592,6 +1821,7 @@ impl Render for ListenFreeLyricsMatchDialog {
         };
 
         let generation = render_snap.generation;
+        let active_binding = is_open.then(|| self.model.query_input_binding()).flatten();
         let palette = LyricMatchPalette::for_theme(render_snap.theme.is_dark());
         let comm_visible = selected_cand
             .as_ref()
@@ -1638,34 +1868,36 @@ impl Render for ListenFreeLyricsMatchDialog {
             .items_center()
             .justify_center()
             .when(is_open, |d| {
-                d.track_focus(&self.dialog_focus)
-                    .key_context("ListenFreeLyricsMatchDialog")
-                    .on_action(cx.listener(move |this, _: &CloseModal, window, cx| {
-                        if this.model.is_open() && this.model.generation() == generation {
-                            this.handle_dismiss(generation, window, cx);
-                        }
-                        cx.stop_propagation();
-                    }))
-                    .on_action(cx.listener(move |this, _: &CloseWindow, window, cx| {
-                        if this.model.is_open() && this.model.generation() == generation {
-                            this.handle_dismiss(generation, window, cx);
-                        }
-                        cx.stop_propagation();
-                    }))
-                    .on_action(cx.listener(|_, _: &PlayPause, _, cx| {
-                        cx.stop_propagation();
-                    }))
-                    .on_action(cx.listener(move |this, _: &Activate, window, cx| {
-                        if this.model.is_open() && this.model.generation() == generation {
-                            this.activate_focused(generation, window, cx);
-                        }
-                        cx.stop_propagation();
-                    }))
-                    .on_key_down(cx.listener(move |this, ev, window, cx| {
-                        if this.model.is_open() && this.model.generation() == generation {
-                            this.handle_key_down(generation, ev, window, cx);
-                        }
-                    }))
+                d.when_some(active_binding, |d, binding| {
+                    d.track_focus(&self.dialog_focus)
+                        .key_context("ListenFreeLyricsMatchDialog")
+                        .on_action(cx.listener(move |this, _: &CloseModal, window, cx| {
+                            if binding.is_valid_for(&this.model) {
+                                this.handle_dismiss(binding, window, cx);
+                            }
+                            cx.stop_propagation();
+                        }))
+                        .on_action(cx.listener(move |this, _: &CloseWindow, window, cx| {
+                            if binding.is_valid_for(&this.model) {
+                                this.handle_dismiss(binding, window, cx);
+                            }
+                            cx.stop_propagation();
+                        }))
+                        .on_action(cx.listener(|_, _: &PlayPause, _, cx| {
+                            cx.stop_propagation();
+                        }))
+                        .on_action(cx.listener(move |this, _: &Activate, window, cx| {
+                            if binding.is_valid_for(&this.model) {
+                                this.activate_focused(binding, window, cx);
+                            }
+                            cx.stop_propagation();
+                        }))
+                        .on_key_down(cx.listener(move |this, ev, window, cx| {
+                            if binding.is_valid_for(&this.model) {
+                                this.handle_key_down(binding, ev, window, cx);
+                            }
+                        }))
+                })
             })
             // Consume clicks & wheels inside the card so they never leak to scrim/shell.
             .on_any_mouse_down(|_, _, cx| {
@@ -1674,9 +1906,11 @@ impl Render for ListenFreeLyricsMatchDialog {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
-                    this.pressed_button = None;
-                    this.motion.release_close_press();
-                    cx.notify();
+                    if active_binding.is_some_and(|b| b.is_valid_for(&this.model)) {
+                        this.pressed_button = None;
+                        this.motion.release_close_press();
+                        cx.notify();
+                    }
                 }),
             )
             .on_scroll_wheel(|_, _, cx| {
@@ -1707,15 +1941,17 @@ impl Render for ListenFreeLyricsMatchDialog {
                     .justify_center()
                     .when(is_open, |d| {
                         // `LyricsMatchPopup.qml:41`: CloseOnPressOutside.
-                        d.on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                if this.model.is_open() && this.model.generation() == generation {
-                                    this.handle_dismiss(generation, window, cx);
-                                }
-                            }),
-                        )
+                        d.when_some(active_binding, |d, binding| {
+                            d.on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if binding.is_valid_for(&this.model) {
+                                        this.handle_dismiss(binding, window, cx);
+                                    }
+                                }),
+                            )
+                        })
                     })
                     .on_scroll_wheel(|_, _, cx| {
                         cx.stop_propagation();

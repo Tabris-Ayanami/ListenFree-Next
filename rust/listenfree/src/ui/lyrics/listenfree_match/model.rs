@@ -13,8 +13,12 @@
 //! - Default [`LyricMatchCapabilities`] is strictly fail-closed (all `false`).
 //! - Zero network, filesystem, clipboard, account, raw-lyrics persistence, or
 //!   external URL launching inside this module.
-//! - Every snapshot and event carries explicit monotonic [`LyricMatchGeneration`]
-//!   and preview updates carry monotonic [`LyricPreviewGeneration`]. Stale
+//! - Every snapshot and event carries explicit monotonic [`LyricMatchGeneration`],
+//!   each open session receives a unique nonzero `session_id` captured in
+//!   [`QueryInputBinding`], every deferred event carries a [`LyricMatchEventTicket`]
+//!   for re-validation on dispatch, and preview updates carry monotonic
+//!   [`LyricPreviewGeneration`]. Closed generations can never resurrect,
+//!   same-generation `seed`/`into_editor` changes are rejected, and stale
 //!   snapshots, stale previews, mismatched candidate keys, and empty payloads
 //!   never overwrite newer state or enable Apply.
 //! - Community URLs are only checked for basic safe displayability (`http://` /
@@ -40,13 +44,37 @@ pub const MAX_SOURCE_ID_CHARS: usize = 64;
 pub const MAX_KEY_CHARS: usize = 256;
 
 /// Monotonic host session/search generation. Incremented whenever the popup
-/// opens for a track, switches tracks, or starts a new host session.
+/// opens for a track, reopens after closing, switches tracks, or starts a new
+/// host session.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct LyricMatchGeneration(pub u64);
 
 /// Monotonic preview generation within a host session (`0` means no preview).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct LyricPreviewGeneration(pub u64);
+
+/// Immutable session identity bound to a single open popup session's `TextInput`,
+/// `FocusHandle`, `Subscription`, and input/focus callbacks.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct QueryInputBinding {
+    pub generation: LyricMatchGeneration,
+    pub session_id: u64,
+}
+
+impl QueryInputBinding {
+    pub fn is_valid_for(self, model: &LyricMatchModel) -> bool {
+        self.session_id != 0 && model.matches_session(self.generation, self.session_id)
+    }
+}
+
+/// Unique ticket issued alongside a UI event so `window.defer` re-validates
+/// authorization without allowing stale callbacks to revoke newer ones.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct LyricMatchEventTicket {
+    pub generation: LyricMatchGeneration,
+    pub session_id: u64,
+    pub seq: u64,
+}
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum LyricMatchTheme {
@@ -471,6 +499,25 @@ pub struct SyncEffects {
     pub stale_preview_ignored: bool,
 }
 
+#[derive(Clone, Debug)]
+struct PendingDismiss {
+    generation: LyricMatchGeneration,
+    session_id: u64,
+    ticket: LyricMatchEventTicket,
+    dispatched: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PendingAccept {
+    generation: LyricMatchGeneration,
+    session_id: u64,
+    preview_generation: LyricPreviewGeneration,
+    key: String,
+    into_editor: bool,
+    ticket: LyricMatchEventTicket,
+    dispatched: bool,
+}
+
 /// Pure-std controlled state machine backing `ListenFreeLyricsMatchDialog`.
 #[derive(Clone, Debug)]
 pub struct LyricMatchModel {
@@ -482,8 +529,16 @@ pub struct LyricMatchModel {
     /// active selection (bumped locally on `Search` so a pre-search preview with
     /// the same candidate key cannot masquerade as a fresh post-search match).
     preview_generation_floor: LyricPreviewGeneration,
-    dismiss_pending_for: Option<LyricMatchGeneration>,
-    accept_pending_for: Option<(LyricMatchGeneration, LyricPreviewGeneration, String)>,
+    /// Unique nonzero identifier for the currently open session (`0` when closed).
+    input_session_id: u64,
+    next_session_id: u64,
+    next_event_seq: u64,
+    latest_search_ticket: Option<LyricMatchEventTicket>,
+    latest_stop_ticket: Option<LyricMatchEventTicket>,
+    latest_preview_ticket: Option<LyricMatchEventTicket>,
+    latest_community_ticket: Option<LyricMatchEventTicket>,
+    dismiss_pending: Option<PendingDismiss>,
+    accept_pending: Option<PendingAccept>,
     pending_open_focus: bool,
     pending_return_focus: bool,
     /// Inert data kept only while exit fade-out runs (`tst_lyric_match_preview.qml:95-103`).
@@ -501,27 +556,82 @@ pub struct RetainedExitVisual {
     pub preview_lines: Vec<LyricPreviewLine>,
 }
 
+fn closed_snapshot_from(s: LyricMatchSnapshot) -> LyricMatchSnapshot {
+    LyricMatchSnapshot {
+        open: false,
+        generation: s.generation,
+        theme: s.theme,
+        locale: s.locale,
+        motion_enabled: s.motion_enabled,
+        motion_style: s.motion_style,
+        overlay_corner_radius: s.overlay_corner_radius,
+        capabilities: LyricMatchCapabilities::all_disabled(),
+        ..LyricMatchSnapshot::default()
+    }
+}
+
 impl LyricMatchModel {
     pub fn new(initial: LyricMatchSnapshot) -> Self {
         let sanitized = sanitize_snapshot(initial);
         let initial_open = sanitized.open;
+        let snapshot = if initial_open {
+            sanitized
+        } else {
+            closed_snapshot_from(sanitized)
+        };
         let query_draft = if initial_open {
-            sanitized.seed.default_query()
+            snapshot.seed.default_query()
         } else {
             String::new()
         };
+        let (input_session_id, next_session_id) = if initial_open { (1, 2) } else { (0, 1) };
         Self {
-            snapshot: sanitized,
+            snapshot,
             query_draft,
             source_filter: SourceFilter::All,
             selected_key: None,
             preview_generation_floor: LyricPreviewGeneration(0),
-            dismiss_pending_for: None,
-            accept_pending_for: None,
+            input_session_id,
+            next_session_id,
+            next_event_seq: 1,
+            latest_search_ticket: None,
+            latest_stop_ticket: None,
+            latest_preview_ticket: None,
+            latest_community_ticket: None,
+            dismiss_pending: None,
+            accept_pending: None,
             pending_open_focus: initial_open,
             pending_return_focus: false,
             exit_visual: None,
         }
+    }
+
+    fn alloc_session_id(&mut self) -> u64 {
+        let id = self.next_session_id.max(1);
+        self.next_session_id = id.saturating_add(1);
+        id
+    }
+
+    fn alloc_event_ticket(&mut self) -> Option<LyricMatchEventTicket> {
+        if !self.snapshot.open || self.input_session_id == 0 {
+            return None;
+        }
+        let seq = self.next_event_seq.max(1);
+        self.next_event_seq = seq.saturating_add(1);
+        Some(LyricMatchEventTicket {
+            generation: self.snapshot.generation,
+            session_id: self.input_session_id,
+            seq,
+        })
+    }
+
+    fn clear_pending_events(&mut self) {
+        self.latest_search_ticket = None;
+        self.latest_stop_ticket = None;
+        self.latest_preview_ticket = None;
+        self.latest_community_ticket = None;
+        self.dismiss_pending = None;
+        self.accept_pending = None;
     }
 
     pub fn snapshot(&self) -> &LyricMatchSnapshot {
@@ -530,6 +640,35 @@ impl LyricMatchModel {
 
     pub fn generation(&self) -> LyricMatchGeneration {
         self.snapshot.generation
+    }
+
+    pub fn input_session_id(&self) -> u64 {
+        self.input_session_id
+    }
+
+    pub fn matches_session(&self, generation: LyricMatchGeneration, session_id: u64) -> bool {
+        self.snapshot.open
+            && self.snapshot.generation == generation
+            && self.input_session_id == session_id
+            && session_id != 0
+    }
+
+    pub fn query_input_binding(&self) -> Option<QueryInputBinding> {
+        if !self.snapshot.open || self.input_session_id == 0 {
+            return None;
+        }
+        Some(QueryInputBinding {
+            generation: self.snapshot.generation,
+            session_id: self.input_session_id,
+        })
+    }
+
+    pub fn can_focus_for_binding(&self, binding: QueryInputBinding) -> bool {
+        binding.is_valid_for(self)
+    }
+
+    pub fn can_return_focus_for_generation(&self, closed_generation: LyricMatchGeneration) -> bool {
+        !self.snapshot.open && self.snapshot.generation == closed_generation
     }
 
     pub fn is_open(&self) -> bool {
@@ -568,14 +707,23 @@ impl LyricMatchModel {
     ///
     /// Rules:
     /// - `incoming.generation < self.snapshot.generation`: strictly rejected.
-    /// - `incoming.generation > self.snapshot.generation`: session reset (`selected_key`,
-    ///   `source_filter`, `query_draft`, `preview_generation_floor`, scroll resets).
-    /// - `incoming.generation == self.snapshot.generation`:
+    /// - Closed -> open requires strictly increasing `generation > current`
+    ///   (closed generations can never resurrect).
+    /// - Open -> open with the same generation rejects any `seed` or
+    ///   `into_editor` mutation so old candidates/previews can never bind to a
+    ///   different track or target without incrementing generation.
+    /// - `incoming.generation > self.snapshot.generation`: full session reset
+    ///   with a brand-new `input_session_id` (`selected_key`, `source_filter`,
+    ///   `query_draft`, `preview_generation_floor`, pending tickets, scrolls).
+    /// - `incoming.generation == self.snapshot.generation` (same track/target):
     ///   - Stale `preview.generation < self.snapshot.preview.generation` is ignored
-    ///     without rolling back newer preview lines.
+    ///     without rolling back newer preview lines or disturbing a valid pending Apply.
     ///   - Reordering `candidates` preserves `selected_key` and preview scroll!
     ///   - `open: true -> false` captures inert `exit_visual`, clears active
-    ///     selection/filter/query/preview immediately, and requests return focus.
+    ///     selection/filter/query/preview/session/pending tickets immediately,
+    ///     and requests return focus.
+    ///   - Closed -> closed only updates theme/locale/motion/generation while
+    ///     keeping capabilities disabled and active collections empty.
     pub fn sync_snapshot(&mut self, incoming: LyricMatchSnapshot) -> SyncEffects {
         let mut fx = SyncEffects::default();
         if incoming.generation < self.snapshot.generation {
@@ -585,6 +733,21 @@ impl LyricMatchModel {
         let mut next = sanitize_snapshot(incoming);
         let was_open = self.snapshot.open;
         let gen_changed = next.generation > self.snapshot.generation;
+
+        // Closed generations may never resurrect; reopening requires strictly higher generation.
+        if !was_open && next.open && !gen_changed {
+            return fx;
+        }
+
+        // Same-generation track/target switches cannot rebind old candidates or previews.
+        if was_open
+            && next.open
+            && !gen_changed
+            && (next.seed != self.snapshot.seed || next.into_editor != self.snapshot.into_editor)
+        {
+            return fx;
+        }
+
         fx.accepted = true;
         fx.generation_changed = gen_changed;
 
@@ -598,23 +761,13 @@ impl LyricMatchModel {
                 selected_key: self.selected_key.clone(),
                 preview_lines: lines,
             });
-            self.snapshot = LyricMatchSnapshot {
-                open: false,
-                generation: next.generation,
-                theme: next.theme,
-                locale: next.locale,
-                motion_enabled: next.motion_enabled,
-                motion_style: next.motion_style,
-                overlay_corner_radius: next.overlay_corner_radius,
-                capabilities: LyricMatchCapabilities::all_disabled(),
-                ..LyricMatchSnapshot::default()
-            };
+            self.snapshot = closed_snapshot_from(next);
             self.query_draft.clear();
             self.source_filter = SourceFilter::All;
             self.selected_key = None;
             self.preview_generation_floor = LyricPreviewGeneration(0);
-            self.dismiss_pending_for = None;
-            self.accept_pending_for = None;
+            self.input_session_id = 0;
+            self.clear_pending_events();
             self.pending_open_focus = false;
             self.pending_return_focus = true;
             fx.closed = true;
@@ -635,11 +788,11 @@ impl LyricMatchModel {
             fx.opened = true;
             self.pending_open_focus = true;
             self.pending_return_focus = false;
-            self.dismiss_pending_for = None;
-            self.accept_pending_for = None;
+            self.clear_pending_events();
             self.source_filter = SourceFilter::All;
             self.selected_key = None;
             self.preview_generation_floor = LyricPreviewGeneration(0);
+            self.input_session_id = self.alloc_session_id();
             let q = next.seed.default_query();
             self.query_draft = q.clone();
             fx.query_sync = Some(q);
@@ -652,17 +805,21 @@ impl LyricMatchModel {
         }
 
         if !next.open {
-            // Closed -> closed update (theme/locale/generation bump only).
-            self.snapshot = next;
+            // Closed -> closed update (theme/locale/motion/generation bump only).
+            self.input_session_id = 0;
+            self.clear_pending_events();
+            self.snapshot = closed_snapshot_from(next);
             return fx;
         }
 
         if gen_changed {
-            self.dismiss_pending_for = None;
-            self.accept_pending_for = None;
+            self.clear_pending_events();
             self.source_filter = SourceFilter::All;
             self.selected_key = None;
             self.preview_generation_floor = LyricPreviewGeneration(0);
+            self.input_session_id = self.alloc_session_id();
+            self.pending_open_focus = true;
+            self.pending_return_focus = false;
             let q = next.seed.default_query();
             self.query_draft = q.clone();
             fx.query_sync = Some(q);
@@ -672,16 +829,6 @@ impl LyricMatchModel {
             fx.preview_changed = true;
             self.snapshot = next;
             return fx;
-        }
-
-        // Same open generation: unlock pending flags so host rejection/updates remain actionable.
-        if self.dismiss_pending_for == Some(next.generation) {
-            self.dismiss_pending_for = None;
-        }
-        if let Some((g, pg, _)) = self.accept_pending_for.as_ref()
-            && (*g != next.generation || *pg != next.preview.generation || next.error.is_some())
-        {
-            self.accept_pending_for = None;
         }
 
         fx.candidates_changed = self.snapshot.candidates != next.candidates;
@@ -703,11 +850,48 @@ impl LyricMatchModel {
             }
         }
 
-        // Keep `source_filter` pointing at `"all"` if a host drops that source tab?
-        // Only if the source disappeared AND there are no candidates left for it;
-        // keeping the user's explicit filter matches `LyricsMatchPopup.qml` so they
-        // see "此来源暂无可用歌词" instead of jumping unexpectedly.
+        // Keep `source_filter` pointing at the user's explicit tab even if a host
+        // stops returning matches for that source (matches `LyricsMatchPopup.qml`).
         self.snapshot = next;
+
+        // Prune pending flags only when invalidated; preserve undispatched valid
+        // pending tickets across benign progress/reorder snapshots.
+        if self
+            .dismiss_pending
+            .as_ref()
+            .is_some_and(|p| p.dispatched || !self.matches_session(p.generation, p.session_id))
+        {
+            self.dismiss_pending = None;
+        }
+        if !self.snapshot.capabilities.search {
+            self.latest_search_ticket = None;
+        }
+        if !self.can_stop() {
+            self.latest_stop_ticket = None;
+        }
+        if !self.can_preview() || self.selected_candidate().is_none() {
+            self.latest_preview_ticket = None;
+        }
+        if !self.can_open_community_original() {
+            self.latest_community_ticket = None;
+        }
+        let invalidate_accept = match self.accept_pending.as_ref() {
+            None => false,
+            Some(p) => {
+                !self.matches_session(p.generation, p.session_id)
+                    || !self.can_apply()
+                    || fx.preview_changed
+                    || self.snapshot.error.is_some()
+                    || self.snapshot.into_editor != p.into_editor
+                    || self.snapshot.preview.generation != p.preview_generation
+                    || self.snapshot.preview.candidate_key.as_deref() != Some(p.key.as_str())
+                    || self.selected_key.as_deref() != Some(p.key.as_str())
+            }
+        };
+        if invalidate_accept {
+            self.accept_pending = None;
+        }
+
         fx
     }
 
@@ -715,6 +899,18 @@ impl LyricMatchModel {
         let cleaned = sanitize_query_input(value, MAX_QUERY_CHARS);
         self.query_draft = cleaned.clone();
         cleaned
+    }
+
+    /// Updates query draft strictly for the matching live input session.
+    pub fn set_query_draft_for_binding(
+        &mut self,
+        binding: QueryInputBinding,
+        value: &str,
+    ) -> Option<String> {
+        if !binding.is_valid_for(self) {
+            return None;
+        }
+        Some(self.set_query_draft(value))
     }
 
     /// Sets the active source tab filter locally (never triggers a host search).
@@ -858,10 +1054,10 @@ impl LyricMatchModel {
             && self.community_original_visible()
     }
 
-    pub fn submit_search(
+    pub fn submit_search_ticketed(
         &mut self,
         expected_generation: LyricMatchGeneration,
-    ) -> Option<LyricMatchEvent> {
+    ) -> Option<(LyricMatchEventTicket, LyricMatchEvent)> {
         if !self.snapshot.open || self.snapshot.generation != expected_generation {
             return None;
         }
@@ -872,10 +1068,15 @@ impl LyricMatchModel {
         if query.is_empty() {
             return None;
         }
+        let ticket = self.alloc_event_ticket()?;
         // Exact QML behavior: starting a search clears selected key and invalidates
-        // any pre-search preview until the host supplies a newer preview generation.
+        // any pre-search preview or queued pre-search actions until newer state arrives.
         self.selected_key = None;
-        self.accept_pending_for = None;
+        self.accept_pending = None;
+        self.latest_preview_ticket = None;
+        self.latest_stop_ticket = None;
+        self.latest_community_ticket = None;
+        self.latest_search_ticket = Some(ticket);
         self.preview_generation_floor = LyricPreviewGeneration(
             self.snapshot
                 .preview
@@ -884,14 +1085,52 @@ impl LyricMatchModel {
                 .max(self.preview_generation_floor.0)
                 .saturating_add(1),
         );
-        Some(LyricMatchEvent::Search {
-            query,
-            generation: self.snapshot.generation,
-        })
+        Some((
+            ticket,
+            LyricMatchEvent::Search {
+                query,
+                generation: self.snapshot.generation,
+            },
+        ))
+    }
+
+    pub fn submit_search_for_binding(
+        &mut self,
+        binding: QueryInputBinding,
+    ) -> Option<(LyricMatchEventTicket, LyricMatchEvent)> {
+        if !binding.is_valid_for(self) {
+            return None;
+        }
+        self.submit_search_ticketed(binding.generation)
+    }
+
+    pub fn submit_search(
+        &mut self,
+        expected_generation: LyricMatchGeneration,
+    ) -> Option<LyricMatchEvent> {
+        self.submit_search_ticketed(expected_generation)
+            .map(|(_, ev)| ev)
     }
 
     /// Emits `Stop { generation }` WITHOUT clearing `selected_key` or the
     /// verified preview (`tst_lyric_search.qml:41-46`).
+    pub fn request_stop_ticketed(
+        &mut self,
+        expected_generation: LyricMatchGeneration,
+    ) -> Option<(LyricMatchEventTicket, LyricMatchEvent)> {
+        if self.snapshot.generation != expected_generation || !self.can_stop() {
+            return None;
+        }
+        let ticket = self.alloc_event_ticket()?;
+        self.latest_stop_ticket = Some(ticket);
+        Some((
+            ticket,
+            LyricMatchEvent::Stop {
+                generation: self.snapshot.generation,
+            },
+        ))
+    }
+
     pub fn request_stop(
         &self,
         expected_generation: LyricMatchGeneration,
@@ -904,11 +1143,11 @@ impl LyricMatchModel {
         })
     }
 
-    pub fn select_candidate(
+    pub fn select_candidate_ticketed(
         &mut self,
         key: &str,
         expected_generation: LyricMatchGeneration,
-    ) -> Option<LyricMatchEvent> {
+    ) -> Option<(LyricMatchEventTicket, LyricMatchEvent)> {
         if !self.snapshot.open || self.snapshot.generation != expected_generation {
             return None;
         }
@@ -918,20 +1157,35 @@ impl LyricMatchModel {
         if key.is_empty() || !self.snapshot.candidates.iter().any(|c| c.key == key) {
             return None;
         }
+        let ticket = self.alloc_event_ticket()?;
         self.selected_key = Some(key.to_string());
-        self.accept_pending_for = None;
-        Some(LyricMatchEvent::Preview {
-            candidate_key: key.to_string(),
-            generation: self.snapshot.generation,
-        })
+        self.accept_pending = None;
+        self.latest_community_ticket = None;
+        self.latest_preview_ticket = Some(ticket);
+        Some((
+            ticket,
+            LyricMatchEvent::Preview {
+                candidate_key: key.to_string(),
+                generation: self.snapshot.generation,
+            },
+        ))
     }
 
-    pub fn request_apply(
+    pub fn select_candidate(
+        &mut self,
+        key: &str,
+        expected_generation: LyricMatchGeneration,
+    ) -> Option<LyricMatchEvent> {
+        self.select_candidate_ticketed(key, expected_generation)
+            .map(|(_, ev)| ev)
+    }
+
+    pub fn request_apply_ticketed(
         &mut self,
         expected_generation: LyricMatchGeneration,
         expected_preview_generation: LyricPreviewGeneration,
         expected_key: &str,
-    ) -> Option<LyricMatchEvent> {
+    ) -> Option<(LyricMatchEventTicket, LyricMatchEvent)> {
         if !self.can_apply() || self.snapshot.generation != expected_generation {
             return None;
         }
@@ -946,19 +1200,75 @@ impl LyricMatchModel {
             return None;
         }
         let snap_gen = self.snapshot.generation;
+        let session_id = self.input_session_id;
         let into_editor = self.snapshot.into_editor;
-        let key_owned = key.to_string();
-        let token = (snap_gen, preview_gen, key_owned.clone());
-        if self.accept_pending_for.as_ref() == Some(&token) {
+        if let Some(existing) = self.accept_pending.as_ref()
+            && existing.generation == snap_gen
+            && existing.session_id == session_id
+            && existing.preview_generation == preview_gen
+            && existing.key == key
+            && existing.into_editor == into_editor
+        {
             return None;
         }
-        self.accept_pending_for = Some(token);
-        Some(LyricMatchEvent::Accept {
-            key: key_owned,
-            preview_generation: preview_gen,
+        let key_owned = key.to_string();
+        let ticket = self.alloc_event_ticket()?;
+        self.accept_pending = Some(PendingAccept {
             generation: snap_gen,
+            session_id,
+            preview_generation: preview_gen,
+            key: key_owned.clone(),
             into_editor,
-        })
+            ticket,
+            dispatched: false,
+        });
+        Some((
+            ticket,
+            LyricMatchEvent::Accept {
+                key: key_owned,
+                preview_generation: preview_gen,
+                generation: snap_gen,
+                into_editor,
+            },
+        ))
+    }
+
+    pub fn request_apply(
+        &mut self,
+        expected_generation: LyricMatchGeneration,
+        expected_preview_generation: LyricPreviewGeneration,
+        expected_key: &str,
+    ) -> Option<LyricMatchEvent> {
+        self.request_apply_ticketed(
+            expected_generation,
+            expected_preview_generation,
+            expected_key,
+        )
+        .map(|(_, ev)| ev)
+    }
+
+    pub fn request_open_community_original_ticketed(
+        &mut self,
+        expected_generation: LyricMatchGeneration,
+        expected_key: &str,
+    ) -> Option<(LyricMatchEventTicket, LyricMatchEvent)> {
+        if self.snapshot.generation != expected_generation || !self.can_open_community_original() {
+            return None;
+        }
+        let key = self.selected_key.as_deref()?;
+        if key != expected_key {
+            return None;
+        }
+        let key_owned = key.to_string();
+        let ticket = self.alloc_event_ticket()?;
+        self.latest_community_ticket = Some(ticket);
+        Some((
+            ticket,
+            LyricMatchEvent::OpenCommunityOriginal {
+                key: key_owned,
+                generation: self.snapshot.generation,
+            },
+        ))
     }
 
     pub fn request_open_community_original(
@@ -979,29 +1289,213 @@ impl LyricMatchModel {
         })
     }
 
+    pub fn request_dismiss_ticketed(
+        &mut self,
+        expected_generation: LyricMatchGeneration,
+    ) -> Option<(LyricMatchEventTicket, LyricMatchEvent)> {
+        if !self.snapshot.open || self.snapshot.generation != expected_generation {
+            return None;
+        }
+        if self.dismiss_pending.as_ref().is_some_and(|p| {
+            p.generation == expected_generation && p.session_id == self.input_session_id
+        }) {
+            return None;
+        }
+        let ticket = self.alloc_event_ticket()?;
+        self.dismiss_pending = Some(PendingDismiss {
+            generation: self.snapshot.generation,
+            session_id: self.input_session_id,
+            ticket,
+            dispatched: false,
+        });
+        Some((
+            ticket,
+            LyricMatchEvent::Dismiss {
+                generation: self.snapshot.generation,
+            },
+        ))
+    }
+
     pub fn request_dismiss(
         &mut self,
         expected_generation: LyricMatchGeneration,
     ) -> Option<LyricMatchEvent> {
-        if !self.snapshot.open || self.snapshot.generation != expected_generation {
-            return None;
+        self.request_dismiss_ticketed(expected_generation)
+            .map(|(_, ev)| ev)
+    }
+
+    /// Revokes an undispatched ticket only when it matches the currently armed
+    /// slot, so stale callbacks can never cancel newer pending actions.
+    pub fn revoke_pending_ticket(&mut self, ticket: LyricMatchEventTicket) -> bool {
+        let mut revoked = false;
+        if self.latest_search_ticket == Some(ticket) {
+            self.latest_search_ticket = None;
+            revoked = true;
         }
-        if self.dismiss_pending_for == Some(expected_generation) {
-            return None;
+        if self.latest_stop_ticket == Some(ticket) {
+            self.latest_stop_ticket = None;
+            revoked = true;
         }
-        self.dismiss_pending_for = Some(expected_generation);
-        Some(LyricMatchEvent::Dismiss {
-            generation: self.snapshot.generation,
-        })
+        if self.latest_preview_ticket == Some(ticket) {
+            self.latest_preview_ticket = None;
+            revoked = true;
+        }
+        if self.latest_community_ticket == Some(ticket) {
+            self.latest_community_ticket = None;
+            revoked = true;
+        }
+        if self
+            .dismiss_pending
+            .as_ref()
+            .is_some_and(|p| p.ticket == ticket && !p.dispatched)
+        {
+            self.dismiss_pending = None;
+            revoked = true;
+        }
+        if self
+            .accept_pending
+            .as_ref()
+            .is_some_and(|p| p.ticket == ticket && !p.dispatched)
+        {
+            self.accept_pending = None;
+            revoked = true;
+        }
+        revoked
+    }
+
+    /// Re-validates a deferred UI event right before invoking the host handler.
+    ///
+    /// Guarantees closed dialogs, changed sessions/generations, revoked
+    /// capabilities, superseded searches/previews/stops/community clicks, or
+    /// mismatched/replaced `Accept` previews are silently dropped without
+    /// revoking any newer pending ticket.
+    pub fn authorize_deferred_event(
+        &mut self,
+        event: &LyricMatchEvent,
+        ticket: LyricMatchEventTicket,
+    ) -> bool {
+        if ticket.session_id == 0
+            || ticket.seq == 0
+            || !self.matches_session(ticket.generation, ticket.session_id)
+        {
+            return false;
+        }
+        match event {
+            LyricMatchEvent::Search { query, generation } => {
+                if *generation != ticket.generation
+                    || !self.snapshot.capabilities.search
+                    || query.trim().is_empty()
+                    || self.latest_search_ticket != Some(ticket)
+                {
+                    return false;
+                }
+                self.latest_search_ticket = None;
+                true
+            }
+            LyricMatchEvent::Stop { generation } => {
+                if *generation != ticket.generation
+                    || !self.can_stop()
+                    || self.latest_stop_ticket != Some(ticket)
+                {
+                    return false;
+                }
+                self.latest_stop_ticket = None;
+                true
+            }
+            LyricMatchEvent::Preview {
+                candidate_key,
+                generation,
+            } => {
+                if *generation != ticket.generation
+                    || !self.can_preview()
+                    || self.selected_key.as_deref() != Some(candidate_key.as_str())
+                    || !self
+                        .snapshot
+                        .candidates
+                        .iter()
+                        .any(|c| c.key == *candidate_key)
+                    || self.latest_preview_ticket != Some(ticket)
+                {
+                    return false;
+                }
+                self.latest_preview_ticket = None;
+                true
+            }
+            LyricMatchEvent::Accept {
+                key,
+                preview_generation,
+                generation,
+                into_editor,
+            } => {
+                if *generation != ticket.generation
+                    || !self.can_apply()
+                    || *into_editor != self.snapshot.into_editor
+                    || self.selected_key.as_deref() != Some(key.as_str())
+                {
+                    return false;
+                }
+                let Some(preview) = self.active_preview() else {
+                    return false;
+                };
+                if preview.generation != *preview_generation
+                    || preview.candidate_key.as_deref() != Some(key.as_str())
+                {
+                    return false;
+                }
+                let Some(pending) = self.accept_pending.as_mut() else {
+                    return false;
+                };
+                if pending.ticket != ticket
+                    || pending.dispatched
+                    || pending.generation != *generation
+                    || pending.session_id != ticket.session_id
+                    || pending.preview_generation != *preview_generation
+                    || pending.key != *key
+                    || pending.into_editor != *into_editor
+                {
+                    return false;
+                }
+                pending.dispatched = true;
+                true
+            }
+            LyricMatchEvent::OpenCommunityOriginal { key, generation } => {
+                if *generation != ticket.generation
+                    || !self.can_open_community_original()
+                    || self.selected_key.as_deref() != Some(key.as_str())
+                    || self.latest_community_ticket != Some(ticket)
+                {
+                    return false;
+                }
+                self.latest_community_ticket = None;
+                true
+            }
+            LyricMatchEvent::Dismiss { generation } => {
+                if *generation != ticket.generation {
+                    return false;
+                }
+                let Some(pending) = self.dismiss_pending.as_mut() else {
+                    return false;
+                };
+                if pending.ticket != ticket
+                    || pending.dispatched
+                    || pending.generation != *generation
+                    || pending.session_id != ticket.session_id
+                {
+                    return false;
+                }
+                pending.dispatched = true;
+                true
+            }
+        }
     }
 
     /// Keyboard Up/Down navigation across currently visible candidate rows.
-    /// Returns `(visible_index, PreviewEvent)` when selection moves.
-    pub fn step_candidate_selection(
+    /// Returns `(visible_index, ticket, PreviewEvent)` when selection moves.
+    pub fn step_candidate_selection_ticketed(
         &mut self,
         down: bool,
         expected_generation: LyricMatchGeneration,
-    ) -> Option<(usize, LyricMatchEvent)> {
+    ) -> Option<(usize, LyricMatchEventTicket, LyricMatchEvent)> {
         if !self.snapshot.open
             || self.snapshot.generation != expected_generation
             || !self.snapshot.capabilities.preview
@@ -1027,8 +1521,19 @@ impl LyricMatchModel {
             (Some(i), false) => i.saturating_sub(1),
         };
         let next_key = visible_keys[next_idx].clone();
-        let ev = self.select_candidate(&next_key, expected_generation)?;
-        Some((next_idx, ev))
+        let (ticket, ev) = self.select_candidate_ticketed(&next_key, expected_generation)?;
+        Some((next_idx, ticket, ev))
+    }
+
+    /// Keyboard Up/Down navigation across currently visible candidate rows.
+    /// Returns `(visible_index, PreviewEvent)` when selection moves.
+    pub fn step_candidate_selection(
+        &mut self,
+        down: bool,
+        expected_generation: LyricMatchGeneration,
+    ) -> Option<(usize, LyricMatchEvent)> {
+        self.step_candidate_selection_ticketed(down, expected_generation)
+            .map(|(idx, _, ev)| (idx, ev))
     }
 
     /// Keyboard Left/Right navigation across source tabs.
