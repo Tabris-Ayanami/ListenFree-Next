@@ -773,6 +773,23 @@ pub fn run() -> anyhow::Result<()> {
         )
     })?;
 
+    // Explicit developer/acceptance route. A bad endpoint is a startup error,
+    // never a fallback that could run a second audio device. The normal
+    // product route is unchanged until source/OS/stats/spectrum integration.
+    let remote_profile = std::env::var_os("LISTENFREE_CORE_PROFILE").map(std::path::PathBuf::from);
+    let using_remote = remote_profile.is_some();
+    let remote_queue: Option<Arc<RwLock<Arc<Vec<QueueItemData>>>>> =
+        using_remote.then(|| Arc::new(RwLock::new(Arc::new(Vec::new()))));
+    let remote_interface = if let Some(profile) = remote_profile.as_deref() {
+        let profile = profile.canonicalize().map_err(|_| anyhow::anyhow!("independent core profile is unavailable"))?;
+        let gui_data = data_dir.canonicalize()?;
+        anyhow::ensure!(profile != gui_data && !profile.starts_with(&gui_data),
+            "use a separate independent-core test profile");
+        let interface = PlaybackInterface::attach_remote(&profile, remote_queue.as_ref().unwrap().clone())?;
+        tracing::info!("[startup] independent local playback core connected; GUI has no decoder/device");
+        Some(interface)
+    } else { None };
+
     // 启动预取：建窗前只有 pool 是硬依赖（MelioraAssetSource 要用它），而
     // app_data / playback_session / settings 三个 JSON 与主题目录枚举和
     // "连接 + 迁移"互不依赖——在 create_pool 的 block_on 期间并行读，首帧前
@@ -785,7 +802,10 @@ pub fn run() -> anyhow::Result<()> {
     };
     let preload_session = {
         let path = data_dir.join("playback_session.json");
-        meliora_core::RUNTIME.spawn_blocking(move || PlaybackSessionStorageWorker::load(&path))
+        meliora_core::RUNTIME.spawn_blocking(move || {
+            if using_remote { meliora_playback::session_storage::PlaybackSessionData::default() }
+            else { PlaybackSessionStorageWorker::load(&path) }
+        })
     };
     let preload_settings = {
         let path = data_dir.join("settings.json");
@@ -900,12 +920,17 @@ pub fn run() -> anyhow::Result<()> {
             .and_then(|position| playback_session.queue.get(position))
             .map(|item| CurrentTrack::new(item.get_path().clone()));
 
-        let queue: Arc<RwLock<Arc<Vec<QueueItemData>>>> =
-            Arc::new(RwLock::new(Arc::clone(&playback_session.queue)));
+        let queue: Arc<RwLock<Arc<Vec<QueueItemData>>>> = remote_queue.unwrap_or_else(||
+            Arc::new(RwLock::new(Arc::clone(&playback_session.queue))));
 
-        let (queue_tx, queue_rx) = tokio::sync::watch::channel(playback_session.clone());
-        meliora_core::RUNTIME
-            .spawn(PlaybackSessionStorageWorker::new(session_file, queue_rx).run());
+        let queue_tx = if using_remote {
+            // The core is the only queue/session writer in remote mode.
+            None
+        } else {
+            let (queue_tx, queue_rx) = tokio::sync::watch::channel(playback_session.clone());
+            meliora_core::RUNTIME.spawn(PlaybackSessionStorageWorker::new(session_file, queue_rx).run());
+            Some(queue_tx)
+        };
 
         // settings watcher/save 的上层副作用派发（Phase B1 拆分反转）：member
         // 无法命名上层 Global，启动时注册一次；watcher 应用 outcome 与
@@ -960,7 +985,7 @@ pub fn run() -> anyhow::Result<()> {
         // 唤醒恢复出来的在线队列条目：签名流 URL 在应用关闭期间过期了，
         // 就在后台重新取一个新 URL，并让当前曲目/信息区都以新 URL 为键。
         #[cfg(feature = "online_sources")]
-        refresh_restored_online_urls(cx, &queue, &playback_settings);
+        if !using_remote { refresh_restored_online_urls(cx, &queue, &playback_settings); }
 
         super::keymap::load_default_keymap(cx);
 
@@ -1080,13 +1105,15 @@ pub fn run() -> anyhow::Result<()> {
                 storage_data.playback_resume.as_ref()?.validated_offset(index, item.get_path())
             })
         } else { None };
-        let mut playback_interface: PlaybackInterface = PlaybackThread::start(
-            queue.clone(),
-            playback_settings,
-            last_volume,
-            playback_session,
-            queue_tx,
-        );
+        let mut playback_interface: PlaybackInterface = if let Some(interface) = remote_interface {
+            // The live core owns queue, volume, active song and mode. Only
+            // apply the GUI's local policy/equalizer, never a stale saved queue.
+            interface.update_settings(playback_settings);
+            interface
+        } else {
+            PlaybackThread::start(queue.clone(), playback_settings, last_volume,
+                playback_session, queue_tx.expect("local playback session writer"))
+        };
         // 事件消费循环在 UI 层（ui::playback_bridge）：图集回收漏斗的帧间
         // drain 是 UI 职责，playback 层只保留纯命令发送端。
         super::playback_bridge::start_broadcast(&mut playback_interface, cx);
@@ -1096,7 +1123,7 @@ pub fn run() -> anyhow::Result<()> {
         // 主动启动照旧解析；没有 CLI 文件时走 initial_position 的恢复跳转。
         let cli_queued = std::env::var_os(crate::RESTART_HANDOFF_ENV).is_none()
             && parse_args_and_prepare(&playback_interface);
-        if !cli_queued && let Some(pos) = initial_position {
+        if !using_remote && !cli_queued && let Some(pos) = initial_position {
             playback_interface.restore_session(pos, restore_offset, resume_playback);
         }
         cx.set_global(playback_interface);

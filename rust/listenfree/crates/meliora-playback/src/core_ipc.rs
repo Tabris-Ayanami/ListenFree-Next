@@ -2,6 +2,7 @@
 //! queue live in the host process; no PCM is copied to a client. Reconnecting
 //! clients obtain a playback-thread snapshot and optionally wait on event
 //! cursors. Indexed mutations are guarded at execution, not at dispatch.
+pub(crate) mod broker;
 pub mod client_session;
 mod endpoint;
 pub mod local_control;
@@ -118,6 +119,12 @@ pub struct QueueEntry {
     pub duration_s: Option<i64>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorePlaybackFailure {
+    pub cursor: u64,
+    pub consecutive: u8,
+    pub device: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayMetadata {
     pub title: Option<String>,
     pub artist: Option<String>,
@@ -140,8 +147,13 @@ pub struct Snapshot {
     pub volume: f64,
     pub mode: PlaybackMode,
     pub sample_rate: u32,
+    /// Active GUI subscription lease; goes false when the last viewer disconnects.
+    #[serde(default)]
+    pub position_broadcast_active: bool,
     pub metadata: Option<DisplayMetadata>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub failure: Option<CorePlaybackFailure>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -441,12 +453,14 @@ struct EventState {
     current_path: Option<PathBuf>,
     metadata: Option<DisplayMetadata>,
     last_error: Option<String>,
+    failure: Option<CorePlaybackFailure>,
 }
 struct Host {
     sender: tokio::sync::mpsc::UnboundedSender<PlaybackCommand>,
     sequence: Arc<(Mutex<EventState>, Condvar)>,
     gate: Mutex<()>,
     running: AtomicBool,
+    active_viewers: AtomicUsize,
     endpoint: Endpoint,
     address: SocketAddrV4,
 }
@@ -473,8 +487,12 @@ impl Host {
         } else {
             None
         };
-        let (cursor, sample_rate, last_error) =
-            (events.cursor, events.sample_rate, events.last_error.clone());
+        let (cursor, sample_rate, last_error, failure) = (
+            events.cursor,
+            events.sample_rate,
+            events.last_error.clone(),
+            events.failure.clone(),
+        );
         drop(events);
         let queue = (known != Some(reply.queue_revision)).then(|| {
             reply
@@ -504,11 +522,13 @@ impl Host {
             volume: reply.volume,
             mode: reply.mode,
             sample_rate,
+            position_broadcast_active: self.active_viewers.load(Ordering::Acquire) > 0,
             metadata,
             last_error,
+            failure,
         }
     }
-    fn request(&self, request: Request) -> Result<Response> {
+    fn request(&self, request: Request, viewer: &mut bool) -> Result<Response> {
         let same_instance = request.expected_instance == Some(self.endpoint.instance);
         let known = if same_instance {
             request.known_revision
@@ -622,7 +642,29 @@ impl Host {
                 );
                 Some(PlaybackCommand::SetPlaybackMode(mode))
             }
+            Action::Local {
+                control: LocalControl::PositionBroadcast { active },
+            } => {
+                // This is a connection lease, not a persistent core setting.
+                // _gate serializes aggregate changes with connection teardown.
+                ensure!(
+                    request.expected_revision.is_none() && request.expected_uid.is_none(),
+                    "position subscription cannot be scoped to a queue item"
+                );
+                if active != *viewer {
+                    if active {
+                        self.active_viewers.fetch_add(1, Ordering::AcqRel);
+                    } else {
+                        self.active_viewers.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    *viewer = active;
+                }
+                Some(PlaybackCommand::SetPositionBroadcastActive(
+                    self.active_viewers.load(Ordering::Acquire) > 0,
+                ))
+            }
             Action::Local { control } => Some(control.resolve()?),
+
             Action::Shutdown => Some(PlaybackCommand::Pause),
         };
         let reply = self.reply(request.expected_revision, request.expected_uid, command)?;
@@ -639,6 +681,20 @@ impl Host {
             self.sequence.1.notify_all();
         }
         Ok(response)
+    }
+    fn release_viewer(&self, viewer: bool) {
+        if !viewer {
+            return;
+        }
+        let _gate = self.gate.lock_recovered();
+        self.active_viewers.fetch_sub(1, Ordering::AcqRel);
+        if self.running.load(Ordering::Acquire) {
+            let _ = self
+                .sender
+                .send(PlaybackCommand::SetPositionBroadcastActive(
+                    self.active_viewers.load(Ordering::Acquire) > 0,
+                ));
+        }
     }
 }
 fn local_queue(paths: Vec<PathBuf>) -> Result<Vec<QueueItemData>> {
@@ -674,20 +730,24 @@ fn connection(io: TcpStream, host: Arc<Host>) {
     let Ok(mut io) = server_auth(io, &host.endpoint) else {
         return;
     };
+    let mut viewer = false;
     while host.running.load(Ordering::Acquire) {
         let request = match io.read() {
             Ok(Some(request)) => request,
             _ => break,
         };
-        let reply = host.request(request).unwrap_or_else(|e| Response {
-            accepted: false,
-            message: Some(format!("{e:#}")),
-            snapshot: None,
-        });
+        let reply = host
+            .request(request, &mut viewer)
+            .unwrap_or_else(|e| Response {
+                accepted: false,
+                message: Some(format!("{e:#}")),
+                snapshot: None,
+            });
         if io.write(&reply).is_err() {
             break;
         }
     }
+    host.release_viewer(viewer);
     if !host.running.load(Ordering::Acquire) {
         let _ = TcpStream::connect(host.address);
     }
@@ -851,6 +911,11 @@ pub fn serve(profile: &Path) -> Result<()> {
                         consecutive,
                         device,
                     } => {
+                        state.failure = Some(CorePlaybackFailure {
+                            cursor: state.cursor.wrapping_add(1),
+                            consecutive,
+                            device,
+                        });
                         state.last_error = Some(if device {
                             "audio output unavailable".into()
                         } else {
@@ -876,6 +941,7 @@ pub fn serve(profile: &Path) -> Result<()> {
         sequence,
         gate: Mutex::new(()),
         running: AtomicBool::new(true),
+        active_viewers: AtomicUsize::new(0),
         endpoint,
         address,
     });

@@ -19,13 +19,13 @@ use std::{
 };
 
 pub struct LocalMirror {
-    queue: Arc<RwLock<Vec<QueueItemData>>>,
+    queue: Arc<RwLock<Arc<Vec<QueueItemData>>>>,
     rows: HashMap<u64, QueueItemData>,
     order: Vec<u64>,
     last: Option<Snapshot>,
 }
 impl LocalMirror {
-    pub fn new(queue: Arc<RwLock<Vec<QueueItemData>>>) -> Self {
+    pub fn new(queue: Arc<RwLock<Arc<Vec<QueueItemData>>>>) -> Self {
         Self {
             queue,
             rows: HashMap::new(),
@@ -111,7 +111,7 @@ impl LocalMirror {
             );
             self.rows = new_rows;
             self.order = new_order;
-            *self.queue.write_recovered() = new_queue;
+            *self.queue.write_recovered() = Arc::new(new_queue);
             events.push(PlaybackEvent::QueueUpdated);
         } else {
             // The host may send a complete identical revision on forced refresh.
@@ -194,6 +194,22 @@ impl LocalMirror {
             ));
             events.push(PlaybackEvent::PlaybackModeChanged(current.mode));
         }
+        if let Some(failure) = &current.failure {
+            // A reconnect to a different host does not replay historical
+            // warnings when that host is already playing successfully.
+            let unseen = old.map_or(current.last_error.is_some(), |previous| {
+                previous
+                    .failure
+                    .as_ref()
+                    .is_none_or(|v| v.cursor != failure.cursor)
+            });
+            if unseen {
+                events.push(PlaybackEvent::PlaybackFailed {
+                    consecutive: failure.consecutive,
+                    device: failure.device,
+                });
+            }
+        }
         if old.is_none_or(|v| v.state != current.state) {
             events.push(PlaybackEvent::StateChanged(current.state));
         }
@@ -227,12 +243,14 @@ mod tests {
             volume: 0.8,
             mode: PlaybackMode::LoopAll,
             sample_rate: 48000,
+            position_broadcast_active: false,
             metadata: Some(DisplayMetadata {
                 title: Some("diagnostic".into()),
                 artist: None,
                 album: None,
             }),
             last_error: None,
+            failure: None,
         }
     }
     fn entry(uid: u64, name: &str) -> QueueEntry {
@@ -246,7 +264,7 @@ mod tests {
     }
     #[test]
     fn reconnect_and_reorder_preserve_local_uid_until_host_changes() {
-        let queue = Arc::new(RwLock::new(Vec::new()));
+        let queue = Arc::new(RwLock::new(Arc::new(Vec::new())));
         let mut mirror = LocalMirror::new(queue.clone());
         let entries = vec![entry(10, "local-a.wav"), entry(11, "local-b.wav")];
         let first = mirror

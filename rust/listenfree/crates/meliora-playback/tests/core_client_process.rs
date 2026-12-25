@@ -75,7 +75,7 @@ fn actual_core_client_keeps_queue_identity_and_reconnects() {
         sleep(Duration::from_millis(50));
     }
     assert!(endpoint.is_file());
-    let queue = Arc::new(RwLock::new(Vec::new()));
+    let queue = Arc::new(RwLock::new(Arc::new(Vec::new())));
     let (mut client, _) = LocalClientSession::connect(&profile, queue.clone()).unwrap();
     assert!(
         client
@@ -106,7 +106,40 @@ fn actual_core_client_keeps_queue_identity_and_reconnects() {
     );
     client.reconnect(&profile).unwrap();
     assert_eq!(queue.read().unwrap()[0].uid(), uid);
+    assert!(
+        client
+            .execute(PlaybackCommand::SetPositionBroadcastActive(true))
+            .unwrap()
+            .accepted
+    );
+    assert!(client.snapshot().position_broadcast_active);
     let instance = client.snapshot().instance;
+    let mut viewer = CoreClient::connect(&profile).unwrap();
+    let update = viewer
+        .request(&Request {
+            action: Action::Local {
+                control:
+                    meliora_playback::core_ipc::local_control::LocalControl::PositionBroadcast {
+                        active: true,
+                    },
+            },
+            expected_instance: Some(instance),
+            known_revision: None,
+            expected_revision: None,
+            expected_uid: None,
+        })
+        .unwrap();
+    assert!(update.snapshot.unwrap().position_broadcast_active);
+    drop(viewer);
+    // The primary viewer lease remains active after the second client leaves.
+    for _ in 0..10 {
+        let _ = client.refresh().unwrap();
+        if client.snapshot().position_broadcast_active {
+            break;
+        }
+        sleep(Duration::from_millis(20));
+    }
+    assert!(client.snapshot().position_broadcast_active);
     drop(client);
     // Virtual devices can stall when the build machine is busy. Leave clients
     // completely disconnected between bounded observations; do not infer
@@ -116,15 +149,28 @@ fn actual_core_client_keeps_queue_identity_and_reconnects() {
     for _ in 0..16 {
         let (client, _) = LocalClientSession::connect(&profile, queue.clone()).unwrap();
         assert_eq!(client.snapshot().instance, instance);
-        if client.snapshot().current_path.as_ref() == Some(&b) && client.snapshot().state == PlaybackState::Playing {
+        assert!(
+            !client.snapshot().position_broadcast_active,
+            "headless core retained visible-viewer lease"
+        );
+        if client.snapshot().current_path.as_ref() == Some(&b)
+            && client.snapshot().state == PlaybackState::Playing
+        {
             advanced = true;
             break;
         }
-        eprintln!("await natural boundary: {:?} {}ms", client.snapshot().current_path, client.snapshot().position_ms);
+        eprintln!(
+            "await natural boundary: {:?} {}ms",
+            client.snapshot().current_path,
+            client.snapshot().position_ms
+        );
         drop(client);
         sleep(Duration::from_millis(750));
     }
-    assert!(advanced, "core did not naturally advance while clients disconnected");
+    assert!(
+        advanced,
+        "core did not naturally advance while clients disconnected"
+    );
     let mut stop = CoreClient::connect(&profile).unwrap();
     let response = stop
         .request(&Request {

@@ -25,7 +25,7 @@ pub struct LocalClientSession {
 impl LocalClientSession {
     pub fn connect(
         profile: &Path,
-        queue: Arc<RwLock<Vec<QueueItemData>>>,
+        queue: Arc<RwLock<Arc<Vec<QueueItemData>>>>,
     ) -> Result<(Self, ClientUpdate)> {
         let client = CoreClient::connect(profile)?;
         let mut session = Self {
@@ -33,7 +33,10 @@ impl LocalClientSession {
             mirror: LocalMirror::new(queue),
         };
         let response = session.client.request(&Request::snapshot(None))?;
-        ensure!(response.accepted && response.snapshot.is_some(), "core did not provide an initial snapshot");
+        ensure!(
+            response.accepted && response.snapshot.is_some(),
+            "core did not provide an initial snapshot"
+        );
         let update = session.ingest(response)?;
         Ok((session, update))
     }
@@ -42,7 +45,10 @@ impl LocalClientSession {
         // Never carry an outstanding request or old known revision through
         // reconnect. The host validates the new authenticated endpoint first.
         let response = replacement.request(&Request::snapshot(None))?;
-        ensure!(response.accepted && response.snapshot.is_some(), "core did not provide a reconnect snapshot");
+        ensure!(
+            response.accepted && response.snapshot.is_some(),
+            "core did not provide a reconnect snapshot"
+        );
         let update = self.ingest(response)?;
         self.client = replacement;
         Ok(update)

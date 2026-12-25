@@ -25,6 +25,7 @@ pub struct PlaybackInterface {
     cmd_tx: UnboundedSender<PlaybackCommand>,
     events_rx: Option<UnboundedReceiver<PlaybackEvent>>,
     spectrum_tap: Option<SpectrumTapConsumer>,
+    remote: Option<crate::core_ipc::broker::RemoteControl>,
 }
 
 impl gpui::Global for PlaybackInterface {}
@@ -43,8 +44,22 @@ impl PlaybackInterface {
             cmd_tx,
             events_rx: Some(events_rx),
             spectrum_tap: Some(spectrum_tap),
+            remote: None,
         }
     }
+
+    /// Explicit local independent-core mode; no device or decoder is created
+    /// in the GUI. Ordinary playback keeps the existing endpoint until every
+    /// remote product capability is integrated and validated.
+    pub fn attach_remote(
+        profile: &std::path::Path,
+        queue: std::sync::Arc<std::sync::RwLock<std::sync::Arc<Vec<QueueItemData>>>>,
+    ) -> anyhow::Result<Self> {
+        let attached = crate::core_ipc::broker::attach(profile, queue)?;
+        Ok(Self { cmd_tx: attached.commands, events_rx: Some(attached.events),
+            spectrum_tap: None, remote: Some(attached.control) })
+    }
+    pub fn is_remote(&self) -> bool { self.remote.is_some() }
 
     /// 频谱抽头的消费端，频谱分析器启动时取走一次。
     pub fn take_spectrum_tap(&mut self) -> Option<SpectrumTapConsumer> {
@@ -63,6 +78,13 @@ impl PlaybackInterface {
     /// toast 只发一次：用户连点十次播放，不该弹十条同样的提示；第一次之后
     /// 只留日志。
     fn send(&self, command: PlaybackCommand) {
+        if let Some(remote) = &self.remote {
+            if !remote.submit(command) {
+                emit_toast(Toast::warning(tr!("LF_CORE_CONNECTION_UNAVAILABLE",
+                    "The independent playback core is not connected.")));
+            }
+            return;
+        }
         if self.cmd_tx.send(command).is_err() {
             if !PLAYBACK_GONE.swap(true, Ordering::Relaxed) {
                 tracing::error!("playback thread is gone; playback commands are being dropped");
