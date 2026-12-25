@@ -34,7 +34,9 @@ pub(super) enum OpenPurpose {
 
 /// 在播放线程之外打开好的媒体流，曲目切换时可立即挂上（无缝切歌前进）。
 pub struct PreparedMedia {
+    /// Stable requested marker for LX; actual refreshed path for legacy.
     pub(crate) path: PathBuf,
+    pub(crate) transport_path: PathBuf,
     pub(crate) stream: Box<dyn MediaStream>,
     pub(crate) duration_ms: Option<u64>,
     pub(crate) access: MediaAccess,
@@ -46,6 +48,7 @@ pub struct PreparedMedia {
 pub struct MediaController {
     media_stream: Option<Box<dyn MediaStream>>,
     current_path: Option<PathBuf>,
+    access: MediaAccess,
 }
 
 impl MediaController {
@@ -53,6 +56,7 @@ impl MediaController {
         Self {
             media_stream: None,
             current_path: None,
+            access: MediaAccess::default(),
         }
     }
 
@@ -129,7 +133,8 @@ impl MediaController {
         self.close();
 
         let (media_stream, duration_ms) =
-            Self::open_stream(path, refresh, OpenPurpose::Playback, access)?;
+            Self::open_stream(path, refresh, OpenPurpose::Playback, access.clone())?;
+        self.access = access;
 
         self.media_stream = Some(media_stream);
         self.current_path = Some(path.to_path_buf());
@@ -149,8 +154,12 @@ impl MediaController {
         &mut self,
         prepared: PreparedMedia,
     ) -> Result<Option<u64>, PlaybackStartError> {
+        #[cfg(feature = "online_sources")]
+        if !prepared.access.validate_path(&prepared.transport_path) {
+            return Err(PlaybackStartError::MediaError("media access denied".into()));
+        }
         info!(
-            path = %meliora_core::media::redact_media_path(&prepared.path.to_string_lossy()),
+            path = %meliora_core::media::redact_media_path(&prepared.transport_path.to_string_lossy()),
             "attaching pre-opened media stream"
         );
         self.close();
@@ -162,11 +171,12 @@ impl MediaController {
         #[cfg(feature = "online_sources")]
         {
             if prepared.access.allows_shared_cache()
-                && meliora_core::media::is_http_path(&prepared.path)
+                && meliora_core::media::is_http_path(&prepared.transport_path)
             {
-                meliora_core::media::http_source::spawn_audio_cache_for_path(&prepared.path, false);
+                meliora_core::media::http_source::spawn_audio_cache_for_path(&prepared.transport_path, false);
             }
         }
+        self.access = prepared.access;
         self.current_path = Some(prepared.path);
         Ok(duration_ms)
     }
@@ -179,7 +189,18 @@ impl MediaController {
         }
 
         self.current_path = None;
+        self.access = MediaAccess::default();
     }
+
+    pub fn set_queue_path(&mut self, path: PathBuf) {
+        self.current_path = Some(path);
+    }
+    #[cfg(feature = "online_sources")]
+    pub fn restricted(&self) -> bool {
+        matches!(self.access, MediaAccess::Approved { .. })
+    }
+    #[cfg(feature = "online_sources")]
+    pub fn is_authorized(&self) -> bool { self.access.is_authorized() }
 
     pub fn current_path(&self) -> Option<&Path> {
         self.current_path.as_deref()

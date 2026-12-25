@@ -123,6 +123,7 @@ fn kugou_cache_key(hash: &str, quality: Option<&str>) -> String {
 /// 依赖——订阅前缓存的试吃段会在订阅后继续播（至多 30 天年龄清扫自愈），
 /// 是有意接受的残余。
 pub fn audio_cache_key_for_path(path: &Path) -> Option<String> {
+    if crate::online_sources::is_reserved_queue_path(path) { return None; }
     #[cfg(feature = "online_sources")]
     if let Some(matched) = crate::online_sources::identify_path(path) {
         match matched.identity {

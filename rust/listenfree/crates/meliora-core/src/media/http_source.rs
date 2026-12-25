@@ -98,7 +98,27 @@ impl MediaAccess {
         matches!(self, Self::Legacy)
     }
 
+    /// Only exact active authority (or the explicitly compiled diagnostic
+    /// fixture) may resolve a reserved queue key; never legacy ambient HTTP.
+    pub fn can_resolve_queue_marker(&self) -> bool {
+        match self {
+            Self::Approved { .. } => self.is_authorized(),
+            #[cfg(feature = "listenfree_source_smoke")]
+            Self::Fixture { .. } => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_authorized(&self) -> bool {
+        match self {
+            Self::Denied => false,
+            Self::Approved { broker, .. } => broker.is_current(),
+            _ => true,
+        }
+    }
+
     pub fn validate_path(&self, path: &Path) -> bool {
+        if crate::online_sources::is_reserved_queue_path(path) { return false; }
         let Some(raw) = path.to_str() else {
             return matches!(self, Self::Legacy);
         };
@@ -185,6 +205,7 @@ pub fn open_http_media_with_access(
     populate_cache: bool,
     access: MediaAccess,
 ) -> anyhow::Result<Box<dyn MediaStream>> {
+    anyhow::ensure!(!crate::online_sources::is_reserved_queue_path(path), "reserved queue marker");
     if access.allows_shared_cache() {
         return open_http_media_inner(path, refresh, populate_cache);
     }
@@ -549,6 +570,7 @@ pub fn open_http_media_without_cache(
 /// 起播后按需布防整曲缓存。`known_miss` 表示调用方刚查过缓存且确认未命中，
 /// 好让 `spawn_background_cache_task` 跳过重复的目录扫描。
 pub fn spawn_audio_cache_for_path(path: &Path, known_miss: bool) {
+    if crate::online_sources::is_reserved_queue_path(path) { return; }
     let Some(text) = path.as_os_str().to_str() else {
         return;
     };
@@ -564,6 +586,7 @@ fn open_http_media_inner(
     refresh: Option<MediaUrlRefresh>,
     populate_cache: bool,
 ) -> anyhow::Result<Box<dyn MediaStream>> {
+    anyhow::ensure!(!crate::online_sources::is_reserved_queue_path(path), "reserved queue marker");
     // 优先探测本地音频磁盘缓存：若已完整缓存，直接走本地文件毫秒级秒开（跳过网络连接、TLS 握手与流式等待）。
     let cached_path = crate::media::audio_cache::get_cached_audio_path(path);
     open_http_media_with_cache(cached_path, path, refresh, populate_cache)

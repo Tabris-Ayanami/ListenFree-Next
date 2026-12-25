@@ -158,10 +158,18 @@ pub struct AudioEngine {
     /// Unknown 解码错误的「每曲一次」日志旗标（open 复位）：持续性写失败
     /// （例如解码环装不下大块 FLAC）逐包复现，不限频就是日志风暴。
     unknown_decode_logged: bool,
+    needs_device_after_revocation: bool,
 }
 
 /// 队列变更使预备失效后，同一首下一曲重新预备要推迟多久
 /// （见 [`AudioEngine::dropped_prepare`]）。
+fn reserved_marker(path: &Path) -> bool {
+    #[cfg(feature = "online_sources")]
+    { meliora_core::online_sources::is_reserved_queue_path(path) }
+    #[cfg(not(feature = "online_sources"))]
+    { let _ = path; false }
+}
+
 const PREPARE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// 后台预备失败后，同一路径重新预备要推迟多久。要长到让永远打不开的下一曲每个
@@ -172,6 +180,7 @@ const PREPARE_FAILURE_COOLDOWN: std::time::Duration = std::time::Duration::from_
 /// 送回播放线程的后台预备结果。
 struct PrepareOutcome {
     path: PathBuf,
+    transport_path: PathBuf,
     access: meliora_core::media::http_source::MediaAccess,
     result: Result<(Box<dyn MediaStream>, Option<u64>), String>,
 }
@@ -225,6 +234,7 @@ impl AudioEngine {
             failed_prepare: None,
             prepare_cancel: None,
             unknown_decode_logged: false,
+            needs_device_after_revocation: false,
         }
     }
 
@@ -354,12 +364,22 @@ impl AudioEngine {
                 let _mmcss_registration = meliora_core::devices::mmcss::register_playback_thread();
                 // 过期的签名 URL：首次打开失败，钩子重新取一个新路径，并对它
                 // 重试打开一次。结果里上报最终路径，好让调用方把它回写给队列。
-                let (path, result) = match MediaController::open_stream(
-                    &path,
-                    source_refresh,
-                    OpenPurpose::Prepare,
-                    access.clone(),
-                ) {
+                let marker = reserved_marker(&path);
+                #[cfg(feature = "online_sources")]
+                if marker && !access.can_resolve_queue_marker() {
+                    let _ = tx.send(PrepareOutcome {
+                        path: path.clone(), transport_path: path, access,
+                        result: Err("media access denied".to_owned()),
+                    });
+                    return;
+                }
+                let requested = path.clone();
+                let initial = if marker {
+                    Err(PlaybackStartError::MediaError("media access denied".into()))
+                } else {
+                    MediaController::open_stream(&path, source_refresh, OpenPurpose::Prepare, access.clone())
+                };
+                let (path, result) = match initial {
                     Ok(stream) => (path, Ok(stream)),
                     Err(err) => {
                         if cancel.load(Ordering::Relaxed) {
@@ -386,8 +406,10 @@ impl AudioEngine {
                         }
                     }
                 };
+                if cancel.load(Ordering::Relaxed) { return; }
                 let _ = tx.send(PrepareOutcome {
-                    path,
+                    path: if marker { requested } else { path.clone() },
+                    transport_path: path,
                     result,
                     access,
                 });
@@ -424,6 +446,7 @@ impl AudioEngine {
                         );
                         self.prepared = Some(PreparedMedia {
                             path: outcome.path.clone(),
+                            transport_path: outcome.transport_path,
                             stream,
                             duration_ms,
                             access: outcome.access.clone(),
@@ -524,7 +547,7 @@ impl AudioEngine {
             self.reset_resampler();
         }
 
-        let mut recreation_required = false;
+        let mut recreation_required = self.needs_device_after_revocation;
 
         if self.state != EngineState::Playing && self.device.has_stream() {
             // B 型风暴（每 0.2-0.5s 一次静音重建）的归属日志：reset 此前无任何
@@ -555,15 +578,32 @@ impl AudioEngine {
             .map(|hook| hook.access.clone())
             .unwrap_or_default();
         let refresh = online.map(|hook| hook.retry);
+        let marker = reserved_marker(path);
+        #[cfg(feature = "online_sources")]
+        if marker && !access.can_resolve_queue_marker() {
+            self.fail_open();
+            return Err(PlaybackStartError::MediaError("media access denied".into()));
+        }
+        let matching = self.prepared.as_ref().is_some_and(|p| p.path == path && p.access == access);
+        let resolved = if marker && !matching {
+            match refresh.as_ref().and_then(|hook| hook()) {
+                Some(fresh) => Some(fresh),
+                None => { self.fail_open(); return Err(PlaybackStartError::MediaError("media access denied".into())); }
+            }
+        } else { None };
+        let transport_path = resolved.as_deref().unwrap_or(path);
         let duration_ms = match self.prepared.take() {
             Some(prepared) if prepared.path == path && prepared.access == access => {
-                self.media.attach_prepared(prepared)?
+                match self.media.attach_prepared(prepared) {
+                    Ok(d) => d,
+                    Err(e) => { self.fail_open(); return Err(e); }
+                }
             }
             Some(stale) => {
                 // 只有队列变更能改写目标；它的 QueueUpdated 已经丢弃了预备的流，
                 // 所以这里出现陈旧且不匹配的流很罕见——直接丢掉即可。
                 drop(stale);
-                match self.media.open(path, refresh.clone(), access.clone()) {
+                match self.media.open(transport_path, refresh.clone(), access.clone()) {
                     Ok(d) => d,
                     Err(e) => {
                         self.fail_open();
@@ -572,7 +612,7 @@ impl AudioEngine {
                 }
             }
             // media.open 内部已 close 旧流；fail_open 的 close 幂等。
-            None => match self.media.open(path, refresh.clone(), access.clone()) {
+            None => match self.media.open(transport_path, refresh.clone(), access.clone()) {
                 Ok(d) => d,
                 Err(e) => {
                     self.fail_open();
@@ -580,6 +620,8 @@ impl AudioEngine {
                 }
             },
         };
+
+        if marker { self.media.set_queue_path(path.to_owned()); }
 
         if recreation_required {
             if let Err(e) = self.device.create_stream(None) {
@@ -592,6 +634,7 @@ impl AudioEngine {
                 )));
             }
             self.sync_eq_format();
+            self.needs_device_after_revocation = false;
 
             if let Err(e) = self.device.play() {
                 error!("Device was recreated and we still can't play: {:?}", e);
@@ -831,6 +874,34 @@ impl AudioEngine {
     }
 
     /// 取当前已加载曲目的路径（若有）。
+    #[cfg(feature = "online_sources")]
+    pub fn has_restricted_media(&self) -> bool { self.media.restricted() }
+    #[cfg(feature = "online_sources")]
+    pub fn invalidate_source_preparations_for_quality(&mut self) {
+        if self.prepare_request.as_deref().is_some_and(reserved_marker)
+            || self.prepared.as_ref().is_some_and(|p| reserved_marker(&p.path)) {
+            self.drop_prepared();
+            self.clear_prepare_failure_cooldown();
+        }
+    }
+    #[cfg(feature = "online_sources")]
+    pub fn invalidate_source_preparations(&mut self) {
+        let in_flight = self.prepare_request.as_deref().is_some_and(reserved_marker);
+        let revoked = self.prepared.as_ref().is_some_and(|p| reserved_marker(&p.path) && !p.access.is_authorized());
+        if in_flight || revoked { self.drop_prepared(); self.clear_prepare_failure_cooldown(); }
+    }
+    #[cfg(feature = "online_sources")]
+    pub fn authorization_valid(&self) -> bool { self.media.is_authorized() }
+    #[cfg(feature = "online_sources")]
+    pub fn discard_revoked_media(&mut self) {
+        // Do not drain previously authorized PCM after explicit revocation.
+        self.drain = DrainState::Inactive;
+        // Silence the physical output before waiting for decoder/fill cleanup.
+        self.device.close_stream();
+        self.needs_device_after_revocation = true;
+        self.stop();
+        self.drop_prepared();
+    }
     pub fn current_path(&self) -> Option<&Path> {
         self.media.current_path()
     }

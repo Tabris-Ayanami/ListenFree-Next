@@ -40,6 +40,26 @@ impl OnlineQuality {
     }
 }
 
+/// Original SettingsPage.qml streaming quality, separate from upstream KuGou.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LxStreamingQuality {
+    #[default]
+    #[serde(rename = "flac")]
+    Lossless,
+    #[serde(rename = "320k")]
+    High,
+    #[serde(rename = "128k")]
+    Standard,
+}
+impl LxStreamingQuality {
+    pub const fn as_setting_value(self) -> &'static str {
+        match self { Self::Lossless => "flac", Self::High => "320k", Self::Standard => "128k" }
+    }
+    pub fn from_setting_value(value: &str) -> Option<Self> {
+        match value { "flac" => Some(Self::Lossless), "320k" => Some(Self::High), "128k" => Some(Self::Standard), _ => None }
+    }
+}
+
 /// Original SettingsPage.qml:784. Affects song activation only, not Play All.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PlayActionBehavior {
@@ -165,6 +185,8 @@ pub struct PlaybackSettings {
     /// 酷狗在线播放音质。默认标准 128 kbps。
     #[serde(default, deserialize_with = "crate::deserialize_lenient")]
     pub online_quality: OnlineQuality,
+    #[serde(default, deserialize_with = "crate::deserialize_lenient")]
+    pub lx_streaming_quality: LxStreamingQuality,
 
     /// 在线（酷狗）下载写入的目录。`None` 表示用平台的默认 Downloads 文件夹。
     #[serde(default)]
@@ -214,6 +236,7 @@ impl Default for PlaybackSettings {
             consume: false,
             audio_cache_enabled: true,
             online_quality: OnlineQuality::default(),
+            lx_streaming_quality: LxStreamingQuality::default(),
             download_dir: None,
         }
     }
@@ -222,6 +245,19 @@ impl Default for PlaybackSettings {
 #[cfg(test)]
 mod tests {
     use super::{PlaybackSettings, PlayActionBehavior};
+
+    #[test]
+    fn original_streaming_quality_default_and_roundtrip() {
+        use super::LxStreamingQuality;
+        let mut settings: PlaybackSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.lx_streaming_quality, LxStreamingQuality::Lossless);
+        for key in ["flac", "320k", "128k"] {
+            settings.lx_streaming_quality = LxStreamingQuality::from_setting_value(key).unwrap();
+            let restored: PlaybackSettings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+            assert_eq!(restored.lx_streaming_quality.as_setting_value(), key);
+        }
+        assert!(LxStreamingQuality::from_setting_value("HiRes").is_none());
+    }
 
     #[test]
     fn original_modes_default_serialization_and_cycle() {

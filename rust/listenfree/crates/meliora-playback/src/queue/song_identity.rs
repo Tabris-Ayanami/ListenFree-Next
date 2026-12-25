@@ -10,6 +10,8 @@ pub(crate) enum SongIdentity {
     Source { script_id: String, source: String, track_id: String },
     #[cfg(feature = "online_sources")]
     OtherOnline(super::OnlineIdentity),
+    #[cfg(feature = "online_sources")]
+    AuthorizedSource(PathBuf),
 }
 
 /// Lexical normalization only, never canonicalize/probe thousands of files.
@@ -48,6 +50,8 @@ pub(crate) fn key(item: &QueueItemData) -> Option<SongIdentity> {
     #[cfg(feature = "online_sources")]
     if let Some(identity) = item.online_identity() {
         return Some(match identity {
+            super::OnlineIdentity::AuthorizedLx(track) =>
+                SongIdentity::AuthorizedSource(track.queue_marker()),
             super::OnlineIdentity::ListenFreeSource { script_id, source, track_id, .. } =>
                 SongIdentity::Source { script_id: script_id.clone(), source: source.to_ascii_lowercase(), track_id: track_id.clone() },
             other => SongIdentity::OtherOnline(other.clone()),

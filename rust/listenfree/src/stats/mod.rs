@@ -144,6 +144,12 @@ pub fn song_info(
         // 统计侧改键会制造历史孤儿行，维持现状。
         let key = match identity {
             Some(OnlineIdentity::Kugou { mix_song_id, .. }) => format!("kugou:{mix_song_id}"),
+            Some(OnlineIdentity::AuthorizedLx(track)) => format!(
+                "lx:{}:{}:{}",
+                track.selection().digest().len(),
+                track.selection().digest(),
+                serde_json::json!([track.platform().id(), track.track_id()])
+            ),
             Some(OnlineIdentity::ListenFreeSource {
                 script_id,
                 source,

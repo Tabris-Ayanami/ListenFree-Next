@@ -114,12 +114,28 @@ impl<'de> serde::Deserialize<'de> for QueueItemData {
             .as_ref()
             .and_then(|p| p.duration)
             .or(raw.duration);
+        #[cfg(feature = "online_sources")]
+        let path = match &raw.online_identity {
+            Some(OnlineIdentity::AuthorizedLx(track)) => track.queue_marker(),
+            _ if meliora_core::online_sources::is_reserved_queue_path(&raw.path) =>
+                return Err(serde::de::Error::custom("reserved queue path without authorized identity")),
+            _ => raw.path,
+        };
+        #[cfg(not(feature = "online_sources"))]
+        let path = raw.path;
+        #[cfg(feature = "online_sources")]
+        let authorized_lx = matches!(raw.online_identity, Some(OnlineIdentity::AuthorizedLx(_)));
+        #[cfg(not(feature = "online_sources"))]
+        let authorized_lx = false;
         Ok(QueueItemData {
             uid: NEXT_UID.fetch_add(1, Ordering::Relaxed),
-            db_id: raw.db_id,
-            db_album_id: raw.db_album_id,
-            path: raw.path,
-            persisted_ui: raw.persisted_ui,
+            db_id: if authorized_lx { None } else { raw.db_id },
+            db_album_id: if authorized_lx { None } else { raw.db_album_id },
+            path,
+            persisted_ui: raw.persisted_ui.map(|mut ui| {
+                if authorized_lx { ui.cover_url = None; }
+                ui
+            }),
             duration: Arc::new(AtomicI64::new(
                 persisted_duration.unwrap_or(UNKNOWN_DURATION),
             )),
@@ -223,9 +239,32 @@ impl QueueItemData {
         }
     }
 
+    /// Construct a source-bound queue item without retaining any transport URL.
+    #[cfg(feature = "online_sources")]
+    pub fn from_authorized_catalog(
+        track: meliora_core::online_sources::lx_resolver::AuthorizedLxTrack,
+        item: &meliora_core::online_sources::catalog_search::CatalogItem,
+    ) -> Result<Self, meliora_core::online_sources::lx_host::HostError> {
+        track.music_event(item)?;
+        Ok(Self::with_ui_data(track.queue_marker(), QueueItemUIData {
+            album_id: None,
+            name: Some(item.title.clone().into()),
+            artist_name: Some(item.artist.clone().into()),
+            source: DataSource::Metadata,
+            duration: item.duration_ms.and_then(|ms| i64::try_from(ms / 1000).ok()),
+            cover_url: None, // resolved independently by the provider's cover path, not media URL
+        }).with_online_identity(OnlineIdentity::AuthorizedLx(track)))
+    }
+
     /// 挂上在线音源身份，使过期的流 URL 之后（例如会话恢复时）能够重新取回。
     #[cfg(feature = "online_sources")]
     pub fn with_online_identity(mut self, identity: OnlineIdentity) -> Self {
+        if let OnlineIdentity::AuthorizedLx(track) = &identity {
+            self.path = track.queue_marker();
+            self.db_id = None;
+            self.db_album_id = None;
+            if let Some(ui) = &mut self.persisted_ui { ui.cover_url = None; }
+        }
         self.online_identity = Some(identity);
         self
     }
@@ -297,6 +336,8 @@ impl QueueItemData {
     /// 替换所存路径。酷狗在线流程用它刷新已入队曲目的（会过期的）流 URL，
     /// 而不是再排入一个重复条目。
     pub fn replace_path(&mut self, path: PathBuf) {
+        #[cfg(feature = "online_sources")]
+        if matches!(self.online_identity, Some(OnlineIdentity::AuthorizedLx(_))) { return; }
         self.path = path;
     }
 
@@ -347,6 +388,46 @@ mod tests {
         let restored: QueueItemData = serde_json::from_str(&json).unwrap();
         assert_eq!(restored, a);
         assert_ne!(restored.uid(), a.uid());
+    }
+
+    #[cfg(feature = "online_sources")]
+    #[test]
+    fn authorized_lx_queue_roundtrip_never_keeps_transport_path() {
+        use meliora_core::online_sources::{
+            catalog_search::{CatalogItem, CatalogCategory, CatalogProvider},
+            lx_resolver::{AuthorizedLxTrack, LxQuality},
+        };
+        let token = serde_json::from_value(serde_json::json!({
+            "digest": "a".repeat(64), "activation": "b".repeat(32)
+        })).unwrap();
+        let catalog = CatalogItem {
+            provider: CatalogProvider::Netease, category: CatalogCategory::Songs,
+            id: "123".to_owned(), title: "Synthetic title".to_owned(), artist: "Synthetic artist".to_owned(),
+            album: "Synthetic album".to_owned(), album_id: Some("55".to_owned()),
+            duration_ms: Some(21000), count: None, artwork: None,
+        };
+        let track = AuthorizedLxTrack::from_catalog(token, &catalog, LxQuality::Lossless).unwrap();
+        let mut item = QueueItemData::from_authorized_catalog(track.clone(), &catalog).unwrap();
+        let marker = track.queue_marker();
+        let ephemeral = "https://example.com/test?token=synthetic";
+        item.replace_path(PathBuf::from(ephemeral));
+        assert_eq!(item.get_path(), &marker);
+        let mut saved = serde_json::to_value(&item).unwrap();
+        assert!(!saved.to_string().contains(ephemeral));
+        saved["path"] = serde_json::json!(ephemeral);
+        saved["db_id"] = serde_json::json!(99);
+        let decoded: QueueItemData = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(decoded.get_path(), &marker);
+        assert_eq!(decoded.get_db_id(), None);
+        assert_eq!(decoded.persisted_display(), item.persisted_display());
+        saved["path"] = serde_json::json!(marker);
+        saved["online_identity"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<QueueItemData>(saved).is_err());
+        let display = decoded.persisted_display().unwrap();
+        let reconstructed = track.catalog_from_display(&display);
+        assert_eq!(reconstructed.album, catalog.album);
+        assert_eq!(reconstructed.album_id, catalog.album_id);
+        assert_eq!(reconstructed.duration_ms, catalog.duration_ms);
     }
 
     #[cfg(feature = "online_sources")]

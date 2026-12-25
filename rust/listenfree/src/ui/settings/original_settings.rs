@@ -154,6 +154,8 @@ fn select_value(key: &str, s: &Settings) -> Option<&'static str> {
     match key {
         "playback.defaultMode" => Some(s.playback.default_mode.unwrap_or_default().as_setting_value()),
         "playback.playActionBehavior" => Some(s.playback.play_action_behavior.as_setting_value()),
+        #[cfg(all(windows, feature = "online_sources"))]
+        "playback.quality" => Some(s.playback.lx_streaming_quality.as_setting_value()),
         "ui.language" => Some(if zh(s) { "ZhCn" } else { "EnUs" }),
         "lyrics.alignment" => Some(s.interface.lyric_display_options().alignment),
         "lyrics.currentLineAnchor" => Some(s.interface.lyric_display_options().anchor),
@@ -196,6 +198,12 @@ fn select(key: &str, value: &str, cx: &mut App) {
                 _ => return,
             };
             cx.global::<meliora_playback::interface::PlaybackInterface>().set_playback_mode(mode);
+        }
+        #[cfg(all(windows, feature = "online_sources"))]
+        ("playback.quality", value) => {
+            if let Some(quality) = meliora_settings::playback::LxStreamingQuality::from_setting_value(value) {
+                save(cx, |s| s.playback.lx_streaming_quality = quality);
+            }
         }
         ("playback.playActionBehavior", "AppendToQueue" | "ReplaceCurrentList") => {
             use meliora_settings::playback::PlayActionBehavior;
