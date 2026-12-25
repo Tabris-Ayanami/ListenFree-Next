@@ -28,6 +28,7 @@ pub(crate) fn host(cx: &mut App) -> Entity<OnlineCatalog> {
     cx.set_global(CatalogHost(entity.clone()));
     entity
 }
+pub(crate) fn open_collection(item:CatalogItem,cx:&mut App){host(cx).update(cx,|h,cx|h.open_detail(item,cx));}
 pub(crate) fn is_scope(cx: &App) -> bool {
     matches!(
         cx.global::<Models>().switcher_model.read(cx).current(),

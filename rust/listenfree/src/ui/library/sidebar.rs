@@ -423,6 +423,8 @@ impl Sidebar {
             }
             PrimaryNavKey::Playlists => {
                 let label: SharedString = tr!("NAV_PLAYLISTS", "Playlists").into();
+                #[cfg(all(feature="online_sources",not(feature="kugou")))]
+                { NavEntrySpec {id:"nav-playlists",icon_path:LISTENFREE_NAV_PLAYLISTS,label,tooltip:None,message:Some(ViewSwitchMessage::OnlinePlaylists),active:matches!(sidebar_view,ViewSwitchMessage::OnlinePlaylists),enabled:true} }
                 #[cfg(feature = "kugou")]
                 {
                     NavEntrySpec {
@@ -435,7 +437,7 @@ impl Sidebar {
                         enabled,
                     }
                 }
-                #[cfg(not(feature = "kugou"))]
+                #[cfg(all(not(feature = "kugou"),not(feature = "online_sources")))]
                 {
                     NavEntrySpec {
                         id: "nav-playlists",
@@ -532,7 +534,11 @@ impl Render for Sidebar {
         let current_view = self.nav_model.read(cx).current();
         let two_column = two_column_enabled(cx);
 
-        let sidebar_view = if two_column && current_view.is_detail_page() {
+        let online_detail = {
+            #[cfg(feature="online_sources")] {matches!(current_view,ViewSwitchMessage::OnlineCollection(_))}
+            #[cfg(not(feature="online_sources"))] {false}
+        };
+        let sidebar_view = if online_detail || (two_column && current_view.is_detail_page()) {
             self.nav_model
                 .read(cx)
                 .last_matching(ViewSwitchMessage::is_key_page)

@@ -205,6 +205,8 @@ pub enum ViewSwitchMessage {
     #[cfg(feature = "online_sources")]
     Radio,
     #[cfg(feature = "online_sources")]
+    OnlinePlaylists,
+    #[cfg(feature = "online_sources")]
     OnlineSearch,
     #[cfg(feature = "online_sources")]
     OnlineCollection(u64),

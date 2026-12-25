@@ -377,6 +377,7 @@ impl Header {
                     Some(Box::new(move |action,window,cx| {
                         if matches!(action,EnrichedInputAction::Accept) {
                             if crate::ui::library::radio_host::is_scope(cx) { crate::ui::library::radio_host::filter_text(&input_for_submit.borrow(),cx); }
+                            else if crate::ui::library::online_playlist_host::is_scope(cx) {crate::ui::library::online_playlist_host::filter_text(&input_for_submit.borrow(),cx);}
                             else { crate::ui::search::online_catalog::submit(&input_for_submit.borrow(),cx); }
                             window.blur();
                         }
@@ -384,6 +385,7 @@ impl Header {
                 cx.subscribe(&input,move |_:&mut Header,_,text:&SharedString,cx| {
                     *typed.borrow_mut()=text.to_string();
                     if crate::ui::library::radio_host::is_scope(cx) { crate::ui::library::radio_host::filter_text(text.as_ref(),cx); }
+                    else if crate::ui::library::online_playlist_host::is_scope(cx) {crate::ui::library::online_playlist_host::filter_text(text.as_ref(),cx);}
                 }).detach();
                 input
             };
@@ -392,11 +394,14 @@ impl Header {
                 let cn=cx.global::<SettingsGlobal>().model.read(cx).interface.language.starts_with("zh");
                 let placeholder:SharedString=if nav.read(cx).current()==ViewSwitchMessage::Radio {
                     if cn {"在电台中搜索".into()} else {"Search in Radio".into()}
-                } else if cn {"在线搜索".into()} else {"Search online".into()};
+                } else if nav.read(cx).current()==ViewSwitchMessage::OnlinePlaylists {if cn {"在歌单中搜索".into()} else {"Search in Playlists".into()}} else if cn {"在线搜索".into()} else {"Search online".into()};
                 this.online_filter.update(cx,|input,cx|input.set_placeholder(cx,placeholder));
                 if nav.read(cx).current()==ViewSwitchMessage::Radio {
                     let query=crate::ui::library::radio_host::current_query(cx).unwrap_or_default();
                     if this.online_filter.read(cx).content.as_ref()!=query { this.online_filter.update(cx,|input,cx|input.set_value(cx,query.into())); }
+                } else if nav.read(cx).current()==ViewSwitchMessage::OnlinePlaylists {
+                    let query=crate::ui::library::online_playlist_host::current_query(cx).unwrap_or_default();
+                    if this.online_filter.read(cx).content.as_ref()!=query {this.online_filter.update(cx,|input,cx|input.set_value(cx,query.into()));}
                 } else if nav.read(cx).current()==ViewSwitchMessage::OnlineSearch {
                     if let Some(query)=crate::ui::search::online_catalog::current_query(cx) {
                         if this.online_filter.read(cx).content.as_ref()!=query {
@@ -416,7 +421,7 @@ impl Header {
                     let cn=cx.global::<SettingsGlobal>().model.read(cx).interface.language.starts_with("zh");
                     let placeholder:SharedString=if crate::ui::library::radio_host::is_scope(cx) {
                         if cn {"在电台中搜索".into()} else {"Search in Radio".into()}
-                    }else if cn {"在线搜索".into()}else{"Search online".into()};
+                    }else if crate::ui::library::online_playlist_host::is_scope(cx) {if cn {"在歌单中搜索".into()}else{"Search in Playlists".into()}}else if cn {"在线搜索".into()}else{"Search online".into()};
                     this.online_filter.update(cx,|input,cx|input.set_placeholder(cx,placeholder));
                 }
                 cx.notify();
@@ -446,7 +451,7 @@ impl Render for Header {
         let _render = crate::tally_render(crate::RenderedView::Header);
         let mosaic=crate::ui::library::album_view::mosaic_host::mosaic_active(cx);
         #[cfg(feature = "online_sources")]
-        let online_active=crate::ui::search::online_catalog::is_scope(cx)||crate::ui::library::radio_host::is_scope(cx);
+        let online_active=crate::ui::search::online_catalog::is_scope(cx)||crate::ui::library::radio_host::is_scope(cx)||crate::ui::library::online_playlist_host::is_scope(cx);
         #[cfg(not(feature = "online_sources"))]
         let online_active=false;
         if !mosaic && !online_active {self.search_width_motion=(210.,210.,std::time::Instant::now());}
@@ -659,7 +664,7 @@ impl Render for Header {
             .child(
                 {
                 #[cfg(feature = "online_sources")]
-                let online_scope=crate::ui::search::online_catalog::is_scope(cx)||crate::ui::library::radio_host::is_scope(cx);
+                let online_scope=crate::ui::search::online_catalog::is_scope(cx)||crate::ui::library::radio_host::is_scope(cx)||crate::ui::library::online_playlist_host::is_scope(cx);
                 #[cfg(not(feature = "online_sources"))]
                 let online_scope=false;
                 if online_scope {
@@ -672,6 +677,7 @@ impl Render for Header {
                             .child(div().id("listenfree-online-search-submit").cursor_pointer().on_click(move |_,window,cx| {
                                 let query=input.read(cx).content.to_string();
                                 if crate::ui::library::radio_host::is_scope(cx) {crate::ui::library::radio_host::filter_text(&query,cx);}
+                                else if crate::ui::library::online_playlist_host::is_scope(cx) {crate::ui::library::online_playlist_host::filter_text(&query,cx);}
                                 else {crate::ui::search::online_catalog::submit(&query,cx);}
                                 window.blur();
                             }).child(icon(SEARCH).size(ICON_SM).text_color(theme.text_secondary)))
