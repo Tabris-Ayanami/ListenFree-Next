@@ -167,6 +167,7 @@ fn select_value(key: &str, s: &Settings) -> Option<&'static str> {
         "lyrics.secondaryLineOrder" if s.interface.lyrics_show_translation && s.interface.lyrics_show_romanization =>
             Some(if s.interface.lyrics_romanization_first { "RomanizationFirst" } else { "TranslationFirst" }),
         "appearance.albumLayout" => Some(s.interface.album_layout.setting_value()),
+        "nowPlaying.backgroundStyle" => Some(s.interface.now_playing_background.setting_value()),
         "background.type" => Some(s.interface.background_mode.setting_value()),
         "appearance.mode" => Some(match s.interface.theme.as_deref() {
             None | Some("system") => "System",
@@ -234,6 +235,11 @@ fn select(key: &str, value: &str, cx: &mut App) {
         ("appearance.albumLayout", "Grid" | "Mosaic") => {
             use meliora_settings::interface::AlbumLayout;
             save(cx, |s| s.interface.album_layout = if value == "Mosaic" { AlbumLayout::Mosaic } else { AlbumLayout::Grid });
+            cx.refresh_windows();
+        }
+        ("nowPlaying.backgroundStyle", "SolidMaterial" | "BlurredArtwork" | "DynamicFlow") => {
+            use meliora_settings::interface::NowPlayingBackgroundStyle;
+            save(cx, |s| s.interface.now_playing_background = NowPlayingBackgroundStyle::parse(value));
             cx.refresh_windows();
         }
         ("background.type", "Color" | "AutoCover") => {

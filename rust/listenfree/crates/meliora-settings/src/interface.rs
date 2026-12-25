@@ -29,6 +29,18 @@ impl AlbumLayout {
     }
 }
 
+/// Original settings_schema.h nowPlaying.backgroundStyle (default SolidMaterial).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NowPlayingBackgroundStyle {
+    #[default] SolidMaterial,
+    BlurredArtwork,
+    DynamicFlow,
+}
+impl NowPlayingBackgroundStyle {
+    pub const fn setting_value(self) -> &'static str { match self { Self::SolidMaterial => "SolidMaterial", Self::BlurredArtwork => "BlurredArtwork", Self::DynamicFlow => "DynamicFlow" } }
+    pub fn parse(value: &str) -> Self { match value { "BlurredArtwork" => Self::BlurredArtwork, "DynamicFlow" => Self::DynamicFlow, _ => Self::SolidMaterial } }
+}
+
 /// Five original background types; unsupported media types remain representable
 /// for portable profiles but are not exposed as active features until implemented.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -100,6 +112,8 @@ pub struct InterfaceSettings {
     pub grid_min_item_width: f32,
     #[serde(default, deserialize_with = "crate::deserialize_lenient")]
     pub album_layout: AlbumLayout,
+    #[serde(default, deserialize_with = "crate::deserialize_lenient")]
+    pub now_playing_background: NowPlayingBackgroundStyle,
     #[serde(default, deserialize_with = "crate::deserialize_lenient")]
     pub background_mode: BackgroundMode,
     /// Original QColor, packed RRGGBBAA (preserves non-percent alpha bytes).
@@ -250,6 +264,7 @@ impl Default for InterfaceSettings {
             startup_library_view: StartupLibraryView::default(),
             grid_min_item_width: default_grid_min_item_width(),
             album_layout: AlbumLayout::default(),
+            now_playing_background: NowPlayingBackgroundStyle::default(),
             background_mode: BackgroundMode::AutoCover,
             background_color_rgba: default_background_color(),
             background_mask: 0,
@@ -283,6 +298,20 @@ impl Default for InterfaceSettings {
 #[cfg(test)]
 mod original_defaults {
     use super::*;
+    #[test]
+    fn original_now_playing_background_values_and_defaults() {
+        let default: InterfaceSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(default.now_playing_background, NowPlayingBackgroundStyle::SolidMaterial);
+        for style in [NowPlayingBackgroundStyle::SolidMaterial,
+            NowPlayingBackgroundStyle::BlurredArtwork, NowPlayingBackgroundStyle::DynamicFlow] {
+            let value = style.setting_value();
+            assert_eq!(NowPlayingBackgroundStyle::parse(value), style);
+            let mut setting = InterfaceSettings::default();
+            setting.now_playing_background = style;
+            let restored: InterfaceSettings = serde_json::from_str(&serde_json::to_string(&setting).unwrap()).unwrap();
+            assert_eq!(restored.now_playing_background, style);
+        }
+    }
     #[test]
     fn original_background_defaults_and_exact_rgba_roundtrip() {
         let default: InterfaceSettings=serde_json::from_str("{}").unwrap();
