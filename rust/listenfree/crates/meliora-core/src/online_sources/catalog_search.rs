@@ -14,12 +14,14 @@ pub const PAGE_SIZE: u32 = 30;
 pub enum CatalogProvider {
     Kuwo,
     Netease,
+    Bilibili,
 }
 impl CatalogProvider {
     pub const fn id(self) -> &'static str {
         match self {
             Self::Kuwo => "kw",
             Self::Netease => "wy",
+            Self::Bilibili => "bili",
         }
     }
 }
@@ -48,6 +50,10 @@ pub struct CatalogItem {
 pub struct CatalogPage {
     pub rows: Vec<CatalogItem>,
     pub total: Option<u64>,
+    /// Provider-native page count when categories are filtered after search.
+    pub page_count: Option<u32>,
+    /// Some metadata detail requests failed; rows are still verified.
+    pub partial: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CatalogError {
@@ -63,6 +69,8 @@ pub enum CatalogError {
     UnsupportedResponse,
     #[error("catalog service rejected request")]
     Service,
+    #[error("stored provider account invalid, revoked, or unavailable")]
+    Account,
 }
 
 fn endpoint(
@@ -84,6 +92,7 @@ fn endpoint(
     let mut url = match provider {
         CatalogProvider::Kuwo => Url::parse("https://search.kuwo.cn/r.s"),
         CatalogProvider::Netease => Url::parse("https://music.163.com/api/search/get/web"),
+        CatalogProvider::Bilibili => return Err(CatalogError::UnsupportedResponse),
     }
     .expect("static catalog endpoint");
     match provider {
@@ -114,6 +123,7 @@ fn endpoint(
                 .append_pair("limit", &PAGE_SIZE.to_string())
                 .append_pair("offset", &offset.to_string());
         }
+        CatalogProvider::Bilibili => return Err(CatalogError::UnsupportedResponse),
     }
     Ok(url)
 }
@@ -163,6 +173,9 @@ pub async fn search(
     query: &str,
     page: u32,
 ) -> Result<CatalogPage, CatalogError> {
+    if provider == CatalogProvider::Bilibili {
+        return super::bilibili_catalog::search(category, query, page).await;
+    }
     let url = endpoint(provider, category, query, page)?;
     parse_response(provider, category, &request_metadata(provider, url).await?)
 }
@@ -423,6 +436,11 @@ pub fn catalog_cover_url(raw: &str) -> Option<Url> {
             let mid=path.strip_prefix("/music/photo_new/T002R500x500M000")?.strip_suffix(".jpg")?;
             if mid.is_empty() || mid.len()>64 || !mid.bytes().all(|b| b.is_ascii_alphanumeric()) {return None;}
         }
+        "i0.hdslb.com" | "i1.hdslb.com" | "i2.hdslb.com" | "i3.hdslb.com" => {
+            let file=path.strip_prefix("/bfs/archive/")?;
+            let (hash, _)=file.rsplit_once('.')?;
+            if !(32..=64).contains(&hash.len()) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {return None;}
+        }
         "d.musicapp.migu.cn" => {
             if !path.starts_with("/data/oss/service") {
                 return None;
@@ -570,6 +588,7 @@ fn item(provider: CatalogProvider, category: CatalogCategory, v: &Value) -> Opti
             r.count = number(&v["trackCount"]);
             r.artwork = artwork(&v["coverImgUrl"]);
         }
+        (CatalogProvider::Bilibili,_)=>return None,
     }
     (!r.title.is_empty()).then_some(r)
 }
@@ -641,6 +660,9 @@ fn detail_endpoint(item: &CatalogItem) -> Result<Url, CatalogError> {
 }
 
 pub async fn collection_detail(item: &CatalogItem) -> Result<CatalogDetail, CatalogError> {
+    if item.provider == CatalogProvider::Bilibili {
+        return super::bilibili_catalog::detail(item).await;
+    }
     if item.provider == CatalogProvider::Kuwo && item.category == CatalogCategory::Playlists {
         return kuwo_playlist_detail(item).await;
     }
@@ -1083,6 +1105,7 @@ fn parse_response(
                 },
             )
         }
+        CatalogProvider::Bilibili=>return Err(CatalogError::UnsupportedResponse),
     };
     let total = number(&parent[total_key]);
     let values = match parent.get(rows_key) {
@@ -1091,6 +1114,8 @@ fn parse_response(
             return Ok(CatalogPage {
                 rows: Vec::new(),
                 total,
+                page_count: None,
+                partial: false,
             });
         }
         _ => return Err(CatalogError::UnsupportedResponse),
@@ -1108,7 +1133,7 @@ fn parse_response(
     if !values.is_empty() && rows.is_empty() {
         return Err(CatalogError::UnsupportedResponse);
     }
-    Ok(CatalogPage { rows, total })
+    Ok(CatalogPage { rows, total, page_count: None, partial: false })
 }
 
 #[cfg(test)]

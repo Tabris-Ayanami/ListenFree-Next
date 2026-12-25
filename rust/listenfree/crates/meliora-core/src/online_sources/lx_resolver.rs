@@ -44,10 +44,11 @@ impl LxCatalogPlatform {
             Self::Netease => "wy",
         }
     }
-    fn from_catalog(provider: CatalogProvider) -> Self {
+    fn from_catalog(provider: CatalogProvider) -> Option<Self> {
         match provider {
-            CatalogProvider::Kuwo => Self::Kuwo,
-            CatalogProvider::Netease => Self::Netease,
+            CatalogProvider::Kuwo => Some(Self::Kuwo),
+            CatalogProvider::Netease => Some(Self::Netease),
+            CatalogProvider::Bilibili => None,
         }
     }
 }
@@ -87,7 +88,7 @@ impl AuthorizedLxTrack {
         }
         Ok(Self {
             selection,
-            platform: LxCatalogPlatform::from_catalog(item.provider),
+            platform: LxCatalogPlatform::from_catalog(item.provider).ok_or(HostError::Protocol)?,
             track_id: item.id.clone(),
             quality,
             album: bounded_text(&item.album),
@@ -159,7 +160,7 @@ impl AuthorizedLxTrack {
     /// fabricated; the resolver's initialized declarations are checked instead.
     pub fn music_event(&self, item: &CatalogItem) -> Result<Value, HostError> {
         if item.category != CatalogCategory::Songs
-            || self.platform != LxCatalogPlatform::from_catalog(item.provider)
+            || Some(self.platform) != LxCatalogPlatform::from_catalog(item.provider)
             || self.track_id != item.id
             || !valid_id(&self.track_id)
         {
@@ -319,7 +320,7 @@ pub fn remember_probe(selection: SourceSelection, declarations: Vec<super::lx_ho
     true
 }
 fn supports(declarations: &[super::lx_host::DeclaredSource], provider: CatalogProvider) -> bool {
-    declarations.iter().any(|source| source.platform == provider.id()
+    LxCatalogPlatform::from_catalog(provider).is_some() && declarations.iter().any(|source| source.platform == provider.id()
         && source.actions.iter().any(|action| action == "musicUrl")
         && source.qualities.iter().any(|quality| matches!(quality.as_str(), "flac" | "320k" | "128k" | "flac24bit")))
 }

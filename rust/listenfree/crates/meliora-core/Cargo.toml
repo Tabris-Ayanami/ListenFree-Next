@@ -14,7 +14,7 @@ kugou = ["dep:md-5", "dep:num-bigint-dig", "dep:zed-reqwest"]
 alloc-guard = ["dep:meliora-test-support"]
 # async-trait 由本 feature 拉入：OnlineSourceProvider trait 与 KugouSource impl 的
 # #[async_trait] 都在本门控模块树内，裸构建不编译它（cargo 1.100 unused-dep 检查点名）。
-online_sources = ["dep:zed-reqwest", "dep:async-trait", "dep:quick-xml", "tokio/process"]
+online_sources = ["dep:zed-reqwest", "dep:async-trait", "dep:quick-xml", "dep:aes", "dep:cbc", "dep:num-bigint-dig", "dep:md-5", "tokio/process"]
 # Developer-only trusted loopback fixture. Never enables third-party scripts.
 listenfree_source_smoke = ["online_sources"]
 # toasts 的 with_duration 门控（无自有依赖，由根 online 转发）。
@@ -23,6 +23,8 @@ online = []
 [dependencies]
 unicode-normalization = "0.1"
 zeroize = "1"
+aes = { version = "=0.8.4", optional = true, features = ["zeroize"] }
+cbc = { version = "=0.1.2", optional = true, features = ["zeroize"] }
 anyhow = "1"
 # alloc-guard feature 下链进 lib 的豁免钩子载体（与 [dev-dependencies] 同路径：
 # dev 供 member 自身测试目标，optional 供 feature 门控的 lib 代码）。
@@ -45,7 +47,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 intx = "0.1"
 lofty = "0.25"
 md-5 = { version = "0.11", optional = true }
-num-bigint-dig = { version = "0.9", optional = true, default-features = false, features = ["std"] }
+num-bigint-dig = { version = "0.9", optional = true, default-features = false, features = ["std", "zeroize"] }
 quick-xml = { version = "=0.41.0", optional = true }
 rand = "0.9"
 rtrb = "0.3"

@@ -123,6 +123,9 @@ pub struct InterfaceSettings {
     pub background_mask: u8,
     #[serde(default)]
     pub reduced_motion: bool,
+    /// Original account.bilibili.sourceEnabled (opt-in; no credentials here).
+    #[serde(default)]
+    pub bilibili_source_enabled: bool,
     // Original SettingsPage.qml / LyricsPanel.qml defaults.
     #[serde(default = "default_lyric_text_size")]
     pub lyrics_text_size: u32,
@@ -269,6 +272,7 @@ impl Default for InterfaceSettings {
             background_color_rgba: default_background_color(),
             background_mask: 0,
             reduced_motion: false,
+            bilibili_source_enabled: false,
             lyrics_text_size: default_lyric_text_size(),
             lyrics_alignment: default_lyric_center(),
             lyrics_current_line_anchor: default_lyric_center(),

@@ -48,6 +48,7 @@ macro_rules! booleans {
             "appearance", "lyrics.showRomanization", interface.lyrics_show_romanization;
             "appearance", "lyrics.wordTimingEnabled", interface.lyrics_word_timing;
             "appearance", "lyrics.karaokeEnabled", interface.lyrics_karaoke;
+            "source", "account.bilibili.sourceEnabled", interface.bilibili_source_enabled;
             "other", "list.rememberScrollPosition", interface.remember_scroll_position;
             "other", "window.askBeforeClosing", interface.ask_before_closing;
             "shortcuts", "shortcuts.application.enabled", interface.application_shortcuts_enabled;

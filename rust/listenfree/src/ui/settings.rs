@@ -24,7 +24,7 @@ pub(crate) mod shortcut_capture;
 pub(crate) mod shortcut_host;
 mod sources;
 mod listenfree_source_manager;
-#[allow(dead_code, unused_imports)] // Secure account backend is not connected yet; do not expose inputs.
+#[allow(dead_code, unused_imports)] // Shared controlled modal; secure host enables inputs only on Windows.
 mod listenfree_account_cookie;
 mod stats;
 

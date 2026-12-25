@@ -165,10 +165,7 @@ impl SettingsCategory {
     /// True for QML categories that have no backing engine yet (rendered via
     /// an honest `UnavailableCard` with zero fake toggles/logins/persistence).
     pub(crate) fn is_unavailable(self) -> bool {
-        matches!(
-            self,
-            Self::Downloads | Self::Accounts
-        )
+        self==Self::Downloads || (self==Self::Accounts && !cfg!(feature="online_sources"))
     }
 
     /// True for sections that occupy full content height without outer scroll.
@@ -178,9 +175,10 @@ impl SettingsCategory {
 
     /// Whether the section entity may stay alive across category switches.
     /// Equalizer MUST remain `false` so leaving it drops `EqualizerView` and
-    /// decrements `spectrum_viewers` (stopping the FFT tap immediately).
+    /// decrements `spectrum_viewers`. Accounts likewise retire/wipe the modal
+    /// and abort in-flight login validation as soon as that section is left.
     pub(crate) fn cacheable(self) -> bool {
-        !matches!(self, Self::Equalizer | Self::Shortcuts | Self::Backup) && !self.is_unavailable()
+        !matches!(self, Self::Equalizer | Self::Shortcuts | Self::Backup | Self::Accounts) && !self.is_unavailable()
     }
 
     /// Stable identifier used in logs and `[frame] section=` attribution.
@@ -1071,14 +1069,12 @@ mod tests {
         assert!(!SettingsCategory::Equalizer.cacheable());
         assert!(SettingsCategory::Equalizer.fills_height());
 
-        for cat in [
-            SettingsCategory::Downloads,
-            SettingsCategory::Accounts,
-        ] {
-            assert!(cat.is_unavailable());
-            assert!(!cat.cacheable());
-            assert!(!cat.fills_height());
-        }
+        assert!(SettingsCategory::Downloads.is_unavailable());
+        assert!(!SettingsCategory::Downloads.cacheable());
+        assert!(!SettingsCategory::Downloads.fills_height());
+        assert_eq!(SettingsCategory::Accounts.is_unavailable(),!cfg!(feature="online_sources"));
+        assert!(!SettingsCategory::Accounts.cacheable());
+        assert!(!SettingsCategory::Accounts.fills_height());
 
         assert!(!SettingsCategory::Backup.is_unavailable());
         assert!(!SettingsCategory::Backup.cacheable());

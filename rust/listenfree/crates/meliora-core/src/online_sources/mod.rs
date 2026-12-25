@@ -123,6 +123,7 @@ pub mod lx_host;
 pub mod catalog_search;
 pub mod metadata_catalog;
 pub mod account;
+mod bilibili_catalog;
 pub mod radio_catalog;
 pub mod playlist_catalog;
 

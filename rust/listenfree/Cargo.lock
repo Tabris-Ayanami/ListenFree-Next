@@ -4372,12 +4372,14 @@ dependencies = [
 name = "meliora-core"
 version = "0.0.9"
 dependencies = [
+ "aes",
  "anyhow",
  "async-trait",
  "audioadapter-buffers",
  "base64",
  "bitflags 2.13.1",
  "bytes",
+ "cbc",
  "chrono",
  "cntp_i18n",
  "cntp_i18n_gen",
