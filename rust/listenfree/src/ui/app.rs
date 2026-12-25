@@ -88,6 +88,7 @@ pub(crate) struct MainWindow {
     pub image_cache: Entity<MelioraImageCache>,
     pub toast_layer: Entity<ToastLayer>,
     pub track_editor: Option<Entity<super::library::track_editor::TrackEditorDialog>>,
+    pub metadata_match: Option<Entity<super::library::metadata_match::ListenFreeMetadataMatchDialog>>,
     pub track_editor_generation: u64,
     canvas_transition: meliora_ui_core::canvas_background::ColorTransition,
     detail_motion: DetailMotion,
@@ -153,6 +154,7 @@ impl Render for MainWindow {
                         .occlude().backdrop_filter(super::controls::island_glass_filters())
                         .bg(queue_tint).child(self.right_sidebar.detail_queue())))
                 .when_some(self.track_editor.clone(), |this, editor| this.child(editor))
+                .when_some(self.metadata_match.clone(), |this, dialog| this.child(dialog))
                 .child(self.toast_layer.clone());
         }
         self.detail_queue_motion=QueueMotion::new();
@@ -293,6 +295,7 @@ impl Render for MainWindow {
                     .child(self.missing_folder_dialog.clone())
                     .child(self.corrupt_settings_dialog.clone())
                     .when_some(self.track_editor.clone(), |this, editor| this.child(editor))
+                    .when_some(self.metadata_match.clone(),|this,dialog|this.child(dialog))
                     .when(!morph.moving,|d|d.child(self.toast_layer.clone())),
             ))
             .when_some(morph_source, |outer, source| {
@@ -715,6 +718,7 @@ fn build_main_window(
             }),
             toast_layer,
             track_editor: None,
+            metadata_match: None,
             track_editor_generation: 0,
         }
     });

@@ -1651,6 +1651,15 @@ impl ImmersiveView {
         }
     }
 
+    pub(super) fn refresh_edited_artwork(&mut self,cx:&mut Context<Self>){
+        self.image_element_key=self.image_element_key.wrapping_add(1);
+        if self.active {
+            self.backdrop_key=None;self.backdrop_task=None;
+            if let Some(task)=self.prefetch_task.take(){task.abort();}
+            self.prefetched_art=None;self.arm_backdrop(cx);cx.notify();
+        }
+    }
+
     pub(super) fn set_morph_presentation(&mut self, visible:bool, hide_cover:bool, cx:&mut Context<Self>) {
         self.set_active(visible,cx);
         if self.cover_in_transition != hide_cover {

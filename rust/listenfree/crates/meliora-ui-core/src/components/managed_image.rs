@@ -261,6 +261,22 @@ static RENDER_CACHE: OnceLock<Mutex<RenderCache>> = OnceLock::new();
 struct RenderCacheKey {
     key: ManagedImageKey,
     thumb: u32,
+    revision: u64,
+}
+static LOCAL_ARTWORK_REVISION: AtomicU64=AtomicU64::new(0);
+/// Bumped on actual library changes or explicit local artwork writes. Only
+/// local identities use it; remote/bundled images and zero-change scans keep
+/// their cache keys. Generation in both cache and element state prevents a
+/// slow old decode from overwriting a newer artwork.
+pub fn local_artwork_revision()->u64{LOCAL_ARTWORK_REVISION.load(Ordering::Acquire)}
+pub fn invalidate_local_artwork(){LOCAL_ARTWORK_REVISION.fetch_add(1,Ordering::AcqRel);}
+fn revision_for(key:&ManagedImageKey)->u64{
+    if matches!(key,ManagedImageKey::Album(_)|ManagedImageKey::Track(_)|ManagedImageKey::TrackFile(_)){local_artwork_revision()}else{0}
+}
+impl RenderCacheKey {
+    fn new(key:ManagedImageKey,thumb:u32)->Self{
+        let revision=revision_for(&key);Self{key,thumb,revision}
+    }
 }
 
 struct RenderCache {
@@ -495,6 +511,7 @@ pub fn queue_orphan_tile_drop(image: Arc<RenderImage>) {
         RenderCacheKey {
             key: ManagedImageKey::orphan(),
             thumb: u32::MAX,
+            revision: 0,
         },
         image,
     );
@@ -630,11 +647,7 @@ fn partition_ready(
     entries.into_iter().partition(|entry| entry.due <= now)
 }
 
-fn render_cache_lookup(key: &ManagedImageKey, thumb: u32) -> Option<Arc<RenderImage>> {
-    let cache_key = RenderCacheKey {
-        key: key.clone(),
-        thumb,
-    };
+fn render_cache_lookup(cache_key: RenderCacheKey) -> Option<Arc<RenderImage>> {
 
     let mut cache = lock_render_cache();
 
@@ -650,8 +663,7 @@ fn render_cache_lookup(key: &ManagedImageKey, thumb: u32) -> Option<Arc<RenderIm
     Some(hit)
 }
 
-fn render_cache_insert(key: ManagedImageKey, thumb: u32, image: Arc<RenderImage>) {
-    let cache_key = RenderCacheKey { key, thumb };
+fn render_cache_insert(cache_key:RenderCacheKey, image: Arc<RenderImage>) {
     let new_bytes = image_bytes(&image);
 
     let mut cache = lock_render_cache();
@@ -689,6 +701,7 @@ impl ManagedImageKey {
         thumb_size: u32,
         cache: ImageCacheMode,
     ) -> anyhow::Result<Option<Arc<RenderImage>>> {
+        let revision=revision_for(self);
         let backdrop_target = match cache {
             ImageCacheMode::RenderCache => {
                 // 硬不变量：RenderCache 模式必须带非零 thumb。构造器默认
@@ -708,7 +721,7 @@ impl ManagedImageKey {
                      正按全尺寸解码 + 零缓存的最贵形态运行"
                 );
                 if thumb_size > 0
-                    && let Some(image) = render_cache_lookup(self, thumb_size)
+                    && let Some(image) = render_cache_lookup(RenderCacheKey{key:self.clone(),thumb:thumb_size,revision})
                 {
                     return Ok(Some(image));
                 }
@@ -722,6 +735,7 @@ impl ManagedImageKey {
                 let cache_key = RenderCacheKey {
                     key: self.clone(),
                     thumb,
+                    revision,
                 };
                 if let Some(image) = backdrop_cache_lookup(&cache_key) {
                     return Ok(Some(image));
@@ -801,10 +815,12 @@ impl ManagedImageKey {
             }
             _ => decoded,
         };
+        // An old generation must not re-enter any live cache after a scan.
+        if revision_for(self)!=revision {return Ok(None);}
         match cache {
             ImageCacheMode::RenderCache => {
                 if thumb_size > 0 {
-                    render_cache_insert(self.clone(), thumb_size, image.clone());
+                    render_cache_insert(RenderCacheKey{key:self.clone(),thumb:thumb_size,revision}, image.clone());
                 }
             }
             ImageCacheMode::Backdrop(_) => {
@@ -816,6 +832,7 @@ impl ManagedImageKey {
                     RenderCacheKey {
                         key: self.clone(),
                         thumb: cache_thumb,
+                        revision,
                     },
                     image.clone(),
                 );
@@ -1095,10 +1112,7 @@ pub fn backdrop_decode_allowed() -> bool {
 /// 生新解码——`arm_backdrop` 据此绕过背压阀门直接交换，连跳时阀门排水
 /// （1s/套，2026-11-04 决议）不再拖住已经就绪的下一首。
 pub fn backdrop_cache_contains(key: &ManagedImageKey, w: u32, h: u32) -> bool {
-    let cache_key = RenderCacheKey {
-        key: key.clone(),
-        thumb: pack_backdrop_thumb(w, h),
-    };
+    let cache_key=RenderCacheKey::new(key.clone(),pack_backdrop_thumb(w,h));
     lock_backdrop_cache().cache.contains_key(&cache_key)
 }
 
@@ -1141,13 +1155,13 @@ fn request_image(
     let bridge: ImageBridge = Arc::new(OnceLock::new());
     let bridge_clone = bridge.clone();
     let task_key = key.clone();
-    let result_key = RenderCacheKey {
-        key: key.clone(),
-        thumb: thumb_size,
-    };
+    let result_key=RenderCacheKey::new(key.clone(),thumb_size);
+    let result_revision=result_key.revision;
 
     let handle = meliora_core::RUNTIME.spawn(async move {
-        let result = task_key.retrieve(pool, thumb_size, cache).await;
+        let result = if revision_for(&task_key)==result_revision {
+            task_key.retrieve(pool,thumb_size,cache).await
+        } else {Ok(None)};
         let image = match &result {
             Ok(img) => img.clone(),
             Err(_) => None,
@@ -1215,10 +1229,7 @@ fn request_image(
     state.image = None;
     state.bridge = Some(bridge);
     state.task = Some(abort);
-    state.cache_key = RenderCacheKey {
-        key,
-        thumb: thumb_size,
-    };
+    state.cache_key=RenderCacheKey{key,thumb:thumb_size,revision:result_revision};
 }
 
 /// 重新键化被复用的元素状态：取消旧的 retrieve，把它持有的所有图像交还漏斗，再按新键重来。
@@ -1234,10 +1245,7 @@ fn restart_image(
     }
     let previous = std::mem::replace(
         &mut state.cache_key,
-        RenderCacheKey {
-            key: key.clone(),
-            thumb: thumb_size,
-        },
+        RenderCacheKey::new(key.clone(),thumb_size),
     );
     for image in take_held_images(state) {
         queue_tile_drop(previous.clone(), image);
@@ -1255,16 +1263,17 @@ pub enum ImageReady {
 /// transition; no additional decoding/cache slot. The original image-state
 /// retirement funnel still owns GPU tile disposal and observes Arc holders.
 #[derive(Clone,Default)]
-pub struct CurrentArtwork(Rc<RefCell<Option<(ManagedImageKey,Arc<RenderImage>)>>>);
+pub struct CurrentArtwork(Rc<RefCell<Option<(ManagedImageKey,u64,Arc<RenderImage>)>>>);
 impl CurrentArtwork {
     pub fn clear(&self) { self.0.borrow_mut().take(); }
     pub fn for_key(&self,key:&ManagedImageKey)->Option<Arc<RenderImage>> {
-        self.0.borrow().as_ref().filter(|(k,_)| k==key).map(|(_,image)|image.clone())
+        self.0.borrow().as_ref().filter(|(k,rev,_)| k==key&&*rev==revision_for(key)).map(|(_,_,image)|image.clone())
     }
     fn publish(&self,key:&ManagedImageKey,image:&Arc<RenderImage>) {
         let mut slot=self.0.borrow_mut();
-        if !slot.as_ref().is_some_and(|(k,old)| k==key && Arc::ptr_eq(old,image)) {
-            *slot=Some((key.clone(),image.clone()));
+        let rev=revision_for(key);
+        if !slot.as_ref().is_some_and(|(k,r,old)| k==key && *r==rev && Arc::ptr_eq(old,image)) {
+            *slot=Some((key.clone(),rev,image.clone()));
         }
     }
 }
@@ -1374,10 +1383,7 @@ impl Element for ManagedImage {
                 image: None,
                 bridge: None,
                 task: None,
-                cache_key: RenderCacheKey {
-                    key: init_key.clone(),
-                    thumb: thumb_size,
-                },
+                cache_key: RenderCacheKey::new(init_key.clone(),thumb_size),
             };
             cx.on_release(|this: &mut ManagedImageState, _cx| {
                 // 先中止未完成的取回任务。瓦片回收统一走回收漏斗：on_release
@@ -1401,10 +1407,7 @@ impl Element for ManagedImage {
 
         // keyed state 按元素位置寻址，所以索引键列表（在线行、队列）会把同一个槽位交给
         // 另一张封面。就地换键，而不是永远绘制那张过期图像。
-        let desired = RenderCacheKey {
-            key,
-            thumb: thumb_size,
-        };
+        let desired=RenderCacheKey::new(key,thumb_size);
         if entity.read(cx).cache_key != desired {
             entity.update(cx, |state, cx| {
                 restart_image(state, desired.key.clone(), thumb_size, cache, cx);
@@ -1703,6 +1706,7 @@ mod tests {
         RenderCacheKey {
             key: ManagedImageKey::Album(album),
             thumb,
+            revision:0,
         }
     }
 
@@ -1931,6 +1935,7 @@ mod tests {
         let orphan_key = RenderCacheKey {
             key: ManagedImageKey::orphan(),
             thumb: u32::MAX,
+            revision:0,
         };
         let plan = run_plan(
             vec![

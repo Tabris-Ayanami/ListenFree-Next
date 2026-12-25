@@ -328,6 +328,8 @@ pub fn build_models(
             // /重扫到的封面重新进入有界 FIFO 缓存，而不是此后每次缓存未命中都要
             // 付一次 DB 加载 + 解码 + 缩小。
             clear_shrunk_thumb_cache();
+            crate::components::managed_image::invalidate_local_artwork();
+            cx.refresh_windows();
             reload_availability(cx);
         }
     })

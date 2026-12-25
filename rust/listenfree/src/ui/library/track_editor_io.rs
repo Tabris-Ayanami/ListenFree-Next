@@ -170,6 +170,7 @@ pub(super) struct Snapshot {
     source: Stamp,
     sidecar: Option<Stamp>,
     pub can_save: bool,
+    pub duration_ms: u64,
 }
 
 fn writable_type(file: FileType) -> bool {
@@ -228,7 +229,7 @@ pub(super) fn read_track(id: i64, path: &Path) -> Result<Snapshot> {
                 duration: Some(format_duration_ms(duration)), modified: Some(modified),
             },
         },
-        source, sidecar: sidecar.map(|(s,_)| s), can_save,
+        source, sidecar: sidecar.map(|(s,_)| s), can_save, duration_ms: duration,
     })
 }
 
@@ -299,8 +300,16 @@ fn write_changes(tag: &mut Tag, draft: &EditorDraft) -> Result<()> {
 /// An existing LRC is updated after the audio file; if that second replacement
 /// fails, the caller reports the partial result honestly and requires reopen.
 pub(super) fn save_track(snapshot: &Snapshot, draft: &EditorDraft) -> Result<bool> {
+    save_track_with_artwork(snapshot,draft,None)
+}
+pub(super) fn save_track_with_artwork(snapshot: &Snapshot, draft: &EditorDraft, artwork: Option<&super::metadata_artwork::StagedArtwork>) -> Result<bool> {
     ensure!(snapshot.can_save && draft.matches_identity(snapshot.data.id, &snapshot.data.path), "该文件不可写或编辑身份已失效");
-    ensure!(draft.initial_fields == snapshot.data.fields && !draft.is_artwork_dirty(), "封面或草稿身份已失效，请重新打开");
+    ensure!(draft.initial_fields == snapshot.data.fields && draft.initial_artwork==snapshot.data.artwork, "封面或草稿身份已失效，请重新打开");
+    let replacement_picture=if draft.is_artwork_dirty() {
+        let artwork=artwork.context("没有用户已预览并选中的封面")?;
+        ensure!(matches!(&draft.artwork_replacement,Some(EditorArtworkRef::ImagePath(path)) if Path::new(path)==artwork.path), "已选封面身份失效");
+        Some(artwork.picture()?)
+    } else {None};
     if !draft.is_dirty() { return Ok(false); }
     let path = Path::new(&snapshot.data.path);
     ensure!(stamp(path)? == snapshot.source, "文件已被其他程序修改，请重新打开");
@@ -322,6 +331,11 @@ pub(super) fn save_track(snapshot: &Snapshot, draft: &EditorDraft) -> Result<boo
     let original_tags = tagged.tags().to_vec();
     let tag = tagged.primary_tag_mut().context("没有可编辑标签")?;
     write_changes(tag, draft)?;
+    if let Some(picture)=replacement_picture {
+        tag.remove_picture_type(lofty::picture::PictureType::CoverFront);
+        tag.push_picture(picture);
+    }
+    let expected_primary_pictures=tag.pictures().to_vec();
     if tag.tag_type() == TagType::Id3v2 {
         let mut id3 = lofty::id3::v2::Id3v2Tag::from(tag.clone());
         if draft.is_field_dirty(EditorField::Comment) {
@@ -343,9 +357,11 @@ pub(super) fn save_track(snapshot: &Snapshot, draft: &EditorDraft) -> Result<boo
     // No destructive fallback: a write that cannot round-trip the requested
     // field or that changes a different displayed field is rejected.
     let got = fields(&checked);
+    ensure!(checked.primary_tag().is_some_and(|t|t.pictures()==expected_primary_pictures.as_slice()),"封面写入后核验失败");
     for tag in &original_tags {
         let corresponding = checked.tag(tag.tag_type()).context("保存时丢失原标签块")?;
-        ensure!(corresponding.pictures() == tag.pictures(), "保存时封面发生变化");
+        let expected_pictures=if tag.tag_type()==tag_type{expected_primary_pictures.as_slice()}else{tag.pictures()};
+        ensure!(corresponding.pictures() == expected_pictures, "保存时封面发生变化");
         let dirty: Vec<ItemKey> = if tag.tag_type() == tag_type {
             FIELDS.into_iter().filter(|f| draft.is_field_dirty(*f))
                 .flat_map(|f| writable_keys(tag, f)).collect()
@@ -437,6 +453,35 @@ mod tests {
             assert_eq!(fs::read(&path).unwrap(), saved);
         }
         assert!(fs::read_dir(dir.path()).unwrap().all(|item| !item.unwrap().file_name().to_string_lossy().starts_with(".listenfree-edit-")));
+    }
+
+    #[test]
+    fn verified_cover_and_text_save_replace_only_front_picture() {
+        let dir=TestDir::new("listenfree-metadata-cover");
+        let mut png=std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(48,48,image::Rgb([15,70,180])))
+            .write_to(&mut png,image::ImageFormat::Png).unwrap();
+        let artwork=super::super::metadata_artwork::StagedArtwork::stage_at(png.get_ref(),dir.path()).unwrap();
+        let staged_path=artwork.path.clone();
+        for name in ["fixture.flac","fixture.mp3"] {
+            let path=dir.join(name);fs::write(&path,fixture(name)).unwrap();
+            let snap=read_track(71,&path).unwrap();let before=lofty::read_from_path(&path).unwrap();
+            let mut draft=EditorDraft::from_data(&snap.data);
+            draft.set_field(EditorField::Title,"Matched metadata".into());
+            draft.replace_artwork(Some(EditorArtworkRef::ImagePath(staged_path.to_str().unwrap().into())));
+            let original=fs::read(&path).unwrap();
+            assert!(save_track(&snap,&draft).is_err());
+            assert_eq!(fs::read(&path).unwrap(),original);
+            assert!(save_track_with_artwork(&snap,&draft,Some(&artwork)).unwrap());
+            let got=lofty::read_from_path(&path).unwrap();
+            let pictures=got.primary_tag().unwrap().pictures();
+            assert_eq!(pictures.iter().filter(|p|p.pic_type()==lofty::picture::PictureType::CoverFront).count(),1);
+            assert_eq!(pictures.iter().find(|p|p.pic_type()==lofty::picture::PictureType::CoverFront).unwrap().data(),png.get_ref().as_slice());
+            let non_front=|tag:&Tag|tag.pictures().iter().filter(|p|p.pic_type()!=lofty::picture::PictureType::CoverFront).cloned().collect::<Vec<_>>();
+            assert_eq!(non_front(before.primary_tag().unwrap()),non_front(got.primary_tag().unwrap()));
+            assert_eq!(read_track(71,&path).unwrap().data.fields.title,"Matched metadata");
+        }
+        drop(artwork);assert!(!staged_path.exists());
     }
 
     #[test]

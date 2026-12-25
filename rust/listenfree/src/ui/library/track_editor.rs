@@ -1453,6 +1453,8 @@ impl TrackEditorDialog {
         cx.notify();
     }
 
+    pub(super) fn metadata_return_focus(&self)->FocusHandle {self.basic_focus_handles[0].clone()}
+
     pub fn session(&self) -> &EditorSession {
         &self.session
     }

@@ -46,45 +46,70 @@ fn mount(main: &mut MainWindow, data: Snapshot, cx: &mut Context<MainWindow>) {
     let data = Arc::new(data);
     let captured = data.clone();
     let weak = cx.entity().downgrade();
-    let caps = EditorCapabilities { save: data.can_save, ..Default::default() };
+    let mount_generation=main.track_editor_generation;
+    let caps = EditorCapabilities { save: data.can_save, search_metadata:cfg!(feature="online_sources"), ..Default::default() };
+    let selected_cover=std::rc::Rc::new(std::cell::RefCell::new(None::<Arc<super::metadata_artwork::StagedArtwork>>));
     let editor = TrackEditorDialog::new(cx, caps, move |command, generation, _, cx| {
         if matches!(command, EditorCommand::Close) {
+            selected_cover.borrow_mut().take();
+            let weak=weak.clone();
+            cx.defer(move |cx| {let _=weak.update(cx,|main,cx|{if main.track_editor_generation==mount_generation{main.metadata_match=None;cx.notify();}});});
             restore_immersive_focus(cx);
+            return;
+        }
+        #[cfg(feature="online_sources")]
+        if let EditorCommand::SearchMetadata(draft)=&command {
+            let draft=draft.clone();let weak=weak.clone();let captured=captured.clone();let chosen=selected_cover.clone();
+            cx.defer(move |cx|{
+                let _=weak.update(cx,|main,cx|{
+                    if main.track_editor_generation!=mount_generation{return;}
+                    let Some(editor)=main.track_editor.clone()else{return;};
+                    if !editor.read(cx).session().is_open()||!editor.read(cx).session().draft().is_some_and(|d|d.matches_identity(draft.track_id,&draft.track_path)){return;}
+                    main.metadata_match=Some(super::metadata_match_host::open(&editor,&captured,draft,chosen,cx));
+                    cx.notify();
+                });
+            });
             return;
         }
         if let EditorCommand::Save(draft) = command {
             let captured = captured.clone();
             let weak = weak.clone();
+            let artwork=selected_cover.borrow().clone();
+            let selected_state=selected_cover.clone();
             cx.defer(move |cx| {
                 if let Some(main) = weak.upgrade() {
                     main.update(cx, |main, cx| {
+                        if main.track_editor_generation!=mount_generation{return;}
                         let Some(editor) = main.track_editor.clone() else { return; };
                         if editor.read(cx).active_save_generation() != generation
                             || !editor.read(cx).session().is_saving() {
                             return;
                         }
-                        save(&editor, captured, draft, generation, cx);
+                        save(&editor, captured, draft, generation, artwork, selected_state, cx);
                     });
                 }
             });
         }
     });
     editor.update(cx, |view, cx| view.open_track(data.data.clone(), EditorTab::Basic, cx));
+    main.metadata_match=None;
     main.track_editor = Some(editor);
     cx.notify();
 }
 
 fn save(
     editor: &Entity<TrackEditorDialog>, snapshot: Arc<Snapshot>, draft: EditorDraft,
-    generation: u64, cx: &mut Context<MainWindow>,
+    generation: u64, artwork:Option<Arc<super::metadata_artwork::StagedArtwork>>,
+    selected_state:std::rc::Rc<std::cell::RefCell<Option<Arc<super::metadata_artwork::StagedArtwork>>>>, cx: &mut Context<MainWindow>,
 ) {
     let weak: WeakEntity<TrackEditorDialog> = editor.downgrade();
     let id = draft.track_id;
+    let changed_artwork=draft.is_artwork_dirty();
     let path = draft.track_path.clone();
     let scan_path = camino::Utf8PathBuf::from(path.clone());
     cx.spawn(async move |_, cx| {
         let result = meliora_core::RUNTIME.spawn_blocking(move || {
-            let result = track_editor_io::save_track(&snapshot, &draft)?;
+            let result = track_editor_io::save_track_with_artwork(&snapshot, &draft, artwork.as_deref())?;
             let metadata = if result {
                 load_saved_metadata(std::path::Path::new(&draft.track_path))
             } else { None };
@@ -93,6 +118,15 @@ fn save(
         let _ = weak.update(cx, |editor, cx| {
             match result {
                 Ok(Ok((changed, metadata))) => {
+                    if changed&&changed_artwork {
+                        crate::ui::components::managed_image::invalidate_local_artwork();
+                        cx.refresh_windows();
+                        let target=path.clone();
+                        cx.defer(move|cx|{
+                            let matches=cx.global::<PlaybackInfo>().current_track.read(cx).as_ref().is_some_and(|t|t.get_path()==std::path::Path::new(&target));
+                            if matches {if let Some(window)=find_main_window(cx){let _=window.update(cx,|main,_,cx|main.immersive_view.update(cx,|v,cx|v.refresh_edited_artwork(cx)));}}
+                        });
+                    }
                     if let Some(metadata) = metadata {
                         refresh_live_metadata(std::path::Path::new(&path), metadata, cx);
                     }
@@ -100,6 +134,7 @@ fn save(
                         cx.global::<ScanInterface>().rescan_paths(vec![scan_path.clone()]);
                     }
                     if editor.finish_save_ok(id, &path, generation, cx) {
+                        selected_state.borrow_mut().take();
                         emit_toast(Toast::success(tr!("LF_TRACK_EDITOR_SAVED", "Track information saved.")));
                         restore_immersive_focus(cx);
                     }
