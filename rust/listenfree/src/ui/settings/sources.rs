@@ -2,21 +2,31 @@
 //! are real local file operations. Imported scripts remain inert until the
 //! separate Windows sandbox + explicit digest/origin permission gate exists.
 use super::label;
+use super::listenfree_source_manager::{
+    ListenFreeSourceManager,
+    model::{
+        SourceAuthorizationState, SourceDigestId, SourceManagerCapabilities, SourceManagerEntry,
+        SourceManagerEvent, SourceManagerGeneration, SourceManagerLocale, SourceManagerSnapshot,
+        SourceManagerTheme,
+    },
+};
 use super::source_review::{self, PendingSource, SourceRecord};
 use crate::ui::{
     components::{
         button::{ButtonIntent, ButtonStyle, button},
-        section_header::section_header,
+        modal::{CloseModal, modal},
         textbox::Textbox,
     },
     theme::Theme,
 };
 use cntp_i18n::tr;
 use gpui::{
-    App, AppContext, Context, Entity, IntoElement, ParentElement, PathPromptOptions, Render,
-    SharedString, Styled, Window, div, prelude::FluentBuilder, px,
+    App, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement,
+    PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
 };
 use meliora_core::source_store::{select_source, selected_digest};
+use std::{rc::Rc, sync::Arc};
 
 fn store() -> std::path::PathBuf {
     meliora_core::paths::data_dir().join("pending-lx-sources")
@@ -31,7 +41,22 @@ fn load_sources(
     Ok((rows, result.ok().flatten(), invalid))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SecurityPanel {
+    Import,
+    Grant(String),
+    Revoke(String),
+    Remove(String),
+}
+
 pub struct SourceSettings {
+    manager: Entity<ListenFreeSourceManager>,
+    opened: bool,
+    host_available: bool,
+    generation: SourceManagerGeneration,
+    manage_focus: FocusHandle,
+    security_focus: FocusHandle,
+    security: Option<SecurityPanel>,
     sources: Vec<SourceRecord>,
     selected: Option<String>,
     selection_invalid: bool,
@@ -51,13 +76,34 @@ impl SourceSettings {
     pub fn new(cx: &mut App) -> Entity<Self> {
         cx.new(|cx| {
             let weak = cx.entity().downgrade();
+            let manual_weak = weak.clone();
             let manual_path = Textbox::new_with_submit(cx, Default::default(), move |cx| {
-                if let Some(view) = weak.upgrade() {
+                if let Some(view) = manual_weak.upgrade() {
                     view.update(cx, |this: &mut Self, cx| this.inspect_manual(cx));
                 }
             });
             let origin_entry = Textbox::new_with_submit(cx, Default::default(), |_| {});
+            let manage_focus = cx.focus_handle();
+            let security_focus = cx.focus_handle();
+            let event_host = weak.clone();
+            let manager = cx.new(|cx| {
+                let mut view =
+                    ListenFreeSourceManager::new(Arc::new(SourceManagerSnapshot::default()), cx);
+                view.set_return_focus(Some(manage_focus.clone()));
+                view.set_on_event(Rc::new(move |event, window, cx| {
+                    let _ =
+                        event_host.update(cx, |host, cx| host.on_manager_event(event, window, cx));
+                }));
+                view
+            });
             let mut this = Self {
+                manager,
+                opened: false,
+                host_available: false,
+                generation: SourceManagerGeneration(0),
+                manage_focus,
+                security_focus,
+                security: None,
                 sources: Vec::new(),
                 selected: None,
                 selection_invalid: false,
@@ -76,27 +122,267 @@ impl SourceSettings {
             this
         })
     }
+    pub(super) fn manage_focus(&self) -> FocusHandle {
+        self.manage_focus.clone()
+    }
+    pub(super) fn open_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.opened = true;
+        self.host_available = cfg!(windows)
+            && std::env::current_exe()
+                .ok()
+                .is_some_and(|p| p.with_file_name("listenfree-sourcehost.exe").is_file());
+        self.manage_focus.focus(window, cx);
+        if !self.busy {
+            self.refresh(cx);
+        }
+        cx.notify();
+    }
+    fn reset_security(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.security = None;
+        self.pending = None;
+        self.remove_confirm = None;
+        self.editing_grant = None;
+        self.reviewed_grant = None;
+        self.failed = false;
+        self.permission_failed = false;
+        self.manual_path.update(cx, |input, cx| input.reset(cx));
+        self.origin_entry.update(cx, |input, cx| input.reset(cx));
+        cx.notify();
+    }
+
+    // Snapshot generation is a presentation revision, not the independent
+    // cryptographic activation revision maintained by source_store.
+    fn on_manager_event(
+        &mut self,
+        event: SourceManagerEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.opened || self.security.is_some() || event.generation() != self.generation {
+            return;
+        }
+        if matches!(event, SourceManagerEvent::CloseRequested { .. }) {
+            self.opened = false;
+            cx.notify();
+            return;
+        }
+        if self.busy {
+            return;
+        }
+        let entry = |id: &SourceDigestId| self.sources.iter().find(|r| r.digest == id.as_str());
+        match event {
+            SourceManagerEvent::SelectSource { id, .. } => {
+                if !self.selection_invalid
+                    && entry(&id).is_some_and(|r| {
+                        !r.approved_origins.is_empty()
+                            && !r.grant_unreadable
+                            && !r.grant_needs_reapproval
+                    })
+                {
+                    self.choose_active(id.as_str().into(), cx);
+                }
+            }
+            SourceManagerEvent::RequestReconnect {
+                expected_active, ..
+            } => {
+                if self.host_available
+                    && expected_active.as_ref().map(SourceDigestId::as_str)
+                        == self.selected.as_deref()
+                {
+                    self.reconnect(cx);
+                }
+            }
+            SourceManagerEvent::RequestLocalImport { .. } => {
+                self.reset_security(cx);
+                self.security = Some(SecurityPanel::Import);
+                self.security_focus.focus(window, cx);
+                // Native chooser is the original action. The secure review panel
+                // also provides the previously supported manual-path fallback.
+                self.choose(cx);
+            }
+            SourceManagerEvent::RequestReviewAuthorization { id, .. } => {
+                if entry(&id).is_some_and(|r| {
+                    r.approved_origins.is_empty()
+                        && !r.grant_unreadable
+                        && !r.grant_needs_reapproval
+                }) {
+                    self.reset_security(cx);
+                    self.security = Some(SecurityPanel::Grant(id.as_str().into()));
+                    self.begin_grant(id.as_str().into(), cx);
+                    self.security_focus.focus(window, cx);
+                }
+            }
+            SourceManagerEvent::RequestRevokeAuthorization { id, .. } => {
+                if entry(&id).is_some_and(|r| {
+                    !r.approved_origins.is_empty() || r.grant_unreadable || r.grant_needs_reapproval
+                }) {
+                    self.reset_security(cx);
+                    self.security = Some(SecurityPanel::Revoke(id.as_str().into()));
+                    self.security_focus.focus(window, cx);
+                    cx.notify();
+                }
+            }
+            SourceManagerEvent::RemoveSource { id, .. } => {
+                if entry(&id).is_some() {
+                    self.reset_security(cx);
+                    self.security = Some(SecurityPanel::Remove(id.as_str().into()));
+                    self.remove(id.as_str().into(), cx);
+                    self.security_focus.focus(window, cx);
+                }
+            }
+            // The original controls stay in place but are explicitly unavailable
+            // until real update/import backends exist; no network or fake writes.
+            SourceManagerEvent::ToggleUpdatePrompt { .. }
+            | SourceManagerEvent::RequestOnlineImport { .. }
+            | SourceManagerEvent::CloseRequested { .. } => {}
+        }
+    }
+
+    fn manager_snapshot(&self, window: &Window, cx: &App) -> SourceManagerSnapshot {
+        let settings = cx
+            .global::<meliora_settings::SettingsGlobal>()
+            .model
+            .read(cx);
+        let zh = settings.interface.language.is_empty() || settings.interface.language.starts_with("zh");
+        let host_available = self.host_available;
+        let entries = self
+            .sources
+            .iter()
+            .filter_map(|r| {
+                let id = SourceDigestId::parse(&r.digest)?;
+                let authorization = if r.grant_unreadable {
+                    SourceAuthorizationState::InvalidGrant
+                } else if r.grant_needs_reapproval {
+                    SourceAuthorizationState::NeedsReapproval
+                } else if r.approved_origins.is_empty() {
+                    SourceAuthorizationState::Unapproved
+                } else {
+                    SourceAuthorizationState::Approved {
+                        origin_count: r.approved_origins.len(),
+                    }
+                };
+                let active = self.selected.as_deref() == Some(id.as_str());
+                let status = if active && cfg!(windows) {
+                    if zh {
+                        "已选择 · 播放待接入"
+                    } else {
+                        "Selected · playback pending"
+                    }
+                } else if active {
+                    if zh {
+                        "已选择 · Linux 禁止执行"
+                    } else {
+                        "Selected · execution disabled on Linux"
+                    }
+                } else if authorization.is_approved() {
+                    if zh {
+                        "已授权 · 未选择"
+                    } else {
+                        "Authorized · not selected"
+                    }
+                } else {
+                    if zh { "未选择" } else { "Not selected" }
+                };
+                Some(SourceManagerEntry {
+                    id,
+                    name: r.name.clone(),
+                    version: r.version.clone(),
+                    status: status.into(),
+                    update_prompt: true, // QML/source_controller default; visibly disabled, never a fake write
+                    removable: true,
+                    selectable: !self.selection_invalid && authorization.is_approved(),
+                    authorization,
+                })
+            })
+            .collect();
+        SourceManagerSnapshot {
+            open: self.opened && self.security.is_none(),
+            generation: self.generation,
+            selection_generation: None, // physical revocation is independently enforced in source_store
+            entries,
+            active_id: self.selected.as_deref().and_then(SourceDigestId::parse),
+            selection_invalid: self.selection_invalid,
+            busy: self.busy,
+            capabilities: SourceManagerCapabilities {
+                select_source: true, toggle_update_prompt: false, remove_source: true,
+                local_import: true, online_import: false, host_available,
+                reconnect_host: host_available && self.selected.is_some() && !self.selection_invalid,
+                review_authorization: true, revoke_authorization: true,
+            },
+            status_message: self.probe_status.as_ref().map(|s| s.to_string()).unwrap_or_else(||
+                if zh { "在线导入、更新弹窗待接入；授权不会自动执行脚本。" } else { "Online import and update notices pending; approval does not execute scripts." }.into()),
+            error_message: if self.failed { if zh { "音源读取或保存失败" } else { "Could not read or save sources" }.into() }
+                else if self.permission_failed { if zh { "音源授权或选择失败" } else { "Source permission or selection failed" }.into() } else { String::new() },
+            locale: SourceManagerLocale::from_is_chinese(zh),
+            theme: SourceManagerTheme::from_dark_mode(super::listenfree_shell::is_dark_theme(cx.global::<Theme>())),
+            reduced_motion: settings.interface.reduced_motion,
+            overlay_corner_radius: if window.is_maximized() { 0. } else { 32. },
+            ..Default::default()
+        }.sanitized()
+    }
     /// Summary for the original SettingsPage source row. Selection is not
     /// equivalent to executing or playing through a source.
     pub(super) fn selection_summary(&self, zh: bool) -> SharedString {
         if self.selection_invalid {
-            return if zh { "当前音源 · 选择记录无效" } else { "Current source · invalid selection" }.into();
-        }
-        if let Some(record) = self.sources.iter().find(|r| self.selected.as_deref() == Some(r.digest.as_str())) {
-            let name = if record.name.is_empty() {
-                if zh { "未命名音源" } else { "Unnamed source" }
-            } else { &record.name };
-            let suffix = if cfg!(windows) {
-                if zh { "播放待接入" } else { "playback pending" }
+            return if zh {
+                "当前音源 · 选择记录无效"
             } else {
-                if zh { "Linux 禁止执行" } else { "execution disabled on Linux" }
+                "Current source · invalid selection"
+            }
+            .into();
+        }
+        if let Some(record) = self
+            .sources
+            .iter()
+            .find(|r| self.selected.as_deref() == Some(r.digest.as_str()))
+        {
+            let name = if record.name.is_empty() {
+                if zh {
+                    "未命名音源"
+                } else {
+                    "Unnamed source"
+                }
+            } else {
+                &record.name
             };
-            return format!("{} · {} · {}", if zh { "当前音源" } else { "Current source" }, name, suffix).into();
+            let suffix = if cfg!(windows) {
+                if zh {
+                    "播放待接入"
+                } else {
+                    "playback pending"
+                }
+            } else {
+                if zh {
+                    "Linux 禁止执行"
+                } else {
+                    "execution disabled on Linux"
+                }
+            };
+            return format!(
+                "{} · {} · {}",
+                if zh { "当前音源" } else { "Current source" },
+                name,
+                suffix
+            )
+            .into();
         }
         if self.busy && self.sources.is_empty() {
-            return if zh { "当前音源 · 读取中" } else { "Current source · loading" }.into();
+            return if zh {
+                "当前音源 · 读取中"
+            } else {
+                "Current source · loading"
+            }
+            .into();
         }
-        if zh { "当前音源 · 未选择" } else { "Current source · none selected" }.into()
+        if zh {
+            "当前音源 · 无"
+        } else {
+            "Current source · None"
+        }
+        .into()
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -221,6 +507,7 @@ impl SourceSettings {
                         view.sources = sources;
                         view.selected = selected;
                         view.selection_invalid = invalid;
+                        view.security = None;
                     }
                     _ => view.failed = true,
                 }
@@ -290,6 +577,7 @@ impl SourceSettings {
                         view.sources = rows;
                         view.selected = selected;
                         view.selection_invalid = invalid;
+                        view.security = None;
                     }
                     _ => view.permission_failed = true,
                 }
@@ -310,13 +598,8 @@ impl SourceSettings {
         self.probe_status = None;
         cx.notify();
         let path = store();
-        let zh = cx
-            .global::<meliora_settings::SettingsGlobal>()
-            .model
-            .read(cx)
-            .interface
-            .language
-            .starts_with("zh");
+        let language = &cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.language;
+        let zh = language.is_empty() || language.starts_with("zh");
         cx.spawn(async move |this, cx| {
             let result = meliora_core::RUNTIME
                 .spawn(async move {
@@ -426,6 +709,7 @@ impl SourceSettings {
                         view.sources = sources;
                         view.selected = selected;
                         view.selection_invalid = invalid;
+                        view.security = None;
                     }
                     _ => view.failed = true,
                 }
@@ -437,134 +721,219 @@ impl SourceSettings {
 }
 
 impl Render for SourceSettings {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.global::<Theme>().clone();
-        let busy = self.busy;
-        let pending = self.pending.as_ref().map(|s| s.record().clone());
-        let rows = self.sources.clone();
-        let selected = self.selected.clone();
-        let selection_invalid = self.selection_invalid;
-        let host_available = cfg!(windows)
-            && std::env::current_exe()
-                .ok()
-                .is_some_and(|p| p.with_file_name("listenfree-sourcehost.exe").is_file());
-        let probe_status = self.probe_status.clone();
-        let zh = cx
-            .global::<meliora_settings::SettingsGlobal>()
-            .model
-            .read(cx)
-            .interface
-            .language
-            .starts_with("zh");
-        let remove_confirm = self.remove_confirm.clone();
-        let editing_grant = self.editing_grant.clone();
-        let reviewed_grant = self.reviewed_grant.clone();
-        let record_name = |record: &SourceRecord| -> SharedString {
-            if record.name.is_empty() {
-                tr!("LF_SOURCE_UNNAMED", "Unnamed source").into()
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut snap = self.manager_snapshot(window, cx);
+        if self.manager.read(cx).snapshot() != &snap {
+            self.generation = self.generation.next();
+            snap.generation = self.generation;
+            let focus = if self.security.is_some() {
+                None
             } else {
-                record.name.clone().into()
+                Some(self.manage_focus.clone())
+            };
+            self.manager.update(cx, |view, cx| {
+                view.set_return_focus(focus);
+                view.sync_snapshot(Arc::new(snap), cx)
+            });
+        }
+        let mut root = div()
+            .absolute()
+            .w(px(0.))
+            .h(px(0.))
+            .child(self.manager.clone());
+        let Some(panel) = self.security.clone() else {
+            return root.into_any_element();
+        };
+        let theme = cx.global::<Theme>().clone();
+        let language = &cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.language;
+        let zh = language.is_empty() || language.starts_with("zh");
+        let busy = self.busy;
+        let title = match panel {
+            SecurityPanel::Import => {
+                if zh {
+                    "导入音源"
+                } else {
+                    "Import source"
+                }
+            }
+            SecurityPanel::Grant(_) => {
+                if zh {
+                    "审阅音源授权"
+                } else {
+                    "Review source authorization"
+                }
+            }
+            SecurityPanel::Revoke(_) => {
+                if zh {
+                    "撤销音源授权"
+                } else {
+                    "Revoke source authorization"
+                }
+            }
+            SecurityPanel::Remove(_) => {
+                if zh {
+                    "确认移除音源"
+                } else {
+                    "Confirm source removal"
+                }
             }
         };
-        div().w_full().flex().flex_col().gap(px(10.0))
-            .child(section_header(tr!("LF_SOURCE_MANAGER","Source selection and management")))
-            .child(label("lf-source-active", tr!("LF_SOURCE_ACTIVE","Current source"))
-                .subtext(if selection_invalid {SharedString::from(if zh {"音源选择记录损坏；未启用任何音源，仍可移除或撤销授权。"}else{"Source selection record invalid; no source is enabled. Removal and revocation remain available."})} else if let Some(record)=rows.iter().find(|r|selected.as_deref()==Some(r.digest.as_str())) {SharedString::from(format!("{} · {}",record_name(record),if cfg!(windows){if zh {"已选择，播放接线待完成"}else{"Selected; playback connection pending"}}else{if zh {"已选择，Linux 禁止执行"}else{"Selected; execution disabled on Linux"}}))} else {SharedString::from(if zh {"未选择音源；导入和授权不会自动执行脚本。"}else{"No source selected; import and approval do not execute scripts."})}))
-            .when(host_available,|d|d.child(button().id("lf-source-reconnect").intent(ButtonIntent::Secondary)
-                .child(if zh {"重新连接"}else{"Reconnect"})
-                .when(busy||selected.is_none()||selection_invalid,|b|b.opacity(0.38).cursor_default())
-                .when(!busy&&selected.is_some()&&!selection_invalid,|b|b.on_click(cx.listener(|v,_,_,cx|v.reconnect(cx))))))
-            .when_some(probe_status,|d,status|d.child(div().text_sm().text_color(theme.text_secondary).child(status)))
-            .child(label("lf-source-import", tr!("LF_SOURCE_IMPORT","Import local LX source"))
-                .subtext(tr!("LF_SOURCE_IMPORT_HELP","Read a selected JS file locally, review its metadata and SHA-256, then save it without executing it."))
-                .child(button().id("lf-source-browse").style(ButtonStyle::Regular)
-                    .intent(ButtonIntent::Secondary)
-                    .child(tr!("LF_SOURCE_BROWSE","Choose .js"))
-                    .when(busy, |b| b.opacity(0.38).cursor_default())
-                    .when(!busy, |b| b.on_click(cx.listener(|view,_,_,cx| view.choose(cx))))))
-            .child(label("lf-source-manual", tr!("LF_SOURCE_MANUAL", "Or enter an absolute .js path"))
-                .subtext(tr!("LF_SOURCE_MANUAL_HELP", "Use this only if the native file chooser is unavailable."))
-                .child(div().flex().flex_wrap().items_center().gap(px(6.0))
-                    .child(div().w(px(250.)).max_w_full().child(self.manual_path.clone()))
-                    .child(button().id("lf-source-inspect-path").child(tr!("LF_SOURCE_INSPECT","Review"))
-                     .when(!busy, |b| b.on_click(cx.listener(|view,_,_,cx| view.inspect_manual(cx)))))))
-            .when(self.failed, |d| d.child(div().text_color(theme.text_secondary)
-                .text_sm().child(tr!("LF_SOURCE_IMPORT_FAILED","Could not read or save the source. Only regular UTF-8 .js files up to 1 MiB are accepted."))))
-            .when_some(pending, |d, record| {
-                d.child(label("lf-source-review", record_name(&record))
-                    .subtext(SharedString::from(format!("{} · {} B",record.version,record.size)))
-                    .child(div().flex().items_center().gap(px(6.0))
-                        .child(button().id("lf-source-import-confirm").child(tr!("LF_SOURCE_SAVE_PENDING","Import as inactive"))
-                            .on_click(cx.listener(|view,_,_,cx| view.confirm_import(cx))))
-                        .child(button().id("lf-source-cancel").intent(ButtonIntent::Secondary)
-                            .child(tr!("CANCEL"))
-                            .on_click(cx.listener(|view,_,_,cx| {view.pending=None;cx.notify();})))))
-                    .child(div().text_xs().text_color(theme.text_secondary).child(record.digest))
-            })
-            .child(section_header(if zh {"已导入音源"}else{"Imported sources"}))
-            .when(rows.is_empty() && !busy, |d| d.child(div().text_sm().text_color(theme.text_secondary)
-                .child(tr!("LF_SOURCE_EMPTY","No imported sources."))))
-            .when(self.permission_failed, |d| d.child(div().text_sm().text_color(theme.text_secondary).child(
-                tr!("LF_SOURCE_GRANT_ERROR","Could not save or revoke permission. Enter exact HTTPS origins separated by spaces; no paths, wildcards, credentials or nonstandard ports."))))
-            .children(rows.into_iter().enumerate().map(|(index, record)| {
-                let confirm = remove_confirm.as_deref() == Some(record.digest.as_str());
-                let digest = record.digest.clone();
-                let name = record_name(&record);
-                let details = format!("{} · {} B · {}",record.version,record.size,record.digest);
-                let selection_digest=digest.clone();
-                let active=selected.as_deref()==Some(digest.as_str());
-                let selectable=!selection_invalid&&!active&&!record.approved_origins.is_empty()&&!record.grant_unreadable&&!record.grant_needs_reapproval;
-                let permission_digest = digest.clone();
-                let grant_digest = digest.clone();
-                let editing = editing_grant.as_deref() == Some(record.digest.as_str());
-                let reviewed = reviewed_grant.as_ref().filter(|(d,_)| d == &record.digest);
-                let has_grant = !record.approved_origins.is_empty() || record.grant_unreadable;
-                div().flex().flex_col().gap(px(5.))
-                    .child(label(("lf-source-entry",index as u64),name).subtext(SharedString::from(details))
-                        .child(div().flex().gap(px(6.))
-                            .child(button().id(("lf-source-select",index as u64)).intent(ButtonIntent::Secondary)
-                                .child(if active {if zh {"已选择"}else{"Selected"}}else{if zh {"选择"}else{"Select"}})
-                                .when(busy||!selectable,|b|b.opacity(0.38).cursor_default())
-                                .when(!busy&&selectable,|b|b.on_click(cx.listener(move|view,_,_,cx|view.choose_active(selection_digest.clone(),cx)))))
-                            .child(button().id(("lf-source-grant", index as u64)).intent(ButtonIntent::Secondary)
-                                .child(if has_grant {
-                                    tr!("LF_SOURCE_REVOKE_GRANT","Revoke permission")
-                                } else { tr!("LF_SOURCE_SET_GRANT","Set allowed origins") })
-                                .when(!busy, |b| b.on_click(cx.listener(move |view,_,_,cx| {
-                                    if has_grant { view.change_grant(permission_digest.clone(),None,cx); }
-                                    else { view.begin_grant(permission_digest.clone(),cx); }
-                                }))))
-                            .child(button().id(("lf-source-remove",index as u64)).intent(ButtonIntent::Secondary)
-                                .child(if confirm { tr!("LF_SOURCE_REMOVE_CONFIRM","Confirm remove") } else { tr!("LF_SOURCE_REMOVE","Remove") })
-                                .when(busy, |b| b.opacity(0.38).cursor_default())
-                                .when(!busy, |b| b.on_click(cx.listener(move |view,_,_,cx| view.remove(digest.clone(),cx)))))))
-                    .when(record.grant_unreadable, |d| d.child(div().text_xs().text_color(theme.text_secondary).child(tr!("LF_SOURCE_GRANT_INVALID","Permission data is invalid and cannot be used. Revoke it before entering new origins."))))
-                    .when(record.grant_needs_reapproval, |d| d.child(div().text_xs().text_color(theme.text_secondary).child(
-                        tr!("LF_SOURCE_GRANT_RECONFIRM","Older permission record: revoke and explicitly confirm the origins again before use."))))
-                    .when(!record.approved_origins.is_empty(), |d| d.child(div().text_xs().text_color(theme.text_secondary)
-                        .child(if active {if zh {"已选择此授权音源；播放链路尚待接入"}else{"Selected authorized source; playback not connected yet"}}else{if zh {"授权已保存，音源未选择"}else{"Permission saved; source not selected"}})
-                        .children(record.approved_origins.iter().cloned().map(|o| div().child(SharedString::from(o))))))
-                    .when(editing && !busy, |d| d
-                        .child(div().text_sm().child(tr!("LF_SOURCE_GRANT_HELP","Enter exact HTTPS origins separated by spaces. Imported scripts cannot choose their own permissions.")))
-                        .child(div().flex().flex_wrap().items_center().gap(px(6.))
-                            .child(div().w(px(280.)).max_w_full().child(self.origin_entry.clone()))
-                            .child(button().id(("lf-source-grant-review",index as u64))
-                                .child(tr!("LF_SOURCE_REVIEW_GRANT","Review origins"))
-                                .on_click(cx.listener(|view,_,_,cx| view.review_grant(cx))))
-                            .child(button().id(("lf-source-grant-cancel",index as u64)).intent(ButtonIntent::Secondary)
-                                .child(tr!("CANCEL")).on_click(cx.listener(|view,_,_,cx| {
-                                    view.editing_grant=None; view.reviewed_grant=None;cx.notify();
-                                }))))
-                        .when_some(reviewed, |d, (_, origins)| {
-                            let origins=origins.clone();
-                            let to_save=origins.clone();
-                            d.child(div().text_sm().child(tr!("LF_SOURCE_GRANT_CONFIRM_HELP","Confirm these exact origins for this script SHA-256. Saving permission does not enable execution.")))
-                                .children(origins.into_iter().map(|o| div().text_sm().child(SharedString::from(o))))
-                                .child(button().id(("lf-source-grant-confirm",index as u64))
-                                    .child(tr!("LF_SOURCE_CONFIRM_GRANT","Save permission (inactive)"))
-                                    .on_click(cx.listener(move |view,_,_,cx| view.change_grant(grant_digest.clone(),Some(to_save.clone()),cx))))
-                        }))
-
-            }))
+        let mut body = div()
+            .id("lf-security-body")
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .overflow_y_scroll()
+            .flex_1()
+            .min_h(px(0.));
+        match panel {
+            SecurityPanel::Import => {
+                body=body.child(label("lf-source-import",tr!("LF_SOURCE_IMPORT","Import local LX source"))
+                    .subtext(tr!("LF_SOURCE_IMPORT_HELP","Read a selected JS file locally, review its metadata and SHA-256, then save it without executing it."))
+                    .child(button().id("lf-source-browse").intent(ButtonIntent::Secondary).child(tr!("LF_SOURCE_BROWSE","Choose .js"))
+                        .when(!busy,|b|b.on_click(cx.listener(|v,_,_,cx|v.choose(cx))))))
+                    .child(label("lf-source-manual",tr!("LF_SOURCE_MANUAL","Or enter an absolute .js path"))
+                    .subtext(tr!("LF_SOURCE_MANUAL_HELP","Use this only if the native file chooser is unavailable."))
+                    .child(div().flex().flex_wrap().items_center().gap(px(6.))
+                        .child(div().w(px(250.)).max_w_full().child(self.manual_path.clone()))
+                        .child(button().id("lf-source-inspect-path").child(tr!("LF_SOURCE_INSPECT","Review"))
+                            .when(!busy,|b|b.on_click(cx.listener(|v,_,_,cx|v.inspect_manual(cx)))))));
+                if let Some(pending) = self.pending.as_ref() {
+                    let r = pending.record();
+                    body = body
+                        .child(div().text_sm().child(r.name.clone()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .child(format!("{} · {} B", r.version, r.size)),
+                        )
+                        .child(div().text_xs().child(r.digest.clone()))
+                        .child(
+                            button()
+                                .id("lf-source-import-confirm")
+                                .child(tr!("LF_SOURCE_SAVE_PENDING", "Import as inactive"))
+                                .when(!busy, |b| {
+                                    b.on_click(cx.listener(|v, _, _, cx| v.confirm_import(cx)))
+                                }),
+                        );
+                }
+            }
+            SecurityPanel::Grant(digest)
+            | SecurityPanel::Revoke(digest)
+            | SecurityPanel::Remove(digest) => {
+                if let Some(r) = self.sources.iter().find(|r| r.digest == digest) {
+                    body = body
+                        .child(div().text_sm().child(r.name.clone()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .child(format!("{} · {} B", r.version, r.size)),
+                        )
+                        .child(div().text_xs().child(digest.clone()));
+                    for o in &r.approved_origins {
+                        body = body.child(div().text_xs().child(o.clone()));
+                    }
+                    if r.grant_unreadable {
+                        body=body.child(div().text_sm().child(tr!("LF_SOURCE_GRANT_INVALID","Permission data is invalid and cannot be used. Revoke it before entering new origins.")));
+                    }
+                    if r.grant_needs_reapproval {
+                        body=body.child(div().text_sm().child(tr!("LF_SOURCE_GRANT_RECONFIRM","Older permission record: revoke and explicitly confirm the origins again before use.")));
+                    }
+                }
+                match self.security.as_ref() {
+                    Some(SecurityPanel::Grant(_)) => {
+                        body=body.child(div().text_sm().child(tr!("LF_SOURCE_GRANT_HELP","Enter exact HTTPS origins separated by spaces. Imported scripts cannot choose their own permissions.")))
+                        .child(div().flex().items_center().gap(px(6.))
+                            .child(div().flex_1().child(self.origin_entry.clone()))
+                            .child(button().id("lf-source-grant-review").child(tr!("LF_SOURCE_REVIEW_GRANT","Review origins"))
+                            .when(!busy,|b|b.on_click(cx.listener(|v,_,_,cx| v.review_grant(cx))))));
+                        if let Some((reviewed, origins)) =
+                            self.reviewed_grant.as_ref().filter(|(id, _)| id == &digest)
+                        {
+                            let reviewed = reviewed.clone();
+                            let origins = origins.clone();
+                            body=body.child(div().text_sm().child(tr!("LF_SOURCE_GRANT_CONFIRM_HELP","Confirm these exact origins for this script SHA-256. Saving permission does not enable execution.")))
+                            .children(origins.iter().map(|o|div().text_xs().child(o.clone())))
+                            .child(button().id("lf-source-grant-confirm").child(tr!("LF_SOURCE_CONFIRM_GRANT","Save permission (inactive)"))
+                                .when(!busy,|b|b.on_click(cx.listener(move|v,_,_,cx|v.change_grant(reviewed.clone(),Some(origins.clone()),cx)))));
+                        }
+                    }
+                    Some(SecurityPanel::Revoke(_)) => {
+                        body = body.child(
+                            button()
+                                .id("lf-source-revoke-confirm")
+                                .child(tr!("LF_SOURCE_REVOKE_GRANT", "Revoke permission"))
+                                .when(!busy, |b| {
+                                    b.on_click(cx.listener(move |v, _, _, cx| {
+                                        v.change_grant(digest.clone(), None, cx)
+                                    }))
+                                }),
+                        );
+                    }
+                    Some(SecurityPanel::Remove(_)) => {
+                        body =
+                            body.child(
+                                button()
+                                    .id("lf-source-remove-confirm")
+                                    .child(tr!("LF_SOURCE_REMOVE_CONFIRM", "Confirm remove"))
+                                    .when(!busy, |b| {
+                                        b.on_click(cx.listener(move |v, _, _, cx| {
+                                            v.remove(digest.clone(), cx)
+                                        }))
+                                    }),
+                            );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if self.failed {
+            body=body.child(div().text_sm().text_color(theme.text_secondary).child(tr!("LF_SOURCE_IMPORT_FAILED","Could not read or save the source. Only regular UTF-8 .js files up to 1 MiB are accepted.")));
+        }
+        if self.permission_failed {
+            body=body.child(div().text_sm().text_color(theme.text_secondary).child(tr!("LF_SOURCE_GRANT_ERROR","Could not save or revoke permission. Enter exact HTTPS origins separated by spaces; no paths, wildcards, credentials or nonstandard ports.")));
+        }
+        let w = (f32::from(window.viewport_size().width) - 80.)
+            .max(240.)
+            .min(660.);
+        let h = (f32::from(window.viewport_size().height) - 60.)
+            .max(180.)
+            .min(450.);
+        root = root.child(
+            modal().child(
+                div()
+                    .id("lf-source-security-review")
+                    .track_focus(&self.security_focus)
+                    .on_action(cx.listener(|v, _: &CloseModal, _, cx| v.reset_security(cx)))
+                    .on_action(cx.listener(
+                        |v, _: &crate::ui::global_actions::CloseWindow, _, cx| v.reset_security(cx),
+                    ))
+                    .w(px(w))
+                    .h(px(h))
+                    .rounded(px(22.))
+                    .p(px(24.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .child(div().text_size(px(21.)).child(title))
+                            .child(
+                                button()
+                                    .id("lf-source-security-back")
+                                    .style(ButtonStyle::Minimal)
+                                    .child("×")
+                                    .when(!busy, |b| {
+                                        b.on_click(cx.listener(|v, _, _, cx| v.reset_security(cx)))
+                                    }),
+                            ),
+                    )
+                    .child(body),
+            ),
+        );
+        root.into_any_element()
     }
 }

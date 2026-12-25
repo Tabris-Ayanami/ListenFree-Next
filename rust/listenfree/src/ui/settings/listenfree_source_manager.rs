@@ -552,8 +552,14 @@ impl ListenFreeSourceManager {
             {
                 let target = if self.model.is_row_selectable(next_idx) {
                     SourceFocusTarget::RowSelect(next_idx)
-                } else {
+                } else if self.model.is_row_update_prompt_enabled(next_idx) {
                     SourceFocusTarget::RowUpdatePrompt(next_idx)
+                } else if self.model.is_row_auth_button_enabled(next_idx) {
+                    SourceFocusTarget::RowAuthButton(next_idx)
+                } else if self.model.is_row_remove_enabled(next_idx) {
+                    SourceFocusTarget::RowRemove(next_idx)
+                } else {
+                    return;
                 };
                 if let Some(handle) = self.focus_handle_for(target) {
                     cx.stop_propagation();
@@ -621,6 +627,7 @@ impl ListenFreeSourceManager {
         update_enabled: bool,
         remove_enabled: bool,
         auth_action: Option<SourceAuthAction>,
+        auth_enabled: bool,
         row_layout: layout::SourceRowLayout,
         palette: SourceManagerPalette,
         locale: SourceManagerLocale,
@@ -641,7 +648,7 @@ impl ListenFreeSourceManager {
         let cb_focused = update_enabled && cb_focus.is_focused(window);
         let select_focused = selectable && select_focus.is_focused(window);
         let remove_focused = remove_enabled && remove_focus.is_focused(window);
-        let auth_focused = show_auth && auth_focus.is_focused(window);
+        let auth_focused = show_auth && auth_enabled && auth_focus.is_focused(window);
 
         let cb_border_w = if cb_focused {
             layout::CHECKBOX_FOCUS_BORDER_WIDTH
@@ -805,8 +812,8 @@ impl ListenFreeSourceManager {
                             .id(("lf-source-auth-btn", index as u64))
                             .role(Role::Button)
                             .track_focus(&auth_focus)
-                            .tab_index(0)
-                            .cursor_pointer()
+                            .when(auth_enabled, |d| d.tab_index(0).cursor_pointer())
+                            .when(!auth_enabled, |d| d.opacity(0.45).cursor_default())
                             .absolute()
                             .left(px(auth_rect.x - 1.0))
                             .top(px(auth_rect.y - 1.0))
@@ -983,6 +990,7 @@ impl ListenFreeSourceManager {
                             update_enabled,
                             remove_enabled,
                             auth_action,
+                            this.model.is_row_auth_button_enabled(index),
                             row_layout,
                             palette,
                             locale,
@@ -996,7 +1004,7 @@ impl ListenFreeSourceManager {
             })
             .w_full()
             .h_full()
-            .track_scroll(self.list_scroll.clone())
+            .track_scroll(&self.list_scroll)
             .into_any_element()
         };
 

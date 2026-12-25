@@ -60,7 +60,9 @@ pub(super) struct OriginalSettings {
     filter: String,
     count_generation: u64,
     source: Option<Entity<SourceSettings>>,
-    manager_open: bool,
+    source_summary_hovered: bool,
+    source_summary_color: Option<super::listenfree_source_manager::layout::ColorTrack>,
+    source_summary_clock: std::time::Instant,
     modal_focus: FocusHandle,
     sliders: std::collections::HashMap<OriginalSliderKind, Entity<OriginalSlider>>,
     slider_save: DebouncedSave,
@@ -266,7 +268,9 @@ impl OriginalSettings {
                 filter: String::new(),
                 count_generation: 0,
                 source: None,
-                manager_open: false,
+                source_summary_hovered: false,
+                source_summary_color: None,
+                source_summary_clock: std::time::Instant::now(),
                 modal_focus,
                 sliders: Default::default(),
                 slider_save: DebouncedSave::new(),
@@ -875,8 +879,9 @@ impl OriginalSettings {
                     cx.observe(&source, |_, _, cx| cx.notify()).detach();
                     self.source = Some(source);
                 }
-                self.manager_open = true;
-                self.modal_focus.focus(window, cx);
+                if let Some(source)=self.source.as_ref() {
+                    source.update(cx, |view,cx| view.open_manager(window,cx));
+                }
                 cx.notify();
             }
             "diagnostics.copy" => cx.defer(|cx| {
@@ -887,10 +892,6 @@ impl OriginalSettings {
             }
             _ => {}
         }
-    }
-    fn close_manager(&mut self, cx: &mut Context<Self>) {
-        self.manager_open = false;
-        cx.notify();
     }
     fn slider_control(
         &mut self, kind: OriginalSliderKind, s: &Settings, p: SettingsShellPalette,
@@ -1380,13 +1381,43 @@ impl Render for OriginalSettings {
                 if n > 0 {
                     card = card.child(div().h(px(1.)).bg(rgba(p.divider_rgba)));
                 }
-                let title: SharedString = if r.key == "source.manage" {
-                    self.source.as_ref()
-                        .map(|source| source.read(cx).selection_summary(chinese))
-                        .unwrap_or_else(|| L("当前音源 · 读取中", "Current source · loading").get(chinese).into())
-                } else {
-                    r.title.get(chinese).into()
-                };
+                if r.key == "source.manage" {
+                    let (title,focus) = self.source.as_ref().map(|source| {
+                        let source=source.read(cx); (source.selection_summary(chinese),source.manage_focus())
+                    }).unwrap_or_else(|| (L("当前音源 · 读取中", "Current source · loading").get(chinese).into(),self.modal_focus.clone()));
+                    use super::listenfree_source_manager::layout::{ColorTrack,SourceManagerPalette,SUMMARY_BUTTON_COLOR_ANIM_MS};
+                    let pal=SourceManagerPalette::for_theme(p.is_dark);
+                    let target=pal.pill_bg_rgba(true,self.source_summary_hovered);
+                    let track=self.source_summary_color.get_or_insert_with(||ColorTrack::settled(pal.pill_bg_rgba(true,false)));
+                    let now=self.source_summary_clock.elapsed().as_secs_f64()*1000.;
+                    let duration=if s.interface.reduced_motion||crate::ui::util::reduced_motion_enabled(cx){0.}else{SUMMARY_BUTTON_COLOR_ANIM_MS};
+                    track.retarget(target,now,duration);
+                    let (button_bg,animating)=track.advance(now);
+                    if animating {window.request_animation_frame();}
+                    // QML summary card: height=64, left/right 16, gap=18,
+                    // capsule 94x32, text elided rather than wrapping.
+                    card=div().w_full().h(px(64.)).px(px(16.)).rounded(px(14.)).border_1()
+                        .border_color(rgb(pal.summary_border_rgb)).bg(rgba(pal.summary_panel_rgba))
+                        .flex().flex_col().justify_center()
+                        .child(div().w_full().flex().items_center().gap(px(18.))
+                        .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
+                            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(p.canvas_text_rgb)).truncate().child(title))
+                            .child(div().text_size(px(10.)).text_color(rgb(p.canvas_secondary_rgb)).truncate().child(r.detail.get(chinese))))
+                        .child(div().id("lf-source-manager-summary").role(gpui::Role::Button).track_focus(&focus).tab_index(0).w(px(94.)).h(px(32.)).flex_shrink_0()
+                            .rounded(px(16.)).border_1().border_color(rgb(pal.pill_border_rgb(true,self.source_summary_hovered)))
+                            .bg(rgba(button_bg)).text_color(rgb(pal.pill_text_rgb(true,self.source_summary_hovered)))
+                            .on_hover(cx.listener(|this,hovered:&bool,_,cx|{this.source_summary_hovered=*hovered;cx.notify();}))
+                            .flex().items_center().justify_center().cursor_pointer().text_size(px(11.)).font_weight(FontWeight::MEDIUM)
+                            .on_key_down(cx.listener(|this,ev:&gpui::KeyDownEvent,window,cx|{
+                                if ev.keystroke.key.eq_ignore_ascii_case("enter") {
+                                    cx.stop_propagation();this.action("source.manage",window,cx);
+                                }
+                            }))
+                            .on_click(cx.listener(|this,_,window,cx|this.action("source.manage",window,cx)))
+                            .child(r.initial.get(chinese))));
+                    n+=1;continue;
+                }
+                let title: SharedString = r.title.get(chinese).into();
                 let control = self.row_control(r, &s, p, window, cx);
                 let detail:SharedString=if r.key=="background.chooseColor" {
                     let [r,g,b,a]=s.interface.background_color_rgba.to_be_bytes();
@@ -1430,26 +1461,8 @@ impl Render for OriginalSettings {
             let picker=self.color_picker(ColorPickerSnapshot{open,selected_color:ColorRgba::new(r,g,b,a),dark_mode:p.is_dark,chinese,reduced_motion:s.interface.reduced_motion,motion_style_bright:false,overlay_corner_radius:if window.is_maximized(){0.}else{32.}},cx);
             if open{cx.global::<crate::ui::components::modal::ModalActive>().mark(window.window_handle().window_id());page=page.child(picker);}
         }
-        if self.manager_open
-            && let Some(manager) = self.source.clone()
-        {
-            let w = (f32::from(window.viewport_size().width) - 80.)
-                .max(240.)
-                .min(660.);
-            let h = (f32::from(window.viewport_size().height) - 60.)
-                .max(180.)
-                .min(450.);
-            let close = cx.listener(|this, _, _, cx| this.close_manager(cx));
-            page=page.child(modal().child(div().id("original-source-manager").track_focus(&self.modal_focus)
-                .on_action(cx.listener(|this,_:&CloseModal,_,cx|this.close_manager(cx)))
-                .on_action(cx.listener(|this,_:&crate::ui::global_actions::CloseWindow,_,cx|this.close_manager(cx)))
-                .w(px(w)).h(px(h)).rounded(px(22.)).bg(rgb(p.surface_rgb)).p(px(24.)).flex().flex_col().gap(px(8.))
-                .child(div().flex().justify_between().items_center()
-                    .child(div().text_size(px(21.)).font_weight(FontWeight::SEMIBOLD).child(L("音源管理","Source manager").get(chinese)))
-                    .child(button().style(ButtonStyle::Minimal).id("original-source-close").child("×").on_click(close)))
-                .child(div().text_size(px(11.)).text_color(rgb(p.canvas_secondary_rgb)).child(L("当前一次只能启用一个音源；导入、移除与更新检测由后端接口完成。","Only one source can be enabled. Imports, removal and update checks are handled by the backend.").get(chinese)))
-                .child(div().id("original-source-manager-scroll").flex_1().overflow_y_scroll().child(manager))
-                .child(div().text_size(px(11.)).text_color(rgb(p.canvas_secondary_rgb)).child(L("在线导入：待接入","Online import: not implemented").get(chinese)))));
+        if category == SettingsCategory::Sources && let Some(manager) = self.source.clone() {
+            page=page.child(manager);
         }
         page
     }
