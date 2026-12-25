@@ -19,10 +19,14 @@
 //!   plaintext `SharedString` change events, and returns plaintext from
 //!   `EntityInputHandler::text_for_range`.
 //! - Therefore this module implements an isolated [`AccountCookiePasswordInput`]
-//!   backed by [`MaskedCookieBuffer`] that renders only `•` (`\u{2022}`),
-//!   returns only `•` from `text_for_range`, blocks `Copy`/`Cut`, redacts
-//!   `Debug`, never logs or emits plaintext, and wipes memory with volatile
-//!   zeroes on clear/`Drop`.
+//!   backed by [`ControlledInputState`] / [`MaskedCookieBuffer`] that renders
+//!   only `•` (`\u{2022}`), returns only `•` from `text_for_range`, blocks
+//!   `Copy`/`Cut`, redacts `Debug`, never logs or emits plaintext, and wipes
+//!   buffers owned by this component with volatile zeroes on clear/`Drop`.
+//! - **Memory ownership boundary**: GPUI/OS clipboard storage, OS IME
+//!   composition buffers, and external caller copies are outside this
+//!   component's ownership. This module wipes only buffers it owns and does
+//!   not claim whole-process zero-residual memory.
 //!
 //! Integration contract for Dot:
 //! - Dot mounts this dialog when wiring secure account credentials (#66/#16).
@@ -31,10 +35,18 @@
 //!   and password editing stay strictly disabled and no secret enters memory.
 //! - Register [`ListenFreeAccountCookieDialog::set_on_submit`] for one-shot
 //!   consumption of [`AccountCookieSubmission`] (which intentionally omits
-//!   `Debug`/`Display`). If no submit handler is registered, any submission is
-//!   dropped immediately (zeroized) and `Unavailable` is reported.
+//!   `Debug`/`Display`). Before invoking the deferred handler, the dialog
+//!   independently re-verifies and consumes the submission's single-use
+//!   [`AccountCookieSubmissionTicket`] against current provider, generation,
+//!   `!open`, `!busy`, and `capabilities.can_save(provider)`; mismatches or a
+//!   missing handler drop (wipe) the submission immediately.
 //! - Register [`ListenFreeAccountCookieDialog::set_on_event`] for non-secret
 //!   UI events (`Dismissed`, `Notice`).
+//! - **Exit animation isolation**: on dismiss/save/close, input editing and
+//!   paste are locked, the owned buffer is wiped, and focus is blurred in the
+//!   same update. While fading out (`!is_open`), only inert visuals are
+//!   rendered — no `AccountCookiePasswordInput`, `MaskedTextElement`,
+//!   `EntityInputHandler`, focus handles, or button handlers remain mounted.
 //! - **Clipboard privacy trade-off**: `SettingsPage.qml:1343` binds Paste
 //!   button `enabled: accountCookieInput.canPaste`. To avoid any background
 //!   clipboard polling, this component never reads the clipboard to compute
@@ -87,21 +99,21 @@ use self::{
         AccountCookiePalette, PASSWORD_MASK_CHAR, PASSWORD_MASK_STR, compute_dialog_layout,
     },
     model::{
-        AccountCookieModel, AccountCookieNotice, CookieEditError, MaskedCookieBuffer, MaskedSlice,
-        mask_byte_offset, step_focus, zeroize_string,
+        AccountCookieModel, AccountCookieNotice, ControlledInputState, CookieEditError,
+        MaskedSlice, mask_byte_offset, step_focus, zeroize_string,
     },
 };
 
 pub use self::model::{
     AccountCookieCapabilities, AccountCookieFocusTarget, AccountCookieGeneration,
     AccountCookieLocale, AccountCookieMotionStyle, AccountCookieProvider, AccountCookieSecret,
-    AccountCookieSnapshot, AccountCookieSubmission, AccountCookieTheme, AccountCookieUiEvent,
-    MAX_COOKIE_BYTES,
+    AccountCookieSnapshot, AccountCookieSubmission, AccountCookieSubmissionTicket,
+    AccountCookieTheme, AccountCookieUiEvent, MAX_COOKIE_BYTES, has_valid_cookie_fields,
 };
 
 /// One-shot callback receiving a validated Cookie wrapped in a non-`Debug`
 /// capsule. Invoked via `window.defer` only after explicit Save confirmation
-/// and passing capability + generation checks.
+/// and re-verifying the single-use ticket against current capability/generation.
 pub type AccountCookieSubmitHandler =
     Rc<dyn Fn(AccountCookieSubmission, &mut Window, &mut App) + 'static>;
 
@@ -112,8 +124,8 @@ pub type AccountCookieUiEventHandler =
 // Context-specific keyboard activation prevents Space from toggling PlayPause.
 gpui::actions!(listenfree_account_cookie, [Activate]);
 
-type InputVoidCallback = Box<dyn Fn(&mut Window, &mut App) + 'static>;
-type InputErrorCallback = Box<dyn Fn(CookieEditError, &mut Window, &mut App) + 'static>;
+type InputVoidCallback = Box<dyn Fn(u64, &mut Window, &mut App) + 'static>;
+type InputErrorCallback = Box<dyn Fn(u64, CookieEditError, &mut Window, &mut App) + 'static>;
 
 // ---------------------------------------------------------------------------
 // Masked password input entity (strictly isolated from plaintext TextInput)
@@ -143,13 +155,11 @@ struct MaskedLineCache {
     line: ShapedLine,
 }
 
-/// Dedicated masked password input view backed by [`MaskedCookieBuffer`].
+/// Dedicated masked password input view backed by [`ControlledInputState`].
 pub struct AccountCookiePasswordInput {
     focus_handle: FocusHandle,
     was_focused: bool,
-    buffer: MaskedCookieBuffer,
-    editable: bool,
-    explicit_paste_allowed: bool,
+    state: ControlledInputState,
     placeholder: SharedString,
     placeholder_color_rgb: u32,
     text_color_rgb: u32,
@@ -174,19 +184,18 @@ impl AccountCookiePasswordInput {
         focus_handle: FocusHandle,
         placeholder: SharedString,
         palette: AccountCookiePalette,
-        editable: bool,
-        explicit_paste_allowed: bool,
+        model: &AccountCookieModel,
         on_accept: InputVoidCallback,
         on_edit_ok: InputVoidCallback,
         on_edit_error: InputErrorCallback,
         on_paste_denied: InputVoidCallback,
     ) -> Entity<Self> {
+        let mut state = ControlledInputState::new();
+        state.sync_from_model(model);
         cx.new(|_| Self {
             focus_handle,
             was_focused: false,
-            buffer: MaskedCookieBuffer::new(),
-            editable,
-            explicit_paste_allowed,
+            state,
             placeholder,
             placeholder_color_rgb: palette.page_secondary_text_rgb,
             text_color_rgb: palette.page_primary_text_rgb,
@@ -205,12 +214,31 @@ impl AccountCookiePasswordInput {
         })
     }
 
-    fn sync_presentation(
+    fn reset_visual_caches(&mut self) {
+        self.scroll_char = 0;
+        self.is_selecting = false;
+        self.was_focused = false;
+        self.last_bounds = None;
+        self.last_slice = None;
+        self.last_layout = None;
+    }
+
+    fn lock_and_clear_inner(&mut self) -> bool {
+        let state_changed = self.state.lock_and_clear();
+        let ui_changed = self.was_focused
+            || self.is_selecting
+            || self.last_bounds.is_some()
+            || self.last_slice.is_some()
+            || self.last_layout.is_some();
+        self.reset_visual_caches();
+        state_changed || ui_changed
+    }
+
+    fn sync_from_model(
         &mut self,
         placeholder: SharedString,
         palette: AccountCookiePalette,
-        editable: bool,
-        explicit_paste_allowed: bool,
+        model: &AccountCookieModel,
         cx: &mut Context<Self>,
     ) {
         let mut dirty = false;
@@ -231,33 +259,11 @@ impl AccountCookiePasswordInput {
             self.last_layout = None;
             dirty = true;
         }
-        if self.editable != editable {
-            self.editable = editable;
-            if !editable {
-                self.clear_and_zeroize_inner();
-            }
-            dirty = true;
+        let state_changed = self.state.sync_from_model(model);
+        if !self.state.is_active() {
+            self.reset_visual_caches();
         }
-        if self.explicit_paste_allowed != explicit_paste_allowed {
-            self.explicit_paste_allowed = explicit_paste_allowed;
-            dirty = true;
-        }
-        if dirty {
-            cx.notify();
-        }
-    }
-
-    fn clear_and_zeroize_inner(&mut self) -> bool {
-        let changed = self.buffer.clear_and_zeroize();
-        self.scroll_char = 0;
-        self.is_selecting = false;
-        self.last_slice = None;
-        self.last_layout = None;
-        changed
-    }
-
-    fn clear_and_zeroize(&mut self, cx: &mut Context<Self>) {
-        if self.clear_and_zeroize_inner() {
+        if state_changed || dirty {
             cx.notify();
         }
     }
@@ -268,38 +274,42 @@ impl AccountCookiePasswordInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.editable || !self.explicit_paste_allowed {
-            (self.on_paste_denied)(window, cx);
+        if !self.state.is_active() {
+            return;
+        }
+        let session_id = self.state.session_id();
+        if !self.state.is_explicit_paste_allowed() {
+            (self.on_paste_denied)(session_id, window, cx);
             return;
         }
         if replace_all {
-            self.buffer.select_all();
+            self.state.buffer.select_all();
         }
         let Some(mut text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             cx.notify();
             return;
         };
-        let res = if replace_all {
-            self.buffer.replace_all_from_paste(&text)
-        } else {
-            self.buffer.replace_char_range(None, &text)
+        let Some(res) = self.state.try_replace_from_paste(&text, replace_all) else {
+            zeroize_string(&mut text);
+            return;
         };
-        // Immediately wipe the temporary clipboard string returned by GPUI.
+        // Wipe this component's owned temporary copy returned by GPUI.
+        // GPUI/OS clipboard memory is outside this component's ownership.
         zeroize_string(&mut text);
         match res {
             Ok(_) => {
                 self.last_layout = None;
-                (self.on_edit_ok)(window, cx);
+                (self.on_edit_ok)(session_id, window, cx);
                 cx.notify();
             }
             Err(err) => {
-                (self.on_edit_error)(err, window, cx);
+                (self.on_edit_error)(session_id, err, window, cx);
             }
         }
     }
 
     fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
-        if self.buffer.is_empty() {
+        if self.state.buffer.is_empty() {
             return 0;
         }
         let (Some(bounds), Some(cache), Some(slice)) = (
@@ -307,15 +317,15 @@ impl AccountCookiePasswordInput {
             self.last_layout.as_ref(),
             self.last_slice.as_ref(),
         ) else {
-            return self.buffer.cursor_char();
+            return self.state.buffer.cursor_char();
         };
-        if cache.is_placeholder || cache.buffer_version != self.buffer.version() {
-            return self.buffer.cursor_char();
+        if cache.is_placeholder || cache.buffer_version != self.state.buffer.version() {
+            return self.state.buffer.cursor_char();
         }
         let local_x = (position.x - bounds.left()).max(px(0.0));
         let local_byte = cache.line.closest_index_for_x(local_x);
         let local_char = (local_byte / PASSWORD_MASK_CHAR.len_utf8()).min(slice.visible_chars);
-        (slice.scroll_char + local_char).min(self.buffer.char_count())
+        (slice.scroll_char + local_char).min(self.state.buffer.char_count())
     }
 
     fn on_mouse_down(
@@ -324,16 +334,16 @@ impl AccountCookiePasswordInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.editable {
+        if !self.state.is_active() {
             return;
         }
         self.focus_handle.focus(window, cx);
         let offset = self.index_for_mouse_position(event.position);
         self.is_selecting = true;
         let changed = match event.click_count {
-            2 | 3 => self.buffer.select_all(),
-            _ if event.modifiers.shift => self.buffer.select_to(offset),
-            _ => self.buffer.move_to(offset),
+            2 | 3 => self.state.buffer.select_all(),
+            _ if event.modifiers.shift => self.state.buffer.select_to(offset),
+            _ => self.state.buffer.move_to(offset),
         };
         if changed {
             cx.notify();
@@ -346,11 +356,11 @@ impl AccountCookiePasswordInput {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_selecting || !self.editable {
+        if !self.is_selecting || !self.state.is_active() {
             return;
         }
         let offset = self.index_for_mouse_position(event.position);
-        if self.buffer.select_to(offset) {
+        if self.state.buffer.select_to(offset) {
             cx.notify();
         }
     }
@@ -371,22 +381,29 @@ impl AccountCookiePasswordInput {
             return;
         }
 
+        if ctrl && matches!(key.to_ascii_lowercase().as_str(), "c" | "x") {
+            // Never allow copying or cutting a masked Cookie to the clipboard.
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+
+        if !self.state.is_active() {
+            return;
+        }
+        let session_id = self.state.session_id();
+
         if is_enter_key(key) {
             window.prevent_default();
             cx.stop_propagation();
-            (self.on_accept)(window, cx);
+            (self.on_accept)(session_id, window, cx);
             return;
         }
 
         if ctrl {
             match key.to_ascii_lowercase().as_str() {
-                "c" | "x" => {
-                    // Never allow copying or cutting a masked Cookie to the clipboard.
-                    window.prevent_default();
-                    cx.stop_propagation();
-                }
                 "a" => {
-                    if self.editable && self.buffer.select_all() {
+                    if self.state.buffer.select_all() {
                         cx.notify();
                     }
                     window.prevent_default();
@@ -397,30 +414,33 @@ impl AccountCookiePasswordInput {
                     window.prevent_default();
                     cx.stop_propagation();
                 }
-                "backspace" if self.editable => {
-                    if let Ok(true) = self.buffer.delete_word_backward() {
+                "backspace" => {
+                    if let Ok(true) = self.state.buffer.delete_word_backward() {
                         self.last_layout = None;
-                        (self.on_edit_ok)(window, cx);
+                        (self.on_edit_ok)(session_id, window, cx);
                         cx.notify();
                     }
                     window.prevent_default();
                     cx.stop_propagation();
                 }
-                "delete" if self.editable => {
-                    if let Ok(true) = self.buffer.delete_word_forward() {
+                "delete" => {
+                    if let Ok(true) = self.state.buffer.delete_word_forward() {
                         self.last_layout = None;
-                        (self.on_edit_ok)(window, cx);
+                        (self.on_edit_ok)(session_id, window, cx);
                         cx.notify();
                     }
                     window.prevent_default();
                     cx.stop_propagation();
                 }
-                "left" if self.editable => {
-                    let target = self.buffer.prev_token_boundary(self.buffer.cursor_char());
+                "left" => {
+                    let target = self
+                        .state
+                        .buffer
+                        .prev_token_boundary(self.state.buffer.cursor_char());
                     let changed = if shift {
-                        self.buffer.select_to(target)
+                        self.state.buffer.select_to(target)
                     } else {
-                        self.buffer.move_to(target)
+                        self.state.buffer.move_to(target)
                     };
                     if changed {
                         cx.notify();
@@ -428,12 +448,15 @@ impl AccountCookiePasswordInput {
                     window.prevent_default();
                     cx.stop_propagation();
                 }
-                "right" if self.editable => {
-                    let target = self.buffer.next_token_boundary(self.buffer.cursor_char());
+                "right" => {
+                    let target = self
+                        .state
+                        .buffer
+                        .next_token_boundary(self.state.buffer.cursor_char());
                     let changed = if shift {
-                        self.buffer.select_to(target)
+                        self.state.buffer.select_to(target)
                     } else {
-                        self.buffer.move_to(target)
+                        self.state.buffer.move_to(target)
                     };
                     if changed {
                         cx.notify();
@@ -453,24 +476,20 @@ impl AccountCookiePasswordInput {
             return;
         }
 
-        if !self.editable {
-            return;
-        }
-
         match key.to_ascii_lowercase().as_str() {
             "backspace" => {
-                if let Ok(true) = self.buffer.delete_backward() {
+                if let Ok(true) = self.state.buffer.delete_backward() {
                     self.last_layout = None;
-                    (self.on_edit_ok)(window, cx);
+                    (self.on_edit_ok)(session_id, window, cx);
                     cx.notify();
                 }
                 window.prevent_default();
                 cx.stop_propagation();
             }
             "delete" => {
-                if let Ok(true) = self.buffer.delete_forward() {
+                if let Ok(true) = self.state.buffer.delete_forward() {
                     self.last_layout = None;
-                    (self.on_edit_ok)(window, cx);
+                    (self.on_edit_ok)(session_id, window, cx);
                     cx.notify();
                 }
                 window.prevent_default();
@@ -478,14 +497,14 @@ impl AccountCookiePasswordInput {
             }
             "left" => {
                 let changed = if shift {
-                    let target = self.buffer.cursor_char().saturating_sub(1);
-                    self.buffer.select_to(target)
-                } else if self.buffer.selected_char_range().is_empty() {
-                    let target = self.buffer.cursor_char().saturating_sub(1);
-                    self.buffer.move_to(target)
+                    let target = self.state.buffer.cursor_char().saturating_sub(1);
+                    self.state.buffer.select_to(target)
+                } else if self.state.buffer.selected_char_range().is_empty() {
+                    let target = self.state.buffer.cursor_char().saturating_sub(1);
+                    self.state.buffer.move_to(target)
                 } else {
-                    let start = self.buffer.selected_char_range().start;
-                    self.buffer.move_to(start)
+                    let start = self.state.buffer.selected_char_range().start;
+                    self.state.buffer.move_to(start)
                 };
                 if changed {
                     cx.notify();
@@ -496,21 +515,23 @@ impl AccountCookiePasswordInput {
             "right" => {
                 let changed = if shift {
                     let target = self
+                        .state
                         .buffer
                         .cursor_char()
                         .saturating_add(1)
-                        .min(self.buffer.char_count());
-                    self.buffer.select_to(target)
-                } else if self.buffer.selected_char_range().is_empty() {
+                        .min(self.state.buffer.char_count());
+                    self.state.buffer.select_to(target)
+                } else if self.state.buffer.selected_char_range().is_empty() {
                     let target = self
+                        .state
                         .buffer
                         .cursor_char()
                         .saturating_add(1)
-                        .min(self.buffer.char_count());
-                    self.buffer.move_to(target)
+                        .min(self.state.buffer.char_count());
+                    self.state.buffer.move_to(target)
                 } else {
-                    let end = self.buffer.selected_char_range().end;
-                    self.buffer.move_to(end)
+                    let end = self.state.buffer.selected_char_range().end;
+                    self.state.buffer.move_to(end)
                 };
                 if changed {
                     cx.notify();
@@ -520,9 +541,9 @@ impl AccountCookiePasswordInput {
             }
             "home" => {
                 let changed = if shift {
-                    self.buffer.select_to(0)
+                    self.state.buffer.select_to(0)
                 } else {
-                    self.buffer.move_to(0)
+                    self.state.buffer.move_to(0)
                 };
                 if changed {
                     cx.notify();
@@ -531,11 +552,11 @@ impl AccountCookiePasswordInput {
                 cx.stop_propagation();
             }
             "end" => {
-                let end = self.buffer.char_count();
+                let end = self.state.buffer.char_count();
                 let changed = if shift {
-                    self.buffer.select_to(end)
+                    self.state.buffer.select_to(end)
                 } else {
-                    self.buffer.move_to(end)
+                    self.state.buffer.move_to(end)
                 };
                 if changed {
                     cx.notify();
@@ -549,7 +570,7 @@ impl AccountCookiePasswordInput {
 
     fn space(&mut self, _: &PlayPause, window: &mut Window, cx: &mut Context<Self>) {
         // Prevent Space inside the Cookie input from toggling playback.
-        if !self.editable {
+        if !self.state.is_active() {
             cx.stop_propagation();
             return;
         }
@@ -558,7 +579,7 @@ impl AccountCookiePasswordInput {
     }
 
     fn utf16_range_to_chars(&self, range_utf16: &Range<usize>) -> Range<usize> {
-        let max_c = self.buffer.char_count();
+        let max_c = self.state.buffer.char_count();
         let start = range_utf16.start.min(max_c);
         let end = range_utf16.end.min(max_c).max(start);
         start..end
@@ -573,9 +594,13 @@ impl EntityInputHandler for AccountCookiePasswordInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
+        if !self.state.is_active() {
+            actual_range.replace(0..0);
+            return Some(String::new());
+        }
         // Always return mask bullets (`•`) — never plaintext secrets.
         let req_chars = self.utf16_range_to_chars(&range_utf16);
-        let (actual_chars, masked) = self.buffer.masked_text_for_char_range(req_chars);
+        let (actual_chars, masked) = self.state.buffer.masked_text_for_char_range(req_chars);
         actual_range.replace(actual_chars);
         Some(masked)
     }
@@ -586,10 +611,13 @@ impl EntityInputHandler for AccountCookiePasswordInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        if !self.state.is_active() {
+            return None;
+        }
         // Every masked bullet (`U+2022`) is exactly one UTF-16 code unit.
         Some(UTF16Selection {
-            range: self.buffer.selected_char_range(),
-            reversed: self.buffer.selection_reversed(),
+            range: self.state.buffer.selected_char_range(),
+            reversed: self.state.buffer.selection_reversed(),
         })
     }
 
@@ -598,11 +626,17 @@ impl EntityInputHandler for AccountCookiePasswordInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        self.buffer.marked_char_range()
+        if !self.state.is_active() {
+            return None;
+        }
+        self.state.buffer.marked_char_range()
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.buffer.unmark() {
+        if !self.state.is_active() {
+            return;
+        }
+        if self.state.buffer.unmark() {
             self.last_layout = None;
             cx.notify();
         }
@@ -615,20 +649,24 @@ impl EntityInputHandler for AccountCookiePasswordInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.editable {
+        if !self.state.is_active() {
             return;
         }
+        let session_id = self.state.session_id();
         let range_chars = range_utf16.as_ref().map(|r| self.utf16_range_to_chars(r));
-        match self.buffer.replace_char_range(range_chars, new_text) {
+        let Some(res) = self.state.try_replace_char_range(range_chars, new_text) else {
+            return;
+        };
+        match res {
             Ok(changed) => {
                 if changed {
                     self.last_layout = None;
-                    (self.on_edit_ok)(window, cx);
+                    (self.on_edit_ok)(session_id, window, cx);
                     cx.notify();
                 }
             }
             Err(err) => {
-                (self.on_edit_error)(err, window, cx);
+                (self.on_edit_error)(session_id, err, window, cx);
             }
         }
     }
@@ -641,9 +679,10 @@ impl EntityInputHandler for AccountCookiePasswordInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.editable {
+        if !self.state.is_active() {
             return;
         }
+        let session_id = self.state.session_id();
         let range_chars = range_utf16.as_ref().map(|r| self.utf16_range_to_chars(r));
         let sel_utf16 = new_selected_range_utf16.map(|s| {
             let max_u16 = new_text.encode_utf16().count();
@@ -651,19 +690,22 @@ impl EntityInputHandler for AccountCookiePasswordInput {
             let b = s.end.min(max_u16).max(a);
             a..b
         });
-        match self
-            .buffer
-            .replace_and_mark_char_range(range_chars, new_text, sel_utf16)
-        {
+        let Some(res) = self
+            .state
+            .try_replace_and_mark_char_range(range_chars, new_text, sel_utf16)
+        else {
+            return;
+        };
+        match res {
             Ok(changed) => {
                 if changed {
                     self.last_layout = None;
-                    (self.on_edit_ok)(window, cx);
+                    (self.on_edit_ok)(session_id, window, cx);
                     cx.notify();
                 }
             }
             Err(err) => {
-                (self.on_edit_error)(err, window, cx);
+                (self.on_edit_error)(session_id, err, window, cx);
             }
         }
     }
@@ -675,9 +717,12 @@ impl EntityInputHandler for AccountCookiePasswordInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if !self.state.is_active() {
+            return None;
+        }
         let cache = self.last_layout.as_ref()?;
         let slice = self.last_slice.as_ref()?;
-        if cache.is_placeholder || cache.buffer_version != self.buffer.version() {
+        if cache.is_placeholder || cache.buffer_version != self.state.buffer.version() {
             return Some(bounds);
         }
         let chars = self.utf16_range_to_chars(&range_utf16);
@@ -702,16 +747,19 @@ impl EntityInputHandler for AccountCookiePasswordInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if !self.state.is_active() {
+            return None;
+        }
         let bounds = self.last_bounds?;
         let cache = self.last_layout.as_ref()?;
         let slice = self.last_slice.as_ref()?;
-        if cache.is_placeholder || cache.buffer_version != self.buffer.version() {
+        if cache.is_placeholder || cache.buffer_version != self.state.buffer.version() {
             return None;
         }
         let local = bounds.localize(&pt)?;
         let local_byte = cache.line.closest_index_for_x(local.x);
         let local_char = (local_byte / PASSWORD_MASK_CHAR.len_utf8()).min(slice.visible_chars);
-        Some((slice.scroll_char + local_char).min(self.buffer.char_count()))
+        Some((slice.scroll_char + local_char).min(self.state.buffer.char_count()))
     }
 }
 
@@ -781,6 +829,7 @@ impl Element for MaskedTextElement {
 
         let (
             focus_handle,
+            is_active,
             was_focused,
             is_empty,
             buffer_version,
@@ -804,9 +853,10 @@ impl Element for MaskedTextElement {
                 .map(|c| c.advance);
             (
                 input.focus_handle.clone(),
+                input.state.is_active(),
                 input.was_focused,
-                input.buffer.is_empty(),
-                input.buffer.version(),
+                input.state.buffer.is_empty(),
+                input.state.buffer.version(),
                 input.placeholder.clone(),
                 Hsla::from(rgb(input.text_color_rgb)),
                 Hsla::from(rgb(input.placeholder_color_rgb)),
@@ -817,10 +867,10 @@ impl Element for MaskedTextElement {
             )
         };
 
-        let focused = focus_handle.is_focused(window);
+        let focused = is_active && focus_handle.is_focused(window);
         if was_focused && !focused {
             self.input.update(cx, |input, _| {
-                input.buffer.unmark();
+                input.state.buffer.unmark();
                 input.was_focused = false;
                 input.is_selecting = false;
                 input.last_layout = None;
@@ -832,7 +882,7 @@ impl Element for MaskedTextElement {
         }
 
         // Exact QML rule (`SettingsPage.qml:1329`): placeholder hides on focus.
-        let show_placeholder = is_empty && !focused;
+        let show_placeholder = !is_active || (is_empty && !focused);
         if show_placeholder {
             let cached = self
                 .input
@@ -927,6 +977,7 @@ impl Element for MaskedTextElement {
         let slice = self
             .input
             .read(cx)
+            .state
             .buffer
             .compute_masked_slice(prev_scroll, fit_chars);
 
@@ -1036,13 +1087,18 @@ impl Element for MaskedTextElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let focus_handle = self.input.read(cx).focus_handle.clone();
-        window.handle_input(
-            &focus_handle,
-            ElementInputHandler::new(bounds, self.input.clone()),
-            cx,
-        );
-        if let Some(selection) = prepaint.selection.take() {
+        let (focus_handle, is_active) = {
+            let input = self.input.read(cx);
+            (input.focus_handle.clone(), input.state.is_active())
+        };
+        if is_active {
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, self.input.clone()),
+                cx,
+            );
+        }
+        if is_active && let Some(selection) = prepaint.selection.take() {
             window.paint_quad(selection);
         }
         let line_h = px(layout::INPUT_LINE_HEIGHT);
@@ -1054,14 +1110,17 @@ impl Element for MaskedTextElement {
             window,
             cx,
         );
-        if focus_handle.is_focused(window)
+        if is_active
+            && focus_handle.is_focused(window)
             && let Some(cursor) = prepaint.cursor.take()
         {
             window.paint_quad(cursor);
         }
-        self.input.update(cx, |input, _| {
-            input.last_bounds = Some(bounds);
-        });
+        if is_active {
+            self.input.update(cx, |input, _| {
+                input.last_bounds = Some(bounds);
+            });
+        }
     }
 }
 
@@ -1139,6 +1198,24 @@ fn build_masked_text_runs(
 
 impl Render for AccountCookiePasswordInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.state.is_active() {
+            return div()
+                .id(("lf-account-cookie-masked-input", cx.entity_id()))
+                .w_full()
+                .flex()
+                .items_center()
+                .cursor_default()
+                .child(
+                    div()
+                        .w_full()
+                        .overflow_hidden()
+                        .text_size(px(layout::INPUT_FONT_SIZE))
+                        .line_height(px(layout::INPUT_LINE_HEIGHT))
+                        .text_color(rgb(self.placeholder_color_rgb))
+                        .child(self.placeholder.clone()),
+                )
+                .into_any_element();
+        }
         div()
             .id(("lf-account-cookie-masked-input", cx.entity_id()))
             .w_full()
@@ -1147,8 +1224,7 @@ impl Render for AccountCookiePasswordInput {
             .key_context("TextInput")
             .track_focus(&self.focus_handle)
             .role(Role::TextInput)
-            .when(self.editable, |d| d.cursor(CursorStyle::IBeam))
-            .when(!self.editable, |d| d.cursor_default())
+            .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::space))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
@@ -1158,6 +1234,7 @@ impl Render for AccountCookiePasswordInput {
             .child(div().w_full().overflow_hidden().child(MaskedTextElement {
                 input: cx.entity(),
             }))
+            .into_any_element()
     }
 }
 
@@ -1195,20 +1272,26 @@ impl ListenFreeAccountCookieDialog {
         let save_focus = cx.focus_handle();
 
         let weak_accept = cx.entity().downgrade();
-        let on_accept: InputVoidCallback = Box::new(move |window, cx| {
+        let on_accept: InputVoidCallback = Box::new(move |session_id, window, cx| {
             let weak = weak_accept.clone();
             window.defer(cx, move |window, cx| {
                 let _ = weak.update(cx, |this, cx| {
+                    if !this.model.matches_input_session(session_id) {
+                        return;
+                    }
                     this.handle_save(window, cx);
                 });
             });
         });
 
         let weak_ok = cx.entity().downgrade();
-        let on_edit_ok: InputVoidCallback = Box::new(move |window, cx| {
+        let on_edit_ok: InputVoidCallback = Box::new(move |session_id, window, cx| {
             let weak = weak_ok.clone();
             window.defer(cx, move |_, cx| {
                 let _ = weak.update(cx, |this, cx| {
+                    if !this.model.matches_input_session(session_id) {
+                        return;
+                    }
                     if this.model.active_notice().is_some() {
                         this.model.set_notice(None);
                         cx.notify();
@@ -1218,10 +1301,13 @@ impl ListenFreeAccountCookieDialog {
         });
 
         let weak_err = cx.entity().downgrade();
-        let on_edit_error: InputErrorCallback = Box::new(move |_err, window, cx| {
+        let on_edit_error: InputErrorCallback = Box::new(move |session_id, _err, window, cx| {
             let weak = weak_err.clone();
             window.defer(cx, move |window, cx| {
                 let _ = weak.update(cx, |this, cx| {
+                    if !this.model.matches_input_session(session_id) {
+                        return;
+                    }
                     let notice = AccountCookieNotice::InvalidOrTooLong;
                     this.model.set_notice(Some(notice));
                     this.emit_ui_event(
@@ -1239,10 +1325,13 @@ impl ListenFreeAccountCookieDialog {
         });
 
         let weak_paste_denied = cx.entity().downgrade();
-        let on_paste_denied: InputVoidCallback = Box::new(move |window, cx| {
+        let on_paste_denied: InputVoidCallback = Box::new(move |session_id, window, cx| {
             let weak = weak_paste_denied.clone();
             window.defer(cx, move |window, cx| {
                 let _ = weak.update(cx, |this, cx| {
+                    if !this.model.matches_input_session(session_id) {
+                        return;
+                    }
                     let notice = if this.model.snapshot().busy {
                         AccountCookieNotice::Busy
                     } else {
@@ -1269,8 +1358,7 @@ impl ListenFreeAccountCookieDialog {
             input_focus.clone(),
             placeholder,
             palette,
-            model.can_edit(),
-            model.can_paste(),
+            &model,
             on_accept,
             on_edit_ok,
             on_edit_error,
@@ -1328,9 +1416,11 @@ impl ListenFreeAccountCookieDialog {
         self.model.is_open() || self.motion.is_visible()
     }
 
-    /// Synchronizes an authoritative host snapshot. Stale generations are ignored.
-    /// Re-opening, closing, provider switches, generation bumps, and capability
-    /// revocation immediately wipe the masked password buffer.
+    /// Synchronizes an authoritative host snapshot. Stale generations and
+    /// same-generation reopen/switch/capability-escalation replays are ignored.
+    /// Re-opening, closing, provider switches, generation bumps, entering busy,
+    /// and capability revocation wipe this component's owned password buffer and
+    /// invalidate any pending submission ticket.
     pub fn sync_snapshot(&mut self, snapshot: Arc<AccountCookieSnapshot>, cx: &mut Context<Self>) {
         let fx = self.model.sync_snapshot((*snapshot).clone());
         if !fx.accepted {
@@ -1339,18 +1429,17 @@ impl ListenFreeAccountCookieDialog {
         let snap = self.model.snapshot();
         let palette = AccountCookiePalette::for_theme(snap.theme.is_dark());
         let placeholder = SharedString::from(snap.locale.copy().placeholder);
-        let editable = self.model.can_edit();
-        let paste_allowed = self.model.can_paste();
 
         if fx.clear_input {
             self.motion.clear_pointers();
             self.password_input.update(cx, |input, cx| {
-                input.clear_and_zeroize(cx);
-                input.sync_presentation(placeholder, palette, editable, paste_allowed, cx);
+                input.lock_and_clear_inner();
+                input.sync_from_model(placeholder, palette, &self.model, cx);
+                cx.notify();
             });
         } else {
             self.password_input.update(cx, |input, cx| {
-                input.sync_presentation(placeholder, palette, editable, paste_allowed, cx);
+                input.sync_from_model(placeholder, palette, &self.model, cx);
             });
         }
         cx.notify();
@@ -1358,6 +1447,20 @@ impl ListenFreeAccountCookieDialog {
 
     fn now_ms(&self) -> u64 {
         self.origin_instant.elapsed().as_millis() as u64
+    }
+
+    fn focus_inside_dialog(&self, window: &Window) -> bool {
+        self.dialog_focus.is_focused(window)
+            || self.input_focus.is_focused(window)
+            || self.paste_focus.is_focused(window)
+            || self.cancel_focus.is_focused(window)
+            || self.save_focus.is_focused(window)
+    }
+
+    fn blur_if_focused(&self, window: &mut Window) {
+        if self.focus_inside_dialog(window) {
+            window.blur();
+        }
     }
 
     fn emit_ui_event(&self, event: AccountCookieUiEvent, window: &mut Window, cx: &mut App) {
@@ -1371,14 +1474,14 @@ impl ListenFreeAccountCookieDialog {
     fn handle_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut evt = None;
         self.password_input.update(cx, |input, cx| {
-            evt = self.model.dismiss(&mut input.buffer);
-            input.scroll_char = 0;
-            input.is_selecting = false;
-            input.last_slice = None;
-            input.last_layout = None;
-            cx.notify();
+            evt = self.model.dismiss_input(&mut input.state);
+            if evt.is_some() {
+                input.reset_visual_caches();
+                cx.notify();
+            }
         });
         if let Some(event) = evt {
+            self.blur_if_focused(window);
             self.motion.clear_pointers();
             self.emit_ui_event(event, window, cx);
             cx.notify();
@@ -1386,6 +1489,9 @@ impl ListenFreeAccountCookieDialog {
     }
 
     fn handle_paste_button(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.model.is_open() {
+            return;
+        }
         if !self.model.can_paste() {
             let notice = if self.model.snapshot().busy {
                 AccountCookieNotice::Busy
@@ -1417,32 +1523,54 @@ impl ListenFreeAccountCookieDialog {
         let mut submission = None;
         let mut outcome = None;
         self.password_input.update(cx, |input, cx| {
-            let (sub, out) = self.model.submit(&mut input.buffer);
-            if sub.is_some() || out.close_and_return_focus {
-                input.scroll_char = 0;
-                input.is_selecting = false;
-                input.last_slice = None;
-                input.last_layout = None;
+            let (sub, out) = self.model.submit_input(&mut input.state);
+            if sub.is_some() || out.close_and_return_focus || !self.model.can_edit() {
+                input.reset_visual_caches();
+                cx.notify();
             }
             submission = sub;
             outcome = Some(out);
-            cx.notify();
         });
 
         let Some(outcome) = outcome else {
             return;
         };
+        if outcome.close_and_return_focus {
+            self.blur_if_focused(window);
+        }
         if let Some(event) = outcome.ui_event {
             self.emit_ui_event(event, window, cx);
         }
         if let Some(sub) = submission {
             self.motion.clear_pointers();
-            if let Some(handler) = self.on_submit.clone() {
+            if self.on_submit.is_some() {
+                let ticket = sub.ticket();
+                let weak = cx.entity().downgrade();
                 window.defer(cx, move |window, cx| {
+                    let Some(handler) = weak
+                        .update(cx, |this, _| {
+                            let handler = this.on_submit.clone();
+                            if handler.is_some()
+                                && this.model.authorize_and_consume_ticket(ticket)
+                            {
+                                handler
+                            } else {
+                                this.model.revoke_pending_ticket();
+                                None
+                            }
+                        })
+                        .ok()
+                        .flatten()
+                    else {
+                        // Drop immediately to wipe the owned payload on mismatch/revocation.
+                        drop(sub);
+                        return;
+                    };
                     handler(sub, window, cx);
                 });
             } else {
-                // Fail closed: zeroize immediately via Drop and report unavailable.
+                // Fail closed: revoke ticket, drop to wipe owned payload, report unavailable.
+                self.model.revoke_pending_ticket();
                 let provider = sub.provider();
                 let generation = sub.generation();
                 drop(sub);
@@ -1493,6 +1621,9 @@ impl ListenFreeAccountCookieDialog {
     }
 
     fn activate_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.model.is_open() {
+            return;
+        }
         match self.current_focus_target(window) {
             Some(AccountCookieFocusTarget::PasswordInput) => self.handle_save(window, cx),
             Some(AccountCookieFocusTarget::PasteButton) => self.handle_paste_button(window, cx),
@@ -1508,6 +1639,9 @@ impl ListenFreeAccountCookieDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.model.is_open() {
+            return;
+        }
         let key = ev.keystroke.key.as_str();
         if key.eq_ignore_ascii_case("escape") {
             cx.stop_propagation();
@@ -1540,10 +1674,11 @@ impl ListenFreeAccountCookieDialog {
         let snap = self.model.snapshot();
         let locale = snap.locale;
         let copy = locale.copy();
-        let paste_enabled = self.model.can_paste();
-        let cancel_enabled = self.model.can_cancel();
-        let save_enabled = self.model.can_save();
-        let input_enabled = self.model.can_edit();
+        let is_open = self.model.is_open();
+        let paste_enabled = is_open && self.model.can_paste();
+        let cancel_enabled = is_open && self.model.can_cancel();
+        let save_enabled = is_open && self.model.can_save();
+        let input_enabled = is_open && self.model.can_edit();
 
         let input_focused = input_enabled && self.input_focus.is_focused(window);
         let paste_focused = paste_enabled && self.paste_focus.is_focused(window);
@@ -1583,7 +1718,9 @@ impl ListenFreeAccountCookieDialog {
                     .text_color(rgb(palette.dialog_message_rgb))
                     .child(message_text),
             )
-            // 48px tall / 12px radius masked password input (`SettingsPage.qml:1301-1338`)
+            // 48px tall / 12px radius masked password input (`SettingsPage.qml:1301-1338`).
+            // During exit animation (`!is_open`) or when disabled, mounts only an
+            // inert visual placeholder with zero input/IME/focus handlers.
             .child(
                 div()
                     .id("lf-account-cookie-input-box")
@@ -1597,23 +1734,36 @@ impl ListenFreeAccountCookieDialog {
                     .bg(rgb(palette.input_bg_rgb))
                     .border(px(AccountCookiePalette::input_border_width(input_focused)))
                     .border_color(rgb(palette.input_border_color_rgb(input_focused)))
-                    .when(!input_enabled, |d| {
-                        d.opacity(layout::UI_BUTTON_DISABLED_OPACITY)
-                            .tooltip(build_tooltip(copy.save_unavailable))
+                    .when(!input_enabled, |d| d.opacity(layout::UI_BUTTON_DISABLED_OPACITY))
+                    .when(is_open && !input_enabled, |d| {
+                        d.tooltip(build_tooltip(copy.save_unavailable))
                     })
                     .flex()
                     .items_center()
                     .overflow_hidden()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            if this.model.can_edit() {
-                                this.input_focus.focus(window, cx);
-                            }
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(self.password_input.clone()),
+                    .when(input_enabled, |d| {
+                        d.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                if this.model.is_open() && this.model.can_edit() {
+                                    this.input_focus.focus(window, cx);
+                                }
+                                cx.stop_propagation();
+                            }),
+                        )
+                    })
+                    .child(if input_enabled {
+                        self.password_input.clone().into_any_element()
+                    } else {
+                        div()
+                            .w_full()
+                            .overflow_hidden()
+                            .text_size(px(layout::INPUT_FONT_SIZE))
+                            .line_height(px(layout::INPUT_LINE_HEIGHT))
+                            .text_color(rgb(palette.page_secondary_text_rgb))
+                            .child(copy.placeholder)
+                            .into_any_element()
+                    }),
             )
             // Centered Paste UiButton (`SettingsPage.qml:1339-1350`)
             .child({
@@ -1625,12 +1775,48 @@ impl ListenFreeAccountCookieDialog {
                 div()
                     .id("accountCookiePasteButton")
                     .role(Role::Button)
-                    .track_focus(&self.paste_focus)
-                    .when(paste_enabled, |b| b.tab_index(0).cursor_pointer())
                     .when(!paste_enabled, |b| {
-                        b.opacity(layout::UI_BUTTON_DISABLED_OPACITY)
-                            .cursor_default()
-                            .tooltip(build_tooltip(copy.paste_unavailable))
+                        b.opacity(layout::UI_BUTTON_DISABLED_OPACITY).cursor_default()
+                    })
+                    .when(is_open && !paste_enabled, |b| {
+                        b.tooltip(build_tooltip(copy.paste_unavailable))
+                    })
+                    .when(paste_enabled, |b| {
+                        b.track_focus(&self.paste_focus)
+                            .tab_index(0)
+                            .cursor_pointer()
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                if this.model.is_open() {
+                                    this.motion.set_paste_pointer(*hovered, false);
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if this.model.is_open() {
+                                        this.motion.set_paste_pointer(true, true);
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if this.model.is_open() {
+                                        this.motion.set_paste_pointer(true, false);
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                if this.model.is_open() {
+                                    this.handle_paste_button(window, cx);
+                                }
+                            }))
                     })
                     .absolute()
                     .left(px(rect.x + dx))
@@ -1649,30 +1835,6 @@ impl ListenFreeAccountCookieDialog {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        this.motion.set_paste_pointer(*hovered, false);
-                        cx.notify();
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.motion.set_paste_pointer(true, true);
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.motion.set_paste_pointer(true, false);
-                            cx.notify();
-                        }),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.handle_paste_button(window, cx);
-                    }))
                     .child(
                         div()
                             .whitespace_nowrap()
@@ -1720,8 +1882,43 @@ impl ListenFreeAccountCookieDialog {
                     div()
                         .id("lf-account-cookie-cancel-btn")
                         .role(Role::Button)
-                        .track_focus(&self.cancel_focus)
-                        .when(cancel_enabled, |b| b.tab_index(0).cursor_pointer())
+                        .when(cancel_enabled, |b| {
+                            b.track_focus(&self.cancel_focus)
+                                .tab_index(0)
+                                .cursor_pointer()
+                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                    if this.model.is_open() {
+                                        this.motion.set_cancel_pointer(*hovered, false);
+                                        cx.notify();
+                                    }
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if this.model.is_open() {
+                                            this.motion.set_cancel_pointer(true, true);
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                                .on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if this.model.is_open() {
+                                            this.motion.set_cancel_pointer(true, false);
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if this.model.is_open() {
+                                        this.handle_dismiss(window, cx);
+                                    }
+                                }))
+                        })
                         .absolute()
                         .left(px(rect.x + dx))
                         .top(px(rect.y + dy))
@@ -1739,30 +1936,6 @@ impl ListenFreeAccountCookieDialog {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                            this.motion.set_cancel_pointer(*hovered, false);
-                            cx.notify();
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.motion.set_cancel_pointer(true, true);
-                                cx.notify();
-                            }),
-                        )
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.motion.set_cancel_pointer(true, false);
-                                cx.notify();
-                            }),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.handle_dismiss(window, cx);
-                        }))
                         .child(
                             div()
                                 .whitespace_nowrap()
@@ -1783,12 +1956,48 @@ impl ListenFreeAccountCookieDialog {
                 div()
                     .id("lf-account-cookie-save-btn")
                     .role(Role::Button)
-                    .track_focus(&self.save_focus)
-                    .when(save_enabled, |b| b.tab_index(0).cursor_pointer())
                     .when(!save_enabled, |b| {
-                        b.opacity(layout::UI_BUTTON_DISABLED_OPACITY)
-                            .cursor_default()
-                            .tooltip(build_tooltip(copy.save_unavailable))
+                        b.opacity(layout::UI_BUTTON_DISABLED_OPACITY).cursor_default()
+                    })
+                    .when(is_open && !save_enabled, |b| {
+                        b.tooltip(build_tooltip(copy.save_unavailable))
+                    })
+                    .when(save_enabled, |b| {
+                        b.track_focus(&self.save_focus)
+                            .tab_index(0)
+                            .cursor_pointer()
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                if this.model.is_open() {
+                                    this.motion.set_save_pointer(*hovered, false);
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if this.model.is_open() {
+                                        this.motion.set_save_pointer(true, true);
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if this.model.is_open() {
+                                        this.motion.set_save_pointer(true, false);
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                if this.model.is_open() {
+                                    this.handle_save(window, cx);
+                                }
+                            }))
                     })
                     .absolute()
                     .left(px(rect.x + dx))
@@ -1807,30 +2016,6 @@ impl ListenFreeAccountCookieDialog {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        this.motion.set_save_pointer(*hovered, false);
-                        cx.notify();
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.motion.set_save_pointer(true, true);
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.motion.set_save_pointer(true, false);
-                            cx.notify();
-                        }),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.handle_save(window, cx);
-                    }))
                     .child(
                         div()
                             .whitespace_nowrap()
@@ -1855,13 +2040,14 @@ impl Render for ListenFreeAccountCookieDialog {
         let locale = snap.locale;
         let cancelable = snap.cancelable;
         let provider = snap.provider;
+        let generation = snap.generation;
 
         let frame = self.motion.advance(
             is_open,
             dark_mode,
-            self.model.can_paste(),
-            self.model.can_cancel(),
-            self.model.can_save(),
+            is_open && self.model.can_paste(),
+            is_open && self.model.can_cancel(),
+            is_open && self.model.can_save(),
             now_ms,
             motion_style,
             reduced,
@@ -1884,17 +2070,41 @@ impl Render for ListenFreeAccountCookieDialog {
                     Some(self.dialog_focus.clone())
                 };
                 if let Some(focus) = target {
+                    let weak = cx.entity().downgrade();
                     window.defer(cx, move |window, cx| {
-                        focus.focus(window, cx);
+                        let still_same_open = weak
+                            .update(cx, |this, _| {
+                                this.model.is_open()
+                                    && this.model.generation() == generation
+                                    && this.model.provider() == provider
+                            })
+                            .unwrap_or(false);
+                        if still_same_open {
+                            focus.focus(window, cx);
+                        }
                     });
                 }
             }
         } else if self.model.take_pending_return_focus() {
-            if let Some(ret) = self.return_focus.clone() {
-                window.defer(cx, move |window, cx| {
+            let ret = self.return_focus.clone();
+            let weak = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                let still_closed = weak
+                    .update(cx, |this, _| {
+                        !this.model.is_open() && this.model.generation() == generation
+                    })
+                    .unwrap_or(false);
+                if !still_closed {
+                    return;
+                }
+                if let Some(ret) = ret {
                     ret.focus(window, cx);
-                });
-            }
+                } else {
+                    let _ = weak.update(cx, |this, _| {
+                        this.blur_if_focused(window);
+                    });
+                }
+            });
         }
 
         if !frame.visible {
@@ -2003,7 +2213,7 @@ impl Render for ListenFreeAccountCookieDialog {
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
                             cx.stop_propagation();
-                            if this.model.can_cancel() {
+                            if this.model.is_open() && this.model.can_cancel() {
                                 this.handle_dismiss(window, cx);
                             }
                         }),

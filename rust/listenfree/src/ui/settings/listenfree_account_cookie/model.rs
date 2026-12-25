@@ -16,15 +16,26 @@
 //!   writes, zero telemetry, zero background clipboard polling, and zero logging.
 //! - [`AccountCookieSecret`] and [`AccountCookieSubmission`] deliberately omit
 //!   `Debug`, `Display`, `Clone`, `Copy`, `PartialEq`, `Eq`, and serialization
-//!   traits, and overwrite their heap bytes with volatile zeroes on clear/`Drop`.
+//!   traits, and overwrite their owned heap bytes with volatile zeroes on
+//!   clear/`Drop`. GPUI/OS clipboard storage, IME composition buffers, and
+//!   external caller copies are outside this component's ownership; this module
+//!   does not claim whole-process zero-residual memory.
 //! - [`MaskedCookieBuffer`] stores UTF-8 bytes internally, renders only `•`
-//!   (`\u{2022}`), redacts `Debug`, forbids copy/cut export, never returns
-//!   plaintext from masked query helpers, and rejects over-limit edits
-//!   atomically without silent truncation.
+//!   (`\u{2022}`), redacts `Debug`, forbids copy/cut export, returns only mask
+//!   bullets from masked query helpers, checks raw UTF-8 length against
+//!   `MAX_COOKIE_BYTES` before normalization, and rejects invalid/over-limit
+//!   edits atomically without silent truncation or turning other headers into
+//!   Cookie fields.
+//! - [`ControlledInputState`] couples the buffer to explicit `editable`,
+//!   `explicit_paste_allowed`, and `session_id` gates so late edits, IME
+//!   updates, or pastes after close/save/revocation are dropped immediately.
 //! - [`AccountCookieCapabilities::default`] fails closed (all `false`).
 //! - Stale snapshots (`next.generation < current.generation`) are ignored;
-//!   re-opening, closing, cancel/Esc, provider switches, generation bumps,
-//!   capability removal, and confirmed submission immediately zeroize secrets.
+//!   same-generation snapshots cannot reopen a closed dialog, switch an open
+//!   provider, or restore revoked capabilities. Re-opening, closing,
+//!   cancel/Esc, provider switches, generation bumps, busy transitions,
+//!   capability removal, and confirmed submission wipe this component's owned
+//!   buffer and invalidate any pending [`AccountCookieSubmissionTicket`].
 //! - Zero GPUI or external crate dependencies so this module compiles and runs
 //!   standalone under `rustc --edition=2024 --test -D warnings`.
 
@@ -387,21 +398,49 @@ impl Drop for AccountCookieSecret {
     }
 }
 
-/// One-shot save submission delivered only on explicit confirmation when host
-/// capability and generation checks pass. Intentionally omits `Debug`/`Display`.
-pub struct AccountCookieSubmission {
+/// Non-secret single-use authorization ticket bound to one confirmed save.
+/// Re-verified and consumed right before handing [`AccountCookieSubmission`] to
+/// the deferred host callback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AccountCookieSubmissionTicket {
+    id: u64,
     provider: AccountCookieProvider,
     generation: AccountCookieGeneration,
+}
+
+impl AccountCookieSubmissionTicket {
+    pub const fn id(self) -> u64 {
+        self.id
+    }
+
+    pub const fn provider(self) -> AccountCookieProvider {
+        self.provider
+    }
+
+    pub const fn generation(self) -> AccountCookieGeneration {
+        self.generation
+    }
+}
+
+/// One-shot save submission delivered only on explicit confirmation when host
+/// capability, generation, and single-use ticket checks pass. Intentionally
+/// omits `Debug`/`Display`.
+pub struct AccountCookieSubmission {
+    ticket: AccountCookieSubmissionTicket,
     secret: AccountCookieSecret,
 }
 
 impl AccountCookieSubmission {
+    pub fn ticket(&self) -> AccountCookieSubmissionTicket {
+        self.ticket
+    }
+
     pub fn provider(&self) -> AccountCookieProvider {
-        self.provider
+        self.ticket.provider
     }
 
     pub fn generation(&self) -> AccountCookieGeneration {
-        self.generation
+        self.ticket.generation
     }
 
     pub fn byte_len(&self) -> usize {
@@ -413,15 +452,15 @@ impl AccountCookieSubmission {
     }
 
     pub fn into_parts(self) -> (AccountCookieProvider, AccountCookieGeneration, AccountCookieSecret) {
-        (self.provider, self.generation, self.secret)
+        (self.ticket.provider, self.ticket.generation, self.secret)
     }
 
     pub fn consume<R>(
         self,
         f: impl FnOnce(AccountCookieProvider, AccountCookieGeneration, &str, bool) -> R,
     ) -> R {
-        let provider = self.provider;
-        let generation = self.generation;
+        let provider = self.ticket.provider;
+        let generation = self.ticket.generation;
         self.secret
             .consume(|text, had_prefix| f(provider, generation, text, had_prefix))
     }
@@ -444,12 +483,13 @@ pub fn strip_leading_cookie_prefix(input: &str) -> (&str, bool) {
 }
 
 // ---------------------------------------------------------------------------
-// Masked UTF-8 Cookie input buffer (zero plaintext exposure)
+// Masked UTF-8 Cookie input buffer (owned-buffer wiping, redacted Debug)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CookieEditError {
     InvalidControlChar,
+    InvalidFormat,
     TooLong,
 }
 
@@ -800,8 +840,13 @@ impl MaskedCookieBuffer {
     }
 
     /// Consumes and zeroizes the buffer after trimming outer whitespace.
-    /// Rejects empty, whitespace-only, and prefix-only (`"Cookie:   "`) input.
+    /// Rejects empty, whitespace-only, and prefix-only (`"Cookie:   "`) input,
+    /// and validates raw length and Cookie field syntax per `account_service.cpp`.
     fn take_validated_secret(&mut self) -> Result<AccountCookieSecret, AccountCookieNotice> {
+        let raw_len = self.bytes.len();
+        if raw_len > MAX_COOKIE_BYTES {
+            return Err(AccountCookieNotice::InvalidOrTooLong);
+        }
         let raw = self.as_utf8_str();
         let trimmed = raw.trim();
         let (without_prefix, had_prefix) = strip_leading_cookie_prefix(trimmed);
@@ -810,7 +855,7 @@ impl MaskedCookieBuffer {
             self.clear_and_zeroize();
             return Err(AccountCookieNotice::EnterCookie);
         }
-        if trimmed.len() > MAX_COOKIE_BYTES {
+        if !has_valid_cookie_fields(trimmed) {
             return Err(AccountCookieNotice::InvalidOrTooLong);
         }
         let secret_bytes = trimmed.as_bytes().to_vec();
@@ -939,22 +984,166 @@ pub const fn mask_byte_offset(local_chars: usize) -> usize {
     local_chars * PASSWORD_MASK_CHAR.len_utf8()
 }
 
-/// Rejects ASCII control characters (except `\r`, `\n`, `\t`), collapses inner
-/// line breaks between non-empty segments into `"; "` for single-line input,
-/// trims outer line breaks, and converts tabs to `' '`.
-/// Returns an owned `Vec<u8>` so callers can zeroize it immediately.
+const COOKIE_ATTRIBUTES: [&str; 7] = [
+    "path", "domain", "expires", "max-age", "samesite", "secure", "httponly",
+];
+
+fn is_cookie_name_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_valid_cookie_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(is_cookie_name_char)
+}
+
+fn is_cookie_attribute(segment: &str) -> bool {
+    COOKIE_ATTRIBUTES
+        .iter()
+        .any(|attr| segment.eq_ignore_ascii_case(attr))
+}
+
+fn strip_optional_cookie_prefix(segment: &str) -> &str {
+    let trimmed = segment.trim();
+    if trimmed.len() >= COOKIE_PREFIX.len()
+        && trimmed
+            .as_bytes()
+            .get(..COOKIE_PREFIX.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(COOKIE_PREFIX.as_bytes()))
+    {
+        trimmed[COOKIE_PREFIX.len()..].trim()
+    } else {
+        trimmed
+    }
+}
+
+fn has_non_cookie_header_prefix(segment: &str) -> bool {
+    let stripped = strip_optional_cookie_prefix(segment);
+    let Some(colon) = stripped.find(':') else {
+        return false;
+    };
+    if let Some(eq) = stripped.find('=')
+        && eq < colon
+    {
+        return false;
+    }
+    let header_name = stripped[..colon].trim();
+    !header_name.is_empty()
+        && !header_name.eq_ignore_ascii_case("cookie")
+        && is_valid_cookie_name(header_name)
+}
+
+fn is_valid_cookie_segment_stripped(item: &str, allow_tab: bool) -> bool {
+    if item.is_empty() {
+        return true;
+    }
+    let Some(eq) = item.find('=') else {
+        return is_cookie_attribute(item);
+    };
+    if eq == 0 {
+        return false;
+    }
+    let name = item[..eq].trim();
+    if !is_valid_cookie_name(name) {
+        return false;
+    }
+    let value = item[eq + 1..].trim();
+    !value.chars().any(|ch| {
+        let code = ch as u32;
+        (code < 0x20 && !(allow_tab && ch == '\t')) || code == 0x7F
+    })
+}
+
+fn is_valid_cookie_segment(raw_segment: &str, allow_tab: bool) -> bool {
+    is_valid_cookie_segment_stripped(strip_optional_cookie_prefix(raw_segment), allow_tab)
+}
+
+/// Validates a full submitted Cookie string using the pinned
+/// `src/qmlbridge/account_service.cpp:23-44` rules: raw UTF-8 length must not
+/// exceed `MAX_COOKIE_BYTES`, every non-empty segment (split on `;`, `\r`, `\n`)
+/// must be either a known Cookie attribute or a valid `name=value` pair, and at
+/// least one `name=value` pair must be present.
+pub fn has_valid_cookie_fields(input: &str) -> bool {
+    if input.len() > MAX_COOKIE_BYTES {
+        return false;
+    }
+    let mut found_pair = false;
+    for raw_seg in input.split(|ch| matches!(ch, ';' | '\r' | '\n')) {
+        let item = strip_optional_cookie_prefix(raw_seg);
+        if item.is_empty() {
+            continue;
+        }
+        if !is_valid_cookie_segment_stripped(item, false) {
+            return false;
+        }
+        if item.contains('=') {
+            found_pair = true;
+        }
+    }
+    found_pair
+}
+
+/// Rejects raw UTF-8 inputs exceeding `MAX_COOKIE_BYTES` BEFORE iterating or
+/// normalizing (matching `src/qmlbridge/account_service.cpp:172`), rejects
+/// ASCII control characters (except `\r`, `\n`, `\t`), rejects non-`Cookie:`
+/// request headers and invalid multiline Cookie segments instead of silently
+/// turning them into Cookie fields, collapses inner line breaks between valid
+/// segments into `"; "`, trims outer line breaks, and converts tabs to `' '`.
+/// Returns an owned `Vec<u8>` so callers can wipe it immediately.
 pub fn sanitize_cookie_input(raw: &str) -> Result<Vec<u8>, CookieEditError> {
+    if raw.len() > MAX_COOKIE_BYTES {
+        return Err(CookieEditError::TooLong);
+    }
     if raw.is_empty() {
         return Ok(Vec::new());
     }
+    let mut has_newline = false;
     for ch in raw.chars() {
         let code = ch as u32;
-        if (code < 0x20 && ch != '\r' && ch != '\n' && ch != '\t') || code == 0x7F {
+        if ch == '\r' || ch == '\n' {
+            has_newline = true;
+        } else if (code < 0x20 && ch != '\t') || code == 0x7F {
             return Err(CookieEditError::InvalidControlChar);
         }
     }
 
-    let mut out = Vec::with_capacity(raw.len().min(MAX_COOKIE_BYTES + 1));
+    if has_newline {
+        for raw_line in raw.split(['\r', '\n']) {
+            let trimmed_line = raw_line.trim();
+            if trimmed_line.is_empty() {
+                continue;
+            }
+            for seg in trimmed_line.split(';') {
+                if !is_valid_cookie_segment(seg, true) {
+                    return Err(CookieEditError::InvalidFormat);
+                }
+            }
+        }
+    } else {
+        for seg in raw.split(';') {
+            if has_non_cookie_header_prefix(seg) {
+                return Err(CookieEditError::InvalidFormat);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(raw.len());
     let mut pending_break = false;
     let mut wrote_any = false;
     let mut chars = raw.chars().peekable();
@@ -970,13 +1159,27 @@ pub fn sanitize_cookie_input(raw: &str) -> Result<Vec<u8>, CookieEditError> {
         }
         let normalized = if ch == '\t' { ' ' } else { ch };
         if pending_break {
-            // Avoid double separators if the next segment already begins with `;`.
+            // Avoid double separators if the next segment already begins with `;`,
+            // or a stray `;` immediately after a bare `Cookie:` prefix line.
             if normalized != ';' && !out.ends_with(b";") && !out.ends_with(b"; ") {
-                if out.len() + 2 > MAX_COOKIE_BYTES {
-                    zeroize_vec(&mut out);
-                    return Err(CookieEditError::TooLong);
+                let trimmed_out = out.trim_ascii_end();
+                if trimmed_out.len() == COOKIE_PREFIX.len()
+                    && trimmed_out.eq_ignore_ascii_case(COOKIE_PREFIX.as_bytes())
+                {
+                    if !out.ends_with(b" ") && normalized != ' ' {
+                        if out.len() + 1 > MAX_COOKIE_BYTES {
+                            zeroize_vec(&mut out);
+                            return Err(CookieEditError::TooLong);
+                        }
+                        out.push(b' ');
+                    }
+                } else {
+                    if out.len() + 2 > MAX_COOKIE_BYTES {
+                        zeroize_vec(&mut out);
+                        return Err(CookieEditError::TooLong);
+                    }
+                    out.extend_from_slice(b"; ");
                 }
-                out.extend_from_slice(b"; ");
             }
             pending_break = false;
         }
@@ -1021,11 +1224,155 @@ pub struct SubmitOutcome {
     pub close_and_return_focus: bool,
 }
 
+fn escalates_capability(
+    prev: AccountCookieCapabilities,
+    next: AccountCookieCapabilities,
+) -> bool {
+    (next.netease_save && !prev.netease_save)
+        || (next.bilibili_save && !prev.bilibili_save)
+        || (next.explicit_paste && !prev.explicit_paste)
+}
+
+/// Couples [`MaskedCookieBuffer`] with explicit session/capability gates so
+/// late keystrokes, IME updates, or pastes after close, save, or revocation
+/// are rejected without mutating the owned buffer.
+pub struct ControlledInputState {
+    pub buffer: MaskedCookieBuffer,
+    editable: bool,
+    explicit_paste_allowed: bool,
+    session_id: u64,
+}
+
+impl Default for ControlledInputState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for ControlledInputState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ControlledInputState")
+            .field("buffer", &self.buffer)
+            .field("editable", &self.editable)
+            .field("explicit_paste_allowed", &self.explicit_paste_allowed)
+            .field("session_id", &self.session_id)
+            .finish()
+    }
+}
+
+impl ControlledInputState {
+    pub const fn new() -> Self {
+        Self {
+            buffer: MaskedCookieBuffer::new(),
+            editable: false,
+            explicit_paste_allowed: false,
+            session_id: 0,
+        }
+    }
+
+    pub const fn is_editable(&self) -> bool {
+        self.editable
+    }
+
+    pub const fn is_explicit_paste_allowed(&self) -> bool {
+        self.explicit_paste_allowed
+    }
+
+    pub const fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    pub const fn is_active(&self) -> bool {
+        self.editable && self.session_id != 0
+    }
+
+    /// Synchronously disables editing/paste, invalidates the session id, and
+    /// wipes this component's owned buffer.
+    pub fn lock_and_clear(&mut self) -> bool {
+        let buf_changed = self.buffer.clear_and_zeroize();
+        let flags_changed = self.editable || self.explicit_paste_allowed || self.session_id != 0;
+        self.editable = false;
+        self.explicit_paste_allowed = false;
+        self.session_id = 0;
+        buf_changed || flags_changed
+    }
+
+    /// Aligns gates and session id with `model`; locks and wipes immediately
+    /// whenever editing is not allowed.
+    pub fn sync_from_model(&mut self, model: &AccountCookieModel) -> bool {
+        let editable = model.can_edit();
+        if !editable {
+            return self.lock_and_clear();
+        }
+        let paste_allowed = model.can_paste();
+        let session_id = model.input_session_id();
+        let changed = self.editable != editable
+            || self.explicit_paste_allowed != paste_allowed
+            || self.session_id != session_id;
+        self.editable = editable;
+        self.explicit_paste_allowed = paste_allowed;
+        self.session_id = session_id;
+        changed
+    }
+
+    /// Accepts text edits only while actively editable with a valid session id.
+    /// Returns `None` when locked so late input after close/save is ignored.
+    pub fn try_replace_char_range(
+        &mut self,
+        range_chars: Option<Range<usize>>,
+        new_text: &str,
+    ) -> Option<Result<bool, CookieEditError>> {
+        if !self.is_active() {
+            return None;
+        }
+        Some(self.buffer.replace_char_range(range_chars, new_text))
+    }
+
+    /// Accepts IME composition updates only while actively editable.
+    /// Returns `None` when locked so late IME updates after close/save are ignored.
+    pub fn try_replace_and_mark_char_range(
+        &mut self,
+        range_chars: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_utf16_in_new_text: Option<Range<usize>>,
+    ) -> Option<Result<bool, CookieEditError>> {
+        if !self.is_active() {
+            return None;
+        }
+        Some(self.buffer.replace_and_mark_char_range(
+            range_chars,
+            new_text,
+            new_selected_utf16_in_new_text,
+        ))
+    }
+
+    /// Accepts explicit pastes only while editable and paste capability is allowed.
+    /// Returns `None` when locked or paste-disallowed.
+    pub fn try_replace_from_paste(
+        &mut self,
+        raw: &str,
+        replace_all: bool,
+    ) -> Option<Result<bool, CookieEditError>> {
+        if !self.is_active() || !self.explicit_paste_allowed {
+            return None;
+        }
+        let res = if replace_all {
+            self.buffer.replace_all_from_paste(raw)
+        } else {
+            self.buffer.replace_char_range(None, raw)
+        };
+        Some(res)
+    }
+}
+
 pub struct AccountCookieModel {
     snapshot: AccountCookieSnapshot,
     active_notice: Option<AccountCookieNotice>,
     pending_focus_input: bool,
     pending_return_focus: bool,
+    next_nonce: u64,
+    input_session_id: u64,
+    pending_ticket: Option<AccountCookieSubmissionTicket>,
 }
 
 impl fmt::Debug for AccountCookieModel {
@@ -1035,6 +1382,8 @@ impl fmt::Debug for AccountCookieModel {
             .field("active_notice", &self.active_notice)
             .field("pending_focus_input", &self.pending_focus_input)
             .field("pending_return_focus", &self.pending_return_focus)
+            .field("input_session_id", &self.input_session_id)
+            .field("pending_ticket", &self.pending_ticket)
             .finish()
     }
 }
@@ -1047,12 +1396,29 @@ impl AccountCookieModel {
             snapshot.open = false;
         }
         let open = snapshot.effective_open();
+        let can_edit = open
+            && !snapshot.busy
+            && snapshot
+                .provider
+                .is_some_and(|p| snapshot.capabilities.can_save(p));
+        let (next_nonce, input_session_id) = if can_edit { (1, 1) } else { (0, 0) };
         Self {
             snapshot,
             active_notice: None,
             pending_focus_input: open,
             pending_return_focus: false,
+            next_nonce,
+            input_session_id,
+            pending_ticket: None,
         }
+    }
+
+    fn alloc_nonce(&mut self) -> u64 {
+        self.next_nonce = self.next_nonce.wrapping_add(1);
+        if self.next_nonce == 0 {
+            self.next_nonce = 1;
+        }
+        self.next_nonce
     }
 
     pub fn snapshot(&self) -> &AccountCookieSnapshot {
@@ -1069,6 +1435,55 @@ impl AccountCookieModel {
 
     pub fn generation(&self) -> AccountCookieGeneration {
         self.snapshot.generation
+    }
+
+    pub fn input_session_id(&self) -> u64 {
+        if self.can_edit() {
+            self.input_session_id
+        } else {
+            0
+        }
+    }
+
+    pub fn matches_input_session(&self, session_id: u64) -> bool {
+        session_id != 0 && self.can_edit() && self.input_session_id == session_id
+    }
+
+    pub fn pending_ticket(&self) -> Option<AccountCookieSubmissionTicket> {
+        self.pending_ticket
+    }
+
+    pub fn revoke_pending_ticket(&mut self) {
+        self.pending_ticket = None;
+    }
+
+    /// Independently re-verifies and consumes the single-use ticket before
+    /// delivering an [`AccountCookieSubmission`] to a deferred callback.
+    /// Always clears `pending_ticket` so replays fail closed.
+    pub fn authorize_and_consume_ticket(&mut self, ticket: AccountCookieSubmissionTicket) -> bool {
+        let Some(armed) = self.pending_ticket.take() else {
+            return false;
+        };
+        armed == ticket
+            && !self.snapshot.open
+            && !self.snapshot.busy
+            && self.snapshot.provider == Some(ticket.provider)
+            && self.snapshot.generation == ticket.generation
+            && self.snapshot.capabilities.can_save(ticket.provider)
+    }
+
+    /// Redeems a submission once if its ticket matches the current snapshot
+    /// authorization and generation; otherwise drops and wipes it immediately.
+    pub fn redeem_submission(
+        &mut self,
+        submission: AccountCookieSubmission,
+    ) -> Option<AccountCookieSubmission> {
+        if self.authorize_and_consume_ticket(submission.ticket()) {
+            Some(submission)
+        } else {
+            drop(submission);
+            None
+        }
     }
 
     pub fn active_notice(&self) -> Option<AccountCookieNotice> {
@@ -1108,14 +1523,12 @@ impl AccountCookieModel {
 
     /// Synchronizes an authoritative host snapshot.
     ///
-    /// Clears the transient password buffer immediately on:
-    /// - closing (`true -> false`),
-    /// - reopening (`false -> true`),
-    /// - provider change (`Netease <-> Bilibili` or `None`),
-    /// - generation bump (`next.generation > current.generation`),
-    /// - capability removal (`can_save` turns `false` while open).
-    ///
-    /// Stale snapshots (`next.generation < current.generation`) are ignored.
+    /// - Stale snapshots (`next.generation < current.generation`) are ignored.
+    /// - Same-generation snapshots cannot reopen a closed dialog, switch an
+    ///   open provider, or escalate/restore revoked capability bits.
+    /// - Clears owned input and invalidates any pending submission ticket on
+    ///   close, reopen, provider change, generation bump, capability removal,
+    ///   or entering `busy`.
     pub fn sync_snapshot(&mut self, mut next: AccountCookieSnapshot) -> SnapshotEffects {
         if next.generation < self.snapshot.generation {
             return SnapshotEffects::ignored();
@@ -1126,12 +1539,22 @@ impl AccountCookieModel {
 
         let prev_open = self.is_open();
         let next_open = next.effective_open();
+        if next.generation == self.snapshot.generation
+            && ((!prev_open && next_open)
+                || (prev_open && next_open && next.provider != self.snapshot.provider)
+                || escalates_capability(self.snapshot.capabilities, next.capabilities))
+        {
+            return SnapshotEffects::ignored();
+        }
+
         let prev_provider = self.snapshot.provider;
         let next_provider = next.provider;
         let prev_gen = self.snapshot.generation;
         let next_gen = next.generation;
         let prev_can_save = prev_provider.is_some_and(|p| self.snapshot.capabilities.can_save(p));
         let next_can_save = next_provider.is_some_and(|p| next.capabilities.can_save(p));
+        let prev_can_edit = self.can_edit();
+        let busy_edge = !self.snapshot.busy && next.busy;
 
         let open_edge = !prev_open && next_open;
         let close_edge = prev_open && !next_open;
@@ -1139,8 +1562,15 @@ impl AccountCookieModel {
         let gen_changed = next_gen > prev_gen;
         let capability_revoked = prev_can_save && !next_can_save;
 
-        let clear_input =
-            open_edge || close_edge || provider_changed || gen_changed || capability_revoked;
+        let clear_input = open_edge
+            || close_edge
+            || provider_changed
+            || gen_changed
+            || capability_revoked
+            || busy_edge;
+        if clear_input || next.busy || next_open != prev_open {
+            self.pending_ticket = None;
+        }
         if clear_input {
             self.active_notice = None;
         }
@@ -1153,6 +1583,13 @@ impl AccountCookieModel {
         }
 
         self.snapshot = next;
+        let next_can_edit = self.can_edit();
+        if !next_can_edit {
+            self.input_session_id = 0;
+        } else if clear_input || !prev_can_edit || self.input_session_id == 0 {
+            self.input_session_id = self.alloc_nonce();
+        }
+
         SnapshotEffects {
             accepted: true,
             clear_input,
@@ -1162,7 +1599,8 @@ impl AccountCookieModel {
     }
 
     /// Cancels/dismisses the dialog (Cancel button, Escape key, or backdrop tap).
-    /// Always clears and zeroizes the buffer before reporting `Dismissed`.
+    /// Wipes the owned buffer, invalidates the active session and any pending
+    /// ticket, and reports `Dismissed`.
     pub fn dismiss(&mut self, buffer: &mut MaskedCookieBuffer) -> Option<AccountCookieUiEvent> {
         if !self.is_open() || !self.snapshot.cancelable {
             return None;
@@ -1174,10 +1612,24 @@ impl AccountCookieModel {
         self.active_notice = None;
         self.pending_focus_input = false;
         self.pending_return_focus = true;
+        self.input_session_id = 0;
+        self.pending_ticket = None;
         Some(AccountCookieUiEvent::Dismissed {
             provider,
             generation,
         })
+    }
+
+    /// Dismisses the dialog and synchronously locks/clears `input` in the same step.
+    pub fn dismiss_input(
+        &mut self,
+        input: &mut ControlledInputState,
+    ) -> Option<AccountCookieUiEvent> {
+        let evt = self.dismiss(&mut input.buffer);
+        if evt.is_some() {
+            input.lock_and_clear();
+        }
+        evt
     }
 
     /// Handles an explicit Save button click or Enter inside the password input.
@@ -1185,9 +1637,11 @@ impl AccountCookieModel {
     /// Returns `(Some(submission), outcome)` ONLY when:
     /// 1. the dialog is open for a valid provider,
     /// 2. host capability allows saving for that provider and `!busy`,
-    /// 3. the Cookie passes empty/prefix/length validation.
+    /// 3. the Cookie passes empty/prefix/length/header-field validation.
     ///
-    /// On success, `buffer` is immediately zeroized and the dialog closes.
+    /// On success, `buffer` is wiped immediately, the dialog closes, the active
+    /// input session is invalidated, and a single-use ticket is armed in
+    /// `pending_ticket` for verification before deferred callback consumption.
     pub fn submit(
         &mut self,
         buffer: &mut MaskedCookieBuffer,
@@ -1204,6 +1658,8 @@ impl AccountCookieModel {
         let Some(provider) = self.snapshot.provider else {
             buffer.clear_and_zeroize();
             self.snapshot.open = false;
+            self.input_session_id = 0;
+            self.pending_ticket = None;
             return (
                 None,
                 SubmitOutcome {
@@ -1229,6 +1685,8 @@ impl AccountCookieModel {
         }
         if !self.snapshot.capabilities.can_save(provider) {
             buffer.clear_and_zeroize();
+            self.input_session_id = 0;
+            self.pending_ticket = None;
             self.active_notice = Some(AccountCookieNotice::Unavailable);
             return (
                 None,
@@ -1245,16 +1703,19 @@ impl AccountCookieModel {
 
         match buffer.take_validated_secret() {
             Ok(secret) => {
+                let ticket = AccountCookieSubmissionTicket {
+                    id: self.alloc_nonce(),
+                    provider,
+                    generation,
+                };
                 self.snapshot.open = false;
                 self.active_notice = None;
                 self.pending_focus_input = false;
                 self.pending_return_focus = true;
+                self.input_session_id = 0;
+                self.pending_ticket = Some(ticket);
                 (
-                    Some(AccountCookieSubmission {
-                        provider,
-                        generation,
-                        secret,
-                    }),
+                    Some(AccountCookieSubmission { ticket, secret }),
                     SubmitOutcome {
                         ui_event: None,
                         close_and_return_focus: true,
@@ -1278,14 +1739,31 @@ impl AccountCookieModel {
         }
     }
 
-    /// Validates an incoming paste only when triggered explicitly by the user
-    /// and allowed by host capability. Zeroizes temporary buffers on exit.
+    /// Submits and synchronously locks/clears `input` whenever the dialog closes
+    /// or editing is no longer permitted.
+    pub fn submit_input(
+        &mut self,
+        input: &mut ControlledInputState,
+    ) -> (Option<AccountCookieSubmission>, SubmitOutcome) {
+        let result = self.submit(&mut input.buffer);
+        if result.0.is_some() || result.1.close_and_return_focus || !self.can_edit() {
+            input.lock_and_clear();
+        }
+        result
+    }
+
+    /// Validates an incoming paste only when the dialog is open, triggered
+    /// explicitly by the user, and allowed by host capability. Wipes owned
+    /// temporary buffers on exit.
     pub fn apply_explicit_paste(
         &mut self,
         buffer: &mut MaskedCookieBuffer,
         raw_text: &str,
         replace_all: bool,
     ) -> Option<AccountCookieUiEvent> {
+        if !self.is_open() {
+            return None;
+        }
         if !self.can_paste() {
             let notice = if self.snapshot.busy {
                 AccountCookieNotice::Busy
@@ -1312,7 +1790,11 @@ impl AccountCookieModel {
                 }
                 None
             }
-            Err(CookieEditError::InvalidControlChar | CookieEditError::TooLong) => {
+            Err(
+                CookieEditError::InvalidControlChar
+                | CookieEditError::InvalidFormat
+                | CookieEditError::TooLong,
+            ) => {
                 self.active_notice = Some(AccountCookieNotice::InvalidOrTooLong);
                 Some(AccountCookieUiEvent::Notice {
                     provider: self.snapshot.provider,

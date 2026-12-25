@@ -19,8 +19,9 @@ use super::{
         AccountCookieCapabilities, AccountCookieFocusTarget, AccountCookieGeneration,
         AccountCookieLocale, AccountCookieModel, AccountCookieMotionStyle, AccountCookieNotice,
         AccountCookieProvider, AccountCookieSecret, AccountCookieSnapshot,
-        AccountCookieSubmission, AccountCookieTheme, AccountCookieUiEvent, CookieEditError,
-        MAX_COOKIE_BYTES, MAX_SHAPED_MASK_CHARS, MaskedCookieBuffer, char_offset_from_utf16,
+        AccountCookieSubmission, AccountCookieSubmissionTicket, AccountCookieTheme,
+        AccountCookieUiEvent, ControlledInputState, CookieEditError, MAX_COOKIE_BYTES,
+        MAX_SHAPED_MASK_CHARS, MaskedCookieBuffer, char_offset_from_utf16, has_valid_cookie_fields,
         mask_byte_offset, sanitize_cookie_input, step_focus, strip_leading_cookie_prefix,
         zeroize_string, zeroize_vec,
     },
@@ -85,6 +86,12 @@ fn secret_wrappers_do_not_implement_debug() {
 
     let buf_probe = Probe::<MaskedCookieBuffer>(std::marker::PhantomData);
     assert!((&&buf_probe).implements_debug());
+
+    let state_probe = Probe::<ControlledInputState>(std::marker::PhantomData);
+    assert!((&&state_probe).implements_debug());
+
+    let ticket_probe = Probe::<AccountCookieSubmissionTicket>(std::marker::PhantomData);
+    assert!((&&ticket_probe).implements_debug());
 
     let secret_probe = Probe::<AccountCookieSecret>(std::marker::PhantomData);
     assert!(!(&&secret_probe).implements_debug());
@@ -651,3 +658,330 @@ fn masked_editing_ime_marking_and_busy_gating() {
         })
     );
 }
+
+#[test]
+fn late_input_ime_and_paste_rejected_after_dismiss_and_save() {
+    // 1. Dismiss synchronously locks editable/paste, invalidates session, and wipes buffer.
+    let mut model = AccountCookieModel::new(open_snapshot(
+        AccountCookieProvider::Netease,
+        1,
+        caps_all(),
+    ));
+    let mut input = ControlledInputState::new();
+    input.sync_from_model(&model);
+    let session_1 = input.session_id();
+    assert!(input.is_active());
+    assert!(input.is_editable());
+    assert!(input.is_explicit_paste_allowed());
+    assert!(model.matches_input_session(session_1));
+
+    assert_eq!(
+        input.try_replace_char_range(None, "synth_a=1"),
+        Some(Ok(true))
+    );
+    let evt = model.dismiss_input(&mut input);
+    assert!(evt.is_some());
+    assert!(!model.is_open());
+    assert!(!input.is_active());
+    assert!(!input.is_editable());
+    assert!(!input.is_explicit_paste_allowed());
+    assert_eq!(input.session_id(), 0);
+    assert!(input.buffer.is_empty());
+    assert!(!model.matches_input_session(session_1));
+
+    // Late typing, IME composition, and paste after dismiss are ignored completely.
+    assert_eq!(input.try_replace_char_range(None, "late_x=1"), None);
+    assert_eq!(
+        input.try_replace_and_mark_char_range(None, "late_ime", Some(0..2)),
+        None
+    );
+    assert_eq!(input.try_replace_from_paste("late_p=1", true), None);
+    assert_eq!(model.apply_explicit_paste(&mut input.buffer, "late_p=2", true), None);
+    assert!(input.buffer.is_empty());
+    assert_eq!(model.active_notice(), None);
+
+    // 2. Save synchronously locks editable/paste, invalidates session, and wipes buffer.
+    model.sync_snapshot(open_snapshot(AccountCookieProvider::Bilibili, 2, caps_all()));
+    input.sync_from_model(&model);
+    let session_2 = input.session_id();
+    assert_ne!(session_2, session_1);
+    assert!(input.is_active());
+    assert_eq!(
+        input.try_replace_from_paste("synth_b=2", true),
+        Some(Ok(true))
+    );
+    let (sub, outcome) = model.submit_input(&mut input);
+    assert!(outcome.close_and_return_focus);
+    let sub = sub.expect("synthetic submission");
+    assert!(!input.is_active());
+    assert!(!input.is_editable());
+    assert!(!input.is_explicit_paste_allowed());
+    assert_eq!(input.session_id(), 0);
+    assert!(input.buffer.is_empty());
+    assert!(!model.matches_input_session(session_2));
+
+    // Late input during exit animation cannot enter buffer.
+    assert_eq!(input.try_replace_char_range(None, "exit_k=1"), None);
+    assert_eq!(
+        input.try_replace_and_mark_char_range(None, "exit_ime", None),
+        None
+    );
+    assert_eq!(input.try_replace_from_paste("exit_p=1", true), None);
+    assert!(input.buffer.is_empty());
+    drop(sub);
+
+    // 3. Entering busy locks/clears immediately and rejects late input.
+    let mut snap = open_snapshot(AccountCookieProvider::Netease, 3, caps_all());
+    model.sync_snapshot(snap.clone());
+    input.sync_from_model(&model);
+    assert_eq!(input.try_replace_char_range(None, "synth_c=3"), Some(Ok(true)));
+    snap.busy = true;
+    let fx = model.sync_snapshot(snap);
+    assert!(fx.clear_input);
+    input.sync_from_model(&model);
+    assert!(!input.is_active());
+    assert!(input.buffer.is_empty());
+    assert_eq!(input.try_replace_char_range(None, "busy_k=1"), None);
+}
+
+#[test]
+fn same_generation_replay_and_single_use_ticket_verification() {
+    let mut model = AccountCookieModel::new(open_snapshot(
+        AccountCookieProvider::Netease,
+        10,
+        caps_netease_only(),
+    ));
+    let mut input = ControlledInputState::new();
+    input.sync_from_model(&model);
+
+    // Same-generation provider switch while open is rejected.
+    let same_gen_switch = model.sync_snapshot(open_snapshot(
+        AccountCookieProvider::Bilibili,
+        10,
+        caps_netease_only(),
+    ));
+    assert!(!same_gen_switch.accepted);
+    assert_eq!(model.provider(), Some(AccountCookieProvider::Netease));
+
+    // Same-generation replay after dismiss cannot reopen the dialog.
+    assert!(model.dismiss_input(&mut input).is_some());
+    assert!(!model.is_open());
+    let reopen_replay = model.sync_snapshot(open_snapshot(
+        AccountCookieProvider::Netease,
+        10,
+        caps_netease_only(),
+    ));
+    assert!(!reopen_replay.accepted);
+    assert!(!model.is_open());
+
+    // Revoking capability at same generation works, and replay cannot restore it.
+    let mut open_11 = open_snapshot(AccountCookieProvider::Netease, 11, caps_netease_only());
+    assert!(model.sync_snapshot(open_11.clone()).accepted);
+    open_11.capabilities.netease_save = false;
+    assert!(model.sync_snapshot(open_11).accepted);
+    assert!(!model.can_save());
+    let restore_replay = model.sync_snapshot(open_snapshot(
+        AccountCookieProvider::Netease,
+        11,
+        caps_netease_only(),
+    ));
+    assert!(!restore_replay.accepted);
+    assert!(!model.can_save());
+
+    // Happy-path single-use ticket succeeds once; replay fails.
+    model.sync_snapshot(open_snapshot(
+        AccountCookieProvider::Netease,
+        12,
+        caps_netease_only(),
+    ));
+    input.sync_from_model(&model);
+    assert_eq!(
+        input.try_replace_from_paste("synth_ok=12", true),
+        Some(Ok(true))
+    );
+    let (sub, _) = model.submit_input(&mut input);
+    let sub = sub.expect("ticketed submission");
+    let ticket = sub.ticket();
+    assert_eq!(model.pending_ticket(), Some(ticket));
+
+    // Same-gen replay after submit cannot reopen dialog or disturb closed state.
+    let post_submit_replay = model.sync_snapshot(open_snapshot(
+        AccountCookieProvider::Netease,
+        12,
+        caps_netease_only(),
+    ));
+    assert!(!post_submit_replay.accepted);
+    assert!(!model.is_open());
+
+    let dbg_ticket = format!("{ticket:?}");
+    let dbg_state = format!("{input:?}");
+    assert!(!dbg_ticket.contains("synth_ok"));
+    assert!(dbg_state.contains("[REDACTED]"));
+    assert!(!dbg_state.contains("synth_ok"));
+
+    let redeemed = model
+        .redeem_submission(sub)
+        .expect("matching single-use ticket should redeem once");
+    assert_eq!(redeemed.ticket(), ticket);
+    assert!(!model.authorize_and_consume_ticket(ticket));
+    assert_eq!(model.pending_ticket(), None);
+    redeemed.consume(|provider, generation, trimmed, _| {
+        assert_eq!(provider, AccountCookieProvider::Netease);
+        assert_eq!(generation, AccountCookieGeneration(12));
+        assert_eq!(trimmed, "synth_ok=12");
+    });
+
+    // Capability revocation after submit and before deferred consumption drops submission.
+    let mut snap_13 = open_snapshot(AccountCookieProvider::Netease, 13, caps_netease_only());
+    model.sync_snapshot(snap_13.clone());
+    input.sync_from_model(&model);
+    input.try_replace_from_paste("synth_revoked=13", true);
+    let sub_revoked = model.submit_input(&mut input).0.expect("submission 13");
+    snap_13.open = false;
+    snap_13.capabilities.netease_save = false;
+    assert!(model.sync_snapshot(snap_13).accepted);
+    assert_eq!(model.pending_ticket(), None);
+    assert!(model.redeem_submission(sub_revoked).is_none());
+
+    // Provider switch / generation bump after submit invalidates ticket.
+    model.sync_snapshot(open_snapshot(
+        AccountCookieProvider::Netease,
+        14,
+        caps_all(),
+    ));
+    input.sync_from_model(&model);
+    input.try_replace_from_paste("synth_switched=14", true);
+    let sub_switched = model.submit_input(&mut input).0.expect("submission 14");
+    let old_ticket = sub_switched.ticket();
+    assert!(
+        model
+            .sync_snapshot(open_snapshot(
+                AccountCookieProvider::Bilibili,
+                15,
+                caps_all()
+            ))
+            .accepted
+    );
+    assert_eq!(model.pending_ticket(), None);
+    assert!(model.redeem_submission(sub_switched).is_none());
+
+    // Setting busy=true after submit invalidates ticket as well.
+    let mut snap_16 = open_snapshot(AccountCookieProvider::Bilibili, 16, caps_all());
+    model.sync_snapshot(snap_16.clone());
+    input.sync_from_model(&model);
+    input.try_replace_from_paste("synth_busy=16", true);
+    let sub_busy = model.submit_input(&mut input).0.expect("submission 16");
+    snap_16.open = false;
+    snap_16.busy = true;
+    assert!(model.sync_snapshot(snap_16).accepted);
+    assert!(model.redeem_submission(sub_busy).is_none());
+
+    // Even after reopening same provider on a newer generation, an old ticket is invalid.
+    model.sync_snapshot(open_snapshot(
+        AccountCookieProvider::Netease,
+        17,
+        caps_all(),
+    ));
+    input.sync_from_model(&model);
+    input.try_replace_from_paste("synth_new=17", true);
+    let sub_new = model.submit_input(&mut input).0.expect("submission 17");
+    assert_ne!(sub_new.ticket().id(), old_ticket.id());
+    assert!(!model.authorize_and_consume_ticket(old_ticket));
+    assert!(model.redeem_submission(sub_new).is_none());
+}
+
+#[test]
+fn raw_length_limit_and_header_rejection_match_account_service() {
+    // Dot's exact regression: raw UTF-8 length checked BEFORE stripping/normalizing newlines.
+    let oversized_nl = format!("{}a=b", "\n".repeat(MAX_COOKIE_BYTES + 1));
+    assert_eq!(
+        sanitize_cookie_input(&oversized_nl),
+        Err(CookieEditError::TooLong)
+    );
+
+    let mut buf = MaskedCookieBuffer::new();
+    buf.replace_all_from_paste("synth_keep=1").unwrap();
+    let keep_len = buf.byte_len();
+    assert_eq!(
+        buf.replace_all_from_paste(&oversized_nl),
+        Err(CookieEditError::TooLong)
+    );
+    assert_eq!(buf.byte_len(), keep_len);
+
+    // Oversized raw string with leading `Cookie: ` fails before prefix stripping.
+    let oversized_prefixed = format!("Cookie: {}", "a".repeat(MAX_COOKIE_BYTES));
+    assert_eq!(
+        sanitize_cookie_input(&oversized_prefixed),
+        Err(CookieEditError::TooLong)
+    );
+
+    // Non-Cookie headers (multiline or single-line) are rejected instead of joined into Cookie.
+    for bad_header in [
+        "Host: example.com\r\nsynth_a=1",
+        "Referer: https://example.com/?x=1\nCookie: synth_a=1",
+        "Cookie: synth_a=1\r\nAuthorization: Bearer synth_tok",
+        "synth_a=1\r\nnot_a_pair",
+        "Authorization: Bearer synth_tok",
+        "Host: example.com",
+        "synth_a=1; X-Custom: foo=bar",
+        "Cookie: Host: example.com",
+    ] {
+        assert_eq!(
+            sanitize_cookie_input(bad_header),
+            Err(CookieEditError::InvalidFormat),
+            "expected InvalidFormat for {bad_header:?}"
+        );
+        assert_eq!(
+            buf.replace_all_from_paste(bad_header),
+            Err(CookieEditError::InvalidFormat)
+        );
+        assert_eq!(buf.byte_len(), keep_len);
+    }
+
+    // Valid multiline Cookie pairs and bare `Cookie:` header lines normalize cleanly.
+    assert_eq!(
+        sanitize_cookie_input("synth_a=1\r\nsynth_b=2\n"),
+        Ok(b"synth_a=1; synth_b=2".to_vec())
+    );
+    assert_eq!(
+        sanitize_cookie_input("synth_a=1;\nsynth_b=2"),
+        Ok(b"synth_a=1;synth_b=2".to_vec())
+    );
+    assert_eq!(
+        sanitize_cookie_input("Cookie:\r\nsynth_a=1"),
+        Ok(b"Cookie: synth_a=1".to_vec())
+    );
+    assert_eq!(
+        sanitize_cookie_input("Cookie:   \r\nsynth_a=1"),
+        Ok(b"Cookie:   synth_a=1".to_vec())
+    );
+
+    // Direct field validator and submit-time validation match account_service.cpp:23-44.
+    assert!(has_valid_cookie_fields("synth_a=1:2; synth_b=3"));
+    assert!(has_valid_cookie_fields("Cookie: synth_a=1; Path=/; HttpOnly"));
+    assert!(!has_valid_cookie_fields("synth_garbage"));
+    assert!(!has_valid_cookie_fields("Authorization: Bearer synth_tok"));
+    assert!(!has_valid_cookie_fields("Host: a=1"));
+    assert!(!has_valid_cookie_fields("Cookie:   "));
+
+    let mut model = AccountCookieModel::new(open_snapshot(
+        AccountCookieProvider::Netease,
+        1,
+        caps_all(),
+    ));
+    let mut input = ControlledInputState::new();
+    input.sync_from_model(&model);
+    assert_eq!(input.try_replace_char_range(None, "synth_garbage"), Some(Ok(true)));
+    let (sub, out) = model.submit_input(&mut input);
+    assert!(sub.is_none());
+    assert!(!out.close_and_return_focus);
+    assert_eq!(
+        out.ui_event,
+        Some(AccountCookieUiEvent::Notice {
+            provider: Some(AccountCookieProvider::Netease),
+            generation: AccountCookieGeneration(1),
+            notice: AccountCookieNotice::InvalidOrTooLong,
+        })
+    );
+}
+
