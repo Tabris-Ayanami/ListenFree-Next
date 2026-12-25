@@ -77,6 +77,21 @@ try {
     $build = @($common[0], 'build') + $common[1..($common.Length-1)] + @('--bin','meliora')
     if ($Profile -eq 'release') { $build += '--release'; $profileFolder = 'release' } else { $profileFolder = 'debug' }
     Run-Native 'cargo.exe' $build
+    $coreBuild = @($common[0], 'build') + $common[1..($common.Length-1)] + @('-p','meliora-playback','--bin','listenfree-core')
+    if ($Profile -eq 'release') { $coreBuild += '--release' }
+    Run-Native 'cargo.exe' $coreBuild
+    $coreExe = Join-Path $targetDir "$target/$profileFolder/listenfree-core.exe"
+    if (-not (Test-Path -LiteralPath $coreExe -PathType Leaf)) { throw 'Playback core executable missing.' }
+    $coreStream = [IO.File]::OpenRead($coreExe)
+    try {
+        $reader = New-Object IO.BinaryReader($coreStream)
+        if ($reader.ReadUInt16() -ne 0x5a4d) { throw 'Playback core is not PE.' }
+        $coreStream.Position = 0x3c
+        $off = $reader.ReadInt32()
+        if ($off -lt 0x40 -or $off -gt ($coreStream.Length - 26)) { throw 'Invalid playback core PE header.' }
+        $coreStream.Position = $off
+        if ($reader.ReadUInt32() -ne 0x00004550 -or $reader.ReadUInt16() -ne 0x8664) { throw 'Expected Windows AMD64 playback core.' }
+    } finally { $coreStream.Dispose() }
     $exe = Join-Path $targetDir "$target/$profileFolder/meliora.exe"
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'No executable generated.' }
     $stream = [IO.File]::OpenRead($exe)
@@ -96,6 +111,8 @@ try {
     Copy-Item -LiteralPath $exe -Destination $destination
     $hostDestination = Join-Path $out "listenfree-sourcehost.exe"
     Copy-Item -LiteralPath $hostExe -Destination $hostDestination
+    $coreDestination = Join-Path $out "listenfree-core.exe"
+    Copy-Item -LiteralPath $coreExe -Destination $coreDestination
     [IO.File]::WriteAllText((Join-Path $out 'ListenFreeNext.portable'), "ListenFree Next Preview portable v1`n", (New-Object Text.UTF8Encoding($false)))
     Copy-Item -LiteralPath (Join-Path $source 'LICENSE') -Destination (Join-Path $out 'LICENSE-Meliora.txt')
     Copy-Item -LiteralPath (Join-Path $source 'UPSTREAM.md') -Destination $out
@@ -108,7 +125,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $source "vendor/gpui-ce/LICENSE.md") -Destination (Join-Path $notices "GPUI-CE-LICENSE.md")
     Copy-Item -LiteralPath (Join-Path $source "vendor/gpui-ce-optics/README.md") -Destination (Join-Path $notices "GPUI-CE-OPTICS.md")
     Copy-Item -LiteralPath (Join-Path $hostSource "DEPENDENCIES.md") -Destination (Join-Path $notices "SourceHost-DEPENDENCIES.md")
-    [IO.File]::WriteAllText((Join-Path $out 'BUILD.txt'), "Source: $sha`nTarget: $target`nProfile: $Profile`nSHA256: $((Get-FileHash -Algorithm SHA256 -LiteralPath $destination).Hash)`nSourceHost SHA256: $((Get-FileHash -Algorithm SHA256 -LiteralPath $hostDestination).Hash)`nPrivate developer build; no redistribution clearance.`n", (New-Object Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText((Join-Path $out 'BUILD.txt'), "Source: $sha`nTarget: $target`nProfile: $Profile`nSHA256: $((Get-FileHash -Algorithm SHA256 -LiteralPath $destination).Hash)`nSourceHost SHA256: $((Get-FileHash -Algorithm SHA256 -LiteralPath $hostDestination).Hash)`nPlaybackCore SHA256: $((Get-FileHash -Algorithm SHA256 -LiteralPath $coreDestination).Hash)`nPrivate developer build; no redistribution clearance.`n", (New-Object Text.UTF8Encoding($false)))
     Write-Host "Built $destination. No application was launched. See docs/windows-local-acceptance.md."
 } finally {
     [Environment]::SetEnvironmentVariable('LISTENFREE_TEST_SOURCEHOST',$previousTestHost,'Process')

@@ -8,7 +8,7 @@ thread until its remote interface is integrated. Online authorization, catalog
 ownership, endless-play catalog selection, album art, OS media/session controls
 and the full GUI lifecycle remain integration work.
 
-Build from `rust/listenfree`:
+The Windows portable developer build script includes this binary beside the GUI; it does not launch it automatically. Build it separately from `rust/listenfree`:
 
 ```powershell
 cargo build --locked -p meliora-playback --features online_sources --bin listenfree-core
