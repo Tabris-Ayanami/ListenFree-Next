@@ -24,7 +24,7 @@ impl Drop for Host {
     }
 }
 fn tone(path: &Path, frequency: f32) {
-    let (rate, frames) = (48000u32, 48000u32 * 4);
+    let (rate, frames) = (48000u32, 48000u32 * 8);
     let mut file = File::create(path).unwrap();
     let n = frames * 4;
     file.write_all(b"RIFF").unwrap();
@@ -106,6 +106,105 @@ fn actual_core_client_keeps_queue_identity_and_reconnects() {
     );
     client.reconnect(&profile).unwrap();
     assert_eq!(queue.read().unwrap()[0].uid(), uid);
+    // The core computes the same real spectrum from its decoder tap.
+    // No PCM, raw samples or synthetic graph data is sent to the client.
+    assert!(!client.snapshot().spectrum_active);
+    let mut spectrum = CoreClient::connect(&profile).unwrap();
+    let mut revision = None;
+    let mut peak_hz = None;
+    for _ in 0..40 {
+        if let Some(frame) = spectrum.spectrum(true, revision).unwrap() {
+            revision = Some(frame.revision);
+            if frame.pre.len() == meliora_playback::dsp::spectrum_analysis::SPECTRUM_POINTS {
+                let (index, db) = frame
+                    .pre
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .unwrap();
+                if *db > -70.0 {
+                    peak_hz = Some(meliora_playback::dsp::spectrum_analysis::x_to_freq(
+                        index as f32 / (frame.pre.len() - 1) as f32,
+                        1.0,
+                    ));
+                    break;
+                }
+            }
+        }
+        sleep(Duration::from_millis(34));
+    }
+    let peak_hz = peak_hz.expect("real decoder spectrum never arrived");
+    assert!(
+        (peak_hz - 237.0).abs() < 100.0,
+        "unexpected spectrum peak {peak_hz} Hz"
+    );
+    client.refresh().unwrap();
+    assert!(client.snapshot().spectrum_active);
+    // Apply a real -12 dB bell at the test tone through the same GUI
+    // command contract. The post-EQ decoder tap must fall below pre-EQ,
+    // not merely redraw a decorative response curve.
+    use meliora_settings::equalizer::{EqBandKind, EqBandSettings, EqualizerSettings};
+    let settings = EqualizerSettings {
+        enabled: true,
+        volume_compensation: false,
+        bands: vec![EqBandSettings {
+            kind: EqBandKind::Bell,
+            frequency: 237.0,
+            gain_db: -12.0,
+            q: 1.0,
+            enabled: true,
+        }],
+    };
+    assert!(
+        client
+            .execute(PlaybackCommand::SetEqualizer(settings))
+            .unwrap()
+            .accepted
+    );
+    let mut difference = None;
+    for _ in 0..70 {
+        if let Some(frame) = spectrum.spectrum(true, revision).unwrap() {
+            revision = Some(frame.revision);
+            if frame.pre.len() == meliora_playback::dsp::spectrum_analysis::SPECTRUM_POINTS {
+                let (index, pre) = frame
+                    .pre
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .unwrap();
+                if *pre > -70.0 {
+                    let diff = frame.post[index] - *pre;
+                    if diff < -5.0 {
+                        difference = Some(diff);
+                        break;
+                    }
+                }
+            }
+        }
+        sleep(Duration::from_millis(34));
+    }
+    eprintln!(
+        "actual decoder spectrum peak {peak_hz:.1}Hz, post-pre {:.2}dB",
+        difference.expect("remote EQ did not affect actual audio tap")
+    );
+    assert!(
+        client
+            .execute(PlaybackCommand::SetEqualizer(EqualizerSettings::default()))
+            .unwrap()
+            .accepted
+    );
+    drop(spectrum);
+    for _ in 0..20 {
+        client.refresh().unwrap();
+        if !client.snapshot().spectrum_active {
+            break;
+        }
+        sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !client.snapshot().spectrum_active,
+        "hidden equalizer retained its audio tap"
+    );
     assert!(
         client
             .execute(PlaybackCommand::SetPositionBroadcastActive(true))
@@ -140,11 +239,21 @@ fn actual_core_client_keeps_queue_identity_and_reconnects() {
         sleep(Duration::from_millis(20));
     }
     assert!(client.snapshot().position_broadcast_active);
+    let remain = client
+        .snapshot()
+        .duration_ms
+        .unwrap_or(8000)
+        .saturating_sub(client.snapshot().position_ms);
+    let next_path = if client.snapshot().current_path.as_ref() == Some(&a) {
+        b.clone()
+    } else {
+        a.clone()
+    };
     drop(client);
     // Virtual devices can stall when the build machine is busy. Leave clients
     // completely disconnected between bounded observations; do not infer
     // playback progress solely from wall time.
-    sleep(Duration::from_millis(4300));
+    sleep(Duration::from_millis(remain.saturating_add(350)));
     let mut advanced = false;
     for _ in 0..16 {
         let (client, _) = LocalClientSession::connect(&profile, queue.clone()).unwrap();
@@ -153,7 +262,7 @@ fn actual_core_client_keeps_queue_identity_and_reconnects() {
             !client.snapshot().position_broadcast_active,
             "headless core retained visible-viewer lease"
         );
-        if client.snapshot().current_path.as_ref() == Some(&b)
+        if client.snapshot().current_path.as_ref() == Some(&next_path)
             && client.snapshot().state == PlaybackState::Playing
         {
             advanced = true;

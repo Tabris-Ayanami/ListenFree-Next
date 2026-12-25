@@ -60,6 +60,9 @@ impl PlaybackInterface {
             spectrum_tap: None, remote: Some(attached.control) })
     }
     pub fn is_remote(&self) -> bool { self.remote.is_some() }
+    pub fn remote_spectrum_profile(&self) -> Option<std::path::PathBuf> {
+        self.remote.as_ref().map(|v|v.profile().to_owned())
+    }
 
     /// 频谱抽头的消费端，频谱分析器启动时取走一次。
     pub fn take_spectrum_tap(&mut self) -> Option<SpectrumTapConsumer> {

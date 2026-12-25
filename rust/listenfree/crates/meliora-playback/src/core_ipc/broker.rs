@@ -58,6 +58,7 @@ pub(crate) struct RemoteControl {
     state: Arc<Mutex<Published>>,
     stop: Arc<AtomicBool>,
     desired_active: Arc<AtomicBool>,
+    profile: PathBuf,
 }
 impl Drop for RemoteControl {
     fn drop(&mut self) {
@@ -65,6 +66,9 @@ impl Drop for RemoteControl {
     }
 }
 impl RemoteControl {
+    pub(crate) fn profile(&self) -> &Path {
+        &self.profile
+    }
     /// Freeze the visible snapshot at command enqueue, not after a slow
     /// network request or another queue mutation. Never silently retry edits.
     pub(crate) fn submit(&self, command: PlaybackCommand) -> bool {
@@ -293,6 +297,7 @@ pub(crate) fn attach(profile: &Path, queue: Queue) -> Result<Attached> {
         state: state.clone(),
         stop: stop.clone(),
         desired_active: desired_active.clone(),
+        profile: profile.to_owned(),
     };
     let _ = publish(
         initial,

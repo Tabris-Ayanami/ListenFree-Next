@@ -244,6 +244,7 @@ mod tests {
             mode: PlaybackMode::LoopAll,
             sample_rate: 48000,
             position_broadcast_active: false,
+            spectrum_active: false,
             metadata: Some(DisplayMetadata {
                 title: Some("diagnostic".into()),
                 artist: None,

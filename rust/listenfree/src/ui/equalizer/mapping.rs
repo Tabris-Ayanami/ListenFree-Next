@@ -2,32 +2,13 @@
 
 use meliora_settings::equalizer::{MAX_FREQUENCY, MAX_GAIN_DB, MAX_Q, MIN_FREQUENCY, MIN_Q};
 
-/// 图表 x 轴的频率范围，单位 Hz。
-pub const MIN_FREQ: f32 = 20.0;
-pub const MAX_FREQ: f32 = 20_000.0;
-
+pub use meliora_playback::dsp::spectrum_analysis::{
+    CURVE_MAX_DB, MAX_FREQ, MIN_FREQ, SPECTRUM_MIN_DB, freq_to_x, x_to_freq,
+};
 /// 图表纵向显示 +/- 这么多 dB。
 pub const DB_WINDOW: f32 = 30.0;
-
-/// 采样出的曲线值会钳进这个范围，让高 Q 的路径保持有界。
+/// 采样出的曲线值下限，保持有界。
 pub const CURVE_MIN_DB: f64 = -90.0;
-pub const CURVE_MAX_DB: f64 = 36.0;
-
-/// 频谱的 dB 下限，映射到图表底边。
-pub const SPECTRUM_MIN_DB: f32 = -96.0;
-
-/// 某个频率对应的水平像素，对数刻度。
-pub fn freq_to_x(freq: f32, width: f32) -> f32 {
-    let t = (freq.clamp(MIN_FREQ, MAX_FREQ).log10() - MIN_FREQ.log10())
-        / (MAX_FREQ.log10() - MIN_FREQ.log10());
-    t * width
-}
-
-/// 某个水平像素对应的频率，对数刻度。
-pub fn x_to_freq(x: f32, width: f32) -> f32 {
-    let t = (x / width).clamp(0.0, 1.0);
-    10.0f32.powf(MIN_FREQ.log10() + t * (MAX_FREQ.log10() - MIN_FREQ.log10()))
-}
 
 /// 某个 dB 值对应的垂直像素，线性，正 dB 朝上，钳到窗口内。
 pub fn db_to_y(db: f32, height: f32) -> f32 {
