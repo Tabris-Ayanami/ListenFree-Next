@@ -13,10 +13,9 @@
 //! - **Controlled widget (no network, persistence, or routing)**: hosts inject
 //!   [`OnlineSearchToolbarState`] and handle [`OnlineSearchToolbarEvent`] via
 //!   `set_on_event`. Global cross-library `SearchView` / `SearchModel` is untouched.
-//! - **Static surface (NOT live Liquid Glass)**: `ToolbarGlass` renders the exact
-//!   QML `tint` + `tintStrength` capsule fill and `1px` drop-shadow offset
-//!   without claiming live `ShaderEffectSource` / `MultiEffect` backdrop blur;
-//!   Dot can swap in the shared glass backdrop layer during integration.
+//! - **Actual optical surface**: the original 20px frosted toolbar uses shared
+//!   region-scoped GPU capture/refraction over real artwork, with the foreground
+//!   controls painted separately. Uniform or unavailable backgrounds need no capture.
 //! - **Why not `meliora_ui_core::components::segmented_control`**: that shared
 //!   control lacks sliding pill animation (`220ms` Bezier `[0.77, 0, 0.175, 1]`),
 //!   borderless transparent capsule framing, `dark_mode`/`canvas_dark` token
@@ -57,9 +56,7 @@ pub enum OnlineSearchToolbarEvent {
 pub type OnlineSearchToolbarEventHandler =
     Rc<dyn Fn(OnlineSearchToolbarEvent, &mut Window, &mut App) + 'static>;
 
-fn capsule_surface(width: f32, height: f32, radius: f32, palette: OnlineSearchPalette) -> Div {
-    // Static QML surface placeholder (`SearchPage.qml:39-49`); real backdrop
-    // blur/refraction awaits Dot's shared Liquid Glass pipeline.
+fn capsule_surface(width: f32, height: f32, radius: f32, palette: OnlineSearchPalette, optical: bool) -> Div {
     div()
         .relative()
         .w(px(width))
@@ -81,6 +78,7 @@ fn capsule_surface(width: f32, height: f32, radius: f32, palette: OnlineSearchPa
                 .h(px(height))
                 .rounded(px(radius))
                 .overflow_hidden()
+                .when(optical,|d|d.backdrop_filter(meliora_ui_core::glass::Material::Toolbar.filters()))
                 .bg(rgba(palette.toolbar_glass_tint_rgba)),
         )
 }
@@ -94,6 +92,7 @@ fn render_tab_bar<T: Copy + 'static>(
     palette: OnlineSearchPalette,
     indicator_x: f32,
     controls_enabled: bool,
+    optical: bool,
     entity: WeakEntity<ListenFreeOnlineSearchToolbars>,
     make_event: impl Fn(&ListenFreeOnlineSearchToolbars, T) -> Option<OnlineSearchToolbarEvent>
     + Copy
@@ -188,6 +187,7 @@ fn render_tab_bar<T: Copy + 'static>(
                 .h(px(geom.bounds.height))
                 .rounded(px(layout::TOOLBAR_RADIUS))
                 .overflow_hidden()
+                .when(optical,|d|d.backdrop_filter(meliora_ui_core::glass::Material::Toolbar.filters()))
                 .bg(rgba(palette.toolbar_glass_tint_rgba))
                 .child(
                     div()
@@ -326,6 +326,7 @@ impl Render for ListenFreeOnlineSearchToolbars {
         }
 
         let entity = cx.entity().downgrade();
+        let optical=meliora_ui_core::canvas_background::artwork_panel_glass(cx);
         let platforms_bar = render_tab_bar(
             ElementId::from((self.id.clone(), SharedString::from("platforms"))),
             "lf-search-platform",
@@ -335,6 +336,7 @@ impl Render for ListenFreeOnlineSearchToolbars {
             palette,
             geom.platforms.indicator_x_for(p_visual),
             controls_enabled,
+            optical,
             entity.clone(),
             |this, p| {
                 this.state
@@ -351,6 +353,7 @@ impl Render for ListenFreeOnlineSearchToolbars {
             palette,
             geom.categories.indicator_x_for(c_visual),
             controls_enabled,
+            optical,
             entity,
             |this, c| {
                 this.state
@@ -602,6 +605,7 @@ impl Render for ListenFreeOnlineSearchFooter {
                 footer.pager.height,
                 layout::PAGER_RADIUS,
                 palette,
+                meliora_ui_core::canvas_background::artwork_panel_glass(cx),
             ))
             .child(button_row);
 

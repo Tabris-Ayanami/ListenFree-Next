@@ -186,6 +186,11 @@ impl RadioHost {
         cx.observe(&settings, |this, _, cx| this.sync(cx)).detach();
         cx.observe_global::<Theme>(|this, cx| this.sync(cx))
             .detach();
+        meliora_ui_core::canvas_background::observe_palette(cx,|this,cx| {
+            if is_scope(cx) && this.state.theme.canvas_dark != meliora_ui_core::canvas_background::is_dark_canvas(cx) {
+                this.sync(cx);
+            }
+        }).detach();
         Self {
             view,
             directory: Arc::new(core::Directory::default()),

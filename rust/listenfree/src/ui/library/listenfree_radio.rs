@@ -488,6 +488,7 @@ impl ListenFreeRadio {
             .w(px(pl.sources.width))
             .h(px(layout::SOURCES_HEIGHT))
             .rounded(px(layout::SOURCES_RADIUS))
+            .when(meliora_ui_core::canvas_background::artwork_panel_glass(cx),|d|d.backdrop_filter(meliora_ui_core::glass::Material::Toolbar.filters()))
             .bg(rgba(palette.sources_glass_tint_rgba))
             .overflow_hidden()
             .child(row)

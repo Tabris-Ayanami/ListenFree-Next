@@ -111,6 +111,11 @@ impl OnlinePlaylistHost {
         cx.observe(&s, |this, _, cx| this.sync(cx)).detach();
         cx.observe_global::<Theme>(|this, cx| this.sync(cx))
             .detach();
+        meliora_ui_core::canvas_background::observe_palette(cx,|this,cx| {
+            if is_scope(cx) && this.state.theme.canvas_dark != meliora_ui_core::canvas_background::is_dark_canvas(cx) {
+                this.sync(cx);
+            }
+        }).detach();
         Self {
             view,
             state,
@@ -361,7 +366,7 @@ impl OnlinePlaylistHost {
         };
         self.state.theme = OnlinePlaylistTheme {
             dark_mode: dark,
-            dark_artwork_canvas: meliora_ui_core::canvas_background::is_dark_canvas(cx),
+            canvas_dark: meliora_ui_core::canvas_background::is_dark_canvas(cx),
         };
         self.state.motion = OnlinePlaylistMotion {
             enabled: !settings.reduced_motion,

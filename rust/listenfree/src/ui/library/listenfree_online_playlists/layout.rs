@@ -344,8 +344,7 @@ pub struct OnlinePlaylistPalette {
 }
 
 impl OnlinePlaylistPalette {
-    pub const fn for_theme(dark_mode: bool, dark_artwork_canvas: bool) -> Self {
-        let canvas_dark = dark_mode || dark_artwork_canvas;
+    pub const fn for_theme(dark_mode: bool, canvas_dark: bool) -> Self {
         let (
             canvas_text_rgb,
             canvas_secondary_rgb,
@@ -387,9 +386,6 @@ impl OnlinePlaylistPalette {
             text_muted_rgb,
             accent_rgb,
             tab_selected_rgba,
-            round_btn_surface_rgba,
-            round_btn_border_rgba,
-            round_btn_glyph_rgb,
             popover_bg_rgba,
             popover_edge_rgba,
             chip_idle_bg_rgba,
@@ -404,9 +400,6 @@ impl OnlinePlaylistPalette {
                 0x89959f,
                 0xb5bdc5,
                 0x434f59d4, // `#d4434f59`
-                0xffffff18,
-                0xffffff15,
-                0xeef2f5,
                 0x2d3740f0, // `#f02d3740`
                 0xffffff56, // `#56ffffff`
                 0x37424cb9, // `#b937424c`
@@ -422,9 +415,6 @@ impl OnlinePlaylistPalette {
                 0x858d93,
                 0x58636d,
                 0xf7f8fad9, // `#d9f7f8fa`
-                0x606a7422,
-                0x2838470b,
-                0x394149,
                 0xfffffff2, // `#f2ffffff`
                 0xffffff8f, // `#8fffffff`
                 0xf6f6f6c8, // `#c8f6f6f6`
@@ -450,9 +440,9 @@ impl OnlinePlaylistPalette {
             tab_hover_rgba: 0xffffff24,
             share_btn_open_rgba: 0xffffff35,
             share_btn_hover_rgba: 0xffffff24,
-            round_btn_surface_rgba,
-            round_btn_border_rgba,
-            round_btn_glyph_rgb,
+            round_btn_surface_rgba: if canvas_dark { 0xffffff18 } else { 0x606a7422 },
+            round_btn_border_rgba: if canvas_dark { 0xffffff15 } else { 0x2838470b },
+            round_btn_glyph_rgb: if canvas_dark { 0xeef2f5 } else { 0x394149 },
             action_surface_rgba,
             action_hover_rgba,
             action_pressed_rgba,

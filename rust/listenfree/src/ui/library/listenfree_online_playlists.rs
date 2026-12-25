@@ -516,6 +516,7 @@ impl ListenFreeOnlinePlaylists {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tb = &page_layout.toolbar;
+        let optical = meliora_ui_core::canvas_background::artwork_panel_glass(cx);
         let copy = snapshot.locale.copy();
         let generation = snapshot.generation;
         let filter_open = snapshot.filter_open;
@@ -604,6 +605,7 @@ impl ListenFreeOnlinePlaylists {
             .h_full()
             .rounded(px(layout::MODE_TABS_RADIUS))
             .overflow_hidden()
+            .when(optical, |d|d.backdrop_filter(meliora_ui_core::glass::Material::Toolbar.filters()))
             .bg(rgba(palette.toolbar_glass_tint_rgba))
             .border_1()
             .border_color(rgba(palette.toolbar_border_rgba))
@@ -663,7 +665,7 @@ impl ListenFreeOnlinePlaylists {
                             } else {
                                 FontWeight::MEDIUM
                             })
-                            .text_color(rgb(palette.canvas_text_rgb))
+                            .text_color(rgb(if selected { palette.text_primary_rgb } else { palette.canvas_text_rgb }))
                             .child(sort.label(snapshot.locale)),
                     ),
             );
@@ -691,6 +693,7 @@ impl ListenFreeOnlinePlaylists {
             .h(px(tb.share_button.height))
             .rounded(px(layout::SHARE_BTN_RADIUS))
             .overflow_hidden()
+            .when(optical, |d|d.backdrop_filter(meliora_ui_core::glass::Material::Toolbar.filters()))
             .bg(rgba(palette.toolbar_glass_tint_rgba))
             .border_1()
             .border_color(rgba(palette.toolbar_border_rgba))
@@ -768,6 +771,7 @@ impl ListenFreeOnlinePlaylists {
             .h(px(layout::PLATFORM_TABS_HEIGHT))
             .rounded(px(layout::PLATFORM_TABS_RADIUS))
             .overflow_hidden()
+            .when(optical, |d|d.backdrop_filter(meliora_ui_core::glass::Material::Toolbar.filters()))
             .bg(rgba(palette.toolbar_glass_tint_rgba))
             .border_1()
             .border_color(rgba(palette.toolbar_border_rgba))
@@ -831,7 +835,7 @@ impl ListenFreeOnlinePlaylists {
                             } else {
                                 FontWeight::MEDIUM
                             })
-                            .text_color(rgb(palette.canvas_text_rgb))
+                            .text_color(rgb(if selected { palette.text_primary_rgb } else { palette.canvas_text_rgb }))
                             .child(label),
                     ),
             );
@@ -1537,7 +1541,7 @@ impl Render for ListenFreeOnlinePlaylists {
             let snap = b.model.snapshot().clone();
             let pal = OnlinePlaylistPalette::for_theme(
                 snap.theme.dark_mode,
-                snap.theme.dark_artwork_canvas,
+                snap.theme.canvas_dark,
             );
             let empty = b.model.empty_state().clone();
             let so = b.model.take_pending_share_open_focus();
@@ -1658,7 +1662,7 @@ impl Render for ListenFreeOnlinePlaylists {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .text_size(px(layout::STATUS_FONT_SIZE))
-                    .text_color(rgb(palette.text_secondary_rgb))
+                    .text_color(rgb(palette.canvas_secondary_rgb))
                     .child(status_text),
             )
             // Toolbar (`z: 12`)
@@ -1686,7 +1690,7 @@ impl Render for ListenFreeOnlinePlaylists {
                     .child(
                         div()
                             .text_size(px(layout::EMPTY_STATE_FONT_SIZE))
-                            .text_color(rgb(palette.text_secondary_rgb))
+                            .text_color(rgb(palette.canvas_secondary_rgb))
                             .child(msg),
                     ),
             );
@@ -1819,7 +1823,7 @@ impl Element for OnlinePlaylistVirtualGrid {
             let snap = b.model.snapshot().clone();
             let pal = OnlinePlaylistPalette::for_theme(
                 snap.theme.dark_mode,
-                snap.theme.dark_artwork_canvas,
+                snap.theme.canvas_dark,
             );
             let count = b.model.filtered_count();
             let total = layout::total_scroll_height(count, GRID_COLUMNS, pl.metrics.cell_height);

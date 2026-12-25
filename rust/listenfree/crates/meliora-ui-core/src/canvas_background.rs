@@ -2,7 +2,7 @@
 //! Theme of settings/dialog/Now Playing remains independent. Color and actual
 //! AutoCover share one projected canvas palette; absent art falls back to base.
 use crate::theme::Theme;
-use gpui::{App, AppContext, Global, Rgba, rgb, rgba};
+use gpui::{App, AppContext, Context, Global, Rgba, Subscription, rgb, rgba};
 use meliora_settings::{SettingsGlobal, interface::BackgroundMode};
 use std::time::Instant;
 
@@ -90,6 +90,14 @@ fn regular_canvas(cx: &App) -> bool {
     let s = &cx.global::<SettingsGlobal>().model.read(cx).interface;
     !(s.album_layout == meliora_settings::interface::AlbumLayout::Mosaic
         && models.switcher_model.read(cx).current() == crate::navigation::ViewSwitchMessage::Albums)
+}
+/// Controlled page hosts subscribe to palette changes from actual artwork
+/// completion (not merely Settings/Theme updates). No polling or animation.
+pub fn observe_palette<T:'static>(
+    cx: &mut Context<T>,
+    callback: impl FnMut(&mut T,&mut Context<T>)+'static,
+) -> Subscription {
+    cx.observe_global::<CanvasBackground>(callback)
 }
 pub fn active(cx: &App) -> bool {
     regular_canvas(cx) && cx.try_global::<CanvasBackground>()

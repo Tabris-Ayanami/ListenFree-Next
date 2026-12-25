@@ -238,7 +238,7 @@ pub struct OnlinePlaylistCopy {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OnlinePlaylistTheme {
     pub dark_mode: bool,
-    pub dark_artwork_canvas: bool,
+    pub canvas_dark: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -740,7 +740,7 @@ impl OnlinePlaylistModel {
     pub fn new(snapshot: Arc<OnlinePlaylistSnapshot>) -> Self {
         let palette = OnlinePlaylistPalette::for_theme(
             snapshot.theme.dark_mode,
-            snapshot.theme.dark_artwork_canvas,
+            snapshot.theme.canvas_dark,
         );
         let initial_platform = snapshot.platform;
         let initial_sort = snapshot.sort;
@@ -973,7 +973,7 @@ impl OnlinePlaylistModel {
         let prev = self.snapshot.clone();
         let palette = OnlinePlaylistPalette::for_theme(
             next.theme.dark_mode,
-            next.theme.dark_artwork_canvas,
+            next.theme.canvas_dark,
         );
         let scope_changed = prev.platform != next.platform
             || prev.sort != next.sort
@@ -1185,7 +1185,7 @@ impl OnlinePlaylistModel {
         }
         let palette = OnlinePlaylistPalette::for_theme(
             self.snapshot.theme.dark_mode,
-            self.snapshot.theme.dark_artwork_canvas,
+            self.snapshot.theme.canvas_dark,
         );
         let dur = self.effective_dur(FILTER_CHIP_COLOR_MS);
         let prev = self.hovered_chip_key.take();
@@ -1214,7 +1214,7 @@ impl OnlinePlaylistModel {
         } else {
             let palette = OnlinePlaylistPalette::for_theme(
                 self.snapshot.theme.dark_mode,
-                self.snapshot.theme.dark_artwork_canvas,
+                self.snapshot.theme.canvas_dark,
             );
             palette.chip_bg_rgba(selected, self.hovered_chip_key.as_deref() == Some(chip_key))
         }
@@ -1242,7 +1242,7 @@ impl OnlinePlaylistModel {
         self.share_btn_pressed = pressed && hovered && enabled;
         let palette = OnlinePlaylistPalette::for_theme(
             self.snapshot.theme.dark_mode,
-            self.snapshot.theme.dark_artwork_canvas,
+            self.snapshot.theme.canvas_dark,
         );
         self.share_btn_bg_track.retarget(
             palette.share_trigger_bg_rgba(self.snapshot.share_open, self.share_btn_hovered),
@@ -1265,7 +1265,7 @@ impl OnlinePlaylistModel {
         self.cancel_btn_pressed = pressed && hovered;
         let palette = OnlinePlaylistPalette::for_theme(
             self.snapshot.theme.dark_mode,
-            self.snapshot.theme.dark_artwork_canvas,
+            self.snapshot.theme.canvas_dark,
         );
         self.cancel_btn_bg_track.retarget(
             palette.ui_button_bg_rgba(self.cancel_btn_hovered, self.cancel_btn_pressed),
@@ -1289,7 +1289,7 @@ impl OnlinePlaylistModel {
         self.submit_btn_pressed = pressed && hovered && enabled;
         let palette = OnlinePlaylistPalette::for_theme(
             self.snapshot.theme.dark_mode,
-            self.snapshot.theme.dark_artwork_canvas,
+            self.snapshot.theme.canvas_dark,
         );
         self.submit_btn_bg_track.retarget(
             palette.ui_button_bg_rgba(self.submit_btn_hovered, self.submit_btn_pressed),

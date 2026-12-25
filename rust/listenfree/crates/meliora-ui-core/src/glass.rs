@@ -11,6 +11,8 @@ pub enum Material {
     Sheet,
     /// Continuous navigation/queue panels: restrained bevel, no heavy sheet blur.
     Panel,
+    /// Original Playlist/Search/Radio 20px frosted toolbar, optical edges.
+    Toolbar,
 }
 impl Material {
     pub fn filters(self) -> Vec<Filter> {
@@ -18,6 +20,7 @@ impl Material {
             Self::Popover => (12., 9., 11., 0.60),
             Self::Sheet => (16., 12., 14., 0.64),
             Self::Panel => (10., 7., 8., 0.38),
+            Self::Toolbar => (20., 7., 8., 0.38),
         };
         vec![Filter::LiquidGlass {
             blur: px(blur),
@@ -40,6 +43,8 @@ impl Material {
             (Self::Sheet, true) => 0xd6,
             (Self::Panel, false) => 0x50,
             (Self::Panel, true) => 0x66,
+            (Self::Toolbar, false) => 0x29,
+            (Self::Toolbar, true) => 0x1f,
         };
         (source & 0xffff_ff00) | if a < cap { a as u32 } else { cap as u32 }
     }
@@ -53,6 +58,8 @@ impl Material {
             (Self::Sheet, true) => 0xd6,
             (Self::Panel, false) => 0x50,
             (Self::Panel, true) => 0x66,
+            (Self::Toolbar, false) => 0x29,
+            (Self::Toolbar, true) => 0x1f,
         };
         source.alpha = source.alpha.min(cap as f32 / 255.);
         source

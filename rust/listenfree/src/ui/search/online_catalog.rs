@@ -481,6 +481,11 @@ impl OnlineCatalog {
         cx.observe(&settings, |this, _, cx| this.sync(cx)).detach();
         cx.observe_global::<Theme>(|this, cx| this.sync(cx))
             .detach();
+        meliora_ui_core::canvas_background::observe_palette(cx,|this,cx| {
+            if is_scope(cx) && this.state.canvas_dark != meliora_ui_core::canvas_background::is_dark_canvas(cx) {
+                this.sync(cx);
+            }
+        }).detach();
         let saved_catalog = saved_catalog::host(cx);
         cx.observe(&saved_catalog, |_,_,cx| cx.notify()).detach();
         Self {

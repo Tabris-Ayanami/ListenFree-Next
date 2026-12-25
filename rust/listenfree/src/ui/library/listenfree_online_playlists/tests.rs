@@ -238,7 +238,14 @@ fn palette_artwork_tier_and_chip_flow() {
     assert_eq!(mixed.text_primary_rgb, 0x20262b);
 
     let dark = OnlinePlaylistPalette::for_theme(true, false);
-    assert!(dark.canvas_dark);
+    assert!(!dark.canvas_dark);
+    assert_eq!(dark.canvas_text_rgb, 0x20262b);
+    assert_eq!(dark.canvas_secondary_rgb, 0x4e5864);
+    assert_eq!(dark.round_btn_glyph_rgb, 0x394149);
+    assert_eq!(dark.text_primary_rgb, 0xf3f6f8);
+    assert_eq!(dark.tab_selected_rgba, 0x434f59d4);
+    let dark_canvas = OnlinePlaylistPalette::for_theme(false,true);
+    assert_eq!(dark_canvas.round_btn_glyph_rgb, 0xeef2f5);
     assert_eq!(dark.modal_bg_rgba, 0x252d36e0);
     assert_eq!(dark.popover_bg_rgba, 0x2d3740f0);
     assert_eq!(dark.chip_idle_bg_rgba, 0x37424cb9);
