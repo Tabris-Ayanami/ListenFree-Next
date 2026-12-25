@@ -124,6 +124,7 @@ pub mod catalog_search;
 pub mod metadata_catalog;
 pub mod account;
 mod bilibili_catalog;
+pub mod bilibili_playback;
 pub mod radio_catalog;
 pub mod playlist_catalog;
 

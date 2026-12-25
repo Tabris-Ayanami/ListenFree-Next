@@ -1,0 +1,263 @@
+//! Stable built-in Bilibili playback identity and restricted DASH response.
+//! Formal provider integration in progress. This module does not issue media
+//! requests or authorize a queue entry by itself. The account/enable grant and
+//! independent-core validation are separate required steps.
+use super::catalog_search::{CatalogCategory, CatalogItem, CatalogProvider};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+use url::Url;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BiliCatalogKey {
+    bvid: String,
+    cid: u64,
+}
+impl BiliCatalogKey {
+    pub fn parse(id: &str) -> Option<Self> {
+        let (bvid, cid) = id.split_once('_')?;
+        if bvid.len() != 12
+            || !bvid.starts_with("BV")
+            || !bvid.as_bytes()[2..].iter().all(u8::is_ascii_alphanumeric)
+            || cid.is_empty()
+            || !cid.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let cid: u64 = cid.parse().ok()?;
+        (cid > 0).then(|| Self {
+            bvid: bvid.into(),
+            cid,
+        })
+    }
+    pub fn from_catalog(item: &CatalogItem) -> Option<Self> {
+        if item.provider != CatalogProvider::Bilibili || item.category != CatalogCategory::Songs {
+            return None;
+        }
+        Self::parse(&item.id)
+    }
+    pub fn bvid(&self) -> &str {
+        &self.bvid
+    }
+    pub fn cid(&self) -> u64 {
+        self.cid
+    }
+    pub fn valid(&self) -> bool {
+        Self::parse(&self.catalog_id()).as_ref() == Some(self)
+    }
+    pub fn catalog_id(&self) -> String {
+        format!("{}_{}", self.bvid, self.cid)
+    }
+}
+
+/// Persistent opaque authorization revision is not the credential itself.
+/// Media URL is never part of this identity or its debug/serialized form.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorizedBiliTrack {
+    key: BiliCatalogKey,
+    grant_revision: String,
+}
+impl std::fmt::Debug for AuthorizedBiliTrack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthorizedBiliTrack")
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
+}
+impl AuthorizedBiliTrack {
+    pub(crate) fn new(key: BiliCatalogKey, grant_revision: String) -> Option<Self> {
+        let track = Self {
+            key,
+            grant_revision,
+        };
+        track.valid().then_some(track)
+    }
+    pub fn valid(&self) -> bool {
+        self.key.valid()
+            && self.grant_revision.len() == 64
+            && self.grant_revision.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+    pub fn key(&self) -> &BiliCatalogKey {
+        &self.key
+    }
+    pub(crate) fn grant_revision(&self) -> &str {
+        &self.grant_revision
+    }
+    pub fn queue_marker(&self) -> PathBuf {
+        let mut hash = Sha256::new();
+        hash.update(b"ListenFree/BiliQueue/v1\0");
+        hash.update(self.key.catalog_id().as_bytes());
+        hash.update(b"\0");
+        hash.update(self.grant_revision.as_bytes());
+        PathBuf::from(format!(
+            "https://listenfree.invalid/bili-v1/{:x}",
+            hash.finalize()
+        ))
+    }
+}
+
+/// Only genuine Bilibili CDN DNS names, TLS, default HTTPS port and the
+/// expected DASH segment container. The future transport must additionally
+/// validate and pin public DNS and bind the exact grant on every request.
+pub(crate) fn media_url(raw: &str) -> Option<Url> {
+    if raw.len() > 8192 || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let u = Url::parse(raw).ok()?;
+    let host = u.host_str()?;
+    if u.scheme() != "https"
+        || u.port_or_known_default() != Some(443)
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.fragment().is_some()
+        || !(host.ends_with(".bilivideo.com") || host.ends_with(".bilivideo.cn"))
+        || !(u.path().ends_with(".m4s") || u.path().ends_with(".mp4") || u.path().ends_with(".m4a"))
+    {
+        return None;
+    }
+    Some(u)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BiliQuality {
+    Lossless,
+    High,
+    Standard,
+}
+/// Intentionally no Debug/Serialize. The signed URL only lives in the decoder
+/// transport and may be replaced by another provider-authorized response.
+pub(crate) struct ResolvedBiliAudio {
+    url: Url,
+    bandwidth: u64,
+    lossless: bool,
+}
+impl ResolvedBiliAudio {
+    pub(crate) fn url(&self) -> &Url {
+        &self.url
+    }
+    pub(crate) fn bandwidth(&self) -> u64 {
+        self.bandwidth
+    }
+    pub(crate) fn lossless(&self) -> bool {
+        self.lossless
+    }
+}
+fn candidate(row: &Value, lossless: bool) -> Option<ResolvedBiliAudio> {
+    let mime = row
+        .get("mimeType")
+        .or_else(|| row.get("mime_type"))?
+        .as_str()?;
+    if mime != "audio/mp4" && mime != "audio/flac" {
+        return None;
+    }
+    let url = media_url(
+        row.get("baseUrl")
+            .or_else(|| row.get("base_url"))?
+            .as_str()?,
+    )?;
+    let bandwidth = row
+        .get("bandwidth")?
+        .as_u64()
+        .filter(|v| *v > 0 && *v <= 100_000_000)?;
+    Some(ResolvedBiliAudio {
+        url,
+        bandwidth,
+        lossless,
+    })
+}
+/// Parses only provider-returned available audio. Never retry alternate sites,
+/// fabricate playback IDs, bypass region/payment gates, or extract video.
+pub(crate) fn select_audio(root: &Value, quality: BiliQuality) -> Option<ResolvedBiliAudio> {
+    if root.get("code")?.as_i64() != Some(0) {
+        return None;
+    }
+    let data = root.get("data")?;
+    for key in ["is_preview", "isPreview"] {
+        if let Some(flag) = data.get(key) {
+            if !(flag.as_bool() == Some(false) || flag.as_i64() == Some(0)) {
+                return None;
+            }
+        }
+    }
+    let dash = data.get("dash")?;
+    if quality == BiliQuality::Lossless {
+        if let Some(flac) = dash
+            .pointer("/flac/audio")
+            .and_then(|row| candidate(row, true))
+        {
+            return Some(flac);
+        }
+    }
+    let audio = dash.get("audio")?.as_array()?;
+    let target = if quality == BiliQuality::Standard {
+        128_000
+    } else {
+        320_000
+    };
+    audio
+        .iter()
+        .take(32)
+        .filter_map(|row| candidate(row, false))
+        .min_by_key(|row| row.bandwidth.abs_diff(target))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn exact_media_identity_and_cdn_scope() {
+        let key = BiliCatalogKey::parse("BV1abcdefgh0_42").unwrap();
+        assert_eq!(key.cid(), 42);
+        for bad in [
+            "BV1abcdefgh0_0",
+            "BV1abcdefgh0_42-x",
+            "https://example.invalid",
+            "AV1abcdefgh0_42",
+        ] {
+            assert!(BiliCatalogKey::parse(bad).is_none());
+        }
+        let track = AuthorizedBiliTrack::new(key, "a".repeat(64)).unwrap();
+        assert!(
+            track
+                .queue_marker()
+                .to_str()
+                .unwrap()
+                .starts_with("https://listenfree.invalid/bili-v1/")
+        );
+        assert!(media_url("https://fixture.bilivideo.com/synthetic.m4s?token=fixture").is_some());
+        for bad in [
+            "https://fixture.bilivideo.com.evil.invalid/a.m4s",
+            "https://user@fixture.bilivideo.com/a.m4s",
+            "http://fixture.bilivideo.com/a.m4s",
+            "https://127.0.0.1/a.m4s",
+            "https://fixture.bilivideo.com/v.exe",
+        ] {
+            assert!(media_url(bad).is_none());
+        }
+    }
+    #[test]
+    fn selects_available_quality_only_and_rejects_previews() {
+        let row = |rate, id| json!({"mimeType":"audio/mp4","bandwidth":rate,"baseUrl":format!("https://fixture.bilivideo.com/a{id}.m4s?fixture=1")});
+        let root = json!({"code":0,"data":{"is_preview":0,"dash":{"audio":[row(64000,1),row(128000,2),row(192000,3)],"flac":{"audio":row(800000,4)}}}});
+        assert_eq!(
+            select_audio(&root, BiliQuality::Standard)
+                .unwrap()
+                .bandwidth(),
+            128000
+        );
+        assert!(
+            select_audio(&root, BiliQuality::Lossless)
+                .unwrap()
+                .lossless()
+        );
+        let mut denied = root.clone();
+        denied["data"]["is_preview"] = json!(1);
+        assert!(select_audio(&denied, BiliQuality::High).is_none());
+        denied["code"] = json!(-403);
+        assert!(select_audio(&denied, BiliQuality::High).is_none());
+    }
+}
