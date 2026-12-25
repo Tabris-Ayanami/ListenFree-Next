@@ -676,3 +676,9 @@ fn identity_isolation_and_strict_event_guards() {
         Some(OnlinePlaylistEvent::ShareClose { generation: 42 })
     );
 }
+
+#[test]
+fn private_share_text_never_formats_in_debug() {
+    let event=OnlinePlaylistEvent::ShareLinkSubmitted {source:OnlinePlaylistProvider::Wy,link:"https://example.invalid/token-private".into(),generation:9};
+    assert_eq!(format!("{event:?}"),"ShareLinkSubmitted(<redacted>)");
+}

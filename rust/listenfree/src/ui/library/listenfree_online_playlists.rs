@@ -26,11 +26,7 @@
 //!   `canvasDark ? #20262c@12% : #f2f4f6@16%`). Filter popover (`16px` radius) and share modal
 //!   (`24px` radius) use opaque RGB fallbacks (`| 0xff`) until real shared backdrop sampling is
 //!   wired, preventing underlying text ghosting without faking liquid-glass refraction shaders.
-//! - **Filter button icon reuse**: the repository currently bundles Tabler MIT `ADJUSTMENTS`
-//!   (`!bundled:icons/adjustments.svg`) rather than `listenfree-filter.svg`; this file stays
-//!   within its four-file whitelist and reuses `ADJUSTMENTS`. Dot may optionally add byte-exact
-//!   original `filter.svg` later for exact funnel glyph parity. Close button reuses bundled
-//!   owner SVG `!bundled:icons/listenfree-close.svg`.
+//! - **Filter icon**: reused byte-exact owner filter.svg; see asset attribution.
 //! - **Global font inheritance**: no hardcoded font family is set so every text node inherits
 //!   the active application font (#98).
 //! - **Narrow-window toolbar guard**: below `693px` page width (`toolbar.width < 675px`), raw
@@ -63,7 +59,7 @@ use gpui::{
 
 use crate::ui::{
     components::{
-        icons::{ADJUSTMENTS, LISTENFREE_MUSIC, icon},
+        icons::{LISTENFREE_MUSIC, icon},
         input::{EnrichedInputAction, TextInput},
         modal::{CloseModal, ModalActive},
         tooltip::build_tooltip,
@@ -158,6 +154,7 @@ pub struct ListenFreeOnlinePlaylists {
     on_event: Option<OnlinePlaylistEventHandler>,
     origin_instant: Instant,
     entered_started: bool,
+    page_size: (f32, f32),
 }
 
 impl ListenFreeOnlinePlaylists {
@@ -198,7 +195,11 @@ impl ListenFreeOnlinePlaylists {
                 if this.suppress_link_sync {
                     return;
                 }
-                let cleaned = this.bridge.borrow_mut().model.set_share_link_draft(value.as_ref());
+                let cleaned = this
+                    .bridge
+                    .borrow_mut()
+                    .model
+                    .set_share_link_draft(value.as_ref());
                 if cleaned != value.as_ref() {
                     this.suppress_link_sync = true;
                     input_entity.update(cx, |input, cx| {
@@ -234,6 +235,7 @@ impl ListenFreeOnlinePlaylists {
             on_event: None,
             origin_instant: Instant::now(),
             entered_started: false,
+            page_size: (784., 602.),
         }
     }
 
@@ -459,14 +461,33 @@ impl ListenFreeOnlinePlaylists {
             return;
         }
         let moved = match key {
-            "left" => self.bridge.borrow_mut().model.move_selection(-1, 0).is_some(),
-            "right" => self.bridge.borrow_mut().model.move_selection(1, 0).is_some(),
-            "up" => self.bridge.borrow_mut().model.move_selection(0, -1).is_some(),
-            "down" => self.bridge.borrow_mut().model.move_selection(0, 1).is_some(),
+            "left" => self
+                .bridge
+                .borrow_mut()
+                .model
+                .move_selection(-1, 0)
+                .is_some(),
+            "right" => self
+                .bridge
+                .borrow_mut()
+                .model
+                .move_selection(1, 0)
+                .is_some(),
+            "up" => self
+                .bridge
+                .borrow_mut()
+                .model
+                .move_selection(0, -1)
+                .is_some(),
+            "down" => self
+                .bridge
+                .borrow_mut()
+                .model
+                .move_selection(0, 1)
+                .is_some(),
             "enter" | "space" => {
                 let maybe_ev = (|| {
-                    let raw_y: f32 =
-                        (-self.scroll_handle.0.borrow().base_handle.offset().y).into();
+                    let raw_y: f32 = (-self.scroll_handle.0.borrow().base_handle.offset().y).into();
                     let mut b = self.bridge.borrow_mut();
                     b.model.set_scroll_y(raw_y);
                     let pl = b.model.last_layout()?.clone();
@@ -503,7 +524,7 @@ impl ListenFreeOnlinePlaylists {
         let allow_platform = snapshot.capabilities.allow_platform_switch;
         let allow_share = snapshot.capabilities.allow_share_link;
 
-        // 1. Circular filter button (`44×44`, `RoundIconButton`, `ADJUSTMENTS` reuse)
+        // 1. Circular filter button (`44×44`, `RoundIconButton`, original filter SVG)
         let filter_scaled = tb.filter_button.width * frame.filter_btn_scale;
         let filter_btn = div()
             .id("lf-online-pl-filter-btn")
@@ -511,8 +532,12 @@ impl ListenFreeOnlinePlaylists {
             .track_focus(&self.filter_btn_focus)
             .tab_index(0)
             .absolute()
-            .left(px(tb.filter_button.x + (tb.filter_button.width - filter_scaled) * 0.5))
-            .top(px(tb.filter_button.y + (tb.filter_button.height - filter_scaled) * 0.5))
+            .left(px(
+                tb.filter_button.x + (tb.filter_button.width - filter_scaled) * 0.5
+            ))
+            .top(px(
+                tb.filter_button.y + (tb.filter_button.height - filter_scaled) * 0.5
+            ))
             .size(px(filter_scaled))
             .rounded(px(layout::FILTER_BTN_RADIUS))
             .bg(rgba(palette.round_btn_surface_rgba))
@@ -526,7 +551,8 @@ impl ListenFreeOnlinePlaylists {
                     .hover(|h| h.bg(rgba(palette.action_hover_rgba)))
             })
             .when(!allow_filter, |d| {
-                d.opacity(layout::ROUND_BTN_DISABLED_OPACITY).cursor_default()
+                d.opacity(layout::ROUND_BTN_DISABLED_OPACITY)
+                    .cursor_default()
             })
             .tooltip(build_tooltip(copy.filter_tooltip))
             .on_hover(cx.listener(|this, yes: &bool, _, cx| {
@@ -564,7 +590,7 @@ impl ListenFreeOnlinePlaylists {
                 this.request_filter_popover(!filter_open, window, cx);
             }))
             .child(
-                icon(ADJUSTMENTS)
+                icon("!bundled:icons/listenfree-filter.svg")
                     .size(px(layout::FILTER_BTN_GLYPH_SIZE))
                     .text_color(rgb(palette.round_btn_glyph_rgb)),
             );
@@ -593,8 +619,8 @@ impl ListenFreeOnlinePlaylists {
             );
         for sort in [OnlinePlaylistSort::New, OnlinePlaylistSort::Hot] {
             let selected = snapshot.sort == sort;
-            let cell_x =
-                layout::MODE_TABS_OUTER_PADDING + sort.index() as f32 * layout::MODE_TABS_CELL_WIDTH;
+            let cell_x = layout::MODE_TABS_OUTER_PADDING
+                + sort.index() as f32 * layout::MODE_TABS_CELL_WIDTH;
             mode_row = mode_row.child(
                 div()
                     .id(ElementId::Name(SharedString::from(format!(
@@ -811,7 +837,8 @@ impl ListenFreeOnlinePlaylists {
             );
         }
 
-        let max_plat_scroll = (layout::PLATFORM_TABS_WIDTH - tb.platform_tabs_visible_width).max(0.0);
+        let max_plat_scroll =
+            (layout::PLATFORM_TABS_WIDTH - tb.platform_tabs_visible_width).max(0.0);
         let platform_capsule = div()
             .id("lf-online-pl-platform-tabs")
             .role(Role::Group)
@@ -831,7 +858,8 @@ impl ListenFreeOnlinePlaylists {
                             let next_x = b.model.platform_scroll_x() + delta;
                             b.model.set_platform_scroll_x(next_x, max_plat_scroll);
                             let clamped = b.model.platform_scroll_x();
-                            this.platform_scroll.set_offset(point(px(-clamped), px(0.0)));
+                            this.platform_scroll
+                                .set_offset(point(px(-clamped), px(0.0)));
                             cx.stop_propagation();
                             cx.notify();
                         }
@@ -874,7 +902,8 @@ impl ListenFreeOnlinePlaylists {
             let is_sel = if tag.is_default {
                 default_selected
             } else {
-                selected_key == chip_key || (!selected_label.is_empty() && selected_label == tag.label)
+                selected_key == chip_key
+                    || (!selected_label.is_empty() && selected_label == tag.label)
             };
             let bg = self.bridge.borrow().model.chip_bg_rgba(&chip_key, is_sel);
             let border = palette.chip_border_rgba(is_sel);
@@ -1070,8 +1099,12 @@ impl ListenFreeOnlinePlaylists {
             .track_focus(&self.close_btn_focus)
             .tab_index(0)
             .absolute()
-            .left(px(sd.close_button.x + (sd.close_button.width - close_scaled) * 0.5))
-            .top(px(sd.close_button.y + (sd.close_button.height - close_scaled) * 0.5))
+            .left(px(
+                sd.close_button.x + (sd.close_button.width - close_scaled) * 0.5
+            ))
+            .top(px(
+                sd.close_button.y + (sd.close_button.height - close_scaled) * 0.5
+            ))
             .size(px(close_scaled))
             .rounded(px(layout::SHARE_CLOSE_DIAMETER * 0.5))
             .flex()
@@ -1187,7 +1220,9 @@ impl ListenFreeOnlinePlaylists {
                     .justify_center()
                     .px(px(4.0))
                     .cursor_pointer()
-                    .when(!selected, |d| d.hover(|h| h.bg(rgba(palette.tab_hover_rgba))))
+                    .when(!selected, |d| {
+                        d.hover(|h| h.bg(rgba(palette.tab_hover_rgba)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         let now = this.now_ms();
@@ -1238,7 +1273,12 @@ impl ListenFreeOnlinePlaylists {
             .items_center()
             .text_size(px(layout::SHARE_LINK_FONT_SIZE))
             .text_color(rgb(palette.text_primary_rgb))
-            .child(div().w_full().line_height(px(18.0)).child(self.link_input.clone()));
+            .child(
+                div()
+                    .w_full()
+                    .line_height(px(18.0))
+                    .child(self.link_input.clone()),
+            );
 
         // Action buttons (`取消` + `打开歌单`)
         let cancel_btn = div()
@@ -1370,7 +1410,6 @@ impl ListenFreeOnlinePlaylists {
             .track_focus(&self.dialog_focus)
             .key_context("ListenFreeOnlinePlaylistShareDialog")
             .occlude()
-            .m_auto()
             .w(px(sd.card.width))
             .h(px(sd.card.height))
             .p(px(layout::SHARE_DIALOG_PADDING))
@@ -1546,17 +1585,33 @@ impl Render for ListenFreeOnlinePlaylists {
             });
         }
 
-        let vp = window.viewport_size();
-        let vw: f32 = vp.width.into();
-        let vh: f32 = vp.height.into();
+        let (vw, vh) = self.page_size;
+        let weak_probe = cx.entity().downgrade();
+        let probe = div().absolute().inset_0().child(
+            gpui::canvas(
+                |b, _, _| (f32::from(b.size.width), f32::from(b.size.height)),
+                move |_, (w, h), _, cx| {
+                    if (w - vw).abs() > 0.5 || (h - vh).abs() > 0.5 {
+                        let weak = weak_probe.clone();
+                        cx.defer(move |cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.page_size = (w, h);
+                                cx.notify();
+                            });
+                        });
+                    }
+                },
+            )
+            .size_full(),
+        );
         let dpr = window.scale_factor();
-        let page_layout =
-            layout::compute_page_layout(vw, vh, frame.toolbar_y, frame.popover_y);
+        let page_layout = layout::compute_page_layout(vw, vh, frame.toolbar_y, frame.popover_y);
         self.bridge.borrow_mut().model.set_last_layout(page_layout);
 
         let status_text = snapshot.status_text();
         let copy = snapshot.locale.copy();
         let toolbar = self.render_toolbar(&snapshot, palette, &page_layout, &frame, cx);
+        let base_handle = self.scroll_handle.0.borrow().base_handle.clone();
         let grid_el = OnlinePlaylistVirtualGrid {
             id: ElementId::Name(SharedString::from("lf-online-pl-grid")),
             bridge: self.bridge.clone(),
@@ -1567,7 +1622,8 @@ impl Render for ListenFreeOnlinePlaylists {
             dpr,
             entity: cx.entity().downgrade(),
             interactivity: Interactivity::new(),
-        };
+        }
+        .track_scroll(&base_handle);
 
         let mut root = div()
             .id(self.id.clone())
@@ -1579,6 +1635,7 @@ impl Render for ListenFreeOnlinePlaylists {
             .h_full()
             .overflow_hidden()
             .on_key_down(cx.listener(Self::handle_page_key_down))
+            .child(probe)
             // Grid below toolbar & popovers (`PlaylistPage.qml:189-220`)
             .child(
                 div()
@@ -1648,10 +1705,17 @@ impl Render for ListenFreeOnlinePlaylists {
 
         // Five-source share modal overlay
         if snapshot.share_open {
+            let vp = window.viewport_size();
+            let modal_layout = layout::compute_page_layout(
+                vp.width.into(),
+                vp.height.into(),
+                frame.toolbar_y,
+                frame.popover_y,
+            );
             root = root.child(self.render_share_dialog(
                 &snapshot,
                 palette,
-                &page_layout,
+                &modal_layout,
                 &frame,
                 window,
                 cx,
@@ -1689,6 +1753,13 @@ impl IntoElement for OnlinePlaylistVirtualGrid {
     }
 }
 
+impl InteractiveElement for OnlinePlaylistVirtualGrid {
+    fn interactivity(&mut self) -> &mut Interactivity {
+        &mut self.interactivity
+    }
+}
+impl StatefulInteractiveElement for OnlinePlaylistVirtualGrid {}
+
 impl Element for OnlinePlaylistVirtualGrid {
     type RequestLayoutState = GridFrameState;
     type PrepaintState = Option<Hitbox>;
@@ -1709,16 +1780,19 @@ impl Element for OnlinePlaylistVirtualGrid {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         self.interactivity.element_id = Some(self.id.clone());
-        self.interactivity.base_style.size.width = relative(1.0).into();
-        self.interactivity.base_style.size.height = relative(1.0).into();
-        self.interactivity.base_style.overflow.y = Overflow::Scroll;
-        self.interactivity.base_style.overflow.x = Overflow::Hidden;
-        self.interactivity.scroll_offset = Some(self.scroll_handle.0.borrow().base_handle.clone());
-        let layout_id = self
-            .interactivity
-            .request_layout(id, inspector_id, window, cx, |style, window, cx| {
+        self.interactivity.base_style.overflow.y = Some(Overflow::Scroll);
+        self.interactivity.base_style.overflow.x = Some(Overflow::Hidden);
+        let layout_id = self.interactivity.request_layout(
+            id,
+            inspector_id,
+            window,
+            cx,
+            |mut style, window, cx| {
+                style.size.width = relative(1.0).into();
+                style.size.height = relative(1.0).into();
                 window.request_layout(style, [], cx)
-            });
+            },
+        );
         (layout_id, GridFrameState { items: Vec::new() })
     }
 
@@ -1945,10 +2019,10 @@ fn render_artwork_tile(
                 .on_hover(move |yes, _, cx| {
                     let _ = ent_hover.update(cx, |this, cx| {
                         let now = this.now_ms();
-                        this.bridge.borrow_mut().model.set_item_hovered(
-                            if *yes { Some(k_hover.clone()) } else { None },
-                            now,
-                        );
+                        this.bridge
+                            .borrow_mut()
+                            .model
+                            .set_item_hovered(if *yes { Some(k_hover.clone()) } else { None }, now);
                         cx.notify();
                     });
                 })
@@ -1965,7 +2039,12 @@ fn render_artwork_tile(
                 .on_mouse_up(MouseButton::Left, move |_, _, cx| {
                     let _ = ent_up.update(cx, |this, cx| {
                         let now = this.now_ms();
-                        let cur = this.bridge.borrow().model.hovered_item_key().map(str::to_owned);
+                        let cur = this
+                            .bridge
+                            .borrow()
+                            .model
+                            .hovered_item_key()
+                            .map(str::to_owned);
                         if cur.as_deref() == Some(k_up.as_str()) || cur.is_none() {
                             this.bridge.borrow_mut().model.set_item_pressed(None, now);
                             cx.notify();
@@ -2009,17 +2088,15 @@ fn render_artwork_tile(
                                 .size(px(layout::placeholder_glyph_size(cover_size)))
                                 .text_color(rgba(palette.placeholder_glyph_rgba)),
                         )
-                        .child(
-                            div().absolute().inset_0().child(HostArtworkMount {
-                                renderer: artwork_renderer,
-                                item_id: item.id.clone(),
-                                resource_key: item.artwork_key().map(str::to_owned),
-                                element_key,
-                                visual_size: cover_size,
-                                corner_radius: cover_radius,
-                                source_pixel_size,
-                            }),
-                        ),
+                        .child(div().absolute().inset_0().child(HostArtworkMount {
+                            renderer: artwork_renderer,
+                            item_id: item.id.clone(),
+                            resource_key: item.artwork_key().map(str::to_owned),
+                            element_key,
+                            visual_size: cover_size,
+                            corner_radius: cover_radius,
+                            source_pixel_size,
+                        })),
                 )
                 // Title (`y: size + 7`, `13px`, `Medium`, centered ellipsis)
                 .child(

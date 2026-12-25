@@ -584,7 +584,7 @@ impl OnlinePlaylistSnapshot {
 /// Strictly gated controlled events emitted to Dot's host controller.
 /// `ShareLinkSubmitted` carries the raw user-pasted trimmed string WITHOUT
 /// network access, URL parsing, logging, or persistence.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum OnlinePlaylistEvent {
     SortSelected {
         sort: OnlinePlaylistSort,
@@ -630,6 +630,20 @@ pub enum OnlinePlaylistEvent {
         link: String,
         generation: u64,
     },
+}
+
+// Never format an arbitrary pasted link (which might contain private tokens).
+impl std::fmt::Debug for OnlinePlaylistEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name=match self {
+            Self::SortSelected{..}=>"SortSelected",Self::PlatformSelected{..}=>"PlatformSelected",
+            Self::FilterPopoverChanged{..}=>"FilterPopoverChanged",Self::FilterSelected{..}=>"FilterSelected",
+            Self::FilterChanged{..}=>"FilterChanged",Self::CollectionActivated{..}=>"CollectionActivated",
+            Self::ShareOpen{..}=>"ShareOpen",Self::ShareClose{..}=>"ShareClose",
+            Self::ShareLinkSubmitted{..}=>"ShareLinkSubmitted(<redacted>)",
+        };
+        f.write_str(name)
+    }
 }
 
 /// Saved navigation state matching `PlaylistPage.qml:24-33`.

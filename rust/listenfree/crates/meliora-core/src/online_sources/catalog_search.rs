@@ -374,12 +374,31 @@ pub fn catalog_cover_url(raw: &str) -> Option<Url> {
         || !url.username().is_empty()
         || url.password().is_some()
         || url.port_or_known_default() != Some(443)
-        || url.query().is_some()
         || url.fragment().is_some()
     {
         return None;
     }
     let path = url.path();
+    // QQ's verified playlist image endpoint has no extension. Accept
+    // only the explicit CDN image resource shape and fixed size parameter.
+    if url.host_str() == Some("qpic.y.qq.com") {
+        let parts: Vec<_> = path.split('/').collect();
+        if parts.len() != 4
+            || parts[0] != ""
+            || parts[1] != "music_cover"
+            || parts[2].len() < 8
+            || parts[2].len() > 160
+            || !parts[2].bytes().all(|b| b.is_ascii_alphanumeric())
+            || parts[3] != "300"
+            || !matches!(url.query(), None | Some("n=1"))
+        {
+            return None;
+        }
+        return Some(url);
+    }
+    if url.query().is_some() {
+        return None;
+    }
     if !path
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"/_-.=".contains(&b))
@@ -396,7 +415,12 @@ pub fn catalog_cover_url(raw: &str) -> Option<Url> {
             }
         }
         "img1.kuwo.cn" | "img2.kuwo.cn" | "img3.kuwo.cn" | "img4.kuwo.cn" => {
-            if !path.starts_with("/star/albumcover/") {
+            if !path.starts_with("/star/albumcover/") && !path.starts_with("/star/userpl2015/") {
+                return None;
+            }
+        }
+        "d.musicapp.migu.cn" => {
+            if !path.starts_with("/data/oss/service") {
                 return None;
             }
         }
@@ -409,8 +433,8 @@ pub(super) fn artwork(v: &Value) -> Option<String> {
     if let Some(url) = catalog_cover_url(raw) {
         return Some(url.to_string());
     }
-    // NetEase's original song metadata still emits public p1/p2 HTTP
-    // image references. Only rewrite that exact known public CDN to
+    // Original NetEase and Kuwo metadata still emit public CDN HTTP
+    // image references. Only rewrite the exact known public CDN to
     // HTTPS, and then validate the entire canonical image path again.
     // No request is made over HTTP, and no HTTP fallback exists.
     if raw.len() > 2048 {
@@ -420,7 +444,15 @@ pub(super) fn artwork(v: &Value) -> Option<String> {
     if url.scheme() != "http"
         || !matches!(
             url.host_str(),
-            Some("p1.music.126.net" | "p2.music.126.net")
+            Some(
+                "p1.music.126.net"
+                    | "p2.music.126.net"
+                    | "img1.kuwo.cn"
+                    | "img2.kuwo.cn"
+                    | "img3.kuwo.cn"
+                    | "img4.kuwo.cn"
+                    | "qpic.y.qq.com"
+            )
         )
         || url.port_or_known_default() != Some(80)
         || !url.username().is_empty()
@@ -605,6 +637,9 @@ fn detail_endpoint(item: &CatalogItem) -> Result<Url, CatalogError> {
 }
 
 pub async fn collection_detail(item: &CatalogItem) -> Result<CatalogDetail, CatalogError> {
+    if item.provider == CatalogProvider::Kuwo && item.category == CatalogCategory::Playlists {
+        return kuwo_playlist_detail(item).await;
+    }
     let url = detail_endpoint(item)?;
     let raw = request_metadata(item.provider, url).await?;
     let mut detail = parse_detail(item, &raw)?;
@@ -650,6 +685,94 @@ pub async fn collection_detail(item: &CatalogItem) -> Result<CatalogDetail, Cata
         }
     }
     Ok(detail)
+}
+// Original CollectionService::page; this endpoint returns public metadata only.
+async fn kuwo_playlist_detail(item: &CatalogItem) -> Result<CatalogDetail, CatalogError> {
+    if id(&Value::String(item.id.clone())).as_deref() != Some(item.id.as_str()) {
+        return Err(CatalogError::InvalidQuery);
+    }
+    let mut collection = item.clone();
+    let mut tracks = Vec::new();
+    let mut seen = HashSet::new();
+    let mut total = item.count;
+    let mut play_count = None;
+    for page in 0..50 {
+        let mut url=Url::parse("https://nplserver.kuwo.cn/pl.svc?op=getlistinfo&encode=utf8&keyset=pl2012&identity=kuwo&pcmp4=1&vipver=MUSIC_9.0.5.0_W1&newver=1").expect("static");
+        url.query_pairs_mut()
+            .append_pair("pid", &item.id)
+            .append_pair("pn", &page.to_string())
+            .append_pair("rn", "100");
+        let v = match request_metadata(CatalogProvider::Kuwo, url)
+            .await
+            .and_then(|b| parse_json(CatalogProvider::Kuwo, &b))
+        {
+            Ok(v) => v,
+            Err(e) if page == 0 => return Err(e),
+            Err(_) => break,
+        };
+        if v["result"].as_str() != Some("ok") || id(&v["id"]).as_deref() != Some(item.id.as_str()) {
+            if page == 0 {
+                return Err(CatalogError::UnsupportedResponse);
+            } else {
+                break;
+            }
+        }
+        let Some(a) = v["musiclist"].as_array().filter(|a| a.len() <= 100) else {
+            if page == 0 {
+                return Err(CatalogError::UnsupportedResponse);
+            } else {
+                break;
+            }
+        };
+        if page == 0 {
+            let title = text(&v["title"]);
+            if !title.is_empty() {
+                collection.title = title
+            }
+            let author = text(&v["uname"]);
+            if !author.is_empty() {
+                collection.artist = author
+            }
+            collection.artwork = artwork(&v["pic"]).or(collection.artwork);
+            total = number(&v["total"]).or(total);
+            collection.count = total;
+            play_count = number(&v["playnum"]);
+        }
+        let before = tracks.len();
+        for r in a {
+            let Some(track_id) = id(&r["id"]) else {
+                continue;
+            };
+            let title = text(&r["name"]);
+            if title.is_empty() || !seen.insert(track_id.clone()) {
+                continue;
+            }
+            tracks.push(CatalogItem {
+                provider: CatalogProvider::Kuwo,
+                category: CatalogCategory::Songs,
+                id: track_id,
+                title,
+                artist: text(&r["artist"]),
+                album: text(&r["album"]),
+                album_id: id(&r["albumid"]),
+                duration_ms: number(&r["duration"]).and_then(|s| s.checked_mul(1000)),
+                count: None,
+                artwork: artwork(&r["albumpic"]),
+            });
+        }
+        if a.len() < 100
+            || tracks.len() == before
+            || total.is_some_and(|n| tracks.len() as u64 >= n)
+        {
+            break;
+        }
+    }
+    Ok(CatalogDetail {
+        collection,
+        tracks,
+        total,
+        play_count,
+    })
 }
 fn playlist_order(values: &Value) -> Vec<String> {
     let mut seen = HashSet::new();
@@ -1048,6 +1171,22 @@ mod tests {
     fn catalog_cover_hosts_paths_and_transport() {
         assert!(catalog_cover_url("https://p2.music.126.net/abc==/123.jpg").is_some());
         assert!(catalog_cover_url("https://img4.kuwo.cn/star/albumcover/240/a/1.jpg").is_some());
+        assert!(
+            catalog_cover_url("https://qpic.y.qq.com/music_cover/abcDEFGH012345/300?n=1").is_some()
+        );
+        assert!(
+            artwork(&Value::String(
+                "http://qpic.y.qq.com/music_cover/abcDEFGH012345/300?n=1".into()
+            ))
+            .is_some()
+        );
+        assert!(
+            catalog_cover_url("https://img1.kuwo.cn/star/userpl2015/84/22/cover_500.jpg").is_some()
+        );
+        assert!(
+            catalog_cover_url("https://d.musicapp.migu.cn/data/oss/service98/00/1w/os/cover.png")
+                .is_some()
+        );
         assert_eq!(
             artwork(&Value::String(
                 "http://p1.music.126.net/abc==/123.jpg".into()
@@ -1073,7 +1212,11 @@ mod tests {
             "https://user@p2.music.126.net/a/b.jpg",
             "https://p2.music.126.net:444/a/b.jpg",
             "https://p2.music.126.net/a/b.jpg?token=secret",
+            "https://qpic.y.qq.com/music_cover/abcDEFGH012345/300?token=secret",
+            "https://qpic.y.qq.com/music_cover/abcDEFGH012345/999?n=1",
             "https://img4.kuwo.cn/api/a.jpg",
+            "https://d.musicapp.migu.cn/api/a.jpg",
+            "https://d.musicapp.migu.cn/data/oss/service98/a.jpg?token=private",
             "https://p2.music.126.net/a/b.mp3",
             "https://127.0.0.1/a/b.jpg",
             "https://p2.music.126.net/a/b%2fsecret.jpg",
