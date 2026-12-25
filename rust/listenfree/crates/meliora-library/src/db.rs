@@ -858,6 +858,15 @@ pub async fn reorder_playlist(
         .bind(playlist_id)
         .execute(&mut *tx)
         .await?;
+    // The original My Lists collection order contains local and read-only
+    // saved catalog references. Shift both in the same transaction.
+    let reference_shift = if original_position < new_position {
+        "UPDATE saved_catalog_collection SET position=position-1 WHERE position<=? AND position>?"
+    } else {
+        "UPDATE saved_catalog_collection SET position=position+1 WHERE position>=? AND position<?"
+    };
+    sqlx::query(reference_shift).bind(new_position).bind(original_position)
+        .execute(&mut *tx).await?;
 
     tx.commit().await?;
 

@@ -15,7 +15,7 @@ use super::listenfree_song_context::{
     SongContextLocale, SongContextSnapshot, SongContextTarget, SongContextTheme, SongTrackFlags,
     TrackStableId,
 };
-use crate::ui::{library::ViewSwitchMessage, models::Models, theme::Theme};
+use crate::ui::{library::{ViewSwitchMessage,saved_catalog::{self,SavedCatalog,SavedKey}}, models::Models, theme::Theme};
 use gpui::{prelude::FluentBuilder, *};
 use meliora_core::online_sources::catalog_search::{
     self, CatalogCategory, CatalogDetail, CatalogError, CatalogHome, CatalogItem, CatalogProvider,
@@ -61,6 +61,30 @@ pub(crate) fn invalidate_account_catalog(provider: meliora_core::online_sources:
 }
 pub(crate) fn open_collection(item: CatalogItem, cx: &mut App) {
     host(cx).update(cx, |h, cx| h.open_detail(item, cx));
+}
+/// A saved reference is a current catalog identity, never a cached track list.
+pub(crate) fn open_saved_collection(key: SavedKey, cx: &mut App) {
+    if cx.global::<Models>().switcher_model.read(cx).current() != ViewSwitchMessage::MyLists {
+        return;
+    }
+    let Some(item) = saved_catalog::host(cx).read(cx).item(&key) else { return; };
+    host(cx).update(cx, |this,cx| {
+        if item.provider == CatalogProvider::Bilibili && !this.state.bilibili_enabled {
+            meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(
+                localized(language(cx), "请先启用 B 站来源", "Enable Bilibili first").into()));
+            return;
+        }
+        if let Some((&id,entry)) = this.details.iter_mut().find(|(_,entry)| {
+            SavedKey::from_item(&entry.item).as_ref() == Some(&key)
+        }) {
+            if this.detail_request.as_ref().is_some_and(|(current,_,_)| *current==id) {
+                if let Some((_,_,task)) = this.detail_request.take() { task.abort(); }
+            }
+            entry.result=None;
+            entry.item=item.clone();
+        }
+        this.open_detail(item,cx);
+    });
 }
 pub(crate) fn is_scope(cx: &App) -> bool {
     matches!(
@@ -176,6 +200,7 @@ struct DetailEntry {
     scroll: UniformListScrollHandle,
 }
 pub struct OnlineCatalog {
+    saved_catalog: Entity<SavedCatalog>,
     toolbar: Entity<ListenFreeOnlineSearchToolbars>,
     footer: Entity<ListenFreeOnlineSearchFooter>,
     grid: Entity<ListenFreeCollectionResults>,
@@ -456,7 +481,10 @@ impl OnlineCatalog {
         cx.observe(&settings, |this, _, cx| this.sync(cx)).detach();
         cx.observe_global::<Theme>(|this, cx| this.sync(cx))
             .detach();
+        let saved_catalog = saved_catalog::host(cx);
+        cx.observe(&saved_catalog, |_,_,cx| cx.notify()).detach();
         Self {
+            saved_catalog,
             toolbar,
             footer,
             grid,
@@ -1694,7 +1722,7 @@ impl OnlineCatalog {
     }
     fn detail_view(&self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         use crate::ui::components::{
-            icons::{LISTENFREE_HEART, LISTENFREE_MUSIC, icon},
+            icons::{LISTENFREE_HEART, LISTENFREE_HEART_FILLED, LISTENFREE_MUSIC, icon},
             tooltip::build_tooltip,
         };
         use crate::ui::library::playlist_view::layout as geo;
@@ -1740,7 +1768,7 @@ impl OnlineCatalog {
         }
         let cover = geo::qml_cover_size(self.width, self.height);
         let controls = geo::header_color_roles(self.state.canvas_dark);
-        let disabled_hint: SharedString = localized(zh, "收藏及下载尚未接入", "Favorites and download are not yet connected").into();
+        let disabled_hint: SharedString = localized(zh, "下载尚未接入", "Download is not yet connected").into();
         let complete = detail.is_some_and(collection_complete);
         let source_ready = meliora_core::online_sources::lx_resolver::probe_supports(item.provider);
         let can_play = complete && source_ready;
@@ -1758,6 +1786,31 @@ impl OnlineCatalog {
             move |cx| { let _ = play_weak.update(cx, |this, cx| this.play_collection(id, false, cx)); });
         let shuffle_button = render_ui_button("lf-online-collection-shuffle", id as i64, shuffle_label, can_play, controls, window, cx,
             move |cx| { let _ = shuffle_weak.update(cx, |this, cx| this.play_collection(id, true, cx)); });
+        let saved_key=SavedKey::from_item(item);
+        // Use the verified current detail identity; a provider result may not
+        // replace the identity of the route that requested it.
+        let identity_ok=saved_key.is_some() && saved_key == SavedKey::from_item(&entry.item);
+        let saved = saved_key.as_ref().is_some_and(|k| self.saved_catalog.read(cx).contains(k));
+        let can_save = identity_ok && self.saved_catalog.read(cx).can_mutate();
+        let saved_label: SharedString = if saved {
+            localized(zh,"取消收藏","Remove favorite")
+        } else { localized(zh,"收藏","Save collection") }.into();
+        let save_item = item.clone();
+        let save_weak = cx.weak_entity();
+        let heart=div().id("lf-online-collection-save").size(px(36.)).rounded_full()
+            .flex().items_center().justify_center()
+            .tooltip(build_tooltip(saved_label))
+            .when(!can_save, |d|d.opacity(0.38))
+            .when(can_save, |d|d.cursor_pointer().hover(|s|s.bg(rgba(0x80808028)))
+                .on_click(move |_,_,cx| {
+                    let _=save_weak.update(cx, |this,cx| {
+                        if cx.global::<Models>().switcher_model.read(cx).current()!=ViewSwitchMessage::OnlineCollection(id) { return; }
+                        let Some(current)=this.details.get(&id) else{return};
+                        if SavedKey::from_item(&current.item)!=SavedKey::from_item(&save_item) { return; }
+                        this.saved_catalog.update(cx, |host,cx| { host.toggle(save_item.clone(),cx); });
+                    });
+                }))
+            .child(icon(if saved {LISTENFREE_HEART_FILLED} else {LISTENFREE_HEART}).size(px(18.)).text_color(c.text));
         let disabled_icon = |path: &'static str| {
             div()
                 .id(path)
@@ -1851,7 +1904,7 @@ impl OnlineCatalog {
                             .child(div().id("lf-online-collection-play-hint").when(!can_play, |d|d.tooltip(build_tooltip(play_hint.clone()))).child(play_button))
                             .child(div().id("lf-online-collection-shuffle-hint").when(!can_play, |d|d.tooltip(build_tooltip(play_hint.clone()))).child(shuffle_button))
                             .child(disabled_icon("!bundled:icons/listenfree-download.svg"))
-                            .child(disabled_icon(LISTENFREE_HEART)),
+                            .child(heart),
                     ),
             )
             .child(

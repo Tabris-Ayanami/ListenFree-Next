@@ -1,5 +1,5 @@
-//! ListenFree-style "我的收藏" (`MyListsPage.qml`) local playlist and saved
-//! radio/podcast grid and management view.
+//! ListenFree-style "我的收藏" (`MyListsPage.qml`) local playlists, saved
+//! online collections, radio/podcast grid and management view.
 //!
 //! Semantic source of truth (read-only pinned reference
 //! `ListenFree-desktop@09e69cfe03520709aa6b131adbda131516214371`):
@@ -33,7 +33,8 @@
 //!   store, the original ArtworkTile grid and metadata filter. Opening a saved
 //!   podcast navigates to the actual directory; station/program play remains
 //!   explicitly unavailable until a lawful authorized audio path exists.
-//!   Online collection refresh remains pending and is not a no-op success.
+//!   Saved online references retain only catalog identity/display metadata and
+//!   re-open from the real directory. They never authorize audio playback.
 //! - **`collectionMorph`**: shared hero-flight overlay is not yet implemented
 //!   in Rust/GPUI; card activation routes directly via
 //!   `ViewSwitchMessage::Playlist(id)`.
@@ -91,6 +92,8 @@ use meliora_library::{
 pub(crate) mod layout;
 
 use super::playlist_view::layout::{PlaylistCoverSource, select_first_track_cover};
+#[cfg(feature = "online_sources")]
+use super::saved_catalog::{self, SavedCatalog, SavedReference};
 pub(crate) use layout::{CollectionTab, MyListsNavigationState};
 #[cfg(feature = "online_sources")]
 use meliora_core::online_sources::radio_catalog::{Row as RadioFavorite, Provider as RadioProvider, Kind as RadioKind};
@@ -136,8 +139,24 @@ struct MyListEntry {
 #[derive(Clone, Copy, Debug)]
 struct NamePopupState {
     renaming_playlist_id: Option<i64>,
+    #[cfg(feature = "online_sources")]
+    renaming_saved_id: Option<i64>,
     pending_focus: bool,
     pending_select_all: bool,
+}
+
+#[cfg(feature = "online_sources")]
+#[derive(Clone, Copy)]
+enum CollectionIndex { Local(usize), Saved(usize) }
+#[cfg(feature = "online_sources")]
+struct CollectionGrid {
+    local: Arc<Vec<MyListEntry>>,
+    saved: Arc<Vec<SavedReference>>,
+    order: Vec<CollectionIndex>,
+}
+#[cfg(feature = "online_sources")]
+fn saved_subtitle(zh: bool) -> &'static str {
+    if zh { "在线收藏 · 打开时更新" } else { "Online favorite · Updated when opened" }
 }
 
 /// Per-tile hover/press animation state reusing `listenfree_grid_geometry`'s
@@ -329,6 +348,22 @@ pub struct MyListsView {
     radio_store_ok: bool,
     #[cfg(feature = "online_sources")]
     radio_zh: bool,
+    #[cfg(feature = "online_sources")]
+    saved_host: Entity<SavedCatalog>,
+    #[cfg(feature = "online_sources")]
+    online_directory: Entity<super::online_playlist_host::OnlinePlaylistHost>,
+    #[cfg(feature = "online_sources")]
+    saved_rows: Arc<Vec<SavedReference>>,
+    #[cfg(feature = "online_sources")]
+    saved_ready: bool,
+    #[cfg(feature = "online_sources")]
+    saved_failed: bool,
+    #[cfg(feature = "online_sources")]
+    collection_grid_cache: Option<Arc<CollectionGrid>>,
+    #[cfg(feature = "online_sources")]
+    popup_serial: u64,
+    #[cfg(feature = "online_sources")]
+    name_saving: bool,
 }
 
 impl MyListsView {
@@ -386,12 +421,34 @@ impl MyListsView {
                     if this.radio_zh != zh {
                         this.radio_zh = zh;
                         this.radio_filtered_cache = None;
+                        this.collection_grid_cache = None;
                         this.apply_pending_scroll_restore();
                         cx.notify();
                     }
                 }).detach();
                 (rows, ok, zh)
             };
+            #[cfg(feature = "online_sources")]
+            let saved_host = saved_catalog::host(cx);
+            #[cfg(feature = "online_sources")]
+            let online_directory = super::online_playlist_host::host(cx);
+            #[cfg(feature = "online_sources")]
+            cx.observe(&online_directory, |_,_,cx| cx.notify()).detach();
+            #[cfg(feature = "online_sources")]
+            let (saved_rows, saved_ready, saved_failed) = saved_host.read(cx).snapshot();
+            #[cfg(feature = "online_sources")]
+            cx.observe(&saved_host, |this, host, cx| {
+                let (rows, ready, failed) = host.read(cx).snapshot();
+                if !Arc::ptr_eq(&this.saved_rows, &rows) || this.saved_ready != ready || this.saved_failed != failed {
+                    this.saved_rows = rows;
+                    this.saved_ready = ready;
+                    this.saved_failed = failed;
+                    this.collection_grid_cache = None;
+                    this.apply_pending_scroll_restore();
+                }
+                // Busy state also changes menu/popup capability.
+                cx.notify();
+            }).detach();
             let mut this = Self {
                 entries: Arc::new(Vec::new()),
                 filtered_cache: None,
@@ -425,6 +482,22 @@ impl MyListsView {
                 radio_store_ok,
                 #[cfg(feature = "online_sources")]
                 radio_zh,
+                #[cfg(feature = "online_sources")]
+                saved_host,
+                #[cfg(feature = "online_sources")]
+                online_directory,
+                #[cfg(feature = "online_sources")]
+                saved_rows,
+                #[cfg(feature = "online_sources")]
+                saved_ready,
+                #[cfg(feature = "online_sources")]
+                saved_failed,
+                #[cfg(feature = "online_sources")]
+                collection_grid_cache: None,
+                #[cfg(feature = "online_sources")]
+                popup_serial: 0,
+                #[cfg(feature = "online_sources")]
+                name_saving: false,
             };
             this.reload(cx);
             this
@@ -479,7 +552,7 @@ impl MyListsView {
             self.track_matches.clear();
             self.filtered_cache = None;
             #[cfg(feature = "online_sources")]
-            { self.radio_filtered_cache = None; }
+            { self.radio_filtered_cache = None; self.collection_grid_cache = None; }
             self.filter_generation = self.filter_generation.wrapping_add(1);
             self.schedule_track_filter(cx);
             self.apply_pending_scroll_restore();
@@ -525,6 +598,8 @@ impl MyListsView {
                         Some(Ok(Ok(matches))) => {
                             view.track_matches = matches;
                             view.filtered_cache = None;
+                            #[cfg(feature = "online_sources")]
+                            { view.collection_grid_cache = None; }
                         }
                         Some(Ok(Err(err))) => tracing::warn!(%err,"my lists: track filter failed"),
                         Some(Err(err)) => tracing::warn!(?err, "my lists: filter task failed"),
@@ -600,6 +675,8 @@ impl MyListsView {
             && (self.reload_in_flight || (!self.filter_text.is_empty() && self.filter_in_flight)) {
             return;
         }
+        #[cfg(feature = "online_sources")]
+        if !self.collection_tab.is_radio() && !self.saved_ready && !self.saved_failed { return; }
         let (Some(saved_y), Some((page_w, page_h))) = (self.restore_scroll, self.measured_size)
         else {
             return;
@@ -611,7 +688,10 @@ impl MyListsView {
             #[cfg(not(feature = "online_sources"))]
             { 0 }
         } else {
-            self.filtered_entries().len()
+            #[cfg(feature = "online_sources")]
+            { self.collection_grid().order.len() }
+            #[cfg(not(feature = "online_sources"))]
+            { self.filtered_entries().len() }
         };
         let clamped = layout::clamp_navigation_scroll(saved_y, item_count, &metrics);
         self.scroll
@@ -647,6 +727,8 @@ impl MyListsView {
                     Ok(Ok(entries)) => {
                         this.entries = Arc::new(entries);
                         this.filtered_cache = None;
+                        #[cfg(feature = "online_sources")]
+                        { this.collection_grid_cache = None; }
                         this.track_matches.clear();
                         this.load_failed = false;
                         this.filter_generation = this.filter_generation.wrapping_add(1);
@@ -702,6 +784,27 @@ impl MyListsView {
     }
 
     #[cfg(feature = "online_sources")]
+    fn collection_grid(&mut self) -> Arc<CollectionGrid> {
+        if let Some(cache) = &self.collection_grid_cache { return cache.clone(); }
+        let local = self.filtered_entries();
+        let query = self.filter_text.trim().to_lowercase();
+        let saved = if query.is_empty() { self.saved_rows.clone() } else {
+            Arc::new(self.saved_rows.iter().filter(|row| {
+                format!("{} {}", row.item.title, saved_subtitle(self.radio_zh))
+                    .to_lowercase().contains(&query)
+            }).cloned().collect())
+        };
+        let mut order: Vec<_> = (0..local.len()).map(CollectionIndex::Local)
+            .chain((0..saved.len()).map(CollectionIndex::Saved)).collect();
+        order.sort_by_key(|index| match *index {
+            CollectionIndex::Local(i) => (local[i].playlist.position, 0, local[i].playlist.id),
+            CollectionIndex::Saved(i) => (saved[i].position, 1, saved[i].id),
+        });
+        let grid = Arc::new(CollectionGrid { local, saved, order });
+        self.collection_grid_cache = Some(grid.clone());
+        grid
+    }
+    #[cfg(feature = "online_sources")]
     fn filtered_radio_entries(&mut self) -> Arc<Vec<RadioFavorite>> {
         if self.filter_text.is_empty() { return self.radio_entries.clone(); }
         if let Some(rows) = &self.radio_filtered_cache { return rows.clone(); }
@@ -720,9 +823,13 @@ impl MyListsView {
     }
 
     fn open_create_popup(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "online_sources")]
+        { self.popup_serial = self.popup_serial.wrapping_add(1); self.name_saving = false; }
         self.name_input.update(cx, |input, cx| input.reset(cx));
         self.name_popup = Some(NamePopupState {
             renaming_playlist_id: None,
+            #[cfg(feature = "online_sources")]
+            renaming_saved_id: None,
             pending_focus: true,
             pending_select_all: false,
         });
@@ -735,19 +842,39 @@ impl MyListsView {
         {
             return;
         }
+        #[cfg(feature = "online_sources")]
+        { self.popup_serial = self.popup_serial.wrapping_add(1); self.name_saving = false; }
         let current_name = playlist.name.0.clone();
         self.name_input.update(cx, |input, cx| {
             input.set_value(cx, current_name);
         });
         self.name_popup = Some(NamePopupState {
             renaming_playlist_id: Some(playlist.id),
+            #[cfg(feature = "online_sources")]
+            renaming_saved_id: None,
             pending_focus: true,
             pending_select_all: true,
         });
         cx.notify();
     }
 
+    #[cfg(feature = "online_sources")]
+    fn open_rename_saved(&mut self, id: i64, cx: &mut Context<Self>) {
+        if !self.saved_host.read(cx).can_mutate() { return; }
+        let Some(reference) = self.saved_rows.iter().find(|r| r.id == id) else { return; };
+        let name: SharedString = reference.item.title.clone().into();
+        self.name_input.update(cx, |input, cx| input.set_value(cx, name));
+        self.popup_serial = self.popup_serial.wrapping_add(1);
+        self.name_saving = false;
+        self.name_popup = Some(NamePopupState {
+            renaming_playlist_id: None, renaming_saved_id: Some(id),
+            pending_focus: true, pending_select_all: true,
+        });
+        cx.notify();
+    }
     fn close_name_popup(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "online_sources")]
+        { self.popup_serial = self.popup_serial.wrapping_add(1); self.name_saving = false; }
         if self.name_popup.take().is_some() {
             let focus = self.name_input.read(cx).focus_handle();
             self.name_input.update(cx, |input, cx| input.reset(cx));
@@ -790,6 +917,22 @@ impl MyListsView {
             }
         };
 
+        #[cfg(feature = "online_sources")]
+        if let Some(id) = popup.renaming_saved_id {
+            if self.name_saving { return; }
+            let serial = self.popup_serial;
+            let weak = cx.weak_entity();
+            let done = Box::new(move |ok, cx: &mut App| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.popup_serial != serial { return; }
+                    this.name_saving = false;
+                    if ok { this.close_name_popup(cx); } else { cx.notify(); }
+                });
+            });
+            self.name_saving = self.saved_host.update(cx, |host, cx| host.rename(id, name, done, cx));
+            cx.notify();
+            return;
+        }
         match popup.renaming_playlist_id {
             Some(pl_id) => {
                 if self.is_system_playlist_id(pl_id) {
@@ -1071,6 +1214,21 @@ impl MyListsView {
             )
     }
 
+    /// Closing a menu must not leave keyboard dispatch attached to a removed
+    /// virtual-grid tile. Preserve any focus the user has moved to meanwhile.
+    fn return_from_tile_menu(view: WeakEntity<Self>, window: &mut Window, cx: &mut App) {
+        let previous = window.focused(cx);
+        window.defer(cx,move |window,cx| {
+            let Some(view)=view.upgrade() else {return};
+            let model=view.read(cx);
+            if model.name_popup.is_some() || model.navigation.read(cx).current()!=ViewSwitchMessage::MyLists {return;}
+            let current=window.focused(cx);
+            if current.is_none() || current == previous {
+                model.page_focus.clone().focus(window,cx);
+            }
+        });
+    }
+
     fn render_tile(
         entry: &MyListEntry,
         metrics: layout::MyListsGridLayout,
@@ -1111,12 +1269,13 @@ impl MyListsView {
 
         let wrapped = context(("my-list-context", tile_key))
             .with(tile)
-            .on_close(move |_, cx| {
+            .on_close(move |window, cx| {
                 if let Some(entity) = weak_close.upgrade() {
                     entity.update(cx, |this, cx| {
                         this.clear_pending_delete_playlist(cx);
                     });
                 }
+                Self::return_from_tile_menu(weak_close.clone(),window,cx);
             })
             .menu_on_open(move |_, cx| {
                 // Context owns base-theme optical backdrop and foreground.
@@ -1212,6 +1371,7 @@ impl MyListsView {
     #[cfg(feature = "online_sources")]
     fn render_radio_tile(
         row: &RadioFavorite,
+        view: &WeakEntity<Self>,
         metrics: layout::MyListsGridLayout,
         theme: &Theme,
         zh: bool,
@@ -1240,8 +1400,10 @@ impl MyListsView {
         );
         let open_key: ElementId = format!("my-radio-favorite-open:{key}").into();
         let remove_key: ElementId = format!("my-radio-favorite-remove:{key}").into();
+        let return_focus = view.clone();
         let wrapped = context(format!("my-radio-favorite-context:{key}"))
             .with(tile)
+            .on_close(move |window,cx| Self::return_from_tile_menu(return_focus.clone(),window,cx))
             .menu_on_open(move |_, _| {
                 let open_id = open_id.clone();
                 let remove_id = remove_id.clone();
@@ -1264,6 +1426,87 @@ impl MyListsView {
                     .into_any_element()
             });
         div().w_full().h_full().flex().justify_center().child(wrapped).into_any_element()
+    }
+
+    #[cfg(feature = "online_sources")]
+    fn render_saved_tile(
+        reference: &SavedReference,
+        metrics: layout::MyListsGridLayout,
+        view: &WeakEntity<Self>,
+        theme: &Theme,
+        zh: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let id = reference.id;
+        let key = reference.key();
+        let click = key.clone();
+        let open = key.clone();
+        let refresh = key.clone();
+        let remove = key.clone();
+        let rename = view.clone();
+        let return_focus = view.clone();
+        let artwork = reference.item.artwork.as_ref()
+            .map(|url| ManagedImageKey::CatalogCover(url.clone().into()));
+        let tile = Self::artwork_tile(
+            ("saved-catalog-motion", id as u64).into(), ("saved-catalog-card", id as u64).into(),
+            ("saved-catalog-art", id as u64).into(), reference.item.title.clone().into(),
+            saved_subtitle(zh).into(), artwork, metrics, theme,
+            move |cx| crate::ui::search::online_catalog::open_saved_collection(click.clone(), cx),
+            window, cx,
+        );
+        let wrapped = context(("saved-catalog-context", id as u64))
+            .with(tile)
+            .on_close(move |window,cx| Self::return_from_tile_menu(return_focus.clone(),window,cx))
+            .menu_on_open(move |_, cx| {
+                let busy = !saved_catalog::host(cx).read(cx).can_mutate();
+                let open = open.clone();
+                let refresh = refresh.clone();
+                let remove = remove.clone();
+                let rename = rename.clone();
+                menu().min_w(px(layout::CONTEXT_MENU_WIDTH)).p(px(layout::CONTEXT_MENU_PADDING))
+                    .item(menu_item(("saved-catalog-open", id as u64), None::<&'static str>,
+                        if zh { "进入歌单" } else { "Open collection" },
+                        move |_,_,cx| crate::ui::search::online_catalog::open_saved_collection(open.clone(), cx)))
+                    .item(menu_item(("saved-catalog-refresh", id as u64), Some(LISTENFREE_REPEAT),
+                        if zh { "更新网络歌单" } else { "Refresh online collection" },
+                        move |_,_,cx| { saved_catalog::host(cx).update(cx, |host,cx| { host.refresh_reference(refresh.clone(),cx); }); })
+                        .disabled(busy))
+                    .item(menu_item(("saved-catalog-rename", id as u64), Some(PENCIL),
+                        if zh { "重命名" } else { "Rename" },
+                        move |_,_,cx| { let _=rename.update(cx, |view,cx| view.open_rename_saved(id,cx)); })
+                        .disabled(busy))
+                    .item(menu_item(("saved-catalog-remove", id as u64), Some(CROSS),
+                        if zh { "从我的收藏移除" } else { "Remove from My Favorites" },
+                        move |_,_,cx| { saved_catalog::host(cx).update(cx, |host,cx| { host.remove(remove.clone(),cx); }); })
+                        .disabled(busy))
+                    .into_any_element()
+            });
+        div().w_full().h_full().flex().justify_center().child(wrapped).into_any_element()
+    }
+    fn render_catalog_refresh(&self, theme:&Theme, cx:&mut Context<Self>)->AnyElement {
+        #[cfg(feature = "online_sources")]
+        let enabled = !self.online_directory.read(cx).busy();
+        #[cfg(not(feature = "online_sources"))]
+        let enabled = false;
+        #[cfg(feature = "online_sources")]
+        let label: SharedString = if self.radio_zh { "刷新网络歌单" } else { "Refresh online playlists" }.into();
+        #[cfg(not(feature = "online_sources"))]
+        let label: SharedString = tr!("MY_LISTS_REFRESH_UNAVAILABLE","Online playlist refresh is not yet available").into();
+        div().id("my-lists-refresh")
+            .size(px(layout::REFRESH_BUTTON_DIAMETER)).rounded(px(layout::REFRESH_BUTTON_DIAMETER / 2.0))
+            .flex().items_center().justify_center().tooltip(build_tooltip(label))
+            .when(!enabled,|d|d.opacity(layout::REFRESH_BUTTON_DISABLED_OPACITY))
+            .when(enabled,|d| {
+                #[cfg(feature = "online_sources")]
+                let d=d.cursor_pointer().hover(|s|s.bg(rgba(0x80808028)))
+                    .on_click(cx.listener(|this,_,_,cx| {
+                        this.saved_host.update(cx,|host,cx|host.retry_read(cx));
+                        this.online_directory.update(cx,|host,cx|host.refresh_from_favorites(cx));
+                    }));
+                d
+            })
+            .child(icon(LISTENFREE_REPEAT).size(px(layout::refresh_button_glyph_size())).text_color(theme.text)).into_any_element()
     }
 
     fn render_segmented_tabs(
@@ -1381,6 +1624,8 @@ impl MyListsView {
             return div().into_any_element();
         };
         let is_renaming = popup.renaming_playlist_id.is_some();
+        #[cfg(feature = "online_sources")]
+        let is_renaming = is_renaming || popup.renaming_saved_id.is_some();
         let should_focus = popup.pending_focus;
         let should_select_all = popup.pending_select_all;
         popup.pending_focus = false;
@@ -1406,6 +1651,8 @@ impl MyListsView {
         };
         let input = self.name_input.clone();
         let valid_name = !input.read(cx).value(cx).trim().is_empty();
+        #[cfg(feature = "online_sources")]
+        let valid_name = valid_name && !self.name_saving;
         let weak_exit = cx.entity().downgrade();
 
         modal()
@@ -1511,12 +1758,15 @@ impl Render for MyListsView {
             .unwrap_or((layout::FALLBACK_PAGE_WIDTH, layout::FALLBACK_PAGE_HEIGHT));
         let metrics = layout::compute_my_lists_grid_layout(page_w, page_h);
 
+        #[cfg(not(feature = "online_sources"))]
         let visible_entries: Arc<Vec<MyListEntry>> = if self.collection_tab.is_radio() {
             Arc::new(Vec::new())
         } else {
             self.filtered_entries()
         };
         let is_radio = self.collection_tab.is_radio();
+        #[cfg(feature = "online_sources")]
+        let collection_grid = if is_radio { None } else { Some(self.collection_grid()) };
         #[cfg(feature = "online_sources")]
         let radio_entries = if is_radio { self.filtered_radio_entries() } else { Arc::new(Vec::new()) };
         #[cfg(feature = "online_sources")]
@@ -1525,12 +1775,15 @@ impl Render for MyListsView {
         let radio_count = radio_entries.len();
         #[cfg(not(feature = "online_sources"))]
         let radio_count = 0usize;
+        #[cfg(feature = "online_sources")]
+        let visible_count = if is_radio { radio_count } else { collection_grid.as_ref().map(|g| g.order.len()).unwrap_or(0) };
+        #[cfg(not(feature = "online_sources"))]
         let visible_count = if is_radio { radio_count } else { visible_entries.len() };
         #[cfg(feature = "online_sources")]
         let empty_state = if is_radio {
             layout::resolve_radio_empty_state(radio_count, !self.radio_store_ok, &self.filter_text)
         } else {
-            layout::resolve_empty_state(self.collection_tab, visible_count, self.load_failed, &self.filter_text)
+            layout::resolve_empty_state(self.collection_tab, visible_count, self.load_failed || self.saved_failed, &self.filter_text)
         };
         #[cfg(not(feature = "online_sources"))]
         let empty_state = layout::resolve_empty_state(self.collection_tab, visible_count, self.load_failed, &self.filter_text);
@@ -1555,9 +1808,12 @@ impl Render for MyListsView {
             .into()
         };
 
+        let loading = self.filter_in_flight || self.reload_in_flight;
+        #[cfg(feature = "online_sources")]
+        let loading = loading || (!self.saved_ready && !self.saved_failed);
         let empty_label: Option<SharedString> = if !is_radio
             && visible_count == 0
-            && (self.filter_in_flight || self.reload_in_flight)
+            && loading
         {
             Some(tr!("MY_LISTS_LOADING", "Loading favorites…").into())
         } else {
@@ -1660,25 +1916,7 @@ impl Render for MyListsView {
                                         })),
                                 )
                                 .child(
-                                    // Online refresh backend is not yet connected:
-                                    // keep original slot and glyph with QML disabled opacity (0.38).
-                                    div()
-                                        .id("my-lists-refresh-unavailable")
-                                        .size(px(layout::REFRESH_BUTTON_DIAMETER))
-                                        .rounded(px(layout::REFRESH_BUTTON_DIAMETER / 2.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .opacity(layout::REFRESH_BUTTON_DISABLED_OPACITY)
-                                        .tooltip(build_tooltip(tr!(
-                                            "MY_LISTS_REFRESH_UNAVAILABLE",
-                                            "Online playlist refresh is not yet available"
-                                        )))
-                                        .child(
-                                            icon(LISTENFREE_REPEAT)
-                                                .size(px(layout::refresh_button_glyph_size()))
-                                                .text_color(theme.text),
-                                        ),
+                                    self.render_catalog_refresh(&theme,cx)
                                 ),
                         )
                     })
@@ -1699,10 +1937,21 @@ impl Render for MyListsView {
                                 move |idx, window, cx| {
                                     #[cfg(feature = "online_sources")]
                                     if is_radio {
-                                        return Self::render_radio_tile(&radio_entries[idx], metrics, &tile_theme, radio_zh, window, cx);
+                                        return Self::render_radio_tile(&radio_entries[idx], &tile_weak, metrics, &tile_theme, radio_zh, window, cx);
                                     }
+                                    #[cfg(feature = "online_sources")]
+                                    let entry = {
+                                        let grid = collection_grid.as_ref().expect("playlist grid");
+                                        match grid.order[idx] {
+                                            CollectionIndex::Local(i) => &grid.local[i],
+                                            CollectionIndex::Saved(i) => return Self::render_saved_tile(
+                                                &grid.saved[i], metrics, &tile_weak, &tile_theme, radio_zh, window,cx),
+                                        }
+                                    };
+                                    #[cfg(not(feature = "online_sources"))]
+                                    let entry = &visible_entries[idx];
                                     Self::render_tile(
-                                        &visible_entries[idx],
+                                        entry,
                                         metrics,
                                         &nav,
                                         &tile_weak,

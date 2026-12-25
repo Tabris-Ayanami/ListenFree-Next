@@ -146,7 +146,14 @@ impl OnlinePlaylistHost {
         self.state.selected_filter_key = format!("default:{}", DEFAULT_FILTER_KEY);
         self.state.selected_filter_label = String::new();
     }
-    fn load(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn busy(&self)->bool { self.state.busy }
+    pub(crate) fn refresh_from_favorites(&mut self, cx: &mut Context<Self>) {
+        if cx.global::<Models>().switcher_model.read(cx).current()==ViewSwitchMessage::MyLists && !self.state.busy {
+            self.load_catalog(true,cx);
+        }
+    }
+    fn load(&mut self,cx:&mut Context<Self>) { self.load_catalog(false,cx); }
+    fn load_catalog(&mut self, from_favorites:bool, cx: &mut Context<Self>) {
         if let Some(p) = self.pending.take() {
             p.abort()
         }
@@ -158,6 +165,7 @@ impl OnlinePlaylistHost {
         self.state.catalog_loaded = false;
         self.state.error.clear();
         self.sync(cx);
+        cx.notify();
         let p = provider(self.state.platform);
         let hot = self.state.sort == OnlinePlaylistSort::Hot;
         let tag = self.tag.clone();
@@ -176,7 +184,8 @@ impl OnlinePlaylistHost {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                if this.state.generation != generation || !is_scope(cx) {
+                if this.state.generation != generation || (!is_scope(cx) &&
+                    !(from_favorites && cx.global::<Models>().switcher_model.read(cx).current()==ViewSwitchMessage::MyLists)) {
                     return;
                 }
                 this.pending = None;
@@ -204,7 +213,13 @@ impl OnlinePlaylistHost {
                     }
                     Err(_) => this.state.error = loc(cx, "目录请求未完成", "Directory request interrupted"),
                 }
+                if from_favorites && !is_scope(cx) {
+                    meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(
+                        if this.rows.is_empty() {loc(cx,"网络歌单目录未能更新","Online playlist catalog could not be refreshed")}
+                        else {loc(cx,"网络歌单目录已更新","Online playlist catalog refreshed")}.into()));
+                }
                 this.sync(cx);
+                cx.notify();
             });
         }).detach();
     }
