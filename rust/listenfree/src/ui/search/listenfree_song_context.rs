@@ -57,7 +57,7 @@ use gpui::{
 };
 
 use crate::ui::{
-    components::{context::CloseContextMenu, modal::CloseModal, tooltip::build_tooltip},
+    components::{context::CloseContextMenu, modal::{CloseModal, ModalActive}, tooltip::build_tooltip},
     util::reduced_motion_enabled,
 };
 
@@ -498,6 +498,11 @@ impl Render for ListenFreeSongContextMenu {
         }
 
         let is_open = self.model.is_open();
+        // The application-level remappable Esc/back shortcut must yield to
+        // this window's actual modal; other windows remain unaffected.
+        if is_open {
+            cx.global::<ModalActive>().mark(window.window_handle().window_id());
+        }
         if !self.model.is_visible() {
             return div().into_any_element();
         }
