@@ -293,3 +293,18 @@ fn actual_core_client_keeps_queue_identity_and_reconnects() {
     assert!(response.accepted);
     assert!(host.0.wait().unwrap().success());
 }
+
+#[cfg(not(windows))]
+#[test]
+fn production_authorized_mode_never_falls_back_to_unsandboxed_linux() {
+    let root = TestDir::new("lf-authorized-mode-denied");
+    let profile = root.path().canonicalize().unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_listenfree-core"))
+        .arg("serve-authorized")
+        .arg(&profile)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(!profile.join("listenfree-core/endpoint-v1.json").exists());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("no unsandboxed fallback"));
+}

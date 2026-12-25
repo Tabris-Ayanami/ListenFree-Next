@@ -125,7 +125,7 @@ fn publish(
         if let Some(path) = snapshot
             .current_path
             .clone()
-            .filter(|_| snapshot.state != PlaybackState::Stopped)
+            .filter(|path| snapshot.state != PlaybackState::Stopped && super::is_local_path(path))
         {
             let _ = meta.send(Hydration {
                 path,
@@ -282,6 +282,13 @@ pub(crate) fn attach(profile: &Path, queue: Queue) -> Result<Attached> {
     // The explicit opt-in startup fails closed if no verified core is
     // available. Never start another decoder/device as a silent fallback.
     let (mut subscription, initial) = LocalClientSession::connect(profile, queue)?;
+    let expected_source_profile = subscription.snapshot().authorized_source_profile;
+    if let Some(bound) = expected_source_profile {
+        anyhow::ensure!(
+            bound == super::source_profile_identity(&meliora_core::paths::data_dir())?,
+            "authorized playback core belongs to a different GUI source profile"
+        );
+    }
     let command_client = CoreClient::connect(profile)?;
     let state = Arc::new(Mutex::new(Published::default()));
     let stop = Arc::new(AtomicBool::new(false));
@@ -347,6 +354,12 @@ pub(crate) fn attach(profile: &Path, queue: Queue) -> Result<Attached> {
                             thread::sleep(Duration::from_millis(500));
                             if let Ok(update) = subscription.reconnect(&profile) {
                                 lease = false;
+                                if subscription.snapshot().authorized_source_profile != expected_source_profile {
+                                    // The newly started host belongs to a
+                                    // different capability/profile. Do not
+                                    // silently change source authorization.
+                                    continue;
+                                }
                                 if !publish(update, subscription.snapshot(), &state, &events_tx, &meta_tx) { return; }
                                 break;
                             }

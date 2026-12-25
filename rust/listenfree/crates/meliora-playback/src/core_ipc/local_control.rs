@@ -1,7 +1,10 @@
 //! The existing GUI command contract projected onto the authenticated local
 //! service. Queue entries carry library identity, not decoder/session secrets.
-//! Source authorization and autonomous online/Endless ownership are deliberately
-//! not represented here until those services live in the core.
+//! Authorized LX occurrences are represented only by stable catalog identity
+//! when the host explicitly binds the matching portable GUI source profile.
+//! Other providers and autonomous Endless remain distinct integration work.
+#[cfg(feature = "online_sources")]
+use super::source_control::AuthorizedCoreQueue;
 use super::{Action, MAX_ENTRIES, Request, Snapshot, is_local_path};
 use crate::{
     events::{PlaybackCommand, RepeatState},
@@ -9,6 +12,7 @@ use crate::{
     thread::PlaybackState,
 };
 use anyhow::{Result, bail, ensure};
+use meliora_core::source_store::SourceSelection;
 use meliora_settings::{
     equalizer::EqualizerSettings,
     playback::{PlaybackMode, PlaybackSettings},
@@ -23,23 +27,56 @@ pub struct LocalItem {
     pub db_id: Option<i64>,
     pub album_id: Option<i64>,
     pub duration_s: Option<i64>,
+    #[cfg(feature = "online_sources")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorized: Option<AuthorizedCoreQueue>,
 }
 impl LocalItem {
     pub fn from_queue(item: QueueItemData) -> Result<Self> {
         #[cfg(feature = "online_sources")]
-        ensure!(
-            item.online_identity().is_none(),
-            "online queue requires core source authorization"
-        );
+        if let Some(authorized) = AuthorizedCoreQueue::from_item(&item)? {
+            return Ok(Self {
+                path: item.get_path().clone(),
+                db_id: None,
+                album_id: None,
+                duration_s: item.known_duration(),
+                authorized: Some(authorized),
+            });
+        }
         ensure!(is_local_path(item.get_path()), "non-local queue item");
         Ok(Self {
             path: item.get_path().clone(),
             db_id: item.get_db_id(),
             album_id: item.get_db_album_id(),
             duration_s: item.known_duration(),
+            #[cfg(feature = "online_sources")]
+            authorized: None,
         })
     }
-    fn resolve(self) -> Result<QueueItemData> {
+    fn is_authorized(&self) -> bool {
+        #[cfg(feature = "online_sources")]
+        {
+            self.authorized.is_some()
+        }
+        #[cfg(not(feature = "online_sources"))]
+        {
+            false
+        }
+    }
+    fn resolve(self, selection: Option<&SourceSelection>) -> Result<QueueItemData> {
+        #[cfg(feature = "online_sources")]
+        if let Some(authorized) = self.authorized {
+            ensure!(
+                self.db_id.is_none()
+                    && self.album_id.is_none()
+                    && self.path == authorized.track.queue_marker(),
+                "source occurrence supplied unrelated path or library identity"
+            );
+            return authorized.resolve(selection);
+        }
+        #[cfg(not(feature = "online_sources"))]
+        let _ = selection;
+
         ensure!(
             is_local_path(&self.path) && self.path.is_file(),
             "local audio file unavailable"
@@ -62,9 +99,15 @@ fn encode_items(items: Vec<QueueItemData>) -> Result<Vec<LocalItem>> {
     ensure!(items.len() <= MAX_ENTRIES, "local queue too large");
     items.into_iter().map(LocalItem::from_queue).collect()
 }
-fn resolve_items(items: Vec<LocalItem>) -> Result<Vec<QueueItemData>> {
+fn resolve_items(
+    items: Vec<LocalItem>,
+    selection: Option<&SourceSelection>,
+) -> Result<Vec<QueueItemData>> {
     ensure!(items.len() <= MAX_ENTRIES, "local queue too large");
-    items.into_iter().map(LocalItem::resolve).collect()
+    items
+        .into_iter()
+        .map(|item| item.resolve(selection))
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +153,8 @@ pub enum LocalControl {
     PositionBroadcast {
         active: bool,
     },
+    #[cfg(feature = "online_sources")]
+    SourceAuthorizationChanged,
 }
 impl LocalControl {
     pub(super) fn requires_revision(&self) -> bool {
@@ -123,19 +168,52 @@ impl LocalControl {
                 | Self::Undo
         )
     }
-    pub(super) fn resolve(self) -> Result<PlaybackCommand> {
+    fn contains_authorized(&self) -> bool {
+        match self {
+            Self::Activate { item, replacement } => {
+                item.is_authorized()
+                    || replacement
+                        .as_ref()
+                        .is_some_and(|entries| entries.iter().any(LocalItem::is_authorized))
+            }
+            Self::Enqueue { items } | Self::Insert { items, .. } | Self::Replace { items, .. } => {
+                items.iter().any(LocalItem::is_authorized)
+            }
+            _ => false,
+        }
+    }
+    pub(super) fn resolve(self, allow_sources: bool) -> Result<PlaybackCommand> {
+        // A mixed batch validates the existing disk-backed approval once;
+        // every actual decoder open and online prefetch revalidates it again.
+        let selection = if self.contains_authorized() {
+            ensure!(
+                allow_sources,
+                "independent core is not bound to an approved source profile"
+            );
+            let selected = meliora_core::source_store::current_selection(
+                &meliora_core::source_store::profile_store(),
+            )
+            .map_err(|_| anyhow::anyhow!("approved source profile could not be verified"))?;
+            ensure!(selected.is_some(), "no current approved source");
+            selected
+        } else {
+            None
+        };
+        let selection = selection.as_ref();
         Ok(match self {
             Self::Activate { item, replacement } => PlaybackCommand::ActivateTrack {
-                item: item.resolve()?,
-                replacement: replacement.map(resolve_items).transpose()?,
+                item: item.resolve(selection)?,
+                replacement: replacement
+                    .map(|items| resolve_items(items, selection))
+                    .transpose()?,
             },
-            Self::Enqueue { items } => PlaybackCommand::QueueList(resolve_items(items)?),
+            Self::Enqueue { items } => PlaybackCommand::QueueList(resolve_items(items, selection)?),
             Self::Insert { items, index } => PlaybackCommand::InsertListAt {
-                items: resolve_items(items)?,
+                items: resolve_items(items, selection)?,
                 position: index,
             },
             Self::Replace { items, index } => {
-                let items = resolve_items(items)?;
+                let items = resolve_items(items, selection)?;
                 if let Some(index) = index {
                     ensure!(index < items.len(), "invalid replacement index");
                     PlaybackCommand::ReplaceQueueWithIndex(items, index)
@@ -170,12 +248,20 @@ impl LocalControl {
             Self::CycleMode => PlaybackCommand::CyclePlaybackMode,
             Self::StopAfterCurrent => PlaybackCommand::StopAfterCurrent,
             Self::Settings { mut settings } => {
-                // Host retains its own actual playback mode and has no authority
-                // to access the GUI's download directory or online cache.
+                // Host retains its actual mode. Download remains a GUI
+                // operation. Cache is only allowed in the explicitly bound
+                // source profile and follows its existing playback setting.
                 settings.default_mode = None;
                 settings.download_dir = None;
-                settings.audio_cache_enabled = false;
+                if !allow_sources {
+                    settings.audio_cache_enabled = false;
+                }
                 settings.equalizer.sanitize();
+                use meliora_settings::equalizer::clamp_finite;
+                settings.replaygain.preamp_db =
+                    clamp_finite(settings.replaygain.preamp_db, -6.0, 6.0, 0.0);
+                settings.replaygain.fallback_preamp_db =
+                    clamp_finite(settings.replaygain.fallback_preamp_db, -6.0, 6.0, 0.0);
                 PlaybackCommand::SettingsChanged(settings)
             }
             Self::Equalizer { mut settings } => {
@@ -184,6 +270,14 @@ impl LocalControl {
             }
             Self::PositionBroadcast { active } => {
                 PlaybackCommand::SetPositionBroadcastActive(active)
+            }
+            #[cfg(feature = "online_sources")]
+            Self::SourceAuthorizationChanged => {
+                ensure!(
+                    allow_sources,
+                    "source notifications require a bound profile"
+                );
+                PlaybackCommand::SourceAuthorizationChanged
             }
         })
     }
@@ -298,7 +392,6 @@ impl Request {
             },
             P::SettingsChanged(mut settings) => {
                 settings.download_dir = None;
-                settings.audio_cache_enabled = false;
                 Action::Local {
                     control: LocalControl::Settings { settings },
                 }
@@ -309,8 +402,24 @@ impl Request {
             P::SetPositionBroadcastActive(active) => Action::Local {
                 control: LocalControl::PositionBroadcast { active },
             },
+            #[cfg(feature = "online_sources")]
+            P::SourceAuthorizationChanged => {
+                ensure!(
+                    snapshot.authorized_source_profile.is_some(),
+                    "core has no bound source profile"
+                );
+                Action::Local {
+                    control: LocalControl::SourceAuthorizationChanged,
+                }
+            }
             _ => bail!("command requires core-owned session/catalog/source integration"),
         };
+        if let Action::Local { control } = &action {
+            ensure!(
+                !control.contains_authorized() || snapshot.authorized_source_profile.is_some(),
+                "authorized online track requires a core bound to the current GUI source profile"
+            );
+        }
         let expected_revision = match &action {
             Action::Replace { .. }
             | Action::Clear
