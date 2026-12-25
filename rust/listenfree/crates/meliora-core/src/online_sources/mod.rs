@@ -123,3 +123,5 @@ pub mod radio_catalog;
 pub mod playlist_catalog;
 
 pub mod lx_https;
+
+pub mod lx_resolver;

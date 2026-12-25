@@ -277,10 +277,13 @@ fn parse_declarations(value: &Value) -> Result<Vec<DeclaredSource>> {
             .filter(|s| matches!(*s, "128k" | "320k" | "flac" | "flac24bit"))
             .map(str::to_owned)
             .collect();
-        actions.sort();
-        actions.dedup();
-        qualities.sort();
-        qualities.dedup();
+        // QML SourceController::resolve selects the first declared quality
+        // when preferred and 320k are both unavailable. Preserve that order
+        // while discarding duplicates and unsupported declarations.
+        let mut seen_actions = HashSet::new();
+        actions.retain(|action| seen_actions.insert(action.clone()));
+        let mut seen_qualities = HashSet::new();
+        qualities.retain(|quality| seen_qualities.insert(quality.clone()));
         out.push(DeclaredSource {
             platform: key.clone(),
             actions,
@@ -289,6 +292,73 @@ fn parse_declarations(value: &Value) -> Result<Vec<DeclaredSource>> {
     }
     Ok(out)
 }
+/// Structural validation before a child is even launched. The returned action
+/// is static so later moving the owned event into IPC cannot leave a dangling
+/// borrow. Capability validation follows using the same child's declaration.
+fn validate_event_shape(event: &Value) -> Result<(&str, &'static str)> {
+    let source = event["source"].as_str().ok_or(HostError::Protocol)?;
+    if !matches!(source, "kw" | "kg" | "tx" | "wy" | "mg" | "local") {
+        return Err(HostError::Protocol);
+    }
+    let action = match event["action"].as_str() {
+        Some("musicUrl") => "musicUrl",
+        Some("pic") => "pic",
+        Some("lyric") => "lyric",
+        _ => return Err(HostError::Protocol),
+    };
+    let info = event["info"].as_object().ok_or(HostError::Protocol)?;
+    let music = info
+        .get("musicInfo")
+        .and_then(Value::as_object)
+        .ok_or(HostError::Protocol)?;
+    if music.is_empty()
+        || music
+            .get("source")
+            .is_some_and(|value| value.as_str() != Some(source))
+    {
+        return Err(HostError::Protocol);
+    }
+    if action == "musicUrl"
+        && !matches!(
+            info.get("type").and_then(Value::as_str),
+            Some("128k" | "320k" | "flac" | "flac24bit")
+        )
+    {
+        return Err(HostError::Protocol);
+    }
+    Ok((source, action))
+}
+
+/// The exact initialized session must advertise the requested platform and
+/// action. Match the original SourceController::resolve quality fallback:
+/// selected preference, then 320k, then first supported declared quality.
+fn gate_declared_event(initialized: &Value, mut event: Value) -> Result<Value> {
+    let (source, action) = validate_event_shape(&event)?;
+    let declared = parse_declarations(initialized)?;
+    let provider = declared
+        .iter()
+        .find(|d| d.platform == source)
+        .ok_or(HostError::Rejected)?;
+    if !provider.actions.iter().any(|a| a == action) {
+        return Err(HostError::Rejected);
+    }
+    let kind = if action == "musicUrl" {
+        let requested = event["info"]["type"].as_str().ok_or(HostError::Protocol)?;
+        provider
+            .qualities
+            .iter()
+            .find(|q| q.as_str() == requested)
+            .or_else(|| provider.qualities.iter().find(|q| q.as_str() == "320k"))
+            .or_else(|| provider.qualities.first())
+            .ok_or(HostError::Rejected)?
+            .clone()
+    } else {
+        action.to_owned()
+    };
+    event["info"]["type"] = Value::String(kind);
+    Ok(event)
+}
+
 pub struct ApprovedResult {
     pub value: Value,
     pub broker: std::sync::Arc<super::lx_https::ApprovedHttpsBroker>,
@@ -416,13 +486,11 @@ impl Session {
         if !exe.is_absolute() || script.len() > 1024 * 1024 {
             return Err(HostError::Limit);
         }
-        let action = match event.as_ref().map(|v| v["action"].as_str()) {
-            None => None,
-            Some(Some("musicUrl")) => Some("musicUrl"),
-            Some(Some("pic")) => Some("pic"),
-            Some(Some("lyric")) => Some("lyric"),
-            _ => return Err(HostError::Protocol),
-        };
+        let action = event
+            .as_ref()
+            .map(validate_event_shape)
+            .transpose()?
+            .map(|(_, action)| action);
         broker.check_authorization()?;
         let deadline = Instant::now() + TOTAL_TIMEOUT;
         let _permit = timeout_at(deadline, HOST_SLOTS.acquire())
@@ -484,6 +552,8 @@ impl Session {
         let initialized = s.drive(true).await?;
         s.broker.check_authorization()?;
         let result = if let Some(event) = event {
+            let event = gate_declared_event(&initialized, event)?;
+            s.broker.check_authorization()?;
             s.send(json!({"type":"call","id":"resolve-1","event":event}))
                 .await?;
             let result = s.drive(false).await?;
@@ -815,4 +885,84 @@ async fn trusted_child_initialization_declares_capabilities_without_track_reques
     let declared = parse_declarations(&value).unwrap();
     assert_eq!(declared[0].platform, "kw");
     assert_eq!(declared[0].qualities, vec!["flac"]);
+}
+
+#[cfg(test)]
+#[test]
+fn declared_action_and_quality_match_original_controller() {
+    let init = json!({"sources":{"kw":{"type":"music","actions":["musicUrl","lyric","musicUrl"],"qualitys":["flac24bit","128k","320k","128k","opaque"]}}});
+    let event = |source: &str, action: &str, quality: &str| json!({"source":source,"action":action,"info":{"type":quality,"musicInfo":{"id":"123","source":source}}});
+    assert_eq!(
+        gate_declared_event(&init, event("kw", "musicUrl", "128k")).unwrap()["info"]["type"],
+        "128k"
+    );
+    assert_eq!(
+        gate_declared_event(&init, event("kw", "musicUrl", "flac")).unwrap()["info"]["type"],
+        "320k"
+    );
+    let first = json!({"sources":{"kw":{"type":"music","actions":["musicUrl"],"qualitys":["flac24bit","128k"]}}});
+    assert_eq!(
+        gate_declared_event(&first, event("kw", "musicUrl", "flac")).unwrap()["info"]["type"],
+        "flac24bit"
+    );
+    assert_eq!(
+        gate_declared_event(&init, event("kw", "lyric", "128k")).unwrap()["info"]["type"],
+        "lyric"
+    );
+    assert_eq!(
+        gate_declared_event(&init, event("wy", "musicUrl", "flac")).unwrap_err(),
+        HostError::Rejected
+    );
+    assert_eq!(
+        gate_declared_event(&init, event("kw", "pic", "pic")).unwrap_err(),
+        HostError::Rejected
+    );
+    assert_eq!(
+        gate_declared_event(&init, event("kw", "musicUrl", "opaque")).unwrap_err(),
+        HostError::Protocol
+    );
+    let mut mismatch = event("kw", "musicUrl", "flac");
+    mismatch["info"]["musicInfo"]["source"] = json!("wy");
+    assert_eq!(
+        gate_declared_event(&init, mismatch).unwrap_err(),
+        HostError::Protocol
+    );
+    let empty = json!({"sources":{"kw":{"type":"music","actions":["musicUrl"],"qualitys":[]}}});
+    assert_eq!(
+        gate_declared_event(&empty, event("kw", "musicUrl", "flac")).unwrap_err(),
+        HostError::Rejected
+    );
+}
+
+#[cfg(all(test, not(windows)))]
+#[tokio::test]
+async fn actual_child_receives_only_declared_action_and_fallback_quality() {
+    let Some(exe) = std::env::var_os("LISTENFREE_TEST_SOURCEHOST") else {
+        return;
+    };
+    // No network requests: result is a synthetic loopback reference, not media.
+    let broker = std::sync::Arc::new(FixtureBroker::new("http://127.0.0.1:12345").unwrap());
+    let script = r#"lx.on('request',e=>{if(e.source!=='kw'||e.action!=='musicUrl'||e.info.type!=='320k')throw Error('wrong declared request');return 'http://127.0.0.1:12345/synthetic.flac'});lx.send('inited',{sources:{kw:{type:'music',name:'Synthetic',actions:['musicUrl'],qualitys:['128k','320k']}}});"#;
+    let event = json!({"source":"kw","action":"musicUrl","info":{"type":"flac","musicInfo":{"id":"123","source":"kw"}}});
+    let result = Session::run_session(
+        std::path::Path::new(&exe),
+        broker.clone(),
+        script,
+        Some(event.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result.as_str(),
+        Some("http://127.0.0.1:12345/synthetic.flac")
+    );
+    let mut denied = event;
+    denied["source"] = json!("wy");
+    denied["info"]["musicInfo"]["source"] = json!("wy");
+    assert_eq!(
+        Session::run_session(std::path::Path::new(&exe), broker, script, Some(denied))
+            .await
+            .unwrap_err(),
+        HostError::Rejected
+    );
 }
