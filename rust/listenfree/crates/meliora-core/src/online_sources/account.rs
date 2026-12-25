@@ -480,6 +480,7 @@ impl NeteaseCatalogSession {
     pub(super) fn current(&self) -> bool {
         !self.generation.has_changed().unwrap_or(true)
     }
+    pub(super) fn has_account(&self) -> bool { self.secret.is_some() }
     pub(super) async fn get(&self, url: url::Url) -> Result<Vec<u8>, super::catalog_search::CatalogError> {
         use super::catalog_search::CatalogError;
         if !netease_metadata_url(&url) || !self.current() { return Err(CatalogError::Account); }
@@ -528,7 +529,7 @@ fn netease_metadata_url(url: &url::Url) -> bool {
         return !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_digit())
             && id.bytes().any(|b| b != b'0');
     }
-    matches!(path, "/api/search/get/web" | "/api/v6/playlist/detail" | "/api/song/detail/")
+    matches!(path, "/api/search/get/web" | "/api/v6/playlist/detail" | "/api/song/detail/" | "/api/v3/discovery/recommend/songs")
 }
 
 fn bili_metadata_url(url: &url::Url) -> bool {
@@ -909,6 +910,7 @@ mod tests {
             "https://music.163.com/api/v6/playlist/detail?id=12&n=1000&s=0",
             "https://music.163.com/api/song/detail/?ids=%5B12%2C13%5D",
             "https://music.163.com/api/v1/album/12",
+            "https://music.163.com/api/v3/discovery/recommend/songs",
         ] { assert!(netease_metadata_url(&url::Url::parse(good).unwrap())); }
         for bad in [
             "https://music.163.com.evil.invalid/api/search/get/web",

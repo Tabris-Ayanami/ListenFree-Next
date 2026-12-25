@@ -200,6 +200,8 @@ pub struct OnlineCatalog {
     home_partial_error: bool,
     home_attempted: Option<Instant>,
     home_generation: u64,
+    home_serial: u64,
+    home_request: Option<(u64, tokio::task::AbortHandle)>,
     details: BTreeMap<u64, DetailEntry>,
     detail_serial: u64,
     detail_request: Option<(u64, u64, tokio::task::AbortHandle)>,
@@ -479,6 +481,8 @@ impl OnlineCatalog {
             home_partial_error: false,
             home_attempted: None,
             home_generation: 0,
+            home_serial: 0,
+            home_request: None,
             details: BTreeMap::new(),
             detail_serial: 0,
             detail_request: None,
@@ -516,9 +520,14 @@ impl OnlineCatalog {
         self.home_attempted = Some(Instant::now());
         self.sync(cx);
         let worker = meliora_core::RUNTIME.spawn(catalog_search::discover_home());
+        self.home_serial = self.home_serial.wrapping_add(1);
+        let serial = self.home_serial;
+        self.home_request = Some((serial, worker.abort_handle()));
         cx.spawn(async move |this, cx| {
             let result = worker.await;
             let _ = this.update(cx, |this, cx| {
+                if !this.home_request.as_ref().is_some_and(|(current, _)| *current == serial) { return; }
+                this.home_request = None;
                 this.home_busy = false;
                 this.home_partial_error = result.as_ref().map_or(true, |home| {
                     home.recommendations.is_err()
@@ -537,7 +546,7 @@ impl OnlineCatalog {
                         if home.charts.is_err() && old.charts.is_ok() {
                             home.charts = old.charts;
                         }
-                        if home.daily.is_err() && old.daily.is_ok() {
+                        if home.daily.is_err() && !matches!(&home.daily, Err(CatalogError::Account)) && old.daily.is_ok() {
                             home.daily = old.daily;
                         }
                         for (slot, previous) in home.previews.iter_mut().zip(old.previews) {
@@ -832,6 +841,17 @@ impl OnlineCatalog {
         });
     }
     fn invalidate_provider_metadata(&mut self, provider: CatalogProvider, cx: &mut Context<Self>) {
+        if provider == CatalogProvider::Netease {
+            // Recommendations/charts/preview tiles are public, but daily rows
+            // may be personalized. Immediately erase that section and cancel
+            // the old refresh rather than letting it refill after logout.
+            if let Some((_, task)) = self.home_request.take() { task.abort(); }
+            self.home_busy = false;
+            self.home_attempted = None;
+            self.home_partial_error = true;
+            self.home_generation = self.home_generation.wrapping_add(1);
+            if let Some(home) = &mut self.home { home.daily = Err(CatalogError::Account); }
+        }
         let selected = match self.state.platform {
             SearchPlatform::Kw => Some(CatalogProvider::Kuwo),
             SearchPlatform::Wy => Some(CatalogProvider::Netease),

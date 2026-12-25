@@ -939,7 +939,8 @@ fn parse_detail(item: &CatalogItem, data: &[u8]) -> Result<CatalogDetail, Catalo
     })
 }
 
-/// Original anonymous Discover metadata, no account/session, no media.
+/// Original Discover metadata: public directories and previews, plus optional
+/// account-scoped daily recommendations. No media.
 #[derive(Debug, Clone)]
 pub struct HomeCollection {
     pub item: CatalogItem,
@@ -1049,16 +1050,30 @@ fn daily_rows(values: &Value, nested_song: bool) -> Result<Vec<CatalogItem>, Cat
     Ok(tracks)
 }
 async fn home_daily() -> Result<(Vec<CatalogItem>, bool), CatalogError> {
-    if let Ok(v) = wy_metadata("/api/v3/discovery/recommend/songs").await {
-        if let Ok(rows) = daily_rows(&v["data"]["dailySongs"], false) {
-            return Ok((rows, false));
-        }
+    let session = super::account::NeteaseCatalogSession::new()?;
+    let url = Url::parse("https://music.163.com/api/v3/discovery/recommend/songs").expect("static daily endpoint");
+    let personalized = async {
+        let raw = session.get(url).await?;
+        let v = parse_json(CatalogProvider::Netease, &raw)?;
+        if number(&v["code"]) != Some(200) { return Err(CatalogError::Service); }
+        daily_rows(&v["data"]["dailySongs"], false)
+    }.await;
+    if !session.current() { return Err(CatalogError::Account); }
+    match personalized {
+        Ok(rows) => return Ok((rows, false)),
+        Err(error) if session.has_account() || error == CatalogError::Account => return Err(error),
+        Err(_) => {}
     }
+    // Preserve the existing explicitly labelled public fallback only for an
+    // anonymous session. Don't mask an authenticated failure or revoke race.
     let v = wy_metadata("/api/personalized/newsong?limit=30&type=recommend").await?;
-    Ok((daily_rows(&v["result"], true)?, true))
+    let rows = daily_rows(&v["result"], true)?;
+    if !session.current() { return Err(CatalogError::Account); }
+    Ok((rows, true))
 }
-/// Mirrors the five original CollectionService refresh operations. Fixed
-/// public HTTPS paths only; one anonymous refresh, no credentials.
+/// Mirrors the five original CollectionService refresh operations. Only the
+/// explicit daily metadata endpoint can use a stored NetEase account; charts,
+/// public recommendations and preview requests remain anonymous.
 pub async fn discover_home() -> CatalogHome {
     let (recommendations, charts, new, hot, daily) = tokio::join!(
         home_recommendations(),
