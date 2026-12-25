@@ -62,3 +62,20 @@ The pacer's unit tests drive a 165 Hz timing sequence for all three limits and
 cover idle, settings changes, jitter and stalls. These are scheduler tests, not
 physical 165 Hz or GPU/CPU measurements; the actual Windows monitor, renderer,
 audio and final performance comparison remain independent acceptance gates.
+
+## Environment-relative opposing bevel
+
+The bright-side Fresnel and real refracted scene remain unchanged. A second
+opposing-edge transmission attenuation uses the luminance of the already sampled
+scene, the signed bevel normal and smooth edge depth. This avoids a flat white
+outline on a light canvas without imposing a dark ring on dark glass. The
+additional math needs no new texture sample, pass, constant, or allocation.
+HLSL and WGSL use the same formula.
+
+Actual Linux WGPU screenshots of the formal 1120×720 player with 36 synthetic
+FLAC rows, same light canvas, scroll position and viewport: before/after lower
+rim region x630–834, y699–704 had mean RGB difference −11.06/255; upper rim,
+central body, foreground title/subtitle region and the scene above the island
+were pixel-identical. The same dark scrolling scene was pixel-identical in
+full. Expanded and collapsed actual controls were exercised; no GPU timing,
+Windows physical renderer or Apple equivalence is claimed by this image test.

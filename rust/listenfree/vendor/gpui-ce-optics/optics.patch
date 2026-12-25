@@ -634,7 +634,7 @@ index 155ceae162b9fe568f5319f39ad7bdde943f9da8..590d54ba134ffc4af9c7df62680b4a94
          // checkerboard
          float size = background.gradient_angle_or_pattern_height;
 diff --git a/crates/gpui_wgpu/src/shaders.wgsl b/crates/gpui_wgpu/src/shaders.wgsl
-index 18e9a1f74189c3905fb5b48e71c804e7e6b83432..b3fdd7f4f3dddd18f5b2ed32fe35ca2e07c9d531 100644
+index 18e9a1f74189c3905fb5b48e71c804e7e6b83432..4b79a5fa605173457724f80058b51432867ad470 100644
 --- a/crates/gpui_wgpu/src/shaders.wgsl
 +++ b/crates/gpui_wgpu/src/shaders.wgsl
 @@ -407,6 +407,10 @@ fn prepare_gradient_color(tag: u32, color_space: u32,
@@ -714,7 +714,7 @@ index 18e9a1f74189c3905fb5b48e71c804e7e6b83432..b3fdd7f4f3dddd18f5b2ed32fe35ca2e
  
      let corner_radii = Corners(
          blur_locals.corner_radii.x,
-@@ -1473,6 +1499,47 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
+@@ -1473,6 +1499,56 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
      // isn't sharply truncated at the edge; its shape comes from the blurred group's own alpha.
      let distance = quad_sdf(input.position.xy, blur_locals.bounds, corner_radii);
      let coverage = select(1.0, saturate(0.5 - distance), blur_locals.clip_rounded > 0.5);
@@ -750,13 +750,22 @@ index 18e9a1f74189c3905fb5b48e71c804e7e6b83432..b3fdd7f4f3dddd18f5b2ed32fe35ca2e
 +        // reflected color from the opposite surrounding screen-space region.
 +        // No environment map or synthetic texture; clamp premultiplied output.
 +        let fresnel = 0.037 + 0.963 * pow(1.0 - normal.z, 5.0);
-+        let light = saturate(dot(normal.xy, normalize(vec2<f32>(-0.38, -0.92))));
++        let facing_light = dot(normal.xy, normalize(vec2<f32>(-0.38, -0.92)));
++        let light = saturate(facing_light);
 +        let environment = textureSampleLevel(t_glass_capture, s_blur, uv - offset * 0.5 / blur_span, 0.0);
 +        let env_rgb = saturate(environment.rgb / max(environment.a, 0.0001)) * blurred.a;
 +        let reflection_color = mix(env_rgb, vec3<f32>(blurred.a), 0.53 + 0.27 * light);
 +        let reflected = blur_locals.glass.z * rim * (fresnel + 0.19 * pow(light, 3.0));
++        // Environment-relative contrast on the opposing bevel: a bright
++        // captured scene attenuates transmission on the unlit side. Dark
++        // surroundings retain their Fresnel rim, never an artificial black ring.
++        // Reuse the same sample and normal; no extra render work or allocation.
++        let env_luma = dot(env_rgb / max(blurred.a, 0.0001), vec3<f32>(0.2126, 0.7152, 0.0722));
++        let opposite = saturate(-facing_light);
++        let extinction = min(0.16, blur_locals.glass.z * rim * rim * opposite * opposite *
++            smoothstep(0.22, 0.80, env_luma) * 0.22);
 +        let shaded = mix(blurred.rgb, reflection_color, clamp(reflected, 0.0, 0.85));
-+        blurred = vec4<f32>(min(shaded, vec3<f32>(blurred.a)), blurred.a);
++        blurred = vec4<f32>(min(shaded * (1.0 - extinction), vec3<f32>(blurred.a)), blurred.a);
 +    }
 +
  
@@ -1338,7 +1347,7 @@ index ba71c34ddf0587c60f4445a647e29f89df93d3cf..bbba0581f2d5c20f681c9c2020193218
      Ok(())
  }
 diff --git a/crates/gpui_windows/src/shaders.hlsl b/crates/gpui_windows/src/shaders.hlsl
-index 579ac8dabec37eea9c1e31d06ed1a53743847de2..ce4ee321fd45f2425f04b758d0cb818646a07c8f 100644
+index 579ac8dabec37eea9c1e31d06ed1a53743847de2..fe90d85aaa1f3697435006732a9cefada8cabe96 100644
 --- a/crates/gpui_windows/src/shaders.hlsl
 +++ b/crates/gpui_windows/src/shaders.hlsl
 @@ -10,6 +10,7 @@ cbuffer GlobalParams: register(b0) {
@@ -1404,7 +1413,7 @@ index 579ac8dabec37eea9c1e31d06ed1a53743847de2..ce4ee321fd45f2425f04b758d0cb8186
  };
  
  struct BlurVertexOutput {
-@@ -1368,6 +1394,39 @@ float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
+@@ -1368,6 +1394,49 @@ float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
      // Backdrop clips to the rounded rect (the panel has a defined shape); content blur bleeds past
      // its bounds like CSS `filter: blur`, so its shape comes from the blurred group's own alpha.
      float coverage = blur_clip_rounded > 0.5 ? saturate(0.5 - distance) : 1.0;
@@ -1433,12 +1442,22 @@ index 579ac8dabec37eea9c1e31d06ed1a53743847de2..ce4ee321fd45f2425f04b758d0cb8186
 +        float3 clear_chromatic = min(float3(red, clear.g, blue), clear.a.xxx);
 +        blurred = lerp(blurred, float4(clear_chromatic, clear.a), clarity);
 +        float fresnel = 0.037 + 0.963 * pow(1.0 - normal.z, 5.0);
-+        float light = saturate(dot(normal.xy, normalize(float2(-0.38, -0.92))));
++        float facing_light = dot(normal.xy, normalize(float2(-0.38, -0.92)));
++        float light = saturate(facing_light);
 +        float4 environment = t_glass_capture.SampleLevel(s_sprite, uv - offset * 0.5 / span, 0.0);
 +        float3 env_rgb = saturate(environment.rgb / max(environment.a, 0.0001)) * blurred.a;
 +        float3 reflection_color = lerp(env_rgb, blurred.a.xxx, 0.53 + 0.27 * light);
 +        float reflected = blur_glass.z * rim * (fresnel + 0.19 * pow(light, 3.0));
-+        blurred.rgb = min(lerp(blurred.rgb, reflection_color, clamp(reflected, 0.0, 0.85)), blurred.a.xxx);
++        // A clear glass bevel has contrast on both sides: on bright real
++        // surroundings the opposite-facing rim attenuates transmission, while
++        // dark backgrounds retain the Fresnel highlight instead of a black ring.
++        // Same captured scene and normal; no extra sample, pass, or texture.
++        float env_luma = dot(env_rgb / max(blurred.a, 0.0001), float3(0.2126, 0.7152, 0.0722));
++        float opposite = saturate(-facing_light);
++        float extinction = min(0.16, blur_glass.z * rim * rim * opposite * opposite *
++            smoothstep(0.22, 0.80, env_luma) * 0.22);
++        float3 shaded = lerp(blurred.rgb, reflection_color, clamp(reflected, 0.0, 0.85));
++        blurred.rgb = min(shaded * (1.0 - extinction), blurred.a.xxx);
 +    }
 +
      // The blurred sample is premultiplied (blurring against the transparent surround scales rgb
