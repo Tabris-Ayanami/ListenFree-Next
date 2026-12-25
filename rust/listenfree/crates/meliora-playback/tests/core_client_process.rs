@@ -108,12 +108,23 @@ fn actual_core_client_keeps_queue_identity_and_reconnects() {
     assert_eq!(queue.read().unwrap()[0].uid(), uid);
     let instance = client.snapshot().instance;
     drop(client);
+    // Virtual devices can stall when the build machine is busy. Leave clients
+    // completely disconnected between bounded observations; do not infer
+    // playback progress solely from wall time.
     sleep(Duration::from_millis(4300));
-    let (client, _) = LocalClientSession::connect(&profile, queue.clone()).unwrap();
-    assert_eq!(client.snapshot().instance, instance);
-    assert_eq!(client.snapshot().current_path.as_ref(), Some(&b));
-    assert!(client.snapshot().state == PlaybackState::Playing);
-    drop(client);
+    let mut advanced = false;
+    for _ in 0..16 {
+        let (client, _) = LocalClientSession::connect(&profile, queue.clone()).unwrap();
+        assert_eq!(client.snapshot().instance, instance);
+        if client.snapshot().current_path.as_ref() == Some(&b) && client.snapshot().state == PlaybackState::Playing {
+            advanced = true;
+            break;
+        }
+        eprintln!("await natural boundary: {:?} {}ms", client.snapshot().current_path, client.snapshot().position_ms);
+        drop(client);
+        sleep(Duration::from_millis(750));
+    }
+    assert!(advanced, "core did not naturally advance while clients disconnected");
     let mut stop = CoreClient::connect(&profile).unwrap();
     let response = stop
         .request(&Request {
