@@ -64,7 +64,7 @@ fn sync(cx: &mut App, force: bool) {
 fn projected_theme(base: &Theme, spec: Spec, artwork_rgb: Option<u32>) -> Option<Theme> {
     let pixel = match spec.mode {
         BackgroundMode::Color => composite(spec.color, spec.mask, spec.theme_dark),
-        BackgroundMode::AutoCover => {
+        BackgroundMode::AutoCover | BackgroundMode::Image => {
             if artwork_rgb.is_none() && spec.mask == 0 { return None; }
             let fallback = if spec.theme_dark {0x171d23} else {0xf5f6f8};
             composite((artwork_rgb.unwrap_or(fallback) << 8) | 0xff, spec.mask, spec.theme_dark)
@@ -131,7 +131,7 @@ pub fn is_dark_canvas(cx: &App) -> bool {
         .try_global::<CanvasBackground>()
         .filter(|v| regular_canvas(cx) && v.projected.is_some())
     {
-        let color = if state.spec.mode == BackgroundMode::AutoCover {
+        let color = if matches!(state.spec.mode,BackgroundMode::AutoCover|BackgroundMode::Image) {
             let fallback = if state.spec.theme_dark {0x171d23} else {0xf5f6f8};
             (state.artwork_rgb.unwrap_or(fallback) << 8) | 0xff
         } else { state.spec.color };

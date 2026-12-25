@@ -81,6 +81,8 @@ palette = "0.7"
 rand = "0.9"
 raw-window-handle = "0.6"
 realfft = "3"
+# Already used by GPUI; render the owner's original full-color background SVGs.
+resvg = { version = "0.46", default-features = false }
 rtrb = "0.3"
 rustc-hash = "2"
 serde = { version = "1", features = ["derive"] }

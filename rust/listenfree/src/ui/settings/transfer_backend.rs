@@ -92,6 +92,7 @@ fn category(key: &str) -> Option<&'static str> {
         | "background.color"
         | "background.mask"
         | "background.autoBlurPx"
+        | "background.blur"
         | "background.type" => Some("appearance"),
         "appearance.mode" | "window.closeAction" => Some("other"),
         _ => None,
@@ -182,11 +183,12 @@ fn values(s: &Settings) -> Values {
         json!(s.interface.background_mask.min(100)),
     );
     if let Some(px) = s.interface.background_auto_blur_px { add("background.autoBlurPx", json!(px.min(192))); }
+    add("background.blur",json!(s.interface.background_blur_px.min(192)));
     // Unsupported types are preserved in ordinary profiles but never imported
     // as an active, functional device-dependent background.
     if matches!(
         s.interface.background_mode,
-        BackgroundMode::Color | BackgroundMode::AutoCover
+        BackgroundMode::Color | BackgroundMode::AutoCover | BackgroundMode::Image
     ) {
         add(
             "background.type",
@@ -341,15 +343,12 @@ fn set(s: &mut Settings, key: &str, v: &Value) -> Result<()> {
         "lyrics.textSize" => s.interface.lyrics_text_size = integer(v, 16, 48)?,
         "background.mask" => s.interface.background_mask = integer(v, 0, 100)? as u8,
         "background.autoBlurPx" => s.interface.background_auto_blur_px = Some(integer(v, 0, 192)? as u16),
+        "background.blur" => s.interface.background_blur_px=integer(v,0,192)? as u16,
         "background.color" => {
             s.interface.background_color_rgba = parse_color(v.as_str().ok_or("invalid color")?)?
         }
         "background.type" => {
-            s.interface.background_mode = if enum_text(v, &["Color", "AutoCover"])? == "Color" {
-                BackgroundMode::Color
-            } else {
-                BackgroundMode::AutoCover
-            }
+            s.interface.background_mode=match enum_text(v,&["Color","AutoCover","Image"])? {"Color"=>BackgroundMode::Color,"Image"=>BackgroundMode::Image,_=>BackgroundMode::AutoCover};
         }
         "appearance.mode" => {
             s.interface.theme = Some(
@@ -544,7 +543,7 @@ fn inspect(bytes: &[u8]) -> Result<Pending> {
         if !selected(c, &ids) {
             return Err("setting outside declared categories");
         }
-        if k == "background.type" && matches!(v.as_str(), Some("Image" | "Video" | "Wallpaper")) {
+        if k == "background.type" && matches!(v.as_str(), Some("Video" | "Wallpaper")) {
             ignored += 1;
             continue;
         }
@@ -567,7 +566,7 @@ pub(super) fn reset(current: &Settings, ids: &[String]) -> Result<Settings> {
         ids,
     )?;
     // Absent is the original width-dependent default, not a fixed 32px.
-    if ids.iter().any(|id| id=="appearance") { next.interface.background_auto_blur_px=None; }
+    if ids.iter().any(|id| id=="appearance") { next.interface.background_auto_blur_px=None; next.interface.background_image_path=None; }
     Ok(next)
 }
 fn apply_values(current: &Settings, values: Values, ids: &[String]) -> Result<Settings> {
@@ -642,6 +641,26 @@ mod tests {
                 .background_mask,
             0
         );
+    }
+    #[test]
+    fn image_mode_and_blur_portable_but_local_image_never_exported_or_overwritten() {
+        let mut source=Settings::default();
+        source.interface.background_mode=BackgroundMode::Image;
+        source.interface.background_blur_px=81;
+        source.interface.background_image_path=Some("/private/source-wallpaper.png".into());
+        let raw=export_bytes(&source,&ids(&["appearance"]),true).unwrap();
+        let text=String::from_utf8_lossy(&raw);
+        assert!(!text.contains("/private/") && !text.contains("background.image"));
+        let mut receiver=Settings::default();
+        receiver.interface.background_image_path=Some("/private/receiver-wallpaper.jpg".into());
+        let imported=inspect(&raw).unwrap().apply(&receiver,&ids(&["appearance"])).unwrap();
+        assert_eq!(imported.interface.background_mode,BackgroundMode::Image);
+        assert_eq!(imported.interface.background_blur_px,81);
+        assert_eq!(imported.interface.background_image_path,receiver.interface.background_image_path);
+        let reset=reset(&imported,&ids(&["appearance"])).unwrap();
+        assert_eq!(reset.interface.background_blur_px,56);
+        assert_eq!(reset.interface.background_image_path,None);
+        assert_eq!(reset.interface.background_mode,BackgroundMode::AutoCover);
     }
     #[test]
     fn close_confirmation_is_portable_but_os_startup_registration_is_not() {

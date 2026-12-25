@@ -22,6 +22,7 @@ use meliora_ui_core::{
 };
 use smallvec::smallvec;
 use std::{
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -35,8 +36,21 @@ const FADE: Duration = Duration::from_millis(500);
 static BLUR_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum BackgroundSource {
+    Artwork(ManagedImageKey),
+    Image(Option<PathBuf>),
+}
+impl BackgroundSource {
+    fn revision(&self) -> u64 {
+        match self {
+            Self::Artwork(_) => local_artwork_revision(),
+            Self::Image(_) => super::custom_background::image_revision(),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Request {
-    key: ManagedImageKey,
+    key: BackgroundSource,
     revision: u64,
     width: u32,
     height: u32,
@@ -46,7 +60,7 @@ struct Request {
 struct Layer {
     frame: Arc<RenderImage>,
     rgb: u32,
-    stamp: (ManagedImageKey, u64),
+    stamp: (BackgroundSource, u64),
 }
 // GPUI RenderImage stores BGRA bytes. Average the actual cover crop; partial
 // transparency is composited against the same base palette as GlobalBackground.
@@ -134,9 +148,10 @@ fn build_layer(source: Arc<RenderImage>, request: &Request) -> Option<Layer> {
 pub(super) struct GlobalBackground {
     viewport: Option<(u32, u32, f32)>,
     desired: Option<Request>,
-    source: Option<(ManagedImageKey, u64, Arc<RenderImage>)>,
+    source: Option<(BackgroundSource, u64, Arc<RenderImage>)>,
     current: Option<Layer>,
     previous: Option<Layer>,
+    grain: Option<Arc<RenderImage>>,
     fade: Option<Instant>,
     palette_pending: bool,
     task: Option<Task<()>>,
@@ -171,6 +186,7 @@ impl GlobalBackground {
             source: None,
             current: None,
             previous: None,
+            grain: None,
             fade: None,
             palette_pending: false,
             task: None,
@@ -215,6 +231,9 @@ impl GlobalBackground {
         self.task = None;
         self.desired = None;
         self.source = None;
+        if let Some(grain) = self.grain.take() {
+            queue_orphan_tile_drop(grain);
+        }
         self.serial.fetch_add(1, Ordering::AcqRel);
         self.fade = None;
         self.palette_pending = false;
@@ -224,22 +243,41 @@ impl GlobalBackground {
         cx.notify();
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let (mode, album_layout, blur) = {
+        let (mode, album_layout, auto_blur, image_blur, image_path) = {
             let s = &cx.global::<SettingsGlobal>().model.read(cx).interface;
-            (s.background_mode, s.album_layout, s.background_auto_blur_px)
+            (
+                s.background_mode,
+                s.album_layout,
+                s.background_auto_blur_px,
+                s.background_blur_px,
+                s.background_image_path.clone(),
+            )
         };
-        if mode != BackgroundMode::AutoCover {
-            if self.desired.is_some() || self.current.is_some() {
-                self.clear(cx);
+        let key = match mode {
+            BackgroundMode::Image => BackgroundSource::Image(image_path),
+            BackgroundMode::AutoCover => match Self::current_key(cx) {
+                Some(key) => BackgroundSource::Artwork(key),
+                None => {
+                    if self.desired.is_some() || self.current.is_some() {
+                        self.clear(cx);
+                    }
+                    return;
+                }
+            },
+            _ => {
+                if self.desired.is_some() || self.current.is_some() {
+                    self.clear(cx);
+                }
+                return;
             }
-            return;
+        };
+        let default_image = matches!(&key, BackgroundSource::Image(None));
+        if !default_image {
+            if let Some(grain) = self.grain.take() {
+                queue_orphan_tile_drop(grain);
+            }
         }
-        let Some(key) = Self::current_key(cx) else {
-            if self.desired.is_some() || self.current.is_some() {
-                self.clear(cx);
-            }
-            return;
-        };
+        let needs_grain = default_image && self.grain.is_none();
         let models = cx.global::<Models>();
         // Keep the already displayed frame during the library/detail transition,
         // but don't decode new background work invisible behind the detail/mosaic.
@@ -257,13 +295,17 @@ impl GlobalBackground {
             return;
         };
         let logical_width = width as f32 / scale;
-        let blur = blur
-            .map(|v| v.min(192))
-            .unwrap_or_else(|| (logical_width * 0.03).round().clamp(0.0, 192.0) as u16);
+        let blur = if mode == BackgroundMode::Image {
+            image_blur.min(192)
+        } else {
+            auto_blur
+                .map(|v| v.min(192))
+                .unwrap_or_else(|| (logical_width * 0.03).round().clamp(0.0, 192.0) as u16)
+        };
         let blur = (f32::from(blur) * scale).round().max(0.0) as u32;
         let base = cx.global::<Theme>().background_primary;
         let dark_base = 0.2126 * base.red + 0.7152 * base.green + 0.0722 * base.blue < 0.5;
-        let revision = local_artwork_revision();
+        let revision = key.revision();
         let request = Request {
             key: key.clone(),
             revision,
@@ -302,12 +344,32 @@ impl GlobalBackground {
                     }
                     let source = match source {
                         Some(source) => source,
-                        None => request_for_work
-                            .key
-                            .retrieve(pool, 0, ImageCacheMode::None)
-                            .await
-                            .ok()
-                            .flatten()?,
+                        None => match &request_for_work.key {
+                            BackgroundSource::Artwork(key) => key
+                                .retrieve(pool, 0, ImageCacheMode::None)
+                                .await
+                                .ok()
+                                .flatten()?,
+                            BackgroundSource::Image(path) => {
+                                let path = path.clone();
+                                meliora_core::RUNTIME
+                                    .spawn_blocking(move || {
+                                        let image = match path {
+                                            Some(path) => {
+                                                super::custom_background::decode_selected_image(
+                                                    &path,
+                                                )
+                                            }
+                                            None => super::custom_background::original_pastel(),
+                                        }
+                                        .ok()?;
+                                        Some(super::custom_background::into_render_image(image))
+                                    })
+                                    .await
+                                    .ok()
+                                    .flatten()?
+                            }
+                        },
                     };
                     if worker_generation.load(Ordering::Acquire) != serial {
                         return None;
@@ -318,7 +380,18 @@ impl GlobalBackground {
                         .await
                         .ok()
                         .flatten()?;
-                    Some((source, layer))
+                    let grain = if needs_grain {
+                        Some(
+                            meliora_core::RUNTIME
+                                .spawn_blocking(super::custom_background::original_grain_tile)
+                                .await
+                                .ok()?
+                                .ok()?,
+                        )
+                    } else {
+                        None
+                    };
+                    Some((source, layer, grain))
                 })
                 .await
                 .ok()
@@ -330,7 +403,11 @@ impl GlobalBackground {
                     return;
                 }
                 this.task = None;
-                let Some((source, layer)) = work else {
+                let Some((source, layer, grain)) = work else {
+                    if matches!(&request.key, BackgroundSource::Image(Some(_))) {
+                        super::custom_background::mark_image_failed(request.revision);
+                        cx.refresh_windows();
+                    }
                     this.source = None;
                     Self::retire(this.previous.take());
                     Self::retire(this.current.take());
@@ -340,6 +417,14 @@ impl GlobalBackground {
                     cx.notify();
                     return;
                 };
+                if matches!(&request.key, BackgroundSource::Image(_)) {
+                    super::custom_background::mark_image_ready();
+                }
+                if let Some(grain) = grain {
+                    if let Some(old) = this.grain.replace(grain) {
+                        queue_orphan_tile_drop(old);
+                    }
+                }
                 // Avoid indefinitely retaining a second full-resolution cover while the
                 // deliberately blurred layer is showing. Small sources can be reused for slider edits.
                 let bytes = source.as_bytes(0).map_or(0, |b| b.len());
@@ -401,6 +486,9 @@ impl Drop for GlobalBackground {
         self.serial.fetch_add(1, Ordering::AcqRel);
         Self::retire(self.previous.take());
         Self::retire(self.current.take());
+        if let Some(grain) = self.grain.take() {
+            queue_orphan_tile_drop(grain);
+        }
     }
 }
 impl Render for GlobalBackground {
@@ -416,13 +504,22 @@ impl Render for GlobalBackground {
             || self
                 .desired
                 .as_ref()
-                .is_some_and(|r| r.revision != local_artwork_revision())
+                .is_some_and(|r| r.revision != r.key.revision())
         {
             self.viewport = Some(viewport);
             self.refresh(cx);
         }
         let s = &cx.global::<SettingsGlobal>().model.read(cx).interface;
-        let draw = s.background_mode == BackgroundMode::AutoCover;
+        let draw = matches!(
+            s.background_mode,
+            BackgroundMode::AutoCover | BackgroundMode::Image
+        );
+        let grain =
+            if s.background_mode == BackgroundMode::Image && s.background_image_path.is_none() {
+                self.grain.clone()
+            } else {
+                None
+            };
         let mask = f32::from(s.background_mask.min(100)) / 100.0;
         let reduced = s.reduced_motion;
         let linear = if reduced {
@@ -472,6 +569,41 @@ impl Render for GlobalBackground {
                         )
                     },
                 )
+                .when_some(grain, |d, grain| {
+                    d.child(
+                        div().absolute().inset_0().opacity(0.018).child(
+                            canvas(
+                                |_, _, _| (),
+                                move |bounds, _, window, _| {
+                                    let step = super::custom_background::GRAIN_TILE_PX as f32;
+                                    let nx = (f32::from(bounds.size.width) / step).ceil() as u32;
+                                    let ny = (f32::from(bounds.size.height) / step).ceil() as u32;
+                                    for y in 0..ny {
+                                        for x in 0..nx {
+                                            let tile = Bounds::new(
+                                                point(
+                                                    bounds.origin.x + px(x as f32 * step),
+                                                    bounds.origin.y + px(y as f32 * step),
+                                                ),
+                                                gpui::size(px(step), px(step)),
+                                            );
+                                            let _ = window.paint_image(
+                                                bounds,
+                                                tile,
+                                                Corners::default(),
+                                                grain.clone(),
+                                                0,
+                                                false,
+                                            );
+                                        }
+                                    }
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        ),
+                    )
+                })
                 .when(mask > 0.0, |d| {
                     d.child(
                         div()
@@ -486,7 +618,7 @@ impl Render for GlobalBackground {
 
 #[cfg(test)]
 mod tests {
-    use super::{Request, build_layer};
+    use super::{BackgroundSource, Request, build_layer};
     use gpui::RenderImage;
     use image::{Frame, RgbaImage, imageops::FilterType};
     use meliora_ui_core::components::managed_image::ManagedImageKey;
@@ -518,7 +650,7 @@ mod tests {
         });
         let source = Arc::new(RenderImage::new(smallvec![Frame::new(input.clone())]));
         let request = Request {
-            key: ManagedImageKey::Album(1),
+            key: BackgroundSource::Artwork(ManagedImageKey::Album(1)),
             revision: 1,
             width: 320,
             height: 240,
@@ -533,6 +665,10 @@ mod tests {
             layer.frame.as_bytes(0).unwrap().to_vec(),
         )
         .unwrap();
+        assert!(
+            small.pixels().all(|p| p[3] == 255),
+            "Gaussian prefilter must keep an opaque backdrop opaque"
+        );
         let actual = image::imageops::resize(&small, 320, 240, FilterType::Triangle);
         let reference = image::imageops::blur(&input, 24.0);
         let mut sum = 0u64;
@@ -561,7 +697,7 @@ mod tests {
         });
         let source = Arc::new(RenderImage::new(smallvec![Frame::new(input)]));
         let mut request = Request {
-            key: ManagedImageKey::Album(1),
+            key: BackgroundSource::Artwork(ManagedImageKey::Album(1)),
             revision: 1,
             width: 100,
             height: 100,
