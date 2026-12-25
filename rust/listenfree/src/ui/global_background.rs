@@ -665,6 +665,10 @@ mod tests {
             layer.frame.as_bytes(0).unwrap().to_vec(),
         )
         .unwrap();
+        assert!(
+            small.pixels().all(|p| p[3] == 255),
+            "Gaussian prefilter must keep an opaque backdrop opaque"
+        );
         let actual = image::imageops::resize(&small, 320, 240, FilterType::Triangle);
         let reference = image::imageops::blur(&input, 24.0);
         let mut sum = 0u64;

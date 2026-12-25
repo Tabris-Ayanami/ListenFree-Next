@@ -31,3 +31,15 @@ distinguishes optical controls/navigation from denser content materials.
 Accordingly the player uses a clearer curved bevel over a regular/frosted body,
 and a more protective optical sheet/popup tint for dense text. Existing
 ListenFree QML geometry, controls and interaction remain the product baseline.
+
+## Atlas edge isolation for filtered artwork
+
+The application intentionally magnifies a small, correctly prefiltered image when the configured background blur is large. Native linear atlas sampling previously mixed transparent padding into roughly half a magnified source texel along each image edge. Polychrome sprite shaders now clamp sampling to the tile's half-texel centers across D3D11, WGPU and Metal, leaving ordinary interpolation in the interior unchanged and avoiding a full-screen oversize copy. No extra texture or render pass.
+
+Linux WGPU runtime verification (1120×720, actual diagnostic local image,
+174 px blur, 49% black mask): at (600,0) before the fix RGB was (69,71,74)
+versus (28,34,46) at (600,8), mean absolute channel difference 35.33/255.
+After the fix both displayed pixels are (28,34,46), so that artificial edge
+difference is zero. This is a visual pixel measurement, not a GPU-time or
+Windows hardware performance claim. The original pinned checkout plus the
+updated single patch was reconstructed and every changed blob verified.
