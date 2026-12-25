@@ -139,9 +139,44 @@ def exercise(executable, profile, log, channels):
                         expected_revision=restored["queue_revision"],
                         expected_instance=old_instance)
         assert len(stale["queue"]) == 2, "stale host instance mutated restored queue"
+        # Formal GUI control wire preserves local library IDs and exact slot
+        # semantics, rather than turning every song into anonymous paths.
+        entry = {"path": paths[0], "db_id": 101, "album_id": 201, "duration_s": 5}
+        request("volume", accepted=False, value=.7, expected_instance=old_instance)
+        request("local", accepted=False, expected_instance=old_instance,
+                control={"command": "position_broadcast", "active": True})
+        revision = request("snapshot")["queue_revision"]
+        added = request("local", expected_revision=revision,
+                        control={"command": "insert", "items": [entry], "index": 0})
+        assert added["queue"][0]["db_id"] == 101
+        assert added["queue"][0]["album_id"] == 201
+        assert added["queue"][0]["duration_s"] == 5
+        rejected = request("local", accepted=False, expected_revision=revision,
+                           control={"command": "remove_many", "indices": [0]})
+        assert len(rejected["queue"]) == 3
+        moved = request("local", expected_revision=added["queue_revision"],
+                        control={"command": "move_many", "indices": [0], "to": 2})
+        assert moved["queue"][2]["db_id"] == 101
+        reverted = request("local", expected_revision=moved["queue_revision"],
+                           control={"command": "undo"})
+        assert reverted["queue"][0]["db_id"] == 101
+        active = request("local", expected_revision=reverted["queue_revision"],
+                         control={"command": "activate", "item": entry, "replacement": None})
+        current = wait_for(lambda s: s["current_path"] == paths[0] and s["state"] == "Playing")
+        assert current["queue"][current["queue_position"]]["db_id"] == 101
+        request("local", control={"command": "shuffle", "enabled": True})
+        assert request("snapshot")["mode"] == "Shuffle"
+        request("local", control={"command": "cycle_mode"})
+        assert request("snapshot")["mode"] == "StopAfterCurrent"
+        request("local", control={"command": "cycle_mode"})
+        assert request("snapshot")["mode"] == "LoopAll"
+        request("local", control={"command": "equalizer", "settings": {"enabled": False, "volume_compensation": False, "bands": []}})
+        request("local", control={"command": "position_broadcast", "active": True})
+        request("local", accepted=False, control={"command": "enqueue", "items": [
+            {"path": "https://example.invalid/media", "db_id": None, "album_id": None, "duration_s": None}]})
         shutdown()
         print("PASS: real decoder, seek, pause, manual next/previous, queue revisions, "
-              "host identity and persisted restart")
+              "host identity, persisted restart and local GUI command contract")
     finally:
         if host is not None and host.poll() is None:
             try:

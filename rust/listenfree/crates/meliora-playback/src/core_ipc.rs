@@ -2,7 +2,10 @@
 //! queue live in the host process; no PCM is copied to a client. Reconnecting
 //! clients obtain a playback-thread snapshot and optionally wait on event
 //! cursors. Indexed mutations are guarded at execution, not at dispatch.
+pub mod client_session;
 mod endpoint;
+pub mod local_control;
+pub mod mirror;
 use crate::{
     core_control::{CoreReply, CoreRequest},
     events::{PlaybackCommand, PlaybackEvent},
@@ -13,6 +16,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use endpoint::{ENDPOINT_VERSION, Endpoint};
 use hmac::{Hmac, KeyInit, Mac};
+use local_control::LocalControl;
 use meliora_core::sync::RecoveredMutex;
 use meliora_settings::playback::{PlaybackMode, PlaybackSettings};
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
@@ -57,6 +61,7 @@ pub enum Action {
     Seek { position_ms: u64 },
     Volume { value: f64 },
     Mode { mode: PlaybackMode },
+    Local { control: LocalControl },
     Shutdown,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +88,26 @@ impl Request {
             expected_uid: None,
         }
     }
+    /// Request the next authoritative state without retransmitting unchanged
+    /// queue rows, but only for the same verified host instance.
+    pub fn snapshot_since(previous: &Snapshot) -> Self {
+        Self {
+            action: Action::Snapshot,
+            known_revision: Some(previous.queue_revision),
+            expected_instance: Some(previous.instance),
+            expected_revision: None,
+            expected_uid: None,
+        }
+    }
+    pub fn wait_after(previous: &Snapshot, timeout_ms: u64) -> Self {
+        Self {
+            action: Action::Wait {
+                after: previous.cursor,
+                timeout_ms,
+            },
+            ..Self::snapshot_since(previous)
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueEntry {
@@ -92,7 +117,7 @@ pub struct QueueEntry {
     pub album_id: Option<i64>,
     pub duration_s: Option<i64>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayMetadata {
     pub title: Option<String>,
     pub artist: Option<String>,
@@ -519,10 +544,16 @@ impl Host {
                 | Action::Jump { .. }
                 | Action::Remove { .. }
                 | Action::Move { .. }
-        );
+        ) || matches!(&request.action, Action::Local { control } if control.requires_revision());
         let seeks = matches!(&request.action, Action::Seek { .. });
+        let local_control = matches!(&request.action, Action::Local { .. });
+        let stale_explicit = request.expected_instance.is_some()
+            && !same_instance
+            && !matches!(&request.action, Action::Snapshot | Action::Wait { .. });
         if (needs_rev
             || seeks
+            || local_control
+            || stale_explicit
             || request.expected_revision.is_some()
             || request.expected_uid.is_some())
             && !same_instance
@@ -591,6 +622,7 @@ impl Host {
                 );
                 Some(PlaybackCommand::SetPlaybackMode(mode))
             }
+            Action::Local { control } => Some(control.resolve()?),
             Action::Shutdown => Some(PlaybackCommand::Pause),
         };
         let reply = self.reply(request.expected_revision, request.expected_uid, command)?;
