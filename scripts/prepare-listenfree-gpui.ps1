@@ -34,22 +34,47 @@ if (-not (Test-Path -LiteralPath (Join-Path $src '.git') -PathType Container) -o
     throw 'Unexpected GPUI checkout; preserving it.'
 }
 if ((Get-Item -LiteralPath $src).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing reparse-point GPUI worktree.' }
-if (-not @(Invoke-Git $src @('status','--porcelain')).Count) {
+function Test-GPUIManifest([string]$Fingerprint) {
+    if (-not (Test-Path -LiteralPath $Fingerprint -PathType Leaf)) { return $false }
+    $expected = @{}
+    foreach ($line in Get-Content -LiteralPath $Fingerprint) {
+        if ($line -notmatch '^([a-f0-9]{40}) (.+)$') { return $false }
+        $expected[$Matches[2]] = $Matches[1]
+    }
+    $paths = @(Invoke-Git $src @('diff','--name-only','HEAD'))
+    if (($paths.Count -ne $expected.Count) -or @(Invoke-Git $src @('ls-files','--others','--exclude-standard')).Count) { return $false }
+    foreach ($path in $paths) {
+        if (-not $expected.ContainsKey($path) -or (Invoke-Git $src @('hash-object','--no-filters',$path)) -ne $expected[$path]) { return $false }
+    }
+    return $true
+}
+$savedManifest = Join-Path $src '.git/listenfree-optics.manifest'
+$savedPatch = Join-Path $src '.git/listenfree-optics.patch'
+if (Test-GPUIManifest $manifest) {
+    # Current source already matches.
+} elseif (-not @(Invoke-Git $src @('status','--porcelain')).Count) {
     Invoke-Git $src @('apply','--check',$patch)
     Invoke-Git $src @('apply',$patch)
-}
-$expected = @{}
-foreach ($line in Get-Content -LiteralPath $manifest) {
-    if ($line -notmatch '^([a-f0-9]{40}) (.+)$') { throw 'Invalid GPUI source manifest.' }
-    $expected[$Matches[2]] = $Matches[1]
-}
-$paths = @(Invoke-Git $src @('diff','--name-only','HEAD'))
-if (($paths.Count -ne $expected.Count) -or @(Invoke-Git $src @('ls-files','--others','--exclude-standard')).Count) {
-    throw 'GPUI checkout changed outside expected optical sources; preserving it.'
-}
-foreach ($path in $paths) {
-    if (-not $expected.ContainsKey($path) -or (Invoke-Git $src @('hash-object','--no-filters',$path)) -ne $expected[$path]) {
-        throw "Unexpected GPUI source $path; preserving it. Prepare a fresh generated checkout."
+} elseif ((Test-Path -LiteralPath $savedPatch -PathType Leaf) -and (Test-GPUIManifest $savedManifest)) {
+    # Reverse only a fully verified previous generated patch, never reset worktrees.
+    Invoke-Git $src @('apply','--reverse','--check',$savedPatch)
+    Invoke-Git $src @('apply','--reverse',$savedPatch)
+    try {
+        Invoke-Git $src @('apply','--check',$patch)
+        Invoke-Git $src @('apply',$patch)
+    } catch {
+        Invoke-Git $src @('apply',$savedPatch)
+        throw 'New GPUI patch failed; prior generated source restored.'
     }
+    if (-not (Test-GPUIManifest $manifest)) {
+        Invoke-Git $src @('apply','--reverse',$patch)
+        Invoke-Git $src @('apply',$savedPatch)
+        throw 'New GPUI manifest mismatch; prior generated source restored.'
+    }
+} else {
+    throw 'GPUI source has independent edits or unknown provenance; preserving it. Prepare a fresh generated checkout.'
 }
+if (-not (Test-GPUIManifest $manifest)) { throw 'GPUI source blob verification failed.' }
+Copy-Item -LiteralPath $manifest -Destination $savedManifest -Force
+Copy-Item -LiteralPath $patch -Destination $savedPatch -Force
 Write-Host "GPUI optics source verified at $rev."

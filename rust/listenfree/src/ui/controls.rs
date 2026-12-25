@@ -1,4 +1,5 @@
 mod info_section;
+mod island_motion;
 mod listenfree_island_geometry;
 mod replaygain;
 pub(crate) mod original_mode_button;
@@ -39,10 +40,11 @@ use meliora_playback::{interface::PlaybackInterface, thread::PlaybackState};
 use meliora_settings::{SettingsGlobal, replaygain::ReplayGainMode};
 
 use self::listenfree_island_geometry::{
-    IslandCollapsedGeometry, IslandExtrasPlacement, IslandExtrasPolicy, compute_collapsed_geometry,
+    IslandCollapsedGeometry, IslandExpandedGeometry, IslandExtrasPlacement, IslandExtrasPolicy, Rect as IslandRect, compute_collapsed_geometry,
     compute_expanded_geometry,
 };
 use self::replaygain::ReplayGainButton;
+use self::island_motion::{Curve, MotionValue};
 
 const VOLUME_CLOSE_GRACE: Duration = Duration::from_millis(140);
 const VOLUME_ECHO_GRACE: Duration = Duration::from_millis(600);
@@ -290,6 +292,9 @@ pub struct Controls {
     secondary_controls: Entity<SecondaryControls>,
     extras_controls: Entity<ExtrasControls>,
     collapsed: Entity<bool>,
+    surface_motion: MotionValue,
+    cover_motion: MotionValue,
+    island_content_motion: MotionValue,
     playback_info: PlaybackInfo,
     #[allow(dead_code)]
     left_width: Entity<Pixels>,
@@ -329,6 +334,9 @@ impl Controls {
                 secondary_controls,
                 extras_controls,
                 collapsed,
+                surface_motion: MotionValue::new(false),
+                cover_motion: MotionValue::new(false),
+                island_content_motion: MotionValue::new(false),
                 playback_info,
                 left_width,
                 right_width,
@@ -361,7 +369,13 @@ impl Controls {
         } + listenfree_island_geometry::EDGE_MARGIN + 2.0)
     }
 
-    fn render_collapsed_pill(&self, pill: IslandCollapsedGeometry, cx: &mut Context<Self>) -> Div {
+    fn render_collapsed_pill(
+        &self,
+        pill: IslandCollapsedGeometry,
+        transition: Option<(IslandExpandedGeometry, f32)>,
+        target_collapsed: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let theme = cx.global::<Theme>();
         let state = *self.playback_info.playback_state.read(cx);
         let stop_after_current = *self.playback_info.stop_after_current.read(cx);
@@ -428,11 +442,11 @@ impl Controls {
         // static right SVG; upstream observed DirectX runtime-transform displacement.
         let expand_button =
             island_round_button("floating-expand-button", pill.expand.width, true, theme)
-                .child(icon(LISTENFREE_CHEVRON_RIGHT).size(px(pill.expand_glyph_size)))
-                .tooltip(build_tooltip(tr!("EXPAND_PLAYER", "Expand Player")))
+                .child(icon(if target_collapsed { LISTENFREE_CHEVRON_RIGHT } else { LISTENFREE_CHEVRON_LEFT }).size(px(pill.expand_glyph_size)))
+                .tooltip(build_tooltip(if target_collapsed { tr!("EXPAND_PLAYER", "Expand Player") } else { tr!("COLLAPSE_PLAYER", "Collapse Player") }))
                 .on_click(move |_, _, cx| {
                     collapsed.update(cx, |v, cx| {
-                        *v = false;
+                        *v = !*v;
                         cx.notify();
                     });
                 });
@@ -459,8 +473,43 @@ impl Controls {
                     .shadow(optical_contact_shadow())
                     .flex()
                     .items_center()
+                    .when(transition.is_some(), |d| d.overflow_hidden())
                     .on_any_mouse_down(|_, _, cx| {
                         cx.stop_propagation();
+                    })
+                    .when_some(transition, |surface, (wide, fade)| {
+                        if fade <= 0.001 { return surface; }
+                        let info = self.info_section.read(cx).render_track_info_slot(wide.show_sample_rate_badge, cx);
+                        let b = wide.button_size;
+                        let gap = wide.transport_gap;
+                        let center = pill.play_pause.x + pill.play_pause.width * 0.5;
+                        // The single glass shell and artwork move continuously. Non-shared
+                        // controls fade before their groups could overlap the narrower pill.
+                        surface
+                            .child(div().absolute().left(px(wide.track_info.x)).top(px(wide.track_info.y))
+                                .w(px(wide.track_info.width)).h(px(wide.track_info.height))
+                                .overflow_hidden().opacity(fade).child(info))
+                            .child(div().absolute().left(px(center - pill.play_pause.width * 0.5 - gap - b))
+                                .top(px(wide.transport.y)).opacity(fade)
+                                .child(transport_button(
+                                    "header-prev-transition", LISTENFREE_PREVIOUS,
+                                    build_tooltip(tr!("PREVIOUS_TRACK", "Previous Track")), TransportAction::Previous,
+                                    b, wide.button_glyph_size, theme)))
+                            .child(div().absolute().left(px(center + pill.play_pause.width * 0.5 + gap))
+                                .top(px(wide.transport.y)).opacity(fade)
+                                .child(transport_button(
+                                    "header-next-transition", LISTENFREE_NEXT,
+                                    build_tooltip(tr!("NEXT_TRACK", "Next Track")), TransportAction::Next,
+                                    b, wide.button_glyph_size, theme)))
+                            .child(div().absolute().left(px(pill.expand.x - wide.right_group.width + b))
+                                .top(px(wide.right_group.y)).w(px((wide.right_group.width-b-wide.right_gap).max(0.0)))
+                                .h(px(wide.right_group.height)).overflow_hidden().opacity(fade)
+                                .child(self.secondary_controls.clone()))
+                            .child(div().absolute().left(px(wide.active_scrubber_row.x))
+                                .top(px(wide.active_scrubber_row.y))
+                                .w(px((wide.active_scrubber_row.width - (wide.island_width-pill.width)).max(0.0)))
+                                .h(px(wide.active_scrubber_row.height)).overflow_hidden().opacity(fade)
+                                .child(self.scrubber.clone()))
                     })
                     .child(
                         div()
@@ -490,12 +539,44 @@ impl Controls {
 impl Render for Controls {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render = crate::tally_render(crate::RenderedView::Controls);
-        if *self.collapsed.read(cx) {
-            return self.render_collapsed_pill(compute_collapsed_geometry(), cx);
-        }
-
+        let target_collapsed = *self.collapsed.read(cx);
+        let reduced = crate::ui::util::reduced_motion_enabled(cx);
+        let now = Instant::now();
+        let (shape_t, shape_active) = self.surface_motion.update(now, target_collapsed, reduced, 280, Curve::Island);
+        let (cover_t, cover_active) = self.cover_motion.update(now, target_collapsed, reduced, 280, Curve::CubicInOut);
+        let (content_t, content_active) = self.island_content_motion.update(now, target_collapsed, reduced, 150, Curve::CubicOut);
         let viewport_width: f32 = window.viewport_size().width.into();
         let geom = compute_expanded_geometry(viewport_width, IslandExtrasPolicy::MelioraRetained);
+        if shape_active || cover_active || content_active {
+            window.request_animation_frame();
+            let collapsed = compute_collapsed_geometry();
+            let lerp = |a: f32, b: f32, t: f32| a + (b-a)*t;
+            let rect = |a: IslandRect, b: IslandRect, t: f32| IslandRect::new(
+                lerp(a.x,b.x,t),lerp(a.y,b.y,t),lerp(a.width,b.width,t),lerp(a.height,b.height,t));
+            let expanded_play = IslandRect::new(
+                geom.transport.x +(geom.transport.width-geom.button_size)*0.5,
+                geom.transport.y, geom.button_size, geom.button_size);
+            let expanded_toggle = IslandRect::new(
+                geom.right_group.x+geom.right_group.width-geom.button_size,
+                geom.right_group.y,geom.button_size,geom.button_size);
+            let pill = IslandCollapsedGeometry {
+                edge_margin: geom.edge_margin,
+                width: lerp(geom.island_width, collapsed.width, shape_t),
+                height: lerp(geom.island_height, collapsed.height, shape_t),
+                corner_radius: lerp(geom.corner_radius, collapsed.corner_radius, shape_t),
+                cover: rect(geom.cover,collapsed.cover,cover_t),
+                cover_corner_radius: lerp(geom.cover_corner_radius,collapsed.cover_corner_radius,cover_t),
+                play_pause: rect(expanded_play,collapsed.play_pause,shape_t),
+                play_pause_glyph_size: lerp(geom.button_glyph_size,collapsed.play_pause_glyph_size,shape_t),
+                expand: rect(expanded_toggle,collapsed.expand,shape_t),
+                expand_glyph_size: lerp(geom.button_glyph_size,collapsed.expand_glyph_size,shape_t),
+            };
+            let fade = (1.0-content_t).min((1.0 - shape_t * 3.5).clamp(0.0, 1.0));
+            return self.render_collapsed_pill(pill, Some((geom,fade)), target_collapsed, cx);
+        }
+        if target_collapsed {
+            return self.render_collapsed_pill(compute_collapsed_geometry(), None, true, cx);
+        }
 
         let theme = cx.global::<Theme>();
         let cover = self.info_section.read(cx).render_cover_slot(
@@ -1078,6 +1159,7 @@ struct VerticalVolumeSlider {
     id: ElementId,
     style: StyleRefinement,
     value: f32,
+    interactive: bool,
     drag_state: Entity<VerticalVolumeDragState>,
     on_event: Rc<RefCell<VolumeEventHandler>>,
 }
@@ -1174,7 +1256,7 @@ impl Element for VerticalVolumeSlider {
 
         let theme = cx.global::<Theme>();
 
-        window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+        if self.interactive { window.set_cursor_style(CursorStyle::PointingHand, hitbox); }
 
         // 轨道底色
         window.paint_quad(quad(
@@ -1222,6 +1304,7 @@ impl Element for VerticalVolumeSlider {
             BorderStyle::Solid,
         ));
 
+        if !self.interactive { return; }
         let top_y: f32 = bounds.origin.y.into();
         let height: f32 = bounds.size.height.into();
         let on_event_down = self.on_event.clone();
@@ -1326,6 +1409,8 @@ pub struct SecondaryControls {
     mode_cached: meliora_settings::playback::PlaybackMode,
     volume_button_hovered: bool,
     volume_capsule_hovered: bool,
+    volume_height_motion: MotionValue,
+    volume_content_motion: MotionValue,
     volume_dragging: bool,
     volume_close_task: Option<Task<()>>,
     volume_throttle: VolumeCommitThrottle,
@@ -1408,6 +1493,8 @@ impl SecondaryControls {
                 mode_cached,
                 volume_button_hovered: false,
                 volume_capsule_hovered: false,
+                volume_height_motion: MotionValue::new(false),
+                volume_content_motion: MotionValue::new(false),
                 volume_dragging: false,
                 volume_close_task: None,
                 volume_throttle: VolumeCommitThrottle::new(SLIDER_CHANGE_INTERVAL),
@@ -1618,6 +1705,13 @@ impl Render for SecondaryControls {
         let (volume_target, _) = volume_toggle_target(volume, prev_volume);
         let volume_icon = listenfree_volume_icon(volume);
         let volume_expanded = self.is_volume_capsule_visible();
+        let now = Instant::now();
+        let reduced = crate::ui::util::reduced_motion_enabled(cx);
+        let (height_t, height_active) = self.volume_height_motion.update(now, volume_expanded, reduced, 220, Curve::CubicOut);
+        let (content_t, content_active) = self.volume_content_motion.update(now, volume_expanded, reduced, 170, Curve::CubicOut);
+        if height_active || content_active { window.request_animation_frame(); }
+        let capsule_visible = volume_expanded || height_t > 0.001;
+
 
         let queue_active = *self.show_queue.read(cx);
         let show_queue = self.show_queue.clone();
@@ -1745,7 +1839,7 @@ impl Render for SecondaryControls {
             .child(
                 island_round_button("volume-button", geom.button_size, true, theme)
                     .child(icon(volume_icon).size(icon_size))
-                    .when(volume_expanded, |button| button.opacity(0.0))
+                    .when(capsule_visible, |button| button.opacity(0.0))
                     .on_click(move |_, _, cx| {
                         let _ =
                             weak_for_button_mute.update(cx, |this, cx| this.cancel_volume_drag(cx));
@@ -1753,9 +1847,13 @@ impl Render for SecondaryControls {
                     })
                     .tooltip(build_tooltip(volume_mute_tooltip(volume <= 0.0))),
             )
-            .when(volume_expanded, |this| {
+            .when(capsule_visible, |this| {
                 let capsule = geom.volume_capsule;
                 let capsule_w = capsule.width;
+                let h = capsule_w + (capsule.expanded_height - capsule_w) * height_t;
+                let slider_h = (h - (capsule.expanded_height - capsule.slider_height)).max(0.0);
+                let content_visible = h >= capsule.expanded_height - capsule.slider_height;
+
                 this.child(deferred(
                     div()
                         .id("volume-capsule")
@@ -1763,7 +1861,7 @@ impl Render for SecondaryControls {
                         .right(px(0.0))
                         .bottom(px(0.0))
                         .w(px(capsule_w))
-                        .h(px(capsule.expanded_height))
+                        .h(px(h))
                         .rounded(px(capsule.corner_radius))
                         .backdrop_filter(vec![Filter::LiquidGlass {
                             blur: px(6.0), edge: px(9.0),
@@ -1777,7 +1875,7 @@ impl Render for SecondaryControls {
                         .flex()
                         .flex_col()
                         .items_center()
-                        .pt(px(capsule.value_y))
+                        .pt(px(if content_visible { capsule.value_y } else { 0.0 }))
                         .on_any_mouse_down(|_, _, cx| {
                             cx.stop_propagation();
                         })
@@ -1805,9 +1903,10 @@ impl Render for SecondaryControls {
                                 1.0,
                             ));
                         })
-                        .child(
+                        .when(content_visible, |card| card.child(
                             div()
                                 .id("volume-capsule-value")
+                                .opacity(content_t)
                                 .flex_shrink_0()
                                 .h(px(capsule.slider_y - capsule.value_y))
                                 .flex()
@@ -1818,20 +1917,22 @@ impl Render for SecondaryControls {
                                 .font_weight(FontWeight::NORMAL)
                                 .text_color(theme.text)
                                 .child(format!("{volume_pct}")),
-                        )
-                        .child(
+                        ))
+                        .when(content_visible, |card| card.child(
                             div()
                                 .flex_shrink_0()
                                 .w_full()
-                                .h(px(capsule.slider_height))
+                                .opacity(content_t)
+                                .h(px(slider_h))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(
+                                .when(slider_h >= 8.0, |slider_container| slider_container.child(
                                     VerticalVolumeSlider {
                                         id: "volume-vertical-slider".into(),
                                         style: StyleRefinement::default(),
                                         value: volume as f32,
+                                        interactive: volume_expanded && content_t > 0.5 && height_t >= 0.96,
                                         drag_state: self.volume_drag_state.clone(),
                                         on_event: Rc::new(RefCell::new(
                                             move |event: VerticalVolumeEvent, cx: &mut App| {
@@ -1843,8 +1944,8 @@ impl Render for SecondaryControls {
                                     }
                                     .w(px(capsule.slider_width))
                                     .h_full(),
-                                ),
-                        )
+                                )),
+                        ))
                         .child(div().flex_1())
                         .child(
                             div()
