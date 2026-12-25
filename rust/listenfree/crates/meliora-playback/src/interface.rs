@@ -88,6 +88,10 @@ impl PlaybackInterface {
     pub fn endless_candidate(&self, ticket: u64, item: Option<QueueItemData>) {
         self.send(PlaybackCommand::EndlessCandidate { ticket, item });
     }
+    #[cfg(feature = "online_sources")]
+    pub fn source_authorization_changed(&self) {
+        self.send(PlaybackCommand::SourceAuthorizationChanged);
+    }
     pub fn play(&self) {
         self.send(PlaybackCommand::Play);
     }

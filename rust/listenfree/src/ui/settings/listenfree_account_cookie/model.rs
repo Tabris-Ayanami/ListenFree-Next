@@ -1811,6 +1811,10 @@ impl AccountCookieModel {
         &mut self,
         input: &mut ControlledInputState,
     ) -> Option<AccountCookieUiEvent> {
+        if !input.is_active() || !self.matches_input_session(input.bound_session_id()) {
+            input.lock_and_clear();
+            return None;
+        }
         let evt = self.dismiss(&mut input.buffer);
         if evt.is_some() {
             input.lock_and_clear();
@@ -1937,6 +1941,10 @@ impl AccountCookieModel {
         &mut self,
         input: &mut ControlledInputState,
     ) -> (Option<AccountCookieSubmission>, SubmitOutcome) {
+        if !input.is_active() || !self.matches_input_session(input.bound_session_id()) {
+            input.lock_and_clear();
+            return (None, SubmitOutcome { ui_event: None, close_and_return_focus: false });
+        }
         let result = self.submit(&mut input.buffer);
         if result.0.is_some() || result.1.close_and_return_focus || !self.can_edit() {
             input.lock_and_clear();

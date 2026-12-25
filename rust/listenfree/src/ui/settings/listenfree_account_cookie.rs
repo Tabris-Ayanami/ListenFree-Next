@@ -79,7 +79,7 @@ mod tests;
 use std::{ops::Range, rc::Rc, sync::Arc, time::Instant};
 
 use gpui::{
-    App, Bounds, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
+    App, AppContext, Bounds, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, Font, FontWeight, GlobalElementId, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels, Point, Render, Role,
@@ -860,9 +860,9 @@ impl Element for MaskedTextElement {
                 input.state.buffer.is_empty(),
                 input.state.buffer.version(),
                 input.placeholder.clone(),
-                Hsla::from(rgb(input.text_color_rgb)),
-                Hsla::from(rgb(input.placeholder_color_rgb)),
-                Hsla::from(rgb(input.selected_text_color_rgb)),
+                palette::IntoColor::into_color(rgb(input.text_color_rgb)),
+                palette::IntoColor::into_color(rgb(input.placeholder_color_rgb)),
+                palette::IntoColor::into_color(rgb(input.selected_text_color_rgb)),
                 rgb(input.caret_color_rgb),
                 input.scroll_char,
                 adv_hit,
@@ -1769,9 +1769,11 @@ impl ListenFreeAccountCookieDialog {
         message_text: String,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         let snap = self.model.snapshot();
         let locale = snap.locale;
+        let generation = snap.generation;
+        let provider = snap.provider;
         let copy = locale.copy();
         let is_open = self.model.is_open();
         let paste_enabled = is_open && self.model.can_paste();
@@ -1834,7 +1836,7 @@ impl ListenFreeAccountCookieDialog {
             // inert visual placeholder with zero input/IME/focus handlers.
             .child(
                 div()
-                    .id("lf-account-cookie-input-box")
+                    .id(SharedString::from(format!("lf-account-cookie-input-box-{}", generation.0)))
                     .absolute()
                     .left(px(dlg.input_rect.x))
                     .top(px(dlg.input_rect.y))
@@ -1855,8 +1857,8 @@ impl ListenFreeAccountCookieDialog {
                     .when(input_enabled, |d| {
                         d.on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                if this.model.is_open() && this.model.can_edit() {
+                            cx.listener(move |this, _, window, cx| {
+                                if this.model.is_open() && this.model.generation() == generation && this.model.provider() == provider && this.model.can_edit() {
                                     this.input_focus.focus(window, cx);
                                 }
                                 cx.stop_propagation();
@@ -1884,7 +1886,7 @@ impl ListenFreeAccountCookieDialog {
                 let dx = (rect.width - w) * 0.5;
                 let dy = (rect.height - h) * 0.5;
                 div()
-                    .id("accountCookiePasteButton")
+                    .id(SharedString::from(format!("accountCookiePasteButton-{}", generation.0)))
                     .role(Role::Button)
                     .when(!paste_enabled, |b| {
                         b.opacity(layout::UI_BUTTON_DISABLED_OPACITY).cursor_default()
@@ -1896,17 +1898,17 @@ impl ListenFreeAccountCookieDialog {
                         b.track_focus(&self.paste_focus)
                             .tab_index(0)
                             .cursor_pointer()
-                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                if this.model.is_open() {
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if this.model.is_open() && this.model.generation() == generation && this.model.provider() == provider {
                                     this.motion.set_paste_pointer(*hovered, false);
                                     cx.notify();
                                 }
                             }))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    if this.model.is_open() {
+                                    if this.model.is_open() && this.model.generation() == generation && this.model.provider() == provider {
                                         this.motion.set_paste_pointer(true, true);
                                         cx.notify();
                                     }
@@ -1914,17 +1916,17 @@ impl ListenFreeAccountCookieDialog {
                             )
                             .on_mouse_up(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    if this.model.is_open() {
+                                    if this.model.is_open() && this.model.generation() == generation && this.model.provider() == provider {
                                         this.motion.set_paste_pointer(true, false);
                                         cx.notify();
                                     }
                                 }),
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                if this.model.is_open() {
+                                if this.model.is_open() && this.model.generation() == generation && this.model.provider() == provider {
                                     this.handle_paste_button(window, cx);
                                 }
                             }))
@@ -1991,23 +1993,23 @@ impl ListenFreeAccountCookieDialog {
                 let dy = (rect.height - h) * 0.5;
                 d.child(
                     div()
-                        .id("lf-account-cookie-cancel-btn")
+                        .id(SharedString::from(format!("lf-account-cookie-cancel-btn-{}", generation.0)))
                         .role(Role::Button)
                         .when(cancel_enabled, |b| {
                             b.track_focus(&self.cancel_focus)
                                 .tab_index(0)
                                 .cursor_pointer()
-                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                    if this.model.is_open() {
+                                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                    if this.model.is_open() && this.model.generation() == generation && this.model.provider() == provider {
                                         this.motion.set_cancel_pointer(*hovered, false);
                                         cx.notify();
                                     }
                                 }))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
+                                    cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        if this.model.is_open() {
+                                        if this.model.is_open() && this.model.generation() == generation && this.model.provider() == provider {
                                             this.motion.set_cancel_pointer(true, true);
                                             cx.notify();
                                         }
@@ -2015,17 +2017,17 @@ impl ListenFreeAccountCookieDialog {
                                 )
                                 .on_mouse_up(
                                     MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
+                                    cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        if this.model.is_open() {
+                                        if this.model.is_open() && this.model.generation() == generation && this.model.provider() == provider {
                                             this.motion.set_cancel_pointer(true, false);
                                             cx.notify();
                                         }
                                     }),
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
-                                    if this.model.is_open() {
+                                    if this.model.is_open() && this.model.generation() == generation && this.model.provider() == provider {
                                         this.handle_dismiss(window, cx);
                                     }
                                 }))
@@ -2065,7 +2067,7 @@ impl ListenFreeAccountCookieDialog {
                 let dx = (rect.width - w) * 0.5;
                 let dy = (rect.height - h) * 0.5;
                 div()
-                    .id("lf-account-cookie-save-btn")
+                    .id(SharedString::from(format!("lf-account-cookie-save-btn-{}", generation.0)))
                     .role(Role::Button)
                     .when(!save_enabled, |b| {
                         b.opacity(layout::UI_BUTTON_DISABLED_OPACITY).cursor_default()
@@ -2077,17 +2079,17 @@ impl ListenFreeAccountCookieDialog {
                         b.track_focus(&self.save_focus)
                             .tab_index(0)
                             .cursor_pointer()
-                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                if this.model.is_open() {
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if this.model.is_open() && this.model.generation() == generation && this.model.provider() == provider {
                                     this.motion.set_save_pointer(*hovered, false);
                                     cx.notify();
                                 }
                             }))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    if this.model.is_open() {
+                                    if this.model.is_open() && this.model.generation() == generation && this.model.provider() == provider {
                                         this.motion.set_save_pointer(true, true);
                                         cx.notify();
                                     }
@@ -2095,17 +2097,17 @@ impl ListenFreeAccountCookieDialog {
                             )
                             .on_mouse_up(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    if this.model.is_open() {
+                                    if this.model.is_open() && this.model.generation() == generation && this.model.provider() == provider {
                                         this.motion.set_save_pointer(true, false);
                                         cx.notify();
                                     }
                                 }),
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                if this.model.is_open() {
+                                if this.model.is_open() && this.model.generation() == generation && this.model.provider() == provider {
                                     this.handle_save(window, cx);
                                 }
                             }))
@@ -2258,7 +2260,7 @@ impl Render for ListenFreeAccountCookieDialog {
         let inner = self.build_card_inner(dlg, palette, &frame, message_text, window, cx);
 
         let card = div()
-            .id("lf-account-cookie-card")
+            .id(SharedString::from(format!("lf-account-cookie-card-{}", generation.0)))
             .role(Role::Dialog)
             .occlude()
             .flex_shrink_0()
@@ -2276,22 +2278,26 @@ impl Render for ListenFreeAccountCookieDialog {
             .when(is_open, |d| {
                 d.track_focus(&self.dialog_focus)
                     .key_context("ListenFreeAccountCookieDialog")
-                    .on_action(cx.listener(|this, _: &CloseModal, window, cx| {
-                        this.handle_dismiss(window, cx);
+                    .on_action(cx.listener(move |this, _: &CloseModal, window, cx| {
+                        if this.model.is_open() && this.model.generation() == generation && this.model.provider() == provider { this.handle_dismiss(window, cx); }
                         cx.stop_propagation();
                     }))
-                    .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
-                        this.handle_dismiss(window, cx);
+                    .on_action(cx.listener(move |this, _: &CloseWindow, window, cx| {
+                        if this.model.is_open() && this.model.generation() == generation && this.model.provider() == provider { this.handle_dismiss(window, cx); }
                         cx.stop_propagation();
                     }))
                     .on_action(cx.listener(|_, _: &PlayPause, _, cx| {
                         cx.stop_propagation();
                     }))
-                    .on_action(cx.listener(|this, _: &Activate, window, cx| {
-                        this.activate_focused(window, cx);
+                    .on_action(cx.listener(move |this, _: &Activate, window, cx| {
+                        if this.model.is_open() && this.model.generation() == generation && this.model.provider() == provider { this.activate_focused(window, cx); }
                         cx.stop_propagation();
                     }))
-                    .on_key_down(cx.listener(Self::handle_key_down))
+                    .on_key_down(cx.listener(move |this, event, window, cx| {
+                        if this.model.is_open() && this.model.generation() == generation && this.model.provider() == provider {
+                            this.handle_key_down(event, window, cx);
+                        }
+                    }))
             })
             .on_any_mouse_down(|_, _, cx| {
                 cx.stop_propagation();
@@ -2333,9 +2339,9 @@ impl Render for ListenFreeAccountCookieDialog {
                     // `AlertDialog.qml:46`: tapping backdrop rejects when cancelable.
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
+                        cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            if this.model.is_open() && this.model.can_cancel() {
+                            if this.model.is_open() && this.model.generation() == generation && this.model.provider() == provider && this.model.can_cancel() {
                                 this.handle_dismiss(window, cx);
                             }
                         }),

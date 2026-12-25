@@ -1239,3 +1239,21 @@ fn raw_length_limit_and_header_rejection_match_account_service() {
     );
 }
 
+
+#[test]
+fn stale_input_cannot_submit_or_dismiss_new_provider() {
+    let mut model = AccountCookieModel::new(open_snapshot(
+        AccountCookieProvider::Netease, 1, caps_all(),
+    ));
+    let mut stale = ControlledInputState::for_model(&model);
+    stale.try_replace_char_range(None, "synthetic_only=1").unwrap().unwrap();
+    model.sync_snapshot(open_snapshot(AccountCookieProvider::Bilibili, 2, caps_all()));
+    let mut fresh = ControlledInputState::for_model(&model);
+    fresh.try_replace_char_range(None, "synthetic_only=2").unwrap().unwrap();
+    assert!(model.submit_input(&mut stale).0.is_none());
+    assert!(stale.buffer.is_empty());
+    assert!(model.dismiss_input(&mut stale).is_none());
+    assert!(model.is_open());
+    let (submission, _) = model.submit_input(&mut fresh);
+    assert!(submission.is_some());
+}

@@ -18,6 +18,8 @@ pub enum RepeatState {
 /// 或延后的设备任务到达。
 #[derive(Debug, PartialEq, Clone)]
 pub enum PlaybackCommand {
+    #[cfg(feature = "online_sources")]
+    SourceAuthorizationChanged,
     /// 请求播放线程开始播放。
     Play,
     /// 请求播放线程暂停播放。

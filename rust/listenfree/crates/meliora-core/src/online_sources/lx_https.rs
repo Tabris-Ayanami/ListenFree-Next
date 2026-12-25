@@ -107,6 +107,9 @@ impl ApprovedHttpsBroker {
         broker.grant = Some(grant);
         Ok(broker)
     }
+    pub(crate) fn is_current(&self) -> bool {
+        self.grant.as_ref().is_some_and(|grant| grant.is_current())
+    }
     fn check_grant(&self) -> Result<()> {
         if self.grant.as_ref().is_some_and(|grant| !grant.is_current()) {
             return Err(HostError::NetworkPolicy);
