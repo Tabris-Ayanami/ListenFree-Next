@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use gpui::*;
 
-use crate::theme::Theme;
+use crate::{glass::Material, theme::Theme};
 
 /// 纯文本 tooltip 换行前的最大宽度。
 const TOOLTIP_MAX_WIDTH: f32 = 260.0;
@@ -15,8 +15,10 @@ pub fn tooltip_container(theme: &Theme, cx: &App) -> Div {
         .border_1()
         .font_family(crate::ui_font::family(cx))
         .border_color(theme.elevated_border_color)
-        .bg(theme.elevated_background)
-        .backdrop_blur(px(12.0))
+        // Same optical family as actual menus, with the original tooltip
+        // geometry/font and independent high-contrast foreground preserved.
+        .backdrop_filter(Material::Popover.filters())
+        .bg(Material::Popover.tint_color(theme.elevated_background))
         .text_color(theme.text)
         .shadow_md()
         .px(px(10.0))

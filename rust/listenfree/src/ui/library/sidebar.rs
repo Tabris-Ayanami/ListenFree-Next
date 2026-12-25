@@ -328,6 +328,9 @@ impl Sidebar {
             let hover_state = window.use_keyed_state(state_id, cx, |_, _| false);
             let is_hovered = *hover_state.read(cx);
             let tooltip_text = label_for_tooltip;
+            // Popovers use the independent base surface/text pair: the canvas
+            // may have projected dark text on a bright custom background.
+            let tooltip_theme = cx.global::<Theme>();
             div()
                 .relative()
                 .w_full()
@@ -347,16 +350,17 @@ impl Sidebar {
                             .left_full()
                             .top(px(4.0))
                             .ml(px(8.0))
-                            .bg(theme.elevated_background)
+                            .backdrop_filter(meliora_ui_core::glass::Material::Popover.filters())
+                            .bg(meliora_ui_core::glass::Material::Popover.tint_color(tooltip_theme.elevated_background))
                             .border_1()
-                            .border_color(theme.elevated_border_color)
-                            .rounded(px(theme.radius_md))
+                            .border_color(tooltip_theme.elevated_border_color)
+                            .rounded(px(tooltip_theme.radius_md))
                             .shadow_md()
                             .px(px(12.0))
                             .py(px(6.0))
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text)
+                            .text_color(tooltip_theme.text)
                             .whitespace_nowrap()
                             .child(tooltip_text),
                     ))

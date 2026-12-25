@@ -998,16 +998,15 @@ impl MyListsView {
                 }
             })
             .menu_on_open(move |_, cx| {
-                let theme = meliora_ui_core::canvas_background::theme(cx);
+                // Context owns base-theme optical backdrop and foreground.
+                let theme = cx.global::<Theme>();
                 let status_error = theme.status_error;
-                let elevated_bg = theme.elevated_background;
                 let nav_open = nav_menu.clone();
                 let weak_rename = weak_rename.clone();
                 let weak_delete = weak_delete.clone();
                 let playlist_for_rename = playlist_for_rename.clone();
 
                 div()
-                    .bg(elevated_bg)
                     .child(
                         menu()
                             .text_color(theme.text)
@@ -1168,7 +1167,14 @@ impl MyListsView {
             .bg(glass_bg)
             .border_1()
             .border_color(glass_border)
-            .backdrop_blur(px(layout::TAB_BAR_BLUR_PX))
+            // Preserve the QML bar's diffusion/tint/radius, add the same
+            // restrained convex optical edge used on compact glass controls.
+            .backdrop_filter(vec![Filter::LiquidGlass {
+                blur: px(layout::TAB_BAR_BLUR_PX),
+                edge: px(7.0),
+                thickness: px(8.0),
+                reflection: 0.38,
+            }])
             .overflow_hidden()
             .child(
                 div()

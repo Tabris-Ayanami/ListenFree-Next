@@ -564,8 +564,8 @@ impl Render for PlaylistList {
                             // 菜单树只在菜单打开时构建，绕开逐项重绘路径
                             // （与 grid_item 的右键菜单同一套惰性模式）
                             .menu_on_open(move |_, cx| {
-                                let theme = meliora_ui_core::canvas_background::theme(cx);
-                                div().bg(theme.elevated_background).child(
+                                let theme = cx.global::<Theme>();
+                                div().child(
                                     menu()
                                         .item(menu_item(
                                             "playlist_play",

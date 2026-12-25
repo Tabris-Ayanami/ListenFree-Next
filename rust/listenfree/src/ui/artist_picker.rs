@@ -100,7 +100,9 @@ impl Render for ArtistPickerView {
                     .shadow_sm()
                     .rounded(px(theme.radius_md))
                     .border_color(theme.elevated_border_color)
-                    .bg(theme.elevated_background)
+                    .backdrop_filter(meliora_ui_core::glass::Material::Popover.filters())
+                    .bg(meliora_ui_core::glass::Material::Popover.tint_color(theme.elevated_background))
+                    .text_color(theme.text)
                     .id("artist-picker")
                     .track_focus(&self.focus_handle)
                     // 从同名艺人的候选集合里挑一个：选项列表，不是菜单。

@@ -540,7 +540,6 @@ impl InfoSection {
         if menu_has_items
             && (self.current_track_path.is_some() || self.current_library_track.is_some())
         {
-            let theme = cx.global::<Theme>();
             // 在线曲目：把"在文件管理器中显示"换成下载动作
             #[cfg(feature = "kugou")]
             let online_download = self.online_track.clone().map(|track| match track {
@@ -562,7 +561,6 @@ impl InfoSection {
                 .with(target)
                 .child(
                     div()
-                        .bg(theme.elevated_background)
                         .child(InfoSectionContextMenu::new(
                             self.current_track_path.clone(),
                             self.current_library_track.clone(),

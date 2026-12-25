@@ -113,6 +113,7 @@ impl RenderOnce for ContextMenu {
                         .border_color(theme.elevated_border_color)
                         .bg(crate::glass::Material::Popover.tint_color(theme.elevated_background))
                         .backdrop_filter(crate::glass::Material::Popover.filters())
+                        .text_color(theme.text)
                         .id("menu")
                         .track_focus(&focus_handle)
                         .role(gpui::Role::Menu)
