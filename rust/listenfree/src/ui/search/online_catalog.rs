@@ -35,6 +35,16 @@ pub(crate) fn host(cx: &mut App) -> Entity<OnlineCatalog> {
     cx.set_global(CatalogHost(entity.clone()));
     entity
 }
+/// The original source manager explicitly notifies the retained Discover
+/// snapshot; a mere window redraw would not change child capabilities.
+pub(crate) fn refresh_source_capabilities(cx: &mut App) {
+    if let Some(host) = cx.try_global::<CatalogHost>().map(|h| h.0.clone()) {
+        host.update(cx, |this, cx| {
+            this.home_generation = this.home_generation.wrapping_add(1);
+            this.sync(cx);
+        });
+    }
+}
 pub(crate) fn open_collection(item: CatalogItem, cx: &mut App) {
     host(cx).update(cx, |h, cx| h.open_detail(item, cx));
 }
@@ -109,6 +119,20 @@ fn render_catalog_cover(id: &str, url: &str, size: f32, radius: f32, thumb: u32)
     .into_any_element()
 }
 
+fn discover_rows<'a>(home: Option<&'a CatalogHome>, context: &DiscoverTrackContext) -> &'a [CatalogItem] {
+        let Some(home) = home else { return &[] };
+        match context {
+            DiscoverTrackContext::DailyRecommendations => home.daily.as_ref().ok()
+                .map(|(rows, _)| rows.as_slice()).unwrap_or(&[]),
+            DiscoverTrackContext::ChartPreview { chart_id } if chart_id.kind == DiscoverCollectionKind::Chart
+                && chart_id.provider.as_str() == CatalogProvider::Netease.id() => home.previews.iter()
+                .filter_map(|p| p.as_ref().ok()).find(|p| p.collection.provider == CatalogProvider::Netease
+                    && p.collection.id == chart_id.id).map(|p| p.tracks.as_slice()).unwrap_or(&[]),
+            _ => &[],
+        }
+}
+
+
 struct DetailEntry {
     id: u64,
     item: CatalogItem,
@@ -133,6 +157,7 @@ pub struct OnlineCatalog {
     song_menu: Entity<ListenFreeSongContextMenu>,
     song_menu_focus: FocusHandle,
     menu_generation: u64,
+    discover_menu_context: Option<(u64, DiscoverTrackContext)>,
     home: Option<CatalogHome>,
     home_busy: bool,
     home_partial_error: bool,
@@ -156,8 +181,18 @@ impl OnlineCatalog {
             m.set_on_event(Rc::new(move |event, _, cx| {
                 if let SongContextEvent::CommandRequested {command, context, ..} = event {
                     let _ = catalog_weak.update(cx, |catalog, cx| {
-                        catalog.catalog_command(context.generation, context.row_index,
-                            context.provider.as_str(), context.track_id.as_str(), command, false, cx);
+                        if cx.global::<Models>().switcher_model.read(cx).current()
+                            == ViewSwitchMessage::OnlineDiscover
+                        {
+                            if context.generation != catalog.menu_generation { return; }
+                            if let Some((generation, source)) = &catalog.discover_menu_context {
+                                catalog.discover_command(*generation, source, context.row_index,
+                                    context.provider.as_str(), context.track_id.as_str(), command, false, cx);
+                            }
+                        } else {
+                            catalog.catalog_command(context.generation, context.row_index,
+                                context.provider.as_str(), context.track_id.as_str(), command, false, cx);
+                        }
                     });
                 }
             }));
@@ -300,28 +335,15 @@ impl OnlineCatalog {
                                 context,
                                 generation,
                             } if generation == this.home_generation => {
-                                let exact = this
-                                    .home
-                                    .as_ref()
-                                    .and_then(|h| match &context {
-                                        DiscoverTrackContext::DailyRecommendations => h
-                                            .daily
-                                            .as_ref()
-                                            .ok()
-                                            .and_then(|(rows, _)| rows.get(row_index)),
-                                        DiscoverTrackContext::ChartPreview { chart_id } => h
-                                            .previews
-                                            .iter()
-                                            .filter_map(|p| p.as_ref().ok())
-                                            .find(|p| p.collection.id == chart_id.id)
-                                            .and_then(|p| p.tracks.get(row_index)),
-                                    })
-                                    .is_some_and(|r| {
-                                        r.id == track_id.id
+                                let exact = track_id.sub_id.is_none() && this.discover_rows(&context)
+                                    .get(row_index).is_some_and(|r| {
+                                        r.category == CatalogCategory::Songs
+                                            && r.id == track_id.id
                                             && track_id.provider.as_str() == r.provider.id()
-                                            && track_id.sub_id.is_none()
                                     });
                                 if exact {
+                                    this.invalidate_song_menu(cx);
+                                    this.discover_menu_context = Some((generation, context));
                                     let generation = this.menu_generation;
                                     let locale = if language(cx) {
                                         SongContextLocale::Chinese
@@ -342,10 +364,7 @@ impl OnlineCatalog {
                                                 generation,
                                                 locale,
                                                 theme: SongContextTheme { dark_mode: dark },
-                                                capabilities:
-                                                    SongContextCapabilities::online_metadata_only(
-                                                        locale,
-                                                    ),
+                                                capabilities: catalog_menu_capabilities(locale, CatalogProvider::Netease),
                                                 ..Default::default()
                                             }),
                                             cx,
@@ -360,6 +379,21 @@ impl OnlineCatalog {
                                         }
                                     });
                                 }
+                            }
+                            DiscoverEvent::TrackActivated { track_id, row_index, context, generation }
+                                if track_id.sub_id.is_none() => {
+                                this.discover_command(generation, &context, row_index,
+                                    track_id.provider.as_str(), &track_id.id, SongContextCommand::PlayNow, true, cx);
+                            }
+                            DiscoverEvent::TrackCommand { command, track_id, row_index, context, generation }
+                                if track_id.sub_id.is_none() => {
+                                let command = match command {
+                                    DiscoverTrackCommand::PlayNow => SongContextCommand::PlayNow,
+                                    DiscoverTrackCommand::PlayNext => SongContextCommand::PlayNext,
+                                    _ => return,
+                                };
+                                this.discover_command(generation, &context, row_index,
+                                    track_id.provider.as_str(), &track_id.id, command, false, cx);
                             }
                             DiscoverEvent::CollectionActivated {
                                 item_id,
@@ -401,6 +435,7 @@ impl OnlineCatalog {
             song_menu,
             song_menu_focus,
             menu_generation: 1,
+            discover_menu_context: None,
             home: None,
             home_busy: false,
             home_partial_error: false,
@@ -474,6 +509,7 @@ impl OnlineCatalog {
                         }
                     }
                     this.home = Some(home);
+                    this.home_generation = this.home_generation.wrapping_add(1);
                 }
                 this.sync(cx);
             });
@@ -736,6 +772,7 @@ impl OnlineCatalog {
     }
     fn invalidate_song_menu(&mut self, cx: &mut Context<Self>) {
         self.menu_generation = self.menu_generation.wrapping_add(1);
+        self.discover_menu_context = None;
         let generation = self.menu_generation;
         self.song_menu.update(cx, |m, cx| {
             m.sync_snapshot(
@@ -996,10 +1033,10 @@ impl OnlineCatalog {
             capabilities: DiscoverCapabilities {
                 allow_refresh: true,
                 allow_collection_activate: true,
-                allow_track_activate: false,
+                allow_track_activate: meliora_core::online_sources::lx_resolver::probe_supports(CatalogProvider::Netease),
                 allow_track_download: false,
                 allow_track_favorite: false,
-                allow_track_play_next: false,
+                allow_track_play_next: meliora_core::online_sources::lx_resolver::probe_supports(CatalogProvider::Netease),
                 allow_track_context_menu: true,
             },
             ..DiscoverSnapshot::default()
@@ -1034,12 +1071,28 @@ impl OnlineCatalog {
         }
     }
 
+    fn discover_rows(&self, context: &DiscoverTrackContext) -> &[CatalogItem] {
+        discover_rows(self.home.as_ref(), context)
+    }
+
+    fn discover_command(&self, generation: u64, context: &DiscoverTrackContext, row_index: usize,
+        provider: &str, id: &str, command: SongContextCommand, activate: bool, cx: &mut Context<Self>) {
+        if generation != self.home_generation || provider != CatalogProvider::Netease.id()
+            || cx.global::<Models>().switcher_model.read(cx).current() != ViewSwitchMessage::OnlineDiscover
+        { return; }
+        Self::play_catalog_row(self.discover_rows(context), row_index, provider, id, command, activate, cx);
+    }
+
     fn catalog_command(&self, generation: u64, row_index: usize, provider: &str, id: &str,
+        command: SongContextCommand, from_double_click: bool, cx: &mut Context<Self>) {
+        if generation != self.menu_generation { return; }
+        Self::play_catalog_row(self.visible_song_rows(cx), row_index, provider, id, command, from_double_click, cx);
+    }
+
+    fn play_catalog_row(rows: &[CatalogItem], row_index: usize, provider: &str, id: &str,
         command: SongContextCommand, from_double_click: bool, cx: &mut Context<Self>) {
         use meliora_core::online_sources::lx_resolver::{self, AuthorizedLxTrack, LxQuality};
         use meliora_playback::queue::QueueItemData;
-        if generation != self.menu_generation { return; }
-        let rows = self.visible_song_rows(cx);
         let Some(item) = rows.get(row_index).filter(|row| row.provider.id() == provider && row.id == id && row.category == CatalogCategory::Songs) else { return; };
         let Some(selection) = lx_resolver::selection_for_play(item.provider) else {
             let message = localized(language(cx),
@@ -1726,5 +1779,42 @@ impl Render for OnlineCatalog {
                     .child(self.toolbar.clone()),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod discover_play_tests {
+    use super::{CatalogProvider, CatalogCategory, CatalogItem, CatalogHome, CatalogDetail,
+        DiscoverTrackContext, DiscoverCollectionId, DiscoverCollectionKind, DiscoverProviderId, discover_rows};
+    fn item(provider: CatalogProvider, category: CatalogCategory, id: &str) -> CatalogItem {
+        CatalogItem {
+            provider, category, id: id.into(), title: "Synthetic".into(),
+            artist: String::new(), album: String::new(), album_id: None,
+            duration_ms: None, count: None, artwork: None,
+        }
+    }
+    #[test]
+    fn recommendation_and_chart_context_never_mix_or_accept_wrong_provider() {
+        let wy = CatalogProvider::Netease;
+        let home = CatalogHome {
+            recommendations: Ok(vec![]), charts: Ok(vec![]),
+            previews: [
+                Ok(CatalogDetail { collection: item(wy, CatalogCategory::Playlists, "12"),
+                    tracks: vec![item(wy, CatalogCategory::Songs, "1")], total: None, play_count: None }),
+                Ok(CatalogDetail { collection: item(wy, CatalogCategory::Playlists, "13"),
+                    tracks: vec![item(wy, CatalogCategory::Songs, "2")], total: None, play_count: None }),
+            ],
+            daily: Ok((vec![item(wy, CatalogCategory::Songs, "3")], false)),
+        };
+        let chart = |provider: &str, kind, id: &str| DiscoverTrackContext::ChartPreview {
+            chart_id: DiscoverCollectionId::new(DiscoverProviderId::new(provider), kind, id),
+        };
+        let rows = |ctx: DiscoverTrackContext| discover_rows(Some(&home), &ctx);
+        assert_eq!(rows(DiscoverTrackContext::DailyRecommendations)[0].id, "3");
+        assert_eq!(rows(chart("wy", DiscoverCollectionKind::Chart, "12"))[0].id, "1");
+        assert_eq!(rows(chart("wy", DiscoverCollectionKind::Chart, "13"))[0].id, "2");
+        assert!(rows(chart("kw", DiscoverCollectionKind::Chart, "12")).is_empty());
+        assert!(rows(chart("wy", DiscoverCollectionKind::Album, "12")).is_empty());
+        assert!(rows(chart("wy", DiscoverCollectionKind::Chart, "99")).is_empty());
     }
 }

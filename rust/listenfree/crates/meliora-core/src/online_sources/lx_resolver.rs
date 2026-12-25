@@ -191,6 +191,72 @@ impl AuthorizedLxTrack {
         )
     }
 
+    /// Same source identity and metadata as musicUrl; lyrics have their
+    /// own declared action, not a quality or media URL request.
+    pub fn lyric_event(&self, item: &CatalogItem) -> Result<Value, HostError> {
+        let mut event = self.music_event(item)?;
+        event["action"] = json!("lyric");
+        event["info"]["type"] = json!("lyric");
+        Ok(event)
+    }
+
+    /// Same isolated worker and exact selection/grant checks as playback.
+    /// Neither URLs nor arbitrary response fields cross the typed boundary.
+    pub async fn resolve_lyrics(
+        &self,
+        store: &Path,
+        item: &CatalogItem,
+    ) -> Result<ResolvedLxLyrics, HostError> {
+        let event = self.lyric_event(item)?;
+        if probe_supports_lyrics(self) {
+            let result = Session::run_approved(store, &self.selection, event).await?;
+            return self.finish_lyrics(result);
+        }
+        // Standard online LX scripts usually expose only musicUrl. Preserve
+        // ListenFree's native WY lyric API, but require the same explicit
+        // selection AND approval for music.163.com; no ambient HTTP fallback.
+        if self.platform != LxCatalogPlatform::Netease || !probe_matches_play(self) {
+            return Err(HostError::Rejected);
+        }
+        let broker = self.lyric_broker(store)?;
+        let url = self.netease_lyric_url()?;
+        use super::lx_host::SourceHostTransport;
+        let packet = json!({"url":url.as_str(),"options":{"method":"GET","headers":{
+            "Referer":"https://music.163.com/",
+            "Accept":"application/json"
+        }}});
+        let reply = broker.request(packet).await?;
+        if reply["response"]["statusCode"] != 200 || !broker.is_current() {
+            return Err(HostError::Rejected);
+        }
+        let lyrics = LxLyrics::from_netease(&reply["body"])?;
+        Ok(ResolvedLxLyrics { lyrics, broker })
+    }
+    fn lyric_broker(&self, store: &Path) -> Result<std::sync::Arc<super::lx_https::ApprovedHttpsBroker>, HostError> {
+        let approved = crate::source_store::ApprovedSource::capture_for_selection(store, &self.selection)
+            .map_err(|_| HostError::NetworkPolicy)?;
+        let broker = std::sync::Arc::new(super::lx_https::ApprovedHttpsBroker::from_grant(approved.grant().clone())?);
+        // No network operation until exact origin authorization was checked.
+        broker.validate_media_url(self.netease_lyric_url()?.as_str())?;
+        Ok(broker)
+    }
+    fn netease_lyric_url(&self) -> Result<url::Url, HostError> {
+        if self.platform != LxCatalogPlatform::Netease || !valid_id(&self.track_id) {
+            return Err(HostError::Protocol);
+        }
+        let mut url = url::Url::parse("https://music.163.com/api/song/lyric").expect("fixed HTTPS URL");
+        url.query_pairs_mut().append_pair("id",&self.track_id).append_pair("lv","-1")
+            .append_pair("tv","-1").append_pair("rv","-1").append_pair("yv","-1");
+        Ok(url)
+    }
+    fn finish_lyrics(&self, result: ApprovedResult) -> Result<ResolvedLxLyrics, HostError> {
+        if !result.broker.bound_to_selection(&self.selection) || !result.broker.is_current() {
+            return Err(HostError::NetworkPolicy);
+        }
+        let lyrics = LxLyrics::from_value(&result.value)?;
+        Ok(ResolvedLxLyrics { lyrics, broker: result.broker })
+    }
+
     /// Actual production resolver, never a Linux unsandboxed fallback.
     /// Return media authority paired with the URL, not a naked string.
     /// The caller must keep the transient URL in memory and use this exact
@@ -261,6 +327,28 @@ fn supports(declarations: &[super::lx_host::DeclaredSource], provider: CatalogPr
 pub fn probe_supports(provider: CatalogProvider) -> bool {
     cfg!(windows) && PROBE.lock().ok().and_then(|p| p.as_ref().map(|p| supports(&p.declarations, provider))).unwrap_or(false)
 }
+/// Only a verified, explicitly reconnected source advertising this
+/// optional action may run a lyric request in the product. Ordinary LX
+/// online sources typically declare musicUrl only; never guess support.
+pub fn probe_supports_lyrics(key: &AuthorizedLxTrack) -> bool {
+    cfg!(windows) && PROBE.lock().ok().and_then(|p| p.as_ref().map(|p|
+        &p.selection == key.selection() &&
+        p.declarations.iter().any(|d| d.platform == key.platform().id()
+            && d.actions.iter().any(|action| action == "lyric"))
+    )).unwrap_or(false)
+}
+fn probe_matches_play(key: &AuthorizedLxTrack) -> bool {
+    let provider = match key.platform() {
+        LxCatalogPlatform::Kuwo => CatalogProvider::Kuwo,
+        LxCatalogPlatform::Netease => CatalogProvider::Netease,
+    };
+    cfg!(windows) && PROBE.lock().ok().and_then(|p| p.as_ref().map(|p|
+        &p.selection == key.selection() && supports(&p.declarations, provider)
+    )).unwrap_or(false)
+}
+pub fn can_request_lyrics(key: &AuthorizedLxTrack) -> bool {
+    probe_supports_lyrics(key) || (key.platform() == LxCatalogPlatform::Netease && probe_matches_play(key))
+}
 /// Click-time revalidation. Every actual resolve and transport open still
 /// verifies the current generation and exact declaration independently.
 pub fn selection_for_play(provider: CatalogProvider) -> Option<SourceSelection> {
@@ -273,6 +361,104 @@ pub fn selection_for_play(provider: CatalogProvider) -> Option<SourceSelection> 
     };
     (crate::source_store::current_selection(&crate::source_store::profile_store())
         .ok().flatten().as_ref() == Some(&selection)).then_some(selection)
+}
+
+/// A bounded, typed response from the documented LX lyric API. No URL,
+/// account, arbitrary object fields or invented word timing are retained.
+pub struct LxLyrics {
+    pub lyric: String,
+    pub translation: Option<String>,
+    pub romanization: Option<String>,
+    pub word_timing: Option<String>,
+}
+impl LxLyrics {
+    pub(crate) fn from_value(value: &Value) -> Result<Self, HostError> {
+        const MAX_TOTAL: usize = 256 * 1024;
+        const MAX_LINES: usize = 4096;
+        let mut remaining = MAX_TOTAL;
+        let mut read = |key: &str| -> Result<Option<String>, HostError> {
+            let Some(v) = value.get(key) else { return Ok(None) };
+            if v.is_null() { return Ok(None); }
+            let text = v.as_str().ok_or(HostError::Protocol)?;
+            remaining = remaining.checked_sub(text.len()).ok_or(HostError::Limit)?;
+            if text.lines().count() > MAX_LINES { return Err(HostError::Limit); }
+            Ok(Some(text.to_owned()))
+        };
+        let lyric = read("lyric")?.ok_or(HostError::Protocol)?;
+        let translation = read("tlyric")?;
+        let romanization = read("rlyric")?;
+        let word_timing = read("lxlyric")?;
+        Ok(Self { lyric, translation, romanization, word_timing })
+    }
+    /// Original matchedLyricBundle contract (legacy lyric_matching.h 41–46).
+    /// Keep only typed lyric strings, prefer matching word-timed auxiliaries
+    /// when authentic YRC exists, otherwise use the ordinary LRC variants.
+    fn from_netease(value: &Value) -> Result<Self, HostError> {
+        if value["code"] != 200 { return Err(HostError::Rejected); }
+        let track = |key: &str| value[key]["lyric"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let raw = track("yrc").unwrap_or("");
+        if raw.len() > 256 * 1024 { return Err(HostError::Limit); }
+        let words = netease_words_to_lx(raw);
+        let has_words = words.is_some();
+        let aux = |timed: &str, ordinary: &str| {
+            if has_words { track(timed).or_else(|| track(ordinary)) }
+            else { track(ordinary) }
+        };
+        Self::from_value(&json!({
+            "lyric": track("lrc").unwrap_or(""),
+            "lxlyric": words,
+            "tlyric": aux("ytlrc","tlyric"),
+            "rlyric": aux("yromalrc","romalrc")
+        }))
+    }
+
+}
+// Exact absolute-to-line-relative adapter, following original
+// neteaseWordLyrics. No inferred timings if the provider omits word tuples.
+fn netease_words_to_lx(raw: &str) -> Option<String> {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let mut timed = false;
+    if raw.lines().count() > 4096 { return None; }
+    for line in raw.lines() {
+        let Some((head, body)) = line.strip_prefix('[').and_then(|s| s.split_once(']')) else { continue };
+        let Some((start, duration)) = head.split_once(',') else { continue };
+        let (Ok(start), Ok(_duration)) = (start.parse::<u64>(), duration.parse::<u64>()) else { continue };
+        write!(&mut out,"[{:02}:{:02}.{:03}]",start/60000,start/1000%60,start%1000).ok()?;
+        let mut rest = body;
+        while let Some((before, after)) = rest.split_once('(') {
+            out.push_str(before);
+            let Some((tag, tail)) = after.split_once(')') else {
+                out.push('('); out.push_str(after); rest = ""; break;
+            };
+            let mut parts = tag.split(',');
+            let parsed = (parts.next().and_then(|x|x.parse::<u64>().ok()),
+                parts.next().and_then(|x|x.parse::<u64>().ok()),
+                parts.next().and_then(|x|x.parse::<u64>().ok()),parts.next());
+            if let (Some(absolute),Some(length),Some(_),None) = parsed {
+                write!(&mut out,"<{},{}>", absolute.saturating_sub(start), length).ok()?;
+                timed = true;
+            } else {
+                out.push('('); out.push_str(tag); out.push(')');
+            }
+            rest = tail;
+            if out.len() > 256 * 1024 { return None; }
+        }
+        out.push_str(rest); out.push('\n');
+        if out.len() > 256 * 1024 { return None; }
+    }
+    timed.then_some(out)
+}
+
+pub struct ResolvedLxLyrics {
+    pub lyrics: LxLyrics,
+    broker: std::sync::Arc<super::lx_https::ApprovedHttpsBroker>,
+}
+impl ResolvedLxLyrics {
+    /// Recheck the still-current authorization at the consumer boundary.
+    pub fn is_current(&self, key: &AuthorizedLxTrack) -> bool {
+        self.broker.bound_to_selection(key.selection()) && self.broker.is_current()
+    }
 }
 
 /// Deliberately neither Debug nor serde: signed media URLs are ephemeral.
@@ -297,6 +483,95 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+    #[test]
+    fn authorized_lyric_request_and_bounded_payload() {
+        let (_root, selection) = selected();
+        let song = track(CatalogProvider::Netease);
+        let key = AuthorizedLxTrack::from_catalog(selection, &song, LxQuality::Lossless).unwrap();
+        let event = key.lyric_event(&song).unwrap();
+        assert_eq!(event["action"], "lyric");
+        assert_eq!(event["info"]["type"], "lyric");
+        assert_eq!(event["info"]["musicInfo"]["id"], song.id);
+        assert!(key.lyric_event(&track(CatalogProvider::Kuwo)).is_err());
+        let data = LxLyrics::from_value(&json!({
+            "lyric":"[00:01.00]Synthetic A","tlyric":"[00:01.00]合成",
+            "rlyric":null,"lxlyric":"[00:01.00]<0,100>A",
+            "url":"https://example.invalid/ignored"
+        })).unwrap();
+        assert_eq!(data.translation.as_deref(), Some("[00:01.00]合成"));
+        assert!(data.romanization.is_none());
+        assert!(data.word_timing.is_some());
+        assert!(LxLyrics::from_value(&json!({"lyric":42})).is_err());
+        assert!(LxLyrics::from_value(&json!({"lyric":"x".repeat(256*1024),"rlyric":"x"})).is_err());
+        assert!(LxLyrics::from_value(&json!({"lyric":"a\n".repeat(4097)})).is_err());
+    }
+    #[test]
+    fn original_netease_lyrics_route_word_and_secondary_selection() {
+        let (root, selection) = selected();
+        let item = track(CatalogProvider::Netease);
+        let key = AuthorizedLxTrack::from_catalog(selection, &item, LxQuality::Lossless).unwrap();
+        let url = key.netease_lyric_url().unwrap();
+        assert_eq!(url.host_str(), Some("music.163.com"));
+        assert_eq!(url.path(), "/api/song/lyric");
+        assert_eq!(url.query_pairs().find(|(k,_)| k=="id").unwrap().1, item.id);
+        // only example.com is approved in selected(); native route cannot
+        // bypass the approved source origin list or touch the network.
+        assert!(key.lyric_broker(&root.0.join("store")).is_err());
+        let response = json!({"code":200,
+            "lrc":{"lyric":"[00:01.000]AB"},
+            "yrc":{"lyric":"[1000,500](1000,80,0)A(1080,120,0)B"},
+            "tlyric":{"lyric":"[00:01.000]ordinary"},
+            "ytlrc":{"lyric":"[00:01.000]timed"},
+            "romalrc":{"lyric":"[00:01.000]reading"}
+        });
+        let result = LxLyrics::from_netease(&response).unwrap();
+        assert_eq!(result.word_timing.as_deref(),Some("[00:01.000]<0,80>A<80,120>B\n"));
+        assert_eq!(result.translation.as_deref(),Some("[00:01.000]timed"));
+        assert_eq!(result.romanization.as_deref(),Some("[00:01.000]reading"));
+        let mut invalid = response;
+        invalid["yrc"]["lyric"] = json!("invalid");
+        let result = LxLyrics::from_netease(&invalid).unwrap();
+        assert!(result.word_timing.is_none());
+        assert_eq!(result.translation.as_deref(),Some("[00:01.000]ordinary"));
+        assert!(LxLyrics::from_netease(&json!({"code":403})).is_err());
+    }
+    #[tokio::test]
+    async fn trusted_child_lyric_result_cannot_survive_source_generation_change() {
+        use crate::source_store::ApprovedSource;
+        use super::super::lx_https::ApprovedHttpsBroker;
+        use std::sync::Arc;
+        let exe = std::fs::canonicalize(std::env::var_os("LISTENFREE_TEST_SOURCEHOST")
+            .expect("build the pinned independent SourceHost first")).unwrap();
+        let root = Scratch(std::env::temp_dir().join(format!(
+            "lf-lx-lyric-{}-{}", std::process::id(), rand::random::<u64>()
+        )));
+        std::fs::create_dir(&root.0).unwrap();
+        let fixture = root.0.join("synthetic.js");
+        let store = root.0.join("store");
+        std::fs::write(&fixture, r#"lx.on('request',e=>{
+            if(e.source!=='wy'||e.action!=='lyric'||e.info.type!=='lyric')throw Error('unexpected event');
+            return {lyric:'[00:01.00]Synthetic',tlyric:'[00:01.00]合成',rlyric:null,lxlyric:'[00:01.00]<0,40>S'};
+        });lx.send('inited',{sources:{wy:{name:'Synthetic',type:'music',actions:['musicUrl','lyric'],qualitys:['flac']}}});"#).unwrap();
+        let row = PendingSource::inspect(&fixture).unwrap().import(&store).unwrap();
+        approve_origins(&store, &row.digest, &["https://example.com".into()]).unwrap();
+        select_source(&store, &row.digest).unwrap();
+        let selection = current_selection(&store).unwrap().unwrap();
+        let approved = ApprovedSource::capture_for_selection(&store, &selection).unwrap();
+        let broker = Arc::new(ApprovedHttpsBroker::from_grant(approved.grant().clone()).unwrap());
+        let item = track(CatalogProvider::Netease);
+        let key = AuthorizedLxTrack::from_catalog(selection, &item, LxQuality::Lossless).unwrap();
+        let event = key.lyric_event(&item).unwrap();
+        let value = Session::run_trusted_fixture(&exe, broker.clone(), approved.script(), event.clone()).await.unwrap();
+        let resolved = key.finish_lyrics(ApprovedResult { value: value.clone(), broker: broker.clone() }).unwrap();
+        assert!(resolved.is_current(&key));
+        assert_eq!(resolved.lyrics.translation.as_deref(), Some("[00:01.00]合成"));
+        select_source(&store, &row.digest).unwrap();
+        assert!(!resolved.is_current(&key));
+        assert!(key.finish_lyrics(ApprovedResult { value, broker: broker.clone() }).is_err());
+        assert_eq!(Session::run_trusted_fixture(&exe, broker, approved.script(), event).await,
+            Err(HostError::NetworkPolicy));
+    }
+
     #[test]
     fn marker_and_grant_are_bound_to_selection_not_transient_url() {
         let (root, selection) = selected();

@@ -149,6 +149,24 @@ pub struct Lyrics {
     accent_for: Option<ManagedImageKey>,
 }
 
+/// Called by the original source settings workflow, after revocation,
+/// selection change and reconnect. Do not keep old authorized lyrics or
+/// let a callback from the prior grant update any lyrics surface.
+#[cfg(feature = "online_sources")]
+pub(crate) fn source_capability_changed(cx: &mut App) {
+    let Some(model) = cx.try_global::<crate::ui::desktop_lyrics::DesktopLyricsState>()
+        .map(|state| state.lyrics.clone()) else { return };
+    model.update(cx, |this, cx| {
+        let track = cx.global::<PlaybackInfo>().current_track.read(cx).clone();
+        if !track.as_ref().is_some_and(|t| meliora_core::online_sources::is_reserved_queue_path(t.get_path())) { return; }
+        this.load_generation = this.load_generation.wrapping_add(1);
+        this.reset_track_state();
+        this.load_pending = !Lyrics::visible(cx);
+        if !this.load_pending { this.load_lyrics_for_track(track, cx); }
+        else { cx.notify(); }
+    });
+}
+
 impl Lyrics {
     pub fn new(cx: &mut App) -> Entity<Self> {
         cx.new(|cx| {
@@ -179,22 +197,6 @@ impl Lyrics {
             let startup_visible = *cx.global::<Models>().show_lyrics.read(cx)
                 || *cx.global::<Models>().immersive.read(cx)
                 || crate::ui::desktop_lyrics::is_open(cx);
-            if startup_visible {
-                let initial_track_path = initial_track.as_ref().map(|t| t.get_path().clone());
-                let pool = cx.global::<crate::ui::app::Pool>().0.clone();
-                cx.spawn(async move |this, cx| {
-                    let loaded = Self::load_lyrics_via_runtime(pool, initial_track_path).await;
-
-                    this.update(cx, |this: &mut Self, cx| {
-                        if this.load_generation != 0 {
-                            return;
-                        }
-                        this.apply_loaded_lyrics(loaded.0, loaded.1, cx);
-                    })
-                    .ok();
-                })
-                .detach();
-            }
 
             cx.observe(&current_track, |this: &mut Lyrics, ct, cx| {
                 let track = ct.read(cx).clone();
@@ -211,9 +213,12 @@ impl Lyrics {
                     || *cx.global::<Models>().immersive.read(cx)
                     || crate::ui::desktop_lyrics::is_open(cx);
                 if !visible {
+                    this.load_generation = this.load_generation.wrapping_add(1);
                     this.load_pending = true;
+                    this.reset_track_state();
                     return;
                 }
+                this.load_pending = false;
                 this.load_lyrics_for_track(track, cx);
             })
             .detach();
@@ -223,6 +228,16 @@ impl Lyrics {
             let queue = cx.global::<Models>().queue.clone();
             cx.observe(&queue, |this: &mut Lyrics, _, cx| {
                 this.resolve_accent(cx);
+                #[cfg(feature = "online_sources")]
+                if this.load_pending && Lyrics::visible(cx) {
+                    let track = cx.global::<PlaybackInfo>().current_track.read(cx).clone();
+                    if track.as_ref().is_some_and(|t| meliora_core::online_sources::is_reserved_queue_path(t.get_path()))
+                        && track.as_ref().and_then(|t| Lyrics::authorized_item(t.get_path(), cx)).is_some()
+                    {
+                        this.load_pending = false;
+                        this.load_lyrics_for_track(track, cx);
+                    }
+                }
             })
             .detach();
 
@@ -369,6 +384,9 @@ impl Lyrics {
                 accent_for: None,
             };
             this.resolve_accent(cx);
+            if startup_visible {
+                this.load_lyrics_for_track(initial_track, cx);
+            }
             this
         })
     }
@@ -734,10 +752,84 @@ impl Lyrics {
         self.load_lyrics_for_track(track, cx);
     }
 
+    #[cfg(feature = "online_sources")]
+    fn visible(cx: &App) -> bool {
+        *cx.global::<Models>().show_lyrics.read(cx)
+            || *cx.global::<Models>().immersive.read(cx)
+            || crate::ui::desktop_lyrics::is_open(cx)
+    }
+
+    #[cfg(feature = "online_sources")]
+    fn authorized_item(path: &std::path::Path, cx: &App) -> Option<(
+        meliora_core::online_sources::lx_resolver::AuthorizedLxTrack,
+        meliora_core::online_sources::OnlineDisplay,
+    )> {
+        use meliora_core::online_sources::OnlineIdentity;
+        let queue = cx.global::<Models>().queue.read(cx);
+        let data = queue.data.read_recovered();
+        let item = data.get(queue.position)?;
+        if item.get_path() != path { return None; }
+        let Some(OnlineIdentity::AuthorizedLx(key)) = item.online_identity() else { return None; };
+        if key.queue_marker() != path { return None; }
+        Some((key.clone(), item.persisted_display()?))
+    }
+
+    #[cfg(feature = "online_sources")]
+    fn load_authorized_lyrics(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        use meliora_core::online_sources::lx_resolver::can_request_lyrics;
+        self.reset_track_state();
+        self.position_ms = *cx.global::<PlaybackInfo>().position.read(cx);
+        self.load_generation = self.load_generation.wrapping_add(1);
+        let generation = self.load_generation;
+        cx.notify();
+        let Some((key, display)) = Self::authorized_item(&path, cx) else {
+            // SongChanged can arrive before QueuePositionChanged. Revisit
+            // on the queue notification, but never look up another item.
+            self.load_pending = true;
+            return;
+        };
+        if !can_request_lyrics(&key) { return; }
+        self.load_pending = false;
+        let catalog = key.catalog_from_display(&display);
+        let expected = key.clone();
+        // No persistent/cross-generation cache. The session and its broker
+        // independently check authorization, including during result return.
+        cx.spawn(async move |this, cx| {
+            let result = meliora_core::RUNTIME.spawn(async move {
+                let store = meliora_core::source_store::profile_store();
+                let result = key.resolve_lyrics(&store, &catalog).await.ok()?;
+                let parsed = lrc::parse_authorized_lyrics(&result.lyrics).map(Arc::new);
+                Some((result, parsed))
+            }).await.ok().flatten();
+            let Some((result, parsed)) = result else { return };
+            this.update(cx, |this, cx| {
+                let current = cx.global::<PlaybackInfo>().current_track.read(cx);
+                if this.load_generation != generation
+                    || !current.as_ref().is_some_and(|t| *t.get_path() == path)
+                    || Self::authorized_item(&path, cx).is_none_or(|(key, _)| key != expected)
+                    || !result.is_current(&expected)
+                { return; }
+                if !Self::visible(cx) { this.load_pending = true; return; }
+                let content = if parsed.is_none() && !result.lyrics.lyric.trim().is_empty() {
+                    Some(result.lyrics.lyric)
+                } else { None };
+                this.position_ms = *cx.global::<PlaybackInfo>().position.read(cx);
+                this.apply_loaded_lyrics(content, parsed, cx);
+            }).ok();
+        }).detach();
+    }
+
     /// 当前曲目的完整歌词加载路径：在线分发（kugou 注册表）+
     /// 本地 sidecar/DB + 每曲缓存命中。切歌观察者与可见性补跑共用；调用方
     /// 保证面板或沉浸页可见。
     fn load_lyrics_for_track(&mut self, track: Option<CurrentTrack>, cx: &mut Context<Self>) {
+        #[cfg(feature = "online_sources")]
+        if let Some(path) = track.as_ref().map(|t| t.get_path())
+            .filter(|p| meliora_core::online_sources::is_reserved_queue_path(p))
+        {
+            self.load_authorized_lyrics(path.clone(), cx);
+            return;
+        }
         #[cfg(feature = "kugou")]
         if track
             .as_ref()
