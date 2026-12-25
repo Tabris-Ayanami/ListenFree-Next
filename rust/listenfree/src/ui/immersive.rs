@@ -166,18 +166,30 @@ const CLASSIC_LYRICS_INTERACTION_TIMEOUT: Duration = Duration::from_millis(crate
 const CLASSIC_LYRICS_BASE_PAD_Y: f32 = 8.0;
 const CLASSIC_LYRICS_ACTIVE_PAD_Y: f32 = 10.0;
 
-/// 进入或离开沉浸模式：翻转 [`Models::immersive`] 并同步切换主窗口的 OS 全屏
-/// 状态。所有入口（快捷键、侧栏开关、信息区双击、退出按钮）都汇入这里。
+/// Classic Now Playing is a page inside AppShell, not an OS fullscreen
+/// command. Preserve the existing explicit immersive shortcut/utility action.
+static EXPLICIT_FULLSCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn open_now_playing(cx: &mut App) {
+    let flag=cx.global::<Models>().immersive.clone();
+    if !*flag.read(cx) { flag.write(cx,true); }
+}
+
+pub(super) fn explicit_fullscreen() -> bool {
+    EXPLICIT_FULLSCREEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn set_immersive(entering: bool, cx: &mut App) {
     let immersive = cx.global::<Models>().immersive.clone();
-    if *immersive.read(cx) == entering {
-        return;
-    }
+    if *immersive.read(cx) == entering { return; }
+    if !entering { cx.global::<Models>().detail_show_queue.clone().write(cx,false); }
     immersive.write(cx, entering);
-    // 这里运行在点击/按键处理器的窗口更新上下文里，同步调 window.update 是
-    // 重入、会被静默吞掉（进入分支的日志从不出现）——推到本轮 effect 之后，
-    // 与 focus_main_window 的 defer 模式一致。
-    cx.defer(move |cx| crate::ui::app::set_main_window_fullscreen(entering, cx));
+    if entering {
+        EXPLICIT_FULLSCREEN.store(true,std::sync::atomic::Ordering::Relaxed);
+        cx.defer(|cx| crate::ui::app::set_main_window_fullscreen(true,cx));
+    } else if EXPLICIT_FULLSCREEN.swap(false,std::sync::atomic::Ordering::Relaxed) {
+        cx.defer(|cx| crate::ui::app::set_main_window_fullscreen(false,cx));
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -1219,6 +1231,7 @@ pub struct ImmersiveView {
     focus_pending: bool,
     /// 镜像 `Models::immersive`；守每次观察者的 `notify`。
     active: bool,
+    cover_in_transition: bool,
     /// 沉浸模式下的舞台展示形态：Classic（ListenFree 经典双栏）、PosterWall（瀑布流海报墙）、KineticLyrics（随意跳动巨幕歌词）。
     stage_mode: ImmersiveStageMode,
     classic_visible: Entity<bool>,
@@ -1370,10 +1383,10 @@ impl ImmersiveView {
                 this.current_library_track.as_ref().map(|t| t.id)
             });
 
-            // 全屏切换本身住在 `set_immersive`（它需要窗口句柄）；这个观察者
-            // 只把旗标镜像进视图自己的状态。
+            // On close, MainWindow keeps presentation alive until the outgoing
+            // morph finishes; otherwise the old background would be cleared mid-flight.
             cx.observe(&immersive_flag, |this: &mut ImmersiveView, flag, cx| {
-                this.set_active(*flag.read(cx), cx);
+                if *flag.read(cx) { this.set_active(true, cx); }
             })
             .detach();
 
@@ -1542,6 +1555,7 @@ impl ImmersiveView {
                 focus_handle: cx.focus_handle(),
                 focus_pending: initial_active,
                 active: initial_active,
+                cover_in_transition: false,
                 stage_mode: ImmersiveStageMode::Classic,
                 classic_visible,
                 classic_progress,
@@ -1635,6 +1649,22 @@ impl ImmersiveView {
             self.focus_pending = true;
             cx.notify();
         }
+    }
+
+    pub(super) fn set_morph_presentation(&mut self, visible:bool, hide_cover:bool, cx:&mut Context<Self>) {
+        self.set_active(visible,cx);
+        if self.cover_in_transition != hide_cover {
+            self.cover_in_transition=hide_cover;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn morph_cover_target(&self,w:f32,h:f32)->Option<super::now_playing_morph::Frame> {
+        if self.stage_mode!=ImmersiveStageMode::Classic {return None;}
+        let l=compute_classic_layout(w,h);
+        Some(super::now_playing_morph::Frame::new(
+            l.panel_x+(l.controls_width-l.cover_size)*0.5,l.panel_y,
+            l.cover_size,l.cover_size,l.cover_corner_radius))
     }
 
     fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
@@ -3242,7 +3272,9 @@ impl ImmersiveView {
                     .w(px(layout.controls_width))
                     .flex()
                     .justify_center()
-                    .child(artwork),
+                    .child(if self.cover_in_transition {
+                        div().size(px(layout.cover_size)).into_any_element()
+                    } else { artwork.into_any_element() }),
             )
             .child(title_area)
             .child(
@@ -3302,17 +3334,7 @@ impl ImmersiveView {
             })
             .tooltip(build_tooltip(tr!("QUEUE_TITLE")))
             .on_click(|_, _, cx| {
-                let show_queue = cx.global::<Models>().show_queue.clone();
-                let show_lyrics = cx.global::<Models>().show_lyrics.clone();
-                show_queue.update(cx, |v, cx| {
-                    *v = true;
-                    cx.notify();
-                });
-                show_lyrics.update(cx, |v, cx| {
-                    *v = false;
-                    cx.notify();
-                });
-                set_immersive(false, cx);
+                cx.global::<Models>().detail_show_queue.clone().write(cx,true);
             })
             .child(
                 icon(PLAYLIST)

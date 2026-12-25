@@ -52,6 +52,7 @@ use super::{
     global_actions::register_actions,
     header::Header,
     immersive::ImmersiveView,
+    now_playing_morph::{Frame as MorphFrame, Motion as DetailMotion, QueueMotion, Source as MorphSource},
     library::{
         Library,
         album_view::mosaic_host::{AlbumMosaicHost, MosaicHostGlobal},
@@ -89,6 +90,9 @@ pub(crate) struct MainWindow {
     pub track_editor: Option<Entity<super::library::track_editor::TrackEditorDialog>>,
     pub track_editor_generation: u64,
     canvas_transition: meliora_ui_core::canvas_background::ColorTransition,
+    detail_motion: DetailMotion,
+    detail_source: Option<MorphSource>,
+    detail_queue_motion: QueueMotion,
 }
 
 impl Render for MainWindow {
@@ -106,7 +110,29 @@ impl Render for MainWindow {
 
         let show_about = *self.show_about.read(cx);
         let immersive = *self.immersive.read(cx);
-        if immersive {
+        let vp=window.viewport_size();
+        let (vw,vh)=(vp.width.as_f32(),vp.height.as_f32());
+        let reduced=super::util::reduced_motion_enabled(cx) || super::immersive::explicit_fullscreen() || window.is_fullscreen();
+        let morph=self.detail_motion.update(std::time::Instant::now(),immersive,reduced);
+        let cover_target=self.immersive_view.read(cx).morph_cover_target(vw,vh);
+        self.immersive_view.update(cx, |view,cx| view.set_morph_presentation(immersive||morph.moving,morph.moving&&cover_target.is_some(),cx));
+        self.controls.update(cx, |controls,cx| controls.set_detail_transition(morph.moving,cx));
+        let morph_source=if morph.moving {
+            window.request_animation_frame();
+            let source=*self.detail_source.get_or_insert_with(|| self.controls.read(cx).morph_source(vw,vh,cx));
+            Some(source.resized(vw,vh))
+        } else {
+            if !immersive { self.detail_source=None; }
+            None
+        };
+        self.right_sidebar.set_detail_presentation(immersive&&!morph.moving,cx);
+        if immersive && !morph.moving {
+            let detail_queue = cx.global::<Models>().detail_show_queue.clone();
+            let detail_queue_open = *detail_queue.read(cx);
+            let (queue_phase,queue_moving)=self.detail_queue_motion.update(std::time::Instant::now(),detail_queue_open,super::util::reduced_motion_enabled(cx));
+            if queue_moving {window.request_animation_frame();}
+            let queue_width=vw.min(520.0);
+            let queue_tint=meliora_ui_core::canvas_background::theme(cx).background_secondary.opacity(0.80);
             // 沉浸模式取代整个库布局；toast 层保留，通知仍然可见。window_chrome
             // 跳过——全屏下系统装饰本来就没有。
             return div()
@@ -115,10 +141,21 @@ impl Render for MainWindow {
                 .key_context("app")
                 .capture_key_up(super::settings::shortcut_host::release)
                 .size_full()
+                .relative()
+                .overflow_hidden()
                 .child(self.immersive_view.clone())
+                .when(queue_phase>0.001 || queue_moving,|root|root
+                    .child(div().id("now-playing-queue-mask").absolute().inset_0().occlude()
+                        .bg(rgba(0x00000048)).opacity(queue_phase)
+                        .on_click(move |_,_,cx| detail_queue.write(cx,false)))
+                    .child(div().absolute().top_0().left(px(-queue_width*(1.0-queue_phase))).h_full().w(px(queue_width))
+                        .opacity(0.82+0.18*queue_phase)
+                        .occlude().backdrop_filter(super::controls::island_glass_filters())
+                        .bg(queue_tint).child(self.right_sidebar.detail_queue())))
                 .when_some(self.track_editor.clone(), |this, editor| this.child(editor))
                 .child(self.toast_layer.clone());
         }
+        self.detail_queue_motion=QueueMotion::new();
         let show_queue = *self.show_queue.read(cx);
         let show_lyrics = *self.show_lyrics.read(cx);
         let show_sidebar = show_queue || show_lyrics;
@@ -141,6 +178,7 @@ impl Render for MainWindow {
             .key_context("app")
             .capture_key_up(super::settings::shortcut_host::release)
             .size_full()
+            .relative()
             .capture_action({
                 let controls = self.controls.clone();
                 let header=self.header.clone();
@@ -189,7 +227,8 @@ impl Render for MainWindow {
                             .w_full()
                             .flex_shrink_0()
                             .when(mosaic, |el|el.occlude())
-                            .child(self.controls.clone()),
+                            .when(morph.moving, |el|el.h(dock_height))
+                            .when(!morph.moving, |el|el.child(self.controls.clone())),
                     ))
                     .child(
                         // 侧边栏与主内容区共享浮岛上方全部高度
@@ -231,7 +270,7 @@ impl Render for MainWindow {
                                     }),
                             ),
                     )
-                    .when(float_over_songs, |root| {
+                    .when(float_over_songs && !morph.moving, |root| {
                         root.child(div().absolute().left_0().right_0().bottom_0()
                             .child(self.controls.clone()))
                     })
@@ -254,8 +293,40 @@ impl Render for MainWindow {
                     .child(self.missing_folder_dialog.clone())
                     .child(self.corrupt_settings_dialog.clone())
                     .when_some(self.track_editor.clone(), |this, editor| this.child(editor))
-                    .child(self.toast_layer.clone()),
+                    .when(!morph.moving,|d|d.child(self.toast_layer.clone())),
             ))
+            .when_some(morph_source, |outer, source| {
+                let surface=source.surface.mix(MorphFrame::new(0.0,0.0,vw,vh,0.0),morph.surface);
+                let surface_alpha=1.0-((morph.surface-0.45)/0.55).clamp(0.0,1.0);
+                let detail_alpha=(morph.surface/0.85).clamp(0.0,1.0);
+                let island_alpha=(1.0-morph.surface/0.22).clamp(0.0,1.0);
+                let frame=|f:MorphFrame| div().absolute().left(px(f.x)).top(px(f.y)).w(px(f.w)).h(px(f.h)).rounded(px(f.radius));
+                let tint=super::controls::island_tint(cx.global::<super::theme::Theme>());
+                outer
+                    .when(surface_alpha>0.001, |root|root.child(
+                        frame(surface).opacity(surface_alpha)
+                            .backdrop_filter(super::controls::island_glass_filters()).bg(tint)))
+                    .when(detail_alpha>0.001, |root|root.child(
+                        frame(surface).overflow_hidden().opacity(detail_alpha)
+                            .child(div().absolute().left(px(-surface.x)).top(px(-surface.y))
+                                .w(px(vw)).h(px(vh)).child(self.immersive_view.clone()))))
+                    // Float buttons are above the glass surface; only the one shared
+                    // cover is drawn outside the mask. Never blur a second copy of text.
+                    .when(island_alpha>0.001, |root|root.child(
+                        div().absolute().left(px(source.surface.x-source.edge_margin))
+                            .top(px(source.surface.y-2.0)).w(px(vw-(source.surface.x-source.edge_margin).max(0.0)*2.0))
+                            .opacity(island_alpha).child(self.controls.clone())))
+                    .child(div().absolute().inset_0().occlude().on_any_mouse_down(|_,_,cx|cx.stop_propagation()))
+                    .when_some(cover_target,|root,target| {
+                        let cover=source.cover.cover_arc(target,morph.cover);
+                        root.child(frame(cover).id("shared-cover-morph-hitbox").cursor_pointer().occlude()
+                            .on_click(move |_,_,cx| {
+                                if morph.target_open {super::immersive::set_immersive(false,cx)} else {super::immersive::open_now_playing(cx)}
+                            })
+                            .child(self.controls.read(cx).morph_cover(cover,cx)))
+                    })
+                    .child(self.toast_layer.clone())
+            })
     }
 }
 
@@ -529,6 +600,8 @@ fn build_main_window(
             cx.notify();
         })
         .detach();
+        let detail_queue = cx.global::<Models>().detail_show_queue.clone();
+        cx.observe(&detail_queue, |_,_,cx| cx.notify()).detach();
         cx.observe(&show_lyrics, |_, _, cx| {
             cx.notify();
         })
@@ -598,6 +671,9 @@ fn build_main_window(
         }).detach();
         MainWindow {
             canvas_transition: Default::default(),
+            detail_motion: DetailMotion::new(*immersive.read(cx)),
+            detail_source: None,
+            detail_queue_motion: QueueMotion::new(),
             album_mosaic,
             controls,
             sidebar: timed_build("sidebar", &mut view_build_us, || {

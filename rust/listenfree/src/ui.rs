@@ -15,6 +15,7 @@ mod equalizer;
 mod global_actions;
 mod header;
 mod immersive;
+mod now_playing_morph;
 pub use meliora_ui_core::keymap;
 #[cfg(feature = "kugou")]
 mod kugou;

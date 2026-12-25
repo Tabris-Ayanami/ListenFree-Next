@@ -1,5 +1,7 @@
 use std::{
+    cell::RefCell,
     collections::VecDeque,
+    rc::Rc,
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
     sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock},
@@ -1249,6 +1251,24 @@ pub enum ImageReady {
     None,
 }
 
+/// A single current artwork frame retained by a live view for a shared-element
+/// transition; no additional decoding/cache slot. The original image-state
+/// retirement funnel still owns GPU tile disposal and observes Arc holders.
+#[derive(Clone,Default)]
+pub struct CurrentArtwork(Rc<RefCell<Option<(ManagedImageKey,Arc<RenderImage>)>>>);
+impl CurrentArtwork {
+    pub fn clear(&self) { self.0.borrow_mut().take(); }
+    pub fn for_key(&self,key:&ManagedImageKey)->Option<Arc<RenderImage>> {
+        self.0.borrow().as_ref().filter(|(k,_)| k==key).map(|(_,image)|image.clone())
+    }
+    fn publish(&self,key:&ManagedImageKey,image:&Arc<RenderImage>) {
+        let mut slot=self.0.borrow_mut();
+        if !slot.as_ref().is_some_and(|(k,old)| k==key && Arc::ptr_eq(old,image)) {
+            *slot=Some((key.clone(),image.clone()));
+        }
+    }
+}
+
 pub struct ManagedImage {
     key: ManagedImageKey,
     id: ElementId,
@@ -1263,9 +1283,19 @@ pub struct ManagedImage {
     /// [`ImageCacheMode::Backdrop`]（专用小容量 LRU + retrieve 内增强），因此切回同一首歌、
     /// 重进沉浸页都能即时绘制。
     cache: ImageCacheMode,
+    capture_current: Option<CurrentArtwork>,
+    fallback_frame: Option<Arc<RenderImage>>,
 }
 
 impl ManagedImage {
+    pub fn capture_current(mut self, current: CurrentArtwork) -> Self {
+        self.capture_current=Some(current); self
+    }
+    /// Used only for an already displayed, identity-checked low-resolution
+    /// image while the same artwork's larger render-cache image decodes.
+    pub fn fallback_frame(mut self, frame: Option<Arc<RenderImage>>) -> Self {
+        self.fallback_frame=frame; self
+    }
     pub fn object_fit(mut self, object_fit: ObjectFit) -> Self {
         self.object_fit = object_fit;
         self
@@ -1440,7 +1470,10 @@ impl Element for ManagedImage {
             ImageReady::None => None,
         };
 
-        if let Some(image) = image {
+        if let Some(image) = image.as_ref() {
+            if let Some(current)=&self.capture_current { current.publish(&self.key,image); }
+        }
+        if let Some(image) = image.or_else(||self.fallback_frame.clone()) {
             let image_size = image.size(0);
             let new_bounds = self.object_fit.get_bounds(bounds, image_size);
             let mut corners = Corners::default();
@@ -1463,6 +1496,8 @@ pub fn managed_image(id: impl Into<ElementId>, key: ManagedImageKey) -> ManagedI
         object_fit: ObjectFit::Cover,
         thumb_size: 0,
         cache: ImageCacheMode::RenderCache,
+        capture_current: None,
+        fallback_frame: None,
     }
 }
 
@@ -1470,6 +1505,23 @@ pub fn managed_image(id: impl Into<ElementId>, key: ManagedImageKey) -> ManagedI
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn current_artwork_is_identity_bound_and_releases_the_previous_frame() {
+        let holder=CurrentArtwork::default();
+        let a=ManagedImageKey::Album(11);
+        let b=ManagedImageKey::Album(12);
+        let frame=Arc::new(RenderImage::new(smallvec![image::Frame::new(image::RgbaImage::new(2,2))]));
+        holder.publish(&a,&frame);
+        assert!(Arc::ptr_eq(&holder.for_key(&a).unwrap(),&frame));
+        assert!(holder.for_key(&b).is_none());
+        holder.publish(&b,&frame);
+        assert!(holder.for_key(&a).is_none());
+        assert_eq!(Arc::strong_count(&frame),2);
+        holder.clear();
+        assert!(holder.for_key(&b).is_none());
+        assert_eq!(Arc::strong_count(&frame),1);
+    }
 
     #[test]
     fn track_file_key_clone_paired_allocation_bench() {
