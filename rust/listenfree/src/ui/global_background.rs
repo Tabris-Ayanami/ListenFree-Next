@@ -22,6 +22,7 @@ use meliora_ui_core::{
 };
 use smallvec::smallvec;
 use std::{
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -35,8 +36,21 @@ const FADE: Duration = Duration::from_millis(500);
 static BLUR_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum BackgroundSource {
+    Artwork(ManagedImageKey),
+    Image(Option<PathBuf>),
+}
+impl BackgroundSource {
+    fn revision(&self) -> u64 {
+        match self {
+            Self::Artwork(_) => local_artwork_revision(),
+            Self::Image(_) => 0,
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Request {
-    key: ManagedImageKey,
+    key: BackgroundSource,
     revision: u64,
     width: u32,
     height: u32,
@@ -46,7 +60,7 @@ struct Request {
 struct Layer {
     frame: Arc<RenderImage>,
     rgb: u32,
-    stamp: (ManagedImageKey, u64),
+    stamp: (BackgroundSource, u64),
 }
 // GPUI RenderImage stores BGRA bytes. Average the actual cover crop; partial
 // transparency is composited against the same base palette as GlobalBackground.
@@ -134,7 +148,7 @@ fn build_layer(source: Arc<RenderImage>, request: &Request) -> Option<Layer> {
 pub(super) struct GlobalBackground {
     viewport: Option<(u32, u32, f32)>,
     desired: Option<Request>,
-    source: Option<(ManagedImageKey, u64, Arc<RenderImage>)>,
+    source: Option<(BackgroundSource, u64, Arc<RenderImage>)>,
     current: Option<Layer>,
     previous: Option<Layer>,
     fade: Option<Instant>,
@@ -224,21 +238,33 @@ impl GlobalBackground {
         cx.notify();
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let (mode, album_layout, blur) = {
+        let (mode, album_layout, auto_blur, image_blur, image_path) = {
             let s = &cx.global::<SettingsGlobal>().model.read(cx).interface;
-            (s.background_mode, s.album_layout, s.background_auto_blur_px)
+            (
+                s.background_mode,
+                s.album_layout,
+                s.background_auto_blur_px,
+                s.background_blur_px,
+                s.background_image_path.clone(),
+            )
         };
-        if mode != BackgroundMode::AutoCover {
-            if self.desired.is_some() || self.current.is_some() {
-                self.clear(cx);
+        let key = match mode {
+            BackgroundMode::Image => BackgroundSource::Image(image_path),
+            BackgroundMode::AutoCover => match Self::current_key(cx) {
+                Some(key) => BackgroundSource::Artwork(key),
+                None => {
+                    if self.desired.is_some() || self.current.is_some() {
+                        self.clear(cx);
+                    }
+                    return;
+                }
+            },
+            _ => {
+                if self.desired.is_some() || self.current.is_some() {
+                    self.clear(cx);
+                }
+                return;
             }
-            return;
-        }
-        let Some(key) = Self::current_key(cx) else {
-            if self.desired.is_some() || self.current.is_some() {
-                self.clear(cx);
-            }
-            return;
         };
         let models = cx.global::<Models>();
         // Keep the already displayed frame during the library/detail transition,
@@ -257,13 +283,17 @@ impl GlobalBackground {
             return;
         };
         let logical_width = width as f32 / scale;
-        let blur = blur
-            .map(|v| v.min(192))
-            .unwrap_or_else(|| (logical_width * 0.03).round().clamp(0.0, 192.0) as u16);
+        let blur = if mode == BackgroundMode::Image {
+            image_blur.min(192)
+        } else {
+            auto_blur
+                .map(|v| v.min(192))
+                .unwrap_or_else(|| (logical_width * 0.03).round().clamp(0.0, 192.0) as u16)
+        };
         let blur = (f32::from(blur) * scale).round().max(0.0) as u32;
         let base = cx.global::<Theme>().background_primary;
         let dark_base = 0.2126 * base.red + 0.7152 * base.green + 0.0722 * base.blue < 0.5;
-        let revision = local_artwork_revision();
+        let revision = key.revision();
         let request = Request {
             key: key.clone(),
             revision,
@@ -302,12 +332,32 @@ impl GlobalBackground {
                     }
                     let source = match source {
                         Some(source) => source,
-                        None => request_for_work
-                            .key
-                            .retrieve(pool, 0, ImageCacheMode::None)
-                            .await
-                            .ok()
-                            .flatten()?,
+                        None => match &request_for_work.key {
+                            BackgroundSource::Artwork(key) => key
+                                .retrieve(pool, 0, ImageCacheMode::None)
+                                .await
+                                .ok()
+                                .flatten()?,
+                            BackgroundSource::Image(path) => {
+                                let path = path.clone();
+                                meliora_core::RUNTIME
+                                    .spawn_blocking(move || {
+                                        let image = match path {
+                                            Some(path) => {
+                                                super::custom_background::decode_selected_image(
+                                                    &path,
+                                                )
+                                            }
+                                            None => super::custom_background::original_pastel(),
+                                        }
+                                        .ok()?;
+                                        Some(super::custom_background::into_render_image(image))
+                                    })
+                                    .await
+                                    .ok()
+                                    .flatten()?
+                            }
+                        },
                     };
                     if worker_generation.load(Ordering::Acquire) != serial {
                         return None;
@@ -416,13 +466,16 @@ impl Render for GlobalBackground {
             || self
                 .desired
                 .as_ref()
-                .is_some_and(|r| r.revision != local_artwork_revision())
+                .is_some_and(|r| r.revision != r.key.revision())
         {
             self.viewport = Some(viewport);
             self.refresh(cx);
         }
         let s = &cx.global::<SettingsGlobal>().model.read(cx).interface;
-        let draw = s.background_mode == BackgroundMode::AutoCover;
+        let draw = matches!(
+            s.background_mode,
+            BackgroundMode::AutoCover | BackgroundMode::Image
+        );
         let mask = f32::from(s.background_mask.min(100)) / 100.0;
         let reduced = s.reduced_motion;
         let linear = if reduced {
@@ -486,7 +539,7 @@ impl Render for GlobalBackground {
 
 #[cfg(test)]
 mod tests {
-    use super::{Request, build_layer};
+    use super::{BackgroundSource, Request, build_layer};
     use gpui::RenderImage;
     use image::{Frame, RgbaImage, imageops::FilterType};
     use meliora_ui_core::components::managed_image::ManagedImageKey;
@@ -518,7 +571,7 @@ mod tests {
         });
         let source = Arc::new(RenderImage::new(smallvec![Frame::new(input.clone())]));
         let request = Request {
-            key: ManagedImageKey::Album(1),
+            key: BackgroundSource::Artwork(ManagedImageKey::Album(1)),
             revision: 1,
             width: 320,
             height: 240,
@@ -561,7 +614,7 @@ mod tests {
         });
         let source = Arc::new(RenderImage::new(smallvec![Frame::new(input)]));
         let mut request = Request {
-            key: ManagedImageKey::Album(1),
+            key: BackgroundSource::Artwork(ManagedImageKey::Album(1)),
             revision: 1,
             width: 100,
             height: 100,

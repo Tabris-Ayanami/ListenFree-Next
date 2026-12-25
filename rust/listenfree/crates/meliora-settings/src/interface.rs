@@ -57,6 +57,7 @@ impl BackgroundMode {
     }
 }
 fn default_background_color() -> u32 { 0xc8bad9ff }
+fn default_background_blur() -> u16 { 56 }
 
 fn default_ui_font_family() -> String { "SystemDefault".to_owned() }
 
@@ -122,6 +123,12 @@ pub struct InterfaceSettings {
     /// Original background.autoBlurPx: absent uses round(main window width * 0.03).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_auto_blur_px: Option<u16>,
+    /// Original background.image; local-only, not included in portable settings backups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_image_path: Option<std::path::PathBuf>,
+    /// Original background.blur for non-AutoCover image/video/wallpaper.
+    #[serde(default = "default_background_blur")]
+    pub background_blur_px: u16,
     #[serde(default)]
     pub background_mask: u8,
     #[serde(default)]
@@ -281,6 +288,8 @@ impl Default for InterfaceSettings {
             background_mode: BackgroundMode::AutoCover,
             background_color_rgba: default_background_color(),
             background_auto_blur_px: None,
+            background_image_path: None,
+            background_blur_px: default_background_blur(),
             background_mask: 0,
             reduced_motion: false,
             bilibili_source_enabled: false,

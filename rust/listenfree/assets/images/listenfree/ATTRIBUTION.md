@@ -1,0 +1,2 @@
+# Original ListenFree background assets
+The two SVGs are byte-for-byte copies of the repository owner's ListenFree-desktop v0.3.8, commit 09e69cfe03520709aa6b131adbda131516214371, music_player_desktop/assets/background-pastel.svg and background-grain.svg, as requested for QML migration. GlobalBackground.qml uses the pastel with PreserveAspectCrop and tiles the grain at 0.018 opacity over the default image after blur. No user-provided photo or third-party art is included.
