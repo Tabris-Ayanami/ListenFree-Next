@@ -7,6 +7,7 @@ pub mod canvas_background;
 pub mod components;
 pub mod constants;
 pub mod design;
+pub mod glass;
 pub mod keymap;
 pub mod library_access;
 pub mod models;

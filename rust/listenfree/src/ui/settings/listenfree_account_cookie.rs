@@ -59,8 +59,7 @@
 //!   only once per explicit button click or `Ctrl/Cmd+V` / `Shift+Insert`.
 //! - **Global font inheritance**: no font family is hardcoded so text inherits
 //!   the active application font (#98).
-//! - **Static surface fallback**: paints `card_opaque_rgba()` until shared
-//!   backdrop sampling / Liquid Glass is wired. No fake blur shader is claimed.
+//! - **Surface material**: uses a GPU backdrop filter and palette tint; dimensions remain QML-derived.
 //! - **Scale transition geometry**: GPUI CE `Div` lacks CSS transform scale,
 //!   so card outer bounds interpolate `0.96 <-> 1.0` (`210ms OutCubic`) while
 //!   inner body layout stays fixed during transitions.
@@ -2268,7 +2267,8 @@ impl Render for ListenFreeAccountCookieDialog {
             .h(px(scaled_h))
             .rounded(px(layout::DIALOG_CARD_RADIUS))
             .overflow_hidden()
-            .bg(rgba(palette.card_opaque_rgba()))
+            .backdrop_filter(meliora_ui_core::glass::Material::Sheet.filters())
+            .bg(meliora_ui_core::glass::Material::Sheet.tint(palette.card_opaque_rgba()))
             .border_1()
             .border_color(rgba(palette.card_edge_rgba()))
             .shadow_lg()

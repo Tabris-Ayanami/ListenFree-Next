@@ -821,7 +821,8 @@ impl Render for OriginalTransferDialog {
             .p(px(card_inner_pad))
             .rounded(px(layout::DIALOG_CARD_RADIUS))
             .overflow_hidden()
-            .bg(rgba(palette.card_bg_rgba | 0xff)) // Opaque fallback until real backdrop blur; never show ghosted underlying text.
+            .backdrop_filter(meliora_ui_core::glass::Material::Sheet.filters())
+            .bg(meliora_ui_core::glass::Material::Sheet.tint(palette.card_bg_rgba))
             .border_1()
             .border_color(rgba(palette.card_edge_rgba))
             .shadow_lg()
