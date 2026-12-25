@@ -135,7 +135,7 @@ impl PlatformTray {
 /// "关闭到托盘"必须退化为退出，否则用户将失去唤回窗口的入口。
 static TRAY_AVAILABLE: AtomicBool = AtomicBool::new(false);
 
-fn tray_available() -> bool {
+pub(crate) fn tray_available() -> bool {
     TRAY_AVAILABLE.load(Ordering::Relaxed)
 }
 
@@ -257,6 +257,7 @@ pub fn close_for_shortcut(window: &mut Window, cx: &mut App) {
 /// 再去 `find_main_window` + `entity.update` 不可靠（窗口可能已被平台移出
 /// `cx.windows()`，查找返回 None → 隐藏静默失效，表现为"点关闭没反应"）。
 pub fn handle_close_request(window: &mut Window, cx: &mut App) -> bool {
+    if crate::ui::close_request::pending(cx) { return false; }
     #[cfg(any(windows, target_os = "macos"))]
     if tray_available() && close_to_tray(cx) {
         platform_hide_window(window);
@@ -267,8 +268,7 @@ pub fn handle_close_request(window: &mut Window, cx: &mut App) -> bool {
         crate::ui::components::managed_image::backdrop_cache_shrink(0);
         return false;
     }
-    cx.quit();
-    false
+    crate::ui::close_request::request_quit(window, cx)
 }
 
 /// ✕ 按钮路径（不经过 OS WM_CLOSE）：与 [`handle_close_request`] 同一决策。

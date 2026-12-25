@@ -153,6 +153,9 @@ pub struct InterfaceSettings {
     /// 该设置在那里无效）。
     #[serde(default = "default_close_to_tray")]
     pub close_to_tray: bool,
+    /// Original window.askBeforeClosing; only when closing would actually quit.
+    #[serde(default = "default_enabled")]
+    pub ask_before_closing: bool,
     /// 启动时直接以托盘隐藏状态启动。
     #[serde(default)]
     pub start_minimized: bool,
@@ -271,6 +274,7 @@ impl Default for InterfaceSettings {
             desktop_lyrics: false,
             desktop_lyrics_pos: None,
             close_to_tray: default_close_to_tray(),
+            ask_before_closing: true,
             start_minimized: false,
         }
     }
@@ -308,6 +312,15 @@ mod original_defaults {
         let disabled: InterfaceSettings = serde_json::from_str(r#"{"show_taskbar_progress":false}"#).unwrap();
         let restored: InterfaceSettings = serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
         assert!(!restored.show_taskbar_progress);
+    }
+    #[test]
+    fn original_ask_before_closing_defaults_on_and_round_trips() {
+        let missing: InterfaceSettings = serde_json::from_str("{}").unwrap();
+        assert!(missing.ask_before_closing);
+        assert!(InterfaceSettings::default().ask_before_closing);
+        let disabled: InterfaceSettings = serde_json::from_str(r#"{"ask_before_closing":false}"#).unwrap();
+        let restored: InterfaceSettings = serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
+        assert!(!restored.ask_before_closing);
     }
     #[test]
     fn original_close_action_and_language_are_consistent() {

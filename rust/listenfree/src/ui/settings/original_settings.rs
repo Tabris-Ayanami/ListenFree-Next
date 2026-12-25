@@ -10,6 +10,7 @@ use super::{
     sources::SourceSettings,
     original_color_picker::{OriginalColorPicker, model::{ColorPickerSnapshot, ColorPickerIntent, ColorRgba}},
     debounced_save::DebouncedSave,
+    launch_at_login::{self, Registration},
     original_transfer_dialog::{OriginalTransferDialog, TransferCategory, TransferLocale, TransferMotionStyle, TransferOperation, TransferTheme, model::{TransferSnapshot, TransferIntent}},
     transfer_backend as transfer,
     original_slider::{OriginalSlider, model::{BackgroundType, OriginalSliderKind, OriginalSliderSnapshot, OriginalSliderIntent}},
@@ -76,6 +77,8 @@ pub(super) struct OriginalSettings {
     transfer_pending: Option<transfer::Pending>,
     transfer_notice: String,
     transfer_manual: Option<ManualTransferPicker>,
+    startup_registration: Registration,
+    startup_update_failed: bool,
 
 }
 
@@ -114,6 +117,7 @@ fn bool_setting(key: &str, s: &Settings) -> Option<bool> {
         "playback.skipOnError" => Some(s.playback.skip_on_error),
         "playback.clearShuffleHistory" => Some(s.playback.clear_shuffle_history),
         "window.startInFullScreen" => Some(s.interface.start_in_full_screen),
+        "window.askBeforeClosing" => Some(s.interface.ask_before_closing),
         #[cfg(windows)]
         "window.showTaskbarProgress" => Some(s.interface.show_taskbar_progress),
         _ => None,
@@ -141,6 +145,7 @@ fn toggle(key: &str, cx: &mut App) {
         "playback.skipOnError" => s.playback.skip_on_error = !old,
         "playback.clearShuffleHistory" => s.playback.clear_shuffle_history = !old,
         "window.startInFullScreen" => s.interface.start_in_full_screen = !old,
+        "window.askBeforeClosing" => s.interface.ask_before_closing = !old,
         #[cfg(windows)]
         "window.showTaskbarProgress" => s.interface.show_taskbar_progress = !old,
         _ => {}
@@ -244,7 +249,7 @@ fn select(key: &str, value: &str, cx: &mut App) {
             save(cx, |s| s.interface.theme = Some(theme.to_string()));
         }
         #[cfg(windows)]
-        ("window.closeAction", "Quit" | "MinimizeToTray") => save(cx, |s| {
+        ("window.closeAction", "Quit" | "MinimizeToTray") if crate::tray::tray_available() => save(cx, |s| {
             s.interface.close_to_tray = value == "MinimizeToTray"
         }),
         _ => {}
@@ -292,6 +297,8 @@ impl OriginalSettings {
                 transfer_pending:None,
                 transfer_notice:String::new(),
                 transfer_manual:None,
+                startup_registration: if category == SettingsCategory::General { launch_at_login::read() } else { Registration::Unavailable },
+                startup_update_failed: false,
 
             };
             cx.on_release(|this:&mut OriginalSettings,cx|{
@@ -304,11 +311,55 @@ impl OriginalSettings {
         })
     }
     pub(super) fn set_filter(&mut self, text: String, cx: &mut Context<Self>) {
+        self.refresh_startup_registration(cx);
         if self.filter != text {
             self.filter = text;
             cx.notify();
         }
     }
+    pub(super) fn refresh_startup_registration(&mut self, cx: &mut Context<Self>) {
+        if self.category != SettingsCategory::General { return; }
+        let state = launch_at_login::read();
+        if self.startup_registration != state {
+            self.startup_registration = state;
+            self.startup_update_failed = false;
+            cx.notify();
+        }
+    }
+
+    fn startup_control(&self, r: &RowSpec, chinese: bool, p: SettingsShellPalette, cx: &mut Context<Self>) -> AnyElement {
+        let state = self.startup_registration;
+        let enabled = matches!(state, Registration::Absent | Registration::Registered);
+        let value = state == Registration::Registered;
+        let key = r.key;
+        let note = if self.startup_update_failed {
+            L("无法更新登录启动项", "Could not update launch at sign-in.").get(chinese)
+        } else if state == Registration::OtherInstallation {
+            L("其他安装已注册", "Another installation is registered").get(chinese)
+        } else if state == Registration::Unavailable {
+            L("当前系统不可用", "Unavailable on this system").get(chinese)
+        } else {
+            ""
+        };
+        div().flex().items_center().gap(px(6.))
+            .child(div().id(key).w(px(48.)).h(px(26.)).rounded(px(13.)).flex()
+                .items_center().px(px(2.)).when(value, |d| d.justify_end())
+                .bg(rgb(if value { 0x34c759 } else if p.is_dark {0x59636c} else {0xc7c9cc}))
+                .child(div().size(px(22.)).rounded_full().bg(rgb(0xffffff)).border_1().border_color(rgba(0x00000016)))
+                .when(!enabled, |d| d.opacity(0.55))
+                .when(value, |d| d.tooltip(build_tooltip(
+                    L("已注册；实际启动由 Windows 启动应用设置控制。", "Registered; Windows startup app settings determine whether it runs.").get(chinese)
+                )))
+                .when(enabled, |d| d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                    let result = launch_at_login::set_enabled(!value);
+                    this.startup_update_failed = result.is_err();
+                    this.startup_registration = result.unwrap_or_else(|state| state);
+                    cx.notify();
+                }))))
+            .when(!note.is_empty(), |d| d.child(div().text_size(px(11.)).text_color(rgb(p.canvas_secondary_rgb)).child(note)))
+            .into_any_element()
+    }
+
     fn motion_panel(&mut self, s:&Settings, dark:bool, cx:&mut Context<Self>)->Entity<OriginalMotionPanel> {
         let snapshot=MotionPanelSnapshot {
             filter_text:self.filter.clone(),
@@ -1003,6 +1054,9 @@ impl OriginalSettings {
             return self.slider_control(kind, s, p, window, cx);
         }
         let chinese = zh(s);
+        if r.key == "app.launchAtLogin" {
+            return self.startup_control(r, chinese, p, cx);
+        }
         if r.key == "ui.fontFamily" {
             use meliora_ui_core::ui_font::{UiFontCatalog, SYSTEM_DEFAULT};
             if let Some(catalog) = cx.try_global::<UiFontCatalog>() {
@@ -1027,7 +1081,11 @@ impl OriginalSettings {
             }
             true
         });
-        let select_value = select_value(r.key, s);
+        let select_value = select_value(r.key, s).filter(|_| {
+            #[cfg(windows)]
+            if r.key == "window.closeAction" { return crate::tray::tray_available(); }
+            true
+        });
         if let Some(value) = toggle_value {
             let key = r.key;
             if r.kind == Kind::Check {
@@ -1160,7 +1218,7 @@ impl OriginalSettings {
                 .collect::<Vec<_>>()
                 .join(" / ");
         }
-        let pending = if r.key == "window.showTaskbarProgress" {
+        let pending = if matches!(r.key, "window.showTaskbarProgress" | "window.closeAction") {
             L("当前系统不可用", "Unavailable on this system").get(chinese)
         } else { L("待接入", "Not implemented").get(chinese) };
         let disabled = match r.kind {

@@ -49,6 +49,7 @@ macro_rules! booleans {
             "appearance", "lyrics.wordTimingEnabled", interface.lyrics_word_timing;
             "appearance", "lyrics.karaokeEnabled", interface.lyrics_karaoke;
             "other", "list.rememberScrollPosition", interface.remember_scroll_position;
+            "other", "window.askBeforeClosing", interface.ask_before_closing;
             "shortcuts", "shortcuts.application.enabled", interface.application_shortcuts_enabled;
             "shortcuts", "shortcuts.global.enabled", interface.global_shortcuts_enabled;
         }
@@ -622,6 +623,24 @@ mod tests {
                 .background_mask,
             0
         );
+    }
+    #[test]
+    fn close_confirmation_is_portable_but_os_startup_registration_is_not() {
+        let mut s = Settings::default();
+        s.interface.ask_before_closing = false;
+        let raw = export_bytes(&s, &ids(&["other", "general"]), true).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("window.askBeforeClosing"));
+        assert!(!text.contains("app.launchAtLogin"));
+        let imported = inspect(&raw).unwrap().apply(&Settings::default(), &ids(&["other"])).unwrap();
+        assert!(!imported.interface.ask_before_closing);
+        assert!(reset(&imported, &ids(&["other"])).unwrap().interface.ask_before_closing);
+        let old = json!({"format":"ListenFree.Settings","version":1,"categories":["general"],
+            "settings":{"app.launchAtLogin":true}});
+        let p = inspect(&serde_json::to_vec(&old).unwrap());
+        // An exclusively unsupported old entry may be rejected wholesale or
+        // omitted, but it must never become an applicable setting.
+        if let Ok(p) = p { assert_eq!(p.ignored, 1); }
     }
     #[test]
     fn ignored_secrets_never_previewed_and_invalid_rejected() {
