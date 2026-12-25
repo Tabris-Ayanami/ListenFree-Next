@@ -1252,7 +1252,7 @@ impl Lyrics {
         }
 
         self.follow_frame_scheduled = true;
-        cx.on_next_frame(window, |this, window, cx| {
+        cx.on_next_animation_frame(window, |this, window, cx| {
             this.follow_frame_scheduled = false;
             let reduced_motion = reduced_motion_enabled(cx);
             this.advance_animations(window, cx, reduced_motion);

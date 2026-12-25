@@ -1,7 +1,9 @@
+8599fd9999ae6ab7578463c3b70eb49d204f4349 crates/gpui/src/app.rs
+c142f4609f9526504db009b87784045c870822c0 crates/gpui/src/app/context.rs
 7760f08762d3c8cbf338a953883c47f7504cafd2 crates/gpui/src/color.rs
 0f14b3f15cbc0646c8429eefcd2728fdc0ce88f5 crates/gpui/src/elements/uniform_list.rs
 035c82fd084054c69683231f35179d493781ee09 crates/gpui/src/style.rs
-1f5c13b4a3a834b90defe933002faf720c5f4a86 crates/gpui/src/window.rs
+798332d3086581b0ab4b590061e9f5829e5824d3 crates/gpui/src/window.rs
 a8b9f3f5401b887a2c7a824641ba1e187524c3c0 crates/gpui_macos/src/metal_renderer.rs
 590d54ba134ffc4af9c7df62680b4a94b533a05c crates/gpui_macos/src/shaders.metal
 b3fdd7f4f3dddd18f5b2ed32fe35ca2e07c9d531 crates/gpui_wgpu/src/shaders.wgsl

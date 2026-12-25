@@ -17,10 +17,9 @@
 //!   [`MotionPanelSnapshot`] (including [`MotionPanelCapabilities`]) and
 //!   subscribe to [`MotionPanelIntent`] via [`OriginalMotionPanel::set_on_intent`].
 //!   Values only update after the host confirms via [`Self::sync_snapshot`].
-//! - **Unwired capabilities stay visible & disabled in place**: by default
-//!   `ui.motionEnabled` is enabled (`true`) while `ui.motionStyle` and
-//!   `ui.refreshRateLimit` are disabled (`false`) with honest tooltips until
-//!   Dot wires the global duration scaler and animation/lyric frame limiter.
+//! - **Unwired capabilities stay visible & disabled in place**: the host
+//!   enables `ui.motionEnabled` and the real animation refresh limit.
+//!   `ui.motionStyle` stays disabled until the global duration scaler is wired.
 //! - **Strict original refresh domain**: exposes ONLY `60 / 90 / 120 Hz`
 //!   (`60 Hz` default). The project's `165 Hz` hardware performance target is
 //!   tracked separately and does not alter this original setting panel. Never

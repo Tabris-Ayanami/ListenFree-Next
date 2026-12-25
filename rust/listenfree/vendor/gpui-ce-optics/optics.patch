@@ -1,5 +1,75 @@
+diff --git a/crates/gpui/src/app.rs b/crates/gpui/src/app.rs
+index c41ffd859dedb8377e0094c5625738fd51056dd4..8599fd9999ae6ab7578463c3b70eb49d204f4349 100644
+--- a/crates/gpui/src/app.rs
++++ b/crates/gpui/src/app.rs
+@@ -764,6 +764,7 @@ pub struct App {
+     pub(crate) mode: GpuiMode,
+     pub(crate) cursor_hide_mode: CursorHideMode,
+     pub(crate) reduce_motion: bool,
++    pub(crate) animation_frame_rate_limit: Option<u16>,
+     /// Whether the app was created by [`Application::new_inaccessible`]. No
+     /// accesskit APIs will be called when this flag is set.
+     pub(crate) accessibility_force_disabled: bool,
+@@ -858,6 +859,7 @@ impl App {
+                 quitting: false,
+                 cursor_hide_mode: CursorHideMode::default(),
+                 reduce_motion: false,
++                animation_frame_rate_limit: None,
+                 accessibility_force_disabled: false,
+ 
+                 #[cfg(any(test, feature = "test-support", debug_assertions))]
+@@ -1035,6 +1037,22 @@ impl App {
+         }
+     }
+ 
++    /// Upper cadence of animation-only frame requests. Input/resize/data
++    /// invalidations and mandatory next-frame work are not rate-limited.
++    pub fn animation_frame_rate_limit(&self) -> Option<u16> {
++        self.animation_frame_rate_limit
++    }
++
++    /// Set an animation-only limit (Hz); None keeps GPUI's normal cadence.
++    /// This does not modify the platform monitor refresh rate or audio clock.
++    pub fn set_animation_frame_rate_limit(&mut self, hz: Option<u16>) {
++        let hz = hz.filter(|&hz| (1..=1000).contains(&hz));
++        if self.animation_frame_rate_limit != hz {
++            self.animation_frame_rate_limit = hz;
++            self.refresh_windows();
++        }
++    }
++
+     /// Schedules all windows in the application to be redrawn. This can be called
+     /// multiple times in an update cycle and still result in a single redraw.
+     pub fn refresh_windows(&mut self) {
+diff --git a/crates/gpui/src/app/context.rs b/crates/gpui/src/app/context.rs
+index 30675a173383c0ef3d7f0ae0941cb0293c6264e5..c142f4609f9526504db009b87784045c870822c0 100644
+--- a/crates/gpui/src/app/context.rs
++++ b/crates/gpui/src/app/context.rs
+@@ -300,6 +300,22 @@ impl<'a, T: 'static> Context<'a, T> {
+         window.on_next_frame(move |window, cx| view.update(cx, |view, cx| f(view, window, cx)));
+     }
+ 
++    /// Run an animation step on the next eligible animation tick. Unlike
++    /// on_next_frame, this honors the app's animation rate policy. Do not
++    /// use it for focus, measurement, input dispatch or required layout work.
++    pub fn on_next_animation_frame(
++        &self,
++        window: &mut Window,
++        f: impl FnOnce(&mut T, &mut Window, &mut Context<T>) + 'static,
++    ) where
++        T: 'static,
++    {
++        let view = self.weak_entity();
++        window.on_next_animation_frame(move |window, cx| {
++            let _ = view.update(cx, |view, cx| f(view, window, cx));
++        });
++    }
++
+     /// Schedules the given function to be run at the end of the current effect cycle, allowing entities
+     /// that are currently on the stack to be returned to the app.
+     pub fn defer_in(
 diff --git a/crates/gpui/src/color.rs b/crates/gpui/src/color.rs
-index 4b713f0..7760f08 100644
+index 4b713f0e6fc645cf77b33a46c9694786a94a69f8..7760f08762d3c8cbf338a953883c47f7504cafd2 100644
 --- a/crates/gpui/src/color.rs
 +++ b/crates/gpui/src/color.rs
 @@ -236,6 +236,7 @@ pub(crate) enum BackgroundTag {
@@ -45,7 +115,7 @@ index 4b713f0..7760f08 100644
      }
  }
 diff --git a/crates/gpui/src/elements/uniform_list.rs b/crates/gpui/src/elements/uniform_list.rs
-index 94ac002..0f14b3f 100644
+index 94ac0021ec8d96a24c4d758262853e02a4e937db..0f14b3f15cbc0646c8429eefcd2728fdc0ce88f5 100644
 --- a/crates/gpui/src/elements/uniform_list.rs
 +++ b/crates/gpui/src/elements/uniform_list.rs
 @@ -41,6 +41,7 @@ where
@@ -148,7 +218,7 @@ index 94ac002..0f14b3f 100644
  
                      let items = if y_flipped {
 diff --git a/crates/gpui/src/style.rs b/crates/gpui/src/style.rs
-index 63fb973..035c82f 100644
+index 63fb97375d72d992978fdb188ef4b7e29e866029..035c82fd084054c69683231f35179d493781ee09 100644
 --- a/crates/gpui/src/style.rs
 +++ b/crates/gpui/src/style.rs
 @@ -401,6 +401,18 @@ impl BoxShadow {
@@ -231,10 +301,268 @@ index 63fb973..035c82f 100644
                          BackgroundTag::LinearGradient => color
                              .colors
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index dfacb4f..1f5c13b 100644
+index dfacb4f69f353cd8d2862acf6e0dda2d5897958f..798332d3086581b0ab4b590061e9f5829e5824d3 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
-@@ -4055,7 +4055,7 @@ impl Window {
+@@ -1070,6 +1070,88 @@ enum InputModality {
+     Touch,
+ }
+ 
++// ListenFree animation-only cadence. Deadline—not time since the last
++// vsync—avoids aliasing 60/90/120 Hz to 55/82.5 Hz on a 165 Hz display.
++// Small tolerance absorbs timestamp jitter; phase remains fixed. Long stalls
++// skip missed ticks rather than issuing a burst of catch-up notifications.
++#[derive(Default)]
++struct AnimationFramePacer {
++    hz: Option<u16>,
++    next: Option<Instant>,
++}
++
++impl AnimationFramePacer {
++    fn ready(&mut self, now: Instant, hz: Option<u16>, pending: bool) -> bool {
++        if self.hz != hz || !pending {
++            self.hz = hz;
++            self.next = None;
++        }
++        if !pending {
++            return false;
++        }
++        let Some(hz) = hz else {
++            return true;
++        };
++        let hz = u64::from(hz.max(1));
++        let period = Duration::from_nanos(1_000_000_000u64.div_ceil(hz));
++        let tolerance = Duration::from_micros(750).min(period / 8);
++        match self.next {
++            None => self.next = Some(now + period),
++            Some(deadline) if now < deadline && deadline.duration_since(now) > tolerance => {
++                return false;
++            }
++            Some(deadline) if now >= deadline && now.duration_since(deadline) >= period => {
++                self.next = Some(now + period);
++            }
++            Some(deadline) => self.next = Some(deadline + period),
++        }
++        true
++    }
++}
++
++#[cfg(test)]
++mod listenfree_animation_pacing_tests {
++    use super::*;
++    #[test]
++    fn phase_tracks_requested_rates_on_165hz_and_unlimited() {
++        let start = Instant::now();
++        for target in [60u16, 90, 120] {
++            let mut pacer = AnimationFramePacer::default();
++            let count = (0..1650).filter(|&i| {
++                pacer.ready(start + Duration::from_nanos(i * 1_000_000_000 / 165), Some(target), true)
++            }).count();
++            assert!((usize::from(target)*10).abs_diff(count) <= 2, "target {target}, {count}");
++        }
++        let mut pacer=AnimationFramePacer::default();
++        assert!((0..165).all(|i|pacer.ready(start+Duration::from_nanos(i*1_000_000_000/165),None,true)));
++    }
++
++    #[test]
++    fn small_vsync_jitter_does_not_divide_60hz_by_two() {
++        let start=Instant::now();
++        let mut pacer=AnimationFramePacer::default();
++        let count=(0..600).filter(|&i|{
++            let offset= if i%2==0 {0}else{500_000};
++            pacer.ready(start+Duration::from_nanos(i*1_000_000_000/60-offset),Some(60),true)
++        }).count();
++        assert!(count>=598,"{count}");
++    }
++
++    #[test]
++    fn idle_and_live_rate_change_reset_phase_and_stall_does_not_catch_up() {
++        let start=Instant::now();
++        let mut pacer=AnimationFramePacer::default();
++        assert!(pacer.ready(start,Some(60),true));
++        assert!(!pacer.ready(start+Duration::from_millis(1),Some(60),true));
++        assert!(!pacer.ready(start+Duration::from_millis(2),Some(60),false));
++        assert!(pacer.ready(start+Duration::from_millis(3),Some(60),true));
++        assert!(pacer.ready(start+Duration::from_millis(4),Some(120),true));
++        let late=start+Duration::from_secs(4);
++        assert!(pacer.ready(late,Some(120),true));
++        assert!(!pacer.ready(late+Duration::from_millis(1),Some(120),true));
++    }
++}
++
+ /// Holds the state for a specific window.
+ pub struct Window {
+     pub(crate) handle: AnyWindowHandle,
+@@ -1103,6 +1185,8 @@ pub struct Window {
+     pub(crate) next_tooltip_id: TooltipId,
+     pub(crate) tooltip_bounds: Option<TooltipBounds>,
+     next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
++    animation_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
++    animation_frame_views: Rc<RefCell<FxHashSet<EntityId>>>,
+     pub(crate) dirty_views: FxHashSet<EntityId>,
+     focus_listeners: SubscriberSet<(), AnyWindowFocusListener>,
+     pub(crate) focus_lost_listeners: SubscriberSet<(), AnyObserver>,
+@@ -1442,6 +1526,8 @@ impl Window {
+         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
+         let needs_present = Rc::new(Cell::new(false));
+         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
++        let animation_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
++        let animation_frame_views: Rc<RefCell<FxHashSet<EntityId>>> = Default::default();
+         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
+         let last_frame_time = Rc::new(Cell::new(None));
+ 
+@@ -1555,6 +1641,12 @@ impl Window {
+             let active = active.clone();
+             let needs_present = needs_present.clone();
+             let next_frame_callbacks = next_frame_callbacks.clone();
++            let animation_frame_callbacks = animation_frame_callbacks.clone();
++            let animation_frame_views = animation_frame_views.clone();
++            let mut animation_pacer = AnimationFramePacer::default();
++            // Only collected while the existing frame profiler is enabled.
++            // No periodic timer, draw or idle allocation is introduced.
++            let mut animation_trace: Option<(Instant, Option<u16>, u64, u64)> = None;
+             let input_rate_tracker = input_rate_tracker.clone();
+             let mut deferred_force_render = false;
+             move |request_frame_options| {
+@@ -1584,16 +1676,22 @@ impl Window {
+                 let force_render =
+                     mem::take(&mut deferred_force_render) || request_frame_options.force_render;
+ 
+-                let thermal_state = handle
+-                    .update(&mut cx, |_, _, cx| cx.thermal_state())
+-                    .log_err();
++                let (thermal_state, animation_hz) = handle
++                    .update(&mut cx, |_, _, cx| {
++                        (Some(cx.thermal_state()), cx.animation_frame_rate_limit())
++                    })
++                    .log_err()
++                    .unwrap_or_default();
++                let animation_pending = !animation_frame_callbacks.borrow().is_empty()
++                    || !animation_frame_views.borrow().is_empty();
+ 
+                 // Throttle frame rate based on conditions:
+                 // - Thermal pressure (Serious/Critical): cap to ~60fps
+                 // - Inactive window (not focused): cap to ~30fps to save energy
+                 let min_frame_interval = if request_frame_options.require_presentation
+                     || (!request_frame_options.force_render
+-                        && next_frame_callbacks.borrow().is_empty())
++                        && next_frame_callbacks.borrow().is_empty()
++                        && !animation_pending)
+                 {
+                     None
+                 } else if !active.get() && !input_rate_tracker.borrow_mut().is_high_rate() {
+@@ -1623,13 +1721,66 @@ impl Window {
+                 }
+                 last_frame_time.set(Some(now));
+ 
++                // Take mandatory callbacks every eligible platform frame. Only
++                // animation notifications/steps wait for the app's paced tick;
++                // input/resize/force-render and other dirty views still present.
+                 let next_frame_callbacks = next_frame_callbacks.take();
+-                if !next_frame_callbacks.is_empty() {
++                if animation_pacer.hz != animation_hz {
++                    log::debug!("animation-only frame cadence set to {:?} Hz", animation_hz);
++                }
++                let animation_due = animation_pacer.ready(now, animation_hz, animation_pending);
++                if (animation_pending || animation_trace.is_some()) && profiler::frame_trace_enabled() {
++                    let flush = animation_trace.as_ref().is_some_and(|(start, hz, _, _)| {
++                        *hz != animation_hz || now.duration_since(*start) >= Duration::from_secs(30)
++                            || !animation_pending
++                    });
++                    if flush {
++                        if let Some((start, hz, eligible, held)) = animation_trace.take() {
++                            let elapsed = now.duration_since(start);
++                            if elapsed >= Duration::from_secs(1) {
++                                log::info!(
++                                    "[animation cadence] window={:?} cap_hz={:?} eligible={} held={} elapsed_ms={}",
++                                    handle.window_id(), hz, eligible, held, elapsed.as_millis()
++                                );
++                            }
++                        }
++                    }
++                    if animation_pending {
++                        let trace = animation_trace.get_or_insert((now, animation_hz, 0, 0));
++                        if animation_due {
++                            trace.2 += 1;
++                        } else {
++                            trace.3 += 1;
++                        }
++                    }
++                } else {
++                    animation_trace = None;
++                }
++                let (animation_callbacks, animation_views) =
++                    if animation_due {
++                        let callbacks = animation_frame_callbacks.take();
++                        // Reuse set allocation; normally <= 8 visible animating
++                        // views, collected inline and notified outside RefCell.
++                        let views: SmallVec<[EntityId; 8]> =
++                            animation_frame_views.borrow_mut().drain().collect();
++                        (callbacks, views)
++                    } else {
++                        (Vec::new(), SmallVec::new())
++                    };
++                if !next_frame_callbacks.is_empty() || !animation_callbacks.is_empty()
++                    || !animation_views.is_empty()
++                {
+                     handle
+                         .update(&mut cx, |_, window, cx| {
+                             for callback in next_frame_callbacks {
+                                 callback(window, cx);
+                             }
++                            for callback in animation_callbacks {
++                                callback(window, cx);
++                            }
++                            for entity in animation_views {
++                                cx.notify(entity);
++                            }
+                         })
+                         .log_err();
+                 }
+@@ -1848,6 +1999,8 @@ impl Window {
+             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
+             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
+             next_frame_callbacks,
++            animation_frame_callbacks,
++            animation_frame_views,
+             next_hitbox_id: HitboxId(0),
+             next_tooltip_id: TooltipId::default(),
+             tooltip_bounds: None,
+@@ -2350,8 +2503,13 @@ impl Window {
+     /// method directly for decorative motion, check [`App::reduce_motion`]
+     /// and skip the frame request when it is set.
+     pub fn request_animation_frame(&self) {
+-        let entity = self.current_view();
+-        self.on_next_frame(move |_, cx| cx.notify(entity));
++        self.animation_frame_views.borrow_mut().insert(self.current_view());
++    }
++
++    /// Schedule an animation callback on the next paced animation tick.
++    /// Mandatory one-shot frame callbacks use on_next_frame instead.
++    pub fn on_next_animation_frame(&self, callback: impl FnOnce(&mut Window, &mut App) + 'static) {
++        self.animation_frame_callbacks.borrow_mut().push(Box::new(callback));
+     }
+ 
+     /// Runs all callbacks scheduled via [`Self::on_next_frame`], returning how many ran.
+@@ -2361,10 +2519,15 @@ impl Window {
+     #[cfg(any(test, feature = "test-support"))]
+     pub fn simulate_next_frame(&mut self, cx: &mut App) -> usize {
+         let callbacks = self.next_frame_callbacks.take();
+-        let count = callbacks.len();
+-        for callback in callbacks {
++        let animation_callbacks = self.animation_frame_callbacks.take();
++        let views: SmallVec<[EntityId; 8]> = self.animation_frame_views.borrow_mut().drain().collect();
++        let count = callbacks.len() + animation_callbacks.len() + views.len();
++        for callback in callbacks.into_iter().chain(animation_callbacks) {
+             callback(self, cx);
+         }
++        for entity in views {
++            cx.notify(entity);
++        }
+         count
+     }
+ 
+@@ -4055,7 +4218,7 @@ impl Window {
          let scale_factor = self.scale_factor();
          let filters: SmallVec<[ScaledFilter; 4]> = filters
              .iter()
@@ -244,7 +572,7 @@ index dfacb4f..1f5c13b 100644
              .collect();
          if filters.is_empty() {
 diff --git a/crates/gpui_macos/src/metal_renderer.rs b/crates/gpui_macos/src/metal_renderer.rs
-index 7c5aef6..a8b9f3f 100644
+index 7c5aef65f6eac2c3041817e9430feb20a81c2da9..a8b9f3f5401b887a2c7a824641ba1e187524c3c0 100644
 --- a/crates/gpui_macos/src/metal_renderer.rs
 +++ b/crates/gpui_macos/src/metal_renderer.rs
 @@ -21,6 +21,7 @@ use gpui::{
@@ -256,7 +584,7 @@ index 7c5aef6..a8b9f3f 100644
  }
  #[cfg(any(test, feature = "test-support"))]
 diff --git a/crates/gpui_macos/src/shaders.metal b/crates/gpui_macos/src/shaders.metal
-index 155ceae..590d54b 100644
+index 155ceae162b9fe568f5319f39ad7bdde943f9da8..590d54ba134ffc4af9c7df62680b4a94b533a05c 100644
 --- a/crates/gpui_macos/src/shaders.metal
 +++ b/crates/gpui_macos/src/shaders.metal
 @@ -715,8 +715,14 @@ fragment float4 polychrome_sprite_fragment(
@@ -306,7 +634,7 @@ index 155ceae..590d54b 100644
          // checkerboard
          float size = background.gradient_angle_or_pattern_height;
 diff --git a/crates/gpui_wgpu/src/shaders.wgsl b/crates/gpui_wgpu/src/shaders.wgsl
-index 18e9a1f..b3fdd7f 100644
+index 18e9a1f74189c3905fb5b48e71c804e7e6b83432..b3fdd7f4f3dddd18f5b2ed32fe35ca2e07c9d531 100644
 --- a/crates/gpui_wgpu/src/shaders.wgsl
 +++ b/crates/gpui_wgpu/src/shaders.wgsl
 @@ -407,6 +407,10 @@ fn prepare_gradient_color(tag: u32, color_space: u32,
@@ -435,7 +763,7 @@ index 18e9a1f..b3fdd7f 100644
      // The blurred sample is premultiplied (blurring against the transparent, rgb=0 surround scales
      // rgb with the fading alpha), so output premultiplied and let the pipeline blend premultiplied.
 diff --git a/crates/gpui_wgpu/src/wgpu_renderer.rs b/crates/gpui_wgpu/src/wgpu_renderer.rs
-index fb63e9a..e216791 100644
+index fb63e9aabf78a700124d9197f4116e23f322b81d..e2167915ffee7dbbcf1f8f9d2a0be7380fc278d1 100644
 --- a/crates/gpui_wgpu/src/wgpu_renderer.rs
 +++ b/crates/gpui_wgpu/src/wgpu_renderer.rs
 @@ -17,6 +17,7 @@ use log::warn;
@@ -672,7 +1000,7 @@ index fb63e9a..e216791 100644
          let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
              label: Some("scene_blit"),
 diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
-index ba71c34..bbba058 100644
+index ba71c34ddf0587c60f4445a647e29f89df93d3cf..bbba0581f2d5c20f681c9c20201932185509b59b 100644
 --- a/crates/gpui_windows/src/directx_renderer.rs
 +++ b/crates/gpui_windows/src/directx_renderer.rs
 @@ -7,7 +7,7 @@ use anyhow::{Context, Result};
@@ -1010,7 +1338,7 @@ index ba71c34..bbba058 100644
      Ok(())
  }
 diff --git a/crates/gpui_windows/src/shaders.hlsl b/crates/gpui_windows/src/shaders.hlsl
-index 579ac8d..ce4ee32 100644
+index 579ac8dabec37eea9c1e31d06ed1a53743847de2..ce4ee321fd45f2425f04b758d0cb818646a07c8f 100644
 --- a/crates/gpui_windows/src/shaders.hlsl
 +++ b/crates/gpui_windows/src/shaders.hlsl
 @@ -10,6 +10,7 @@ cbuffer GlobalParams: register(b0) {

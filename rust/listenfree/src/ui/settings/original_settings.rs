@@ -6,7 +6,7 @@ use super::{
     listenfree_shell::is_dark_theme,
     listenfree_shell_layout::{SettingsCategory, SettingsShellPalette},
     original_rows::{GROUPS, Kind, L, RowSpec},
-    original_motion_panel::{OriginalMotionPanel, model::{MotionPanelSnapshot,MotionPanelIntent}},
+    original_motion_panel::{OriginalMotionPanel, model::{MotionPanelSnapshot,MotionPanelIntent,MotionPanelCapabilities,RefreshRateLimit}},
     sources::SourceSettings,
     original_color_picker::{OriginalColorPicker, model::{ColorPickerSnapshot, ColorPickerIntent, ColorRgba}},
     debounced_save::DebouncedSave,
@@ -396,6 +396,8 @@ impl OriginalSettings {
             // The existing user switch is stored as inverse reduced_motion.
             // OS-level accessibility state is not a separately wired setting.
             motion_enabled:!s.interface.reduced_motion,
+            refresh_rate_limit:RefreshRateLimit::from_hz_or_default(u32::from(s.interface.animation_refresh_rate.as_hz())),
+            capabilities:MotionPanelCapabilities{refresh_rate_available:true,..Default::default()},
             ..MotionPanelSnapshot::original_default()
         };
         if let Some(panel)=&self.motion_panel {
@@ -407,10 +409,16 @@ impl OriginalSettings {
         let panel=cx.new(|cx| {
             let mut panel=OriginalMotionPanel::new(snapshot,cx);
             panel.set_on_intent(std::rc::Rc::new(|intent,_window,cx| {
-                // The original switch already has a real backend. Do not pretend
-                // the global timing scaler/refresh limiter is wired yet.
-                if let MotionPanelIntent::SetMotionEnabled(value)=intent {
-                    save(cx,|s|s.interface.reduced_motion=!value);
+                match intent {
+                    MotionPanelIntent::SetMotionEnabled(value) =>
+                        save(cx,|s|s.interface.reduced_motion=!value),
+                    MotionPanelIntent::SetRefreshLimit(value) => {
+                        if let Some(rate)=meliora_settings::interface::UiAnimationRate::from_hz(value.as_hz()) {
+                            save(cx,|s|s.interface.animation_refresh_rate=rate);
+                        }
+                    }
+                    // Global Elegant/Bright duration scaling is still pending.
+                    _=>{}
                 }
             }));
             panel

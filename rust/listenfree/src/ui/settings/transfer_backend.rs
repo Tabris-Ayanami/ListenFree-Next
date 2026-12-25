@@ -79,7 +79,7 @@ fn category(key: &str) -> Option<&'static str> {
         return Some("shortcuts");
     }
     match key {
-        "ui.language" | "ui.motionEnabled" | "ui.fontFamily" => Some("general"),
+        "ui.language" | "ui.motionEnabled" | "ui.fontFamily" | "ui.refreshRateLimit" => Some("general"),
         "source.nameStyle" => Some("source"),
         "playback.defaultMode" | "playback.playActionBehavior" | "playback.quality" | "window.showTaskbarProgress" => {
             Some("playback")
@@ -136,6 +136,7 @@ fn values(s: &Settings) -> Values {
         ),
     );
     add("ui.motionEnabled", json!(!s.interface.reduced_motion));
+    add("ui.refreshRateLimit",json!(s.interface.animation_refresh_rate.as_hz()));
     add("source.nameStyle",json!(if s.interface.source_original_names {"Original"}else{"Alias"}));
     if valid_font_name(&s.interface.font_family) {
         add("ui.fontFamily", json!(&s.interface.font_family));
@@ -280,6 +281,9 @@ fn set(s: &mut Settings, key: &str, v: &Value) -> Result<()> {
             .into()
         }
         "ui.motionEnabled" => s.interface.reduced_motion = !b()?,
+        "ui.refreshRateLimit" => s.interface.animation_refresh_rate =
+            meliora_settings::interface::UiAnimationRate::from_hz(integer(v,60,120)?)
+                .ok_or("invalid animation refresh rate")?,
         "source.nameStyle" => s.interface.source_original_names=enum_text(v,&["Original","Alias"])?=="Original",
         "ui.fontFamily" => {
             s.interface.font_family = v
@@ -664,6 +668,22 @@ mod tests {
         assert_eq!(reset.interface.background_blur_px,56);
         assert_eq!(reset.interface.background_image_path,None);
         assert_eq!(reset.interface.background_mode,BackgroundMode::AutoCover);
+    }
+    #[test]
+    fn original_animation_rate_is_portable_and_strict() {
+        use meliora_settings::interface::UiAnimationRate;
+        let mut s=Settings::default();
+        assert_eq!(s.interface.animation_refresh_rate,UiAnimationRate::Hz60);
+        s.interface.animation_refresh_rate=UiAnimationRate::Hz120;
+        let raw=export_bytes(&s,&ids(&["general"]),true).unwrap();
+        let imported=inspect(&raw).unwrap().apply(&Settings::default(),&ids(&["general"])).unwrap();
+        assert_eq!(imported.interface.animation_refresh_rate,UiAnimationRate::Hz120);
+        assert_eq!(reset(&imported,&ids(&["general"])).unwrap().interface.animation_refresh_rate,UiAnimationRate::Hz60);
+        for invalid in [json!(165),json!(75),json!("120"),json!(90.5)] {
+            let raw=json!({"format":"ListenFree.Settings","version":1,"categories":["general"],
+              "settings":{"ui.refreshRateLimit":invalid}});
+            assert!(inspect(&serde_json::to_vec(&raw).unwrap()).is_err());
+        }
     }
     #[test]
     fn original_provider_names_round_trip_without_source_credentials() {

@@ -29,6 +29,26 @@ impl AlbumLayout {
     }
 }
 
+/// Original ui.refreshRateLimit: animation/lyric cadence only, not display Hz.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UiAnimationRate {
+    #[default]
+    #[serde(rename = "60")]
+    Hz60,
+    #[serde(rename = "90")]
+    Hz90,
+    #[serde(rename = "120")]
+    Hz120,
+}
+impl UiAnimationRate {
+    pub const fn as_hz(self) -> u16 {
+        match self { Self::Hz60 => 60, Self::Hz90 => 90, Self::Hz120 => 120 }
+    }
+    pub const fn from_hz(hz: u32) -> Option<Self> {
+        match hz { 60=>Some(Self::Hz60),90=>Some(Self::Hz90),120=>Some(Self::Hz120),_=>None }
+    }
+}
+
 /// Original settings_schema.h nowPlaying.backgroundStyle (default SolidMaterial).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NowPlayingBackgroundStyle {
@@ -133,6 +153,9 @@ pub struct InterfaceSettings {
     pub background_mask: u8,
     #[serde(default)]
     pub reduced_motion: bool,
+    /// Original 60/90/120 Hz maximum animation cadence.
+    #[serde(default, deserialize_with = "crate::deserialize_lenient")]
+    pub animation_refresh_rate: UiAnimationRate,
     /// Original source.nameStyle: Alias by default; only changes labels.
     #[serde(default)]
     pub source_original_names: bool,
@@ -295,6 +318,7 @@ impl Default for InterfaceSettings {
             background_blur_px: default_background_blur(),
             background_mask: 0,
             reduced_motion: false,
+            animation_refresh_rate: UiAnimationRate::Hz60,
             source_original_names: false,
             bilibili_source_enabled: false,
             lyrics_text_size: default_lyric_text_size(),

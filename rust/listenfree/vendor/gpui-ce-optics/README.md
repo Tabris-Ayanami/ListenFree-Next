@@ -43,3 +43,22 @@ After the fix both displayed pixels are (28,34,46), so that artificial edge
 difference is zero. This is a visual pixel measurement, not a GPU-time or
 Windows hardware performance claim. The original pinned checkout plus the
 updated single patch was reconstructed and every changed blob verified.
+
+## Original animation-only refresh limit
+
+The product's existing 60 / 90 / 120 Hz setting controls GPUI's animation
+requests, not the monitor mode. Mandatory next-frame work and independent
+input/data/resize invalidations continue through their existing path. Pending
+animation view IDs are coalesced per window, with a phase-preserving monotonic
+deadline (small jitter tolerance, missed ticks skipped, no catch-up burst);
+the four actual lyric/Now Playing/queue follow callbacks use the same pacing.
+Idle queues schedule no redraw, and no UI-thread sleep, new polling timer,
+or audio clock is introduced. The existing frame profiler also emits bounded
+[animation cadence] eligible/held counts in active sampled intervals, without
+requesting additional frames. The original Elegant/Bright duration setting
+remains separately disabled until every original animation can use it.
+
+The pacer's unit tests drive a 165 Hz timing sequence for all three limits and
+cover idle, settings changes, jitter and stalls. These are scheduler tests, not
+physical 165 Hz or GPU/CPU measurements; the actual Windows monitor, renderer,
+audio and final performance comparison remain independent acceptance gates.
