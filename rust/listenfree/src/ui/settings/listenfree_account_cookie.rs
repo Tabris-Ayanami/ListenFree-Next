@@ -38,13 +38,17 @@
 //!   `Debug`/`Display`). Before invoking the deferred handler, the dialog
 //!   independently re-verifies and consumes the submission's single-use
 //!   [`AccountCookieSubmissionTicket`] against current provider, generation,
-//!   `!open`, `!busy`, and `capabilities.can_save(provider)`; mismatches or a
-//!   missing handler drop (wipe) the submission immediately.
+//!   `!open`, `!busy`, and `capabilities.can_save(provider)`; mismatches drop
+//!   (wipe) the stale submission immediately without disturbing a newer armed
+//!   ticket.
 //! - Register [`ListenFreeAccountCookieDialog::set_on_event`] for non-secret
 //!   UI events (`Dismissed`, `Notice`).
-//! - **Exit animation isolation**: on dismiss/save/close, input editing and
-//!   paste are locked, the owned buffer is wiped, and focus is blurred in the
-//!   same update. While fading out (`!is_open`), only inert visuals are
+//! - **Per-session handler & exit animation isolation**: each active input
+//!   session allocates a dedicated `Entity<AccountCookiePasswordInput>` and
+//!   `FocusHandle` bound immutably to one `bound_session_id`. On dismiss, save,
+//!   close, provider switch, generation bump, busy transition, or capability
+//!   revocation, the old entity is permanently locked and cleared, detached,
+//!   and blurred. While fading out (`!is_open`), only inert visuals are
 //!   rendered — no `AccountCookiePasswordInput`, `MaskedTextElement`,
 //!   `EntityInputHandler`, focus handles, or button handlers remain mounted.
 //! - **Clipboard privacy trade-off**: `SettingsPage.qml:1343` binds Paste
@@ -184,14 +188,14 @@ impl AccountCookiePasswordInput {
         focus_handle: FocusHandle,
         placeholder: SharedString,
         palette: AccountCookiePalette,
-        model: &AccountCookieModel,
+        bound_session_id: u64,
+        explicit_paste_allowed: bool,
         on_accept: InputVoidCallback,
         on_edit_ok: InputVoidCallback,
         on_edit_error: InputErrorCallback,
         on_paste_denied: InputVoidCallback,
     ) -> Entity<Self> {
-        let mut state = ControlledInputState::new();
-        state.sync_from_model(model);
+        let state = ControlledInputState::for_session(bound_session_id, explicit_paste_allowed);
         cx.new(|_| Self {
             focus_handle,
             was_focused: false,
@@ -212,6 +216,14 @@ impl AccountCookiePasswordInput {
             on_edit_error,
             on_paste_denied,
         })
+    }
+
+    fn bound_session_id(&self) -> u64 {
+        self.state.bound_session_id()
+    }
+
+    fn is_active(&self) -> bool {
+        self.state.is_active()
     }
 
     fn reset_visual_caches(&mut self) {
@@ -277,7 +289,7 @@ impl AccountCookiePasswordInput {
         if !self.state.is_active() {
             return;
         }
-        let session_id = self.state.session_id();
+        let session_id = self.state.bound_session_id();
         if !self.state.is_explicit_paste_allowed() {
             (self.on_paste_denied)(session_id, window, cx);
             return;
@@ -391,7 +403,7 @@ impl AccountCookiePasswordInput {
         if !self.state.is_active() {
             return;
         }
-        let session_id = self.state.session_id();
+        let session_id = self.state.bound_session_id();
 
         if is_enter_key(key) {
             window.prevent_default();
@@ -594,13 +606,14 @@ impl EntityInputHandler for AccountCookiePasswordInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        if !self.state.is_active() {
+        let req_chars = self.utf16_range_to_chars(&range_utf16);
+        let Some((actual_chars, masked)) =
+            self.state.masked_text_for_char_range_if_active(req_chars)
+        else {
             actual_range.replace(0..0);
             return Some(String::new());
-        }
+        };
         // Always return mask bullets (`•`) — never plaintext secrets.
-        let req_chars = self.utf16_range_to_chars(&range_utf16);
-        let (actual_chars, masked) = self.state.buffer.masked_text_for_char_range(req_chars);
         actual_range.replace(actual_chars);
         Some(masked)
     }
@@ -611,14 +624,9 @@ impl EntityInputHandler for AccountCookiePasswordInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        if !self.state.is_active() {
-            return None;
-        }
+        let (range, reversed) = self.state.selected_char_range_if_active()?;
         // Every masked bullet (`U+2022`) is exactly one UTF-16 code unit.
-        Some(UTF16Selection {
-            range: self.state.buffer.selected_char_range(),
-            reversed: self.state.buffer.selection_reversed(),
-        })
+        Some(UTF16Selection { range, reversed })
     }
 
     fn marked_text_range(
@@ -626,17 +634,11 @@ impl EntityInputHandler for AccountCookiePasswordInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        if !self.state.is_active() {
-            return None;
-        }
-        self.state.buffer.marked_char_range()
+        self.state.marked_char_range_if_active()
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.state.is_active() {
-            return;
-        }
-        if self.state.buffer.unmark() {
+        if let Some(true) = self.state.try_unmark() {
             self.last_layout = None;
             cx.notify();
         }
@@ -652,7 +654,7 @@ impl EntityInputHandler for AccountCookiePasswordInput {
         if !self.state.is_active() {
             return;
         }
-        let session_id = self.state.session_id();
+        let session_id = self.state.bound_session_id();
         let range_chars = range_utf16.as_ref().map(|r| self.utf16_range_to_chars(r));
         let Some(res) = self.state.try_replace_char_range(range_chars, new_text) else {
             return;
@@ -682,7 +684,7 @@ impl EntityInputHandler for AccountCookiePasswordInput {
         if !self.state.is_active() {
             return;
         }
-        let session_id = self.state.session_id();
+        let session_id = self.state.bound_session_id();
         let range_chars = range_utf16.as_ref().map(|r| self.utf16_range_to_chars(r));
         let sel_utf16 = new_selected_range_utf16.map(|s| {
             let max_u16 = new_text.encode_utf16().count();
@@ -1092,6 +1094,9 @@ impl Element for MaskedTextElement {
             (input.focus_handle.clone(), input.state.is_active())
         };
         if is_active {
+            // `self.input` is allocated per input session with an immutable
+            // `bound_session_id` and permanently locked on exit/switch/revocation,
+            // so a captured handler from session A can never read or write session B.
             window.handle_input(
                 &focus_handle,
                 ElementInputHandler::new(bounds, self.input.clone()),
@@ -1248,11 +1253,13 @@ pub struct ListenFreeAccountCookieDialog {
     motion: AccountCookieMotionState,
     dialog_focus: FocusHandle,
     input_focus: FocusHandle,
+    input_focus_exposed: bool,
+    stale_focus_handles: Vec<FocusHandle>,
     paste_focus: FocusHandle,
     cancel_focus: FocusHandle,
     save_focus: FocusHandle,
     return_focus: Option<FocusHandle>,
-    password_input: Entity<AccountCookiePasswordInput>,
+    password_input: Option<Entity<AccountCookiePasswordInput>>,
     origin_instant: Instant,
     on_submit: Option<AccountCookieSubmitHandler>,
     on_event: Option<AccountCookieUiEventHandler>,
@@ -1262,7 +1269,6 @@ impl ListenFreeAccountCookieDialog {
     pub fn new(snapshot: Arc<AccountCookieSnapshot>, cx: &mut Context<Self>) -> Self {
         let model = AccountCookieModel::new((*snapshot).clone());
         let snap = model.snapshot();
-        let palette = AccountCookiePalette::for_theme(snap.theme.is_dark());
         let motion = AccountCookieMotionState::new(model.is_open(), snap.theme.is_dark());
 
         let dialog_focus = cx.focus_handle();
@@ -1271,12 +1277,47 @@ impl ListenFreeAccountCookieDialog {
         let cancel_focus = cx.focus_handle();
         let save_focus = cx.focus_handle();
 
+        let mut dialog = Self {
+            id: ElementId::Name(SharedString::from("accountCookieDialog")),
+            model,
+            motion,
+            dialog_focus,
+            input_focus,
+            input_focus_exposed: false,
+            stale_focus_handles: Vec::new(),
+            paste_focus,
+            cancel_focus,
+            save_focus,
+            return_focus: None,
+            password_input: None,
+            origin_instant: Instant::now(),
+            on_submit: None,
+            on_event: None,
+        };
+        if dialog.model.can_edit() {
+            dialog.password_input = Some(dialog.spawn_password_input(cx));
+            dialog.input_focus_exposed = true;
+        }
+        dialog
+    }
+
+    fn spawn_password_input(&self, cx: &mut Context<Self>) -> Entity<AccountCookiePasswordInput> {
+        let bound_session = self.model.input_session_id();
+        let paste_allowed = self.model.can_paste();
+        let snap = self.model.snapshot();
+        let palette = AccountCookiePalette::for_theme(snap.theme.is_dark());
+        let placeholder = SharedString::from(snap.locale.copy().placeholder);
+        let focus_handle = self.input_focus.clone();
+
         let weak_accept = cx.entity().downgrade();
         let on_accept: InputVoidCallback = Box::new(move |session_id, window, cx| {
+            if session_id != bound_session {
+                return;
+            }
             let weak = weak_accept.clone();
             window.defer(cx, move |window, cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    if !this.model.matches_input_session(session_id) {
+                    if !this.model.matches_input_session(bound_session) {
                         return;
                     }
                     this.handle_save(window, cx);
@@ -1286,10 +1327,13 @@ impl ListenFreeAccountCookieDialog {
 
         let weak_ok = cx.entity().downgrade();
         let on_edit_ok: InputVoidCallback = Box::new(move |session_id, window, cx| {
+            if session_id != bound_session {
+                return;
+            }
             let weak = weak_ok.clone();
             window.defer(cx, move |_, cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    if !this.model.matches_input_session(session_id) {
+                    if !this.model.matches_input_session(bound_session) {
                         return;
                     }
                     if this.model.active_notice().is_some() {
@@ -1302,10 +1346,13 @@ impl ListenFreeAccountCookieDialog {
 
         let weak_err = cx.entity().downgrade();
         let on_edit_error: InputErrorCallback = Box::new(move |session_id, _err, window, cx| {
+            if session_id != bound_session {
+                return;
+            }
             let weak = weak_err.clone();
             window.defer(cx, move |window, cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    if !this.model.matches_input_session(session_id) {
+                    if !this.model.matches_input_session(bound_session) {
                         return;
                     }
                     let notice = AccountCookieNotice::InvalidOrTooLong;
@@ -1326,10 +1373,13 @@ impl ListenFreeAccountCookieDialog {
 
         let weak_paste_denied = cx.entity().downgrade();
         let on_paste_denied: InputVoidCallback = Box::new(move |session_id, window, cx| {
+            if session_id != bound_session {
+                return;
+            }
             let weak = weak_paste_denied.clone();
             window.defer(cx, move |window, cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    if !this.model.matches_input_session(session_id) {
+                    if !this.model.matches_input_session(bound_session) {
                         return;
                     }
                     let notice = if this.model.snapshot().busy {
@@ -1352,33 +1402,36 @@ impl ListenFreeAccountCookieDialog {
             });
         });
 
-        let placeholder = SharedString::from(snap.locale.copy().placeholder);
-        let password_input = AccountCookiePasswordInput::new(
+        AccountCookiePasswordInput::new(
             cx,
-            input_focus.clone(),
+            focus_handle,
             placeholder,
             palette,
-            &model,
+            bound_session,
+            paste_allowed,
             on_accept,
             on_edit_ok,
             on_edit_error,
             on_paste_denied,
-        );
+        )
+    }
 
-        Self {
-            id: ElementId::Name(SharedString::from("accountCookieDialog")),
-            model,
-            motion,
-            dialog_focus,
-            input_focus,
-            paste_focus,
-            cancel_focus,
-            save_focus,
-            return_focus: None,
-            password_input,
-            origin_instant: Instant::now(),
-            on_submit: None,
-            on_event: None,
+    /// Permanently locks and clears any mounted password entity, detaches it,
+    /// and rotates `input_focus` so stale platform handlers or focus handles
+    /// from an earlier session can never reach a later session.
+    fn retire_password_input(&mut self, queue_blur: bool, cx: &mut Context<Self>) {
+        if let Some(old) = self.password_input.take() {
+            old.update(cx, |input, cx| {
+                input.lock_and_clear_inner();
+                cx.notify();
+            });
+        }
+        if self.input_focus_exposed {
+            let old_focus = std::mem::replace(&mut self.input_focus, cx.focus_handle());
+            if queue_blur {
+                self.stale_focus_handles.push(old_focus);
+            }
+            self.input_focus_exposed = false;
         }
     }
 
@@ -1419,8 +1472,9 @@ impl ListenFreeAccountCookieDialog {
     /// Synchronizes an authoritative host snapshot. Stale generations and
     /// same-generation reopen/switch/capability-escalation replays are ignored.
     /// Re-opening, closing, provider switches, generation bumps, entering busy,
-    /// and capability revocation wipe this component's owned password buffer and
-    /// invalidate any pending submission ticket.
+    /// and capability revocation permanently lock/retire the previous password
+    /// entity, wipe its owned buffer, rotate its focus handle, and invalidate
+    /// any pending submission ticket.
     pub fn sync_snapshot(&mut self, snapshot: Arc<AccountCookieSnapshot>, cx: &mut Context<Self>) {
         let fx = self.model.sync_snapshot((*snapshot).clone());
         if !fx.accepted {
@@ -1429,18 +1483,32 @@ impl ListenFreeAccountCookieDialog {
         let snap = self.model.snapshot();
         let palette = AccountCookiePalette::for_theme(snap.theme.is_dark());
         let placeholder = SharedString::from(snap.locale.copy().placeholder);
+        let can_edit = self.model.can_edit();
+        let target_session_id = self.model.input_session_id();
 
-        if fx.clear_input {
+        if !can_edit {
             self.motion.clear_pointers();
-            self.password_input.update(cx, |input, cx| {
-                input.lock_and_clear_inner();
-                input.sync_from_model(placeholder, palette, &self.model, cx);
-                cx.notify();
-            });
+            self.retire_password_input(true, cx);
         } else {
-            self.password_input.update(cx, |input, cx| {
-                input.sync_from_model(placeholder, palette, &self.model, cx);
-            });
+            let reuse_existing = !fx.clear_input
+                && self
+                    .password_input
+                    .as_ref()
+                    .is_some_and(|e| e.read(cx).bound_session_id() == target_session_id);
+            if reuse_existing {
+                if let Some(existing) = self.password_input.clone() {
+                    existing.update(cx, |input, cx| {
+                        input.sync_from_model(placeholder, palette, &self.model, cx);
+                    });
+                }
+            } else {
+                if fx.clear_input {
+                    self.motion.clear_pointers();
+                }
+                self.retire_password_input(true, cx);
+                self.password_input = Some(self.spawn_password_input(cx));
+                self.input_focus_exposed = true;
+            }
         }
         cx.notify();
     }
@@ -1455,6 +1523,7 @@ impl ListenFreeAccountCookieDialog {
             || self.paste_focus.is_focused(window)
             || self.cancel_focus.is_focused(window)
             || self.save_focus.is_focused(window)
+            || self.stale_focus_handles.iter().any(|h| h.is_focused(window))
     }
 
     fn blur_if_focused(&self, window: &mut Window) {
@@ -1472,16 +1541,22 @@ impl ListenFreeAccountCookieDialog {
     }
 
     fn handle_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut evt = None;
-        self.password_input.update(cx, |input, cx| {
-            evt = self.model.dismiss_input(&mut input.state);
-            if evt.is_some() {
-                input.reset_visual_caches();
-                cx.notify();
-            }
-        });
+        let evt = if let Some(input_entity) = self.password_input.clone() {
+            let mut dismissed = None;
+            input_entity.update(cx, |input, cx| {
+                dismissed = self.model.dismiss_input(&mut input.state);
+                if dismissed.is_some() {
+                    input.reset_visual_caches();
+                    cx.notify();
+                }
+            });
+            dismissed
+        } else {
+            self.model.dismiss_without_input()
+        };
         if let Some(event) = evt {
             self.blur_if_focused(window);
+            self.retire_password_input(false, cx);
             self.motion.clear_pointers();
             self.emit_ui_event(event, window, cx);
             cx.notify();
@@ -1511,32 +1586,53 @@ impl ListenFreeAccountCookieDialog {
             cx.notify();
             return;
         }
+        let Some(input_entity) = self.password_input.clone() else {
+            let notice = AccountCookieNotice::Unavailable;
+            self.model.set_notice(Some(notice));
+            self.emit_ui_event(
+                AccountCookieUiEvent::Notice {
+                    provider: self.model.provider(),
+                    generation: self.model.generation(),
+                    notice,
+                },
+                window,
+                cx,
+            );
+            cx.notify();
+            return;
+        };
         // Matches `SettingsPage.qml:1346-1348`: focus, selectAll, paste.
         self.input_focus.focus(window, cx);
-        self.password_input.update(cx, |input, cx| {
+        input_entity.update(cx, |input, cx| {
             input.select_all_and_paste_from_clipboard(true, window, cx);
         });
         cx.notify();
     }
 
     fn handle_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut submission = None;
-        let mut outcome = None;
-        self.password_input.update(cx, |input, cx| {
-            let (sub, out) = self.model.submit_input(&mut input.state);
-            if sub.is_some() || out.close_and_return_focus || !self.model.can_edit() {
-                input.reset_visual_caches();
-                cx.notify();
-            }
-            submission = sub;
-            outcome = Some(out);
-        });
+        let (submission, outcome, should_retire) =
+            if let Some(input_entity) = self.password_input.clone() {
+                input_entity.update(cx, |input, cx| {
+                    let (sub, out) = self.model.submit_input(&mut input.state);
+                    let retire =
+                        sub.is_some() || out.close_and_return_focus || !self.model.can_edit();
+                    if retire {
+                        input.reset_visual_caches();
+                        cx.notify();
+                    }
+                    (sub, out, retire)
+                })
+            } else {
+                let (sub, out) = self.model.submit_without_input();
+                let retire = sub.is_some() || out.close_and_return_focus || !self.model.can_edit();
+                (sub, out, retire)
+            };
 
-        let Some(outcome) = outcome else {
-            return;
-        };
         if outcome.close_and_return_focus {
             self.blur_if_focused(window);
+        }
+        if should_retire {
+            self.retire_password_input(!outcome.close_and_return_focus, cx);
         }
         if let Some(event) = outcome.ui_event {
             self.emit_ui_event(event, window, cx);
@@ -1555,7 +1651,9 @@ impl ListenFreeAccountCookieDialog {
                             {
                                 handler
                             } else {
-                                this.model.revoke_pending_ticket();
+                                // Only revoke when `ticket` matches the armed ticket so a
+                                // stale callback cannot cancel a newer session's submission.
+                                this.model.revoke_ticket(ticket);
                                 None
                             }
                         })
@@ -1569,8 +1667,9 @@ impl ListenFreeAccountCookieDialog {
                     handler(sub, window, cx);
                 });
             } else {
-                // Fail closed: revoke ticket, drop to wipe owned payload, report unavailable.
-                self.model.revoke_pending_ticket();
+                // Fail closed: revoke matching ticket, drop to wipe owned payload, report unavailable.
+                let ticket = sub.ticket();
+                self.model.revoke_ticket(ticket);
                 let provider = sub.provider();
                 let generation = sub.generation();
                 drop(sub);
@@ -1678,7 +1777,19 @@ impl ListenFreeAccountCookieDialog {
         let paste_enabled = is_open && self.model.can_paste();
         let cancel_enabled = is_open && self.model.can_cancel();
         let save_enabled = is_open && self.model.can_save();
-        let input_enabled = is_open && self.model.can_edit();
+        let active_session_id = self.model.input_session_id();
+        let active_input = if is_open && self.model.can_edit() && active_session_id != 0 {
+            self.password_input
+                .as_ref()
+                .filter(|e| {
+                    let r = e.read(cx);
+                    r.bound_session_id() == active_session_id && r.is_active()
+                })
+                .cloned()
+        } else {
+            None
+        };
+        let input_enabled = active_input.is_some();
 
         let input_focused = input_enabled && self.input_focus.is_focused(window);
         let paste_focused = paste_enabled && self.paste_focus.is_focused(window);
@@ -1752,8 +1863,8 @@ impl ListenFreeAccountCookieDialog {
                             }),
                         )
                     })
-                    .child(if input_enabled {
-                        self.password_input.clone().into_any_element()
+                    .child(if let Some(input_entity) = active_input {
+                        input_entity.into_any_element()
                     } else {
                         div()
                             .w_full()
@@ -2057,11 +2168,21 @@ impl Render for ListenFreeAccountCookieDialog {
             window.request_animation_frame();
         }
 
+        if !self.stale_focus_handles.is_empty() {
+            let stale = std::mem::take(&mut self.stale_focus_handles);
+            window.defer(cx, move |window, _| {
+                if stale.iter().any(|h| h.is_focused(window)) {
+                    window.blur();
+                }
+            });
+        }
+
         if is_open {
             if let Some(modal_active) = cx.try_global::<ModalActive>() {
                 modal_active.mark(window.window_handle().window_id());
             }
             if self.model.take_pending_focus_input() {
+                let session_id = self.model.input_session_id();
                 let target = if self.model.can_edit() {
                     Some(self.input_focus.clone())
                 } else if self.model.can_cancel() {
@@ -2077,6 +2198,7 @@ impl Render for ListenFreeAccountCookieDialog {
                                 this.model.is_open()
                                     && this.model.generation() == generation
                                     && this.model.provider() == provider
+                                    && this.model.input_session_id() == session_id
                             })
                             .unwrap_or(false);
                         if still_same_open {

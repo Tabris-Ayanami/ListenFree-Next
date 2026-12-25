@@ -23,12 +23,14 @@
 //! - [`MaskedCookieBuffer`] stores UTF-8 bytes internally, renders only `•`
 //!   (`\u{2022}`), redacts `Debug`, forbids copy/cut export, returns only mask
 //!   bullets from masked query helpers, checks raw UTF-8 length against
-//!   `MAX_COOKIE_BYTES` before normalization, and rejects invalid/over-limit
-//!   edits atomically without silent truncation or turning other headers into
-//!   Cookie fields.
-//! - [`ControlledInputState`] couples the buffer to explicit `editable`,
-//!   `explicit_paste_allowed`, and `session_id` gates so late edits, IME
-//!   updates, or pastes after close/save/revocation are dropped immediately.
+//!   `MAX_COOKIE_BYTES` before normalization, precomputes exact output length
+//!   so secret-bearing `Vec` buffers never reallocate, and rejects
+//!   invalid/over-limit edits atomically without silent truncation or turning
+//!   other headers into Cookie fields.
+//! - [`ControlledInputState`] binds the buffer immutably to a single
+//!   `bound_session_id` with a monotonic `locked` flag so a captured handler
+//!   from an earlier session can never be rebound to, read from, or write into
+//!   a newer session after close/save/revocation/switch.
 //! - [`AccountCookieCapabilities::default`] fails closed (all `false`).
 //! - Stale snapshots (`next.generation < current.generation`) are ignored;
 //!   same-generation snapshots cannot reopen a closed dialog, switch an open
@@ -36,6 +38,8 @@
 //!   cancel/Esc, provider switches, generation bumps, busy transitions,
 //!   capability removal, and confirmed submission wipe this component's owned
 //!   buffer and invalidate any pending [`AccountCookieSubmissionTicket`].
+//!   Ticket consumption/revocation only touches a matching ticket so stale
+//!   callbacks cannot cancel a newer session's armed submission.
 //! - Zero GPUI or external crate dependencies so this module compiles and runs
 //!   standalone under `rustc --edition=2024 --test -D warnings`.
 
@@ -754,24 +758,17 @@ impl MaskedCookieBuffer {
     }
 
     pub fn prev_token_boundary(&self, char_offset: usize) -> usize {
-        let s = self.as_utf8_str();
-        let mut chars: Vec<(usize, char)> = s.chars().enumerate().collect();
-        chars.truncate(char_offset.min(chars.len()));
-        while let Some((_, ch)) = chars.last() {
-            if is_cookie_delimiter(*ch) {
-                chars.pop();
-            } else {
-                break;
+        let mut in_word = false;
+        let mut word_start = 0usize;
+        for (idx, ch) in self.as_utf8_str().chars().take(char_offset).enumerate() {
+            if is_cookie_delimiter(ch) {
+                in_word = false;
+            } else if !in_word {
+                in_word = true;
+                word_start = idx;
             }
         }
-        while let Some((_, ch)) = chars.last() {
-            if !is_cookie_delimiter(*ch) {
-                chars.pop();
-            } else {
-                break;
-            }
-        }
-        chars.len()
+        word_start
     }
 
     pub fn next_token_boundary(&self, char_offset: usize) -> usize {
@@ -1099,13 +1096,128 @@ pub fn has_valid_cookie_fields(input: &str) -> bool {
     found_pair
 }
 
+struct SanitizeTracker {
+    out_len: usize,
+    last_two: [u8; 2],
+    prefix_count: usize,
+    prefix_still_matches: bool,
+    only_ws_after_prefix: bool,
+}
+
+impl SanitizeTracker {
+    const fn new() -> Self {
+        Self {
+            out_len: 0,
+            last_two: [0u8; 2],
+            prefix_count: 0,
+            prefix_still_matches: true,
+            only_ws_after_prefix: true,
+        }
+    }
+
+    fn push_bytes(
+        &mut self,
+        bytes: &[u8],
+        emit: &mut impl FnMut(&[u8]),
+    ) -> Result<(), CookieEditError> {
+        let next_len = self
+            .out_len
+            .checked_add(bytes.len())
+            .ok_or(CookieEditError::TooLong)?;
+        if next_len > MAX_COOKIE_BYTES {
+            return Err(CookieEditError::TooLong);
+        }
+        for &b in bytes {
+            self.last_two = [self.last_two[1], b];
+            if self.prefix_still_matches {
+                if self.prefix_count < COOKIE_PREFIX.len() {
+                    if b.eq_ignore_ascii_case(&COOKIE_PREFIX.as_bytes()[self.prefix_count]) {
+                        self.prefix_count += 1;
+                    } else {
+                        self.prefix_still_matches = false;
+                    }
+                } else if !b.is_ascii_whitespace() {
+                    self.only_ws_after_prefix = false;
+                }
+            }
+        }
+        self.out_len = next_len;
+        emit(bytes);
+        Ok(())
+    }
+
+    const fn ends_semi(&self) -> bool {
+        self.out_len >= 1 && self.last_two[1] == b';'
+    }
+
+    const fn ends_semi_space(&self) -> bool {
+        self.out_len >= 2 && self.last_two[0] == b';' && self.last_two[1] == b' '
+    }
+
+    const fn ends_space(&self) -> bool {
+        self.out_len >= 1 && self.last_two[1] == b' '
+    }
+
+    const fn is_bare_prefix(&self) -> bool {
+        self.prefix_still_matches
+            && self.prefix_count == COOKIE_PREFIX.len()
+            && self.only_ws_after_prefix
+    }
+}
+
+fn drive_sanitize_output(
+    raw: &str,
+    mut emit: impl FnMut(&[u8]),
+) -> Result<usize, CookieEditError> {
+    let mut tracker = SanitizeTracker::new();
+    let mut pending_break = false;
+    let mut wrote_any = false;
+
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' || ch == '\n' {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            if wrote_any {
+                pending_break = true;
+            }
+            continue;
+        }
+        let normalized = if ch == '\t' { ' ' } else { ch };
+        if pending_break {
+            // Avoid double separators if the next segment already begins with `;`,
+            // or a stray `;` immediately after a bare `Cookie:` prefix line.
+            if normalized != ';' && !tracker.ends_semi() && !tracker.ends_semi_space() {
+                if tracker.is_bare_prefix() {
+                    if !tracker.ends_space() && normalized != ' ' {
+                        tracker.push_bytes(b" ", &mut emit)?;
+                    }
+                } else {
+                    tracker.push_bytes(b"; ", &mut emit)?;
+                }
+            }
+            pending_break = false;
+        }
+        let mut buf = [0u8; 4];
+        let enc = normalized.encode_utf8(&mut buf);
+        tracker.push_bytes(enc.as_bytes(), &mut emit)?;
+        wrote_any = true;
+    }
+    Ok(tracker.out_len)
+}
+
 /// Rejects raw UTF-8 inputs exceeding `MAX_COOKIE_BYTES` BEFORE iterating or
 /// normalizing (matching `src/qmlbridge/account_service.cpp:172`), rejects
 /// ASCII control characters (except `\r`, `\n`, `\t`), rejects non-`Cookie:`
 /// request headers and invalid multiline Cookie segments instead of silently
 /// turning them into Cookie fields, collapses inner line breaks between valid
 /// segments into `"; "`, trims outer line breaks, and converts tabs to `' '`.
-/// Returns an owned `Vec<u8>` so callers can wipe it immediately.
+///
+/// Precomputes the exact normalized byte length and verifies `<= MAX_COOKIE_BYTES`
+/// before allocating so the returned owned `Vec<u8>` is allocated once and never
+/// reallocates while holding secret bytes. Callers are responsible for wiping
+/// the returned `Vec<u8>`; GPUI/OS buffers outside this component are not covered.
 pub fn sanitize_cookie_input(raw: &str) -> Result<Vec<u8>, CookieEditError> {
     if raw.len() > MAX_COOKIE_BYTES {
         return Err(CookieEditError::TooLong);
@@ -1143,56 +1255,30 @@ pub fn sanitize_cookie_input(raw: &str) -> Result<Vec<u8>, CookieEditError> {
         }
     }
 
-    let mut out = Vec::with_capacity(raw.len());
-    let mut pending_break = false;
-    let mut wrote_any = false;
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\r' || ch == '\n' {
-            if ch == '\r' && chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            if wrote_any {
-                pending_break = true;
-            }
-            continue;
-        }
-        let normalized = if ch == '\t' { ' ' } else { ch };
-        if pending_break {
-            // Avoid double separators if the next segment already begins with `;`,
-            // or a stray `;` immediately after a bare `Cookie:` prefix line.
-            if normalized != ';' && !out.ends_with(b";") && !out.ends_with(b"; ") {
-                let trimmed_out = out.trim_ascii_end();
-                if trimmed_out.len() == COOKIE_PREFIX.len()
-                    && trimmed_out.eq_ignore_ascii_case(COOKIE_PREFIX.as_bytes())
-                {
-                    if !out.ends_with(b" ") && normalized != ' ' {
-                        if out.len() + 1 > MAX_COOKIE_BYTES {
-                            zeroize_vec(&mut out);
-                            return Err(CookieEditError::TooLong);
-                        }
-                        out.push(b' ');
-                    }
-                } else {
-                    if out.len() + 2 > MAX_COOKIE_BYTES {
-                        zeroize_vec(&mut out);
-                        return Err(CookieEditError::TooLong);
-                    }
-                    out.extend_from_slice(b"; ");
-                }
-            }
-            pending_break = false;
-        }
-        let mut buf = [0u8; 4];
-        let enc = normalized.encode_utf8(&mut buf);
-        if out.len() + enc.len() > MAX_COOKIE_BYTES {
-            zeroize_vec(&mut out);
-            return Err(CookieEditError::TooLong);
-        }
-        out.extend_from_slice(enc.as_bytes());
-        wrote_any = true;
+    // Pass 1: compute exact output length and enforce MAX_COOKIE_BYTES with zero allocation.
+    let exact_len = drive_sanitize_output(raw, |_| {})?;
+    if exact_len == 0 {
+        return Ok(Vec::new());
     }
-    Ok(out)
+
+    // Pass 2: single exact-capacity allocation so no old secret-bearing Vec buffer is ever freed unzeroed.
+    let mut out = Vec::with_capacity(exact_len);
+    let initial_cap = out.capacity();
+    let res = drive_sanitize_output(raw, |bytes| {
+        debug_assert!(out.len() + bytes.len() <= initial_cap);
+        out.extend_from_slice(bytes);
+    });
+    match res {
+        Ok(written) => {
+            debug_assert_eq!(written, exact_len);
+            debug_assert_eq!(out.capacity(), initial_cap);
+            Ok(out)
+        }
+        Err(err) => {
+            zeroize_vec(&mut out);
+            Err(err)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1233,14 +1319,15 @@ fn escalates_capability(
         || (next.explicit_paste && !prev.explicit_paste)
 }
 
-/// Couples [`MaskedCookieBuffer`] with explicit session/capability gates so
-/// late keystrokes, IME updates, or pastes after close, save, or revocation
-/// are rejected without mutating the owned buffer.
+/// Couples [`MaskedCookieBuffer`] with an immutable `bound_session_id` and a
+/// monotonic `locked` flag so a session's input handler can never be rebound to,
+/// read from, or write into a later session. Once locked (on close, save,
+/// switch, revocation, or generation bump), it stays locked and empty forever.
 pub struct ControlledInputState {
     pub buffer: MaskedCookieBuffer,
-    editable: bool,
+    bound_session_id: u64,
+    locked: bool,
     explicit_paste_allowed: bool,
-    session_id: u64,
 }
 
 impl Default for ControlledInputState {
@@ -1253,69 +1340,156 @@ impl fmt::Debug for ControlledInputState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ControlledInputState")
             .field("buffer", &self.buffer)
-            .field("editable", &self.editable)
+            .field("bound_session_id", &self.bound_session_id)
+            .field("locked", &self.locked)
             .field("explicit_paste_allowed", &self.explicit_paste_allowed)
-            .field("session_id", &self.session_id)
             .finish()
     }
 }
 
 impl ControlledInputState {
+    /// Constructs a fail-closed, permanently locked input state with no session.
     pub const fn new() -> Self {
         Self {
             buffer: MaskedCookieBuffer::new(),
-            editable: false,
+            bound_session_id: 0,
+            locked: true,
             explicit_paste_allowed: false,
-            session_id: 0,
         }
+    }
+
+    /// Constructs a single-session input state bound immutably to `session_id`.
+    /// Passing `0` yields a permanently locked fail-closed state.
+    pub const fn for_session(session_id: u64, explicit_paste_allowed: bool) -> Self {
+        if session_id == 0 {
+            return Self::new();
+        }
+        Self {
+            buffer: MaskedCookieBuffer::new(),
+            bound_session_id: session_id,
+            locked: false,
+            explicit_paste_allowed,
+        }
+    }
+
+    /// Constructs a single-session input state bound to `model`'s current active
+    /// edit session, or a permanently locked state if `model` is not editable.
+    pub fn for_model(model: &AccountCookieModel) -> Self {
+        if model.can_edit() {
+            Self::for_session(model.input_session_id(), model.can_paste())
+        } else {
+            Self::new()
+        }
+    }
+
+    pub const fn bound_session_id(&self) -> u64 {
+        self.bound_session_id
+    }
+
+    pub const fn is_permanently_locked(&self) -> bool {
+        self.locked
     }
 
     pub const fn is_editable(&self) -> bool {
-        self.editable
+        self.is_active()
     }
 
     pub const fn is_explicit_paste_allowed(&self) -> bool {
-        self.explicit_paste_allowed
+        self.is_active() && self.explicit_paste_allowed
     }
 
     pub const fn session_id(&self) -> u64 {
-        self.session_id
+        if self.is_active() {
+            self.bound_session_id
+        } else {
+            0
+        }
     }
 
     pub const fn is_active(&self) -> bool {
-        self.editable && self.session_id != 0
+        !self.locked && self.bound_session_id != 0
     }
 
-    /// Synchronously disables editing/paste, invalidates the session id, and
-    /// wipes this component's owned buffer.
+    /// Permanently disables editing/paste and wipes this component's owned
+    /// buffer. `bound_session_id` remains unchanged for diagnostics while
+    /// `is_active()` and `session_id()` stay `false`/`0` forever.
     pub fn lock_and_clear(&mut self) -> bool {
         let buf_changed = self.buffer.clear_and_zeroize();
-        let flags_changed = self.editable || self.explicit_paste_allowed || self.session_id != 0;
-        self.editable = false;
+        let flags_changed = !self.locked || self.explicit_paste_allowed;
+        self.locked = true;
         self.explicit_paste_allowed = false;
-        self.session_id = 0;
         buf_changed || flags_changed
     }
 
-    /// Aligns gates and session id with `model`; locks and wipes immediately
-    /// whenever editing is not allowed.
+    /// Monotonically synchronizes gates with `model`. Never rebinds to a new
+    /// session and never unlocks a locked state; if `model` is no longer on
+    /// this state's exact `bound_session_id`, locks and wipes permanently.
     pub fn sync_from_model(&mut self, model: &AccountCookieModel) -> bool {
-        let editable = model.can_edit();
-        if !editable {
+        if self.locked || !model.matches_input_session(self.bound_session_id) {
             return self.lock_and_clear();
         }
-        let paste_allowed = model.can_paste();
-        let session_id = model.input_session_id();
-        let changed = self.editable != editable
-            || self.explicit_paste_allowed != paste_allowed
-            || self.session_id != session_id;
-        self.editable = editable;
-        self.explicit_paste_allowed = paste_allowed;
-        self.session_id = session_id;
+        let next_paste = self.explicit_paste_allowed && model.can_paste();
+        let changed = self.explicit_paste_allowed != next_paste;
+        self.explicit_paste_allowed = next_paste;
         changed
     }
 
-    /// Accepts text edits only while actively editable with a valid session id.
+    pub fn masked_text_for_char_range_if_active(
+        &self,
+        range_chars: Range<usize>,
+    ) -> Option<(Range<usize>, String)> {
+        if !self.is_active() {
+            return None;
+        }
+        Some(self.buffer.masked_text_for_char_range(range_chars))
+    }
+
+    pub fn selected_char_range_if_active(&self) -> Option<(Range<usize>, bool)> {
+        if !self.is_active() {
+            return None;
+        }
+        Some((
+            self.buffer.selected_char_range(),
+            self.buffer.selection_reversed(),
+        ))
+    }
+
+    pub fn marked_char_range_if_active(&self) -> Option<Range<usize>> {
+        if !self.is_active() {
+            return None;
+        }
+        self.buffer.marked_char_range()
+    }
+
+    pub fn try_unmark(&mut self) -> Option<bool> {
+        if !self.is_active() {
+            return None;
+        }
+        Some(self.buffer.unmark())
+    }
+
+    pub fn try_move_to(&mut self, char_offset: usize) -> Option<bool> {
+        if !self.is_active() {
+            return None;
+        }
+        Some(self.buffer.move_to(char_offset))
+    }
+
+    pub fn try_select_to(&mut self, char_offset: usize) -> Option<bool> {
+        if !self.is_active() {
+            return None;
+        }
+        Some(self.buffer.select_to(char_offset))
+    }
+
+    pub fn try_select_all(&mut self) -> Option<bool> {
+        if !self.is_active() {
+            return None;
+        }
+        Some(self.buffer.select_all())
+    }
+
+    /// Accepts text edits only while actively editable on its bound session.
     /// Returns `None` when locked so late input after close/save is ignored.
     pub fn try_replace_char_range(
         &mut self,
@@ -1328,8 +1502,8 @@ impl ControlledInputState {
         Some(self.buffer.replace_char_range(range_chars, new_text))
     }
 
-    /// Accepts IME composition updates only while actively editable.
-    /// Returns `None` when locked so late IME updates after close/save are ignored.
+    /// Accepts IME composition updates only while actively editable on its bound
+    /// session. Returns `None` when locked so late IME updates are ignored.
     pub fn try_replace_and_mark_char_range(
         &mut self,
         range_chars: Option<Range<usize>>,
@@ -1457,15 +1631,27 @@ impl AccountCookieModel {
         self.pending_ticket = None;
     }
 
+    /// Revokes `pending_ticket` only if it matches `ticket`, preventing a stale
+    /// callback from cancelling a newer session's armed submission.
+    pub fn revoke_ticket(&mut self, ticket: AccountCookieSubmissionTicket) -> bool {
+        if self.pending_ticket == Some(ticket) {
+            self.pending_ticket = None;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Independently re-verifies and consumes the single-use ticket before
     /// delivering an [`AccountCookieSubmission`] to a deferred callback.
-    /// Always clears `pending_ticket` so replays fail closed.
+    /// Clears `pending_ticket` only when it matches `ticket`; mismatched or
+    /// stale tickets return `false` without disturbing a newer armed ticket.
     pub fn authorize_and_consume_ticket(&mut self, ticket: AccountCookieSubmissionTicket) -> bool {
-        let Some(armed) = self.pending_ticket.take() else {
+        if self.pending_ticket != Some(ticket) {
             return false;
-        };
-        armed == ticket
-            && !self.snapshot.open
+        }
+        self.pending_ticket = None;
+        !self.snapshot.open
             && !self.snapshot.busy
             && self.snapshot.provider == Some(ticket.provider)
             && self.snapshot.generation == ticket.generation
@@ -1632,6 +1818,12 @@ impl AccountCookieModel {
         evt
     }
 
+    /// Dismisses the dialog when no active password input entity is mounted.
+    pub fn dismiss_without_input(&mut self) -> Option<AccountCookieUiEvent> {
+        let mut empty = MaskedCookieBuffer::new();
+        self.dismiss(&mut empty)
+    }
+
     /// Handles an explicit Save button click or Enter inside the password input.
     ///
     /// Returns `(Some(submission), outcome)` ONLY when:
@@ -1750,6 +1942,12 @@ impl AccountCookieModel {
             input.lock_and_clear();
         }
         result
+    }
+
+    /// Handles a Save trigger when no active password input entity is mounted.
+    pub fn submit_without_input(&mut self) -> (Option<AccountCookieSubmission>, SubmitOutcome) {
+        let mut empty = MaskedCookieBuffer::new();
+        self.submit(&mut empty)
     }
 
     /// Validates an incoming paste only when the dialog is open, triggered
