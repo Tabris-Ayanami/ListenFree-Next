@@ -764,6 +764,10 @@ mod tests {
         assert_eq!(count_rows(&pool, "track").await, 0);
     }
 
+    // This exercises Windows' real canonicalize_or_keep/Path semantics; Unix
+    // intentionally treats backslash and drive prefixes as ordinary filename bytes.
+    // The nested POSIX tree regression above remains active on Unix.
+    #[cfg(windows)]
     #[tokio::test]
     async fn reconcile_removes_deleted_windows_style_tree() {
         // Windows 的位置用反斜杠。生产存的是规范化过的路径（带 `\\?\` 前缀），

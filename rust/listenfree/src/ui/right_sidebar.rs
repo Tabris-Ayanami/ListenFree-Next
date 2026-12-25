@@ -43,6 +43,14 @@ impl RightSidebar {
         self.lyrics.clone()
     }
 
+    pub(super) fn set_detail_presentation(&self,detail:bool,cx:&mut App) {
+        let models=cx.global::<Models>();
+        let visible=if detail {models.detail_show_queue.clone()} else {models.show_queue.clone()};
+        self.queue.update(cx,|queue,cx|queue.set_visibility_model(visible,cx));
+    }
+
+    pub(super) fn detail_queue(&self)->Entity<Queue> { self.queue.clone() }
+
     /// 渲染可拖宽的右侧面板：队列与歌词采用全高度独立或分段呈现，避免挤压截断。
     pub fn render(&self, cx: &mut App, show_queue: bool, show_lyrics: bool) -> impl IntoElement {
         let theme = meliora_ui_core::canvas_background::theme(cx);

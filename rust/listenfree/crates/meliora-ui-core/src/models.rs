@@ -93,6 +93,8 @@ pub struct Models {
     pub animated_sidebar_width: Entity<Pixels>,
     pub queue_width: Entity<Pixels>,
     pub show_queue: Entity<bool>,
+    /// Separate transient overlay; the hidden library queue keeps its own state.
+    pub detail_show_queue: Entity<bool>,
     pub show_lyrics: Entity<bool>,
     pub split_widths: std::collections::HashMap<String, Entity<Pixels>>,
     pub table_settings: Entity<std::collections::HashMap<String, TableSettings>>,
@@ -228,6 +230,7 @@ pub fn build_models(
         stored_dimension_entity(cx, storage_data.sidebar_width(), DEFAULT_SIDEBAR_WIDTH);
     let queue_width = stored_dimension_entity(cx, storage_data.queue_width(), DEFAULT_QUEUE_WIDTH);
     let show_queue: Entity<bool> = cx.new(|_| storage_data.show_queue);
+    let detail_show_queue: Entity<bool> = cx.new(|_| false);
     let show_lyrics: Entity<bool> = cx.new(|_| storage_data.show_lyrics);
     let split_widths: std::collections::HashMap<String, Entity<Pixels>> = {
         use crate::storage_data::SPLIT_FRACTION_KEYS;
@@ -279,6 +282,7 @@ pub fn build_models(
         animated_sidebar_width,
         queue_width,
         show_queue,
+        detail_show_queue,
         show_lyrics,
         split_widths,
         table_settings,
@@ -324,6 +328,8 @@ pub fn build_models(
             // /重扫到的封面重新进入有界 FIFO 缓存，而不是此后每次缓存未命中都要
             // 付一次 DB 加载 + 解码 + 缩小。
             clear_shrunk_thumb_cache();
+            crate::components::managed_image::invalidate_local_artwork();
+            cx.refresh_windows();
             reload_availability(cx);
         }
     })

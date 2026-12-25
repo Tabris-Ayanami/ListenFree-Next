@@ -109,7 +109,9 @@ impl ImageCache for MelioraImageCache {
             return None;
         }
 
-        let hash = hash(resource);
+        let hash=if matches!(resource,Resource::Embedded(path) if path.starts_with("!db://")) {
+            hash(&(resource,crate::components::managed_image::local_artwork_revision()))
+        } else {hash(resource)};
 
         if let Some(item) = self.cache.get_mut(&hash) {
             // 快路径：LRU 最热的条目已经在 usage_list 最前面，这覆盖绝大多数命中；

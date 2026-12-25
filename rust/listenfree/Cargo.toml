@@ -10,6 +10,7 @@ categories = ["multimedia::audio"]
 # Phase 0 spike（2026-11-28）：基础域 + 测试支撑件先拆为 member，验证
 # i18n 多 manifest 生成/feature 透传/patch 继承后，再按路线图继续拆分。
 [workspace]
+exclude = ["vendor/gpui-ce"]
 members = ["crates/meliora-core", "crates/meliora-library", "crates/meliora-playback", "crates/meliora-settings", "crates/meliora-test-support", "crates/meliora-ui-core"]
 
 [features]
@@ -67,7 +68,7 @@ file-rotate = "0.8.0"
 flate2 = "1"
 futures = "0.3"
 gpui = { package = "gpui-unofficial", path = "vendor/gpui-unofficial-shim" }
-gpui_platform = { git = "https://github.com/gpui-ce/gpui-ce", rev = "ae7c41157feb180ce096cd1afdb2d6b48850b539", features = ["wayland", "x11", "font-kit"] }
+gpui_platform = { path = "vendor/gpui-ce/crates/gpui_platform", features = ["wayland", "x11", "font-kit"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
 # serde feature 不在本仓声明：全仓 IndexMap 均为非序列化的列布局数据，
 # serde impl 由 gpui_collections 传递提供，需要序列化时按需再加。

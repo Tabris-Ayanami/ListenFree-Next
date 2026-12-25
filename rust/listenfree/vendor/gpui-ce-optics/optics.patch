@@ -1,0 +1,741 @@
+diff --git a/crates/gpui/src/color.rs b/crates/gpui/src/color.rs
+index 4b713f0..7760f08 100644
+--- a/crates/gpui/src/color.rs
++++ b/crates/gpui/src/color.rs
+@@ -236,6 +236,7 @@ pub(crate) enum BackgroundTag {
+     LinearGradient = 1,
+     PatternSlash = 2,
+     Checkerboard = 3,
++    AmbientFlow = 4,
+ }
+ 
+ /// A color space for color interpolation.
+@@ -289,6 +290,7 @@ impl std::fmt::Debug for Background {
+                 "PatternSlash({:?}, {})",
+                 self.solid, self.gradient_angle_or_pattern_height
+             ),
++            BackgroundTag::AmbientFlow => write!(f, "AmbientFlow({})", self.gradient_angle_or_pattern_height),
+             BackgroundTag::Checkerboard => write!(
+                 f,
+                 "Checkerboard({:?}, {})",
+@@ -364,6 +366,17 @@ pub fn linear_gradient(
+     }
+ }
+ 
++/// Three cover-derived colors in a slowly evolving, smooth GPU ambient field.
++pub fn ambient_flow(phase: f32, base: impl IntoColor<Hsla>, a: impl IntoColor<Hsla>, b: impl IntoColor<Hsla>) -> Background {
++    Background {
++        tag: BackgroundTag::AmbientFlow,
++        solid: base.into_color().into(),
++        gradient_angle_or_pattern_height: if phase.is_finite() { phase.rem_euclid(std::f32::consts::TAU) } else { 0.0 },
++        colors: [linear_color_stop(a, 0.0), linear_color_stop(b, 1.0)],
++        ..Default::default()
++    }
++}
++
+ /// A color stop in a linear gradient.
+ ///
+ /// <https://developer.mozilla.org/en-US/docs/Web/CSS/gradient/linear-gradient#linear-color-stop>
+@@ -434,6 +447,7 @@ impl Background {
+             BackgroundTag::LinearGradient => self.colors.iter().all(|c| c.color.a == 0.),
+             BackgroundTag::PatternSlash => self.solid.a == 0.,
+             BackgroundTag::Checkerboard => self.solid.a == 0.,
++            BackgroundTag::AmbientFlow => self.solid.a == 0. && self.colors.iter().all(|c| c.color.a == 0.),
+         }
+     }
+ }
+diff --git a/crates/gpui/src/elements/uniform_list.rs b/crates/gpui/src/elements/uniform_list.rs
+index 94ac002..0f14b3f 100644
+--- a/crates/gpui/src/elements/uniform_list.rs
++++ b/crates/gpui/src/elements/uniform_list.rs
+@@ -41,6 +41,7 @@ where
+     UniformList {
+         item_count,
+         item_to_measure_index: 0,
++        trailing_clearance: Pixels::ZERO,
+         render_items: Box::new(render_range),
+         decorations: Vec::new(),
+         interactivity: Interactivity {
+@@ -58,6 +59,7 @@ where
+ pub struct UniformList {
+     item_count: usize,
+     item_to_measure_index: usize,
++    trailing_clearance: Pixels,
+     render_items: Box<
+         dyn for<'a> Fn(Range<usize>, &'a mut Window, &'a mut App) -> SmallVec<[AnyElement; 64]>,
+     >,
+@@ -254,6 +256,16 @@ impl UniformListScrollHandle {
+     }
+ }
+ 
++impl UniformList {
++    /// Leave scrollable blank space beyond the final row (in logical pixels) without
++    /// reducing the painting viewport. Used by floating controls over scrolling content.
++    /// Scroll-to-item treats the covered bottom strip as outside its effective viewport.
++    pub fn trailing_clearance(mut self, clearance: Pixels) -> Self {
++        self.trailing_clearance = clearance.max(Pixels::ZERO);
++        self
++    }
++}
++
+ impl Styled for UniformList {
+     fn style(&mut self) -> &mut StyleRefinement {
+         &mut self.interactivity.base_style
+@@ -280,6 +292,7 @@ impl Element for UniformList {
+         cx: &mut App,
+     ) -> (LayoutId, Self::RequestLayoutState) {
+         let max_items = self.item_count;
++        let trailing_clearance = self.trailing_clearance;
+         let item_size = self.measure_item(None, window, cx);
+         let layout_id = self.interactivity.request_layout(
+             global_id,
+@@ -292,7 +305,7 @@ impl Element for UniformList {
+                         window.request_measured_layout(
+                             style,
+                             move |known_dimensions, available_space, _window, _cx| {
+-                                let desired_height = item_size.height * max_items;
++                                let desired_height = item_size.height * max_items + trailing_clearance;
+                                 let width = known_dimensions.width.unwrap_or(match available_space
+                                     .width
+                                 {
+@@ -364,7 +377,7 @@ impl Element for UniformList {
+         };
+         let content_size = Size {
+             width: content_width,
+-            height: longest_item_size.height * self.item_count,
++            height: longest_item_size.height * self.item_count + self.trailing_clearance,
+         };
+ 
+         let shared_scroll_offset = self.interactivity.scroll_offset.clone().unwrap();
+@@ -394,10 +407,10 @@ impl Element for UniformList {
+                 };
+ 
+                 if self.item_count > 0 {
+-                    let content_height = item_height * self.item_count;
++                    let content_height = content_size.height;
+ 
+                     let is_scrolled_vertically = !scroll_offset.y.is_zero();
+-                    let max_scroll_offset = padded_bounds.size.height - content_height;
++                    let max_scroll_offset = (padded_bounds.size.height - content_height).min(Pixels::ZERO);
+ 
+                     if is_scrolled_vertically && scroll_offset.y < max_scroll_offset {
+                         shared_scroll_offset.borrow_mut().y = max_scroll_offset;
+@@ -422,7 +435,7 @@ impl Element for UniformList {
+                         if y_flipped {
+                             item_index = self.item_count.saturating_sub(item_index + 1);
+                         }
+-                        let list_height = padded_bounds.size.height;
++                        let list_height = (padded_bounds.size.height - self.trailing_clearance).max(Pixels::ZERO);
+                         let mut updated_scroll_offset = shared_scroll_offset.borrow_mut();
+                         let item_top = item_height * item_index;
+                         let item_bottom = item_top + item_height;
+@@ -443,7 +456,7 @@ impl Element for UniformList {
+                             }
+ 
+                             let max_scroll_offset =
+-                                (content_height - list_height).max(Pixels::ZERO);
++                                (content_height - padded_bounds.size.height).max(Pixels::ZERO);
+                             match strategy {
+                                 ScrollStrategy::Top => {
+                                     updated_scroll_offset.y = -(item_top - offset_pixels)
+@@ -476,7 +489,7 @@ impl Element for UniformList {
+                         / item_height)
+                         .ceil() as usize;
+ 
+-                    let visible_range = first_visible_element_ix
++                    let visible_range = cmp::min(first_visible_element_ix, self.item_count)
+                         ..cmp::min(last_visible_element_ix, self.item_count);
+ 
+                     let items = if y_flipped {
+diff --git a/crates/gpui/src/style.rs b/crates/gpui/src/style.rs
+index 63fb973..035c82f 100644
+--- a/crates/gpui/src/style.rs
++++ b/crates/gpui/src/style.rs
+@@ -401,6 +401,18 @@ impl BoxShadow {
+ pub enum Filter {
+     /// A gaussian blur with the given radius, in logical pixels. Maps to CSS `blur(<px>)`.
+     Blur(Pixels),
++    /// Refract the already painted backdrop through a rounded glass surface.
++    /// All distances are logical pixels. Not a content filter.
++    LiquidGlass {
++        /// Gaussian background blur radius.
++        blur: Pixels,
++        /// Width of the convex edge.
++        edge: Pixels,
++        /// Optical thickness, controlling the displacement of refracted rays.
++        thickness: Pixels,
++        /// Relative surface reflection intensity (0..=1).
++        reflection: f32,
++    },
+ }
+ 
+ impl Filter {
+@@ -413,6 +425,9 @@ impl Filter {
+     pub fn is_identity(&self) -> bool {
+         match self {
+             Filter::Blur(radius) => *radius <= Pixels::ZERO,
++            Filter::LiquidGlass { blur, edge, thickness, reflection } =>
++                !blur.0.is_finite() || !edge.0.is_finite() || !thickness.0.is_finite()
++                || !reflection.is_finite() || blur.0 <= 0.0 || edge.0 <= 0.0 || thickness.0 <= 0.0,
+         }
+     }
+ 
+@@ -421,6 +436,10 @@ impl Filter {
+     pub fn scale(&self, factor: f32) -> ScaledFilter {
+         match self {
+             Filter::Blur(radius) => ScaledFilter::Blur(radius.scale(factor)),
++            Filter::LiquidGlass { blur, edge, thickness, reflection } => ScaledFilter::LiquidGlass {
++                blur: blur.scale(factor), edge: edge.scale(factor),
++                thickness: thickness.scale(factor), reflection: reflection.clamp(0.0, 1.0),
++            },
+         }
+     }
+ }
+@@ -436,6 +455,28 @@ impl Filter {
+ pub enum ScaledFilter {
+     /// A gaussian blur with the given radius, in scaled (device) pixels.
+     Blur(ScaledPixels),
++    /// Scaled optical backdrop parameters; interpreted by the backdrop compositor only.
++    LiquidGlass {
++        /// Gaussian background blur.
++        blur: ScaledPixels,
++        /// Convex edge width.
++        edge: ScaledPixels,
++        /// Optical thickness.
++        thickness: ScaledPixels,
++        /// Relative reflection intensity.
++        reflection: f32,
++    },
++}
++
++impl ScaledFilter {
++    /// A bounded optical parameter vector for GPU uniforms, or None for ordinary blur.
++    pub fn glass_parameters(&self) -> Option<[f32; 4]> {
++        match *self {
++            Self::LiquidGlass { edge, thickness, reflection, .. } =>
++                Some([edge.0.clamp(1.0, 96.0), thickness.0.clamp(0.0, 96.0), reflection.clamp(0.0, 1.0), 1.0]),
++            _ => None,
++        }
++    }
+ }
+ 
+ /// How to handle whitespace in text
+@@ -796,7 +837,8 @@ impl Style {
+                     Some(color) => match color.tag {
+                         BackgroundTag::Solid
+                         | BackgroundTag::PatternSlash
+-                        | BackgroundTag::Checkerboard => color.solid.into(),
++                        | BackgroundTag::Checkerboard
++                        | BackgroundTag::AmbientFlow => color.solid.into(),
+ 
+                         BackgroundTag::LinearGradient => color
+                             .colors
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index dfacb4f..1f5c13b 100644
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -4055,7 +4055,7 @@ impl Window {
+         let scale_factor = self.scale_factor();
+         let filters: SmallVec<[ScaledFilter; 4]> = filters
+             .iter()
+-            .filter(|filter| !filter.is_identity())
++            .filter(|filter| matches!(filter, Filter::Blur(_)) && !filter.is_identity())
+             .map(|filter| filter.scale(scale_factor))
+             .collect();
+         if filters.is_empty() {
+diff --git a/crates/gpui_macos/src/metal_renderer.rs b/crates/gpui_macos/src/metal_renderer.rs
+index 7c5aef6..a8b9f3f 100644
+--- a/crates/gpui_macos/src/metal_renderer.rs
++++ b/crates/gpui_macos/src/metal_renderer.rs
+@@ -21,6 +21,7 @@ use gpui::{
+ fn max_blur_radius(filters: &[ScaledFilter]) -> f32 {
+     filters.iter().fold(0.0, |acc, filter| match filter {
+         ScaledFilter::Blur(radius) => acc.max(radius.0),
++        ScaledFilter::LiquidGlass { blur, .. } => acc.max(blur.0),
+     })
+ }
+ #[cfg(any(test, feature = "test-support"))]
+diff --git a/crates/gpui_macos/src/shaders.metal b/crates/gpui_macos/src/shaders.metal
+index 155ceae..a073a6c 100644
+--- a/crates/gpui_macos/src/shaders.metal
++++ b/crates/gpui_macos/src/shaders.metal
+@@ -1155,6 +1155,10 @@ GradientColor prepare_fill_color(uint tag, uint color_space, Hsla solid,
+   GradientColor out;
+   if (tag == 0 || tag == 2 || tag == 3) {
+     out.solid = hsla_to_rgba(solid);
++  } else if (tag == 4) {
++    out.solid = hsla_to_rgba(solid);
++    out.color0 = hsla_to_rgba(color0);
++    out.color1 = hsla_to_rgba(color1);
+   } else if (tag == 1) {
+     out.color0 = hsla_to_rgba(color0);
+     out.color1 = hsla_to_rgba(color1);
+@@ -1260,6 +1264,17 @@ float4 fill_color(Background background,
+         color.a *= saturate(0.5 - distance);
+         break;
+     }
++    case 4: {
++        float2 p = (position - float2(bounds.origin.x, bounds.origin.y))/max(float2(bounds.size.width,bounds.size.height),float2(1.0,1.0));
++        float t = background.gradient_angle_or_pattern_height;
++        float2 a = float2(0.30+0.23*cos(t),0.38+0.20*sin(t));
++        float2 b = float2(0.68+0.20*sin(t+1.8),0.61+0.24*cos(t));
++        float2 c = float2(0.48+0.19*sin(2.0*t),0.48+0.22*cos(t+2.4));
++        float2 d0=p-a,d1=p-b,d2=p-c;
++        float w0=exp2(-8.0*dot(d0,d0)), w1=exp2(-8.0*dot(d1,d1)), w2=0.36*exp2(-5.0*dot(d2,d2));
++        color=(solid_color*(0.32+w2)+color0*w0+color1*w1)/(0.32+w2+w0+w1);
++        break;
++    }
+     case 3: {
+         // checkerboard
+         float size = background.gradient_angle_or_pattern_height;
+diff --git a/crates/gpui_wgpu/src/shaders.wgsl b/crates/gpui_wgpu/src/shaders.wgsl
+index 18e9a1f..19fe5c5 100644
+--- a/crates/gpui_wgpu/src/shaders.wgsl
++++ b/crates/gpui_wgpu/src/shaders.wgsl
+@@ -407,6 +407,10 @@ fn prepare_gradient_color(tag: u32, color_space: u32,
+ 
+     if (tag == 0u || tag == 2u || tag == 3u) {
+         result.solid = hsla_to_rgba(solid);
++    } else if (tag == 4u) {
++        result.solid = hsla_to_rgba(solid);
++        result.color0 = hsla_to_rgba(colors[0].color);
++        result.color1 = hsla_to_rgba(colors[1].color);
+     } else if (tag == 1u) {
+         // The hsla_to_rgba is returns a linear sRGB color
+         result.color0 = hsla_to_rgba(colors[0].color);
+@@ -497,6 +501,18 @@ fn gradient_color(background: Background, position: vec2<f32>, bounds: Bounds,
+             background_color = solid_color;
+             background_color.a *= saturate(0.5 - distance);
+         }
++        case 4u: {
++            let p = (position - bounds.origin) / max(bounds.size, vec2<f32>(1.0));
++            let t = background.gradient_angle_or_pattern_height;
++            let a = vec2<f32>(0.30 + 0.23*cos(t), 0.38 + 0.20*sin(t));
++            let b = vec2<f32>(0.68 + 0.20*sin(t+1.8), 0.61 + 0.24*cos(t));
++            let c = vec2<f32>(0.48 + 0.19*sin(2.0*t), 0.48 + 0.22*cos(t+2.4));
++            let d0 = p-a; let d1 = p-b; let d2 = p-c;
++            let w0 = exp2(-8.0*dot(d0,d0));
++            let w1 = exp2(-8.0*dot(d1,d1));
++            let w2 = 0.36*exp2(-5.0*dot(d2,d2));
++            background_color = (solid_color*(0.32+w2)+color0*w0+color1*w1)/(0.32+w2+w0+w1);
++        }
+         case 3u: {
+             // checkerboard
+             let size = background.gradient_angle_or_pattern_height;
+@@ -1382,6 +1398,7 @@ struct BlurParams {
+     // 1.0 = snapped 2:1 box downsample (anchor the half-res grid to a fixed 2px grid at the origin
+     // so a stationary element blurs identically at every window size); 0.0 = 1:1 copy (scene blit).
+     downsample: f32,
++    glass: vec4<f32>,
+ }
+ 
+ @group(1) @binding(0) var<uniform> blur_locals: BlurParams;
+@@ -1460,7 +1477,7 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
+     // texel p/2 at every window size, so the composite stays put rather than wobbling on resize.
+     let blur_span = 2.0 * floor(globals.viewport_size * 0.5);
+     let uv = input.position.xy / blur_span;
+-    let blurred = textureSampleLevel(t_blur, s_blur, uv, 0.0);
++    var blurred = textureSampleLevel(t_blur, s_blur, uv, 0.0);
+ 
+     let corner_radii = Corners(
+         blur_locals.corner_radii.x,
+@@ -1473,6 +1490,37 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
+     // isn't sharply truncated at the edge; its shape comes from the blurred group's own alpha.
+     let distance = quad_sdf(input.position.xy, blur_locals.bounds, corner_radii);
+     let coverage = select(1.0, saturate(0.5 - distance), blur_locals.clip_rounded > 0.5);
++    // A convex bevel: screen-space SDF gradient supplies the surface normal, and Snell
++    // refraction displaces the *current captured backdrop*, never the panel's foreground.
++    // The transparent center retains ordinary Gaussian diffusion; the rim bends strongly.
++    if (blur_locals.glass.w > 0.5 && coverage > 0.0 && distance > -blur_locals.glass.x) {
++        let p = input.position.xy;
++        let qx = vec2<f32>(0.5, 0.0);
++        let qy = vec2<f32>(0.0, 0.5);
++        let grad = vec2<f32>(
++            quad_sdf(p + qx, blur_locals.bounds, corner_radii) - quad_sdf(p - qx, blur_locals.bounds, corner_radii),
++            quad_sdf(p + qy, blur_locals.bounds, corner_radii) - quad_sdf(p - qy, blur_locals.bounds, corner_radii));
++        let normal2 = grad / max(length(grad), 0.0001);
++        let rim = 1.0 - smoothstep(0.0, blur_locals.glass.x, max(-distance, 0.0));
++        let tilt = 0.965 * rim;
++        let normal = vec3<f32>(normal2 * tilt, sqrt(max(1.0 - tilt * tilt, 0.0)));
++        let ray = refract(vec3<f32>(0.0, 0.0, -1.0), normal, 1.0 / 1.48);
++        let offset = ray.xy * (blur_locals.glass.y / max(-ray.z, 0.25));
++        let refracted_uv = uv + offset / blur_span;
++        blurred = textureSampleLevel(t_blur, s_blur, refracted_uv, 0.0);
++        // Small chromatic dispersion only at the strongest edge, keeping the rim natural.
++        let dispersion = offset * 0.025 / blur_span;
++        let red = textureSampleLevel(t_blur, s_blur, refracted_uv - dispersion, 0.0).r;
++        let blue = textureSampleLevel(t_blur, s_blur, refracted_uv + dispersion, 0.0).b;
++        blurred = vec4<f32>(min(red, blurred.a), blurred.g, min(blue, blurred.a), blurred.a);
++        // Schlick Fresnel plus two opposed studio-like directions; no static stroke texture.
++        let fresnel = 0.037 + 0.963 * pow(1.0 - normal.z, 5.0);
++        let light = saturate(dot(normal.xy, normalize(vec2<f32>(-0.38, -0.92))));
++        let reflected = blur_locals.glass.z * rim * (fresnel + 0.19 * pow(light, 3.0));
++        let shaded = mix(blurred.rgb, vec3<f32>(blurred.a), clamp(reflected, 0.0, 0.85));
++        blurred = vec4<f32>(shaded, blurred.a);
++    }
++
+ 
+     // The blurred sample is premultiplied (blurring against the transparent, rgb=0 surround scales
+     // rgb with the fading alpha), so output premultiplied and let the pipeline blend premultiplied.
+diff --git a/crates/gpui_wgpu/src/wgpu_renderer.rs b/crates/gpui_wgpu/src/wgpu_renderer.rs
+index fb63e9a..1fcbe83 100644
+--- a/crates/gpui_wgpu/src/wgpu_renderer.rs
++++ b/crates/gpui_wgpu/src/wgpu_renderer.rs
+@@ -17,6 +17,7 @@ use log::warn;
+ fn max_blur_radius(filters: &[ScaledFilter]) -> f32 {
+     filters.iter().fold(0.0, |acc, filter| match filter {
+         ScaledFilter::Blur(radius) => acc.max(radius.0),
++        ScaledFilter::LiquidGlass { blur, .. } => acc.max(blur.0),
+     })
+ }
+ #[cfg(not(target_family = "wasm"))]
+@@ -87,6 +88,8 @@ struct BlurParams {
+     /// origin, so a stationary element blurs identically at every window size); 0.0 = 1:1 copy
+     /// (the scene blit, which must not downsample). Downsample pass only.
+     downsample: f32,
++    // edge width, optical thickness, reflection intensity, enabled
++    glass: [f32; 4],
+ }
+ 
+ #[repr(C)]
+@@ -1702,6 +1705,7 @@ impl WgpuRenderer {
+                                         max_blur_radius(&boundary.filters),
+                                         boundary.opacity,
+                                         false,
++                                        [0.0; 4],
+                                     );
+                                     current_target = parent;
+                                     pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+@@ -2003,6 +2007,7 @@ impl WgpuRenderer {
+         opacity: f32,
+         // Backdrop clips to the rounded rect; content (`filter`) bleeds past its bounds.
+         clip_rounded: bool,
++        glass: [f32; 4],
+     ) {
+         // Sigma is halved because the blur runs at half resolution.
+         let sigma = (blur_radius * 0.5).max(0.0);
+@@ -2021,7 +2026,8 @@ impl WgpuRenderer {
+ 
+         // Limit the half-res passes to the element bounds dilated by the kernel radius (3·sigma,
+         // full-res) — outside that the composite never samples, so there's no reason to blur it.
+-        let dilation = 3.0 * blur_radius;
++        // Refraction samples beyond the original optical footprint; include ray reach and bilinear apron.
++        let dilation = 3.0 * blur_radius + glass[1] + 2.0;
+         let hw = (full_w / 2).max(1);
+         let hh = (full_h / 2).max(1);
+         let x0 = (((bounds.origin.x.0 - dilation) * 0.5).floor().max(0.0) as u32).min(hw);
+@@ -2112,6 +2118,7 @@ impl WgpuRenderer {
+             corner_radii,
+             opacity,
+             clip_rounded: if clip_rounded { 1.0 } else { 0.0 },
++            glass,
+             ..Default::default()
+         };
+         let bind_group = self.make_blur_bind_group(params, &ping);
+@@ -2158,6 +2165,7 @@ impl WgpuRenderer {
+             max_blur_radius(&filter.filters),
+             filter.opacity,
+             true,
++            filter.filters.iter().find_map(ScaledFilter::glass_parameters).unwrap_or([0.0; 4]),
+         );
+     }
+ 
+diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
+index ba71c34..2242c5f 100644
+--- a/crates/gpui_windows/src/directx_renderer.rs
++++ b/crates/gpui_windows/src/directx_renderer.rs
+@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
+ use gpui_util::ResultExt;
+ use windows::{
+     Win32::{
+-        Foundation::HWND,
++        Foundation::{HWND, RECT},
+         Graphics::{
+             Direct3D::*,
+             Direct3D11::*,
+@@ -32,6 +32,7 @@ use gpui::*;
+ fn max_blur_radius(filters: &[ScaledFilter]) -> f32 {
+     filters.iter().fold(0.0, |acc, filter| match filter {
+         ScaledFilter::Blur(radius) => acc.max(radius.0),
++        ScaledFilter::LiquidGlass { blur, .. } => acc.max(blur.0),
+     })
+ }
+ 
+@@ -189,6 +190,7 @@ struct DirectXRenderPipelines {
+     blur_params_buffer: ID3D11Buffer,
+     blur_blend_replace: ID3D11BlendState,
+     blur_blend_composite: ID3D11BlendState,
++    blur_scissor_rasterizer: ID3D11RasterizerState,
+ }
+ 
+ struct DirectXGlobalElements {
+@@ -525,6 +527,7 @@ impl DirectXRenderer {
+                                 max_blur_radius(&filter.filters),
+                                 filter.opacity,
+                                 true,
++                                filter.filters.iter().find_map(ScaledFilter::glass_parameters).unwrap_or([0.0; 4]),
+                             )?;
+                         }
+                         Ok::<(), anyhow::Error>(())
+@@ -569,6 +572,7 @@ impl DirectXRenderer {
+                                 max_blur_radius(&boundary.filters),
+                                 boundary.opacity,
+                                 false,
++                                [0.0; 4],
+                             )
+                         } else {
+                             Ok(())
+@@ -979,6 +983,7 @@ impl DirectXRenderer {
+         topology: D3D_PRIMITIVE_TOPOLOGY,
+         vertex_count: u32,
+         clear: bool,
++        scissor: Option<RECT>,
+     ) -> Result<()> {
+         let devices = self.devices.as_ref().context("devices missing")?;
+         let ctx = &devices.device_context;
+@@ -988,7 +993,15 @@ impl DirectXRenderer {
+         unsafe {
+             // Unbind any SRV at slot 0 so the target texture isn't simultaneously bound as input.
+             ctx.PSSetShaderResources(0, Some(&null_srv));
+-            if clear {
++            // The optical ROI replaces all texels it can sample; avoid clearing the full target.
++            // Use a retained scissor rasterizer only during this pass and restore the prior state.
++            let prior_rasterizer = if let Some(rect) = scissor {
++                let state = ctx.RSGetState()?;
++                ctx.RSSetState(&self.pipelines.blur_scissor_rasterizer);
++                ctx.RSSetScissorRects(Some(slice::from_ref(&rect)));
++                Some(state)
++            } else { None };
++            if clear && scissor.is_none() {
+                 ctx.ClearRenderTargetView(
+                     target_rtv.as_ref().context("blur target view missing")?,
+                     &[0.0; 4],
+@@ -1007,6 +1020,9 @@ impl DirectXRenderer {
+             ctx.PSSetShaderResources(0, Some(slice::from_ref(source_srv)));
+             ctx.OMSetBlendState(blend, None, 0xFFFFFFFF);
+             ctx.DrawInstanced(vertex_count, 1, 0, 0);
++            if let Some(state) = prior_rasterizer.as_ref() {
++                ctx.RSSetState(state);
++            }
+             // Unbind the source so the target can be rebound as a render target next.
+             ctx.PSSetShaderResources(0, Some(&null_srv));
+         }
+@@ -1028,6 +1044,7 @@ impl DirectXRenderer {
+         opacity: f32,
+         // Backdrop clips to the rounded rect; content (`filter`) bleeds past its bounds.
+         clip_rounded: bool,
++        glass: [f32; 4],
+     ) -> Result<()> {
+         // Sigma is halved because the blur runs at half resolution.
+         let sigma = (blur_radius * 0.5).max(0.0);
+@@ -1047,6 +1064,17 @@ impl DirectXRenderer {
+         };
+         let half_w = (self.width / 2).max(1);
+         let half_h = (self.height / 2).max(1);
++        // Only the new optical backdrop uses ROI dispatch; existing content/ordinary blur
++        // behavior remains unchanged. Round both half-resolution endpoints independently.
++        let scissor = if glass[3] > 0.5 && clip_rounded {
++            let padding = blur_radius * 3.0 + glass[1] + 2.0;
++            let x0 = (((bounds.origin.x.0 - padding) * 0.5).floor() as i32).clamp(0, half_w as i32);
++            let y0 = (((bounds.origin.y.0 - padding) * 0.5).floor() as i32).clamp(0, half_h as i32);
++            let x1 = (((bounds.origin.x.0 + bounds.size.width.0 + padding) * 0.5).ceil() as i32).clamp(0, half_w as i32);
++            let y1 = (((bounds.origin.y.0 + bounds.size.height.0 + padding) * 0.5).ceil() as i32).clamp(0, half_h as i32);
++            if x1 <= x0 || y1 <= y0 { return Ok(()); }
++            Some(RECT { left: x0, top: y0, right: x1, bottom: y1 })
++        } else { None };
+         let half_vp = D3D11_VIEWPORT {
+             TopLeftX: 0.0,
+             TopLeftY: 0.0,
+@@ -1081,6 +1109,7 @@ impl DirectXRenderer {
+             D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+             3,
+             true,
++            scissor,
+         )?;
+         self.dx_blur_pass(
+             &self.pipelines.blur_vertex,
+@@ -1099,6 +1128,7 @@ impl DirectXRenderer {
+             D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+             3,
+             true,
++            scissor,
+         )?;
+         self.dx_blur_pass(
+             &self.pipelines.blur_vertex,
+@@ -1117,6 +1147,7 @@ impl DirectXRenderer {
+             D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+             3,
+             true,
++            scissor,
+         )?;
+         // Composite the blurred result into the target (preserving its contents).
+         self.dx_blur_pass(
+@@ -1131,12 +1162,14 @@ impl DirectXRenderer {
+                 corner_radii,
+                 opacity,
+                 clip_rounded: if clip_rounded { 1.0 } else { 0.0 },
++                glass,
+                 ..Default::default()
+             },
+             &full_vp,
+             D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+             4,
+             false,
++            None,
+         )?;
+         Ok(())
+     }
+@@ -1163,6 +1196,7 @@ impl DirectXRenderer {
+             D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+             3,
+             true,
++            None,
+         )
+     }
+ 
+@@ -1376,6 +1410,7 @@ impl DirectXRenderPipelines {
+         // Premultiplied (One / InvSrcAlpha) — the composite outputs a premultiplied blurred sample;
+         // straight-alpha blending would darken the faded edges.
+         let blur_blend_composite = create_blend_state_for_path_sprite(device)?;
++        let blur_scissor_rasterizer = create_rasterizer_state(device, true)?;
+ 
+         Ok(Self {
+             shadow_pipeline,
+@@ -1395,6 +1430,7 @@ impl DirectXRenderPipelines {
+             blur_params_buffer,
+             blur_blend_replace,
+             blur_blend_composite,
++            blur_scissor_rasterizer,
+         })
+     }
+ }
+@@ -1473,7 +1509,7 @@ struct GlobalParams {
+     _pad: [u32; 3],
+ }
+ 
+-/// Mirrors the `BlurParams` cbuffer (register b1) in `shaders.hlsl`. 80 bytes (a multiple of 16,
++/// Mirrors the `BlurParams` cbuffer (register b1) in `shaders.hlsl`. 96 bytes (a multiple of 16,
+ /// as constant buffers require). Updated per blur pass via `update_buffer`.
+ #[repr(C)]
+ #[derive(Clone, Copy)]
+@@ -1495,6 +1531,8 @@ struct BlurParams {
+     /// Spacing between taps in pixels (gaussian passes only); >1 lets `tap_count` taps span very
+     /// large radii without truncating the gaussian, matching the wgpu backend.
+     tap_step: f32,
++    // edge width, optical thickness, reflection intensity, enabled
++    glass: [f32; 4],
+ }
+ 
+ impl Default for BlurParams {
+@@ -1510,6 +1548,7 @@ impl Default for BlurParams {
+             clip_rounded: 0.0,
+             downsample: 0.0,
+             tap_step: 0.0,
++            glass: [0.0; 4],
+         }
+     }
+ }
+@@ -1950,7 +1989,7 @@ fn set_viewport(device_context: &ID3D11DeviceContext, width: f32, height: f32) -
+ }
+ 
+ #[inline]
+-fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Result<()> {
++fn create_rasterizer_state(device: &ID3D11Device, scissor: bool) -> Result<ID3D11RasterizerState> {
+     let desc = D3D11_RASTERIZER_DESC {
+         FillMode: D3D11_FILL_SOLID,
+         CullMode: D3D11_CULL_NONE,
+@@ -1959,7 +1998,7 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
+         DepthBiasClamp: 0.0,
+         SlopeScaledDepthBias: 0.0,
+         DepthClipEnable: true.into(),
+-        ScissorEnable: false.into(),
++        ScissorEnable: scissor.into(),
+         MultisampleEnable: true.into(),
+         AntialiasedLineEnable: false.into(),
+     };
+@@ -1968,6 +2007,11 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
+         device.CreateRasterizerState(&desc, Some(&mut state))?;
+         state.unwrap()
+     };
++    Ok(rasterizer_state)
++}
++
++fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Result<()> {
++    let rasterizer_state = create_rasterizer_state(device, false)?;
+     unsafe { device_context.RSSetState(&rasterizer_state) };
+     Ok(())
+ }
+diff --git a/crates/gpui_windows/src/shaders.hlsl b/crates/gpui_windows/src/shaders.hlsl
+index 579ac8d..bdb5c14 100644
+--- a/crates/gpui_windows/src/shaders.hlsl
++++ b/crates/gpui_windows/src/shaders.hlsl
+@@ -313,6 +313,10 @@ GradientColor prepare_gradient_color(uint tag, uint color_space, Hsla solid, Lin
+     GradientColor output;
+     if (tag == 0 || tag == 2 || tag == 3) {
+         output.solid = hsla_to_rgba(solid);
++    } else if (tag == 4) {
++        output.solid = hsla_to_rgba(solid);
++        output.color0 = hsla_to_rgba(colors[0].color);
++        output.color1 = hsla_to_rgba(colors[1].color);
+     } else if (tag == 1) {
+         output.color0 = hsla_to_rgba(colors[0].color);
+         output.color1 = hsla_to_rgba(colors[1].color);
+@@ -418,6 +422,17 @@ float4 gradient_color(Background background,
+             color.a *= saturate(0.5 - distance);
+             break;
+         }
++    case 4: {
++        float2 p = (position-bounds.origin)/max(bounds.size,float2(1.0,1.0));
++        float t = background.gradient_angle_or_pattern_height;
++        float2 a = float2(0.30+0.23*cos(t),0.38+0.20*sin(t));
++        float2 b = float2(0.68+0.20*sin(t+1.8),0.61+0.24*cos(t));
++        float2 c = float2(0.48+0.19*sin(2.0*t),0.48+0.22*cos(t+2.4));
++        float2 d0=p-a,d1=p-b,d2=p-c;
++        float w0=exp2(-8.0*dot(d0,d0)), w1=exp2(-8.0*dot(d1,d1)), w2=0.36*exp2(-5.0*dot(d2,d2));
++        color=(solid_color*(0.32+w2)+color0*w0+color1*w1)/(0.32+w2+w0+w1);
++        break;
++    }
+         case 3: {
+             // checkerboard
+             float size = background.gradient_angle_or_pattern_height;
+@@ -1281,6 +1296,7 @@ cbuffer BlurParams: register(b1) {
+     // Spacing between taps in pixels (gaussian passes only); >1 lets `blur_tap_count` taps span
+     // very large radii without truncating the gaussian.
+     float blur_tap_step;
++    float4 blur_glass; // edge, optical thickness, reflection, enabled
+ };
+ 
+ struct BlurVertexOutput {
+@@ -1368,6 +1384,32 @@ float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
+     // Backdrop clips to the rounded rect (the panel has a defined shape); content blur bleeds past
+     // its bounds like CSS `filter: blur`, so its shape comes from the blurred group's own alpha.
+     float coverage = blur_clip_rounded > 0.5 ? saturate(0.5 - distance) : 1.0;
++    // Current captured backdrop only: convex SDF bevel, Snell refraction, dispersion and
++    // directional Fresnel light. Foreground is painted afterward at full resolution.
++    if (blur_glass.w > 0.5 && coverage > 0.0 && distance > -blur_glass.x) {
++        float2 p = input.position.xy;
++        float2 qx = float2(0.5, 0.0), qy = float2(0.0, 0.5);
++        float2 grad = float2(
++            quad_sdf(p + qx, blur_bounds, radii) - quad_sdf(p - qx, blur_bounds, radii),
++            quad_sdf(p + qy, blur_bounds, radii) - quad_sdf(p - qy, blur_bounds, radii));
++        float2 normal2 = grad / max(length(grad), 0.0001);
++        float rim = 1.0 - smoothstep(0.0, blur_glass.x, max(-distance, 0.0));
++        float tilt = 0.965 * rim;
++        float3 normal = float3(normal2 * tilt, sqrt(max(1.0 - tilt * tilt, 0.0)));
++        float3 ray = refract(float3(0.0, 0.0, -1.0), normal, 1.0 / 1.48);
++        float2 offset = ray.xy * (blur_glass.y / max(-ray.z, 0.25));
++        float2 span = 2.0 * float2(hw, hh);
++        float2 refracted_uv = uv + offset / span;
++        blurred = t_sprite.SampleLevel(s_sprite, refracted_uv, 0.0);
++        float2 dispersion = offset * 0.025 / span;
++        blurred.r = min(t_sprite.SampleLevel(s_sprite, refracted_uv - dispersion, 0.0).r, blurred.a);
++        blurred.b = min(t_sprite.SampleLevel(s_sprite, refracted_uv + dispersion, 0.0).b, blurred.a);
++        float fresnel = 0.037 + 0.963 * pow(1.0 - normal.z, 5.0);
++        float light = saturate(dot(normal.xy, normalize(float2(-0.38, -0.92))));
++        float reflected = blur_glass.z * rim * (fresnel + 0.19 * pow(light, 3.0));
++        blurred.rgb = lerp(blurred.rgb, blurred.a.xxx, clamp(reflected, 0.0, 0.85));
++    }
++
+     // The blurred sample is premultiplied (blurring against the transparent surround scales rgb
+     // with the fading alpha), so output premultiplied and use a premultiplied-blend state. A
+     // backdrop's scene is opaque (so this replaces); a content-filter group is transparent outside

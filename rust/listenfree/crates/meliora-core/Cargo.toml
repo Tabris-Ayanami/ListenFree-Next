@@ -21,6 +21,7 @@ listenfree_source_smoke = ["online_sources"]
 online = []
 
 [dependencies]
+unicode-normalization = "0.1"
 anyhow = "1"
 # alloc-guard feature 下链进 lib 的豁免钩子载体（与 [dev-dependencies] 同路径：
 # dev 供 member 自身测试目标，optional 供 feature 门控的 lib 代码）。

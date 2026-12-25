@@ -1,0 +1,3 @@
+# The pinned dependency patch and manifest are byte-checked across Windows/Linux.
+/rust/listenfree/vendor/gpui-ce-optics/optics.patch text eol=lf
+/rust/listenfree/vendor/gpui-ce-optics/files.gitsha text eol=lf

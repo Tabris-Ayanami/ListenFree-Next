@@ -7,7 +7,7 @@ use crate::ui::{
     components::{
         context::context,
         icons::{STAR, STAR_FILLED, icon},
-        managed_image::{ManagedImageKey, managed_image},
+        managed_image::{CurrentArtwork, ManagedImageKey, managed_image},
         tooltip::build_tooltip,
     },
     design::ICON_SM,
@@ -73,6 +73,7 @@ pub struct InfoSection {
     can_navigate_to_album: bool,
     can_navigate_to_artist: bool,
     image_element_key: u64,
+    current_artwork: CurrentArtwork,
     is_liked: Option<i64>,
     /// 每次切歌递增；后台的音乐库解析只有在代号仍然匹配时才落地，所以快速切换
     /// 永远不会应用过期结果。
@@ -155,6 +156,7 @@ impl InfoSection {
                 can_navigate_to_album: false,
                 can_navigate_to_artist: false,
                 image_element_key: 0,
+                current_artwork: CurrentArtwork::default(),
                 is_liked: None,
                 library_resolve_generation: 0,
                 #[cfg(feature = "kugou")]
@@ -406,6 +408,7 @@ impl InfoSection {
         self.can_navigate_to_album = false;
         self.can_navigate_to_artist = false;
         self.is_liked = None;
+        self.current_artwork.clear();
         self.image_element_key = self.image_element_key.wrapping_add(1);
 
         self.spawn_library_resolve(cx);
@@ -567,6 +570,19 @@ impl InfoSection {
         }
     }
 
+    /// One artwork element for the whole detail transition. Use the same
+    /// render-cache size and image identity as the final detail artwork.
+    pub(super) fn render_morph_cover(&self,size:f32,radius:f32,cx:&App) -> AnyElement {
+        let theme=cx.global::<Theme>();
+        div().id("now-playing-shared-cover").size(px(size)).rounded(px(radius))
+            .bg(theme.album_art_background).overflow_hidden()
+            .when_some(self.current_image_key(cx), |d,key| d.child(
+                managed_image(("now-playing-morph-art",self.image_element_key),key.clone())
+                    .fallback_frame(self.current_artwork.for_key(&key))
+                    .thumb_max(512).size_full().object_fit(ObjectFit::Cover).rounded(px(radius))
+            )).into_any_element()
+    }
+
     pub(crate) fn render_cover_slot(
         &self,
         entity: WeakEntity<Self>,
@@ -610,7 +626,7 @@ impl InfoSection {
             // Preserve the upstream double-click/hover policy for the separate compact row.
             .on_click(move |event: &ClickEvent, _, cx| {
                 if floating_island || event.click_count() == 2 {
-                    crate::ui::immersive::set_immersive(true, cx);
+                    crate::ui::immersive::open_now_playing(cx);
                 }
             })
             .when_some(image_key, |this: Stateful<Div>, key| {
@@ -637,13 +653,15 @@ impl InfoSection {
                     )
                 })
                 .child(
-                    managed_image(("album-art-thumb", image_element_key), key)
-                        .w(px(cover_size))
-                        .h(px(cover_size))
-                        .object_fit(ObjectFit::Cover)
-                        .rounded(px(corner_radius))
-                        .thumb()
-                        .uncached(),
+                    {
+                        let art=managed_image(("album-art-thumb", image_element_key), key)
+                            .w(px(cover_size))
+                            .h(px(cover_size))
+                            .object_fit(ObjectFit::Cover)
+                            .rounded(px(corner_radius))
+                            .thumb().uncached();
+                        if floating_island { art.capture_current(self.current_artwork.clone()) } else { art }
+                    },
                 )
             });
 

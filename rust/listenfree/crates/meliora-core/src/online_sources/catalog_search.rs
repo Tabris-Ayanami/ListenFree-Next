@@ -419,6 +419,10 @@ pub fn catalog_cover_url(raw: &str) -> Option<Url> {
                 return None;
             }
         }
+        "y.gtimg.cn" => {
+            let mid=path.strip_prefix("/music/photo_new/T002R500x500M000")?.strip_suffix(".jpg")?;
+            if mid.is_empty() || mid.len()>64 || !mid.bytes().all(|b| b.is_ascii_alphanumeric()) {return None;}
+        }
         "d.musicapp.migu.cn" => {
             if !path.starts_with("/data/oss/service") {
                 return None;

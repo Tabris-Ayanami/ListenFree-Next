@@ -28,3 +28,6 @@
 *.user
 *.suo
 Thumbs.db
+
+# Pinned GPUI dependency source hydrated by the verified optics preparation scripts.
+/rust/listenfree/vendor/gpui-ce/

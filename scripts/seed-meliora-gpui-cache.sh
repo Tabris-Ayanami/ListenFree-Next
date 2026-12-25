@@ -10,6 +10,11 @@ fi
 cache=$(realpath -m "$CARGO_HOME")
 [[ "$cache" != "$(realpath -m "$HOME/.cargo")" ]] || { echo 'Refusing shared default cache.' >&2; exit 2; }
 source_root=$(cd -- "$1" && pwd -P)
+if grep -Fq 'gpui_platform = { path = "vendor/gpui-ce/crates/gpui_platform"' "$source_root/Cargo.toml"; then
+  root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+  [[ "$source_root" == "$root/rust/listenfree" ]] || { echo 'Use the formal source workspace.' >&2; exit 2; }
+  exec bash "$root/scripts/prepare-listenfree-gpui.sh"
+fi
 revision=ae7c41157feb180ce096cd1afdb2d6b48850b539
 remote=https://github.com/gpui-ce/gpui-ce
 # Cargo's source cache key for this exact pinned HTTPS URL in Rust 1.100.1.

@@ -1,3 +1,8 @@
+mod metadata_artwork;
+#[cfg(feature = "online_sources")]
+mod metadata_match_host;
+#[allow(dead_code, unused_imports)]
+pub(crate) mod metadata_match;
 use rustc_hash::FxHashMap;
 use std::{path::PathBuf, time::Duration};
 

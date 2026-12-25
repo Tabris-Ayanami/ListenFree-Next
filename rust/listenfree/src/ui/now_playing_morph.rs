@@ -1,0 +1,161 @@
+//! Product transition translated from AppShell.qml:1279–1401,1492–1511.
+//! One geometry clock, two original cubic Beziers, reversible from sampled position.
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Frame {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub radius: f32,
+}
+impl Frame {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Self {
+        Self { x, y, w, h, radius }
+    }
+    pub fn mix(self, to: Self, t: f32) -> Self {
+        let m = |a, b| a + (b-a)*t;
+        Self::new(m(self.x,to.x),m(self.y,to.y),m(self.w,to.w),m(self.h,to.h),m(self.radius,to.radius))
+    }
+    pub fn cover_arc(self, to: Self, t: f32) -> Self {
+        let mut frame=self.mix(to,t);
+        frame.x += 4.0*t*(1.0-t)*(self.y-to.y).abs().mul_add(0.05,0.0).min(32.0);
+        frame
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Source {
+    pub surface: Frame,
+    pub cover: Frame,
+    pub viewport: (f32,f32),
+    pub expanded: bool,
+    pub edge_margin: f32,
+}
+impl Source {
+    pub fn resized(mut self, w:f32,h:f32) -> Self {
+        let (dw,dh)=(w-self.viewport.0,h-self.viewport.1);
+        self.surface.y+=dh;
+        self.cover.y+=dh;
+        if self.expanded { self.surface.w=(self.surface.w+dw).max(1.0); }
+        self.viewport=(w,h);
+        self
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Sample {
+    pub surface: f32,
+    pub cover: f32,
+    pub moving: bool,
+    pub target_open: bool,
+}
+#[derive(Clone, Copy)]
+struct Travel {
+    started: Instant,
+    duration: Duration,
+    from_surface: f32,
+    from_cover: f32,
+}
+pub(super) struct Motion {
+    surface: f32,
+    cover: f32,
+    target_open: bool,
+    travel: Option<Travel>,
+}
+fn axis(t:f32,a:f32,b:f32)->f32 {
+    let u=1.0-t;
+    3.0*u*u*t*a+3.0*u*t*t*b+t*t*t
+}
+fn spline(x:f32,x1:f32,y1:f32,x2:f32,y2:f32)->f32 {
+    if x<=0.0 {return 0.0}
+    if x>=1.0 {return 1.0}
+    let (mut lo,mut hi)=(0.0,1.0);
+    for _ in 0..18 {
+        let m=(lo+hi)*0.5;
+        if axis(m,x1,x2)<x {lo=m;} else {hi=m;}
+    }
+    axis((lo+hi)*0.5,y1,y2)
+}
+impl Motion {
+    pub const fn new(open:bool)->Self {
+        let value=if open {1.0} else {0.0};
+        Self{surface:value,cover:value,target_open:open,travel:None}
+    }
+    pub fn update(&mut self,now:Instant,open:bool,reduced:bool)->Sample {
+        if reduced { *self=Self::new(open); }
+        if let Some(travel)=self.travel {
+            let t=(now.saturating_duration_since(travel.started).as_secs_f32()/travel.duration.as_secs_f32()).clamp(0.0,1.0);
+            let to=if self.target_open{1.0}else{0.0};
+            self.surface=travel.from_surface+(to-travel.from_surface)*spline(t,0.23,1.0,0.32,1.0);
+            self.cover=travel.from_cover+(to-travel.from_cover)*spline(t,0.32,0.72,0.0,1.0);
+            if t>=1.0 {self.travel=None;}
+        }
+        if open!=self.target_open {
+            self.target_open=open;
+            let to=if open{1.0}else{0.0};
+            // Original duration scales with morph surface distance. Cover uses same clock.
+            let distance=(to-self.surface).abs();
+            if distance<1e-5 {(self.surface,self.cover)=(to,to);self.travel=None;}
+            else { self.travel=Some(Travel{started:now,duration:Duration::from_millis((720.0*distance).round().max(1.0) as u64),from_surface:self.surface,from_cover:self.cover}); }
+        }
+        Sample{surface:self.surface,cover:self.cover,moving:self.travel.is_some(),target_open:self.target_open}
+    }
+}
+
+/// AppShell.qml:243–245,1533–1542: classic queue slides from the left over
+/// 220 ms, with a shared scrim phase. The same sampled value reverses cleanly.
+pub(super) struct QueueMotion {
+    value:f32,
+    target:f32,
+    travel:Option<(Instant,f32)>,
+}
+impl QueueMotion {
+    pub const fn new()->Self {Self{value:0.0,target:0.0,travel:None}}
+    pub fn update(&mut self,now:Instant,open:bool,reduced:bool)->(f32,bool) {
+        let to=if open{1.0}else{0.0};
+        if reduced {self.value=to;self.target=to;self.travel=None;return(to,false);}
+        if let Some((start,from))=self.travel {
+            let t=(now.saturating_duration_since(start).as_secs_f32()/0.220).clamp(0.0,1.0);
+            let eased=if t<0.5 {4.0*t*t*t}else{1.0-(-2.0*t+2.0).powi(3)*0.5};
+            self.value=from+(self.target-from)*eased;
+            if t>=1.0 {self.travel=None;}
+        }
+        if to!=self.target {self.target=to;self.travel=Some((now,self.value));}
+        (self.value,self.travel.is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn reversible_and_original_endpoints(){
+        let t=Instant::now(); let mut m=Motion::new(false);
+        assert!(m.update(t,true,false).moving);
+        let mid=m.update(t+Duration::from_millis(130),true,false);
+        let rev=m.update(t+Duration::from_millis(130),false,false);
+        assert_eq!((mid.surface,mid.cover),(rev.surface,rev.cover));
+        assert!(rev.moving && rev.cover>0.0 && rev.surface<1.0);
+        let end=m.update(t+Duration::from_millis(900),false,false);
+        assert_eq!((end.surface,end.cover,end.moving),(0.0,0.0,false));
+        let _=m.update(t+Duration::from_millis(900),true,false);
+        let open=m.update(t+Duration::from_millis(1620),true,false);
+        assert_eq!((open.surface,open.cover,open.moving),(1.0,1.0,false));
+        assert_eq!(m.update(t+Duration::from_millis(1620),false,true).surface,0.0);
+    }
+    #[test] fn queue_motion_uses_220ms_and_reverses_from_current_value() {
+        let start=Instant::now();let mut q=QueueMotion::new();
+        q.update(start,true,false);
+        let half=q.update(start+Duration::from_millis(110),true,false);
+        assert!((half.0-0.5).abs()<0.001);
+        assert_eq!(q.update(start+Duration::from_millis(110),false,false).0,half.0);
+        assert_eq!(q.update(start+Duration::from_millis(330),false,false),(0.0,false));
+    }
+    #[test] fn shallow_arc_keeps_endpoints_and_square(){
+        let a=Frame::new(29.,640.,52.,52.,10.);
+        let b=Frame::new(93.,65.,340.,340.,20.);
+        assert_eq!(a.cover_arc(b,0.0),a);
+        assert_eq!(a.cover_arc(b,1.0),b);
+        let mid=a.cover_arc(b,0.5);
+        assert_eq!(mid.w,mid.h); assert!(mid.x>(a.x+b.x)*0.5);
+    }
+}
