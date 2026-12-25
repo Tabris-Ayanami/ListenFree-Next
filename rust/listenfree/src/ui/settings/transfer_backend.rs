@@ -91,6 +91,7 @@ fn category(key: &str) -> Option<&'static str> {
         | "lyrics.textSize"
         | "background.color"
         | "background.mask"
+        | "background.autoBlurPx"
         | "background.type" => Some("appearance"),
         "appearance.mode" | "window.closeAction" => Some("other"),
         _ => None,
@@ -180,6 +181,7 @@ fn values(s: &Settings) -> Values {
         "background.mask",
         json!(s.interface.background_mask.min(100)),
     );
+    if let Some(px) = s.interface.background_auto_blur_px { add("background.autoBlurPx", json!(px.min(192))); }
     // Unsupported types are preserved in ordinary profiles but never imported
     // as an active, functional device-dependent background.
     if matches!(
@@ -338,6 +340,7 @@ fn set(s: &mut Settings, key: &str, v: &Value) -> Result<()> {
         }
         "lyrics.textSize" => s.interface.lyrics_text_size = integer(v, 16, 48)?,
         "background.mask" => s.interface.background_mask = integer(v, 0, 100)? as u8,
+        "background.autoBlurPx" => s.interface.background_auto_blur_px = Some(integer(v, 0, 192)? as u16),
         "background.color" => {
             s.interface.background_color_rgba = parse_color(v.as_str().ok_or("invalid color")?)?
         }
@@ -558,11 +561,14 @@ fn inspect(bytes: &[u8]) -> Result<Pending> {
     Ok(Pending { values, ignored })
 }
 pub(super) fn reset(current: &Settings, ids: &[String]) -> Result<Settings> {
-    apply_values(
+    let mut next=apply_values(
         current,
         selected_values(values(&Settings::default()), ids),
         ids,
-    )
+    )?;
+    // Absent is the original width-dependent default, not a fixed 32px.
+    if ids.iter().any(|id| id=="appearance") { next.interface.background_auto_blur_px=None; }
+    Ok(next)
 }
 fn apply_values(current: &Settings, values: Values, ids: &[String]) -> Result<Settings> {
     validate_ids(ids)?;
@@ -605,6 +611,7 @@ mod tests {
         let mut s = Settings::default();
         s.interface.background_color_rgba = 0x22334480;
         s.interface.background_mask = 51;
+        s.interface.background_auto_blur_px=Some(77);
         s.interface.background_mode = BackgroundMode::Color;
         s.interface.now_playing_background = meliora_settings::interface::NowPlayingBackgroundStyle::DynamicFlow;
         s.interface.album_layout = AlbumLayout::Mosaic;
@@ -619,6 +626,8 @@ mod tests {
         let imported = plan.apply(&current, &ids(&["appearance"])).unwrap();
         assert_eq!(imported.interface.background_color_rgba, 0x22334480);
         assert_eq!(imported.interface.background_mask, 51);
+        assert_eq!(imported.interface.background_auto_blur_px,Some(77));
+        assert_eq!(reset(&imported,&ids(&["appearance"])).unwrap().interface.background_auto_blur_px,None);
         assert_eq!(imported.interface.background_mode, BackgroundMode::Color);
         assert_eq!(imported.interface.now_playing_background, meliora_settings::interface::NowPlayingBackgroundStyle::DynamicFlow);
         assert_eq!(reset(&imported, &ids(&["appearance"])).unwrap().interface.now_playing_background,

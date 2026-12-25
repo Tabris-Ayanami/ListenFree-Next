@@ -119,6 +119,9 @@ pub struct InterfaceSettings {
     /// Original QColor, packed RRGGBBAA (preserves non-percent alpha bytes).
     #[serde(default = "default_background_color")]
     pub background_color_rgba: u32,
+    /// Original background.autoBlurPx: absent uses round(main window width * 0.03).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_auto_blur_px: Option<u16>,
     #[serde(default)]
     pub background_mask: u8,
     #[serde(default)]
@@ -220,6 +223,13 @@ impl LyricDisplayOptions {
 }
 
 impl InterfaceSettings {
+    pub fn auto_background_blur_px(&self, main_width: f32) -> u16 {
+        self.background_auto_blur_px.map(|v| v.min(192)).unwrap_or_else(|| {
+            let width = if main_width.is_finite() && main_width > 0.0 { main_width } else { 1066.0 };
+            (width * 0.03).round().clamp(0.0, 192.0) as u16
+        })
+    }
+
     pub fn lyric_display_options(&self) -> LyricDisplayOptions {
         LyricDisplayOptions {
             text_size_px: self.lyrics_text_size.clamp(16, 48),
@@ -270,6 +280,7 @@ impl Default for InterfaceSettings {
             now_playing_background: NowPlayingBackgroundStyle::default(),
             background_mode: BackgroundMode::AutoCover,
             background_color_rgba: default_background_color(),
+            background_auto_blur_px: None,
             background_mask: 0,
             reduced_motion: false,
             bilibili_source_enabled: false,
@@ -320,6 +331,13 @@ mod original_defaults {
     fn original_background_defaults_and_exact_rgba_roundtrip() {
         let default: InterfaceSettings=serde_json::from_str("{}").unwrap();
         assert_eq!(default.background_mode,BackgroundMode::AutoCover);
+        assert_eq!(default.auto_background_blur_px(1066.0),32);
+        assert_eq!(default.auto_background_blur_px(1600.0),48);
+        assert_eq!(default.auto_background_blur_px(f32::NAN),32);
+        let configured:InterfaceSettings=serde_json::from_str(r#"{"background_auto_blur_px":0}"#).unwrap();
+        assert_eq!(configured.auto_background_blur_px(1600.0),0);
+        let clamped:InterfaceSettings=serde_json::from_str(r#"{"background_auto_blur_px":999}"#).unwrap();
+        assert_eq!(clamped.auto_background_blur_px(1600.0),192);
         assert_eq!(default.background_color_rgba,0xc8bad9ff);
         assert_eq!(default.background_mask,0);
         let s:InterfaceSettings=serde_json::from_str(r#"{"background_mode":"Color","background_color_rgba":270545023,"background_mask":40}"#).unwrap();

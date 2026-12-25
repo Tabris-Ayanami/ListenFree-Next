@@ -680,7 +680,7 @@ impl InfoSection {
         show_sample_rate_badge: bool,
         cx: &App,
     ) -> AnyElement {
-        let theme = cx.global::<Theme>();
+        let theme = meliora_ui_core::canvas_background::glass_theme(cx);
         let state = *self.playback_info.playback_state.read(cx);
         let sample_rate = *self.playback_info.sample_rate.read(cx);
         let album_navigation_track = self

@@ -91,6 +91,7 @@ pub(crate) struct MainWindow {
     pub metadata_match: Option<Entity<super::library::metadata_match::ListenFreeMetadataMatchDialog>>,
     pub track_editor_generation: u64,
     canvas_transition: meliora_ui_core::canvas_background::ColorTransition,
+    artwork_background: Entity<super::global_background::GlobalBackground>,
     detail_motion: DetailMotion,
     detail_source: Option<MorphSource>,
     detail_queue_motion: QueueMotion,
@@ -224,6 +225,7 @@ impl Render for MainWindow {
                     .max_w_full()
                     .max_h_full()
                     .relative()
+                    .when(!mosaic, |el| el.child(self.artwork_background.clone()))
                     .when(mosaic, |el| el.child(div().absolute().inset_0().child(self.album_mosaic.clone())))
                     .when(!float_over_content, |root| root.child(
                         // ListenFree 浮岛 dock：跨越左侧栏与内容区，底部独立悬浮且不遮挡侧栏底部按钮。
@@ -308,7 +310,7 @@ impl Render for MainWindow {
                 let detail_alpha=(morph.surface/0.85).clamp(0.0,1.0);
                 let island_alpha=(1.0-morph.surface/0.22).clamp(0.0,1.0);
                 let frame=|f:MorphFrame| div().absolute().left(px(f.x)).top(px(f.y)).w(px(f.w)).h(px(f.h)).rounded(px(f.radius));
-                let tint=super::controls::island_tint(cx.global::<super::theme::Theme>());
+                let tint=super::controls::island_tint(meliora_ui_core::canvas_background::glass_theme(cx));
                 outer
                     .when(surface_alpha>0.001, |root|root.child(
                         frame(surface).opacity(surface_alpha)
@@ -678,6 +680,7 @@ fn build_main_window(
         }).detach();
         MainWindow {
             canvas_transition: Default::default(),
+            artwork_background: timed_build("artwork_background", &mut view_build_us, || cx.new(super::global_background::GlobalBackground::new)),
             detail_motion: DetailMotion::new(*immersive.read(cx)),
             detail_source: None,
             detail_queue_motion: QueueMotion::new(),

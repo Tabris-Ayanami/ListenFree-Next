@@ -1,0 +1,520 @@
+//! Original GlobalBackground AutoCover: actual current artwork, configurable
+//! Gaussian blur and black mask; no animated whole-screen blur pass per frame.
+//! The scene's glass materials sample this one shared background layer.
+use super::{
+    app::Pool,
+    library::ViewSwitchMessage,
+    models::{Models, PlaybackInfo},
+    theme::Theme,
+};
+use gpui::{prelude::FluentBuilder, *};
+use image::{DynamicImage, Frame, RgbaImage, imageops::FilterType};
+use meliora_core::sync::RecoveredRwLock;
+use meliora_settings::{
+    SettingsGlobal,
+    interface::{AlbumLayout, BackgroundMode},
+};
+use meliora_ui_core::{
+    canvas_background,
+    components::managed_image::{
+        ImageCacheMode, ManagedImageKey, local_artwork_revision, queue_orphan_tile_drop,
+    },
+};
+use smallvec::smallvec;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+const DEBOUNCE: Duration = Duration::from_millis(100);
+const FADE: Duration = Duration::from_millis(150);
+static BLUR_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Request {
+    key: ManagedImageKey,
+    revision: u64,
+    width: u32,
+    height: u32,
+    blur: u32,
+    dark_base: bool,
+}
+struct Layer {
+    frame: Arc<RenderImage>,
+    rgb: u32,
+}
+// GPUI RenderImage stores BGRA bytes. Average the actual cover crop; partial
+// transparency is composited against the same base palette as GlobalBackground.
+fn cover_sample(image: &RenderImage, request: &Request) -> Option<u32> {
+    let size = image.size(0);
+    let (w, h) = (size.width.0 as usize, size.height.0 as usize);
+    let bytes = image.as_bytes(0)?;
+    if w == 0 || h == 0 || bytes.len() != w.checked_mul(h)?.checked_mul(4)? {
+        return None;
+    }
+    let scale = (request.width as f64 / w as f64).max(request.height as f64 / h as f64);
+    let cw = (request.width as f64 / scale).max(1.0).min(w as f64);
+    let ch = (request.height as f64 / scale).max(1.0).min(h as f64);
+    let x0 = (w as f64 - cw) * 0.5;
+    let y0 = (h as f64 - ch) * 0.5;
+    let base: [u8; 3] = if request.dark_base {
+        [0x23, 0x1d, 0x17]
+    } else {
+        [0xf8, 0xf6, 0xf5]
+    };
+    let mut rgb = [0u64; 3];
+    for y in 0..32 {
+        for x in 0..32 {
+            let xx = (x0 + cw * (x as f64 + 0.5) / 32.0).floor() as usize;
+            let yy = (y0 + ch * (y as f64 + 0.5) / 32.0).floor() as usize;
+            let p = &bytes[(yy.min(h - 1) * w + xx.min(w - 1)) * 4..][..4];
+            let a = u64::from(p[3]);
+            for c in 0..3 {
+                rgb[c] += (u64::from(p[c]) * a + u64::from(base[c]) * (255 - a) + 127) / 255;
+            }
+        }
+    }
+    Some(((rgb[2] / 1024) as u32) << 16 | ((rgb[1] / 1024) as u32) << 8 | (rgb[0] / 1024) as u32)
+}
+
+/// The intentionally blurred background contains no useful high-frequency data.
+/// Choose a sampling grid from sigma so the reduced image still has >= ~6
+/// texels per sigma, rather than reducing the user's chosen blur or rendering
+/// a full screen GPU blur every time the song list scrolls. At 0 px, render
+/// the original decoded artwork without any prefiltering or downsampling.
+fn build_layer(source: Arc<RenderImage>, request: &Request) -> Option<Layer> {
+    let rgb = cover_sample(&source, request)?;
+    if request.blur == 0 {
+        return Some(Layer { frame: source, rgb });
+    }
+    let size = source.size(0);
+    let (sw, sh) = (size.width.0 as u32, size.height.0 as u32);
+    let mut input = RgbaImage::from_raw(sw, sh, source.as_bytes(0)?.to_vec())?;
+    let base: [u8; 3] = if request.dark_base {
+        [0x23, 0x1d, 0x17]
+    } else {
+        [0xf8, 0xf6, 0xf5]
+    };
+    // The source bytes are BGRA; resampling/filtering channels independently
+    // is valid. Composite alpha first so transparent edges cannot bleed color.
+    for p in input.pixels_mut() {
+        let a = u32::from(p[3]);
+        if a < 255 {
+            for c in 0..3 {
+                p[c] = ((u32::from(p[c]) * a + u32::from(base[c]) * (255 - a) + 127) / 255) as u8;
+            }
+            p[3] = 255;
+        }
+    }
+    let factor = (request.blur / 6).clamp(1, 16);
+    let tw = request.width.div_ceil(factor).max(1);
+    let th = request.height.div_ceil(factor).max(1);
+    let resized = DynamicImage::ImageRgba8(input)
+        .resize_to_fill(tw, th, FilterType::Lanczos3)
+        .to_rgba8();
+    let sigma = (request.blur as f32 / factor as f32).max(0.1);
+    let result = image::imageops::blur(&resized, sigma);
+    let frame = Arc::new(RenderImage::new(smallvec![Frame::new(result)]));
+    Some(Layer { frame, rgb })
+}
+
+pub(super) struct GlobalBackground {
+    viewport: Option<(u32, u32, f32)>,
+    desired: Option<Request>,
+    source: Option<(ManagedImageKey, u64, Arc<RenderImage>)>,
+    current: Option<Layer>,
+    previous: Option<Layer>,
+    fade: Option<Instant>,
+    task: Option<Task<()>>,
+    serial: Arc<AtomicU64>,
+}
+impl GlobalBackground {
+    pub(super) fn new(cx: &mut Context<Self>) -> Self {
+        let current = cx.global::<PlaybackInfo>().current_track.clone();
+        let playback_state = cx.global::<PlaybackInfo>().playback_state.clone();
+        let queue = cx.global::<Models>().queue.clone();
+        let settings = cx.global::<SettingsGlobal>().model.clone();
+        let nav = cx.global::<Models>().switcher_model.clone();
+        let immersive = cx.global::<Models>().immersive.clone();
+        cx.observe(&current, |this, _, cx| this.refresh(cx))
+            .detach();
+        cx.observe(&playback_state, |this, _, cx| this.refresh(cx))
+            .detach();
+        cx.observe(&queue, |this, _, cx| this.refresh(cx)).detach();
+        cx.observe(&settings, |this, _, cx| {
+            this.refresh(cx);
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&nav, |this, _, cx| this.refresh(cx)).detach();
+        cx.observe(&immersive, |this, _, cx| this.refresh(cx))
+            .detach();
+        cx.observe_global::<Theme>(|this, cx| this.refresh(cx))
+            .detach();
+        Self {
+            viewport: None,
+            desired: None,
+            source: None,
+            current: None,
+            previous: None,
+            fade: None,
+            task: None,
+            serial: Arc::new(AtomicU64::new(0)),
+        }
+    }
+    fn current_key(cx: &App) -> Option<ManagedImageKey> {
+        let playback = cx.global::<PlaybackInfo>();
+        if *playback.playback_state.read(cx) == meliora_playback::thread::PlaybackState::Stopped {
+            return None;
+        }
+        let track = playback.current_track.read(cx).as_ref()?;
+        let path = track.get_path();
+        if meliora_core::media::is_http_path(path) {
+            #[cfg(feature = "online_sources")]
+            {
+                let queue = cx.global::<Models>().queue.read(cx);
+                let rows = queue.data.read_recovered();
+                let item = rows
+                    .get(queue.position)
+                    .filter(|item| item.get_path() == path)?;
+                if let Some(url) = item.catalog_cover() {
+                    return Some(ManagedImageKey::CatalogCover(url.to_owned().into()));
+                }
+                if let Some((_, _, _, Some(url))) = item
+                    .persisted_restore()
+                    .filter(|_| item.online_identity().is_some())
+                {
+                    return Some(ManagedImageKey::HttpCoverLarge(url.into()));
+                }
+            }
+            return None;
+        }
+        Some(ManagedImageKey::track_file(path))
+    }
+    fn retire(layer: Option<Layer>) {
+        if let Some(layer) = layer {
+            queue_orphan_tile_drop(layer.frame);
+        }
+    }
+    fn clear(&mut self, cx: &mut Context<Self>) {
+        self.task = None;
+        self.desired = None;
+        self.source = None;
+        self.serial.fetch_add(1, Ordering::AcqRel);
+        self.fade = None;
+        Self::retire(self.previous.take());
+        Self::retire(self.current.take());
+        canvas_background::set_artwork_rgb(cx, None);
+        cx.notify();
+    }
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let (mode, album_layout, blur) = {
+            let s = &cx.global::<SettingsGlobal>().model.read(cx).interface;
+            (s.background_mode, s.album_layout, s.background_auto_blur_px)
+        };
+        if mode != BackgroundMode::AutoCover {
+            if self.desired.is_some() || self.current.is_some() {
+                self.clear(cx);
+            }
+            return;
+        }
+        let Some(key) = Self::current_key(cx) else {
+            if self.desired.is_some() || self.current.is_some() {
+                self.clear(cx);
+            }
+            return;
+        };
+        let models = cx.global::<Models>();
+        // Keep the already displayed frame during the library/detail transition,
+        // but don't decode new background work invisible behind the detail/mosaic.
+        if *models.immersive.read(cx)
+            || (album_layout == AlbumLayout::Mosaic
+                && models.switcher_model.read(cx).current() == ViewSwitchMessage::Albums)
+        {
+            self.task = None;
+            self.desired = None;
+            self.source = None;
+            self.serial.fetch_add(1, Ordering::AcqRel);
+            return;
+        }
+        let Some((width, height, scale)) = self.viewport else {
+            return;
+        };
+        let logical_width = width as f32 / scale;
+        let blur = blur
+            .map(|v| v.min(192))
+            .unwrap_or_else(|| (logical_width * 0.03).round().clamp(0.0, 192.0) as u16);
+        let blur = (f32::from(blur) * scale).round().max(0.0) as u32;
+        let base = cx.global::<Theme>().background_primary;
+        let dark_base = 0.2126 * base.red + 0.7152 * base.green + 0.0722 * base.blue < 0.5;
+        let revision = local_artwork_revision();
+        let request = Request {
+            key: key.clone(),
+            revision,
+            width,
+            height,
+            blur,
+            dark_base,
+        };
+        if self.desired.as_ref() == Some(&request) {
+            return;
+        }
+        self.desired = Some(request.clone());
+        self.task = None;
+        self.serial.fetch_add(1, Ordering::AcqRel);
+        let generation = self.serial.clone();
+        let serial = generation.load(Ordering::Acquire);
+        let source = self
+            .source
+            .as_ref()
+            .filter(|(k, r, _)| *k == key && *r == revision)
+            .map(|(_, _, image)| image.clone());
+        // Do not retain a high-resolution source from an unrelated song.
+        if source.is_none() {
+            self.source = None;
+        }
+        let pool = cx.global::<Pool>().0.clone();
+        self.task = Some(cx.spawn(async move |owner, cx| {
+            cx.background_executor().timer(DEBOUNCE).await;
+            let request_for_work = request.clone();
+            let worker_generation = generation.clone();
+            let work = meliora_core::RUNTIME
+                .spawn(async move {
+                    let _permit = BLUR_GATE.acquire().await.ok()?;
+                    if worker_generation.load(Ordering::Acquire) != serial {
+                        return None;
+                    }
+                    let source = match source {
+                        Some(source) => source,
+                        None => request_for_work
+                            .key
+                            .retrieve(pool, 0, ImageCacheMode::None)
+                            .await
+                            .ok()
+                            .flatten()?,
+                    };
+                    if worker_generation.load(Ordering::Acquire) != serial {
+                        return None;
+                    }
+                    let input = source.clone();
+                    let layer = meliora_core::RUNTIME
+                        .spawn_blocking(move || build_layer(input, &request_for_work))
+                        .await
+                        .ok()
+                        .flatten()?;
+                    Some((source, layer))
+                })
+                .await
+                .ok()
+                .flatten();
+            let _ = owner.update(cx, |this, cx| {
+                if this.serial.load(Ordering::Acquire) != serial
+                    || this.desired.as_ref() != Some(&request)
+                {
+                    return;
+                }
+                this.task = None;
+                let Some((source, layer)) = work else {
+                    this.source = None;
+                    Self::retire(this.previous.take());
+                    Self::retire(this.current.take());
+                    this.fade = None;
+                    canvas_background::set_artwork_rgb(cx, None);
+                    cx.notify();
+                    return;
+                };
+                // Avoid indefinitely retaining a second full-resolution cover while the
+                // deliberately blurred layer is showing. Small sources can be reused for slider edits.
+                let bytes = source.as_bytes(0).map_or(0, |b| b.len());
+                this.source = (request.blur == 0 || bytes <= 16 * 1024 * 1024)
+                    .then(|| (request.key.clone(), request.revision, source));
+                let rgb = layer.rgb;
+                Self::retire(this.previous.take());
+                let reduced = cx
+                    .global::<SettingsGlobal>()
+                    .model
+                    .read(cx)
+                    .interface
+                    .reduced_motion;
+                if this
+                    .current
+                    .as_ref()
+                    .is_some_and(|old| Arc::ptr_eq(&old.frame, &layer.frame))
+                {
+                    this.current = Some(layer);
+                    this.fade = None;
+                } else if reduced {
+                    Self::retire(this.current.replace(layer));
+                    this.fade = None;
+                } else {
+                    this.previous = this.current.replace(layer);
+                    this.fade = Some(Instant::now());
+                }
+                canvas_background::set_artwork_rgb(cx, Some(rgb));
+                cx.notify();
+            });
+        }));
+    }
+}
+impl Drop for GlobalBackground {
+    fn drop(&mut self) {
+        self.serial.fetch_add(1, Ordering::AcqRel);
+        Self::retire(self.previous.take());
+        Self::retire(self.current.take());
+    }
+}
+impl Render for GlobalBackground {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let size = window.viewport_size();
+        let scale = window.scale_factor();
+        let viewport = (
+            (f32::from(size.width) * scale).round().clamp(1.0, 4096.0) as u32,
+            (f32::from(size.height) * scale).round().clamp(1.0, 4096.0) as u32,
+            scale.max(0.1),
+        );
+        if self.viewport != Some(viewport)
+            || self
+                .desired
+                .as_ref()
+                .is_some_and(|r| r.revision != local_artwork_revision())
+        {
+            self.viewport = Some(viewport);
+            self.refresh(cx);
+        }
+        let s = &cx.global::<SettingsGlobal>().model.read(cx).interface;
+        let draw = s.background_mode == BackgroundMode::AutoCover;
+        let mask = f32::from(s.background_mask.min(100)) / 100.0;
+        let reduced = s.reduced_motion;
+        let p = if reduced {
+            1.0
+        } else {
+            self.fade
+                .map(|t| (t.elapsed().as_secs_f32() / FADE.as_secs_f32()).clamp(0.0, 1.0))
+                .unwrap_or(1.0)
+        };
+        if p < 1.0 && draw {
+            window.request_animation_frame();
+        } else if self.fade.take().is_some() {
+            Self::retire(self.previous.take());
+        }
+        div()
+            .absolute()
+            .inset_0()
+            .overflow_hidden()
+            .when(draw, |d| {
+                d.when_some(
+                    self.previous.as_ref().map(|l| l.frame.clone()),
+                    |d, frame| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .child(img(frame).size_full().object_fit(ObjectFit::Cover)),
+                        )
+                    },
+                )
+                .when_some(
+                    self.current.as_ref().map(|l| l.frame.clone()),
+                    |d, frame| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .opacity(p)
+                                .child(img(frame).size_full().object_fit(ObjectFit::Cover)),
+                        )
+                    },
+                )
+                .when(mask > 0.0, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .bg(Rgba::new(0.0, 0.0, 0.0, mask)),
+                    )
+                })
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn blur_sampling_matches_full_grid_reference() {
+        // Deliberate hard color boundaries and gradients. This checks the
+        // actual image pipeline, not an arbitrary visual-quality rating.
+        let input = RgbaImage::from_fn(320, 240, |x, y| {
+            image::Rgba([
+                if x < 160 { 20 } else { 230 },
+                ((x * 255) / 319) as u8,
+                if y < 120 { 220 } else { 25 },
+                255,
+            ])
+        });
+        let source = Arc::new(RenderImage::new(smallvec![Frame::new(input.clone())]));
+        let request = Request {
+            key: ManagedImageKey::Album(1),
+            revision: 1,
+            width: 320,
+            height: 240,
+            blur: 24,
+            dark_base: false,
+        };
+        let layer = build_layer(source, &request).unwrap();
+        let dims = layer.frame.size(0);
+        let small = RgbaImage::from_raw(
+            dims.width.0 as u32,
+            dims.height.0 as u32,
+            layer.frame.as_bytes(0).unwrap().to_vec(),
+        )
+        .unwrap();
+        let actual = image::imageops::resize(&small, 320, 240, FilterType::Triangle);
+        let reference = image::imageops::blur(&input, 24.0);
+        let mut sum = 0u64;
+        let mut max = 0u8;
+        for (a, b) in actual.pixels().zip(reference.pixels()) {
+            for c in 0..3 {
+                let diff = a[c].abs_diff(b[c]);
+                sum += u64::from(diff);
+                max = max.max(diff);
+            }
+        }
+        let mean = sum as f64 / (320.0 * 240.0 * 3.0);
+        println!(
+            "prefilter vs full-grid intentional blur, mean abs RGB {mean:.3}/255, max {max}/255"
+        );
+        assert!(mean < 3.0 && max < 20, "mean={mean}, max={max}");
+    }
+    #[test]
+    fn zero_blur_preserves_source_and_real_blur_is_bounded() {
+        let input = RgbaImage::from_fn(100, 100, |x, _| {
+            if x < 50 {
+                image::Rgba([20, 20, 220, 255])
+            } else {
+                image::Rgba([220, 20, 20, 255])
+            }
+        });
+        let source = Arc::new(RenderImage::new(smallvec![Frame::new(input)]));
+        let mut request = Request {
+            key: ManagedImageKey::Album(1),
+            revision: 1,
+            width: 100,
+            height: 100,
+            blur: 0,
+            dark_base: false,
+        };
+        let clear = build_layer(source.clone(), &request).unwrap();
+        assert!(Arc::ptr_eq(&clear.frame, &source));
+        assert_eq!(clear.rgb, 0x781478);
+        request.blur = 24;
+        let blurred = build_layer(source, &request).unwrap();
+        assert_eq!(blurred.frame.size(0).width.0, 25);
+        assert_eq!(blurred.frame.size(0).height.0, 25);
+        let center = &blurred.frame.as_bytes(0).unwrap()[(12 * 25 + 12) * 4..][..4];
+        assert!(center[0] > 60 && center[2] > 60);
+    }
+}

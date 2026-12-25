@@ -1,6 +1,6 @@
 //! Original GlobalBackground.qml Color layer, mask, and AppTheme canvas palette.
-//! Theme of settings/dialog/Now Playing remains independent. No fake artwork,
-//! image, video or Wallpaper backend. Their source modes are retained in schema.
+//! Theme of settings/dialog/Now Playing remains independent. Color and actual
+//! AutoCover share one projected canvas palette; absent art falls back to base.
 use crate::theme::Theme;
 use gpui::{App, AppContext, Global, Rgba, rgb, rgba};
 use meliora_settings::{SettingsGlobal, interface::BackgroundMode};
@@ -31,6 +31,9 @@ impl Spec {
 struct CanvasBackground {
     spec: Spec,
     projected: Option<Theme>,
+    glass: Option<Theme>,
+    // Representative RGB from the actual current, ready artwork frame only.
+    artwork_rgb: Option<u32>,
 }
 impl Global for CanvasBackground {}
 
@@ -52,9 +55,33 @@ fn sync(cx: &mut App, force: bool) {
     {
         return;
     }
-    let projected =
-        (spec.mode == BackgroundMode::Color).then(|| project(cx.global::<Theme>(), spec));
-    cx.set_global(CanvasBackground { spec, projected });
+    let artwork_rgb = cx.try_global::<CanvasBackground>().and_then(|state| state.artwork_rgb);
+    let projected = projected_theme(cx.global::<Theme>(), spec, artwork_rgb);
+    let glass = projected.as_ref().map(|projected| glass_projection(cx.global::<Theme>(), projected));
+    cx.set_global(CanvasBackground { spec, projected, glass, artwork_rgb });
+    cx.refresh_windows();
+}
+fn projected_theme(base: &Theme, spec: Spec, artwork_rgb: Option<u32>) -> Option<Theme> {
+    let pixel = match spec.mode {
+        BackgroundMode::Color => composite(spec.color, spec.mask, spec.theme_dark),
+        BackgroundMode::AutoCover => {
+            if artwork_rgb.is_none() && spec.mask == 0 { return None; }
+            let fallback = if spec.theme_dark {0x171d23} else {0xf5f6f8};
+            composite((artwork_rgb.unwrap_or(fallback) << 8) | 0xff, spec.mask, spec.theme_dark)
+        },
+        _ => return None,
+    };
+    Some(project(base, spec, pixel))
+}
+/// Install/update only on the UI thread after the correct artwork generation
+/// has completed. No cover, stopped playback or unsupported mode uses base theme.
+pub fn set_artwork_rgb(cx: &mut App, artwork_rgb: Option<u32>) {
+    let artwork_rgb = artwork_rgb.map(|value| value & 0xffffff);
+    if cx.try_global::<CanvasBackground>().is_some_and(|state| state.artwork_rgb == artwork_rgb) { return; }
+    let spec = Spec::from_app(cx);
+    let projected = projected_theme(cx.global::<Theme>(), spec, artwork_rgb);
+    let glass = projected.as_ref().map(|projected| glass_projection(cx.global::<Theme>(), projected));
+    cx.set_global(CanvasBackground { spec, projected, glass, artwork_rgb });
     cx.refresh_windows();
 }
 fn regular_canvas(cx: &App) -> bool {
@@ -74,16 +101,41 @@ pub fn theme(cx: &App) -> &Theme {
         .and_then(|v| v.projected.as_ref())
         .unwrap_or_else(|| cx.global::<Theme>())
 }
+/// Controls and their real glass shell share an opaque color reference;
+/// unlike the canvas palette, its background colors must not be transparent.
+pub fn glass_theme(cx: &App) -> &Theme {
+    if !regular_canvas(cx) { return cx.global::<Theme>(); }
+    cx.try_global::<CanvasBackground>()
+        .and_then(|v| v.glass.as_ref())
+        .unwrap_or_else(|| cx.global::<Theme>())
+}
+fn glass_projection(base: &Theme, projected: &Theme) -> Theme {
+    let dark = projected.text.red > 0.5;
+    let mut glass = base.clone();
+    glass.background_primary = rgb(if dark {0x20242a} else {0xf6f7fa}).into();
+    glass.background_secondary = rgb(if dark {0x141820} else {0xf6f7fa}).into();
+    glass.text = projected.text;
+    glass.text_secondary = rgb(if dark {0xe3eaf3} else {0x303943}).into();
+    glass.text_disabled = if dark {rgba(0xe3eaf3c7)} else {rgba(0x303943c7)};
+    glass.elevated_background = rgb(if dark {0x20252e} else {0xf6f8fb}).into();
+    glass.elevated_border_color = if dark {rgba(0xffffff36)} else {rgba(0xffffff6c)};
+    glass.playback_button_hover = if dark {rgba(0xffffff22)} else {rgba(0x19263215)};
+    glass.playback_button_active = if dark {rgba(0xffffff36)} else {rgba(0x19263226)};
+    glass.playback_button_toggled = rgb(if dark {0xc8caff} else {0x4f46e5}).into();
+    glass.slider_background = if dark {rgba(0xffffff45)} else {rgba(0x19263235)};
+    glass.slider_foreground = rgb(if dark {0xc8caff} else {0x4f46e5}).into();
+    glass
+}
 pub fn is_dark_canvas(cx: &App) -> bool {
     if let Some(state) = cx
         .try_global::<CanvasBackground>()
         .filter(|v| regular_canvas(cx) && v.projected.is_some())
     {
-        canvas_dark(composite(
-            state.spec.color,
-            state.spec.mask,
-            state.spec.theme_dark,
-        ))
+        let color = if state.spec.mode == BackgroundMode::AutoCover {
+            let fallback = if state.spec.theme_dark {0x171d23} else {0xf5f6f8};
+            (state.artwork_rgb.unwrap_or(fallback) << 8) | 0xff
+        } else { state.spec.color };
+        canvas_dark(composite(color, state.spec.mask, state.spec.theme_dark))
     } else {
         let bg = cx.global::<Theme>().background_primary;
         0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
@@ -100,9 +152,8 @@ pub fn sidebar_tint(cx: &App) -> Option<Rgba> {
             }
         })
 }
-fn project(base: &Theme, spec: Spec) -> Theme {
+fn project(base: &Theme, spec: Spec, pixel: u32) -> Theme {
     let mut t = base.clone();
-    let pixel = composite(spec.color, spec.mask, spec.theme_dark);
     let dark = canvas_dark(pixel);
     // Original AppTheme bits. All canvas backgrounds stay transparent over the
     // real shared root layer, not duplicate opaque colored quads per page.
@@ -201,7 +252,7 @@ impl ColorTransition {
     pub fn sample(&mut self, cx: &App, now: Instant) -> (Option<Rgba>, bool) {
         let Some(s) = cx
             .try_global::<CanvasBackground>()
-            .filter(|v| v.projected.is_some())
+            .filter(|v| v.spec.mode == BackgroundMode::Color && v.projected.is_some())
             .map(|v| v.spec)
         else {
             self.has_color = false;

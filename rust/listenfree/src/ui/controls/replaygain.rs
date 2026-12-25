@@ -70,7 +70,7 @@ impl Render for ReplayGainButton {
         div()
             .relative()
             .child(
-                playback_toggle_button(div().id("rg-button"), theme)
+                playback_toggle_button(div().id("rg-button"), meliora_ui_core::canvas_background::glass_theme(cx))
                     .tooltip(build_tooltip(tr!("REPLAY_GAIN", "ReplayGain")))
                     .on_mouse_down(
                         MouseButton::Left,

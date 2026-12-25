@@ -69,7 +69,7 @@ pub(super) fn island_tint(theme: &Theme) -> Rgba {
     let base = theme.background_secondary;
     let dark = 0.2126 * base.red + 0.7152 * base.green + 0.0722 * base.blue < 0.5;
     // Maintain ambient color while giving white text a more protective dark tint.
-    base.opacity(if dark { 0.44 } else { 0.24 })
+    base.opacity(if dark { 0.48 } else { 0.30 })
 }
 
 fn optical_contact_shadow() -> Vec<BoxShadow> {
@@ -423,7 +423,7 @@ impl Controls {
         target_collapsed: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let theme = cx.global::<Theme>();
+        let theme = meliora_ui_core::canvas_background::glass_theme(cx);
         let state = *self.playback_info.playback_state.read(cx);
         let stop_after_current = *self.playback_info.stop_after_current.read(cx);
         let collapsed = self.collapsed.clone();
@@ -625,7 +625,7 @@ impl Render for Controls {
             return self.render_collapsed_pill(compute_collapsed_geometry(), None, true, cx);
         }
 
-        let theme = cx.global::<Theme>();
+        let theme = meliora_ui_core::canvas_background::glass_theme(cx);
         let cover = self.info_section.read(cx).render_cover_slot(
             self.info_section.downgrade(),
             geom.cover.width,
@@ -758,7 +758,7 @@ impl Render for PlaybackSection {
         let _render = crate::tally_render(crate::RenderedView::PlaybackSection);
         let state = *self.info.playback_state.read(cx);
         let stop_after_current = *self.info.stop_after_current.read(cx);
-        let theme = cx.global::<Theme>();
+        let theme = meliora_ui_core::canvas_background::glass_theme(cx);
         let geom = compute_expanded_geometry(
             window.viewport_size().width.into(),
             IslandExtrasPolicy::MelioraRetained,
@@ -889,7 +889,7 @@ impl Scrubber {
 impl Render for Scrubber {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render = crate::tally_render(crate::RenderedView::Scrubber);
-        let theme = cx.global::<Theme>();
+        let theme = meliora_ui_core::canvas_background::glass_theme(cx);
         let position_ms = *self.position.read(cx);
         let duration_ms = *self.duration.read(cx);
         let position_secs = position_ms / 1_000;
@@ -952,6 +952,7 @@ impl Render for Scrubber {
                             .h(px(geom.progress_track_thickness))
                             .rounded(px(geom.progress_track_radius))
                             .id(("scrubber-back", self.track_epoch))
+                            .bg(theme.slider_background).text_color(theme.slider_foreground)
                             .time_preview(duration_ms)
                             .commit_on_release()
                             .value(if duration_ms > 0 {
@@ -1301,7 +1302,7 @@ impl Element for VerticalVolumeSlider {
         }
         .clamp(0.0, 1.0);
 
-        let theme = cx.global::<Theme>();
+        let theme = meliora_ui_core::canvas_background::glass_theme(cx);
 
         if self.interactive { window.set_cursor_style(CursorStyle::PointingHand, hitbox); }
 
@@ -1738,7 +1739,7 @@ impl SecondaryControls {
 impl Render for SecondaryControls {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.owner_window_id = Some(window.window_handle().window_id());
-        let theme = cx.global::<Theme>();
+        let theme = meliora_ui_core::canvas_background::glass_theme(cx);
         let geom = compute_expanded_geometry(
             window.viewport_size().width.into(),
             IslandExtrasPolicy::MelioraRetained,
@@ -1808,7 +1809,7 @@ impl Render for SecondaryControls {
         let dark = (0.2126*bg.red + 0.7152*bg.green + 0.0722*bg.blue) < 0.5;
         let mode_button = original_mode_button::original_mode_button(mode_base, "floating-mode-button",
             geom.button_size, geom.button_glyph_size, if dark { rgb(0xeef2f5) } else { rgb(0x394149) }, dark, window, cx);
-        let theme = cx.global::<Theme>();
+        let theme = meliora_ui_core::canvas_background::glass_theme(cx);
 
         // 3. 队列按钮（保持与右侧歌词面板互斥）
         let queue_button = island_round_button("queue-button", geom.button_size, true, theme)
@@ -1914,7 +1915,7 @@ impl Render for SecondaryControls {
                             blur: px(6.0), edge: px(9.0),
                             thickness: px(13.0), reflection: 0.72,
                         }])
-                        .bg(theme.elevated_background.opacity(0.38))
+                        .bg(theme.elevated_background.opacity(0.48))
                         .border_1()
                         .border_color(theme.elevated_border_color)
                         .shadow(optical_contact_shadow())
@@ -2092,7 +2093,7 @@ impl ExtrasControls {
     }
 
     fn render_buttons(&self, cx: &Context<Self>) -> Div {
-        let theme = cx.global::<Theme>();
+        let theme = meliora_ui_core::canvas_background::glass_theme(cx);
         let lyrics_active = *self.show_lyrics.read(cx);
         let immersive_active = *self.immersive.read(cx);
         let desktop_lyrics_active = self.desktop_lyrics_cached;
@@ -2173,7 +2174,7 @@ impl ExtrasControls {
 
 impl Render for ExtrasControls {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.global::<Theme>();
+        let theme = meliora_ui_core::canvas_background::glass_theme(cx);
         let geom = compute_expanded_geometry(
             window.viewport_size().width.into(),
             IslandExtrasPolicy::MelioraRetained,
