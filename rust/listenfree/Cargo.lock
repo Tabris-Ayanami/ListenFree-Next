@@ -4469,6 +4469,7 @@ dependencies = [
  "meliora-library",
  "meliora-settings",
  "meliora-test-support",
+ "mimalloc",
  "rand 0.9.5",
  "ring",
  "rtrb",

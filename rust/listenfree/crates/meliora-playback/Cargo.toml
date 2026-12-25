@@ -37,6 +37,10 @@ tracing = "0.1"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+# meliora-core Windows memory statistics reference the same allocator as GUI.
+mimalloc = { version = "0.1", features = ["no_thp"] }
+
 [dev-dependencies]
 meliora-library = { path = "../meliora-library" }
 meliora-test-support = { path = "../meliora-test-support" }

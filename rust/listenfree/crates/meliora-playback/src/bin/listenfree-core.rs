@@ -6,6 +6,12 @@ use std::{
     io::{Read, Write},
     path::PathBuf,
 };
+// The existing Windows core diagnostics link mimalloc statistics; use the
+// same allocator as the GUI rather than linking an unused allocator.
+#[cfg(windows)]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let verb = args
