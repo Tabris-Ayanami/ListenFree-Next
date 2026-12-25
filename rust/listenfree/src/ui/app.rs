@@ -451,12 +451,10 @@ fn build_main_window(
     let add_to_playlist = AddToPlaylist::new_shared(cx);
     cx.set_global(AddToPlaylistHost(add_to_playlist.clone()));
 
-    // B5 反转：主窗 ✕ 按钮在 member（window_header 经 TrayCloseHook 调用），
-    // 托盘关闭决策本体在 bin——启动期注册钩子。Linux 无托盘，不注册，
-    // member 侧就地回退为退出。
-    #[cfg(any(windows, target_os = "macos"))]
+    // All main-window close entry points share original quit confirmation
+    // (or tray minimization on supported platforms).
     cx.set_global(meliora_ui_core::TrayCloseHook(Some(
-        crate::tray::request_close,
+        crate::ui::close_request::request_close,
     )));
 
     // 各子视图构造耗时累加在这里，闭包末尾汇总成一行（见下面的
@@ -563,12 +561,11 @@ fn build_main_window(
         })
         .detach();
 
-        // OS 关闭路径（Alt+F4 / 系统菜单）拦截：永远返回 false，关闭语义
-        // 由托盘模块按"关闭到托盘"设置决定（隐藏或退出）——与 ✕ 按钮
-        // （window_header.rs）收敛到同一决策。Linux 无托盘，不装拦截。
-        #[cfg(any(windows, target_os = "macos"))]
+        // Native close (Alt+F4 / system menu) and custom title bar must not
+        // bypass the original ask-before-closing behavior.
         window.on_window_should_close(cx, |window, cx| {
-            crate::tray::handle_close_request(window, cx)
+            crate::ui::close_request::request_close(window, cx);
+            false
         });
 
         let album_mosaic = AlbumMosaicHost::new(cx);
@@ -1130,7 +1127,7 @@ pub fn run() -> anyhow::Result<()> {
 
                 // 系统托盘（Windows/macOS）：壳事件经 mpsc 编组回 GPUI drain 任务；
                 // init 内部登记主窗口句柄，start_minimized 时以隐藏状态启动。
-                // Linux 无托盘模块，不建壳（关闭行为由 window_header 就地回退）。
+                // Linux 无托盘模块，不建壳（关闭行为由统一确认入口处理）。
                 #[cfg(any(windows, target_os = "macos"))]
                 crate::tray::init(cx);
                 startup_step!("tray and media keys wired");
