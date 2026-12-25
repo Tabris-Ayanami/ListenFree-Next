@@ -58,12 +58,29 @@ struct PersistedQueueUIData {
     name: Option<String>,
     artist_name: Option<String>,
     cover_url: Option<String>,
+    /// Verified public catalog artwork only, never a stream or signed URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catalog_cover: Option<String>,
     duration: Option<i64>,
 }
 
 /// `PersistedQueueUIData::persisted_restore` 的载荷：
 /// `(name, artist_name, duration, cover_url)`。
 pub(crate) type PersistedUiRestore = (Option<String>, Option<String>, Option<i64>, Option<String>);
+
+/// Accept only the display provider's already scoped public image endpoint.
+/// The exact same check runs on queue deserialization; no CDN query, media
+/// location, cookie or script response is carried into the image loader.
+#[cfg(feature = "online_sources")]
+fn validated_catalog_cover(track: &meliora_core::online_sources::lx_resolver::AuthorizedLxTrack, raw: &str) -> Option<String> {
+    use meliora_core::online_sources::{catalog_search::catalog_cover_url, lx_resolver::LxCatalogPlatform};
+    let url = catalog_cover_url(raw)?;
+    let allowed = match track.platform() {
+        LxCatalogPlatform::Netease => matches!(url.host_str(), Some("p1.music.126.net" | "p2.music.126.net")),
+        LxCatalogPlatform::Kuwo => matches!(url.host_str(), Some("img1.kuwo.cn" | "img2.kuwo.cn" | "img3.kuwo.cn" | "img4.kuwo.cn")),
+    };
+    allowed.then(|| url.to_string())
+}
 
 impl serde::Serialize for QueueItemData {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
@@ -127,6 +144,15 @@ impl<'de> serde::Deserialize<'de> for QueueItemData {
         let authorized_lx = matches!(raw.online_identity, Some(OnlineIdentity::AuthorizedLx(_)));
         #[cfg(not(feature = "online_sources"))]
         let authorized_lx = false;
+        #[cfg(feature = "online_sources")]
+        let catalog_cover = match &raw.online_identity {
+            Some(OnlineIdentity::AuthorizedLx(track)) => raw.persisted_ui.as_ref()
+                .and_then(|ui| ui.catalog_cover.as_deref())
+                .and_then(|url| validated_catalog_cover(track, url)),
+            _ => None,
+        };
+        #[cfg(not(feature = "online_sources"))]
+        let catalog_cover = None;
         Ok(QueueItemData {
             uid: NEXT_UID.fetch_add(1, Ordering::Relaxed),
             db_id: if authorized_lx { None } else { raw.db_id },
@@ -134,6 +160,7 @@ impl<'de> serde::Deserialize<'de> for QueueItemData {
             path,
             persisted_ui: raw.persisted_ui.map(|mut ui| {
                 if authorized_lx { ui.cover_url = None; }
+                ui.catalog_cover = catalog_cover;
                 ui
             }),
             duration: Arc::new(AtomicI64::new(
@@ -165,6 +192,8 @@ pub struct QueueItemUIData {
     pub duration: Option<i64>,
     /// 在线（酷狗）封面图 URL，离线曲目为空。
     pub cover_url: Option<SharedString>,
+    /// Separately validated catalog cover, consumed only by CatalogCover.
+    pub catalog_cover: Option<SharedString>,
 }
 
 /// 抽出在线展示元数据里需要跨重启存活的那部分。
@@ -181,6 +210,8 @@ fn persist_from(ui: QueueItemUIData) -> Option<PersistedQueueUIData> {
         name: ui.name.map(|s| s.to_string()),
         artist_name: ui.artist_name.map(|s| s.to_string()),
         cover_url: ui.cover_url.map(|s| s.to_string()),
+        // The generic UI constructor cannot confer catalog image authority.
+        catalog_cover: None,
         duration: ui.duration,
     })
 }
@@ -246,14 +277,18 @@ impl QueueItemData {
         item: &meliora_core::online_sources::catalog_search::CatalogItem,
     ) -> Result<Self, meliora_core::online_sources::lx_host::HostError> {
         track.music_event(item)?;
-        Ok(Self::with_ui_data(track.queue_marker(), QueueItemUIData {
+        let artwork = item.artwork.as_deref().and_then(|url| validated_catalog_cover(&track, url));
+        let mut queued = Self::with_ui_data(track.queue_marker(), QueueItemUIData {
             album_id: None,
             name: Some(item.title.clone().into()),
             artist_name: Some(item.artist.clone().into()),
             source: DataSource::Metadata,
             duration: item.duration_ms.and_then(|ms| i64::try_from(ms / 1000).ok()),
-            cover_url: None, // resolved independently by the provider's cover path, not media URL
-        }).with_online_identity(OnlineIdentity::AuthorizedLx(track)))
+            cover_url: None,
+            catalog_cover: None,
+        }).with_online_identity(OnlineIdentity::AuthorizedLx(track));
+        if let Some(ui) = &mut queued.persisted_ui { ui.catalog_cover = artwork; }
+        Ok(queued)
     }
 
     /// 挂上在线音源身份，使过期的流 URL 之后（例如会话恢复时）能够重新取回。
@@ -265,6 +300,8 @@ impl QueueItemData {
             self.db_album_id = None;
             if let Some(ui) = &mut self.persisted_ui { ui.cover_url = None; }
         }
+        // Only from_authorized_catalog attaches a freshly validated cover.
+        if let Some(ui) = &mut self.persisted_ui { ui.catalog_cover = None; }
         self.online_identity = Some(identity);
         self
     }
@@ -306,6 +343,12 @@ impl QueueItemData {
                 p.cover_url.clone(),
             )
         })
+    }
+
+    /// Restored separately so the legacy provider display tuple cannot route
+    /// catalog art to the generic remote-cover or audio resolver.
+    pub fn catalog_cover(&self) -> Option<&str> {
+        self.persisted_ui.as_ref()?.catalog_cover.as_deref()
     }
 
     /// 已知的曲目长度（秒），元数据仍在加载时为 `None`。开销极低：一次原子读，
@@ -404,7 +447,7 @@ mod tests {
             provider: CatalogProvider::Netease, category: CatalogCategory::Songs,
             id: "123".to_owned(), title: "Synthetic title".to_owned(), artist: "Synthetic artist".to_owned(),
             album: "Synthetic album".to_owned(), album_id: Some("55".to_owned()),
-            duration_ms: Some(21000), count: None, artwork: None,
+            duration_ms: Some(21000), count: None, artwork: Some("https://p1.music.126.net/fixture/123.jpg".into()),
         };
         let track = AuthorizedLxTrack::from_catalog(token, &catalog, LxQuality::Lossless).unwrap();
         let mut item = QueueItemData::from_authorized_catalog(track.clone(), &catalog).unwrap();
@@ -420,6 +463,16 @@ mod tests {
         assert_eq!(decoded.get_path(), &marker);
         assert_eq!(decoded.get_db_id(), None);
         assert_eq!(decoded.persisted_display(), item.persisted_display());
+        assert_eq!(decoded.catalog_cover(), catalog.artwork.as_deref());
+        assert_eq!(decoded.persisted_display().unwrap().3, None);
+        for bad in ["https://example.invalid/cover.jpg", "https://p1.music.126.net/fixture/123.jpg?token=private", "https://img1.kuwo.cn/star/albumcover/123.jpg", "https://p1.music.126.net/fixture/123.mp3"] {
+            let mut forged = saved.clone();
+            forged["persisted_ui"]["catalog_cover"] = serde_json::json!(bad);
+            forged["persisted_ui"]["cover_url"] = serde_json::json!(bad);
+            let restored: QueueItemData = serde_json::from_value(forged).unwrap();
+            assert_eq!(restored.catalog_cover(), None);
+            assert_eq!(restored.persisted_display().unwrap().3, None);
+        }
         saved["path"] = serde_json::json!(marker);
         saved["online_identity"] = serde_json::Value::Null;
         assert!(serde_json::from_value::<QueueItemData>(saved).is_err());
@@ -444,6 +497,7 @@ mod tests {
                 source: DataSource::Metadata,
                 duration: Some(42),
                 cover_url: None,
+                catalog_cover: None,
             },
         );
         let (name, artist, duration, _cover) = item.persisted_restore().expect("seeded");

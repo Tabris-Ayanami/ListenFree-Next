@@ -668,13 +668,10 @@ impl Lyrics {
             // 大图变体），本地曲目读内嵌/sidecar 封面。句柄取自旁表
             // （P2-B step 4）：这里只一次性读 cover_url，不驻留句柄。
             #[cfg(feature = "online_sources")]
-            if let Some(url) = queue_metadata::queue_ui_data(cx, item)
-                .read(cx)
-                .clone()
-                .and_then(|data| data.cover_url)
-                .filter(|url| !url.is_empty())
+            if let Some(key) = queue_metadata::queue_ui_data(cx, item)
+                .read(cx).as_ref().and_then(|data| ManagedImageKey::queue_cover(data, false))
             {
-                cover_key = Some(ManagedImageKey::HttpCover(url));
+                cover_key = Some(key);
             }
             if cover_key.is_none() {
                 cover_key = Some(ManagedImageKey::track_file(item.get_path()));

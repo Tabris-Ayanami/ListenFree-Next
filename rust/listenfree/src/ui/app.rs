@@ -1496,6 +1496,7 @@ fn parse_args_and_prepare(interface: &PlaybackInterface) -> bool {
                     source: DataSource::Metadata,
                     duration: None,
                     cover_url: None,
+                    catalog_cover: None,
                 },
             )
             .with_online_identity(lx_fixture::fixture_identity());

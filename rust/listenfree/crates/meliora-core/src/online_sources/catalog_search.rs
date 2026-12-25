@@ -1,5 +1,6 @@
 //! Built-in, metadata-only catalog search. No script execution, media URLs,
-//! credentials, lyrics, or implicit permission to play. Routes correspond to
+//! lyrics, or implicit permission to play. Optional provider accounts use a
+//! separate revocable, origin-scoped transport. Routes correspond to
 //! the read-only ListenFree-desktop platform_catalog.cpp @ 09e69cfe.
 //! Query terms leave the device only in an explicit user search.
 use serde_json::Value;
@@ -177,6 +178,14 @@ pub async fn search(
         return super::bilibili_catalog::search(category, query, page).await;
     }
     let url = endpoint(provider, category, query, page)?;
+    if provider == CatalogProvider::Netease {
+        let session = super::account::NeteaseCatalogSession::new()?;
+        let raw = session.get(url).await?;
+        let result = parse_response(provider, category, &raw);
+        // Parse can outlive the network await; don't return an older account's
+        // rows even when the revocation raced with the JSON parser.
+        return if session.current() { result } else { Err(CatalogError::Account) };
+    }
     parse_response(provider, category, &request_metadata(provider, url).await?)
 }
 
@@ -667,9 +676,15 @@ pub async fn collection_detail(item: &CatalogItem) -> Result<CatalogDetail, Cata
         return kuwo_playlist_detail(item).await;
     }
     let url = detail_endpoint(item)?;
-    let raw = request_metadata(item.provider, url).await?;
+    let netease = if item.provider == CatalogProvider::Netease {
+        Some(super::account::NeteaseCatalogSession::new()?)
+    } else { None };
+    let raw = match &netease {
+        Some(session) => session.get(url).await?,
+        None => request_metadata(item.provider, url).await?,
+    };
     let mut detail = parse_detail(item, &raw)?;
-    if item.provider == CatalogProvider::Netease && item.category == CatalogCategory::Playlists {
+    if let Some(session) = netease.as_ref().filter(|_| item.category == CatalogCategory::Playlists) {
         let v = parse_json(item.provider, &raw)?;
         let order = playlist_order(&v["playlist"]["trackIds"]);
         if !order.is_empty() {
@@ -680,9 +695,9 @@ pub async fn collection_detail(item: &CatalogItem) -> Result<CatalogDetail, Cata
                 .filter(|r| order.contains(&r.id))
                 .map(|r| (r.id.clone(), r))
                 .collect::<std::collections::HashMap<_, _>>();
-            // Original CollectionService batches at most 100 public metadata
-            // IDs in declared playlist order; never query audio or hidden IDs.
-            // A failure preserves preceding verified tracks as explicitly partial.
+            // Original CollectionService batches at most 100 declared metadata
+            // IDs in playlist order, retaining one provider session. Never query
+            // audio or hidden IDs; an account revocation discards the old result.
             for chunk in order.chunks(100) {
                 let batch: Vec<_> = chunk
                     .iter()
@@ -696,8 +711,10 @@ pub async fn collection_detail(item: &CatalogItem) -> Result<CatalogDetail, Cata
                     Url::parse("https://music.163.com/api/song/detail/").expect("static URL");
                 url.query_pairs_mut()
                     .append_pair("ids", &format!("[{}]", batch.join(",")));
-                let Ok(data) = request_metadata(CatalogProvider::Netease, url).await else {
-                    break;
+                let data = match session.get(url).await {
+                    Ok(data) => data,
+                    Err(CatalogError::Account) => return Err(CatalogError::Account),
+                    Err(_) => break,
                 };
                 let Ok(response) = parse_json(CatalogProvider::Netease, &data) else {
                     break;
@@ -710,6 +727,7 @@ pub async fn collection_detail(item: &CatalogItem) -> Result<CatalogDetail, Cata
             detail.tracks = order.iter().filter_map(|id| ordered.remove(id)).collect();
         }
     }
+    if netease.as_ref().is_some_and(|session| !session.current()) { return Err(CatalogError::Account); }
     Ok(detail)
 }
 // Original CollectionService::page; this endpoint returns public metadata only.
@@ -921,7 +939,8 @@ fn parse_detail(item: &CatalogItem, data: &[u8]) -> Result<CatalogDetail, Catalo
     })
 }
 
-/// Original anonymous Discover metadata, no account/session, no media.
+/// Original Discover metadata: public directories and previews, plus optional
+/// account-scoped daily recommendations. No media.
 #[derive(Debug, Clone)]
 pub struct HomeCollection {
     pub item: CatalogItem,
@@ -1031,16 +1050,30 @@ fn daily_rows(values: &Value, nested_song: bool) -> Result<Vec<CatalogItem>, Cat
     Ok(tracks)
 }
 async fn home_daily() -> Result<(Vec<CatalogItem>, bool), CatalogError> {
-    if let Ok(v) = wy_metadata("/api/v3/discovery/recommend/songs").await {
-        if let Ok(rows) = daily_rows(&v["data"]["dailySongs"], false) {
-            return Ok((rows, false));
-        }
+    let session = super::account::NeteaseCatalogSession::new()?;
+    let url = Url::parse("https://music.163.com/api/v3/discovery/recommend/songs").expect("static daily endpoint");
+    let personalized = async {
+        let raw = session.get(url).await?;
+        let v = parse_json(CatalogProvider::Netease, &raw)?;
+        if number(&v["code"]) != Some(200) { return Err(CatalogError::Service); }
+        daily_rows(&v["data"]["dailySongs"], false)
+    }.await;
+    if !session.current() { return Err(CatalogError::Account); }
+    match personalized {
+        Ok(rows) => return Ok((rows, false)),
+        Err(error) if session.has_account() || error == CatalogError::Account => return Err(error),
+        Err(_) => {}
     }
+    // Preserve the existing explicitly labelled public fallback only for an
+    // anonymous session. Don't mask an authenticated failure or revoke race.
     let v = wy_metadata("/api/personalized/newsong?limit=30&type=recommend").await?;
-    Ok((daily_rows(&v["result"], true)?, true))
+    let rows = daily_rows(&v["result"], true)?;
+    if !session.current() { return Err(CatalogError::Account); }
+    Ok((rows, true))
 }
-/// Mirrors the five original CollectionService refresh operations. Fixed
-/// public HTTPS paths only; one anonymous refresh, no credentials.
+/// Mirrors the five original CollectionService refresh operations. Only the
+/// explicit daily metadata endpoint can use a stored NetEase account; charts,
+/// public recommendations and preview requests remain anonymous.
 pub async fn discover_home() -> CatalogHome {
     let (recommendations, charts, new, hot, daily) = tokio::join!(
         home_recommendations(),

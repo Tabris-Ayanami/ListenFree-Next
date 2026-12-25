@@ -283,7 +283,7 @@ impl UiButtonMotion {
     }
 }
 
-fn render_ui_button(
+pub(crate) fn render_ui_button(
     id: &'static str,
     playlist_id: i64,
     label: SharedString,

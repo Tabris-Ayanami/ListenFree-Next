@@ -78,6 +78,7 @@ pub fn queue_ui_data(cx: &mut App, item: &QueueItemData) -> Entity<Option<QueueI
     let album_id = item.get_db_album_id();
     let path = item.get_path().clone();
     let persisted = item.persisted_restore();
+    let catalog_cover = item.catalog_cover().map(SharedString::from);
     let duration = item.duration_cell();
     entity.update(cx, move |m, cx| {
         // 数据已经有了，就退出本函数
@@ -98,6 +99,7 @@ pub fn queue_ui_data(cx: &mut App, item: &QueueItemData) -> Entity<Option<QueueI
                 source: DataSource::Metadata,
                 duration: dur,
                 cover_url: cover.map(SharedString::from),
+                catalog_cover,
             });
             return;
         }
@@ -115,6 +117,7 @@ pub fn queue_ui_data(cx: &mut App, item: &QueueItemData) -> Entity<Option<QueueI
                 source: DataSource::Metadata,
                 duration: (seconds != UNKNOWN_DURATION).then_some(seconds),
                 cover_url: None,
+                catalog_cover: None,
             });
             return;
         }
@@ -126,6 +129,7 @@ pub fn queue_ui_data(cx: &mut App, item: &QueueItemData) -> Entity<Option<QueueI
             source: DataSource::Library,
             duration: None,
             cover_url: None,
+            catalog_cover: None,
         });
 
         // 数据库 id 已知时就能从数据库取数据
@@ -223,6 +227,7 @@ fn read_metadata(path: &Path) -> anyhow::Result<QueueItemUIData> {
         album_id: None,
         duration: stream.duration_ms().ok().map(|ms| ms as i64 / 1_000),
         cover_url: None,
+        catalog_cover: None,
     };
 
     Ok(ui_data)

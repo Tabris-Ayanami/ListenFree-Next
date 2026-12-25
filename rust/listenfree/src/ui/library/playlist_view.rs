@@ -53,7 +53,7 @@ use crate::ui::design::ICON_LG;
 
 #[allow(dead_code)]
 pub(crate) mod layout;
-mod listenfree_header;
+pub(crate) mod listenfree_header;
 mod song_table;
 #[allow(dead_code)]
 mod song_table_layout;
