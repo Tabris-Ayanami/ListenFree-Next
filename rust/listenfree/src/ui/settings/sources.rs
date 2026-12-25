@@ -575,6 +575,8 @@ impl SourceSettings {
                 #[cfg(feature = "online_sources")]
                 {
                     meliora_core::online_sources::lx_resolver::forget_probe();
+                    crate::ui::search::online_catalog::refresh_source_capabilities(cx);
+                    crate::ui::lyrics::source_capability_changed(cx);
                     if let Some(playback) = cx.try_global::<meliora_playback::interface::PlaybackInterface>() {
                         playback.source_authorization_changed();
                     }
@@ -609,6 +611,8 @@ impl SourceSettings {
         self.busy = true;
         self.probe_status = None;
         meliora_core::online_sources::lx_resolver::forget_probe();
+                    crate::ui::search::online_catalog::refresh_source_capabilities(cx);
+                    crate::ui::lyrics::source_capability_changed(cx);
         cx.notify();
         let path = store();
         let language = &cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.language;
@@ -653,6 +657,8 @@ impl SourceSettings {
                         "Reconnect failed; verify source authorization and Windows isolation."
                     }),
                 });
+                crate::ui::search::online_catalog::refresh_source_capabilities(cx);
+                crate::ui::lyrics::source_capability_changed(cx);
                 cx.refresh_windows();
                 cx.notify();
             });
@@ -680,6 +686,8 @@ impl SourceSettings {
                 #[cfg(feature = "online_sources")]
                 {
                     meliora_core::online_sources::lx_resolver::forget_probe();
+                    crate::ui::search::online_catalog::refresh_source_capabilities(cx);
+                    crate::ui::lyrics::source_capability_changed(cx);
                     if let Some(playback) = cx.try_global::<meliora_playback::interface::PlaybackInterface>() {
                         playback.source_authorization_changed();
                     }
@@ -729,6 +737,8 @@ impl SourceSettings {
                 #[cfg(feature = "online_sources")]
                 {
                     meliora_core::online_sources::lx_resolver::forget_probe();
+                    crate::ui::search::online_catalog::refresh_source_capabilities(cx);
+                    crate::ui::lyrics::source_capability_changed(cx);
                     if let Some(playback) = cx.try_global::<meliora_playback::interface::PlaybackInterface>() {
                         playback.source_authorization_changed();
                     }

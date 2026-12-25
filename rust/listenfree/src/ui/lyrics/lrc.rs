@@ -227,6 +227,52 @@ pub fn parse_source_lyrics(lyric: &str, lxlyric: Option<&str>) -> Option<Vec<Lrc
     lxlyric.and_then(parse_lxlyric).or_else(|| parse_lrc(lyric))
 }
 
+/// Attach the provider's independent LRC streams only at the exact original
+/// timestamp. A missing translation/reading is not guessed or moved to a
+/// different line. Retain same-time primary rows in their original order.
+#[cfg(feature = "online_sources")]
+pub(crate) fn parse_authorized_lyrics(
+    lyrics: &meliora_core::online_sources::lx_resolver::LxLyrics,
+) -> Option<Vec<LrcLine>> {
+    let mut lines = parse_source_lyrics(&lyrics.lyric, lyrics.word_timing.as_deref())?;
+    fn attach(lines: &mut [LrcLine], source: Option<&str>, romanization: bool) {
+        let Some(aux) = source.and_then(parse_lrc) else { return };
+        let mut index = 0;
+        for line in lines {
+            while index < aux.len() && aux[index].time_ms < line.time_ms { index += 1; }
+            if let Some(found) = aux.get(index).filter(|a| a.time_ms == line.time_ms && !a.text.is_empty()) {
+                if romanization { line.romanization = Some(found.text.clone()); }
+                else { line.translation = Some(found.text.clone()); }
+            }
+        }
+    }
+    attach(&mut lines, lyrics.translation.as_deref(), false);
+    attach(&mut lines, lyrics.romanization.as_deref(), true);
+    Some(lines)
+}
+
+#[cfg(all(test, feature = "online_sources"))]
+#[test]
+fn authorized_lyric_streams_match_exact_timestamps_and_preserve_word_timing() {
+    use meliora_core::online_sources::lx_resolver::LxLyrics;
+    let mut input = LxLyrics {
+        lyric: "[00:01.000]A\n[00:03.000]B".into(),
+        word_timing: Some("[00:01.000]<0,70>A\n[00:03.000]<9,30>B".into()),
+        translation: Some("[00:01.000]甲\n[00:02.000]不匹配".into()),
+        romanization: Some("[00:03.000]b".into()),
+    };
+    let lines = parse_authorized_lyrics(&input).unwrap();
+    assert_eq!(lines[0].words[0].time_ms, 1000);
+    assert_eq!(lines[0].translation.as_deref(), Some("甲"));
+    assert!(lines[0].romanization.is_none());
+    assert!(lines[1].translation.is_none());
+    assert_eq!(lines[1].romanization.as_deref(), Some("b"));
+    input.word_timing = Some("invalid".into());
+    let fallback = parse_authorized_lyrics(&input).unwrap();
+    assert!(fallback.iter().all(|line| line.words.is_empty()));
+    assert_eq!(fallback[0].translation.as_deref(), Some("甲"));
+}
+
 /// 判断字符是否为中日韩（CJK）统一表意文字或假名、韩文音节。
 fn is_cjk_char(ch: char) -> bool {
     matches!(
