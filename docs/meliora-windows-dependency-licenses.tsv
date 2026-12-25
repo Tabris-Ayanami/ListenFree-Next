@@ -4,11 +4,13 @@ accesskit_consumer v0.35.0	MIT OR Apache-2.0
 accesskit_windows v0.32.1	MIT OR Apache-2.0
 addr2line v0.25.1	Apache-2.0 OR MIT
 adler2 v2.0.1	0BSD OR MIT OR Apache-2.0
+aes v0.8.4	MIT OR Apache-2.0
 ahash v0.8.12	MIT OR Apache-2.0
 aho-corasick v1.1.5	Unlicense OR MIT
 allocator-api2 v0.2.21	MIT OR Apache-2.0
 anyhow v1.0.104	MIT OR Apache-2.0
 approx v0.5.1	Apache-2.0
+ar_archive_writer v0.5.3	Apache-2.0 WITH LLVM-exception
 arrayref v0.3.9	BSD-2-Clause
 arrayvec v0.7.8	MIT OR Apache-2.0
 async-channel v2.5.0	Apache-2.0 OR MIT
@@ -17,15 +19,18 @@ async-task v4.7.1	Apache-2.0 OR MIT
 async-trait v0.1.92	MIT OR Apache-2.0
 atoi v2.0.0	MIT
 atomic v0.5.3	Apache-2.0/MIT
+atomic-waker v1.1.2	Apache-2.0 OR MIT
 audioadapter v5.0.0	MIT OR Apache-2.0
 audioadapter-buffers v5.1.0	MIT OR Apache-2.0
 audioadapter-sample v5.1.0	MIT OR Apache-2.0
+autocfg v1.5.1	Apache-2.0 OR MIT
 backtrace v0.3.76	MIT OR Apache-2.0
 base64 v0.22.1	MIT OR Apache-2.0
 bitflags v1.3.2	MIT/Apache-2.0
 bitflags v2.13.1	MIT OR Apache-2.0
 block-buffer v0.10.4	MIT OR Apache-2.0
 block-buffer v0.12.1	MIT OR Apache-2.0
+block-padding v0.3.3	MIT OR Apache-2.0
 bstr v1.13.1	MIT OR Apache-2.0
 by_address v1.2.1	MIT OR Apache-2.0
 bytemuck v1.25.2	Zlib OR Apache-2.0 OR MIT
@@ -34,11 +39,16 @@ byteorder-lite v0.1.0	Unlicense OR MIT
 bytes v1.12.1	MIT
 calendrical_calculations v0.2.4	Apache-2.0
 camino v1.2.5	MIT OR Apache-2.0
+cbc v0.1.2	MIT OR Apache-2.0
+cc v1.4.3	MIT OR Apache-2.0
 cfg-if v1.0.4	MIT OR Apache-2.0
 chrono v0.4.45	MIT OR Apache-2.0
+cipher v0.4.4	MIT OR Apache-2.0
+cmake v0.1.58	MIT OR Apache-2.0
 cntp_i18n v0.3.0	MIT
 cntp_i18n_build_core v0.3.0	MIT
 cntp_i18n_core v0.3.0	MIT
+cntp_i18n_gen v0.3.0	MIT
 cntp_i18n_macros v0.3.0	MIT
 cntp_i18n_parse v0.3.0	MIT
 cntp_localesupport v0.3.0	MIT
@@ -78,6 +88,7 @@ dotenvy v0.15.7	MIT
 dunce v1.0.5	CC0-1.0 OR MIT-0 OR Apache-2.0
 dyn-clone v1.0.20	MIT OR Apache-2.0
 either v1.17.0	MIT OR Apache-2.0
+embed-resource v3.0.11	MIT
 encoding_rs v0.8.35	(Apache-2.0 OR MIT) AND BSD-3-Clause
 enumn v0.1.14	MIT OR Apache-2.0
 equivalent v1.0.2	Apache-2.0 OR MIT
@@ -93,6 +104,7 @@ fdk-aac v0.8.0	MIT
 fdk-aac-sys v0.5.0	MIT
 file-id v0.2.3	MIT OR Apache-2.0
 file-rotate v0.8.0	MIT
+find-msvc-tools v0.1.11	MIT OR Apache-2.0
 fixed_decimal v0.7.2	Unicode-3.0
 fixedbitset v0.5.7	MIT OR Apache-2.0
 flate2 v1.1.9	MIT OR Apache-2.0
@@ -144,7 +156,13 @@ heck v0.5.0	MIT OR Apache-2.0
 hex v0.4.3	MIT OR Apache-2.0
 home v0.5.12	MIT OR Apache-2.0
 http v1.5.0	MIT OR Apache-2.0
+http-body v1.1.0	MIT
+http-body-util v0.1.5	MIT
+httparse v1.10.1	MIT OR Apache-2.0
 hybrid-array v0.4.14	MIT OR Apache-2.0
+hyper v1.11.0	MIT
+hyper-rustls v0.27.9	Apache-2.0 OR ISC OR MIT
+hyper-util v0.1.20	MIT
 iana-time-zone v0.1.65	MIT OR Apache-2.0
 icu v2.1.1	Unicode-3.0
 icu_calendar v2.1.1	Unicode-3.0
@@ -183,11 +201,14 @@ image v0.25.10	MIT OR Apache-2.0
 image-webp v0.2.4	MIT OR Apache-2.0
 imagesize v0.14.0	MIT
 indexmap v2.14.0	Apache-2.0 OR MIT
+inout v0.1.4	MIT OR Apache-2.0
 intx v0.1.0	Apache-2.0/MIT
 inventory v0.3.24	MIT OR Apache-2.0
+ipnet v2.12.1	MIT OR Apache-2.0
 itertools v0.14.0	MIT OR Apache-2.0
 itoa v1.0.18	MIT OR Apache-2.0
 ixdtf v0.6.6	Unicode-3.0
+jobserver v0.1.35	MIT OR Apache-2.0
 kurbo v0.13.1	Apache-2.0 OR MIT
 lazy_static v1.5.0	MIT OR Apache-2.0
 libc v0.2.189	MIT OR Apache-2.0
@@ -208,6 +229,7 @@ lyon_geom v1.0.19	MIT OR Apache-2.0
 lyon_path v1.0.19	MIT OR Apache-2.0
 lyon_tessellation v1.0.20	MIT OR Apache-2.0
 matchers v0.2.0	MIT
+md-5 v0.11.0	MIT OR Apache-2.0
 meliora v0.0.9	Apache-2.0
 meliora-core v0.0.9	Apache-2.0
 meliora-library v0.0.9	Apache-2.0
@@ -232,12 +254,15 @@ nu-ansi-term v0.50.3	MIT
 nucleo v0.5.0	MPL-2.0
 nucleo-matcher v0.3.1	MPL-2.0
 num-bigint v0.4.8	MIT OR Apache-2.0
+num-bigint-dig v0.9.1	MIT/Apache-2.0
 num-complex v0.4.6	MIT OR Apache-2.0
 num-integer v0.1.47	MIT OR Apache-2.0
+num-iter v0.1.46	MIT OR Apache-2.0
 num-rational v0.4.2	MIT OR Apache-2.0
 num-traits v0.2.19	MIT OR Apache-2.0
 num_cpus v1.17.0	MIT OR Apache-2.0
 object v0.37.3	Apache-2.0 OR MIT
+object v0.39.1	Apache-2.0 OR MIT
 ogg_pager v0.7.2	MIT OR Apache-2.0
 once_cell v1.21.4	MIT OR Apache-2.0
 option-ext v0.2.0	MPL-2.0
@@ -260,6 +285,7 @@ pico-args v0.5.0	MIT
 pin-project v1.1.13	Apache-2.0 OR MIT
 pin-project-internal v1.1.13	Apache-2.0 OR MIT
 pin-project-lite v0.2.17	Apache-2.0 OR MIT
+pkg-config v0.3.34	MIT OR Apache-2.0
 png v0.17.16	MIT OR Apache-2.0
 png v0.18.1	MIT OR Apache-2.0
 pollster v0.2.5	Apache-2.0/MIT
@@ -294,6 +320,7 @@ regex-lite v0.1.9	MIT OR Apache-2.0
 regex-syntax v0.8.11	MIT OR Apache-2.0
 resvg v0.46.0	Apache-2.0 OR MIT
 rgb v0.8.53	MIT
+ring v0.17.14	Apache-2.0 AND ISC
 roxmltree v0.21.1	MIT OR Apache-2.0
 rtrb v0.3.4	MIT OR Apache-2.0
 rubato v5.0.0	MIT OR Apache-2.0
@@ -302,13 +329,20 @@ rust-embed-impl v8.12.0	MIT
 rust-embed-utils v8.12.0	MIT
 rustc-demangle v0.1.28	MIT/Apache-2.0
 rustc-hash v2.1.3	Apache-2.0 OR MIT
+rustc_version v0.4.1	MIT OR Apache-2.0
 rustfft v6.4.1	MIT OR Apache-2.0
+rustls v0.23.46	Apache-2.0 OR ISC OR MIT
+rustls-pemfile v2.2.0	Apache-2.0 OR ISC OR MIT
+rustls-pki-types v1.15.1	MIT OR Apache-2.0
+rustls-webpki v0.103.14	ISC
 rustybuzz v0.20.1	MIT
+ryu v1.0.23	Apache-2.0 OR BSL-1.0
 same-file v1.0.6	Unlicense/MIT
 schemars v1.2.2	MIT
 schemars_derive v1.2.2	MIT
 scopeguard v1.2.0	MIT OR Apache-2.0
 seahash v4.1.0	MIT
+semver v1.0.28	MIT OR Apache-2.0
 serde v1.0.229	MIT OR Apache-2.0
 serde_core v1.0.229	MIT OR Apache-2.0
 serde_derive v1.0.229	MIT OR Apache-2.0
@@ -316,10 +350,13 @@ serde_derive_internals v0.30.0	MIT OR Apache-2.0
 serde_fmt v1.1.0	Apache-2.0 OR MIT
 serde_json v1.0.151	MIT OR Apache-2.0
 serde_spanned v0.6.9	MIT OR Apache-2.0
+serde_spanned v1.1.1	MIT OR Apache-2.0
+serde_urlencoded v0.7.1	MIT/Apache-2.0
 sha1_smol v1.0.1	BSD-3-Clause
 sha2 v0.10.9	MIT OR Apache-2.0
 sha2 v0.11.0	MIT OR Apache-2.0
 sharded-slab v0.1.7	MIT
+shlex v2.0.1	MIT OR Apache-2.0
 simd-adler32 v0.3.10	MIT
 simplecss v0.2.2	Apache-2.0 OR MIT
 siphasher v1.0.3	MIT/Apache-2.0
@@ -344,6 +381,7 @@ strength_reduce v0.2.4	MIT OR Apache-2.0
 strict-num v0.1.1	MIT
 strum v0.27.2	MIT
 strum_macros v0.27.2	MIT
+subtle v2.6.1	BSD-3-Clause
 svg_fmt v0.4.5	MIT/Apache-2.0
 svgtypes v0.16.1	Apache-2.0 OR MIT
 symphonia v0.6.1	MPL-2.0
@@ -363,6 +401,7 @@ symphonia-format-riff v0.6.1	MPL-2.0
 symphonia-metadata v0.6.1	MPL-2.0
 syn v2.0.119	MIT OR Apache-2.0
 syn v3.0.3	MIT OR Apache-2.0
+sync_wrapper v1.0.2	Apache-2.0
 synstructure v0.13.2	MIT
 sysinfo v0.39.6	MIT
 taffy v0.12.2	MIT
@@ -378,17 +417,27 @@ tinyvec v1.12.0	Zlib OR Apache-2.0 OR MIT
 tinyvec_macros v0.1.1	MIT OR Apache-2.0 OR Zlib
 tokio v1.53.1	MIT
 tokio-macros v2.7.2	MIT
+tokio-rustls v0.26.4	MIT OR Apache-2.0
 tokio-stream v0.1.19	MIT
+tokio-util v0.7.19	MIT
 toml v0.8.23	MIT OR Apache-2.0
+toml v1.1.4+spec-1.1.0	MIT OR Apache-2.0
 toml_datetime v0.6.11	MIT OR Apache-2.0
+toml_datetime v1.1.1+spec-1.1.0	MIT OR Apache-2.0
 toml_edit v0.22.27	MIT OR Apache-2.0
+toml_parser v1.1.3+spec-1.1.0	MIT OR Apache-2.0
 toml_write v0.1.2	MIT OR Apache-2.0
+toml_writer v1.1.2+spec-1.1.0	MIT OR Apache-2.0
+tower v0.5.3	MIT
+tower-layer v0.3.3	MIT
+tower-service v0.3.3	MIT
 tracing v0.1.44	MIT
 tracing-attributes v0.1.31	MIT
 tracing-core v0.1.36	MIT
 tracing-log v0.2.0	MIT
 tracing-subscriber v0.3.23	MIT
 transpose v0.2.3	MIT OR Apache-2.0
+try-lock v0.2.5	MIT
 ttf-parser v0.25.1	MIT OR Apache-2.0
 typeid v1.0.3	MIT OR Apache-2.0
 typenum v1.20.1	MIT OR Apache-2.0
@@ -397,11 +446,13 @@ unicode-bidi v0.3.18	MIT OR Apache-2.0
 unicode-bidi-mirroring v0.4.0	MIT/Apache-2.0
 unicode-ccc v0.4.0	MIT/Apache-2.0
 unicode-ident v1.0.24	(MIT OR Apache-2.0) AND Unicode-3.0
+unicode-normalization v0.1.25	MIT OR Apache-2.0
 unicode-properties v0.1.4	MIT/Apache-2.0
 unicode-script v0.5.8	MIT OR Apache-2.0
 unicode-segmentation v1.13.3	MIT OR Apache-2.0
 unicode-vo v0.1.0	MIT/Apache-2.0
 unicode-xid v0.2.6	MIT OR Apache-2.0
+untrusted v0.9.0	ISC
 url v2.5.8	MIT OR Apache-2.0
 usvg v0.46.0	Apache-2.0 OR MIT
 utf16_iter v1.0.5	Apache-2.0 OR MIT
@@ -409,10 +460,15 @@ utf8_iter v1.0.4	Apache-2.0 OR MIT
 uuid v1.24.1	Apache-2.0 OR MIT
 value-bag v1.13.2	Apache-2.0 OR MIT
 value-bag-serde1 v1.13.2	Apache-2.0 OR MIT
+vcpkg v0.2.15	MIT/Apache-2.0
+version_check v0.9.5	MIT/Apache-2.0
 visibility v0.1.1	Zlib OR MIT OR Apache-2.0
 waker-fn v1.2.0	Apache-2.0 OR MIT
 walkdir v2.5.0	Unlicense/MIT
+want v0.3.1	MIT
 web-time v1.1.0	MIT OR Apache-2.0
+webpki-roots v0.26.11	CDLA-Permissive-2.0
+webpki-roots v1.0.9	CDLA-Permissive-2.0
 weezl v0.1.12	MIT OR Apache-2.0
 which v6.0.3	MIT
 winapi v0.3.9	MIT/Apache-2.0
@@ -433,9 +489,11 @@ windows-link v0.1.3	MIT OR Apache-2.0
 windows-link v0.2.1	MIT OR Apache-2.0
 windows-numerics v0.2.0	MIT OR Apache-2.0
 windows-numerics v0.3.1	MIT OR Apache-2.0
+windows-registry v0.4.0	MIT OR Apache-2.0
 windows-registry v0.5.3	MIT OR Apache-2.0
 windows-result v0.3.4	MIT OR Apache-2.0
 windows-result v0.4.1	MIT OR Apache-2.0
+windows-strings v0.3.1	MIT OR Apache-2.0
 windows-strings v0.4.2	MIT OR Apache-2.0
 windows-strings v0.5.1	MIT OR Apache-2.0
 windows-sys v0.48.0	MIT OR Apache-2.0
@@ -451,6 +509,7 @@ windows_x86_64_gnu v0.48.5	MIT OR Apache-2.0
 windows_x86_64_gnu v0.52.6	MIT OR Apache-2.0
 windows_x86_64_gnu v0.53.1	MIT OR Apache-2.0
 winnow v0.7.15	MIT
+winnow v1.0.4	MIT
 winsafe v0.0.19	MIT
 write16 v1.0.0	Apache-2.0 OR MIT
 writeable v0.6.4	Unicode-3.0
@@ -458,9 +517,11 @@ xmlwriter v0.1.0	MIT
 xxhash-rust v0.8.18	BSL-1.0
 yoke v0.8.3	Unicode-3.0
 yoke-derive v0.8.2	Unicode-3.0
+zed-reqwest v0.12.15-zed	MIT OR Apache-2.0
 zerocopy v0.8.56	BSD-2-Clause OR Apache-2.0 OR MIT
 zerofrom v0.1.8	Unicode-3.0
 zerofrom-derive v0.1.7	Unicode-3.0
+zeroize v1.9.0	Apache-2.0 OR MIT
 zerotrie v0.2.5	Unicode-3.0
 zerovec v0.11.7	Unicode-3.0
 zerovec-derive v0.11.4	Unicode-3.0

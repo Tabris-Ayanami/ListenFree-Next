@@ -149,6 +149,7 @@ pub struct OnlineCatalog {
     query: String,
     rows: Vec<CatalogItem>,
     error: Option<String>,
+    partial: bool,
     generation: u64,
     pending: Option<tokio::task::AbortHandle>,
     history: Vec<String>,
@@ -427,6 +428,7 @@ impl OnlineCatalog {
             query: String::new(),
             rows: Vec::new(),
             error: None,
+            partial: false,
             generation: 0,
             pending: None,
             history: Vec::new(),
@@ -541,6 +543,7 @@ impl OnlineCatalog {
             .map(|v| v.item.clone())
     }
     fn open_detail(&mut self, item: CatalogItem, cx: &mut Context<Self>) {
+        if item.provider==CatalogProvider::Bilibili && !self.state.bilibili_enabled {return;}
         let existing = self.details.iter().find_map(|(&id, entry)| {
             (entry.item.provider == item.provider
                 && entry.item.category == item.category
@@ -589,7 +592,7 @@ impl OnlineCatalog {
         let Some(entry) = self.details.get(&id) else {
             return;
         };
-        if entry.result.is_some() {
+        if entry.result.is_some() || (entry.item.provider==CatalogProvider::Bilibili && !self.state.bilibili_enabled) {
             return;
         }
         let item = entry.item.clone();
@@ -631,14 +634,18 @@ impl OnlineCatalog {
     fn event(&mut self, event: OnlineSearchToolbarEvent, cx: &mut Context<Self>) {
         match event {
             OnlineSearchToolbarEvent::PlatformSelected(p) => {
+                if p==SearchPlatform::Bili && !self.state.bilibili_enabled {return;}
                 if self.state.platform == p {
                     return;
                 }
                 self.state.platform = p;
+                if p==SearchPlatform::Bili && self.state.category==SearchCategory::Albums {
+                    self.state.category=SearchCategory::Songs;
+                }
                 self.state.current_page = 1;
             }
             OnlineSearchToolbarEvent::CategorySelected(c) => {
-                if self.state.category == c {
+                if (c==SearchCategory::Albums && self.state.bilibili_selected()) || self.state.category == c {
                     return;
                 }
                 self.state.category = c;
@@ -670,6 +677,7 @@ impl OnlineCatalog {
         self.generation = self.generation.wrapping_add(1);
         self.rows.clear();
         self.error = None;
+        self.partial = false;
         self.state.busy = false;
         self.state.has_query = !self.query.is_empty();
         self.state.total_results = None;
@@ -683,6 +691,7 @@ impl OnlineCatalog {
         let provider = match self.state.platform {
             SearchPlatform::Kw => CatalogProvider::Kuwo,
             SearchPlatform::Wy => CatalogProvider::Netease,
+            SearchPlatform::Bili if self.state.bilibili_enabled => CatalogProvider::Bilibili,
             _ => {
                 self.error = Some(
                     localized(
@@ -720,9 +729,10 @@ impl OnlineCatalog {
                     Ok(Ok(p)) => {
                         this.state.result_len = p.rows.len();
                         this.state.total_results = p.total;
-                        this.state.page_count = p
+                        this.partial=p.partial;
+                        this.state.page_count = p.page_count.or_else(||p
                             .total
-                            .map(|n| n.div_ceil(u64::from(PAGE_SIZE)).clamp(1, 10_000) as u32)
+                            .map(|n| n.div_ceil(u64::from(PAGE_SIZE)).clamp(1, 10_000) as u32))
                             .unwrap_or_else(|| {
                                 if p.rows.len() >= PAGE_SIZE as usize {
                                     page.saturating_add(1)
@@ -742,6 +752,7 @@ impl OnlineCatalog {
                                     "该来源返回的目录格式暂不支持",
                                     "Unsupported catalog response",
                                 ),
+                                Ok(Err(CatalogError::Account)) => localized(zh,"B 站账号凭据无效、已撤销或不可读取，请在设置中检查。","Bilibili credential invalid or revoked. Check Accounts in Settings."),
                                 Ok(Err(CatalogError::Service)) => localized(
                                     zh,
                                     "目录服务拒绝请求",
@@ -799,6 +810,35 @@ impl OnlineCatalog {
         self.state.canvas_dark = meliora_ui_core::canvas_background::is_dark_canvas(cx);
         self.state.reduced_motion = settings.reduced_motion;
         let remember = settings.remember_scroll_position;
+        let bili_enabled=settings.bilibili_source_enabled;
+        if !bili_enabled && self.state.bilibili_enabled {
+            if self.state.platform==SearchPlatform::Bili {
+                if let Some(task)=self.pending.take(){task.abort();}
+                self.generation=self.generation.wrapping_add(1);
+                self.state.platform=SearchPlatform::Kw;
+                self.state.category=SearchCategory::Songs;
+                self.state.current_page=1;
+                self.state.page_count=1;
+                self.state.busy=false;
+                self.state.has_query=false;
+                self.state.total_results=None;
+                self.state.result_len=0;
+                self.rows.clear();
+                self.error=None;
+                self.partial=false;
+            }
+            if self.detail_request.as_ref().is_some_and(|(id,_,_)| self.details.get(id).is_some_and(|entry|entry.item.provider==CatalogProvider::Bilibili)){
+                if let Some((_,_,task))=self.detail_request.take(){task.abort();}
+            }
+            let nav=cx.global::<Models>().switcher_model.clone();
+            if let ViewSwitchMessage::OnlineCollection(id)=nav.read(cx).current() {
+                if self.details.get(&id).is_some_and(|entry|entry.item.provider==CatalogProvider::Bilibili) {
+                    cx.defer(move |cx|nav.update(cx,|_,cx|cx.emit(ViewSwitchMessage::OnlineSearch)));
+                }
+            }
+            self.details.retain(|_,entry|entry.item.provider!=CatalogProvider::Bilibili);
+        }
+        self.state.bilibili_enabled=bili_enabled;
         // Replace the opaque capability map on every snapshot, not a
         // general URL passthrough. Existing managed image cache owns bytes.
         {
@@ -1094,6 +1134,11 @@ impl OnlineCatalog {
         use meliora_core::online_sources::lx_resolver::{self, AuthorizedLxTrack, LxQuality};
         use meliora_playback::queue::QueueItemData;
         let Some(item) = rows.get(row_index).filter(|row| row.provider.id() == provider && row.id == id && row.category == CatalogCategory::Songs) else { return; };
+        if item.provider==CatalogProvider::Bilibili {
+            meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(localized(language(cx),
+                "B 站目录已接入，授权音频播放尚未接通。","Bilibili catalog is available; authorized audio playback is not yet connected.").into()));
+            return;
+        }
         let Some(selection) = lx_resolver::selection_for_play(item.provider) else {
             let message = localized(language(cx),
                 "请先在音源管理中选择已授权音源并重新连接；当前未验证此平台的播放能力。",
@@ -1770,6 +1815,9 @@ impl Render for OnlineCatalog {
             .child(probe)
             .track_focus(&self.song_menu_focus)
             .child(content)
+            .when(self.partial, |d| d.child(div().absolute().right(px(12.)).bottom(px(10.)).rounded(px(8.)).px(px(10.)).py(px(5.))
+                .bg(rgba(0x252d36ee)).text_color(rgb(0xffffff)).text_size(px(11.))
+                .child(localized(language(cx),"部分视频详情加载失败，结果不完整。","Some video details could not be loaded."))))
             .child(div().absolute().inset_0().child(self.song_menu.clone()))
             .child(
                 div()

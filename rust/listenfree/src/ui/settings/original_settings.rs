@@ -26,6 +26,10 @@ use crate::ui::{
     models::Models,
     theme::Theme,
 };
+#[cfg(feature = "online_sources")]
+mod account_host;
+#[cfg(feature = "online_sources")]
+use super::listenfree_account_cookie::AccountCookieProvider;
 use camino::Utf8PathBuf;
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
@@ -79,6 +83,8 @@ pub(super) struct OriginalSettings {
     transfer_manual: Option<ManualTransferPicker>,
     startup_registration: Registration,
     startup_update_failed: bool,
+    #[cfg(feature = "online_sources")]
+    account_host: Option<account_host::AccountHost>,
 
 }
 
@@ -104,6 +110,8 @@ fn save(cx: &mut App, f: impl FnOnce(&mut Settings)) {
 fn bool_setting(key: &str, s: &Settings) -> Option<bool> {
     match key {
         "ui.motionEnabled" => Some(!s.interface.reduced_motion),
+        #[cfg(feature = "online_sources")]
+        "account.bilibili.sourceEnabled" => Some(s.interface.bilibili_source_enabled),
         "lyrics.currentLineScaleEnabled" => Some(s.interface.lyrics_current_line_scale),
         "lyrics.showTranslation" => Some(s.interface.lyrics_show_translation),
         "lyrics.showRomanization" => Some(s.interface.lyrics_show_romanization),
@@ -132,6 +140,8 @@ fn toggle(key: &str, cx: &mut App) {
     };
     save(cx, |s| match key {
         "ui.motionEnabled" => s.interface.reduced_motion = old,
+        #[cfg(feature = "online_sources")]
+        "account.bilibili.sourceEnabled" => s.interface.bilibili_source_enabled = !old,
         "lyrics.currentLineScaleEnabled" => s.interface.lyrics_current_line_scale = !old,
         "lyrics.showTranslation" => s.interface.lyrics_show_translation = !old,
         "lyrics.showRomanization" => s.interface.lyrics_show_romanization = !old,
@@ -305,6 +315,8 @@ impl OriginalSettings {
                 transfer_manual:None,
                 startup_registration: if category == SettingsCategory::General { launch_at_login::read() } else { Registration::Unavailable },
                 startup_update_failed: false,
+                #[cfg(feature = "online_sources")]
+                account_host: if category == SettingsCategory::Accounts {account_host::AccountHost::new(cx)} else {None},
 
             };
             cx.on_release(|this:&mut OriginalSettings,cx|{
@@ -313,6 +325,8 @@ impl OriginalSettings {
             if category == SettingsCategory::Library {
                 this.reload_count(cx);
             }
+            #[cfg(feature = "online_sources")]
+            if category == SettingsCategory::Accounts {this.restore_accounts(cx);}
             this
         })
     }
@@ -1060,6 +1074,11 @@ impl OriginalSettings {
             return self.slider_control(kind, s, p, window, cx);
         }
         let chinese = zh(s);
+        #[cfg(feature = "online_sources")]
+        if let Some(provider)=AccountCookieProvider::from_setting_key(r.key) {
+            if let Some(control)=self.account_control(provider,chinese,cx) {return control;}
+        }
+
         if r.key == "app.launchAtLogin" {
             return self.startup_control(r, chinese, p, cx);
         }
@@ -1224,7 +1243,9 @@ impl OriginalSettings {
                 .collect::<Vec<_>>()
                 .join(" / ");
         }
-        let pending = if matches!(r.key, "window.showTaskbarProgress" | "window.closeAction") {
+        let pending = if matches!(r.key, "account.netease.inputCookie" | "account.bilibili.inputCookie") {
+            L("安全凭据服务仅支持 Windows 构建", "Protected credentials require the Windows build").get(chinese)
+        } else if matches!(r.key, "window.showTaskbarProgress" | "window.closeAction") {
             L("当前系统不可用", "Unavailable on this system").get(chinese)
         } else { L("待接入", "Not implemented").get(chinese) };
         let disabled = match r.kind {
@@ -1490,6 +1511,8 @@ impl Render for OriginalSettings {
                     n+=1;continue;
                 }
                 let title: SharedString = r.title.get(chinese).into();
+                #[cfg(feature = "online_sources")]
+                let title=if let Some(provider)=AccountCookieProvider::from_setting_key(r.key) {self.account_title(provider,chinese)} else {title};
                 let control = self.row_control(r, &s, p, window, cx);
                 let detail:SharedString=if r.key=="background.chooseColor" {
                     let [r,g,b,a]=s.interface.background_color_rgba.to_be_bytes();
@@ -1515,6 +1538,10 @@ impl Render for OriginalSettings {
                     )
                     .child(card),
             );
+        }
+        #[cfg(feature = "online_sources")]
+        if category==SettingsCategory::Accounts {
+            for overlay in self.account_overlays(p.is_dark,chinese,s.interface.reduced_motion,window,cx) {page=page.child(overlay);}
         }
         if category==SettingsCategory::Backup && (self.transfer_snapshot.open || self.transfer_dialog.is_some()) {
             self.transfer_snapshot.theme=TransferTheme::from_dark_mode(p.is_dark);
