@@ -1,0 +1,653 @@
+//! Standalone pure-logic & security-redaction unit tests for ListenFree's
+//! original `accountCookieDialog`.
+//!
+//! Runs offline with `rustc --edition=2024 --test -D warnings` (zero GPUI deps).
+//! Every Cookie payload below is a meaningless synthetic placeholder.
+
+use super::{
+    layout::{
+        BUTTON_ROW_GAP_FROM_CONTENT, BUTTON_ROW_SPACING, CONTENT_SPACING, DIALOG_CARD_MIN_HEIGHT,
+        DIALOG_CARD_PAD, DIALOG_CARD_RADIUS, DIALOG_CARD_WIDTH, DIALOG_INITIAL_SCALE,
+        DIALOG_OPACITY_ANIM_MS, DIALOG_SCALE_ANIM_MS, INPUT_FOCUS_BORDER_WIDTH, INPUT_HEIGHT,
+        INPUT_PAD_X, INPUT_RADIUS, INPUT_SELECTED_TEXT_DARK_RGB, INPUT_SELECTED_TEXT_LIGHT_RGB,
+        INPUT_SELECTION_RGBA, NOTICE_PILL_HEIGHT, NOTICE_PILL_RADIUS, PASSWORD_MASK_CHAR,
+        UI_BUTTON_DISABLED_OPACITY, UI_BUTTON_HEIGHT, UI_BUTTON_PRESSED_SCALE, UI_BUTTON_RADIUS,
+        AccountCookieMotionState, AccountCookiePalette, compute_dialog_layout,
+        effective_duration_ms,
+    },
+    model::{
+        AccountCookieCapabilities, AccountCookieFocusTarget, AccountCookieGeneration,
+        AccountCookieLocale, AccountCookieModel, AccountCookieMotionStyle, AccountCookieNotice,
+        AccountCookieProvider, AccountCookieSecret, AccountCookieSnapshot,
+        AccountCookieSubmission, AccountCookieTheme, AccountCookieUiEvent, CookieEditError,
+        MAX_COOKIE_BYTES, MAX_SHAPED_MASK_CHARS, MaskedCookieBuffer, char_offset_from_utf16,
+        mask_byte_offset, sanitize_cookie_input, step_focus, strip_leading_cookie_prefix,
+        zeroize_string, zeroize_vec,
+    },
+};
+
+fn caps_netease_only() -> AccountCookieCapabilities {
+    AccountCookieCapabilities {
+        netease_save: true,
+        bilibili_save: false,
+        explicit_paste: true,
+    }
+}
+
+fn caps_all() -> AccountCookieCapabilities {
+    AccountCookieCapabilities {
+        netease_save: true,
+        bilibili_save: true,
+        explicit_paste: true,
+    }
+}
+
+fn open_snapshot(
+    provider: AccountCookieProvider,
+    generation: u64,
+    caps: AccountCookieCapabilities,
+) -> AccountCookieSnapshot {
+    AccountCookieSnapshot {
+        open: true,
+        provider: Some(provider),
+        generation: AccountCookieGeneration(generation),
+        busy: false,
+        cancelable: true,
+        capabilities: caps,
+        locale: AccountCookieLocale::ZhCn,
+        theme: AccountCookieTheme::Light,
+        reduced_motion: false,
+        motion_style: AccountCookieMotionStyle::Elegant,
+        overlay_corner_radius: 0.0,
+    }
+}
+
+#[test]
+fn secret_wrappers_do_not_implement_debug() {
+    struct Probe<T>(std::marker::PhantomData<T>);
+
+    trait DebugYes: Sized {
+        fn implements_debug(self) -> bool {
+            true
+        }
+    }
+    impl<T: std::fmt::Debug> DebugYes for &&Probe<T> {}
+
+    trait DebugNo: Sized {
+        fn implements_debug(self) -> bool {
+            false
+        }
+    }
+    impl<T> DebugNo for &Probe<T> {}
+
+    let u32_probe = Probe::<u32>(std::marker::PhantomData);
+    assert!((&&u32_probe).implements_debug());
+
+    let buf_probe = Probe::<MaskedCookieBuffer>(std::marker::PhantomData);
+    assert!((&&buf_probe).implements_debug());
+
+    let secret_probe = Probe::<AccountCookieSecret>(std::marker::PhantomData);
+    assert!(!(&&secret_probe).implements_debug());
+
+    let submission_probe = Probe::<AccountCookieSubmission>(std::marker::PhantomData);
+    assert!(!(&&submission_probe).implements_debug());
+}
+
+#[test]
+fn exact_qml_geometry_and_responsive_clamping() {
+    let copy = AccountCookieLocale::ZhCn.copy();
+    let msg = copy.message_for(AccountCookieProvider::Netease);
+
+    for (vw, vh) in [(2560.0_f32, 1600.0_f32), (1280.0, 800.0), (1000.0, 660.0)] {
+        let lay = compute_dialog_layout(
+            vw,
+            vh,
+            &msg,
+            copy.paste,
+            copy.cancel,
+            copy.save,
+            true,
+            false,
+        );
+        assert_eq!(lay.card.width, DIALOG_CARD_WIDTH); // 460
+        assert!(lay.card.height >= DIALOG_CARD_MIN_HEIGHT); // >= 218
+        assert_eq!(lay.content_width, 460.0 - 2.0 * DIALOG_CARD_PAD); // 412
+        assert_eq!(lay.input_rect.height, INPUT_HEIGHT); // 48
+        assert_eq!(lay.input_text_rect.x, lay.input_rect.x + INPUT_PAD_X); // +14
+        assert_eq!(
+            lay.input_text_rect.width,
+            lay.input_rect.width - 2.0 * INPUT_PAD_X
+        );
+        assert_eq!(lay.paste_button.y, lay.input_rect.bottom() + CONTENT_SPACING);
+        assert_eq!(lay.paste_button.height, UI_BUTTON_HEIGHT);
+        assert_eq!(lay.notice_rect, None);
+
+        let cancel = lay.cancel_button.expect("cancel button visible");
+        assert_eq!(cancel.y, lay.paste_button.bottom() + BUTTON_ROW_GAP_FROM_CONTENT);
+        assert_eq!(lay.save_button.y, cancel.y);
+        assert_eq!(lay.save_button.x, cancel.right() + BUTTON_ROW_SPACING);
+        assert!(!lay.requires_card_scroll);
+    }
+
+    // Notice pill expands height cleanly without overlapping buttons.
+    let with_notice = compute_dialog_layout(
+        1000.0,
+        660.0,
+        &msg,
+        copy.paste,
+        copy.cancel,
+        copy.save,
+        true,
+        true,
+    );
+    let notice = with_notice.notice_rect.expect("notice pill rect");
+    assert_eq!(notice.height, NOTICE_PILL_HEIGHT);
+    assert_eq!(
+        with_notice.save_button.y,
+        notice.bottom() + BUTTON_ROW_GAP_FROM_CONTENT
+    );
+
+    // Narrow & short viewports clamp horizontally and enable vertical card scroll.
+    let narrow = compute_dialog_layout(340.0, 220.0, &msg, copy.paste, copy.cancel, copy.save, true, false);
+    assert_eq!(narrow.card.width, 308.0);
+    assert!(narrow.input_rect.width <= narrow.content_width);
+    assert!(narrow.requires_card_scroll);
+    assert!(narrow.card.height <= 220.0 - 32.0);
+}
+
+#[test]
+fn exact_qml_palette_tokens_and_motion_durations() {
+    let light = AccountCookiePalette::for_theme(false);
+    let dark = AccountCookiePalette::for_theme(true);
+
+    assert_eq!(light.accent_rgb, 0x58_636D);
+    assert_eq!(dark.accent_rgb, 0xB5_BDC5);
+    assert_eq!(light.input_bg_rgb, 0xF7_F9FA);
+    assert_eq!(dark.input_bg_rgb, 0x35_414B);
+    assert_eq!(light.input_border_rgb, 0xD5_D9DD);
+    assert_eq!(dark.input_border_rgb, 0x59_656E);
+    assert_eq!(light.input_border_color_rgb(true), light.accent_rgb);
+    assert_eq!(dark.input_border_color_rgb(true), dark.accent_rgb);
+    assert_eq!(AccountCookiePalette::input_border_width(true), INPUT_FOCUS_BORDER_WIDTH);
+    assert_eq!(AccountCookiePalette::input_border_width(false), 1.0);
+    assert_eq!(light.input_selection_rgba, INPUT_SELECTION_RGBA);
+    assert_eq!(light.input_selected_text_rgb, INPUT_SELECTED_TEXT_LIGHT_RGB);
+    assert_eq!(dark.input_selected_text_rgb, INPUT_SELECTED_TEXT_DARK_RGB);
+    assert_eq!(DIALOG_CARD_RADIUS, 22.0);
+    assert_eq!(INPUT_RADIUS, 12.0);
+    assert_eq!(UI_BUTTON_RADIUS, 10.0);
+    assert_eq!(NOTICE_PILL_RADIUS, 14.0);
+    assert_eq!(UI_BUTTON_DISABLED_OPACITY, 0.45);
+    assert_eq!(light.card_opaque_rgba() & 0xFF, 0xFF);
+    assert_eq!(dark.card_opaque_rgba() & 0xFF, 0xFF);
+
+    assert_eq!(
+        effective_duration_ms(DIALOG_OPACITY_ANIM_MS, AccountCookieMotionStyle::Elegant, false),
+        160
+    );
+    assert_eq!(
+        effective_duration_ms(DIALOG_SCALE_ANIM_MS, AccountCookieMotionStyle::Elegant, false),
+        210
+    );
+    assert_eq!(
+        effective_duration_ms(DIALOG_SCALE_ANIM_MS, AccountCookieMotionStyle::Bright, false),
+        151
+    );
+    assert_eq!(
+        effective_duration_ms(DIALOG_SCALE_ANIM_MS, AccountCookieMotionStyle::Elegant, true),
+        0
+    );
+
+    // Motion settles cleanly and reports animating=false for zero idle redraws.
+    let mut motion = AccountCookieMotionState::new(false, false);
+    let closed = motion.advance(false, false, false, false, false, 0, AccountCookieMotionStyle::Elegant, false);
+    assert!(!closed.visible);
+    assert!(!closed.animating);
+    assert_eq!(closed.scale, DIALOG_INITIAL_SCALE);
+
+    let start = motion.advance(true, false, true, true, true, 80, AccountCookieMotionStyle::Elegant, false);
+    assert!(start.visible);
+    assert!(start.animating);
+
+    let mid = motion.advance(true, false, true, true, true, 160, AccountCookieMotionStyle::Elegant, false);
+    assert!(mid.visible);
+    assert!(mid.animating);
+    assert!(mid.opacity > 0.0 && mid.opacity < 1.0);
+    assert!(mid.scale > DIALOG_INITIAL_SCALE && mid.scale < 1.0);
+
+    motion.set_save_pointer(true, true);
+    let pressed = motion.advance(true, false, true, true, true, 300, AccountCookieMotionStyle::Elegant, false);
+    assert!(pressed.animating);
+    let settled = motion.advance(true, false, true, true, true, 500, AccountCookieMotionStyle::Elegant, false);
+    assert!(!settled.animating);
+    assert_eq!(settled.opacity, 1.0);
+    assert_eq!(settled.scale, 1.0);
+    assert_eq!(settled.save.scale, UI_BUTTON_PRESSED_SCALE);
+}
+
+#[test]
+fn provider_copy_and_keys_match_original_qml() {
+    assert_eq!(
+        AccountCookieProvider::from_setting_key("account.netease.inputCookie"),
+        Some(AccountCookieProvider::Netease)
+    );
+    assert_eq!(
+        AccountCookieProvider::from_setting_key("account.bilibili.inputCookie"),
+        Some(AccountCookieProvider::Bilibili)
+    );
+    assert_eq!(AccountCookieProvider::from_setting_key("other"), None);
+    assert_eq!(AccountCookieProvider::Netease.provider_id(), "netease");
+    assert_eq!(AccountCookieProvider::Bilibili.provider_id(), "bilibili");
+
+    let zh = AccountCookieLocale::ZhCn.copy();
+    assert_eq!(zh.title, "请输入 Cookie");
+    assert!(zh.message_for(AccountCookieProvider::Netease).starts_with("登录网易云音乐。"));
+    assert!(zh.message_for(AccountCookieProvider::Bilibili).starts_with("登录哔哩哔哩。"));
+    assert_eq!(zh.placeholder, "粘贴 Cookie");
+    assert_eq!(zh.paste, "粘贴");
+    assert_eq!(zh.save, "保存");
+    assert_eq!(zh.cancel, "取消");
+
+    let en = AccountCookieLocale::EnUs.copy();
+    assert_eq!(en.title, "Enter Cookie");
+    assert!(en.message_for(AccountCookieProvider::Netease).starts_with("Log in to NetEase Cloud Music."));
+    assert!(en.message_for(AccountCookieProvider::Bilibili).starts_with("Log in to Bilibili."));
+}
+
+#[test]
+fn focus_ring_and_escape_behavior() {
+    let mut model = AccountCookieModel::new(open_snapshot(
+        AccountCookieProvider::Netease,
+        1,
+        caps_all(),
+    ));
+    let mut buf = MaskedCookieBuffer::new();
+
+    let ring = model.focus_ring();
+    assert_eq!(
+        ring,
+        vec![
+            AccountCookieFocusTarget::PasswordInput,
+            AccountCookieFocusTarget::PasteButton,
+            AccountCookieFocusTarget::CancelButton,
+            AccountCookieFocusTarget::SaveButton,
+        ]
+    );
+    assert_eq!(step_focus(&ring, None, true), Some(AccountCookieFocusTarget::PasswordInput));
+    assert_eq!(
+        step_focus(&ring, Some(AccountCookieFocusTarget::SaveButton), true),
+        Some(AccountCookieFocusTarget::PasswordInput)
+    );
+    assert_eq!(
+        step_focus(&ring, Some(AccountCookieFocusTarget::PasswordInput), false),
+        Some(AccountCookieFocusTarget::SaveButton)
+    );
+
+    // Capabilities disabled: fail closed, input/paste/save removed from focus ring.
+    let mut disabled = AccountCookieModel::new(open_snapshot(
+        AccountCookieProvider::Netease,
+        1,
+        AccountCookieCapabilities::all_disabled(),
+    ));
+    assert!(!disabled.can_edit());
+    assert!(!disabled.can_paste());
+    assert!(!disabled.can_save());
+    assert_eq!(disabled.focus_ring(), vec![AccountCookieFocusTarget::CancelButton]);
+
+    // Dismiss (Cancel / Esc / backdrop) clears secret and emits Dismissed.
+    buf.replace_all_from_paste("synthetic_k=synthetic_v").unwrap();
+    assert!(!buf.is_empty());
+    let evt = model.dismiss(&mut buf);
+    assert_eq!(
+        evt,
+        Some(AccountCookieUiEvent::Dismissed {
+            provider: Some(AccountCookieProvider::Netease),
+            generation: AccountCookieGeneration(1),
+        })
+    );
+    assert!(buf.is_empty());
+    assert_eq!(buf.byte_len(), 0);
+    assert!(!model.is_open());
+    assert!(model.take_pending_return_focus());
+
+    // Non-cancelable dialog ignores dismiss.
+    let mut non_cancel = open_snapshot(AccountCookieProvider::Bilibili, 2, caps_all());
+    non_cancel.cancelable = false;
+    disabled.sync_snapshot(non_cancel);
+    buf.replace_all_from_paste("synthetic_keep=1").unwrap();
+    assert_eq!(disabled.dismiss(&mut buf), None);
+    assert!(disabled.is_open());
+    assert!(!buf.is_empty());
+}
+
+#[test]
+fn empty_whitespace_and_prefix_only_inputs_keep_dialog_open() {
+    let mut model = AccountCookieModel::new(open_snapshot(
+        AccountCookieProvider::Netease,
+        1,
+        caps_all(),
+    ));
+    let mut buf = MaskedCookieBuffer::new();
+
+    for empty_case in ["", "   ", "\t\r\n", "Cookie:", "  cookie:   ", "COOKIE:\t"] {
+        buf.replace_all_from_paste(empty_case).unwrap();
+        let (sub, outcome) = model.submit(&mut buf);
+        assert!(sub.is_none(), "case {empty_case:?} must not submit");
+        assert!(!outcome.close_and_return_focus);
+        assert_eq!(
+            outcome.ui_event,
+            Some(AccountCookieUiEvent::Notice {
+                provider: Some(AccountCookieProvider::Netease),
+                generation: AccountCookieGeneration(1),
+                notice: AccountCookieNotice::EnterCookie,
+            })
+        );
+        assert!(model.is_open());
+        assert!(buf.is_empty());
+        assert_eq!(model.active_notice(), Some(AccountCookieNotice::EnterCookie));
+    }
+}
+
+#[test]
+fn prefix_semantics_and_one_shot_consumption() {
+    assert_eq!(strip_leading_cookie_prefix("Cookie: k=v"), ("k=v", true));
+    assert_eq!(strip_leading_cookie_prefix("  cookie:k=v  "), ("k=v", true));
+    assert_eq!(strip_leading_cookie_prefix("k=foo:bar"), ("k=foo:bar", false));
+    assert_eq!(strip_leading_cookie_prefix("Cookie:   "), ("", true));
+
+    let mut model = AccountCookieModel::new(open_snapshot(
+        AccountCookieProvider::Bilibili,
+        7,
+        caps_all(),
+    ));
+    let mut buf = MaskedCookieBuffer::new();
+    buf.replace_all_from_paste("  Cookie: synth_a=1:2; synth_b=3  ")
+        .unwrap();
+
+    let (sub, outcome) = model.submit(&mut buf);
+    assert!(outcome.close_and_return_focus);
+    assert!(!model.is_open());
+    // Buffer cleared immediately on confirmation.
+    assert!(buf.is_empty());
+    assert_eq!(buf.char_count(), 0);
+
+    let sub = sub.expect("valid synthetic submission");
+    assert_eq!(sub.provider(), AccountCookieProvider::Bilibili);
+    assert_eq!(sub.generation(), AccountCookieGeneration(7));
+    assert!(sub.had_cookie_prefix());
+    sub.consume(|provider, generation, trimmed, had_prefix| {
+        assert_eq!(provider, AccountCookieProvider::Bilibili);
+        assert_eq!(generation, AccountCookieGeneration(7));
+        assert!(had_prefix);
+        assert_eq!(trimmed, "Cookie: synth_a=1:2; synth_b=3");
+    });
+
+    // Also verify expose_without_leading_prefix preserves internal colons.
+    model.sync_snapshot(open_snapshot(AccountCookieProvider::Netease, 8, caps_all()));
+    buf.replace_all_from_paste("COOKIE: synth_x=a:b").unwrap();
+    let (sub2, _) = model.submit(&mut buf);
+    let (_, _, secret) = sub2.unwrap().into_parts();
+    assert_eq!(secret.expose_trimmed(), "COOKIE: synth_x=a:b");
+    assert_eq!(secret.expose_without_leading_prefix(), "synth_x=a:b");
+    assert!(secret.had_cookie_prefix());
+}
+
+#[test]
+fn length_limit_and_control_char_rejection_are_atomic() {
+    let mut buf = MaskedCookieBuffer::new();
+    let seed = "synth_seed=ok";
+    buf.replace_all_from_paste(seed).unwrap();
+    let seed_len = buf.byte_len();
+
+    // Exactly MAX_COOKIE_BYTES succeeds.
+    let exact = "a".repeat(MAX_COOKIE_BYTES);
+    assert_eq!(buf.replace_all_from_paste(&exact), Ok(true));
+    assert_eq!(buf.byte_len(), MAX_COOKIE_BYTES);
+
+    // Inserting 1 extra byte fails atomically without truncating existing data.
+    assert_eq!(buf.replace_char_range(None, "x"), Err(CookieEditError::TooLong));
+    assert_eq!(buf.byte_len(), MAX_COOKIE_BYTES);
+
+    // Reset back to seed and reject oversized paste atomically.
+    buf.replace_all_from_paste(seed).unwrap();
+    let over = "b".repeat(MAX_COOKIE_BYTES + 1);
+    assert_eq!(buf.replace_all_from_paste(&over), Err(CookieEditError::TooLong));
+    assert_eq!(buf.byte_len(), seed_len);
+
+    // Reject ASCII control chars (NUL, BEL, DEL) without corrupting buffer.
+    for bad in ["synth\0bad", "synth\x07bad", "synth\x7fbad"] {
+        assert_eq!(
+            buf.replace_all_from_paste(bad),
+            Err(CookieEditError::InvalidControlChar)
+        );
+        assert_eq!(buf.byte_len(), seed_len);
+    }
+
+    // Multiline headers normalize cleanly to `; ` without trailing separator.
+    let norm = sanitize_cookie_input("synth_a=1\r\nsynth_b=2\n").unwrap();
+    assert_eq!(norm, b"synth_a=1; synth_b=2");
+    let norm_semi = sanitize_cookie_input("synth_a=1;\nsynth_b=2").unwrap();
+    assert_eq!(norm_semi, b"synth_a=1;synth_b=2");
+}
+
+#[test]
+fn stale_generation_provider_switch_reopen_and_capability_revocation() {
+    let mut model = AccountCookieModel::new(open_snapshot(
+        AccountCookieProvider::Netease,
+        10,
+        caps_netease_only(),
+    ));
+    let mut buf = MaskedCookieBuffer::new();
+    buf.replace_all_from_paste("synth_tok=123").unwrap();
+
+    // Stale snapshot (< 10) is ignored; buffer stays intact.
+    let stale_fx = model.sync_snapshot(open_snapshot(
+        AccountCookieProvider::Bilibili,
+        9,
+        caps_all(),
+    ));
+    assert!(!stale_fx.accepted);
+    assert!(!stale_fx.clear_input);
+    assert_eq!(model.provider(), Some(AccountCookieProvider::Netease));
+    assert!(!buf.is_empty());
+
+    // Generation bump clears input immediately and queues focus.
+    let bump_fx = model.sync_snapshot(open_snapshot(
+        AccountCookieProvider::Netease,
+        11,
+        caps_netease_only(),
+    ));
+    assert!(bump_fx.accepted);
+    assert!(bump_fx.clear_input);
+    assert!(bump_fx.focus_input);
+    buf.clear_and_zeroize();
+
+    // Provider switch Netease -> Bilibili (where Bilibili save is disabled) clears and disables.
+    buf.replace_all_from_paste("synth_tok=456").unwrap();
+    let switch_fx = model.sync_snapshot(open_snapshot(
+        AccountCookieProvider::Bilibili,
+        12,
+        caps_netease_only(),
+    ));
+    assert!(switch_fx.clear_input);
+    assert!(!model.can_save());
+    assert!(!model.can_paste());
+    assert!(!model.can_edit());
+    let (sub, out) = model.submit(&mut buf);
+    assert!(sub.is_none());
+    assert!(buf.is_empty());
+    assert_eq!(
+        out.ui_event,
+        Some(AccountCookieUiEvent::Notice {
+            provider: Some(AccountCookieProvider::Bilibili),
+            generation: AccountCookieGeneration(12),
+            notice: AccountCookieNotice::Unavailable,
+        })
+    );
+
+    // Re-enabling then revoking capability clears input immediately.
+    let mut snap = open_snapshot(AccountCookieProvider::Bilibili, 13, caps_all());
+    model.sync_snapshot(snap.clone());
+    buf.replace_all_from_paste("synth_tok=789").unwrap();
+    snap.capabilities.bilibili_save = false;
+    let revoke_fx = model.sync_snapshot(snap);
+    assert!(revoke_fx.clear_input);
+    buf.clear_and_zeroize();
+
+    // Closing and reopening both request input clear.
+    let mut closed = open_snapshot(AccountCookieProvider::Netease, 14, caps_all());
+    closed.open = false;
+    let close_fx = model.sync_snapshot(closed);
+    assert!(close_fx.clear_input);
+    assert!(close_fx.return_focus);
+
+    let reopen_fx = model.sync_snapshot(open_snapshot(
+        AccountCookieProvider::Netease,
+        15,
+        caps_all(),
+    ));
+    assert!(reopen_fx.clear_input);
+    assert!(reopen_fx.focus_input);
+
+    // Opening with `provider: None` fails closed.
+    let mut invalid = open_snapshot(AccountCookieProvider::Netease, 16, caps_all());
+    invalid.provider = None;
+    model.sync_snapshot(invalid);
+    assert!(!model.is_open());
+}
+
+#[test]
+fn masking_window_and_debug_redaction_never_leak_plaintext() {
+    let sentinel = "SYNTHETIC_SENTINEL_VALUE_987654";
+    let mut buf = MaskedCookieBuffer::new();
+    buf.replace_all_from_paste(sentinel).unwrap();
+
+    // Masked text query returns bullets only, matching char length.
+    let (actual, masked) = buf.masked_text_for_char_range(0..999);
+    assert_eq!(actual, 0..sentinel.chars().count());
+    assert_eq!(masked.chars().count(), sentinel.chars().count());
+    assert!(masked.chars().all(|c| c == PASSWORD_MASK_CHAR));
+    assert!(!masked.contains("SYNTHETIC"));
+    assert_eq!(mask_byte_offset(3), 3 * PASSWORD_MASK_CHAR.len_utf8());
+
+    // Debug output on buffer and model must NEVER contain the synthetic sentinel.
+    let dbg_buf = format!("{buf:?}");
+    assert!(dbg_buf.contains("[REDACTED]"));
+    assert!(!dbg_buf.contains(sentinel));
+    assert!(!dbg_buf.contains("SYNTHETIC"));
+
+    let model = AccountCookieModel::new(open_snapshot(
+        AccountCookieProvider::Netease,
+        1,
+        caps_all(),
+    ));
+    let dbg_model = format!("{model:?}");
+    assert!(!dbg_model.contains(sentinel));
+
+    // Visual shaping slice caps at MAX_SHAPED_MASK_CHARS even for a 16 KiB Cookie.
+    let max_payload = "x".repeat(MAX_COOKIE_BYTES);
+    buf.replace_all_from_paste(&max_payload).unwrap();
+    let slice = buf.compute_masked_slice(0, 60);
+    assert!(slice.visible_chars <= MAX_SHAPED_MASK_CHARS);
+    assert!(slice.cursor_local <= slice.visible_chars);
+    assert!(slice.scroll_char + slice.visible_chars <= MAX_COOKIE_BYTES);
+
+    // UTF-16 IME rebasing handles supplementary plane chars (surrogate pair = 2 units).
+    assert_eq!(char_offset_from_utf16("a😀b", 0), 0);
+    assert_eq!(char_offset_from_utf16("a😀b", 1), 1);
+    assert_eq!(char_offset_from_utf16("a😀b", 3), 2);
+    assert_eq!(char_offset_from_utf16("a😀b", 4), 3);
+
+    // Explicit paste is blocked when capability is disabled.
+    let mut disabled = AccountCookieModel::new(open_snapshot(
+        AccountCookieProvider::Netease,
+        2,
+        AccountCookieCapabilities {
+            netease_save: true,
+            bilibili_save: false,
+            explicit_paste: false,
+        },
+    ));
+    let mut buf2 = MaskedCookieBuffer::new();
+    let evt = disabled.apply_explicit_paste(&mut buf2, "synth_paste=1", true);
+    assert_eq!(
+        evt,
+        Some(AccountCookieUiEvent::Notice {
+            provider: Some(AccountCookieProvider::Netease),
+            generation: AccountCookieGeneration(2),
+            notice: AccountCookieNotice::Unavailable,
+        })
+    );
+    assert!(buf2.is_empty());
+
+    // Zeroize helpers clear buffers completely.
+    let mut tmp_str = String::from("synth_tmp=1");
+    zeroize_string(&mut tmp_str);
+    assert!(tmp_str.is_empty());
+
+    let mut tmp_vec = b"synth_tmp=2".to_vec();
+    zeroize_vec(&mut tmp_vec);
+    assert!(tmp_vec.is_empty());
+}
+
+#[test]
+fn masked_editing_ime_marking_and_busy_gating() {
+    let mut buf = MaskedCookieBuffer::new();
+    buf.replace_all_from_paste("synth_k1=v1; synth_k2=v2").unwrap();
+    let initial_chars = buf.char_count();
+
+    // Move/select/delete operations track exact char counts without exposing text.
+    assert!(buf.delete_backward().unwrap());
+    assert_eq!(buf.char_count(), initial_chars - 1);
+    assert!(buf.move_to(0));
+    assert!(buf.delete_forward().unwrap());
+    assert_eq!(buf.char_count(), initial_chars - 2);
+    assert!(buf.delete_word_forward().unwrap());
+    assert_eq!(buf.char_count(), initial_chars - 2 - "ynth_k1".len());
+    // Replace a middle slice without truncating the suffix.
+    buf.replace_char_range(Some(0..4), "=x").unwrap();
+    assert_eq!(buf.char_count(), initial_chars - 2 - "ynth_k1".len() - 2);
+    // Word-delete backward from end.
+    let before_word_del = buf.char_count();
+    buf.move_to(before_word_del);
+    assert!(buf.delete_word_backward().unwrap());
+    assert_eq!(buf.char_count(), before_word_del - "v".len());
+
+    // Move to end, mark IME composition with surrogate pair, then unmark.
+    let end = buf.char_count();
+    buf.move_to(end);
+    assert!(buf.replace_and_mark_char_range(None, "a😀", Some(1..3)).unwrap());
+    assert_eq!(buf.marked_char_range(), Some(end..end + 2));
+    assert_eq!(buf.selected_char_range(), (end + 1)..(end + 2));
+    let (_, masked_ime) = buf.masked_text_for_char_range(end..end + 2);
+    assert_eq!(masked_ime, "\u{2022}\u{2022}");
+    assert!(buf.unmark());
+    assert_eq!(buf.marked_char_range(), None);
+
+    // Scroll window tracks cursor at the end of a 16 KiB Cookie in O(1) glyphs.
+    let big = "z".repeat(MAX_COOKIE_BYTES);
+    buf.replace_all_from_paste(&big).unwrap();
+    let tail = buf.compute_masked_slice(0, 40);
+    assert!(tail.scroll_char > MAX_COOKIE_BYTES - 50);
+    assert!(tail.visible_chars <= MAX_SHAPED_MASK_CHARS);
+    assert_eq!(tail.scroll_char + tail.cursor_local, MAX_COOKIE_BYTES);
+
+    // Busy state blocks edit, paste, and save while keeping Cancel available.
+    let mut busy_snap = open_snapshot(AccountCookieProvider::Netease, 3, caps_all());
+    busy_snap.busy = true;
+    let mut model = AccountCookieModel::new(busy_snap);
+    assert!(!model.can_edit());
+    assert!(!model.can_paste());
+    assert!(!model.can_save());
+    assert!(model.can_cancel());
+    let (sub, out) = model.submit(&mut buf);
+    assert!(sub.is_none());
+    assert_eq!(
+        out.ui_event,
+        Some(AccountCookieUiEvent::Notice {
+            provider: Some(AccountCookieProvider::Netease),
+            generation: AccountCookieGeneration(3),
+            notice: AccountCookieNotice::Busy,
+        })
+    );
+}
