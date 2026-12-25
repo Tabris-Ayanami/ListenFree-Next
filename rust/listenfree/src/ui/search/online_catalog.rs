@@ -244,7 +244,7 @@ impl OnlineCatalog {
                 // The child is still in its click callback: defer so syncing its
                 // snapshot never tries to update an already borrowed entity.
                 let weak = weak.clone();
-                cx.defer(move |cx| {
+                window.defer(cx, move |window, cx| {
                     let _ = weak.update(cx, |this, cx| {
                         if cx.global::<Models>().switcher_model.read(cx).current()
                             != ViewSwitchMessage::OnlineDiscover
@@ -329,12 +329,14 @@ impl OnlineCatalog {
                                             }),
                                             cx,
                                         );
-                                        let _ = m.open_at(
+                                        if m.open_at(
                                             context_pos.x.into(),
                                             context_pos.y.into(),
                                             target,
                                             cx,
-                                        );
+                                        ).is_ok() {
+                                            m.focus_handle().focus(window, cx);
+                                        }
                                     });
                                 }
                             }
@@ -1167,7 +1169,9 @@ impl OnlineCatalog {
                                 ..Default::default()
                             };
                             m.sync_snapshot(Arc::new(snapshot), cx);
-                            let _ = m.open_at(pos.x.into(), pos.y.into(), target, cx);
+                            if m.open_at(pos.x.into(), pos.y.into(), target, cx).is_ok() {
+                                m.focus_handle().focus(window, cx);
+                            }
                         });
                         window.refresh();
                     },
