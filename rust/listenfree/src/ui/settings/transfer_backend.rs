@@ -83,6 +83,7 @@ fn category(key: &str) -> Option<&'static str> {
             Some("playback")
         }
         "appearance.albumLayout"
+        | "nowPlaying.backgroundStyle"
         | "lyrics.alignment"
         | "lyrics.currentLineAnchor"
         | "lyrics.secondaryLineOrder"
@@ -134,6 +135,7 @@ fn values(s: &Settings) -> Values {
     if valid_font_name(&s.interface.font_family) {
         add("ui.fontFamily", json!(&s.interface.font_family));
     }
+    add("nowPlaying.backgroundStyle", json!(s.interface.now_playing_background.setting_value()));
     add(
         "appearance.albumLayout",
         json!(s.interface.album_layout.setting_value()),
@@ -277,6 +279,9 @@ fn set(s: &mut Settings, key: &str, v: &Value) -> Result<()> {
                 .filter(|v| valid_font_name(v))
                 .ok_or("invalid font family")?
                 .into()
+        }
+        "nowPlaying.backgroundStyle" => {
+            s.interface.now_playing_background = meliora_settings::interface::NowPlayingBackgroundStyle::parse(enum_text(v, &["SolidMaterial", "BlurredArtwork","DynamicFlow"])?);
         }
         "appearance.albumLayout" => {
             s.interface.album_layout = match enum_text(v, &["Flow", "Grid", "Mosaic"])? {

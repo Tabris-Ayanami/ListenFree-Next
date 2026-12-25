@@ -1,3 +1,49 @@
+diff --git a/crates/gpui/src/color.rs b/crates/gpui/src/color.rs
+index 4b713f0..7760f08 100644
+--- a/crates/gpui/src/color.rs
++++ b/crates/gpui/src/color.rs
+@@ -236,6 +236,7 @@ pub(crate) enum BackgroundTag {
+     LinearGradient = 1,
+     PatternSlash = 2,
+     Checkerboard = 3,
++    AmbientFlow = 4,
+ }
+ 
+ /// A color space for color interpolation.
+@@ -289,6 +290,7 @@ impl std::fmt::Debug for Background {
+                 "PatternSlash({:?}, {})",
+                 self.solid, self.gradient_angle_or_pattern_height
+             ),
++            BackgroundTag::AmbientFlow => write!(f, "AmbientFlow({})", self.gradient_angle_or_pattern_height),
+             BackgroundTag::Checkerboard => write!(
+                 f,
+                 "Checkerboard({:?}, {})",
+@@ -364,6 +366,17 @@ pub fn linear_gradient(
+     }
+ }
+ 
++/// Three cover-derived colors in a slowly evolving, smooth GPU ambient field.
++pub fn ambient_flow(phase: f32, base: impl IntoColor<Hsla>, a: impl IntoColor<Hsla>, b: impl IntoColor<Hsla>) -> Background {
++    Background {
++        tag: BackgroundTag::AmbientFlow,
++        solid: base.into_color().into(),
++        gradient_angle_or_pattern_height: if phase.is_finite() { phase.rem_euclid(std::f32::consts::TAU) } else { 0.0 },
++        colors: [linear_color_stop(a, 0.0), linear_color_stop(b, 1.0)],
++        ..Default::default()
++    }
++}
++
+ /// A color stop in a linear gradient.
+ ///
+ /// <https://developer.mozilla.org/en-US/docs/Web/CSS/gradient/linear-gradient#linear-color-stop>
+@@ -434,6 +447,7 @@ impl Background {
+             BackgroundTag::LinearGradient => self.colors.iter().all(|c| c.color.a == 0.),
+             BackgroundTag::PatternSlash => self.solid.a == 0.,
+             BackgroundTag::Checkerboard => self.solid.a == 0.,
++            BackgroundTag::AmbientFlow => self.solid.a == 0. && self.colors.iter().all(|c| c.color.a == 0.),
+         }
+     }
+ }
 diff --git a/crates/gpui/src/elements/uniform_list.rs b/crates/gpui/src/elements/uniform_list.rs
 index 94ac002..0f14b3f 100644
 --- a/crates/gpui/src/elements/uniform_list.rs
@@ -102,7 +148,7 @@ index 94ac002..0f14b3f 100644
  
                      let items = if y_flipped {
 diff --git a/crates/gpui/src/style.rs b/crates/gpui/src/style.rs
-index 63fb973..753f8b8 100644
+index 63fb973..035c82f 100644
 --- a/crates/gpui/src/style.rs
 +++ b/crates/gpui/src/style.rs
 @@ -401,6 +401,18 @@ impl BoxShadow {
@@ -174,6 +220,16 @@ index 63fb973..753f8b8 100644
  }
  
  /// How to handle whitespace in text
+@@ -796,7 +837,8 @@ impl Style {
+                     Some(color) => match color.tag {
+                         BackgroundTag::Solid
+                         | BackgroundTag::PatternSlash
+-                        | BackgroundTag::Checkerboard => color.solid.into(),
++                        | BackgroundTag::Checkerboard
++                        | BackgroundTag::AmbientFlow => color.solid.into(),
+ 
+                         BackgroundTag::LinearGradient => color
+                             .colors
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
 index dfacb4f..1f5c13b 100644
 --- a/crates/gpui/src/window.rs
@@ -199,11 +255,74 @@ index 7c5aef6..a8b9f3f 100644
      })
  }
  #[cfg(any(test, feature = "test-support"))]
+diff --git a/crates/gpui_macos/src/shaders.metal b/crates/gpui_macos/src/shaders.metal
+index 155ceae..a073a6c 100644
+--- a/crates/gpui_macos/src/shaders.metal
++++ b/crates/gpui_macos/src/shaders.metal
+@@ -1155,6 +1155,10 @@ GradientColor prepare_fill_color(uint tag, uint color_space, Hsla solid,
+   GradientColor out;
+   if (tag == 0 || tag == 2 || tag == 3) {
+     out.solid = hsla_to_rgba(solid);
++  } else if (tag == 4) {
++    out.solid = hsla_to_rgba(solid);
++    out.color0 = hsla_to_rgba(color0);
++    out.color1 = hsla_to_rgba(color1);
+   } else if (tag == 1) {
+     out.color0 = hsla_to_rgba(color0);
+     out.color1 = hsla_to_rgba(color1);
+@@ -1260,6 +1264,17 @@ float4 fill_color(Background background,
+         color.a *= saturate(0.5 - distance);
+         break;
+     }
++    case 4: {
++        float2 p = (position - float2(bounds.origin.x, bounds.origin.y))/max(float2(bounds.size.width,bounds.size.height),float2(1.0,1.0));
++        float t = background.gradient_angle_or_pattern_height;
++        float2 a = float2(0.30+0.23*cos(t),0.38+0.20*sin(t));
++        float2 b = float2(0.68+0.20*sin(t+1.8),0.61+0.24*cos(t));
++        float2 c = float2(0.48+0.19*sin(2.0*t),0.48+0.22*cos(t+2.4));
++        float2 d0=p-a,d1=p-b,d2=p-c;
++        float w0=exp2(-8.0*dot(d0,d0)), w1=exp2(-8.0*dot(d1,d1)), w2=0.36*exp2(-5.0*dot(d2,d2));
++        color=(solid_color*(0.32+w2)+color0*w0+color1*w1)/(0.32+w2+w0+w1);
++        break;
++    }
+     case 3: {
+         // checkerboard
+         float size = background.gradient_angle_or_pattern_height;
 diff --git a/crates/gpui_wgpu/src/shaders.wgsl b/crates/gpui_wgpu/src/shaders.wgsl
-index 18e9a1f..935b63d 100644
+index 18e9a1f..19fe5c5 100644
 --- a/crates/gpui_wgpu/src/shaders.wgsl
 +++ b/crates/gpui_wgpu/src/shaders.wgsl
-@@ -1382,6 +1382,7 @@ struct BlurParams {
+@@ -407,6 +407,10 @@ fn prepare_gradient_color(tag: u32, color_space: u32,
+ 
+     if (tag == 0u || tag == 2u || tag == 3u) {
+         result.solid = hsla_to_rgba(solid);
++    } else if (tag == 4u) {
++        result.solid = hsla_to_rgba(solid);
++        result.color0 = hsla_to_rgba(colors[0].color);
++        result.color1 = hsla_to_rgba(colors[1].color);
+     } else if (tag == 1u) {
+         // The hsla_to_rgba is returns a linear sRGB color
+         result.color0 = hsla_to_rgba(colors[0].color);
+@@ -497,6 +501,18 @@ fn gradient_color(background: Background, position: vec2<f32>, bounds: Bounds,
+             background_color = solid_color;
+             background_color.a *= saturate(0.5 - distance);
+         }
++        case 4u: {
++            let p = (position - bounds.origin) / max(bounds.size, vec2<f32>(1.0));
++            let t = background.gradient_angle_or_pattern_height;
++            let a = vec2<f32>(0.30 + 0.23*cos(t), 0.38 + 0.20*sin(t));
++            let b = vec2<f32>(0.68 + 0.20*sin(t+1.8), 0.61 + 0.24*cos(t));
++            let c = vec2<f32>(0.48 + 0.19*sin(2.0*t), 0.48 + 0.22*cos(t+2.4));
++            let d0 = p-a; let d1 = p-b; let d2 = p-c;
++            let w0 = exp2(-8.0*dot(d0,d0));
++            let w1 = exp2(-8.0*dot(d1,d1));
++            let w2 = 0.36*exp2(-5.0*dot(d2,d2));
++            background_color = (solid_color*(0.32+w2)+color0*w0+color1*w1)/(0.32+w2+w0+w1);
++        }
+         case 3u: {
+             // checkerboard
+             let size = background.gradient_angle_or_pattern_height;
+@@ -1382,6 +1398,7 @@ struct BlurParams {
      // 1.0 = snapped 2:1 box downsample (anchor the half-res grid to a fixed 2px grid at the origin
      // so a stationary element blurs identically at every window size); 0.0 = 1:1 copy (scene blit).
      downsample: f32,
@@ -211,7 +330,7 @@ index 18e9a1f..935b63d 100644
  }
  
  @group(1) @binding(0) var<uniform> blur_locals: BlurParams;
-@@ -1460,7 +1461,7 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
+@@ -1460,7 +1477,7 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
      // texel p/2 at every window size, so the composite stays put rather than wobbling on resize.
      let blur_span = 2.0 * floor(globals.viewport_size * 0.5);
      let uv = input.position.xy / blur_span;
@@ -220,7 +339,7 @@ index 18e9a1f..935b63d 100644
  
      let corner_radii = Corners(
          blur_locals.corner_radii.x,
-@@ -1473,6 +1474,37 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
+@@ -1473,6 +1490,37 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
      // isn't sharply truncated at the edge; its shape comes from the blurred group's own alpha.
      let distance = quad_sdf(input.position.xy, blur_locals.bounds, corner_radii);
      let coverage = select(1.0, saturate(0.5 - distance), blur_locals.clip_rounded > 0.5);
@@ -547,10 +666,39 @@ index ba71c34..2242c5f 100644
      Ok(())
  }
 diff --git a/crates/gpui_windows/src/shaders.hlsl b/crates/gpui_windows/src/shaders.hlsl
-index 579ac8d..454e4d7 100644
+index 579ac8d..bdb5c14 100644
 --- a/crates/gpui_windows/src/shaders.hlsl
 +++ b/crates/gpui_windows/src/shaders.hlsl
-@@ -1281,6 +1281,7 @@ cbuffer BlurParams: register(b1) {
+@@ -313,6 +313,10 @@ GradientColor prepare_gradient_color(uint tag, uint color_space, Hsla solid, Lin
+     GradientColor output;
+     if (tag == 0 || tag == 2 || tag == 3) {
+         output.solid = hsla_to_rgba(solid);
++    } else if (tag == 4) {
++        output.solid = hsla_to_rgba(solid);
++        output.color0 = hsla_to_rgba(colors[0].color);
++        output.color1 = hsla_to_rgba(colors[1].color);
+     } else if (tag == 1) {
+         output.color0 = hsla_to_rgba(colors[0].color);
+         output.color1 = hsla_to_rgba(colors[1].color);
+@@ -418,6 +422,17 @@ float4 gradient_color(Background background,
+             color.a *= saturate(0.5 - distance);
+             break;
+         }
++    case 4: {
++        float2 p = (position-bounds.origin)/max(bounds.size,float2(1.0,1.0));
++        float t = background.gradient_angle_or_pattern_height;
++        float2 a = float2(0.30+0.23*cos(t),0.38+0.20*sin(t));
++        float2 b = float2(0.68+0.20*sin(t+1.8),0.61+0.24*cos(t));
++        float2 c = float2(0.48+0.19*sin(2.0*t),0.48+0.22*cos(t+2.4));
++        float2 d0=p-a,d1=p-b,d2=p-c;
++        float w0=exp2(-8.0*dot(d0,d0)), w1=exp2(-8.0*dot(d1,d1)), w2=0.36*exp2(-5.0*dot(d2,d2));
++        color=(solid_color*(0.32+w2)+color0*w0+color1*w1)/(0.32+w2+w0+w1);
++        break;
++    }
+         case 3: {
+             // checkerboard
+             float size = background.gradient_angle_or_pattern_height;
+@@ -1281,6 +1296,7 @@ cbuffer BlurParams: register(b1) {
      // Spacing between taps in pixels (gaussian passes only); >1 lets `blur_tap_count` taps span
      // very large radii without truncating the gaussian.
      float blur_tap_step;
@@ -558,7 +706,7 @@ index 579ac8d..454e4d7 100644
  };
  
  struct BlurVertexOutput {
-@@ -1368,6 +1369,32 @@ float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
+@@ -1368,6 +1384,32 @@ float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
      // Backdrop clips to the rounded rect (the panel has a defined shape); content blur bleeds past
      // its bounds like CSS `filter: blur`, so its shape comes from the blurred group's own alpha.
      float coverage = blur_clip_rounded > 0.5 ? saturate(0.5 - distance) : 1.0;
