@@ -69,6 +69,7 @@ pub(crate) struct PlaylistHeaderProps {
     pub(crate) subtitle: SharedString,
     pub(crate) play_count: Option<u64>,
     pub(crate) cover_source: Option<PlaylistCoverSource>,
+    pub(crate) catalog_cover_source: Option<String>,
     pub(crate) is_system_playlist: bool,
     pub(crate) track_count: usize,
     pub(crate) page_width: f32,
@@ -85,6 +86,7 @@ fn is_dark_theme(theme: &Theme) -> bool {
 
 fn render_cover(
     cover_source: Option<PlaylistCoverSource>,
+    catalog_cover_source: Option<String>,
     metrics: &PlaylistHeaderLayout,
     window: &Window,
 ) -> AnyElement {
@@ -95,7 +97,7 @@ fn render_cover(
     // and stays decoupled from resize wobble so ManagedImage keeps its cache key.
     let thumb_pixels = layout::large_artwork_pixels(window.scale_factor());
 
-    div()
+    let cover = div()
         .size(px(side))
         .rounded(px(radius))
         .bg(rgb(layout::PLACEHOLDER_SURFACE_RGB))
@@ -129,8 +131,15 @@ fn render_cover(
                         .object_fit(ObjectFit::Cover),
                 ),
             )
-        })
-        .into_any_element()
+        });
+    #[cfg(feature="online_sources")]
+    let cover=cover.when_some(catalog_cover_source.as_deref().and_then(meliora_core::online_sources::catalog_search::catalog_cover_url),|this,url|{
+        this.child(div().absolute().inset_0().child(crate::ui::search::online_catalog::render_catalog_cover(
+            "mixed-playlist-header-cover",url.as_str(),side,radius,thumb_pixels)))
+    });
+    #[cfg(not(feature="online_sources"))]
+    let _=catalog_cover_source;
+    cover.into_any_element()
 }
 
 fn render_title_block(
@@ -459,7 +468,7 @@ fn render_core_actions(
             window,
             cx,
             move |cx| {
-                replace_queue(play_tracks(cx), cx);
+                let tracks=play_tracks(cx); if !tracks.is_empty(){replace_queue(tracks,cx);}
             },
         ))
         .child(render_ui_button(
@@ -471,12 +480,14 @@ fn render_core_actions(
             window,
             cx,
             move |cx| {
+                let tracks=shuffle_tracks(cx);
+                if tracks.is_empty(){return;}
                 if cx.has_global::<PlaybackInfo>()
                     && !(*cx.global::<PlaybackInfo>().shuffling.read(cx))
                 {
                     cx.global::<PlaybackInterface>().toggle_shuffle();
                 }
-                replace_queue(shuffle_tracks(cx), cx);
+                replace_queue(tracks, cx);
             },
         ))
         .child(render_disabled_round_icon_button(
@@ -520,7 +531,7 @@ fn render_utility_controls(
                 .when(can_add_to_queue, |this| {
                     this.on_click(move |_, _, cx| {
                         let queue_items = queue_provider(cx);
-                        cx.global::<PlaybackInterface>().queue_list(queue_items);
+                        if !queue_items.is_empty(){cx.global::<PlaybackInterface>().queue_list(queue_items);}
                     })
                 })
                 .tooltip(build_tooltip(tr!("ADD_TO_QUEUE", "Add to queue")))
@@ -541,7 +552,7 @@ pub(crate) fn render_listenfree_playlist_header(
     let colors = layout::header_color_roles(is_dark_theme(theme));
     let caps = layout::resolve_header_capabilities(props.is_system_playlist, props.track_count);
 
-    let cover = render_cover(props.cover_source, &metrics, window);
+    let cover = render_cover(props.cover_source, props.catalog_cover_source.clone(), &metrics, window);
     let title_block = render_title_block(props.title, props.subtitle, props.play_count, colors);
     let core_actions = render_core_actions(
         caps,

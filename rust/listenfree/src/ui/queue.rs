@@ -2110,6 +2110,35 @@ impl Render for Queue {
                                     this.finish_drag_move(before, scrolled, window, cx);
                                 },
                             ))
+                            .on_drag_move::<crate::ui::library::playlist_view::catalog_row::CatalogPlaylistDrag>(cx.listener(
+                                move |this:&mut Queue,event:&DragMoveEvent<crate::ui::library::playlist_view::catalog_row::CatalogPlaylistDrag>,window,cx|{
+                                    let before={let m=this.drag_drop_manager.read(cx);(m.state.is_dragging,m.state.drop_target)};
+                                    let scrolled=handle_external_drag_move(this.drag_drop_manager.clone(),this.scroll_handle.clone().into(),
+                                        event.event.position,event.bounds,queue_len,cx,reduced_motion_enabled(cx));
+                                    this.finish_drag_move(before,scrolled,window,cx);
+                                }
+                            ))
+                            .on_drop(cx.listener(
+                                move |this:&mut Queue,drag:&crate::ui::library::playlist_view::catalog_row::CatalogPlaylistDrag,_,cx|{
+                                    let target=this.drag_drop_manager.read(cx).state.drop_target;
+                                    this.drag_drop_manager.update(cx,|m,_|m.state.end_drag());
+                                    #[cfg(feature="online_sources")]
+                                    {
+                                        use crate::ui::library::mixed_catalog;
+                                        if let Some(item)=mixed_catalog::to_catalog(&drag.track).and_then(|item|mixed_catalog::catalog_queue_item(&item,cx)){
+                                            if let Some((index,pos))=target {
+                                                let idx=if pos==DropPosition::Before{index}else{index+1};
+                                                cx.global::<PlaybackInterface>().insert_at(item,idx);
+                                            }else{cx.global::<PlaybackInterface>().queue(item);}
+                                        }else{
+                                            mixed_catalog::toast(cx,"在线曲目未获播放授权，未更改队列。","Online track is not authorized; queue unchanged.");
+                                        }
+                                    }
+                                    #[cfg(not(feature="online_sources"))]
+                                    let _=(drag,target);
+                                    cx.notify();
+                                }
+                            ))
                             .on_drop(cx.listener(
                                 move |this: &mut Queue, drag_data: &TrackDragData, _, cx| {
                                     let is_internal = drag_data

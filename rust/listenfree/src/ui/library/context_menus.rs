@@ -165,11 +165,8 @@ pub fn play_from_track_listing(
     let queue_items = if let Some(tracks) = queue_context {
         queue_items_from_tracks(&tracks)
     } else if let Some(playlist_id) = playlist_id {
-        let rows = cx.list_playlist_tracks(playlist_id).unwrap_or_else(|e| {
-            tracing::warn!("track listing load failed: {e}");
-            Arc::default()
-        });
-        queue_items_from_playlist_rows(&rows)
+        let Some(items)=crate::ui::library::playlist_view::find_playlist_tracks(cx,playlist_id) else{return;};
+        items
     } else if let Some(album_id) = track.album_id {
         let tracks = cx.list_tracks_in_album(album_id).unwrap_or_else(|e| {
             tracing::warn!("track listing load failed: {e}");

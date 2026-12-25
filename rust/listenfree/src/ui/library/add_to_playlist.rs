@@ -24,6 +24,7 @@ use crate::ui::{
 use meliora_core::toasts::emit_toast;
 use meliora_library::{
     db::{self},
+    mixed_playlist::{self,OnlineTrackRef},
     playlist::announce_playlist_update,
     types::Playlist,
 };
@@ -31,6 +32,7 @@ use meliora_library::{
 /// 当前曲目选区的主线程共享句柄。所有访问都在 UI 线程上（实体本身与它的调色板提供者
 /// 闭包），所以 `RefCell` 就够——不需要锁，也不需要原子量。
 type SharedTrackList = Rc<RefCell<TrackList>>;
+type SharedOnlineTrack=Rc<RefCell<Option<OnlineTrackRef>>>;
 
 fn read_track_list(shared: &SharedTrackList) -> TrackList {
     shared.borrow().clone()
@@ -103,6 +105,16 @@ pub(crate) fn open_add_to_playlist(track_ids: Vec<i64>, cx: &mut App) {
     host.update(cx, |this, cx| this.open_tracks(track_ids, cx));
 }
 
+pub(crate) fn open_add_online_to_playlist(track:OnlineTrackRef,cx:&mut App){
+    let Some(host)=cx.try_global::<AddToPlaylistHost>().map(|h|h.0.clone()) else{return;};
+    host.update(cx,|this,cx|{
+        this.album_load_generation=this.album_load_generation.wrapping_add(1);
+        *this.track_list.borrow_mut()=TrackList::from_ids(Vec::new());
+        *this.online_track.borrow_mut()=Some(track);
+        this.show.write(cx,true);
+    });
+}
+
 /// 打开全局共享的「添加到歌单」浮层，并在后台加载专辑内全部曲目 id。
 pub(crate) fn open_add_album_to_playlist(album_id: i64, cx: &mut App) {
     let Some(host) = cx.try_global::<AddToPlaylistHost>().map(|h| h.0.clone()) else {
@@ -115,6 +127,7 @@ pub struct AddToPlaylist {
     show: Entity<bool>,
     palette: Entity<Palette<PlaylistEntry, MatcherFunc, OnAccept>>,
     track_list: SharedTrackList,
+    online_track:SharedOnlineTrack,
     /// 专辑异步加载世代：关闭对话框或再次打开其他曲目/专辑时递增，过期结果不覆盖。
     album_load_generation: u64,
 }
@@ -147,16 +160,25 @@ impl AddToPlaylist {
     /// `block_on`）。查询失败时保留调色板当前的列表，而不是让观察者 panic。
     fn rebuild_playlist_list(&mut self, track_list: &SharedTrackList, cx: &mut Context<Self>) {
         let current = read_track_list(track_list);
+        let online=self.online_track.borrow().clone();
         self.palette.update(cx, |palette, cx| {
             let Ok(playlists) = cx.list_all_playlists() else {
                 error!("Failed to load playlists for the add-to-playlist dialog");
                 return;
             };
-            let existing = track_playlist_ids(&current, cx);
+            let existing = if let Some(track)=online.as_ref(){
+                let pool=cx.global::<Pool>().0.clone();
+                meliora_core::RUNTIME.block_on(mixed_playlist::playlist_ids(&pool,&track.provider,&track.catalog_id))
+                    .ok().map(|v|v.into_iter().collect::<FxHashSet<_>>())
+            }else{track_playlist_ids(&current,cx)};
             let new_playlists = playlists
                 .iter()
                 .cloned()
-                .map(|playlist| {
+                .map(|mut playlist| {
+                    // System playlist's display title, never modify stored identity/name.
+                    if playlist.is_liked_songs() {
+                        playlist.name.0=tr!("LIKED_SONGS").into();
+                    }
                     let has_track = existing
                         .as_ref()
                         .is_some_and(|ids| ids.contains(&playlist.id));
@@ -181,6 +203,7 @@ impl AddToPlaylist {
     pub fn new(cx: &mut App, show: Entity<bool>, track_ids: Vec<i64>) -> Entity<Self> {
         cx.new(|cx| {
             let track_list: SharedTrackList = Rc::new(RefCell::new(TrackList::from_ids(track_ids)));
+            let online_track:SharedOnlineTrack=Rc::new(RefCell::new(None));
 
             let track_list_for_observe = track_list.clone();
             cx.observe(&show, move |this: &mut Self, _, cx| {
@@ -204,6 +227,7 @@ impl AddToPlaylist {
             // 已经打开之后才落到共享列表里的，所以构造那些项时抓下的快照仍是空的，
             // 按它 accept 会让首次打开静默地什么都不加。
             let track_list_for_accept = track_list.clone();
+            let online_for_accept=online_track.clone();
 
             let on_accept: OnAccept = Box::new(move |playlist, cx| {
                 let track_ids = track_list_for_accept.borrow().ids().to_vec();
@@ -212,6 +236,12 @@ impl AddToPlaylist {
                 let pool = cx.global::<Pool>().0.clone();
                 let playlist_tracker = cx.global::<Models>().playlist_tracker.clone();
 
+                if let Some(track)=online_for_accept.borrow().clone(){
+                    let task=meliora_core::RUNTIME.spawn(async move{mixed_playlist::toggle(&pool,playlist_id,track).await});
+                    spawn_write_and_announce(cx,playlist_tracker,playlist_id,task,"could not add/remove catalog track","catalog playlist task panicked");
+                    show_clone.write(cx,false);
+                    return;
+                }
                 if track_ids.len() == 1 {
                     let track_id = track_ids[0];
                     let has_track = cx.playlist_has_track(playlist_id, track_id).ok().flatten();
@@ -263,6 +293,7 @@ impl AddToPlaylist {
             let palette = Palette::new(cx, items, matcher, on_accept, &show);
 
             let track_list_for_create = track_list.clone();
+            let online_for_create=online_track.clone();
             let show_for_create = show.clone();
             // 只在主线程使用的调色板：闭包捕获了 gpui 实体（非 Send），
             // 对只在 UI 线程上调用的提供者来说这没问题。
@@ -278,6 +309,7 @@ impl AddToPlaylist {
 
                 let show_clone2 = show_for_create.clone();
                 let track_list_for_accept = track_list_for_create.clone();
+                let online_for_create=online_for_create.clone();
 
                 vec![ExtraItem {
                     left: Some(FinderItemLeft::Icon(PLAYLIST_ADD.into())),
@@ -293,12 +325,16 @@ impl AddToPlaylist {
                         // 接受时再取选中曲目（对齐主 accept）：对话框打开后
                         // 选集仍可能被专辑流程后台补齐
                         let create_track_ids = track_list_for_accept.borrow().ids().to_vec();
+                        let catalog_track=online_for_create.borrow().clone();
                         // 对话框关闭句柄给成功分支（provider 闭包是 Fn，show_clone2
                         // 本体不能被 async 块 move 走）
                         let show_for_close = show_clone2.clone();
 
                         cx.spawn(async move |cx| {
                             let task = meliora_core::RUNTIME.spawn(async move {
+                                if let Some(track)=catalog_track {
+                                    return mixed_playlist::create_with_online(&pool,&name_string,track).await;
+                                }
                                 let playlist_id = db::create_playlist(&pool, &name_string).await?;
                                 db::add_playlist_items(&pool, playlist_id, &create_track_ids, None)
                                     .await?;
@@ -348,6 +384,7 @@ impl AddToPlaylist {
                 show,
                 palette,
                 track_list,
+                online_track,
                 album_load_generation: 0,
             }
         })
@@ -355,6 +392,7 @@ impl AddToPlaylist {
 
     pub fn set_track_ids(&self, track_ids: Vec<i64>) {
         *self.track_list.borrow_mut() = TrackList::from_ids(track_ids);
+        *self.online_track.borrow_mut()=None;
     }
 
     fn open_tracks(&mut self, track_ids: Vec<i64>, cx: &mut Context<Self>) {

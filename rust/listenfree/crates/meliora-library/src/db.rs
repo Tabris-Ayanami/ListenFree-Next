@@ -659,7 +659,8 @@ pub async fn add_playlist_items(
     let first_position: Option<i64> = match target_position {
         Some(_) => {
             let max: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(MAX(position), 0) FROM playlist_item WHERE playlist_id = ?",
+                "SELECT MAX(COALESCE((SELECT MAX(position) FROM playlist_item WHERE playlist_id = ?1),0), \
+                            COALESCE((SELECT MAX(position) FROM online_playlist_item WHERE playlist_id = ?1),0))",
             )
             .bind(playlist_id)
             .fetch_one(&mut *tx)
@@ -699,6 +700,8 @@ pub async fn add_playlist_items(
         .bind(new_position)
         .execute(&mut *tx)
         .await?;
+        sqlx::query("UPDATE online_playlist_item SET position=position+? WHERE playlist_id=? AND position>=?")
+            .bind(item_ids.len() as i64).bind(playlist_id).bind(new_position).execute(&mut *tx).await?;
         for (offset, &item_id) in item_ids.iter().enumerate() {
             sqlx::query("UPDATE playlist_item SET position = ? WHERE id = ?")
                 .bind(new_position + offset as i64)
@@ -1101,10 +1104,11 @@ pub async fn remove_tracks_from_playlist(
         delete_query.execute(&mut *tx).await?;
     }
 
-    sqlx::query(renumber_query)
-        .bind(playlist_id)
-        .execute(&mut *tx)
-        .await?;
+    if crate::mixed_playlist::has_online_items(&mut tx, playlist_id).await? {
+        crate::mixed_playlist::renumber(&mut tx, playlist_id).await?;
+    } else {
+        sqlx::query(renumber_query).bind(playlist_id).execute(&mut *tx).await?;
+    }
 
     tx.commit().await?;
     Ok(())

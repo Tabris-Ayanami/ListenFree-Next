@@ -43,7 +43,8 @@ use gpui::{
     prelude::FluentBuilder, px, rgb, rgba,
 };
 use meliora_library::{
-    db::{PlaylistTrackRow, PlaylistTrackSortMethod},
+    db::PlaylistTrackSortMethod,
+    mixed_playlist::MixedPlaylistRow,
     types::Track,
 };
 use meliora_playback::{interface::PlaybackInterface, queue::QueueItemData};
@@ -63,7 +64,7 @@ use crate::ui::{
         tooltip::build_tooltip,
     },
     library::context_menus::{
-        PlaylistMenuInfo, TrackContextMenuContext, play_track_next, queue_items_from_playlist_rows,
+        PlaylistMenuInfo, TrackContextMenuContext, play_track_next,
         track::TrackContextMenu,
     },
     models::{
@@ -170,7 +171,7 @@ pub(crate) fn next_sort_method_for_column(
 pub(crate) fn play_from_playlist_item(
     cx: &mut App,
     track: &Track,
-    rows: &[PlaylistTrackRow],
+    rows: &[MixedPlaylistRow],
     playlist_item_id: i64,
 ) {
     if !is_track_available(track) {
@@ -178,14 +179,15 @@ pub(crate) fn play_from_playlist_item(
     }
     let Some(index) = rows
         .iter()
-        .position(|row| row.playlist_item_id == playlist_item_id && row.track_id == track.id)
+        .position(|row| row.local().is_some_and(|r|r.playlist_item_id == playlist_item_id && r.track_id == track.id))
     else {
         return;
     };
-    let row = &rows[index];
-    let item = QueueItemData::new(row.location.clone().into(), Some(row.track_id), Some(row.album_id));
-    let replacement = crate::ui::library::context_menus::replace_on_track_activation(cx)
-        .then(|| queue_items_from_playlist_rows(rows));
+    let Some(item)=super::mixed_item(&rows[index],cx) else{return;};
+    let replacement=if crate::ui::library::context_menus::replace_on_track_activation(cx){
+        let Some(items)=super::mixed_queue(rows,cx) else{return;};
+        Some(items)
+    }else{None};
     cx.global::<PlaybackInterface>().activate_track(item, replacement);
 }
 
@@ -429,7 +431,7 @@ pub struct PlaylistSongRow {
     is_selected: bool,
     is_hovered: bool,
     list_focused_flag: bool,
-    queue_snapshot: Arc<Vec<PlaylistTrackRow>>,
+    queue_snapshot: Arc<Vec<MixedPlaylistRow>>,
     table_layout: Entity<SongTableLayout>,
     selected_item_id: Entity<Option<i64>>,
     table_focus_handle: FocusHandle,
@@ -458,7 +460,7 @@ impl PlaylistSongRow {
         playlist_item_id: i64,
         fallback_cover: Option<PlaylistCoverSource>,
         album_label: Option<(String, String)>,
-        queue_snapshot: Arc<Vec<PlaylistTrackRow>>,
+        queue_snapshot: Arc<Vec<MixedPlaylistRow>>,
         table_layout: Entity<SongTableLayout>,
         selected_item_id: Entity<Option<i64>>,
         list_focused: Entity<bool>,

@@ -125,6 +125,8 @@ fn localized(zh: bool, a: &'static str, b: &'static str) -> &'static str {
 
 fn catalog_menu_capabilities(locale: SongContextLocale, provider: CatalogProvider) -> SongContextCapabilities {
     let mut capabilities = SongContextCapabilities::online_metadata_only(locale);
+    capabilities.favorite = ActionCapability::Enabled;
+    capabilities.add_to_playlist = ActionCapability::Enabled;
     if meliora_core::online_sources::lx_resolver::probe_supports(provider) {
         capabilities.play_now = ActionCapability::Enabled;
         capabilities.play_next = ActionCapability::Enabled;
@@ -166,7 +168,7 @@ fn art_key(item: &CatalogItem) -> Option<String> {
     };
     Some(format!("{}:{domain}:{}", item.provider.id(), item.id))
 }
-fn render_catalog_cover(id: &str, url: &str, size: f32, radius: f32, thumb: u32) -> AnyElement {
+pub(crate) fn render_catalog_cover(id: &str, url: &str, size: f32, radius: f32, thumb: u32) -> AnyElement {
     use crate::ui::components::managed_image::{ManagedImageKey, managed_image};
     managed_image(
         ElementId::Name(id.to_owned().into()),
@@ -235,6 +237,9 @@ pub struct OnlineCatalog {
 }
 impl OnlineCatalog {
     fn new(cx: &mut Context<Self>) -> Self {
+        let likes=crate::ui::library::mixed_catalog::likes_host(cx);
+        cx.observe(&likes,|this,_,cx|this.sync(cx)).detach();
+
         let state = OnlineSearchToolbarState::default();
         let song_menu_focus = cx.focus_handle();
         let song_menu = cx
@@ -454,6 +459,7 @@ impl OnlineCatalog {
                                 let command = match command {
                                     DiscoverTrackCommand::PlayNow => SongContextCommand::PlayNow,
                                     DiscoverTrackCommand::PlayNext => SongContextCommand::PlayNext,
+                                    DiscoverTrackCommand::Favorite => SongContextCommand::Favorite,
                                     _ => return,
                                 };
                                 this.discover_command(generation, &context, row_index,
@@ -1085,14 +1091,16 @@ impl OnlineCatalog {
             )
         };
         let track = |r: &CatalogItem| {
-            DiscoverTrackItem::new(
+            let mut item=DiscoverTrackItem::new(
                 DiscoverTrackId::new(DiscoverProviderId::new("wy"), r.id.clone(), None),
                 r.title.clone(),
                 r.artist.clone(),
                 r.album.clone(),
                 r.duration_ms,
                 art_key(r).map(|k| DiscoverArtworkToken::new(k, 256)),
-            )
+            );
+            item.liked=crate::ui::library::mixed_catalog::is_liked(r.provider.id(),&r.id,cx);
+            item
         };
         let recommendations = self
             .home
@@ -1196,7 +1204,7 @@ impl OnlineCatalog {
                 allow_collection_activate: true,
                 allow_track_activate: meliora_core::online_sources::lx_resolver::probe_supports(CatalogProvider::Netease),
                 allow_track_download: false,
-                allow_track_favorite: false,
+                allow_track_favorite: true,
                 allow_track_play_next: meliora_core::online_sources::lx_resolver::probe_supports(CatalogProvider::Netease),
                 allow_track_context_menu: true,
             },
@@ -1255,6 +1263,16 @@ impl OnlineCatalog {
         use meliora_core::online_sources::lx_resolver::{self, AuthorizedLxTrack, LxQuality};
         use meliora_playback::queue::QueueItemData;
         let Some(item) = rows.get(row_index).filter(|row| row.provider.id() == provider && row.id == id && row.category == CatalogCategory::Songs) else { return; };
+        if command == SongContextCommand::Favorite {
+            crate::ui::library::mixed_catalog::toggle_like(item.clone(),cx);
+            return;
+        }
+        if command == SongContextCommand::AddToPlaylist {
+            if let Some(track)=crate::ui::library::mixed_catalog::from_catalog(item){
+                crate::ui::library::add_to_playlist::open_add_online_to_playlist(track,cx);
+            }
+            return;
+        }
         if item.provider==CatalogProvider::Bilibili {
             meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(localized(language(cx),
                 "B 站目录已接入，授权音频播放尚未接通。","Bilibili catalog is available; authorized audio playback is not yet connected.").into()));
@@ -1327,6 +1345,7 @@ impl OnlineCatalog {
         let primary = theme.text;
         let secondary = theme.text_secondary;
         let hover = theme.nav_button_hover;
+        let liked_color=theme.liked_song;
         use crate::ui::components::icons::{
             LISTENFREE_HEART, LISTENFREE_MUSIC, LISTENFREE_PLAY, icon,
         };
@@ -1427,6 +1446,7 @@ impl OnlineCatalog {
         };
         let dark = self.state.dark_mode;
         let weak = cx.entity().downgrade();
+        let liked=crate::ui::library::mixed_catalog::likes_host(cx).read(cx).snapshot();
         let row_view = move |i: usize, row: &CatalogItem, fallback: Option<&str>| {
             let menu = menu.clone();
             let weak = weak.clone();
@@ -1437,6 +1457,8 @@ impl OnlineCatalog {
             let next_id = track_id.clone();
             let next_weak = weak.clone();
             let playback_ready = meliora_core::online_sources::lx_resolver::probe_supports(provider);
+            let is_liked=liked.contains(&(provider.id().to_owned(),row.id.clone()));
+
             let target = SongContextTarget::new(
                 SongProviderId::new(row.provider.id()),
                 TrackStableId::new(row.id.clone()),
@@ -1526,7 +1548,7 @@ impl OnlineCatalog {
                         .items_center()
                         .justify_center()
                         .opacity(0.)
-                        .group_hover(group.clone(), |v| v.opacity(0.3))
+                        .group_hover(group.clone(), |v| v.opacity(if playback_ready{1.}else{0.3}))
                         .when(playback_ready, |el| el.cursor_pointer())
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
@@ -1597,15 +1619,17 @@ impl OnlineCatalog {
                         .flex()
                         .items_center()
                         .opacity(0.)
-                        .group_hover(group, |v| v.opacity(0.3))
+                        .group_hover(group, |v| v.opacity(1.))
                         .children(
                             [
                                 "!bundled:icons/listenfree-download.svg",
-                                LISTENFREE_HEART,
+                                if is_liked {crate::ui::components::icons::LISTENFREE_HEART_FILLED}else{LISTENFREE_HEART},
                                 "!bundled:icons/listenfree-playNext.svg",
                             ]
                             .map(|glyph| {
-                                let eligible = glyph == "!bundled:icons/listenfree-playNext.svg" && playback_ready;
+                                let is_heart=glyph==LISTENFREE_HEART||glyph==crate::ui::components::icons::LISTENFREE_HEART_FILLED;
+                                let eligible = is_heart || (glyph == "!bundled:icons/listenfree-playNext.svg" && playback_ready);
+                                let command=if is_heart{SongContextCommand::Favorite}else{SongContextCommand::PlayNext};
                                 let weak = next_weak.clone();
                                 let track = next_id.clone();
                                 div()
@@ -1615,13 +1639,14 @@ impl OnlineCatalog {
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .when(!eligible,|div|div.opacity(0.3))
                                     .when(eligible, |div| div.cursor_pointer().on_click(move |_, _, cx| {
                                         cx.stop_propagation();
                                         let _ = weak.update(cx, |catalog, cx| catalog.catalog_command(
-                                            generation, i, provider.id(), &track, SongContextCommand::PlayNext, false, cx
+                                            generation, i, provider.id(), &track, command, false, cx
                                         ));
                                     }))
-                                    .child(icon(glyph).size(px(18.)).text_color(secondary))
+                                    .child(icon(glyph).size(px(18.)).text_color(if is_heart && is_liked{liked_color}else{secondary}))
                             }),
                         ),
                 )

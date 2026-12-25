@@ -43,6 +43,7 @@ pub trait LibraryAccess {
         playlist_id: i64,
         sort_method: PlaylistTrackSortMethod,
     ) -> sqlx::Result<Arc<Vec<PlaylistTrackRow>>>;
+    fn list_mixed_playlist_tracks_sorted(&self, playlist_id:i64, sort:PlaylistTrackSortMethod) -> sqlx::Result<Arc<Vec<meliora_library::mixed_playlist::MixedPlaylistRow>>>;
     fn move_playlist_item(&self, item_id: i64, new_position: i64) -> sqlx::Result<()>;
     fn reorder_playlist(&self, playlist_id: i64, new_position: i64) -> sqlx::Result<()>;
     fn get_playlist_item(&self, item_id: i64) -> sqlx::Result<PlaylistItem>;
@@ -200,6 +201,11 @@ impl LibraryAccess for App {
             "list_playlist_tracks_sorted",
             db::list_playlist_tracks_sorted(&pool.0, playlist_id, sort_method),
         )
+    }
+
+    fn list_mixed_playlist_tracks_sorted(&self,playlist_id:i64,sort:PlaylistTrackSortMethod)->sqlx::Result<Arc<Vec<meliora_library::mixed_playlist::MixedPlaylistRow>>>{
+        let pool:&Pool=self.global();
+        blocking_query("list_mixed_playlist_tracks",meliora_library::mixed_playlist::list_for_view(&pool.0,playlist_id,sort))
     }
 
     fn move_playlist_item(&self, item_id: i64, new_position: i64) -> sqlx::Result<()> {

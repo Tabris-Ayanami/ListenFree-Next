@@ -133,6 +133,7 @@ struct MyListEntry {
     /// Canonical first track cover, shared with the detail header: album
     /// artwork when present, otherwise embedded track artwork.
     cover_source: Option<PlaylistCoverSource>,
+    catalog_cover: Option<String>,
 }
 
 /// Active create/rename modal state (`MyListsPage.qml:138-145`).
@@ -250,11 +251,13 @@ async fn load_playlist_entries(pool: sqlx::SqlitePool) -> sqlx::Result<Vec<MyLis
     let playlists = db::list_all_playlists(&pool).await?;
     // One indexed first-item lookup per playlist in a single SQLite statement.
     // No allocation or transfer of every track merely to display its first cover.
-    let covers: std::collections::HashMap<i64, PlaylistCoverSource> =
-        sqlx::query_as::<_, (i64, Option<i64>, Option<i64>)>(
+    // Compare only the first indexed item of each type, never scan a playlist.
+    let covers: std::collections::HashMap<i64,(Option<PlaylistCoverSource>,Option<String>)> =
+        sqlx::query_as::<_,(i64,Option<i64>,Option<i64>,Option<String>,bool)>(
             "SELECT p.id,
                     CASE WHEN a.artwork_id IS NOT NULL THEN a.id END,
-                    CASE WHEN t.artwork_id IS NOT NULL THEN t.id END
+                    CASE WHEN t.artwork_id IS NOT NULL THEN t.id END,
+                    oi.artwork, oi.id IS NOT NULL AND (pi.id IS NULL OR oi.position<pi.position)
              FROM playlist p
              LEFT JOIN playlist_item pi ON pi.id = (
                  SELECT first.id FROM playlist_item first
@@ -262,21 +265,21 @@ async fn load_playlist_entries(pool: sqlx::SqlitePool) -> sqlx::Result<Vec<MyLis
                  WHERE first.playlist_id = p.id
                  ORDER BY first.position, first.id LIMIT 1
              )
-             LEFT JOIN track t ON t.id = pi.track_id
-             LEFT JOIN album a ON a.id = t.album_id",
-        )
-        .fetch_all(&pool)
-        .await?
-        .into_iter()
-        .filter_map(|(id, album, track)| {
-            select_first_track_cover(album, track).map(|source| (id, source))
-        })
-        .collect();
+             LEFT JOIN online_playlist_item oi ON oi.id = (
+                 SELECT first.id FROM online_playlist_item first
+                 WHERE first.playlist_id=p.id ORDER BY first.position,first.id LIMIT 1
+             )
+             LEFT JOIN track t ON t.id=pi.track_id
+             LEFT JOIN album a ON a.id=t.album_id"
+        ).fetch_all(&pool).await?.into_iter().map(|(id,album,track,art,remote)| {
+            (id,if remote{(None,art)}else{(select_first_track_cover(album,track),None)})
+        }).collect();
     Ok(playlists
         .iter()
         .map(|playlist| MyListEntry {
             playlist: playlist.clone(),
-            cover_source: covers.get(&playlist.id).copied(),
+            cover_source: covers.get(&playlist.id).and_then(|v|v.0),
+            catalog_cover: covers.get(&playlist.id).and_then(|v|v.1.clone()),
         })
         .collect())
 }
@@ -308,6 +311,15 @@ async fn matching_track_playlists(
             .to_lowercase()
             .contains(&needle)
         {
+            matched.insert(id);
+        }
+    }
+    // Catalog metadata is stored directly, not as local JSON artist credits.
+    let mut rows=sqlx::query_as::<_,(i64,String,String,String)>(
+        "SELECT playlist_id,title,artist,album FROM online_playlist_item"
+    ).fetch(&pool);
+    while let Some((id,title,artist,album))=rows.try_next().await? {
+        if !matched.contains(&id) && format!("{title} {artist} {album}").to_lowercase().contains(&needle) {
             matched.insert(id);
         }
     }
@@ -1250,6 +1262,10 @@ impl MyListsView {
             PlaylistCoverSource::Album(id) => ManagedImageKey::Album(id),
             PlaylistCoverSource::Track(id) => ManagedImageKey::Track(id),
         });
+        #[cfg(feature="online_sources")]
+        let artwork=artwork.or_else(||entry.catalog_cover.as_deref()
+            .and_then(meliora_core::online_sources::catalog_search::catalog_cover_url)
+            .map(|url|ManagedImageKey::CatalogCover(url.to_string().into())));
         let nav_click = navigation.clone();
         let tile = Self::artwork_tile(
             ("my-list-motion", tile_key).into(),

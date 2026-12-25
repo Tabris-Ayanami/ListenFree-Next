@@ -57,7 +57,7 @@ struct PlaylistEntry {
     album_title: String,
 }
 
-async fn write_m3u(mut w: BufWriter<File>, pool: &SqlitePool, pl_id: i64) -> anyhow::Result<()> {
+async fn write_m3u(mut w: BufWriter<File>, conn: &mut sqlx::SqliteConnection, pl_id: i64) -> anyhow::Result<()> {
     use std::io::Write as _;
     use tokio::io::AsyncWriteExt as _;
 
@@ -65,7 +65,7 @@ async fn write_m3u(mut w: BufWriter<File>, pool: &SqlitePool, pl_id: i64) -> any
 
     {
         let query = include_str!("../../../queries/playlist/list_tracks_for_export.sql");
-        let mut entries = sqlx::query_as(query).bind(pl_id).fetch(pool);
+        let mut entries = sqlx::query_as(query).bind(pl_id).fetch(conn);
         let mut buf = vec![];
         while let Some(PlaylistEntry {
             location,
@@ -94,7 +94,16 @@ async fn write_m3u(mut w: BufWriter<File>, pool: &SqlitePool, pl_id: i64) -> any
     Ok(())
 }
 
+fn mixed_export_toast(){
+    meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(
+        tr!("MIXED_PLAYLIST_EXPORT_UNSUPPORTED","M3U export supports local files only. No mixed playlist was exported.").into()));
+}
 pub fn export_playlist(cx: &App, pl_id: i64, playlist_name: &str) -> anyhow::Result<()> {
+    let pool = cx.global::<Pool>().0.clone();
+    if meliora_core::RUNTIME.block_on(crate::mixed_playlist::online_count(&pool,pl_id))? > 0 {
+        mixed_export_toast();
+        return Ok(());
+    }
     let path_future = cx.prompt_for_new_path(
         directories::UserDirs::new()
             .context("Failed to get user directories")?
@@ -102,8 +111,6 @@ pub fn export_playlist(cx: &App, pl_id: i64, playlist_name: &str) -> anyhow::Res
             .context("Failed to get documents directory")?,
         Some(&format!("{playlist_name}.m3u8")),
     );
-    let pool = cx.global::<Pool>().0.clone();
-
     meliora_core::RUNTIME.spawn(async move {
         let path = match path_future.err_into().await.flatten() {
             Ok(Some(path)) => path,
@@ -111,10 +118,21 @@ pub fn export_playlist(cx: &App, pl_id: i64, playlist_name: &str) -> anyhow::Res
             Err(err) => return error!(?err, "Failed to prompt for path: {err}"),
         };
 
+        // Use one read transaction: check and stream rows from the same snapshot.
+        // If the user added an online entry while the picker was open, do not open/truncate the file.
+        let mut tx=match pool.begin().await {
+            Ok(tx)=>tx,
+            Err(err)=>return error!(?err,"Could not start playlist export"),
+        };
+        match crate::mixed_playlist::has_online_items(&mut tx,pl_id).await {
+            Ok(false)=>{},
+            Ok(true)=>{mixed_export_toast();return;}
+            Err(err)=>return error!(?err,"Could not validate playlist export"),
+        }
         if let Err(err) = File::create(&path)
             .err_into()
             .map_ok(BufWriter::new)
-            .and_then(|f| write_m3u(f, &pool, pl_id))
+            .and_then(|f| write_m3u(f, &mut tx, pl_id))
             .instrument(debug_span!("export_playlist", pl_id, path = %path.display()))
             .await
         {

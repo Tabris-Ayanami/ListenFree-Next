@@ -1385,6 +1385,11 @@ impl ImmersiveView {
             let initial_position_ms = *info.position.read(cx);
             let ambient_field = cx.new(|cx| AmbientField::new(&info, cx));
 
+            #[cfg(feature="online_sources")]
+            {
+                let catalog_likes=crate::ui::library::mixed_catalog::likes_host(cx);
+                cx.observe(&catalog_likes,|_,_,cx|cx.notify()).detach();
+            }
             subscribe_liked_updates(cx, |this: &Self| {
                 this.current_library_track.as_ref().map(|t| t.id)
             });
@@ -1908,6 +1913,10 @@ impl ImmersiveView {
         {
             return (false, false);
         }
+        #[cfg(feature="online_sources")]
+        if let Some(item)=crate::ui::library::mixed_catalog::current_catalog(cx){
+            return (true,crate::ui::library::mixed_catalog::is_liked(item.provider.id(),&item.id,cx));
+        }
         let track_id = self.current_library_track.as_ref().map(|t| t.id);
         #[cfg(feature = "kugou")]
         let is_liked_filled = (track_id.is_some() && self.is_liked.is_some())
@@ -1922,6 +1931,11 @@ impl ImmersiveView {
     }
 
     fn toggle_current_like(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature="online_sources")]
+        if let Some(item)=crate::ui::library::mixed_catalog::current_catalog(cx){
+            crate::ui::library::mixed_catalog::toggle_like(item,cx);
+            return;
+        }
         let track_id = self.current_library_track.as_ref().map(|t| t.id);
         if let Some(track_id) = track_id {
             toggle_like(track_id, cx.entity(), cx);

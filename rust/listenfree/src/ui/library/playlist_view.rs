@@ -33,7 +33,7 @@ use crate::ui::{
         tooltip::build_tooltip,
     },
     library::collection_summary::format_collection_summary,
-    library::context_menus::queue_items_from_playlist_rows,
+    
     library_access::LibraryAccess,
     models::{
         LIKED_SONGS_PLAYLIST_ID, Models, PlaybackInfo, PlaylistEvent, is_track_available_snapshot,
@@ -43,7 +43,8 @@ use crate::ui::{
 };
 use meliora_core::sync::RecoveredMutex;
 use meliora_library::{
-    db::{self, PlaylistTrackRow, PlaylistTrackSortMethod},
+    db::{self, PlaylistTrackSortMethod},
+    mixed_playlist::{self, MixedPlaylistRow},
     playlist::{announce_playlist_update, export_playlist},
     types::{DBString, Playlist, PlaylistType, Track},
 };
@@ -55,6 +56,7 @@ use crate::ui::design::ICON_LG;
 pub(crate) mod layout;
 pub(crate) mod listenfree_header;
 mod song_table;
+pub(crate) mod catalog_row;
 #[allow(dead_code)]
 mod song_table_layout;
 
@@ -145,7 +147,7 @@ fn clear_prefetched_rows(cache: &PrefetchedRowsHandle) {
 fn schedule_row_prefetch(
     state: &Rc<Cell<(u64, usize)>>,
     rows_cache: &PrefetchedRowsHandle,
-    items: &[PlaylistTrackRow],
+    items: &[MixedPlaylistRow],
     center: usize,
     cx: &App,
 ) {
@@ -165,7 +167,7 @@ fn schedule_row_prefetch(
     }
 
     let pool = cx.global::<Pool>().0.clone();
-    let track_ids: Vec<i64> = items[start..end].iter().map(|row| row.track_id).collect();
+    let track_ids: Vec<i64> = items[start..end].iter().filter_map(|row| row.local().map(|r|r.track_id)).collect();
     let rows_cache = rows_cache.clone();
 
     // 丢弃 JoinHandle 即让任务脱离托管
@@ -259,7 +261,7 @@ pub struct PlaylistView {
     /// 汇总行在构造与 reload 时由 `playlist` 推导；render 只 clone 它
     /// （预先算好的字段，与 `ReleaseView` 同法）。
     collection_summary: SharedString,
-    playlist_track_ids: Arc<Vec<PlaylistTrackRow>>,
+    playlist_track_ids: Arc<Vec<MixedPlaylistRow>>,
     /// 每次加载都自增，使晚于新一轮完成的慢加载不能把它覆盖（与
     /// `Table::reload_rows` 同一个守卫）。
     load_generation: u64,
@@ -280,6 +282,7 @@ pub struct PlaylistView {
     prefetch_state: Rc<Cell<(u64, usize)>>,
     /// 歌单首曲（按 `pi.position ASC, pi.id ASC`）的真实封面引用，仅在后台 `reload` 更新。
     cover_source: Option<PlaylistCoverSource>,
+    catalog_cover_source: Option<String>,
     /// Album title/artist labels loaded in one background query, never per visible row.
     album_labels: Arc<FxHashMap<i64, (String, String)>>,
     /// 由 `canvas` 探测到的实际容器尺寸（逻辑像素），驱动 `CollectionPage.qml` 响应式页头。
@@ -295,6 +298,7 @@ pub struct PlaylistView {
     focus_subscriptions: Vec<Subscription>,
     measured_table_width: Option<f32>,
     pending_table_width: Rc<Cell<Option<f32>>>,
+    catalog_menu: catalog_row::Menu,
 }
 
 /// 后台加载落地前显示的占位：id 此刻已知，而「我喜欢的」歌单是固定的系统歌单
@@ -325,6 +329,11 @@ impl PlaylistView {
     ) -> Entity<Self> {
         cx.new(|cx| {
             let playlist_tracker = cx.global::<Models>().playlist_tracker.clone();
+            #[cfg(feature="online_sources")]
+            {
+                let likes=crate::ui::library::mixed_catalog::likes_host(cx);
+                cx.observe(&likes,|_,_,cx|cx.notify()).detach();
+            }
 
             let list_id: gpui::ElementId = format!("playlist-{}", playlist_id).into();
             let initial_full_width = crate::ui::util::full_width_enabled(cx);
@@ -361,6 +370,8 @@ impl PlaylistView {
             .detach();
 
             let focus_handle = cx.focus_handle();
+            let view_weak=cx.weak_entity();
+            let catalog_menu=catalog_row::new_menu(cx,view_weak,focus_handle.clone());
 
             // 换曲时整视图重渲：保持与 release_view / kugou_ranks 相同的全局观测契约。
             if cx.has_global::<PlaybackInfo>() {
@@ -417,6 +428,7 @@ impl PlaylistView {
                 track_row_cache,
                 prefetch_state,
                 cover_source: None,
+                catalog_cover_source: None,
                 album_labels: Arc::new(FxHashMap::default()),
                 measured_size: None,
                 pending_measured_size: Rc::new(Cell::new(None)),
@@ -426,6 +438,7 @@ impl PlaylistView {
                 focus_subscriptions: Vec::new(),
                 measured_table_width: None,
                 pending_table_width: Rc::new(Cell::new(None)),
+                catalog_menu,
             };
             // Restore only after the asynchronous rows and viewport have real bounds.
             // 打开视图时在运行时上加载歌单头部 + 其排序后的曲目列表（见 reload）；
@@ -433,6 +446,14 @@ impl PlaylistView {
             this.reload(cx);
             this
         })
+    }
+
+    #[cfg(feature="online_sources")]
+    fn catalog_menu_command(&mut self,command:crate::ui::search::listenfree_song_context::SongContextCommand,target:crate::ui::search::listenfree_song_context::SongContextTarget,cx:&mut Context<Self>){
+        if target.generation!=self.load_generation{return;}
+        let Some(MixedPlaylistRow::Catalog(row))=self.playlist_track_ids.get(target.row_index) else{return;};
+        if row.track.provider!=target.provider.as_str()||row.track.catalog_id!=target.track_id.as_str(){return;}
+        catalog_row::command(cx,self.playlist_id,&self.playlist_track_ids,-row.id,command);
     }
 
     fn apply_measured_size(&mut self, width: f32, height: f32, cx: &mut Context<Self>) {
@@ -484,7 +505,7 @@ impl PlaylistView {
     fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let items = &self.playlist_track_ids;
         let current = (*self.selected_item_id.read(cx))
-            .and_then(|sel| items.iter().position(|row| row.playlist_item_id == sel));
+            .and_then(|sel| items.iter().position(|row| row.selection_key() == sel));
         let viewport_h: f32 = self
             .scroll_handle
             .0
@@ -510,7 +531,7 @@ impl PlaylistView {
         match action {
             SongNavAction::MoveTo(next_idx) => {
                 if let Some(target_row) = items.get(next_idx) {
-                    let next_id = Some(target_row.playlist_item_id);
+                    let next_id = Some(target_row.selection_key());
                     self.selected_item_id.update(cx, |slot, cx| {
                         if *slot != next_id {
                             *slot = next_id;
@@ -532,20 +553,20 @@ impl PlaylistView {
                     return;
                 };
                 if let Some(target_row) = items.get(idx) {
-                    let track_id = target_row.track_id;
-                    let track = prefetched_track(&self.track_row_cache, track_id).or_else(|| {
-                        cx.get_track_by_id(track_id).ok().inspect(|t| {
-                            insert_prefetched_current(&self.track_row_cache, t.clone());
-                        })
-                    });
-                    if let Some(track) = track
-                        && is_track_available_snapshot(cx, &track)
-                    {
-                        let snapshot = items.clone();
-                        let item_id = target_row.playlist_item_id;
-                        cx.defer(move |cx| {
-                            song_table::play_from_playlist_item(cx, &track, &snapshot, item_id)
-                        });
+                    let snapshot=items.clone();
+                    match target_row {
+                        MixedPlaylistRow::Local{row,..}=>{
+                            let track_id=row.track_id;
+                            let track=prefetched_track(&self.track_row_cache,track_id).or_else(||cx.get_track_by_id(track_id).ok().inspect(|t|{insert_prefetched_current(&self.track_row_cache,t.clone());}));
+                            if let Some(track)=track && is_track_available_snapshot(cx,&track) {
+                                let item_id=row.playlist_item_id;
+                                cx.defer(move|cx|song_table::play_from_playlist_item(cx,&track,&snapshot,item_id));
+                            }
+                        }
+                        MixedPlaylistRow::Catalog(row)=>{
+                            let key=-row.id;
+                            cx.defer(move|cx|catalog_row::activate(cx,&snapshot,key,true));
+                        }
                     }
                 }
             }
@@ -587,7 +608,7 @@ impl PlaylistView {
                             |err| tracing::warn!(error = %err, "playlist header query failed"),
                         )
                         .ok();
-                    let tracks = db::list_playlist_tracks_sorted(&pool, playlist_id, sort_method)
+                    let tracks = mixed_playlist::list_for_view(&pool, playlist_id, sort_method)
                         .await
                         .inspect_err(
                             |err| tracing::warn!(error = %err, "playlist tracks query failed"),
@@ -595,27 +616,26 @@ impl PlaylistView {
                         .ok();
                     // 单行索引查找：始终以歌单自定义顺序首曲为封面，切换排序不跳图；
                     // Err 降级为 None 以保留旧封面，Ok(None) 则清空为空歌单占位符。
-                    let cover = sqlx::query_as::<_, (Option<i64>, Option<i64>)>(
-                        "SELECT \
-                             CASE WHEN a.artwork_id IS NOT NULL THEN a.id END, \
-                             CASE WHEN t.artwork_id IS NOT NULL THEN t.id END \
-                         FROM playlist_item pi \
-                         JOIN track t ON t.id = pi.track_id \
-                         LEFT JOIN album a ON a.id = t.album_id \
-                         WHERE pi.playlist_id = ?1 \
-                         ORDER BY pi.position ASC, pi.id ASC \
-                         LIMIT 1",
+                    let cover = sqlx::query_as::<_, (i64, Option<i64>, Option<i64>, Option<String>)>(
+                        "SELECT kind,album_id,track_id,artwork FROM (
+                           SELECT 0 AS kind,pi.position,pi.id,
+                             CASE WHEN a.artwork_id IS NOT NULL THEN a.id END AS album_id,
+                             CASE WHEN t.artwork_id IS NOT NULL THEN t.id END AS track_id,
+                             NULL AS artwork
+                           FROM playlist_item pi JOIN track t ON t.id=pi.track_id
+                           LEFT JOIN album a ON a.id=t.album_id WHERE pi.playlist_id=?1
+                           UNION ALL SELECT 1,position,id,NULL,NULL,artwork
+                           FROM online_playlist_item WHERE playlist_id=?1
+                         ) ORDER BY position,kind,id LIMIT 1",
                     )
                     .bind(playlist_id)
                     .fetch_optional(&pool)
                     .await
                     .inspect_err(|err| tracing::warn!(error = %err, "playlist cover query failed"))
                     .ok()
-                    .map(|row| {
-                        row.and_then(|(album_id, track_id)| {
-                            select_first_track_cover(album_id, track_id)
-                        })
-                    });
+                    .map(|row| row.map(|(kind,album,track,artwork)| {
+                        if kind==1 {(None,artwork)}else{(select_first_track_cover(album,track),None)}
+                    }).unwrap_or((None,None)));
                     let labels = sqlx::query_as::<_, (i64, String, String)>(
                         "SELECT a.id, a.title, a.artist_display_override FROM album a JOIN (
                             SELECT DISTINCT t.album_id FROM playlist_item pi
@@ -657,8 +677,9 @@ impl PlaylistView {
                 if let Some(tracks) = loaded.1 {
                     this.playlist_track_ids = tracks;
                 }
-                if let Some(cover_source) = loaded.2 {
+                if let Some((cover_source,catalog_cover)) = loaded.2 {
                     this.cover_source = cover_source;
+                    this.catalog_cover_source = catalog_cover;
                 }
                 if let Some(labels) = loaded.3 {
                     this.album_labels = labels;
@@ -841,16 +862,13 @@ impl PlaylistView {
                 return None;
             }
             if target_index < playlist_track_ids.len() {
-                let target_item_id = playlist_track_ids[target_index].playlist_item_id;
-                let target_item = cx.get_playlist_item(target_item_id).ok()?;
+                let target=entry_position(&playlist_track_ids[target_index],cx)?;
                 Some(match position {
-                    DropPosition::Before => target_item.position,
-                    DropPosition::After => target_item.position + 1,
+                    DropPosition::Before => target,
+                    DropPosition::After => target + 1,
                 })
             } else {
-                let last_item_id = playlist_track_ids.last()?.playlist_item_id;
-                let last_item = cx.get_playlist_item(last_item_id).ok()?;
-                Some(last_item.position + 1)
+                Some(entry_position(playlist_track_ids.last()?,cx)?+1)
             }
         })
     }
@@ -895,6 +913,8 @@ impl Render for PlaylistView {
         check_drag_cancelled(self.drag_drop_manager.clone(), cx);
 
         let items_clone = self.playlist_track_ids.clone();
+        let catalog_menu=self.catalog_menu.clone();
+        let catalog_generation=self.load_generation;
         let views_model = self.views.clone();
         let render_counter = self.render_counter.clone();
         let pl_id = self.playlist.id;
@@ -1046,13 +1066,13 @@ impl Render for PlaylistView {
             let snapshot = items_clone.clone();
             Rc::new(move |cx| {
                 let playlist_tracks = if snapshot.is_empty() {
-                    cx.list_playlist_tracks_sorted(playlist_id, current_sort)
+                    cx.list_mixed_playlist_tracks_sorted(playlist_id, current_sort)
                         .unwrap_or_default()
                 } else {
                     snapshot.clone()
                 };
 
-                queue_items_from_playlist_rows(&playlist_tracks)
+                mixed_queue(&playlist_tracks,cx).unwrap_or_default()
             })
         };
 
@@ -1072,6 +1092,7 @@ impl Render for PlaylistView {
                 // Meliora SQLite playlist table has no play-count column; never fabricate one.
                 play_count: None,
                 cover_source: self.cover_source,
+                catalog_cover_source: self.catalog_cover_source.clone(),
                 is_system_playlist,
                 track_count: item_count,
                 page_width: page_w,
@@ -1280,6 +1301,53 @@ impl Render for PlaylistView {
                                     this.finish_drag_move(before, scrolled, window, cx);
                                 },
                             ))
+                            .on_drag_move::<catalog_row::CatalogPlaylistDrag>(cx.listener(
+                                move |this,event:&DragMoveEvent<catalog_row::CatalogPlaylistDrag>,window,cx|{
+                                    let before={let m=this.drag_drop_manager.read(cx);(m.state.is_dragging,m.state.drop_target)};
+                                    let reduced_motion=reduced_motion_enabled(cx);
+                                    let scrolled=handle_external_drag_move(this.drag_drop_manager.clone(),this.scroll_handle.clone().into(),
+                                        event.event.position,event.bounds,item_count,cx,reduced_motion);
+                                    let drag=event.drag(cx);
+                                    let internal=(drag.playlist_id==this.playlist.id && this.is_custom_sort()).then_some(drag.source_index);
+                                    if let Some(index)=internal {
+                                        this.drag_drop_manager.update(cx,|m,_|m.state.dragging_indices=vec![index]);
+                                    }
+                                    this.finish_drag_move(before,scrolled,window,cx);
+                                }
+                            ))
+                            .on_drop(cx.listener(
+                                move |this:&mut PlaylistView,drag:&catalog_row::CatalogPlaylistDrag,_,cx|{
+                                    let target=this.drag_drop_manager.read(cx).state.drop_target;
+                                    this.drag_drop_manager.update(cx,|m,_|m.state.end_drag());
+                                    let pool=cx.global::<Pool>().0.clone();
+                                    let tracker=cx.global::<Models>().playlist_tracker.clone();
+                                    let playlist_id=this.playlist.id;
+                                    let track=drag.track.clone();
+                                    let id=drag.item_id;
+                                    let internal=drag.playlist_id==playlist_id;
+                                    let position=if internal{
+                                        if !this.is_custom_sort() || !matches!(this.playlist_track_ids.get(drag.source_index),
+                                            Some(MixedPlaylistRow::Catalog(row)) if row.id==id){cx.notify();return;}
+                                        let Some((idx,pos))=target else{cx.notify();return;};
+                                        let destination=crate::ui::components::drag_drop::calculate_move_target(drag.source_index,idx,pos);
+                                        if destination==drag.source_index{cx.notify();return;}
+                                        this.playlist_track_ids.get(destination).and_then(|row|entry_position(row,cx))
+                                    } else if this.is_custom_sort(){this.resolve_target_position(target,cx)} else {None};
+                                    if internal && position.is_none(){cx.notify();return;}
+                                    cx.spawn(async move|_,cx|{
+                                        let task=meliora_core::RUNTIME.spawn(async move{
+                                            if internal{mixed_playlist::move_online(&pool,playlist_id,id,position.unwrap()).await.map(|_|true)}
+                                            else{mixed_playlist::add_at(&pool,playlist_id,track,position).await}
+                                        });
+                                        match task.await{
+                                            Ok(Ok(true))=>announce_playlist_update(&tracker,cx,playlist_id),
+                                            Ok(Ok(false))=>{},
+                                            err=>tracing::warn!(?err,"mixed playlist drop failed"),
+                                        }
+                                    }).detach();
+                                    cx.notify();
+                                }
+                            ))
                             .on_drop(cx.listener(
                                 move |this: &mut PlaylistView, drag_data: &TrackDragData, _, cx| {
                                     let is_internal = drag_data
@@ -1300,7 +1368,7 @@ impl Render for PlaylistView {
                                                 // （异步 PlaylistUpdated）：陈旧的源索
                                                 // 引在这里绝不能 panic。
                                                 let Some(source_row) =
-                                                    playlist_track_ids.get(from_idx)
+                                                    playlist_track_ids.get(from_idx).and_then(MixedPlaylistRow::local)
                                                 else {
                                                     return;
                                                 };
@@ -1323,32 +1391,12 @@ impl Render for PlaylistView {
                                                 }
                                                 let item_id = source_row.playlist_item_id;
 
-                                                let new_position = if to_idx < playlist_track_ids.len() {
-                                                    let target_item_id = playlist_track_ids[to_idx].playlist_item_id;
-                                                    // 条目缺失（并发移除）时跳过这次移动，
-                                                    // 而不是让处理器 panic
-                                                    let target_item = match cx.get_playlist_item(target_item_id) {
-                                                        Ok(item) => item,
-                                                        Err(e) => {
-                                                            error!("Failed to move playlist item {}: {}", item_id, e);
-                                                            return;
-                                                        }
-                                                    };
-                                                    target_item.position
-                                                } else if let Some(last_row) = playlist_track_ids.last() {
-                                                    // 最后一行（to_idx 越过末尾）
-                                                    let last_item = match cx.get_playlist_item(last_row.playlist_item_id) {
-                                                        Ok(item) => item,
-                                                        Err(e) => {
-                                                            error!("Failed to move playlist item {}: {}", last_row.playlist_item_id, e);
-                                                            return;
-                                                        }
-                                                    };
-                                                    last_item.position + 1
-                                                } else {
-                                                    // 快照为空：没有可参照的移动目标
-                                                    return;
+                                                let new_position=if let Some(target)=playlist_track_ids.get(to_idx){
+                                                    entry_position(target,cx)
+                                                }else{
+                                                    playlist_track_ids.last().and_then(|row|entry_position(row,cx)).map(|p|p+1)
                                                 };
+                                                let Some(new_position)=new_position else{return;};
 
                                                 if let Err(e) = cx.move_playlist_item(item_id, new_position)
                                                 {
@@ -1426,6 +1474,13 @@ impl Render for PlaylistView {
                                             let selected_item_id = selected_item_id.clone();
                                             let list_focused = list_focused.clone();
                                             let table_focus_handle = table_focus_handle.clone();
+                                            let Some(item)=item.local() else {
+                                                let MixedPlaylistRow::Catalog(remote)=item else{unreachable!()};
+                                                return div().h(px(row_height)).child(catalog_row::render(
+                                                    cx,remote.clone(),idx,pl_id,row_queue_snapshot,
+                                                    table_layout,selected_item_id,list_focused,table_focus_handle,catalog_menu.clone(),catalog_generation,drag_drop_manager.clone(),
+                                                )).into_any_element();
+                                            };
                                             let playlist_item_id = item.playlist_item_id;
                                             let track_id = item.track_id;
 
@@ -1509,7 +1564,7 @@ impl Render for PlaylistView {
                                                     },
                                                     cx,
                                                 ),
-                                            )
+                                            ).into_any_element()
                                         })
                                         .collect()
                                 })
@@ -1528,14 +1583,40 @@ impl Render for PlaylistView {
                             ),
                     ),
             )
+            .child(catalog_row::overlay(&self.catalog_menu))
+    }
+}
+
+pub(crate) fn mixed_item(row:&MixedPlaylistRow,cx:&App)->Option<QueueItemData>{
+    match row {
+        MixedPlaylistRow::Local{row,..}=>Some(QueueItemData::new(row.location.clone().into(),Some(row.track_id),(row.album_id>0).then_some(row.album_id))),
+        MixedPlaylistRow::Catalog(_row)=>{
+            #[cfg(feature="online_sources")]{return crate::ui::library::mixed_catalog::queue_item(row,cx);}
+            #[cfg(not(feature="online_sources"))]{let _=cx;None}
+        }
+    }
+}
+pub(crate) fn mixed_queue(rows:&[MixedPlaylistRow],cx:&App)->Option<Vec<QueueItemData>>{
+    let items:Option<Vec<_>>=rows.iter().map(|r|mixed_item(r,cx)).collect();
+    if items.is_none() {
+        let zh=cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.language.starts_with("zh");
+        meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(
+            (if zh{"歌单含尚未获得播放授权的在线曲目，未更改队列。"}else{"Playlist contains online tracks without current playback authorization; queue unchanged."}).into()));
+    }
+    items
+}
+fn entry_position(row:&MixedPlaylistRow,cx:&App)->Option<i64>{
+    match row{
+        MixedPlaylistRow::Local{row,..}=>cx.get_playlist_item(row.playlist_item_id).ok().map(|r|r.position),
+        MixedPlaylistRow::Catalog(row)=>Some(row.position),
     }
 }
 
 /// `None` = 查询失败（DB 错误），调用方按「失败保留旧快照」惯例处理——
 /// 绝不能把 Err 吞成空表再去替换队列（bd71f6e0ec 同型：静默清空队列）。
 pub fn find_playlist_tracks(cx: &mut App, playlist_id: i64) -> Option<Vec<QueueItemData>> {
-    match cx.list_playlist_tracks(playlist_id) {
-        Ok(rows) => Some(queue_items_from_playlist_rows(&rows)),
+    match cx.list_mixed_playlist_tracks_sorted(playlist_id,PlaylistTrackSortMethod::Custom) {
+        Ok(rows) => mixed_queue(&rows,cx),
         Err(err) => {
             tracing::warn!("playlist {playlist_id}: could not load tracks: {err}");
             None

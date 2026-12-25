@@ -485,6 +485,22 @@ impl Render for PlaylistList {
                     )
                     .drag_over::<DragData>(|style, _, _, _| style.bg(rgba(0x88888822)))
                 })
+                .drag_over::<crate::ui::library::playlist_view::catalog_row::CatalogPlaylistDrag>(|style,_,_,_|style.bg(rgba(0x88888822)))
+                .on_drop(cx.listener(move |_:&mut PlaylistList,drag:&crate::ui::library::playlist_view::catalog_row::CatalogPlaylistDrag,_,cx|{
+                    if drag.playlist_id==pl_id{return;}
+                    let track=drag.track.clone();
+                    let pool=cx.global::<Pool>().0.clone();
+                    let tracker=cx.global::<Models>().playlist_tracker.clone();
+                    cx.spawn(async move|_,cx|{
+                        match meliora_core::RUNTIME.spawn(async move{
+                            meliora_library::mixed_playlist::add(&pool,pl_id,track).await
+                        }).await{
+                            Ok(Ok(true))=>announce_playlist_update(&tracker,cx,pl_id),
+                            Ok(Ok(false))=>{},
+                            err=>tracing::warn!(?err,"catalog playlist copy failed"),
+                        }
+                    }).detach();
+                }))
                 .drag_over::<TrackDragData>(|style, _, _, _| style.bg(rgba(0x88888822)))
                 .drag_over::<AlbumDragData>(|style, _, _, _| style.bg(rgba(0x88888822)))
                 .on_drop(cx.listener(

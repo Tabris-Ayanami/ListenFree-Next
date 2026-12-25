@@ -198,6 +198,8 @@ pub(crate) mod my_lists;
 #[cfg(feature = "online_sources")]
 pub(crate) mod saved_catalog;
 #[cfg(feature = "online_sources")]
+pub(crate) mod mixed_catalog;
+#[cfg(feature = "online_sources")]
 pub(crate) mod listenfree_radio;
 #[cfg(feature = "online_sources")]
 pub(crate) mod radio_host;
