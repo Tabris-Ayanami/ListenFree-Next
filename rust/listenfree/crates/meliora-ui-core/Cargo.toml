@@ -7,7 +7,9 @@ publish = false
 
 [features]
 kugou = []
-online_sources = []
+# Keep standalone UI-core tests/builds self-contained; root workspace
+# feature unification must not hide the dependencies of gated UI code.
+online_sources = ["meliora-core/online_sources", "meliora-playback/online_sources", "meliora-settings/online_sources"]
 
 [dependencies]
 anyhow = "1"
