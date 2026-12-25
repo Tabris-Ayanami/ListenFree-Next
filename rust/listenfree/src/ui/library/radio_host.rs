@@ -27,6 +27,22 @@ pub fn host(cx: &mut App) -> Entity<RadioHost> {
     entity.update(cx, |this, cx| this.on_route(cx));
     entity
 }
+/// Stable favorite identity used by the original My Lists grid. No stream URL.
+pub(crate) fn saved_key(row: &core::Row) -> String {
+    view_id(row).canonical_key()
+}
+
+pub(crate) fn activate_saved(id: core::Identity, cx: &mut App) {
+    host(cx).update(cx, |this, cx| this.open_saved(&id, cx));
+}
+
+pub(crate) fn remove_saved(id: core::Identity, cx: &mut App) {
+    host(cx).update(cx, |this, cx| {
+        let Some(row) = this.favorites.iter().find(|row| row.identity == id).cloned() else { return; };
+        this.set_favorite(row, false, cx);
+    });
+}
+
 pub fn current_query(cx: &App) -> Option<String> {
     cx.try_global::<GlobalRadio>()
         .map(|g| g.0.read(cx).filter.clone())
@@ -108,8 +124,9 @@ pub struct RadioHost {
     directory: Arc<core::Directory>,
     state: RadioSnapshot,
     rows: Vec<core::Row>,
-    favorites: Vec<core::Row>,
+    favorites: Arc<Vec<core::Row>>,
     favorite_store_ok: bool,
+    return_to_my_lists: bool,
     covers: Rc<RefCell<BTreeMap<String, String>>>,
     pending: Option<tokio::task::AbortHandle>,
     debounce_task: Option<tokio::task::AbortHandle>,
@@ -130,7 +147,7 @@ impl RadioHost {
         let favorite_store_ok = favorite_result.is_ok();
         state.capabilities.allow_favorite = favorite_store_ok;
         state.capabilities.allow_favorites_toggle = favorite_store_ok;
-        let favorites = favorite_result.unwrap_or_default();
+        let favorites = Arc::new(favorite_result.unwrap_or_default());
         let covers = Rc::new(RefCell::new(BTreeMap::<String, String>::new()));
         let covers_for_view = covers.clone();
         view.update(cx, |v, cx| {
@@ -176,6 +193,7 @@ impl RadioHost {
             rows: vec![],
             favorites,
             favorite_store_ok,
+            return_to_my_lists: false,
             covers,
             pending: None,
             debounce_task: None,
@@ -186,6 +204,76 @@ impl RadioHost {
             providers: HashMap::new(),
         }
     }
+    /// Shared snapshot for the original favorites grid; no per-frame file I/O
+    /// or repeated copies of the collection itself.
+    pub(crate) fn favorite_snapshot(&self) -> (Arc<Vec<core::Row>>, bool) {
+        (self.favorites.clone(), self.favorite_store_ok)
+    }
+
+    fn set_favorite(&mut self, row: core::Row, wanted: bool, cx: &mut Context<Self>) {
+        if !self.favorite_store_ok { return; }
+        let present = self.favorites.iter().any(|r| r.identity == row.identity);
+        if present == wanted { return; }
+        let mut next = self.favorites.as_ref().clone();
+        next.retain(|r| r.identity != row.identity);
+        if wanted { next.insert(0, row); }
+        match core::save_favorites(&meliora_core::paths::data_dir(), &next) {
+            Ok(()) => {
+                self.favorites = Arc::new(next);
+                self.state.favorites_revision = self.state.favorites_revision.wrapping_add(1);
+                if is_scope(cx) && self.state.favorites_only { self.load(false, cx); }
+                else { self.sync(cx); }
+            }
+            Err(_) => {
+                let message = loc(cx, "收藏保存失败，原数据未变更", "Could not save favorites; original data unchanged");
+                if !is_scope(cx) {
+                    meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(message.clone().into()));
+                }
+                self.state.error = Some(message);
+                self.sync(cx);
+            }
+        }
+    }
+
+    /// MyListsPage.qml activates a podcast by navigating to its actual
+    /// RadioPage directory; stations/programs currently have no authorized
+    /// playback backend and must not silently play or resolve media.
+    fn open_saved(&mut self, identity: &core::Identity, cx: &mut Context<Self>) {
+        let Some(row) = self.favorites.iter().find(|r| &r.identity == identity).cloned() else { return; };
+        if identity.kind != core::Kind::Podcast {
+            let text = loc(cx, "已收藏此电台或节目；授权音频播放尚未接通。",
+                "This station or program is saved; authorized audio playback is not connected.");
+            meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(text.into()));
+            return;
+        }
+        if let Some(p) = self.pending.take() { p.abort(); }
+        if let Some(p) = self.debounce_task.take() { p.abort(); }
+        self.debounce_serial = self.debounce_serial.wrapping_add(1);
+        self.state.generation = self.state.generation.wrapping_add(1);
+        self.state.provider = RadioProvider::Netease;
+        self.state.mode = RadioMode::Podcast;
+        self.state.selected_category.clear();
+        self.state.categories = Arc::from([]);
+        self.state.page = 1;
+        self.state.favorites_only = false;
+        self.state.filter_text.clear();
+        self.filter.clear();
+        self.state.active_podcast = Some(RadioPodcastHeader::new(view_id(&row), row.title));
+        self.return_state = None;
+        self.return_to_my_lists = true;
+        self.rows.clear();
+        self.state.total = None;
+        self.state.has_more = false;
+        self.state.error = None;
+        self.state.busy = false;
+        self.loaded = false;
+        if is_scope(cx) { self.load(false, cx); }
+        else {
+            let nav = cx.global::<Models>().switcher_model.clone();
+            cx.defer(move |cx| nav.update(cx, |_, cx| cx.emit(ViewSwitchMessage::Radio)));
+        }
+    }
+
     fn on_route(&mut self, cx: &mut Context<Self>) {
         if is_scope(cx) {
             if !self.loaded && !self.state.busy {
@@ -194,6 +282,13 @@ impl RadioHost {
                 self.sync(cx);
             }
         } else {
+            if self.return_to_my_lists && cx.global::<Models>().switcher_model.read(cx).current() == ViewSwitchMessage::MyLists {
+                self.return_to_my_lists = false;
+                self.state.active_podcast = None;
+                self.state.favorites_only = true;
+                self.state.page = 1;
+                self.loaded = false;
+            }
             if let Some(p) = self.pending.take() {
                 p.abort();
                 self.state.busy = false;
@@ -330,6 +425,7 @@ impl RadioHost {
                 generation,
                 ..
             } if generation == self.state.generation => {
+                self.return_to_my_lists = false;
                 self.providers.insert(
                     self.state.provider,
                     ProviderState {
@@ -366,6 +462,7 @@ impl RadioHost {
                 if generation == self.state.generation
                     && self.state.provider == RadioProvider::Netease =>
             {
+                self.return_to_my_lists = false;
                 self.state.mode = mode;
                 self.state.active_podcast = None;
                 self.return_state = None;
@@ -388,6 +485,7 @@ impl RadioHost {
                 favorites_only,
                 generation,
             } if generation == self.state.generation && self.favorite_store_ok => {
+                self.return_to_my_lists = false;
                 self.state.favorites_only = favorites_only;
                 self.state.active_podcast = None;
                 self.return_state = None;
@@ -417,6 +515,7 @@ impl RadioHost {
                 else {
                     return;
                 };
+                self.return_to_my_lists = false;
                 self.return_state = Some((
                     self.state.page,
                     self.state.selected_category.clone(),
@@ -442,6 +541,21 @@ impl RadioHost {
                     .is_some_and(|p| p.id == podcast_id) =>
             {
                 self.state.active_podcast = None;
+                if std::mem::take(&mut self.return_to_my_lists) {
+                    if let Some(p) = self.pending.take() { p.abort(); }
+                    self.state.busy = false;
+                    self.state.favorites_only = true;
+                    self.state.page = 1;
+                    self.loaded = false;
+                    let nav = cx.global::<Models>().switcher_model.clone();
+                    cx.defer(move |cx| nav.update(cx, |history, cx| {
+                        let route = if history.previous() == Some(ViewSwitchMessage::MyLists) {
+                            ViewSwitchMessage::Back
+                        } else { ViewSwitchMessage::MyLists };
+                        cx.emit(route);
+                    }));
+                    return;
+                }
                 if let Some((page, category, query, favorites)) = self.return_state.take() {
                     self.state.page = if query == self.state.filter_text {
                         page
@@ -463,27 +577,7 @@ impl RadioHost {
                 let Some(row) = self.rows.iter().find(|r| view_id(r) == item_id).cloned() else {
                     return;
                 };
-                let mut next = self.favorites.clone();
-                next.retain(|r| r.identity != row.identity);
-                if next_favorite {
-                    next.insert(0, row);
-                }
-                if core::save_favorites(&meliora_core::paths::data_dir(), &next).is_ok() {
-                    self.favorites = next;
-                    self.state.favorites_revision = self.state.favorites_revision.wrapping_add(1);
-                    if self.state.favorites_only {
-                        self.load(false, cx);
-                    } else {
-                        self.sync(cx);
-                    }
-                } else {
-                    self.state.error = Some(loc(
-                        cx,
-                        "收藏保存失败，原数据未变更",
-                        "Could not save favorites; original data unchanged",
-                    ));
-                    self.sync(cx);
-                }
+                self.set_favorite(row, next_favorite, cx);
             }
             RadioEvent::FilterChanged {
                 filter_text,

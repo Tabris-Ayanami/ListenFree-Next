@@ -1,5 +1,5 @@
-//! ListenFree-style "我的收藏" (`MyListsPage.qml`) local playlist grid and
-//! management view.
+//! ListenFree-style "我的收藏" (`MyListsPage.qml`) local playlist and saved
+//! radio/podcast grid and management view.
 //!
 //! Semantic source of truth (read-only pinned reference
 //! `ListenFree-desktop@09e69cfe03520709aa6b131adbda131516214371`):
@@ -29,13 +29,11 @@
 //!   `AppShell` route/filter/scroll integration.
 //!
 //! Explicit differences / unwired backend capabilities (honestly marked):
-//! - **Main routing (#36)**: this PR only registers `pub(crate) mod my_lists;`
-//!   in `ui/library.rs`; sidebar `MyFavorites` still routes to Liked Songs
-//!   until Dot connects it in #36.
-//! - **Radio tab & online refresh**: kept in their exact QML positions with
-//!   honest empty/disabled states (`opacity: 0.38`, no fabricated items or
-//!   no-op success toasts). Online `更新网络歌单` context menu action is
-//!   hidden for local SQLite playlists (matching `visible: !!reference`).
+//! - **Radio tab**: online_sources shares RadioHost's actual private favorite
+//!   store, the original ArtworkTile grid and metadata filter. Opening a saved
+//!   podcast navigates to the actual directory; station/program play remains
+//!   explicitly unavailable until a lawful authorized audio path exists.
+//!   Online collection refresh remains pending and is not a no-op success.
 //! - **`collectionMorph`**: shared hero-flight overlay is not yet implemented
 //!   in Rust/GPUI; card activation routes directly via
 //!   `ViewSwitchMessage::Playlist(id)`.
@@ -94,6 +92,36 @@ pub(crate) mod layout;
 
 use super::playlist_view::layout::{PlaylistCoverSource, select_first_track_cover};
 pub(crate) use layout::{CollectionTab, MyListsNavigationState};
+#[cfg(feature = "online_sources")]
+use meliora_core::online_sources::radio_catalog::{Row as RadioFavorite, Provider as RadioProvider, Kind as RadioKind};
+
+#[cfg(feature = "online_sources")]
+fn radio_source(provider: RadioProvider, zh: bool) -> &'static str {
+    match provider {
+        RadioProvider::Icecast => "Icecast",
+        RadioProvider::Browser => "Radio Browser",
+        RadioProvider::Netease => if zh { "网易云" } else { "NetEase" },
+    }
+}
+
+#[cfg(feature = "online_sources")]
+fn radio_subtitle(row: &RadioFavorite, zh: bool) -> SharedString {
+    let kind = match (row.identity.kind, zh) {
+        (RadioKind::Podcast, true) => "播客",
+        (RadioKind::Station, true) => "直播",
+        (RadioKind::Program, true) => "节目",
+        (RadioKind::Podcast, false) => "Podcast",
+        (RadioKind::Station, false) => "Live",
+        (RadioKind::Program, false) => "Program",
+    };
+    format!("{} · {}", radio_source(row.identity.provider, zh), kind).into()
+}
+
+#[cfg(feature = "online_sources")]
+fn radio_matches(row: &RadioFavorite, filter: &str, zh: bool) -> bool {
+    let joined = format!("{} {} {}", row.title, row.artist, radio_source(row.identity.provider, zh));
+    joined.to_lowercase().contains(&filter.trim().to_lowercase())
+}
 
 /// Snapshot row loaded off the UI thread when playlists or library contents change.
 #[derive(Clone, Debug)]
@@ -293,6 +321,14 @@ pub struct MyListsView {
     name_popup: Option<NamePopupState>,
     name_input: Entity<Textbox>,
     page_focus: FocusHandle,
+    #[cfg(feature = "online_sources")]
+    radio_entries: Arc<Vec<RadioFavorite>>,
+    #[cfg(feature = "online_sources")]
+    radio_filtered_cache: Option<Arc<Vec<RadioFavorite>>>,
+    #[cfg(feature = "online_sources")]
+    radio_store_ok: bool,
+    #[cfg(feature = "online_sources")]
+    radio_zh: bool,
 }
 
 impl MyListsView {
@@ -329,6 +365,33 @@ impl MyListsView {
             })
             .detach();
 
+            #[cfg(feature = "online_sources")]
+            let (radio_entries, radio_store_ok, radio_zh) = {
+                let radio = super::radio_host::host(cx);
+                let (rows, ok) = radio.read(cx).favorite_snapshot();
+                cx.observe(&radio, |this, radio, cx| {
+                    let (rows, ok) = radio.read(cx).favorite_snapshot();
+                    if !Arc::ptr_eq(&this.radio_entries, &rows) || this.radio_store_ok != ok {
+                        this.radio_entries = rows;
+                        this.radio_store_ok = ok;
+                        this.radio_filtered_cache = None;
+                        this.apply_pending_scroll_restore();
+                        cx.notify();
+                    }
+                }).detach();
+                let settings = cx.global::<meliora_settings::SettingsGlobal>().model.clone();
+                let zh = settings.read(cx).interface.language.starts_with("zh");
+                cx.observe(&settings, |this, settings, cx| {
+                    let zh = settings.read(cx).interface.language.starts_with("zh");
+                    if this.radio_zh != zh {
+                        this.radio_zh = zh;
+                        this.radio_filtered_cache = None;
+                        this.apply_pending_scroll_restore();
+                        cx.notify();
+                    }
+                }).detach();
+                (rows, ok, zh)
+            };
             let mut this = Self {
                 entries: Arc::new(Vec::new()),
                 filtered_cache: None,
@@ -354,6 +417,14 @@ impl MyListsView {
                 name_popup: None,
                 name_input,
                 page_focus: cx.focus_handle().tab_stop(false),
+                #[cfg(feature = "online_sources")]
+                radio_entries,
+                #[cfg(feature = "online_sources")]
+                radio_filtered_cache: None,
+                #[cfg(feature = "online_sources")]
+                radio_store_ok,
+                #[cfg(feature = "online_sources")]
+                radio_zh,
             };
             this.reload(cx);
             this
@@ -385,7 +456,12 @@ impl MyListsView {
         state: MyListsNavigationState,
         cx: &mut Context<Self>,
     ) {
+        let changed_tab = self.collection_tab != state.tab;
         self.collection_tab = state.tab;
+        if changed_tab {
+            self.filter_generation = self.filter_generation.wrapping_add(1);
+            self.schedule_track_filter(cx);
+        }
         let target = state.tab.index() as f32;
         self.tab_indicator_progress = target;
         self.tab_indicator_target = target;
@@ -402,6 +478,8 @@ impl MyListsView {
             self.filter_text = next;
             self.track_matches.clear();
             self.filtered_cache = None;
+            #[cfg(feature = "online_sources")]
+            { self.radio_filtered_cache = None; }
             self.filter_generation = self.filter_generation.wrapping_add(1);
             self.schedule_track_filter(cx);
             self.apply_pending_scroll_restore();
@@ -410,7 +488,7 @@ impl MyListsView {
     }
 
     fn schedule_track_filter(&mut self, cx: &mut Context<Self>) {
-        if self.filter_text.is_empty() {
+        if self.filter_text.is_empty() || self.collection_tab.is_radio() {
             self.track_matches.clear();
             self.filter_queued = false;
             return;
@@ -480,6 +558,8 @@ impl MyListsView {
             return;
         }
         self.collection_tab = tab;
+        self.filter_generation = self.filter_generation.wrapping_add(1);
+        self.schedule_track_filter(cx);
         self.pending_delete_playlist = None;
         self.restore_scroll = None;
         self.scroll
@@ -516,7 +596,8 @@ impl MyListsView {
     }
 
     fn apply_pending_scroll_restore(&mut self) {
-        if self.reload_in_flight || (!self.filter_text.is_empty() && self.filter_in_flight) {
+        if !self.collection_tab.is_radio()
+            && (self.reload_in_flight || (!self.filter_text.is_empty() && self.filter_in_flight)) {
             return;
         }
         let (Some(saved_y), Some((page_w, page_h))) = (self.restore_scroll, self.measured_size)
@@ -525,7 +606,10 @@ impl MyListsView {
         };
         let metrics = layout::compute_my_lists_grid_layout(page_w, page_h);
         let item_count = if self.collection_tab.is_radio() {
-            0
+            #[cfg(feature = "online_sources")]
+            { self.filtered_radio_entries().len() }
+            #[cfg(not(feature = "online_sources"))]
+            { 0 }
         } else {
             self.filtered_entries().len()
         };
@@ -615,6 +699,17 @@ impl MyListsView {
         );
         self.filtered_cache = Some(entries.clone());
         entries
+    }
+
+    #[cfg(feature = "online_sources")]
+    fn filtered_radio_entries(&mut self) -> Arc<Vec<RadioFavorite>> {
+        if self.filter_text.is_empty() { return self.radio_entries.clone(); }
+        if let Some(rows) = &self.radio_filtered_cache { return rows.clone(); }
+        let rows: Arc<Vec<RadioFavorite>> = Arc::new(self.radio_entries.iter()
+            .filter(|row| radio_matches(row, &self.filter_text, self.radio_zh))
+            .cloned().collect());
+        self.radio_filtered_cache = Some(rows.clone());
+        rows
     }
 
     fn is_system_playlist_id(&self, playlist_id: i64) -> bool {
@@ -809,27 +904,26 @@ impl MyListsView {
         }
     }
 
-    fn render_tile(
-        entry: &MyListEntry,
+    /// One QML ArtworkTile geometry, typography and motion implementation for
+    /// both local playlist and online radio-favorite cards. The host provides
+    /// typed data/identity and real actions; rendering never looks up the DB.
+    fn artwork_tile(
+        motion_id: ElementId,
+        tile_id: ElementId,
+        image_id: ElementId,
+        title: SharedString,
+        subtitle: SharedString,
+        artwork: Option<ManagedImageKey>,
         metrics: layout::MyListsGridLayout,
-        navigation: &Entity<NavigationHistory>,
-        view_weak: &WeakEntity<Self>,
-        pending_delete_playlist: Option<i64>,
         theme: &Theme,
+        on_activate: impl Fn(&mut App) + 'static,
         window: &mut Window,
         cx: &mut App,
-    ) -> AnyElement {
-        let playlist = &entry.playlist;
-        let pl_id = playlist.id;
-        let tile_key = pl_id as u64;
-        let is_system = playlist.playlist_type == PlaylistType::System;
-        let caps = layout::playlist_menu_capabilities(is_system);
-        let title = playlist_display_title(playlist);
-        let subtitle = format_playlist_subtitle(playlist.track_count);
+    ) -> Stateful<Div> {
         let title_color = theme.text;
         let subtitle_color = theme.text_secondary;
 
-        let motion = window.use_keyed_state(("my-list-motion", tile_key), cx, |_, _| {
+        let motion = window.use_keyed_state(motion_id, cx, |_, _| {
             TileMotion::default()
         });
         let reduced = reduced_motion_enabled(cx);
@@ -868,14 +962,10 @@ impl MyListsView {
                     .size(px(glyph_size))
                     .text_color(rgba(0xffffffe0)),
             )
-            .when_some(entry.cover_source, |this, source| {
-                let key = match source {
-                    PlaylistCoverSource::Album(id) => ManagedImageKey::Album(id),
-                    PlaylistCoverSource::Track(id) => ManagedImageKey::Track(id),
-                };
+            .when_some(artwork, |this, key| {
                 this.child(
                     div().absolute().top_0().left_0().size(px(side)).child(
-                        managed_image(("my-list-art", tile_key), key)
+                        managed_image(image_id, key)
                             .size(px(side))
                             .rounded(px(radius))
                             .thumb_max(thumb_pixels)
@@ -888,12 +978,11 @@ impl MyListsView {
         let down = motion.clone();
         let up = motion.clone();
         let up_out = motion;
-        let nav_click = navigation.clone();
 
         // Keep the hitbox fixed at tile_size × (tile_size + 43) while scaling the
         // visual subtree around its center so hover never oscillates on edges.
-        let tile = div()
-            .id(("my-list-tile", tile_key))
+        div()
+            .id(tile_id)
             .relative()
             .w(px(metrics.tile_size))
             .h(px(metrics.tile_height))
@@ -942,7 +1031,7 @@ impl MyListsView {
                 });
             })
             .on_click(move |_, _, cx| {
-                Self::navigate_to_playlist(&nav_click, pl_id, cx);
+                on_activate(cx);
             })
             .child(
                 div()
@@ -979,7 +1068,39 @@ impl MyListsView {
                             .text_ellipsis()
                             .child(subtitle),
                     ),
-            );
+            )
+    }
+
+    fn render_tile(
+        entry: &MyListEntry,
+        metrics: layout::MyListsGridLayout,
+        navigation: &Entity<NavigationHistory>,
+        view_weak: &WeakEntity<Self>,
+        pending_delete_playlist: Option<i64>,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let playlist = &entry.playlist;
+        let pl_id = playlist.id;
+        let tile_key = pl_id as u64;
+        let is_system = playlist.playlist_type == PlaylistType::System;
+        let caps = layout::playlist_menu_capabilities(is_system);
+        let title = playlist_display_title(playlist);
+        let subtitle = format_playlist_subtitle(playlist.track_count);
+        let artwork = entry.cover_source.map(|source| match source {
+            PlaylistCoverSource::Album(id) => ManagedImageKey::Album(id),
+            PlaylistCoverSource::Track(id) => ManagedImageKey::Track(id),
+        });
+        let nav_click = navigation.clone();
+        let tile = Self::artwork_tile(
+            ("my-list-motion", tile_key).into(),
+            ("my-list-tile", tile_key).into(),
+            ("my-list-art", tile_key).into(),
+            title, subtitle, artwork, metrics, theme,
+            move |cx| Self::navigate_to_playlist(&nav_click, pl_id, cx),
+            window, cx,
+        );
 
         let nav_menu = navigation.clone();
         let weak_close = view_weak.clone();
@@ -1086,6 +1207,63 @@ impl MyListsView {
             .justify_center()
             .child(wrapped)
             .into_any_element()
+    }
+
+    #[cfg(feature = "online_sources")]
+    fn render_radio_tile(
+        row: &RadioFavorite,
+        metrics: layout::MyListsGridLayout,
+        theme: &Theme,
+        zh: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        use super::radio_host;
+        use meliora_core::online_sources::catalog_search::catalog_cover_url;
+        let key = radio_host::saved_key(row);
+        let identity = row.identity.clone();
+        let on_click = identity.clone();
+        let open_id = identity.clone();
+        let remove_id = identity;
+        let podcast = row.identity.kind == RadioKind::Podcast;
+        let artwork = row.artwork.as_ref().filter(|url| catalog_cover_url(url).is_some())
+            .map(|url| ManagedImageKey::CatalogCover(url.clone().into()));
+        let title: SharedString = row.title.clone().into();
+        let subtitle = radio_subtitle(row, zh);
+        let tile = Self::artwork_tile(
+            format!("my-radio-favorite-motion:{key}").into(),
+            format!("my-radio-favorite-card:{key}").into(),
+            format!("my-radio-favorite-art:{key}").into(),
+            title, subtitle, artwork, metrics, theme,
+            move |cx| radio_host::activate_saved(on_click.clone(), cx),
+            window, cx,
+        );
+        let open_key: ElementId = format!("my-radio-favorite-open:{key}").into();
+        let remove_key: ElementId = format!("my-radio-favorite-remove:{key}").into();
+        let wrapped = context(format!("my-radio-favorite-context:{key}"))
+            .with(tile)
+            .menu_on_open(move |_, _| {
+                let open_id = open_id.clone();
+                let remove_id = remove_id.clone();
+                menu()
+                    .min_w(px(layout::CONTEXT_MENU_WIDTH))
+                    .p(px(layout::CONTEXT_MENU_PADDING))
+                    .item(menu_item(
+                        open_key.clone(),
+                        None::<&'static str>,
+                        match (podcast, zh) {
+                            (true,true) => "打开播客", (true,false) => "Open podcast",
+                            (false,true) => "立即播放", (false,false) => "Play now",
+                        },
+                        move |_,_,cx| radio_host::activate_saved(open_id.clone(), cx),
+                    ).disabled(!podcast))
+                    .item(menu_item(
+                        remove_key.clone(), Some(CROSS), if zh { "取消收藏" } else { "Remove favorite" },
+                        move |_,_,cx| radio_host::remove_saved(remove_id.clone(), cx),
+                    ))
+                    .into_any_element()
+            });
+        div().w_full().h_full().flex().justify_center().child(wrapped).into_any_element()
     }
 
     fn render_segmented_tabs(
@@ -1338,13 +1516,24 @@ impl Render for MyListsView {
         } else {
             self.filtered_entries()
         };
-        let visible_count = visible_entries.len();
-        let empty_state = layout::resolve_empty_state(
-            self.collection_tab,
-            visible_count,
-            self.load_failed,
-            &self.filter_text,
-        );
+        let is_radio = self.collection_tab.is_radio();
+        #[cfg(feature = "online_sources")]
+        let radio_entries = if is_radio { self.filtered_radio_entries() } else { Arc::new(Vec::new()) };
+        #[cfg(feature = "online_sources")]
+        let radio_zh = self.radio_zh;
+        #[cfg(feature = "online_sources")]
+        let radio_count = radio_entries.len();
+        #[cfg(not(feature = "online_sources"))]
+        let radio_count = 0usize;
+        let visible_count = if is_radio { radio_count } else { visible_entries.len() };
+        #[cfg(feature = "online_sources")]
+        let empty_state = if is_radio {
+            layout::resolve_radio_empty_state(radio_count, !self.radio_store_ok, &self.filter_text)
+        } else {
+            layout::resolve_empty_state(self.collection_tab, visible_count, self.load_failed, &self.filter_text)
+        };
+        #[cfg(not(feature = "online_sources"))]
+        let empty_state = layout::resolve_empty_state(self.collection_tab, visible_count, self.load_failed, &self.filter_text);
 
         let theme = meliora_ui_core::canvas_background::theme(cx).clone();
         let is_dark = if meliora_ui_core::canvas_background::active(cx){meliora_ui_core::canvas_background::is_dark_canvas(cx)}else{is_dark_theme(&theme)};
@@ -1353,7 +1542,7 @@ impl Render for MyListsView {
                 "MY_LISTS_RADIO_COUNT",
                 "{{count}} radio station or podcast",
                 "{{count}} radio stations & podcasts",
-                count = 0usize
+                count = radio_count
             )
             .into()
         } else {
@@ -1366,27 +1555,28 @@ impl Render for MyListsView {
             .into()
         };
 
-        let empty_label = if !self.collection_tab.is_radio()
+        let empty_label: Option<SharedString> = if !is_radio
             && visible_count == 0
             && (self.filter_in_flight || self.reload_in_flight)
         {
-            Some(tr!("MY_LISTS_LOADING", "Loading favorites…"))
+            Some(tr!("MY_LISTS_LOADING", "Loading favorites…").into())
         } else {
             empty_state.map(|kind| match kind {
                 layout::EmptyStateKind::LoadFailed => {
-                    tr!("MY_LISTS_READ_FAILED", "Could not load playlists")
+                    if is_radio {
+                        if cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.language.starts_with("zh") {
+                            "收藏资料无法读取，已保留原文件".into()
+                        } else { "Favorites could not be read; original file preserved".into() }
+                    } else { tr!("MY_LISTS_READ_FAILED", "Could not load playlists").into() }
                 }
-                layout::EmptyStateKind::RadioUnavailable => tr!(
-                    "MY_LISTS_RADIO_UNAVAILABLE",
-                    "Radio and podcasts are not yet available"
-                ),
-                layout::EmptyStateKind::NoSearchMatch => {
-                    tr!("MY_LISTS_NO_MATCH", "No matching favorites")
+                layout::EmptyStateKind::RadioUnavailable => tr!("MY_LISTS_RADIO_UNAVAILABLE", "Radio and podcasts are not yet available").into(),
+                layout::EmptyStateKind::NoRadioFavorites => {
+                    if cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.language.starts_with("zh") {
+                        "在电台页面点击爱心，收藏喜欢的电台与节目".into()
+                    } else { "Tap the heart on the radio page to save stations and programs".into() }
                 }
-                layout::EmptyStateKind::NoPlaylists => tr!(
-                    "MY_LISTS_EMPTY_PLAYLISTS",
-                    "Create a playlist to save your favorite music"
-                ),
+                layout::EmptyStateKind::NoSearchMatch => tr!("MY_LISTS_NO_MATCH", "No matching favorites").into(),
+                layout::EmptyStateKind::NoPlaylists => tr!("MY_LISTS_EMPTY_PLAYLISTS", "Create a playlist to save your favorite music").into(),
             })
         };
 
@@ -1507,6 +1697,10 @@ impl Render for MyListsView {
                                 visible_count,
                                 Some(scroll),
                                 move |idx, window, cx| {
+                                    #[cfg(feature = "online_sources")]
+                                    if is_radio {
+                                        return Self::render_radio_tile(&radio_entries[idx], metrics, &tile_theme, radio_zh, window, cx);
+                                    }
                                     Self::render_tile(
                                         &visible_entries[idx],
                                         metrics,
@@ -1544,5 +1738,26 @@ impl Render for MyListsView {
                     }),
             )
             .child(name_popup)
+    }
+}
+
+#[cfg(all(test, feature = "online_sources"))]
+mod radio_favorite_tests {
+    use super::{RadioFavorite, RadioProvider, RadioKind, radio_matches, radio_subtitle};
+    use meliora_core::online_sources::radio_catalog::Identity;
+    #[test]
+    fn original_radio_filter_matches_title_artist_and_localized_provider_only() {
+        let row = RadioFavorite {
+            identity: Identity { provider: RadioProvider::Netease, kind: RadioKind::Podcast, id:"123".into(), podcast:None },
+            title:"Diagnostic Jazz".into(), artist:"Test Producer".into(),
+            tags:"not in original favorite filter".into(), codec:String::new(),
+            bitrate:0, programs:8, duration:None, artwork:None,
+        };
+        assert!(radio_matches(&row,"jAZZ test",true));
+        assert!(radio_matches(&row," PRODUCER ",false));
+        assert!(radio_matches(&row,"网易云",true));
+        assert!(radio_matches(&row,"NETEASE",false));
+        assert!(!radio_matches(&row,"not in original",true));
+        assert_eq!(radio_subtitle(&row,true).as_ref(),"网易云 · 播客");
     }
 }

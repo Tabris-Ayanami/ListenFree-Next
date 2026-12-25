@@ -528,8 +528,20 @@ pub(crate) fn matches_playlist_filter(
 pub(crate) enum EmptyStateKind {
     LoadFailed,
     RadioUnavailable,
+    NoRadioFavorites,
     NoSearchMatch,
     NoPlaylists,
+}
+
+/// Radio tab reads the real directory favorite store independently of local
+/// playlist loading. A corrupt store is never described as an empty one.
+pub(crate) fn resolve_radio_empty_state(
+    visible_count: usize, load_failed: bool, filter_text: &str,
+) -> Option<EmptyStateKind> {
+    if load_failed { return Some(EmptyStateKind::LoadFailed); }
+    if visible_count > 0 { return None; }
+    if filter_text.trim().is_empty() { Some(EmptyStateKind::NoRadioFavorites) }
+    else { Some(EmptyStateKind::NoSearchMatch) }
 }
 
 /// Resolves which empty-state message should show centered in the grid.
@@ -971,4 +983,14 @@ mod tests {
         assert_eq!(grid_geo::artwork_pixels_for_tile(152.08, 1.0), 320);
         assert_eq!(grid_geo::artwork_pixels_for_tile(449.6, 1.0), 640);
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn real_radio_favorites_have_original_empty_and_filter_states() {
+    assert_eq!(resolve_radio_empty_state(3,false,""),None);
+    assert_eq!(resolve_radio_empty_state(0,false,""),Some(EmptyStateKind::NoRadioFavorites));
+    assert_eq!(resolve_radio_empty_state(0,false,"jazz"),Some(EmptyStateKind::NoSearchMatch));
+    assert_eq!(resolve_radio_empty_state(0,true,""),Some(EmptyStateKind::LoadFailed));
 }
