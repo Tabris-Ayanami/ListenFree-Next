@@ -96,6 +96,11 @@ pub(crate) struct MainWindow {
     detail_queue_motion: QueueMotion,
 }
 
+fn route_draws_under_island(route: super::library::ViewSwitchMessage) -> bool {
+    use super::library::ViewSwitchMessage::*;
+    matches!(route, Tracks | Albums | Artists | MyLists)
+}
+
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render = crate::tally_render(crate::RenderedView::MainWindow);
@@ -162,12 +167,11 @@ impl Render for MainWindow {
         let show_lyrics = *self.show_lyrics.read(cx);
         let show_sidebar = show_queue || show_lyrics;
         let mosaic = self.album_mosaic.read(cx).active();
-        // The initial optical milestone is the original songs list. Its table owns
-        // a virtual trailing scroll clearance; other routes keep their prior dock
-        // layout until their own scrolling/selection contract is migrated.
-        let float_over_songs = !mosaic && matches!(
+        // These original QML grids/tables already own their trailing scroll
+        // clearance. The floating island overlays them without covering the last
+        // selectable row; non-migrated scroll hosts still use the reserved dock.
+        let float_over_content = !mosaic && route_draws_under_island(
             cx.global::<Models>().switcher_model.read(cx).current(),
-            super::library::ViewSwitchMessage::Tracks
         );
         let dock_height = self.controls.read(cx).dock_height(cx);
 
@@ -221,7 +225,7 @@ impl Render for MainWindow {
                     .max_h_full()
                     .relative()
                     .when(mosaic, |el| el.child(div().absolute().inset_0().child(self.album_mosaic.clone())))
-                    .when(!float_over_songs, |root| root.child(
+                    .when(!float_over_content, |root| root.child(
                         // ListenFree 浮岛 dock：跨越左侧栏与内容区，底部独立悬浮且不遮挡侧栏底部按钮。
                         // 不固定 68px 且不包 cached，以便展开(80+margin)/收起(62+margin)高度变化即时生效。
                         div()
@@ -240,7 +244,7 @@ impl Render for MainWindow {
                             .min_h(px(0.0))
                             .w_full()
                             .child(div().h_full().flex_shrink_0()
-                                .when(float_over_songs, |d| d.pb(dock_height))
+                                .when(float_over_content, |d| d.pb(dock_height))
                                 .child(self.sidebar.clone()))
                             .child(
                                 div()
@@ -266,13 +270,13 @@ impl Render for MainWindow {
                                     .when(show_sidebar, |this| {
                                         this.child(
                                             div().h_full().flex_shrink_0()
-                                                .when(float_over_songs, |d| d.pb(dock_height))
+                                                .when(float_over_content, |d| d.pb(dock_height))
                                                 .child(self.right_sidebar.render(cx, show_queue, show_lyrics)),
                                         )
                                     }),
                             ),
                     )
-                    .when(float_over_songs && !morph.moving, |root| {
+                    .when(float_over_content && !morph.moving, |root| {
                         root.child(div().absolute().left_0().right_0().bottom_0()
                             .child(self.controls.clone()))
                     })
@@ -667,10 +671,10 @@ fn build_main_window(
         });
         cx.observe(&controls.read(cx).collapsed_state(), |_, _, cx| cx.notify()).detach();
         let nav = cx.global::<Models>().switcher_model.clone();
-        let mut tracks = matches!(nav.read(cx).current(), super::library::ViewSwitchMessage::Tracks);
+        let mut over_content = route_draws_under_island(nav.read(cx).current());
         cx.observe(&nav, move |_, nav, cx| {
-            let now = matches!(nav.read(cx).current(), super::library::ViewSwitchMessage::Tracks);
-            if tracks != now { tracks = now; cx.notify(); }
+            let now = route_draws_under_island(nav.read(cx).current());
+            if over_content != now { over_content = now; cx.notify(); }
         }).detach();
         MainWindow {
             canvas_transition: Default::default(),

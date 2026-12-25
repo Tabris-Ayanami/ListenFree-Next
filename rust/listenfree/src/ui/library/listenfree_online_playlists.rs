@@ -1038,8 +1038,8 @@ impl ListenFreeOnlinePlaylists {
                     .h(px(pop_h))
                     .opacity(frame.popover_opacity)
                     .rounded(px(layout::FILTER_POPOVER_RADIUS))
-                    // Opaque fallback until real backdrop blur; prevents ghosted grid text.
-                    .bg(rgba(palette.popover_bg_rgba | 0xff))
+                    .backdrop_filter(meliora_ui_core::glass::Material::Popover.filters())
+                    .bg(meliora_ui_core::glass::Material::Popover.tint(palette.popover_bg_rgba))
                     .border_1()
                     .border_color(rgba(palette.popover_edge_rgba))
                     .shadow_lg()
@@ -1414,8 +1414,8 @@ impl ListenFreeOnlinePlaylists {
             .h(px(sd.card.height))
             .p(px(layout::SHARE_DIALOG_PADDING))
             .rounded(px(layout::SHARE_DIALOG_RADIUS))
-            // Opaque fallback until real backdrop sampling exists.
-            .bg(rgba(palette.modal_bg_rgba | 0xff))
+            .backdrop_filter(meliora_ui_core::glass::Material::Sheet.filters())
+            .bg(meliora_ui_core::glass::Material::Sheet.tint(palette.modal_bg_rgba))
             .border_1()
             .border_color(rgba(palette.popover_edge_rgba))
             .shadow_lg()
