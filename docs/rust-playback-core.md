@@ -36,3 +36,46 @@ event cursor instead of polling continuously. This is not an OS sandbox or a
 license to open unauthorized network media.
 
 Run the repeatable synthetic stereo (or mono) smoke from the repository root with a working default audio device: `python scripts/test-listenfree-core.py <path-to-executable> 2` (or `1`). The test creates and removes its own isolated temporary profile. It checks actual decoder progress and controls, not physical output quality or gaplessness.
+
+## Real GUI connection (local acceptance mode)
+
+The existing developer bundle now includes an **opt-in** GUI connection to
+the independently running local core. The normal application is unchanged
+if the environment variable below is absent. Use a fresh isolated portable
+developer bundle, and select a distinct, existing core profile directory.
+Never point the test at personal account/source data.
+
+```powershell
+# Terminal A, in the built portable directory.
+$coreProfile = Join-Path $env:TEMP "ListenFreeCoreAcceptance"
+New-Item -ItemType Directory -Force $coreProfile | Out-Null
+.\listenfree-core.exe serve $coreProfile
+
+# Terminal B, in the same portable directory; same absolute profile.
+$env:LISTENFREE_CORE_PROFILE = Join-Path $env:TEMP "ListenFreeCoreAcceptance"
+.\ListenFreeNext.exe
+
+# Explicitly shut down the independent core after testing, from Terminal B:
+'{"action":{"op":"shutdown"}}' | .\listenfree-core.exe request $env:LISTENFREE_CORE_PROFILE
+Remove-Item Env:LISTENFREE_CORE_PROFILE
+```
+
+The existing library, queue, floating island, Now Playing and embedded lyric
+UI use the authenticated IPC command path. The core is authoritative for the
+queue, active track, playback time, volume and mode: GUI exit disconnects the
+clients without stopping playback; relaunch restores the live queue rather
+than replacing it with the GUI's old session. The command and event connections
+are separate, a stale or unknown mutation is never replayed, and the fast
+position-event lease is released when the last visible subscriber leaves.
+An explicit core shutdown persists its isolated session; reconnect to a newly
+started host resets its instance identity. Use the normal application without
+the variable for online sources or features not yet integrated in the core
+(such as source authorization/Endless, system media controls and history when
+no GUI is running, and remote spectrum display).
+
+Cloud actual Linux GPUI/PulseAudio acceptance covers three generated local
+FLAC diagnostics, embedded cover/text tags, real pause/seek/volume, queue
+identity, playback across all GUI clients exiting, actual virtual PCM,
+automatic next track, first command after >20s idle, reopening the GUI and
+reconnecting to a restarted core. Windows GNU x64 link is a cross-build;
+Windows MSVC, DPAPI and physical WASAPI/D3D11 runtime require local acceptance.
