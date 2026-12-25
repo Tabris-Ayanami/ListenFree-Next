@@ -5,6 +5,9 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 source_dir="$root/rust/listenfree"
 [[ -f "$source_dir/Cargo.toml" ]] || { echo 'formal workspace missing'; exit 2; }
 command -v cargo >/dev/null && command -v rustc >/dev/null || { echo 'Rust unavailable; use an independently testable task or ask Dot for integration'; exit 2; }
+if grep -Fq 'gpui_platform = { path = "vendor/gpui-ce/crates/gpui_platform"' "$source_dir/Cargo.toml"; then
+    if [[ ${1:-} == --fetch ]]; then bash "$root/scripts/prepare-listenfree-gpui.sh"; else bash "$root/scripts/prepare-listenfree-gpui.sh" --offline || { echo 'Run --fetch once online to prepare the pinned optical GPUI source.'; exit 2; }; fi
+fi
 cd "$source_dir"
 host=$(rustc -vV | sed -n 's/^host: //p')
 [[ -n "$host" ]] || { echo "Unable to identify Rust host target"; exit 2; }

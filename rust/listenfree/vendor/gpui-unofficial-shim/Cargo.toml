@@ -26,4 +26,4 @@ x11 = ["gpui_real/x11"]
 [dependencies]
 # Keep in sync with the gpui_platform rev pinned below (two revs in the graph
 # mean two copies of the `gpui` crate → E0308 trait mismatch).
-gpui_real = { package = "gpui", git = "https://github.com/gpui-ce/gpui-ce", rev = "ae7c41157feb180ce096cd1afdb2d6b48850b539", default-features = false }
+gpui_real = { package = "gpui", path = "../gpui-ce/crates/gpui", default-features = false }
