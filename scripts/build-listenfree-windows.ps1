@@ -44,9 +44,32 @@ $env:MELIORA_RELEASE_CHANNEL = 'dev'
 $env:MELIORA_VERSION_ID = $sha.Substring(0, 12)
 $common = @("+$toolchain", '--locked', '--no-default-features', '--features', 'online_sources', '--target', $target, '-j', [string]$Jobs)
 if ($Offline) { $common += '--offline' }
+$hostSource = Join-Path $root 'rust/sourcehost'
+if (-not (Test-Path -LiteralPath (Join-Path $hostSource 'Cargo.lock') -PathType Leaf)) { throw 'Locked SourceHost workspace missing.' }
+$hostCommon = @("+$toolchain", 'build', '--manifest-path', (Join-Path $hostSource 'Cargo.toml'), '--locked', '--target', $target, '-j', [string]$Jobs, '--bin', 'listenfree-sourcehost')
+if ($Offline) { $hostCommon += '--offline' }
+if ($Profile -eq 'release') { $hostCommon += '--release'; $hostProfile = 'release' } else { $hostProfile = 'debug' }
+Run-Native 'cargo.exe' $hostCommon
+$hostExe = Join-Path $targetDir "$target/$hostProfile/listenfree-sourcehost.exe"
+if (-not (Test-Path -LiteralPath $hostExe -PathType Leaf)) { throw 'SourceHost executable missing.' }
+$hostStream = [IO.File]::OpenRead($hostExe)
+try {
+    $reader = New-Object IO.BinaryReader($hostStream)
+    if ($reader.ReadUInt16() -ne 0x5a4d) { throw 'SourceHost is not PE.' }
+    $hostStream.Position = 0x3c
+    $off = $reader.ReadInt32()
+    if ($off -lt 0x40 -or $off -gt ($hostStream.Length - 26)) { throw 'Invalid SourceHost PE header.' }
+    $hostStream.Position = $off
+    if ($reader.ReadUInt32() -ne 0x00004550 -or $reader.ReadUInt16() -ne 0x8664) { throw 'Expected AMD64 SourceHost PE.' }
+} finally { $hostStream.Dispose() }
+$previousTestHost = [Environment]::GetEnvironmentVariable('LISTENFREE_TEST_SOURCEHOST','Process')
 Push-Location -LiteralPath $source
 try {
     if ($RunTests) {
+        $env:LISTENFREE_TEST_SOURCEHOST = $hostExe
+        $hostTests = @("+$toolchain",'test','--manifest-path',(Join-Path $hostSource 'Cargo.toml'),'--locked','--target',$target,'-j',[string]$Jobs)
+        if ($Offline) { $hostTests += '--offline' }
+        Run-Native 'cargo.exe' $hostTests
         Run-Native 'cargo.exe' (@($common[0], 'test') + $common[1..($common.Length-1)] + @('--workspace','--lib'))
         Run-Native 'cargo.exe' (@($common[0], 'test') + $common[1..($common.Length-1)] + @('--bin','meliora'))
     }
@@ -70,6 +93,8 @@ try {
     New-Item -ItemType Directory -Path $out | Out-Null
     $destination = Join-Path $out 'ListenFreeNext.exe'
     Copy-Item -LiteralPath $exe -Destination $destination
+    $hostDestination = Join-Path $out "listenfree-sourcehost.exe"
+    Copy-Item -LiteralPath $hostExe -Destination $hostDestination
     [IO.File]::WriteAllText((Join-Path $out 'ListenFreeNext.portable'), "ListenFree Next Preview portable v1`n", (New-Object Text.UTF8Encoding($false)))
     Copy-Item -LiteralPath (Join-Path $source 'LICENSE') -Destination (Join-Path $out 'LICENSE-Meliora.txt')
     Copy-Item -LiteralPath (Join-Path $source 'UPSTREAM.md') -Destination $out
@@ -79,6 +104,10 @@ try {
         $noticeName = $file.Replace('/','-')
         Copy-Item -LiteralPath (Join-Path $source $file) -Destination (Join-Path $notices $noticeName)
     }
-    [IO.File]::WriteAllText((Join-Path $out 'BUILD.txt'), "Source: $sha`nTarget: $target`nProfile: $Profile`nSHA256: $((Get-FileHash -Algorithm SHA256 -LiteralPath $destination).Hash)`nPrivate developer build; no redistribution clearance.`n", (New-Object Text.UTF8Encoding($false)))
+    Copy-Item -LiteralPath (Join-Path $hostSource "DEPENDENCIES.md") -Destination (Join-Path $notices "SourceHost-DEPENDENCIES.md")
+    [IO.File]::WriteAllText((Join-Path $out 'BUILD.txt'), "Source: $sha`nTarget: $target`nProfile: $Profile`nSHA256: $((Get-FileHash -Algorithm SHA256 -LiteralPath $destination).Hash)`nSourceHost SHA256: $((Get-FileHash -Algorithm SHA256 -LiteralPath $hostDestination).Hash)`nPrivate developer build; no redistribution clearance.`n", (New-Object Text.UTF8Encoding($false)))
     Write-Host "Built $destination. No application was launched. See docs/windows-local-acceptance.md."
-} finally { Pop-Location }
+} finally {
+    [Environment]::SetEnvironmentVariable('LISTENFREE_TEST_SOURCEHOST',$previousTestHost,'Process')
+    Pop-Location
+}

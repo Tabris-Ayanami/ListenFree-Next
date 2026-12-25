@@ -366,6 +366,58 @@ mod tests {
         );
         std::fs::remove_dir_all(path).unwrap();
     }
+    #[tokio::test]
+    async fn switching_source_invalidates_exact_old_broker_before_network() {
+        use crate::source_store::{
+            ApprovedSource, PendingSource, approve_origins, current_selection, select_source,
+        };
+        let root = std::env::temp_dir().join(format!(
+            "lf-active-guard-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let store = root.join("store");
+        let file = root.join("fixture.js");
+        let make = |s: &str| {
+            std::fs::write(&file, s).unwrap();
+            let r = PendingSource::inspect(&file)
+                .unwrap()
+                .import(&store)
+                .unwrap();
+            approve_origins(&store, &r.digest, &["https://example.com".into()]).unwrap();
+            r
+        };
+        let a = make("/* synthetic A */");
+        let b = make("/* synthetic B */");
+        select_source(&store, &a.digest).unwrap();
+        let token = current_selection(&store).unwrap().unwrap();
+        let grant = ApprovedSource::capture_for_selection(&store, &token).unwrap();
+        let broker = ApprovedHttpsBroker::from_grant(grant.grant().clone()).unwrap();
+        assert!(
+            broker
+                .validate_result_url("https://example.com/fixture")
+                .is_ok()
+        );
+        select_source(&store, &b.digest).unwrap();
+        assert_eq!(
+            broker.validate_result_url("https://example.com/fixture"),
+            Err(HostError::NetworkPolicy)
+        );
+        assert!(matches!(
+            broker.media_client("https://example.com/fixture").await,
+            Err(HostError::NetworkPolicy)
+        ));
+        select_source(&store, &a.digest).unwrap();
+        assert!(ApprovedSource::capture_for_selection(&store, &token).is_err());
+        assert_eq!(
+            broker
+                .request(json!({"url":"https://example.com/fixture","options":{}}))
+                .await,
+            Err(HostError::NetworkPolicy)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn rejects_mixed_dns_results_instead_of_filtering_and_retrying() {
         let public: SocketAddr = "1.1.1.1:443".parse().unwrap();

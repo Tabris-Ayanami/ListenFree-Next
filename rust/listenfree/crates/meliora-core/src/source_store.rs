@@ -177,9 +177,9 @@ impl PendingSource {
         if fs::read_dir(store)
             .map_err(|_| ImportError::Io)?
             .filter(|entry| {
-                !entry
+                entry
                     .as_ref()
-                    .is_ok_and(|e| e.file_name() == "approved-origins")
+                    .is_ok_and(|e| e.path().extension().is_some_and(|v| v == "js"))
             })
             .take(MAX_SOURCES)
             .count()
@@ -429,6 +429,7 @@ pub struct SourceGrant {
     digest: String,
     revision: String,
     origins: Vec<String>,
+    active_revision: Option<String>,
 }
 impl std::fmt::Debug for SourceGrant {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -445,7 +446,15 @@ impl SourceGrant {
     /// Validate fresh durable state, including the actual script bytes. This is
     /// called at trust boundaries (not audio/render hot paths).
     pub fn is_current(&self) -> bool {
-        verified_script(&self.store, &self.digest).is_ok()
+        self.active_revision.as_ref().is_none_or(|revision| {
+            read_active(&self.store).is_ok_and(|r| {
+                r.is_some_and(|r| {
+                    r.digest == self.digest
+                        && r.grant_revision == self.revision
+                        && r.active_revision == *revision
+                })
+            })
+        }) && verified_script(&self.store, &self.digest).is_ok()
             && read_grant(&self.store, &self.digest).is_ok_and(|g| {
                 g.is_some_and(|g| g.revision == self.revision && g.origins == self.origins)
             })
@@ -474,12 +483,37 @@ impl ApprovedSource {
             digest: digest.to_owned(),
             revision: record.revision,
             origins: record.origins,
+            active_revision: None,
         };
         if !grant.is_current() {
             return Err(ImportError::Conflict);
         }
         let script = String::from_utf8(bytes).map_err(|_| ImportError::Invalid)?;
         Ok(Self { script, grant })
+    }
+    /// Production capture requires an explicit single active source selection
+    /// tied to the exact grant and activation generation.
+    pub fn capture_active(store: &Path, digest: &str) -> Result<Self> {
+        let active = read_active(store)?.ok_or(ImportError::Invalid)?;
+        if active.digest != digest {
+            return Err(ImportError::Invalid);
+        }
+        let mut approved = Self::capture(store, digest)?;
+        if approved.grant.revision != active.grant_revision {
+            return Err(ImportError::Conflict);
+        }
+        approved.grant.active_revision = Some(active.active_revision);
+        if !approved.grant.is_current() {
+            return Err(ImportError::Conflict);
+        }
+        Ok(approved)
+    }
+    pub fn capture_for_selection(store: &Path, selection: &SourceSelection) -> Result<Self> {
+        let approved = Self::capture_active(store, &selection.digest)?;
+        if approved.grant.active_revision.as_deref() != Some(selection.activation.as_str()) {
+            return Err(ImportError::Conflict);
+        }
+        Ok(approved)
     }
     pub fn script(&self) -> &str {
         &self.script
@@ -489,6 +523,138 @@ impl ApprovedSource {
     }
 }
 
+// Original SettingsPage's single selected source. This marker never
+// authorizes a script without its independently approved exact origins.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActiveRecord {
+    digest: String,
+    grant_revision: String,
+    active_revision: String,
+}
+fn active_path(store: &Path) -> std::path::PathBuf {
+    store.join("active-source.v1.json")
+}
+fn read_active(store: &Path) -> Result<Option<ActiveRecord>> {
+    if !store.is_absolute() {
+        return Err(ImportError::Invalid);
+    }
+    if !store.exists() {
+        return Ok(None);
+    }
+    if !regular_dir(store)? {
+        return Err(ImportError::Invalid);
+    }
+    let path = active_path(store);
+    let md = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(ImportError::Io),
+    };
+    if !md.is_file() || !unredirected(&md) || md.len() > 1024 {
+        return Err(ImportError::Invalid);
+    }
+    let file = fs::File::open(&path).map_err(|_| ImportError::Io)?;
+    let mut b = Vec::new();
+    file.take(1025)
+        .read_to_end(&mut b)
+        .map_err(|_| ImportError::Io)?;
+    if b.len() > 1024 {
+        return Err(ImportError::Limit);
+    }
+    let r: ActiveRecord = serde_json::from_slice(&b).map_err(|_| ImportError::Invalid)?;
+    if !valid_digest(&r.digest)
+        || !valid_revision(&r.grant_revision)
+        || !valid_revision(&r.active_revision)
+    {
+        return Err(ImportError::Invalid);
+    }
+    Ok(Some(r))
+}
+/// Exact selected source generation. This contains no script bytes, URL,
+/// account, or credential. A queue/session may keep it only until revoked.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceSelection {
+    digest: String,
+    activation: String,
+}
+impl std::fmt::Debug for SourceSelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SourceSelection(<private>)")
+    }
+}
+impl SourceSelection {
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+}
+pub fn current_selection(store: &Path) -> Result<Option<SourceSelection>> {
+    let Some(r) = read_active(store)? else {
+        return Ok(None);
+    };
+    let approved = match ApprovedSource::capture_active(store, &r.digest) {
+        Ok(a) => a,
+        Err(_) => return Ok(None),
+    };
+    if approved.grant.active_revision.as_deref() != Some(r.active_revision.as_str()) {
+        return Ok(None);
+    }
+    Ok(Some(SourceSelection {
+        digest: r.digest,
+        activation: r.active_revision,
+    }))
+}
+pub fn selected_digest(store: &Path) -> Result<Option<String>> {
+    Ok(current_selection(store)?.map(|r| r.digest))
+}
+/// Call only after explicit user selection in original source manager.
+/// This changes no origin grants, does not execute script or request media.
+static ACTIVE_MUTATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub fn select_source(store: &Path, digest: &str) -> Result<()> {
+    let _guard = ACTIVE_MUTATION.lock().map_err(|_| ImportError::Io)?;
+    let approved = ApprovedSource::capture(store, digest)?;
+    let _ = read_active(store)?; // malformed / redirected existing marker is preserved
+    let record = ActiveRecord {
+        digest: digest.to_owned(),
+        grant_revision: approved.grant.revision.clone(),
+        active_revision: fresh_revision()?,
+    };
+    let b = serde_json::to_vec(&record).map_err(|_| ImportError::Invalid)?;
+    let temp = store.join(format!(".active-source-{}.tmp", fresh_revision()?));
+    let result = (|| {
+        let mut opts = fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&temp).map_err(|_| ImportError::Io)?;
+        f.write_all(&b)
+            .and_then(|_| f.sync_all())
+            .map_err(|_| ImportError::Io)?;
+        drop(f);
+        if !approved.grant.is_current() {
+            return Err(ImportError::Conflict);
+        }
+        fs::rename(&temp, active_path(store)).map_err(|_| ImportError::Io)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+pub fn clear_selection_if(store: &Path, digest: &str) -> Result<()> {
+    let _guard = ACTIVE_MUTATION.lock().map_err(|_| ImportError::Io)?;
+    let Some(active) = read_active(store)? else {
+        return Ok(());
+    };
+    if active.digest != digest {
+        return Err(ImportError::Conflict);
+    }
+    fs::remove_file(active_path(store)).map_err(|_| ImportError::Io)
+}
 pub fn revoke_origins(store: &Path, digest: &str) -> Result<()> {
     if !valid_digest(digest) || !regular_dir(store)? {
         return Err(ImportError::Invalid);
@@ -682,5 +848,51 @@ mod tests {
         fs::write(store.join(format!("{}.js", saved.digest)), b"changed").unwrap();
         assert!(list(&store).unwrap().is_empty());
         assert_eq!(remove(&store, &saved.digest), Err(ImportError::Conflict));
+    }
+    #[test]
+    fn single_active_source_switch_revocation_and_stale_generation() {
+        let tmp = Scratch::new();
+        let store = tmp.0.join("store");
+        let source = tmp.0.join("synthetic.js");
+        let import = |bytes: &[u8]| {
+            fs::write(&source, bytes).unwrap();
+            PendingSource::inspect(&source)
+                .unwrap()
+                .import(&store)
+                .unwrap()
+        };
+        let a = import(b"/* synthetic A */");
+        let b = import(b"/* synthetic B */");
+        let origins = vec!["https://example.com".to_owned()];
+        assert!(select_source(&store, &a.digest).is_err());
+        approve_origins(&store, &a.digest, &origins).unwrap();
+        approve_origins(&store, &b.digest, &origins).unwrap();
+        assert!(ApprovedSource::capture_active(&store, &a.digest).is_err());
+        select_source(&store, &a.digest).unwrap();
+        let a_token = current_selection(&store).unwrap().unwrap();
+        let a1 = ApprovedSource::capture_for_selection(&store, &a_token).unwrap();
+        assert!(a1.grant().is_current());
+        assert_eq!(selected_digest(&store).unwrap(), Some(a.digest.clone()));
+        select_source(&store, &b.digest).unwrap();
+        assert!(!a1.grant().is_current());
+        assert!(ApprovedSource::capture_active(&store, &a.digest).is_err());
+        let b1 = ApprovedSource::capture_active(&store, &b.digest).unwrap();
+        select_source(&store, &a.digest).unwrap();
+        assert!(!b1.grant().is_current());
+        assert!(!a1.grant().is_current());
+        assert!(ApprovedSource::capture_for_selection(&store, &a_token).is_err());
+        let a2 = ApprovedSource::capture_active(&store, &a.digest).unwrap();
+        revoke_origins(&store, &a.digest).unwrap();
+        assert!(!a2.grant().is_current());
+        approve_origins(&store, &a.digest, &origins).unwrap();
+        assert!(selected_digest(&store).unwrap().is_none());
+        select_source(&store, &a.digest).unwrap();
+        assert!(selected_digest(&store).unwrap().is_some());
+        assert!(clear_selection_if(&store, &b.digest).is_err());
+        clear_selection_if(&store, &a.digest).unwrap();
+        assert!(selected_digest(&store).unwrap().is_none());
+        fs::write(active_path(&store), b"corrupt").unwrap();
+        assert!(select_source(&store, &b.digest).is_err());
+        assert_eq!(fs::read(active_path(&store)).unwrap(), b"corrupt");
     }
 }
