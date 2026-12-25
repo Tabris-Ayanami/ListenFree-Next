@@ -189,6 +189,75 @@ pub async fn search(
     parse_response(provider, category, &request_metadata(provider, url).await?)
 }
 
+/// Original platform_catalog.cpp suggest endpoints, display-only. The caller
+/// invokes this on an actual focused draft after the original 180 ms debounce;
+/// never send pasted links or attempt playback/metadata from a suggestion.
+pub fn valid_suggestion_query(raw:&str)->bool{
+    let q=raw.trim();
+    !q.is_empty() && q.chars().count()<=MAX_QUERY_CHARS &&
+        !q.chars().any(char::is_control) &&
+        !q.get(..4).is_some_and(|s|s.eq_ignore_ascii_case("http"))
+        && !q.contains("://")
+}
+pub async fn suggestions(provider:CatalogProvider,raw:&str)->Result<Vec<String>,CatalogError>{
+    if !valid_suggestion_query(raw){return Ok(Vec::new());}
+    let q=raw.trim();
+    let body=match provider{
+        CatalogProvider::Kuwo=>{
+            let mut url=Url::parse("https://search.kuwo.cn/r.s").expect("fixed endpoint");
+            url.query_pairs_mut().append_pair("all",q).append_pair("ft","music")
+                .append_pair("client","kt").append_pair("pn","0").append_pair("rn","8")
+                .append_pair("rformat","json").append_pair("encoding","utf8");
+            request_metadata(provider,url).await?
+        }
+        CatalogProvider::Netease=>{
+            let mut url=Url::parse("https://music.163.com/api/search/suggest/web").expect("fixed endpoint");
+            url.query_pairs_mut().append_pair("s",q);
+            let session=super::account::NeteaseCatalogSession::new()?;
+            let body=session.get(url).await?;
+            let result=parse_suggestions(provider,&body);
+            return if session.current(){result}else{Err(CatalogError::Account)};
+        }
+        // Original Bilibili route has no suggest endpoint.
+        CatalogProvider::Bilibili=>return Ok(Vec::new()),
+    };
+    parse_suggestions(provider,&body)
+}
+fn parse_suggestions(provider:CatalogProvider,data:&[u8])->Result<Vec<String>,CatalogError>{
+    let root=parse_json(provider,data)?;
+    let (list,key)=match provider{
+        CatalogProvider::Kuwo=>(root.get("abslist"),"SONGNAME"),
+        CatalogProvider::Netease=>(root.pointer("/result/songs"),"name"),
+        CatalogProvider::Bilibili=>return Ok(Vec::new()),
+    };
+    let Some(items)=list.and_then(Value::as_array) else{return Ok(Vec::new())};
+    let mut seen=HashSet::new();
+    let mut rows=Vec::with_capacity(8);
+    for item in items.iter().take(128){
+        let Some(value)=item.get(key) else{continue;};
+        let name=text(value);
+        if valid_suggestion_query(&name) && seen.insert(name.clone()){
+            rows.push(name);
+            if rows.len()==8{break;}
+        }
+    }
+    Ok(rows)
+}
+#[cfg(test)]
+mod suggestion_tests {
+    use super::{parse_suggestions,valid_suggestion_query,CatalogProvider};
+    #[test]
+    fn legacy_suggestion_shapes_are_bounded_and_deduplicated(){
+        let raw=br#"{"abslist":[{"SONGNAME":"Alpha"},{"SONGNAME":"Alpha"},{"SONGNAME":"Beta"},{"SONGNAME":"https://example.invalid"}]}"#;
+        assert_eq!(parse_suggestions(CatalogProvider::Kuwo,raw).unwrap(),vec!["Alpha","Beta"]);
+        let raw=br#"{"code":200,"result":{"songs":[{"name":"One"},{"name":"Two"}]}}"#;
+        assert_eq!(parse_suggestions(CatalogProvider::Netease,raw).unwrap(),vec!["One","Two"]);
+        assert!(parse_suggestions(CatalogProvider::Netease,b"<html>").is_err());
+        assert!(!valid_suggestion_query("https://example.invalid/private"));
+        assert!(!valid_suggestion_query("  "));
+    }
+}
+
 async fn request_metadata(provider: CatalogProvider, url: Url) -> Result<Vec<u8>, CatalogError> {
     // Only compiled-in HTTPS endpoints are used, no redirects or arbitrary
     // provider-returned URLs. Retain the OS's configured networking (including

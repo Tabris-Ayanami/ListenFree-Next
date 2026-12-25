@@ -529,7 +529,7 @@ fn netease_metadata_url(url: &url::Url) -> bool {
         return !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_digit())
             && id.bytes().any(|b| b != b'0');
     }
-    matches!(path, "/api/search/get/web" | "/api/v6/playlist/detail" | "/api/song/detail/" | "/api/v3/discovery/recommend/songs")
+    matches!(path, "/api/search/get/web" | "/api/search/suggest/web" | "/api/v6/playlist/detail" | "/api/song/detail/" | "/api/v3/discovery/recommend/songs")
 }
 
 fn bili_metadata_url(url: &url::Url) -> bool {
@@ -907,6 +907,7 @@ mod tests {
         assert!(receiver.has_changed().unwrap());
         for good in [
             "https://music.163.com/api/search/get/web?s=fixture&type=1&offset=0&limit=30",
+            "https://music.163.com/api/search/suggest/web?s=fixture",
             "https://music.163.com/api/v6/playlist/detail?id=12&n=1000&s=0",
             "https://music.163.com/api/song/detail/?ids=%5B12%2C13%5D",
             "https://music.163.com/api/v1/album/12",
@@ -914,6 +915,7 @@ mod tests {
         ] { assert!(netease_metadata_url(&url::Url::parse(good).unwrap())); }
         for bad in [
             "https://music.163.com.evil.invalid/api/search/get/web",
+            "https://music.163.com.evil.invalid/api/search/suggest/web",
             "https://user@music.163.com/api/search/get/web",
             "https://music.163.com:8443/api/search/get/web",
             "https://music.163.com/api/v1/album/12/extra",

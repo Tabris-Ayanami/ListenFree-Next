@@ -95,6 +95,15 @@ pub(crate) fn is_scope(cx: &App) -> bool {
             | ViewSwitchMessage::OnlineCollection(_)
     )
 }
+/// Cheap current provider snapshot, no lazy host creation or network request.
+pub(crate) fn suggestion_provider(cx:&App)->Option<CatalogProvider>{
+    if !is_scope(cx){return None;}
+    match cx.try_global::<CatalogHost>().map(|h|h.0.read(cx).state.platform).unwrap_or_default(){
+        SearchPlatform::Kw=>Some(CatalogProvider::Kuwo),
+        SearchPlatform::Wy=>Some(CatalogProvider::Netease),
+        _=>None,
+    }
+}
 pub(crate) fn current_query(cx: &App) -> Option<String> {
     cx.try_global::<CatalogHost>()
         .map(|host| host.0.read(cx).query.clone())

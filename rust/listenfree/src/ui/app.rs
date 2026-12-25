@@ -190,7 +190,7 @@ impl Render for MainWindow {
                 let controls = self.controls.clone();
                 let header=self.header.clone();
                 move |_: &super::library::EscapeBack, window, cx| {
-                    if header.read(cx).album_filter_is_focused(window,cx) {
+                    if header.read(cx).album_filter_is_focused(window,cx) || header.read(cx).online_filter_is_focused(window,cx) {
                         window.blur();cx.stop_propagation();return;
                     }
                     let window_id = window.window_handle().window_id();

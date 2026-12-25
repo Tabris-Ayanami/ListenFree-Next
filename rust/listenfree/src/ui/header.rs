@@ -273,8 +273,103 @@ pub struct Header {
     online_filter: Entity<TextInput>,
     #[cfg(feature = "online_sources")]
     online_focus_observers: Option<(Subscription, Subscription)>,
+    #[cfg(feature="online_sources")]
+    suggestion_state: SuggestionState,
+    #[cfg(feature="online_sources")]
+    online_field_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+
     album_focus_observers: Option<(Subscription,Subscription)>,
     search_width_motion: (f32,f32,std::time::Instant),
+}
+
+/// Original AppShell.qml SpringAnimation: spring 3.2, damping .78,
+/// default mass 1, epsilon .1. A fixed 16ms mathematical recurrence makes
+/// the response independent of actual screen cadence; excess hidden time
+/// snaps rather than replaying a burst of missed animation frames.
+#[cfg(feature="online_sources")]
+#[derive(Default)]
+struct SearchCapsuleSpring {
+    height:f64,
+    velocity:f64,
+    last:Option<std::time::Instant>,
+    remainder:f64,
+}
+#[cfg(feature="online_sources")]
+impl SearchCapsuleSpring {
+    fn reset(&mut self){*self=Self::default();}
+    fn sample(&mut self,now:std::time::Instant,target:f32,reduced:bool)->(f32,bool){
+        let goal=f64::from(target);
+        if reduced {self.height=goal;self.velocity=0.;self.last=None;self.remainder=0.;return(target,false);}
+        if (goal-self.height).abs()<0.1 && self.velocity.abs()<0.1{
+            self.height=goal;self.velocity=0.;self.last=None;self.remainder=0.;return(target,false);
+        }
+        if let Some(last)=self.last{
+            let delta=now.saturating_duration_since(last).as_secs_f64();
+            if delta>0.5{
+                self.height=goal;self.velocity=0.;self.last=None;self.remainder=0.;return(target,false);
+            }
+            self.remainder+=delta;
+            while self.remainder>=0.016{
+                // Spring force plus damped retained velocity, then integrate
+                // the position using the original fixed step.
+                self.velocity=0.22*self.velocity+3.2*(goal-self.height);
+                self.height+=0.016*self.velocity;
+                self.remainder-=0.016;
+            }
+        }
+        self.last=Some(now);
+        (self.height.max(0.) as f32,true)
+    }
+}
+#[cfg(all(test,feature="online_sources"))]
+mod search_capsule_tests{
+    use super::SearchCapsuleSpring;
+    use std::time::{Duration,Instant};
+    #[test]
+    fn settles_and_reverses_without_frame_rate_dependence(){
+        let now=Instant::now();let mut spring=SearchCapsuleSpring::default();
+        assert_eq!(spring.sample(now,296.,false),(0.,true));
+        let (h,_)=spring.sample(now+Duration::from_millis(160),296.,false);
+        assert!(h>0.&&h<296.);
+        let (reversal,_)=spring.sample(now+Duration::from_millis(160),0.,false);
+        assert_eq!(reversal,h);
+        assert_eq!(spring.sample(now+Duration::from_millis(176),0.,true),(0.,false));
+    }
+}
+
+#[cfg(feature="online_sources")]
+#[derive(Default)]
+struct SuggestionState {
+    focused:bool,
+    generation:u64,
+    pending:Option<tokio::task::AbortHandle>,
+    provider:Option<meliora_core::online_sources::catalog_search::CatalogProvider>,
+    rows:Vec<String>,
+    selected:Option<usize>,
+    spring:SearchCapsuleSpring,
+    fade_started:Option<std::time::Instant>,
+}
+#[cfg(feature="online_sources")]
+impl SuggestionState {
+    fn clear(&mut self){
+        self.generation=self.generation.wrapping_add(1);
+        if let Some(task)=self.pending.take(){task.abort();}
+        self.provider=None;self.rows.clear();self.selected=None;self.fade_started=None;
+    }
+    fn visible(&self,cx:&App)->bool{
+        self.focused && !self.rows.is_empty() && self.provider.is_some()
+            && self.provider==crate::ui::search::online_catalog::suggestion_provider(cx)
+    }
+    fn step(&mut self,down:bool){
+        if self.rows.is_empty(){return;}
+        let index=if down{self.selected.map_or(0,|i|(i+1).min(self.rows.len()-1))}
+            else{self.selected.map_or(0,|i|i.saturating_sub(1))};
+        self.selected=Some(index);
+    }
+}
+#[cfg(feature="online_sources")]
+impl Drop for SuggestionState{
+    fn drop(&mut self){if let Some(task)=self.pending.take(){task.abort();}}
 }
 
 impl Header {
@@ -298,6 +393,65 @@ impl Header {
     #[cfg(feature = "online_sources")]
     pub(crate) fn online_focus_handle(&self,cx:&App)->FocusHandle {
         self.online_filter.read(cx).focus_handle(cx)
+    }
+    pub fn online_filter_is_focused(&self,window:&Window,cx:&App)->bool{
+        #[cfg(feature="online_sources")]
+        { (crate::ui::search::online_catalog::is_scope(cx)||crate::ui::library::radio_host::is_scope(cx)||crate::ui::library::online_playlist_host::is_scope(cx))
+            && self.online_filter.read(cx).focus_handle(cx).is_focused(window) }
+        #[cfg(not(feature="online_sources"))]
+        {let _=(window,cx);false}
+    }
+    #[cfg(feature="online_sources")]
+    fn request_suggestions(&mut self,raw:&str,cx:&mut Context<Self>){
+        use meliora_core::online_sources::catalog_search;
+        self.suggestion_state.clear();
+        cx.notify();
+        if !self.suggestion_state.focused || !catalog_search::valid_suggestion_query(raw){return;}
+        let Some(provider)=crate::ui::search::online_catalog::suggestion_provider(cx) else{return;};
+        let query=raw.trim().to_owned();
+        let generation=self.suggestion_state.generation;
+        let sent=query.clone();
+        let task=meliora_core::RUNTIME.spawn(async move{
+            tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+            catalog_search::suggestions(provider,&sent).await
+        });
+        self.suggestion_state.pending=Some(task.abort_handle());
+        self.suggestion_state.provider=Some(provider);
+        cx.spawn(async move|this,cx|{
+            let rows=task.await.ok().and_then(Result::ok).unwrap_or_default();
+            let _=this.update(cx,|this,cx|{
+                if this.suggestion_state.generation!=generation ||
+                    !this.suggestion_state.focused ||
+                    crate::ui::search::online_catalog::suggestion_provider(cx)!=Some(provider) ||
+                    this.online_filter.read(cx).content.trim()!=query{return;}
+                this.suggestion_state.pending=None;
+                this.suggestion_state.fade_started=(!rows.is_empty()).then(std::time::Instant::now);
+                this.suggestion_state.rows=rows;
+                this.suggestion_state.selected=None;
+                cx.notify();
+            });
+        }).detach();
+    }
+    #[cfg(feature="online_sources")]
+    fn submit_online(&mut self,chosen:Option<String>,window:&mut Window,cx:&mut Context<Self>){
+        let query=chosen.or_else(||{
+            self.suggestion_state.visible(cx).then(||self.suggestion_state.selected.and_then(|i|self.suggestion_state.rows.get(i).cloned())).flatten()
+        }).unwrap_or_else(||self.online_filter.read(cx).content.to_string());
+        self.suggestion_state.clear();
+        if crate::ui::library::radio_host::is_scope(cx){crate::ui::library::radio_host::filter_text(&query,cx);}
+        else if crate::ui::library::online_playlist_host::is_scope(cx){crate::ui::library::online_playlist_host::filter_text(&query,cx);}
+        else{crate::ui::search::online_catalog::submit(&query,cx);}
+        window.blur();
+        cx.notify();
+    }
+    #[cfg(feature="online_sources")]
+    fn online_input_action(&mut self,action:EnrichedInputAction,window:&mut Window,cx:&mut Context<Self>){
+        match action{
+            EnrichedInputAction::Accept=>self.submit_online(None,window,cx),
+            EnrichedInputAction::Next|EnrichedInputAction::Previous=>{
+                if self.suggestion_state.visible(cx){self.suggestion_state.step(matches!(action,EnrichedInputAction::Next));cx.notify();}
+            }
+        }
     }
     pub fn new(cx: &mut App) -> Entity<Self> {
         cx.new(|cx| {
@@ -369,28 +523,26 @@ impl Header {
             }).detach();
             #[cfg(feature = "online_sources")]
             let online_filter = {
-                let typed=std::rc::Rc::new(std::cell::RefCell::new(String::new()));
-                let input_for_submit=typed.clone();
+                let weak=cx.weak_entity();
                 let focus=cx.focus_handle();
                 let placeholder=if cx.global::<SettingsGlobal>().model.read(cx).interface.language.starts_with("zh") {"在线搜索".into()}else{"Search online".into()};
                 let input=TextInput::new(cx,focus,None,Some(placeholder),
                     Some(Box::new(move |action,window,cx| {
-                        if matches!(action,EnrichedInputAction::Accept) {
-                            if crate::ui::library::radio_host::is_scope(cx) { crate::ui::library::radio_host::filter_text(&input_for_submit.borrow(),cx); }
-                            else if crate::ui::library::online_playlist_host::is_scope(cx) {crate::ui::library::online_playlist_host::filter_text(&input_for_submit.borrow(),cx);}
-                            else { crate::ui::search::online_catalog::submit(&input_for_submit.borrow(),cx); }
-                            window.blur();
-                        }
+                        let weak=weak.clone();
+                        // The input may still be borrowed by its own action handler.
+                        window.defer(cx,move|window,cx|{let _=weak.update(cx,|this,cx|this.online_input_action(action,window,cx));});
                     })));
-                cx.subscribe(&input,move |_:&mut Header,_,text:&SharedString,cx| {
-                    *typed.borrow_mut()=text.to_string();
+                input.update(cx,|input,cx|input.set_placeholder_contrast(palette::IntoColor::into_color(rgb(0xaab4c2)),palette::IntoColor::into_color(rgb(0x646b73)),cx));
+                cx.subscribe(&input,move |this:&mut Header,_,text:&SharedString,cx| {
                     if crate::ui::library::radio_host::is_scope(cx) { crate::ui::library::radio_host::filter_text(text.as_ref(),cx); }
                     else if crate::ui::library::online_playlist_host::is_scope(cx) {crate::ui::library::online_playlist_host::filter_text(text.as_ref(),cx);}
+                    else{this.request_suggestions(text.as_ref(),cx);}
                 }).detach();
                 input
             };
             #[cfg(feature = "online_sources")]
             cx.observe(&nav_model,|this:&mut Header,nav,cx| {
+                this.suggestion_state.clear();
                 let cn=cx.global::<SettingsGlobal>().model.read(cx).interface.language.starts_with("zh");
                 let placeholder:SharedString=if nav.read(cx).current()==ViewSwitchMessage::Radio {
                     if cn {"在电台中搜索".into()} else {"Search in Radio".into()}
@@ -439,6 +591,10 @@ impl Header {
                 online_filter,
                 #[cfg(feature = "online_sources")]
                 online_focus_observers: None,
+                #[cfg(feature="online_sources")]
+                suggestion_state:SuggestionState::default(),
+                #[cfg(feature="online_sources")]
+                online_field_bounds:std::rc::Rc::new(std::cell::Cell::new(None)),
                 album_focus_observers: None,
                 search_width_motion: (210.,210.,std::time::Instant::now()),
             }
@@ -455,6 +611,8 @@ impl Render for Header {
         #[cfg(not(feature = "online_sources"))]
         let online_active=false;
         if !mosaic && !online_active {self.search_width_motion=(210.,210.,std::time::Instant::now());}
+        #[cfg(feature="online_sources")]
+        if !online_active {self.suggestion_state.spring.reset();}
         let album_focus=self.album_filter.read(cx).focus_handle(cx);
         if self.album_focus_observers.is_none() {
             self.album_focus_observers=Some((cx.on_focus_in(&album_focus,window,|_,_,cx|cx.notify()),cx.on_blur(&album_focus,window,|_,_,cx|cx.notify())));
@@ -464,7 +622,15 @@ impl Render for Header {
         let online_focused={
             let focus=self.online_filter.read(cx).focus_handle(cx);
             if self.online_focus_observers.is_none(){
-                self.online_focus_observers=Some((cx.on_focus_in(&focus,window,|_,_,cx|cx.notify()),cx.on_blur(&focus,window,|_,_,cx|cx.notify())));
+                self.online_focus_observers=Some((
+                    cx.on_focus_in(&focus,window,|this,_,cx|{
+                        this.suggestion_state.focused=true;
+                        let text=this.online_filter.read(cx).content.to_string();
+                        this.request_suggestions(&text,cx);
+                    }),
+                    cx.on_blur(&focus,window,|this,_,cx|{
+                        this.suggestion_state.focused=false;this.suggestion_state.clear();cx.notify();
+                    })));
             }
             online_active && focus.is_focused(window)
         };
@@ -670,18 +836,69 @@ impl Render for Header {
                 if online_scope {
                     #[cfg(feature = "online_sources")]
                     {
-                        let input=self.online_filter.clone();
-                        div().id("listenfree-online-search-field").occlude().flex().items_center().w(px(online_width)).min_w(px(0.)).flex_shrink(1.)
-                            .h(px(TOOLBAR_CONTROL_HEIGHT)).px(px(8.)).gap(px(6.)).rounded(px(10.)).bg(if online_focused{rgba(0xffffffff)}else{theme.background_secondary})
+                        let expanded=online_focused && self.suggestion_state.visible(cx);
+                        let rows=if expanded{self.suggestion_state.rows.clone()}else{Vec::new()};
+                        let selected=self.suggestion_state.selected;
+                        let field_bounds=self.online_field_bounds.clone();
+                        let probe_bounds=field_bounds.clone();
+                        let target_height=if expanded{8.+rows.len() as f32*36.}else{0.};
+                        let now=std::time::Instant::now();
+                        let reduced=crate::ui::util::reduced_motion_enabled(cx);
+                        let (extra_height,moving)=self.suggestion_state.spring.sample(now,target_height,reduced);
+                        let row_alpha=if reduced{1.}else{self.suggestion_state.fade_started.map_or(1.,|since|
+                            (now.saturating_duration_since(since).as_secs_f32()/0.140).clamp(0.,1.))};
+                        if moving || (expanded && row_alpha<1.) {window.request_animation_frame();}
+                        let panel_visible=extra_height>0.25;
+                        let popup_weak=cx.weak_entity();
+                        let popup_origin=self.online_field_bounds.get().map(|b|point(b.origin.x,b.origin.y+px(TOOLBAR_CONTROL_HEIGHT-1.)));
+                        let popup=panel_visible.then(||{
+                            let mut panel=div().id("listenfree-online-search-suggestions").role(gpui::Role::ListBox).occlude()
+                                .w(px(online_width)).h(px(extra_height)).overflow_hidden()
+                                .bg(if online_focused{rgba(0xffffffff)}else{theme.background_secondary}).rounded_bl(px(10.)).rounded_br(px(10.))
+                                .border_b_1().border_l_1().border_r_1().border_color(theme.border_color)
+                                .px(px(6.)).pt(px(4.)).pb(px(4.)).flex().flex_col()
+                                .on_scroll_wheel(|_,_,cx|cx.stop_propagation());
+                            for (index,name) in rows.into_iter().enumerate(){
+                                let weak=popup_weak.clone();
+                                let value=name.clone();
+                                panel=panel.child(div().id(("listenfree-search-suggestion",index)).role(gpui::Role::ListBoxOption)
+                                    .w_full().h(px(36.)).flex_shrink_0().opacity(row_alpha).rounded(px(10.)).px(px(9.)).flex().items_center()
+                                    .text_size(px(12.)).text_color(rgb(0x20262b)).cursor_pointer()
+                                    .hover(|s|s.bg(rgb(0xedf1f5)))
+                                    .when(selected==Some(index),|d|d.bg(rgb(0xedf1f5)))
+                                    .on_mouse_down(MouseButton::Left,swallow_titlebar_drag)
+                                    .on_click(move|_,window,cx|{
+                                        cx.stop_propagation();
+                                        let _=weak.update(cx,|this,cx|{
+                                            if this.suggestion_state.visible(cx) &&
+                                                this.suggestion_state.rows.get(index)==Some(&value){
+                                                this.submit_online(Some(value.clone()),window,cx);
+                                            }
+                                        });
+                                    })
+                                    .child(div().truncate().w_full().child(name)));
+                            }
+                            let anchor=anchored().anchor(Anchor::TopLeft);
+                            let anchor=if let Some(origin)=popup_origin{anchor.position(origin)}else{
+                                anchor.position_mode(AnchoredPositionMode::Local).position(point(px(0.),px(TOOLBAR_CONTROL_HEIGHT-1.)))
+                            };
+                            anchor.child(deferred(panel))
+                        });
+                        div().id("listenfree-online-search-field").relative().occlude().flex().items_center().w(px(online_width)).min_w(px(0.)).flex_shrink(1.)
+                            .h(px(TOOLBAR_CONTROL_HEIGHT)).rounded(px(10.)).bg(if online_focused{rgba(0xffffffff)}else{theme.background_secondary})
+                            .when(online_focused,|d|d.border_1().border_color(theme.border_color))
+                            .when(panel_visible,|d|d.rounded_bl(px(0.)).rounded_br(px(0.)))
                             .on_mouse_down(MouseButton::Left,swallow_titlebar_drag)
-                            .child(div().id("listenfree-online-search-submit").cursor_pointer().on_click(move |_,window,cx| {
-                                let query=input.read(cx).content.to_string();
-                                if crate::ui::library::radio_host::is_scope(cx) {crate::ui::library::radio_host::filter_text(&query,cx);}
-                                else if crate::ui::library::online_playlist_host::is_scope(cx) {crate::ui::library::online_playlist_host::filter_text(&query,cx);}
-                                else {crate::ui::search::online_catalog::submit(&query,cx);}
-                                window.blur();
-                            }).child(icon(SEARCH).size(ICON_SM).text_color(theme.text_secondary)))
-                            .child(div().flex_1().min_w(px(0.)).text_xs().text_color(if online_focused{rgb(0x000000).into()}else{theme.text}).child(self.online_filter.clone()))
+                            .when(online_focused,|d|d.on_mouse_down_out(move|ev,window,_|{
+                                if let Some(mut bounds)=field_bounds.get(){bounds.size.height+=px(extra_height);if !bounds.contains(&ev.position){window.blur();}}
+                            }))
+                            .child(canvas(|_,_,_|(),move|bounds,_,_,_|probe_bounds.set(Some(bounds))).absolute().inset_0())
+                            .child(div().w_full().h_full().flex().items_center().px(px(8.)).gap(px(6.))
+                                .child(div().id("listenfree-online-search-submit").cursor_pointer().on_click(cx.listener(|this,_,window,cx|{
+                                    this.submit_online(None,window,cx);
+                                })).child(icon(SEARCH).size(ICON_SM).text_color(if online_focused{rgb(0x20262b).into()}else{theme.text_secondary})))
+                                .child(div().flex_1().min_w(px(0.)).text_xs().text_color(if online_focused{rgb(0x000000).into()}else{theme.text}).child(self.online_filter.clone())))
+                            .when_some(popup,|d,p|d.child(p))
                             .into_any_element()
                     }
                     #[cfg(not(feature = "online_sources"))]
