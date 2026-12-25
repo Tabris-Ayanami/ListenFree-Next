@@ -437,6 +437,14 @@ impl std::fmt::Debug for SourceGrant {
     }
 }
 impl SourceGrant {
+    /// Exact activation binding for the production catalog resolver. A
+    /// grant captured before switching/reselection cannot be paired with a
+    /// different queue identity even when the script digest matches.
+    pub(crate) fn matches_selection(&self, selection: &SourceSelection) -> bool {
+        self.digest == selection.digest
+            && self.active_revision.as_deref() == Some(selection.activation.as_str())
+            && self.is_current()
+    }
     pub fn digest(&self) -> &str {
         &self.digest
     }

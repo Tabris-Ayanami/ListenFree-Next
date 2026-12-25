@@ -135,6 +135,15 @@ impl ApprovedHttpsBroker {
         self.pinned_client(&url, None).await
     }
 
+    pub(crate) fn bound_to_selection(
+        &self,
+        selection: &crate::source_store::SourceSelection,
+    ) -> bool {
+        self.grant
+            .as_ref()
+            .is_some_and(|grant| grant.matches_selection(selection))
+    }
+
     pub(crate) fn bound_to(&self, digest: &str) -> bool {
         self.grant
             .as_ref()
