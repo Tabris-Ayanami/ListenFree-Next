@@ -44,6 +44,7 @@ fn load_sources(
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SecurityPanel {
     Import,
+    OnlineImport(String),
     Grant(String),
     Revoke(String),
     Remove(String),
@@ -233,10 +234,14 @@ impl SourceSettings {
                     self.security_focus.focus(window, cx);
                 }
             }
-            // The original controls stay in place but are explicitly unavailable
-            // until real update/import backends exist; no network or fake writes.
+            SourceManagerEvent::RequestOnlineImport { url, .. } => {
+                #[cfg(feature = "online_sources")]
+                self.begin_online_import(url, window, cx);
+                #[cfg(not(feature = "online_sources"))]
+                let _=url;
+            }
+            // Automatic updates cannot inherit existing digest authorization.
             SourceManagerEvent::ToggleUpdatePrompt { .. }
-            | SourceManagerEvent::RequestOnlineImport { .. }
             | SourceManagerEvent::CloseRequested { .. } => {}
         }
     }
@@ -308,12 +313,12 @@ impl SourceSettings {
             busy: self.busy,
             capabilities: SourceManagerCapabilities {
                 select_source: true, toggle_update_prompt: false, remove_source: true,
-                local_import: true, online_import: false, host_available,
+                local_import: true, online_import: cfg!(feature="online_sources"), host_available,
                 reconnect_host: host_available && self.selected.is_some() && !self.selection_invalid,
                 review_authorization: true, revoke_authorization: true,
             },
             status_message: self.probe_status.as_ref().map(|s| s.to_string()).unwrap_or_else(||
-                if zh { "在线导入、更新弹窗待接入；授权不会自动执行脚本。" } else { "Online import and update notices pending; approval does not execute scripts." }.into()),
+                if zh { "在线导入先审阅摘要；自动更新待接入，授权不会自动执行脚本。" } else { "Online import requires review; automatic updates pending. Approval does not execute scripts." }.into()),
             error_message: if self.failed { if zh { "音源读取或保存失败" } else { "Could not read or save sources" }.into() }
                 else if self.permission_failed { if zh { "音源授权或选择失败" } else { "Source permission or selection failed" }.into() } else { String::new() },
             locale: SourceManagerLocale::from_is_chinese(zh),
@@ -407,6 +412,33 @@ impl SourceSettings {
             });
         })
         .detach();
+    }
+    #[cfg(feature="online_sources")]
+    fn begin_online_import(&mut self, url:String, window:&mut Window, cx:&mut Context<Self>) {
+        use meliora_core::online_sources::lx_https::{source_review_origin,download_source_for_review};
+        if self.busy { return; }
+        self.reset_security(cx);
+        let origin=source_review_origin(&url);
+        self.security=Some(SecurityPanel::OnlineImport(origin.clone().unwrap_or_default()));
+        self.security_focus.focus(window,cx);
+        if origin.is_none() {
+            self.failed=true;
+            cx.notify();
+            return;
+        }
+        self.busy=true;
+        cx.notify();
+        cx.spawn(async move |this,cx| {
+            let result=meliora_core::RUNTIME.spawn(async move {download_source_for_review(&url).await}).await;
+            let _=this.update(cx, |view,cx| {
+                view.busy=false;
+                match result {
+                    Ok(Ok(pending))=>view.pending=Some(pending),
+                    _=>view.failed=true,
+                }
+                cx.notify();
+            });
+        }).detach();
     }
     fn choose(&mut self, cx: &mut Context<Self>) {
         if self.busy {
@@ -789,7 +821,7 @@ impl Render for SourceSettings {
         let zh = language.is_empty() || language.starts_with("zh");
         let busy = self.busy;
         let title = match panel {
-            SecurityPanel::Import => {
+            SecurityPanel::Import | SecurityPanel::OnlineImport(_) => {
                 if zh {
                     "导入音源"
                 } else {
@@ -856,6 +888,21 @@ impl Render for SourceSettings {
                                     b.on_click(cx.listener(|v, _, _, cx| v.confirm_import(cx)))
                                 }),
                         );
+                }
+            }
+            SecurityPanel::OnlineImport(origin) => {
+                body=body.child(div().text_sm().child(if zh {"在线导入 · 只下载数据，不执行脚本"} else {"Online import · Download data only, never execute"}))
+                    .child(div().text_xs().text_color(theme.text_secondary).child(if zh {"仅通过你输入的 HTTPS 直链读取；不跟随跳转，也不附带账号凭据。"} else {"Reads only the HTTPS URL you entered; no redirects or account credentials."}))
+                    .when(!origin.is_empty(), |d|d.child(div().text_sm().child(origin)))
+                    .when(busy, |d|d.child(div().text_sm().child(if zh {"正在读取音源…"} else {"Downloading source…"})));
+                if let Some(pending)=self.pending.as_ref() {
+                    let r=pending.record();
+                    body=body.child(div().text_sm().child(r.name.clone()))
+                        .child(div().text_xs().child(format!("{} · {} B",r.version,r.size)))
+                        .child(div().text_xs().child(r.digest.clone()))
+                        .child(div().text_xs().text_color(theme.text_secondary).child(if zh {"保存为未授权音源；需单独授权与连接后才能使用。"} else {"Save an inactive source; separate authorization and connection are required."}))
+                        .child(button().id("lf-remote-source-confirm").child(if zh {"导入为未授权音源"} else {"Import as inactive"})
+                            .when(!busy,|b|b.on_click(cx.listener(|v,_,_,cx|v.confirm_import(cx)))));
                 }
             }
             SecurityPanel::Grant(digest)
@@ -928,7 +975,12 @@ impl Render for SourceSettings {
             }
         }
         if self.failed {
-            body=body.child(div().text_sm().text_color(theme.text_secondary).child(tr!("LF_SOURCE_IMPORT_FAILED","Could not read or save the source. Only regular UTF-8 .js files up to 1 MiB are accepted.")));
+            let remote=matches!(self.security,Some(SecurityPanel::OnlineImport(_)));
+            let message:SharedString=if remote {
+                if zh {"未能读取或保存音源。请使用公网 HTTPS 直链、UTF-8 JS、最大 1 MiB；不允许跳转、内网地址或登录页面。"}
+                else {"Source not read or saved. Use a public HTTPS direct link and UTF-8 JS up to 1 MiB; redirects, private addresses and login pages are blocked."}.into()
+            }else{tr!("LF_SOURCE_IMPORT_FAILED","Could not read or save the source. Only regular UTF-8 .js files up to 1 MiB are accepted.").into()};
+            body=body.child(div().text_sm().text_color(theme.text_secondary).child(message));
         }
         if self.permission_failed {
             body=body.child(div().text_sm().text_color(theme.text_secondary).child(tr!("LF_SOURCE_GRANT_ERROR","Could not save or revoke permission. Enter exact HTTPS origins separated by spaces; no paths, wildcards, credentials or nonstandard ports.")));

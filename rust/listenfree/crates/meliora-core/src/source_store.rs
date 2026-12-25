@@ -10,7 +10,7 @@ use std::{
     path::Path,
 };
 
-const MAX_SCRIPT: u64 = 1024 * 1024;
+pub(crate) const MAX_SCRIPT: u64 = 1024 * 1024;
 const MAX_HEADER: usize = 8192;
 const MAX_SOURCES: usize = 128;
 const MAX_GRANT: u64 = 32 * 1024;
@@ -154,6 +154,11 @@ impl PendingSource {
             return Err(ImportError::Invalid);
         }
         let bytes = bounded_file(path)?;
+        Self::review_bytes(bytes)
+    }
+    /// Capture exact bounded response bytes as data, without evaluating code.
+    pub(crate) fn review_bytes(bytes: Vec<u8>) -> Result<Self> {
+        if bytes.len() as u64 > MAX_SCRIPT { return Err(ImportError::TooLarge); }
         let record = metadata(&bytes)?;
         Ok(Self { record, bytes })
     }

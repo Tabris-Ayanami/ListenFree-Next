@@ -1,6 +1,7 @@
 //! Parent-controlled HTTPS transport for the LX child protocol.
 //!
-//! This is not a script loader or approval UI.
+//! Runtime requests are grant-bound. A separate explicit review download
+//! only captures inert bytes and never authorizes execution.
 //! Callers must obtain an explicit per-origin user approval and enforce OS
 //! process isolation before allowing actual third-party scripts. A returned
 //! URL is only lexically checked here: the actual media/image client must
@@ -182,6 +183,73 @@ impl ApprovedHttpsBroker {
     }
 }
 
+/// Canonical origin for the explicit one-shot import; no DNS or HTTP here.
+pub fn source_review_origin(raw: &str) -> Option<String> {
+    Some(checked_https(raw)?.origin().ascii_serialization())
+}
+fn review_mime_allowed(mime: Option<&str>) -> bool {
+    let Some(mime) = mime else { return true };
+    matches!(mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase().as_str(),
+        "text/plain" | "text/javascript" | "text/x-javascript" |
+        "application/javascript" | "application/x-javascript" |
+        "application/ecmascript" | "text/ecmascript" |
+        "application/octet-stream" | "binary/octet-stream")
+}
+fn check_review_body(raw: Vec<u8>, js_path: bool, javascript_mime: bool) -> Result<crate::source_store::PendingSource> {
+    let text=std::str::from_utf8(&raw).map_err(|_|HostError::Rejected)?;
+    let trimmed=text.trim_start_matches('\u{feff}').trim_start();
+    // Block HTML/login documents even if mislabeled as plain text. A plain,
+    // extensionless LX source must have leading metadata, not arbitrary text.
+    if trimmed.starts_with('<') || (!js_path && !javascript_mime &&
+        !trimmed.strip_prefix("/*").and_then(|s|s.split_once("*/"))
+            .is_some_and(|(header,_)|header.len()<=8192 && header.contains("@name"))) {
+        return Err(HostError::Rejected);
+    }
+    crate::source_store::PendingSource::review_bytes(raw).map_err(|e|match e {
+        crate::source_store::ImportError::TooLarge=>HostError::Limit,
+        _=>HostError::Rejected,
+    })
+}
+/// Called only by the manager's explicit import action. Not a SourceHost
+/// broker, grant or media permission. No redirects, proxy, account cookie,
+/// Authorization header, URL/token logging, or execution.
+pub async fn download_source_for_review(raw: &str) -> Result<crate::source_store::PendingSource> {
+    let u=checked_https(raw).ok_or(HostError::NetworkPolicy)?;
+    let js_path=u.path().to_ascii_lowercase().ends_with(".js");
+    tokio::time::timeout(Duration::from_secs(10),async move {
+        let host=u.host_str().ok_or(HostError::NetworkPolicy)?;
+        let answers=tokio::net::lookup_host((host,443)).await.map_err(|_|HostError::NetworkPolicy)?;
+        let answers:Vec<SocketAddr>=answers.take(MAX_DNS_ANSWERS+1).collect();
+        validate_dns_answers(&answers)?;
+        let client=Client::builder().no_proxy()
+            .redirect_policy(zed_reqwest::redirect::Policy::none())
+            .https_only(true).resolve_to_addrs(host,&answers)
+            .connect_timeout(MAX_REQUEST).build().map_err(|_|HostError::NetworkPolicy)?;
+        let response=client.get(u).send().await.map_err(|_|HostError::Rejected)?;
+        read_review_response(response,js_path).await
+    }).await.map_err(|_|HostError::Timeout)?
+}
+
+async fn read_review_response(mut response:zed_reqwest::Response, js_path:bool)->Result<crate::source_store::PendingSource> {
+    if response.status().is_redirection(){return Err(HostError::NetworkPolicy)}
+    if !response.status().is_success(){return Err(HostError::Rejected)}
+    if response.content_length().is_some_and(|n|n>crate::source_store::MAX_SCRIPT){return Err(HostError::Limit)}
+    let mime=response.headers().get(CONTENT_TYPE).map(|v|v.to_str().map_err(|_|HostError::Protocol)).transpose()?;
+    if !review_mime_allowed(mime){return Err(HostError::Rejected)}
+    let javascript_mime=mime.is_some_and(|s| {
+        let mime=s.split(';').next().unwrap_or("").to_ascii_lowercase();
+        mime.contains("javascript") || mime.contains("ecmascript")
+    });
+    let mut bytes=Vec::new();
+    while let Some(chunk)=response.chunk().await.map_err(|_|HostError::Rejected)? {
+        if bytes.len().saturating_add(chunk.len()) as u64 > crate::source_store::MAX_SCRIPT {
+            return Err(HostError::Limit);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    check_review_body(bytes,js_path,javascript_mime)
+}
+
 fn encode_body(
     opts: &serde_json::Map<String, Value>,
 ) -> Result<(Option<Vec<u8>>, Option<&'static str>)> {
@@ -340,6 +408,76 @@ impl SourceHostTransport for ApprovedHttpsBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_source_import_validates_exact_inert_bytes_and_mime() {
+        assert_eq!(source_review_origin("https://example.org/a.js?x=1").as_deref(),Some("https://example.org"));
+        for bad in ["http://example.org/a.js","https://127.0.0.1/a.js","https://a:b@example.org/a.js",
+            "https://example.org:444/a.js","https://example.org/a.js#bad", "https://a.internal/a.js"] {
+            assert!(source_review_origin(bad).is_none());
+        }
+        assert!(review_mime_allowed(Some("text/plain; charset=utf-8")));
+        assert!(review_mime_allowed(Some("application/javascript")));
+        assert!(!review_mime_allowed(Some("text/html")));
+        let bytes=b"/*\n * @name Inert diagnostic source\n * @version 1.0\n */\nthrow new Error('never executed');".to_vec();
+        let reviewed=check_review_body(bytes.clone(),true,false).unwrap();
+        assert_eq!(reviewed.record().name,"Inert diagnostic source");
+        assert_eq!(reviewed.record().version,"1.0");
+        assert!(reviewed.record().approved_origins.is_empty());
+        assert!(check_review_body(bytes,false,false).is_ok());
+        assert!(check_review_body(b"<html>error</html>".to_vec(),true,false).is_err());
+        assert!(check_review_body(b"not a javascript endpoint".to_vec(),false,false).is_err());
+        assert!(check_review_body(vec![b'x';crate::source_store::MAX_SCRIPT as usize+1],true,true).is_err());
+    }
+
+    // The same response reader handles real socket bytes. Loopback is used
+    // only in this test; the production entry still blocks it before HTTP.
+    async fn fixture_review_response(status:&str, headers:&str, body:Vec<u8>)->zed_reqwest::Response {
+        use tokio::io::{AsyncReadExt,AsyncWriteExt};
+        let listener=tokio::net::TcpListener::bind(("127.0.0.1",0)).await.unwrap();
+        let addr=listener.local_addr().unwrap();
+        let head=format!("HTTP/1.1 {status}\r\nConnection: close\r\n{headers}\r\n");
+        tokio::spawn(async move {
+            let (mut socket,_)=listener.accept().await.unwrap();
+            let mut request=vec![0;4096];
+            let _=socket.read(&mut request).await;
+            let _=socket.write_all(head.as_bytes()).await;
+            let _=socket.write_all(&body).await;
+        });
+        Client::builder().no_proxy().redirect_policy(zed_reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(4)).build().unwrap()
+            .get(format!("http://{addr}/fixture.js")).send().await.unwrap()
+    }
+    #[tokio::test]
+    async fn remote_review_reads_bounded_socket_bytes_and_saves_disabled_exact_digest() {
+        let bytes=b"/*\n * @name Diagnostic download\n * @version 1.0\n */\nthrow new Error('not executed');".to_vec();
+        let resp=fixture_review_response("200 OK",&format!("Content-Type: text/plain\r\nContent-Length: {}\r\n",bytes.len()),bytes.clone()).await;
+        let pending=read_review_response(resp,true).await.unwrap();
+        assert_eq!(pending.record().name,"Diagnostic download");
+        let digest=pending.record().digest.clone();
+        let path=std::env::temp_dir().join(format!("lf-remote-review-{}-{}",std::process::id(),rand::random::<u64>()));
+        let record=pending.import(&path).unwrap();
+        assert_eq!(record.digest,digest);
+        assert_eq!(std::fs::read(path.join(format!("{digest}.js"))).unwrap(),bytes);
+        assert!(crate::source_store::list(&path).unwrap()[0].approved_origins.is_empty());
+        assert_eq!(crate::source_store::selected_digest(&path).unwrap(),None);
+        std::fs::remove_dir_all(path).unwrap();
+        let resp=fixture_review_response("302 Found","Location: https://example.com/other.js\r\nContent-Length: 0\r\n",vec![]).await;
+        assert!(matches!(read_review_response(resp,true).await,Err(HostError::NetworkPolicy)));
+        let resp=fixture_review_response("200 OK","Content-Type: text/html\r\nContent-Length: 6\r\n",b"<html>".to_vec()).await;
+        assert!(matches!(read_review_response(resp,true).await,Err(HostError::Rejected)));
+        let oversized=crate::source_store::MAX_SCRIPT as usize+1;
+        let mut chunk=format!("{oversized:x}\r\n").into_bytes();
+        chunk.extend(std::iter::repeat_n(b'x',oversized));
+        chunk.extend_from_slice(b"\r\n0\r\n\r\n");
+        let resp=fixture_review_response("200 OK","Content-Type: text/plain\r\nTransfer-Encoding: chunked\r\n",chunk).await;
+        assert!(matches!(read_review_response(resp,true).await,Err(HostError::Limit)));
+    }
+    #[tokio::test]
+    async fn remote_review_rejects_non_public_before_http() {
+        assert!(matches!(download_source_for_review("https://127.0.0.1/a.js").await,Err(HostError::NetworkPolicy)));
+        assert!(matches!(download_source_for_review("http://example.org/a.js").await,Err(HostError::NetworkPolicy)));
+    }
+
     #[tokio::test]
     async fn revoked_broker_denies_resolver_and_media_before_network() {
         use crate::source_store::{ApprovedSource, PendingSource, approve_origins, revoke_origins};
