@@ -349,6 +349,8 @@ mod original_defaults {
         assert_eq!(clamped.auto_background_blur_px(1600.0),192);
         assert_eq!(default.background_color_rgba,0xc8bad9ff);
         assert_eq!(default.background_mask,0);
+        assert_eq!(default.background_blur_px,56);
+        assert_eq!(default.background_image_path,None);
         let s:InterfaceSettings=serde_json::from_str(r#"{"background_mode":"Color","background_color_rgba":270545023,"background_mask":40}"#).unwrap();
         assert_eq!(s.background_mode,BackgroundMode::Color);
         let restored:InterfaceSettings=serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();

@@ -44,7 +44,7 @@ impl BackgroundSource {
     fn revision(&self) -> u64 {
         match self {
             Self::Artwork(_) => local_artwork_revision(),
-            Self::Image(_) => 0,
+            Self::Image(_) => super::custom_background::image_revision(),
         }
     }
 }
@@ -151,6 +151,7 @@ pub(super) struct GlobalBackground {
     source: Option<(BackgroundSource, u64, Arc<RenderImage>)>,
     current: Option<Layer>,
     previous: Option<Layer>,
+    grain: Option<Arc<RenderImage>>,
     fade: Option<Instant>,
     palette_pending: bool,
     task: Option<Task<()>>,
@@ -185,6 +186,7 @@ impl GlobalBackground {
             source: None,
             current: None,
             previous: None,
+            grain: None,
             fade: None,
             palette_pending: false,
             task: None,
@@ -229,6 +231,9 @@ impl GlobalBackground {
         self.task = None;
         self.desired = None;
         self.source = None;
+        if let Some(grain) = self.grain.take() {
+            queue_orphan_tile_drop(grain);
+        }
         self.serial.fetch_add(1, Ordering::AcqRel);
         self.fade = None;
         self.palette_pending = false;
@@ -266,6 +271,13 @@ impl GlobalBackground {
                 return;
             }
         };
+        let default_image = matches!(&key, BackgroundSource::Image(None));
+        if !default_image {
+            if let Some(grain) = self.grain.take() {
+                queue_orphan_tile_drop(grain);
+            }
+        }
+        let needs_grain = default_image && self.grain.is_none();
         let models = cx.global::<Models>();
         // Keep the already displayed frame during the library/detail transition,
         // but don't decode new background work invisible behind the detail/mosaic.
@@ -368,7 +380,18 @@ impl GlobalBackground {
                         .await
                         .ok()
                         .flatten()?;
-                    Some((source, layer))
+                    let grain = if needs_grain {
+                        Some(
+                            meliora_core::RUNTIME
+                                .spawn_blocking(super::custom_background::original_grain_tile)
+                                .await
+                                .ok()?
+                                .ok()?,
+                        )
+                    } else {
+                        None
+                    };
+                    Some((source, layer, grain))
                 })
                 .await
                 .ok()
@@ -380,7 +403,11 @@ impl GlobalBackground {
                     return;
                 }
                 this.task = None;
-                let Some((source, layer)) = work else {
+                let Some((source, layer, grain)) = work else {
+                    if matches!(&request.key, BackgroundSource::Image(Some(_))) {
+                        super::custom_background::mark_image_failed(request.revision);
+                        cx.refresh_windows();
+                    }
                     this.source = None;
                     Self::retire(this.previous.take());
                     Self::retire(this.current.take());
@@ -390,6 +417,14 @@ impl GlobalBackground {
                     cx.notify();
                     return;
                 };
+                if matches!(&request.key, BackgroundSource::Image(_)) {
+                    super::custom_background::mark_image_ready();
+                }
+                if let Some(grain) = grain {
+                    if let Some(old) = this.grain.replace(grain) {
+                        queue_orphan_tile_drop(old);
+                    }
+                }
                 // Avoid indefinitely retaining a second full-resolution cover while the
                 // deliberately blurred layer is showing. Small sources can be reused for slider edits.
                 let bytes = source.as_bytes(0).map_or(0, |b| b.len());
@@ -451,6 +486,9 @@ impl Drop for GlobalBackground {
         self.serial.fetch_add(1, Ordering::AcqRel);
         Self::retire(self.previous.take());
         Self::retire(self.current.take());
+        if let Some(grain) = self.grain.take() {
+            queue_orphan_tile_drop(grain);
+        }
     }
 }
 impl Render for GlobalBackground {
@@ -476,6 +514,12 @@ impl Render for GlobalBackground {
             s.background_mode,
             BackgroundMode::AutoCover | BackgroundMode::Image
         );
+        let grain =
+            if s.background_mode == BackgroundMode::Image && s.background_image_path.is_none() {
+                self.grain.clone()
+            } else {
+                None
+            };
         let mask = f32::from(s.background_mask.min(100)) / 100.0;
         let reduced = s.reduced_motion;
         let linear = if reduced {
@@ -525,6 +569,41 @@ impl Render for GlobalBackground {
                         )
                     },
                 )
+                .when_some(grain, |d, grain| {
+                    d.child(
+                        div().absolute().inset_0().opacity(0.018).child(
+                            canvas(
+                                |_, _, _| (),
+                                move |bounds, _, window, _| {
+                                    let step = super::custom_background::GRAIN_TILE_PX as f32;
+                                    let nx = (f32::from(bounds.size.width) / step).ceil() as u32;
+                                    let ny = (f32::from(bounds.size.height) / step).ceil() as u32;
+                                    for y in 0..ny {
+                                        for x in 0..nx {
+                                            let tile = Bounds::new(
+                                                point(
+                                                    bounds.origin.x + px(x as f32 * step),
+                                                    bounds.origin.y + px(y as f32 * step),
+                                                ),
+                                                gpui::size(px(step), px(step)),
+                                            );
+                                            let _ = window.paint_image(
+                                                bounds,
+                                                tile,
+                                                Corners::default(),
+                                                grain.clone(),
+                                                0,
+                                                false,
+                                            );
+                                        }
+                                    }
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        ),
+                    )
+                })
                 .when(mask > 0.0, |d| {
                     d.child(
                         div()

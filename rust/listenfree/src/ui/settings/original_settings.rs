@@ -77,6 +77,7 @@ pub(super) struct OriginalSettings {
     color_button_focus: FocusHandle,
     dirty_canvas: bool,
     background_image_notice: String,
+    background_picker_generation:u64,
     transfer_dialog: Option<Entity<OriginalTransferDialog>>,
     transfer_snapshot: TransferSnapshot,
     transfer_pending: Option<transfer::Pending>,
@@ -310,6 +311,7 @@ impl OriginalSettings {
                 color_button_focus,
                 dirty_canvas:false,
                 background_image_notice:String::new(),
+                background_picker_generation:0,
                 transfer_dialog:None,
                 transfer_snapshot:TransferSnapshot::default(),
                 transfer_pending:None,
@@ -936,22 +938,34 @@ impl OriginalSettings {
     }
 
     fn choose_background_image(&mut self, cx: &mut Context<Self>) {
-        let future=cx.prompt_for_paths(PathPromptOptions{files:true,directories:false,multiple:false,prompt:Some("选择背景图片 / Choose background image (JPG, PNG, WebP, BMP)".into())});
+        self.background_picker_generation=self.background_picker_generation.wrapping_add(1);
+        let generation=self.background_picker_generation;
+        let prompt=L("选择图片","Choose image").get(zh(self.settings.read(cx)));
+        let future=cx.prompt_for_paths(PathPromptOptions{files:true,directories:false,multiple:false,prompt:Some(prompt.into())});
         cx.spawn(async move |owner,cx| {
-            let Ok(Ok(Some(paths)))=future.await else {return;};
+            let paths=match future.await {
+                Ok(Ok(Some(paths)))=>paths,
+                Ok(Ok(None))=>return,
+                _=>{let _=owner.update(cx,|this,cx| {
+                    if this.background_picker_generation!=generation{return;}
+                    this.background_image_notice=L("当前系统无法打开图片选择器。","Unable to open the system image picker.").get(zh(this.settings.read(cx))).into();cx.notify();
+                });return;}
+            };
             let Some(path)=paths.into_iter().next() else{return;};
             let checked=meliora_core::RUNTIME.spawn_blocking(move|| {
-                let path=path.canonicalize().ok()?;
+                path.to_str()?;
                 super::super::custom_background::decode_selected_image(&path).ok()?;
                 Some(path)
             }).await.ok().flatten();
             let _=owner.update(cx,|this,cx|{
+                if this.background_picker_generation!=generation{return;}
                 let chinese=zh(this.settings.read(cx));
                 let Some(path)=checked else {
                     this.background_image_notice=L("无法读取图片，请选择有效的 JPG、PNG、WebP 或 BMP 文件。","Unable to read image; select a valid JPG, PNG, WebP or BMP.").get(chinese).into();
                     cx.notify();return;
                 };
                 this.background_image_notice.clear();
+                super::super::custom_background::invalidate_image();
                 save(cx,|s| {s.interface.background_image_path=Some(path);s.interface.background_mode=BackgroundMode::Image;});
                 cx.refresh_windows();cx.notify();
             });
@@ -1428,7 +1442,7 @@ impl Render for OriginalSettings {
         }
         if category==SettingsCategory::Backup {
             page=page.child(div().text_size(px(12.)).text_color(rgb(p.canvas_secondary_rgb))
-              .child(L("此版本处理已接入的可移植原版设置；本机路径及待接入项不导出、不修改。","This version transfers implemented portable original settings; device paths and pending settings are not exported or changed.").get(chinese)));
+              .child(L("此版本导入、导出已接入的可移植原版设置，不转移本机路径；恢复默认仅重置所选分类中已接入的设置。","Import and export transfer implemented portable original settings, not device paths; reset only affects implemented settings in chosen categories.").get(chinese)));
             if !self.transfer_notice.is_empty(){
                 page=page.child(div().text_size(px(12.)).text_color(rgb(p.canvas_secondary_rgb)).child(self.transfer_notice.clone()));
             }
@@ -1555,7 +1569,7 @@ impl Render for OriginalSettings {
                     let [r,g,b,a]=s.interface.background_color_rgba.to_be_bytes();
                     if a==255 {format!("#{r:02x}{g:02x}{b:02x}").into()}else{format!("#{a:02x}{r:02x}{g:02x}{b:02x}").into()}
                 }else if r.key=="background.chooseImage"{
-                    if !self.background_image_notice.is_empty(){self.background_image_notice.clone().into()}else{s.interface.background_image_path.as_ref().map(|p|p.to_string_lossy().into_owned().into()).unwrap_or_else(||r.detail.get(chinese).into())}
+                    if !self.background_image_notice.is_empty(){self.background_image_notice.clone().into()}else if super::super::custom_background::selected_image_unavailable() && s.interface.background_image_path.is_some(){L("背景图片不可用，请重新选择。","Background image unavailable; choose it again.").get(chinese).into()}else{s.interface.background_image_path.as_ref().map(|p|p.to_string_lossy().into_owned().into()).unwrap_or_else(||r.detail.get(chinese).into())}
                 }else{r.detail.get(chinese).into()};
                 card = card.child(self.row(title, detail, control, p, compact));
                 n += 1;
