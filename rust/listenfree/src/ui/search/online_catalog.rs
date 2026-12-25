@@ -7,7 +7,7 @@ use super::listenfree_collection_results::*;
 use super::listenfree_discover::*;
 use super::listenfree_online_toolbar::{
     ListenFreeOnlineSearchFooter, ListenFreeOnlineSearchToolbars, OnlineSearchToolbarEvent,
-    OnlineSearchToolbarState, SearchCategory, SearchLocale, SearchPlatform,
+    OnlineSearchToolbarState, PlatformNameStyle, SearchCategory, SearchLocale, SearchPlatform,
 };
 use super::listenfree_song_context::{
     ListenFreeSongContextMenu, ProviderId as SongProviderId, SongContextCapabilities,
@@ -926,6 +926,7 @@ impl OnlineCatalog {
         } else {
             SearchLocale::English
         };
+        self.state.name_style = if settings.source_original_names { PlatformNameStyle::Original } else { PlatformNameStyle::Alias };
         self.state.dark_mode = dark;
         self.state.canvas_dark = meliora_ui_core::canvas_background::is_dark_canvas(cx);
         self.state.reduced_motion = settings.reduced_motion;

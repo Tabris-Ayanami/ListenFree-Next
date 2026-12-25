@@ -174,6 +174,7 @@ fn select_value(key: &str, s: &Settings) -> Option<&'static str> {
         #[cfg(all(windows, feature = "online_sources"))]
         "playback.quality" => Some(s.playback.lx_streaming_quality.as_setting_value()),
         "ui.language" => Some(if zh(s) { "ZhCn" } else { "EnUs" }),
+        "source.nameStyle" => Some(if s.interface.source_original_names { "Original" } else { "Alias" }),
         "lyrics.alignment" => Some(s.interface.lyric_display_options().alignment),
         "lyrics.currentLineAnchor" => Some(s.interface.lyric_display_options().anchor),
         "lyrics.secondaryLineOrder" if s.interface.lyrics_show_translation && s.interface.lyrics_show_romanization =>
@@ -197,6 +198,9 @@ fn select_value(key: &str, s: &Settings) -> Option<&'static str> {
 }
 fn select(key: &str, value: &str, cx: &mut App) {
     match (key, value) {
+        ("source.nameStyle", "Original" | "Alias") => {
+            save(cx, |s|s.interface.source_original_names = value=="Original");
+        }
         ("ui.language", "ZhCn" | "EnUs") => {
             let locale = if value == "ZhCn" { "zh-CN" } else { "en" };
             cntp_i18n::I18N_MANAGER.write_recovered().locale =

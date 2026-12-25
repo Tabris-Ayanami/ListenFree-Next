@@ -364,6 +364,14 @@ impl OnlinePlaylistHost {
         } else {
             OnlinePlaylistLocale::EnUs
         };
+        // Original AppShell.platformNames is shared by PlaylistPage's
+        // provider and share selectors and SearchPage. Stable provider IDs
+        // and catalog/queue semantics never depend on display strings.
+        use crate::ui::search::listenfree_online_toolbar::{PlatformNameStyle,SearchPlatform,SearchLocale};
+        let style=if settings.source_original_names { PlatformNameStyle::Original }else{ PlatformNameStyle::Alias };
+        let locale=if settings.language.starts_with("zh") {SearchLocale::Chinese}else{SearchLocale::English};
+        self.state.platform_labels=Some([SearchPlatform::Kw,SearchPlatform::Kg,SearchPlatform::Tx,SearchPlatform::Wy,SearchPlatform::Mg]
+            .map(|p|p.label(style,locale).to_owned()));
         self.state.theme = OnlinePlaylistTheme {
             dark_mode: dark,
             canvas_dark: meliora_ui_core::canvas_background::is_dark_canvas(cx),

@@ -133,6 +133,9 @@ pub struct InterfaceSettings {
     pub background_mask: u8,
     #[serde(default)]
     pub reduced_motion: bool,
+    /// Original source.nameStyle: Alias by default; only changes labels.
+    #[serde(default)]
+    pub source_original_names: bool,
     /// Original account.bilibili.sourceEnabled (opt-in; no credentials here).
     #[serde(default)]
     pub bilibili_source_enabled: bool,
@@ -292,6 +295,7 @@ impl Default for InterfaceSettings {
             background_blur_px: default_background_blur(),
             background_mask: 0,
             reduced_motion: false,
+            source_original_names: false,
             bilibili_source_enabled: false,
             lyrics_text_size: default_lyric_text_size(),
             lyrics_alignment: default_lyric_center(),

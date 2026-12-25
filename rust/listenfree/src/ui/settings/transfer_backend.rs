@@ -80,6 +80,7 @@ fn category(key: &str) -> Option<&'static str> {
     }
     match key {
         "ui.language" | "ui.motionEnabled" | "ui.fontFamily" => Some("general"),
+        "source.nameStyle" => Some("source"),
         "playback.defaultMode" | "playback.playActionBehavior" | "playback.quality" | "window.showTaskbarProgress" => {
             Some("playback")
         }
@@ -135,6 +136,7 @@ fn values(s: &Settings) -> Values {
         ),
     );
     add("ui.motionEnabled", json!(!s.interface.reduced_motion));
+    add("source.nameStyle",json!(if s.interface.source_original_names {"Original"}else{"Alias"}));
     if valid_font_name(&s.interface.font_family) {
         add("ui.fontFamily", json!(&s.interface.font_family));
     }
@@ -278,6 +280,7 @@ fn set(s: &mut Settings, key: &str, v: &Value) -> Result<()> {
             .into()
         }
         "ui.motionEnabled" => s.interface.reduced_motion = !b()?,
+        "source.nameStyle" => s.interface.source_original_names=enum_text(v,&["Original","Alias"])?=="Original",
         "ui.fontFamily" => {
             s.interface.font_family = v
                 .as_str()
@@ -661,6 +664,20 @@ mod tests {
         assert_eq!(reset.interface.background_blur_px,56);
         assert_eq!(reset.interface.background_image_path,None);
         assert_eq!(reset.interface.background_mode,BackgroundMode::AutoCover);
+    }
+    #[test]
+    fn original_provider_names_round_trip_without_source_credentials() {
+        let mut s=Settings::default();
+        assert!(!s.interface.source_original_names);
+        s.interface.source_original_names=true;
+        let raw=export_bytes(&s,&ids(&["source"]),true).unwrap();
+        let p=inspect(&raw).unwrap();
+        let imported=p.apply(&Settings::default(),&ids(&["source"])).unwrap();
+        assert!(imported.interface.source_original_names);
+        assert!(!reset(&imported,&ids(&["source"])).unwrap().interface.source_original_names);
+        let invalid=json!({"format":"ListenFree.Settings","version":1,"categories":["source"],
+          "settings":{"source.nameStyle":"Unrecognized"}});
+        assert!(inspect(&serde_json::to_vec(&invalid).unwrap()).is_err());
     }
     #[test]
     fn close_confirmation_is_portable_but_os_startup_registration_is_not() {
