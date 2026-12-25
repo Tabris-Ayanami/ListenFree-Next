@@ -452,6 +452,85 @@ impl BiliCatalogSession {
         result
     }
 }
+/// One fixed NetEase search or collection metadata operation. Capture the
+/// saved credential and revocation watch under the same lock; if the account
+/// changes, never silently downgrade to anonymous or mix batch identities.
+/// No playback URL, lyrics, arbitrary provider URL or CDN transport is allowed.
+pub(super) struct NeteaseCatalogSession {
+    client: zed_reqwest::Client,
+    secret: Option<CookieSecret>,
+    generation: tokio::sync::watch::Receiver<u64>,
+}
+impl NeteaseCatalogSession {
+    pub(super) fn new() -> Result<Self, super::catalog_search::CatalogError> {
+        use super::catalog_search::{self, CatalogError};
+        let epoch = epoch(Provider::Netease);
+        let _guard = epoch.lock.lock().map_err(|_| CatalogError::Account)?;
+        let generation = epoch.generation.subscribe();
+        let secret = if cfg!(windows) {
+            let store = AccountStore::profile();
+            platform_load(&store.root, &store.file(Provider::Netease), Provider::Netease)
+                .map_err(|_| CatalogError::Account)?
+        } else { None };
+        let client = if secret.is_some() {
+            secure_client().map_err(|_| CatalogError::Network)?
+        } else { catalog_search::client()?.clone() };
+        Ok(Self { client, secret, generation })
+    }
+    pub(super) fn current(&self) -> bool {
+        !self.generation.has_changed().unwrap_or(true)
+    }
+    pub(super) async fn get(&self, url: url::Url) -> Result<Vec<u8>, super::catalog_search::CatalogError> {
+        use super::catalog_search::CatalogError;
+        if !netease_metadata_url(&url) || !self.current() { return Err(CatalogError::Account); }
+        let mut request = self.client.get(url)
+            .header("User-Agent", "ListenFree Next")
+            .header("Referer", "https://music.163.com/")
+            .header("Accept", "application/json");
+        if let Some(secret) = &self.secret {
+            let mut header = zed_reqwest::header::HeaderValue::from_bytes(secret.header())
+                .map_err(|_| CatalogError::Account)?;
+            header.set_sensitive(true);
+            request = request.header("Cookie", header);
+        }
+        let mut generation = self.generation.clone();
+        let result = tokio::select! {
+            biased;
+            _ = generation.changed() => Err(CatalogError::Account),
+            data = async {
+                let mut response = request.send().await.map_err(|_| CatalogError::Network)?;
+                if !response.status().is_success() {
+                    if self.secret.is_some() && response.status().as_u16() == 401 {
+                        return Err(CatalogError::Account);
+                    }
+                    return Err(CatalogError::Http);
+                }
+                const LIMIT: usize = 8 * 1024 * 1024;
+                if response.content_length().is_some_and(|n| n > LIMIT as u64) { return Err(CatalogError::Limit); }
+                let mut body = Vec::new();
+                while let Some(chunk) = response.chunk().await.map_err(|_| CatalogError::Network)? {
+                    if chunk.len() > LIMIT.saturating_sub(body.len()) { return Err(CatalogError::Limit); }
+                    body.extend_from_slice(&chunk);
+                }
+                Ok(body)
+            } => data,
+        };
+        if !self.current() { return Err(CatalogError::Account); }
+        result
+    }
+}
+fn netease_metadata_url(url: &url::Url) -> bool {
+    if url.scheme() != "https" || url.host_str() != Some("music.163.com")
+        || url.port_or_known_default() != Some(443) || !url.username().is_empty()
+        || url.password().is_some() || url.fragment().is_some() { return false; }
+    let path = url.path();
+    if let Some(id) = path.strip_prefix("/api/v1/album/") {
+        return !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_digit())
+            && id.bytes().any(|b| b != b'0');
+    }
+    matches!(path, "/api/search/get/web" | "/api/v6/playlist/detail" | "/api/song/detail/")
+}
+
 fn bili_metadata_url(url: &url::Url) -> bool {
     url.scheme() == "https"
         && url.host_str() == Some("api.bilibili.com")
@@ -826,6 +905,25 @@ mod tests {
         e.revoke();
         assert!(receiver.has_changed().unwrap());
         for good in [
+            "https://music.163.com/api/search/get/web?s=fixture&type=1&offset=0&limit=30",
+            "https://music.163.com/api/v6/playlist/detail?id=12&n=1000&s=0",
+            "https://music.163.com/api/song/detail/?ids=%5B12%2C13%5D",
+            "https://music.163.com/api/v1/album/12",
+        ] { assert!(netease_metadata_url(&url::Url::parse(good).unwrap())); }
+        for bad in [
+            "https://music.163.com.evil.invalid/api/search/get/web",
+            "https://user@music.163.com/api/search/get/web",
+            "https://music.163.com:8443/api/search/get/web",
+            "https://music.163.com/api/v1/album/12/extra",
+            "https://music.163.com/api/v1/album/0",
+            "https://music.163.com/api/v1/album/%3132",
+            "http://music.163.com/api/search/get/web",
+            "https://music.163.com/api/search/get/web#redirect",
+            "https://music.163.com/api/song/enhance/player/url",
+            "https://music.163.com/api/song/lyric",
+            "https://p1.music.126.net/api/search/get/web",
+        ] { assert!(!netease_metadata_url(&url::Url::parse(bad).unwrap())); }
+        for good in [
             "https://api.bilibili.com/x/web-interface/nav",
             "https://api.bilibili.com/x/web-interface/view?bvid=BV1234567890",
             "https://api.bilibili.com/x/web-interface/wbi/search/type",
@@ -842,6 +940,28 @@ mod tests {
         ] {
             assert!(!bili_metadata_url(&url::Url::parse(bad).unwrap()));
         }
+    }
+    #[test]
+    fn netease_catalog_rejects_media_and_revoked_metadata_before_network() {
+        use super::super::catalog_search::CatalogError;
+        let epoch = CredentialEpoch {
+            lock: std::sync::Mutex::new(()),
+            generation: tokio::sync::watch::channel(0).0,
+        };
+        let session = NeteaseCatalogSession {
+            client: secure_client().unwrap(),
+            secret: Some(CookieSecret::from_input(Provider::Netease, "MUSIC_U=synthetic-fixture").unwrap()),
+            generation: epoch.generation.subscribe(),
+        };
+        crate::RUNTIME.block_on(async {
+            assert_eq!(session.get(url::Url::parse("https://music.163.com/api/song/enhance/player/url").unwrap()).await,
+                Err(CatalogError::Account));
+            assert_eq!(session.get(url::Url::parse("https://music.163.com.evil.invalid/api/search/get/web").unwrap()).await,
+                Err(CatalogError::Account));
+            epoch.revoke();
+            assert_eq!(session.get(url::Url::parse("https://music.163.com/api/search/get/web?s=fixture&type=1").unwrap()).await,
+                Err(CatalogError::Account));
+        });
     }
     #[test]
     fn requires_actual_verified_identity() {

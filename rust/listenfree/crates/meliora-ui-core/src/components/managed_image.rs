@@ -222,6 +222,18 @@ pub enum ManagedImageKey {
 }
 
 impl ManagedImageKey {
+    /// Provider catalog artwork has already passed the exact origin/path policy
+    /// and is never promoted to a generic cover URL or signed media stream.
+    #[cfg(feature = "online_sources")]
+    pub fn queue_cover(data: &meliora_playback::queue::QueueItemUIData, large: bool) -> Option<Self> {
+        if let Some(url) = data.catalog_cover.as_ref().filter(|u| !u.is_empty()) {
+            return Some(Self::CatalogCover(url.clone()));
+        }
+        data.cover_url.as_ref().filter(|u| !u.is_empty()).map(|url| {
+            if large { Self::HttpCoverLarge(url.clone()) } else { Self::HttpCover(url.clone()) }
+        })
+    }
+
     /// 从曲目路径构造键：路径拷进 Arc 一次，此后所有克隆都是引用计数。
     pub fn track_file(path: &Path) -> Self {
         ManagedImageKey::TrackFile(Arc::from(path))
@@ -1508,6 +1520,21 @@ pub fn managed_image(id: impl Into<ElementId>, key: ManagedImageKey) -> ManagedI
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[cfg(feature = "online_sources")]
+    #[test]
+    fn catalog_queue_art_never_uses_legacy_remote_cover_loader() {
+        use meliora_playback::queue::{QueueItemUIData, DataSource};
+        let catalog: SharedString = "https://p1.music.126.net/synthetic/123.jpg".into();
+        let legacy: SharedString = "https://example.invalid/legacy.jpg".into();
+        let mut data = QueueItemUIData { album_id: None, name: None, artist_name: None,
+            source: DataSource::Metadata, duration: None, cover_url: Some(legacy.clone()), catalog_cover: Some(catalog.clone()) };
+        assert_eq!(ManagedImageKey::queue_cover(&data, false), Some(ManagedImageKey::CatalogCover(catalog.clone())));
+        assert_eq!(ManagedImageKey::queue_cover(&data, true), Some(ManagedImageKey::CatalogCover(catalog)));
+        data.catalog_cover = None;
+        assert_eq!(ManagedImageKey::queue_cover(&data, false), Some(ManagedImageKey::HttpCover(legacy.clone())));
+        assert_eq!(ManagedImageKey::queue_cover(&data, true), Some(ManagedImageKey::HttpCoverLarge(legacy)));
+    }
 
     #[test]
     fn current_artwork_is_identity_bound_and_releases_the_previous_frame() {

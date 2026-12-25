@@ -494,11 +494,7 @@ impl InfoSection {
         // 缩略图的做法完全一致。默认集无在线源，本地曲目键直接短路。
         #[cfg(feature = "online_sources")]
         let online_cover_key = self.queue_item_data.as_ref().and_then(|data| {
-            data.read(cx).clone().and_then(|data| {
-                data.cover_url
-                    .filter(|url| !url.is_empty())
-                    .map(ManagedImageKey::HttpCover)
-            })
+            data.read(cx).as_ref().and_then(|data| ManagedImageKey::queue_cover(data, false))
         });
         #[cfg(not(feature = "online_sources"))]
         let online_cover_key: Option<ManagedImageKey> = {

@@ -445,8 +445,8 @@ impl Render for QueueItem {
                 #[cfg(feature = "online_sources")]
                 {
                     // 在线（酷狗）曲目没有 db id；用它们的 HTTP 封面
-                    if let Some(cover) = item.cover_url.clone().filter(|c| !c.is_empty()) {
-                        return Some(ManagedImageKey::HttpCover(cover));
+                    if let Some(cover) = ManagedImageKey::queue_cover(&item, false) {
+                        return Some(cover);
                     }
                 }
                 Some(ManagedImageKey::track_file(self.item.get_path()))

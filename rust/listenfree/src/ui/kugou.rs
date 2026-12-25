@@ -667,6 +667,7 @@ fn online_queue_item(url: String, track: &KugouTrackInfo) -> QueueItemData {
             source: DataSource::Metadata,
             duration: Some(track.duration),
             cover_url: (!track.cover_url.is_empty()).then(|| track.cover_url.clone()),
+            catalog_cover: None,
         },
     )
     .with_online_identity(OnlineIdentity::Kugou {

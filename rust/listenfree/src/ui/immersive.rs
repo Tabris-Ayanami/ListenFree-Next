@@ -1988,14 +1988,12 @@ impl ImmersiveView {
             // 在线曲目的队列条目自带封面 URL；本地文件回退到内嵌封面 /
             // sidecar 文件。
             #[cfg(feature = "online_sources")]
-            if let Some(url) = queue_metadata::queue_ui_data(cx, item)
-                .read(cx)
-                .clone()
-                .and_then(|data| data.cover_url)
-                .filter(|url| !url.is_empty())
+            if let Some(key) = queue_metadata::queue_ui_data(cx, item)
+                .read(cx).as_ref().and_then(|data| ManagedImageKey::queue_cover(data, true))
             {
-                // 大屏显示档：队列里带的是 256px 缩略图，铺满全屏背景会糊成一团。
-                cover_key = Some(ManagedImageKey::HttpCoverLarge(url));
+                // Catalog art uses the verified original; legacy providers
+                // retain their existing larger-image path.
+                cover_key = Some(key);
             }
             if cover_key.is_none() {
                 cover_key = Some(ManagedImageKey::track_file(item.get_path()));
@@ -2063,13 +2061,10 @@ impl ImmersiveView {
                 .cloned()?
         };
         #[cfg(feature = "online_sources")]
-        if let Some(url) = queue_metadata::queue_ui_data(cx, &slot)
-            .read(cx)
-            .clone()
-            .and_then(|data| data.cover_url)
-            .filter(|url| !url.is_empty())
+        if let Some(key) = queue_metadata::queue_ui_data(cx, &slot)
+            .read(cx).as_ref().and_then(|data| ManagedImageKey::queue_cover(data, true))
         {
-            return Some(ManagedImageKey::HttpCoverLarge(url));
+            return Some(key);
         }
         Some(ManagedImageKey::track_file(slot.get_path()))
     }
@@ -2516,10 +2511,8 @@ impl ImmersiveView {
                     .and_then(|u| u.artist_name.clone())
                     .unwrap_or_default();
                 #[cfg(feature = "online_sources")]
-                let cover_key = ui_data
-                    .and_then(|u| u.cover_url)
-                    .filter(|u| !u.is_empty())
-                    .map(ManagedImageKey::HttpCover)
+                let cover_key = ui_data.as_ref()
+                    .and_then(|u| ManagedImageKey::queue_cover(u, false))
                     .unwrap_or_else(|| ManagedImageKey::track_file(item.get_path()));
                 // 无在线音源时 `HttpCover` 变体不存在，封面只能按本地曲目路径取。
                 #[cfg(not(feature = "online_sources"))]

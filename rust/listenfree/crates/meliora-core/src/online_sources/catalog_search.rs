@@ -1,5 +1,6 @@
 //! Built-in, metadata-only catalog search. No script execution, media URLs,
-//! credentials, lyrics, or implicit permission to play. Routes correspond to
+//! lyrics, or implicit permission to play. Optional provider accounts use a
+//! separate revocable, origin-scoped transport. Routes correspond to
 //! the read-only ListenFree-desktop platform_catalog.cpp @ 09e69cfe.
 //! Query terms leave the device only in an explicit user search.
 use serde_json::Value;
@@ -177,6 +178,14 @@ pub async fn search(
         return super::bilibili_catalog::search(category, query, page).await;
     }
     let url = endpoint(provider, category, query, page)?;
+    if provider == CatalogProvider::Netease {
+        let session = super::account::NeteaseCatalogSession::new()?;
+        let raw = session.get(url).await?;
+        let result = parse_response(provider, category, &raw);
+        // Parse can outlive the network await; don't return an older account's
+        // rows even when the revocation raced with the JSON parser.
+        return if session.current() { result } else { Err(CatalogError::Account) };
+    }
     parse_response(provider, category, &request_metadata(provider, url).await?)
 }
 
@@ -667,9 +676,15 @@ pub async fn collection_detail(item: &CatalogItem) -> Result<CatalogDetail, Cata
         return kuwo_playlist_detail(item).await;
     }
     let url = detail_endpoint(item)?;
-    let raw = request_metadata(item.provider, url).await?;
+    let netease = if item.provider == CatalogProvider::Netease {
+        Some(super::account::NeteaseCatalogSession::new()?)
+    } else { None };
+    let raw = match &netease {
+        Some(session) => session.get(url).await?,
+        None => request_metadata(item.provider, url).await?,
+    };
     let mut detail = parse_detail(item, &raw)?;
-    if item.provider == CatalogProvider::Netease && item.category == CatalogCategory::Playlists {
+    if let Some(session) = netease.as_ref().filter(|_| item.category == CatalogCategory::Playlists) {
         let v = parse_json(item.provider, &raw)?;
         let order = playlist_order(&v["playlist"]["trackIds"]);
         if !order.is_empty() {
@@ -680,9 +695,9 @@ pub async fn collection_detail(item: &CatalogItem) -> Result<CatalogDetail, Cata
                 .filter(|r| order.contains(&r.id))
                 .map(|r| (r.id.clone(), r))
                 .collect::<std::collections::HashMap<_, _>>();
-            // Original CollectionService batches at most 100 public metadata
-            // IDs in declared playlist order; never query audio or hidden IDs.
-            // A failure preserves preceding verified tracks as explicitly partial.
+            // Original CollectionService batches at most 100 declared metadata
+            // IDs in playlist order, retaining one provider session. Never query
+            // audio or hidden IDs; an account revocation discards the old result.
             for chunk in order.chunks(100) {
                 let batch: Vec<_> = chunk
                     .iter()
@@ -696,8 +711,10 @@ pub async fn collection_detail(item: &CatalogItem) -> Result<CatalogDetail, Cata
                     Url::parse("https://music.163.com/api/song/detail/").expect("static URL");
                 url.query_pairs_mut()
                     .append_pair("ids", &format!("[{}]", batch.join(",")));
-                let Ok(data) = request_metadata(CatalogProvider::Netease, url).await else {
-                    break;
+                let data = match session.get(url).await {
+                    Ok(data) => data,
+                    Err(CatalogError::Account) => return Err(CatalogError::Account),
+                    Err(_) => break,
                 };
                 let Ok(response) = parse_json(CatalogProvider::Netease, &data) else {
                     break;
@@ -710,6 +727,7 @@ pub async fn collection_detail(item: &CatalogItem) -> Result<CatalogDetail, Cata
             detail.tracks = order.iter().filter_map(|id| ordered.remove(id)).collect();
         }
     }
+    if netease.as_ref().is_some_and(|session| !session.current()) { return Err(CatalogError::Account); }
     Ok(detail)
 }
 // Original CollectionService::page; this endpoint returns public metadata only.

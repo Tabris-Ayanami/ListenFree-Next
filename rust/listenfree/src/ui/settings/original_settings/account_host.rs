@@ -294,6 +294,9 @@ impl OriginalSettings {
         if host.slot(provider).stored || host.slot(provider).profile.is_some() {
             host.slot_mut(provider).invalidate();
             let result = AccountStore::profile().logout(core_provider(provider));
+            // Core revokes even if deletion encounters an I/O error. Clear
+            // already displayed metadata and any in-flight catalog accordingly.
+            cx.defer(move |cx| crate::ui::search::online_catalog::invalidate_account_catalog(core_provider(provider), cx));
             if result.is_ok() {
                 let slot = host.slot_mut(provider);
                 slot.profile = None;
@@ -381,6 +384,7 @@ impl OriginalSettings {
                         Ok(profile) => {
                             slot.profile = Some(profile);
                             slot.stored = true;
+                            cx.defer(move |cx| crate::ui::search::online_catalog::invalidate_account_catalog(core_provider(provider), cx));
                             copy(chinese, "账号已登录。", "Signed in.")
                         }
                         Err(error) => error_copy(error, chinese),

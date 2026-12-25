@@ -1,6 +1,7 @@
 //! Original Discover/Search/Collection routes. Search/collection playback
 //! requires an explicitly reconnected, generation-bound Windows LX source.
-//! Metadata remains public; downloads and account actions remain separate.
+//! Search and collection metadata use the selected provider account if present.
+//! Downloads and authorized audio remain separate.
 //! Discover refresh mirrors the original fixed public metadata endpoints.
 use super::listenfree_collection_results::*;
 use super::listenfree_discover::*;
@@ -43,6 +44,19 @@ pub(crate) fn refresh_source_capabilities(cx: &mut App) {
             this.home_generation = this.home_generation.wrapping_add(1);
             this.sync(cx);
         });
+    }
+}
+/// A successful login or a logout attempt invalidates retained metadata
+/// from that account immediately, not only the next network call. Never
+/// issue a new query implicitly from an account settings action.
+pub(crate) fn invalidate_account_catalog(provider: meliora_core::online_sources::account::Provider, cx: &mut App) {
+    use meliora_core::online_sources::account::Provider;
+    let provider = match provider {
+        Provider::Netease => CatalogProvider::Netease,
+        Provider::Bilibili => CatalogProvider::Bilibili,
+    };
+    if let Some(host) = cx.try_global::<CatalogHost>().map(|h| h.0.clone()) {
+        host.update(cx, |this, cx| this.invalidate_provider_metadata(provider, cx));
     }
 }
 pub(crate) fn open_collection(item: CatalogItem, cx: &mut App) {
@@ -93,6 +107,28 @@ fn catalog_menu_capabilities(locale: SongContextLocale, provider: CatalogProvide
         capabilities.add_to_queue = ActionCapability::Enabled;
     }
     capabilities
+}
+
+/// "Play all" must never silently replace the queue with a truncated
+/// provider page. Single-row playback remains available for verified rows.
+fn collection_complete(detail: &CatalogDetail) -> bool {
+    !detail.tracks.is_empty()
+        && detail.collection.category != CatalogCategory::Songs
+        && detail.total.or(detail.collection.count).is_none_or(|n| n <= detail.tracks.len() as u64)
+}
+fn collection_queue_items(
+    detail: &CatalogDetail,
+    selection: &meliora_core::source_store::SourceSelection,
+    quality: meliora_core::online_sources::lx_resolver::LxQuality,
+) -> Option<Vec<meliora_playback::queue::QueueItemData>> {
+    use meliora_core::online_sources::lx_resolver::AuthorizedLxTrack;
+    use meliora_playback::queue::QueueItemData;
+    if !collection_complete(detail) { return None; }
+    detail.tracks.iter().map(|row| {
+        if row.provider != detail.collection.provider || row.category != CatalogCategory::Songs { return None; }
+        let identity = AuthorizedLxTrack::from_catalog(selection.clone(), row, quality).ok()?;
+        QueueItemData::from_authorized_catalog(identity, row).ok()
+    }).collect()
 }
 
 type CoverMap = Rc<RefCell<BTreeMap<String, String>>>;
@@ -752,7 +788,7 @@ impl OnlineCatalog {
                                     "该来源返回的目录格式暂不支持",
                                     "Unsupported catalog response",
                                 ),
-                                Ok(Err(CatalogError::Account)) => localized(zh,"B 站账号凭据无效、已撤销或不可读取，请在设置中检查。","Bilibili credential invalid or revoked. Check Accounts in Settings."),
+                                Ok(Err(CatalogError::Account)) => localized(zh,"当前来源账号凭据无效、已撤销或不可读取，请在设置中检查。","Provider credential invalid or revoked. Check Accounts in Settings."),
                                 Ok(Err(CatalogError::Service)) => localized(
                                     zh,
                                     "目录服务拒绝请求",
@@ -794,6 +830,37 @@ impl OnlineCatalog {
                 cx,
             );
         });
+    }
+    fn invalidate_provider_metadata(&mut self, provider: CatalogProvider, cx: &mut Context<Self>) {
+        let selected = match self.state.platform {
+            SearchPlatform::Kw => Some(CatalogProvider::Kuwo),
+            SearchPlatform::Wy => Some(CatalogProvider::Netease),
+            SearchPlatform::Bili => Some(CatalogProvider::Bilibili),
+            _ => None,
+        };
+        if selected == Some(provider) {
+            if let Some(task) = self.pending.take() { task.abort(); }
+            self.generation = self.generation.wrapping_add(1);
+            self.rows.clear(); self.error = None; self.partial = false;
+            self.state.busy = false; self.state.has_query = false;
+            self.state.result_len = 0; self.state.total_results = None;
+            self.state.current_page = 1; self.state.page_count = 1;
+            self.song_scroll.set_offset(point(px(0.0), px(0.0)));
+        }
+        if self.detail_request.as_ref().is_some_and(|(id, _, _)| {
+            self.details.get(id).is_some_and(|entry| entry.item.provider == provider)
+        }) {
+            if let Some((_, _, task)) = self.detail_request.take() { task.abort(); }
+        }
+        let nav = cx.global::<Models>().switcher_model.clone();
+        if let ViewSwitchMessage::OnlineCollection(id) = nav.read(cx).current() {
+            if self.details.get(&id).is_some_and(|entry| entry.item.provider == provider) {
+                cx.defer(move |cx| nav.update(cx, |_, cx| cx.emit(ViewSwitchMessage::OnlineSearch)));
+            }
+        }
+        self.details.retain(|_, entry| entry.item.provider != provider);
+        self.sync(cx);
+        cx.notify();
     }
     fn sync(&mut self, cx: &mut Context<Self>) {
         self.invalidate_song_menu(cx);
@@ -1164,6 +1231,30 @@ impl OnlineCatalog {
             SongContextCommand::AddToQueue => context_menus::queue_item(cx, data),
             _ => {}
         }
+    }
+
+    fn play_collection(&self, id: u64, shuffle: bool, cx: &mut Context<Self>) {
+        use meliora_core::online_sources::lx_resolver::{self, LxQuality};
+        use meliora_playback::interface::PlaybackInterface;
+        use meliora_settings::playback::PlaybackMode;
+        if cx.global::<Models>().switcher_model.read(cx).current() != ViewSwitchMessage::OnlineCollection(id) { return; }
+        let Some(detail) = self.details.get(&id).and_then(|entry| entry.result.as_ref()?.as_ref().ok()) else { return; };
+        let quality = LxQuality::from_setting_value(cx.global::<SettingsGlobal>().model.read(cx).playback.lx_streaming_quality.as_setting_value());
+        let Some(selection) = lx_resolver::selection_for_play(detail.collection.provider) else {
+            meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(localized(language(cx),
+                "请先连接已授权的对应音源。", "Connect an authorized source for this provider first.").into()));
+            return;
+        };
+        let Some(items) = collection_queue_items(detail, &selection, quality) else {
+            meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(localized(language(cx),
+                "歌单未完整加载或曲目身份无效，未更改现有队列。", "The collection is incomplete or contains an invalid track; the current queue was preserved.").into()));
+            return;
+        };
+        let playback = cx.global::<PlaybackInterface>();
+        // Set the mode idempotently rather than toggling a potentially stale
+        // UI state. The existing playback thread shuffles the replacement.
+        if shuffle { playback.set_playback_mode(PlaybackMode::Shuffle); }
+        playback.replace_queue(items);
     }
 
     fn songs(&self, detail: Option<&DetailEntry>, cx: &mut Context<Self>) -> AnyElement {
@@ -1581,14 +1672,14 @@ impl OnlineCatalog {
             })
             .into_any_element()
     }
-    fn detail_view(&self, id: u64, cx: &mut Context<Self>) -> AnyElement {
+    fn detail_view(&self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         use crate::ui::components::{
             icons::{LISTENFREE_HEART, LISTENFREE_MUSIC, icon},
             tooltip::build_tooltip,
         };
         use crate::ui::library::playlist_view::layout as geo;
         let zh = language(cx);
-        let c = meliora_ui_core::canvas_background::theme(cx);
+        let c = meliora_ui_core::canvas_background::theme(cx).clone();
         let Some(entry) = self.details.get(&id) else {
             return div()
                 .size_full()
@@ -1629,31 +1720,24 @@ impl OnlineCatalog {
         }
         let cover = geo::qml_cover_size(self.width, self.height);
         let controls = geo::header_color_roles(self.state.canvas_dark);
-        let disabled_hint: SharedString = localized(
-            zh,
-            "在线播放及收藏下载尚未接入",
-            "Authorized playback, favorites and download not yet connected",
-        )
-        .into();
-        let disabled_button = |label: &'static str| {
-            div()
-                .id(label)
-                .h(px(geo::UI_BUTTON_HEIGHT))
-                .min_w(px(geo::UI_BUTTON_MIN_WIDTH))
-                .px(px(geo::UI_BUTTON_PADDING_X))
-                .rounded(px(geo::UI_BUTTON_RADIUS))
-                .bg(rgba(controls.action_surface_rgba))
-                .border_1()
-                .border_color(rgba(controls.action_border_rgba))
-                .text_size(px(geo::UI_BUTTON_FONT_SIZE))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(c.text)
-                .opacity(0.38)
-                .tooltip(build_tooltip(disabled_hint.clone()))
-                .child(label)
-        };
+        let disabled_hint: SharedString = localized(zh, "收藏及下载尚未接入", "Favorites and download are not yet connected").into();
+        let complete = detail.is_some_and(collection_complete);
+        let source_ready = meliora_core::online_sources::lx_resolver::probe_supports(item.provider);
+        let can_play = complete && source_ready;
+        let play_hint: SharedString = if item.provider == CatalogProvider::Bilibili {
+            localized(zh, "B 站目录已接入，授权音频播放尚未接通。", "Bilibili catalog is available; authorized audio playback is not connected.").into()
+        } else if !complete {
+            localized(zh, "歌单尚未完整加载；可单独播放已验证曲目。", "The collection is incomplete; verified rows may be played individually.").into()
+        } else { localized(zh, "请先连接已授权的对应音源。", "Connect an authorized source for this provider first.").into() };
+        let play_label: SharedString = localized(zh, "播放全部", "Play all").into();
+        let shuffle_label: SharedString = localized(zh, "随机播放", "Shuffle").into();
+        let play_weak = cx.weak_entity();
+        let shuffle_weak = play_weak.clone();
+        use crate::ui::library::playlist_view::listenfree_header::render_ui_button;
+        let play_button = render_ui_button("lf-online-collection-play-all", id as i64, play_label, can_play, controls, window, cx,
+            move |cx| { let _ = play_weak.update(cx, |this, cx| this.play_collection(id, false, cx)); });
+        let shuffle_button = render_ui_button("lf-online-collection-shuffle", id as i64, shuffle_label, can_play, controls, window, cx,
+            move |cx| { let _ = shuffle_weak.update(cx, |this, cx| this.play_collection(id, true, cx)); });
         let disabled_icon = |path: &'static str| {
             div()
                 .id(path)
@@ -1744,8 +1828,8 @@ impl OnlineCatalog {
                             .flex()
                             .items_center()
                             .gap(px(14.))
-                            .child(disabled_button(localized(zh, "播放全部", "Play all")))
-                            .child(disabled_button(localized(zh, "随机播放", "Shuffle")))
+                            .child(div().id("lf-online-collection-play-hint").when(!can_play, |d|d.tooltip(build_tooltip(play_hint.clone()))).child(play_button))
+                            .child(div().id("lf-online-collection-shuffle-hint").when(!can_play, |d|d.tooltip(build_tooltip(play_hint.clone()))).child(shuffle_button))
                             .child(disabled_icon("!bundled:icons/listenfree-download.svg"))
                             .child(disabled_icon(LISTENFREE_HEART)),
                     ),
@@ -1763,7 +1847,7 @@ impl OnlineCatalog {
     }
 }
 impl Render for OnlineCatalog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if cx.global::<Models>().switcher_model.read(cx).current()
             == ViewSwitchMessage::OnlineDiscover
         {
@@ -1799,7 +1883,7 @@ impl Render for OnlineCatalog {
                 .relative()
                 .child(probe)
                 .track_focus(&self.song_menu_focus)
-                .child(self.detail_view(id, cx))
+                .child(self.detail_view(id, window, cx))
                 .child(div().absolute().inset_0().child(self.song_menu.clone()))
                 .into_any_element();
         }
@@ -1840,6 +1924,36 @@ mod discover_play_tests {
             artist: String::new(), album: String::new(), album_id: None,
             duration_ms: None, count: None, artwork: None,
         }
+    }
+    #[test]
+    fn collection_queue_keeps_order_and_rejects_partial_or_foreign_rows() {
+        use super::{collection_complete, collection_queue_items};
+        use meliora_core::{source_store::SourceSelection, online_sources::lx_resolver::LxQuality};
+        // A synthetic identity exercises typed construction only. It does not
+        // persist a grant, enable a source, contact a service or play media.
+        let selection: SourceSelection = serde_json::from_value(serde_json::json!({
+            "digest": "a".repeat(64), "activation": "b".repeat(32)
+        })).unwrap();
+        let wy = CatalogProvider::Netease;
+        let mut detail = CatalogDetail { collection: item(wy, CatalogCategory::Playlists, "12"),
+            tracks: vec![item(wy, CatalogCategory::Songs, "2"),item(wy,CatalogCategory::Songs,"1")], total: Some(2), play_count: None };
+        assert!(collection_complete(&detail));
+        let queue = collection_queue_items(&detail, &selection, LxQuality::Lossless).unwrap();
+        use meliora_core::online_sources::lx_resolver::AuthorizedLxTrack;
+        for (actual, row) in queue.iter().zip(&detail.tracks) {
+            let expected = AuthorizedLxTrack::from_catalog(selection.clone(), row, LxQuality::Lossless).unwrap();
+            assert_eq!(actual.get_path(), &expected.queue_marker());
+            assert!(actual.get_path().to_string_lossy().starts_with("https://listenfree.invalid/lx-v1/"));
+        }
+        detail.total = Some(3);
+        assert!(collection_queue_items(&detail, &selection, LxQuality::Lossless).is_none());
+        detail.total = Some(2);
+        detail.tracks[1].provider = CatalogProvider::Kuwo;
+        assert!(collection_queue_items(&detail, &selection, LxQuality::Lossless).is_none());
+        detail.tracks[1] = item(wy,CatalogCategory::Songs,"malformed");
+        assert!(collection_queue_items(&detail, &selection, LxQuality::Lossless).is_none());
+        detail.tracks.clear();
+        assert!(!collection_complete(&detail));
     }
     #[test]
     fn recommendation_and_chart_context_never_mix_or_accept_wrong_provider() {
