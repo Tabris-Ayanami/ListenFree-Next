@@ -34,3 +34,5 @@ and seeks so a stale client cannot modify a newly substituted track. Snapshot
 clients may omit unchanged queue contents using known_revision and wait on the
 event cursor instead of polling continuously. This is not an OS sandbox or a
 license to open unauthorized network media.
+
+Run the repeatable synthetic stereo (or mono) smoke from the repository root with a working default audio device: `python scripts/test-listenfree-core.py <path-to-executable> 2` (or `1`). The test creates and removes its own isolated temporary profile. It checks actual decoder progress and controls, not physical output quality or gaplessness.

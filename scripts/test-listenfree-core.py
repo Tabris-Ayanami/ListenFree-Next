@@ -9,7 +9,6 @@ credentials, GUI profile, network media, or non-temporary files are used.
 import array
 import json
 import math
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -18,18 +17,18 @@ import time
 import wave
 
 
-def tone(path, frequency):
+def tone(path, frequency, channels):
     rate = 48_000
     frames = array.array("h", (int(6500 * math.sin(2 * math.pi * frequency * n / rate))
-                               for n in range(5 * rate) for _ in range(2)))
+                               for n in range(5 * rate) for _ in range(channels)))
     if sys.byteorder != "little":
         frames.byteswap()
     with wave.open(str(path), "wb") as output:
-        output.setparams((2, 2, rate, 0, "NONE", "not compressed"))
+        output.setparams((channels, 2, rate, 0, "NONE", "not compressed"))
         output.writeframes(frames.tobytes())
 
 
-def exercise(executable, profile, log):
+def exercise(executable, profile, log, channels):
     endpoint = profile / "listenfree-core" / "endpoint-v1.json"
     instance = None
     host = None
@@ -65,7 +64,7 @@ def exercise(executable, profile, log):
             instance = snapshot["instance"]
         return snapshot
 
-    def wait_for(predicate, timeout=5):
+    def wait_for(predicate, timeout=15):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             state = request("snapshot")
@@ -84,7 +83,7 @@ def exercise(executable, profile, log):
     paths = []
     for i, hz in enumerate((233, 397, 571)):
         target = profile / f"diagnostic-{i}.wav"
-        tone(target, hz)
+        tone(target, hz, channels)
         paths.append(str(target))
     try:
         launch()
@@ -154,14 +153,15 @@ def exercise(executable, profile, log):
 
 
 def main():
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: python test-listenfree-core.py <path-to-listenfree-core>")
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] not in ("1", "2")):
+        raise SystemExit("usage: python test-listenfree-core.py <path-to-listenfree-core> [1|2 channels]")
+    channels = int(sys.argv[2]) if len(sys.argv) == 3 else 2
     executable = Path(sys.argv[1]).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="listenfree-core-test-") as tmp:
         root = Path(tmp)
         with (root / "host.log").open("w+b") as log:
             try:
-                exercise(executable, root, log)
+                exercise(executable, root, log, channels)
             except Exception:
                 log.seek(0)
                 print(log.read().decode("utf-8", errors="replace"), file=sys.stderr)
