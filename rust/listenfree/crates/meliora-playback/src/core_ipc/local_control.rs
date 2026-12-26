@@ -193,8 +193,9 @@ impl LocalControl {
             let selected = meliora_core::source_store::current_selection(
                 &meliora_core::source_store::profile_store(),
             )
-            .map_err(|_| anyhow::anyhow!("approved source profile could not be verified"))?;
-            ensure!(selected.is_some(), "no current approved source");
+            .ok().flatten();
+            // A Bilibili occurrence has its own disk-backed account grant; LX
+            // occurrences still fail closed when the selection is absent.
             selected
         } else {
             None

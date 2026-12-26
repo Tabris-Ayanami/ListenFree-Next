@@ -87,6 +87,7 @@ pub enum MediaAccess {
         script_id: String,
         broker: Arc<crate::online_sources::lx_https::ApprovedHttpsBroker>,
     },
+    Bilibili { broker: Arc<crate::online_sources::bilibili_playback::BiliMediaBroker> },
     #[cfg(feature = "listenfree_source_smoke")]
     Fixture {
         origin: String,
@@ -102,7 +103,7 @@ impl MediaAccess {
     /// fixture) may resolve a reserved queue key; never legacy ambient HTTP.
     pub fn can_resolve_queue_marker(&self) -> bool {
         match self {
-            Self::Approved { .. } => self.is_authorized(),
+            Self::Approved { .. } | Self::Bilibili { .. } => self.is_authorized(),
             #[cfg(feature = "listenfree_source_smoke")]
             Self::Fixture { .. } => true,
             _ => false,
@@ -113,6 +114,7 @@ impl MediaAccess {
         match self {
             Self::Denied => false,
             Self::Approved { broker, .. } => broker.is_current(),
+            Self::Bilibili { broker } => broker.is_current(),
             _ => true,
         }
     }
@@ -125,6 +127,7 @@ impl MediaAccess {
         match self {
             Self::Legacy => true,
             Self::Denied => false,
+            Self::Bilibili { broker } => broker.validates(raw),
             Self::Approved { script_id, broker } => {
                 broker.bound_to(script_id) && broker.validate_media_url(raw).is_ok()
             }
@@ -148,6 +151,7 @@ impl MediaAccess {
                 io::ErrorKind::PermissionDenied,
                 "media access denied",
             )),
+            Self::Bilibili { broker } => broker.client(url).await.ok_or_else(||io::Error::new(io::ErrorKind::PermissionDenied,"Bilibili media grant denied")),
             Self::Approved { broker, .. } => {
                 broker.media_client(url.as_str()).await.map_err(|_| {
                     io::Error::new(
@@ -173,6 +177,7 @@ impl MediaAccess {
     ) -> io::Result<zed_reqwest::Response> {
         let client = self.client(url).await?;
         let mut req = client.get(url.clone());
+        if let Self::Bilibili { broker } = self { req=req.header("Referer",broker.referer()); }
         if let Some(range) = range {
             req = req.header(RANGE, range);
         }
@@ -180,6 +185,7 @@ impl MediaAccess {
             .send()
             .await
             .map_err(|e| io::Error::other(format!("HTTP request failed: {}", e.without_url())))?;
+        if !self.is_authorized() { return Err(io::Error::new(io::ErrorKind::PermissionDenied,"media grant revoked")); }
         let status = response.status();
         // error_for_status accepts redirects. Never decode or follow a 3xx.
         if !status.is_success() {
@@ -891,6 +897,10 @@ impl Read for HttpRangeSource {
 
             match chunk {
                 Ok(Ok(Some(chunk))) if !chunk.is_empty() => {
+                    if matches!(&self.access,MediaAccess::Bilibili{..}) && !self.access.is_authorized() {
+                        self.body=None;
+                        return Err(io::Error::new(io::ErrorKind::PermissionDenied,"media grant revoked"));
+                    }
                     // 复用缓冲的容量而不是替换整个 Vec：否则每个 body 块都要
                     // 丢掉一次旧分配，把活儿重新交给分配器，
                     // 而网络块每秒有几十个。
@@ -1160,6 +1170,66 @@ mod tests {
         assert!(!is_http_path(Path::new("ftp://example.com/a.mp3")));
         assert!(!is_http_path(Path::new("C:\\music\\a.mp3")));
         assert!(!is_http_path(Path::new("music/a.mp3")));
+    }
+
+    /// Explicit diagnostic only: use a locally generated tone in a fragmented
+    /// MP4/M4S, never an external provider's audio or account. The real
+    /// range source, prefetch and decoder are exercised together.
+    #[test]
+    #[ignore = "requires LISTENFREE_TEST_BILI_FMP4 synthetic audio-only fixture"]
+    fn synthetic_bili_fragmented_mp4_decodes_over_http_range() {
+        use crate::media::pipeline::{ChannelBuffers,DecodeResult};
+        use std::net::TcpListener;
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool,Ordering};
+        let path=std::env::var_os("LISTENFREE_TEST_BILI_FMP4").expect("synthetic fMP4 fixture");
+        let bytes=std::fs::read(path).unwrap();
+        assert!(bytes.len()<2*1024*1024 && bytes.windows(4).any(|x|x==b"moof"));
+        let server=TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let url=Url::parse(&format!("http://{}/diagnostic.m4s",server.local_addr().unwrap())).unwrap();
+        let stop=Arc::new(AtomicBool::new(false));
+        let worker_stop=stop.clone();
+        let worker=std::thread::spawn(move||{
+            while !worker_stop.load(Ordering::Relaxed) {
+                let (mut conn,_)=match server.accept(){
+                    Ok(v)=>v,Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{std::thread::sleep(Duration::from_millis(2));continue;},
+                    Err(e)=>panic!("{e}"),
+                };
+                conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut request=Vec::new();
+                while !request.ends_with(b"\r\n\r\n") && request.len()<8192 {
+                    let mut b=[0];if conn.read_exact(&mut b).is_err(){break;} request.push(b[0]);
+                }
+                let request=String::from_utf8_lossy(&request).to_ascii_lowercase();
+                if !request.starts_with("get /diagnostic.m4s ") {continue;}
+                let start=request.lines().find_map(|l|l.strip_prefix("range: bytes="))
+                    .and_then(|l|l.split_once('-')).and_then(|(s,_)|s.parse::<usize>().ok()).unwrap_or(0);
+                if start>=bytes.len(){let _=write!(conn,"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");continue;}
+                let _=write!(conn,"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",start,bytes.len()-1,bytes.len(),bytes.len()-start);
+                let _=conn.write_all(&bytes[start..]);
+            }
+        });
+        let result=std::panic::catch_unwind(||{
+            let source=HttpRangeSource::connect(url,None).unwrap();
+            let prefetch=crate::media::prefetch::PrefetchSource::new(source);
+            let mut stream=SymphoniaProvider.open_source(Box::new(prefetch),Some(OsStr::new("m4s"))).unwrap();
+            stream.start_playback().unwrap();
+            let channels=usize::from(stream.channels().unwrap().count());
+            let (mut producers,mut consumers)=ChannelBuffers::new(channels,65_536).split();
+            let mut samples=0usize;
+            let mut nonzero=0usize;
+            while let DecodeResult::Decoded{frames,..}=stream.decode_into(&mut producers).unwrap(){
+                assert_eq!(consumers.try_read_to_staging(frames),frames);
+                samples+=frames;
+                nonzero+=consumers.staging()[0][..frames].iter().filter(|s|s.abs()>1e-5).count();
+            }
+            assert!(samples>30_000 && nonzero>10_000,"decoded {samples}, nonzero {nonzero}");
+            stream.close();
+        });
+        stop.store(true,Ordering::Relaxed);
+        worker.join().unwrap();
+        result.unwrap();
     }
 
     #[test]

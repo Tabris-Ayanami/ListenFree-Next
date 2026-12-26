@@ -93,8 +93,11 @@ impl AuthorizedBiliTrack {
         hash.update(b"\0");
         hash.update(self.grant_revision.as_bytes());
         PathBuf::from(format!(
-            "https://listenfree.invalid/bili-v1/{:x}",
+            "https://listenfree.invalid/bili-v1/{}",
             hash.finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
         ))
     }
 }
@@ -192,16 +195,22 @@ pub(crate) fn select_audio(root: &Value, quality: BiliQuality) -> Option<Resolve
         }
     }
     let audio = dash.get("audio")?.as_array()?;
-    let target = if quality == BiliQuality::Standard {
-        128_000
-    } else {
-        320_000
+    let target = match quality {
+        BiliQuality::Standard => 160_000,
+        BiliQuality::High => 350_000,
+        BiliQuality::Lossless => 100_000_000,
     };
     audio
         .iter()
         .take(32)
         .filter_map(|row| candidate(row, false))
-        .min_by_key(|row| row.bandwidth.abs_diff(target))
+        .max_by_key(|row| {
+            if row.bandwidth <= target {
+                (true, row.bandwidth)
+            } else {
+                (false, u64::MAX - row.bandwidth)
+            }
+        })
 }
 
 #[cfg(test)]
@@ -240,6 +249,59 @@ mod tests {
         }
     }
     #[test]
+    fn exact_broker_url_is_private_and_revoked_on_setting_change() {
+        use crate::media::http_source::MediaAccess;
+        use std::{
+            fs,
+            path::Path,
+            sync::{Arc, Mutex},
+        };
+        let dir = meliora_test_support::TestDir::new("bili-exact-broker");
+        let root = dir.path().join("provider-accounts");
+        fs::create_dir(&root).unwrap();
+        let credential = root.join("bilibili.dpapi");
+        fs::write(&credential, b"synthetic ciphertext").unwrap();
+        let config = dir.path().join("settings.json");
+        fs::write(
+            &config,
+            b"{\"interface\":{\"bilibili_source_enabled\":true}}",
+        )
+        .unwrap();
+        let grant = super::super::account::synthetic_bili_grant(&root, &credential);
+        let track = AuthorizedBiliTrack::new(
+            BiliCatalogKey::parse("BV1abcdefgh0_42").unwrap(),
+            grant.revision().into(),
+        )
+        .unwrap();
+        let raw = "https://fixture.bilivideo.com/diagnostic.m4s?token=synthetic";
+        let broker = Arc::new(BiliMediaBroker {
+            track: track.clone(),
+            grant,
+            authorized: Mutex::new(None),
+        });
+        let access = MediaAccess::Bilibili {
+            broker: broker.clone(),
+        };
+        assert!(access.can_resolve_queue_marker());
+        assert!(!access.validate_path(Path::new(raw)));
+        *broker.authorized.lock().unwrap() = media_url(raw);
+        assert!(access.validate_path(Path::new(raw)));
+        assert!(!access.validate_path(Path::new("https://fixture.bilivideo.com/other.m4s")));
+        assert!(!access.validate_path(Path::new(
+            "https://fixture.bilivideo.com/diagnostic.m4s?token=other"
+        )));
+        assert!(!access.allows_shared_cache());
+        assert!(!format!("{access:?}").contains("token"));
+        assert!(!serde_json::to_string(&track).unwrap().contains(raw));
+        fs::write(
+            config,
+            b"{\"interface\":{\"bilibili_source_enabled\":false}}",
+        )
+        .unwrap();
+        assert!(!access.is_authorized());
+        assert!(!access.validate_path(Path::new(raw)));
+    }
+    #[test]
     fn selects_available_quality_only_and_rejects_previews() {
         let row = |rate, id| json!({"mimeType":"audio/mp4","bandwidth":rate,"baseUrl":format!("https://fixture.bilivideo.com/a{id}.m4s?fixture=1")});
         let root = json!({"code":0,"data":{"is_preview":0,"dash":{"audio":[row(64000,1),row(128000,2),row(192000,3)],"flac":{"audio":row(800000,4)}}}});
@@ -262,25 +324,159 @@ mod tests {
     }
 }
 
-/// The account grant is issued during explicit playback selection only.
+/// Explicit play/queue action snapshot. A complete catalog batch captures
+/// one protected generation rather than repeatedly decrypting the credential.
+pub struct BiliAuthorization(super::account::BiliGrant);
+impl BiliAuthorization {
+    pub fn for_play() -> Option<Self> {
+        Some(Self(
+            super::account::AccountStore::profile()
+                .issue_bili_grant()
+                .ok()?,
+        ))
+    }
+    pub fn track(&self, item: &CatalogItem) -> Option<AuthorizedBiliTrack> {
+        let key = BiliCatalogKey::from_catalog(item)?;
+        self.0
+            .current()
+            .then(|| AuthorizedBiliTrack::new(key, self.0.revision().to_owned()))
+            .flatten()
+    }
+}
 pub fn authorize_catalog(item: &CatalogItem) -> Option<AuthorizedBiliTrack> {
-    let key = BiliCatalogKey::from_catalog(item)?;
-    let grant = super::account::AccountStore::profile().issue_bili_grant().ok()?;
-    AuthorizedBiliTrack::new(key, grant.revision().to_owned())
+    BiliCatalogKey::from_catalog(item)?;
+    BiliAuthorization::for_play()?.track(item)
 }
 
 /// Playback API endpoint, constructed exclusively from a canonical catalog
 /// key and a provider-issued navigation signature. No caller-defined request
 /// URL, arbitrary query parameter, or alternate endpoint is accepted.
 pub(super) fn playback_endpoint(key: &BiliCatalogKey, nav: &Value) -> Option<Url> {
-    if !key.valid() { return None; }
+    if !key.valid() {
+        return None;
+    }
     let mixin = super::bilibili_catalog::mixin(nav)?;
-    let wts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let wts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
     let params = std::collections::BTreeMap::from([
-        ("bvid",key.bvid().to_owned()),
-        ("cid",key.cid().to_string()),
-        ("fnval","16".to_owned()),
-        ("wts",wts.to_string()),
+        ("bvid", key.bvid().to_owned()),
+        ("cid", key.cid().to_string()),
+        ("qn", "80".to_owned()),
+        // DASH + advertised FLAC capability; original player asks for 4048,
+        // but we only consume audio and never request the other video flags.
+        ("fnval", "1040".to_owned()),
+        ("fnver", "0".to_owned()),
+        ("wts", wts.to_string()),
     ]);
-    Some(super::bilibili_catalog::sign_query("/x/player/wbi/playurl",params,&mixin))
+    Some(super::bilibili_catalog::sign_query(
+        "/x/player/wbi/playurl",
+        params,
+        &mixin,
+    ))
+}
+
+/// One decoder/prefetch's exact provider-issued URL capability. Equality is
+/// deliberately by stable track/grant so an already prepared decoder remains
+/// eligible for the same queue occurrence; the URL itself is never compared
+/// or serialized across processes.
+pub struct BiliMediaBroker {
+    track: AuthorizedBiliTrack,
+    grant: super::account::BiliGrant,
+    authorized: std::sync::Mutex<Option<Url>>,
+}
+impl std::fmt::Debug for BiliMediaBroker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BiliMediaBroker")
+            .field("track", &self.track)
+            .finish_non_exhaustive()
+    }
+}
+impl PartialEq for BiliMediaBroker {
+    fn eq(&self, other: &Self) -> bool {
+        self.track == other.track && self.grant == other.grant
+    }
+}
+impl Eq for BiliMediaBroker {}
+impl BiliMediaBroker {
+    pub(crate) fn capture(track: &AuthorizedBiliTrack) -> Option<Self> {
+        if !track.valid() {
+            return None;
+        }
+        Some(Self {
+            track: track.clone(),
+            grant: super::account::AccountStore::profile()
+                .capture_bili_grant(track.grant_revision())?,
+            authorized: std::sync::Mutex::new(None),
+        })
+    }
+    pub(crate) fn is_current(&self) -> bool {
+        self.grant.current()
+    }
+    pub(crate) fn validates(&self, raw: &str) -> bool {
+        let Some(url) = media_url(raw) else {
+            return false;
+        };
+        self.is_current()
+            && self
+                .authorized
+                .lock()
+                .is_ok_and(|slot| slot.as_ref() == Some(&url))
+    }
+    pub(crate) fn referer(&self) -> String {
+        format!("https://www.bilibili.com/video/{}", self.track.key().bvid())
+    }
+    pub(crate) async fn client(&self, url: &Url) -> Option<zed_reqwest::Client> {
+        if !self.validates(url.as_str()) {
+            return None;
+        }
+        let client = super::lx_https::pinned_public_https(url, None).await.ok()?;
+        self.validates(url.as_str()).then_some(client)
+    }
+    pub async fn resolve(&self, quality: BiliQuality) -> Option<PathBuf> {
+        if !self.is_current() {
+            return None;
+        }
+        let session = super::account::BiliPlaybackSession::new(&self.track).ok()?;
+        let audio = session.resolve(self.track.key(), quality).await.ok()?;
+        if !self.is_current() {
+            return None;
+        }
+        let path = PathBuf::from(audio.url().as_str());
+        *self.authorized.lock().ok()? = Some(audio.url().clone());
+        self.validates(path.to_str()?).then_some(path)
+    }
+}
+impl AuthorizedBiliTrack {
+    pub fn current(&self) -> bool {
+        BiliMediaBroker::capture(self).is_some()
+    }
+    pub fn catalog_from_display(&self, display: &super::OnlineDisplay) -> CatalogItem {
+        CatalogItem {
+            provider: CatalogProvider::Bilibili,
+            category: CatalogCategory::Songs,
+            id: self.key.catalog_id(),
+            title: display.0.clone().unwrap_or_default(),
+            artist: display.1.clone().unwrap_or_default(),
+            album: String::new(),
+            album_id: None,
+            duration_ms: display
+                .2
+                .and_then(|s| u64::try_from(s).ok())
+                .and_then(|s| s.checked_mul(1000)),
+            count: None,
+            artwork: None,
+        }
+    }
+}
+impl From<super::lx_resolver::LxQuality> for BiliQuality {
+    fn from(value: super::lx_resolver::LxQuality) -> Self {
+        use super::lx_resolver::LxQuality;
+        match value {
+            LxQuality::Lossless => Self::Lossless,
+            LxQuality::High => Self::High,
+            LxQuality::Standard => Self::Standard,
+        }
+    }
 }

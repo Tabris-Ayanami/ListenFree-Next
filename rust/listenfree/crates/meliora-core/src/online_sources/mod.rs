@@ -16,6 +16,7 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum OnlineIdentity {
     AuthorizedLx(lx_resolver::AuthorizedLxTrack),
+    AuthorizedBili(bilibili_playback::AuthorizedBiliTrack),
     /// Stable identity, independent of transient signed media URLs.
     ListenFreeSource {
         script_id: String,
@@ -94,6 +95,7 @@ pub fn media_access(identity: &OnlineIdentity) -> crate::media::http_source::Med
     use crate::media::http_source::MediaAccess;
     match identity {
         OnlineIdentity::AuthorizedLx(track) => track.capture_access(&crate::source_store::profile_store()),
+        OnlineIdentity::AuthorizedBili(track) => bilibili_playback::BiliMediaBroker::capture(track).map(|broker|MediaAccess::Bilibili{broker:std::sync::Arc::new(broker)}).unwrap_or(MediaAccess::Denied),
         OnlineIdentity::ListenFreeSource { .. } => {
             #[cfg(feature = "listenfree_source_smoke")]
             if let Some(access) = lx_fixture::media_access(identity) {

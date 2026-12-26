@@ -10,6 +10,9 @@ use zeroize::Zeroizing;
 mod weapi;
 mod bili_grant;
 pub(crate) use bili_grant::BiliGrant;
+#[cfg(test)]
+pub(crate) fn synthetic_bili_grant(root:&Path,credential:&Path)->BiliGrant { BiliGrant::issue(root,credential).unwrap() }
+
 
 const MAX_COOKIE: usize = 16 * 1024;
 #[cfg(windows)]

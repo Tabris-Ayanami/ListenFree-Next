@@ -82,6 +82,12 @@ fn validated_catalog_cover(track: &meliora_core::online_sources::lx_resolver::Au
     allowed.then(|| url.to_string())
 }
 
+#[cfg(feature = "online_sources")]
+fn validated_bili_cover(raw:&str)->Option<String> {
+    let url=meliora_core::online_sources::catalog_search::catalog_cover_url(raw)?;
+    matches!(url.host_str(),Some("i0.hdslb.com"|"i1.hdslb.com"|"i2.hdslb.com"|"i3.hdslb.com")).then(||url.to_string())
+}
+
 impl serde::Serialize for QueueItemData {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -134,6 +140,8 @@ impl<'de> serde::Deserialize<'de> for QueueItemData {
         #[cfg(feature = "online_sources")]
         let path = match &raw.online_identity {
             Some(OnlineIdentity::AuthorizedLx(track)) => track.queue_marker(),
+            Some(OnlineIdentity::AuthorizedBili(track)) if track.valid() => track.queue_marker(),
+            Some(OnlineIdentity::AuthorizedBili(_)) => return Err(serde::de::Error::custom("invalid Bili identity")),
             _ if meliora_core::online_sources::is_reserved_queue_path(&raw.path) =>
                 return Err(serde::de::Error::custom("reserved queue path without authorized identity")),
             _ => raw.path,
@@ -141,7 +149,7 @@ impl<'de> serde::Deserialize<'de> for QueueItemData {
         #[cfg(not(feature = "online_sources"))]
         let path = raw.path;
         #[cfg(feature = "online_sources")]
-        let authorized_lx = matches!(raw.online_identity, Some(OnlineIdentity::AuthorizedLx(_)));
+        let authorized_lx = matches!(raw.online_identity, Some(OnlineIdentity::AuthorizedLx(_) | OnlineIdentity::AuthorizedBili(_)));
         #[cfg(not(feature = "online_sources"))]
         let authorized_lx = false;
         #[cfg(feature = "online_sources")]
@@ -149,6 +157,8 @@ impl<'de> serde::Deserialize<'de> for QueueItemData {
             Some(OnlineIdentity::AuthorizedLx(track)) => raw.persisted_ui.as_ref()
                 .and_then(|ui| ui.catalog_cover.as_deref())
                 .and_then(|url| validated_catalog_cover(track, url)),
+            Some(OnlineIdentity::AuthorizedBili(_)) => raw.persisted_ui.as_ref()
+                .and_then(|ui| ui.catalog_cover.as_deref()).and_then(validated_bili_cover),
             _ => None,
         };
         #[cfg(not(feature = "online_sources"))]
@@ -291,11 +301,33 @@ impl QueueItemData {
         Ok(queued)
     }
 
+    #[cfg(feature = "online_sources")]
+    pub fn from_authorized_bili(
+        track:meliora_core::online_sources::bilibili_playback::AuthorizedBiliTrack,
+        item:&meliora_core::online_sources::catalog_search::CatalogItem,
+    )->Option<Self> {
+        use meliora_core::online_sources::bilibili_playback::BiliCatalogKey;
+        if !track.valid() || BiliCatalogKey::from_catalog(item).as_ref()!=Some(track.key()){return None;}
+        let artwork=item.artwork.as_deref().and_then(validated_bili_cover);
+        let mut queued=Self::with_ui_data(track.queue_marker(),QueueItemUIData{
+            album_id:None,name:Some(item.title.clone().into()),artist_name:Some(item.artist.clone().into()),
+            source:DataSource::Metadata,duration:item.duration_ms.and_then(|ms|i64::try_from(ms/1000).ok()),
+            cover_url:None,catalog_cover:None,
+        }).with_online_identity(OnlineIdentity::AuthorizedBili(track));
+        if let Some(ui)=&mut queued.persisted_ui {ui.catalog_cover=artwork;}
+        Some(queued)
+    }
+
     /// 挂上在线音源身份，使过期的流 URL 之后（例如会话恢复时）能够重新取回。
     #[cfg(feature = "online_sources")]
     pub fn with_online_identity(mut self, identity: OnlineIdentity) -> Self {
-        if let OnlineIdentity::AuthorizedLx(track) = &identity {
-            self.path = track.queue_marker();
+        let marker=match &identity{
+            OnlineIdentity::AuthorizedLx(track)=>Some(track.queue_marker()),
+            OnlineIdentity::AuthorizedBili(track)=>Some(track.queue_marker()),
+            _=>None,
+        };
+        if let Some(marker)=marker {
+            self.path = marker;
             self.db_id = None;
             self.db_album_id = None;
             if let Some(ui) = &mut self.persisted_ui { ui.cover_url = None; }
@@ -380,7 +412,7 @@ impl QueueItemData {
     /// 而不是再排入一个重复条目。
     pub fn replace_path(&mut self, path: PathBuf) {
         #[cfg(feature = "online_sources")]
-        if matches!(self.online_identity, Some(OnlineIdentity::AuthorizedLx(_))) { return; }
+        if matches!(self.online_identity, Some(OnlineIdentity::AuthorizedLx(_) | OnlineIdentity::AuthorizedBili(_))) { return; }
         self.path = path;
     }
 

@@ -73,21 +73,30 @@ pub(crate) fn toast(cx: &App, chinese: &str, english: &str) {
         (if zh(cx) { chinese } else { english }).to_owned().into(),
     ));
 }
+pub(crate) enum CatalogPlaybackAuthority {
+    Bili(meliora_core::online_sources::bilibili_playback::BiliAuthorization),
+    Lx(meliora_core::source_store::SourceSelection,LxQuality),
+}
+impl CatalogPlaybackAuthority {
+    pub(crate) fn for_play(provider:CatalogProvider,cx:&App)->Option<Self> {
+        let settings=cx.global::<SettingsGlobal>().model.read(cx);
+        if provider==CatalogProvider::Bilibili {
+            if !settings.interface.bilibili_source_enabled {return None;}
+            return Some(Self::Bili(meliora_core::online_sources::bilibili_playback::BiliAuthorization::for_play()?));
+        }
+        Some(Self::Lx(lx_resolver::selection_for_play(provider)?,
+            LxQuality::from_setting_value(settings.playback.lx_streaming_quality.as_setting_value())))
+    }
+    pub(crate) fn queue_item(&self,item:&CatalogItem)->Option<QueueItemData> {
+        match self {
+            Self::Bili(authorization)=>QueueItemData::from_authorized_bili(authorization.track(item)?,item),
+            Self::Lx(selection,quality)=>QueueItemData::from_authorized_catalog(
+                AuthorizedLxTrack::from_catalog(selection.clone(),item,*quality).ok()?,item).ok(),
+        }
+    }
+}
 pub(crate) fn catalog_queue_item(item: &CatalogItem, cx: &App) -> Option<QueueItemData> {
-    let selection = lx_resolver::selection_for_play(item.provider)?;
-    let quality = LxQuality::from_setting_value(
-        cx.global::<SettingsGlobal>()
-            .model
-            .read(cx)
-            .playback
-            .lx_streaming_quality
-            .as_setting_value(),
-    );
-    QueueItemData::from_authorized_catalog(
-        AuthorizedLxTrack::from_catalog(selection, item, quality).ok()?,
-        item,
-    )
-    .ok()
+    CatalogPlaybackAuthority::for_play(item.provider,cx)?.queue_item(item)
 }
 pub(crate) fn queue_item(row: &MixedPlaylistRow, cx: &App) -> Option<QueueItemData> {
     match row {
@@ -102,10 +111,12 @@ pub(crate) fn queue_item(row: &MixedPlaylistRow, cx: &App) -> Option<QueueItemDa
 /// Recover only metadata from a typed authorized queue entry, never its URI or grant.
 pub(crate) fn catalog_from_queue(item: &QueueItemData) -> Option<CatalogItem> {
     use meliora_core::online_sources::OnlineIdentity;
-    let OnlineIdentity::AuthorizedLx(key) = item.online_identity()? else {
-        return None;
+    let display=item.persisted_display()?;
+    let mut catalog=match item.online_identity()? {
+        OnlineIdentity::AuthorizedLx(key)=>key.catalog_from_display(&display),
+        OnlineIdentity::AuthorizedBili(key)=>key.catalog_from_display(&display),
+        _=>return None,
     };
-    let mut catalog = key.catalog_from_display(&item.persisted_display()?);
     catalog.artwork = item.catalog_cover().map(str::to_owned);
     from_catalog(&catalog)?;
     Some(catalog)

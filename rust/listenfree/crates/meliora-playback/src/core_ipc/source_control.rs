@@ -5,13 +5,25 @@
 //! exact selection generation and approved HTTPS broker on every resolve.
 use crate::queue::{OnlineIdentity, QueueItemData};
 use anyhow::{Result, ensure};
-use meliora_core::{online_sources::lx_resolver::AuthorizedLxTrack, source_store::SourceSelection};
+use meliora_core::{online_sources::{lx_resolver::AuthorizedLxTrack,bilibili_playback::AuthorizedBiliTrack}, source_store::SourceSelection};
 use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AuthorizedCoreTrack {
+    Lx(AuthorizedLxTrack),
+    Bili(AuthorizedBiliTrack),
+}
+impl AuthorizedCoreTrack {
+    pub fn queue_marker(&self)->std::path::PathBuf {
+        match self {Self::Lx(track)=>track.queue_marker(),Self::Bili(track)=>track.queue_marker()}
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorizedCoreQueue {
-    pub track: AuthorizedLxTrack,
+    pub track: AuthorizedCoreTrack,
     pub name: Option<String>,
     pub artist: Option<String>,
     pub duration_s: Option<i64>,
@@ -29,8 +41,10 @@ impl AuthorizedCoreQueue {
         let Some(identity) = item.online_identity() else {
             return Ok(None);
         };
-        let OnlineIdentity::AuthorizedLx(track) = identity else {
-            anyhow::bail!("online identity is not an authorized LX catalog track");
+        let track=match identity{
+            OnlineIdentity::AuthorizedLx(track)=>AuthorizedCoreTrack::Lx(track.clone()),
+            OnlineIdentity::AuthorizedBili(track)=>AuthorizedCoreTrack::Bili(track.clone()),
+            _=>anyhow::bail!("online identity is not an authorized catalog track"),
         };
         ensure!(
             item.get_path() == &track.queue_marker(),
@@ -38,7 +52,7 @@ impl AuthorizedCoreQueue {
         );
         let (name, artist, duration, _) = item.persisted_display().unwrap_or_default();
         let display = Self {
-            track: track.clone(),
+            track,
             name,
             artist,
             duration_s: item.known_duration().or(duration),
@@ -49,18 +63,16 @@ impl AuthorizedCoreQueue {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        let id = self.track.track_id();
-        let digest = self.track.selection().digest();
-        ensure!(
-            !id.is_empty() && id.len() <= 64
-                && id.bytes().all(|v| v.is_ascii_digit())
-                && id.bytes().any(|v| v != b'0')
-                && self.track.album().chars().count() <= 512
-                && !self.track.album().chars().any(char::is_control)
-                && digest.len() == 64
-                && digest.bytes().all(|v| v.is_ascii_hexdigit()),
-            "invalid source catalog identity"
-        );
+        match &self.track {
+            AuthorizedCoreTrack::Lx(track) => {
+                let id=track.track_id();let digest=track.selection().digest();
+                ensure!(!id.is_empty() && id.len()<=64 && id.bytes().all(|v|v.is_ascii_digit())
+                    && id.bytes().any(|v|v!=b'0') && track.album().chars().count()<=512
+                    && !track.album().chars().any(char::is_control) && digest.len()==64
+                    && digest.bytes().all(|v|v.is_ascii_hexdigit()),"invalid LX catalog identity");
+            }
+            AuthorizedCoreTrack::Bili(track)=>ensure!(track.valid(),"invalid Bilibili catalog identity"),
+        }
         ensure!(
             bounded(self.name.as_deref()) && bounded(self.artist.as_deref()),
             "invalid catalog display metadata"
@@ -81,10 +93,10 @@ impl AuthorizedCoreQueue {
     /// from its own portable profile MUST match. This check is not a reusable
     /// media grant; the actual decoder and every prefetch still revalidate.
     pub(super) fn resolve(self, selection: Option<&SourceSelection>) -> Result<QueueItemData> {
-        ensure!(
-            selection == Some(self.track.selection()),
-            "source approval/selection changed"
-        );
+        match &self.track {
+            AuthorizedCoreTrack::Lx(track)=>ensure!(selection==Some(track.selection()),"source approval/selection changed"),
+            AuthorizedCoreTrack::Bili(track)=>ensure!(track.current(),"Bilibili account grant revoked"),
+        }
         self.restore_display()
     }
 
@@ -94,10 +106,16 @@ impl AuthorizedCoreQueue {
     pub(super) fn restore_display(self) -> Result<QueueItemData> {
         self.validate()?;
         let display = (self.name, self.artist, self.duration_s, None);
-        let mut catalog = self.track.catalog_from_display(&display);
-        catalog.artwork = self.catalog_cover;
-        let item = QueueItemData::from_authorized_catalog(self.track, &catalog)
-            .map_err(|_| anyhow::anyhow!("invalid authorized catalog track"))?;
+        let item=match self.track {
+            AuthorizedCoreTrack::Lx(track)=>{
+                let mut catalog=track.catalog_from_display(&display);catalog.artwork=self.catalog_cover;
+                QueueItemData::from_authorized_catalog(track,&catalog).map_err(|_|anyhow::anyhow!("invalid authorized LX catalog track"))?
+            }
+            AuthorizedCoreTrack::Bili(track)=>{
+                let mut catalog=track.catalog_from_display(&display);catalog.artwork=self.catalog_cover;
+                QueueItemData::from_authorized_bili(track,&catalog).ok_or_else(||anyhow::anyhow!("invalid authorized Bilibili catalog track"))?
+            }
+        };
         ensure!(item.get_path().to_str().is_some(), "invalid source marker");
         Ok(item)
     }
@@ -114,6 +132,28 @@ mod tests {
         source_store::{PendingSource, approve_origins, current_selection, select_source},
     };
     use meliora_test_support::TestDir;
+    #[test]
+    fn bili_queue_wire_has_no_url_and_stale_entries_remain_displayable_not_playable() {
+        let track:AuthorizedBiliTrack=serde_json::from_value(serde_json::json!({
+            "key":{"bvid":"BV1abcdefgh0","cid":42},"grant_revision":"a".repeat(64)
+        })).unwrap();
+        let mut catalog=track.catalog_from_display(&(Some("Synthetic Bili".into()),Some("Diagnostic".into()),Some(6),None));
+        catalog.artwork=Some("https://i0.hdslb.com/bfs/archive/0123456789abcdef0123456789abcdef.jpg".into());
+        let item=QueueItemData::from_authorized_bili(track.clone(),&catalog).unwrap();
+        let payload=AuthorizedCoreQueue::from_item(&item).unwrap().unwrap();
+        assert_eq!(payload.track.queue_marker(),track.queue_marker());
+        let wire=serde_json::to_string(&payload).unwrap();
+        assert!(!wire.contains("bilivideo")&&!wire.contains("SESSDATA"));
+        assert_eq!(payload.clone().restore_display().unwrap().get_path(),&track.queue_marker());
+        assert!(payload.resolve(None).is_err());
+        let mut restored:QueueItemData=serde_json::from_str(&serde_json::to_string(&item).unwrap()).unwrap();
+        restored.replace_path("https://fixture.bilivideo.com/private.m4s".into());
+        assert_eq!(restored.get_path(),&track.queue_marker());
+        assert_eq!(restored.catalog_cover(),catalog.artwork.as_deref());
+        let mut wrong=super::super::local_control::LocalItem::from_queue(restored).unwrap();
+        wrong.path="https://fixture.bilivideo.com/private.m4s".into();
+        assert!(super::super::local_control::LocalControl::Enqueue{items:vec![wrong]}.resolve(true).is_err());
+    }
     #[test]
     fn wire_identity_preserves_only_approved_catalog_selection_and_rejects_stale_generation() {
         let root = TestDir::new("lf-core-authorized-wire");
@@ -183,7 +223,7 @@ mod tests {
             authorized: Some(payload.clone()),
         };
         let mut snapshot = Snapshot {
-            version: 1,
+            version: super::super::endpoint::ENDPOINT_VERSION,
             instance: [1; 16],
             cursor: 1,
             queue_revision: 1,

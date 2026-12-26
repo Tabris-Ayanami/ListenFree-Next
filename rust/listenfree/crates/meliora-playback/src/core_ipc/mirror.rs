@@ -258,7 +258,7 @@ mod tests {
         entries: Option<Vec<QueueEntry>>,
     ) -> Snapshot {
         Snapshot {
-            version: 1,
+            version: super::super::endpoint::ENDPOINT_VERSION,
             instance: [instance; 16],
             cursor,
             queue_revision: revision,

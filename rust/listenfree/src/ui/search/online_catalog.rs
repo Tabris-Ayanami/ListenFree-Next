@@ -52,6 +52,11 @@ pub(crate) fn refresh_source_capabilities(cx: &mut App) {
 /// issue a new query implicitly from an account settings action.
 pub(crate) fn invalidate_account_catalog(provider: meliora_core::online_sources::account::Provider, cx: &mut App) {
     use meliora_core::online_sources::account::Provider;
+    if provider==Provider::Bilibili {
+        if let Some(playback)=cx.try_global::<meliora_playback::interface::PlaybackInterface>() {
+            playback.source_authorization_changed();
+        }
+    }
     let provider = match provider {
         Provider::Netease => CatalogProvider::Netease,
         Provider::Bilibili => CatalogProvider::Bilibili,
@@ -156,11 +161,19 @@ fn localized(zh: bool, a: &'static str, b: &'static str) -> &'static str {
     if zh { a } else { b }
 }
 
-fn catalog_menu_capabilities(locale: SongContextLocale, provider: CatalogProvider) -> SongContextCapabilities {
+fn source_playback_available(provider:CatalogProvider,cx:&App)->bool {
+    if provider==CatalogProvider::Bilibili {
+        // Cheap UI eligibility only; the explicit activation and independent
+        // core require the actual protected account and verified response.
+        return cfg!(windows) && cx.global::<SettingsGlobal>().model.read(cx).interface.bilibili_source_enabled;
+    }
+    meliora_core::online_sources::lx_resolver::probe_supports(provider)
+}
+fn catalog_menu_capabilities(locale: SongContextLocale, provider: CatalogProvider,cx:&App) -> SongContextCapabilities {
     let mut capabilities = SongContextCapabilities::online_metadata_only(locale);
     capabilities.favorite = ActionCapability::Enabled;
     capabilities.add_to_playlist = ActionCapability::Enabled;
-    if meliora_core::online_sources::lx_resolver::probe_supports(provider) {
+    if source_playback_available(provider,cx) {
         capabilities.play_now = ActionCapability::Enabled;
         capabilities.play_next = ActionCapability::Enabled;
         capabilities.add_to_queue = ActionCapability::Enabled;
@@ -466,7 +479,7 @@ impl OnlineCatalog {
                                                 generation,
                                                 locale,
                                                 theme: SongContextTheme { dark_mode: dark },
-                                                capabilities: catalog_menu_capabilities(locale, CatalogProvider::Netease),
+                                                capabilities: catalog_menu_capabilities(locale, CatalogProvider::Netease,cx),
                                                 ..Default::default()
                                             }),
                                             cx,
@@ -1323,7 +1336,6 @@ impl OnlineCatalog {
 
     fn play_catalog_row(rows: &[CatalogItem], row_index: usize, provider: &str, id: &str,
         command: SongContextCommand, from_double_click: bool, cx: &mut Context<Self>) {
-        use meliora_core::online_sources::lx_resolver::{self, AuthorizedLxTrack, LxQuality};
         use meliora_playback::queue::QueueItemData;
         let Some(item) = rows.get(row_index).filter(|row| row.provider.id() == provider && row.id == id && row.category == CatalogCategory::Songs) else { return; };
         if command == SongContextCommand::Favorite {
@@ -1336,25 +1348,20 @@ impl OnlineCatalog {
             }
             return;
         }
-        if item.provider==CatalogProvider::Bilibili {
-            meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(localized(language(cx),
-                "B 站目录已接入，授权音频播放尚未接通。","Bilibili catalog is available; authorized audio playback is not yet connected.").into()));
-            return;
-        }
-        let Some(selection) = lx_resolver::selection_for_play(item.provider) else {
-            let message = localized(language(cx),
-                "请先在音源管理中选择已授权音源并重新连接；当前未验证此平台的播放能力。",
-                "Select and reconnect an authorized source first; playback for this platform is not verified.");
+        let authorization=crate::ui::library::mixed_catalog::CatalogPlaybackAuthority::for_play(item.provider,cx);
+        let make = |row: &CatalogItem| -> Option<QueueItemData> {
+            if row.provider != item.provider { return None; }
+            authorization.as_ref()?.queue_item(row)
+        };
+        let Some(data) = make(item) else {
+            let message=if item.provider==CatalogProvider::Bilibili {
+                localized(language(cx),"请在账号设置中开启 B 站音源并登录有效账号。","Enable Bilibili in account settings and sign in with a valid account.")
+            } else {
+                localized(language(cx),"请先选择并连接已授权的对应音源。","Select and reconnect an authorized source first.")
+            };
             meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(message.into()));
             return;
         };
-        let quality = LxQuality::from_setting_value(cx.global::<SettingsGlobal>().model.read(cx).playback.lx_streaming_quality.as_setting_value());
-        let make = |row: &CatalogItem| -> Option<QueueItemData> {
-            if row.provider != item.provider { return None; }
-            let track = AuthorizedLxTrack::from_catalog(selection.clone(), row, quality).ok()?;
-            QueueItemData::from_authorized_catalog(track, row).ok()
-        };
-        let Some(data) = make(item) else { return; };
         use crate::ui::library::context_menus;
         match command {
             SongContextCommand::PlayNow if from_double_click => {
@@ -1374,13 +1381,19 @@ impl OnlineCatalog {
         use meliora_settings::playback::PlaybackMode;
         if cx.global::<Models>().switcher_model.read(cx).current() != ViewSwitchMessage::OnlineCollection(id) { return; }
         let Some(detail) = self.details.get(&id).and_then(|entry| entry.result.as_ref()?.as_ref().ok()) else { return; };
-        let quality = LxQuality::from_setting_value(cx.global::<SettingsGlobal>().model.read(cx).playback.lx_streaming_quality.as_setting_value());
-        let Some(selection) = lx_resolver::selection_for_play(detail.collection.provider) else {
-            meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(localized(language(cx),
-                "请先连接已授权的对应音源。", "Connect an authorized source for this provider first.").into()));
-            return;
+        let items=if detail.collection.provider==CatalogProvider::Bilibili {
+            collection_complete(detail).then(||{
+                let authorization=crate::ui::library::mixed_catalog::CatalogPlaybackAuthority::for_play(CatalogProvider::Bilibili,cx)?;
+                detail.tracks.iter().map(|row|{
+                    if row.provider!=CatalogProvider::Bilibili{return None;}
+                    authorization.queue_item(row)
+                }).collect::<Option<Vec<_>>>()
+            }).flatten()
+        } else {
+            let quality=LxQuality::from_setting_value(cx.global::<SettingsGlobal>().model.read(cx).playback.lx_streaming_quality.as_setting_value());
+            lx_resolver::selection_for_play(detail.collection.provider).and_then(|selection|collection_queue_items(detail,&selection,quality))
         };
-        let Some(items) = collection_queue_items(detail, &selection, quality) else {
+        let Some(items)=items else {
             meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(localized(language(cx),
                 "歌单未完整加载或曲目身份无效，未更改现有队列。", "The collection is incomplete or contains an invalid track; the current queue was preserved.").into()));
             return;
@@ -1510,6 +1523,7 @@ impl OnlineCatalog {
         let dark = self.state.dark_mode;
         let weak = cx.entity().downgrade();
         let liked=crate::ui::library::mixed_catalog::likes_host(cx).read(cx).snapshot();
+        let bili_ready=source_playback_available(CatalogProvider::Bilibili,cx);
         let row_view = move |i: usize, row: &CatalogItem, fallback: Option<&str>| {
             let menu = menu.clone();
             let weak = weak.clone();
@@ -1519,7 +1533,7 @@ impl OnlineCatalog {
             let activate_weak = weak.clone();
             let next_id = track_id.clone();
             let next_weak = weak.clone();
-            let playback_ready = meliora_core::online_sources::lx_resolver::probe_supports(provider);
+            let playback_ready = if provider==CatalogProvider::Bilibili {bili_ready} else {meliora_core::online_sources::lx_resolver::probe_supports(provider)};
             let is_liked=liked.contains(&(provider.id().to_owned(),row.id.clone()));
 
             let target = SongContextTarget::new(
@@ -1568,7 +1582,7 @@ impl OnlineCatalog {
                                 generation,
                                 locale,
                                 theme: SongContextTheme { dark_mode: dark },
-                                capabilities: catalog_menu_capabilities(locale, provider),
+                                capabilities: catalog_menu_capabilities(locale, provider,cx),
                                 ..Default::default()
                             };
                             m.sync_snapshot(Arc::new(snapshot), cx);
@@ -1864,10 +1878,10 @@ impl OnlineCatalog {
         let controls = geo::header_color_roles(self.state.canvas_dark);
         let disabled_hint: SharedString = localized(zh, "下载尚未接入", "Download is not yet connected").into();
         let complete = detail.is_some_and(collection_complete);
-        let source_ready = meliora_core::online_sources::lx_resolver::probe_supports(item.provider);
+        let source_ready = source_playback_available(item.provider,cx);
         let can_play = complete && source_ready;
         let play_hint: SharedString = if item.provider == CatalogProvider::Bilibili {
-            localized(zh, "B 站目录已接入，授权音频播放尚未接通。", "Bilibili catalog is available; authorized audio playback is not connected.").into()
+            localized(zh, "请先开启 B 站音源并登录有效账号。", "Enable Bilibili and sign in with a valid account first.").into()
         } else if !complete {
             localized(zh, "歌单尚未完整加载；可单独播放已验证曲目。", "The collection is incomplete; verified rows may be played individually.").into()
         } else { localized(zh, "请先连接已授权的对应音源。", "Connect an authorized source for this provider first.").into() };

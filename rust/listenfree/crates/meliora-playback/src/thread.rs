@@ -761,14 +761,15 @@ impl PlaybackThread {
             meliora_core::online_sources::identify_path(&path).map(|m| m.identity)
         })?;
         // Authorized LX queue entries never persist or return a signed path.
-        if matches!(identity, meliora_core::online_sources::OnlineIdentity::AuthorizedLx(_)) {
+        if matches!(identity, meliora_core::online_sources::OnlineIdentity::AuthorizedLx(_) | meliora_core::online_sources::OnlineIdentity::AuthorizedBili(_)) {
             return None;
         }
         let display = self
             .queue
             .current_display()
             .unwrap_or((None, None, None, None));
-        let refresh = self.build_refresh_hook(identity, display);
+        let access=meliora_core::online_sources::media_access(&identity);
+        let refresh = self.build_refresh_hook(identity, display, access);
         let path = refresh()?;
         self.queue.replace_current_path(path.clone());
         Some(path)
@@ -795,9 +796,10 @@ impl PlaybackThread {
             .queue
             .current_display()
             .unwrap_or((None, None, None, None));
+        let access=meliora_core::online_sources::media_access(&identity);
         Some(OnlineRefresh {
-            access: meliora_core::online_sources::media_access(&identity),
-            retry: self.build_refresh_hook(identity, display),
+            retry:self.build_refresh_hook(identity,display,access.clone()),
+            access,
         })
     }
 
@@ -822,15 +824,21 @@ impl PlaybackThread {
         &self,
         identity: meliora_core::online_sources::OnlineIdentity,
         display: meliora_core::online_sources::OnlineDisplay,
+        access:meliora_core::media::http_source::MediaAccess,
     ) -> meliora_core::media::http_source::MediaUrlRefresh {
         // `as_str` 返回 `&'static str`，因此音质快照能直接随闭包带走，不必借用 `self`。
         #[cfg(feature = "kugou")]
         let kugou_quality = self.playback_settings.online_quality.as_str();
-        let access = meliora_core::online_sources::media_access(&identity);
         let quality = meliora_core::online_sources::lx_resolver::LxQuality::from_setting_value(
             self.playback_settings.lx_streaming_quality.as_setting_value()
         );
         Arc::new(move || {
+            if let meliora_core::online_sources::OnlineIdentity::AuthorizedBili(_) = &identity {
+                let meliora_core::media::http_source::MediaAccess::Bilibili{broker}=&access else {return None;};
+                return meliora_core::RUNTIME.block_on(async {
+                    tokio::time::timeout(STREAM_REFRESH_TIMEOUT,broker.resolve(quality.into())).await
+                }).ok().flatten();
+            }
             if let meliora_core::online_sources::OnlineIdentity::AuthorizedLx(track) = &identity {
                 let track = track.clone().with_quality(quality);
                 let item = track.catalog_from_display(&display);
@@ -906,9 +914,10 @@ impl PlaybackThread {
             .queue
             .peek_next_display()
             .unwrap_or((None, None, None, None));
+        let access=meliora_core::online_sources::media_access(&identity);
         Some(OnlineRefresh {
-            access: meliora_core::online_sources::media_access(&identity),
-            retry: self.build_refresh_hook(identity, display),
+            retry:self.build_refresh_hook(identity,display,access.clone()),
+            access,
         })
     }
 
@@ -1085,6 +1094,8 @@ impl PlaybackThread {
                 let display = self.queue.current_display();
                 if let Some(OnlineIdentity::AuthorizedLx(track)) = self.queue.current_online_identity() {
                     prefer_lx_stream_display(&mut metadata.metadata, display, Some(track.album().to_owned()));
+                } else if matches!(self.queue.current_online_identity(),Some(OnlineIdentity::AuthorizedBili(_))) {
+                    prefer_lx_stream_display(&mut metadata.metadata,display,None);
                 } else if let Some(identity @ OnlineIdentity::ListenFreeSource { .. }) =
                     self.queue.current_online_identity()
                 {

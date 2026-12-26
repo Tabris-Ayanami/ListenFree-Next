@@ -197,7 +197,7 @@ impl MediaController {
     }
     #[cfg(feature = "online_sources")]
     pub fn restricted(&self) -> bool {
-        matches!(self.access, MediaAccess::Approved { .. })
+        matches!(self.access, MediaAccess::Approved { .. } | MediaAccess::Bilibili { .. })
     }
     #[cfg(feature = "online_sources")]
     pub fn is_authorized(&self) -> bool { self.access.is_authorized() }

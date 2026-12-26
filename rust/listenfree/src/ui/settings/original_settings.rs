@@ -141,12 +141,13 @@ fn toggle(key: &str, cx: &mut App) {
         return;
     };
     #[cfg(all(windows,feature = "online_sources"))]
-    if key == "account.bilibili.sourceEnabled" && old {
+    if key == "account.bilibili.sourceEnabled" {
         // The independent core must see revocation before debounced settings
         // persistence. If the marker cannot be removed, save the disabled
         // setting synchronously as a second fail-closed boundary.
         if meliora_core::online_sources::account::AccountStore::profile().revoke_bili_playback().is_err() {
             tracing::warn!("Bilibili playback grant could not be removed");
+            if !old { return; }
         }
     }
     save(cx, |s| match key {
@@ -174,6 +175,7 @@ fn toggle(key: &str, cx: &mut App) {
     #[cfg(all(windows,feature = "online_sources"))]
     if key == "account.bilibili.sourceEnabled" {
         meliora_settings::flush_pending_settings();
+        if let Some(playback)=cx.try_global::<meliora_playback::interface::PlaybackInterface>() { playback.source_authorization_changed(); }
     }
     if key == "playback.preventSystemSleep" && cx.has_global::<crate::power::PowerManager>() {
         let power = cx.global::<crate::power::PowerManager>().clone();
