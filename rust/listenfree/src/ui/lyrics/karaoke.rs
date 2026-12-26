@@ -1,0 +1,417 @@
+//! Product karaoke clock and actual GPU alpha sweep for shaped words.
+//!
+//! ListenFree-desktop@09e69cfe LyricsPanel.qml:25–64, 218–241,
+//! 500–565 and shaders/lyric-word.frag. The decoder stays authoritative;
+//! extrapolation is only a bounded, monotonic presentation effect.
+use super::lrc::LrcWord;
+use gpui::{
+    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
+    LayoutId, ParentElement, Pixels, Rgba, ShapedLine, SharedString, Style, Styled, TextAlign,
+    Window, div, point, px, relative,
+};
+use palette::IntoColor;
+use std::time::Instant;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LyricPlayhead {
+    observed: u64,
+    shown: f64,
+    received: Instant,
+    frame: Instant,
+    running: bool,
+    pending_seek: bool,
+    seek_revision: u64,
+}
+
+impl LyricPlayhead {
+    pub(crate) fn new(position: u64, now: Instant) -> Self {
+        Self {
+            observed: position,
+            shown: position as f64,
+            received: now,
+            frame: now,
+            running: false,
+            pending_seek: false,
+            seek_revision: 0,
+        }
+    }
+
+    pub(crate) fn reset(&mut self, position: u64, now: Instant) {
+        let revision = self.seek_revision;
+        *self = Self::new(position, now);
+        self.seek_revision = revision;
+    }
+
+    pub(crate) fn observe(&mut self, position: u64, now: Instant, running: bool) -> bool {
+        // Frame requests stop in instrumental/word gaps. Advance from the
+        // previous decoder anchor before judging a new observation so a long
+        // ordinary gap cannot masquerade as a seek.
+        if self.running {
+            self.advance(now);
+        }
+        let age = now.saturating_duration_since(self.received).as_secs_f64() * 1000.0;
+        let seek =
+            self.pending_seek || (position as f64 - self.shown).abs() > (age + 350.0).max(650.0);
+        self.pending_seek = false;
+        if seek || !running || !self.running {
+            self.shown = position as f64;
+            self.frame = now;
+        }
+        self.observed = position;
+        self.received = now;
+        self.running = running;
+        seek
+    }
+
+    /// Pause, setting/visibility changes, and reopening reset presentation time
+    /// to the actual decoder position, never to a previous extrapolated value.
+    pub(crate) fn configure(&mut self, running: bool, now: Instant) {
+        if self.running != running {
+            self.shown = self.observed as f64;
+            self.received = now;
+            self.frame = now;
+            self.running = running;
+        }
+    }
+
+    pub(crate) fn advance(&mut self, now: Instant) -> bool {
+        if !self.running {
+            return false;
+        }
+        let delta = now.saturating_duration_since(self.frame).as_secs_f64() * 1000.0;
+        self.frame = now;
+        let age = now.saturating_duration_since(self.received).as_secs_f64() * 1000.0;
+        let expected = self.observed as f64 + age.min(250.0);
+        let correction = (expected - self.shown - delta).clamp(-delta * 0.2, delta * 0.2);
+        let next = self
+            .shown
+            .max((self.observed as f64 + 250.0).min(self.shown + delta + correction));
+        let changed = next > self.shown;
+        self.shown = next;
+        changed
+    }
+
+    pub(crate) fn position(&self) -> f64 {
+        self.shown
+    }
+
+    pub(crate) fn mark_seek(&mut self) {
+        self.pending_seek = true;
+    }
+    pub(crate) fn sync_seek_revision(&mut self, revision: u64) {
+        if revision != self.seek_revision {
+            self.seek_revision = revision;
+            self.mark_seek();
+        }
+    }
+
+    /// Only animate during a word's actual sweep or retained one-second lift.
+    /// Decoder observations wake the view in gaps; a stalled decoder stops at +250ms.
+    pub(crate) fn needs_frame(&self, words: &[LrcWord]) -> bool {
+        self.running
+            && self.shown < self.observed as f64 + 250.0
+            && words.iter().any(|word| {
+                let start = word.time_ms as f64;
+                let end = start + word.duration_ms.max(1000) as f64;
+                self.shown < end && self.observed.max(self.shown.floor() as u64) as f64 >= start
+            })
+    }
+}
+
+pub(crate) fn progress(word: &LrcWord, position: f64) -> f32 {
+    ((position - word.time_ms as f64) / word.duration_ms.max(1) as f64).clamp(0.0, 1.0) as f32
+}
+
+pub(crate) fn visual_changed(
+    words: &[LrcWord],
+    before: f64,
+    after: f64,
+    animation: bool,
+    karaoke: bool,
+) -> bool {
+    words.iter().any(|word| {
+        let lift = |position: f64| {
+            ((position - word.time_ms as f64) / word.duration_ms.max(1000) as f64).clamp(0.0, 1.0)
+        };
+        (karaoke && progress(word, before) != progress(word, after))
+            || (animation && lift(before) != lift(after))
+    })
+}
+
+/// The legacy CSS ease-out (0,0,.58,1), sampled once on a 32 interval table.
+/// Moving an already shaped glyph never changes its line advance, size or atlas key.
+fn lift_curve(value: f32) -> f32 {
+    static VALUES: std::sync::OnceLock<[f32; 33]> = std::sync::OnceLock::new();
+    let values = VALUES.get_or_init(|| {
+        std::array::from_fn(|i| {
+            if i == 0 {
+                return 0.0;
+            }
+            if i == 32 {
+                return 1.0;
+            }
+            let x = i as f32 / 32.0;
+            let (mut lo, mut hi) = (0.0, 1.0);
+            for _ in 0..12 {
+                let t = (lo + hi) * 0.5;
+                let u = 1.0 - t;
+                let bx = 3.0 * u * t * t * 0.58 + t * t * t;
+                if bx < x {
+                    lo = t;
+                } else {
+                    hi = t;
+                }
+            }
+            let t = (lo + hi) * 0.5;
+            3.0 * (1.0 - t) * t * t + t * t * t
+        })
+    });
+    let x = value.clamp(0.0, 1.0) * 32.0;
+    let i = (x.floor() as usize).min(31);
+    values[i] + (values[i + 1] - values[i]) * (x - i as f32)
+}
+
+fn vertical_lift(word: &LrcWord, position: f64, focus: f32, animation: bool) -> f32 {
+    if !animation {
+        return 0.0;
+    }
+    let t = ((position - word.time_ms as f64) / word.duration_ms.max(1000) as f64).clamp(0.0, 1.0)
+        as f32;
+    -0.05 * lift_curve(t) * focus.clamp(0.0, 1.0)
+}
+
+/// The shader consumes one glyph primitive per actual font glyph (and the
+/// existing color-glyph path for emoji). The soft edge is evaluated per pixel,
+/// never by painting over duplicate text or splitting unicode into characters.
+struct KaraokeWord {
+    text: SharedString,
+    foreground: Rgba,
+    phase: f32,
+    focus: f32,
+    lift_em: f32,
+    karaoke: bool,
+}
+
+struct WordLayout {
+    line: ShapedLine,
+    font_size: Pixels,
+    line_height: Pixels,
+}
+
+impl IntoElement for KaraokeWord {
+    type Element = Self;
+    fn into_element(self) -> Self {
+        self
+    }
+}
+impl Element for KaraokeWord {
+    type RequestLayoutState = WordLayout;
+    type PrepaintState = ();
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let style = window.text_style();
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let line_height = window.pixel_snap(
+            style
+                .line_height
+                .to_pixels(font_size.into(), window.rem_size()),
+        );
+        let mut run = style.to_run(self.text.len());
+        run.color = self.foreground.into_color();
+        run.color.alpha = 1.0; // Sweep controls opacity without creating extra glyph cache variants.
+        let line = window
+            .text_system()
+            .shape_line(self.text.clone(), font_size, &[run], None);
+        let mut layout = Style::default();
+        layout.size.width = line.width().ceil().into();
+        layout.size.height = line_height.into();
+        layout.max_size.width = relative(1.0).into();
+        layout.flex_shrink = 0.0;
+        let id = window.request_layout(layout, [], cx);
+        (
+            id,
+            WordLayout {
+                line,
+                font_size,
+                line_height,
+            },
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let sung = self.foreground.alpha * (0.2 + 0.8 * self.focus);
+        let unsung = self.foreground.alpha * (0.2 + 0.2 * self.focus);
+        let (sung, unsung) = if !self.karaoke {
+            (self.foreground.alpha, self.foreground.alpha)
+        } else if self.phase <= 0.0 {
+            (unsung, unsung)
+        } else if self.phase >= 1.0 {
+            (sung, sung)
+        } else {
+            (sung, unsung)
+        };
+        let width = layout.line.width().as_f32();
+        // Original edgeWidth = fontSize * .25 / measured word width and
+        // head = mix(-edge, 1+edge, phase), expressed here in logical pixels.
+        let edge = (layout.font_size.as_f32() * 0.25).max(width * 0.001);
+        let head = bounds.origin.x + px(-edge + (width + 2.0 * edge) * self.phase);
+        // Snap lift to existing glyph origin grid, not arbitrary glyph sizes.
+        let y = window.pixel_snap(bounds.origin.y + layout.font_size * self.lift_em);
+        let origin = point(bounds.origin.x, y);
+        window.with_glyph_alpha_sweep(head, px(edge), sung, unsung, |window| {
+            let _ = layout.line.paint(
+                origin,
+                layout.line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        });
+    }
+}
+
+pub(crate) fn word_element(
+    word: &LrcWord,
+    position: f64,
+    foreground: Rgba,
+    focus: f32,
+    animation: bool,
+    karaoke: bool,
+) -> AnyElement {
+    let phase = progress(word, position);
+    let focus = focus.clamp(0.0, 1.0);
+    // Do not send multiline/empty malformed tokens to single-line shaper.
+    // Keep the same source text and a real native non-timed fallback.
+    if word.text.is_empty() || word.text.contains(['\r', '\n']) {
+        return div()
+            .text_color(Rgba {
+                alpha: foreground.alpha
+                    * if karaoke {
+                        0.2 + 0.2 * focus + 0.6 * focus * phase
+                    } else {
+                        1.0
+                    },
+                ..foreground
+            })
+            .child(word.text.clone())
+            .into_any_element();
+    }
+    KaraokeWord {
+        text: word.text.clone(),
+        foreground,
+        phase,
+        focus,
+        lift_em: vertical_lift(word, position, focus, animation),
+        karaoke,
+    }
+    .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn at(t: Instant, ms: u64) -> Instant {
+        t + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn decoder_clock_smooth_bounded_and_monotonic_then_seek_resets() {
+        let now = Instant::now();
+        let mut clock = LyricPlayhead::new(1000, now);
+        clock.configure(true, now);
+        assert!(clock.advance(at(now, 16)));
+        assert_eq!(clock.position(), 1016.0);
+        assert!(!clock.observe(1010, at(now, 33), true));
+        assert!(clock.advance(at(now, 34)));
+        let p = clock.position();
+        assert!(p > 1016.0 && p < 1034.0);
+        assert!(clock.advance(at(now, 400)));
+        assert_eq!(clock.position(), 1260.0);
+        assert!(!clock.advance(at(now, 500)));
+        assert!(clock.observe(200, at(now, 510), true));
+        assert_eq!(clock.position(), 200.0);
+        clock.mark_seek();
+        assert!(clock.observe(150, at(now, 515), true));
+        assert_eq!(clock.position(), 150.0);
+        clock.configure(false, at(now, 520));
+        assert!(!clock.advance(at(now, 700)));
+        assert_eq!(clock.position(), 150.0);
+    }
+
+    #[test]
+    fn ordinary_decoder_updates_in_long_gaps_do_not_become_false_seeks() {
+        let now = Instant::now();
+        let mut clock = LyricPlayhead::new(0, now);
+        clock.configure(true, now);
+        for step in 1..100 {
+            let pos = step * 33;
+            assert!(!clock.observe(pos, at(now, pos), true));
+        }
+        assert!((clock.position() - 99.0 * 33.0).abs() < 40.0);
+        clock.sync_seek_revision(1);
+        assert!(clock.observe(3200, at(now, 3300), true));
+        assert_eq!(clock.position(), 3200.0);
+        clock.reset(3200, at(now, 3301));
+        clock.sync_seek_revision(1);
+        assert!(!clock.observe(3201, at(now, 3302), true));
+    }
+
+    #[test]
+    fn gap_and_stall_stop_frame_requests_and_lift_keeps_original_advance() {
+        let now = Instant::now();
+        let mut clock = LyricPlayhead::new(0, now);
+        let words = [LrcWord {
+            time_ms: 100,
+            duration_ms: 200,
+            text: "合成 test 🧪".into(),
+        }];
+        clock.configure(true, now);
+        assert!(!clock.needs_frame(&words));
+        clock.observe(110, at(now, 110), true);
+        assert!(clock.needs_frame(&words));
+        clock.advance(at(now, 500));
+        assert!(!clock.needs_frame(&words));
+        assert_eq!(progress(&words[0], 100.0), 0.0);
+        assert_eq!(progress(&words[0], 200.0), 0.5);
+        assert_eq!(progress(&words[0], 300.0), 1.0);
+        assert_eq!(vertical_lift(&words[0], 100.0, 1.0, true), 0.0);
+        assert!(vertical_lift(&words[0], 600.0, 1.0, true) < 0.0);
+        assert_eq!(vertical_lift(&words[0], 1100.0, 1.0, true), -0.05);
+        assert_eq!(vertical_lift(&words[0], 500.0, 1.0, false), 0.0);
+    }
+}

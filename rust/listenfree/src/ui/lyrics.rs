@@ -6,6 +6,8 @@ pub(crate) mod listenfree_match;
 #[allow(dead_code)]
 pub(crate) mod original_presentation;
 pub(crate) mod presentation_motion;
+pub(crate) mod karaoke;
+use karaoke::{LyricPlayhead, word_element};
 use presentation_motion::{LyricBlurMotion, LyricSpringFollow, scroll_params, virtual_lyric_count, virtual_lyric_index, lyric_index_from_virtual, lyric_edge_margin};
 use original_presentation::{LyricAlignment, LyricLineAnchor};
 
@@ -127,6 +129,7 @@ pub struct Lyrics {
     lyric_cache_order: Vec<PathBuf>,
     /// 最新的播放位置快照（ms），由位置观察者刷新；驱动逐字卡拉OK进度。
     position_ms: u64,
+    karaoke_clock: LyricPlayhead,
     scroll_handle: ScrollHandle,
     /// LRC 分支用的虚拟化变高列表状态：每帧只构建并测量「可见 + 过绘带」内的
     /// 行（准则 §10——屏幕外的歌词不许付渲染代价）。每次切歌在
@@ -252,8 +255,10 @@ impl Lyrics {
             // 键未变 / 无挂起时直接早退，重复开关面板无成本。
             let show_lyrics = cx.global::<Models>().show_lyrics.clone();
             cx.observe(&show_lyrics, |this: &mut Lyrics, flag, cx| {
+                this.karaoke_clock.reset(this.position_ms, Instant::now());
                 if *flag.read(cx) {
                     this.ensure_loaded(cx);
+                    cx.notify();
                 }
             })
             .detach();
@@ -275,7 +280,23 @@ impl Lyrics {
                 // 面板隐藏时实体仍存活（RightSidebar 持有），但 notify 只会
                 // 白白调度一次整窗 draw（所有视图走缓存重放）。状态照常更新，
                 // 重新显示时由下一次 render 的动画调度接管。
-                let visible = *cx.global::<Models>().show_lyrics.read(cx);
+                let visible = *cx.global::<Models>().show_lyrics.read(cx) && !*cx.global::<Models>().immersive.read(cx);
+                let timing = cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.lyric_display_options();
+                let running = visible && *this.playback_state.read(cx) == PlaybackState::Playing
+                    && timing.word_timing && !reduced_motion_enabled(cx);
+                let before = this.karaoke_clock.position();
+                if let Some(interface) = cx.try_global::<PlaybackInterface>() {
+                    this.karaoke_clock.sync_seek_revision(interface.seek_revision());
+                }
+                let seek = this.karaoke_clock.observe(pos_ms, Instant::now(), running);
+                if seek {
+                    this.last_user_interaction_at = None;
+                    this.blur_motion.clear_browsing();
+                    this.return_to_focus_task = None;
+                    this.scroll_follow.cancel();
+                    this.follow_seek = true;
+                    this.follow_pending = this.last_active_line.is_some();
+                }
                 if let Some(parsed) = &this.parsed {
                     let idx = parsed.partition_point(|l| l.time_ms <= pos_ms);
                     let new_line = if idx == 0 { None } else { Some(idx - 1) };
@@ -299,21 +320,16 @@ impl Lyrics {
                         if visible {
                             cx.notify();
                         }
-                    } else if visible
-                        && cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.lyric_fill_enabled()
-                        && this.last_active_line.is_some_and(|line| {
-                            // 激活行带逐字歌词：当前存在正在活跃变色的字才按字进度重绘
-                            //（position 每 ~33ms 广播一次）；词间呼吸停顿与尾音窗口后
-                            // 各字形像素逐字节相同，直接停火不再 notify。
-                            parsed.get(line).is_some_and(|l| {
-                                !l.words.is_empty()
-                                    && l.words.iter().any(|w| {
-                                        pos_ms >= w.time_ms
-                                            && pos_ms < w.time_ms.saturating_add(w.duration_ms)
-                                    })
-                            })
+                    } else if visible && (seek || (timing.word_timing && this.last_active_line.is_some_and(|line| {
+                        parsed.get(line).is_some_and(|l| {
+                            if running {
+                                this.karaoke_clock.needs_frame(&l.words) || karaoke::visual_changed(&l.words, before, this.karaoke_clock.position(), true, timing.karaoke)
+                            } else if timing.karaoke {
+                                karaoke::visual_changed(&l.words, previous_pos_ms as f64, pos_ms as f64, false, true)
+                            } else { false }
                         })
-                    {
+                    }))) {
+                        if seek { this.start_line_emphasis_animation(this.last_active_line, reduced_motion_enabled(cx)); }
                         cx.notify();
                     }
                 }
@@ -323,6 +339,7 @@ impl Lyrics {
             let playback_state = cx.global::<PlaybackInfo>().playback_state.clone();
 
             cx.observe(&playback_state, |this, _state, cx| {
+                this.karaoke_clock.reset(this.position_ms, Instant::now());
                 if let Some(lines) = &this.parsed {
                     this.list_state.remeasure_items(0..virtual_lyric_count(lines.len()));
                 }
@@ -375,6 +392,7 @@ impl Lyrics {
                 lyric_cache_order: Vec::new(),
                 last_active_line: None,
                 position_ms: *position.read(cx),
+                karaoke_clock: LyricPlayhead::new(*position.read(cx), Instant::now()),
                 scroll_handle: ScrollHandle::new(),
                 list_state: ListState::new(0, ListAlignment::Top, px(400.0)),
                 follow_pending: false,
@@ -493,6 +511,7 @@ impl Lyrics {
         self.parsed_generation += 1;
         self.last_active_line = None;
         self.position_ms = 0;
+        self.karaoke_clock.reset(0, Instant::now());
         self.follow_pending = false;
         self.scroll_follow.cancel();
         self.blur_motion.reset();
@@ -561,6 +580,7 @@ impl Lyrics {
             // 就会一直显示错的歌词，直到恢复播放。
             let position_ms = *cx.global::<PlaybackInfo>().position.read(cx);
             self.position_ms = position_ms;
+            self.karaoke_clock.reset(position_ms, Instant::now());
             let parsed = self
                 .parsed
                 .as_deref()
@@ -1015,6 +1035,9 @@ impl Render for Lyrics {
             cx.global::<Models>().queue_width.read(cx).as_f32()
         };
         let blur_frame_time = Instant::now();
+        let running = self.word_clock_running(cx);
+        self.karaoke_clock.configure(running, blur_frame_time);
+        self.karaoke_clock.advance(blur_frame_time);
         self.blur_motion.update(
             self.parsed.as_ref().map_or(0, |lines| lines.len()), self.last_active_line,
             panel_width, lyric_display.inactive_blur, reduced_motion, blur_frame_time,
@@ -1042,7 +1065,7 @@ impl Render for Lyrics {
             {
                 self.advance_animations(window, cx, true);
             }
-        } else if self.needs_animation_frame() {
+        } else if self.needs_animation_frame() || self.word_frame_needed() {
             self.schedule_follow_frame(window, cx);
         }
 
@@ -1098,6 +1121,7 @@ impl Render for Lyrics {
                                     view.last_user_interaction_at = None;
                                     view.blur_motion.clear_browsing();
                                     view.follow_seek = true;
+                                    view.karaoke_clock.mark_seek();
                                     view.start_line_emphasis_animation(view.last_active_line, reduced_motion_enabled(cx));
                                     view.return_to_focus_task = None;
                                     view.scroll_follow.cancel();
@@ -1144,6 +1168,7 @@ impl Render for Lyrics {
                                     view.last_user_interaction_at = None;
                                     view.blur_motion.clear_browsing();
                                     view.follow_seek = true;
+                                    view.karaoke_clock.mark_seek();
                                     view.start_line_emphasis_animation(view.last_active_line, reduced_motion_enabled(cx));
                                     view.return_to_focus_task = None;
                                     view.scroll_follow.cancel();
@@ -1175,21 +1200,17 @@ impl Render for Lyrics {
                                 .when(blur_radius > 0.008, |d| d.blur(px(blur_radius)))
                                 .flex()
                                 .flex_col()
-                                .child(if is_active && lyric_options.word_timing && lyric_options.karaoke && !line.words.is_empty() {
-                                    // KRC 逐字卡拉OK：当前播放位置对应的字按
-                                    // 完成进度从暗淡渐变到高亮，完成字全亮。
+                                .child(if is_active && lyric_options.word_timing && !line.words.is_empty() {
+                                    // Use the same real shaped word and atlas coverage; the GPUI
+                                    // glyph shaders evaluate the original spatial soft edge.
                                     lyric_flow_align(div(), lyric_options.alignment)
                                         .w_full()
                                         .flex()
                                         .flex_wrap()
-                                        .children(line.words.iter().map(|word| {
-                                            let color = lerp_color(
-                                                muted,
-                                                highlight,
-                                                word_progress(word, this.position_ms),
-                                            );
-                                            div().text_color(color).child(word.text.clone())
-                                        }))
+                                        .children(line.words.iter().map(|word| word_element(
+                                            word, this.karaoke_clock.position(), highlight, emphasis,
+                                            !reduced_motion, lyric_options.karaoke,
+                                        )))
                                         .into_any_element()
                                 } else {
                                     line.text.clone().into_any_element()
@@ -1308,7 +1329,14 @@ impl Lyrics {
         cx: &mut Context<Self>,
         reduced_motion: bool,
     ) {
-        let mut changed = false;
+        if !*cx.global::<Models>().show_lyrics.read(cx) || *cx.global::<Models>().immersive.read(cx) {
+            self.karaoke_clock.configure(false, Instant::now());
+            return;
+        }
+        let now = Instant::now();
+        let running = self.word_clock_running(cx);
+        self.karaoke_clock.configure(running, now);
+        let mut changed = self.karaoke_clock.advance(now);
         if self.refresh_lyric_edge(window, cx) { return; }
 
         if self.has_recent_user_interaction() {
@@ -1320,7 +1348,7 @@ impl Lyrics {
         changed |= self.advance_line_emphasis_animation(reduced_motion);
         changed |= self.blur_motion.tick(Instant::now());
 
-        if !reduced_motion && self.needs_animation_frame() {
+        if !reduced_motion && (self.needs_animation_frame() || self.word_frame_needed()) {
             self.schedule_follow_frame(window, cx);
         }
 
@@ -1551,6 +1579,19 @@ impl Lyrics {
     // 所以待处理的重新跟随绝不能让帧循环空转：它由窗口过期后的第一帧消费
     // （下一次行变化或卡拉OK位置 tick），无条件把它计入会让每次交互之后
     // 整个 5s 窗口都在空转。
+    fn word_clock_running(&self, cx: &App) -> bool {
+        *cx.global::<Models>().show_lyrics.read(cx) && !*cx.global::<Models>().immersive.read(cx)
+            && *self.playback_state.read(cx) == PlaybackState::Playing
+            && !reduced_motion_enabled(cx)
+            && cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.lyric_display_options().word_timing
+    }
+
+    fn word_frame_needed(&self) -> bool {
+        self.blur_motion.focus(self.last_active_line) == self.last_active_line
+            && self.last_active_line.and_then(|i| self.parsed.as_ref()?.get(i))
+                .is_some_and(|line| self.karaoke_clock.needs_frame(&line.words))
+    }
+
     fn needs_animation_frame(&self) -> bool {
         self.line_emphasis_started_at.is_some()
             || self.blur_motion.animating(Instant::now())

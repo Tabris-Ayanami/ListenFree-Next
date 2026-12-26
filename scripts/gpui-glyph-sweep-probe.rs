@@ -1,0 +1,490 @@
+// Validate the actual committed WGPU shader module and scene ABI on a
+// headless Vulkan target. A synthetic white atlas tile is enough to verify
+// coverage; this does not claim full player screenshots or hardware timing.
+use std::sync::mpsc;
+use wgpu::{self as w, util::DeviceExt};
+include!(env!("LISTENFREE_SWEEP_PACK_SOURCE"));
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Mono {
+    order: u32,
+    pad: u32,
+    bounds: [f32; 4],
+    clip: [f32; 4],
+    color: [f32; 4],
+    tile: [u32; 8],
+    transform: [f32; 6],
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Poly {
+    order: u32,
+    rotation: f32,
+    gray: u32,
+    opacity: f32,
+    bounds: [f32; 4],
+    clip: [f32; 4],
+    corners: [f32; 4],
+    tile: [u32; 8],
+}
+fn bytes<T>(data: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), std::mem::size_of_val(data)) }
+}
+fn pipeline(
+    device: &w::Device,
+    shader: &w::ShaderModule,
+    vs: &str,
+    fs: &str,
+    subpixel: bool,
+) -> w::RenderPipeline {
+    let uniform = |binding, visibility| w::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: w::BindingType::Buffer {
+            ty: w::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
+    let globals = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            uniform(0, w::ShaderStages::VERTEX_FRAGMENT),
+            uniform(1, w::ShaderStages::FRAGMENT),
+        ],
+    });
+    let instances = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            w::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: w::ShaderStages::VERTEX_FRAGMENT,
+                ty: w::BindingType::Buffer {
+                    ty: w::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            w::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: w::ShaderStages::VERTEX_FRAGMENT,
+                ty: w::BindingType::Texture {
+                    sample_type: w::TextureSampleType::Float { filterable: true },
+                    view_dimension: w::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            w::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: w::ShaderStages::VERTEX_FRAGMENT,
+                ty: w::BindingType::Sampler(w::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&globals), Some(&instances)],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: Some(fs),
+        layout: Some(&layout),
+        vertex: w::VertexState {
+            module: shader,
+            entry_point: Some(vs),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(w::FragmentState {
+            module: shader,
+            entry_point: Some(fs),
+            targets: &[Some(w::ColorTargetState {
+                format: w::TextureFormat::Rgba8Unorm,
+                blend: subpixel.then_some(w::BlendState {
+                    color: w::BlendComponent {
+                        src_factor: w::BlendFactor::Src1,
+                        dst_factor: w::BlendFactor::OneMinusSrc1,
+                        operation: w::BlendOperation::Add,
+                    },
+                    alpha: w::BlendComponent {
+                        src_factor: w::BlendFactor::One,
+                        dst_factor: w::BlendFactor::OneMinusSrcAlpha,
+                        operation: w::BlendOperation::Add,
+                    },
+                }),
+                write_mask: if subpixel {
+                    w::ColorWrites::COLOR
+                } else {
+                    w::ColorWrites::ALL
+                },
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: w::PrimitiveState {
+            topology: w::PrimitiveTopology::TriangleStrip,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+fn groups(
+    device: &w::Device,
+    pipe: &w::RenderPipeline,
+    global: &w::Buffer,
+    gamma: &w::Buffer,
+    inst: &w::Buffer,
+    atlas: &w::TextureView,
+    sampler: &w::Sampler,
+    _mono: bool,
+) -> (w::BindGroup, w::BindGroup) {
+    let mut global_entries = vec![w::BindGroupEntry {
+        binding: 0,
+        resource: global.as_entire_binding(),
+    }];
+    global_entries.push(w::BindGroupEntry {
+        binding: 1,
+        resource: gamma.as_entire_binding(),
+    });
+    let g0 = device.create_bind_group(&w::BindGroupDescriptor {
+        label: None,
+        layout: &pipe.get_bind_group_layout(0),
+        entries: &global_entries,
+    });
+    let g1 = device.create_bind_group(&w::BindGroupDescriptor {
+        label: None,
+        layout: &pipe.get_bind_group_layout(1),
+        entries: &[
+            w::BindGroupEntry {
+                binding: 0,
+                resource: inst.as_entire_binding(),
+            },
+            w::BindGroupEntry {
+                binding: 1,
+                resource: w::BindingResource::TextureView(atlas),
+            },
+            w::BindGroupEntry {
+                binding: 2,
+                resource: w::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    (g0, g1)
+}
+fn main() {
+    const WIDTH: u32 = 64;
+    const HEIGHT: u32 = 48;
+    assert_eq!(std::mem::size_of::<Mono>(), 112);
+    assert_eq!(std::mem::size_of::<Poly>(), 96);
+    let instance = w::Instance::new(w::InstanceDescriptor {
+        backends: w::Backends::VULKAN,
+        ..w::InstanceDescriptor::new_without_display_handle()
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
+        power_preference: w::PowerPreference::LowPower,
+        force_fallback_adapter: false,
+        compatible_surface: None,
+    }))
+    .expect("headless Vulkan adapter");
+    println!("Adapter: {:?}", adapter.get_info());
+    let dual = adapter
+        .features()
+        .contains(w::Features::DUAL_SOURCE_BLENDING);
+    let required_features = if dual {
+        w::Features::DUAL_SOURCE_BLENDING
+    } else {
+        w::Features::empty()
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
+        required_features,
+        ..Default::default()
+    }))
+    .unwrap();
+    let source = std::fs::read_to_string(std::env::args().nth(1).unwrap()).unwrap();
+    let shader = device.create_shader_module(w::ShaderModuleDescriptor {
+        label: Some("actual GPUI WGPU shader"),
+        source: w::ShaderSource::Wgsl(source.clone().into()),
+    });
+    let mono = pipeline(&device, &shader, "vs_mono_sprite", "fs_mono_sprite", false);
+    let poly = pipeline(&device, &shader, "vs_poly_sprite", "fs_poly_sprite", false);
+    let subpixel = dual.then(|| {
+        let extra = std::fs::read_to_string(std::env::args().nth(2).unwrap()).unwrap();
+        let combined = format!("enable dual_source_blending;\n{source}\n{extra}");
+        let submodule = device.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("actual GPUI dual-source shader"),
+            source: w::ShaderSource::Wgsl(combined.into()),
+        });
+        pipeline(
+            &device,
+            &submodule,
+            "vs_subpixel_sprite",
+            "fs_subpixel_sprite",
+            true,
+        )
+    });
+    let mkbuf = |contents: &[u8], usage| {
+        device.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: None,
+            contents,
+            usage,
+        })
+    };
+    let global = mkbuf(
+        bytes(&[
+            f32::to_bits(WIDTH as f32),
+            f32::to_bits(HEIGHT as f32),
+            0u32,
+            0,
+        ]),
+        w::BufferUsages::UNIFORM,
+    );
+    let gamma = mkbuf(bytes(&[0u32; 8]), w::BufferUsages::UNIFORM);
+    let tile = [0, 0, 0, 0, 0, 0, 1, 1];
+    let clip = [0.0, 0.0, WIDTH as f32, HEIGHT as f32];
+    let sweep = GlyphAlphaSweep {
+        head: 32.0,
+        half_width: 8.0,
+        sung: 1.0,
+        unsung_ratio: 0.4,
+    };
+    let (packed, alpha) = sweep.pack(0.0, 64.0);
+    assert_ne!(packed, 0);
+    let m0 = Mono {
+        order: 0,
+        pad: packed,
+        bounds: [0., 0., 64., 8.],
+        clip,
+        color: [0., 0., 1., alpha],
+        tile,
+        transform: [1., 0., 0., 1., 0., 0.],
+    };
+    let m1 = Mono {
+        pad: 0,
+        bounds: [0., 8., 64., 8.],
+        ..m0
+    };
+    let (p2, a2) = sweep.pack(16., 48.);
+    let m2 = Mono {
+        pad: p2,
+        bounds: [16., 16., 48., 8.],
+        color: [0., 0., 1., a2],
+        ..m0
+    };
+    let m3 = Mono {
+        bounds: [0., 40., 64., 8.],
+        ..m0
+    };
+    let mono_instances = mkbuf(bytes(&[m0, m1, m2, m3]), w::BufferUsages::STORAGE);
+    let p0 = Poly {
+        order: 0,
+        rotation: 0.,
+        gray: 0,
+        opacity: 1.,
+        bounds: [0., 24., 64., 8.],
+        clip,
+        corners: [-1., 32., 8., 0.4],
+        tile,
+    };
+    let p1 = Poly {
+        bounds: [0., 32., 64., 8.],
+        corners: [0.; 4],
+        ..p0
+    };
+    let poly_instances = mkbuf(bytes(&[p0, p1]), w::BufferUsages::STORAGE);
+    let atlas = device.create_texture(&w::TextureDescriptor {
+        label: None,
+        size: w::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: w::TextureFormat::Rgba8Unorm,
+        usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        w::TexelCopyTextureInfo {
+            texture: &atlas,
+            mip_level: 0,
+            origin: w::Origin3d::ZERO,
+            aspect: w::TextureAspect::All,
+        },
+        &[255u8; 4],
+        w::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4),
+            rows_per_image: Some(1),
+        },
+        w::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    let atlas_view = atlas.create_view(&Default::default());
+    let sampler = device.create_sampler(&w::SamplerDescriptor {
+        mag_filter: w::FilterMode::Linear,
+        min_filter: w::FilterMode::Linear,
+        ..Default::default()
+    });
+    let (g0, g1) = groups(
+        &device,
+        &mono,
+        &global,
+        &gamma,
+        &mono_instances,
+        &atlas_view,
+        &sampler,
+        true,
+    );
+    let (p_g0, p_g1) = groups(
+        &device,
+        &poly,
+        &global,
+        &gamma,
+        &poly_instances,
+        &atlas_view,
+        &sampler,
+        false,
+    );
+    let subgroups = subpixel.as_ref().map(|pipe| {
+        groups(
+            &device,
+            pipe,
+            &global,
+            &gamma,
+            &mono_instances,
+            &atlas_view,
+            &sampler,
+            true,
+        )
+    });
+    let output = device.create_texture(&w::TextureDescriptor {
+        label: None,
+        size: w::Extent3d {
+            width: WIDTH,
+            height: HEIGHT,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: w::TextureFormat::Rgba8Unorm,
+        usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = output.create_view(&Default::default());
+    let read = device.create_buffer(&w::BufferDescriptor {
+        label: None,
+        size: (WIDTH * HEIGHT * 4) as u64,
+        usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("real glyph shader regression"),
+            color_attachments: &[Some(w::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: w::Operations {
+                    load: w::LoadOp::Clear(w::Color::TRANSPARENT),
+                    store: w::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&mono);
+        pass.set_bind_group(0, &g0, &[]);
+        pass.set_bind_group(1, &g1, &[]);
+        pass.draw(0..4, 0..3);
+        pass.set_pipeline(&poly);
+        pass.set_bind_group(0, &p_g0, &[]);
+        pass.set_bind_group(1, &p_g1, &[]);
+        pass.draw(0..4, 0..2);
+        if let (Some(pipe), Some((sg0, sg1))) = (&subpixel, &subgroups) {
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, sg0, &[]);
+            pass.set_bind_group(1, sg1, &[]);
+            pass.draw(0..4, 3..4);
+        }
+    }
+    encoder.copy_texture_to_buffer(
+        w::TexelCopyTextureInfo {
+            texture: &output,
+            mip_level: 0,
+            origin: w::Origin3d::ZERO,
+            aspect: w::TextureAspect::All,
+        },
+        w::TexelCopyBufferInfo {
+            buffer: &read,
+            layout: w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(WIDTH * 4),
+                rows_per_image: Some(HEIGHT),
+            },
+        },
+        w::Extent3d {
+            width: WIDTH,
+            height: HEIGHT,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([encoder.finish()]);
+    let (tx, rx) = mpsc::channel();
+    read.slice(..)
+        .map_async(w::MapMode::Read, move |r| tx.send(r).unwrap());
+    device.poll(w::PollType::wait_indefinitely()).unwrap();
+    rx.recv().unwrap().unwrap();
+    let data = read.slice(..).get_mapped_range();
+    let alpha = |x: u32, y: u32| data[((y * WIDTH + x) * 4 + 3) as usize] as i32;
+    for y in [4, 20, 28] {
+        let (l, c, r) = (alpha(18, y), alpha(31, y), alpha(48, y));
+        println!("row {y}: left={l} center={c} right={r}");
+        assert!(l >= 253 && (c - 184).abs() < 9 && (r - 102).abs() <= 2);
+        for x in 25..40 {
+            assert!(
+                alpha(x, y) >= alpha(x + 1, y),
+                "nonmonotonic at x={x} y={y}"
+            );
+        }
+    }
+    for y in [12, 36] {
+        assert!(alpha(18, y) >= 253 && alpha(48, y) >= 253);
+    }
+    // Monochrome and color glyphs have the same continuous alpha samples.
+    for x in 16..64 {
+        assert!((alpha(x, 4) - alpha(x, 28)).abs() <= 2);
+        assert!((alpha(x, 4) - alpha(x, 20)).abs() <= 2);
+    }
+    println!(
+        "Actual WGPU mono and color-glyph sweep, shifted origins and unchanged ordinary sprites passed."
+    );
+    if dual {
+        let red = |x: u32, y: u32| data[((y * WIDTH + x) * 4) as usize] as i32;
+        println!(
+            "dual source subpixel: left={} center={} right={}",
+            red(18, 44),
+            red(31, 44),
+            red(48, 44)
+        );
+        for x in 0..64 {
+            assert!((red(x, 44) - alpha(x, 4)).abs() <= 2);
+        }
+    } else {
+        println!(
+            "Dual-source backend unsupported by this adapter; subpixel runtime not exercised."
+        );
+    }
+}

@@ -19,3 +19,10 @@ From this directory use the pinned Rust toolchain, `cargo build --locked --no-de
 ## Original lyric presentation reference (Issue #75)
 
 The formal Rust lyric-presentation model is a semantic migration of the project's read-only ListenFree reference `09e69cfe03520709aa6b131adbda131516214371` (LyricsPanel.qml and the C++ SpringValue). No AMLL framework/package or source assets are vendored. The original source credits AMLL's `packages/core/src/utils/spring.ts` (MIT attribution to pushkine); that exact attribution is confirmed in upstream AMLL commit [50e4087c](https://github.com/amll-dev/applemusic-like-lyrics/tree/50e4087cd75ad4d6af3d2061d7a86fdad238e783), which is otherwise AGPL-3.0. The Rust implementation describes the original mathematical behavior, not a copied TypeScript runtime. Retain the source attribution; any eventual external distribution still requires resolving full provenance and applicable third-party notices (including the spring reference), not assuming the AMLL repository as a whole is MIT.
+
+The spatial karaoke sweep and bounded presentation clock semantically use
+the user's fixed ListenFree LyricsPanel.qml and shaders/lyric-word.frag
+reference (the latter credits AMLL media-time sweep). The GPUI sprite
+implementation independently evaluates the same mathematical mask with
+native glyph atlas coverage; it does not import AMLL runtime code or assets.
+Retain the original AMLL reference and the provenance/distribution caveat above.

@@ -500,6 +500,7 @@ struct ClassicLyricsView {
     plain_text: Option<SharedString>,
     current_line: Option<usize>,
     position_ms: u64,
+    karaoke_clock: crate::ui::lyrics::karaoke::LyricPlayhead,
     playing: bool,
     list_state: ListState,
     plain_scroll: ScrollHandle,
@@ -591,6 +592,7 @@ impl ClassicLyricsView {
                 let playing = *state.read(cx) == PlaybackState::Playing;
                 if this.playing != playing {
                     this.playing = playing;
+                    this.karaoke_clock.reset(this.position_ms, Instant::now());
                     if let Some(lines) = &this.parsed {
                         this.list_state.remeasure_items(0..virtual_lyric_count(lines.len()));
                     }
@@ -604,8 +606,22 @@ impl ClassicLyricsView {
                 let prev_pos_ms = this.position_ms;
                 let pos_ms = *pos.read(cx);
                 this.position_ms = pos_ms;
-                if !*this.visible.read(cx) {
-                    return;
+                let visible = *this.visible.read(cx);
+                let timing = cx.global::<SettingsGlobal>().model.read(cx).interface.lyric_display_options();
+                let running = visible && this.playing && timing.word_timing && !reduced_motion_enabled(cx);
+                let before = this.karaoke_clock.position();
+                if let Some(interface) = cx.try_global::<PlaybackInterface>() {
+                    this.karaoke_clock.sync_seek_revision(interface.seek_revision());
+                }
+                let seek = this.karaoke_clock.observe(pos_ms, Instant::now(), running);
+                if !visible { return; }
+                if seek {
+                    this.last_user_interaction_at = None;
+                    this.blur_motion.clear_browsing();
+                    this.return_to_focus_task = None;
+                    this.scroll_follow.cancel();
+                    this.follow_seek = true;
+                    this.follow_pending = this.current_line.is_some();
                 }
 
                 let prev_line = this.current_line;
@@ -631,20 +647,23 @@ impl ClassicLyricsView {
                     .current_line
                     .and_then(|idx| this.parsed.as_ref()?.get(idx))
                     .map_or((false, false), |line| {
-                        if line.words.is_empty() || !cx.global::<SettingsGlobal>().model.read(cx).interface.lyric_fill_enabled() {
+                        if line.words.is_empty() || !timing.word_timing {
                             (false, false)
                         } else {
-                            let changed = any_word_progress_changed_by(
-                                &line.words,
-                                prev_pos_ms,
-                                pos_ms,
-                                |w| (w.time_ms, w.duration_ms),
-                            );
+                            let changed = if running {
+                                this.karaoke_clock.needs_frame(&line.words) || crate::ui::lyrics::karaoke::visual_changed(&line.words, before, this.karaoke_clock.position(), true, timing.karaoke)
+                            } else if timing.karaoke {
+                                any_word_progress_changed_by(&line.words, prev_pos_ms, pos_ms,
+                                    |w| (w.time_ms, w.duration_ms))
+                            } else { false };
                             (true, changed)
                         }
                     });
 
-                if should_notify_classic_lyrics(
+                if seek && prev_line == new_line {
+                    this.start_line_emphasis_animation(new_line, reduced_motion_enabled(cx));
+                }
+                if seek || should_notify_classic_lyrics(
                     prev_line,
                     new_line,
                     has_real_words,
@@ -667,6 +686,7 @@ impl ClassicLyricsView {
                 plain_text: None,
                 current_line: None,
                 position_ms: initial_pos,
+                karaoke_clock: crate::ui::lyrics::karaoke::LyricPlayhead::new(initial_pos, Instant::now()),
                 playing: initial_playing,
                 list_state: ListState::new(0, ListAlignment::Top, px(400.0)),
                 plain_scroll: ScrollHandle::new(),
@@ -692,6 +712,7 @@ impl ClassicLyricsView {
     }
 
     fn release_mirror(&mut self) {
+        self.karaoke_clock.reset(self.position_ms, Instant::now());
         self.parsed = None;
         self.plain_text = None;
         self.current_line = None;
@@ -709,6 +730,7 @@ impl ClassicLyricsView {
     }
 
     fn clear_for_track_switch(&mut self, next_path: Option<PathBuf>) {
+        self.karaoke_clock.reset(0, Instant::now());
         self.track_path = next_path;
         self.parsed = None;
         self.plain_text = None;
@@ -763,6 +785,7 @@ impl ClassicLyricsView {
 
         let pos_ms = *self.position.read(cx);
         self.position_ms = pos_ms;
+        self.karaoke_clock.reset(pos_ms, Instant::now());
         if let Some(parsed) = &self.parsed {
             let active = active_line_by(parsed, pos_ms, |line| line.time_ms);
             self.current_line = active;
@@ -792,7 +815,14 @@ impl ClassicLyricsView {
         cx: &mut Context<Self>,
         reduced_motion: bool,
     ) {
-        let mut changed = false;
+        if !*self.visible.read(cx) {
+            self.karaoke_clock.configure(false, Instant::now());
+            return;
+        }
+        let now = Instant::now();
+        let running = self.word_clock_running(cx);
+        self.karaoke_clock.configure(running, now);
+        let mut changed = self.karaoke_clock.advance(now);
         if self.refresh_lyric_edge(window, cx) { return; }
         if self.has_recent_user_interaction() {
             self.scroll_follow.cancel();
@@ -802,7 +832,7 @@ impl ClassicLyricsView {
         changed |= self.advance_line_emphasis_animation(reduced_motion);
         changed |= self.blur_motion.tick(Instant::now());
 
-        if !reduced_motion && self.needs_animation_frame() {
+        if !reduced_motion && (self.needs_animation_frame() || self.word_frame_needed()) {
             self.schedule_follow_frame(window, cx);
         }
         if changed {
@@ -1017,6 +1047,16 @@ impl ClassicLyricsView {
             .is_some_and(|at| at.elapsed() < CLASSIC_LYRICS_INTERACTION_TIMEOUT)
     }
 
+    fn word_clock_running(&self, cx: &App) -> bool {
+        *self.visible.read(cx) && self.playing && !reduced_motion_enabled(cx)
+            && cx.global::<SettingsGlobal>().model.read(cx).interface.lyric_display_options().word_timing
+    }
+    fn word_frame_needed(&self) -> bool {
+        self.blur_motion.focus(self.current_line) == self.current_line
+            && self.current_line.and_then(|i| self.parsed.as_ref()?.get(i))
+                .is_some_and(|line| self.karaoke_clock.needs_frame(&line.words))
+    }
+
     fn needs_animation_frame(&self) -> bool {
         self.line_emphasis_started_at.is_some()
             || self.blur_motion.animating(Instant::now())
@@ -1037,6 +1077,9 @@ impl Render for ClassicLyricsView {
             compute_classic_layout(window.viewport_size().width.as_f32(), window.viewport_size().height.as_f32()).lyrics_width
         };
         let blur_frame_time = Instant::now();
+        let running = self.word_clock_running(cx);
+        self.karaoke_clock.configure(running, blur_frame_time);
+        self.karaoke_clock.advance(blur_frame_time);
         self.blur_motion.update(
             self.parsed.as_ref().map_or(0, |lines| lines.len()), self.current_line,
             panel_width, lyric_display.inactive_blur, reduced_motion, blur_frame_time,
@@ -1064,7 +1107,7 @@ impl Render for ClassicLyricsView {
             {
                 self.advance_animations(window, cx, true);
             }
-        } else if self.needs_animation_frame() {
+        } else if self.needs_animation_frame() || self.word_frame_needed() {
             self.schedule_follow_frame(window, cx);
         }
 
@@ -1098,6 +1141,7 @@ impl Render for ClassicLyricsView {
                                     view.last_user_interaction_at = None;
                                     view.blur_motion.clear_browsing();
                                     view.follow_seek = true;
+                                    view.karaoke_clock.mark_seek();
                                     view.start_line_emphasis_animation(view.current_line, reduced_motion_enabled(cx));
                                     view.return_to_focus_task = None;
                                     view.scroll_follow.cancel();
@@ -1120,7 +1164,6 @@ impl Render for ClassicLyricsView {
 
                 let active_color = Rgba::new(1.0, 0.992, 0.992, 1.0);
                 let inactive_color = Rgba::new(1.0, 1.0, 1.0, 0.42);
-                let unsung_word_color = Rgba::new(1.0, 1.0, 1.0, 0.50);
                 let text_color = lerp_color(inactive_color, active_color, emphasis);
                 let snapped = snapped_emphasis_step(emphasis);
                 let font_size = discrete_classic_lyric_font_size(
@@ -1151,6 +1194,7 @@ impl Render for ClassicLyricsView {
                                     view.last_user_interaction_at = None;
                                     view.blur_motion.clear_browsing();
                                     view.follow_seek = true;
+                                    view.karaoke_clock.mark_seek();
                                     view.start_line_emphasis_animation(view.current_line, reduced_motion_enabled(cx));
                                     view.return_to_focus_task = None;
                                     view.scroll_follow.cancel();
@@ -1175,20 +1219,16 @@ impl Render for ClassicLyricsView {
                             .flex()
                             .flex_col()
                             .child(
-                                if Some(idx) == this.blur_motion.focus(this.current_line) && lyric_options.word_timing && lyric_options.karaoke && !line.words.is_empty() {
+                                if Some(idx) == this.blur_motion.focus(this.current_line) && lyric_options.word_timing && !line.words.is_empty() {
                                     // 仅当当前活动行自身携带真实逐字时间戳（如 KRC）时逐字扫色。
                                     lyric_flow_align(div(), lyric_options.alignment)
                                         .w_full()
                                         .flex()
                                         .flex_wrap()
-                                        .children(line.words.iter().map(|word| {
-                                            let color = lerp_color(
-                                                unsung_word_color,
-                                                active_color,
-                                                word_progress(word, this.position_ms),
-                                            );
-                                            div().text_color(color).child(word.text.clone())
-                                        }))
+                                        .children(line.words.iter().map(|word| crate::ui::lyrics::karaoke::word_element(
+                                            word, this.karaoke_clock.position(), active_color, emphasis,
+                                            !reduced_motion, lyric_options.karaoke,
+                                        )))
                                         .into_any_element()
                                 } else {
                                     line.text.clone().into_any_element()

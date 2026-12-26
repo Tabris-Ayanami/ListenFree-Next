@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cntp_i18n::tr;
 use gpui::App;
@@ -26,6 +26,7 @@ pub struct PlaybackInterface {
     events_rx: Option<UnboundedReceiver<PlaybackEvent>>,
     spectrum_tap: Option<SpectrumTapConsumer>,
     remote: Option<crate::core_ipc::broker::RemoteControl>,
+    seek_revision: AtomicU64,
 }
 
 impl gpui::Global for PlaybackInterface {}
@@ -45,6 +46,7 @@ impl PlaybackInterface {
             events_rx: Some(events_rx),
             spectrum_tap: Some(spectrum_tap),
             remote: None,
+            seek_revision: AtomicU64::new(0),
         }
     }
 
@@ -57,7 +59,7 @@ impl PlaybackInterface {
     ) -> anyhow::Result<Self> {
         let attached = crate::core_ipc::broker::attach(profile, queue)?;
         Ok(Self { cmd_tx: attached.commands, events_rx: Some(attached.events),
-            spectrum_tap: None, remote: Some(attached.control) })
+            spectrum_tap: None, remote: Some(attached.control), seek_revision: AtomicU64::new(0) })
     }
     pub fn is_remote(&self) -> bool { self.remote.is_some() }
     pub fn remote_spectrum_profile(&self) -> Option<std::path::PathBuf> {
@@ -166,8 +168,13 @@ impl PlaybackInterface {
     }
 
     pub fn seek(&self, position: f64) {
+        self.seek_revision.fetch_add(1, Ordering::Relaxed);
         self.send(PlaybackCommand::Seek(position));
     }
+
+    /// UI observers resynchronize their presentation clock on the next actual
+    /// decoder event following an explicit seek, even if the jump is <650ms.
+    pub fn seek_revision(&self) -> u64 { self.seek_revision.load(Ordering::Relaxed) }
 
     pub fn set_volume(&self, volume: f64) {
         self.send(PlaybackCommand::SetVolume(volume));

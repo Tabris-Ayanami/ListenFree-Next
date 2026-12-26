@@ -92,3 +92,23 @@ with the full composite bleed, kernel reach and bilinear apron; WGPU expands
 its existing region by the same margin. Backdrop optics retain their existing
 region and material. This is a bounded dispatch change, not a hardware timing
 measurement; actual Windows D3D11 quality and cost remain to be verified.
+
+## Word-shaped karaoke sweep
+
+The original ListenFree lyric-word shader uses a horizontal half-em soft edge.
+The pinned renderer now applies that alpha gradient directly to ordinary
+monochrome and dual-source subpixel glyph sprites, using their existing
+32-bit padding field. Colored glyphs (including emoji) use a tagged unused
+corner tuple in the glyph-only path. Unswept glyphs and ordinary images keep
+their original rendering; no additional texture, vertex stride, glyph atlas
+key, or render pass is introduced. D3D11, WGPU and Metal implement the same
+packed edge and opacity formula. The real shaped token keeps its advance;
+movement consists of device-pixel-snapped vertical lift, not animated font size.
+
+The Linux headless regression script scripts/test-gpui-glyph-sweep-linux.sh
+runs the exact production WGPU module against synthetic atlas coverage and
+asserts swept/unswept, translated, monochrome, color and (when supported)
+dual-source subpixel samples. Actual Vulkan llvmpipe at this revision returned
+left/center/right 255/186/102 across all three glyph paths and solid 255 for
+ordinary sprites. This verifies shader pixels, not Windows physical GPU,
+player screenshot, HLSL execution, frame time or power.
