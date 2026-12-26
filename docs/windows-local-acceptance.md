@@ -301,3 +301,9 @@ prove that the OS accepts the hidden HWND or dispatches actual media keys.
 退出重启及 General 分类备份导入保留所选项。测试窄 640×420 页面
 控制按钮的两行布局、鼠标及键盘可操作；后台、静止与过热时的系统
 节流仍保留。以实际 GPU/显示提交测量高刷，不将该档位当实测 FPS。
+
+### 真实音源更新提示（私有验收）
+
+使用独立便携测试配置和本人创建的合成 LX 脚本（禁止上传真实脚本、凭据、音乐）。脚本正常声明 lx.EVENT_NAMES.inited，并调用 lx.send(lx.EVENT_NAMES.updateAlert, { log: "Synthetic update", updateUrl: "https://example.com/release" })。
+
+按真实原音源管理流程导入、核对摘要、权限及重新连接。默认勾选「允许更新弹窗」时显示主窗口原 460px 更新提示卡片，更新说明为纯文本，地址可见；关闭该复选框后保存并重启，音源播放链不变，更新提示不出现。重新开启并重新选择活跃代次后可正常提示；「稍后」去重，连续预解析不能重复弹窗。启用独立核心，关闭界面时收到通知，重新打开应显示仍属于当前代次的未读提示。切换或撤销音源后旧提示不得打开更新页；file:、javascript:、localhost、非 HTTPS 或带凭据的地址禁止打开。用户明确查看更新时只打开所展示的安全外部地址，不自动下载、运行或授权新脚本。真实 Windows SourceHost 隔离、弹窗渲染与托盘唤回需本机验证。

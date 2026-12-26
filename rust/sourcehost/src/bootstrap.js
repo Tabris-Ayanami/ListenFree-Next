@@ -92,11 +92,17 @@
                 initialized = true;
                 send({type:"initialized", data:{sources:data.sources}});
             } else if (name === events.updateAlert) {
-                if (alertSent || !data || typeof data.log !== "string")
-                    return reject(new Error("invalid update alert"));
+                if (alertSent || !data) return reject(new Error("invalid update alert"));
+                const log = data.log, updateUrl = data.updateUrl;
+                if (typeof log !== "string") return reject(new Error("invalid update alert"));
                 alertSent = true;
-                // Never auto-open a URL or emit source-authored text to logs.
-                send({type:"update_available"});
+                // A bounded literal notice, not a network command. Remove
+                // unpaired UTF-16 surrogates before JSON crosses the process.
+                // A long/malformed URL must not be truncated to another URL.
+                const cleanLog = log.slice(0, 4096).replace(/[\uD800-\uDFFF]/gu, "");
+                const safeLengthUrl = typeof updateUrl === "string" && updateUrl.length <= 2048 &&
+                    !/[\uD800-\uDFFF]/u.test(updateUrl) ? updateUrl : "";
+                send({type:"update_available",log:cleanLog,updateUrl:safeLengthUrl});
             } else return reject(new Error("unsupported event"));
             return resolve(true);
         },

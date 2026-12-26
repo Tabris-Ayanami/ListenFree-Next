@@ -91,16 +91,16 @@ struct CheckboxVisualState {
     bg_track: ColorTrack,
 }
 
-struct ButtonVisualState {
-    focus: FocusHandle,
-    hovered: bool,
-    pressed: bool,
+pub(super) struct ButtonVisualState {
+    pub(super) focus: FocusHandle,
+    pub(super) hovered: bool,
+    pub(super) pressed: bool,
     bg_track: ColorTrack,
     scale_track: ScalarTrack,
 }
 
 impl ButtonVisualState {
-    fn new(focus: FocusHandle, palette: TransferPalette) -> Self {
+    pub(super) fn new(focus: FocusHandle, palette: TransferPalette) -> Self {
         Self {
             focus,
             hovered: false,
@@ -115,7 +115,7 @@ impl ButtonVisualState {
         self.pressed = false;
     }
 
-    fn advance(
+    pub(super) fn advance(
         &mut self,
         enabled: bool,
         palette: TransferPalette,

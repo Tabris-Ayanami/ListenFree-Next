@@ -21,6 +21,7 @@ pub struct SourceRecord {
     pub name: String,
     pub version: String,
     pub size: usize,
+    pub update_prompt: bool,
     pub approved_origins: Vec<String>,
     pub grant_unreadable: bool,
     pub grant_needs_reapproval: bool,
@@ -137,6 +138,7 @@ fn metadata(bytes: &[u8]) -> Result<SourceRecord> {
         name,
         version,
         size: bytes.len(),
+        update_prompt: true,
         approved_origins: Vec::new(),
         grant_unreadable: false,
         grant_needs_reapproval: false,
@@ -224,9 +226,8 @@ pub fn list(store: &Path) -> Result<Vec<SourceRecord>> {
     for entry in fs::read_dir(store)
         .map_err(|_| ImportError::Io)?
         .filter(|entry| {
-            !entry
-                .as_ref()
-                .is_ok_and(|e| e.file_name() == "approved-origins")
+            entry.as_ref().is_err() || entry.as_ref().is_ok_and(|e|
+                e.path().extension().is_some_and(|v| v == "js"))
         })
         .take(MAX_SOURCES)
     {
@@ -249,6 +250,7 @@ pub fn list(store: &Path) -> Result<Vec<SourceRecord>> {
             && record.digest == digest
         {
             let mut record = record;
+            record.update_prompt = update_prompt_enabled(store, digest).unwrap_or(false);
             match read_grant(store, digest) {
                 Ok(Some(grant)) => {
                     record.grant_needs_reapproval = grant.revision.is_empty();
@@ -280,7 +282,21 @@ pub fn remove(store: &Path, digest: &str) -> Result<()> {
         return Err(ImportError::Conflict);
     }
     revoke_origins(store, digest)?;
-    fs::remove_file(path).map_err(|_| ImportError::Io)
+    // A malformed app-owned preference must not prevent source removal.
+    // Never follow or erase a redirected marker.
+    let marker = update_prompt_marker(store, digest);
+    if fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file() && unredirected(&m)) {
+        let _ = fs::remove_file(marker);
+    }
+    fs::remove_file(path).map_err(|_| ImportError::Io)?;
+    // The private mailbox is application-owned; removing a source should
+    // not retain a provider's old changelog if it can be cleaned safely.
+    if let Ok(_lock) = lock_update_mailbox(store) {
+        if read_update_notice(store).is_ok_and(|notice| notice.is_some_and(|n| n.selection.digest() == digest)) {
+            let _ = fs::remove_file(store.join(UPDATE_NOTICE_FILE));
+        }
+    }
+    Ok(())
 }
 
 fn valid_digest(digest: &str) -> bool {
@@ -288,6 +304,191 @@ fn valid_digest(digest: &str) -> bool {
         && digest
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+// Original per-source "allow update popups": absence is the original true
+// default. This preference is deliberately separate from network approval.
+fn update_prompt_marker(store: &Path, digest: &str) -> std::path::PathBuf {
+    store.join(format!("{digest}.update-prompt-disabled"))
+}
+pub fn update_prompt_enabled(store: &Path, digest: &str) -> Result<bool> {
+    if !valid_digest(digest) || !regular_dir(store)? {
+        return Err(ImportError::Invalid);
+    }
+    let marker = update_prompt_marker(store, digest);
+    match fs::symlink_metadata(marker) {
+        Ok(meta) if meta.is_file() && unredirected(&meta) && meta.len() == 0 => Ok(false),
+        Ok(_) => Err(ImportError::Invalid),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(_) => Err(ImportError::Io),
+    }
+}
+pub fn set_update_prompt(store: &Path, digest: &str, enabled: bool) -> Result<()> {
+    verified_script(store, digest)?;
+    if update_prompt_enabled(store, digest)? == enabled { return Ok(()); }
+    let path = update_prompt_marker(store, digest);
+    if enabled {
+        return match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(ImportError::Io),
+        };
+    }
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+    match options.open(&path) {
+        Ok(file) => file.sync_all().map_err(|_| ImportError::Io),
+        Err(_) if update_prompt_enabled(store, digest) == Ok(false) => Ok(()),
+        Err(_) => Err(ImportError::Io),
+    }
+}
+
+pub const UPDATE_NOTICE_FILE: &str = "source-update-notice.v1.json";
+const UPDATE_ACK_FILE: &str = "source-update-ack.v1.json";
+const MAX_NOTICE: u64 = 16 * 1024;
+
+// Inert presentation data, never logged; the URL is for a later explicit
+// user click only, and cannot authorize an origin or a new script digest.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceUpdateNotice {
+    pub id: String,
+    selection: SourceSelection,
+    pub name: String,
+    pub log: String,
+    pub url: Option<String>,
+}
+#[derive(Clone)]
+pub struct SourceUpdateAlert {
+    log: String,
+    url: Option<String>,
+}
+fn update_log(raw: &str) -> String {
+    raw.chars().filter(|c| (*c == '\n' || *c == '\t' || !c.is_control())
+        && !matches!(c, '\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+        .take(2048).collect::<String>().trim().to_owned()
+}
+fn update_url(raw: &str) -> Option<String> {
+    if raw.len() > 2048 || raw.contains('\\') { return None; }
+    let url = crate::source_origin_policy::checked_https(raw)?;
+    Some(url.to_string())
+}
+impl SourceUpdateAlert {
+    pub(crate) fn new(log: &str, url: Option<&str>) -> Option<Self> {
+        let log = update_log(log);
+        let url = url.and_then(update_url);
+        if log.is_empty() && url.is_none() { return None; }
+        Some(Self { log, url })
+    }
+}
+fn update_id(notice: &SourceUpdateNotice) -> Result<String> {
+    let bytes = serde_json::to_vec(&(&notice.selection, &notice.name, &notice.log, &notice.url))
+        .map_err(|_| ImportError::Invalid)?;
+    Ok(Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect())
+}
+fn read_update_bytes(store: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+    if !store.exists() { return Ok(None); }
+    if !regular_dir(store)? { return Err(ImportError::Invalid); }
+    let path = store.join(name);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(ImportError::Io),
+    };
+    if !meta.is_file() || !unredirected(&meta) || meta.len() > MAX_NOTICE {
+        return Err(ImportError::Invalid);
+    }
+    let file = fs::File::open(path).map_err(|_| ImportError::Io)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_NOTICE + 1).read_to_end(&mut bytes).map_err(|_| ImportError::Io)?;
+    if bytes.len() as u64 > MAX_NOTICE { return Err(ImportError::TooLarge); }
+    Ok(Some(bytes))
+}
+fn write_update_bytes(store: &Path, name: &str, bytes: &[u8], current: impl FnOnce() -> bool) -> Result<()> {
+    if !regular_dir(store)? || bytes.len() as u64 > MAX_NOTICE { return Err(ImportError::Invalid); }
+    let _ = read_update_bytes(store, name)?; // fail closed on redirected paths
+    let temp = store.join(format!(".update-notice-{}.tmp", fresh_revision()?));
+    let result = (|| {
+        let mut opts = fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
+        let mut file = opts.open(&temp).map_err(|_| ImportError::Io)?;
+        file.write_all(bytes).and_then(|_| file.sync_all()).map_err(|_| ImportError::Io)?;
+        drop(file);
+        if !current() { return Err(ImportError::Conflict); }
+        fs::rename(&temp, store.join(name)).map_err(|_| ImportError::Io)
+    })();
+    if result.is_err() { let _ = fs::remove_file(temp); }
+    result
+}
+// The core and UI can write simultaneously. Hold a nonblocking OS lock
+// through publish/acknowledge; a stuck or competing process must not delay
+// playback. One immutable acknowledged hash suppresses repeated child alerts.
+fn lock_update_mailbox(store: &Path) -> Result<fs::File> {
+    if !regular_dir(store)? { return Err(ImportError::Invalid); }
+    let path = store.join("source-update.lock");
+    let mut opts = fs::OpenOptions::new();
+    opts.create_new(true).write(true).read(true);
+    #[cfg(unix)]
+    { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
+    let file = match opts.open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(&path).map_err(|_| ImportError::Io)?;
+            if !unredirected(&meta) || !meta.is_file() || meta.len() != 0 { return Err(ImportError::Invalid); }
+            fs::OpenOptions::new().read(true).write(true).open(&path).map_err(|_| ImportError::Io)?
+        }
+        Err(_) => return Err(ImportError::Io),
+    };
+    let meta = file.metadata().map_err(|_| ImportError::Io)?;
+    if !unredirected(&meta) || !meta.is_file() || meta.len() != 0 { return Err(ImportError::Invalid); }
+    file.try_lock().map_err(|_| ImportError::Conflict)?;
+    Ok(file)
+}
+fn acknowledged_update(store: &Path, id: &str) -> Result<bool> {
+    Ok(read_update_bytes(store, UPDATE_ACK_FILE)?.is_some_and(|b|
+        serde_json::from_slice::<String>(&b).is_ok_and(|ack| ack == id)))
+}
+fn read_update_notice(store: &Path) -> Result<Option<SourceUpdateNotice>> {
+    let Some(bytes) = read_update_bytes(store, UPDATE_NOTICE_FILE)? else { return Ok(None); };
+    let notice: SourceUpdateNotice = serde_json::from_slice(&bytes).map_err(|_| ImportError::Invalid)?;
+    if !valid_digest(&notice.selection.digest) || !valid_revision(&notice.selection.activation)
+        || notice.name != visible_field(&notice.name, 64) || notice.log != update_log(&notice.log)
+        || notice.url.as_ref().is_some_and(|url| update_url(url).as_ref() != Some(url))
+        || notice.id != update_id(&notice)?
+    { return Err(ImportError::Invalid); }
+    Ok(Some(notice))
+}
+/// The mailbox is confined to the private per-profile source store so the
+/// independent core and reattached GUI can communicate without polling audio
+/// state. It holds at most a single sanitized notice and its acknowledged ID.
+pub fn pending_update_notice(store: &Path) -> Result<Option<SourceUpdateNotice>> {
+    let Some(notice) = read_update_notice(store)? else { return Ok(None); };
+    if current_selection(store)?.as_ref() != Some(&notice.selection)
+        || !update_prompt_enabled(store, notice.selection.digest())?
+    { return Ok(None); }
+    if acknowledged_update(store, &notice.id)? { return Ok(None); }
+    Ok(Some(notice))
+}
+/// A button click may dismiss or return the exact displayed, safe external
+/// URL. Recheck the selected digest and permission before any URL is returned.
+pub fn acknowledge_update_notice(store: &Path, id: &str, open: bool) -> Result<Option<String>> {
+    let _lock = lock_update_mailbox(store)?;
+    let notice = pending_update_notice(store)?.filter(|n| n.id == id).ok_or(ImportError::Conflict)?;
+    let encoded = serde_json::to_vec(id).map_err(|_| ImportError::Invalid)?;
+    write_update_bytes(store, UPDATE_ACK_FILE, &encoded, ||
+        pending_update_notice(store).is_ok_and(|n| n.is_some_and(|n| n.id == id)))?;
+    // Ack retains only the hash, not provider-authored contents. If deleting
+    // fails the same current notice is still acknowledged and never replayed.
+    if read_update_notice(store).is_ok_and(|n| n.is_some_and(|n| n.id == id)) {
+        let _ = fs::remove_file(store.join(UPDATE_NOTICE_FILE));
+    }
+    if open && current_selection(store)?.as_ref() == Some(&notice.selection)
+        && update_prompt_enabled(store, notice.selection.digest())?
+    { Ok(notice.url) } else { Ok(None) }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -449,6 +650,24 @@ impl SourceGrant {
         self.digest == selection.digest
             && self.active_revision.as_deref() == Some(selection.activation.as_str())
             && self.is_current()
+    }
+    pub(crate) fn record_update_alert(&self, alert: SourceUpdateAlert) -> Result<bool> {
+        let Some(activation) = self.active_revision.as_ref() else { return Ok(false); };
+        if !self.is_current() || !update_prompt_enabled(&self.store, &self.digest)? { return Ok(false); }
+        let _lock = lock_update_mailbox(&self.store)?;
+        let name = metadata(&verified_script(&self.store, &self.digest)?)?.name;
+        let mut notice = SourceUpdateNotice {
+            id: String::new(), selection: SourceSelection { digest: self.digest.clone(), activation: activation.clone() },
+            name, log: alert.log, url: alert.url,
+        };
+        notice.id = update_id(&notice)?;
+        if acknowledged_update(&self.store, &notice.id)?
+            || read_update_notice(&self.store).is_ok_and(|old| old.is_some_and(|old| old.id == notice.id))
+        { return Ok(false); }
+        let bytes = serde_json::to_vec(&notice).map_err(|_| ImportError::Invalid)?;
+        write_update_bytes(&self.store, UPDATE_NOTICE_FILE, &bytes, ||
+            self.is_current() && update_prompt_enabled(&self.store, &self.digest) == Ok(true))?;
+        Ok(true)
     }
     pub fn digest(&self) -> &str {
         &self.digest
@@ -711,6 +930,62 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    #[test]
+    fn update_prompt_is_persisted_per_digest_and_notice_is_bound_to_activation() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("fixture.js");
+        let store = scratch.0.join("store");
+        fs::write(&path, b"/*\n@name Synthetic source\n@version 1.0\n*/\n/* fixture */").unwrap();
+        let record = PendingSource::inspect(&path).unwrap().import(&store).unwrap();
+        let digest = record.digest;
+        assert!(update_prompt_enabled(&store, &digest).unwrap());
+        set_update_prompt(&store, &digest, false).unwrap();
+        assert!(!list(&store).unwrap()[0].update_prompt);
+        let origins = vec!["https://example.com".to_owned()];
+        approve_origins(&store, &digest, &origins).unwrap();
+        select_source(&store, &digest).unwrap();
+        let token = current_selection(&store).unwrap().unwrap();
+        let source = ApprovedSource::capture_for_selection(&store, &token).unwrap();
+        let alert = || SourceUpdateAlert::new("First update\n\u{202e}Literal notice", Some("https://example.com/releases/2")).unwrap();
+        assert!(!source.grant().record_update_alert(alert()).unwrap());
+        assert!(pending_update_notice(&store).unwrap().is_none());
+        set_update_prompt(&store, &digest, true).unwrap();
+        assert!(list(&store).unwrap()[0].update_prompt);
+        assert!(source.grant().record_update_alert(alert()).unwrap());
+        let notice = pending_update_notice(&store).unwrap().unwrap();
+        assert_eq!(notice.name, "Synthetic source");
+        assert_eq!(notice.log, "First update\nLiteral notice");
+        assert_eq!(notice.url.as_deref(), Some("https://example.com/releases/2"));
+        assert_eq!(acknowledge_update_notice(&store, &notice.id, true).unwrap(), notice.url);
+        assert!(pending_update_notice(&store).unwrap().is_none());
+        assert!(!source.grant().record_update_alert(alert()).unwrap()); // duplicate child cannot nag
+        let different = SourceUpdateAlert::new("New update", Some("https://evil.local/update")).unwrap();
+        assert!(source.grant().record_update_alert(different).unwrap());
+        let notice = pending_update_notice(&store).unwrap().unwrap();
+        assert!(notice.url.is_none());
+        select_source(&store, &digest).unwrap(); // old activation is retired
+        assert!(pending_update_notice(&store).unwrap().is_none());
+        assert!(acknowledge_update_notice(&store, &notice.id, true).is_err());
+        assert!(!source.grant().record_update_alert(alert()).unwrap());
+        set_update_prompt(&store, &digest, false).unwrap();
+        remove(&store, &digest).unwrap();
+        let reimported = PendingSource::inspect(&path).unwrap().import(&store).unwrap();
+        assert!(update_prompt_enabled(&store, &reimported.digest).unwrap());
+    }
+
+    #[test]
+    fn notice_never_converts_unsafe_update_url_into_an_action() {
+        for raw in ["file:///local", "javascript:alert(1)", "http://example.com",
+            "https://127.0.0.1/update", "https://user:secret@example.com", "https://example.local/update",
+            "https://example.com\\@evil.example/update", "https://example.com/#fragment"]
+        {
+            let alert = SourceUpdateAlert::new("Literal", Some(raw)).unwrap();
+            assert!(alert.url.is_none(), "{raw}");
+        }
+        assert_eq!(SourceUpdateAlert::new("note", Some("https://EXAMPLE.com/releases")).unwrap().url.as_deref(),
+            Some("https://example.com/releases"));
+    }
+
     #[test]
     fn user_review_exact_bytes_import_duplicate_and_remove() {
         let tmp = Scratch::new();

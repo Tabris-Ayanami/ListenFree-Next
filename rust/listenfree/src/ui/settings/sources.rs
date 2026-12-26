@@ -240,9 +240,12 @@ impl SourceSettings {
                 #[cfg(not(feature = "online_sources"))]
                 let _=url;
             }
-            // Automatic updates cannot inherit existing digest authorization.
-            SourceManagerEvent::ToggleUpdatePrompt { .. }
-            | SourceManagerEvent::CloseRequested { .. } => {}
+            SourceManagerEvent::ToggleUpdatePrompt { id, enabled, .. } => {
+                if entry(&id).is_some_and(|record| record.update_prompt != enabled) {
+                    self.set_update_prompt(id.as_str().into(), enabled, cx);
+                }
+            }
+            SourceManagerEvent::CloseRequested { .. } => {}
         }
     }
 
@@ -272,9 +275,9 @@ impl SourceSettings {
                 let active = self.selected.as_deref() == Some(id.as_str());
                 let status = if active && cfg!(windows) {
                     if zh {
-                        "已选择 · 播放待接入"
+                        "已选择 · 已授权"
                     } else {
-                        "Selected · playback pending"
+                        "Selected · authorized"
                     }
                 } else if active {
                     if zh {
@@ -296,7 +299,7 @@ impl SourceSettings {
                     name: r.name.clone(),
                     version: r.version.clone(),
                     status: status.into(),
-                    update_prompt: true, // QML/source_controller default; visibly disabled, never a fake write
+                    update_prompt: r.update_prompt,
                     removable: true,
                     selectable: !self.selection_invalid && authorization.is_approved(),
                     authorization,
@@ -312,13 +315,13 @@ impl SourceSettings {
             selection_invalid: self.selection_invalid,
             busy: self.busy,
             capabilities: SourceManagerCapabilities {
-                select_source: true, toggle_update_prompt: false, remove_source: true,
+                select_source: true, toggle_update_prompt: true, remove_source: true,
                 local_import: true, online_import: cfg!(feature="online_sources"), host_available,
                 reconnect_host: host_available && self.selected.is_some() && !self.selection_invalid,
                 review_authorization: true, revoke_authorization: true,
             },
             status_message: self.probe_status.as_ref().map(|s| s.to_string()).unwrap_or_else(||
-                if zh { "在线导入先审阅摘要；自动更新待接入，授权不会自动执行脚本。" } else { "Online import requires review; automatic updates pending. Approval does not execute scripts." }.into()),
+                if zh { "音源更新只提示，不会自动下载或执行；新脚本须重新审阅和授权。" } else { "Source updates only notify. New scripts require fresh review and permission; no automatic download or execution." }.into()),
             error_message: if self.failed { if zh { "音源读取或保存失败" } else { "Could not read or save sources" }.into() }
                 else if self.permission_failed { if zh { "音源授权或选择失败" } else { "Source permission or selection failed" }.into() } else { String::new() },
             locale: SourceManagerLocale::from_is_chinese(zh),
@@ -356,9 +359,9 @@ impl SourceSettings {
             };
             let suffix = if cfg!(windows) {
                 if zh {
-                    "播放待接入"
+                    "已授权"
                 } else {
-                    "playback pending"
+                    "authorized"
                 }
             } else {
                 if zh {
@@ -389,6 +392,25 @@ impl SourceSettings {
             "Current source · None"
         }
         .into()
+    }
+
+    fn set_update_prompt(&mut self, digest: String, enabled: bool, cx: &mut Context<Self>) {
+        self.busy = true;
+        self.failed = false;
+        let path = store();
+        cx.spawn(async move |this, cx| {
+            let result = meliora_core::RUNTIME.spawn_blocking(move ||
+                meliora_core::source_store::set_update_prompt(&path, &digest, enabled)).await;
+            let _ = this.update(cx, |view, cx| {
+                view.busy = false;
+                if matches!(result, Ok(Ok(()))) {
+                    view.refresh(cx);
+                } else {
+                    view.failed = true;
+                    cx.notify();
+                }
+            });
+        }).detach();
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {

@@ -318,6 +318,12 @@ impl SourceHostTransport for ApprovedHttpsBroker {
     fn validate_result_url(&self, url: &str) -> Result<()> {
         self.url(url).map(|_| ())
     }
+    fn update_alert(&self, alert: crate::source_store::SourceUpdateAlert) {
+        if let Some(grant) = &self.grant && grant.record_update_alert(alert).is_err() {
+            // Never log source-authored text, URL, or authorization details.
+            tracing::debug!("source update notice could not be saved");
+        }
+    }
     async fn request(&self, packet: Value) -> Result<Value> {
         let u = self.url(packet["url"].as_str().ok_or(HostError::Protocol)?)?;
         let opts = packet["options"].as_object().ok_or(HostError::Protocol)?;

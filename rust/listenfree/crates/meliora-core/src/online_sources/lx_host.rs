@@ -58,6 +58,9 @@ pub trait SourceHostTransport: Send + Sync {
     }
     async fn request(&self, packet: Value) -> Result<Value>;
     fn validate_result_url(&self, url: &str) -> Result<()>;
+    /// An authenticated and currently authorized child may present its
+    /// inert alert even when initialization or a media request fails.
+    fn update_alert(&self, _alert: crate::source_store::SourceUpdateAlert) {}
 }
 
 /// Exact fixture-only endpoint. Do not turn this into a general localhost
@@ -374,6 +377,7 @@ pub struct Session {
     live: HashMap<String, AbortHandle>,
     events: usize,
     seen: HashSet<String>,
+    update_received: bool,
 }
 
 impl Session {
@@ -537,6 +541,7 @@ impl Session {
             live: HashMap::new(),
             events: 0,
             seen: HashSet::new(),
+            update_received: false,
         };
         let hello = s.next().await?;
         if hello["type"] != "hello" || hello["protocol"] != 1 {
@@ -616,7 +621,20 @@ impl Session {
                     terminal = Some(packet["value"].clone())
                 }
                 Some("error" | "fatal") => return Err(HostError::Rejected),
-                Some("update_available") => {}
+                Some("update_available") => {
+                    if !self.update_received {
+                        self.update_received = true;
+                        if let Some(log) = packet["log"].as_str()
+                            && let Some(alert) = crate::source_store::SourceUpdateAlert::new(log, packet["updateUrl"].as_str())
+                        {
+                            // The handshake/approved bytes already precede
+                            // drive(). Original updateAlert can be the reason
+                            // a broken source cannot even finish inited.
+                            self.broker.check_authorization()?;
+                            self.broker.update_alert(alert);
+                        }
+                    }
+                }
                 Some("http_cancel" | "timer_cancel") => {
                     let id = packet["id"].as_str().ok_or(HostError::Protocol)?;
                     if let Some(job) = self.live.remove(id) {
@@ -728,6 +746,61 @@ mod tests {
             Session::run_trusted_fixture(&exe, broker, approved.script(), event).await,
             Err(HostError::NetworkPolicy)
         );
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// Actual synthetic child updateAlert -> trusted broker -> same-profile
+    /// mailbox, no external HTTP requests or execution of user content.
+    #[tokio::test]
+    async fn actual_child_source_update_alert_is_not_an_automatic_request() {
+        use crate::online_sources::lx_https::ApprovedHttpsBroker;
+        use crate::source_store::{ApprovedSource, PendingSource, approve_origins, select_source,
+            current_selection, pending_update_notice, acknowledge_update_notice, set_update_prompt};
+        use std::sync::Arc;
+        let exe = std::fs::canonicalize(std::env::var_os("LISTENFREE_TEST_SOURCEHOST").expect("build the pinned child first")).unwrap();
+        let path = std::env::temp_dir().join(format!("lf-source-alert-{}-{}", std::process::id(), rand::random::<u64>()));
+        std::fs::create_dir(&path).unwrap();
+        let fixture = path.join("synthetic.js");
+        let store = path.join("store");
+        let script = r#"/** @name Fixture */
+            lx.on('request', e => Promise.resolve({lyric:'[00:00.00]Synthetic'}));
+            lx.send(lx.EVENT_NAMES.updateAlert,{log:'Synthetic update',updateUrl:'https://example.com/release'});
+            lx.send('inited',{sources:{kw:{name:'Synthetic',type:'music',actions:['lyric'],qualitys:['flac']}}});"#;
+        std::fs::write(&fixture, script).unwrap();
+        let digest = PendingSource::inspect(&fixture).unwrap().import(&store).unwrap().digest;
+        approve_origins(&store, &digest, &["https://example.com".into()]).unwrap();
+        select_source(&store, &digest).unwrap();
+        let token = current_selection(&store).unwrap().unwrap();
+        let approved = ApprovedSource::capture_for_selection(&store, &token).unwrap();
+        let broker = Arc::new(ApprovedHttpsBroker::from_grant(approved.grant().clone()).unwrap());
+        let event = json!({"action":"lyric","source":"kw","info":{"type":"lyric","musicInfo":{"id":"synthetic"}}});
+        set_update_prompt(&store, &digest, false).unwrap();
+        Session::run_trusted_fixture(&exe, broker.clone(), approved.script(), event.clone()).await.unwrap();
+        assert!(pending_update_notice(&store).unwrap().is_none());
+        set_update_prompt(&store, &digest, true).unwrap();
+        let undeclared = json!({"action":"musicUrl","source":"kw","info":{"type":"flac","musicInfo":{"id":"synthetic"}}});
+        // The initialized source announces an update but lacks this media
+        // action: the original popup must still be delivered.
+        assert!(Session::run_trusted_fixture(&exe, broker.clone(), approved.script(), undeclared).await.is_err());
+        let notice = pending_update_notice(&store).unwrap().unwrap();
+        assert_eq!(notice.log, "Synthetic update");
+        assert_eq!(notice.url.as_deref(), Some("https://example.com/release"));
+        assert_eq!(acknowledge_update_notice(&store, &notice.id, false).unwrap(), None);
+        Session::run_trusted_fixture(&exe, broker, approved.script(), event).await.unwrap();
+        assert!(pending_update_notice(&store).unwrap().is_none());
+        // A second synthetic source announces that it needs an update
+        // instead of completing inited. The owner still needs the notice.
+        std::fs::write(&fixture, r#"lx.send('updateAlert',{log:'Upgrade required',updateUrl:'https://example.com/release'});"#).unwrap();
+        let broken = PendingSource::inspect(&fixture).unwrap().import(&store).unwrap();
+        approve_origins(&store, &broken.digest, &["https://example.com".into()]).unwrap();
+        select_source(&store, &broken.digest).unwrap();
+        let token = current_selection(&store).unwrap().unwrap();
+        let approved = ApprovedSource::capture_for_selection(&store, &token).unwrap();
+        let broker = Arc::new(ApprovedHttpsBroker::from_grant(approved.grant().clone()).unwrap());
+        let event = json!({"action":"lyric","source":"kw","info":{"type":"lyric","musicInfo":{"id":"synthetic"}}});
+        assert!(Session::run_trusted_fixture(&exe, broker, approved.script(), event).await.is_err());
+        let notice = pending_update_notice(&store).unwrap().unwrap();
+        assert_eq!(notice.log, "Upgrade required");
         std::fs::remove_dir_all(path).unwrap();
     }
 

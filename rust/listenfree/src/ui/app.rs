@@ -87,6 +87,7 @@ pub(crate) struct MainWindow {
     pub add_to_playlist: Entity<AddToPlaylist>,
     pub image_cache: Entity<MelioraImageCache>,
     pub toast_layer: Entity<ToastLayer>,
+    source_update_dialog: Entity<super::settings::source_update_dialog::SourceUpdateDialog>,
     pub track_editor: Option<Entity<super::library::track_editor::TrackEditorDialog>>,
     pub metadata_match: Option<Entity<super::library::metadata_match::ListenFreeMetadataMatchDialog>>,
     pub track_editor_generation: u64,
@@ -164,7 +165,8 @@ impl Render for MainWindow {
                         .bg(queue_tint).child(self.right_sidebar.detail_queue())))
                 .when_some(self.track_editor.clone(), |this, editor| this.child(editor))
                 .when_some(self.metadata_match.clone(), |this, dialog| this.child(dialog))
-                .child(self.toast_layer.clone());
+                .child(self.toast_layer.clone())
+                .child(self.source_update_dialog.clone());
         }
         self.detail_queue_motion=QueueMotion::new();
         let show_queue = *self.show_queue.read(cx);
@@ -339,6 +341,7 @@ impl Render for MainWindow {
                     })
                     .child(self.toast_layer.clone())
             })
+            .child(self.source_update_dialog.clone())
     }
 }
 
@@ -727,6 +730,7 @@ fn build_main_window(
                 MelioraImageCache::new(12, cx)
             }),
             toast_layer,
+            source_update_dialog: super::settings::source_update_dialog::SourceUpdateDialog::new(cx),
             track_editor: None,
             metadata_match: None,
             track_editor_generation: 0,
