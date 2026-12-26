@@ -14,7 +14,7 @@ use crate::ui::{
         context_menus::play_from_track_listing,
     },
     library_table::listenfree_song_layout::{SongNavAction, resolve_song_nav_action},
-    models::{LIKED_SONGS_PLAYLIST_ID, Models, PlaybackInfo, is_track_available_snapshot},
+    models::{Models, PlaybackInfo, is_track_available_snapshot},
     scroll_follow::SmoothScrollFollow,
     util::{create_or_retrieve_view, prune_views, reduced_motion_enabled},
 };
@@ -93,16 +93,6 @@ fn release_filter_index(tracks:&[Track],album:&str,album_artist:&str)->meliora_u
         let artist=track.artist_names.as_ref().map(|a|a.0.as_ref()).filter(|s|!s.trim().is_empty()).unwrap_or(album_artist);
         (track.id,FilterText::new(title,[artist.to_owned(),album.to_owned()]))
     }))
-}
-
-fn compute_all_liked(cx: &App, tracks: &[Track]) -> bool {
-    if tracks.is_empty() {
-        return false;
-    }
-    let Some(liked) = cx.global::<Models>().liked_ids.read(cx).clone() else {
-        return false;
-    };
-    tracks.iter().all(|track| liked.contains(&track.id))
 }
 
 /// 曲目行的按需装配参数：虚拟化 `gpui::list()` 只对「可见 + 过绘」条目运行
@@ -198,7 +188,7 @@ pub struct ReleaseView {
     restore_layout_frames: u8,
     scroll_follow: SmoothScrollFollow,
     scroll_frame_scheduled: bool,
-    all_liked: bool,
+    favorite_host:Entity<super::local_favorites::LocalFavorites>,
     has_available_tracks: bool,
     current_track_in_album: bool,
     menu_open: bool,
@@ -214,15 +204,8 @@ impl ReleaseView {
         initial_scroll_offset: Option<f32>,
     ) -> Entity<Self> {
         cx.new(|cx| {
-            let liked_ids = cx.global::<Models>().liked_ids.clone();
-            cx.observe(&liked_ids, |this: &mut Self, _, cx| {
-                let new_all_liked = compute_all_liked(cx, &this.all_tracks);
-                if new_all_liked != this.all_liked {
-                    this.all_liked = new_all_liked;
-                    cx.notify();
-                }
-            })
-            .detach();
+            let favorite_host=super::local_favorites::host(cx);
+            cx.observe(&favorite_host,|_,_,cx|cx.notify()).detach();
 
             let playback_info = cx.global::<PlaybackInfo>();
             let current_track = playback_info.current_track.clone();
@@ -296,7 +279,7 @@ impl ReleaseView {
                 restore_layout_frames: 0,
                 scroll_follow: SmoothScrollFollow::new(RELEASE_SCROLL_ANIMATION_DURATION),
                 scroll_frame_scheduled: false,
-                all_liked: false,
+                favorite_host,
                 has_available_tracks: false,
                 current_track_in_album: false,
                 menu_open: false,
@@ -409,29 +392,18 @@ impl ReleaseView {
                             tracing::warn!(error = %err, "album tracks query failed");
                             Arc::new(Vec::new())
                         });
-                    let all_liked = if tracks.is_empty() {
-                        false
-                    } else {
-                        let ids: Vec<i64> = tracks.iter().map(|track| track.id).collect();
-                        db::playlist_contains_all_tracks(&pool, LIKED_SONGS_PLAYLIST_ID, &ids)
-                            .await
-                            .unwrap_or_else(|err| {
-                                tracing::warn!(error = %err, "album liked check query failed");
-                                false
-                            })
-                    };
-                    (album, tracks, all_liked)
+                    (album, tracks)
                 })
                 .await
                 .inspect_err(|err| tracing::warn!(error = ?err, "album reload task failed"))
-                .unwrap_or((None, Arc::new(Vec::new()), false));
+                .unwrap_or((None, Arc::new(Vec::new())));
 
             let _ = this.update(cx, |this, cx| {
                 if this.load_generation != generation {
                     return;
                 }
-                let (album, tracks, all_liked) = loaded;
-                this.apply_loaded(album, tracks, all_liked, target_track_id, cx);
+                let (album, tracks) = loaded;
+                this.apply_loaded(album, tracks, target_track_id, cx);
             });
         })
         .detach();
@@ -441,7 +413,6 @@ impl ReleaseView {
         &mut self,
         album: Option<Arc<Album>>,
         tracks: Arc<Vec<Track>>,
-        all_liked: bool,
         target_track_id: Option<i64>,
         cx: &mut Context<Self>,
     ) {
@@ -505,7 +476,6 @@ impl ReleaseView {
         self.year_and_tracks =
             SharedString::from(format_album_year_and_tracks(year, &track_count_label));
 
-        self.all_liked = all_liked;
         self.has_available_tracks = self.all_tracks_available.iter().any(|&a| a);
         self.current_track_in_album = self.compute_current_track_in_album(cx);
         cx.notify();
@@ -713,7 +683,7 @@ impl ReleaseView {
             cover_radius: window_metrics.cover_radius,
             cover_glyph_size: window_metrics.cover_glyph_size,
             action_state,
-            all_liked: self.all_liked,
+            favorite_host:self.favorite_host.clone(),
             tracks: self.all_tracks.clone(),
             track_ids: self.track_ids.clone(),
             side_by_side_narrow: window_metrics.mode == AlbumWindowMode::StackedNarrow

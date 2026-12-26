@@ -9,6 +9,7 @@ static COUNTING_ALLOCATOR: meliora_test_support::alloc_guard::CountingAllocator 
 
 pub mod playlist;
 pub mod mixed_playlist;
+pub mod local_collection;
 pub mod search_history;
 
 pub mod scan;

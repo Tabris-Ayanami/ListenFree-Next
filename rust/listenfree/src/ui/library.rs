@@ -235,6 +235,7 @@ pub(crate) mod radio_host;
 pub(crate) mod listenfree_online_playlists;
 #[cfg(feature = "online_sources")]
 pub(crate) mod online_playlist_host;
+pub(crate) mod local_favorites;
 pub mod playlist_view;
 mod release_view;
 pub mod sidebar;

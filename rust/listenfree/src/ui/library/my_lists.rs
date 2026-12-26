@@ -130,6 +130,7 @@ fn radio_matches(row: &RadioFavorite, filter: &str, zh: bool) -> bool {
 #[derive(Clone, Debug)]
 struct MyListEntry {
     playlist: Playlist,
+    saved_local:bool,
     /// Canonical first track cover, shared with the detail header: album
     /// artwork when present, otherwise embedded track artwork.
     cover_source: Option<PlaylistCoverSource>,
@@ -235,7 +236,11 @@ fn playlist_display_title(playlist: &Playlist) -> SharedString {
     }
 }
 
-fn format_playlist_subtitle(track_count: i64) -> SharedString {
+fn format_playlist_subtitle(track_count: i64,saved_local:bool,cn:bool) -> SharedString {
+    if saved_local {
+        return if cn{format!("本地收藏 · {track_count} 首歌曲").into()}
+        else{format!("Local favorite · {track_count} {}",if track_count==1{"track"}else{"tracks"}).into()};
+    }
     trn!(
         "MY_LISTS_TRACK_COUNT",
         "{{count}} track",
@@ -252,12 +257,13 @@ async fn load_playlist_entries(pool: sqlx::SqlitePool) -> sqlx::Result<Vec<MyLis
     // One indexed first-item lookup per playlist in a single SQLite statement.
     // No allocation or transfer of every track merely to display its first cover.
     // Compare only the first indexed item of each type, never scan a playlist.
-    let covers: std::collections::HashMap<i64,(Option<PlaylistCoverSource>,Option<String>)> =
-        sqlx::query_as::<_,(i64,Option<i64>,Option<i64>,Option<String>,bool)>(
+    let covers: std::collections::HashMap<i64,(Option<PlaylistCoverSource>,Option<String>,bool)> =
+        sqlx::query_as::<_,(i64,Option<i64>,Option<i64>,Option<String>,bool,bool)>(
             "SELECT p.id,
                     CASE WHEN a.artwork_id IS NOT NULL THEN a.id END,
                     CASE WHEN t.artwork_id IS NOT NULL THEN t.id END,
-                    oi.artwork, oi.id IS NOT NULL AND (pi.id IS NULL OR oi.position<pi.position)
+                    oi.artwork, oi.id IS NOT NULL AND (pi.id IS NULL OR oi.position<pi.position),
+                    EXISTS(SELECT 1 FROM saved_local_collection f WHERE f.playlist_id=p.id)
              FROM playlist p
              LEFT JOIN playlist_item pi ON pi.id = (
                  SELECT first.id FROM playlist_item first
@@ -271,13 +277,14 @@ async fn load_playlist_entries(pool: sqlx::SqlitePool) -> sqlx::Result<Vec<MyLis
              )
              LEFT JOIN track t ON t.id=pi.track_id
              LEFT JOIN album a ON a.id=t.album_id"
-        ).fetch_all(&pool).await?.into_iter().map(|(id,album,track,art,remote)| {
-            (id,if remote{(None,art)}else{(select_first_track_cover(album,track),None)})
+        ).fetch_all(&pool).await?.into_iter().map(|(id,album,track,art,remote,saved_local)| {
+            (id,if remote{(None,art,saved_local)}else{(select_first_track_cover(album,track),None,saved_local)})
         }).collect();
     Ok(playlists
         .iter()
         .map(|playlist| MyListEntry {
             playlist: playlist.clone(),
+            saved_local:covers.get(&playlist.id).is_some_and(|v|v.2),
             cover_source: covers.get(&playlist.id).and_then(|v|v.0),
             catalog_cover: covers.get(&playlist.id).and_then(|v|v.1.clone()),
         })
@@ -330,6 +337,7 @@ async fn matching_track_playlists(
 pub struct MyListsView {
     entries: Arc<Vec<MyListEntry>>,
     filtered_cache: Option<Arc<Vec<MyListEntry>>>,
+    local_zh:bool,
     navigation: Entity<NavigationHistory>,
     scroll: UniformListScrollHandle,
     measured_size: Option<(f32, f32)>,
@@ -461,9 +469,23 @@ impl MyListsView {
                 // Busy state also changes menu/popup capability.
                 cx.notify();
             }).detach();
+            let settings=cx.global::<meliora_settings::SettingsGlobal>().model.clone();
+            let lang=&settings.read(cx).interface.language;
+            let local_zh=lang.is_empty()||lang.starts_with("zh");
+            cx.observe(&settings,|this:&mut Self,settings,cx|{
+                let lang=&settings.read(cx).interface.language;
+                let zh=lang.is_empty()||lang.starts_with("zh");
+                if this.local_zh!=zh{
+                    this.local_zh=zh;this.filtered_cache=None;
+                    #[cfg(feature="online_sources")]
+                    {this.collection_grid_cache=None;}
+                    cx.notify();
+                }
+            }).detach();
             let mut this = Self {
                 entries: Arc::new(Vec::new()),
                 filtered_cache: None,
+                local_zh,
                 navigation,
                 scroll: UniformListScrollHandle::new(),
                 measured_size: None,
@@ -779,7 +801,7 @@ impl MyListsView {
                 .iter()
                 .filter(|entry| {
                     let title = playlist_display_title(&entry.playlist);
-                    let subtitle = format_playlist_subtitle(entry.playlist.track_count);
+                    let subtitle = format_playlist_subtitle(entry.playlist.track_count,entry.saved_local,self.local_zh);
                     self.track_matches.contains(&entry.playlist.id)
                         || layout::matches_playlist_filter(
                             title.as_ref(),
@@ -1257,7 +1279,8 @@ impl MyListsView {
         let is_system = playlist.playlist_type == PlaylistType::System;
         let caps = layout::playlist_menu_capabilities(is_system);
         let title = playlist_display_title(playlist);
-        let subtitle = format_playlist_subtitle(playlist.track_count);
+        let lang=&cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.language;
+        let subtitle = format_playlist_subtitle(playlist.track_count,entry.saved_local,lang.is_empty()||lang.starts_with("zh"));
         let artwork = entry.cover_source.map(|source| match source {
             PlaylistCoverSource::Album(id) => ManagedImageKey::Album(id),
             PlaylistCoverSource::Track(id) => ManagedImageKey::Track(id),
@@ -2025,5 +2048,28 @@ mod radio_favorite_tests {
         assert!(radio_matches(&row,"NETEASE",false));
         assert!(!radio_matches(&row,"not in original",true));
         assert_eq!(radio_subtitle(&row,true).as_ref(),"网易云 · 播客");
+    }
+}
+
+#[cfg(test)]
+mod local_collection_favorite_tests{
+    use super::{format_playlist_subtitle,load_playlist_entries};
+    use meliora_library::{db,local_collection::{self,LocalCollectionKey},testing::{create_test_pool,seed_library}};
+    #[tokio::test]
+    async fn actual_my_lists_loader_identifies_local_favorite_snapshots(){
+        let (_dir,pool)=create_test_pool("my-lists-local-favorite").await;
+        seed_library(&pool,2,3,2).await;
+        let manual=db::create_playlist(&pool,"Manual fixture").await.unwrap();
+        let saved=local_collection::set_saved(&pool,LocalCollectionKey::Artist(1),true,
+            &[3,4,5],"Unknown Artist","Artist").await.unwrap().playlist_id.unwrap();
+        let entries=load_playlist_entries(pool.clone()).await.unwrap();
+        let entry=entries.iter().find(|e|e.playlist.id==saved).unwrap();
+        assert!(entry.saved_local);
+        assert_eq!(entry.playlist.track_count,3);
+        assert_eq!(format_playlist_subtitle(3,true,true).as_ref(),"本地收藏 · 3 首歌曲");
+        assert_eq!(format_playlist_subtitle(1,true,false).as_ref(),"Local favorite · 1 track");
+        assert!(!entries.iter().find(|e|e.playlist.id==manual).unwrap().saved_local);
+        db::delete_playlist(&pool,saved).await.unwrap();
+        assert!(!load_playlist_entries(pool).await.unwrap().iter().any(|e|e.playlist.id==saved));
     }
 }

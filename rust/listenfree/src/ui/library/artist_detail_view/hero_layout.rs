@@ -170,9 +170,6 @@ pub(crate) struct ArtistHeroCapabilities {
     pub(crate) artist_artwork_ready: bool,
     /// No artist signature backend exists in Meliora SQLite yet.
     pub(crate) signature_ready: bool,
-    /// No artist favorites table/backend exists in Meliora SQLite yet.
-    pub(crate) favorite_supported: bool,
-    pub(crate) can_favorite: bool,
 }
 
 /// Concrete click behavior for `artistPlayButton`.
@@ -499,8 +496,6 @@ pub(crate) fn resolve_artist_hero_capabilities(
         is_playing,
         artist_artwork_ready: false,
         signature_ready: false,
-        favorite_supported: false,
-        can_favorite: false,
     }
 }
 
@@ -841,8 +836,6 @@ mod tests {
         );
 
         let disabled_caps = resolve_artist_hero_capabilities(false, false, false);
-        assert!(!disabled_caps.favorite_supported);
-        assert!(!disabled_caps.can_favorite);
         assert!(!disabled_caps.artist_artwork_ready);
         assert!(!disabled_caps.signature_ready);
         assert_eq!(

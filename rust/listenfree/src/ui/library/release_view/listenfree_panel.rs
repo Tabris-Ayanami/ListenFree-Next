@@ -69,7 +69,7 @@ use crate::ui::{
     },
     models::{
         HasLikedState, PlaybackInfo, is_song_liked, is_track_available_snapshot,
-        subscribe_liked_updates, toggle_album_like, toggle_like,
+        subscribe_liked_updates, toggle_like,
     },
     util::{format_duration, reduced_motion_enabled},
 };
@@ -258,7 +258,7 @@ pub(crate) struct AlbumMetaProps {
     pub(crate) cover_radius: f32,
     pub(crate) cover_glyph_size: f32,
     pub(crate) action_state: ReleaseActionState,
-    pub(crate) all_liked: bool,
+    pub(crate) favorite_host:Entity<super::super::local_favorites::LocalFavorites>,
     pub(crate) tracks: Arc<Vec<Track>>,
     pub(crate) track_ids: Rc<[i64]>,
     pub(crate) side_by_side_narrow: bool,
@@ -473,12 +473,17 @@ fn render_play_ui_button(
 
 fn render_album_like_round_button(
     album_id: i64,
-    all_liked: bool,
-    enabled: bool,
+    favorite_host:Entity<super::super::local_favorites::LocalFavorites>,
+    has_tracks: bool,
     track_ids: Rc<[i64]>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
+    let key=meliora_library::local_collection::LocalCollectionKey::Album(album_id);
+    let all_liked=favorite_host.read(cx).saved(key);
+    let enabled=(has_tracks||all_liked)&&favorite_host.read(cx).can_mutate();
+    let language=&cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.language;
+    let cn=language.is_empty()||language.starts_with("zh");
     let diameter = layout::ROUND_BUTTON_DIAMETER;
     let glyph_size = layout::round_button_glyph_size(diameter);
     let motion = window.use_keyed_state(("release-like-motion", album_id as u64), cx, |_, _| {
@@ -519,12 +524,10 @@ fn render_album_like_round_button(
         .flex_shrink_0()
         .size(px(diameter))
         .rounded_full()
-        .tooltip(build_tooltip(if !enabled {
-            tr!("LIKE_UNAVAILABLE")
-        } else if all_liked {
-            tr!("UNLIKE_ALBUM", "Unlike Album")
-        } else {
-            tr!("LIKE_ALBUM", "Like Album")
+        .tooltip(build_tooltip(match (enabled,all_liked,cn){
+            (false,_,true)=>"暂时无法收藏专辑",(false,_,false)=>"Album collection is not available yet",
+            (_,true,true)=>"取消收藏专辑",(_,true,false)=>"Remove favorite album",
+            (_,false,true)=>"收藏专辑",(_,false,false)=>"Save album collection",
         }))
         .when(enabled, |this| {
             this.cursor_pointer()
@@ -570,7 +573,7 @@ fn render_album_like_round_button(
                     });
                 })
                 .on_click(move |_, _, cx| {
-                    toggle_album_like(track_ids.to_vec(), all_liked, cx);
+                    favorite_host.update(cx,|host,cx|host.toggle(key,track_ids.to_vec(),cx));
                 })
         })
         .when(!enabled, |this| {
@@ -627,7 +630,7 @@ pub(crate) fn render_album_meta_column(
         render_play_ui_button(props.album_id, props.action_state, props.tracks, window, cx);
     let like_button = render_album_like_round_button(
         props.album_id,
-        props.all_liked,
+        props.favorite_host,
         props.action_state.can_like_album,
         props.track_ids,
         window,

@@ -107,6 +107,7 @@ fn remap_filtered_groups(groups:&[ArtistAlbumGroup],selected:&[usize],tracks:&[T
 pub struct ArtistDetailView {
     artist_id: i64,
     backdrop: Entity<artist_backdrop::ArtistBackdrop>,
+    favorite_host:Entity<super::local_favorites::LocalFavorites>,
     artist_name: Option<DBString>,
     all_tracks: Arc<Vec<Track>>,
     all_tracks_available: Arc<Vec<bool>>,
@@ -165,8 +166,10 @@ impl ArtistDetailView {
 
             let backdrop=cx.new(|_|artist_backdrop::ArtistBackdrop::new());
             cx.observe(&backdrop,|_,_,cx|cx.notify()).detach();
+            let favorite_host=super::local_favorites::host(cx);
+            cx.observe(&favorite_host,|_,_,cx|cx.notify()).detach();
             let mut this = Self {
-                artist_id,backdrop,
+                artist_id,backdrop,favorite_host,
                 artist_name: None,
                 all_tracks:Arc::new(Vec::new()),
                 all_tracks_available:Arc::new(Vec::new()),
@@ -848,6 +851,9 @@ impl Render for ArtistDetailView {
         let sticky_hero = listenfree_hero::render_artist_sticky_hero(
             listenfree_hero::ArtistHeroProps {
                 artist_id: self.artist_id,
+                favorite_host:self.favorite_host.clone(),
+                favorite_tracks:self.all_tracks.clone(),
+                favorite_ready:self.loaded&&self.artist_id>0,
                 display_name,
                 cover_source,
                 has_available_tracks: has_available_artist_tracks,

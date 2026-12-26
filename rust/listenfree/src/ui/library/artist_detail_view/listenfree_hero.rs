@@ -11,28 +11,18 @@
 //! - `music_player_desktop/shaders/artist-list-mask.frag` (lines 1-14)
 //!
 //! Explicit boundaries & honest differences:
-//! - **Top list fade mask (`shaders/artist-list-mask.frag`)**: GPUI 0.2.2 in
-//!   Meliora exposes no custom per-container `ShaderEffect` fragment-shader mask.
-//!   Scrolling sections flow cleanly underneath the opaque sticky hero surface
-//!   (`.overflow_hidden().occlude()`) with a subtle 1px bottom hairline fading
-//!   in once collapse begins; underlying scrolling and virtualization are
-//!   completely preserved. Exact shader uniform math remains verified in
-//!   `hero_layout::compute_hero_list_mask`.
+//! - **Top list fade mask**: the shared opaque artwork field is composited
+//!   over the scrolled list with the original smoothstep ramp in artist_backdrop.
+//!   Hero controls are painted above that fade; the former hard gradient and
+//!   separator are no longer used.
 //! - **Artist backdrop, portrait, and signature**: Meliora SQLite has no
 //!   artist-visual, portrait, or signature source. `artistArtworkReady` and
 //!   `signature_ready` stay `false` without fabricating images; the default
 //!   rounded square cover (`y: 70`, `side: min(108, heroHeight - 198)`, `r: 16`,
 //!   `heroHeight > 230`, `showShadow: false`) and centered `artistNameFallback`
-//!   are always rendered. The hero backing uses `ArtistBackdrop.qml:72`
-//!   `#253a35` (with subtle `#1d2e2a` vertical depth floor) so literal QML
-//!   `#f1f5f1` / `#263e34` Play button, `"white"` artist name, and
-//!   `darkMode: true` Favorite button maintain strong contrast in both dark and
-//!   light Meliora themes. Full-window blurred `ArtistBackdrop.qml` is deferred
-//!   outside #52.
-//! - **Artist favorite button**: Meliora SQLite has no artist-favorites table
-//!   or backend toggle; `artistFavoriteButton` remains in its exact QML slot
-//!   (`rightMargin: 24`, `diameter: 34`, `LISTENFREE_HEART`, `darkMode: true`,
-//!   `opacity: 0.38`, disabled) with a truthful tooltip and no fake state.
+//!   are rendered over the actual local cover field and scrolling fade mask.
+//! - **Artist favorite button**: exact QML slot and motion, connected to the
+//!   original local collection snapshot in My Lists; no bulk song-like mutation.
 //! - **Wheel forwarding units**: `artistStickyHeader` forwards wheel deltas via
 //!   `ev.delta.pixel_delta(window.line_height()).y`, matching
 //!   `meliora-ui-core/src/components/scrollbar.rs:660` (rather than Qt's
@@ -44,7 +34,7 @@
 //!   `artistStickyHeader` keeps exact 3-slot QML geometry without dropping
 //!   existing functionality.
 
-use std::{rc::Rc, time::Instant};
+use std::{rc::Rc, sync::Arc, time::Instant};
 
 use cntp_i18n::tr;
 use gpui::{
@@ -53,6 +43,7 @@ use gpui::{
     Styled, Window, div, point, prelude::FluentBuilder, px,
     rgb, rgba,
 };
+use meliora_library::{local_collection::LocalCollectionKey,types::Track};
 use meliora_playback::{
     interface::{PlaybackInterface, replace_queue},
     queue::QueueItemData,
@@ -62,7 +53,7 @@ use crate::ui::{
     components::{
         button::{ButtonSize, button},
         icons::{
-            CIRCLE_PLUS, CROSS, LISTENFREE_HEART, LISTENFREE_MUSIC, LISTENFREE_PAUSE,
+            CIRCLE_PLUS, CROSS, LISTENFREE_HEART, LISTENFREE_HEART_FILLED, LISTENFREE_MUSIC, LISTENFREE_PAUSE,
             LISTENFREE_PLAY, SHUFFLE, icon,
         },
         input::PlayPause,
@@ -82,6 +73,9 @@ pub(crate) type TrackListingProvider = Rc<dyn Fn(&mut App) -> Vec<QueueItemData>
 
 pub(crate) struct ArtistHeroProps {
     pub(crate) artist_id: i64,
+    pub(crate) favorite_host:gpui::Entity<super::super::local_favorites::LocalFavorites>,
+    pub(crate) favorite_tracks:Arc<Vec<Track>>,
+    pub(crate) favorite_ready:bool,
     pub(crate) display_name: SharedString,
     pub(crate) cover_source: Option<ArtistHeroArtworkSource>,
     pub(crate) has_available_tracks: bool,
@@ -356,31 +350,57 @@ fn render_play_button(
         .into_any_element()
 }
 
-fn render_favorite_button_disabled(m: &ArtistHeroLayout) -> AnyElement {
-    div()
-        .id("artist-favorite-button")
-        .absolute()
-        .left(px(m.favorite_x))
-        .top(px(m.favorite_y))
-        .size(px(m.favorite_diameter))
-        .rounded_full()
-        .bg(rgba(hero_layout::FAVORITE_SURFACE_RGBA))
-        .border_1()
-        .border_color(rgba(hero_layout::FAVORITE_BORDER_RGBA))
-        .flex()
-        .items_center()
-        .justify_center()
-        .opacity(hero_layout::ROUND_BUTTON_DISABLED_OPACITY)
-        .cursor_default()
-        .tooltip(build_tooltip(tr!(
-            "ARTIST_FAVORITE_UNAVAILABLE",
-            "Artist favorites are not yet available"
-        )))
-        .child(
-            icon(LISTENFREE_HEART)
-                .size(px(m.favorite_glyph_size))
-                .text_color(rgb(hero_layout::FAVORITE_GLYPH_RGB)),
-        )
+fn render_favorite_button(artist_id:i64,m:&ArtistHeroLayout,
+    host:gpui::Entity<super::super::local_favorites::LocalFavorites>,tracks:Arc<Vec<Track>>,ready:bool,
+    window:&mut Window,cx:&mut App)->AnyElement{
+    let key=LocalCollectionKey::Artist(artist_id);
+    let saved=host.read(cx).saved(key);
+    let enabled=ready&&host.read(cx).can_mutate();
+    let language=&cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.language;
+    let cn=language.is_empty()||language.starts_with("zh");
+    let label:SharedString=match (enabled,saved,cn){
+        (false,_,true)=>"暂时无法收藏艺术家",
+        (false,_,false)=>"Artist collection is not available yet",
+        (_,true,true)=>"取消收藏艺术家",
+        (_,true,false)=>"Remove favorite artist",
+        (_,false,true)=>"收藏艺术家",
+        (_,false,false)=>"Save artist collection",
+    }.into();
+    let motion=window.use_keyed_state(("artist-favorite-motion",artist_id as u64),cx,|_,_|PlayButtonMotion::new());
+    let reduced=reduced_motion_enabled(cx);
+    let (scale,hovered,pressed,animating)=motion.update(cx,|s,_|{
+        s.retarget(enabled,reduced);
+        let animating=s.advance(Instant::now(),reduced);
+        (s.scale,s.hovered,s.pressed,animating)
+    });
+    if animating{window.request_animation_frame();}
+    let visual=m.favorite_diameter*scale;
+    let inset=(m.favorite_diameter-visual)*0.5;
+    let hover=motion.clone();let down=motion.clone();let up=motion.clone();let out=motion;
+    div().id("artist-favorite-button").absolute().left(px(m.favorite_x)).top(px(m.favorite_y))
+        .size(px(m.favorite_diameter)).rounded_full().tooltip(build_tooltip(label))
+        .when(enabled,|d|d.cursor_pointer()
+            .on_hover(move|yes,_,cx|{let reduced=reduced_motion_enabled(cx);hover.update(cx,|s,cx|{
+                s.hovered=*yes;if !*yes{s.pressed=false;}s.retarget(true,reduced);cx.notify();
+            });})
+            .on_mouse_down(MouseButton::Left,move|_,_,cx|{let reduced=reduced_motion_enabled(cx);down.update(cx,|s,cx|{
+                s.pressed=true;s.retarget(true,reduced);cx.notify();
+            });})
+            .on_mouse_up(MouseButton::Left,move|_,_,cx|{let reduced=reduced_motion_enabled(cx);up.update(cx,|s,cx|{
+                s.pressed=false;s.retarget(true,reduced);cx.notify();
+            });})
+            .on_mouse_up_out(MouseButton::Left,move|_,_,cx|{let reduced=reduced_motion_enabled(cx);out.update(cx,|s,cx|{
+                s.pressed=false;s.retarget(true,reduced);cx.notify();
+            });})
+            .on_click(move|_,_,cx|{host.update(cx,|host,cx|host.toggle(key,tracks.iter().map(|t|t.id).collect(),cx));}))
+        .when(!enabled,|d|d.opacity(hero_layout::ROUND_BUTTON_DISABLED_OPACITY).cursor_default())
+        .child(div().absolute().left(px(inset)).top(px(inset)).size(px(visual)).rounded_full()
+            .bg(rgba(if saved{0xffffff30}else{hero_layout::FAVORITE_SURFACE_RGBA}))
+            .when(!saved,|d|d.border_1().border_color(rgba(hero_layout::FAVORITE_BORDER_RGBA)))
+            .flex().items_center().justify_center()
+            .when(pressed||hovered,|d|d.child(div().absolute().inset_0().rounded_full().bg(rgba(if pressed{0xffffff38}else{0xffffff24}))))
+            .child(icon(if saved{LISTENFREE_HEART_FILLED}else{LISTENFREE_HEART})
+                .size(px(m.favorite_glyph_size*scale)).text_color(rgb(hero_layout::FAVORITE_GLYPH_RGB))))
         .into_any_element()
 }
 
@@ -548,7 +568,8 @@ pub(crate) fn render_artist_sticky_hero(
                     ),
             )
         })
-        .child(render_favorite_button_disabled(&m))
+        .child(render_favorite_button(props.artist_id,&m,props.favorite_host,props.favorite_tracks,
+            props.favorite_ready,window,cx))
 
         .into_any_element()
 }
