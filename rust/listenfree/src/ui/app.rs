@@ -92,6 +92,7 @@ pub(crate) struct MainWindow {
     pub metadata_match: Option<Entity<super::library::metadata_match::ListenFreeMetadataMatchDialog>>,
     pub lyric_match: Option<Entity<super::lyrics::listenfree_match::ListenFreeLyricsMatchDialog>>,
     pub track_editor_generation: u64,
+    pub lyric_direct_generation: u64,
     canvas_transition: meliora_ui_core::canvas_background::ColorTransition,
     artwork_background: Entity<super::global_background::GlobalBackground>,
     detail_motion: DetailMotion,
@@ -631,10 +632,14 @@ fn build_main_window(
             cx.notify();
         })
         .detach();
-        cx.observe(&immersive, |_, _, cx| {
+        cx.observe(&immersive, |this: &mut MainWindow, flag, cx| {
+            if !*flag.read(cx){this.lyric_direct_generation=this.lyric_direct_generation.wrapping_add(1);}
             cx.notify();
-        })
-        .detach();
+        }).detach();
+        let match_track=cx.global::<PlaybackInfo>().current_track.clone();
+        cx.observe(&match_track,|this: &mut MainWindow,_,_|{
+            this.lyric_direct_generation=this.lyric_direct_generation.wrapping_add(1);
+        }).detach();
 
         // 侧边栏宽度/折叠状态不在这里观察：真正的消费者（Sidebar、Header）各自
         // observe 这些实体，MainWindow 级观察只会在折叠动画期间引发整窗逐帧重建。
@@ -658,6 +663,7 @@ fn build_main_window(
             lyrics_model.clone(),
             main_handle,
         ));
+        cx.defer(crate::ui::library::pending_local_lyrics::pump);
 
         // 主窗口关闭 → 联动关闭悬浮窗：避免"只剩悬浮窗"的孤儿会话（应用
         // 无托盘，悬浮窗自身无法重建主窗口），随后全部窗口关闭自然退出。
@@ -741,6 +747,7 @@ fn build_main_window(
             metadata_match: None,
             lyric_match: None,
             track_editor_generation: 0,
+            lyric_direct_generation: 0,
         }
     });
 

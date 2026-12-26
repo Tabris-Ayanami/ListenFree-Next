@@ -2358,6 +2358,32 @@ mod tests {
     }
 
     #[test]
+    fn actual_current_and_prepared_decoders_hold_media_write_lease() {
+        use meliora_core::media::local_write_lease::{try_writer,WriteLeaseError};
+        let _lock=engine_lock();
+        configure_dummy_device(44_100,"S16",2);
+        register_test_media_providers();
+        let (_dir,items)=wav_dir_items("lf-decoder-write-lease",1);
+        let path=items[0].get_path().clone();
+        let (mut thread,_rx)=thread_with_queue(items);
+        thread.engine.initialize().unwrap();
+        thread.engine.prepare_next(&path,None);
+        let deadline=Instant::now()+Duration::from_secs(2);
+        loop {
+            if let Some(report)=thread.engine.poll_prepared(){assert!(report.succeeded);break;}
+            assert!(Instant::now()<deadline,"prepare timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(try_writer(&path),Err(WriteLeaseError::Busy)));
+        // Attaching the actual prepared stream transfers the reader lease.
+        thread.engine.open(&path,false,None).unwrap();
+        assert!(matches!(try_writer(&path),Err(WriteLeaseError::Busy)));
+        thread.engine.stop();
+        thread.engine.drop_prepared();
+        assert!(try_writer(&path).is_ok());
+    }
+
+    #[test]
     fn core_queue_revision_is_checked_by_playback_thread_before_index_mutation(){
         use crate::core_control::CoreRequest;
         let (_dir,items)=wav_dir_items("lf-core-revision",3);

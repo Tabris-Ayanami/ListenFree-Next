@@ -3,7 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use meliora_core::media::http_source::MediaAccess;
+use meliora_core::media::{http_source::MediaAccess,local_write_lease::MediaLease};
 use tracing::{debug, info};
 
 use meliora_core::{
@@ -40,6 +40,7 @@ pub struct PreparedMedia {
     pub(crate) stream: Box<dyn MediaStream>,
     pub(crate) duration_ms: Option<u64>,
     pub(crate) access: MediaAccess,
+    pub(crate) lease: Option<MediaLease>,
 }
 
 /// 媒体流管理的控制器。
@@ -49,6 +50,7 @@ pub struct MediaController {
     media_stream: Option<Box<dyn MediaStream>>,
     current_path: Option<PathBuf>,
     access: MediaAccess,
+    lease: Option<MediaLease>,
 }
 
 impl MediaController {
@@ -57,6 +59,7 @@ impl MediaController {
             media_stream: None,
             current_path: None,
             access: MediaAccess::default(),
+            lease: None,
         }
     }
 
@@ -73,12 +76,13 @@ impl MediaController {
         refresh: Option<meliora_core::media::http_source::MediaUrlRefresh>,
         purpose: OpenPurpose,
         access: MediaAccess,
-    ) -> Result<(Box<dyn MediaStream>, Option<u64>), PlaybackStartError> {
+    ) -> Result<(Box<dyn MediaStream>, Option<u64>, Option<MediaLease>), PlaybackStartError> {
+        #[cfg(feature = "online_sources")]
+        if !access.validate_path(path) {return Err(PlaybackStartError::MediaError("media access denied".into()));}
+        let lease=meliora_core::media::local_write_lease::reader(path).map_err(|e|PlaybackStartError::MediaError(format!("Cannot coordinate local tag access: {e}")))?;
         // 远端 HTTP(S) 流绕过基于文件的提供者查找
         #[cfg(feature = "online_sources")]
-        let src = if !access.validate_path(path) {
-            return Err(PlaybackStartError::MediaError("media access denied".into()));
-        } else if meliora_core::media::is_http_path(path) {
+        let src = if meliora_core::media::is_http_path(path) {
             meliora_core::media::http_source::open_http_media_with_access(
                 path,
                 refresh,
@@ -112,7 +116,7 @@ impl MediaController {
             .map_err(|e| PlaybackStartError::MediaError(format!("Unable to get channels: {e}")))?;
 
         let duration_ms = media_stream.duration_ms().ok();
-        Ok((media_stream, duration_ms))
+        Ok((media_stream, duration_ms, lease))
     }
 
     /// 打开媒体文件并准备好播放。
@@ -132,11 +136,12 @@ impl MediaController {
         // 先关掉已有的流
         self.close();
 
-        let (media_stream, duration_ms) =
+        let (media_stream, duration_ms, lease) =
             Self::open_stream(path, refresh, OpenPurpose::Playback, access.clone())?;
         self.access = access;
 
         self.media_stream = Some(media_stream);
+        self.lease=lease;
         self.current_path = Some(path.to_path_buf());
 
         info!(
@@ -166,6 +171,7 @@ impl MediaController {
 
         let duration_ms = prepared.duration_ms;
         self.media_stream = Some(prepared.stream);
+        self.lease=prepared.lease;
         // 预打开阶段刻意不带缓存副作用；流挂上时按最终路径补布防（缓存
         // 已存在则 audio_cache 自行短路）。
         #[cfg(feature = "online_sources")]
@@ -188,6 +194,7 @@ impl MediaController {
             stream.close();
         }
 
+        self.lease=None; // decoder has already closed the file
         self.current_path = None;
         self.access = MediaAccess::default();
     }

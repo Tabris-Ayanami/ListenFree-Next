@@ -185,7 +185,7 @@ struct PrepareOutcome {
     path: PathBuf,
     transport_path: PathBuf,
     access: meliora_core::media::http_source::MediaAccess,
-    result: Result<(Box<dyn MediaStream>, Option<u64>), String>,
+    result: Result<(Box<dyn MediaStream>, Option<u64>, Option<meliora_core::media::local_write_lease::MediaLease>), String>,
 }
 
 /// 交给后台预备的重试钩子：打开下一曲的媒体失败时（过期的签名 URL），钩子从
@@ -449,7 +449,7 @@ impl AudioEngine {
                     .take()
                     .unwrap_or_else(|| outcome.path.clone());
                 match outcome.result {
-                    Ok((stream, duration_ms)) => {
+                    Ok((stream, duration_ms, lease)) => {
                         info!(
                             path = %meliora_core::media::redact_media_path(&outcome.path.to_string_lossy()),
                             "next track pre-opened for gapless advance"
@@ -460,6 +460,7 @@ impl AudioEngine {
                             stream,
                             duration_ms,
                             access: outcome.access.clone(),
+                            lease,
                         });
                         Some(PrepareReport {
                             requested,

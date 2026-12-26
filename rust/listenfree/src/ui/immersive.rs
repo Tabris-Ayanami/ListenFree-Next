@@ -1411,7 +1411,7 @@ impl Render for ClassicLyricsView {
                             this.lyric_menu=None;
                             focus
                         });
-                        crate::ui::library::lyric_match_host::open_online(focus,cx);
+                        crate::ui::library::lyric_match_host::open_current(focus,cx);
                     }
                 })
             } else {lyric_context::content(cx,false,|_,_,_|{})};

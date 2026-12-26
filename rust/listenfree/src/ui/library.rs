@@ -9,6 +9,7 @@ pub(crate) fn dismiss_lyric_match_on_source_change(cx:&mut gpui::App) {
     cx.defer(|cx| {
         if let Some(window)=crate::ui::app::find_main_window(cx) {
             let _=window.update(cx,|main,window,cx|{
+                main.lyric_direct_generation=main.lyric_direct_generation.wrapping_add(1);
                 if main.lyric_match.take().is_some() {
                     if let Some(editor)=main.track_editor.as_ref().filter(|e|e.read(cx).session().is_open()) {
                         editor.read(cx).lyric_return_focus(cx).focus(window,cx);
@@ -241,6 +242,7 @@ mod table_shell;
 mod table_view_header;
 pub(crate) mod track_editor;
 pub(crate) mod track_editor_io;
+pub(crate) mod pending_local_lyrics;
 pub(crate) mod track_editor_host;
 pub mod track_item;
 mod track_view;

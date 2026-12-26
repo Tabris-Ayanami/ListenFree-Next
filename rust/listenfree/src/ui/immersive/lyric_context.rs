@@ -242,7 +242,7 @@ pub(super) fn content(
     let p = Palette::from_app(cx);
     let label = |cn: &'static str, en: &'static str| if zh { cn } else { en };
     #[cfg(feature = "online_sources")]
-    let match_enabled = crate::ui::library::lyric_match_host::online_available(cx);
+    let match_enabled = crate::ui::library::lyric_match_host::match_available(cx);
     #[cfg(not(feature = "online_sources"))]
     let match_enabled = false;
     div().w_full().flex().flex_col().gap(px(8.)).p(px(14.))
@@ -251,8 +251,8 @@ pub(super) fn content(
             .flex().items_center().justify_center().text_size(px(14.)).font_weight(FontWeight::MEDIUM)
             .when(match_enabled && interactive,|d|d.cursor_pointer().hover(|d|d.bg(p.action_hover)).active(|d|d.bg(p.action_pressed)).on_click(on_match))
             .when(!match_enabled,|d|d.opacity(0.42).tooltip(crate::ui::components::tooltip::build_tooltip(
-                SharedString::from(label("在线匹配需重新连接授权音源；本地文件请在歌曲信息的歌词页匹配",
-                "Online matching requires a reconnected authorized source. For local tracks use Track information > Lyrics.")))))
+                SharedString::from(label("匹配需授权并重新连接音源；本地文件支持可写 FLAC／MP3",
+                "Matching requires a reconnected authorized source; local files must be writable FLAC or MP3.")))))
             .child(label("歌词匹配", "Match lyrics")))
         .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD)
             .text_color(p.text).child(label("歌词显示", "Lyrics display")))

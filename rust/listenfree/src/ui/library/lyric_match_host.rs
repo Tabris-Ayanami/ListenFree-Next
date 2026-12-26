@@ -53,6 +53,10 @@ enum Target {
         path: String,
     },
     Online(MatchedTarget),
+    Local {
+        snapshot: Arc<super::track_editor_io::Snapshot>,
+        selection: meliora_core::source_store::SourceSelection,
+    },
 }
 struct Host {
     snapshot: LyricMatchSnapshot,
@@ -86,6 +90,9 @@ impl Host {
                         .is_some_and(|d| d.matches_identity(*track_id, path))
             }),
             Target::Online(key) => online_target_matches(key, cx),
+            Target::Local { snapshot, .. } => {
+                local_target_matches(Path::new(&snapshot.data.path), cx)
+            }
         }
     }
     fn matches(&self, generation: LyricMatchGeneration, cx: &App) -> bool {
@@ -640,6 +647,11 @@ fn event(
                         return;
                     }
                 }
+                if let Target::Local { selection, .. } = &s.target {
+                    if row.key.selection() != selection {
+                        return;
+                    }
+                }
                 (s.target.clone(), row.raw.clone())
             };
             match target {
@@ -656,6 +668,50 @@ fn event(
                             dismiss(d, h, cx);
                         }
                     }
+                }
+                Target::Local {
+                    snapshot,
+                    selection,
+                } => {
+                    let state = h.clone();
+                    {
+                        let mut s = h.borrow_mut();
+                        s.applying = true;
+                        s.cancel();
+                        s.snapshot.busy = false;
+                        s.snapshot.capabilities.apply = false;
+                        s.snapshot.capabilities.search = false;
+                        s.snapshot.capabilities.preview = false;
+                    }
+                    sync(d, h, cx);
+                    let path = std::path::PathBuf::from(&snapshot.data.path);
+                    let pool = cx.global::<crate::ui::app::Pool>().0.clone();
+                    cx.spawn(async move|this,cx|{
+                        let result=meliora_core::RUNTIME.spawn(async move{
+                            let selected=meliora_core::source_store::current_selection(&meliora_core::source_store::profile_store()).ok().flatten();
+                            if selected.as_ref()!=Some(&selection){return false;}
+                            super::pending_local_lyrics::enqueue(&pool,&snapshot,&raw).await.is_ok()
+                        }).await.unwrap_or(false);
+                        if result {
+                            let _=cx.update(move|cx|{
+                                crate::ui::lyrics::refresh_matched_local(&path,cx);
+                                super::pending_local_lyrics::pump(cx);
+                                meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::success(
+                                    cntp_i18n::tr!("LF_LOCAL_LYRIC_PENDING","Lyrics matched. Embedded tags will be saved after the decoder releases the file.")));
+                            });
+                        }
+                        let _=this.update(cx,|dialog,cx|{
+                            if result{
+                                dismiss(dialog,&state,cx);
+                            }else{
+                                {let mut h=state.borrow_mut();h.applying=false;
+                                h.snapshot.capabilities.apply=true;h.snapshot.capabilities.search=true;
+                                h.snapshot.capabilities.preview=true;
+                                h.snapshot.error=Some(h.msg("歌词保存任务创建失败，或音源授权已失效","Could not queue lyric saving, or source authorization changed."));}
+                                sync(dialog,&state,cx);
+                            }
+                        });
+                    }).detach();
                 }
                 Target::Online(target) => {
                     let state = h.clone();
@@ -819,7 +875,132 @@ fn online_target_matches(target: &MatchedTarget, cx: &App) -> bool {
         }
     }
 }
-pub(crate) fn online_available(cx: &App) -> bool {
+fn local_candidate(path: &Path) -> bool {
+    path.is_absolute()
+        && !meliora_core::media::is_http_path(path)
+        && path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("flac") || s.eq_ignore_ascii_case("mp3"))
+}
+fn local_target_matches(path: &Path, cx: &App) -> bool {
+    use crate::ui::models::{Models, PlaybackInfo};
+    local_candidate(path)
+        && *cx.global::<Models>().immersive.read(cx)
+        && meliora_core::online_sources::lx_resolver::lyric_match_probe_available()
+        && cx
+            .global::<PlaybackInfo>()
+            .current_track
+            .read(cx)
+            .as_ref()
+            .is_some_and(|t| t.get_path() == path)
+}
+fn open_local(
+    path: std::path::PathBuf,
+    selection: meliora_core::source_store::SourceSelection,
+    focus: Option<gpui::FocusHandle>,
+    cx: &mut App,
+) {
+    if !local_target_matches(&path, cx) {
+        return;
+    }
+    cx.defer(move |cx| {
+        let Some(window) = crate::ui::app::find_main_window(cx) else {
+            return;
+        };
+        let _ = window.update(cx, |main, _, cx| {
+            if main
+                .lyric_match
+                .as_ref()
+                .is_some_and(|d| d.read(cx).is_open())
+                || main
+                    .track_editor
+                    .as_ref()
+                    .is_some_and(|e| e.read(cx).session().is_open())
+            {
+                return;
+            }
+            main.lyric_direct_generation = main.lyric_direct_generation.wrapping_add(1);
+            let generation = main.lyric_direct_generation;
+            let pool = cx.global::<crate::ui::app::Pool>().0.clone();
+            let query_path = path.clone();
+            cx.spawn(async move |weak, cx| {
+                let result = meliora_core::RUNTIME
+                    .spawn(async move {
+                        let id = meliora_library::db::get_track_by_path(&pool, &query_path)
+                            .await
+                            .ok()
+                            .flatten()
+                            .map_or(0, |t| t.id);
+                        meliora_core::RUNTIME
+                            .spawn_blocking(move || {
+                                super::track_editor_io::read_track(id, &query_path)
+                            })
+                            .await
+                            .ok()?
+                            .ok()
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                let _ = weak.update(cx, |main, cx| {
+                    if main.lyric_direct_generation != generation
+                        || !local_target_matches(&path, cx)
+                    {
+                        return;
+                    }
+                    let Some(snapshot) = result.filter(|s| s.can_save) else {
+                        meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::warning(
+                            cntp_i18n::tr!(
+                                "LF_LOCAL_LYRIC_UNWRITABLE",
+                                "This local file cannot be safely tagged."
+                            ),
+                        ));
+                        return;
+                    };
+                    let mut title = clean(&snapshot.data.fields.title);
+                    let artist = clean(&snapshot.data.fields.artist);
+                    let filename = title.is_empty();
+                    if filename {
+                        title = path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_owned();
+                    }
+                    let mut query = if filename {
+                        title.clone()
+                    } else {
+                        format!("{title} {artist}").trim().to_owned()
+                    };
+                    if !query_is_safe(&query) {
+                        query.clear();
+                    }
+                    let seed = Seed {
+                        title,
+                        artist,
+                        album: clean(&snapshot.data.fields.album),
+                        duration_ms: Some(snapshot.duration_ms),
+                    };
+                    main.lyric_match = Some(open_target(
+                        Target::Local {
+                            snapshot: Arc::new(snapshot),
+                            selection,
+                        },
+                        seed,
+                        query,
+                        filename,
+                        focus,
+                        cx,
+                    ));
+                    cx.notify();
+                });
+            })
+            .detach();
+        });
+    });
+}
+pub(crate) fn match_available(cx: &App) -> bool {
     use crate::ui::models::{Models, PlaybackInfo};
     if !*cx.global::<Models>().immersive.read(cx)
         || !meliora_core::online_sources::lx_resolver::lyric_match_probe_available()
@@ -830,7 +1011,8 @@ pub(crate) fn online_available(cx: &App) -> bool {
         return false;
     };
     let path = track.get_path();
-    crate::ui::lyrics::Lyrics::authorized_item(path, cx).is_some()
+    local_candidate(path)
+        || crate::ui::lyrics::Lyrics::authorized_item(path, cx).is_some()
         || (cx
             .global::<SettingsGlobal>()
             .model
@@ -839,7 +1021,7 @@ pub(crate) fn online_available(cx: &App) -> bool {
             .bilibili_source_enabled
             && crate::ui::lyrics::Lyrics::authorized_bili_item(path, cx).is_some())
 }
-pub(crate) fn open_online(focus: Option<gpui::FocusHandle>, cx: &mut App) {
+pub(crate) fn open_current(focus: Option<gpui::FocusHandle>, cx: &mut App) {
     use crate::ui::models::PlaybackInfo;
     use meliora_core::online_sources::lx_resolver::selection_for_lyrics;
     let unavailable = |cx: &App| {
@@ -876,7 +1058,12 @@ pub(crate) fn open_online(focus: Option<gpui::FocusHandle>, cx: &mut App) {
         unavailable(cx);
         return;
     };
-    let path = track.get_path();
+    let path = track.get_path().clone();
+    if local_candidate(&path) {
+        open_local(path, selection, focus, cx);
+        return;
+    }
+    let path = path.as_path();
     let (target, item) = if let Some((key, display)) =
         crate::ui::lyrics::Lyrics::authorized_item(path, cx)
     {

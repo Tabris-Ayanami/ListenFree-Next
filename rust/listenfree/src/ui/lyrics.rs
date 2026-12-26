@@ -221,6 +221,20 @@ pub(crate) fn refresh_matched_online(path: &std::path::Path, cx: &mut App) {
     });
 }
 
+pub(crate) fn refresh_matched_local(path:&std::path::Path,cx:&mut App) {
+    let Some(model)=cx.try_global::<crate::ui::desktop_lyrics::DesktopLyricsState>().map(|s|s.lyrics.clone())else{return;};
+    model.update(cx,|this,cx|{
+        this.lyric_cache.remove(path);
+        this.lyric_cache_order.retain(|p|p!=path);
+        let track=cx.global::<PlaybackInfo>().current_track.read(cx).clone();
+        if !track.as_ref().is_some_and(|t|t.get_path()==path){return;}
+        this.load_generation=this.load_generation.wrapping_add(1);
+        let visible=*cx.global::<Models>().show_lyrics.read(cx)||*cx.global::<Models>().immersive.read(cx)||crate::ui::desktop_lyrics::is_open(cx);
+        this.load_pending=!visible;
+        if visible {this.load_lyrics_for_track(track,cx);}else{this.reset_track_state();cx.notify();}
+    });
+}
+
 impl Lyrics {
     pub fn new(cx: &mut App) -> Entity<Self> {
         cx.new(|cx| {
@@ -256,6 +270,7 @@ impl Lyrics {
                 || crate::ui::desktop_lyrics::is_open(cx);
 
             cx.observe(&current_track, |this: &mut Lyrics, ct, cx| {
+                cx.defer(crate::ui::library::pending_local_lyrics::pump);
                 let track = ct.read(cx).clone();
                 // 每首歌主题色跟随曲目切换；放在所有提前 return 的分支之前，
                 // 在线歌词路径同样生效。
@@ -284,6 +299,7 @@ impl Lyrics {
             // 主题色；封面键未变化时 resolve_accent 直接返回，重复触发无成本。
             let queue = cx.global::<Models>().queue.clone();
             cx.observe(&queue, |this: &mut Lyrics, _, cx| {
+                cx.defer(crate::ui::library::pending_local_lyrics::pump);
                 this.resolve_accent(cx);
                 #[cfg(feature = "online_sources")]
                 if this.load_pending && Lyrics::visible(cx) {
@@ -389,6 +405,7 @@ impl Lyrics {
             let playback_state = cx.global::<PlaybackInfo>().playback_state.clone();
 
             cx.observe(&playback_state, |this, _state, cx| {
+                cx.defer(crate::ui::library::pending_local_lyrics::pump);
                 this.karaoke_clock.reset(this.position_ms, Instant::now());
                 if let Some(lines) = &this.parsed {
                     this.list_state.remeasure_items(0..virtual_lyric_count(lines.len()));
@@ -506,6 +523,10 @@ impl Lyrics {
         pool: &sqlx::SqlitePool,
         path: std::path::PathBuf,
     ) -> (Option<String>, Option<Arc<Vec<LrcLine>>>) {
+        if let Some(raw)=crate::ui::library::pending_local_lyrics::visible_pending(pool,&path).await {
+            let parsed=parse_lyrics(&raw).map(Arc::new);
+            return (Some(raw),parsed);
+        }
         // The original ListenFree PortableSession::loadLyrics first reads
         // an existing .lrc, then embedded tags. Retain Meliora's .krc
         // compatibility as fallback, not as an override that would mask an
@@ -528,7 +549,11 @@ impl Lyrics {
         let content = match meliora_library::db::get_track_by_path(pool, &path)
             .await.ok().flatten() {
             Some(track) => meliora_library::db::lyrics_for_track(pool, track.id).await.ok().flatten(),
-            None => None,
+            None => {
+                let p=path.clone();
+                meliora_core::RUNTIME.spawn_blocking(move||crate::ui::library::track_editor_io::embedded_lyrics(&p).ok())
+                    .await.ok().flatten().filter(|raw|!raw.trim().is_empty())
+            },
         };
         if let Some(content) = content.filter(|raw| !raw.trim().is_empty()) {
             let parsed = parse_lyrics(&content).map(Arc::new);

@@ -108,7 +108,7 @@ fn local_regular(path: &Path) -> Result<Metadata> {
     Ok(meta)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Stamp {
     canonical: PathBuf,
     len: u64,
@@ -164,6 +164,37 @@ fn stamp(path: &Path) -> Result<Stamp> {
     })
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct PendingProtection {
+    source:Stamp,
+    sidecar:Option<Stamp>,
+}
+impl Stamp {
+    fn fast_matches(&self,path:&Path)->Result<bool>{
+        let meta=local_regular(path)?;
+        if self.canonical!=fs::canonicalize(path)? || self.len!=meta.len() || self.modified!=meta.modified()? {return Ok(false);}
+        #[cfg(unix)] {
+            use std::os::unix::fs::MetadataExt;
+            if self.inode!=(meta.dev(),meta.ino()){return Ok(false);}
+        }
+        #[cfg(windows)] {if self.identity!=file_identity(&File::open(path)?)?{return Ok(false);}}
+        Ok(true)
+    }
+}
+impl PendingProtection {
+    pub(crate) fn fast_matches(&self,path:&Path)->Result<bool>{
+        if !self.source.fast_matches(path)? {return Ok(false);}
+        let lrc=path.with_extension("lrc");
+        match &self.sidecar {
+            Some(s)=>s.fast_matches(&lrc),
+            None=>match fs::symlink_metadata(&lrc){
+                Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(true),
+                Ok(_)=>Ok(false),
+                Err(e)=>Err(e.into()),
+            }
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub(super) struct Snapshot {
     pub data: TrackEditorData,
@@ -171,6 +202,12 @@ pub(super) struct Snapshot {
     sidecar: Option<Stamp>,
     pub can_save: bool,
     pub duration_ms: u64,
+}
+
+impl Snapshot {
+    pub(super) fn protection(&self)->PendingProtection {
+        PendingProtection{source:self.source.clone(),sidecar:self.sidecar.clone()}
+    }
 }
 
 fn writable_type(file: FileType) -> bool {
@@ -281,9 +318,12 @@ fn writable_keys(tag: &Tag, field: EditorField) -> Vec<ItemKey> {
     item_keys(field, tag.tag_type())
 }
 
-fn write_changes(tag: &mut Tag, draft: &EditorDraft) -> Result<()> {
+fn dirty(draft:&EditorDraft,field:EditorField,force_lyrics:bool)->bool {
+    draft.is_field_dirty(field)||(force_lyrics&&field==EditorField::Lyrics)
+}
+fn write_changes(tag: &mut Tag, draft: &EditorDraft,force_lyrics:bool) -> Result<()> {
     for field in FIELDS {
-        if !draft.is_field_dirty(field) { continue; }
+        if !dirty(draft,field,force_lyrics) { continue; }
         let keys = writable_keys(tag, field);
         let k = keys[0];
         for alias in keys { tag.remove_key(alias); }
@@ -303,6 +343,22 @@ pub(super) fn save_track(snapshot: &Snapshot, draft: &EditorDraft) -> Result<boo
     save_track_with_artwork(snapshot,draft,None)
 }
 pub(super) fn save_track_with_artwork(snapshot: &Snapshot, draft: &EditorDraft, artwork: Option<&super::metadata_artwork::StagedArtwork>) -> Result<bool> {
+    save_with_options(snapshot,draft,artwork,false)
+}
+pub(super) fn save_matched_lyrics(snapshot:&Snapshot,raw:String)->Result<bool> {
+    let mut draft=EditorDraft::from_data(&snapshot.data);
+    draft.set_field(EditorField::Lyrics,raw);
+    save_with_options(snapshot,&draft,None,true)
+}
+pub(crate) fn embedded_lyrics(path:&Path)->Result<String>{
+    local_regular(path)?;
+    Ok(fields(&lofty::read_from_path(path)?).lyrics)
+}
+pub(super) fn already_matched(path:&Path,raw:&str)->Result<bool>{
+    if embedded_lyrics(path)?!=raw{return Ok(false);}
+    Ok(existing_sidecar(path)?.is_none_or(|(_,text)|text==raw))
+}
+fn save_with_options(snapshot:&Snapshot,draft:&EditorDraft,artwork:Option<&super::metadata_artwork::StagedArtwork>,force_lyrics:bool)->Result<bool>{
     ensure!(snapshot.can_save && draft.matches_identity(snapshot.data.id, &snapshot.data.path), "该文件不可写或编辑身份已失效");
     ensure!(draft.initial_fields == snapshot.data.fields && draft.initial_artwork==snapshot.data.artwork, "封面或草稿身份已失效，请重新打开");
     let replacement_picture=if draft.is_artwork_dirty() {
@@ -310,8 +366,11 @@ pub(super) fn save_track_with_artwork(snapshot: &Snapshot, draft: &EditorDraft, 
         ensure!(matches!(&draft.artwork_replacement,Some(EditorArtworkRef::ImagePath(path)) if Path::new(path)==artwork.path), "已选封面身份失效");
         Some(artwork.picture()?)
     } else {None};
-    if !draft.is_dirty() { return Ok(false); }
+    if !draft.is_dirty()&&!force_lyrics { return Ok(false); }
     let path = Path::new(&snapshot.data.path);
+    // A busy decoder/preload should not cause a full staging copy. Drop the
+    // preliminary lease immediately; the final lease covers only replacement.
+    drop(meliora_core::media::local_write_lease::try_writer(path)?);
     ensure!(stamp(path)? == snapshot.source, "文件已被其他程序修改，请重新打开");
     let meta = local_regular(path)?;
     ensure!(!meta.permissions().readonly(), "文件只读");
@@ -330,7 +389,7 @@ pub(super) fn save_track_with_artwork(snapshot: &Snapshot, draft: &EditorDraft, 
     if tagged.primary_tag().is_none() { tagged.insert_tag(Tag::new(tag_type)); }
     let original_tags = tagged.tags().to_vec();
     let tag = tagged.primary_tag_mut().context("没有可编辑标签")?;
-    write_changes(tag, draft)?;
+    write_changes(tag, draft,force_lyrics)?;
     if let Some(picture)=replacement_picture {
         tag.remove_picture_type(lofty::picture::PictureType::CoverFront);
         tag.push_picture(picture);
@@ -338,7 +397,7 @@ pub(super) fn save_track_with_artwork(snapshot: &Snapshot, draft: &EditorDraft, 
     let expected_primary_pictures=tag.pictures().to_vec();
     if tag.tag_type() == TagType::Id3v2 {
         let mut id3 = lofty::id3::v2::Id3v2Tag::from(tag.clone());
-        if draft.is_field_dirty(EditorField::Comment) {
+        if dirty(draft,EditorField::Comment,force_lyrics) {
             for name in ["comment", "COMMENT", "Comment"] { id3.remove_user_text(name); }
         }
         // Locked Lofty 0.25.1 normalizes this TXXX on reads but drops it in
@@ -363,7 +422,7 @@ pub(super) fn save_track_with_artwork(snapshot: &Snapshot, draft: &EditorDraft, 
         let expected_pictures=if tag.tag_type()==tag_type{expected_primary_pictures.as_slice()}else{tag.pictures()};
         ensure!(corresponding.pictures() == expected_pictures, "保存时封面发生变化");
         let dirty: Vec<ItemKey> = if tag.tag_type() == tag_type {
-            FIELDS.into_iter().filter(|f| draft.is_field_dirty(*f))
+            FIELDS.into_iter().filter(|f| dirty(draft,*f,force_lyrics))
                 .flat_map(|f| writable_keys(tag, f)).collect()
         } else { vec![] };
         let untouched = |t: &Tag| {
@@ -383,7 +442,7 @@ pub(super) fn save_track_with_artwork(snapshot: &Snapshot, draft: &EditorDraft, 
         }
     }
     for field in FIELDS {
-        let expected = if draft.is_field_dirty(field) {
+        let expected = if dirty(draft,field,force_lyrics) {
             if field == EditorField::Lyrics { draft.field(field) } else { draft.field(field).trim() }
         } else if field == EditorField::Lyrics && snapshot.sidecar.is_some() {
             continue; // sidecar was displayed instead of the embedded lyric
@@ -397,7 +456,7 @@ pub(super) fn save_track_with_artwork(snapshot: &Snapshot, draft: &EditorDraft, 
     fs::set_permissions(&stage.0, meta.permissions())?;
 
     let lrc = path.with_extension("lrc");
-    let lyric_stage = if draft.is_field_dirty(EditorField::Lyrics) {
+    let lyric_stage = if dirty(draft,EditorField::Lyrics,force_lyrics) {
         let current = existing_sidecar(path)?.map(|(s,_)|s);
         ensure!(current == snapshot.sidecar, "同名歌词文件已发生变化，请重新打开");
         if snapshot.sidecar.is_some() {
@@ -413,6 +472,11 @@ pub(super) fn save_track_with_artwork(snapshot: &Snapshot, draft: &EditorDraft, 
     if lyric_stage.is_some() {
         ensure!(existing_sidecar(path)?.map(|(s,_)|s) == snapshot.sidecar, "歌词文件已发生变化，请重新打开");
     }
+    // The real decoder and prepared decoder share this cross-process lease.
+    // Do not wait on them or replace an open stream. All expensive full-file
+    // staging and tag round-trip verification preceded this critical section.
+    let _write_lease=meliora_core::media::local_write_lease::try_writer(path)?;
+    ensure!(snapshot.protection().fast_matches(path)?,"文件或歌词在保存期间发生变化，请重新打开");
     replacement(path, &stage.0)?;
     if let Some(stage) = lyric_stage {
         replacement(&lrc, &stage.0).context("音频标签已保存，但同名 LRC 更新失败，请重新打开后重试")?;

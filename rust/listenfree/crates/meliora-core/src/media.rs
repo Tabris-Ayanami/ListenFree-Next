@@ -1,4 +1,5 @@
 pub mod errors;
+pub mod local_write_lease;
 // 在线音源（酷狗）共用的下载 IO 层。
 #[cfg(feature = "online_sources")]
 pub mod download;
