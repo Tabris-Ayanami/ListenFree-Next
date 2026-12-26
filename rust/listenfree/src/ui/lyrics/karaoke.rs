@@ -11,6 +11,7 @@ use gpui::{
 };
 use palette::IntoColor;
 use std::time::Instant;
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LyricPlayhead {
@@ -110,11 +111,7 @@ impl LyricPlayhead {
     pub(crate) fn needs_frame(&self, words: &[LrcWord]) -> bool {
         self.running
             && self.shown < self.observed as f64 + 250.0
-            && words.iter().any(|word| {
-                let start = word.time_ms as f64;
-                let end = start + word.duration_ms.max(1000) as f64;
-                self.shown < end && self.observed.max(self.shown.floor() as u64) as f64 >= start
-            })
+            && effect_window(words, self.shown)
     }
 }
 
@@ -129,13 +126,15 @@ pub(crate) fn visual_changed(
     animation: bool,
     karaoke: bool,
 ) -> bool {
-    words.iter().any(|word| {
-        let lift = |position: f64| {
-            ((position - word.time_ms as f64) / word.duration_ms.max(1000) as f64).clamp(0.0, 1.0)
-        };
-        (karaoke && progress(word, before) != progress(word, after))
-            || (animation && lift(before) != lift(after))
-    })
+    (animation && before != after && (effect_window(words, before) || effect_window(words, after)))
+        || words.iter().any(|word| {
+            let lift = |position: f64| {
+                ((position - word.time_ms as f64) / word.duration_ms.max(1000) as f64)
+                    .clamp(0.0, 1.0)
+            };
+            (karaoke && progress(word, before) != progress(word, after))
+                || (animation && lift(before) != lift(after))
+        })
 }
 
 /// The legacy CSS ease-out (0,0,.58,1), sampled once on a 32 interval table.
@@ -180,6 +179,231 @@ fn vertical_lift(word: &LrcWord, position: f64, focus: f32, animation: bool) -> 
     -0.05 * lift_curve(t) * focus.clamp(0.0, 1.0)
 }
 
+// Original sustained-note grouping, including final-group boost. No
+// allocation is needed to scan token groups: grapheme boundaries stay in the
+// real shaped token, timing/whitespace are never fabricated.
+#[derive(Clone, Copy, Debug, Default)]
+struct AccentGroup {
+    emphasized: bool,
+    start: f64,
+    duration: f64,
+    glow: f32,
+    count: usize,
+}
+fn ink_count(s: &str) -> usize {
+    s.graphemes(true).filter(|g| !g.trim().is_empty()).count()
+}
+fn is_cjk(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(|c| {
+            matches!(c as u32,
+        0x0800..=0x9fff | 0x20000..=0x2a6df | 0x2a700..=0x2b73f |
+        0x2b740..=0x2b81f | 0x2b820..=0x2ceaf | 0x2ceb0..=0x2ebef |
+        0x2ebf0..=0x2ee5f | 0x30000..=0x3134f | 0x31350..=0x323af |
+        0xfa0e | 0xfa0f | 0xfa11 | 0xfa13 | 0xfa14 | 0xfa1f | 0xfa21 |
+        0xfa23 | 0xfa24 | 0xfa27 | 0xfa28 | 0xfa29)
+        })
+}
+fn mergeable(text: &str) -> bool {
+    let text = text.trim();
+    !text.is_empty() && !is_cjk(text) && !text.chars().any(char::is_whitespace)
+}
+fn eligible(text: &str, duration: f64) -> bool {
+    let text = text.trim();
+    duration >= 1000.0 && (is_cjk(text) || (2..=7).contains(&text.encode_utf16().count()))
+}
+fn group_at(words: &[LrcWord], first: usize, last_visible: Option<usize>) -> (usize, AccentGroup) {
+    let mut end = first + 1;
+    // Adjacent non-CJK syllables without a space become one audible group.
+    while end < words.len()
+        && mergeable(&words[end - 1].text)
+        && !words[end - 1].text.ends_with(char::is_whitespace)
+        && mergeable(&words[end].text)
+        && !words[end].text.starts_with(char::is_whitespace)
+    {
+        end += 1;
+    }
+    let group = &words[first..end];
+    let mut start = f64::INFINITY;
+    let mut stop = 0.0f64;
+    let mut count = 0usize;
+    let mut utf16 = 0usize;
+    let mut emphasized = false;
+    for word in group {
+        start = start.min(word.time_ms as f64);
+        stop = stop.max(word.time_ms as f64 + word.duration_ms as f64);
+        count += ink_count(&word.text);
+        utf16 += word.text.trim().encode_utf16().count();
+        emphasized |= eligible(&word.text, word.duration_ms as f64);
+    }
+    emphasized |=
+        !is_cjk(words[first].text.trim()) && (2..=7).contains(&utf16) && stop - start >= 1000.0;
+    let last = last_visible.is_some_and(|last| first <= last && last < end);
+    let duration = (stop - start).max(1000.0);
+    let strength = duration / 2000.0;
+    let amount =
+        (0.6 * if strength <= 1.0 {
+            strength
+        } else {
+            strength.sqrt()
+        } * if last { 1.6 } else { 1.0 })
+        .min(1.2);
+    let glow_strength = duration / 3000.0;
+    let curve = if glow_strength <= 1.0 {
+        glow_strength.powi(3)
+    } else {
+        glow_strength.sqrt()
+    };
+    let glow = (0.5 * amount)
+        .max(0.5 * curve * if last { 1.5 } else { 1.0 })
+        .min(0.8);
+    (
+        end,
+        AccentGroup {
+            emphasized: emphasized && count > 0,
+            start,
+            duration: duration * if last { 1.2 } else { 1.0 },
+            glow: glow as f32,
+            count,
+        },
+    )
+}
+fn effect_window(words: &[LrcWord], position: f64) -> bool {
+    if words.iter().any(|w| {
+        let start = w.time_ms as f64;
+        position >= start && position < start + (w.duration_ms as f64 + 320.0).max(1000.0)
+    }) {
+        return true;
+    }
+    let last = words.iter().rposition(|w| !w.text.trim().is_empty());
+    let mut i = 0;
+    while i < words.len() {
+        let (next, group) = group_at(words, i, last);
+        if group.emphasized
+            && position >= group.start
+            && position
+                < group.start
+                    + group.duration
+                        * (1.0
+                            + group.count.saturating_sub(1) as f64
+                                / (2.5 * group.count.max(1) as f64))
+        {
+            return true;
+        }
+        i = next;
+    }
+    false
+}
+
+fn sampled_curve(value: f32, rise: bool) -> f32 {
+    fn table(rise: bool) -> [f32; 33] {
+        let (x1, y1, x2, y2) = if rise {
+            (0.2, 0.4, 0.58, 1.)
+        } else {
+            (0.3, 0.0, 0.58, 1.)
+        };
+        std::array::from_fn(|i| {
+            if i == 0 {
+                return 0.0;
+            }
+            if i == 32 {
+                return 1.0;
+            }
+            let x = i as f32 / 32.;
+            let (mut lo, mut hi) = (0.0f32, 1.0f32);
+            for _ in 0..12 {
+                let t = (lo + hi) * 0.5;
+                let u = 1. - t;
+                if 3. * u * u * t * x1 + 3. * u * t * t * x2 + t * t * t < x {
+                    lo = t;
+                } else {
+                    hi = t;
+                }
+            }
+            let t = (lo + hi) * 0.5;
+            let u = 1. - t;
+            3. * u * u * t * y1 + 3. * u * t * t * y2 + t * t * t
+        })
+    }
+    static RISE: std::sync::OnceLock<[f32; 33]> = std::sync::OnceLock::new();
+    static FALL: std::sync::OnceLock<[f32; 33]> = std::sync::OnceLock::new();
+    let values = if rise {
+        RISE.get_or_init(|| table(true))
+    } else {
+        FALL.get_or_init(|| table(false))
+    };
+    let x = value.clamp(0.0, 1.0) * 32.;
+    let i = (x.floor() as usize).min(31);
+    values[i] + (values[i + 1] - values[i]) * (x - i as f32)
+}
+#[derive(Clone, Copy)]
+struct WordAccent {
+    group: AccentGroup,
+    offset: usize,
+    count: usize,
+    start: f64,
+    duration: f64,
+    position: f64,
+    enabled: bool,
+}
+impl WordAccent {
+    fn active(self) -> bool {
+        if !self.enabled || self.count == 0 {
+            return false;
+        }
+        if self.group.emphasized {
+            let g = self.group;
+            let step = g.duration / (2.5 * g.count.max(1) as f64);
+            self.position >= g.start + step * self.offset as f64
+                && self.position
+                    < g.start + step * (self.offset + self.count - 1) as f64 + g.duration
+        } else {
+            self.position >= self.start && self.position < self.start + self.duration + 320.0
+        }
+    }
+    fn halo(self, ordinal: usize, focus: f32) -> (f32, f32) {
+        if !self.enabled || focus <= 0.0 {
+            return (0., 0.);
+        }
+        if self.group.emphasized {
+            let g = self.group;
+            let t = (self.position
+                - g.start
+                - g.duration * (self.offset + ordinal) as f64 / (2.5 * g.count.max(1) as f64))
+                / g.duration;
+            if !(0.0..1.0).contains(&t) {
+                return (0., 0.);
+            }
+            let env = if t < 0.5 {
+                sampled_curve((t * 2.) as f32, true)
+            } else {
+                1.0 - sampled_curve((t * 2. - 1.) as f32, false)
+            };
+            ((g.glow * 0.3).clamp(0.16, 0.3), g.glow * env * focus)
+        } else {
+            let t = self.position - self.start;
+            if t < 0. || t >= self.duration + 320. {
+                return (0., 0.);
+            }
+            let env = lift_curve((t / self.duration.clamp(80., 250.)) as f32)
+                * (1. - sampled_curve(((t - self.duration) / 320.) as f32, false));
+            (0.09, 0.16 * env * focus)
+        }
+    }
+}
+fn ordinal_for_glyph(text: &str, byte: usize) -> Option<usize> {
+    let mut ordinal = 0;
+    for (at, g) in text.grapheme_indices(true) {
+        if (at..at + g.len()).contains(&byte) {
+            return (!g.trim().is_empty()).then_some(ordinal);
+        }
+        if !g.trim().is_empty() {
+            ordinal += 1;
+        }
+    }
+    None
+}
+
 /// The shader consumes one glyph primitive per actual font glyph (and the
 /// existing color-glyph path for emoji). The soft edge is evaluated per pixel,
 /// never by painting over duplicate text or splitting unicode into characters.
@@ -190,6 +414,7 @@ struct KaraokeWord {
     focus: f32,
     lift_em: f32,
     karaoke: bool,
+    accent: WordAccent,
 }
 
 struct WordLayout {
@@ -290,6 +515,54 @@ impl Element for KaraokeWord {
         // Snap lift to existing glyph origin grid, not arbitrary glyph sizes.
         let y = window.pixel_snap(bounds.origin.y + layout.font_size * self.lift_em);
         let origin = point(bounds.origin.x, y);
+        // Real shaped glyph positions and one local atlas kernel per active
+        // grapheme. The sharp foreground still paints only once. There is no
+        // extra framebuffer blur and no new glyph raster/cache key.
+        if self.phase > 0.0 && self.accent.active() {
+            let line = &layout.line;
+            let baseline = (layout.line_height - line.ascent - line.descent) / 2.0 + line.ascent;
+            let mut tint: gpui::Hsla = self.foreground.into_color();
+            tint.alpha = 1.0;
+            let halo_layer = Bounds::new(origin, gpui::size(line.width(), layout.line_height))
+                .dilate(layout.font_size * 0.45 + px(2.0));
+            window.paint_layer(halo_layer, |window| {
+                for run in &line.runs {
+                    for glyph in &run.glyphs {
+                        if glyph.is_emoji {
+                            continue;
+                        }
+                        let Some(ordinal) = ordinal_for_glyph(&self.text, glyph.index) else {
+                            continue;
+                        };
+                        let (radius, alpha) = self.accent.halo(ordinal, self.focus);
+                        let opacity = alpha * sung;
+                        if opacity <= 0.001 {
+                            continue;
+                        }
+                        let position = point(
+                            origin.x + glyph.position.x,
+                            origin.y + baseline + glyph.position.y,
+                        );
+                        window.with_glyph_halo(
+                            layout.font_size * radius,
+                            head,
+                            px(edge),
+                            opacity,
+                            self.phase >= 1.0,
+                            |window| {
+                                let _ = window.paint_glyph(
+                                    position,
+                                    run.font_id,
+                                    glyph.id,
+                                    layout.font_size,
+                                    tint,
+                                );
+                            },
+                        );
+                    }
+                }
+            });
+        }
         window.with_glyph_alpha_sweep(head, px(edge), sung, unsung, |window| {
             let _ = layout.line.paint(
                 origin,
@@ -303,13 +576,46 @@ impl Element for KaraokeWord {
     }
 }
 
-pub(crate) fn word_element(
+pub(crate) fn word_elements(
+    words: &[LrcWord],
+    position: f64,
+    foreground: Rgba,
+    focus: f32,
+    animation: bool,
+    karaoke: bool,
+) -> impl Iterator<Item = AnyElement> + '_ {
+    let last = words.iter().rposition(|w| !w.text.trim().is_empty());
+    let mut end = 0;
+    let mut group = AccentGroup::default();
+    let mut offset = 0;
+    words.iter().enumerate().map(move |(index, word)| {
+        if index >= end {
+            (end, group) = group_at(words, index, last);
+            offset = 0;
+        }
+        let accent = WordAccent {
+            group,
+            offset,
+            count: ink_count(&word.text),
+            start: word.time_ms as f64,
+            duration: word.duration_ms.max(1) as f64,
+            position,
+            enabled: animation,
+        };
+        offset += accent.count;
+        word_element(
+            word, position, foreground, focus, animation, karaoke, accent,
+        )
+    })
+}
+fn word_element(
     word: &LrcWord,
     position: f64,
     foreground: Rgba,
     focus: f32,
     animation: bool,
     karaoke: bool,
+    accent: WordAccent,
 ) -> AnyElement {
     let phase = progress(word, position);
     let focus = focus.clamp(0.0, 1.0);
@@ -336,6 +642,7 @@ pub(crate) fn word_element(
         focus,
         lift_em: vertical_lift(word, position, focus, animation),
         karaoke,
+        accent,
     }
     .into_any_element()
 }
@@ -389,6 +696,48 @@ mod tests {
         clock.reset(3200, at(now, 3301));
         clock.sync_seek_revision(1);
         assert!(!clock.observe(3201, at(now, 3302), true));
+    }
+
+    #[test]
+    fn real_syllables_group_and_final_glow_has_staggered_ordinals() {
+        let words = [
+            LrcWord {
+                time_ms: 0,
+                duration_ms: 600,
+                text: "syn".into(),
+            },
+            LrcWord {
+                time_ms: 600,
+                duration_ms: 600,
+                text: "th".into(),
+            },
+            LrcWord {
+                time_ms: 1200,
+                duration_ms: 50,
+                text: " ".into(),
+            },
+        ];
+        let (end, g) = group_at(&words, 0, Some(1));
+        assert_eq!(end, 2);
+        assert_eq!(g.count, 5);
+        assert!(g.emphasized);
+        assert_eq!(g.duration, 1440.);
+        let mut accent = WordAccent {
+            group: g,
+            offset: 0,
+            count: 3,
+            start: 0.,
+            duration: 600.,
+            position: 100.,
+            enabled: true,
+        };
+        assert!(accent.active());
+        assert!(accent.halo(0, 1.).1 > 0.);
+        assert_eq!(accent.halo(2, 1.).1, 0.);
+        accent.position = 2000.;
+        assert!(!accent.active());
+        assert!(effect_window(&words, 1500.));
+        assert!(!effect_window(&words, 2200.));
     }
 
     #[test]

@@ -9,7 +9,7 @@ pub(crate) mod presentation_motion;
 pub(crate) mod karaoke;
 pub(crate) mod row_stagger;
 use row_stagger::{ROW_MIN_HEIGHT, ROW_VERTICAL_PAD, ROW_RADIUS, row_spacing, wrap_lyric_row};
-use karaoke::{LyricPlayhead, word_element};
+use karaoke::{LyricPlayhead, word_elements};
 use presentation_motion::{LyricBlurMotion, LyricSpringFollow, scroll_params, virtual_lyric_count, virtual_lyric_index, lyric_index_from_virtual, lyric_edge_margin};
 use original_presentation::{LyricAlignment, LyricLineAnchor};
 
@@ -1219,10 +1219,10 @@ impl Render for Lyrics {
                                         .w_full()
                                         .flex()
                                         .flex_wrap()
-                                        .children(line.words.iter().map(|word| word_element(
-                                            word, this.karaoke_clock.position(), highlight, emphasis,
+                                        .children(word_elements(
+                                            &line.words, this.karaoke_clock.position(), highlight, emphasis,
                                             !reduced_motion, lyric_options.karaoke,
-                                        )))
+                                        ))
                                         .into_any_element()
                                 } else {
                                     line.text.clone().into_any_element()

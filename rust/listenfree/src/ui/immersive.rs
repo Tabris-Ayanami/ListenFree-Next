@@ -1248,10 +1248,10 @@ impl Render for ClassicLyricsView {
                                         .w_full()
                                         .flex()
                                         .flex_wrap()
-                                        .children(line.words.iter().map(|word| crate::ui::lyrics::karaoke::word_element(
-                                            word, this.karaoke_clock.position(), active_color, emphasis,
+                                        .children(crate::ui::lyrics::karaoke::word_elements(
+                                            &line.words, this.karaoke_clock.position(), active_color, emphasis,
                                             !reduced_motion, lyric_options.karaoke,
-                                        )))
+                                        ))
                                         .into_any_element()
                                 } else {
                                     line.text.clone().into_any_element()

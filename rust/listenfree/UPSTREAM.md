@@ -26,3 +26,12 @@ reference (the latter credits AMLL media-time sweep). The GPUI sprite
 implementation independently evaluates the same mathematical mask with
 native glyph atlas coverage; it does not import AMLL runtime code or assets.
 Retain the original AMLL reference and the provenance/distribution caveat above.
+
+The local revealed-glyph halo and grouping follow the fixed original
+`music_player_desktop/components/LyricsPanel.qml`, `src/qmlbridge/lyric_text_metrics.h`
+and `music_player_desktop/shaders/lyric-grapheme.frag` at
+ListenFree-desktop `09e69cfe03520709aa6b131adbda131516214371`. The original
+metrics credit AMLL revision `9a1bd986` for lyric-line emphasis. This is a
+native atlas-based semantic migration in the existing pinned GPUI companion,
+not the AMLL framework or copied Apple implementation. Retain these
+attributions and resolve licensing before any external distribution.

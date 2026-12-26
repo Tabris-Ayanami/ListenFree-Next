@@ -112,3 +112,31 @@ dual-source subpixel samples. Actual Vulkan llvmpipe at this revision returned
 left/center/right 255/186/102 across all three glyph paths and solid 255 for
 ordinary sprites. This verifies shader pixels, not Windows physical GPU,
 player screenshot, HLSL execution, frame time or power.
+
+
+## Revealed lyric glyph halo
+
+The original QML sustained-note and short-token accent timing is migrated
+from `LyricsPanel.qml` and `lyric_text_metrics.h`: adjacent non-CJK syllables
+share one real timing group, grapheme ordinals stagger the envelope, and
+the last sung group retains its duration/glow boost. The primary glyph
+layout and native shape remain unchanged. Only active revealed glyphs emit
+a halo; color emoji keep sharp native paint without a new halo. Geometric
+grapheme expansion remains a separate motion improvement.
+
+The renderer adds an opt-in halo-only sprite using the same existing glyph
+atlas tile, instance layout and 32-bit tagged padding. The shader evaluates
+a 25-tap local rotated binomial kernel bounded to the exact tile, masks the
+unrevealed region and excludes the original ink. It is drawn behind the
+ordinary crisp glyph, without a new atlas, framebuffer blur, or per-word
+render target. Normal text and the existing sweep retain their exact pixel
+outputs. WGPU, D3D11 and Metal share the same bounded support and mask.
+
+Actual Linux WGPU Vulkan llvmpipe regression in the existing
+`scripts/test-gpui-glyph-sweep-linux.sh` sampled a synthetic halo exterior,
+near-rim/inner region, ink center and unrevealed side as 0/8/57/0/0 alpha
+(8-bit). Changing the neighboring atlas texels from zero to opaque left
+all rendered pixels identical; mono and dual-source coverage matched. The
+existing sweep remained 255/186/102. These are actual shader output pixels,
+not a full player screenshot, Windows physical GPU, frame-time or power
+measurement. Native D3D11/HLSL and Metal runtime remain unverified here.

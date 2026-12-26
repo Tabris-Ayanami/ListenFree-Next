@@ -487,4 +487,180 @@ fn main() {
             "Dual-source backend unsupported by this adapter; subpixel runtime not exercised."
         );
     }
+    drop(data);
+    read.unmap();
+    // Exercise the production halo with real neighboring atlas pixels; a
+    // defensively clipped sample may never pick up another glyph's coverage.
+    let tile = [0, 0, 0, 0, 4, 4, 8, 8];
+    let make_halo = |left: f32, top: f32, complete: bool| {
+        let (pad, support) = GlyphHalo {
+            head: left + 2.,
+            half_width: 1.,
+            radius: 3.,
+            opacity: 0.75,
+            complete,
+        }
+        .pack(left, 8.)
+        .unwrap();
+        assert_eq!(pad & 0xc0000000, 0x40000000);
+        Mono {
+            order: 0,
+            pad,
+            bounds: [
+                left - support,
+                top - support,
+                8. + 2. * support,
+                8. + 2. * support,
+            ],
+            clip,
+            color: [0., 0., 1., 0.75],
+            tile,
+            transform: [1., 0., 0., 1., 0., 0.],
+        }
+    };
+    let halos = mkbuf(
+        bytes(&[
+            make_halo(12., 8., true),
+            make_halo(44., 8., false),
+            make_halo(12., 32., true),
+        ]),
+        w::BufferUsages::STORAGE,
+    );
+    let mut rendered = Vec::new();
+    for neighbor in [0u8, 255] {
+        let mut pixels = vec![neighbor; 16 * 16 * 4];
+        for y in 4..12 {
+            for x in 4..12 {
+                let a = if (6..10).contains(&x) && (6..10).contains(&y) {
+                    255
+                } else {
+                    0
+                };
+                pixels[(y * 16 + x) * 4..(y * 16 + x) * 4 + 4].fill(a);
+            }
+        }
+        let atlas = device.create_texture(&w::TextureDescriptor {
+            label: None,
+            size: w::Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: w::TextureFormat::Rgba8Unorm,
+            usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            w::TexelCopyTextureInfo {
+                texture: &atlas,
+                mip_level: 0,
+                origin: w::Origin3d::ZERO,
+                aspect: w::TextureAspect::All,
+            },
+            &pixels,
+            w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(64),
+                rows_per_image: Some(16),
+            },
+            w::Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+        );
+        let av = atlas.create_view(&Default::default());
+        let (mg0, mg1) = groups(&device, &mono, &global, &gamma, &halos, &av, &sampler, true);
+        let sg = subpixel
+            .as_ref()
+            .map(|pipe| groups(&device, pipe, &global, &gamma, &halos, &av, &sampler, true));
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("real glyph halo regression"),
+                color_attachments: &[Some(w::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: w::Operations {
+                        load: w::LoadOp::Clear(w::Color::TRANSPARENT),
+                        store: w::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&mono);
+            pass.set_bind_group(0, &mg0, &[]);
+            pass.set_bind_group(1, &mg1, &[]);
+            pass.draw(0..4, 0..2);
+            if let (Some(pipe), Some((g0, g1))) = (&subpixel, &sg) {
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, g0, &[]);
+                pass.set_bind_group(1, g1, &[]);
+                pass.draw(0..4, 2..3);
+            }
+        }
+        enc.copy_texture_to_buffer(
+            w::TexelCopyTextureInfo {
+                texture: &output,
+                mip_level: 0,
+                origin: w::Origin3d::ZERO,
+                aspect: w::TextureAspect::All,
+            },
+            w::TexelCopyBufferInfo {
+                buffer: &read,
+                layout: w::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(WIDTH * 4),
+                    rows_per_image: Some(HEIGHT),
+                },
+            },
+            w::Extent3d {
+                width: WIDTH,
+                height: HEIGHT,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([enc.finish()]);
+        let (tx, rx) = mpsc::channel();
+        read.slice(..)
+            .map_async(w::MapMode::Read, move |r| tx.send(r).unwrap());
+        device.poll(w::PollType::wait_indefinitely()).unwrap();
+        rx.recv().unwrap().unwrap();
+        let bytes = read.slice(..).get_mapped_range();
+        rendered.push(bytes.to_vec());
+        drop(bytes);
+        read.unmap();
+    }
+    assert_eq!(
+        rendered[0], rendered[1],
+        "halo leaked from neighboring atlas tile"
+    );
+    let pixels = &rendered[0];
+    let a = |x: u32, y: u32, c: u32| pixels[((y * WIDTH + x) * 4 + c) as usize] as i32;
+    println!(
+        "halo pixels: outside {}, outer {}, inner {}, center {}, unrevealed {}",
+        a(6, 12, 3),
+        a(11, 12, 3),
+        a(13, 12, 3),
+        a(16, 12, 3),
+        a(50, 12, 3)
+    );
+    assert_eq!(a(6, 12, 3), 0);
+    assert!(a(11, 12, 3) > 0 && a(13, 12, 3) > a(11, 12, 3) && a(16, 12, 3) == 0);
+    assert_eq!(a(50, 12, 3), 0, "unsung area gained halo");
+    assert!(a(43, 12, 3) > 0, "revealed area must have soft halo");
+    if dual {
+        for y in 2..22 {
+            for x in 6..26 {
+                assert!((a(x, y, 3) - a(x, y + 24, 0)).abs() <= 2);
+            }
+        }
+    }
+    println!(
+        "Actual local atlas halo: smooth exterior, revealed-only coverage, isolated adjacent tile, mono/subpixel parity."
+    );
 }
