@@ -1,0 +1,306 @@
+//! Production adapters for the legacy LyricsPanel motion descriptors.
+//! Blur is isolated content blur (not backdrop blur): the background and active
+//! text must remain sharp. GPUI only builds the visible/overscan list elements.
+use std::time::{Duration, Instant};
+
+use crate::ui::components::scrollbar::ScrollableHandle;
+use gpui::{Pixels, px};
+
+use super::{
+    lrc::LrcLine,
+    original_presentation::{
+        LyricInactiveBlurInput, LyricLineSpringInput, LyricSpringParams, LyricSpringState,
+        compute_line_spring_params, evaluate_inactive_blur,
+    },
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlurTarget {
+    enabled: bool,
+    compact: bool,
+    focus: Option<usize>,
+    touch: bool,
+}
+
+impl BlurTarget {
+    fn radius(self, row: usize) -> f32 {
+        evaluate_inactive_blur(LyricInactiveBlurInput {
+            inactive_blur_enabled: self.enabled,
+            row_index: row,
+            focus_line_index: self.focus,
+            panel_width: if self.compact { 1024.0 } else { 1025.0 },
+            touch_browsing: self.touch,
+            panel_visible: true,
+            animation_active: true,
+            ui_motion_enabled: true,
+            system_reduced_motion: false,
+            near_viewport: true,
+        })
+        .radius_px
+    }
+}
+
+/// One retargetable blur transition per panel. Row starts are only updated on
+/// a change of focus, width class, browsing mode, or settings, not every frame.
+#[derive(Default)]
+pub(crate) struct LyricBlurMotion {
+    target: Option<BlurTarget>,
+    starts: Vec<f32>,
+    started: Option<Instant>,
+    browsing_focus: Option<Option<usize>>,
+    touch: bool,
+}
+
+impl LyricBlurMotion {
+    pub(crate) fn reset(&mut self) {
+        self.target = None;
+        self.starts.clear();
+        self.started = None;
+        self.clear_browsing();
+    }
+
+    pub(crate) fn browse(&mut self, current: Option<usize>, continuous: bool) {
+        if self.browsing_focus.is_none() {
+            self.browsing_focus = Some(current);
+        }
+        self.touch |= continuous;
+    }
+
+    pub(crate) fn clear_browsing(&mut self) {
+        self.browsing_focus = None;
+        self.touch = false;
+    }
+
+    pub(crate) fn focus(&self, current: Option<usize>) -> Option<usize> {
+        self.browsing_focus.unwrap_or(current)
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        count: usize,
+        current: Option<usize>,
+        width: f32,
+        enabled: bool,
+        reduced_motion: bool,
+        now: Instant,
+    ) {
+        let next = BlurTarget {
+            enabled,
+            compact: width <= 1024.0,
+            focus: self.focus(current),
+            touch: self.touch,
+        };
+        if self.target == Some(next) && self.starts.len() == count {
+            if reduced_motion || !self.animating(now) {
+                self.started = None;
+            }
+            return;
+        }
+        if self.target.is_none() || self.starts.len() != count || reduced_motion || !enabled {
+            self.starts.resize(count, 0.0);
+            self.target = Some(next);
+            self.started = None;
+            return;
+        }
+        // Sample each old curve before replacing its start, preserving the
+        // visual state even during rapid lyric changes or wheel interaction.
+        let mut changed = false;
+        for row in 0..count {
+            let value = self.radius_at(row, now);
+            self.starts[row] = value;
+            changed |= (value - next.radius(row)).abs() > 0.008;
+        }
+        self.target = Some(next);
+        self.started = changed.then_some(now);
+    }
+
+    pub(crate) fn animating(&self, now: Instant) -> bool {
+        self.started
+            .is_some_and(|start| now.saturating_duration_since(start) < Duration::from_millis(400))
+    }
+
+    pub(crate) fn tick(&mut self, now: Instant) -> bool {
+        if self.started.is_none() {
+            return false;
+        }
+        if !self.animating(now) {
+            self.started = None;
+        }
+        true
+    }
+
+    pub(crate) fn radius_at(&self, row: usize, now: Instant) -> f32 {
+        let Some(target) = self.target else {
+            return 0.0;
+        };
+        if !target.enabled {
+            return 0.0;
+        }
+        let end = target.radius(row);
+        let Some(start) = self.started else {
+            return end;
+        };
+        let begin = self.starts.get(row).copied().unwrap_or(end);
+        let incoming = target.focus == Some(row);
+        let milliseconds = now.saturating_duration_since(start).as_secs_f32() * 1000.0;
+        let progress = (milliseconds / if incoming { 180.0 } else { 400.0 }).clamp(0.0, 1.0);
+        let eased = if incoming {
+            1.0 - (1.0 - progress).powi(3)
+        } else {
+            progress
+        };
+        let result = begin + (end - begin) * eased;
+        if result <= 0.008 { 0.0 } else { result }
+    }
+}
+
+/// Actual spring follower using the original velocity-preserving oscillator.
+/// The virtual list remains a single measured scroll surface for now; per-row
+/// stagger is a separate geometry step, never emulated by delaying playback.
+pub(crate) struct LyricSpringFollow {
+    spring: LyricSpringState,
+    last: Option<Instant>,
+}
+impl Default for LyricSpringFollow {
+    fn default() -> Self {
+        Self {
+            spring: LyricSpringState::new(LyricSpringParams::LINE_SEEK, true),
+            last: None,
+        }
+    }
+}
+impl LyricSpringFollow {
+    pub(crate) fn cancel(&mut self) {
+        *self = Self::default();
+    }
+    pub(crate) fn is_active(&self) -> bool {
+        self.spring.running()
+    }
+    pub(crate) fn follow_to(
+        &mut self,
+        handle: &ScrollableHandle,
+        target: Pixels,
+        snap: bool,
+        params: LyricSpringParams,
+    ) -> bool {
+        let now = Instant::now();
+        if self.is_active() {
+            let _ = self.advance_at(handle, false, now);
+        } else {
+            self.spring = LyricSpringState::new(params, true);
+            self.spring
+                .retarget((-handle.offset().y).as_f32() as f64, params);
+        }
+        self.spring.set_enabled(!snap);
+        self.spring.retarget(target.as_f32() as f64, params);
+        self.last = Some(now);
+        if snap {
+            return Self::set_position(handle, self.spring.target());
+        }
+        if !self.spring.running() {
+            return Self::set_position(handle, self.spring.target());
+        }
+        true
+    }
+    pub(crate) fn advance_or_snap(&mut self, handle: &ScrollableHandle, snap: bool) -> bool {
+        self.advance_at(handle, snap, Instant::now())
+    }
+    fn advance_at(&mut self, handle: &ScrollableHandle, snap: bool, now: Instant) -> bool {
+        if !self.spring.running() {
+            return false;
+        }
+        if snap {
+            self.spring.set_enabled(false);
+        } else {
+            let dt = self.last.map_or(0.0, |last| {
+                now.saturating_duration_since(last).as_secs_f64()
+            });
+            self.spring.advance(dt);
+        }
+        self.last = Some(now);
+        let changed = Self::set_position(handle, self.spring.value());
+        changed || self.spring.running()
+    }
+    fn set_position(handle: &ScrollableHandle, value: f64) -> bool {
+        let offset = handle.offset();
+        // Integer logical-pixel snapping retains the existing stable glyph
+        // atlas key discipline; the oscillator itself remains continuous.
+        let top = px(value.round() as f32)
+            .max(px(0.0))
+            .min(handle.max_offset().y.max(px(0.0)));
+        if offset.y == -top {
+            return false;
+        }
+        handle.set_offset(gpui::Point {
+            x: offset.x,
+            y: -top,
+        });
+        true
+    }
+}
+
+pub(crate) fn scroll_params(
+    lines: Option<&[LrcLine]>,
+    current: Option<usize>,
+    position_ms: u64,
+    seeking: bool,
+) -> LyricSpringParams {
+    let lines = lines.unwrap_or_default();
+    let row = current.and_then(|i| lines.get(i));
+    let previous = current
+        .and_then(|i| i.checked_sub(1))
+        .and_then(|i| lines.get(i));
+    compute_line_spring_params(LyricLineSpringInput {
+        seeking,
+        current_line_time_ms: row.map(|r| r.time_ms as f64),
+        previous_line_time_ms: previous.map(|r| r.time_ms as f64),
+        is_last_line: current.is_some_and(|i| i + 1 == lines.len()),
+        last_word_end_ms: row
+            .and_then(|r| r.words.last())
+            .map(|w| w.time_ms.saturating_add(w.duration_ms) as f64),
+        render_position_ms: position_ms as f64,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn blur_real_radius_incoming_outgoing_and_interrupted() {
+        let mut motion = LyricBlurMotion::default();
+        let t = Instant::now();
+        motion.update(10, Some(3), 1100.0, true, false, t);
+        assert_eq!(motion.radius_at(3, t), 0.0);
+        assert_eq!(motion.radius_at(2, t), 3.0);
+        assert_eq!(motion.radius_at(9, t), 5.0);
+        motion.update(10, Some(4), 1100.0, true, false, t);
+        assert_eq!(motion.radius_at(4, t), 2.0);
+        let mid = t + Duration::from_millis(90);
+        assert!((motion.radius_at(4, mid) - 0.25).abs() < 0.001);
+        assert!(motion.radius_at(3, mid) > 0.0);
+        let before = motion.radius_at(4, mid);
+        motion.update(10, Some(5), 1100.0, true, false, mid);
+        assert_eq!(motion.radius_at(4, mid), before);
+        assert!(!motion.animating(mid + Duration::from_millis(401)));
+    }
+    #[test]
+    fn browsing_preserves_focus_discrete_keeps_blur_continuous_clears() {
+        let mut motion = LyricBlurMotion::default();
+        let t = Instant::now();
+        motion.update(10, Some(3), 600.0, true, true, t);
+        motion.browse(Some(3), false);
+        motion.update(10, Some(4), 600.0, true, true, t);
+        assert_eq!(motion.focus(Some(4)), Some(3));
+        assert!((motion.radius_at(2, t) - 2.4).abs() < 0.001);
+        motion.browse(Some(4), true);
+        motion.update(10, Some(4), 600.0, true, true, t);
+        assert_eq!(motion.radius_at(2, t), 0.0);
+        motion.clear_browsing();
+        motion.update(10, Some(4), 600.0, true, true, t);
+        assert_eq!(motion.focus(Some(4)), Some(4));
+        assert!(motion.radius_at(2, t) > 0.0);
+        motion.update(10, Some(4), 600.0, false, false, t);
+        assert_eq!(motion.radius_at(2, t), 0.0);
+        assert!(!motion.animating(t));
+    }
+}

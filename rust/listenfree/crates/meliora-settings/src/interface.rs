@@ -172,6 +172,10 @@ pub struct InterfaceSettings {
     #[serde(default = "default_enabled")]
     pub lyrics_current_line_scale: bool,
     #[serde(default = "default_enabled")]
+    pub lyrics_inactive_blur: bool,
+    #[serde(default = "default_enabled")]
+    pub lyrics_spring_scrolling: bool,
+    #[serde(default = "default_enabled")]
     pub lyrics_show_translation: bool,
     #[serde(default)]
     pub lyrics_show_romanization: bool,
@@ -234,6 +238,8 @@ pub struct LyricDisplayOptions {
     pub alignment: &'static str,
     pub anchor: &'static str,
     pub scale_enabled: bool,
+    pub inactive_blur: bool,
+    pub spring_scrolling: bool,
     pub translation: bool,
     pub romanization: bool,
     pub romanization_first: bool,
@@ -277,6 +283,8 @@ impl InterfaceSettings {
                 _ => "Center",
             },
             scale_enabled: self.lyrics_current_line_scale,
+            inactive_blur: self.lyrics_inactive_blur,
+            spring_scrolling: self.lyrics_spring_scrolling,
             translation: self.lyrics_show_translation,
             romanization: self.lyrics_show_romanization,
             romanization_first: self.lyrics_romanization_first,
@@ -325,6 +333,8 @@ impl Default for InterfaceSettings {
             lyrics_alignment: default_lyric_center(),
             lyrics_current_line_anchor: default_lyric_center(),
             lyrics_current_line_scale: true,
+            lyrics_inactive_blur: true,
+            lyrics_spring_scrolling: true,
             lyrics_show_translation: true,
             lyrics_show_romanization: false,
             lyrics_romanization_first: false,
@@ -431,6 +441,18 @@ mod original_defaults {
 #[cfg(test)]
 mod lyric_option_tests {
     use super::*;
+    #[test]
+    fn original_lyric_motion_defaults_on_and_round_trips() {
+        let default: InterfaceSettings = serde_json::from_str("{}").unwrap();
+        assert!(default.lyric_display_options().inactive_blur);
+        assert!(default.lyric_display_options().spring_scrolling);
+        let disabled: InterfaceSettings = serde_json::from_str(
+            r#"{"lyrics_inactive_blur":false,"lyrics_spring_scrolling":false}"#).unwrap();
+        let restored: InterfaceSettings = serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
+        assert!(!restored.lyric_display_options().inactive_blur);
+        assert!(!restored.lyric_display_options().spring_scrolling);
+        assert!(restored.lyric_display_options().scale_enabled);
+    }
     #[test]
     fn original_lyric_preferences_default_and_round_trip() {
         let mut s: InterfaceSettings = serde_json::from_str("{}").unwrap();

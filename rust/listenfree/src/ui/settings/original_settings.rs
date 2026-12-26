@@ -115,6 +115,8 @@ fn bool_setting(key: &str, s: &Settings) -> Option<bool> {
         #[cfg(feature = "online_sources")]
         "account.bilibili.sourceEnabled" => Some(s.interface.bilibili_source_enabled),
         "lyrics.currentLineScaleEnabled" => Some(s.interface.lyrics_current_line_scale),
+        "lyrics.inactiveBlurEnabled" => Some(s.interface.lyrics_inactive_blur),
+        "lyrics.springScrollingEnabled" => Some(s.interface.lyrics_spring_scrolling),
         "lyrics.showTranslation" => Some(s.interface.lyrics_show_translation),
         "lyrics.showRomanization" => Some(s.interface.lyrics_show_romanization),
         "lyrics.wordTimingEnabled" => Some(s.interface.lyrics_word_timing),
@@ -155,6 +157,8 @@ fn toggle(key: &str, cx: &mut App) {
         #[cfg(feature = "online_sources")]
         "account.bilibili.sourceEnabled" => s.interface.bilibili_source_enabled = !old,
         "lyrics.currentLineScaleEnabled" => s.interface.lyrics_current_line_scale = !old,
+        "lyrics.inactiveBlurEnabled" => s.interface.lyrics_inactive_blur = !old,
+        "lyrics.springScrollingEnabled" => s.interface.lyrics_spring_scrolling = !old,
         "lyrics.showTranslation" => s.interface.lyrics_show_translation = !old,
         "lyrics.showRomanization" => s.interface.lyrics_show_romanization = !old,
         "lyrics.wordTimingEnabled" => s.interface.lyrics_word_timing = !old,

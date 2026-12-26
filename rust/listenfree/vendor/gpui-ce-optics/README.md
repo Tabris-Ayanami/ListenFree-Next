@@ -83,3 +83,12 @@ Windows physical renderer or Apple equivalence is claimed by this image test.
 ## Collapsed cover disc
 
 The original FloatingPlayer.qml:124–149 uses a 30-second revolution, frozen when paused and reset when expanded, in the artwork transition, or reduced-motion. The product's current artwork remains one 256px decode and one existing atlas tile; an existing 32-bit padding slot now carries a UV rotation angle, applied only at the four sprite vertices. Unchanged rounded geometry and texel-center clamping preserve the circular crop. No new texture, shader pass, per-frame image decode, or timer. Actual Linux WGPU showed roughly a quarter turn across 7.5 seconds and unchanged pixels when paused, expanded, or reduced-motion. D3D11 and Metal use the same inverse UV rotation; Windows physical GPU execution remains a separate acceptance test.
+
+## Content-blur region for lyrics
+
+The original non-current lyric setting uses isolated GPUI content filters.
+D3D11 now scissors the three half-resolution passes to the content bounds
+with the full composite bleed, kernel reach and bilinear apron; WGPU expands
+its existing region by the same margin. Backdrop optics retain their existing
+region and material. This is a bounded dispatch change, not a hardware timing
+measurement; actual Windows D3D11 quality and cost remain to be verified.

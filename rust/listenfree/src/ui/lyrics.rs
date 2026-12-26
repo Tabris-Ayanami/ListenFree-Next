@@ -2,9 +2,11 @@ pub(crate) mod krc;
 pub(crate) mod lrc;
 #[allow(dead_code, unused_imports)] // Controlled component; real authorized match/save host not yet attached.
 pub(crate) mod listenfree_match;
-// Remaining original spring and blur intents are reviewed but not yet wired.
+// The production adapter uses these descriptors; unused per-row geometry helpers are retained.
 #[allow(dead_code)]
 pub(crate) mod original_presentation;
+pub(crate) mod presentation_motion;
+use presentation_motion::{LyricBlurMotion, LyricSpringFollow, scroll_params};
 use original_presentation::{LyricAlignment, LyricLineAnchor};
 
 /// GPUI shapes/wraps the real text; its flex justify distributes each
@@ -42,7 +44,7 @@ use crate::ui::{
         scrollbar::{ScrollableHandle, floating_scrollbar},
     },
     models::{CurrentTrack, Models, PlaybackInfo},
-    scroll_follow::{SmoothScrollFollow, ease_out_cubic},
+    scroll_follow::ease_out_cubic,
     theme::Theme,
     util::{extract_accent, reduced_motion_enabled},
 };
@@ -63,7 +65,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LYRICS_FOLLOW_ANIMATION_DURATION: Duration = Duration::from_millis(180);
 const LYRICS_ACTIVE_LINE_ANIMATION_DURATION: Duration = Duration::from_millis(180);
 const LYRICS_USER_INTERACTION_TIMEOUT: Duration = Duration::from_millis(original_presentation::RETURN_TO_FOCUS_DELAY_MS as u64);
 const LYRICS_BASE_VERTICAL_PADDING: f32 = 7.0;
@@ -134,7 +135,9 @@ pub struct Lyrics {
     follow_pending: bool,
     lyric_viewport_signature: Option<(gpui::Size<gpui::Pixels>, gpui::Pixels)>,
     follow_frame_scheduled: bool,
-    scroll_follow: SmoothScrollFollow,
+    scroll_follow: LyricSpringFollow,
+    blur_motion: LyricBlurMotion,
+    follow_seek: bool,
     last_user_interaction_at: Option<Instant>,
     return_to_focus_task: Option<gpui::Task<()>>,
     line_emphasis_start_values: Vec<f32>,
@@ -265,6 +268,7 @@ impl Lyrics {
             .detach();
 
             cx.observe(&position, |this: &mut Lyrics, pos, cx| {
+                let previous_pos_ms = this.position_ms;
                 let pos_ms = *pos.read(cx);
                 this.position_ms = pos_ms;
                 // 面板隐藏时实体仍存活（RightSidebar 持有），但 notify 只会
@@ -282,7 +286,8 @@ impl Lyrics {
                             this.list_state.remeasure_items(prev..prev + 1);
                         }
                         let reduced_motion = reduced_motion_enabled(cx);
-                        this.start_line_emphasis_animation(new_line, reduced_motion);
+                        this.follow_seek |= pos_ms.abs_diff(previous_pos_ms) > 650;
+                        if !this.has_recent_user_interaction() { this.start_line_emphasis_animation(new_line, reduced_motion); }
                         this.last_active_line = new_line;
                         this.follow_pending = new_line.is_some();
 
@@ -374,7 +379,9 @@ impl Lyrics {
                 follow_pending: false,
                 lyric_viewport_signature: None,
                 follow_frame_scheduled: false,
-                scroll_follow: SmoothScrollFollow::new(LYRICS_FOLLOW_ANIMATION_DURATION),
+                scroll_follow: LyricSpringFollow::default(),
+                blur_motion: LyricBlurMotion::default(),
+                follow_seek: false,
                 last_user_interaction_at: None,
                 return_to_focus_task: None,
                 line_emphasis_start_values: Vec::new(),
@@ -486,6 +493,8 @@ impl Lyrics {
         self.position_ms = 0;
         self.follow_pending = false;
         self.scroll_follow.cancel();
+        self.blur_motion.reset();
+        self.follow_seek = false;
         self.last_user_interaction_at = None;
         self.return_to_focus_task = None;
         self.line_emphasis_started_at = None;
@@ -523,6 +532,10 @@ impl Lyrics {
         self.last_active_line = None;
         self.follow_pending = false;
         self.scroll_follow.cancel();
+        self.blur_motion.reset();
+        self.follow_seek = false;
+        self.last_user_interaction_at = None;
+        self.return_to_focus_task = None;
         // clear + resize 复用容量：切歌时行数通常相近，稳态零分配。
         self.line_emphasis_start_values.clear();
         self.line_emphasis_target_values.clear();
@@ -991,6 +1004,18 @@ impl Render for Lyrics {
             )
         };
 
+        let lyric_display = cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.lyric_display_options();
+        let viewport_width = self.list_state.viewport_bounds().size.width.as_f32();
+        let panel_width = if viewport_width > 0.0 {
+            viewport_width
+        } else {
+            cx.global::<Models>().queue_width.read(cx).as_f32()
+        };
+        let blur_frame_time = Instant::now();
+        self.blur_motion.update(
+            self.parsed.as_ref().map_or(0, |lines| lines.len()), self.last_active_line,
+            panel_width, lyric_display.inactive_blur, reduced_motion, blur_frame_time,
+        );
         let viewport_signature = (window.viewport_size(), *cx.global::<Models>().queue_width.read(cx));
         let geometry_changed = self.lyric_viewport_signature != Some(viewport_signature);
         if geometry_changed {
@@ -1061,6 +1086,9 @@ impl Render for Lyrics {
                             if let Some(view) = seek_view.upgrade() {
                                 view.update(cx, |view, cx| {
                                     view.last_user_interaction_at = None;
+                                    view.blur_motion.clear_browsing();
+                                    view.follow_seek = true;
+                                    view.start_line_emphasis_animation(view.last_active_line, reduced_motion_enabled(cx));
                                     view.return_to_focus_task = None;
                                     view.scroll_follow.cancel();
                                     view.follow_pending = view.last_active_line.is_some();
@@ -1076,7 +1104,8 @@ impl Render for Lyrics {
                         .into_any_element()
                 } else {
                     let emphasis = this.line_emphasis_for(idx);
-                    let is_active = Some(idx) == this.last_active_line;
+                    let is_active = Some(idx) == this.blur_motion.focus(this.last_active_line);
+                    let blur_radius = this.blur_motion.radius_at(idx, blur_frame_time);
                     let highlight = this.accent.unwrap_or(normal);
                     let text_color = lerp_color(muted, highlight, emphasis);
                     // 几何（字号、行高、内边距）必须走离散网格：字形图集瓦片以
@@ -1103,6 +1132,9 @@ impl Render for Lyrics {
                             if let Some(view) = seek_view.upgrade() {
                                 view.update(cx, |view, cx| {
                                     view.last_user_interaction_at = None;
+                                    view.blur_motion.clear_browsing();
+                                    view.follow_seek = true;
+                                    view.start_line_emphasis_animation(view.last_active_line, reduced_motion_enabled(cx));
                                     view.return_to_focus_task = None;
                                     view.scroll_follow.cancel();
                                     view.follow_pending = view.last_active_line.is_some();
@@ -1130,6 +1162,7 @@ impl Render for Lyrics {
                         .text_color(text_color)
                         .child(
                             lyric_text_align(div(), lyric_options.alignment)
+                                .when(blur_radius > 0.008, |d| d.blur(px(blur_radius)))
                                 .flex()
                                 .flex_col()
                                 .child(if is_active && lyric_options.word_timing && lyric_options.karaoke && !line.words.is_empty() {
@@ -1175,13 +1208,13 @@ impl Render for Lyrics {
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         if playback_state == PlaybackState::Playing {
-                            this.register_user_interaction(cx);
+                            this.register_user_interaction(false, cx);
                         }
                         cx.notify();
                     }),
                 )
-                .on_scroll_wheel(cx.listener(move |this, _, _, cx| {
-                    this.register_user_interaction(cx);
+                .on_scroll_wheel(cx.listener(move |this, event: &ScrollWheelEvent, _, cx| {
+                    this.register_user_interaction(matches!(event.delta, ScrollDelta::Pixels(_)), cx);
                     cx.notify();
                 }))
                 .child(lyrics_list.flex().flex_col().w_full().h_full().py(px(9.0)))
@@ -1198,7 +1231,7 @@ impl Render for Lyrics {
                     .on_interaction(move |_, cx| {
                         if let Some(lyrics) = lyrics.upgrade() {
                             lyrics.update(cx, |this, cx| {
-                                this.register_user_interaction(cx);
+                                this.register_user_interaction(true, cx);
                                 cx.notify();
                             });
                         }
@@ -1274,6 +1307,7 @@ impl Lyrics {
         }
 
         changed |= self.advance_line_emphasis_animation(reduced_motion);
+        changed |= self.blur_motion.tick(Instant::now());
 
         if !reduced_motion && self.needs_animation_frame() {
             self.schedule_follow_frame(window, cx);
@@ -1290,6 +1324,8 @@ impl Lyrics {
         cx: &mut Context<Self>,
         reduced_motion: bool,
     ) -> bool {
+        let snap = reduced_motion || !cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.lyrics_spring_scrolling;
+        let mut changed = false;
         if self.follow_pending {
             match self.compute_follow_target(lyric_anchor_ratio(cx)) {
                 FollowTarget::PendingLayout => {
@@ -1300,20 +1336,22 @@ impl Lyrics {
                 }
                 FollowTarget::NoScrollNeeded => {
                     self.follow_pending = false;
+                    self.follow_seek = false;
+                    self.scroll_follow.cancel();
                     return false;
                 }
                 FollowTarget::Target(target_scroll_top) => {
                     let scroll_handle: ScrollableHandle = self.list_state.clone().into();
-                    self.scroll_follow
-                        .follow_to(&scroll_handle, target_scroll_top, reduced_motion);
+                    let params = scroll_params(self.parsed.as_deref().map(Vec::as_slice), self.last_active_line, self.position_ms, self.follow_seek);
+                    changed |= self.scroll_follow.follow_to(&scroll_handle, target_scroll_top, snap, params);
+                    self.follow_seek = false;
                     self.follow_pending = false;
                 }
             }
         }
 
         let scroll_handle: ScrollableHandle = self.list_state.clone().into();
-        self.scroll_follow
-            .advance_or_snap(&scroll_handle, reduced_motion)
+        changed | self.scroll_follow.advance_or_snap(&scroll_handle, snap)
     }
 
     fn compute_follow_target(&self, anchor_ratio: f32) -> FollowTarget {
@@ -1453,7 +1491,8 @@ impl Lyrics {
         lerp(start, target, eased_progress)
     }
 
-    fn register_user_interaction(&mut self, cx: &mut Context<Self>) {
+    fn register_user_interaction(&mut self, continuous: bool, cx: &mut Context<Self>) {
+        self.blur_motion.browse(self.last_active_line, continuous);
         let now = Instant::now();
         self.last_user_interaction_at = Some(now);
         self.scroll_follow.cancel();
@@ -1464,6 +1503,8 @@ impl Lyrics {
             let _ = this.update(cx, |this, cx| {
                 if this.last_user_interaction_at == Some(now) {
                     this.last_user_interaction_at = None;
+                    this.blur_motion.clear_browsing();
+                    this.start_line_emphasis_animation(this.last_active_line, reduced_motion_enabled(cx));
                     this.follow_pending = this.last_active_line.is_some();
                     cx.notify();
                 }
@@ -1482,6 +1523,7 @@ impl Lyrics {
     // 整个 5s 窗口都在空转。
     fn needs_animation_frame(&self) -> bool {
         self.line_emphasis_started_at.is_some()
+            || self.blur_motion.animating(Instant::now())
             || (self.follow_pending && !self.has_recent_user_interaction())
             || self.scroll_follow.is_active()
     }

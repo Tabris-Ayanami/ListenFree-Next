@@ -38,7 +38,7 @@
 pub(crate) mod listenfree_layout;
 mod ambient_field;
 use self::ambient_field::{AmbientField, Surface as AmbientSurface};
-use crate::ui::lyrics::{lyric_text_align, lyric_flow_align, lyric_anchor_ratio};
+use crate::ui::lyrics::{lyric_text_align, lyric_flow_align, lyric_anchor_ratio, presentation_motion::{LyricBlurMotion, LyricSpringFollow, scroll_params}};
 
 use std::{
     path::PathBuf,
@@ -97,7 +97,7 @@ use crate::ui::{
         PlaybackInfo, Queue, subscribe_liked_updates, toggle_like,
     },
     queue_metadata,
-    scroll_follow::{SmoothScrollFollow, ease_out_cubic},
+    scroll_follow::ease_out_cubic,
     theme::Theme,
     util::{
         CachedTimeText, reduced_motion_enabled, reveal_path_for_file_manager,
@@ -162,7 +162,6 @@ const BACKDROP_FADE: Duration = Duration::from_millis(400);
 /// 试听时彻底消灭无意义的大图重管线并发堆叠，避免瞬态占用叠加冲破 500MB 硬上限。
 const BACKDROP_PREFETCH_DELAY: Duration = Duration::from_secs(3);
 /// Classic 歌词滚动跟随与行强调动画参数（离散字号档位防图集泄漏）。
-const CLASSIC_LYRICS_FOLLOW_DURATION: Duration = Duration::from_millis(220);
 const CLASSIC_LYRICS_EMPHASIS_DURATION: Duration = Duration::from_millis(180);
 const CLASSIC_LYRICS_INTERACTION_TIMEOUT: Duration = Duration::from_millis(crate::ui::lyrics::original_presentation::RETURN_TO_FOCUS_DELAY_MS as u64);
 const CLASSIC_LYRICS_BASE_PAD_Y: f32 = 8.0;
@@ -507,7 +506,9 @@ struct ClassicLyricsView {
     follow_pending: bool,
     lyric_viewport_signature: Option<(gpui::Size<gpui::Pixels>, gpui::Pixels)>,
     follow_frame_scheduled: bool,
-    scroll_follow: SmoothScrollFollow,
+    scroll_follow: LyricSpringFollow,
+    blur_motion: LyricBlurMotion,
+    follow_seek: bool,
     last_user_interaction_at: Option<Instant>,
     return_to_focus_task: Option<gpui::Task<()>>,
     line_emphasis_start_values: Vec<f32>,
@@ -616,7 +617,8 @@ impl ClassicLyricsView {
                         this.list_state.remeasure_items(prev..prev + 1);
                     }
                     let reduced_motion = reduced_motion_enabled(cx);
-                    this.start_line_emphasis_animation(new_line, reduced_motion);
+                    this.follow_seek |= pos_ms.abs_diff(prev_pos_ms) > 650;
+                    if !this.has_recent_user_interaction() { this.start_line_emphasis_animation(new_line, reduced_motion); }
                     this.current_line = new_line;
                     this.follow_pending = new_line.is_some();
                     if new_line.is_none() {
@@ -670,7 +672,9 @@ impl ClassicLyricsView {
                 follow_pending: false,
                 lyric_viewport_signature: None,
                 follow_frame_scheduled: false,
-                scroll_follow: SmoothScrollFollow::new(CLASSIC_LYRICS_FOLLOW_DURATION),
+                scroll_follow: LyricSpringFollow::default(),
+                blur_motion: LyricBlurMotion::default(),
+                follow_seek: false,
                 last_user_interaction_at: None,
                 return_to_focus_task: None,
                 line_emphasis_start_values: Vec::new(),
@@ -692,6 +696,8 @@ impl ClassicLyricsView {
         self.synced_generation = u64::MAX;
         self.follow_pending = false;
         self.scroll_follow.cancel();
+        self.blur_motion.reset();
+        self.follow_seek = false;
         self.last_user_interaction_at = None;
         self.return_to_focus_task = None;
         self.line_emphasis_started_at = None;
@@ -707,6 +713,8 @@ impl ClassicLyricsView {
         self.current_line = None;
         self.follow_pending = false;
         self.scroll_follow.cancel();
+        self.blur_motion.reset();
+        self.follow_seek = false;
         self.last_user_interaction_at = None;
         self.return_to_focus_task = None;
         self.line_emphasis_started_at = None;
@@ -738,6 +746,8 @@ impl ClassicLyricsView {
         self.current_line = None;
         self.follow_pending = false;
         self.scroll_follow.cancel();
+        self.blur_motion.reset();
+        self.follow_seek = false;
         self.last_user_interaction_at = None;
         self.return_to_focus_task = None;
         self.line_emphasis_start_values.clear();
@@ -786,6 +796,7 @@ impl ClassicLyricsView {
             changed |= self.advance_follow_animation(window, cx, reduced_motion);
         }
         changed |= self.advance_line_emphasis_animation(reduced_motion);
+        changed |= self.blur_motion.tick(Instant::now());
 
         if !reduced_motion && self.needs_animation_frame() {
             self.schedule_follow_frame(window, cx);
@@ -801,6 +812,8 @@ impl ClassicLyricsView {
         cx: &mut Context<Self>,
         reduced_motion: bool,
     ) -> bool {
+        let snap = reduced_motion || !cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.lyrics_spring_scrolling;
+        let mut changed = false;
         if self.follow_pending {
             match self.compute_follow_target(lyric_anchor_ratio(cx)) {
                 ClassicFollowTarget::PendingLayout => {
@@ -811,19 +824,21 @@ impl ClassicLyricsView {
                 }
                 ClassicFollowTarget::NoScrollNeeded => {
                     self.follow_pending = false;
+                    self.follow_seek = false;
+                    self.scroll_follow.cancel();
                     return false;
                 }
                 ClassicFollowTarget::Target(target_scroll_top) => {
                     let scroll_handle: ScrollableHandle = self.list_state.clone().into();
-                    self.scroll_follow
-                        .follow_to(&scroll_handle, target_scroll_top, reduced_motion);
+                    let params = scroll_params(self.parsed.as_deref().map(Vec::as_slice), self.current_line, self.position_ms, self.follow_seek);
+                    changed |= self.scroll_follow.follow_to(&scroll_handle, target_scroll_top, snap, params);
+                    self.follow_seek = false;
                     self.follow_pending = false;
                 }
             }
         }
         let scroll_handle: ScrollableHandle = self.list_state.clone().into();
-        self.scroll_follow
-            .advance_or_snap(&scroll_handle, reduced_motion)
+        changed | self.scroll_follow.advance_or_snap(&scroll_handle, snap)
     }
 
     fn compute_follow_target(&self, anchor_ratio: f32) -> ClassicFollowTarget {
@@ -954,7 +969,8 @@ impl ClassicLyricsView {
         start + (target - start) * eased
     }
 
-    fn register_user_interaction(&mut self, cx: &mut Context<Self>) {
+    fn register_user_interaction(&mut self, continuous: bool, cx: &mut Context<Self>) {
+        self.blur_motion.browse(self.current_line, continuous);
         let now = Instant::now();
         self.last_user_interaction_at = Some(now);
         self.scroll_follow.cancel();
@@ -965,6 +981,8 @@ impl ClassicLyricsView {
             let _ = this.update(cx, |this, cx| {
                 if this.last_user_interaction_at == Some(now) {
                     this.last_user_interaction_at = None;
+                    this.blur_motion.clear_browsing();
+                    this.start_line_emphasis_animation(this.current_line, reduced_motion_enabled(cx));
                     this.follow_pending = this.current_line.is_some();
                     cx.notify();
                 }
@@ -979,6 +997,7 @@ impl ClassicLyricsView {
 
     fn needs_animation_frame(&self) -> bool {
         self.line_emphasis_started_at.is_some()
+            || self.blur_motion.animating(Instant::now())
             || (self.follow_pending && !self.has_recent_user_interaction())
             || self.scroll_follow.is_active()
     }
@@ -988,6 +1007,18 @@ impl Render for ClassicLyricsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render = crate::tally_render(crate::RenderedView::ClassicLyrics);
         let reduced_motion = reduced_motion_enabled(cx);
+        let lyric_display = cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.lyric_display_options();
+        let viewport_width = self.list_state.viewport_bounds().size.width.as_f32();
+        let panel_width = if viewport_width > 0.0 {
+            viewport_width
+        } else {
+            compute_classic_layout(window.viewport_size().width.as_f32(), window.viewport_size().height.as_f32()).lyrics_width
+        };
+        let blur_frame_time = Instant::now();
+        self.blur_motion.update(
+            self.parsed.as_ref().map_or(0, |lines| lines.len()), self.current_line,
+            panel_width, lyric_display.inactive_blur, reduced_motion, blur_frame_time,
+        );
         let viewport_signature = (window.viewport_size(), px(0.0));
         let geometry_changed = self.lyric_viewport_signature != Some(viewport_signature);
         if geometry_changed {
@@ -1036,6 +1067,9 @@ impl Render for ClassicLyricsView {
                             if let Some(view) = seek_view.upgrade() {
                                 view.update(cx, |view, cx| {
                                     view.last_user_interaction_at = None;
+                                    view.blur_motion.clear_browsing();
+                                    view.follow_seek = true;
+                                    view.start_line_emphasis_animation(view.current_line, reduced_motion_enabled(cx));
                                     view.return_to_focus_task = None;
                                     view.scroll_follow.cancel();
                                     view.follow_pending = view.current_line.is_some();
@@ -1053,6 +1087,7 @@ impl Render for ClassicLyricsView {
                 }
 
                 let emphasis = this.line_emphasis_for(idx);
+                let blur_radius = this.blur_motion.radius_at(idx, blur_frame_time);
 
                 let active_color = Rgba::new(1.0, 0.992, 0.992, 1.0);
                 let inactive_color = Rgba::new(1.0, 1.0, 1.0, 0.42);
@@ -1085,6 +1120,9 @@ impl Render for ClassicLyricsView {
                             if let Some(view) = seek_view.upgrade() {
                                 view.update(cx, |view, cx| {
                                     view.last_user_interaction_at = None;
+                                    view.blur_motion.clear_browsing();
+                                    view.follow_seek = true;
+                                    view.start_line_emphasis_animation(view.current_line, reduced_motion_enabled(cx));
                                     view.return_to_focus_task = None;
                                     view.scroll_follow.cancel();
                                     view.follow_pending = view.current_line.is_some();
@@ -1104,10 +1142,11 @@ impl Render for ClassicLyricsView {
                     .text_color(text_color)
                     .child(
                         lyric_text_align(div(), lyric_options.alignment)
+                            .when(blur_radius > 0.008, |d| d.blur(px(blur_radius)))
                             .flex()
                             .flex_col()
                             .child(
-                                if Some(idx) == this.current_line && lyric_options.word_timing && lyric_options.karaoke && !line.words.is_empty() {
+                                if Some(idx) == this.blur_motion.focus(this.current_line) && lyric_options.word_timing && lyric_options.karaoke && !line.words.is_empty() {
                                     // 仅当当前活动行自身携带真实逐字时间戳（如 KRC）时逐字扫色。
                                     lyric_flow_align(div(), lyric_options.alignment)
                                         .w_full()
@@ -1148,13 +1187,13 @@ impl Render for ClassicLyricsView {
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         if playing {
-                            this.register_user_interaction(cx);
+                            this.register_user_interaction(false, cx);
                         }
                         cx.notify();
                     }),
                 )
-                .on_scroll_wheel(cx.listener(move |this, _, _, cx| {
-                    this.register_user_interaction(cx);
+                .on_scroll_wheel(cx.listener(move |this, event: &gpui::ScrollWheelEvent, _, cx| {
+                    this.register_user_interaction(matches!(event.delta, gpui::ScrollDelta::Pixels(_)), cx);
                     cx.notify();
                 }))
                 .child(lyrics_list.flex().flex_col().size_full().py(px(48.0)))
@@ -1169,7 +1208,7 @@ impl Render for ClassicLyricsView {
                     .on_interaction(move |_, cx| {
                         if let Some(lyrics) = lyrics_weak.upgrade() {
                             lyrics.update(cx, |this, cx| {
-                                this.register_user_interaction(cx);
+                                this.register_user_interaction(true, cx);
                                 cx.notify();
                             });
                         }

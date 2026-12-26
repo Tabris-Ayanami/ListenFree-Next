@@ -44,6 +44,8 @@ macro_rules! booleans {
             "playback", "playback.clearShuffleHistory", playback.clear_shuffle_history;
             "playback", "playback.preventSystemSleep", playback.prevent_idle;
             "appearance", "lyrics.currentLineScaleEnabled", interface.lyrics_current_line_scale;
+            "appearance", "lyrics.inactiveBlurEnabled", interface.lyrics_inactive_blur;
+            "appearance", "lyrics.springScrollingEnabled", interface.lyrics_spring_scrolling;
             "appearance", "lyrics.showTranslation", interface.lyrics_show_translation;
             "appearance", "lyrics.showRomanization", interface.lyrics_show_romanization;
             "appearance", "lyrics.wordTimingEnabled", interface.lyrics_word_timing;
@@ -648,6 +650,20 @@ mod tests {
                 .background_mask,
             0
         );
+    }
+    #[test]
+    fn original_lyric_blur_and_spring_portable_and_resettable() {
+        let mut source = Settings::default();
+        source.interface.lyrics_inactive_blur = false;
+        source.interface.lyrics_spring_scrolling = false;
+        let raw = export_bytes(&source, &ids(&["appearance"]), true).unwrap();
+        let imported = inspect(&raw).unwrap().apply(&Settings::default(), &ids(&["appearance"])).unwrap();
+        assert!(!imported.interface.lyrics_inactive_blur);
+        assert!(!imported.interface.lyrics_spring_scrolling);
+        let restored = reset(&imported, &ids(&["appearance"])).unwrap();
+        assert!(restored.interface.lyrics_inactive_blur);
+        assert!(restored.interface.lyrics_spring_scrolling);
+        assert!(restored.interface.lyrics_current_line_scale);
     }
     #[test]
     fn image_mode_and_blur_portable_but_local_image_never_exported_or_overwritten() {

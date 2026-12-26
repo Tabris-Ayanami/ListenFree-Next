@@ -872,7 +872,7 @@ index 18e9a1f..3aa5b1f 100644
      // The blurred sample is premultiplied (blurring against the transparent, rgb=0 surround scales
      // rgb with the fading alpha), so output premultiplied and let the pipeline blend premultiplied.
 diff --git a/crates/gpui_wgpu/src/wgpu_renderer.rs b/crates/gpui_wgpu/src/wgpu_renderer.rs
-index fb63e9a..e216791 100644
+index fb63e9a..131c5f6 100644
 --- a/crates/gpui_wgpu/src/wgpu_renderer.rs
 +++ b/crates/gpui_wgpu/src/wgpu_renderer.rs
 @@ -17,6 +17,7 @@ use log::warn;
@@ -1032,17 +1032,26 @@ index fb63e9a..e216791 100644
      ) {
          // Sigma is halved because the blur runs at half resolution.
          let sigma = (blur_radius * 0.5).max(0.0);
-@@ -2021,7 +2078,8 @@ impl WgpuRenderer {
+@@ -2019,9 +2076,15 @@ impl WgpuRenderer {
+         let blur_width = (full_w / 2).max(1) as f32;
+         let blur_height = (full_h / 2).max(1) as f32;
  
-         // Limit the half-res passes to the element bounds dilated by the kernel radius (3·sigma,
-         // full-res) — outside that the composite never samples, so there's no reason to blur it.
+-        // Limit the half-res passes to the element bounds dilated by the kernel radius (3·sigma,
+-        // full-res) — outside that the composite never samples, so there's no reason to blur it.
 -        let dilation = 3.0 * blur_radius;
-+        // Refraction samples beyond the original optical footprint; include ray reach and bilinear apron.
-+        let dilation = 3.0 * blur_radius + glass[1] + 2.0;
++        // Content filters bleed by 3r at composite time and then the two separable
++        // axes each need another 3r of source coverage. The extra pixels cover rounded
++        // tap counts and the bilinear downsample apron. Backdrop optics retain their
++        // existing refraction ray reach and blur margin.
++        let dilation = if clip_rounded {
++            3.0 * blur_radius + glass[1] + 2.0
++        } else {
++            6.0 * blur_radius + 6.0
++        };
          let hw = (full_w / 2).max(1);
          let hh = (full_h / 2).max(1);
          let x0 = (((bounds.origin.x.0 - dilation) * 0.5).floor().max(0.0) as u32).min(hw);
-@@ -2053,12 +2111,20 @@ impl WgpuRenderer {
+@@ -2053,12 +2116,20 @@ impl WgpuRenderer {
              }
          };
  
@@ -1065,7 +1074,7 @@ index fb63e9a..e216791 100644
              source,
              BlurParams {
                  downsample: 1.0,
-@@ -2071,7 +2137,7 @@ impl WgpuRenderer {
+@@ -2071,7 +2142,7 @@ impl WgpuRenderer {
              "blur_horizontal",
              &self.resources().pipelines.blur,
              &pong,
@@ -1074,7 +1083,7 @@ index fb63e9a..e216791 100644
              BlurParams {
                  direction: [1.0 / blur_width, 0.0],
                  sigma,
-@@ -2112,9 +2178,11 @@ impl WgpuRenderer {
+@@ -2112,9 +2183,11 @@ impl WgpuRenderer {
              corner_radii,
              opacity,
              clip_rounded: if clip_rounded { 1.0 } else { 0.0 },
@@ -1087,7 +1096,7 @@ index fb63e9a..e216791 100644
          let resources = self.resources();
          let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
              label: Some("blur_composite"),
-@@ -2158,6 +2226,11 @@ impl WgpuRenderer {
+@@ -2158,6 +2231,11 @@ impl WgpuRenderer {
              max_blur_radius(&filter.filters),
              filter.opacity,
              true,
@@ -1099,7 +1108,7 @@ index fb63e9a..e216791 100644
          );
      }
  
-@@ -2168,7 +2241,7 @@ impl WgpuRenderer {
+@@ -2168,7 +2246,7 @@ impl WgpuRenderer {
          source: &wgpu::TextureView,
          frame_view: &wgpu::TextureView,
      ) {
@@ -1109,7 +1118,7 @@ index fb63e9a..e216791 100644
          let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
              label: Some("scene_blit"),
 diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
-index ba71c34..bbba058 100644
+index ba71c34..985f28f 100644
 --- a/crates/gpui_windows/src/directx_renderer.rs
 +++ b/crates/gpui_windows/src/directx_renderer.rs
 @@ -7,7 +7,7 @@ use anyhow::{Context, Result};
@@ -1234,14 +1243,20 @@ index ba71c34..bbba058 100644
      ) -> Result<()> {
          // Sigma is halved because the blur runs at half resolution.
          let sigma = (blur_radius * 0.5).max(0.0);
-@@ -1047,6 +1079,28 @@ impl DirectXRenderer {
+@@ -1047,6 +1079,34 @@ impl DirectXRenderer {
          };
          let half_w = (self.width / 2).max(1);
          let half_h = (self.height / 2).max(1);
-+        // Only the new optical backdrop uses ROI dispatch; existing content/ordinary blur
-+        // behavior remains unchanged. Round both half-resolution endpoints independently.
-+        let scissor = if glass[3] > 0.5 && clip_rounded {
-+            let padding = blur_radius * 3.0 + glass[1] + 2.0;
++        // Content filters (including each inactive lyric row) must not run a full-window
++        // separable blur. Their composite itself bleeds by 3r and each axis samples a
++        // further 3r; include extra pixels for ceil(taps) and bilinear downsampling.
++        // Existing ordinary and optical backdrop behavior is otherwise unchanged.
++        let scissor = if !clip_rounded || glass[3] > 0.5 {
++            let padding = if clip_rounded {
++                blur_radius * 3.0 + glass[1] + 2.0
++            } else {
++                blur_radius * 6.0 + 6.0
++            };
 +            let x0 = (((bounds.origin.x.0 - padding) * 0.5).floor() as i32).clamp(0, half_w as i32);
 +            let y0 = (((bounds.origin.y.0 - padding) * 0.5).floor() as i32).clamp(0, half_h as i32);
 +            let x1 = (((bounds.origin.x.0 + bounds.size.width.0 + padding) * 0.5).ceil() as i32)
@@ -1263,7 +1278,7 @@ index ba71c34..bbba058 100644
          let half_vp = D3D11_VIEWPORT {
              TopLeftX: 0.0,
              TopLeftY: 0.0,
-@@ -1066,13 +1120,31 @@ impl DirectXRenderer {
+@@ -1066,13 +1126,31 @@ impl DirectXRenderer {
              )
          };
  
@@ -1297,7 +1312,7 @@ index ba71c34..bbba058 100644
              BlurParams {
                  downsample: 1.0,
                  ..Default::default()
-@@ -1081,13 +1153,15 @@ impl DirectXRenderer {
+@@ -1081,13 +1159,15 @@ impl DirectXRenderer {
              D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
              3,
              true,
@@ -1314,7 +1329,7 @@ index ba71c34..bbba058 100644
              BlurParams {
                  direction: [1.0 / half_w as f32, 0.0],
                  sigma,
-@@ -1099,6 +1173,7 @@ impl DirectXRenderer {
+@@ -1099,6 +1179,7 @@ impl DirectXRenderer {
              D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
              3,
              true,
@@ -1322,7 +1337,7 @@ index ba71c34..bbba058 100644
          )?;
          self.dx_blur_pass(
              &self.pipelines.blur_vertex,
-@@ -1106,6 +1181,7 @@ impl DirectXRenderer {
+@@ -1106,6 +1187,7 @@ impl DirectXRenderer {
              &self.pipelines.blur_blend_replace,
              &ping_rtv,
              &pong_srv,
@@ -1330,7 +1345,7 @@ index ba71c34..bbba058 100644
              BlurParams {
                  direction: [0.0, 1.0 / half_h as f32],
                  sigma,
-@@ -1117,6 +1193,7 @@ impl DirectXRenderer {
+@@ -1117,6 +1199,7 @@ impl DirectXRenderer {
              D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
              3,
              true,
@@ -1338,7 +1353,7 @@ index ba71c34..bbba058 100644
          )?;
          // Composite the blurred result into the target (preserving its contents).
          self.dx_blur_pass(
-@@ -1125,18 +1202,21 @@ impl DirectXRenderer {
+@@ -1125,18 +1208,21 @@ impl DirectXRenderer {
              &self.pipelines.blur_blend_composite,
              target_rtv,
              &ping_srv,
@@ -1360,7 +1375,7 @@ index ba71c34..bbba058 100644
          )?;
          Ok(())
      }
-@@ -1158,11 +1238,13 @@ impl DirectXRenderer {
+@@ -1158,11 +1244,13 @@ impl DirectXRenderer {
              &self.pipelines.blur_blend_replace,
              target_rtv,
              source_srv,
@@ -1374,7 +1389,7 @@ index ba71c34..bbba058 100644
          )
      }
  
-@@ -1376,6 +1458,7 @@ impl DirectXRenderPipelines {
+@@ -1376,6 +1464,7 @@ impl DirectXRenderPipelines {
          // Premultiplied (One / InvSrcAlpha) — the composite outputs a premultiplied blurred sample;
          // straight-alpha blending would darken the faded edges.
          let blur_blend_composite = create_blend_state_for_path_sprite(device)?;
@@ -1382,7 +1397,7 @@ index ba71c34..bbba058 100644
  
          Ok(Self {
              shadow_pipeline,
-@@ -1395,6 +1478,7 @@ impl DirectXRenderPipelines {
+@@ -1395,6 +1484,7 @@ impl DirectXRenderPipelines {
              blur_params_buffer,
              blur_blend_replace,
              blur_blend_composite,
@@ -1390,7 +1405,7 @@ index ba71c34..bbba058 100644
          })
      }
  }
-@@ -1473,7 +1557,7 @@ struct GlobalParams {
+@@ -1473,7 +1563,7 @@ struct GlobalParams {
      _pad: [u32; 3],
  }
  
@@ -1399,7 +1414,7 @@ index ba71c34..bbba058 100644
  /// as constant buffers require). Updated per blur pass via `update_buffer`.
  #[repr(C)]
  #[derive(Clone, Copy)]
-@@ -1495,6 +1579,8 @@ struct BlurParams {
+@@ -1495,6 +1585,8 @@ struct BlurParams {
      /// Spacing between taps in pixels (gaussian passes only); >1 lets `tap_count` taps span very
      /// large radii without truncating the gaussian, matching the wgpu backend.
      tap_step: f32,
@@ -1408,7 +1423,7 @@ index ba71c34..bbba058 100644
  }
  
  impl Default for BlurParams {
-@@ -1510,6 +1596,7 @@ impl Default for BlurParams {
+@@ -1510,6 +1602,7 @@ impl Default for BlurParams {
              clip_rounded: 0.0,
              downsample: 0.0,
              tap_step: 0.0,
@@ -1416,7 +1431,7 @@ index ba71c34..bbba058 100644
          }
      }
  }
-@@ -1950,7 +2037,7 @@ fn set_viewport(device_context: &ID3D11DeviceContext, width: f32, height: f32) -
+@@ -1950,7 +2043,7 @@ fn set_viewport(device_context: &ID3D11DeviceContext, width: f32, height: f32) -
  }
  
  #[inline]
@@ -1425,7 +1440,7 @@ index ba71c34..bbba058 100644
      let desc = D3D11_RASTERIZER_DESC {
          FillMode: D3D11_FILL_SOLID,
          CullMode: D3D11_CULL_NONE,
-@@ -1959,7 +2046,7 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
+@@ -1959,7 +2052,7 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
          DepthBiasClamp: 0.0,
          SlopeScaledDepthBias: 0.0,
          DepthClipEnable: true.into(),
@@ -1434,7 +1449,7 @@ index ba71c34..bbba058 100644
          MultisampleEnable: true.into(),
          AntialiasedLineEnable: false.into(),
      };
-@@ -1968,6 +2055,11 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
+@@ -1968,6 +2061,11 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
          device.CreateRasterizerState(&desc, Some(&mut state))?;
          state.unwrap()
      };
