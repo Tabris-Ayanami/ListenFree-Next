@@ -53,6 +53,7 @@ pub(crate) fn refresh_source_capabilities(cx: &mut App) {
 pub(crate) fn invalidate_account_catalog(provider: meliora_core::online_sources::account::Provider, cx: &mut App) {
     use meliora_core::online_sources::account::Provider;
     if provider==Provider::Bilibili {
+        crate::ui::lyrics::bili_capability_changed(cx);
         if let Some(playback)=cx.try_global::<meliora_playback::interface::PlaybackInterface>() {
             playback.source_authorization_changed();
         }

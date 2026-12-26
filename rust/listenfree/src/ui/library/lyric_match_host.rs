@@ -7,6 +7,7 @@ use crate::ui::{
     lyrics::{
         listenfree_match::{ListenFreeLyricsMatchDialog, model::*},
         lrc,
+        matched_online::MatchedTarget,
     },
     theme::Theme,
 };
@@ -51,7 +52,7 @@ enum Target {
         track_id: i64,
         path: String,
     },
-    Online(AuthorizedLxTrack),
+    Online(MatchedTarget),
 }
 struct Host {
     snapshot: LyricMatchSnapshot,
@@ -635,7 +636,7 @@ fn event(
                     return;
                 };
                 if let Target::Online(target) = &s.target {
-                    if row.key.selection() != target.selection() {
+                    if row.key.selection() != target.source_selection() {
                         return;
                     }
                 }
@@ -678,7 +679,9 @@ fn event(
                                 )
                                 .ok()
                                 .flatten();
-                                if current.as_ref() != Some(target.selection()) {
+                                if current.as_ref() != Some(target.source_selection())
+                                    || !target.playback_authorized()
+                                {
                                     return false;
                                 }
                                 crate::ui::lyrics::matched_online::save(&pool, &target, &raw)
@@ -787,52 +790,134 @@ fn clean(v: &str) -> String {
     }
 }
 
-fn online_target_matches(key: &AuthorizedLxTrack, cx: &App) -> bool {
+fn online_target_matches(target: &MatchedTarget, cx: &App) -> bool {
     use crate::ui::models::{Models, PlaybackInfo};
-    let path = key.queue_marker();
-    *cx.global::<Models>().immersive.read(cx)
-        && cx
+    let path = target.queue_marker();
+    if !*cx.global::<Models>().immersive.read(cx)
+        || !meliora_core::online_sources::lx_resolver::lyric_match_probe_available()
+        || !cx
             .global::<PlaybackInfo>()
             .current_track
             .read(cx)
             .as_ref()
             .is_some_and(|t| t.get_path() == &path)
-        && crate::ui::lyrics::Lyrics::authorized_item(&path, cx).is_some_and(|(k, _)| k == *key)
-        && meliora_core::online_sources::lx_resolver::can_request_lyrics(key)
+    {
+        return false;
+    }
+    match target {
+        MatchedTarget::Lx(key) => {
+            crate::ui::lyrics::Lyrics::authorized_item(&path, cx).is_some_and(|(k, _)| k == *key)
+        }
+        MatchedTarget::Bili { track, .. } => {
+            cx.global::<SettingsGlobal>()
+                .model
+                .read(cx)
+                .interface
+                .bilibili_source_enabled
+                && crate::ui::lyrics::Lyrics::authorized_bili_item(&path, cx)
+                    .is_some_and(|(k, _)| k == *track)
+        }
+    }
 }
 pub(crate) fn online_available(cx: &App) -> bool {
-    use crate::ui::models::PlaybackInfo;
+    use crate::ui::models::{Models, PlaybackInfo};
+    if !*cx.global::<Models>().immersive.read(cx)
+        || !meliora_core::online_sources::lx_resolver::lyric_match_probe_available()
+    {
+        return false;
+    }
     let Some(track) = cx.global::<PlaybackInfo>().current_track.read(cx).as_ref() else {
         return false;
     };
-    crate::ui::lyrics::Lyrics::authorized_item(track.get_path(), cx)
-        .is_some_and(|(key, _)| online_target_matches(&key, cx))
+    let path = track.get_path();
+    crate::ui::lyrics::Lyrics::authorized_item(path, cx).is_some()
+        || (cx
+            .global::<SettingsGlobal>()
+            .model
+            .read(cx)
+            .interface
+            .bilibili_source_enabled
+            && crate::ui::lyrics::Lyrics::authorized_bili_item(path, cx).is_some())
 }
 pub(crate) fn open_online(focus: Option<gpui::FocusHandle>, cx: &mut App) {
     use crate::ui::models::PlaybackInfo;
+    use meliora_core::online_sources::lx_resolver::selection_for_lyrics;
+    let unavailable = |cx: &App| {
+        let zh = cx
+            .global::<SettingsGlobal>()
+            .model
+            .read(cx)
+            .interface
+            .language
+            .starts_with("zh")
+            || cx
+                .global::<SettingsGlobal>()
+                .model
+                .read(cx)
+                .interface
+                .language
+                .is_empty();
+        meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::warning(
+            (if zh {
+                "曲目或歌词音源授权已失效，请重新连接"
+            } else {
+                "Track or lyric source authorization changed. Reconnect the source."
+            })
+            .to_owned()
+            .into(),
+        ));
+    };
     let Some(track) = cx.global::<PlaybackInfo>().current_track.read(cx).as_ref() else {
         return;
     };
-    let Some((key, display)) = crate::ui::lyrics::Lyrics::authorized_item(track.get_path(), cx)
+    let Some(selection) = selection_for_lyrics(CatalogProvider::Netease)
+        .or_else(|| selection_for_lyrics(CatalogProvider::Kuwo))
     else {
+        unavailable(cx);
         return;
     };
-    if !online_target_matches(&key, cx) {
+    let path = track.get_path();
+    let (target, item) = if let Some((key, display)) =
+        crate::ui::lyrics::Lyrics::authorized_item(path, cx)
+    {
+        if key.selection() != &selection {
+            unavailable(cx);
+            return;
+        }
+        let item = key.catalog_from_display(&display);
+        (MatchedTarget::Lx(key), item)
+    } else if let Some((key, display)) = crate::ui::lyrics::Lyrics::authorized_bili_item(path, cx) {
+        if !key.current() {
+            unavailable(cx);
+            return;
+        }
+        let item = key.catalog_from_display(&display);
+        (
+            MatchedTarget::Bili {
+                track: key,
+                lyric_source: selection,
+            },
+            item,
+        )
+    } else {
+        return;
+    };
+    if !online_target_matches(&target, cx) {
+        unavailable(cx);
         return;
     }
-    let item = key.catalog_from_display(&display);
     let seed = Seed {
         title: clean(&item.title),
         artist: clean(&item.artist),
         album: clean(&item.album),
         duration_ms: item.duration_ms,
     };
-    let query = format!("{} {}", seed.title, seed.artist).trim().to_owned();
+    let mut query = format!("{} {}", seed.title, seed.artist).trim().to_owned();
     if !query_is_safe(&query) {
-        return;
+        query.clear();
     }
     cx.defer(move |cx| {
-        if !online_target_matches(&key, cx) {
+        if !online_target_matches(&target, cx) {
             return;
         }
         let Some(window) = crate::ui::app::find_main_window(cx) else {
@@ -851,7 +936,7 @@ pub(crate) fn open_online(focus: Option<gpui::FocusHandle>, cx: &mut App) {
                 return;
             }
             main.lyric_match = Some(open_target(
-                Target::Online(key),
+                Target::Online(target),
                 seed,
                 query,
                 false,

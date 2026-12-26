@@ -350,6 +350,15 @@ fn probe_matches_play(key: &AuthorizedLxTrack) -> bool {
 pub fn can_request_lyrics(key: &AuthorizedLxTrack) -> bool {
     probe_supports_lyrics(key) || (key.platform() == LxCatalogPlatform::Netease && probe_matches_play(key))
 }
+/// Display-only availability for the original cross-provider match dialog.
+/// Never authorizes a network request; click must capture exact selection.
+pub fn lyric_match_probe_available() -> bool {
+    cfg!(windows) && PROBE.lock().ok().and_then(|p|p.as_ref().map(|p|
+        p.declarations.iter().any(|d|
+            matches!(d.platform.as_str(),"kw"|"wy") && d.actions.iter().any(|a|a=="lyric"))
+            || supports(&p.declarations,CatalogProvider::Netease)
+    )).unwrap_or(false)
+}
 /// Capture only a freshly verified selected session that may resolve lyrics.
 /// This is read-only and does not perform a media or lyric request.
 pub fn selection_for_lyrics(provider: CatalogProvider) -> Option<SourceSelection> {

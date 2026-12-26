@@ -1043,8 +1043,12 @@ pub fn run() -> anyhow::Result<()> {
                     tracing::warn!("Bilibili playback grant could not be removed");
                 }
             }
+            #[cfg(feature="online_sources")]
+            let bili_changed=current.interface.bilibili_source_enabled!=rendered_settings.interface.bilibili_source_enabled;
             let refresh_changed=current.interface.animation_refresh_rate != rendered_settings.interface.animation_refresh_rate;
             rendered_settings = current.clone();
+            #[cfg(feature="online_sources")]
+            if bili_changed {cx.defer(crate::ui::lyrics::bili_capability_changed);}
             if refresh_changed {
                 cx.set_animation_frame_rate_limit(rendered_settings.interface.animation_refresh_rate.limit_hz());
                 tracing::info!(cap_hz=?rendered_settings.interface.animation_refresh_rate.limit_hz(), "animation-only refresh policy");

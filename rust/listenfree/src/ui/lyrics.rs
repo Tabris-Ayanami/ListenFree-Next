@@ -188,6 +188,25 @@ pub(crate) fn source_capability_changed(cx: &mut App) {
     });
 }
 
+#[cfg(feature="online_sources")]
+pub(crate) fn bili_capability_changed(cx:&mut App) {
+    let Some(track)=cx.global::<PlaybackInfo>().current_track.read(cx).as_ref()else{return;};
+    if Lyrics::authorized_bili_item(track.get_path(),cx).is_none(){return;}
+    let path=track.get_path().clone();
+    cx.defer(|cx|{
+        if let Some(window)=crate::ui::app::find_main_window(cx) {
+            let _=window.update(cx,|main,_,cx|{
+                if main.lyric_match.as_ref().is_some_and(|d|!d.read(cx).snapshot().into_editor) {
+                    main.lyric_match=None;
+                    main.immersive_view.update(cx,|v,cx|v.restore_focus_after_editor(cx));
+                    cx.notify();
+                }
+            });
+        }
+    });
+    refresh_matched_online(&path,cx);
+}
+
 #[cfg(feature = "online_sources")]
 pub(crate) fn refresh_matched_online(path: &std::path::Path, cx: &mut App) {
     let Some(model) = cx.try_global::<crate::ui::desktop_lyrics::DesktopLyricsState>()
@@ -270,7 +289,7 @@ impl Lyrics {
                 if this.load_pending && Lyrics::visible(cx) {
                     let track = cx.global::<PlaybackInfo>().current_track.read(cx).clone();
                     if track.as_ref().is_some_and(|t| meliora_core::online_sources::is_reserved_queue_path(t.get_path()))
-                        && track.as_ref().and_then(|t| Lyrics::authorized_item(t.get_path(), cx)).is_some()
+                        && track.as_ref().is_some_and(|t| Lyrics::authorized_item(t.get_path(),cx).is_some() || Lyrics::authorized_bili_item(t.get_path(),cx).is_some())
                     {
                         this.load_pending = false;
                         this.load_lyrics_for_track(track, cx);
@@ -933,6 +952,56 @@ impl Lyrics {
     }
 
     #[cfg(feature = "online_sources")]
+    pub(crate) fn authorized_bili_item(path:&std::path::Path,cx:&App)->Option<(
+        meliora_core::online_sources::bilibili_playback::AuthorizedBiliTrack,
+        meliora_core::online_sources::OnlineDisplay,
+    )> {
+        use meliora_core::online_sources::OnlineIdentity;
+        let queue=cx.global::<Models>().queue.read(cx);
+        let data=queue.data.read_recovered();
+        let item=data.get(queue.position)?;
+        if item.get_path()!=path {return None;}
+        let Some(OnlineIdentity::AuthorizedBili(key))=item.online_identity() else{return None;};
+        if key.queue_marker()!=path{return None;}
+        Some((key.clone(),item.persisted_display()?))
+    }
+
+    #[cfg(feature="online_sources")]
+    fn load_bili_matched(&mut self,path:PathBuf,key:meliora_core::online_sources::bilibili_playback::AuthorizedBiliTrack,
+        generation:usize,cx:&mut Context<Self>) {
+        use meliora_core::online_sources::{catalog_search::CatalogProvider,lx_resolver::selection_for_lyrics};
+        if !cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.bilibili_source_enabled{return;}
+        let pool=cx.global::<crate::ui::app::Pool>().0.clone();
+        let expected=key.clone();
+        self.load_pending=false;
+        cx.spawn(async move|this,cx|{
+            let result=meliora_core::RUNTIME.spawn(async move{
+                // Only explicit saved overrides for the authenticated video.
+                // Do not derive or request media, subtitles, or lyrics at load.
+                if !key.current(){return None;}
+                let selection=selection_for_lyrics(CatalogProvider::Netease).or_else(||selection_for_lyrics(CatalogProvider::Kuwo))?;
+                let approved=meliora_core::source_store::ApprovedSource::capture_for_selection(
+                    &meliora_core::source_store::profile_store(),&selection).ok()?;
+                let target=matched_online::MatchedTarget::Bili{track:key,lyric_source:selection};
+                let raw=matched_online::load(&pool,&target).await.ok().flatten()?;
+                let parsed=parse_lyrics(&raw).map(Arc::new);
+                Some((raw,parsed,approved.grant().clone()))
+            }).await.ok().flatten();
+            let Some((raw,parsed,grant))=result else{return;};
+            this.update(cx,|this,cx|{
+                if this.load_generation!=generation ||
+                    !cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.bilibili_source_enabled ||
+                    !cx.global::<PlaybackInfo>().current_track.read(cx).as_ref().is_some_and(|t|t.get_path()==&path) ||
+                    Self::authorized_bili_item(&path,cx).is_none_or(|(k,_)|k!=expected)||
+                    !expected.current() || !grant.is_current(){return;}
+                if !Self::visible(cx){this.load_pending=true;return;}
+                this.position_ms=*cx.global::<PlaybackInfo>().position.read(cx);
+                this.apply_loaded_lyrics(Some(raw),parsed,cx);
+            }).ok();
+        }).detach();
+    }
+
+    #[cfg(feature = "online_sources")]
     fn load_authorized_lyrics(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         use meliora_core::online_sources::lx_resolver::can_request_lyrics;
         self.reset_track_state();
@@ -941,12 +1010,17 @@ impl Lyrics {
         let generation = self.load_generation;
         cx.notify();
         let Some((key, display)) = Self::authorized_item(&path, cx) else {
+            if let Some((key,_))=Self::authorized_bili_item(&path,cx) {
+                self.load_bili_matched(path,key,generation,cx);
+                return;
+            }
             // SongChanged can arrive before QueuePositionChanged. Revisit
             // on the queue notification, but never look up another item.
             self.load_pending = true;
             return;
         };
-        if !can_request_lyrics(&key) { return; }
+        let automatic=can_request_lyrics(&key);
+        if !automatic && !meliora_core::online_sources::lx_resolver::lyric_match_probe_available(){return;}
         self.load_pending = false;
         let catalog = key.catalog_from_display(&display);
         let expected = key.clone();
@@ -960,7 +1034,8 @@ impl Lyrics {
             if let Some((raw, parsed, grant)) = meliora_core::RUNTIME.spawn(async move {
                 let approved=meliora_core::source_store::ApprovedSource::capture_for_selection(
                     &meliora_core::source_store::profile_store(),saved_key.selection()).ok()?;
-                let raw=matched_online::load(&pool,&saved_key).await.ok().flatten()?;
+                let target=matched_online::MatchedTarget::Lx(saved_key);
+                let raw=matched_online::load(&pool,&target).await.ok().flatten()?;
                 let parsed=parse_lyrics(&raw).map(Arc::new);
                 Some((raw,parsed,approved.grant().clone()))
             }).await.ok().flatten() {
@@ -968,7 +1043,7 @@ impl Lyrics {
                     if this.load_generation != generation ||
                         !cx.global::<PlaybackInfo>().current_track.read(cx).as_ref().is_some_and(|t| t.get_path()==&path) ||
                         Self::authorized_item(&path,cx).is_none_or(|(k,_)| k!=expected) ||
-                        !can_request_lyrics(&expected) || !grant.is_current() {
+                        !meliora_core::online_sources::lx_resolver::lyric_match_probe_available() || !grant.is_current() {
                         return;
                     }
                     if !Self::visible(cx) {this.load_pending=true;return;}
@@ -977,6 +1052,7 @@ impl Lyrics {
                 }).ok();
                 return;
             }
+            if !automatic{return;}
             let result = meliora_core::RUNTIME.spawn(async move {
                 let store = meliora_core::source_store::profile_store();
                 let result = key.resolve_lyrics(&store, &catalog).await.ok()?;
