@@ -62,6 +62,7 @@ pub(crate) struct RemoteControl {
     idle_power_owned: bool,
     history_owned: bool,
     system_media_owned: bool,
+    tray_owned: bool,
 }
 impl Drop for RemoteControl {
     fn drop(&mut self) {
@@ -75,6 +76,7 @@ impl RemoteControl {
     pub(crate) fn idle_power_owned(&self) -> bool { self.idle_power_owned }
     pub(crate) fn history_owned(&self) -> bool { self.history_owned }
     pub(crate) fn system_media_owned(&self) -> bool {self.system_media_owned}
+    pub(crate) fn tray_owned(&self) -> bool { self.tray_owned }
     pub(crate) fn shutdown_request(&self) -> Result<super::CoreShutdownRequest> {
         let state = self.state.lock_recovered();
         let snapshot = state.snapshot.as_ref()
@@ -329,6 +331,7 @@ pub(crate) fn attach(profile: &Path, queue: Queue) -> Result<Attached> {
         idle_power_owned: subscription.snapshot().idle_power_owned,
         history_owned: subscription.snapshot().history_owned,
         system_media_owned: subscription.snapshot().system_media_owned,
+        tray_owned: subscription.snapshot().tray_owned,
     };
     let _ = publish(
         initial,

@@ -78,6 +78,10 @@ impl PlaybackInterface {
         self.remote.as_ref().map(|remote| remote.shutdown_request()).transpose()
     }
 
+    pub fn remote_tray_profile(&self) -> Option<std::path::PathBuf> {
+        self.remote.as_ref().filter(|remote| remote.tray_owned()).map(|remote| remote.profile().to_owned())
+    }
+
     pub fn remote_spectrum_profile(&self) -> Option<std::path::PathBuf> {
         self.remote.as_ref().map(|v|v.profile().to_owned())
     }

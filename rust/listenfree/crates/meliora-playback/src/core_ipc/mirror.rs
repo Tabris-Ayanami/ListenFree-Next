@@ -41,7 +41,7 @@ impl LocalMirror {
             ensure!(last.authorized_source_profile == current.authorized_source_profile,
                 "core source profile changed");
             ensure!(last.catalog_profile == current.catalog_profile, "core library profile changed");
-            ensure!(last.idle_power_owned == current.idle_power_owned && last.history_owned == current.history_owned && last.system_media_owned == current.system_media_owned,
+            ensure!(last.idle_power_owned == current.idle_power_owned && last.history_owned == current.history_owned && last.system_media_owned == current.system_media_owned && last.tray_owned == current.tray_owned,
                 "core background ownership changed; reopen the GUI");
         }
         let same_host = self
@@ -282,6 +282,7 @@ mod tests {
             idle_power_owned: false,
             history_owned: false,
             system_media_owned: false,
+            tray_owned: false,
             metadata: Some(DisplayMetadata {
                 title: Some("diagnostic".into()),
                 artist: None,
@@ -326,8 +327,9 @@ mod tests {
         let mut wire=serde_json::to_value(&old).unwrap();
         wire.as_object_mut().unwrap().remove("idle_power_owned");
         wire.as_object_mut().unwrap().remove("history_owned");
+        wire.as_object_mut().unwrap().remove("tray_owned");
         let legacy:Snapshot=serde_json::from_value(wire).unwrap();
-        assert!(!legacy.idle_power_owned && !legacy.history_owned);
+        assert!(!legacy.idle_power_owned && !legacy.history_owned && !legacy.tray_owned);
         let queue=Arc::new(RwLock::new(Arc::new(Vec::new())));
         let mut mirror=LocalMirror::new(queue.clone());
         mirror.ingest(legacy).unwrap();
@@ -337,6 +339,19 @@ mod tests {
         assert!(mirror.ingest(new).is_err());
         assert_eq!(queue.read().unwrap()[0].get_path(),&std::env::temp_dir().join("local-a.wav"));
         assert!(!mirror.snapshot().unwrap().history_owned);
+    }
+
+    #[test]
+    fn tray_owner_cannot_change_during_core_reconnect() {
+        let queue = Arc::new(RwLock::new(Arc::new(Vec::new())));
+        let mut mirror = LocalMirror::new(queue.clone());
+        let old = snapshot(1, 2, 5, Some(vec![entry(10, "local-a.wav")]));
+        mirror.ingest(old).unwrap();
+        let mut changed = snapshot(2, 1, 1, Some(vec![entry(20, "local-b.wav")]));
+        changed.tray_owned = true;
+        assert!(mirror.ingest(changed).is_err());
+        assert_eq!(queue.read().unwrap()[0].get_path(), &std::env::temp_dir().join("local-a.wav"));
+        assert!(!mirror.snapshot().unwrap().tray_owned);
     }
 
     #[test]

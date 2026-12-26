@@ -266,14 +266,24 @@ request (not a duplicate UI request); disabled, paused, stopped and an
 explicit core shutdown must release it. No actual physical power request
 or measured energy use is claimed by Linux tests or a GNU cross-link.
 
-In independent-core acceptance mode, close the main interface normally
-and inspect that the core remains alive, still producing audible playback.
-Relaunch in the same profile and use the existing tray **Quit** (or global
-Quit action). Verify the GUI waits for normal core shutdown, its process and
-endpoint disappear, and the next launch restores the paused queue and
-position. A stale or unreachable connection must not stop a replacement
-host or silently dismiss the UI on an unconfirmed shutdown. The current
-GUI-owned tray is not yet the independent core's permanent tray.
+In independent-core acceptance mode, use the validated sibling GUI entry
+with default close-to-tray enabled, global shortcuts and desktop lyrics
+disabled, and no additional windows. Start a local diagnostic track and
+close the main interface. Confirm the GUI process exits completely while the
+core, audio output and exactly one Windows tray icon remain. From the detached
+tray use Play/Pause, Previous, Next, and observe title/artist tooltip updates;
+click the icon to reopen the GUI, close again, then use the native Settings
+menu entry. Confirm the same queue/item/time and authorized source profile,
+no second audio device, no second icon, and no new UI executable path.
+Enable global shortcuts or desktop lyrics and confirm hide retains these
+original services rather than unloading them. Close-to-tray disabled must
+instead respect the original exit confirmation and stop the whole player.
+Use tray **Quit** both with and without an attached GUI; verify the core's
+process/endpoint/icon/session disappear after normal persistence and next
+launch restores the paused queue/position. Test Explorer notification-area
+recreation and reopen; a stale or unreachable connection must not stop a
+replacement host. GNU cross-build cannot prove actual Windows shell icon,
+window relay, notification recovery, hotkeys or physical output.
 
 For the bound independent Windows core, verify system media transport
 controls in the Windows media flyout before and after closing the UI:

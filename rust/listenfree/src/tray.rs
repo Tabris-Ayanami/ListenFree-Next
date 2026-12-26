@@ -152,7 +152,7 @@ fn close_to_tray(cx: &App) -> bool {
 /// 状态启动（创建后即藏，不产生可见闪烁帧之外的中间态成本）。
 pub fn init(cx: &mut App) {
     let (tx, rx) = channel();
-    let platform = Rc::new(platform_init(tx));
+    let platform = Rc::new(platform_init(tx, cx));
     if matches!(platform.as_ref(), PlatformTray::None) {
         tracing::warn!("tray: shell unavailable, running without tray icon");
         return;
@@ -167,8 +167,17 @@ pub fn init(cx: &mut App) {
         let _ = handle.update(cx, |_, window, _| platform.note_window(window));
     }
 
+    // The core's own icon can restore the interface even when start-minimized
+    // unloads it. A deliberate tray relaunch must not immediately hide again.
+    #[cfg(windows)]
+    let startup_action = cx.global::<PlaybackInterface>().remote_tray_profile().and_then(|_|
+        std::env::var(meliora_playback::windows_tray_service::GUI_START_ENV).ok())
+        .filter(|action| action == "show" || action == "settings");
+    #[cfg(not(windows))]
+    let startup_action: Option<String> = None;
+
     // 启动即入托盘。
-    if close_to_tray(cx)
+    if startup_action.is_none() && close_to_tray(cx)
         && cx
             .global::<SettingsGlobal>()
             .model
@@ -176,47 +185,64 @@ pub fn init(cx: &mut App) {
             .interface
             .start_minimized
     {
+        if let Some(handle) = crate::ui::app::find_main_window(cx)
+            && try_detach_to_core(cx, AnyWindowHandle::from(handle).window_id())
+        {
+            return;
+        }
         hide_main_window(cx);
     }
 
     // tooltip：曲目或元数据变化时刷新为「曲名 — 艺术家」，无曲目时回落应用
     // 名。两个实体都观察——播放桥先推 current_track 再推 metadata，只观察
     // 一个会漏中间态（切歌瞬间显示上一首）。
-    let metadata = cx.global::<Models>().metadata.clone();
-    let current_track = cx.global::<PlaybackInfo>().current_track.clone();
-    // 观察目标用独立 clone：refresh 闭包会移动原实体。
-    let metadata_observer = metadata.clone();
-    let current_track_observer = current_track.clone();
-    let refresh = {
-        let platform = Rc::clone(&platform);
-        // 内容守卫：metadata 与 current_track 两个观察者会在同一次切歌里连着
-        // 触发，播放桥的 MetadataUpdate 也没有相等守卫，实测 86 分钟会话里
-        // 133 行日志（占全日志 16%）+ 等量 NIM_MODIFY IPC 中有相当部分是
-        // 同文本重放。文本没变就既不刷壳也不记日志。
-        let last_text = std::cell::RefCell::new(String::new());
-        Rc::new(move |cx: &mut App| {
-            let text = tray_tooltip(cx, &metadata, &current_track);
-            if text == *last_text.borrow() {
-                return;
-            }
-            *last_text.borrow_mut() = text.clone();
-            // 诊断：tooltip 不显示时区分"文本就是空"与"API 调用失败"
-            // （后者在 tray/windows.rs 的 notify() 里有 GetLastError 日志）。
-            tracing::info!(target: "tray", text_len = text.len(), "tray tooltip refresh");
-            platform.set_tooltip(&text);
-        })
-    };
-    {
-        let refresh = Rc::clone(&refresh);
-        cx.observe(&metadata_observer, move |_, cx| refresh(cx))
-            .detach();
+    if cx.global::<PlaybackInterface>().remote_tray_profile().is_none() {
+        let metadata = cx.global::<Models>().metadata.clone();
+        let current_track = cx.global::<PlaybackInfo>().current_track.clone();
+        // 观察目标用独立 clone：refresh 闭包会移动原实体。
+        let metadata_observer = metadata.clone();
+        let current_track_observer = current_track.clone();
+        let refresh = {
+            let platform = Rc::clone(&platform);
+            // 内容守卫：metadata 与 current_track 两个观察者会在同一次切歌里连着
+            // 触发，播放桥的 MetadataUpdate 也没有相等守卫，实测 86 分钟会话里
+            // 133 行日志（占全日志 16%）+ 等量 NIM_MODIFY IPC 中有相当部分是
+            // 同文本重放。文本没变就既不刷壳也不记日志。
+            let last_text = std::cell::RefCell::new(String::new());
+            Rc::new(move |cx: &mut App| {
+                let text = tray_tooltip(cx, &metadata, &current_track);
+                if text == *last_text.borrow() {
+                    return;
+                }
+                *last_text.borrow_mut() = text.clone();
+                // 诊断：tooltip 不显示时区分"文本就是空"与"API 调用失败"
+                // （后者在 tray/windows.rs 的 notify() 里有 GetLastError 日志）。
+                tracing::info!(target: "tray", text_len = text.len(), "tray tooltip refresh");
+                platform.set_tooltip(&text);
+            })
+        };
+        {
+            let refresh = Rc::clone(&refresh);
+            cx.observe(&metadata_observer, move |_, cx| refresh(cx))
+                .detach();
+        }
+        {
+            let refresh = Rc::clone(&refresh);
+            cx.observe(&current_track_observer, move |_, cx| refresh(cx))
+                .detach();
+        }
+        refresh(cx);
     }
-    {
-        let refresh = Rc::clone(&refresh);
-        cx.observe(&current_track_observer, move |_, cx| refresh(cx))
-            .detach();
+
+    if startup_action.as_deref() == Some("settings") {
+        crate::ui::settings::open_settings_window(cx);
+        // The old detached/minimized entry opened settings without displaying
+        // the main window. Keep the same behavior, and never unload it while
+        // that secondary window is still open.
+        if cx.windows().len() > 1 {
+            hide_main_window(cx);
+        }
     }
-    refresh(cx);
 
     // drain：壳事件 → 需要 cx 的处理。100ms 轮询；不能阻塞 recv——主线程
     // 卡住就是掉帧。
@@ -253,6 +279,30 @@ pub fn close_for_shortcut(window: &mut Window, cx: &mut App) {
     }
 }
 
+/// Core tray is a genuine reopen entry point, so release all GUI/GPU
+/// resources when doing so cannot remove a still-active original UI feature.
+/// Global hotkeys and desktop lyrics temporarily retain the hidden GUI until
+/// those services are migrated as well. Do not close secondary windows.
+fn try_detach_to_core(cx: &mut App, main_id: gpui::WindowId) -> bool {
+    #[cfg(windows)]
+    {
+        let core_owns = cx.global::<PlaybackInterface>().remote_tray_profile().is_some();
+        let settings = cx.global::<SettingsGlobal>().model.read(cx);
+        let global_keys = settings.interface.global_shortcuts_enabled || global_hotkeys_enabled();
+        let desktop_lyrics = settings.interface.desktop_lyrics;
+        let secondary_window = cx.windows().iter().any(|window| window.window_id() != main_id);
+        if meliora_playback::can_unload_interface(core_owns, global_keys, desktop_lyrics,
+            secondary_window, crate::ui::close_request::pending(cx))
+        {
+            cx.quit(); // normal UI exit, not explicit whole-player quit
+            return true;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (cx, main_id);
+    false
+}
+
 /// `window` 是触发关闭的那个窗口，**必须直接用它显隐**：关闭流程进行中
 /// 再去 `find_main_window` + `entity.update` 不可靠（窗口可能已被平台移出
 /// `cx.windows()`，查找返回 None → 隐藏静默失效，表现为"点关闭没反应"）。
@@ -260,6 +310,7 @@ pub fn handle_close_request(window: &mut Window, cx: &mut App) -> bool {
     if crate::ui::close_request::pending(cx) { return false; }
     #[cfg(any(windows, target_os = "macos"))]
     if tray_available() && close_to_tray(cx) {
+        if try_detach_to_core(cx, window.window_handle().window_id()) { return false; }
         platform_hide_window(window);
         note_platform_window(window);
         // 主窗口完全隐藏到托盘：UI 不可见，主动排空活动封面瓦片与大图背景，
@@ -378,6 +429,7 @@ pub(crate) fn show_main_window(cx: &mut App) {
 #[cfg(any(windows, target_os = "macos"))]
 fn hide_main_window(cx: &mut App) {
     if let Some(handle) = crate::ui::app::find_main_window(cx) {
+        if try_detach_to_core(cx, AnyWindowHandle::from(handle).window_id()) { return; }
         let _ = handle.update(cx, |_, window, _| platform_hide_window(window));
         crate::ui::components::managed_image::render_cache_shrink(0);
         crate::ui::components::managed_image::backdrop_cache_shrink(0);
@@ -431,9 +483,11 @@ fn platform_window_visible(window: &mut Window) -> bool {
     macos::window_visible(window)
 }
 
-fn platform_init(tx: Sender<TrayCommand>) -> PlatformTray {
+fn platform_init(tx: Sender<TrayCommand>, cx: &App) -> PlatformTray {
+    #[cfg(not(windows))]
+    let _ = cx;
     #[cfg(windows)]
-    return match windows::init(tx) {
+    return match windows::init(tx, cx.global::<PlaybackInterface>().remote_tray_profile().as_deref()) {
         Some(tray) => PlatformTray::Windows(tray),
         None => PlatformTray::None,
     };

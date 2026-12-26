@@ -83,6 +83,9 @@ fn launch(core: &Path, profile: &Path, mode: CoreLaunchMode) -> Result<Child> {
         .stderr(Stdio::null());
     #[cfg(windows)]
     {
+        crate::windows_tray_service::set_gui_launch_env(
+            &mut command, &std::env::current_exe()?, mode != CoreLaunchMode::Local,
+        );
         use std::os::windows::process::CommandExt;
         // Avoid a console window and do not put the audio host in the UI's
         // Ctrl+C group. Exiting the UI does not explicitly terminate it.

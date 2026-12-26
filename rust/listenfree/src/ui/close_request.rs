@@ -2,8 +2,9 @@
 //! Tray minimization is decided first by the platform tray. The explicit tray
 //! Quit command remains an explicit exit (original sets quitting_=true).
 //! A real close-to-quit request uses the original localized question, default
-//! No. In opt-in independent mode ordinary close detaches only the GUI;
-//! the explicit Quit action shuts down the entire player.
+//! No. A core-owned native tray preserves the original close-to-tray versus
+//! close-to-quit preference. The legacy opt-in GUI-only tray keeps the
+//! previous detach-on-close acceptance route until the native icon is ready.
 use gpui::{AnyWindowHandle, App, AppContext, Global, PromptButton, PromptLevel, Window, WindowId};
 use meliora_settings::SettingsGlobal;
 use meliora_playback::interface::PlaybackInterface;
@@ -73,12 +74,15 @@ pub(crate) fn request_quit(window: &mut Window, cx: &mut App) -> bool {
         (settings.interface.ask_before_closing,
          settings.interface.language.is_empty() || settings.interface.language.starts_with("zh"))
     }).unwrap_or((true,true));
+    let core_tray = cx.try_global::<PlaybackInterface>()
+        .is_some_and(|interface| interface.remote_tray_profile().is_some());
+    let remote = cx.try_global::<PlaybackInterface>().is_some_and(PlaybackInterface::is_remote)
+        && !core_tray;
     if !ask {
-        cx.quit();
+        if core_tray { quit_player(cx); } else { cx.quit(); }
         return false;
     }
 
-    let remote = cx.try_global::<PlaybackInterface>().is_some_and(PlaybackInterface::is_remote);
     let window_id = window.window_handle().window_id();
     cx.set_global(PromptPending(Some(window_id)));
     // The original Windows question is a native QMessageBox, not the custom
@@ -108,7 +112,7 @@ pub(crate) fn request_quit(window: &mut Window, cx: &mut App) -> bool {
             // that asked for confirmation has been destroyed.
             if accepted && crate::ui::app::find_main_window(cx).is_some_and(|main|
                 AnyWindowHandle::from(main).window_id() == window_id) {
-                cx.quit();
+                if core_tray { quit_player(cx); } else { cx.quit(); }
             }
         });
     }).detach();

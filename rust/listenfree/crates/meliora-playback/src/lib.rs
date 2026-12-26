@@ -15,6 +15,12 @@ pub mod idle_power;
 pub mod windows_media;
 #[cfg(windows)]
 mod windows_media_service;
+#[cfg(windows)]
+pub mod windows_tray_service;
+#[cfg(any(windows,test))]
+mod tray_session_state;
+#[cfg(windows)]
+pub use tray_session_state::{write_tray_tip, can_unload_interface};
 #[cfg(any(windows,test))]
 mod media_session_state;
 pub mod dsp;

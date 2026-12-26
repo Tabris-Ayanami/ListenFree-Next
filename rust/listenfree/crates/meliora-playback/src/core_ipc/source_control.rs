@@ -244,6 +244,7 @@ mod tests {
             idle_power_owned: false,
             history_owned: false,
             system_media_owned: false,
+            tray_owned: false,
             metadata: None,
             last_error: None,
             failure: None,

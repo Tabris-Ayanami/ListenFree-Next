@@ -126,6 +126,7 @@ def exercise(executable, profile, log, channels):
         request("seek", position_ms=1800, expected_uid=request("snapshot")["current_uid"])
         saved = wait_for(lambda s: s["state"] == "Paused" and
                          abs(s["position_ms"] - 1800) < 300)
+        assert saved.get("tray_owned") is False, "standalone diagnostic acquired a GUI tray"
         old_instance = saved["instance"]
         shutdown()
         launch()

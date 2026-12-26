@@ -16,6 +16,11 @@
 //! 本进程。检测改为自己发现，见 `ShellRecovery`。
 
 use meliora_core::sync::RecoveredMutex;
+use meliora_playback::{
+    windows_tray_service::{activation_title, GUI_TRAY_CLASS, GUI_TOGGLE, GUI_SETTINGS, GUI_QUIT_PLAYER, GUI_VISIBLE},
+    write_tray_tip as write_tip,
+};
+
 use std::sync::{
     Mutex, OnceLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -56,6 +61,7 @@ static TRAY_TX: OnceLock<Sender<TrayCommand>> = OnceLock::new();
 
 /// 主窗口 HWND（供菜单标签判断显隐）。显隐/轮询命令经 gpui 路径刷新。
 static MAIN_HWND: AtomicUsize = AtomicUsize::new(0);
+static CORE_RELAY: AtomicBool = AtomicBool::new(false);
 mod hotkeys;
 pub(crate) use hotkeys::{global_hotkeys_available, global_hotkeys_enabled, replace_global_hotkeys, global_hotkey_event_current, global_hotkey_error, global_hotkeys_bindings};
 
@@ -166,7 +172,7 @@ fn arm_reregister() {
     }
 }
 
-const TRAY_CLASS: windows::core::PCWSTR = w!("ListenFreeNextPreviewTrayHost");
+const TRAY_CLASS: windows::core::PCWSTR = GUI_TRAY_CLASS;
 const TRAY_ID: u32 = 1;
 /// 托盘回调消息（`NOTIFYICONDATAW::uCallbackMessage`）与二次启动激活消息。
 const WM_APP_CALLBACK: u32 = 0x8000 + 1;
@@ -185,6 +191,7 @@ pub(super) struct WindowsTray {
     /// ADD 时的图标句柄（`LR_SHARED`，无需销毁）。NIM_MODIFY 重发完整
     /// flags 时需要它——只发 NIF_TIP 在部分 shell 版本上不可靠。
     icon: Option<HICON>,
+    owns_icon: bool,
 }
 
 impl WindowsTray {
@@ -204,6 +211,7 @@ impl WindowsTray {
     }
 
     pub(super) fn set_tooltip(&self, text: &str) {
+        if !self.owns_icon { return; }
         // 先记文本再走 IPC：挂起期间这次 MODIFY 必然被拒，缓存下来由重注册的
         // `NIM_ADD` 代发（也免掉被拒日志刷屏）。
         *LAST_TOOLTIP.lock_recovered() = Some(text.to_owned());
@@ -222,6 +230,7 @@ impl WindowsTray {
     /// `SHELL_PROBE_INTERVAL` 发一次内容不变的 `NIM_MODIFY` 作心跳探针——它唯一
     /// 的用途是拿回「壳还认不认这个注册」这个答复。
     pub(super) fn service_shell_recovery(&self) {
+        if !self.owns_icon { return; }
         let now = Instant::now();
         let mut state = RECOVERY.lock_recovered();
         if let Some(at) = state.retry_at {
@@ -273,21 +282,19 @@ impl WindowsTray {
 impl Drop for WindowsTray {
     fn drop(&mut self) {
         hotkeys::clear_receiver(self.hwnd);
+        CORE_RELAY.store(false, Ordering::Release);
         unsafe {
-            notify(
-                "delete",
-                self.hwnd,
-                NIM_DELETE,
-                NOTIFY_ICON_DATA_FLAGS(0),
-                None,
-                None,
-            );
+            if self.owns_icon {
+                notify("delete", self.hwnd, NIM_DELETE, NOTIFY_ICON_DATA_FLAGS(0), None, None);
+            }
             let _ = DestroyWindow(self.hwnd);
         }
     }
 }
 
-pub(super) fn init(tx: Sender<TrayCommand>) -> Option<WindowsTray> {
+pub(super) fn init(tx: Sender<TrayCommand>, core_profile: Option<&std::path::Path>) -> Option<WindowsTray> {
+    let activation = core_profile.map(activation_title).transpose().ok()?;
+    let window_name = activation.as_ref().map_or(PCWSTR::null(), |name| PCWSTR(name.as_ptr()));
     let _ = TRAY_TX.set(tx);
     let hinstance = HINSTANCE(unsafe { GetModuleHandleW(PCWSTR::null()).ok()?.0 });
 
@@ -305,7 +312,7 @@ pub(super) fn init(tx: Sender<TrayCommand>) -> Option<WindowsTray> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             TRAY_CLASS,
-            PCWSTR::null(),
+            window_name,
             WS_OVERLAPPED,
             0,
             0,
@@ -318,6 +325,13 @@ pub(super) fn init(tx: Sender<TrayCommand>) -> Option<WindowsTray> {
         )
     }
     .ok()?;
+    if core_profile.is_some() {
+        // Core owns exactly one native icon. Retain only the profile-scoped
+        // activation/hotkey receiver in this visible GUI process.
+        CORE_RELAY.store(true, Ordering::Release);
+        hotkeys::set_receiver(hwnd);
+        return Some(WindowsTray { hwnd, icon: None, owns_icon: false });
+    }
     // 0 = 注册失败。必须挡掉：`tray_wndproc` 用「消息号 == 存储值」匹配，而
     // `open_menu` 会自发 `WM_NULL`(=0)，两者一旦相等每次右键菜单收尾都会误触发
     // 一次重注册。
@@ -347,7 +361,7 @@ pub(super) fn init(tx: Sender<TrayCommand>) -> Option<WindowsTray> {
     // 不调 NIM_SETVERSION：v0（经典行为）的 tooltip 路径最可靠，
     // 而我们用不到 v4 的焦点语义。
     hotkeys::set_receiver(hwnd);
-    Some(WindowsTray { hwnd, icon })
+    Some(WindowsTray { hwnd, icon, owns_icon: true })
 }
 
 /// 记录主窗口句柄（菜单标签的显隐判断用；不改变任何行为）。
@@ -554,20 +568,6 @@ unsafe fn notify(
     ok
 }
 
-fn write_tip(buf: &mut [u16; 128], text: &str) {
-    let mut count = 0;
-    // take(127)：末位留给 NUL。非 BMP 字符（如 emoji）在 UTF-16 里是代理对，
-    // 第 127 位恰好是高代理时整对放下不——宁可少一个字也不留下拆半的孤立
-    // 代理（tooltip 会渲染成替换符）。
-    for unit in text.encode_utf16().take(127) {
-        if count + 1 == 127 && (0xD800..0xDC00).contains(&unit) {
-            break;
-        }
-        buf[count] = unit;
-        count += 1;
-    }
-    buf[count] = 0;
-}
 
 fn send(command: TrayCommand) {
     if let Some(tx) = TRAY_TX.get() {
@@ -606,6 +606,19 @@ unsafe extern "system" fn tray_wndproc(
                 send(TrayCommand::ShowWindow);
                 LRESULT(0)
             }
+            GUI_TOGGLE if CORE_RELAY.load(Ordering::Acquire) => {
+                send(TrayCommand::ToggleWindow);
+                LRESULT(0)
+            }
+            GUI_SETTINGS if CORE_RELAY.load(Ordering::Acquire) => {
+                send(TrayCommand::OpenSettings);
+                LRESULT(0)
+            }
+            GUI_QUIT_PLAYER if CORE_RELAY.load(Ordering::Acquire) => {
+                send(TrayCommand::Quit);
+                LRESULT(0)
+            }
+            GUI_VISIBLE if CORE_RELAY.load(Ordering::Acquire) => LRESULT(main_window_visible() as isize),
             windows::Win32::UI::WindowsAndMessaging::WM_HOTKEY => {
                 if let Some((slot, generation)) = hotkeys::event(wparam.0 as i32) {
                     send(TrayCommand::GlobalHotkey { slot, generation });

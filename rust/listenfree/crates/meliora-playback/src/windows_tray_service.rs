@@ -1,0 +1,469 @@
+//! Native notification-area owner for a GUI-launched, profile-bound core.
+//! No GPUI window, renderer, PCM, or credentials are owned by this thread.
+//! Its activation relay only targets the exact core profile's GUI endpoint.
+use crate::{
+    core_ipc::{Action, CoreClient, Request},
+    events::{PlaybackCommand, PlaybackEvent},
+    tray_session_state::{TrayState, write_tray_tip},
+};
+use anyhow::{Context as _, Result, ensure};
+use sha2::{Digest, Sha256};
+use std::{
+    cell::{Cell, RefCell},
+    ffi::c_void,
+    os::windows::{ffi::{OsStrExt, OsStringExt}, fs::MetadataExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    rc::Rc,
+    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc},
+    time::{Duration, Instant},
+};
+use tokio::sync::mpsc::UnboundedSender;
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM},
+        System::{LibraryLoader::GetModuleHandleW, Threading::{
+            CreateEventW, SetEvent, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        }},
+        UI::{
+            Shell::{ExtractIconExW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+                NOTIFYICONDATAW, NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_MESSAGE, Shell_NotifyIconW},
+            WindowsAndMessaging::{
+                AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW,
+                DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
+                FindWindowExW, GetCursorPos, GetWindowThreadProcessId, HICON, HMENU, HWND_MESSAGE,
+                MF_SEPARATOR, MF_STRING, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
+                PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT, RegisterClassW,
+                RegisterWindowMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetForegroundWindow,
+                TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_CANCELMODE,
+                WM_DESTROY, WM_LBUTTONUP, WM_MBUTTONUP, WM_NULL, WM_QUIT, WM_RBUTTONUP,
+                WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+            },
+        },
+    },
+    core::{PCWSTR, PWSTR, w},
+};
+
+pub const GUI_TRAY_CLASS: PCWSTR = w!("ListenFreeNextPreviewTrayHost");
+pub const GUI_TOGGLE: u32 = 0x8000 + 31;
+pub const GUI_SETTINGS: u32 = 0x8000 + 32;
+pub const GUI_QUIT_PLAYER: u32 = 0x8000 + 33;
+pub const GUI_VISIBLE: u32 = 0x8000 + 34;
+const SHELL_CLASS: PCWSTR = w!("ListenFreeNextCoreTrayHost");
+const WM_TRAY_CALLBACK: u32 = 0x8000 + 1;
+const TRAY_ID: u32 = 1;
+const GUI_EXE_ENV: &str = "LISTENFREE_CORE_GUI_EXECUTABLE";
+pub const GUI_START_ENV: &str = "LISTENFREE_CORE_TRAY_START";
+
+fn wide(value: &str) -> Vec<u16> { value.encode_utf16().chain(Some(0)).collect() }
+fn wide_path(value: &Path) -> Vec<u16> { value.as_os_str().encode_wide().chain(Some(0)).collect() }
+
+/// Stable across a reconnect to a new host instance, distinct for another
+/// canonical per-profile lock. No raw private path in a window title.
+pub fn activation_title(profile: &Path) -> Result<Vec<u16>> {
+    let canonical = profile.canonicalize()?;
+    let mut digest = Sha256::new();
+    for unit in canonical.as_os_str().encode_wide() { digest.update(unit.to_le_bytes()); }
+    let mut title = String::from("ListenFreeNextCore:");
+    for byte in digest.finalize() {
+        use std::fmt::Write;
+        let _ = write!(title, "{byte:02x}");
+    }
+    Ok(wide(&title))
+}
+
+fn is_gui_filename(path: &Path) -> bool {
+    path.file_name().and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("ListenFreeNext.exe") || name.eq_ignore_ascii_case("meliora.exe"))
+}
+
+/// Only the existing GUI launcher may designate its own verified sibling.
+/// Standalone serve/ensure diagnostics do not acquire an extra shell icon.
+pub(crate) fn set_gui_launch_env(command: &mut Command, gui: &Path, bound: bool) {
+    command.env_remove(GUI_EXE_ENV);
+    if bound && is_gui_filename(gui) {
+        command.env(GUI_EXE_ENV, gui);
+    }
+}
+fn checked_gui(path: &Path, sibling_dir: &Path) -> Result<PathBuf> {
+    ensure!(path.is_absolute() && is_gui_filename(path), "invalid GUI sibling name");
+    let metadata = std::fs::symlink_metadata(path)?;
+    ensure!(metadata.is_file() && !metadata.file_type().is_symlink() && metadata.file_attributes() & 0x400 == 0,
+        "redirected GUI sibling");
+    let canonical = path.canonicalize()?;
+    ensure!(canonical.parent() == Some(sibling_dir) && is_gui_filename(&canonical),
+        "GUI sibling is outside playback core directory");
+    Ok(canonical)
+}
+
+struct GuiRelay {
+    executable: PathBuf,
+    profile: PathBuf,
+    title: Vec<u16>,
+    instance: [u8;16],
+    mode: &'static str,
+    child: RefCell<Option<Child>>,
+    quitting: Arc<AtomicBool>,
+}
+impl GuiRelay {
+    fn from_launch(profile: &Path, instance: [u8;16], authorized: bool) -> Result<Option<Self>> {
+        let Some(gui) = std::env::var_os(GUI_EXE_ENV) else { return Ok(None); };
+        let core = std::env::current_exe()?.canonicalize()?;
+        let gui = checked_gui(Path::new(&gui), core.parent().context("core directory unavailable")?)?;
+        let profile = profile.canonicalize()?;
+        let title = activation_title(&profile)?;
+        Ok(Some(Self { executable: gui, profile, title, instance,
+            mode: if authorized { "authorized" } else { "local" }, child: RefCell::new(None),
+            quitting: Arc::new(AtomicBool::new(false)) }))
+    }
+    fn window(&self) -> Option<(HWND, u32)> {
+        let hwnd = unsafe { FindWindowExW(Some(HWND_MESSAGE), None, GUI_TRAY_CLASS, PCWSTR(self.title.as_ptr())) }.ok()?;
+        // A window title alone is not an authorization boundary. Confirm
+        // that the endpoint belongs to the exact approved portable sibling.
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+        let mut name = vec![0u16; 32768];
+        let mut n = name.len() as u32;
+        let image = unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(name.as_mut_ptr()), &mut n) };
+        let _ = unsafe { CloseHandle(process) };
+        image.ok()?;
+        let path = PathBuf::from(std::ffi::OsString::from_wide(&name[..n as usize])).canonicalize().ok()?;
+        let mut still_pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut still_pid)); }
+        (pid != 0 && pid == still_pid && path == self.executable).then_some((hwnd, pid))
+    }
+    fn visible(&self) -> bool {
+        let Some((hwnd, _)) = self.window() else { return false; };
+        let mut result = 0;
+        let received = unsafe { SendMessageTimeoutW(hwnd, GUI_VISIBLE, WPARAM(0), LPARAM(0),
+            SMTO_ABORTIFHUNG, 100, Some(&mut result)) };
+        received.0 != 0 && result != 0
+    }
+    fn post(&self, message: u32) -> Result<bool> {
+        let Some((hwnd, expected_pid)) = self.window() else { return Ok(false); };
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            ensure!(pid == expected_pid, "activation window changed");
+            if pid != 0 { let _ = AllowSetForegroundWindow(pid); }
+            PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(0))?;
+        }
+        Ok(true)
+    }
+    fn open(&self, settings: bool) -> Result<()> {
+        if self.post(if settings { GUI_SETTINGS } else { GUI_TOGGLE })? { return Ok(()); }
+        let mut child = self.child.borrow_mut();
+        if let Some(process) = child.as_mut() && process.try_wait()?.is_none() {
+            return Ok(()); // already launching; never start a duplicate GUI
+        }
+        let core = std::env::current_exe()?.canonicalize()?;
+        let gui = checked_gui(&self.executable, core.parent().context("core directory unavailable")?)?;
+        *child = Some(Command::new(gui)
+            .env("LISTENFREE_CORE_PROFILE", &self.profile)
+            .env("LISTENFREE_CORE_MODE", self.mode)
+            .env(GUI_START_ENV, if settings { "settings" } else { "show" })
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW, including developer console builds
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?);
+        Ok(())
+    }
+    fn quit(&self) {
+        match self.post(GUI_QUIT_PLAYER) {
+            Ok(true) => return,
+            Err(error) => {
+                tracing::warn!(%error, "could not deliver Quit to the attached GUI");
+                return;
+            }
+            Ok(false) => {}
+        }
+        // No GUI can wait for the core's lock; the host itself already owns
+        // that lock. Send one exact authenticated shutdown and let serve()
+        // finish persistence and service teardown. Never wait for ourselves.
+        if self.quitting.swap(true, Ordering::AcqRel) { return; }
+        let profile = self.profile.clone();
+        let instance = self.instance;
+        let quitting = self.quitting.clone();
+        if std::thread::Builder::new().name("lf-core-tray-quit".into()).spawn(move || {
+            let result = (|| -> Result<()> {
+                let mut client = CoreClient::connect(&profile)?;
+                // Host validates this exact instance before any mutation, even
+                // if the descriptor was replaced between discovery and connect.
+                let reply = client.request(&Request { action: Action::Shutdown, known_revision: None,
+                    expected_instance: Some(instance), expected_revision: None, expected_uid: None })?;
+                ensure!(reply.accepted, "core refused tray shutdown");
+                Ok(())
+            })();
+            if let Err(error) = result {
+                quitting.store(false, Ordering::Release);
+                tracing::warn!(%error, "native tray quit not confirmed");
+            }
+        }).is_err() {
+            self.quitting.store(false, Ordering::Release);
+        }
+    }
+}
+
+struct TrayLabels { name: String, play: String, previous: String, next: String, show: String, hide: String, settings: String, quit: String }
+impl TrayLabels {
+    fn from_language(language: &str) -> Self {
+        // These are the same existing UI dictionaries, not a second set
+        // of translated labels. Only the selected dictionary is parsed.
+        let language = language.split(['-', '_']).next().unwrap_or_default().to_ascii_lowercase();
+        let source = match language.as_str() {
+            "" | "zh" => include_str!("../../../translations/zh-CN.json"),
+            "cs" => include_str!("../../../translations/cs.json"),
+            "de" => include_str!("../../../translations/de.json"),
+            "es" => include_str!("../../../translations/es.json"),
+            "fi" => include_str!("../../../translations/fi.json"),
+            "ja" => include_str!("../../../translations/ja.json"),
+            "sk" => include_str!("../../../translations/sk.json"),
+            "vi" => include_str!("../../../translations/vi.json"),
+            _ => include_str!("../../../translations/en.json"),
+        };
+        let json: serde_json::Value = serde_json::from_str(source).unwrap_or_default();
+        let label = |key: &str, fallback: &str| json.get(key).and_then(|x| x.as_str())
+            .filter(|x| !x.is_empty()).unwrap_or(fallback).to_owned();
+        Self { name: label("APP_NAME", "ListenFree Next"), play: label("TRAY_PLAY_PAUSE", "Play/Pause"),
+            previous: label("TRAY_PREVIOUS", "Previous"), next: label("TRAY_NEXT", "Next"),
+            show: label("TRAY_SHOW", "Show Window"), hide: label("TRAY_HIDE", "Hide Window"),
+            settings: label("TRAY_SETTINGS", "Settings…"), quit: label("TRAY_QUIT", "Quit") }
+    }
+}
+
+struct Wake(usize);
+impl Wake {
+    fn new() -> Result<Self> {
+        Ok(Self(unsafe { CreateEventW(None, false, false, PCWSTR::null())? }.0 as usize))
+    }
+    fn handle(&self) -> HANDLE { HANDLE(self.0 as *mut c_void) }
+    fn notify(&self) { let _ = unsafe { SetEvent(self.handle()) }; }
+}
+impl Drop for Wake { fn drop(&mut self) { let _ = unsafe { CloseHandle(self.handle()) }; } }
+struct Shared {
+    state: Mutex<TrayState>, wake: Wake, stop: AtomicBool, active: AtomicBool, hwnd: AtomicUsize,
+}
+#[derive(Clone)]
+pub(crate) struct TrayEvents(Arc<Shared>);
+impl TrayEvents {
+    pub(crate) fn publish(&self, event: &PlaybackEvent) {
+        if self.0.stop.load(Ordering::Acquire) { return; }
+        if self.0.state.lock().unwrap_or_else(|p| p.into_inner()).ingest(event) { self.0.wake.notify(); }
+    }
+}
+pub(crate) struct CoreTrayService { shared: Arc<Shared>, done: mpsc::Receiver<()> }
+impl CoreTrayService {
+    pub(crate) fn start(sender: UnboundedSender<PlaybackCommand>, profile: &Path,
+        instance: [u8;16], authorized: bool, language: &str) -> Result<Option<Self>> {
+        let Some(relay) = GuiRelay::from_launch(profile, instance, authorized)? else { return Ok(None); };
+        let shared = Arc::new(Shared { state: Mutex::new(TrayState::default()), wake: Wake::new()?,
+            stop: AtomicBool::new(false), active: AtomicBool::new(false), hwnd: AtomicUsize::new(0) });
+        let state = shared.clone();
+        let labels = TrayLabels::from_language(language);
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (done_tx, done) = mpsc::sync_channel(1);
+        std::thread::Builder::new().name("lf-core-tray".into()).spawn(move || {
+            let result = run(state, sender, relay, labels, ready_tx);
+            if let Err(error) = result { tracing::warn!(%error, "independent tray unavailable"); }
+            let _ = done_tx.send(());
+        })?;
+        let service = Self { shared, done };
+        ready_rx.recv_timeout(Duration::from_secs(2)).context("core tray initialization unavailable")?;
+        Ok(Some(service))
+    }
+    pub(crate) fn events(&self) -> TrayEvents { TrayEvents(self.shared.clone()) }
+    pub(crate) fn activate(&self) { self.shared.active.store(true, Ordering::Release); }
+    fn stop(&self) {
+        self.shared.stop.store(true, Ordering::Release);
+        self.shared.wake.notify();
+        let hwnd = self.shared.hwnd.load(Ordering::Acquire);
+        if hwnd != 0 {
+            let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), WM_CANCELMODE, WPARAM(0), LPARAM(0)) };
+        }
+    }
+    pub(crate) fn finish(self) {
+        self.stop();
+        let _ = self.done.recv_timeout(Duration::from_secs(2));
+    }
+}
+impl Drop for CoreTrayService { fn drop(&mut self) { self.stop(); } }
+
+struct Context {
+    shared: Arc<Shared>, sender: UnboundedSender<PlaybackCommand>, relay: GuiRelay, labels: TrayLabels,
+    taskbar_created: u32, rebuild: Cell<bool>, menu_open: Cell<bool>,
+}
+thread_local! { static CONTEXT: RefCell<Option<Rc<Context>>> = const { RefCell::new(None) }; }
+struct ClearContext;
+impl Drop for ClearContext { fn drop(&mut self) { CONTEXT.with(|c| c.borrow_mut().take()); } }
+
+struct Icon(HICON);
+impl Drop for Icon { fn drop(&mut self) { let _ = unsafe { DestroyIcon(self.0) }; } }
+struct ShellWindow(HWND, Icon, Arc<Shared>);
+impl Drop for ShellWindow {
+    fn drop(&mut self) {
+        self.2.hwnd.store(0, Ordering::Release);
+        let _ = notification(self.0, self.1.0, NIM_DELETE, "");
+        let _ = unsafe { DestroyWindow(self.0) };
+    }
+}
+fn notification(hwnd: HWND, icon: HICON, message: NOTIFY_ICON_MESSAGE, text: &str) -> bool {
+    let mut data = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd, uID: TRAY_ID, uFlags: if message == NIM_DELETE { NOTIFY_ICON_DATA_FLAGS(0) }
+            else { NIF_ICON | NIF_MESSAGE | NIF_TIP },
+        uCallbackMessage: WM_TRAY_CALLBACK, hIcon: icon, ..Default::default() };
+    write_tray_tip(&mut data.szTip, text);
+    unsafe { Shell_NotifyIconW(message, &data).as_bool() }
+}
+
+fn run(shared: Arc<Shared>, sender: UnboundedSender<PlaybackCommand>, relay: GuiRelay,
+    labels: TrayLabels, ready: mpsc::SyncSender<()>) -> Result<()> {
+    let hinstance = HINSTANCE(unsafe { GetModuleHandleW(PCWSTR::null())? }.0);
+    let mut icon = HICON::default();
+    let path = wide_path(&relay.executable);
+    let count = unsafe { ExtractIconExW(PCWSTR(path.as_ptr()), 0, None, Some(&mut icon), 1) };
+    ensure!(count == 1 && !icon.0.is_null(), "could not load existing GUI tray icon");
+    let icon = Icon(icon);
+    let context = Rc::new(Context { shared: shared.clone(), sender, relay, labels,
+        taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
+        rebuild: Cell::new(false), menu_open: Cell::new(false) });
+    CONTEXT.with(|c| *c.borrow_mut() = Some(context.clone()));
+    let _clear = ClearContext;
+    let wnd_class = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinstance, lpszClassName: SHELL_CLASS,
+        ..Default::default() };
+    let _ = unsafe { RegisterClassW(&wnd_class) };
+    // Hidden top-level, not HWND_MESSAGE: explorer broadcasts TaskbarCreated.
+    let hwnd = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, SHELL_CLASS, PCWSTR::null(), WS_OVERLAPPED,
+        0, 0, 0, 0, None, None, Some(hinstance), None)? };
+    let shell = ShellWindow(hwnd, icon, shared.clone());
+    shared.hwnd.store(hwnd.0 as usize, Ordering::Release);
+    ensure!(notification(hwnd, shell.1.0, NIM_ADD, &context.labels.name), "notification area rejected core icon");
+    if shared.stop.load(Ordering::Acquire) || ready.send(()).is_err() { return Ok(()); }
+    // Reuse original 30-second shell heartbeat and bounded retry cadence.
+    // Content changes wake the worker; no position polling or rendering.
+    let mut last = context.labels.name.clone();
+    let mut retry = 0u32;
+    let mut next_service = Instant::now() + Duration::from_secs(30);
+    let handles = [shared.wake.handle()];
+    while !shared.stop.load(Ordering::Acquire) {
+        let until = next_service.saturating_duration_since(Instant::now());
+        let timeout = if until.is_zero() { 0 } else { (until.as_millis() + 1).min(u32::MAX as u128) as u32 };
+        let result = unsafe { MsgWaitForMultipleObjectsEx(Some(&handles), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+        if result.0 == WAIT_OBJECT_0.0 + 1 {
+            let mut message = MSG::default();
+            while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if message.message == WM_QUIT { shared.stop.store(true, Ordering::Release); break; }
+                unsafe { let _ = TranslateMessage(&message); DispatchMessageW(&message); }
+            }
+        } else if result != WAIT_OBJECT_0 && result != WAIT_TIMEOUT { break; }
+        if shared.stop.load(Ordering::Acquire) { break; }
+        let tip = shared.state.lock().unwrap_or_else(|p| p.into_inner()).tooltip(&context.labels.name);
+        let rebuild = context.rebuild.replace(false);
+        let now = Instant::now();
+        if rebuild || (retry != 0 && now >= next_service) {
+            if notification(hwnd, shell.1.0, NIM_ADD, &tip) || notification(hwnd, shell.1.0, NIM_MODIFY, &tip) {
+                retry = 0; last = tip; next_service = now + Duration::from_secs(30);
+            } else {
+                retry = retry.saturating_add(1);
+                next_service = now + if retry > 60 { Duration::from_secs(30) }
+                    else { (Duration::from_millis(200) * (1u32 << (retry - 1).min(6))).min(Duration::from_secs(10)) };
+            }
+        } else if retry == 0 && (last != tip || now >= next_service) {
+            if notification(hwnd, shell.1.0, NIM_MODIFY, &tip) {
+                last = tip; next_service = now + Duration::from_secs(30);
+            } else {
+                retry = 1; next_service = now + Duration::from_millis(200);
+            }
+        }
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let context = CONTEXT.with(|c| c.borrow().clone());
+    if let Some(ctx) = context {
+        if message == WM_TRAY_CALLBACK {
+            if !ctx.shared.active.load(Ordering::Acquire) || ctx.shared.stop.load(Ordering::Acquire) {
+                return LRESULT(0);
+            }
+            match lparam.0 as u32 & 0xffff {
+                WM_LBUTTONUP => { if let Err(e) = ctx.relay.open(false) { tracing::warn!(%e, "tray GUI reopen failed"); } }
+                WM_MBUTTONUP => { let _ = ctx.sender.send(ctx.shared.state.lock().unwrap_or_else(|p| p.into_inner()).toggle_play()); }
+                WM_RBUTTONUP => open_menu(hwnd, &ctx),
+                _ => {}
+            }
+            return LRESULT(0);
+        } else if ctx.taskbar_created != 0 && message == ctx.taskbar_created {
+            ctx.rebuild.set(true);
+            return LRESULT(0);
+        }
+    }
+    if message == WM_DESTROY { return LRESULT(0); }
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+fn append(menu: HMENU, id: usize, label: &str) {
+    let label = wide(label);
+    let _ = unsafe { AppendMenuW(menu, MF_STRING, id, PCWSTR(label.as_ptr())) };
+}
+fn open_menu(hwnd: HWND, ctx: &Context) {
+    if ctx.menu_open.replace(true) { return; }
+    struct Reset<'a>(&'a Cell<bool>);
+    impl Drop for Reset<'_> { fn drop(&mut self) { self.0.set(false); } }
+    let _reset = Reset(&ctx.menu_open);
+    let Ok(menu) = (unsafe { CreatePopupMenu() }) else { return; };
+    append(menu, 1001, &ctx.labels.play); append(menu, 1002, &ctx.labels.previous); append(menu, 1003, &ctx.labels.next);
+    let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
+    append(menu, 1004, if ctx.relay.visible() { &ctx.labels.hide } else { &ctx.labels.show });
+    let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
+    append(menu, 1006, &ctx.labels.settings); append(menu, 1005, &ctx.labels.quit);
+    let mut point = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut point) };
+    let _ = unsafe { SetForegroundWindow(hwnd) };
+    let chosen = unsafe { TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, None, hwnd, None) };
+    let _ = unsafe { PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
+    let _ = unsafe { DestroyMenu(menu) };
+    match chosen.0 as usize {
+        1001 => { let _ = ctx.sender.send(ctx.shared.state.lock().unwrap_or_else(|p| p.into_inner()).toggle_play()); }
+        1002 => { let _ = ctx.sender.send(PlaybackCommand::Previous); }
+        1003 => { let _ = ctx.sender.send(PlaybackCommand::Next); }
+        1004 | 1006 => { if let Err(error) = ctx.relay.open(chosen.0 as usize == 1006) { tracing::warn!(%error, "tray GUI reopen failed"); } }
+        1005 => ctx.relay.quit(),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meliora_test_support::TestDir;
+    #[test]
+    fn relay_is_scoped_to_exact_local_sibling_and_profile() {
+        let a = TestDir::new("lf-tray-a");
+        let b = TestDir::new("lf-tray-b");
+        let root = a.path().canonicalize().unwrap();
+        let gui = root.join("ListenFreeNext.exe");
+        std::fs::write(&gui, b"diagnostic fixture, not executable").unwrap();
+        assert_eq!(checked_gui(&gui, &root).unwrap(), gui.canonicalize().unwrap());
+        assert!(checked_gui(&gui, &b.path().canonicalize().unwrap()).is_err());
+        let other = root.join("other.exe");
+        std::fs::write(&other, b"diagnostic fixture").unwrap();
+        assert!(checked_gui(&other, &root).is_err());
+        let core = root.join("listenfree-core.exe");
+        assert!(!is_gui_filename(&core));
+        assert_eq!(activation_title(a.path()).unwrap(), activation_title(&root).unwrap());
+        assert_ne!(activation_title(a.path()).unwrap(), activation_title(b.path()).unwrap());
+    }
+
+    #[test]
+    fn core_shell_uses_original_localized_labels() {
+        let labels = TrayLabels::from_language("zh-CN");
+        assert_eq!(labels.name, "ListenFree Next");
+        assert_eq!(labels.play, "播放/暂停");
+        assert_eq!(labels.previous, "上一首");
+        assert_eq!(labels.next, "下一首");
+        assert_eq!(labels.show, "显示窗口");
+        assert_eq!(labels.hide, "隐藏窗口");
+        assert_eq!(labels.settings, "设置…");
+        assert_eq!(labels.quit, "退出");
+    }
+}

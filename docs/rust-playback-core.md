@@ -94,14 +94,30 @@ clients without stopping playback; relaunch restores the live queue rather
 than replacing it with the GUI's old session. The command and event connections
 are separate, a stale or unknown mutation is never replayed, and the fast
 position-event lease is released when the last visible subscriber leaves.
-In this opt-in mode the main-window close confirmation explicitly says that
-playback continues; the existing tray **Quit** and global Quit action instead
-send a one-shot authenticated shutdown for the currently observed host.
-They wait off the UI thread for release of its host lock (queue, position,
-history and system leases flushed before normal exit). A failed confirmation
-keeps the UI open; no mutation is retried on a replacement host. The normal
-close, restart and crash paths remain detach-only. The tray still belongs to
-the GUI until the independent tray service is integrated.
+In this opt-in mode the existing tray **Quit** and global Quit action send
+one-shot authenticated shutdown for the currently observed host. They wait
+off the UI thread for release of its host lock (queue, position, history and
+system leases flushed before normal exit). A failed confirmation keeps the
+UI open; no mutation is retried on a replacement host.
+
+For a Windows core started by the validated sibling GUI, the original
+notification-area icon now belongs to a dedicated native message-pump worker
+in the core. The visible GUI keeps only its profile-scoped activation/hotkey
+receiver; no duplicate icon. Play/Pause, Previous and Next use the real
+core command queue with no UI. Toggle Window and Settings resolve the
+profile-specific GUI window and verify its process executable, or start
+the exact same verified sibling with the same authenticated profile/mode.
+The shell worker owns no render device and updates the original tooltip
+from authoritative track/metadata events. Explorer recovery uses the original
+bounded retry/30-second probe cadence plus the native TaskbarCreated broadcast.
+The original close-to-tray setting may fully unload the interface when there
+are no enabled global shortcuts, desktop lyrics or other UI windows. Those
+features retain the hidden GUI until they can be migrated without loss.
+With the native tray, disabling close-to-tray retains original full-player
+exit semantics. Ordinary UI restart/crash still detaches. If native icon
+initialization fails or a legacy core is attached, the existing GUI tray
+fallback and old opt-in close-to-detach acceptance workflow remain available.
+The default in-process route is not changed.
 An explicit core shutdown persists its isolated session; reconnect to a newly
 started host resets its instance identity. Use the normal application without
 the variable for online sources not yet integrated in the core, or features

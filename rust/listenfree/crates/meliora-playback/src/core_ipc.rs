@@ -181,6 +181,8 @@ pub struct Snapshot {
     pub history_owned: bool,
     #[serde(default)]
     pub system_media_owned: bool,
+    #[serde(default)]
+    pub tray_owned: bool,
     pub metadata: Option<DisplayMetadata>,
     pub last_error: Option<String>,
     #[serde(default)]
@@ -516,6 +518,7 @@ struct Host {
     idle_power_owned: bool,
     history_owned: bool,
     system_media_owned: bool,
+    tray_owned: bool,
     endpoint: Endpoint,
     address: SocketAddrV4,
 }
@@ -588,6 +591,7 @@ impl Host {
             idle_power_owned: self.idle_power_owned,
             history_owned: self.history_owned,
             system_media_owned: self.system_media_owned,
+            tray_owned: self.tray_owned,
             metadata,
             last_error,
             failure,
@@ -1034,6 +1038,8 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
     let initial_path = initial_position
         .and_then(|index| session.queue.get(index))
         .map(|item| item.get_path().clone());
+    #[cfg(windows)]
+    let mut tray_language = String::new();
     let mut settings = if let Some(catalog) = &catalog {
         // Honor the already persisted playback policy and quality in the
         // bound profile before any online preparation/restore. Never write
@@ -1041,7 +1047,11 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
         let settings_path = catalog.settings_path();
         let _ = state_file(&settings_path, 2 * 1024 * 1024)?;
         match meliora_settings::create_settings(&settings_path) {
-            meliora_settings::SettingsLoadOutcome::Loaded(settings) => settings.playback,
+            meliora_settings::SettingsLoadOutcome::Loaded(settings) => {
+                #[cfg(windows)]
+                { tray_language = settings.interface.language.clone(); }
+                settings.playback
+            },
             meliora_settings::SettingsLoadOutcome::Corrupt { .. } => {
                 bail!("bound GUI playback settings require recovery")
             }
@@ -1091,6 +1101,23 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
     );
     interface.set_position_broadcast_active(false);
     let sender = interface.get_sender();
+    let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
+    let socket_addr = listener.local_addr()?;
+    let std::net::SocketAddr::V4(address) = socket_addr else {
+        bail!("core must bind IPv4 loopback");
+    };
+    let endpoint = Endpoint::new(address.port());
+    #[cfg(windows)]
+    let tray_service = if catalog.is_some() {
+        match crate::windows_tray_service::CoreTrayService::start(
+            sender.clone(), profile, endpoint.instance, authorized_source_profile.is_some(), &tray_language,
+        ) {
+            Ok(service) => service,
+            Err(error) => { tracing::warn!(%error, "core tray unavailable; GUI fallback"); None }
+        }
+    } else { None };
+    #[cfg(windows)]
+    let tray_events = tray_service.as_ref().map(|service| service.events());
     #[cfg(windows)]
     let media_service = if catalog.is_some() {
         match crate::windows_media_service::CoreMediaService::start(sender.clone()) {
@@ -1121,6 +1148,8 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
             while let Some(event) = events.blocking_recv() {
                 #[cfg(windows)]
                 if let Some(media) = &media_events {media.publish(&event);}
+                #[cfg(windows)]
+                if let Some(tray) = &tray_events { tray.publish(&event); }
                 // Real disk catalog I/O is scheduled on the existing data
                 // runtime, not the audio pump or the IPC sequence lock.
                 match &event {
@@ -1171,12 +1200,6 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
                 seq.1.notify_all();
             }
         })?;
-    let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
-    let socket_addr = listener.local_addr()?;
-    let std::net::SocketAddr::V4(address) = socket_addr else {
-        bail!("core must bind IPv4 loopback");
-    };
-    let endpoint = Endpoint::new(address.port());
     let host = Arc::new(Host {
         sender,
         sequence,
@@ -1192,6 +1215,10 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
         system_media_owned: media_service.is_some(),
         #[cfg(not(windows))]
         system_media_owned: false,
+        #[cfg(windows)]
+        tray_owned: tray_service.is_some(),
+        #[cfg(not(windows))]
+        tray_owned: false,
         endpoint,
         address,
     });
@@ -1218,6 +1245,8 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
         )?;
     }
     host.endpoint.publish(&dir)?;
+    #[cfg(windows)]
+    if let Some(tray) = &tray_service { tray.activate(); }
     let clients = Arc::new(AtomicUsize::new(0));
     while host.running.load(Ordering::Acquire) {
         let (io, _) = match listener.accept() {
@@ -1253,6 +1282,8 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
         }
     }
     // Shutdown is explicit and authenticated; the UI disconnect is not exit.
+    #[cfg(windows)]
+    if let Some(tray) = tray_service { tray.finish(); }
     #[cfg(windows)]
     if let Some(media) = media_service {media.finish();}
     if let Some(power) = power_worker { power.finish(); }
