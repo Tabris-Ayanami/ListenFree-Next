@@ -31,8 +31,19 @@ pub(super) struct Source {
     pub viewport: (f32,f32),
     pub expanded: bool,
     pub edge_margin: f32,
+    pub light_x: f32,
+    pub light_started: Instant,
 }
 impl Source {
+    /// The moving common optical shell begins with the exact sampled island
+    /// light, then lets it settle to the fixed light while its cover travels.
+    /// Time, not direction, controls the envelope; reversals do not flash.
+    pub fn light_at(&self, now: Instant) -> f32 {
+        let base=gpui::Filter::DEFAULT_GLASS_LIGHT_X;
+        let delta=(self.light_x-base)*(-now.saturating_duration_since(self.light_started).as_secs_f32()/0.052).exp();
+        if delta.abs() < 0.004 { base } else { base+delta }
+    }
+
     pub fn resized(mut self, w:f32,h:f32) -> Self {
         let (dw,dh)=(w-self.viewport.0,h-self.viewport.1);
         self.surface.y+=dh;
@@ -158,4 +169,19 @@ mod tests {
         let mid=a.cover_arc(b,0.5);
         assert_eq!(mid.w,mid.h); assert!(mid.x>(a.x+b.x)*0.5);
     }
+    #[test] fn shared_optical_light_settles_without_reverse_flash() {
+        let t=Instant::now();
+        let source=Source {
+            surface:Frame::new(10.,50.,100.,60.,20.),
+            cover:Frame::new(15.,55.,40.,40.,12.),
+            viewport:(200.,160.),expanded:true,edge_margin:10.,
+            light_x:0.2,light_started:t,
+        };
+        assert!((source.light_at(t)-0.2).abs()<1e-6);
+        let mid=source.light_at(t+Duration::from_millis(50));
+        assert!(mid<0.2 && mid>gpui::Filter::DEFAULT_GLASS_LIGHT_X);
+        assert_eq!(source.resized(300.,200.).light_at(t+Duration::from_millis(50)),mid);
+        assert_eq!(source.light_at(t+Duration::from_secs(1)),gpui::Filter::DEFAULT_GLASS_LIGHT_X);
+    }
+
 }

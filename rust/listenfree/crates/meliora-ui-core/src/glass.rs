@@ -27,6 +27,7 @@ impl Material {
             edge: px(edge),
             thickness: px(thickness),
             reflection,
+            light_x: Filter::DEFAULT_GLASS_LIGHT_X,
         }]
     }
 

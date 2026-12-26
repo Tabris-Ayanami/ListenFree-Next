@@ -120,10 +120,12 @@ impl Render for MainWindow {
         let vp=window.viewport_size();
         let (vw,vh)=(vp.width.as_f32(),vp.height.as_f32());
         let reduced=super::util::reduced_motion_enabled(cx) || super::immersive::explicit_fullscreen() || window.is_fullscreen();
-        let morph=self.detail_motion.update(std::time::Instant::now(),immersive,reduced);
+        let morph_now=std::time::Instant::now();
+        let morph=self.detail_motion.update(morph_now,immersive,reduced);
         let cover_target=self.immersive_view.read(cx).morph_cover_target(vw,vh);
         self.immersive_view.update(cx, |view,cx| view.set_morph_presentation(immersive||morph.moving,morph.moving&&cover_target.is_some(),cx));
-        self.controls.update(cx, |controls,cx| controls.set_detail_transition(morph.moving,cx));
+        // Capture the old optical light before the moving shell takes
+        // ownership and the source island resets its local animation.
         let morph_source=if morph.moving {
             window.request_animation_frame();
             let source=*self.detail_source.get_or_insert_with(|| self.controls.read(cx).morph_source(vw,vh,cx));
@@ -132,6 +134,7 @@ impl Render for MainWindow {
             if !immersive { self.detail_source=None; }
             None
         };
+        self.controls.update(cx, |controls,cx| controls.set_detail_transition(morph.moving,cx));
         self.right_sidebar.set_detail_presentation(immersive&&!morph.moving,cx);
         if immersive && !morph.moving {
             let detail_queue = cx.global::<Models>().detail_show_queue.clone();
@@ -314,7 +317,7 @@ impl Render for MainWindow {
                 outer
                     .when(surface_alpha>0.001, |root|root.child(
                         frame(surface).opacity(surface_alpha)
-                            .backdrop_filter(super::controls::island_glass_filters()).bg(tint)))
+                            .backdrop_filter(super::controls::island_glass_filters_with_light(source.light_at(morph_now))).bg(tint)))
                     .when(detail_alpha>0.001, |root|root.child(
                         frame(surface).overflow_hidden().opacity(detail_alpha)
                             .child(div().absolute().left(px(-surface.x)).top(px(-surface.y))

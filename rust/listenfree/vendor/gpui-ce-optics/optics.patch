@@ -422,10 +422,10 @@ index 0a8205c..3db31ea 100644
      pub opacity: f32,
      pub bounds: Bounds<ScaledPixels>,
 diff --git a/crates/gpui/src/style.rs b/crates/gpui/src/style.rs
-index 63fb973..035c82f 100644
+index 63fb973..8b690e7 100644
 --- a/crates/gpui/src/style.rs
 +++ b/crates/gpui/src/style.rs
-@@ -401,6 +401,18 @@ impl BoxShadow {
+@@ -401,9 +401,30 @@ impl BoxShadow {
  pub enum Filter {
      /// A gaussian blur with the given radius, in logical pixels. Maps to CSS `blur(<px>)`.
      Blur(Pixels),
@@ -440,32 +440,45 @@ index 63fb973..035c82f 100644
 +        thickness: Pixels,
 +        /// Relative surface reflection intensity (0..=1).
 +        reflection: f32,
++        /// Horizontal direction of the upper-hemisphere optical highlight.
++        /// It changes light only, not the glass shape or blur.
++        #[serde(default = "default_glass_light_x")]
++        light_x: f32,
 +    },
  }
  
++fn default_glass_light_x() -> f32 { Filter::DEFAULT_GLASS_LIGHT_X }
++
  impl Filter {
-@@ -413,6 +425,9 @@ impl Filter {
++    /// Original fixed light direction, normalized from (-0.38, -0.92).
++    pub const DEFAULT_GLASS_LIGHT_X: f32 = -0.3818;
++
+     /// Whether this filter has no visible effect, so painting can skip it entirely (and the
+     /// element can avoid the offscreen isolation pass when *all* of its filters are identities).
+     ///
+@@ -413,6 +434,9 @@ impl Filter {
      pub fn is_identity(&self) -> bool {
          match self {
              Filter::Blur(radius) => *radius <= Pixels::ZERO,
-+            Filter::LiquidGlass { blur, edge, thickness, reflection } =>
++            Filter::LiquidGlass { blur, edge, thickness, reflection, light_x } =>
 +                !blur.0.is_finite() || !edge.0.is_finite() || !thickness.0.is_finite()
-+                || !reflection.is_finite() || blur.0 <= 0.0 || edge.0 <= 0.0 || thickness.0 <= 0.0,
++                || !reflection.is_finite() || !light_x.is_finite() || blur.0 <= 0.0 || edge.0 <= 0.0 || thickness.0 <= 0.0,
          }
      }
  
-@@ -421,6 +436,10 @@ impl Filter {
+@@ -421,6 +445,11 @@ impl Filter {
      pub fn scale(&self, factor: f32) -> ScaledFilter {
          match self {
              Filter::Blur(radius) => ScaledFilter::Blur(radius.scale(factor)),
-+            Filter::LiquidGlass { blur, edge, thickness, reflection } => ScaledFilter::LiquidGlass {
++            Filter::LiquidGlass { blur, edge, thickness, reflection, light_x } => ScaledFilter::LiquidGlass {
 +                blur: blur.scale(factor), edge: edge.scale(factor),
 +                thickness: thickness.scale(factor), reflection: reflection.clamp(0.0, 1.0),
++                light_x: light_x.clamp(-0.95, 0.95),
 +            },
          }
      }
  }
-@@ -436,6 +455,28 @@ impl Filter {
+@@ -436,6 +465,32 @@ impl Filter {
  pub enum ScaledFilter {
      /// A gaussian blur with the given radius, in scaled (device) pixels.
      Blur(ScaledPixels),
@@ -479,6 +492,8 @@ index 63fb973..035c82f 100644
 +        thickness: ScaledPixels,
 +        /// Relative reflection intensity.
 +        reflection: f32,
++        /// Upper-hemisphere light direction (horizontal component).
++        light_x: f32,
 +    },
 +}
 +
@@ -486,15 +501,17 @@ index 63fb973..035c82f 100644
 +    /// A bounded optical parameter vector for GPU uniforms, or None for ordinary blur.
 +    pub fn glass_parameters(&self) -> Option<[f32; 4]> {
 +        match *self {
-+            Self::LiquidGlass { edge, thickness, reflection, .. } =>
-+                Some([edge.0.clamp(1.0, 96.0), thickness.0.clamp(0.0, 96.0), reflection.clamp(0.0, 1.0), 1.0]),
++            Self::LiquidGlass { edge, thickness, reflection, light_x, .. } =>
++                // W remains >0.5 for liquid glass and zero for ordinary blur;
++                // pack bounded horizontal light in the existing uniform ABI.
++                Some([edge.0.clamp(1.0, 96.0), thickness.0.clamp(0.0, 96.0), reflection.clamp(0.0, 1.0), 2.0 + light_x.clamp(-0.95, 0.95)]),
 +            _ => None,
 +        }
 +    }
  }
  
  /// How to handle whitespace in text
-@@ -796,7 +837,8 @@ impl Style {
+@@ -796,7 +851,8 @@ impl Style {
                      Some(color) => match color.tag {
                          BackgroundTag::Solid
                          | BackgroundTag::PatternSlash
@@ -1214,7 +1231,7 @@ index 155ceae..b5076b9 100644
          // checkerboard
          float size = background.gradient_angle_or_pattern_height;
 diff --git a/crates/gpui_wgpu/src/shaders.wgsl b/crates/gpui_wgpu/src/shaders.wgsl
-index 18e9a1f..52088bc 100644
+index 18e9a1f..0e1a26f 100644
 --- a/crates/gpui_wgpu/src/shaders.wgsl
 +++ b/crates/gpui_wgpu/src/shaders.wgsl
 @@ -407,6 +407,10 @@ fn prepare_gradient_color(tag: u32, color_space: u32,
@@ -1454,7 +1471,7 @@ index 18e9a1f..52088bc 100644
  
      let corner_radii = Corners(
          blur_locals.corner_radii.x,
-@@ -1473,6 +1593,56 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
+@@ -1473,6 +1593,58 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
      // isn't sharply truncated at the edge; its shape comes from the blurred group's own alpha.
      let distance = quad_sdf(input.position.xy, blur_locals.bounds, corner_radii);
      let coverage = select(1.0, saturate(0.5 - distance), blur_locals.clip_rounded > 0.5);
@@ -1490,7 +1507,9 @@ index 18e9a1f..52088bc 100644
 +        // reflected color from the opposite surrounding screen-space region.
 +        // No environment map or synthetic texture; clamp premultiplied output.
 +        let fresnel = 0.037 + 0.963 * pow(1.0 - normal.z, 5.0);
-+        let facing_light = dot(normal.xy, normalize(vec2<f32>(-0.38, -0.92)));
++        let light_x = clamp(blur_locals.glass.w - 2.0, -0.95, 0.95);
++        let light_dir = vec2<f32>(light_x, -sqrt(max(0.0, 1.0 - light_x * light_x)));
++        let facing_light = dot(normal.xy, light_dir);
 +        let light = saturate(facing_light);
 +        let environment = textureSampleLevel(t_glass_capture, s_blur, uv - offset * 0.5 / blur_span, 0.0);
 +        let env_rgb = saturate(environment.rgb / max(environment.a, 0.0001)) * blurred.a;
@@ -1563,7 +1582,7 @@ index 8fd9364..455d96a 100644
      return out;
  }
 diff --git a/crates/gpui_wgpu/src/wgpu_renderer.rs b/crates/gpui_wgpu/src/wgpu_renderer.rs
-index fb63e9a..131c5f6 100644
+index fb63e9a..504fd77 100644
 --- a/crates/gpui_wgpu/src/wgpu_renderer.rs
 +++ b/crates/gpui_wgpu/src/wgpu_renderer.rs
 @@ -17,6 +17,7 @@ use log::warn;
@@ -1578,7 +1597,7 @@ index fb63e9a..131c5f6 100644
      /// origin, so a stationary element blurs identically at every window size); 0.0 = 1:1 copy
      /// (the scene blit, which must not downsample). Downsample pass only.
      downsample: f32,
-+    // edge width, optical thickness, reflection intensity, enabled
++    // edge width, optical thickness, reflection intensity, zero or 2 + light_x
 +    glass: [f32; 4],
  }
  
@@ -1809,7 +1828,7 @@ index fb63e9a..131c5f6 100644
          let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
              label: Some("scene_blit"),
 diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
-index ba71c34..985f28f 100644
+index ba71c34..4c9e254 100644
 --- a/crates/gpui_windows/src/directx_renderer.rs
 +++ b/crates/gpui_windows/src/directx_renderer.rs
 @@ -7,7 +7,7 @@ use anyhow::{Context, Result};
@@ -2109,7 +2128,7 @@ index ba71c34..985f28f 100644
      /// Spacing between taps in pixels (gaussian passes only); >1 lets `tap_count` taps span very
      /// large radii without truncating the gaussian, matching the wgpu backend.
      tap_step: f32,
-+    // edge width, optical thickness, reflection intensity, enabled
++    // edge width, optical thickness, reflection intensity, zero or 2 + light_x
 +    glass: [f32; 4],
  }
  
@@ -2153,7 +2172,7 @@ index ba71c34..985f28f 100644
      Ok(())
  }
 diff --git a/crates/gpui_windows/src/shaders.hlsl b/crates/gpui_windows/src/shaders.hlsl
-index 579ac8d..9e53ebb 100644
+index 579ac8d..b306e22 100644
 --- a/crates/gpui_windows/src/shaders.hlsl
 +++ b/crates/gpui_windows/src/shaders.hlsl
 @@ -10,6 +10,7 @@ cbuffer GlobalParams: register(b0) {
@@ -2396,11 +2415,11 @@ index 579ac8d..9e53ebb 100644
      // Spacing between taps in pixels (gaussian passes only); >1 lets `blur_tap_count` taps span
      // very large radii without truncating the gaussian.
      float blur_tap_step;
-+    float4 blur_glass; // edge, optical thickness, reflection, enabled
++    float4 blur_glass; // edge, optical thickness, reflection, zero or 2 + light_x
  };
  
  struct BlurVertexOutput {
-@@ -1368,6 +1486,49 @@ float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
+@@ -1368,6 +1486,51 @@ float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
      // Backdrop clips to the rounded rect (the panel has a defined shape); content blur bleeds past
      // its bounds like CSS `filter: blur`, so its shape comes from the blurred group's own alpha.
      float coverage = blur_clip_rounded > 0.5 ? saturate(0.5 - distance) : 1.0;
@@ -2429,7 +2448,9 @@ index 579ac8d..9e53ebb 100644
 +        float3 clear_chromatic = min(float3(red, clear.g, blue), clear.a.xxx);
 +        blurred = lerp(blurred, float4(clear_chromatic, clear.a), clarity);
 +        float fresnel = 0.037 + 0.963 * pow(1.0 - normal.z, 5.0);
-+        float facing_light = dot(normal.xy, normalize(float2(-0.38, -0.92)));
++        float light_x = clamp(blur_glass.w - 2.0, -0.95, 0.95);
++        float2 light_dir = float2(light_x, -sqrt(max(0.0, 1.0 - light_x * light_x)));
++        float facing_light = dot(normal.xy, light_dir);
 +        float light = saturate(facing_light);
 +        float4 environment = t_glass_capture.SampleLevel(s_sprite, uv - offset * 0.5 / span, 0.0);
 +        float3 env_rgb = saturate(environment.rgb / max(environment.a, 0.0001)) * blurred.a;

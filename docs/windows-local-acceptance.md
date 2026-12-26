@@ -237,3 +237,12 @@ identity, metadata and explicit core shutdown flushing. Also attach/reopen the
 formal GUI during playback and ensure its existing history page shows the
 same records once (not duplicated by the mirror). Verify no history database
 is created or migrated by an independent core with no GUI catalog.
+
+For the optical island, move the mouse horizontally from the left cover to
+the right controls over a scrolling high-contrast list. The upper bevel
+highlight should follow smoothly, while text, shape and backdrop remain
+stable. Move out to restore the fixed light; repeat while collapsed and
+during cover-to-detail transition. Verify that reduced motion restores the
+fixed light and the island stops requesting extra animation frames after
+settling. The cloud software Vulkan regression exercises the production
+shader; Windows physical D3D11 and interaction remain local acceptance.

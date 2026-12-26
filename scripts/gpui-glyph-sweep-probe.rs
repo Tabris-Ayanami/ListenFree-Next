@@ -703,4 +703,263 @@ fn main() {
         }
         println!("Transformed mono and dual-source glyph coverage matched.");
     }
+    probe_glass_lighting(&device, &queue, &shader, &global);
+}
+
+// A regression of the actual production optical compositor. Change only the
+// packed light direction; the shape, backdrop and foreground are unchanged.
+fn probe_glass_lighting(
+    device: &w::Device,
+    queue: &w::Queue,
+    shader: &w::ShaderModule,
+    global: &w::Buffer,
+) {
+    const W: u32 = 64;
+    const H: u32 = 48;
+    let pipe = device.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: Some("production glass light"),
+        layout: None,
+        vertex: w::VertexState {
+            module: shader,
+            entry_point: Some("vs_blur_composite"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(w::FragmentState {
+            module: shader,
+            entry_point: Some("fs_blur_composite"),
+            targets: &[Some(w::ColorTargetState {
+                format: w::TextureFormat::Rgba8Unorm,
+                blend: None,
+                write_mask: w::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: w::PrimitiveState {
+            topology: w::PrimitiveTopology::TriangleStrip,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let bg = device.create_bind_group(&w::BindGroupDescriptor {
+        label: None,
+        layout: &pipe.get_bind_group_layout(0),
+        entries: &[w::BindGroupEntry {
+            binding: 0,
+            resource: global.as_entire_binding(),
+        }],
+    });
+    let source_extent = w::Extent3d {
+        width: W / 2,
+        height: H / 2,
+        depth_or_array_layers: 1,
+    };
+    let texture = device.create_texture(&w::TextureDescriptor {
+        label: Some("synthetic captured opaque backdrop"),
+        size: source_extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: w::TextureFormat::Rgba8Unorm,
+        usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut scene = Vec::new();
+    for y in 0..H / 2 {
+        for x in 0..W / 2 {
+            // Distinct but smooth colors verify that the optical light
+            // does not displace or repaint the central sampled scene.
+            scene.extend_from_slice(&[96 + (x % 7) as u8, 112 + (y % 5) as u8, 128, 255]);
+        }
+    }
+    queue.write_texture(
+        w::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: w::Origin3d::ZERO,
+            aspect: w::TextureAspect::All,
+        },
+        &scene,
+        w::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(W * 2),
+            rows_per_image: Some(H / 2),
+        },
+        source_extent,
+    );
+    let source = texture.create_view(&Default::default());
+    let sampler = device.create_sampler(&w::SamplerDescriptor {
+        mag_filter: w::FilterMode::Linear,
+        min_filter: w::FilterMode::Linear,
+        ..Default::default()
+    });
+    let output = device.create_texture(&w::TextureDescriptor {
+        label: None,
+        size: w::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: w::TextureFormat::Rgba8Unorm,
+        usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = output.create_view(&Default::default());
+    let read = device.create_buffer(&w::BufferDescriptor {
+        label: None,
+        size: (W * H * 4) as u64,
+        usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut images = Vec::new();
+    for light_x in [-0.78, 0.78] {
+        // The production BlurParams has 24 f32 / 96 bytes, including the
+        // existing four-float glass vector. No extra target or uniform block.
+        let params: [f32; 24] = [
+            4.,
+            8.,
+            56.,
+            32.,
+            0.,
+            0.,
+            W as f32,
+            H as f32,
+            14.,
+            14.,
+            14.,
+            14.,
+            0.,
+            0.,
+            3.,
+            1.,
+            0.,
+            0.,
+            1.,
+            0.,
+            9.,
+            20.,
+            0.84,
+            2. + light_x,
+        ];
+        let uniform = device.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: None,
+            contents: bytes(&params),
+            usage: w::BufferUsages::UNIFORM,
+        });
+        let group = device.create_bind_group(&w::BindGroupDescriptor {
+            label: None,
+            layout: &pipe.get_bind_group_layout(1),
+            entries: &[
+                w::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                w::BindGroupEntry {
+                    binding: 1,
+                    resource: w::BindingResource::TextureView(&source),
+                },
+                w::BindGroupEntry {
+                    binding: 2,
+                    resource: w::BindingResource::Sampler(&sampler),
+                },
+                w::BindGroupEntry {
+                    binding: 3,
+                    resource: w::BindingResource::TextureView(&source),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("optical bevel direction"),
+                color_attachments: &[Some(w::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: w::Operations {
+                        load: w::LoadOp::Clear(w::Color::TRANSPARENT),
+                        store: w::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipe);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.set_bind_group(1, &group, &[]);
+            pass.draw(0..4, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            w::TexelCopyTextureInfo {
+                texture: &output,
+                mip_level: 0,
+                origin: w::Origin3d::ZERO,
+                aspect: w::TextureAspect::All,
+            },
+            w::TexelCopyBufferInfo {
+                buffer: &read,
+                layout: w::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(W * 4),
+                    rows_per_image: Some(H),
+                },
+            },
+            w::Extent3d {
+                width: W,
+                height: H,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        let (tx, rx) = mpsc::channel();
+        read.slice(..)
+            .map_async(w::MapMode::Read, move |r| tx.send(r).unwrap());
+        device.poll(w::PollType::wait_indefinitely()).unwrap();
+        rx.recv().unwrap().unwrap();
+        let mapped = read.slice(..).get_mapped_range();
+        images.push(mapped.to_vec());
+        drop(mapped);
+        read.unmap();
+    }
+    let pixel = |i: usize, x: u32, y: u32| {
+        let index = ((y * W + x) * 4) as usize;
+        &images[i][index..index + 4]
+    };
+    // Identical coverage and center; only the convex optical edge reacts.
+    assert!(
+        images[0]
+            .chunks_exact(4)
+            .zip(images[1].chunks_exact(4))
+            .all(|(a, b)| a[3] == b[3])
+    );
+    for y in 18..30 {
+        for x in 20..44 {
+            assert_eq!(pixel(0, x, y), pixel(1, x, y));
+        }
+    }
+    assert_eq!(pixel(0, 0, 0), &[0, 0, 0, 0]);
+    let intensity = |i, x, y| {
+        pixel(i, x, y)[..3]
+            .iter()
+            .map(|v| i32::from(*v))
+            .sum::<i32>()
+    };
+    let left = [intensity(0, 5, 24), intensity(1, 5, 24)];
+    let right = [intensity(0, 58, 24), intensity(1, 58, 24)];
+    println!(
+        "Optical light RGB sum: left {:?}, right {:?}; center and alpha unchanged.",
+        left, right
+    );
+    assert!(
+        left[0] > left[1] + 5 && right[1] > right[0] + 5,
+        "light did not follow upper bevel direction"
+    );
 }

@@ -1,4 +1,5 @@
 mod info_section;
+mod glass_light;
 mod island_motion;
 mod disc_motion;
 mod listenfree_island_geometry;
@@ -56,6 +57,9 @@ const VOLUME_HITBOX_PAD_X: Pixels = px(7.0);
 /// Optical material parameters, in logical pixels. The GPU captures the current
 /// prior scene and composites refraction before drawing sharp buttons and text.
 pub(super) fn island_glass_filters() -> Vec<Filter> {
+    island_glass_filters_with_light(Filter::DEFAULT_GLASS_LIGHT_X)
+}
+pub(super) fn island_glass_filters_with_light(light_x: f32) -> Vec<Filter> {
     vec![Filter::LiquidGlass {
         // The independent glossy bevel now keeps edge definition; the body
         // can provide a stronger regular-glass diffusion behind text.
@@ -63,6 +67,7 @@ pub(super) fn island_glass_filters() -> Vec<Filter> {
         edge: px(15.0),
         thickness: px(24.0),
         reflection: 0.84,
+        light_x,
     }]
 }
 
@@ -300,6 +305,7 @@ pub struct Controls {
     disc_motion: disc_motion::DiscMotion,
     cover_motion: MotionValue,
     island_content_motion: MotionValue,
+    glass_light: glass_light::GlassLight,
     detail_in_transition: bool,
     last_morph_source: Rc<Cell<Option<MorphSource>>>,
     playback_info: PlaybackInfo,
@@ -345,6 +351,7 @@ impl Controls {
                 disc_motion: disc_motion::DiscMotion::default(),
                 cover_motion: MotionValue::new(false),
                 island_content_motion: MotionValue::new(false),
+                glass_light: glass_light::GlassLight::new(),
                 detail_in_transition: false,
                 last_morph_source: Rc::new(Cell::new(None)),
                 playback_info,
@@ -382,13 +389,17 @@ impl Controls {
     pub(super) fn set_detail_transition(&mut self, value: bool, cx: &mut Context<Self>) {
         if self.detail_in_transition != value {
             self.detail_in_transition = value;
-            if value { self.disc_motion.reset(); }
+            if value { self.disc_motion.reset(); self.glass_light.reset(); }
             cx.notify();
         }
     }
 
     pub(super) fn morph_source(&self, w: f32, h: f32, cx: &App) -> MorphSource {
-        if let Some(source) = self.last_morph_source.get() { return source.resized(w,h); }
+        if let Some(mut source) = self.last_morph_source.get() {
+            source.light_x = self.glass_light.value();
+            source.light_started = Instant::now();
+            return source.resized(w,h);
+        }
         let collapsed = *self.collapsed.read(cx);
         let wide = compute_expanded_geometry(w, IslandExtrasPolicy::MelioraRetained);
         let pill = compute_collapsed_geometry();
@@ -400,20 +411,40 @@ impl Controls {
         let y=h-sh-edge;
         MorphSource{surface:MorphFrame::new(edge,y,sw,sh,r),
             cover:MorphFrame::new(edge+c.x,y+c.y,c.width,c.height,cr),
-            edge_margin:edge,viewport:(w,h),expanded:!collapsed}
+            edge_margin:edge,viewport:(w,h),expanded:!collapsed,
+            light_x:self.glass_light.value(),light_started:Instant::now()}
     }
 
     fn morph_source_probe(&self, radius: f32, cover: IslandRect, cover_radius: f32, edge: f32, expanded: bool) -> impl IntoElement {
         let saved = self.last_morph_source.clone();
+        let light_x = self.glass_light.value();
         canvas(|_,_,_| (), move |bounds,_,window,_| {
             let (x,y,w,h)=(bounds.origin.x.as_f32(),bounds.origin.y.as_f32(),bounds.size.width.as_f32(),bounds.size.height.as_f32());
             let vp=window.viewport_size();
             saved.set(Some(MorphSource {
                 surface:MorphFrame::new(x,y,w,h,radius),
                 cover:MorphFrame::new(x+cover.x,y+cover.y,cover.width,cover.height,cover_radius),
-                viewport:(vp.width.as_f32(),vp.height.as_f32()),expanded,edge_margin:edge
+                viewport:(vp.width.as_f32(),vp.height.as_f32()),expanded,edge_margin:edge,
+                light_x,light_started:Instant::now(),
             }));
         }).absolute().inset_0()
+    }
+
+    fn on_glass_pointer(&mut self, event: &gpui::MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.detail_in_transition || crate::ui::util::reduced_motion_enabled(cx) { return; }
+        let viewport = window.viewport_size();
+        let surface = self.morph_source(viewport.width.as_f32(), viewport.height.as_f32(), cx).surface;
+        let x = event.position.x.as_f32();
+        let y = event.position.y.as_f32();
+        if x < surface.x || x > surface.x + surface.w || y < surface.y || y > surface.y + surface.h {
+            return;
+        }
+        let fraction = (x - surface.x) / surface.w.max(1.0);
+        if self.glass_light.point(fraction, Instant::now()) { cx.notify(); }
+    }
+
+    fn on_glass_hover(&mut self, hovered: &bool, _: &mut Window, cx: &mut Context<Self>) {
+        if !*hovered && self.glass_light.leave(Instant::now()) { cx.notify(); }
     }
 
     pub(super) fn morph_cover(&self, frame:MorphFrame,cx:&App)->AnyElement {
@@ -518,11 +549,13 @@ impl Controls {
                     .w(px(pill.width))
                     .h(px(pill.height))
                     .rounded(px(pill.corner_radius))
-                    .when(!self.detail_in_transition, |d| d.backdrop_filter(island_glass_filters())
+                    .when(!self.detail_in_transition, |d| d.backdrop_filter(island_glass_filters_with_light(self.glass_light.value()))
                         .bg(island_tint(theme)).border_color(theme.elevated_border_color)
                         .shadow(optical_contact_shadow()))
                     .occlude()
                     .border_1()
+                    .on_mouse_move(cx.listener(Self::on_glass_pointer))
+                    .on_hover(cx.listener(Self::on_glass_hover))
                     .flex()
                     .items_center()
                     .when(transition.is_some(), |d| d.overflow_hidden())
@@ -595,6 +628,10 @@ impl Render for Controls {
         let target_collapsed = *self.collapsed.read(cx);
         let reduced = crate::ui::util::reduced_motion_enabled(cx);
         let now = Instant::now();
+        if self.glass_light.sample(now, reduced || self.detail_in_transition) {
+            // Event-driven: no animation frames after the highlight settles.
+            window.request_animation_frame();
+        }
         let playing=*self.playback_info.playback_state.read(cx)==PlaybackState::Playing;
         let disc_enabled=target_collapsed && !reduced && !self.detail_in_transition;
         let disc=self.disc_motion.sample(now,disc_enabled,playing);
@@ -661,11 +698,13 @@ impl Render for Controls {
                     .w_full()
                     .h(px(geom.island_height))
                     .rounded(px(geom.corner_radius))
-                    .when(!self.detail_in_transition, |d| d.backdrop_filter(island_glass_filters())
+                    .when(!self.detail_in_transition, |d| d.backdrop_filter(island_glass_filters_with_light(self.glass_light.value()))
                         .bg(island_tint(theme)).border_color(theme.elevated_border_color)
                         .shadow(optical_contact_shadow()))
                     .occlude()
                     .border_1()
+                    .on_mouse_move(cx.listener(Self::on_glass_pointer))
+                    .on_hover(cx.listener(Self::on_glass_hover))
                     .on_any_mouse_down(|_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -1924,6 +1963,7 @@ impl Render for SecondaryControls {
                         .backdrop_filter(vec![Filter::LiquidGlass {
                             blur: px(6.0), edge: px(9.0),
                             thickness: px(13.0), reflection: 0.72,
+                            light_x: Filter::DEFAULT_GLASS_LIGHT_X,
                         }])
                         .bg(theme.elevated_background.opacity(0.48))
                         .border_1()

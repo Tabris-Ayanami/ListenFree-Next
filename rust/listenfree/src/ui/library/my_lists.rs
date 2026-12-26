@@ -1611,6 +1611,7 @@ impl MyListsView {
                 edge: px(7.0),
                 thickness: px(8.0),
                 reflection: 0.38,
+                light_x: Filter::DEFAULT_GLASS_LIGHT_X,
             }])
             .overflow_hidden()
             .child(

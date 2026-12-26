@@ -159,3 +159,26 @@ regression image is identical, and the transformed stroke samples
 outside/center/right at 0/255/0. Previous sweep and halo samples remain
 unchanged. This is real GPU pipeline output on software Vulkan; actual
 Windows HLSL, native shaping appearance and motion cost remain local tests.
+
+## Interactive optical light on the player island
+
+The actual floating island samples pointer movement over its existing
+ListenFree hitbox. Its upper-hemisphere specular direction eases toward the
+pointer's left/right region and back to its original direction when the
+pointer leaves. There are no extra texture samples, render passes, assets or
+glow overlay; it changes the existing Fresnel/environment-reflection term on
+the convex bevel only. The geometry, refraction, captured backdrop and sharp
+foreground remain fixed. The shared cover/detail shell starts with the
+sampled light and settles while travelling, including reversals. Reduced
+motion snaps to the fixed light; no new animation frame is requested once
+the light settles.
+
+WGPU and Windows D3D11 reuse the existing four-float optical uniform: W is
+zero for blur, otherwise `2 + light_x` for bounded upper-hemisphere light.
+The existing Linux shader regression renders the same captured synthetic
+scene with the actual pointer extrema (-0.78, +0.78). At the left bevel the
+RGB sum changed 374→344, and the right bevel changed 347→377. All alpha
+coverage and the central body remained pixel-identical. This verifies
+actual software-Vulkan shader output, not the full player's appearance,
+Windows physical rendering, frame timing or power. Native Windows visual
+acceptance is still required.
