@@ -94,6 +94,14 @@ clients without stopping playback; relaunch restores the live queue rather
 than replacing it with the GUI's old session. The command and event connections
 are separate, a stale or unknown mutation is never replayed, and the fast
 position-event lease is released when the last visible subscriber leaves.
+In this opt-in mode the main-window close confirmation explicitly says that
+playback continues; the existing tray **Quit** and global Quit action instead
+send a one-shot authenticated shutdown for the currently observed host.
+They wait off the UI thread for release of its host lock (queue, position,
+history and system leases flushed before normal exit). A failed confirmation
+keeps the UI open; no mutation is retried on a replacement host. The normal
+close, restart and crash paths remain detach-only. The tray still belongs to
+the GUI until the independent tray service is integrated.
 An explicit core shutdown persists its isolated session; reconnect to a newly
 started host resets its instance identity. Use the normal application without
 the variable for online sources not yet integrated in the core, or features

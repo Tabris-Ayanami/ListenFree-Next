@@ -334,6 +334,7 @@
   "TRAY_PLAY_PAUSE": "播放/暂停",
   "TRAY_PREVIOUS": "上一首",
   "TRAY_QUIT": "退出",
+  "LF_CORE_QUIT_UNCONFIRMED": "无法确认后台播放核心已退出。请重新连接或重试。",
   "TRAY_SETTINGS": "设置…",
   "TRAY_TOGGLE": "显示/隐藏窗口",
   "TRAY_HIDE": "隐藏窗口",

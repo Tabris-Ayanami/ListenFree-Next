@@ -1,6 +1,6 @@
 //! Explicit independent-core startup and reconnect. No installation, startup
 //! registration, global services, PATH lookup or in-process audio fallback.
-use super::{CoreClient, Request, catalog_profile_identity, endpoint, source_profile_identity};
+use super::{Action, CoreClient, Request, catalog_profile_identity, endpoint, source_profile_identity};
 use anyhow::{Context, Result, ensure};
 use std::{
     path::{Path, PathBuf},
@@ -209,9 +209,189 @@ pub fn ensure_core_running(profile: &Path, mode: CoreLaunchMode) -> Result<()> {
     result
 }
 
+/// Explicit whole-player exit, bound to the exact host observed at the moment
+/// of the user's command. A normal UI disconnect, restart or crash never
+/// creates this ticket. It may be executed on a background worker only.
+#[derive(Debug)]
+pub struct CoreShutdownRequest {
+    profile: PathBuf,
+    instance: [u8; 16],
+    known_revision: Option<u64>,
+}
+
+impl CoreShutdownRequest {
+    pub(super) fn new(profile: PathBuf, instance: [u8; 16], known_revision: Option<u64>) -> Self {
+        Self { profile, instance, known_revision }
+    }
+
+    pub fn execute(self) -> Result<()> {
+        let dir = endpoint::state_directory(&self.profile, false)?;
+        // No live core is already the desired result. Do not restart it, and
+        // do not delete endpoint files or terminate an arbitrary process.
+        if endpoint::try_profile_lock(&dir, "host.lock")?.is_some() {
+            return Ok(());
+        }
+        let mut client = match CoreClient::connect(&self.profile) {
+            Ok(client) => client,
+            Err(error) => {
+                if endpoint::try_profile_lock(&dir, "host.lock")?.is_some() {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+        ensure!(client.instance == self.instance,
+            "playback core instance changed; reopen or reconnect before exiting");
+        let request = Request {
+            action: Action::Shutdown,
+            known_revision: self.known_revision,
+            expected_instance: Some(self.instance),
+            expected_revision: None,
+            expected_uid: None,
+        };
+        let response = client.request(&request);
+        // Finish teardown after the core has flushed its queue, position,
+        // history and native system leases. Never retry the mutation, even if
+        // the reply was lost after the server accepted it.
+        drop(client);
+        if let Ok(reply) = &response {
+            ensure!(reply.accepted, "playback core refused shutdown");
+        }
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if endpoint::try_profile_lock(&dir, "host.lock")?.is_some() {
+                return Ok(());
+            }
+            if let Ok(current) = endpoint::Endpoint::load(&dir) {
+                ensure!(current.instance == self.instance,
+                    "another playback core started during shutdown");
+            }
+            if Instant::now() >= deadline {
+                response.context("playback core shutdown was not confirmed")?;
+                anyhow::bail!("playback core did not finish shutdown");
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_quit_does_not_send_to_replacement_host() {
+        use meliora_test_support::TestDir;
+        use std::net::TcpListener;
+        let profile = TestDir::new("lf-quit-stale");
+        let dir = endpoint::state_directory(profile.path(), true).unwrap();
+        let lock = endpoint::acquire_host_lock(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ep = endpoint::Endpoint::new(listener.local_addr().unwrap().port());
+        ep.publish(&dir).unwrap();
+        let mut old = ep.instance;
+        old[0] ^= 1;
+        let server = thread::spawn(move || {
+            let (io, _) = listener.accept().unwrap();
+            let mut io = super::super::server_auth(io, &ep).unwrap();
+            // Authenticated transport was opened, but no mutation may follow.
+            assert!(matches!(io.read::<Request>(), Ok(None) | Err(_)));
+            ep.remove_own(&dir);
+            drop(lock);
+        });
+        let ticket = CoreShutdownRequest::new(profile.path().to_owned(), old, None);
+        assert!(ticket.execute().is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn explicit_quit_sends_once_and_waits_for_host_release() {
+        use meliora_test_support::TestDir;
+        use std::net::TcpListener;
+        let profile = TestDir::new("lf-quit-exact");
+        let dir = endpoint::state_directory(profile.path(), true).unwrap();
+        let lock = endpoint::acquire_host_lock(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ep = endpoint::Endpoint::new(listener.local_addr().unwrap().port());
+        ep.publish(&dir).unwrap();
+        let instance = ep.instance;
+        let server = thread::spawn(move || {
+            let (io, _) = listener.accept().unwrap();
+            let mut io = super::super::server_auth(io, &ep).unwrap();
+            let request: Request = io.read().unwrap().unwrap();
+            assert!(matches!(request.action, Action::Shutdown));
+            assert_eq!(request.expected_instance, Some(instance));
+            assert_eq!(request.known_revision, Some(7));
+            assert!(request.expected_revision.is_none());
+            io.write(&super::super::Response {
+                accepted: true, message: None, snapshot: None, spectrum: None,
+            }).unwrap();
+            // Model the real host's delayed persistence/lease release.
+            thread::sleep(Duration::from_millis(200));
+            ep.remove_own(&dir);
+            drop(lock);
+        });
+        let started = Instant::now();
+        let ticket = CoreShutdownRequest::new(profile.path().to_owned(), instance, Some(7));
+        ticket.execute().unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        server.join().unwrap();
+        // Already exited: this cannot spawn a host or replay a mutation.
+        CoreShutdownRequest::new(profile.path().to_owned(), instance, Some(7)).execute().unwrap();
+    }
+
+    #[test]
+    fn explicit_quit_with_lost_reply_never_replays() {
+        use meliora_test_support::TestDir;
+        use std::net::TcpListener;
+        let profile = TestDir::new("lf-quit-lost-reply");
+        let dir = endpoint::state_directory(profile.path(), true).unwrap();
+        let lock = endpoint::acquire_host_lock(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ep = endpoint::Endpoint::new(listener.local_addr().unwrap().port());
+        ep.publish(&dir).unwrap();
+        let instance = ep.instance;
+        let server = thread::spawn(move || {
+            let (io, _) = listener.accept().unwrap();
+            let mut io = super::super::server_auth(io, &ep).unwrap();
+            let request: Request = io.read().unwrap().unwrap();
+            assert!(matches!(request.action, Action::Shutdown));
+            drop(io);
+            thread::sleep(Duration::from_millis(100));
+            ep.remove_own(&dir);
+            drop(lock);
+            listener.set_nonblocking(true).unwrap();
+            assert!(listener.accept().is_err(), "shutdown was replayed");
+        });
+        CoreShutdownRequest::new(profile.path().to_owned(), instance, Some(7)).execute().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn explicit_quit_refusal_remains_an_error() {
+        use meliora_test_support::TestDir;
+        use std::net::TcpListener;
+        let profile = TestDir::new("lf-quit-refused");
+        let dir = endpoint::state_directory(profile.path(), true).unwrap();
+        let _lock = endpoint::acquire_host_lock(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ep = endpoint::Endpoint::new(listener.local_addr().unwrap().port());
+        ep.publish(&dir).unwrap();
+        let instance = ep.instance;
+        let server = thread::spawn(move || {
+            let (io, _) = listener.accept().unwrap();
+            let mut io = super::super::server_auth(io, &ep).unwrap();
+            let request: Request = io.read().unwrap().unwrap();
+            assert_eq!(request.expected_instance, Some(instance));
+            io.write(&super::super::Response {
+                accepted: false, message: Some("refused".into()), snapshot: None, spectrum: None,
+            }).unwrap();
+        });
+        assert!(CoreShutdownRequest::new(profile.path().to_owned(), instance, Some(7)).execute().is_err());
+        server.join().unwrap();
+        assert!(endpoint::try_profile_lock(&dir, "host.lock").unwrap().is_none());
+        assert!(endpoint::Endpoint::load(&dir).is_ok());
+    }
+
     #[test]
     fn launch_mode_is_explicit_and_no_unsandboxed_sourcehost() {
         use std::ffi::OsStr;

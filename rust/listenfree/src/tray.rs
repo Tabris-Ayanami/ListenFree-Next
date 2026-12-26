@@ -295,7 +295,7 @@ fn handle_command(command: TrayCommand, cx: &mut App) {
         TrayCommand::ToggleWindow => toggle_main_window(cx),
         #[cfg(any(windows, target_os = "macos"))]
         TrayCommand::ShowWindow => show_main_window(cx),
-        TrayCommand::Quit => cx.quit(),
+        TrayCommand::Quit => crate::ui::close_request::quit_player(cx),
         TrayCommand::OpenSettings => crate::ui::settings::open_settings_window(cx),
         TrayCommand::PlayPause => {
             let interface = cx.global::<PlaybackInterface>();
@@ -346,7 +346,7 @@ fn toggle_main_window(cx: &mut App) {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn show_main_window(cx: &mut App) {
+pub(crate) fn show_main_window(cx: &mut App) {
     let Some(handle) = crate::ui::app::find_main_window(cx) else {
         // 极端路径：窗口已销毁（正常托盘流程只显隐不销毁）。经 host 全局重建。
         crate::ui::app::restore_main_window(cx);

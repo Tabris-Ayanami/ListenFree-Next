@@ -266,6 +266,15 @@ request (not a duplicate UI request); disabled, paused, stopped and an
 explicit core shutdown must release it. No actual physical power request
 or measured energy use is claimed by Linux tests or a GNU cross-link.
 
+In independent-core acceptance mode, close the main interface normally
+and inspect that the core remains alive, still producing audible playback.
+Relaunch in the same profile and use the existing tray **Quit** (or global
+Quit action). Verify the GUI waits for normal core shutdown, its process and
+endpoint disappear, and the next launch restores the paused queue and
+position. A stale or unreachable connection must not stop a replacement
+host or silently dismiss the UI on an unconfirmed shutdown. The current
+GUI-owned tray is not yet the independent core's permanent tray.
+
 For the bound independent Windows core, verify system media transport
 controls in the Windows media flyout before and after closing the UI:
 play/pause, next/previous, seek, source/title/album and cover; reopen the

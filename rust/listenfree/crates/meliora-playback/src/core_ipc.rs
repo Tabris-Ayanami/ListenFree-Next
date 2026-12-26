@@ -11,7 +11,7 @@ mod history;
 use history::HistoryWriter;
 mod endpoint;
 mod launch;
-pub use launch::{CoreLaunchMode, ensure_core_running};
+pub use launch::{CoreLaunchMode, CoreShutdownRequest, ensure_core_running};
 pub mod local_control;
 pub mod mirror;
 #[cfg(feature = "online_sources")]

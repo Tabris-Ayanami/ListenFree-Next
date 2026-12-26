@@ -72,6 +72,12 @@ impl PlaybackInterface {
         self.remote.as_ref().is_some_and(|remote|remote.system_media_owned())
     }
 
+    /// Only explicit whole-player Quit obtains a shutdown ticket. Dropping
+    /// this interface remains a pure disconnect.
+    pub fn remote_shutdown_request(&self) -> anyhow::Result<Option<crate::core_ipc::CoreShutdownRequest>> {
+        self.remote.as_ref().map(|remote| remote.shutdown_request()).transpose()
+    }
+
     pub fn remote_spectrum_profile(&self) -> Option<std::path::PathBuf> {
         self.remote.as_ref().map(|v|v.profile().to_owned())
     }

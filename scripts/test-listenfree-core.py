@@ -142,6 +142,8 @@ def exercise(executable, profile, log, channels):
         # Formal GUI control wire preserves local library IDs and exact slot
         # semantics, rather than turning every song into anonymous paths.
         entry = {"path": paths[0], "db_id": 101, "album_id": 201, "duration_s": 5}
+        request("shutdown", accepted=False, expected_instance=old_instance)
+        assert host.poll() is None, "stale explicit quit stopped the replacement core"
         request("volume", accepted=False, value=.7, expected_instance=old_instance)
         request("local", accepted=False, expected_instance=old_instance,
                 control={"command": "position_broadcast", "active": True})

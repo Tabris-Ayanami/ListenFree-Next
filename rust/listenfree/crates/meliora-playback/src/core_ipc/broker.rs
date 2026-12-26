@@ -75,6 +75,14 @@ impl RemoteControl {
     pub(crate) fn idle_power_owned(&self) -> bool { self.idle_power_owned }
     pub(crate) fn history_owned(&self) -> bool { self.history_owned }
     pub(crate) fn system_media_owned(&self) -> bool {self.system_media_owned}
+    pub(crate) fn shutdown_request(&self) -> Result<super::CoreShutdownRequest> {
+        let state = self.state.lock_recovered();
+        let snapshot = state.snapshot.as_ref()
+            .ok_or_else(|| anyhow::anyhow!("playback core snapshot unavailable"))?;
+        Ok(super::CoreShutdownRequest::new(
+            self.profile.clone(), snapshot.instance, Some(snapshot.queue_revision),
+        ))
+    }
     /// Freeze the visible snapshot at command enqueue, not after a slow
     /// network request or another queue mutation. Never silently retry edits.
     pub(crate) fn submit(&self, command: PlaybackCommand) -> bool {

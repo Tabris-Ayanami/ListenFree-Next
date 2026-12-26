@@ -131,8 +131,8 @@ pub fn register_actions(cx: &mut App) {
 }
 
 fn quit(_: &Quit, cx: &mut App) {
-    info!("Quitting...");
-    cx.quit();
+    info!("Quitting player...");
+    crate::ui::close_request::quit_player(cx);
 }
 
 fn close_window(_: &CloseWindow, cx: &mut App) {
