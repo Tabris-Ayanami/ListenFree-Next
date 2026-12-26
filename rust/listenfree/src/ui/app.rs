@@ -1332,6 +1332,8 @@ pub fn run() -> anyhow::Result<()> {
 
         cx.on_window_closed(|cx, _window_id| {
             close_orphaned_settings_windows(cx);
+            #[cfg(windows)]
+            crate::tray::reconsider_hidden_interface(cx);
         })
         .detach();
         startup_step!("shell wired");

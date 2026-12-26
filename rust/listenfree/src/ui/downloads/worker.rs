@@ -9,7 +9,13 @@ use meliora_core::{
         lx_resolver::LxLyrics, bilibili_playback::BiliQuality},
 };
 use meliora_settings::download::{DownloadSettings, ExistingFilePolicy, LyricEncoding};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Semaphore, SemaphorePermit};
+
+// LX host permits are deliberately scarce (two child sessions). When playback
+// is embedded, even six downloads must not consume both slots and delay the
+// current/next song. In independent-core mode the core has its own gate. This
+// serializes only short resolving / optional lyric requests, not file IO.
+static DOWNLOAD_RESOLVER: Semaphore = Semaphore::const_new(1);
 
 pub(super) enum Event {
     State(JobState),
@@ -20,6 +26,16 @@ async fn cancelled(cancel:&mut watch::Receiver<bool>){
     loop {
         if *cancel.borrow_and_update(){return;}
         if cancel.changed().await.is_err(){return;}
+    }
+}
+async fn source_slot<'a>(gate:&'a Semaphore, cancel:&mut watch::Receiver<bool>)->Result<SemaphorePermit<'a>,DownloadError>{
+    active(cancel)?;
+    // The source host's request deadline begins only after this queue.
+    // Cancellation must not wait for another resolver to finish.
+    tokio::select!{
+        biased;
+        _=cancelled(cancel)=>Err(DownloadError::Cancelled),
+        permit=gate.acquire()=>permit.map_err(|_|DownloadError::Denied),
     }
 }
 fn active(cancel:&watch::Receiver<bool>)->Result<(),DownloadError>{
@@ -96,6 +112,7 @@ async fn run(
         }
     }
     let store=meliora_core::source_store::profile_store();
+    let permit=source_slot(&DOWNLOAD_RESOLVER,&mut cancel).await?;
     let resolve=async {
         match &identity{
             OnlineIdentity::AuthorizedLx(key)=>{
@@ -117,6 +134,7 @@ async fn run(
         _=cancelled(&mut cancel)=>return Err(DownloadError::Cancelled),
         result=resolve=>result.ok_or(DownloadError::Denied)?,
     };
+    drop(permit); // HTTP streaming is independently concurrent.
     run_resolved(identity,item,quality,prefs,folder,stem,url,access,cancel,resume,restored,tx).await
 }
 #[allow(clippy::too_many_arguments)]
@@ -147,9 +165,11 @@ async fn run_resolved(
         return Ok((CompletedFile::from_result(result)?,Some(Notice::Skipped)));
     }
     let wants_lyrics=(prefs.external_lyrics||prefs.embed_lyrics)&&(prefs.lyric_original||prefs.lyric_translation||prefs.lyric_romanization||prefs.lyric_word_timing);
+    let mut lyric_cancel=cancel.clone();
     let lyrics=async {
         if !wants_lyrics{return None;}
         let OnlineIdentity::AuthorizedLx(key)=&identity else{return None;};
+        let _permit=source_slot(&DOWNLOAD_RESOLVER,&mut lyric_cancel).await.ok()?;
         let resolved=key.resolve_lyrics(&store,&item).await.ok()?;
         resolved.is_current(key).then_some(resolved.lyrics)
     };
@@ -203,6 +223,21 @@ pub(super) async fn start(
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[tokio::test]
+    async fn resolver_wait_is_limited_and_cancellable_without_holding_stream_slots(){
+        let gate=Semaphore::new(1);
+        let (_tx,mut first)=watch::channel(false);
+        let held=source_slot(&gate,&mut first).await.unwrap();
+        assert_eq!(gate.available_permits(),0);
+        let (cancel_tx,mut cancel_rx)=watch::channel(false);
+        let cancel_task=tokio::spawn(async move{tokio::time::sleep(std::time::Duration::from_millis(5)).await;cancel_tx.send(true).unwrap();});
+        assert!(matches!(source_slot(&gate,&mut cancel_rx).await,Err(DownloadError::Cancelled)));
+        cancel_task.await.unwrap();assert_eq!(gate.available_permits(),0);
+        drop(held);assert_eq!(gate.available_permits(),1);
+        let (_tx,mut next)=watch::channel(false);
+        let permit=source_slot(&gate,&mut next).await.unwrap();drop(permit);
+        assert_eq!(gate.available_permits(),1);
+    }
     #[cfg(feature="listenfree_source_smoke")]
     #[tokio::test]
     async fn production_worker_saves_real_synthetic_pcm_and_finalizes_metadata(){

@@ -446,6 +446,8 @@ impl DownloadHost{
                     if let Some(snapshot)=active.restored{meliora_core::RUNTIME.spawn_blocking(move||{let _=snapshot.discard();});}
                 }
                 self.persist(cx);self.pump(cx);self.refresh(cx);
+                #[cfg(windows)]
+                if self.running.is_empty(){cx.defer(|cx|crate::tray::reconsider_hidden_interface(cx));}
             }
         }
     }

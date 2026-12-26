@@ -350,6 +350,38 @@ pub fn close_for_shortcut(window: &mut Window, cx: &mut App) {
     }
 }
 
+#[cfg(windows)]
+use crate::ui::close_request::HiddenIntent;
+#[cfg(windows)]
+fn note_hidden_intent(cx:&mut App,hidden:bool){
+    let mut intent=cx.try_global::<HiddenIntent>().copied().unwrap_or_default();
+    intent.set(hidden);cx.set_global(intent);
+}
+
+/// A transfer or secondary settings window can temporarily keep a hidden
+/// interface alive. When that blocker disappears, reconsider the ordinary
+/// core-owned tray detach exactly once, with the same existing safeguards.
+/// No polling timer and no loss of desktop lyrics/global shortcut features.
+pub(crate) fn reconsider_hidden_interface(cx:&mut App){
+    #[cfg(windows)]
+    {
+        let Some(token)=cx.try_global::<HiddenIntent>().copied().and_then(HiddenIntent::token)else{return;};
+        cx.spawn(async move|cx|{
+            cx.background_executor().timer(Duration::from_millis(50)).await;
+            cx.update(|cx|{
+                if !cx.try_global::<HiddenIntent>().is_some_and(|intent|intent.matches(token)){return;}
+                let Some(handle)=crate::ui::app::find_main_window(cx)else{return;};
+                let id=AnyWindowHandle::from(handle).window_id();
+                // Do not infer invisibility from a failed native handle lookup.
+                let visible=handle.update(cx,|_,window,_|platform_window_visible(window));
+                if visible.ok()==Some(false){let _=try_detach_to_core(cx,id);}
+            });
+        }).detach();
+    }
+    #[cfg(not(windows))]
+    let _=cx;
+}
+
 /// Core tray is a genuine reopen entry point, so release all GUI/GPU
 /// resources when doing so cannot remove a still-active original UI feature.
 /// Global hotkeys and desktop lyrics temporarily retain the hidden GUI until
@@ -384,6 +416,8 @@ pub fn handle_close_request(window: &mut Window, cx: &mut App) -> bool {
     #[cfg(any(windows, target_os = "macos"))]
     if tray_available() && close_to_tray(cx) {
         if try_detach_to_core(cx, window.window_handle().window_id()) { return false; }
+        #[cfg(windows)]
+        note_hidden_intent(cx,true);
         platform_hide_window(window);
         note_platform_window(window);
         // 主窗口完全隐藏到托盘：UI 不可见，主动排空活动封面瓦片与大图背景，
@@ -471,6 +505,8 @@ fn toggle_main_window(cx: &mut App) {
 
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn show_main_window(cx: &mut App) {
+    #[cfg(windows)]
+    note_hidden_intent(cx,false);
     let Some(handle) = crate::ui::app::find_main_window(cx) else {
         // 极端路径：窗口已销毁（正常托盘流程只显隐不销毁）。经 host 全局重建。
         crate::ui::app::restore_main_window(cx);
@@ -504,6 +540,8 @@ fn hide_main_window(cx: &mut App) {
     if !tray_available() {return;}
     if let Some(handle) = crate::ui::app::find_main_window(cx) {
         if try_detach_to_core(cx, AnyWindowHandle::from(handle).window_id()) { return; }
+        #[cfg(windows)]
+        note_hidden_intent(cx,true);
         let _ = handle.update(cx, |_, window, _| platform_hide_window(window));
         crate::ui::components::managed_image::render_cache_shrink(0);
         crate::ui::components::managed_image::backdrop_cache_shrink(0);
@@ -576,3 +614,4 @@ fn platform_init(tx: Sender<TrayCommand>, cx: &App) -> PlatformTray {
         PlatformTray::None
     }
 }
+

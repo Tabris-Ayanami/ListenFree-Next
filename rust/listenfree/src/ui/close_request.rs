@@ -145,3 +145,31 @@ pub(crate) fn request_close(window: &mut Window, cx: &mut App) {
     #[cfg(not(any(windows,target_os="macos")))]
     request_quit(window,cx);
 }
+
+// Explicit tray hide intent, separate from asynchronous OS visibility. A
+// later show request invalidates a pending deferred detach even before Win32
+// processes ShowWindowAsync. Never unload an ordinarily minimized window.
+#[cfg(any(windows,test))]
+#[derive(Clone,Copy,Default)]
+pub(crate) struct HiddenIntent{generation:u64,hidden:bool}
+#[cfg(any(windows,test))]
+impl HiddenIntent{
+    pub(crate) fn set(&mut self,hidden:bool){self.generation=self.generation.wrapping_add(1);self.hidden=hidden;}
+    pub(crate) fn token(self)->Option<u64>{self.hidden.then_some(self.generation)}
+    pub(crate) fn matches(self,token:u64)->bool{self.hidden&&self.generation==token}
+}
+#[cfg(windows)]
+impl gpui::Global for HiddenIntent{}
+
+
+#[cfg(test)]
+#[test]
+fn hidden_tray_intent_rejects_stale_detach_after_reopen(){
+    let mut intent=HiddenIntent::default();
+    assert!(intent.token().is_none());
+    intent.set(true);let first=intent.token().unwrap();
+    assert!(intent.matches(first));
+    intent.set(false);assert!(!intent.matches(first));
+    intent.set(true);let second=intent.token().unwrap();
+    assert_ne!(first,second);assert!(!intent.matches(first));assert!(intent.matches(second));
+}
