@@ -6,7 +6,7 @@ use super::listenfree_source_manager::{
     ListenFreeSourceManager,
     model::{
         SourceAuthorizationState, SourceDigestId, SourceManagerCapabilities, SourceManagerEntry,
-        SourceManagerEvent, SourceManagerGeneration, SourceManagerLocale, SourceManagerSnapshot,
+        SourceManagerEvent, SourceManagerGeneration, SourceManagerLocale, SourceManagerMotionStyle, SourceManagerSnapshot,
         SourceManagerTheme,
     },
 };
@@ -324,6 +324,7 @@ impl SourceSettings {
             locale: SourceManagerLocale::from_is_chinese(zh),
             theme: SourceManagerTheme::from_dark_mode(super::listenfree_shell::is_dark_theme(cx.global::<Theme>())),
             reduced_motion: settings.interface.reduced_motion,
+            motion_style: if settings.interface.motion_style.is_bright(){SourceManagerMotionStyle::Bright}else{SourceManagerMotionStyle::Elegant},
             overlay_corner_radius: if window.is_maximized() { 0. } else { 32. },
             ..Default::default()
         }.sanitized()

@@ -246,3 +246,13 @@ during cover-to-detail transition. Verify that reduced motion restores the
 fixed light and the island stops requesting extra animation frames after
 settling. The cloud software Vulkan regression exercises the production
 shader; Windows physical D3D11 and interaction remain local acceptance.
+
+For original motion rhythm, in General settings switch Elegant → Bright,
+then repeatedly expand/collapse the island, hover the volume capsule,
+enter/leave playback detail, collapse the sidebar and open an online
+song menu. The same layout/easing and media clock must remain, with
+decorative durations at the original rounded 72% ratio (e.g. 280→202ms,
+720→518ms, 220→158ms). Switching back, disabling application motion and
+restarting must restore the selected original behavior; export/import the
+General category to test the original `ui.motionStyle` key. This is a
+duration contract, not a measured Windows frame rate.

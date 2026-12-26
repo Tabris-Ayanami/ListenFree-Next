@@ -561,8 +561,8 @@ impl Render for Sidebar {
         if self.last_collapsed != collapsed {
             self.last_collapsed = collapsed;
             let from = f32::from(*animated_sidebar_width.read(cx));
-            let duration_ms =
-                compute_tween_duration_ms(from, target_width, reduced_motion_enabled(cx));
+            let duration_ms = crate::ui::util::motion_duration_ms(cx,
+                compute_tween_duration_ms(from, target_width, reduced_motion_enabled(cx)));
             if duration_ms == 0 {
                 self.width_tween = None;
             } else {

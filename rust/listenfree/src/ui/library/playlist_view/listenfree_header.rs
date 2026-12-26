@@ -206,10 +206,10 @@ struct UiButtonMotion {
     pressed: bool,
     color: Rgba,
     color_target: Rgba,
-    color_transition: Option<(Instant, Rgba)>,
+    color_transition: Option<(Instant, Rgba, f32)>,
     scale: f32,
     scale_target: f32,
-    scale_transition: Option<(Instant, f32)>,
+    scale_transition: Option<(Instant, f32, f32)>,
 }
 
 impl UiButtonMotion {
@@ -234,9 +234,9 @@ impl UiButtonMotion {
             self.scale_transition = None;
             return false;
         }
-        if let Some((start, from)) = self.color_transition {
+        if let Some((start, from, duration)) = self.color_transition {
             let progress = (now.saturating_duration_since(start).as_secs_f32() * 1000.0
-                / layout::UI_BUTTON_COLOR_DURATION_MS)
+                / duration)
                 .clamp(0.0, 1.0);
             self.color = from.lerp(&self.color_target, progress);
             if progress >= 1.0 {
@@ -244,12 +244,12 @@ impl UiButtonMotion {
                 self.color_transition = None;
             }
         }
-        if let Some((start, from)) = self.scale_transition {
+        if let Some((start, from, duration)) = self.scale_transition {
             let (scale, done) = layout::interpolate_ui_button_scale(
                 from,
                 self.scale_target,
                 now.saturating_duration_since(start).as_secs_f32() * 1000.0,
-                layout::UI_BUTTON_SCALE_DURATION_MS,
+                duration,
             );
             self.scale = scale;
             if done {
@@ -259,7 +259,7 @@ impl UiButtonMotion {
         self.color_transition.is_some() || self.scale_transition.is_some()
     }
 
-    fn retarget(&mut self, colors: PlaylistHeaderColors, enabled: bool, reduced: bool) {
+    fn retarget(&mut self, colors: PlaylistHeaderColors, enabled: bool, reduced: bool, style: meliora_settings::interface::UiMotionStyle) {
         let now = Instant::now();
         self.advance(now, reduced);
         if !enabled {
@@ -280,11 +280,11 @@ impl UiButtonMotion {
         };
         if color != self.color_target {
             self.color_target = color;
-            self.color_transition = Some((now, self.color));
+            self.color_transition = Some((now, self.color, style.duration_ms(layout::UI_BUTTON_COLOR_DURATION_MS as u64) as f32));
         }
         if scale != self.scale_target {
             self.scale_target = scale;
-            self.scale_transition = Some((now, self.scale));
+            self.scale_transition = Some((now, self.scale, style.duration_ms(layout::UI_BUTTON_SCALE_DURATION_MS as u64) as f32));
         }
         if reduced || !enabled {
             self.advance(now, true);
@@ -306,8 +306,9 @@ pub(crate) fn render_ui_button(
         UiButtonMotion::new(rgba(colors.action_surface_rgba))
     });
     let reduced = reduced_motion_enabled(cx);
+    let style = crate::ui::util::motion_style(cx);
     let (background, scale, animating) = motion.update(cx, |s, _| {
-        s.retarget(colors, enabled, reduced);
+        s.retarget(colors, enabled, reduced, style);
         let animating = s.advance(Instant::now(), reduced);
         (s.color, s.scale, animating)
     });
@@ -336,34 +337,38 @@ pub(crate) fn render_ui_button(
             this.cursor_pointer()
                 .on_hover(move |yes, _, cx| {
                     let reduced = reduced_motion_enabled(cx);
+                    let style = crate::ui::util::motion_style(cx);
                     hover.update(cx, |s, cx| {
                         s.hovered = *yes;
-                        s.retarget(colors, true, reduced);
+                        s.retarget(colors, true, reduced, style);
                         cx.notify();
                     });
                 })
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     let reduced = reduced_motion_enabled(cx);
+                    let style = crate::ui::util::motion_style(cx);
                     down.update(cx, |s, cx| {
                         s.pressed = true;
-                        s.retarget(colors, true, reduced);
+                        s.retarget(colors, true, reduced, style);
                         cx.notify();
                     });
                 })
                 .on_mouse_up(MouseButton::Left, move |_, _, cx| {
                     let reduced = reduced_motion_enabled(cx);
+                    let style = crate::ui::util::motion_style(cx);
                     up.update(cx, |s, cx| {
                         s.pressed = false;
-                        s.retarget(colors, true, reduced);
+                        s.retarget(colors, true, reduced, style);
                         cx.notify();
                     });
                 })
                 .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
                     let reduced = reduced_motion_enabled(cx);
+                    let style = crate::ui::util::motion_style(cx);
                     up_out.update(cx, |s, cx| {
                         s.pressed = false;
                         s.hovered = false;
-                        s.retarget(colors, true, reduced);
+                        s.retarget(colors, true, reduced, style);
                         cx.notify();
                     });
                 })

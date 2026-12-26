@@ -11,7 +11,7 @@ use super::listenfree_online_toolbar::{
 };
 use super::listenfree_song_context::{
     ListenFreeSongContextMenu, ProviderId as SongProviderId, SongContextCapabilities,
-    ActionCapability, SongContextCommand, SongContextEvent,
+    ActionCapability, MenuMotionConfig, SongContextCommand, SongContextEvent,
     SongContextLocale, SongContextSnapshot, SongContextTarget, SongContextTheme, SongTrackFlags,
     TrackStableId,
 };
@@ -475,6 +475,11 @@ impl OnlineCatalog {
                                                 locale,
                                                 theme: SongContextTheme { dark_mode: dark },
                                                 capabilities: catalog_menu_capabilities(locale, CatalogProvider::Netease,cx),
+                                                motion: MenuMotionConfig {
+                                                    motion_enabled: !crate::ui::util::reduced_motion_enabled(cx),
+                                                    reduced_motion: crate::ui::util::reduced_motion_enabled(cx),
+                                                    bright_style: crate::ui::util::bright_motion_style(cx),
+                                                },
                                                 ..Default::default()
                                             }),
                                             cx,
@@ -1012,6 +1017,7 @@ impl OnlineCatalog {
         self.state.dark_mode = dark;
         self.state.canvas_dark = meliora_ui_core::canvas_background::is_dark_canvas(cx);
         self.state.reduced_motion = settings.reduced_motion;
+        self.state.bright_motion_style = settings.motion_style.is_bright();
         let remember = settings.remember_scroll_position;
         let bili_enabled=settings.bilibili_source_enabled;
         if !bili_enabled && self.state.bilibili_enabled {
@@ -1135,7 +1141,7 @@ impl OnlineCatalog {
             },
             motion: CollectionMotion {
                 motion_enabled: !self.state.reduced_motion,
-                bright_style: false,
+                bright_style: self.state.bright_motion_style,
                 reduced_motion: self.state.reduced_motion,
             },
             remember_scroll_position: remember,
@@ -1216,7 +1222,7 @@ impl OnlineCatalog {
             },
             motion: DiscoverMotion {
                 motion_enabled: !self.state.reduced_motion,
-                bright_style: false,
+                bright_style: self.state.bright_motion_style,
                 reduced_motion: self.state.reduced_motion,
             },
             remember_scroll_position: remember,
@@ -1583,6 +1589,11 @@ impl OnlineCatalog {
                                 locale,
                                 theme: SongContextTheme { dark_mode: dark },
                                 capabilities: catalog_menu_capabilities(locale, provider,cx),
+                                                motion: MenuMotionConfig {
+                                                    motion_enabled: !crate::ui::util::reduced_motion_enabled(cx),
+                                                    reduced_motion: crate::ui::util::reduced_motion_enabled(cx),
+                                                    bright_style: crate::ui::util::bright_motion_style(cx),
+                                                },
                                 ..Default::default()
                             };
                             m.sync_snapshot(Arc::new(snapshot), cx);

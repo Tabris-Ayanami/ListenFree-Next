@@ -379,7 +379,7 @@ impl OnlinePlaylistHost {
         self.state.motion = OnlinePlaylistMotion {
             enabled: !settings.reduced_motion,
             reduce_motion: settings.reduced_motion,
-            style: OnlinePlaylistMotionStyle::Elegant,
+            style: if settings.motion_style.is_bright(){OnlinePlaylistMotionStyle::Bright}else{OnlinePlaylistMotionStyle::Elegant},
         };
         self.state.remember_scroll = settings.remember_scroll_position;
         let p = provider(self.state.platform);

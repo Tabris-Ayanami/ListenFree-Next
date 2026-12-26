@@ -4,10 +4,10 @@ use gpui::*;
 use palette::Mix;
 
 use crate::scroll_follow::ease_out_cubic;
-use crate::util::reduced_motion_enabled;
+use crate::util::{reduced_motion_enabled,motion_duration_ms};
 
 /// hover/active 背景过渡的时长。
-const HOVER_DURATION: Duration = Duration::from_millis(120);
+const HOVER_DURATION_MS: u64 = 120;
 
 /// 低于这个增量算"已经到达目标"：为它们启动过渡会毫无可见变化却排定帧。
 const SETTLE_EPSILON: f32 = 0.001;
@@ -19,7 +19,7 @@ struct HoverState {
     /// 正在动画奔赴的目标值。
     target: f32,
     /// 进行中的过渡：起始时刻与它开始时所在的值。
-    animating: Option<(Instant, f32)>,
+    animating: Option<(Instant, f32, Duration)>,
 }
 
 /// 一个交互元素，随指针进出在 `base` 与 `hover` 之间淡入淡出其背景。由元素 keyed state 加
@@ -62,10 +62,14 @@ impl RenderOnce for HoverTransition {
         let state = window.use_keyed_state(self.id.clone(), cx, |_, _| HoverState::default());
 
         // 推进任何在飞的过渡；直到它稳定下来之前继续排帧。
+        let reduced = reduced_motion_enabled(cx);
         state.update(cx, |s, _| {
-            if let Some((start, from)) = s.animating {
+            if reduced {
+                s.value=s.target; s.animating=None; return;
+            }
+            if let Some((start, from, duration)) = s.animating {
                 let progress =
-                    (start.elapsed().as_secs_f32() / HOVER_DURATION.as_secs_f32()).clamp(0.0, 1.0);
+                    (start.elapsed().as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
                 s.value = from + (s.target - from) * ease_out_cubic(progress);
                 if progress >= 1.0 {
                     s.value = s.target;
@@ -88,6 +92,7 @@ impl RenderOnce for HoverTransition {
                 // gpui 的 request_animation_frame 文档有此要求，而本应用从不调用
                 // App::set_reduce_motion）。
                 let reduced_motion = reduced_motion_enabled(cx);
+                let duration = Duration::from_millis(motion_duration_ms(cx,HOVER_DURATION_MS));
                 state.update(cx, |s, cx| {
                     let target = if *hovered { 1.0 } else { 0.0 };
                     if (s.value - target).abs() <= SETTLE_EPSILON {
@@ -101,7 +106,7 @@ impl RenderOnce for HoverTransition {
                         s.animating = None;
                     } else {
                         s.target = target;
-                        s.animating = Some((Instant::now(), s.value));
+                        s.animating = Some((Instant::now(), s.value, duration));
                     }
                     cx.notify();
                 });

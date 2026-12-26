@@ -92,7 +92,11 @@ impl Motion {
         let value=if open {1.0} else {0.0};
         Self{surface:value,cover:value,target_open:open,travel:None}
     }
+    #[cfg(test)]
     pub fn update(&mut self,now:Instant,open:bool,reduced:bool)->Sample {
+        self.update_with_style(now,open,reduced,meliora_settings::interface::UiMotionStyle::Elegant)
+    }
+    pub fn update_with_style(&mut self,now:Instant,open:bool,reduced:bool,style:meliora_settings::interface::UiMotionStyle)->Sample {
         if reduced { *self=Self::new(open); }
         if let Some(travel)=self.travel {
             let t=(now.saturating_duration_since(travel.started).as_secs_f32()/travel.duration.as_secs_f32()).clamp(0.0,1.0);
@@ -107,7 +111,7 @@ impl Motion {
             // Original duration scales with morph surface distance. Cover uses same clock.
             let distance=(to-self.surface).abs();
             if distance<1e-5 {(self.surface,self.cover)=(to,to);self.travel=None;}
-            else { self.travel=Some(Travel{started:now,duration:Duration::from_millis((720.0*distance).round().max(1.0) as u64),from_surface:self.surface,from_cover:self.cover}); }
+            else { self.travel=Some(Travel{started:now,duration:Duration::from_millis((style.duration_ms(720) as f32*distance).round().max(1.0) as u64),from_surface:self.surface,from_cover:self.cover}); }
         }
         Sample{surface:self.surface,cover:self.cover,moving:self.travel.is_some(),target_open:self.target_open}
     }
@@ -118,20 +122,24 @@ impl Motion {
 pub(super) struct QueueMotion {
     value:f32,
     target:f32,
-    travel:Option<(Instant,f32)>,
+    travel:Option<(Instant,f32,Duration)>,
 }
 impl QueueMotion {
     pub const fn new()->Self {Self{value:0.0,target:0.0,travel:None}}
+    #[cfg(test)]
     pub fn update(&mut self,now:Instant,open:bool,reduced:bool)->(f32,bool) {
+        self.update_with_style(now,open,reduced,meliora_settings::interface::UiMotionStyle::Elegant)
+    }
+    pub fn update_with_style(&mut self,now:Instant,open:bool,reduced:bool,style:meliora_settings::interface::UiMotionStyle)->(f32,bool) {
         let to=if open{1.0}else{0.0};
         if reduced {self.value=to;self.target=to;self.travel=None;return(to,false);}
-        if let Some((start,from))=self.travel {
-            let t=(now.saturating_duration_since(start).as_secs_f32()/0.220).clamp(0.0,1.0);
+        if let Some((start,from,duration))=self.travel {
+            let t=(now.saturating_duration_since(start).as_secs_f32()/duration.as_secs_f32()).clamp(0.0,1.0);
             let eased=if t<0.5 {4.0*t*t*t}else{1.0-(-2.0*t+2.0).powi(3)*0.5};
             self.value=from+(self.target-from)*eased;
             if t>=1.0 {self.travel=None;}
         }
-        if to!=self.target {self.target=to;self.travel=Some((now,self.value));}
+        if to!=self.target {self.target=to;self.travel=Some((now,self.value,Duration::from_millis(style.duration_ms(220))));}
         (self.value,self.travel.is_some())
     }
 }
@@ -182,6 +190,22 @@ mod tests {
         assert!(mid<0.2 && mid>gpui::Filter::DEFAULT_GLASS_LIGHT_X);
         assert_eq!(source.resized(300.,200.).light_at(t+Duration::from_millis(50)),mid);
         assert_eq!(source.light_at(t+Duration::from_secs(1)),gpui::Filter::DEFAULT_GLASS_LIGHT_X);
+    }
+
+    #[test] fn bright_original_scale_applies_to_real_morph_and_queue(){
+        use meliora_settings::interface::UiMotionStyle::{Bright,Elegant};
+        let t=Instant::now();let mut bright=Motion::new(false);let mut elegant=Motion::new(false);
+        bright.update_with_style(t,true,false,Bright);
+        elegant.update_with_style(t,true,false,Elegant);
+        let now=t+Duration::from_millis(518);
+        assert!(!bright.update_with_style(now,true,false,Bright).moving);
+        assert!(elegant.update_with_style(now,true,false,Elegant).moving);
+        let mut q=QueueMotion::new();
+        q.update_with_style(t,true,false,Bright);
+        let mid=t+Duration::from_millis(79);
+        let (value,moving)=q.update_with_style(mid,true,false,Bright);
+        assert!(moving && (value-0.5).abs()<0.001);
+        assert_eq!(q.update_with_style(t+Duration::from_millis(158),true,false,Bright),(1.,false));
     }
 
 }

@@ -138,18 +138,20 @@ pub(super) fn new_section(cx: &mut App) -> Entity<ShortcutSettingsSection> {
     let initial = snapshot(s);
     let zh = chinese(s);
     let motion = !s.interface.reduced_motion;
+    let bright = s.interface.motion_style.is_bright();
     cx.new(|cx| {
         let mut section = ShortcutSettingsSection::new(initial.clone(), zh, cx);
         section.sync_snapshot(initial, cx);
-        section.set_motion_prefs(motion, false, cx);
+        section.set_motion_prefs(motion, bright, cx);
         section.set_on_intent(Box::new(move |intent, _, cx| apply_intent(intent, cx)));
         cx.observe(&settings, |view, settings, cx| {
             let s = settings.read(cx);
             let updated = snapshot(s);
             let zh = chinese(s);
             let motion = !s.interface.reduced_motion;
+            let bright = s.interface.motion_style.is_bright();
             view.set_chinese(zh, cx);
-            view.set_motion_prefs(motion, false, cx);
+            view.set_motion_prefs(motion, bright, cx);
             view.sync_snapshot(updated, cx);
         })
         .detach();

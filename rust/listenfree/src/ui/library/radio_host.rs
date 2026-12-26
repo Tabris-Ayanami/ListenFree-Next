@@ -607,7 +607,7 @@ impl RadioHost {
         };
         self.state.motion = RadioMotion {
             enabled: !settings.reduced_motion,
-            style: RadioMotionStyle::Elegant,
+            style: if settings.motion_style.is_bright(){RadioMotionStyle::Bright}else{RadioMotionStyle::Elegant},
             reduce_motion: settings.reduced_motion,
         };
         self.state.remember_scroll = settings.remember_scroll_position;

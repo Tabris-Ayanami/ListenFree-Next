@@ -635,9 +635,9 @@ impl Render for Controls {
         let playing=*self.playback_info.playback_state.read(cx)==PlaybackState::Playing;
         let disc_enabled=target_collapsed && !reduced && !self.detail_in_transition;
         let disc=self.disc_motion.sample(now,disc_enabled,playing);
-        let (shape_t, shape_active) = self.surface_motion.update(now, target_collapsed, reduced, 280, Curve::Island);
-        let (cover_t, cover_active) = self.cover_motion.update(now, target_collapsed, reduced, 280, Curve::CubicInOut);
-        let (content_t, content_active) = self.island_content_motion.update(now, target_collapsed, reduced, 150, Curve::CubicOut);
+        let (shape_t, shape_active) = self.surface_motion.update(now, target_collapsed, reduced, crate::ui::util::motion_duration_ms(cx,280), Curve::Island);
+        let (cover_t, cover_active) = self.cover_motion.update(now, target_collapsed, reduced, crate::ui::util::motion_duration_ms(cx,280), Curve::CubicInOut);
+        let (content_t, content_active) = self.island_content_motion.update(now, target_collapsed, reduced, crate::ui::util::motion_duration_ms(cx,150), Curve::CubicOut);
         let viewport_width: f32 = window.viewport_size().width.into();
         let geom = compute_expanded_geometry(viewport_width, IslandExtrasPolicy::MelioraRetained);
         if shape_active || cover_active || content_active {
@@ -1804,8 +1804,8 @@ impl Render for SecondaryControls {
         let volume_expanded = self.is_volume_capsule_visible();
         let now = Instant::now();
         let reduced = crate::ui::util::reduced_motion_enabled(cx);
-        let (height_t, height_active) = self.volume_height_motion.update(now, volume_expanded, reduced, 220, Curve::CubicOut);
-        let (content_t, content_active) = self.volume_content_motion.update(now, volume_expanded, reduced, 170, Curve::CubicOut);
+        let (height_t, height_active) = self.volume_height_motion.update(now, volume_expanded, reduced, crate::ui::util::motion_duration_ms(cx,220), Curve::CubicOut);
+        let (content_t, content_active) = self.volume_content_motion.update(now, volume_expanded, reduced, crate::ui::util::motion_duration_ms(cx,170), Curve::CubicOut);
         if height_active || content_active { window.request_animation_frame(); }
         let capsule_visible = volume_expanded || height_t > 0.001;
 

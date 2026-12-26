@@ -202,6 +202,7 @@ pub(super) fn open(editor:&Entity<TrackEditorDialog>,data:&Snapshot,draft:Editor
         open:true,generation:MetadataMatchGeneration(1),target:MetadataTarget::new(draft.track_id,format!("target-{:032x}",rand::random::<u128>())),
         seed:seed.clone(),capabilities:MetadataMatchCapabilities{search:true,preview_artwork:true,fill:true},
         locale,theme:if dark{MetadataMatchTheme::Dark}else{MetadataMatchTheme::Light},motion_enabled:!crate::ui::util::reduced_motion_enabled(cx),
+        motion_style:if s.interface.motion_style.is_bright(){MetadataMatchMotionStyle::Bright}else{MetadataMatchMotionStyle::Elegant},
         ..Default::default()
     };
     let state=Rc::new(RefCell::new(Host{snapshot:snapshot.clone(),editor:editor.downgrade(),editor_generation:session,track_id:draft.track_id,track_path:draft.track_path,

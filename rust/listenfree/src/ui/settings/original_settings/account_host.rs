@@ -479,7 +479,7 @@ impl OriginalSettings {
             host.snapshot.locale = AccountCookieLocale::from_is_chinese(chinese);
             host.snapshot.theme = AccountCookieTheme::from_dark_mode(dark);
             host.snapshot.reduced_motion = reduced_motion;
-            host.snapshot.motion_style = AccountCookieMotionStyle::Elegant;
+            host.snapshot.motion_style = if crate::ui::util::bright_motion_style(cx){AccountCookieMotionStyle::Bright}else{AccountCookieMotionStyle::Elegant};
             host.snapshot.overlay_corner_radius = if window.is_maximized() { 0. } else { 32. };
             let snapshot = Arc::new(host.snapshot.clone());
             let focus = host

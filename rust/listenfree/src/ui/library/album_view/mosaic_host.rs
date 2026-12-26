@@ -51,6 +51,7 @@ fn config(cx: &App) -> MosaicConfig {
         dark_mode: dark_theme(cx),
         locale: MosaicLocale::from_tag(&s.language),
         reduced_motion: s.reduced_motion,
+        bright_motion_style: s.motion_style.is_bright(),
         show_download: true, // original SongRow keeps local download action visible but disabled
         ..Default::default()
     }

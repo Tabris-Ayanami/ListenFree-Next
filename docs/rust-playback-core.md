@@ -8,8 +8,9 @@ opt-in independent core supports local files and, on Windows with a bound
 portable profile, approved LX and authorized Bilibili items. The explicit independent-mode GUI can now start its private sibling core or
 reattach to an already running authenticated instance. The explicit GUI-bound core now also owns autonomous Endless continuation
 from the same read-only local SQLite catalog. Default product startup and
-shutdown lifecycle, OS media/session controls and full background library/
-statistics ownership remain integration work.
+shutdown lifecycle and OS media/session controls remain integration work.
+GUI-bound independent history and catalog ownership are implemented as
+described below.
 
 The Windows portable developer build script includes this binary beside the GUI. Ordinary product startup does not launch it automatically; the explicit acceptance route below does. Build it separately from `rust/listenfree`:
 
@@ -95,8 +96,8 @@ position-event lease is released when the last visible subscriber leaves.
 An explicit core shutdown persists its isolated session; reconnect to a newly
 started host resets its instance identity. Use the normal application without
 the variable for online sources not yet integrated in the core, or features
-such as system media controls and history when
-no GUI is running, and other not-yet-integrated services.
+such as system media controls when no GUI is running, and other
+not-yet-integrated services.
 
 Cloud actual Linux GPUI/PulseAudio acceptance covers three generated local
 FLAC diagnostics, embedded cover/text tags, real pause/seek/volume, queue

@@ -265,6 +265,7 @@ pub struct ColorTransition {
     from: u32,
     to: u32,
     started: Option<Instant>,
+    duration_secs: f64,
     has_color: bool,
 }
 impl ColorTransition {
@@ -282,7 +283,7 @@ impl ColorTransition {
             interpolate(
                 self.from,
                 self.to,
-                now.saturating_duration_since(start).as_secs_f64() / 0.150,
+                now.saturating_duration_since(start).as_secs_f64() / self.duration_secs.max(0.001),
             )
         } else {
             self.to
@@ -296,10 +297,11 @@ impl ColorTransition {
             self.from = current;
             self.to = s.color;
             self.started = Some(now);
+            self.duration_secs = crate::util::motion_duration_ms(cx,150) as f64 / 1000.0;
         }
         let (color, running) = match self.started {
             Some(start) => {
-                let t = now.saturating_duration_since(start).as_secs_f64() / 0.150;
+                let t = now.saturating_duration_since(start).as_secs_f64() / self.duration_secs.max(0.001);
                 if t >= 1. {
                     self.started = None;
                     (self.to, false)

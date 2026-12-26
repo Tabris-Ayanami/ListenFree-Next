@@ -29,6 +29,28 @@ impl AlbumLayout {
     }
 }
 
+/// Original AppTheme.qml:82–86 and SettingsPage.qml 657–658.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UiMotionStyle {
+    #[default]
+    Elegant,
+    Bright,
+}
+impl UiMotionStyle {
+    pub const fn is_bright(self) -> bool { matches!(self, Self::Bright) }
+    pub const fn scale(self) -> f32 { if self.is_bright() { 0.72 } else { 1.0 } }
+    pub fn duration_ms(self, base: u64) -> u64 {
+        // Exact positive Math.round(base * AppTheme.motionScale).
+        if self.is_bright() { ((u128::from(base) * 72 + 50) / 100) as u64 } else { base }
+    }
+    pub const fn setting_value(self) -> &'static str {
+        match self { Self::Elegant => "Elegant", Self::Bright => "Bright" }
+    }
+    pub fn from_setting(value: &str) -> Option<Self> {
+        match value { "Elegant" => Some(Self::Elegant), "Bright" => Some(Self::Bright), _ => None }
+    }
+}
+
 /// Original ui.refreshRateLimit: animation/lyric cadence only, not display Hz.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UiAnimationRate {
@@ -153,6 +175,9 @@ pub struct InterfaceSettings {
     pub background_mask: u8,
     #[serde(default)]
     pub reduced_motion: bool,
+    /// Original two-option global motion rhythm (not media timing).
+    #[serde(default, deserialize_with = "crate::deserialize_lenient")]
+    pub motion_style: UiMotionStyle,
     /// Original 60/90/120 Hz maximum animation cadence.
     #[serde(default, deserialize_with = "crate::deserialize_lenient")]
     pub animation_refresh_rate: UiAnimationRate,
@@ -326,6 +351,7 @@ impl Default for InterfaceSettings {
             background_blur_px: default_background_blur(),
             background_mask: 0,
             reduced_motion: false,
+            motion_style: UiMotionStyle::Elegant,
             animation_refresh_rate: UiAnimationRate::Hz60,
             source_original_names: false,
             bilibili_source_enabled: false,
@@ -483,5 +509,25 @@ mod lyric_option_tests {
         s.lyrics_show_translation = true; s.lyrics_show_romanization = true; s.lyrics_romanization_first = true;
         assert_eq!(s.lyric_display_options().secondary_lines(Some(&"translation"), Some(&"romanization")), [Some(&"romanization"), Some(&"translation")]);
         assert!(!restored.lyric_fill_enabled());
+    }
+}
+
+
+#[cfg(test)]
+mod motion_style_tests {
+    use super::*;
+    #[test]
+    fn original_bright_uses_rounded_72_percent_and_defaults_to_elegant() {
+        assert_eq!(InterfaceSettings::default().motion_style, UiMotionStyle::Elegant);
+        let style=UiMotionStyle::Bright;
+        assert_eq!([100,120,150,170,220,280,720].map(|v|style.duration_ms(v)),[72,86,108,122,158,202,518]);
+        assert_eq!(UiMotionStyle::from_setting("Bright"),Some(style));
+        assert_eq!(UiMotionStyle::from_setting("bright"),None);
+        let serialized=serde_json::to_value(InterfaceSettings::default()).unwrap();
+        assert_eq!(serialized["motion_style"],"Elegant");
+        let mut fields=serialized.as_object().unwrap().clone();
+        fields.remove("motion_style");
+        let prior:InterfaceSettings=serde_json::from_value(serde_json::Value::Object(fields)).unwrap();
+        assert_eq!(prior.motion_style,UiMotionStyle::Elegant);
     }
 }

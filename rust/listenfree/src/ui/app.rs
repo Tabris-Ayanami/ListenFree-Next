@@ -121,7 +121,7 @@ impl Render for MainWindow {
         let (vw,vh)=(vp.width.as_f32(),vp.height.as_f32());
         let reduced=super::util::reduced_motion_enabled(cx) || super::immersive::explicit_fullscreen() || window.is_fullscreen();
         let morph_now=std::time::Instant::now();
-        let morph=self.detail_motion.update(morph_now,immersive,reduced);
+        let morph=self.detail_motion.update_with_style(morph_now,immersive,reduced,super::util::motion_style(cx));
         let cover_target=self.immersive_view.read(cx).morph_cover_target(vw,vh);
         self.immersive_view.update(cx, |view,cx| view.set_morph_presentation(immersive||morph.moving,morph.moving&&cover_target.is_some(),cx));
         // Capture the old optical light before the moving shell takes
@@ -139,7 +139,7 @@ impl Render for MainWindow {
         if immersive && !morph.moving {
             let detail_queue = cx.global::<Models>().detail_show_queue.clone();
             let detail_queue_open = *detail_queue.read(cx);
-            let (queue_phase,queue_moving)=self.detail_queue_motion.update(std::time::Instant::now(),detail_queue_open,super::util::reduced_motion_enabled(cx));
+            let (queue_phase,queue_moving)=self.detail_queue_motion.update_with_style(std::time::Instant::now(),detail_queue_open,super::util::reduced_motion_enabled(cx),super::util::motion_style(cx));
             if queue_moving {window.request_animation_frame();}
             let queue_width=vw.min(520.0);
             let queue_tint=meliora_ui_core::canvas_background::theme(cx).background_secondary.opacity(0.80);

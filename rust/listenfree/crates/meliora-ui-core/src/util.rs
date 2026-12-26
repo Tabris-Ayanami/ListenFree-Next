@@ -28,6 +28,16 @@ pub fn reduced_motion_enabled(cx: &App) -> bool {
         .reduced_motion
 }
 
+/// The original global AppTheme motion rhythm. This scales decorative
+/// transition durations, never audio time, lyrics timestamps or refresh Hz.
+pub fn motion_style(cx: &App) -> meliora_settings::interface::UiMotionStyle {
+    cx.global::<SettingsGlobal>().model.read(cx).interface.motion_style
+}
+pub fn bright_motion_style(cx: &App) -> bool { motion_style(cx).is_bright() }
+pub fn motion_duration_ms(cx: &App, base: u64) -> u64 {
+    motion_style(cx).duration_ms(base)
+}
+
 /// 读取 `interface.effective_full_width()`——库的三个视图（歌单、表格壳、曲目
 /// 列表）曾各自铺开同一条五行链，且 `settings` 除这一个值外别无他用。
 pub fn full_width_enabled(cx: &App) -> bool {

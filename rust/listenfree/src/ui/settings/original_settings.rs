@@ -6,7 +6,7 @@ use super::{
     listenfree_shell::is_dark_theme,
     listenfree_shell_layout::{SettingsCategory, SettingsShellPalette},
     original_rows::{GROUPS, Kind, L, RowSpec},
-    original_motion_panel::{OriginalMotionPanel, model::{MotionPanelSnapshot,MotionPanelIntent,MotionPanelCapabilities,RefreshRateLimit}},
+    original_motion_panel::{OriginalMotionPanel, model::{MotionPanelSnapshot,MotionPanelIntent,MotionPanelCapabilities,RefreshRateLimit,MotionStyle}},
     sources::SourceSettings,
     original_color_picker::{OriginalColorPicker, model::{ColorPickerSnapshot, ColorPickerIntent, ColorRgba}},
     debounced_save::DebouncedSave,
@@ -415,8 +415,9 @@ impl OriginalSettings {
             // The existing user switch is stored as inverse reduced_motion.
             // OS-level accessibility state is not a separately wired setting.
             motion_enabled:!s.interface.reduced_motion,
+            motion_style:if s.interface.motion_style.is_bright(){MotionStyle::Bright}else{MotionStyle::Elegant},
             refresh_rate_limit:RefreshRateLimit::from_hz_or_default(u32::from(s.interface.animation_refresh_rate.as_hz())),
-            capabilities:MotionPanelCapabilities{refresh_rate_available:true,..Default::default()},
+            capabilities:MotionPanelCapabilities{refresh_rate_available:true,motion_style_available:true,..Default::default()},
             ..MotionPanelSnapshot::original_default()
         };
         if let Some(panel)=&self.motion_panel {
@@ -436,8 +437,11 @@ impl OriginalSettings {
                             save(cx,|s|s.interface.animation_refresh_rate=rate);
                         }
                     }
-                    // Global Elegant/Bright duration scaling is still pending.
-                    _=>{}
+                    MotionPanelIntent::SetMotionStyle(value) =>
+                        save(cx, |s| s.interface.motion_style=match value {
+                            MotionStyle::Elegant=>meliora_settings::interface::UiMotionStyle::Elegant,
+                            MotionStyle::Bright=>meliora_settings::interface::UiMotionStyle::Bright,
+                        }),
                 }
             }));
             panel
@@ -573,7 +577,7 @@ impl OriginalSettings {
             TransferLocale::from_is_chinese(chinese),
             TransferTheme::from_dark_mode(is_dark_theme(cx.global::<Theme>())),
             s.interface.reduced_motion,
-            TransferMotionStyle::Elegant,
+            if s.interface.motion_style.is_bright(){TransferMotionStyle::Bright}else{TransferMotionStyle::Elegant},
         );
         cx.notify();
     }
@@ -1053,6 +1057,7 @@ impl OriginalSettings {
             kind, background, Some(f64::from(main_width)), p.is_dark,
         );
         snapshot.reduced_motion = s.interface.reduced_motion;
+        snapshot.bright_motion_style = s.interface.motion_style.is_bright();
         if kind == OriginalSliderKind::LyricTextSize {
             snapshot.value = f64::from(s.interface.lyric_display_options().text_size_px);
         } else if kind == OriginalSliderKind::BackgroundMask {
@@ -1565,7 +1570,7 @@ impl Render for OriginalSettings {
                     let target=pal.pill_bg_rgba(true,self.source_summary_hovered);
                     let track=self.source_summary_color.get_or_insert_with(||ColorTrack::settled(pal.pill_bg_rgba(true,false)));
                     let now=self.source_summary_clock.elapsed().as_secs_f64()*1000.;
-                    let duration=if s.interface.reduced_motion||crate::ui::util::reduced_motion_enabled(cx){0.}else{SUMMARY_BUTTON_COLOR_ANIM_MS};
+                    let duration=if s.interface.reduced_motion||crate::ui::util::reduced_motion_enabled(cx){0.}else{SUMMARY_BUTTON_COLOR_ANIM_MS * s.interface.motion_style.scale()};
                     track.retarget(target,now,duration);
                     let (button_bg,animating)=track.advance(now);
                     if animating {window.request_animation_frame();}
@@ -1641,7 +1646,7 @@ impl Render for OriginalSettings {
         if category==SettingsCategory::Appearance && (self.color_picker_open || self.color_picker.is_some()) {
             let open=self.color_picker_open && s.interface.background_mode==BackgroundMode::Color;
             let [r,g,b,a]=s.interface.background_color_rgba.to_be_bytes();
-            let picker=self.color_picker(ColorPickerSnapshot{open,selected_color:ColorRgba::new(r,g,b,a),dark_mode:p.is_dark,chinese,reduced_motion:s.interface.reduced_motion,motion_style_bright:false,overlay_corner_radius:if window.is_maximized(){0.}else{32.}},cx);
+            let picker=self.color_picker(ColorPickerSnapshot{open,selected_color:ColorRgba::new(r,g,b,a),dark_mode:p.is_dark,chinese,reduced_motion:s.interface.reduced_motion,motion_style_bright:s.interface.motion_style.is_bright(),overlay_corner_radius:if window.is_maximized(){0.}else{32.}},cx);
             if open{cx.global::<crate::ui::components::modal::ModalActive>().mark(window.window_handle().window_id());page=page.child(picker);}
         }
         if category == SettingsCategory::Sources && let Some(manager) = self.source.clone() {
