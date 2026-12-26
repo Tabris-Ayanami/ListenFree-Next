@@ -1050,7 +1050,9 @@ impl ClassicLyricsView {
                     this.last_user_interaction_at = None;
                     this.blur_motion.clear_browsing();
                     this.start_line_emphasis_animation(this.current_line, reduced_motion_enabled(cx));
-                    this.follow_stagger = false;
+                    // QML resumeFollow schedules a playback layout; distant rows
+                    // still reveal immediately when measurements are absent.
+                    this.follow_stagger = true;
                     this.follow_pending = this.current_line.is_some();
                     cx.notify();
                 }
