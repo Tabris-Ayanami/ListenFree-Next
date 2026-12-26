@@ -1017,6 +1017,12 @@ impl LyricMatchModel {
             .unwrap_or(&[])
     }
 
+    /// Host preview generation must clear the UI's latest search floor,
+    /// including multiple superseded searches queued in the same frame.
+    pub(crate) fn next_host_preview_generation(&self) -> LyricPreviewGeneration {
+        LyricPreviewGeneration(self.snapshot.preview.generation.0.max(self.preview_generation_floor.0).saturating_add(1))
+    }
+
     pub fn can_search(&self) -> bool {
         self.snapshot.open
             && self.snapshot.capabilities.search

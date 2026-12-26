@@ -1257,3 +1257,16 @@ fn deferred_emit_revalidates_events_without_stale_callbacks_revoking_new_ones() 
     assert!(!model.authorize_deferred_event(&ed2, td2));
     assert!(model.authorize_deferred_event(&ed_b, td_b));
 }
+
+#[test]
+fn host_preview_generation_survives_rapid_superseded_searches() {
+    let snapshot = base_open_snapshot(9);
+    let mut model = LyricMatchModel::new(snapshot.clone());
+    for _ in 0..6 { assert!(model.submit_search(LyricMatchGeneration(9)).is_some()); }
+    let host_generation = model.next_host_preview_generation();
+    assert!(host_generation.0 > 6);
+    let mut refreshed = snapshot;
+    refreshed.preview = LyricMatchPreview { generation:host_generation, ..Default::default() };
+    assert!(model.sync_snapshot(refreshed).accepted);
+    assert!(model.next_host_preview_generation() > host_generation);
+}

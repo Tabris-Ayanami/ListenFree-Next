@@ -310,6 +310,10 @@ impl ListenFreeLyricsMatchDialog {
         self.on_event = Some(handler);
     }
 
+    pub(crate) fn next_host_preview_generation(&self) -> LyricPreviewGeneration {
+        self.model.next_host_preview_generation()
+    }
+
     pub fn is_open(&self) -> bool {
         self.model.is_open()
     }

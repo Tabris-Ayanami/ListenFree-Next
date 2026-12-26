@@ -456,6 +456,36 @@ mod tests {
     }
 
     #[test]
+    fn original_awlrc_bundle_saves_to_real_local_tags_and_existing_sidecar() {
+        use base64::{Engine,engine::general_purpose::STANDARD};
+        let dir=TestDir::new("listenfree-awlrc-tag");
+        let plain="[00:01.000]合成演示";
+        let words="[00:01.000]<2,100>合成<102,50>演示";
+        let translation="[00:01.000]synthetic display";
+        let roman="[00:01.000]he cheng";
+        let bundle=format!("[awlrc:awlrc:{},lrc:{},tlrc:{},rlrc:{}]\n{}",STANDARD.encode(words),STANDARD.encode(plain),
+            STANDARD.encode(translation),STANDARD.encode(roman),plain);
+        for name in ["fixture.flac","fixture.mp3"] {
+            let path=dir.join(name);fs::write(&path,fixture(name)).unwrap();
+            let sidecar=path.with_extension("lrc");fs::write(&sidecar,"[00:01.000]before").unwrap();
+            let original=read_track(71,&path).unwrap();
+            let mut draft=EditorDraft::from_data(&original.data);
+            draft.set_field(EditorField::Lyrics,bundle.clone());
+            assert!(save_track(&original,&draft).unwrap());
+            assert_eq!(fs::read_to_string(&sidecar).unwrap(),bundle);
+            fs::remove_file(&sidecar).unwrap();
+            let after=read_track(71,&path).unwrap();
+            assert_eq!(after.data.fields.lyrics,bundle);
+            assert_eq!(after.data.fields.title,original.data.fields.title);
+            assert_eq!(after.data.fields.artist,original.data.fields.artist);
+            let parsed=crate::ui::lyrics::parse_lyrics(&after.data.fields.lyrics).unwrap();
+            assert_eq!(parsed[0].words[0].time_ms,1002);
+            assert_eq!(parsed[0].translation.as_deref(),Some("synthetic display"));
+            assert_eq!(parsed[0].romanization.as_deref(),Some("he cheng"));
+        }
+    }
+
+    #[test]
     fn verified_cover_and_text_save_replace_only_front_picture() {
         let dir=TestDir::new("listenfree-metadata-cover");
         let mut png=std::io::Cursor::new(Vec::new());
