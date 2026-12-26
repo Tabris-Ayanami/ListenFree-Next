@@ -3,10 +3,11 @@
 The standalone `listenfree-core` binary runs the existing real playback thread,
 audio decoder, device, queue, natural next-track handling and session storage
 without GPUI. Client processes can disconnect/reconnect without stopping audio.
-It is an opt-in local-file service; the normal GUI still owns its playback
-thread until its remote interface is integrated. Online authorization, catalog
-ownership, endless-play catalog selection, album art, OS media/session controls
-and the full GUI lifecycle remain integration work.
+The normal GUI still owns its playback thread by default; the existing
+opt-in independent core supports local files and, on Windows with a bound
+portable profile, approved LX and authorized Bilibili items. Default startup
+and shutdown lifecycle, autonomous catalog/Endless, OS media/session controls
+and full background library/statistics ownership remain integration work.
 
 The Windows portable developer build script includes this binary beside the GUI; it does not launch it automatically. Build it separately from `rust/listenfree`:
 
@@ -69,9 +70,9 @@ are separate, a stale or unknown mutation is never replayed, and the fast
 position-event lease is released when the last visible subscriber leaves.
 An explicit core shutdown persists its isolated session; reconnect to a newly
 started host resets its instance identity. Use the normal application without
-the variable for online sources or features not yet integrated in the core
-(such as source authorization/Endless, system media controls and history when
-no GUI is running, and other not-yet-integrated services).
+the variable for online sources not yet integrated in the core, or features
+such as Endless, system media controls and history when
+no GUI is running, and other not-yet-integrated services.
 
 Cloud actual Linux GPUI/PulseAudio acceptance covers three generated local
 FLAC diagnostics, embedded cover/text tags, real pause/seek/volume, queue
@@ -88,11 +89,11 @@ the bounded 240-point pre/post dB displays and clipping state travel over an
 authenticated EQ viewer connection, and the last viewer disconnect releases
 the FFT scratch and parks its original decoder tap.
 
-## Optional Windows authorized LX core
+## Optional Windows authorized online core
 
 The ordinary core CLI `serve` remains local-only. On Windows, an explicitly
-started `serve-authorized` core can own the existing approved LuoXue JS
-playback queue (including mixed local entries). It must be the
+started `serve-authorized` core can own approved LuoXue JS and explicitly
+authorized Bilibili playback queues (including mixed local entries). It must be the
 `listenfree-core.exe` in the **same verified portable bundle** as
 `ListenFreeNext.exe` and the official sibling `listenfree-sourcehost.exe`.
 The core session profile is still a different absolute directory from the
@@ -123,8 +124,16 @@ A fresh GUI must still explicitly reconnect the selected source in Settings
 to enable the existing catalog and lyric controls. Core playback itself
 uses its durable approved identity, independently of a live GUI probe.
 If the source changes, prior queue occurrences remain visible but old
-authorization cannot be reused. Other provider identities, arbitrary HTTP
-URLs and Endless catalog mode are not accepted by this core route.
+authorization cannot be reused. Bilibili additionally requires the original
+opt-in switch and valid locally stored DPAPI account; each explicit playlist/
+track action creates or captures the persistent grant generation. The core
+validates the same generation, obtains only account-authorized DASH audio,
+and sends the CDN only the exact provider-returned HTTPS URI and video
+referrer, never the Cookie. No signed URI is persisted or sent over IPC.
+Disabling or signing out invalidates prepared/active media. Other provider
+identities, arbitrary HTTP URLs and Endless catalog mode are not accepted
+by this core route. Protocol v2 rejects an older independently running v1
+core; shut the old instance down before testing the new portable bundle.
 Linux explicitly rejects `serve-authorized`; no unsandboxed source execution
 fallback is provided. Explicit Windows runtime verification of the LPAC and
 actual authorized source is required; cloud tests use synthetic identity,

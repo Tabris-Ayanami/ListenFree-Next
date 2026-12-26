@@ -177,7 +177,7 @@ impl MediaAccess {
     ) -> io::Result<zed_reqwest::Response> {
         let client = self.client(url).await?;
         let mut req = client.get(url.clone());
-        if let Self::Bilibili { broker } = self { req=req.header("Referer",broker.referer()); }
+        if let Self::Bilibili { broker } = self { req=req.header("Referer",broker.referer()).header("User-Agent","ListenFree Next"); }
         if let Some(range) = range {
             req = req.header(RANGE, range);
         }
