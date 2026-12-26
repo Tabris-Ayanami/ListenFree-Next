@@ -265,3 +265,12 @@ enabled and playing, only the core should own the original display/system
 request (not a duplicate UI request); disabled, paused, stopped and an
 explicit core shutdown must release it. No actual physical power request
 or measured energy use is claimed by Linux tests or a GNU cross-link.
+
+For the bound independent Windows core, verify system media transport
+controls in the Windows media flyout before and after closing the UI:
+play/pause, next/previous, seek, source/title/album and cover; reopen the
+GUI and verify there is only one session. Switch tracks (including a track
+without artwork), pause, stop and explicitly shut down the core. Confirm
+the hidden session disappears after shutdown and that legacy-core fallback
+continues to work while visible. GNU cross-link and mailbox tests do not
+prove that the OS accepts the hidden HWND or dispatches actual media keys.

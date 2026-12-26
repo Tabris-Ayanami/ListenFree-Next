@@ -11,6 +11,12 @@ pub mod core_ipc;
 pub mod endless_catalog;
 pub mod history;
 pub mod idle_power;
+#[cfg(windows)]
+pub mod windows_media;
+#[cfg(windows)]
+mod windows_media_service;
+#[cfg(any(windows,test))]
+mod media_session_state;
 pub mod dsp;
 pub mod events;
 pub mod interface;

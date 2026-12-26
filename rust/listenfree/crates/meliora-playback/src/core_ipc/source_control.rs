@@ -243,6 +243,7 @@ mod tests {
             catalog_profile: None,
             idle_power_owned: false,
             history_owned: false,
+            system_media_owned: false,
             metadata: None,
             last_error: None,
             failure: None,

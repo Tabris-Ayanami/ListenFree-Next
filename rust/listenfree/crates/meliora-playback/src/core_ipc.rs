@@ -179,6 +179,8 @@ pub struct Snapshot {
     pub idle_power_owned: bool,
     #[serde(default)]
     pub history_owned: bool,
+    #[serde(default)]
+    pub system_media_owned: bool,
     pub metadata: Option<DisplayMetadata>,
     pub last_error: Option<String>,
     #[serde(default)]
@@ -513,6 +515,7 @@ struct Host {
     catalog_profile: Option<[u8; 32]>,
     idle_power_owned: bool,
     history_owned: bool,
+    system_media_owned: bool,
     endpoint: Endpoint,
     address: SocketAddrV4,
 }
@@ -584,6 +587,7 @@ impl Host {
             catalog_profile: self.catalog_profile,
             idle_power_owned: self.idle_power_owned,
             history_owned: self.history_owned,
+            system_media_owned: self.system_media_owned,
             metadata,
             last_error,
             failure,
@@ -1087,6 +1091,15 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
     );
     interface.set_position_broadcast_active(false);
     let sender = interface.get_sender();
+    #[cfg(windows)]
+    let media_service = if catalog.is_some() {
+        match crate::windows_media_service::CoreMediaService::start(sender.clone()) {
+            Ok(service) => Some(service),
+            Err(error) => {tracing::warn!("core SMTC remains unavailable; GUI fallback: {error}");None}
+        }
+    } else {None};
+    #[cfg(windows)]
+    let media_events = media_service.as_ref().map(|service| service.events());
     let mut events = interface
         .take_events_rx()
         .context("core event receiver unavailable")?;
@@ -1106,6 +1119,8 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
         .name("lf-core-events".into())
         .spawn(move || {
             while let Some(event) = events.blocking_recv() {
+                #[cfg(windows)]
+                if let Some(media) = &media_events {media.publish(&event);}
                 // Real disk catalog I/O is scheduled on the existing data
                 // runtime, not the audio pump or the IPC sequence lock.
                 match &event {
@@ -1173,6 +1188,10 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
         catalog_profile,
         idle_power_owned: power_worker.is_some(),
         history_owned: history_writer.is_some(),
+        #[cfg(windows)]
+        system_media_owned: media_service.is_some(),
+        #[cfg(not(windows))]
+        system_media_owned: false,
         endpoint,
         address,
     });
@@ -1234,6 +1253,8 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
         }
     }
     // Shutdown is explicit and authenticated; the UI disconnect is not exit.
+    #[cfg(windows)]
+    if let Some(media) = media_service {media.finish();}
     if let Some(power) = power_worker { power.finish(); }
     if let Some(writer) = &history_writer
         && let Err(error) = writer.finish()

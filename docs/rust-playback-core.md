@@ -8,9 +8,10 @@ opt-in independent core supports local files and, on Windows with a bound
 portable profile, approved LX and authorized Bilibili items. The explicit independent-mode GUI can now start its private sibling core or
 reattach to an already running authenticated instance. The explicit GUI-bound core now also owns autonomous Endless continuation
 from the same read-only local SQLite catalog. Default product startup and
-shutdown lifecycle and OS media/session controls remain integration work.
-GUI-bound independent history and catalog ownership are implemented as
-described below.
+shutdown lifecycle remains integration work. GUI-bound independent
+history, catalog, Windows idle inhibition and native system media ownership
+are implemented as described below; physical Windows runtime acceptance
+of the latter remains pending.
 
 The Windows portable developer build script includes this binary beside the GUI. Ordinary product startup does not launch it automatically; the explicit acceptance route below does. Build it separately from `rust/listenfree`:
 
@@ -96,8 +97,8 @@ position-event lease is released when the last visible subscriber leaves.
 An explicit core shutdown persists its isolated session; reconnect to a newly
 started host resets its instance identity. Use the normal application without
 the variable for online sources not yet integrated in the core, or features
-such as system media controls when no GUI is running, and other
-not-yet-integrated services.
+and other not-yet-integrated services. The opt-in Windows media
+session is described below and still needs native OS acceptance.
 
 Cloud actual Linux GPUI/PulseAudio acceptance covers three generated local
 FLAC diagnostics, embedded cover/text tags, real pause/seek/volume, queue
@@ -251,3 +252,23 @@ visible GUI's previous behavior intact. A replacement core that changes
 ownership cannot silently reattach behind the old window; reopen the GUI
 so there is exactly one owner. This avoids double history/power ownership
 while allowing old local diagnostic hosts to finish without being killed.
+
+### Independent Windows system media controls
+
+The bound Windows core has an event-driven SMTC service using the same
+native controller previously owned only by the GUI. It creates an
+invisible non-rendering top-level Win32 window and has a dedicated MTA
+message pump with a kernel wake event; there is no GUI, polling timer or
+audio work on that thread. Actual engine events reduce to the latest track,
+state, timeline (whole seconds), cover, repeat and shuffle. A new track
+retires the old cover and metadata, and stopping clears the session. Button,
+seek, repeat and shuffle callbacks send commands through the real playback
+interface with weak ownership. Explicit shutdown disables the session.
+
+The authenticated snapshot advertises `system_media_owned`; a visible
+GUI does not create a second session when the new core owns it, while
+legacy core or initialization-failure fallback retains the existing
+GUI controller. As with history/power ownership, a changed owner requires
+reopening the GUI rather than silently introducing duplicate controllers.
+Native recognition of the hidden HWND, the media flyout and actual
+hardware key handling require Windows local runtime acceptance.

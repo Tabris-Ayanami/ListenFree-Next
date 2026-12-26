@@ -1283,10 +1283,12 @@ pub fn run() -> anyhow::Result<()> {
                 .timer(std::time::Duration::from_millis(0))
                 .await;
             cx.update(|cx| {
-                let _ = main_window_for_integrations.update(cx, |_, window, cx| {
-                    init_pbc_task(cx, window);
-                });
-                register_pbc_event_handlers(cx);
+                if !cx.global::<PlaybackInterface>().remote_system_media_owned() {
+                    let _ = main_window_for_integrations.update(cx, |_, window, cx| {
+                        init_pbc_task(cx, window);
+                    });
+                    register_pbc_event_handlers(cx);
+                }
 
                 // 系统托盘（Windows/macOS）：壳事件经 mpsc 编组回 GPUI drain 任务；
                 // init 内部登记主窗口句柄，start_minimized 时以隐藏状态启动。

@@ -41,7 +41,7 @@ impl LocalMirror {
             ensure!(last.authorized_source_profile == current.authorized_source_profile,
                 "core source profile changed");
             ensure!(last.catalog_profile == current.catalog_profile, "core library profile changed");
-            ensure!(last.idle_power_owned == current.idle_power_owned && last.history_owned == current.history_owned,
+            ensure!(last.idle_power_owned == current.idle_power_owned && last.history_owned == current.history_owned && last.system_media_owned == current.system_media_owned,
                 "core background ownership changed; reopen the GUI");
         }
         let same_host = self
@@ -281,6 +281,7 @@ mod tests {
             catalog_profile: None,
             idle_power_owned: false,
             history_owned: false,
+            system_media_owned: false,
             metadata: Some(DisplayMetadata {
                 title: Some("diagnostic".into()),
                 artist: None,

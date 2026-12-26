@@ -68,6 +68,9 @@ impl PlaybackInterface {
     pub fn remote_history_owned(&self) -> bool {
         self.remote.as_ref().is_some_and(|remote| remote.history_owned())
     }
+    pub fn remote_system_media_owned(&self) -> bool {
+        self.remote.as_ref().is_some_and(|remote|remote.system_media_owned())
+    }
 
     pub fn remote_spectrum_profile(&self) -> Option<std::path::PathBuf> {
         self.remote.as_ref().map(|v|v.profile().to_owned())
