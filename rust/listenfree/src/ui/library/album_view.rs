@@ -53,6 +53,18 @@ impl AlbumView {
         cx.new(|_| AlbumView { shell:Some(shell), flow:None })
     }
 
+    pub(super) fn collection_artwork(&self,cx:&App)->Option<crate::ui::components::managed_image::CurrentArtwork>{
+        Some(self.flow.as_ref()?.read(cx).collection_artwork(cx))
+    }
+    pub(super) fn take_collection_source(&self, album_id:i64,cx:&mut App)->Option<super::collection_morph::Source>{
+        self.flow.as_ref()?.update(cx,|host,_|host.take_collection_source(album_id))
+    }
+    pub(super) fn collection_source(&self, album_id:i64,cx:&App)->Option<super::collection_morph::Source>{
+        self.flow.as_ref()?.read(cx).current_collection_source(album_id,cx)
+    }
+    pub(super) fn set_collection_presentation(&self,blocked:bool,hidden:Option<i64>,cx:&mut App){
+        if let Some(flow)=&self.flow {flow.update(cx,|host,cx|host.set_collection_presentation(blocked,hidden,cx));}
+    }
     pub fn is_flow(&self)->bool{self.flow.is_some()}
     pub fn flow_index(&self,cx:&App)->Option<usize>{
         self.flow.as_ref().map(|f|f.read(cx).remembered_index(cx))

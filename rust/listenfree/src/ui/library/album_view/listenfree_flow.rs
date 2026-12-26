@@ -38,7 +38,7 @@ use gpui::{
 
 use crate::ui::components::{
     icons::{LISTENFREE_MUSIC, icon},
-    managed_image::{ManagedImageKey, managed_image},
+    managed_image::{CurrentArtwork,ManagedImageKey, managed_image},
 };
 
 use self::layout::{CoverTarget, FlowPalette};
@@ -208,6 +208,9 @@ pub struct ListenFreeAlbumFlow {
     hit_targets: Vec<FlowCardHitTarget>,
     pointer_over_interactive: bool,
     pressed_binding: Option<FlowCardBinding>,
+    collection_blocked: bool,
+    collection_hidden_album: Option<i64>,
+    collection_artwork: CurrentArtwork,
 }
 
 impl ListenFreeAlbumFlow {
@@ -226,6 +229,9 @@ impl ListenFreeAlbumFlow {
             hit_targets: Vec::with_capacity(layout::INTERACTIVE_RADIUS * 2 + 1),
             pointer_over_interactive: false,
             pressed_binding: None,
+            collection_blocked: false,
+            collection_hidden_album: None,
+            collection_artwork: CurrentArtwork::default(),
         }
     }
 
@@ -306,6 +312,21 @@ impl ListenFreeAlbumFlow {
         cx.notify();
     }
 
+    pub fn set_collection_presentation(&mut self, blocked:bool, hidden:Option<i64>, cx:&mut Context<Self>){
+        if self.collection_blocked==blocked && self.collection_hidden_album==hidden{return;}
+        self.collection_blocked=blocked;
+        self.collection_hidden_album=hidden;
+        if blocked {
+            self.state.clear_hover(self.now_ms());
+            self.pointer_over_interactive=false;
+            self.pressed_binding=None;
+            self.hit_targets.clear();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn collection_artwork(&self)->CurrentArtwork {self.collection_artwork.clone()}
+
     pub fn state(&self) -> &FlowState {
         &self.state
     }
@@ -356,6 +377,7 @@ impl ListenFreeAlbumFlow {
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.collection_blocked {return;}
         let mods = &ev.keystroke.modifiers;
         if mods.control || mods.alt || mods.platform || mods.shift {
             return;
@@ -430,8 +452,15 @@ impl ListenFreeAlbumFlow {
             "flow-art:{}:{}",
             payload.binding.album_index, payload.binding.album_id
         )));
-        let cover_el =
-            render_cover_layer(cover_id, &payload.cover_target, payload.cover_pixel_size);
+        let cover_el=if payload.is_active {
+            if let CoverTarget::LibraryAlbum(id)=&payload.cover_target {
+                let key=ManagedImageKey::Album(*id);
+                Some(managed_image(cover_id,key.clone()).size_full()
+                    .thumb_max(payload.cover_pixel_size).object_fit(gpui::ObjectFit::Cover)
+                    .capture_current(self.collection_artwork.clone())
+                    .fallback_frame(self.collection_artwork.for_key(&key)).into_any_element())
+            }else{render_cover_layer(cover_id,&payload.cover_target,payload.cover_pixel_size)}
+        }else{render_cover_layer(cover_id,&payload.cover_target,payload.cover_pixel_size)};
 
         let text_scale = metrics.layout_scale.min(layout::CARD_TEXT_SCALE_MAX);
         let effective_scale = payload.effective_scale;
@@ -447,6 +476,13 @@ impl ListenFreeAlbumFlow {
             palette.card_artist_inactive_rgb
         };
 
+        // Only the native, unrotated center card samples the actual previous
+        // scene directly. Projected side-card staging cannot capture that
+        // background correctly, so retains its existing shell. When the
+        // album detail owns a stronger backdrop, skip this redundant capture.
+        let optical=self.native_gpu&&payload.is_active&&payload.angle_deg.abs()<0.0001&&!self.collection_blocked;
+        let dark=self.state.config().dark_mode;
+        let material=crate::ui::library::collection_morph::Frame::new(0.,0.,b.width,b.height,payload.card_corner_radius);
         div()
             .absolute()
             .left(px(b.x))
@@ -454,8 +490,9 @@ impl ListenFreeAlbumFlow {
             .w(px(b.width))
             .h(px(b.height))
             .opacity(payload.opacity)
-            // Unblurred offset backing shadow matching `GlassSurface.qml:23-29` (`softShadow: false`).
-            .child(
+            .when(optical,|d|d.child(crate::ui::library::collection_morph::glass(material,dark,0.)))
+            // Original side-card shadow/tint (no misleading isolated blur).
+            .when(!optical,|d|d.child(
                 div()
                     .absolute()
                     .left_0()
@@ -464,9 +501,9 @@ impl ListenFreeAlbumFlow {
                     .h(px(b.height))
                     .rounded(px(payload.card_corner_radius))
                     .bg(rgba(shadow_rgba)),
-            )
-            // Non-frosted GlassSurface gradient + 1 physical-px highlight border (`GlassSurface.qml:86-96`).
-            .child(
+            ))
+            // Non-frosted GlassSurface gradient + 1 physical-px highlight border for projected cards.
+            .when(!optical,|d|d.child(
                 div()
                     .absolute()
                     .inset_0()
@@ -480,7 +517,7 @@ impl ListenFreeAlbumFlow {
                         tint_rgba,
                         tint_bottom,
                     )),
-            )
+            ))
             // Title (`LibraryPage.qml:332-344`).
             .child(
                 div()
@@ -657,7 +694,7 @@ impl Render for ListenFreeAlbumFlow {
         let mut visual_elements = Vec::with_capacity(frame.cards.len());
         let mut flat_hitbox_cards = Vec::with_capacity(frame.cards.len());
         for card in &frame.cards {
-            if !card.visual_loaded { continue; }
+            if !card.visual_loaded || self.collection_hidden_album==Some(card.binding.album_id) { continue; }
             let rect=card.corners.bounding_rect();
             let clip=card.clip_rect;
             if self.native_gpu && (card.opacity<=0.001 || rect.x+rect.width<clip.x ||
@@ -683,7 +720,7 @@ impl Render for ListenFreeAlbumFlow {
             let visual = projected_visual
                 .unwrap_or_else(|| self.render_flat_card_visual(card, &metrics, palette, cfg.dpr));
             visual_elements.push(visual);
-            if card.interactive {
+            if card.interactive && !self.collection_blocked {
                 self.hit_targets.push(card.hit_target(card_mode));
                 if card_mode == FlowGeometryMode::Projected3D {
                     has_projected_interactive = true;
@@ -712,7 +749,9 @@ impl Render for ListenFreeAlbumFlow {
         let mut reflection_elements = Vec::with_capacity(frame.reflections.len());
         if self.native_gpu {
             for reflection in &frame.reflections {
-                if let Some(el)=self.render_native_reflection(reflection,&metrics) {reflection_elements.push(el);}
+                if self.collection_hidden_album!=Some(reflection.binding.album_id) {
+                    if let Some(el)=self.render_native_reflection(reflection,&metrics) {reflection_elements.push(el);}
+                }
             }
         } else if let Some(renderer) = self.reflection_renderer.as_ref() {
             for reflection in &frame.reflections {
@@ -729,7 +768,7 @@ impl Render for ListenFreeAlbumFlow {
         div()
             .id(self.id.clone())
             .track_focus(&self.focus_handle)
-            .tab_index(0)
+            .when(!self.collection_blocked,|d|d.tab_index(0))
             .relative()
             .w_full()
             .h_full()
@@ -772,6 +811,7 @@ impl Render for ListenFreeAlbumFlow {
                         .h(px(metrics.flow_height))
                         .overflow_hidden()
                         .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, window, cx| {
+                            if this.collection_blocked {return;}
                             let dy: f32 = ev.delta.pixel_delta(px(1.0)).y.into();
                             let events = this.state.step_wheel(dy as f64, this.now_ms());
                             if !events.is_empty() {

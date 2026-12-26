@@ -38,6 +38,7 @@ pub(crate) struct FlowHost {
     viewport: Option<(f32, f32)>,
     load: Option<Task<()>>,
     error: bool,
+    pending_collection: Option<crate::ui::library::collection_morph::Source>,
 }
 
 impl FlowHost {
@@ -92,6 +93,7 @@ impl FlowHost {
                 viewport: None,
                 load: None,
                 error: false,
+                pending_collection: None,
             };
             this.reload(cx);
             this
@@ -230,7 +232,8 @@ impl FlowHost {
                     self.remembered_index = album_index;
                 }
             }
-            FlowEvent::OpenAlbumRequested { binding, .. } => {
+            event @ FlowEvent::OpenAlbumRequested { .. } => {
+                let FlowEvent::OpenAlbumRequested { binding, .. } = &event else { unreachable!() };
                 let state = self.flow.read(cx).state();
                 if binding.generation != state.snapshot().generation
                     || binding.snapshot_token != state.snapshot_token()
@@ -243,12 +246,33 @@ impl FlowHost {
                 {
                     return;
                 }
+                self.pending_collection = self.viewport.and_then(|viewport|
+                    crate::ui::library::collection_morph::Source::from_event(&event, viewport));
                 self.nav.update(cx, |_, cx| {
                     cx.emit(ViewSwitchMessage::Release(binding.album_id, None))
                 });
             }
             _ => {}
         }
+    }
+
+    pub(super) fn collection_artwork(&self,cx:&App)->crate::ui::components::managed_image::CurrentArtwork{
+        self.flow.read(cx).collection_artwork()
+    }
+
+    pub(crate) fn take_collection_source(&mut self, album_id:i64) -> Option<crate::ui::library::collection_morph::Source> {
+        self.pending_collection.take().filter(|source| source.album_id == album_id)
+    }
+
+    pub(crate) fn current_collection_source(&self, album_id:i64, cx:&App) -> Option<crate::ui::library::collection_morph::Source> {
+        let state = self.flow.read(cx).state();
+        if state.selected_album_id() != Some(album_id) { return None; }
+        let event=state.activate_selected()?;
+        crate::ui::library::collection_morph::Source::from_event(&event,self.viewport?)
+    }
+
+    pub(crate) fn set_collection_presentation(&mut self, blocked:bool, hidden:Option<i64>, cx:&mut Context<Self>) {
+        self.flow.update(cx,|flow,cx|flow.set_collection_presentation(blocked,hidden,cx));
     }
 
     fn update_config(&mut self, cx: &mut Context<Self>) {

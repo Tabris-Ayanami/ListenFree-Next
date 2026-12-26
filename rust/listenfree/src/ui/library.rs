@@ -1,10 +1,11 @@
 mod metadata_artwork;
+mod collection_morph;
 #[cfg(feature = "online_sources")]
 mod metadata_match_host;
 #[allow(dead_code, unused_imports)]
 pub(crate) mod metadata_match;
 use rustc_hash::FxHashMap;
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, time::{Duration,Instant}};
 
 use album_view::AlbumView;
 use artist_detail_view::ArtistDetailView;
@@ -142,6 +143,7 @@ pub(crate) fn capture_library_scroll(cx: &App) -> std::collections::HashMap<Stri
         let mut state = view.scroll_state.clone();
         Library::save_scroll_state(&view.view, &mut state, cx);
         Library::save_left_flow(&view.view,view.left_view.as_ref(),&mut state,cx);
+        Library::save_collection_flow(view.flow_collection.as_ref(),&mut state,cx);
         state.persisted()
     } else {
         cx.global::<Models>().library_scroll_offsets.clone()
@@ -320,8 +322,28 @@ impl LibraryView {
     }
 }
 
+/// Holds the real album flow while its collection detail is open. The source
+/// is not re-queried on Back; its finite selected index, filter and GPU cover
+/// cache remain the same entity, just as QML's navigationCache.
+struct FlowCollection {
+    source_view:Entity<AlbumView>,
+    source:collection_morph::Source,
+    artwork:crate::ui::components::managed_image::CurrentArtwork,
+    motion:collection_morph::Motion,
+    last_target:Option<collection_morph::Geometry>,
+    close_message:Option<ViewSwitchMessage>,
+}
+impl FlowCollection {
+    fn present_source(&self,blocked:bool,hide:bool,cx:&mut App){
+        let album=self.source_view.read(cx).clone();
+        album.set_collection_presentation(blocked,hide.then_some(self.source.album_id),cx);
+    }
+}
+
 pub struct Library {
     view: LibraryView,
+    flow_collection:Option<FlowCollection>,
+    suppress_fade_for_current:bool,
     left_view: Option<LibraryView>,
     right_view: Option<LibraryView>,
     section: LibrarySection,
@@ -564,6 +586,12 @@ impl Library {
         }
     }
 
+    fn save_collection_flow(collection:Option<&FlowCollection>,state:&mut ScrollStateStorage,cx:&App){
+        if let Some(collection)=collection {
+            if let Some(index)=collection.source_view.read(cx).flow_index(cx){state.flow_album_index=Some(index);}
+        }
+    }
+
     fn sync_visible_views(&mut self, model: &Entity<NavigationHistory>, cx: &mut App) {
         let history = model.read(cx);
         let current_msg = history.current();
@@ -598,6 +626,101 @@ impl Library {
         }
     }
 
+    fn cancel_flow_collection(&mut self,cx:&mut Context<Self>){
+        if let Some(collection)=self.flow_collection.take(){
+            collection.present_source(false,false,cx);
+            if let LibraryView::Release(release)=&self.view {
+                release.update(cx,|release,cx|release.set_collection_morph(false,cx));
+            }
+        }
+    }
+
+    /// The original close action commits the destination only after the
+    /// reverse flight. Navigation elsewhere still cancels immediately and a
+    /// missing/scrolled-off anchor falls back to ordinary navigation.
+    fn try_close_flow_collection(&mut self,message:ViewSwitchMessage,nav:&Entity<NavigationHistory>,cx:&mut Context<Self>)->bool {
+        let Some(collection)=&mut self.flow_collection else{return false;};
+        let is_return=message==ViewSwitchMessage::Albums
+            || (message==ViewSwitchMessage::Back && nav.read(cx).previous()==Some(ViewSwitchMessage::Albums));
+        if !is_return || collection.motion.is_closed(){return false;}
+        if !collection.motion.is_open(){return true;}
+        let settings=cx.global::<meliora_settings::SettingsGlobal>().model.read(cx);
+        let reduced=settings.interface.reduced_motion;
+        let bright=settings.interface.motion_style.is_bright();
+        if reduced || two_column_enabled(cx) {return false;}
+        let from=collection.source_view.read(cx).collection_source(collection.source.album_id,cx);
+        let target=match &self.view {LibraryView::Release(release)=>release.read(cx).collection_target(),_=>None};
+        let (Some(from),Some(target))=(from,target) else{return false;};
+        if !from.can_animate(){return false;}
+        collection.source=from;
+        if let LibraryView::Release(release)=&self.view {
+            let capture=release.read(cx).collection_artwork();
+            if capture.for_key(&crate::ui::components::managed_image::ManagedImageKey::Album(from.album_id)).is_some(){
+                collection.artwork=capture;
+            }
+        }
+        collection.last_target=Some(target);
+        if !collection.motion.begin_close(Instant::now(),bright){return false;}
+        collection.close_message=Some(message);
+        collection.present_source(true,true,cx);
+        if let LibraryView::Release(release)=&self.view{release.update(cx,|release,cx|release.set_collection_morph(true,cx));}
+        self.reclaim_focus=true;
+        cx.notify();
+        true
+    }
+
+    fn render_flow_collection(&mut self,window:&mut Window,cx:&mut Context<Self>)->Option<AnyElement>{
+        let collection=self.flow_collection.as_mut()?;
+        let LibraryView::Release(release)=self.view.clone() else{return None;};
+        let reduced=crate::ui::util::reduced_motion_enabled(cx);
+        let theme=cx.global::<crate::ui::theme::Theme>();
+        let bg=theme.background_primary;
+        let dark=0.2126*bg.red+0.7152*bg.green+0.0722*bg.blue<0.5;
+        let target=release.read(cx).collection_target();
+        // Responsive source follows the same retained Flow entity on resize.
+        // During opening preserve the exact click pose unless viewport changed.
+        if let Some(source)=collection.source_view.read(cx).collection_source(collection.source.album_id,cx){
+            if source.viewport!=collection.source.viewport || source.cover_pixels!=collection.source.cover_pixels {collection.source=source;}
+        }
+        if let Some(target)=target{collection.last_target=Some(target);}
+        let sample=collection.motion.sample(Instant::now(),target.is_some(),reduced||!collection.source.can_animate());
+        if sample.closed {
+            collection.present_source(false,false,cx);
+            if let Some(message)=collection.close_message.take(){
+                let nav=cx.global::<Models>().switcher_model.clone();
+                let expected=ViewSwitchMessage::Release(collection.source.album_id,None);
+                cx.defer(move|cx|{
+                    if nav.read(cx).current()==expected {nav.update(cx,|_,cx|cx.emit(message));}
+                });
+            }
+            return Some(div().relative().size_full().overflow_hidden().child(collection.source_view.clone()).into_any_element());
+        }
+
+        collection.present_source(true,sample.active,cx);
+        // Only toggling this boolean invalidates the detail entity; the root
+        // animates a light wrapper, not each individual song row.
+        release.update(cx,|release,cx|release.set_collection_morph(sample.active,cx));
+        let source_view=collection.source_view.clone();
+        let mut base=div().id("collection-flow-host").relative().size_full().overflow_hidden()
+            .child(div().absolute().inset_0().child(source_view));
+        if sample.active {
+            window.request_animation_frame();
+            let geometry=collection.source.geometry.mix(collection.last_target.unwrap_or(collection.source.geometry),sample.progress);
+            let scrim=rgba(if dark{0x10151986}else{0x13191d5c});
+            base=base
+                .child(div().absolute().inset_0().bg(scrim).opacity(sample.content_opacity()))
+                .child(collection_morph::glass(geometry.surface,dark,sample.progress))
+                .child(div().absolute().inset_0().opacity(sample.content_opacity()).child(release.clone()))
+                .child(collection_morph::artwork(geometry.artwork,collection.source,&collection.artwork))
+                // Occlude both content trees during the flight, but not the
+                // app toolbar or floating playback controls.
+                .child(div().id("collection-morph-input-shield").absolute().inset_0().occlude());
+        } else {
+            base=base.child(div().absolute().inset_0().child(release));
+        }
+        Some(base.into_any_element())
+    }
+
     pub fn new(cx: &mut App) -> Entity<Self> {
         cx.new(|cx| {
             let switcher_model = cx.global::<Models>().switcher_model.clone();
@@ -625,8 +748,27 @@ impl Library {
             cx.subscribe(
                 &switcher_model,
                 move |this: &mut Library, m, message, cx| {
+                    if this.try_close_flow_collection(*message,&m,cx){return;}
+                    let previous=m.read(cx).current();
+                    let candidate=match (&this.view,*message){
+                        (LibraryView::Album(album),ViewSwitchMessage::Release(id,None)) if !two_column_enabled(cx) => {
+                            let v=album.read(cx).clone();
+                            v.take_collection_source(id,cx).map(|source|(album.clone(),source))
+                        },
+                        _=>None,
+                    };
+                    let retained_album=this.flow_collection.as_ref().map(|c|c.source_view.clone());
+                    // Use the actual preserved entity on return, not a fresh
+                    // asynchronous database load. Other routes use make_view.
+                    let resolve_view=|dest:&ViewSwitchMessage,cx:&mut App,storage:&ScrollStateStorage|{
+                        if *dest==ViewSwitchMessage::Albums&&!two_column_enabled(cx){
+                            if let Some(album)=&retained_album{return LibraryView::Album(album.clone());}
+                        }
+                        make_view(dest,cx,&m,storage)
+                    };
                     Self::save_scroll_state(&this.view, &mut this.scroll_state, cx);
                     Self::save_left_flow(&this.view,this.left_view.as_ref(),&mut this.scroll_state,cx);
+                    Self::save_collection_flow(this.flow_collection.as_ref(),&mut this.scroll_state,cx);
 
                     // 如果我们要离开一个偷走了焦点的视图（例如 PlaylistView），
                     // 就安排一次焦点回收，让 Library 的 div 在下一次渲染时重新拿到焦点。
@@ -641,7 +783,7 @@ impl Library {
                         ViewSwitchMessage::Back => {
                             if let Some(dest) = step_history(&m, cx, NavigationHistory::go_back) {
                                 debug!("back → {:?}", dest);
-                                make_view(&dest, cx, &m, &this.scroll_state)
+                                resolve_view(&dest,cx,&this.scroll_state)
                             } else {
                                 this.view.clone()
                             }
@@ -651,7 +793,7 @@ impl Library {
                             if let Some(dest) = step_history(&m, cx, NavigationHistory::go_forward)
                             {
                                 debug!("forward → {:?}", dest);
-                                make_view(&dest, cx, &m, &this.scroll_state)
+                                resolve_view(&dest,cx,&this.scroll_state)
                             } else {
                                 this.view.clone()
                             }
@@ -659,7 +801,7 @@ impl Library {
 
                         ViewSwitchMessage::Refresh => {
                             let current = m.read(cx).current();
-                            make_view(&current, cx, &m, &this.scroll_state)
+                            resolve_view(&current,cx,&this.scroll_state)
                         }
 
                         _ => {
@@ -672,15 +814,40 @@ impl Library {
                             // 重新导航到当前页面是空操作，而为它重建视图会丢掉
                             // 该页面持有的、不在滚动状态里的一切。
                             if navigated {
-                                make_view(message, cx, &m, &this.scroll_state)
+                                resolve_view(message,cx,&this.scroll_state)
                             } else {
                                 this.view.clone()
                             }
                         }
                     };
 
+                    let destination=m.read(cx).current();
+                    if destination!=previous || *message==ViewSwitchMessage::Refresh {
+                        // A finished reverse already painted the returned
+                        // source at full opacity. Never remount a fade over it.
+                        this.suppress_fade_for_current=destination==ViewSwitchMessage::Albums && retained_album.is_some();
+                        // Collection ownership never survives an unrelated route.
+                        this.cancel_flow_collection(cx);
+                        if let (Some((source_view,source)),LibraryView::Release(release))=(candidate,&this.view){
+                            if destination==ViewSwitchMessage::Release(source.album_id,None) {
+                                let settings=cx.global::<meliora_settings::SettingsGlobal>().model.read(cx);
+                                let reduced=settings.interface.reduced_motion || !source.can_animate();
+                                let bright=settings.interface.motion_style.is_bright();
+                                let artwork=source_view.read(cx).collection_artwork(cx).unwrap_or_default();
+                                let collection=FlowCollection{source_view,source,artwork,
+                                    motion:collection_morph::Motion::new(Instant::now(),reduced,bright),
+                                    last_target:None,close_message:None};
+                                collection.present_source(true,!reduced,cx);
+                                release.update(cx,|release,cx|{
+                                    release.set_collection_fallback(collection.artwork.clone(),cx);
+                                    release.set_collection_morph(!reduced,cx);
+                                });
+                                this.flow_collection=Some(collection);
+                                this.reclaim_focus=true;
+                            }
+                        }
+                    }
                     this.sync_visible_views(&m, cx);
-
                     cx.notify();
                 },
             )
@@ -777,6 +944,11 @@ impl Library {
                 let switcher_model = switcher_model.clone();
                 move |this: &mut Library, changed, cx| {
                     let remember = changed.read(cx).interface.remember_scroll_position;
+                    let new_album_layout=changed.read(cx).interface.album_layout;
+                    if this.album_layout!=new_album_layout || two_column_enabled(cx) || (this.remember_scroll&&!remember) {
+                        if remember {Self::save_collection_flow(this.flow_collection.as_ref(),&mut this.scroll_state,cx);}
+                        this.cancel_flow_collection(cx);
+                    }
                     if this.remember_scroll && !remember {
                         this.scroll_state = ScrollStateStorage::default();
                         let route = switcher_model.read(cx).current();
@@ -809,6 +981,8 @@ impl Library {
 
             let mut library = Library {
                 view,
+                flow_collection:None,
+                suppress_fade_for_current:false,
                 left_view: None,
                 right_view: None,
                 section,
@@ -874,6 +1048,7 @@ impl Render for Library {
             .read(cx);
         let full_width = settings.interface.effective_full_width();
         let two_column = settings.interface.two_column_library;
+        let flow_content=if !two_column {self.render_flow_collection(window,cx)}else{None};
 
         fn render_library_view(view: &LibraryView) -> AnyElement {
             match view {
@@ -924,7 +1099,9 @@ impl Render for Library {
                 .into_any_element()
         };
 
-        let content = if let (true, Some(left), Some(right)) = (
+        let has_flow_content=flow_content.is_some();
+        let content = if let Some(flow)=flow_content{flow}
+        else if let (true, Some(left), Some(right)) = (
             two_column,
             self.left_view.as_ref(),
             self.right_view.as_ref(),
@@ -989,19 +1166,16 @@ impl Render for Library {
             .map(library_view_key)
             .unwrap_or_else(|| library_view_key(self.left_view.as_ref().unwrap_or(&self.view)));
 
-        let content = div()
-            .flex_1()
-            .min_w(px(0.0))
-            .h_full()
-            .with_animation(
-                ElementId::from((
-                    ElementId::from("library-view-fade"),
-                    SharedString::from(view_key),
-                )),
+        let content_base=div().flex_1().min_w(px(0.0)).h_full().child(content);
+        let content=if has_flow_content || self.suppress_fade_for_current || crate::ui::util::reduced_motion_enabled(cx){
+            content_base.into_any_element()
+        } else {
+            content_base.with_animation(
+                ElementId::from((ElementId::from("library-view-fade"),SharedString::from(view_key))),
                 Animation::new(Duration::from_millis(180)).with_easing(ease_in_out),
-                |this, delta| this.opacity(delta),
-            )
-            .child(content);
+                |this,delta|this.opacity(delta),
+            ).into_any_element()
+        };
 
         div()
             .id("library")

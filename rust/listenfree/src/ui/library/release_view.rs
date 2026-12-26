@@ -8,7 +8,7 @@ use rustc_hash::FxHashMap;
 use crate::ui::{
     app::Pool,
     caching::meliora_cache,
-    components::scrollbar::{ScrollableHandle, floating_scrollbar},
+    components::{scrollbar::{ScrollableHandle, floating_scrollbar},managed_image::CurrentArtwork},
     library::{
         EscapeBack, collection_summary::format_collection_summary,
         context_menus::play_from_track_listing,
@@ -166,6 +166,11 @@ pub struct ReleaseView {
     /// `canvas` 探针测得的实际可用内容区域宽高（已扣侧栏与可选队列面板）。
     measured_size: Option<(f32, f32)>,
     pending_measured_size: Rc<Cell<Option<(f32, f32)>>>,
+    collection_morph: bool,
+    collection_page_probe: Rc<Cell<Option<super::collection_morph::Frame>>>,
+    collection_cover_probe: Rc<Cell<Option<super::collection_morph::Frame>>>,
+    collection_artwork:CurrentArtwork,
+    collection_fallback:Option<CurrentArtwork>,
     table_layout: Entity<ReleaseTableLayout>,
     selected_track_id: Entity<Option<i64>>,
     focus_handle: FocusHandle,
@@ -251,6 +256,11 @@ impl ReleaseView {
                 loaded: false,
                 measured_size: None,
                 pending_measured_size: Rc::new(Cell::new(None)),
+                collection_morph: false,
+                collection_page_probe: Rc::new(Cell::new(None)),
+                collection_cover_probe: Rc::new(Cell::new(None)),
+                collection_artwork:CurrentArtwork::default(),
+                collection_fallback:None,
                 table_layout,
                 selected_track_id,
                 focus_handle,
@@ -300,6 +310,26 @@ impl ReleaseView {
     /// 滚动历史的键（抹掉「跳转到曲目」分量，见 `library::scroll_storage_key`）。
     pub(super) fn scroll_storage_key(&self) -> super::ViewSwitchMessage {
         super::ViewSwitchMessage::Release(self.album.id, None)
+    }
+
+    pub(super) fn collection_artwork(&self)->CurrentArtwork{self.collection_artwork.clone()}
+    pub(super) fn set_collection_fallback(&mut self,artwork:CurrentArtwork,cx:&mut Context<Self>){
+        self.collection_fallback=Some(artwork);cx.notify();
+    }
+    pub(super) fn set_collection_morph(&mut self,active:bool,cx:&mut Context<Self>){
+        if self.collection_morph!=active {self.collection_morph=active;cx.notify();}
+    }
+
+    /// Current page-space target sampled from the real prepainted cover. In a
+    /// narrow scrolled list the cover may be absent; never fly toward a
+    /// guessed rectangle or reveal duplicate textures.
+    pub(super) fn collection_target(&self)->Option<super::collection_morph::Geometry>{
+        use super::collection_morph::{Frame,measured_target};
+        let page=self.collection_page_probe.get()?;
+        let (w,h)=self.measured_size?;
+        let m=compute_album_window_layout(w,h);
+        let surface=Frame::new(m.window_x,m.window_y,m.window_width,m.window_height,m.window_radius);
+        measured_target(page,(w,h),surface,self.collection_cover_probe.get()?)
     }
 
     fn apply_measured_size(&mut self, width: f32, height: f32, cx: &mut Context<Self>) {
@@ -656,6 +686,10 @@ impl ReleaseView {
             track_ids: self.track_ids.clone(),
             side_by_side_narrow: window_metrics.mode == AlbumWindowMode::StackedNarrow
                 && window_metrics.narrow_header_side_by_side,
+            hide_cover:self.collection_morph,
+            cover_probe:self.collection_cover_probe.clone(),
+            cover_capture:self.collection_artwork.clone(),
+            cover_fallback:self.collection_fallback.clone(),
         }
     }
 
@@ -784,6 +818,7 @@ fn is_dark_theme(theme: &crate::ui::theme::Theme) -> bool {
 
 impl Render for ReleaseView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.collection_cover_probe.set(None);
         let settings = cx
             .global::<meliora_settings::SettingsGlobal>()
             .model
@@ -806,7 +841,8 @@ impl Render for ReleaseView {
         let window_metrics = compute_album_window_layout(page_w, page_h);
         let table_metrics = *self.table_layout.read(cx);
         let theme = cx.global::<crate::ui::theme::Theme>();
-        let colors = layout::album_window_colors(is_dark_theme(theme));
+        let dark = is_dark_theme(theme);
+        let colors = layout::album_window_colors(dark);
         let is_playing =
             cx.global::<PlaybackInfo>().playback_state.read(cx) == &PlaybackState::Playing;
 
@@ -870,9 +906,12 @@ impl Render for ReleaseView {
         let view_weak = cx.entity().downgrade();
         let pending_size = self.pending_measured_size.clone();
         let prev_size = self.measured_size;
+        let page_probe=self.collection_page_probe.clone();
         let bounds_probe = div().absolute().inset_0().child(
             canvas(
-                |bounds, _, _| {
+                move |bounds, _, _| {
+                    let page=super::collection_morph::Frame::from_bounds(bounds,0.);
+                    page_probe.set(page.valid().then_some(page));
                     let width: f32 = bounds.size.width.into();
                     let height: f32 = bounds.size.height.into();
                     (width, height)
@@ -1025,7 +1064,8 @@ impl Render for ReleaseView {
             .w_full()
             .h_full()
             .overflow_hidden()
-            .bg(rgba(colors.scrim_rgba))
+            .occlude()
+            .when(!self.collection_morph, |d|d.bg(rgba(colors.scrim_rgba)))
             .on_click(|event, window, cx| {
                 if !matches!(event, ClickEvent::Keyboard(_)) {
                     window.dispatch_action(Box::new(EscapeBack), cx);
@@ -1034,7 +1074,8 @@ impl Render for ReleaseView {
             .child(bounds_probe)
             .child(render_album_window_surface(
                 &window_metrics,
-                colors,
+                dark,
+                !self.collection_morph,
                 panel_children,
             ))
     }

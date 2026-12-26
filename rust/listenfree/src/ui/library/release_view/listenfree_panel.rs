@@ -14,16 +14,10 @@
 //! - `music_player_desktop/components/AppTheme.qml`
 //!
 //! Explicit boundaries & honest differences:
-//! - **Static window surface (NOT final Liquid Glass)**: live blurred
-//!   `GlassSurface` backdrop sampling (`backdrop: navigationCache`,
-//!   `backdropBlur: 36`) and cross-page `collectionMorph` shared-element
-//!   transitions (`AppShell.qml:1414-1436`) require shared `AppShell`/GPU
-//!   backdrop interfaces owned by Dot. This panel paints the exact
-//!   `AppTheme.scrim`, `GlassSurface` shadow backing (`y: 7`, `shadowOpacity:
-//!   0.55`), opaque `AppTheme.albumWindowTint` base, 2-stop vertical gradient
-//!   approximation of Qt's 3-stop `lighter(1.08) -> tint -> darker(1.06)`, and
-//!   1px `#cfffffff` (`a * 0.55`) rim highlight without claiming live glass
-//!   refraction.
+//! - **GPU collection surface**: the real rounded backdrop capture and optical
+//!   shader are shared with the animated collection frame; foreground rows and
+//!   controls remain sharp. During the shared-cover flight this view retains
+//!   its actual layout but does not paint a second glass surface or cover.
 //! - **Preserved `AlbumContextMenu` trigger**: placed directly beside the
 //!   top-right `d32` close button inside the reserved `y: 0..54` strip so the
 //!   left `[Play] [Heart]` row keeps exact QML structure at every viewport
@@ -39,14 +33,14 @@
 //! - **Album title wrap/clamp**: GPUI CE exposes `.line_clamp(2)`;
 //!   use it with 24px DemiBold, 30px line height, wrapping and ellipsis.
 
-use std::{rc::Rc, sync::Arc, time::Instant};
+use std::{cell::Cell, rc::Rc, sync::Arc, time::Instant};
 
 use cntp_i18n::tr;
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, Context, Entity, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, Lerp, MouseButton, ObjectFit, ParentElement, Render, Rgba,
     SharedString, StatefulInteractiveElement, Styled, StyledImage, TextAlign, Window, div, img,
-    linear_color_stop, linear_gradient, prelude::FluentBuilder, px, relative, rgb, rgba,
+    canvas, prelude::FluentBuilder, px, relative, rgb, rgba,
 };
 use meliora_library::types::{Album, DBString, Track};
 use meliora_playback::interface::replace_queue;
@@ -60,7 +54,7 @@ use crate::ui::{
             LISTENFREE_PLAY, icon,
         },
         input::PlayPause,
-        managed_image::{ManagedImageKey, managed_image},
+        managed_image::{CurrentArtwork, ManagedImageKey, managed_image},
         popover::{PopoverPosition, popover},
         table::table_data::elevated_menu_element,
         tooltip::build_tooltip,
@@ -81,7 +75,7 @@ use crate::ui::{
 };
 
 use super::listenfree_layout::{
-    self as layout, AlbumWindowColors, AlbumWindowLayout, ReleaseActionState, ReleasePlayAction,
+    self as layout, AlbumWindowLayout, ReleaseActionState, ReleasePlayAction,
     ReleaseTableLayout,
 };
 
@@ -268,39 +262,24 @@ pub(crate) struct AlbumMetaProps {
     pub(crate) tracks: Arc<Vec<Track>>,
     pub(crate) track_ids: Rc<[i64]>,
     pub(crate) side_by_side_narrow: bool,
-}
-
-pub(crate) fn render_album_window_backdrop_layers(
-    m: &AlbumWindowLayout,
-    colors: AlbumWindowColors,
-) -> (AnyElement, Rgba, Rgba) {
-    let shadow_layer = div()
-        .absolute()
-        .left(px(m.window_x))
-        .top(px(m.window_y + layout::GLASS_SHADOW_OFFSET_Y))
-        .w(px(m.window_width))
-        .h(px(m.window_height))
-        .rounded(px(m.window_radius))
-        .bg(rgba(colors.shadow_rgba))
-        .into_any_element();
-
-    (
-        shadow_layer,
-        rgb(colors.gradient_top_rgb),
-        rgb(colors.gradient_bottom_rgb),
-    )
+    pub(crate) hide_cover: bool,
+    pub(crate) cover_probe: Rc<Cell<Option<super::super::collection_morph::Frame>>>,
+    pub(crate) cover_capture:CurrentArtwork,
+    pub(crate) cover_fallback:Option<CurrentArtwork>,
 }
 
 pub(crate) fn render_album_window_surface(
     m: &AlbumWindowLayout,
-    colors: AlbumWindowColors,
+    dark: bool,
+    draw_surface: bool,
     children: Vec<AnyElement>,
 ) -> AnyElement {
-    let (shadow, grad_top, grad_bottom) = render_album_window_backdrop_layers(m, colors);
+    use super::super::collection_morph::{self,Frame};
+    let frame=Frame::new(m.window_x,m.window_y,m.window_width,m.window_height,m.window_radius);
     div()
         .absolute()
         .inset_0()
-        .child(shadow)
+        .when(draw_surface && frame.valid(), |d| d.child(collection_morph::glass(frame,dark,1.)))
         .child(
             div()
                 .id("album-detail-surface")
@@ -311,26 +290,8 @@ pub(crate) fn render_album_window_surface(
                 .h(px(m.window_height))
                 .rounded(px(m.window_radius))
                 .overflow_hidden()
-                .bg(rgb(colors.base_rgb))
-                .shadow_lg()
-                .on_click(|_, _, cx| {
-                    cx.stop_propagation();
-                })
-                // Static 2-stop approximation of GlassSurface.qml:414-416;
-                // NOT final live blurred Liquid Glass.
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .rounded(px(m.window_radius))
-                        .bg(linear_gradient(
-                            180.0,
-                            linear_color_stop(grad_top, 0.0),
-                            linear_color_stop(grad_bottom, 1.0),
-                        ))
-                        .border_1()
-                        .border_color(rgba(colors.edge_border_rgba)),
-                )
+                .occlude()
+                .on_click(|_, _, cx| {cx.stop_propagation();})
                 .children(children),
         )
         .into_any_element()
@@ -342,8 +303,12 @@ pub(crate) fn render_album_cover(
     cover_radius: f32,
     cover_glyph_size: f32,
     window: &Window,
+    capture:CurrentArtwork,
+    fallback:Option<CurrentArtwork>,
 ) -> AnyElement {
     let thumb_pixels = layout::large_artwork_pixels(window.scale_factor());
+    let key=ManagedImageKey::Album(album_id);
+    let fallback_frame=fallback.and_then(|holder| holder.for_key(&key)).or_else(||capture.for_key(&key));
 
     div()
         .id("release-cover-art-box")
@@ -365,8 +330,10 @@ pub(crate) fn render_album_cover(
             div().absolute().inset_0().child(
                 managed_image(
                     ("release-cover-art", album_id as u64),
-                    ManagedImageKey::Album(album_id),
+                    key,
                 )
+                .capture_current(capture)
+                .fallback_frame(fallback_frame)
                 .size(px(cover_size))
                 .rounded(px(cover_radius))
                 .thumb_max(thumb_pixels)
@@ -646,13 +613,16 @@ pub(crate) fn render_album_meta_column(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let cover = render_album_cover(
-        props.album_id,
-        props.cover_size,
-        props.cover_radius,
-        props.cover_glyph_size,
-        window,
-    );
+    let probe=props.cover_probe.clone();
+    let radius=props.cover_radius;
+    let cover = div().relative().flex_shrink_0().size(px(props.cover_size))
+        .child(canvas(move |bounds,_,_| {
+            let frame=super::super::collection_morph::Frame::from_bounds(bounds,radius);
+            probe.set(frame.valid().then_some(frame));
+        },|_,(),_,_|{}).absolute().inset_0())
+        .when(!props.hide_cover,|d|d.child(render_album_cover(
+            props.album_id,props.cover_size,props.cover_radius,props.cover_glyph_size,window,props.cover_capture,props.cover_fallback)))
+        .into_any_element();
     let play_button =
         render_play_ui_button(props.album_id, props.action_state, props.tracks, window, cx);
     let like_button = render_album_like_round_button(
