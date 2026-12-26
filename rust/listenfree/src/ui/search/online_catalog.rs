@@ -106,6 +106,7 @@ pub(crate) fn suggestion_provider(cx:&App)->Option<CatalogProvider>{
     match cx.try_global::<CatalogHost>().map(|h|h.0.read(cx).state.platform).unwrap_or_default(){
         SearchPlatform::Kw=>Some(CatalogProvider::Kuwo),
         SearchPlatform::Wy=>Some(CatalogProvider::Netease),
+        SearchPlatform::Tx=>Some(CatalogProvider::Tencent),
         _=>None,
     }
 }
@@ -132,6 +133,7 @@ fn search_provider_hint(query:&str)->Option<SearchPlatform>{
         || url.port().is_some(){return None;}
     match url.host_str()?{
         "music.163.com"=>Some(SearchPlatform::Wy),
+        "y.qq.com"|"music.qq.com"=>Some(SearchPlatform::Tx),
         "kuwo.cn"|"www.kuwo.cn"|"m.kuwo.cn"=>Some(SearchPlatform::Kw),
         _=>None,
     }
@@ -164,11 +166,11 @@ fn localized(zh: bool, a: &'static str, b: &'static str) -> &'static str {
 fn source_playback_available(provider:CatalogProvider,cx:&App)->bool {
     crate::ui::library::mixed_catalog::playback_available(provider,cx)
 }
-fn catalog_menu_capabilities(locale: SongContextLocale, provider: CatalogProvider,cx:&App) -> SongContextCapabilities {
+fn catalog_menu_capabilities(locale: SongContextLocale, provider: CatalogProvider,metadata_ready:bool,cx:&App) -> SongContextCapabilities {
     let mut capabilities = SongContextCapabilities::online_metadata_only(locale);
     capabilities.favorite = ActionCapability::Enabled;
     capabilities.add_to_playlist = ActionCapability::Enabled;
-    if source_playback_available(provider,cx) {
+    if metadata_ready && source_playback_available(provider,cx) {
         capabilities.play_now = ActionCapability::Enabled;
         capabilities.play_next = ActionCapability::Enabled;
         capabilities.add_to_queue = ActionCapability::Enabled;
@@ -474,7 +476,7 @@ impl OnlineCatalog {
                                                 generation,
                                                 locale,
                                                 theme: SongContextTheme { dark_mode: dark },
-                                                capabilities: catalog_menu_capabilities(locale, CatalogProvider::Netease,cx),
+                                                capabilities: catalog_menu_capabilities(locale, CatalogProvider::Netease,true,cx),
                                                 motion: MenuMotionConfig {
                                                     motion_enabled: !crate::ui::util::reduced_motion_enabled(cx),
                                                     reduced_motion: crate::ui::util::reduced_motion_enabled(cx),
@@ -851,6 +853,7 @@ impl OnlineCatalog {
         let provider = match self.state.platform {
             SearchPlatform::Kw => CatalogProvider::Kuwo,
             SearchPlatform::Wy => CatalogProvider::Netease,
+            SearchPlatform::Tx => CatalogProvider::Tencent,
             SearchPlatform::Bili if self.state.bilibili_enabled => CatalogProvider::Bilibili,
             _ => {
                 self.error = Some(
@@ -975,6 +978,7 @@ impl OnlineCatalog {
         let selected = match self.state.platform {
             SearchPlatform::Kw => Some(CatalogProvider::Kuwo),
             SearchPlatform::Wy => Some(CatalogProvider::Netease),
+            SearchPlatform::Tx => Some(CatalogProvider::Tencent),
             SearchPlatform::Bili => Some(CatalogProvider::Bilibili),
             _ => None,
         };
@@ -1539,7 +1543,8 @@ impl OnlineCatalog {
             let activate_weak = weak.clone();
             let next_id = track_id.clone();
             let next_weak = weak.clone();
-            let playback_ready = if provider==CatalogProvider::Bilibili {bili_ready} else {meliora_core::online_sources::lx_resolver::probe_supports(provider)};
+            let identity_ready=provider!=CatalogProvider::Tencent || row.qq.as_ref().is_some_and(|v|v.valid());
+            let playback_ready = identity_ready && if provider==CatalogProvider::Bilibili {bili_ready} else {meliora_core::online_sources::lx_resolver::probe_supports(provider)};
             let is_liked=liked.contains(&(provider.id().to_owned(),row.id.clone()));
 
             let target = SongContextTarget::new(
@@ -1588,7 +1593,7 @@ impl OnlineCatalog {
                                 generation,
                                 locale,
                                 theme: SongContextTheme { dark_mode: dark },
-                                capabilities: catalog_menu_capabilities(locale, provider,cx),
+                                capabilities: catalog_menu_capabilities(locale, provider,identity_ready,cx),
                                                 motion: MenuMotionConfig {
                                                     motion_enabled: !crate::ui::util::reduced_motion_enabled(cx),
                                                     reduced_motion: crate::ui::util::reduced_motion_enabled(cx),
@@ -1888,7 +1893,8 @@ impl OnlineCatalog {
         let cover = geo::qml_cover_size(self.width, self.height);
         let controls = geo::header_color_roles(self.state.canvas_dark);
         let disabled_hint: SharedString = localized(zh, "下载尚未接入", "Download is not yet connected").into();
-        let complete = detail.is_some_and(collection_complete);
+        let complete = detail.is_some_and(|detail|collection_complete(detail)
+            && (detail.collection.provider!=CatalogProvider::Tencent ||detail.tracks.iter().all(|r|r.qq.as_ref().is_some_and(|v|v.valid()))));
         let source_ready = source_playback_available(item.provider,cx);
         let can_play = complete && source_ready;
         let play_hint: SharedString = if item.provider == CatalogProvider::Bilibili {
@@ -2112,7 +2118,7 @@ mod discover_play_tests {
         DiscoverTrackContext, DiscoverCollectionId, DiscoverCollectionKind, DiscoverProviderId, discover_rows};
     fn item(provider: CatalogProvider, category: CatalogCategory, id: &str) -> CatalogItem {
         CatalogItem {
-            provider, category, id: id.into(), title: "Synthetic".into(),
+            qq: None, provider, category, id: id.into(), title: "Synthetic".into(),
             artist: String::new(), album: String::new(), album_id: None,
             duration_ms: None, count: None, artwork: None,
         }

@@ -15,6 +15,7 @@ pub const PAGE_SIZE: u32 = 30;
 pub enum CatalogProvider {
     Kuwo,
     Netease,
+    Tencent,
     Bilibili,
 }
 impl CatalogProvider {
@@ -22,6 +23,7 @@ impl CatalogProvider {
         match self {
             Self::Kuwo => "kw",
             Self::Netease => "wy",
+            Self::Tencent => "tx",
             Self::Bilibili => "bili",
         }
     }
@@ -46,6 +48,8 @@ pub struct CatalogItem {
     pub count: Option<u64>,
     /// Verified provider-owned HTTPS cover reference; only the scoped cover downloader may consume it.
     pub artwork: Option<String>,
+    /// Actual verified provider track identifiers, never URLs or credentials.
+    pub qq: Option<crate::catalog_identity::QqTrackMetadata>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogPage {
@@ -86,6 +90,7 @@ fn endpoint(
     if query.is_empty()
         || query.chars().count() > MAX_QUERY_CHARS
         || query.chars().any(char::is_control)
+        || looks_like_local_path(query)
         || page == 0
         || page > 10_000
     {
@@ -95,7 +100,7 @@ fn endpoint(
     let mut url = match provider {
         CatalogProvider::Kuwo => Url::parse("https://search.kuwo.cn/r.s"),
         CatalogProvider::Netease => Url::parse("https://music.163.com/api/search/get/web"),
-        CatalogProvider::Bilibili => return Err(CatalogError::UnsupportedResponse),
+        CatalogProvider::Tencent | CatalogProvider::Bilibili => return Err(CatalogError::UnsupportedResponse),
     }
     .expect("static catalog endpoint");
     match provider {
@@ -126,7 +131,7 @@ fn endpoint(
                 .append_pair("limit", &PAGE_SIZE.to_string())
                 .append_pair("offset", &offset.to_string());
         }
-        CatalogProvider::Bilibili => return Err(CatalogError::UnsupportedResponse),
+        CatalogProvider::Tencent | CatalogProvider::Bilibili => return Err(CatalogError::UnsupportedResponse),
     }
     Ok(url)
 }
@@ -176,6 +181,10 @@ pub async fn search(
     query: &str,
     page: u32,
 ) -> Result<CatalogPage, CatalogError> {
+    if looks_like_local_path(query.trim()) {return Err(CatalogError::InvalidQuery);}
+    if provider == CatalogProvider::Tencent {
+        return super::qq_catalog::search(category,query,page).await;
+    }
     if provider == CatalogProvider::Bilibili {
         return super::bilibili_catalog::search(category, query, page).await;
     }
@@ -191,13 +200,17 @@ pub async fn search(
     parse_response(provider, category, &request_metadata(provider, url).await?)
 }
 
-/// Original platform_catalog.cpp suggest endpoints, display-only. The caller
-/// invokes this on an actual focused draft after the original 180 ms debounce;
-/// never send pasted links or attempt playback/metadata from a suggestion.
+/// Never transmit an obvious local file or UNC path as a catalog search.
+pub(super) fn looks_like_local_path(q:&str)->bool{
+    q.starts_with('/') || q.starts_with('\\') ||
+    q.get(..5).is_some_and(|p|p.eq_ignore_ascii_case("file:")) ||
+    (q.as_bytes().get(1)==Some(&b':') && q.as_bytes().get(2).is_some_and(|b|matches!(b,b'/'|b'\\')))
+}
+/// Display-only original suggest endpoints; caller uses the 180 ms focus debounce.
 pub fn valid_suggestion_query(raw:&str)->bool{
     let q=raw.trim();
     !q.is_empty() && q.chars().count()<=MAX_QUERY_CHARS &&
-        !q.chars().any(char::is_control) &&
+        !q.chars().any(char::is_control) && !looks_like_local_path(q) &&
         !q.get(..4).is_some_and(|s|s.eq_ignore_ascii_case("http"))
         && !q.contains("://")
 }
@@ -220,6 +233,7 @@ pub async fn suggestions(provider:CatalogProvider,raw:&str)->Result<Vec<String>,
             let result=parse_suggestions(provider,&body);
             return if session.current(){result}else{Err(CatalogError::Account)};
         }
+        CatalogProvider::Tencent=>return super::qq_catalog::suggestions(q).await,
         // Original Bilibili route has no suggest endpoint.
         CatalogProvider::Bilibili=>return Ok(Vec::new()),
     };
@@ -230,7 +244,7 @@ fn parse_suggestions(provider:CatalogProvider,data:&[u8])->Result<Vec<String>,Ca
     let (list,key)=match provider{
         CatalogProvider::Kuwo=>(root.get("abslist"),"SONGNAME"),
         CatalogProvider::Netease=>(root.pointer("/result/songs"),"name"),
-        CatalogProvider::Bilibili=>return Ok(Vec::new()),
+        CatalogProvider::Tencent|CatalogProvider::Bilibili=>return Ok(Vec::new()),
     };
     let Some(items)=list.and_then(Value::as_array) else{return Ok(Vec::new())};
     let mut seen=HashSet::new();
@@ -609,7 +623,7 @@ pub async fn fetch_catalog_cover(raw: &str) -> Result<Option<bytes::Bytes>, Cata
 fn item(provider: CatalogProvider, category: CatalogCategory, v: &Value) -> Option<CatalogItem> {
     use CatalogCategory::*;
     let mut r = CatalogItem {
-        provider,
+        qq: None, provider,
         category,
         id: String::new(),
         title: String::new(),
@@ -668,7 +682,7 @@ fn item(provider: CatalogProvider, category: CatalogCategory, v: &Value) -> Opti
             r.count = number(&v["trackCount"]);
             r.artwork = artwork(&v["coverImgUrl"]);
         }
-        (CatalogProvider::Bilibili,_)=>return None,
+        (CatalogProvider::Tencent|CatalogProvider::Bilibili,_)=>return None,
     }
     (!r.title.is_empty()).then_some(r)
 }
@@ -740,6 +754,9 @@ fn detail_endpoint(item: &CatalogItem) -> Result<Url, CatalogError> {
 }
 
 pub async fn collection_detail(item: &CatalogItem) -> Result<CatalogDetail, CatalogError> {
+    if item.provider == CatalogProvider::Tencent {
+        return super::qq_catalog::detail(item).await;
+    }
     if item.provider == CatalogProvider::Bilibili {
         return super::bilibili_catalog::detail(item).await;
     }
@@ -863,7 +880,7 @@ async fn kuwo_playlist_detail(item: &CatalogItem) -> Result<CatalogDetail, Catal
                 continue;
             }
             tracks.push(CatalogItem {
-                provider: CatalogProvider::Kuwo,
+                qq: None, provider: CatalogProvider::Kuwo,
                 category: CatalogCategory::Songs,
                 id: track_id,
                 title,
@@ -978,7 +995,7 @@ fn parse_detail(item: &CatalogItem, data: &[u8]) -> Result<CatalogDetail, Catalo
                 return self::item(item.provider, CatalogCategory::Songs, row);
             }
             let mut track = CatalogItem {
-                provider: item.provider,
+                qq: None, provider: item.provider,
                 category: CatalogCategory::Songs,
                 id: id(&row["id"])?,
                 title: text(row.get("name").unwrap_or(&row["songname"])),
@@ -1082,7 +1099,7 @@ async fn home_preview(
     )
     .await?;
     let initial = CatalogItem {
-        provider: CatalogProvider::Netease,
+        qq: None, provider: CatalogProvider::Netease,
         category: CatalogCategory::Playlists,
         id: id.into(),
         title: title.into(),
@@ -1216,7 +1233,7 @@ fn parse_response(
                 },
             )
         }
-        CatalogProvider::Bilibili=>return Err(CatalogError::UnsupportedResponse),
+        CatalogProvider::Tencent|CatalogProvider::Bilibili=>return Err(CatalogError::UnsupportedResponse),
     };
     let total = number(&parent[total_key]);
     let values = match parent.get(rows_key) {

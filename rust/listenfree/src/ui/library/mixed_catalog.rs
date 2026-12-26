@@ -19,11 +19,12 @@ pub(crate) fn to_catalog(track: &OnlineTrackRef) -> Option<CatalogItem> {
     let provider = match track.provider.as_str() {
         "kw" => CatalogProvider::Kuwo,
         "wy" => CatalogProvider::Netease,
+        "tx" => CatalogProvider::Tencent,
         "bili" => CatalogProvider::Bilibili,
         _ => return None,
     };
     Some(CatalogItem {
-        provider,
+        qq: track.qq.clone(), provider,
         category: CatalogCategory::Songs,
         id: track.catalog_id.clone(),
         title: track.title.clone(),
@@ -51,6 +52,7 @@ pub(crate) fn from_catalog(item: &CatalogItem) -> Option<OnlineTrackRef> {
         album: item.album.clone(),
         album_id: item.album_id.clone(),
         duration_ms: item.duration_ms.and_then(|n| i64::try_from(n).ok()),
+        qq:item.qq.clone(),
         artwork: item
             .artwork
             .as_deref()
@@ -85,6 +87,7 @@ pub(crate) fn playback_available_id(provider:&str,cx:&App)->bool {
     match provider {
         "kw"=>playback_available(CatalogProvider::Kuwo,cx),
         "wy"=>playback_available(CatalogProvider::Netease,cx),
+        "tx"=>playback_available(CatalogProvider::Tencent,cx),
         "bili"=>playback_available(CatalogProvider::Bilibili,cx),
         _=>false,
     }

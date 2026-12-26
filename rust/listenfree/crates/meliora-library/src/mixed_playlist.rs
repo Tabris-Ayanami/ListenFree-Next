@@ -2,6 +2,7 @@
 //! signed media URL, source selection, cookie, or playback authority is stored.
 use crate::db::{PlaylistTrackRow, PlaylistTrackSortMethod};
 use sqlx::{SqliteConnection, SqlitePool};
+use meliora_core::catalog_identity::{qq_mid,QqTrackMetadata};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OnlineTrackRef {
@@ -13,6 +14,7 @@ pub struct OnlineTrackRef {
     pub album_id: Option<String>,
     pub duration_ms: Option<i64>,
     pub artwork: Option<String>,
+    pub qq: Option<QqTrackMetadata>,
 }
 
 fn positive_id(id: &str) -> bool {
@@ -25,6 +27,7 @@ fn positive_id(id: &str) -> bool {
 fn valid_identity(provider: &str, id: &str) -> bool {
     match provider {
         "kw" | "wy" => positive_id(id),
+        "tx" => qq_mid(id),
         "bili" => id.split_once('_').is_some_and(|(bv, cid)| {
             bv.len() == 12
                 && bv.starts_with("BV")
@@ -66,6 +69,10 @@ fn artwork_ref(value: &str) -> Option<String> {
         "p1.music.126.net" | "p2.music.126.net" if path.split('/').count() == 2 => {}
         "img1.kuwo.cn" | "img2.kuwo.cn" | "img3.kuwo.cn" | "img4.kuwo.cn"
             if path.starts_with("star/albumcover/") || path.starts_with("star/userpl2015/") => {}
+        "y.gtimg.cn" => {
+            let mid=path.strip_prefix("music/photo_new/T002R500x500M000")?.strip_suffix(".jpg")?;
+            if !qq_mid(mid){return None;}
+        }
         "i0.hdslb.com" | "i1.hdslb.com" | "i2.hdslb.com" | "i3.hdslb.com" => {
             let (hash, _) = path.strip_prefix("bfs/archive/")?.rsplit_once('.')?;
             if !(32..=64).contains(&hash.len()) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -89,7 +96,8 @@ impl OnlineTrackRef {
         }
         self.artist = display(&self.artist);
         self.album = display(&self.album);
-        self.album_id = self.album_id.filter(|v| positive_id(v));
+        self.album_id = self.album_id.filter(|v| if self.provider=="tx"{qq_mid(v)}else{positive_id(v)});
+        self.qq=if self.provider=="tx"{self.qq.filter(|x|x.valid())}else{None};
         self.duration_ms = self.duration_ms.filter(|v| *v >= 0);
         self.artwork = self.artwork.as_deref().and_then(artwork_ref);
         Ok(self)
@@ -191,14 +199,26 @@ async fn append(
     playlist_id: i64,
     track: &OnlineTrackRef,
 ) -> sqlx::Result<bool> {
-    let result=sqlx::query("INSERT INTO online_playlist_item (playlist_id,provider,catalog_id,title,artist,album,album_id,duration_ms,artwork,position)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,MAX(
+    let result=sqlx::query("INSERT INTO online_playlist_item (playlist_id,provider,catalog_id,title,artist,album,album_id,duration_ms,artwork,qq_context,position)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,MAX(
         COALESCE((SELECT MAX(position) FROM playlist_item WHERE playlist_id=?1),0),
         COALESCE((SELECT MAX(position) FROM online_playlist_item WHERE playlist_id=?1),0))+1)
         ON CONFLICT(playlist_id,provider,catalog_id) DO NOTHING")
         .bind(playlist_id).bind(&track.provider).bind(&track.catalog_id).bind(&track.title).bind(&track.artist)
-        .bind(&track.album).bind(&track.album_id).bind(track.duration_ms).bind(&track.artwork).execute(conn).await?;
-    Ok(result.rows_affected() == 1)
+        .bind(&track.album).bind(&track.album_id).bind(track.duration_ms).bind(&track.artwork)
+        .bind(track.qq.as_ref().and_then(|v|serde_json::to_string(v).ok())).execute(&mut *conn).await?;
+    let inserted=result.rows_affected()==1;
+    if !inserted && track.provider=="tx" && let Some(qq)=track.qq.as_ref() {
+        // A second explicit Add can hydrate a prior metadata-only row without
+        // changing its ordering or creating a duplicate. Never overwrite a
+        // complete identity with a later partial provider response.
+        let data=serde_json::to_string(qq).map_err(|_|sqlx::Error::Protocol("invalid QQ metadata".into()))?;
+        // SQLite statement above consumed the mutable reborrow, so use a
+        // fresh reborrow below (the surrounding transaction stays atomic).
+        sqlx::query("UPDATE online_playlist_item SET qq_context=? WHERE playlist_id=? AND provider='tx' AND catalog_id=? AND qq_context IS NULL")
+            .bind(data).bind(playlist_id).bind(&track.catalog_id).execute(&mut *conn).await?;
+    }
+    Ok(inserted)
 }
 pub async fn add(pool: &SqlitePool, playlist_id: i64, track: OnlineTrackRef) -> sqlx::Result<bool> {
     add_at(pool, playlist_id, track, None).await
@@ -377,6 +397,7 @@ struct Raw {
     catalog_album_id: Option<String>,
     duration_ms: Option<i64>,
     artwork: Option<String>,
+    qq_context: Option<String>,
 }
 /// One combined sort, with the existing local sort keys and stable item IDs.
 pub async fn list(
@@ -410,12 +431,12 @@ pub async fn list(
     let sql=format!("SELECT * FROM (
        SELECT 0 AS kind,p.id,p.position,t.id AS track_id,t.album_id AS local_album_id,t.location,
           NULL AS provider,NULL AS catalog_id,NULL AS title,NULL AS artist,NULL AS album,NULL AS catalog_album_id,
-          NULL AS duration_ms,NULL AS artwork,t.title_sortable AS title_sort,al.artist_sort AS artist_sort,
+          NULL AS duration_ms,NULL AS artwork,NULL AS qq_context,t.title_sortable AS title_sort,al.artist_sort AS artist_sort,
           al.title_sortable AS album_sort,t.disc_number AS disc,t.track_number AS track_no,
           t.duration AS sort_duration,p.created_at
        FROM playlist_item p JOIN track t ON t.id=p.track_id LEFT JOIN album al ON al.id=t.album_id WHERE p.playlist_id=?1
        UNION ALL
-       SELECT 1 AS kind,p.id,p.position,NULL,NULL,NULL,p.provider,p.catalog_id,p.title,p.artist,p.album,p.album_id,p.duration_ms,p.artwork,
+       SELECT 1 AS kind,p.id,p.position,NULL,NULL,NULL,p.provider,p.catalog_id,p.title,p.artist,p.album,p.album_id,p.duration_ms,p.artwork,p.qq_context,
           p.title,p.artist,p.album,0,0,COALESCE(p.duration_ms/1000,0),p.created_at
        FROM online_playlist_item p WHERE p.playlist_id=?1
        ) ORDER BY {order}");
@@ -449,6 +470,7 @@ pub async fn list(
                     album_id: r.catalog_album_id,
                     duration_ms: r.duration_ms,
                     artwork: r.artwork,
+                    qq:r.qq_context.as_deref().and_then(QqTrackMetadata::parse_json),
                 }
                 .validated()?;
                 Ok(MixedPlaylistRow::Catalog(OnlinePlaylistEntry {
@@ -497,8 +519,68 @@ mod tests {
             album_id: Some("6".into()),
             duration_ms: Some(2000),
             artwork: None,
+            qq:None,
         }
     }
+    #[tokio::test]
+    async fn qq_schema_upgrade_keeps_existing_ids_positions_and_deleted_high_water() {
+        use sqlx::Connection;
+        let mut db=SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql("PRAGMA foreign_keys=ON; CREATE TABLE playlist(id INTEGER PRIMARY KEY); INSERT INTO playlist VALUES(1);")
+            .execute(&mut db).await.unwrap();
+        for sql in [include_str!("../../../migrations/20261226000000_saved_catalog_collection.sql"),
+                    include_str!("../../../migrations/20261226000100_online_playlist_item.sql")] {
+            sqlx::raw_sql(sql).execute(&mut db).await.unwrap();
+        }
+        sqlx::raw_sql("INSERT INTO online_playlist_item(id,playlist_id,provider,catalog_id,title,position) VALUES(10,1,'kw','1','old',7),(44,1,'wy','2','gone',8);
+            DELETE FROM online_playlist_item WHERE id=44;
+            INSERT INTO saved_catalog_collection(id,provider,category,catalog_id,title,position) VALUES(8,'wy','album','1','old',3),(30,'kw','album','2','gone',4);
+            DELETE FROM saved_catalog_collection WHERE id=30;")
+            .execute(&mut db).await.unwrap();
+        sqlx::raw_sql(include_str!("../../../migrations/20261226000300_qq_catalog_identity.sql"))
+            .execute(&mut db).await.unwrap();
+        let old=sqlx::query_as::<_,(i64,String,i64,Option<String>)>("SELECT id,title,position,qq_context FROM online_playlist_item")
+            .fetch_one(&mut db).await.unwrap();
+        assert_eq!(old,(10,"old".to_owned(),7,None));
+        let saved=sqlx::query_as::<_,(i64,String,i64)>("SELECT id,title,position FROM saved_catalog_collection")
+            .fetch_one(&mut db).await.unwrap();
+        assert_eq!(saved,(8,"old".to_owned(),3));
+        let q=sqlx::query("INSERT INTO online_playlist_item(playlist_id,provider,catalog_id,title,position) VALUES(1,'tx','SongMid','qq',9)")
+            .execute(&mut db).await.unwrap();
+        assert_eq!(q.last_insert_rowid(),45);
+        let q=sqlx::query("INSERT INTO saved_catalog_collection(provider,category,catalog_id,title,position) VALUES('tx','album','AlbumMid','qq',10)")
+            .execute(&mut db).await.unwrap();
+        assert_eq!(q.last_insert_rowid(),31);
+        let foreign_errors=sqlx::query("PRAGMA foreign_key_check").fetch_all(&mut db).await.unwrap();
+        assert!(foreign_errors.is_empty());
+        sqlx::query("DELETE FROM playlist WHERE id=1").execute(&mut db).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM online_playlist_item")
+            .fetch_one(&mut db).await.unwrap(),0);
+    }
+
+    #[tokio::test]
+    async fn qq_typed_metadata_survives_real_mixed_playlist_without_media_url() {
+        let (_dir,pool)=create_test_pool("qq-mixed-playlist").await;
+        seed_library(&pool,1,5,1).await;
+        let mut item=track("SongMidQq","fixture");
+        item.provider="tx".into();item.album_id=Some("AlbumMid".into());
+        item.artwork=Some("https://y.gtimg.cn/music/photo_new/T002R500x500M000AlbumMid.jpg".into());
+        item.qq=Some(QqTrackMetadata{song_id:123,media_mid:"MediaMid".into(),quality_sizes:[100,200,400,0]});
+        assert!(add(&pool,1,item.clone()).await.unwrap());
+        let rows=list(&pool,1,PlaylistTrackSortMethod::Custom).await.unwrap();
+        assert!(rows.iter().any(|row|matches!(row,MixedPlaylistRow::Catalog(r) if r.track==item)));
+        assert_eq!(playlist_ids(&pool,"tx","SongMidQq").await.unwrap(),vec![1]);
+        let stored:String=sqlx::query_scalar("SELECT qq_context FROM online_playlist_item WHERE provider='tx'").fetch_one(&pool).await.unwrap();
+        assert!(!stored.contains("https")&&!stored.contains("cookie"));
+        assert!(QqTrackMetadata::parse_json(r#"{"song_id":1,"media_mid":"https://evil.invalid","quality_sizes":[0,0,0,0]}"#).is_none());
+        let mut incomplete=item.clone(); incomplete.catalog_id="SongMidQq2".into();incomplete.qq=None;
+        assert!(add(&pool,1,incomplete.clone()).await.unwrap());
+        incomplete.qq=item.qq.clone();
+        assert!(!add(&pool,1,incomplete.clone()).await.unwrap());
+        assert!(list(&pool,1,PlaylistTrackSortMethod::Custom).await.unwrap().iter()
+            .any(|row|matches!(row,MixedPlaylistRow::Catalog(r) if r.track==incomplete)));
+    }
+
     #[tokio::test]
     async fn mixed_order_and_identity_survive_local_insert_move_remove_and_rename() {
         let (_dir, pool) = create_test_pool("mixed-playlist").await;

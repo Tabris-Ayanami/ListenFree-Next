@@ -40,6 +40,7 @@ impl Provider {
         match self {
             Self::Kuwo => Some(CatalogProvider::Kuwo),
             Self::Netease => Some(CatalogProvider::Netease),
+            Self::Qq => Some(CatalogProvider::Tencent),
             _ => None,
         }
     }
@@ -50,7 +51,7 @@ impl Provider {
 impl Entry {
     pub fn detail(&self) -> Option<CatalogItem> {
         Some(CatalogItem {
-            provider: self.provider.detail_provider()?,
+            qq: None, provider: self.provider.detail_provider()?,
             category: CatalogCategory::Playlists,
             id: self.id.clone(),
             title: self.title.clone(),

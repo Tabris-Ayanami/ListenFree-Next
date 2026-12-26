@@ -469,7 +469,7 @@ impl AuthorizedBiliTrack {
     }
     pub fn catalog_from_display(&self, display: &super::OnlineDisplay) -> CatalogItem {
         CatalogItem {
-            provider: CatalogProvider::Bilibili,
+            qq: None, provider: CatalogProvider::Bilibili,
             category: CatalogCategory::Songs,
             id: self.key.catalog_id(),
             title: display.0.clone().unwrap_or_default(),

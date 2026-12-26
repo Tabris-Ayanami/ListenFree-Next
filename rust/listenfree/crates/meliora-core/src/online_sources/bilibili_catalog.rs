@@ -188,7 +188,7 @@ fn parse_view(expected: &str, response: &Value) -> Result<CatalogDetail, Catalog
                 return None;
             }
             Some(CatalogItem {
-                provider: CatalogProvider::Bilibili,
+                qq: None, provider: CatalogProvider::Bilibili,
                 category: CatalogCategory::Songs,
                 id: format!("{expected}_{cid}"),
                 title: song_title,
@@ -208,7 +208,7 @@ fn parse_view(expected: &str, response: &Value) -> Result<CatalogDetail, Catalog
     let count = tracks.len() as u64;
     Ok(CatalogDetail {
         collection: CatalogItem {
-            provider: CatalogProvider::Bilibili,
+            qq: None, provider: CatalogProvider::Bilibili,
             category: CatalogCategory::Playlists,
             id: expected.to_owned(),
             title,

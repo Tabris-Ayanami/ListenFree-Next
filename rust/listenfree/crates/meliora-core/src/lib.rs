@@ -49,6 +49,7 @@ pub mod kugou;
 #[cfg(feature = "kugou")]
 pub mod session_io;
 
+pub mod catalog_identity;
 #[cfg(feature = "online_sources")]
 pub mod online_sources;
 

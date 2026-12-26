@@ -168,7 +168,7 @@ mod tests {
         select_source(&store, &row.digest).unwrap();
         let selected = current_selection(&store).unwrap().unwrap();
         let catalog = CatalogItem {
-            provider: CatalogProvider::Netease,
+            qq: None, provider: CatalogProvider::Netease,
             category: CatalogCategory::Songs,
             id: "123".into(),
             title: "Synthetic title".into(),

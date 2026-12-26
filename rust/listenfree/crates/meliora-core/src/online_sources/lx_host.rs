@@ -1039,3 +1039,17 @@ async fn actual_child_receives_only_declared_action_and_fallback_quality() {
         HostError::Rejected
     );
 }
+
+// Actual QuickJS child regression for the original QQ catalog handoff.
+// The fixture tests field compatibility and the declared-action gate only;
+// no provider media or network is accessed.
+#[cfg(all(test, not(windows)))]
+#[tokio::test]
+async fn actual_child_receives_qq_media_identifiers_and_real_quality_sizes() {
+    let Some(exe)=std::env::var_os("LISTENFREE_TEST_SOURCEHOST") else{return;};
+    let broker=std::sync::Arc::new(FixtureBroker::new("http://127.0.0.1:12345").unwrap());
+    let script=r#"lx.on('request',e=>{let m=e.info.musicInfo;if(e.source!=='tx'||e.action!=='musicUrl'||e.info.type!=='flac'||m.songmid!=='SongMid'||m.strMediaMid!=='MediaMid'||m.songId!==456||m.albumMid!=='AlbumMid'||m._types.flac.size!==300||m._types.flac24bit||m.artwork||m.img)throw Error('wrong QQ metadata');return 'http://127.0.0.1:12345/synthetic.flac'});lx.send('inited',{sources:{tx:{type:'music',name:'Synthetic',actions:['musicUrl'],qualitys:['flac','128k']}}});"#;
+    let event=json!({"source":"tx","action":"musicUrl","info":{"type":"flac","musicInfo":{"source":"tx","songmid":"SongMid","strMediaMid":"MediaMid","songId":456,"albumMid":"AlbumMid","_types":{"flac":{"size":300}},"artwork":"","img":""}}});
+    let result=Session::run_session(std::path::Path::new(&exe),broker,script,Some(event)).await.unwrap();
+    assert_eq!(result.as_str(),Some("http://127.0.0.1:12345/synthetic.flac"));
+}

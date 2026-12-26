@@ -222,7 +222,7 @@ pub(super) fn render(
     let selected_now = *selected.read(cx) == Some(key);
     let focus_flag = *focused.read(cx);
     #[cfg(feature = "online_sources")]
-    let can_play=mixed_catalog::playback_available_id(&entry.track.provider,cx);
+    let can_play=mixed_catalog::playback_available_id(&entry.track.provider,cx) && (entry.track.provider!="tx" || entry.track.qq.as_ref().is_some_and(|v|v.valid()));
     #[cfg(feature = "online_sources")]
     let current=mixed_catalog::is_current_catalog_key(&entry.track.provider,&entry.track.catalog_id,cx);
     #[cfg(not(feature = "online_sources"))]

@@ -36,20 +36,26 @@ impl LxQuality {
 pub enum LxCatalogPlatform {
     Kuwo,
     Netease,
+    Tencent,
 }
 impl LxCatalogPlatform {
     pub const fn id(self) -> &'static str {
         match self {
             Self::Kuwo => "kw",
             Self::Netease => "wy",
+            Self::Tencent => "tx",
         }
     }
     fn from_catalog(provider: CatalogProvider) -> Option<Self> {
         match provider {
             CatalogProvider::Kuwo => Some(Self::Kuwo),
             CatalogProvider::Netease => Some(Self::Netease),
+            CatalogProvider::Tencent => Some(Self::Tencent),
             CatalogProvider::Bilibili => None,
         }
+    }
+    fn valid_track_id(self,id:&str)->bool{
+        if self==Self::Tencent {crate::catalog_identity::qq_mid(id)}else{valid_id(id)}
     }
 }
 
@@ -67,6 +73,8 @@ pub struct AuthorizedLxTrack {
     album: String,
     #[serde(default)]
     album_id: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    qq: Option<crate::catalog_identity::QqTrackMetadata>,
 }
 impl std::fmt::Debug for AuthorizedLxTrack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -83,16 +91,21 @@ impl AuthorizedLxTrack {
         quality: LxQuality,
     ) -> Result<Self, HostError> {
         // No collection ID, arbitrary URL or file path can become a song.
-        if item.category != CatalogCategory::Songs || !valid_id(&item.id) {
+        let platform=LxCatalogPlatform::from_catalog(item.provider).ok_or(HostError::Protocol)?;
+        if item.category != CatalogCategory::Songs || !platform.valid_track_id(&item.id) {
             return Err(HostError::Protocol);
         }
+        let qq=if platform==LxCatalogPlatform::Tencent {
+            Some(item.qq.as_ref().filter(|v|v.valid()).cloned().ok_or(HostError::Protocol)?)
+        }else{None};
         Ok(Self {
             selection,
-            platform: LxCatalogPlatform::from_catalog(item.provider).ok_or(HostError::Protocol)?,
+            platform,
             track_id: item.id.clone(),
             quality,
             album: bounded_text(&item.album),
-            album_id: item.album_id.as_ref().filter(|s| valid_id(s)).cloned(),
+            album_id: item.album_id.as_ref().filter(|s| platform.valid_track_id(s)).cloned(),
+            qq,
         })
     }
     pub fn selection(&self) -> &SourceSelection {
@@ -124,9 +137,10 @@ impl AuthorizedLxTrack {
 
     pub fn catalog_from_display(&self, display: &super::OnlineDisplay) -> CatalogItem {
         CatalogItem {
-            provider: match self.platform {
+            qq: self.qq.clone(), provider: match self.platform {
                 LxCatalogPlatform::Kuwo => CatalogProvider::Kuwo,
                 LxCatalogPlatform::Netease => CatalogProvider::Netease,
+                LxCatalogPlatform::Tencent => CatalogProvider::Tencent,
             },
             category: CatalogCategory::Songs,
             id: self.track_id.clone(),
@@ -162,7 +176,9 @@ impl AuthorizedLxTrack {
         if item.category != CatalogCategory::Songs
             || Some(self.platform) != LxCatalogPlatform::from_catalog(item.provider)
             || self.track_id != item.id
-            || !valid_id(&self.track_id)
+            || !self.platform.valid_track_id(&self.track_id)
+            || (self.platform==LxCatalogPlatform::Tencent &&
+                (self.qq!=item.qq || !self.qq.as_ref().is_some_and(|v|v.valid())))
         {
             return Err(HostError::Protocol);
         }
@@ -174,22 +190,33 @@ impl AuthorizedLxTrack {
         let album_id = item
             .album_id
             .as_deref()
-            .filter(|id| valid_id(id))
+            .filter(|id| self.platform.valid_track_id(id))
             .unwrap_or("");
         let duration = format!("{:02}:{:02}", duration_ms / 60_000, duration_ms / 1000 % 60);
         // Catalog artwork is a display-only verified provider reference.
         // Do not copy arbitrary URL strings, IDs or extra response fields
         // into the resolver request.
-        Ok(
-            json!({"source":source,"action":"musicUrl","info":{"type":self.quality.as_str(),"musicInfo":{
-                "source":source,"trackId":format!("{source}:{}",self.track_id),
-                "songmid":self.track_id,"rid":self.track_id,"id":self.track_id,
-                "title":name,"name":name,"artist":singer,"singer":singer,
-                "album":album,"albumName":album,"albumId":album_id,"durationMs":duration_ms,"duration":duration,"interval":duration,
-                "artwork":"","img":"",
-                "types":[],"typeUrl":{}
-            }}}),
-        )
+        let mut event=json!({"source":source,"action":"musicUrl","info":{"type":self.quality.as_str(),"musicInfo":{
+            "source":source,"trackId":format!("{source}:{}",self.track_id),
+            "songmid":self.track_id,"rid":self.track_id,"id":self.track_id,
+            "title":name,"name":name,"artist":singer,"singer":singer,
+            "album":album,"albumName":album,"albumId":album_id,"durationMs":duration_ms,"duration":duration,"interval":duration,
+            "artwork":"","img":"","types":[],"typeUrl":{}
+        }}});
+        if self.platform==LxCatalogPlatform::Tencent {
+            let qq=self.qq.as_ref().ok_or(HostError::Protocol)?;
+            let music=&mut event["info"]["musicInfo"];
+            music["strMediaMid"]=json!(qq.media_mid);
+            music["songId"]=json!(qq.song_id);
+            music["albumMid"]=json!(album_id);
+            let mut types=serde_json::Map::new();let mut list=Vec::new();
+            for (kind,size) in ["128k","320k","flac","flac24bit"].into_iter().zip(qq.quality_sizes){
+                if size>0 {types.insert(kind.into(),json!({"size":size}));list.push(json!({"type":kind,"size":size}));}
+            }
+            music["_types"]=Value::Object(types);
+            music["types"]=Value::Array(list);
+        }
+        Ok(event)
     }
 
     /// Same source identity and metadata as musicUrl; lyrics have their
@@ -342,6 +369,7 @@ fn probe_matches_play(key: &AuthorizedLxTrack) -> bool {
     let provider = match key.platform() {
         LxCatalogPlatform::Kuwo => CatalogProvider::Kuwo,
         LxCatalogPlatform::Netease => CatalogProvider::Netease,
+        LxCatalogPlatform::Tencent => CatalogProvider::Tencent,
     };
     cfg!(windows) && PROBE.lock().ok().and_then(|p| p.as_ref().map(|p|
         &p.selection == key.selection() && supports(&p.declarations, provider)
@@ -627,7 +655,7 @@ mod tests {
     }
     fn track(provider: CatalogProvider) -> CatalogItem {
         CatalogItem {
-            provider,
+            qq: None, provider,
             category: CatalogCategory::Songs,
             id: "123".into(),
             title: "Synthetic fixture".into(),
@@ -639,6 +667,25 @@ mod tests {
             artwork: None,
         }
     }
+    #[test]
+    fn qq_lx_event_uses_real_typed_identifiers_without_urls_and_survives_restore() {
+        let (_root,token)=selected();
+        let mut item=track(CatalogProvider::Tencent);
+        item.id="SongMid".into();item.album_id=Some("AlbumMid".into());
+        assert!(AuthorizedLxTrack::from_catalog(token.clone(),&item,LxQuality::Lossless).is_err());
+        item.qq=Some(crate::catalog_identity::QqTrackMetadata{song_id:456,media_mid:"MediaMid".into(),quality_sizes:[100,200,300,0]});
+        let key=AuthorizedLxTrack::from_catalog(token,&item,LxQuality::Lossless).unwrap();
+        let event=key.music_event(&item).unwrap();let music=&event["info"]["musicInfo"];
+        assert_eq!(event["source"],"tx");assert_eq!(music["songmid"],"SongMid");
+        assert_eq!(music["strMediaMid"],"MediaMid");assert_eq!(music["songId"],456);
+        assert_eq!(music["albumMid"],"AlbumMid");assert_eq!(music["_types"]["flac"]["size"],300);
+        assert!(music["_types"].get("flac24bit").is_none());
+        let restored:AuthorizedLxTrack=serde_json::from_str(&serde_json::to_string(&key).unwrap()).unwrap();
+        assert_eq!(restored.queue_marker(),key.queue_marker());
+        assert_eq!(restored.music_event(&item).unwrap(),event);
+        item.qq.as_mut().unwrap().media_mid="Changed".into();assert!(restored.music_event(&item).is_err());
+    }
+
     #[test]
     fn stable_catalog_selection_key_and_original_music_info() {
         let (_root, token) = selected();

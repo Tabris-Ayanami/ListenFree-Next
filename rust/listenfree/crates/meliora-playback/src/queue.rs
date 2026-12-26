@@ -77,6 +77,7 @@ fn validated_catalog_cover(track: &meliora_core::online_sources::lx_resolver::Au
     let url = catalog_cover_url(raw)?;
     let allowed = match track.platform() {
         LxCatalogPlatform::Netease => matches!(url.host_str(), Some("p1.music.126.net" | "p2.music.126.net")),
+        LxCatalogPlatform::Tencent => url.host_str()==Some("y.gtimg.cn"),
         LxCatalogPlatform::Kuwo => matches!(url.host_str(), Some("img1.kuwo.cn" | "img2.kuwo.cn" | "img3.kuwo.cn" | "img4.kuwo.cn")),
     };
     allowed.then(|| url.to_string())
@@ -476,7 +477,7 @@ mod tests {
             "digest": "a".repeat(64), "activation": "b".repeat(32)
         })).unwrap();
         let catalog = CatalogItem {
-            provider: CatalogProvider::Netease, category: CatalogCategory::Songs,
+            qq: None, provider: CatalogProvider::Netease, category: CatalogCategory::Songs,
             id: "123".to_owned(), title: "Synthetic title".to_owned(), artist: "Synthetic artist".to_owned(),
             album: "Synthetic album".to_owned(), album_id: Some("55".to_owned()),
             duration_ms: Some(21000), count: None, artwork: Some("https://p1.music.126.net/fixture/123.jpg".into()),
