@@ -523,6 +523,17 @@ fn main() {
             make_halo(12., 8., true),
             make_halo(44., 8., false),
             make_halo(12., 32., true),
+            // Existing atlas tile, 1.125x paint-only scale about (44,36)
+            // and (3,-1) position shift; no new glyph layout or raster.
+            Mono {
+                order: 0,
+                pad: 0,
+                bounds: [40., 32., 8., 8.],
+                clip,
+                color: [0., 0., 1., 1.],
+                tile,
+                transform: [1.125, 0., 0., 1.125, -2.5, -5.5],
+            },
         ]),
         w::BufferUsages::STORAGE,
     );
@@ -596,6 +607,7 @@ fn main() {
             pass.set_bind_group(0, &mg0, &[]);
             pass.set_bind_group(1, &mg1, &[]);
             pass.draw(0..4, 0..2);
+            pass.draw(0..4, 3..4);
             if let (Some(pipe), Some((g0, g1))) = (&subpixel, &sg) {
                 pass.set_pipeline(pipe);
                 pass.set_bind_group(0, g0, &[]);
@@ -663,4 +675,13 @@ fn main() {
     println!(
         "Actual local atlas halo: smooth exterior, revealed-only coverage, isolated adjacent tile, mono/subpixel parity."
     );
+    println!(
+        "Transformed glyph: outside {}, center {}, right edge {}",
+        a(41, 35, 3),
+        a(47, 35, 3),
+        a(51, 35, 3)
+    );
+    assert_eq!(a(41, 35, 3), 0);
+    assert!(a(47, 35, 3) >= 250);
+    assert_eq!(a(51, 35, 3), 0);
 }
