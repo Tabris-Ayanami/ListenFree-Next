@@ -427,7 +427,16 @@ fn write_update_bytes(store: &Path, name: &str, bytes: &[u8], current: impl FnOn
 // The core and UI can write simultaneously. Hold a nonblocking OS lock
 // through publish/acknowledge; a stuck or competing process must not delay
 // playback. One immutable acknowledged hash suppresses repeated child alerts.
-fn lock_update_mailbox(store: &Path) -> Result<fs::File> {
+// On Unix flock is associated with an open file description: a concurrently
+// forked source-host child can momentarily inherit the descriptor before
+// close-on-exec. Explicitly unlock when the transaction ends, rather than
+// relying on the last inherited/duplicated descriptor being closed. This
+// does not weaken mutual exclusion or wait on another process.
+struct UpdateMailboxLock(fs::File);
+impl Drop for UpdateMailboxLock {
+    fn drop(&mut self) { let _=self.0.unlock(); }
+}
+fn lock_update_mailbox(store: &Path) -> Result<UpdateMailboxLock> {
     if !regular_dir(store)? { return Err(ImportError::Invalid); }
     let path = store.join("source-update.lock");
     let mut opts = fs::OpenOptions::new();
@@ -446,7 +455,7 @@ fn lock_update_mailbox(store: &Path) -> Result<fs::File> {
     let meta = file.metadata().map_err(|_| ImportError::Io)?;
     if !unredirected(&meta) || !meta.is_file() || meta.len() != 0 { return Err(ImportError::Invalid); }
     file.try_lock().map_err(|_| ImportError::Conflict)?;
-    Ok(file)
+    Ok(UpdateMailboxLock(file))
 }
 fn acknowledged_update(store: &Path, id: &str) -> Result<bool> {
     Ok(read_update_bytes(store, UPDATE_ACK_FILE)?.is_some_and(|b|
@@ -930,6 +939,22 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    #[test]
+    fn update_mailbox_releases_transaction_even_with_duplicated_descriptor(){
+        let scratch=Scratch::new();
+        let store=scratch.0.join("store");
+        fs::create_dir(&store).unwrap();
+        let guard=lock_update_mailbox(&store).unwrap();
+        // Equivalent to a transient inherited descriptor during another
+        // worker's fork/exec. It must not extend the completed transaction.
+        let inherited=guard.0.try_clone().unwrap();
+        assert!(matches!(lock_update_mailbox(&store),Err(ImportError::Conflict)));
+        drop(guard);
+        let next=lock_update_mailbox(&store).unwrap();
+        drop(next);
+        drop(inherited);
+    }
+
     #[test]
     fn update_prompt_is_persisted_per_digest_and_notice_is_bound_to_activation() {
         let scratch = Scratch::new();
