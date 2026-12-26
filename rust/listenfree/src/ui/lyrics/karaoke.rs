@@ -188,6 +188,7 @@ struct AccentGroup {
     start: f64,
     duration: f64,
     glow: f32,
+    amount: f32,
     count: usize,
 }
 fn ink_count(s: &str) -> usize {
@@ -264,6 +265,7 @@ fn group_at(words: &[LrcWord], first: usize, last_visible: Option<usize>) -> (us
             start,
             duration: duration * if last { 1.2 } else { 1.0 },
             glow: glow as f32,
+            amount: amount as f32,
             count,
         },
     )
@@ -361,9 +363,9 @@ impl WordAccent {
             self.position >= self.start && self.position < self.start + self.duration + 320.0
         }
     }
-    fn halo(self, ordinal: usize, focus: f32) -> (f32, f32) {
+    fn envelope(self, ordinal: usize, focus: f32) -> f32 {
         if !self.enabled || focus <= 0.0 {
-            return (0., 0.);
+            return 0.0;
         }
         if self.group.emphasized {
             let g = self.group;
@@ -372,30 +374,55 @@ impl WordAccent {
                 - g.duration * (self.offset + ordinal) as f64 / (2.5 * g.count.max(1) as f64))
                 / g.duration;
             if !(0.0..1.0).contains(&t) {
-                return (0., 0.);
+                return 0.0;
             }
-            let env = if t < 0.5 {
+            (if t < 0.5 {
                 sampled_curve((t * 2.) as f32, true)
             } else {
                 1.0 - sampled_curve((t * 2. - 1.) as f32, false)
-            };
-            ((g.glow * 0.3).clamp(0.16, 0.3), g.glow * env * focus)
+            }) * focus
         } else {
             let t = self.position - self.start;
             if t < 0. || t >= self.duration + 320. {
-                return (0., 0.);
+                return 0.0;
             }
-            let env = lift_curve((t / self.duration.clamp(80., 250.)) as f32)
-                * (1. - sampled_curve(((t - self.duration) / 320.) as f32, false));
-            (0.09, 0.16 * env * focus)
+            lift_curve((t / self.duration.clamp(80., 250.)) as f32)
+                * (1. - sampled_curve(((t - self.duration) / 320.) as f32, false))
+                * focus
+        }
+    }
+    fn halo(self, ordinal: usize, focus: f32) -> (f32, f32) {
+        let env = self.envelope(ordinal, focus);
+        if self.group.emphasized {
+            (
+                (self.group.glow * 0.3).clamp(0.16, 0.3),
+                self.group.glow * env,
+            )
+        } else {
+            (0.09, 0.16 * env)
+        }
+    }
+    /// Scale and translation in em; stable shaped advances and atlas keys.
+    fn geometry(self, ordinal: usize, focus: f32) -> (f32, f32, f32) {
+        let env = self.envelope(ordinal, focus);
+        if self.group.emphasized {
+            let e = self.group.amount * env;
+            let ordinal = (self.offset + ordinal) as f32;
+            (
+                1.0 + 0.1 * e,
+                -0.03 * e * (self.group.count as f32 / 2.0 - ordinal),
+                -0.025 * e,
+            )
+        } else {
+            (1.0 + 0.015 * env, 0., 0.)
         }
     }
 }
-fn ordinal_for_glyph(text: &str, byte: usize) -> Option<usize> {
+fn ordinal_for_glyph(text: &str, byte: usize) -> Option<(usize, usize, usize)> {
     let mut ordinal = 0;
     for (at, g) in text.grapheme_indices(true) {
         if (at..at + g.len()).contains(&byte) {
-            return (!g.trim().is_empty()).then_some(ordinal);
+            return (!g.trim().is_empty()).then_some((ordinal, at, at + g.len()));
         }
         if !g.trim().is_empty() {
             ordinal += 1;
@@ -515,64 +542,112 @@ impl Element for KaraokeWord {
         // Snap lift to existing glyph origin grid, not arbitrary glyph sizes.
         let y = window.pixel_snap(bounds.origin.y + layout.font_size * self.lift_em);
         let origin = point(bounds.origin.x, y);
-        // Real shaped glyph positions and one local atlas kernel per active
-        // grapheme. The sharp foreground still paints only once. There is no
-        // extra framebuffer blur and no new glyph raster/cache key.
-        if self.phase > 0.0 && self.accent.active() {
-            let line = &layout.line;
-            let baseline = (layout.line_height - line.ascent - line.descent) / 2.0 + line.ascent;
-            let mut tint: gpui::Hsla = self.foreground.into_color();
-            tint.alpha = 1.0;
-            let halo_layer = Bounds::new(origin, gpui::size(line.width(), layout.line_height))
-                .dilate(layout.font_size * 0.45 + px(2.0));
-            window.paint_layer(halo_layer, |window| {
+        let animated = self.phase > 0.0 && self.accent.active() && self.focus > 0.0;
+        if !animated {
+            window.with_glyph_alpha_sweep(head, px(edge), sung, unsung, |window| {
+                let _ = layout.line.paint(
+                    origin,
+                    layout.line_height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            });
+            return;
+        }
+        // Both the halo and sharp foreground share the same paint transform.
+        // They are shaped/rasterized at the unmodified native font size.
+        let line = &layout.line;
+        let baseline = (layout.line_height - line.ascent - line.descent) / 2.0 + line.ascent;
+        let mut tint: gpui::Hsla = self.foreground.into_color();
+        tint.alpha = 1.0;
+        let padding = layout.font_size * (0.6 + self.accent.group.count as f32 * 0.025) + px(2.0);
+        let layer =
+            Bounds::new(origin, gpui::size(line.width(), layout.line_height)).dilate(padding);
+        let trimmed = self.text.trim();
+        let start = self.text.len() - self.text.trim_start().len();
+        let end = start + trimmed.len();
+        let whole_center = (line.x_for_index(start) + line.x_for_index(end)) / 2.0;
+        let paint = |window: &mut Window, halo_only: bool| {
+            window.paint_layer(layer, |window| {
                 for run in &line.runs {
                     for glyph in &run.glyphs {
-                        if glyph.is_emoji {
-                            continue;
-                        }
-                        let Some(ordinal) = ordinal_for_glyph(&self.text, glyph.index) else {
-                            continue;
+                        let info = ordinal_for_glyph(&self.text, glyph.index);
+                        let (ordinal, center_x) =
+                            info.map_or((0, whole_center), |(ordinal, a, b)| {
+                                let center = if self.accent.group.emphasized {
+                                    (line.x_for_index(a) + line.x_for_index(b)) / 2.0
+                                } else {
+                                    whole_center
+                                };
+                                (ordinal, center)
+                            });
+                        let (scale, dx, dy) = if info.is_some() {
+                            self.accent.geometry(ordinal, self.focus)
+                        } else {
+                            (1., 0., 0.)
                         };
-                        let (radius, alpha) = self.accent.halo(ordinal, self.focus);
-                        let opacity = alpha * sung;
-                        if opacity <= 0.001 {
-                            continue;
-                        }
+                        let center =
+                            point(origin.x + center_x, origin.y + layout.line_height / 2.0);
+                        let shift = point(layout.font_size * dx, layout.font_size * dy);
                         let position = point(
                             origin.x + glyph.position.x,
                             origin.y + baseline + glyph.position.y,
                         );
-                        window.with_glyph_halo(
-                            layout.font_size * radius,
-                            head,
-                            px(edge),
-                            opacity,
-                            self.phase >= 1.0,
-                            |window| {
-                                let _ = window.paint_glyph(
-                                    position,
-                                    run.font_id,
-                                    glyph.id,
-                                    layout.font_size,
-                                    tint,
+                        if halo_only {
+                            if glyph.is_emoji || info.is_none() {
+                                continue;
+                            }
+                            let (radius, alpha) = self.accent.halo(ordinal, self.focus);
+                            let opacity = alpha * sung;
+                            if opacity <= 0.001 {
+                                continue;
+                            }
+                            window.with_glyph_geometry(center, scale, shift, |window| {
+                                window.with_glyph_halo(
+                                    layout.font_size * radius,
+                                    head,
+                                    px(edge),
+                                    opacity,
+                                    self.phase >= 1.0,
+                                    |window| {
+                                        let _ = window.paint_glyph(
+                                            position,
+                                            run.font_id,
+                                            glyph.id,
+                                            layout.font_size,
+                                            tint,
+                                        );
+                                    },
                                 );
-                            },
-                        );
+                            });
+                        } else {
+                            window.with_glyph_geometry(center, scale, shift, |window| {
+                                if glyph.is_emoji {
+                                    let _ = window.paint_emoji(
+                                        position,
+                                        run.font_id,
+                                        glyph.id,
+                                        layout.font_size,
+                                    );
+                                } else {
+                                    let _ = window.paint_glyph(
+                                        position,
+                                        run.font_id,
+                                        glyph.id,
+                                        layout.font_size,
+                                        tint,
+                                    );
+                                }
+                            });
+                        }
                     }
                 }
             });
-        }
-        window.with_glyph_alpha_sweep(head, px(edge), sung, unsung, |window| {
-            let _ = layout.line.paint(
-                origin,
-                layout.line_height,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
-        });
+        };
+        paint(window, true);
+        window.with_glyph_alpha_sweep(head, px(edge), sung, unsung, |window| paint(window, false));
     }
 }
 
