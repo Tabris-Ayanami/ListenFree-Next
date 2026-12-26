@@ -20,6 +20,7 @@ use meliora_library::{
 use meliora_playback::thread::PlaybackState;
 
 mod album_sections;
+mod artist_backdrop;
 #[allow(dead_code)]
 mod hero_layout;
 mod listenfree_album_sections;
@@ -105,6 +106,7 @@ fn remap_filtered_groups(groups:&[ArtistAlbumGroup],selected:&[usize],tracks:&[T
 
 pub struct ArtistDetailView {
     artist_id: i64,
+    backdrop: Entity<artist_backdrop::ArtistBackdrop>,
     artist_name: Option<DBString>,
     all_tracks: Arc<Vec<Track>>,
     all_tracks_available: Arc<Vec<bool>>,
@@ -161,8 +163,10 @@ impl ArtistDetailView {
             let list_focused = cx.new(|_| false);
             let focus_handle = cx.focus_handle();
 
+            let backdrop=cx.new(|_|artist_backdrop::ArtistBackdrop::new());
+            cx.observe(&backdrop,|_,_,cx|cx.notify()).detach();
             let mut this = Self {
-                artist_id,
+                artist_id,backdrop,
                 artist_name: None,
                 all_tracks:Arc::new(Vec::new()),
                 all_tracks_available:Arc::new(Vec::new()),
@@ -593,7 +597,7 @@ impl Render for ArtistDetailView {
         );
         let has_available_artist_tracks = self.all_tracks_available.iter().any(|&a| a);
 
-        let (_, page_h, hero_metrics, sections_layout) = self.current_sections_layout();
+        let (page_w, page_h, hero_metrics, sections_layout) = self.current_sections_layout();
         let scroll_offset =
             hero_layout::scroll_offset_from_handle_y(scroll_handle.offset().y.into());
         self.last_scroll_offset.set(scroll_offset);
@@ -613,6 +617,12 @@ impl Render for ArtistDetailView {
         let cover_source = self.all_tracks.first().and_then(|track| {
             hero_layout::select_artist_fallback_cover(track.album_id, Some(track.id))
         });
+        if self.measured_size.is_some(){
+            self.backdrop.update(cx,|backdrop,cx|backdrop.refresh(cover_source,page_w,page_h,cx));
+        }
+        let artwork_field=self.backdrop.read(cx).image();
+        let needs_mask=scroll_offset>hero_metrics.expanded_height-hero_metrics.hero_height+0.5;
+        let scale=window.scale_factor();
         let has_all_tracks = !self.all_tracks.is_empty();
         let all_tracks_for_hero = self.all_tracks.clone();
         let hero_queue_provider: listenfree_hero::TrackListingProvider =
@@ -864,7 +874,8 @@ impl Render for ArtistDetailView {
             .min_h(px(0.0))
             .relative()
             .overflow_hidden()
-            .bg(rgb(album_sections::ARTIST_BACKDROP_BASE_RGB))
+            .bg(rgb(artist_backdrop::BASE_RGB))
+            .child(artist_backdrop::render_background(artwork_field.clone(),page_h))
             .child(
                 div()
                     .flex()
@@ -902,6 +913,7 @@ impl Render for ArtistDetailView {
                             ),
                     )
                     .when_some(restore_scroll_probe, |this, probe| this.child(probe))
+                    .when(needs_mask,|d|d.child(artist_backdrop::render_mask(artwork_field,hero_metrics.hero_height,page_h,scale)))
                     .child(sticky_hero)
                     .when(self.loaded&&!self.route_query.is_empty()&&self.deduped_tracks.is_empty(),|d|{
                         let lang=&cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.language;

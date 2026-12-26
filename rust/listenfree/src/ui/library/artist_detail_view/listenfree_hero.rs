@@ -50,7 +50,7 @@ use cntp_i18n::tr;
 use gpui::{
     AnyElement, App, FontWeight, InteractiveElement, IntoElement, MouseButton, ObjectFit,
     ParentElement, ScrollHandle, ScrollWheelEvent, SharedString, StatefulInteractiveElement,
-    Styled, Window, div, linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px,
+    Styled, Window, div, point, prelude::FluentBuilder, px,
     rgb, rgba,
 };
 use meliora_playback::{
@@ -491,11 +491,8 @@ pub(crate) fn render_artist_sticky_hero(
         .h(px(m.hero_height))
         .overflow_hidden()
         .occlude()
-        .bg(linear_gradient(
-            180.0,
-            linear_color_stop(rgb(hero_layout::HERO_BACKDROP_BASE_RGB), 0.0),
-            linear_color_stop(rgb(hero_layout::HERO_BACKDROP_BOTTOM_RGB), 1.0),
-        ))
+        // The page's actual artwork field and list alpha mask remain
+        // visible through the sticky hero. No independent gradient seam.
         .on_scroll_wheel(move |ev: &ScrollWheelEvent, window, cx| {
             let max_scroll: f32 = wheel_scroll_handle.max_offset().y.max(px(0.0)).into();
             let current = wheel_scroll_handle.offset();
@@ -552,17 +549,6 @@ pub(crate) fn render_artist_sticky_hero(
             )
         })
         .child(render_favorite_button_disabled(&m))
-        .when(m.bottom_divider_opacity > 0.0, |this| {
-            this.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .h(px(1.0))
-                    .bg(rgba(hero_layout::HERO_BOTTOM_DIVIDER_RGBA))
-                    .opacity(m.bottom_divider_opacity),
-            )
-        })
+
         .into_any_element()
 }

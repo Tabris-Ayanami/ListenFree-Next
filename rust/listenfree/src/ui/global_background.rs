@@ -33,7 +33,7 @@ use std::{
 const DEBOUNCE: Duration = Duration::from_millis(100);
 // GlobalBackground.qml:56–64: keep the outgoing image opaque under a 500 ms spline.
 const FADE: Duration = Duration::from_millis(500);
-static BLUR_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+pub(crate) static BLUR_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum BackgroundSource {

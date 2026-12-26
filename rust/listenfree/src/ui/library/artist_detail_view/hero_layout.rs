@@ -99,10 +99,6 @@ pub(crate) const WHEEL_EPSILON_PX: f32 = 0.1;
 
 /// `ArtistBackdrop.qml:72` base backdrop color (`#253a35`).
 pub(crate) const HERO_BACKDROP_BASE_RGB: u32 = 0x25_3A35;
-/// Subtle darker vertical floor keeping the dark hero readable over scrolled content.
-pub(crate) const HERO_BACKDROP_BOTTOM_RGB: u32 = 0x1D_2E2A;
-/// Hairline bottom divider shown once the sticky hero begins collapsing (`#1fffffff`).
-pub(crate) const HERO_BOTTOM_DIVIDER_RGBA: u32 = 0xFF_FF_FF_1F;
 
 /// `artistPlayButton` surface (`#f1f5f1`) & glyph (`#263e34`).
 pub(crate) const PLAY_SURFACE_RGB: u32 = 0xF1_F5F1;
@@ -242,7 +238,6 @@ pub(crate) struct ArtistHeroLayout {
     /// `true` when `page_width` falls below QML's `360px` centered-title threshold
     /// and ultra-narrow collision protection clamps or hides the center slot.
     pub(crate) is_ultra_narrow: bool,
-    pub(crate) bottom_divider_opacity: f32,
     pub(crate) mask_params: ArtistHeroMaskParams,
 }
 
@@ -452,9 +447,6 @@ pub(crate) fn compute_artist_hero_layout(input: ArtistHeroInput) -> ArtistHeroLa
     let signature_width = title_width.min(SIGNATURE_MAX_WIDTH);
     let signature_height = SIGNATURE_MIN_HEIGHT + SIGNATURE_HEIGHT_DELTA * expand_factor;
 
-    // Subtle hairline separator fades in quickly as scrolling starts so the sticky
-    // header cleanly separates from scrolled content underneath without shifting height.
-    let bottom_divider_opacity = ((collapse - 0.01) / 0.24).clamp(0.0, 1.0);
     let mask_params = compute_hero_list_mask(hero_height, page_height);
 
     ArtistHeroLayout {
@@ -491,7 +483,6 @@ pub(crate) fn compute_artist_hero_layout(input: ArtistHeroInput) -> ArtistHeroLa
         favorite_diameter,
         favorite_glyph_size,
         is_ultra_narrow,
-        bottom_divider_opacity,
         mask_params,
     }
 }
@@ -692,7 +683,6 @@ mod tests {
         approx(expanded.hero_height, 320.0);
         approx(expanded.collapse, 0.0);
         assert!(expanded.cover_visible);
-        approx(expanded.bottom_divider_opacity, 0.0);
 
         // Cover visibility threshold is strictly > 230.0
         let above = compute_artist_hero_layout(default_input(w, h, 320.0 - 230.1));
@@ -704,7 +694,6 @@ mod tests {
         let at = compute_artist_hero_layout(default_input(w, h, 320.0 - 230.0));
         assert!(!at.cover_visible);
         approx(at.cover_size, 0.0);
-        assert!(at.bottom_divider_opacity > 0.0);
 
         let below = compute_artist_hero_layout(default_input(w, h, 320.0 - 229.9));
         assert!(!below.cover_visible);
@@ -728,7 +717,6 @@ mod tests {
         approx(collapsed.play_diameter, 38.0);
         approx(collapsed.title_font_size, 21.0);
         approx(collapsed.favorite_diameter, 34.0);
-        approx(collapsed.bottom_divider_opacity, 1.0);
 
         // Return to top (including negative scrollOffset clamped to 0)
         let returned =
