@@ -107,7 +107,7 @@ impl Storage {
 
     /// 从存储载入 `StorageData`；出现任何错误时使用 `StorageData::default`
     pub fn load_or_default(&self) -> StorageData {
-        fs::File::open(&self.path)
+        let mut data=fs::File::open(&self.path)
             .and_then(|file| {
                 serde_json::from_reader(file)
                     .map_err(|e| e.into())
@@ -137,7 +137,13 @@ impl Storage {
                     warn!("could not load `AppState` {:?}", e);
                 }
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // The original 250ms browse checkpoint is newer than the periodic
+        // app-data snapshot. A valid empty map intentionally clears memory.
+        if let Some(offsets)=super::scroll_checkpoint::load(&super::scroll_checkpoint::path_for(&self.path)) {
+            data.library_scroll_offsets=offsets;
+        }
+        data
     }
 }
 

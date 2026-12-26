@@ -369,7 +369,7 @@ impl FilesView {
 
     pub fn get_scroll_offset(&self) -> f32 {
         let offset = self.scroll_handle.0.borrow().base_handle.offset();
-        (-offset.y).into()
+        self.pending_scroll.unwrap_or_else(||(-offset.y).into())
     }
 
     pub fn expanded_paths(&self) -> Vec<PathBuf> {

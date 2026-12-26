@@ -135,6 +135,7 @@ pub struct ListenFreeDiscover {
     id: ElementId,
     bridge: Rc<RefCell<DiscoverBridge>>,
     vertical_scroll: ScrollHandle,
+    pending_external_scroll: Option<(u64,f32)>,
     artwork_renderer: Option<DiscoverArtworkRenderer>,
     on_event: Option<DiscoverEventHandler>,
     origin_instant: Instant,
@@ -146,6 +147,7 @@ impl ListenFreeDiscover {
             id: ElementId::Name(SharedString::from("listenfree-discover-page")),
             bridge: Rc::new(RefCell::new(DiscoverBridge::new(snapshot))),
             vertical_scroll: ScrollHandle::new(),
+            pending_external_scroll:None,
             artwork_renderer: None,
             on_event: None,
             origin_instant: Instant::now(),
@@ -159,6 +161,20 @@ impl ListenFreeDiscover {
 
     pub fn vertical_scroll_handle(&self) -> ScrollHandle {
         self.vertical_scroll.clone()
+    }
+
+    pub(crate) fn persisted_scroll(&self)->f32{
+        self.pending_external_scroll.map(|(_,y)|y)
+            .unwrap_or_else(||f32::from(-self.vertical_scroll.offset().y).max(0.))
+    }
+    /// Do not clamp a persisted position against a placeholder/default
+    /// layout before the real directory and actual window have been painted.
+    pub(crate) fn restore_persisted_y(&mut self,y:f32,cx:&mut Context<Self>){
+        let snapshot=self.snapshot();
+        if snapshot.remember_scroll_position && y.is_finite(){
+            self.pending_external_scroll=Some((snapshot.generation,y.max(0.)));
+            cx.notify();
+        }
     }
 
     pub fn set_on_event(&mut self, handler: DiscoverEventHandler) {
@@ -179,12 +195,16 @@ impl ListenFreeDiscover {
     }
 
     pub fn sync_snapshot(&mut self, next: Arc<DiscoverSnapshot>, cx: &mut Context<Self>) {
+        let remember_off=self.snapshot().remember_scroll_position && !next.remember_scroll_position;
+        if !next.remember_scroll_position || self.pending_external_scroll.is_some_and(|(generation,_)|generation!=next.generation){
+            self.pending_external_scroll=None;
+        }
         let now_ms = self.now_ms();
         let reset = {
             let mut bridge = self.bridge.borrow_mut();
             bridge.model.sync_snapshot(next, now_ms)
         };
-        if reset {
+        if reset || remember_off {
             self.vertical_scroll.set_offset(point(px(0.0), px(0.0)));
             let mut bridge = self.bridge.borrow_mut();
             bridge.applied_vertical_rev = bridge.model.vertical_scroll_revision();
@@ -1079,6 +1099,24 @@ impl Render for ListenFreeDiscover {
             None => root.w_full().h_full(),
         };
 
+        let restore_probe=self.pending_external_scroll.map(|pending|{
+            let scroll=self.vertical_scroll.clone();
+            let weak=cx.weak_entity();
+            canvas(|_,_,_|(),move|_,_,_,cx|{
+                let max_y=f32::from(scroll.max_offset().y);
+                // Original ScrollPosition waits for scrollable content.
+                if max_y<=0. || f32::from(scroll.bounds().size.height)<=0. {return;}
+                let weak=weak.clone();
+                cx.defer(move |cx|{let _=weak.update(cx,|this,cx|{
+                    if this.pending_external_scroll!=Some(pending){return;}
+                    this.pending_external_scroll=None;
+                    let y=pending.1.clamp(0.,max_y);
+                    this.vertical_scroll.set_offset(point(px(0.),px(-y)));
+                    this.bridge.borrow_mut().model.set_vertical_scroll(y);
+                    cx.notify();
+                });});
+            }).absolute().inset_0()
+        });
         root.child(probe)
             .child(
                 div()
@@ -1098,6 +1136,7 @@ impl Render for ListenFreeDiscover {
                     .child(daily_section)
                     .child(history_section),
             )
+            .when_some(restore_probe,|root,probe|root.child(probe))
             .into_any_element()
     }
 }

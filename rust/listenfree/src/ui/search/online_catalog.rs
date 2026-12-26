@@ -267,11 +267,30 @@ impl DetailSort{
         }
     }
 }
+/// Stable provider/category identity, never a session route serial, title,
+/// query, URL or private account data. Hashing keeps the checkpoint opaque.
+fn collection_scroll_key(item:&CatalogItem)->String{
+    use sha2::{Digest,Sha256};
+    let key=serde_json::to_vec(&(item.provider.id(),match item.category {
+        CatalogCategory::Albums=>"album", CatalogCategory::Playlists=>"playlist", CatalogCategory::Songs=>"song"
+    },&item.id)).expect("fixed catalog identity");
+    let hash=Sha256::digest(key).iter().map(|b|format!("{b:02x}")).collect::<String>();
+    format!("online-detail/{hash}")
+}
+fn search_scroll_key(category:SearchCategory)->&'static str{
+    match category{
+        SearchCategory::Songs=>"online-search/songs",
+        SearchCategory::Albums=>"online-search/albums",
+        SearchCategory::Playlists=>"online-search/playlists",
+    }
+}
+
 struct DetailEntry {
     id: u64,
     item: CatalogItem,
     result: Option<Result<CatalogDetail, CatalogError>>,
     scroll: UniformListScrollHandle,
+    pending_scroll_restore:Option<f32>,
     filter_query:String,
     sort:DetailSort,
     projection_ready:bool,
@@ -360,6 +379,8 @@ pub struct OnlineCatalog {
     last_navigation_route:Option<ViewSwitchMessage>,
     request_serial: u64,
     height: f32,
+    initial_scroll:std::collections::HashMap<String,f32>,
+    remember_scroll:bool,
 }
 impl OnlineCatalog {
     fn new(cx: &mut Context<Self>) -> Self {
@@ -645,6 +666,10 @@ impl OnlineCatalog {
                 }).is_err(){break;}
             }
         }).detach();
+        let remember_scroll=cx.global::<SettingsGlobal>().model.read(cx).interface.remember_scroll_position;
+        let initial_scroll=if remember_scroll {cx.global::<Models>().library_scroll_offsets.iter()
+            .filter(|(key,value)|crate::ui::library::valid_online_scroll_key(key)&&value.is_finite())
+            .map(|(k,v)|(k.clone(),*v)).collect()} else {Default::default()};
         Self {
             saved_catalog,
             toolbar,
@@ -680,6 +705,29 @@ impl OnlineCatalog {
             last_navigation_route:None,
             request_serial: 0,
             height: 600.,
+            initial_scroll,
+            remember_scroll,
+        }
+    }
+    pub(crate) fn persisted_scroll(&self,cx:&App)->Option<(String,f32)> {
+        if !self.remember_scroll {return None;}
+        let route=cx.global::<Models>().switcher_model.read(cx).current();
+        match route{
+            ViewSwitchMessage::OnlineDiscover if self.home.is_some()=>Some(("online-discover".into(),
+                self.discover.read(cx).persisted_scroll())),
+            ViewSwitchMessage::OnlineSearch if !self.state.busy && !self.rows.is_empty()=>{
+                let y=if self.state.category==SearchCategory::Songs {
+                    f32::from(-self.song_scroll.offset().y)
+                }else{self.grid.read(cx).save_scroll_state().scroll_y};
+                Some((search_scroll_key(self.state.category).into(),y.max(0.)))
+            },
+            ViewSwitchMessage::OnlineCollection(id,_)=>{
+                let entry=self.details.get(&id)?;
+                if entry.result.as_ref()?.as_ref().ok()?.tracks.is_empty(){return None;}
+                let y=entry.pending_scroll_restore.unwrap_or_else(||f32::from(-entry.scroll.0.borrow().base_handle.offset().y));
+                Some((collection_scroll_key(&entry.item),y.max(0.)))
+            },
+            _=>None,
         }
     }
     fn on_route(&mut self, cx: &mut Context<Self>) {
@@ -821,6 +869,7 @@ impl OnlineCatalog {
         } else {
             self.detail_serial += 1;
             let id = self.detail_serial;
+            let pending_scroll_restore=self.initial_scroll.remove(&collection_scroll_key(&item));
             self.details.insert(
                 id,
                 DetailEntry {
@@ -828,6 +877,7 @@ impl OnlineCatalog {
                     item,
                     result: None,
                     scroll: UniformListScrollHandle::new(),
+                    pending_scroll_restore,
                     filter_query:String::new(),sort:DetailSort::default(),projection_ready:false,filter_index:None,filtered:Vec::new(),suggestions:Vec::new(),
                 },
             );
@@ -856,9 +906,18 @@ impl OnlineCatalog {
             let base=&entry.scroll.0.borrow().base_handle;
             let row_height=crate::ui::library_table::listenfree_song_layout::compute_song_metrics(
                 crate::ui::library_table::listenfree_song_layout::is_compact_width((self.width-48.).max(0.))).row_height;
-            let max=(row_height*entry.visible_rows().len() as f32-f32::from(base.bounds().size.height)).max(0.);
-            let y=f32::from(base.offset().y);
-            base.set_offset(gpui::point(px(0.),px(y.clamp(-max,0.))));
+            let max=(row_height*entry.visible_rows().len() as f32
+                +meliora_ui_core::navigation::FLOATING_ISLAND_SCROLL_CLEARANCE
+                -f32::from(base.bounds().size.height)).max(0.);
+            // Only consume a persisted anchor once actual rows exist. The
+            // measured uniform list then clamps it to the full new viewport.
+            if !entry.visible_rows().is_empty() && query.is_empty() && let Some(y)=entry.pending_scroll_restore.take(){
+                base.set_offset(gpui::point(px(0.),px(-y.max(0.))));
+            }else{
+                if !query.is_empty(){entry.pending_scroll_restore=None;}
+                let y=f32::from(base.offset().y);
+                base.set_offset(gpui::point(px(0.),px(y.clamp(-max,0.))));
+            }
         }
         let suggestions=entry.suggestions.clone();
         if nav.read(cx).route_title(scope)!=Some(title.as_str()) || nav.read(cx).route_suggestions(scope)!=suggestions.as_slice(){
@@ -1161,6 +1220,15 @@ impl OnlineCatalog {
         self.state.reduced_motion = settings.reduced_motion;
         self.state.bright_motion_style = settings.motion_style.is_bright();
         let remember = settings.remember_scroll_position;
+        if self.remember_scroll && !remember {
+            self.initial_scroll.clear();
+            self.song_scroll.set_offset(point(px(0.),px(0.)));
+            for entry in self.details.values_mut(){
+                entry.pending_scroll_restore=None;
+                entry.scroll.0.borrow().base_handle.set_offset(point(px(0.),px(0.)));
+            }
+        }
+        self.remember_scroll=remember;
         let bili_enabled=settings.bilibili_source_enabled;
         if !bili_enabled && self.state.bilibili_enabled {
             if self.state.platform==SearchPlatform::Bili {
@@ -1295,6 +1363,19 @@ impl OnlineCatalog {
             .update(cx, |v, cx| v.sync_state(self.state.clone(), cx));
         self.grid
             .update(cx, |v, cx| v.sync_snapshot(Arc::new(snapshot), cx));
+        if remember && cx.global::<Models>().switcher_model.read(cx).current()==ViewSwitchMessage::OnlineSearch
+            && !self.state.busy && !self.rows.is_empty() {
+            if let Some(y)=self.initial_scroll.remove(search_scroll_key(self.state.category)){
+                if self.state.category==SearchCategory::Songs {
+                    self.song_scroll.set_offset(point(px(0.),px(-y.max(0.))));
+                }else{
+                    self.grid.update(cx,|view,cx|{
+                        let mut saved=view.save_scroll_state(); saved.scroll_y=y.max(0.);
+                        view.restore_scroll_state(&saved,cx);
+                    });
+                }
+            }
+        }
         let unavailable = || DiscoverSectionStatus::Unavailable {
             reason: Some(
                 localized(
@@ -1436,6 +1517,11 @@ impl OnlineCatalog {
         };
         self.discover
             .update(cx, |v, cx| v.sync_snapshot(Arc::new(discover), cx));
+        if remember && self.home.is_some() && !self.home_busy
+            && cx.global::<Models>().switcher_model.read(cx).current()==ViewSwitchMessage::OnlineDiscover
+            && let Some(y)=self.initial_scroll.remove("online-discover") {
+            self.discover.update(cx,|view,cx|view.restore_persisted_y(y,cx));
+        }
         cx.notify();
     }
     fn set_size(&mut self, w: f32, h: f32, cx: &mut Context<Self>) {
@@ -2326,10 +2412,25 @@ mod discover_play_tests {
 #[cfg(test)]
 mod detail_filter_tests {
     use super::{CatalogItem,CatalogProvider,CatalogCategory,CatalogDetail,DetailEntry,DetailSort,DetailSortColumn,
-        OnlineCollectionKind,ViewSwitchMessage,online_detail_filter_index,online_detail_kind,is_online_search_route};
+        OnlineCollectionKind,ViewSwitchMessage,online_detail_filter_index,online_detail_kind,is_online_search_route,collection_scroll_key};
     use gpui::UniformListScrollHandle;
     fn make(id:&str,title:&str,artist:&str,album:&str)->CatalogItem{
         CatalogItem{provider:CatalogProvider::Kuwo,category:CatalogCategory::Songs,id:id.into(),title:title.into(),artist:artist.into(),album:album.into(),album_id:None,duration_ms:None,count:None,artwork:None}
+    }
+    #[test]
+    fn persisted_online_detail_keys_ignore_display_and_distinguish_provider_kind_id(){
+        let mut item=CatalogItem {provider:CatalogProvider::Kuwo,category:CatalogCategory::Albums,
+            id:"12345".into(),title:"Private title".into(),artist:String::new(),album:String::new(),
+            album_id:None,duration_ms:None,count:None,artwork:None};
+        let original=collection_scroll_key(&item);
+        assert!(crate::ui::library::valid_online_scroll_key(&original));
+        assert_eq!(original.len(),"online-detail/".len()+64);
+        assert!(!original.contains("Private title"));
+        item.title="Renamed".into();
+        assert_eq!(collection_scroll_key(&item),original);
+        item.id="67890".into(); assert_ne!(collection_scroll_key(&item),original);
+        item.id="12345".into(); item.provider=CatalogProvider::Netease; assert_ne!(collection_scroll_key(&item),original);
+        item.provider=CatalogProvider::Kuwo; item.category=CatalogCategory::Playlists; assert_ne!(collection_scroll_key(&item),original);
     }
     #[test]
     fn online_detail_filter_preserves_server_order_and_title_suggestion_rules(){
@@ -2350,7 +2451,7 @@ mod detail_filter_tests {
         collection.category=CatalogCategory::Playlists;
         let tracks=vec![make("1","Same","Alpha","Album"),make("2","Other","Beta","No cover"),make("3","Same","Gamma","Other")];
         let mut entry=DetailEntry{id:1,item:collection.clone(),result:Some(Ok(CatalogDetail{collection,
-            tracks:tracks.clone(),total:Some(3),play_count:None})),scroll:UniformListScrollHandle::new(),
+            tracks:tracks.clone(),total:Some(3),play_count:None})),scroll:UniformListScrollHandle::new(),pending_scroll_restore:None,
             filter_query:String::new(),sort:DetailSort::default(),projection_ready:false,filter_index:None,filtered:Vec::new(),suggestions:Vec::new()};
         assert_eq!(entry.visible_rows(),tracks);
         assert!(entry.refresh_filter("same",false));

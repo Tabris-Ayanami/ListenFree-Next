@@ -68,6 +68,7 @@ pub struct OnlinePlaylistHost {
     covers: Rc<RefCell<BTreeMap<String, String>>>,
     pending: Option<tokio::task::AbortHandle>,
     loaded: bool,
+    initial_scroll:Option<f32>,
 }
 impl OnlinePlaylistHost {
     fn new(cx: &mut Context<Self>) -> Self {
@@ -116,6 +117,9 @@ impl OnlinePlaylistHost {
                 this.sync(cx);
             }
         }).detach();
+        let initial_scroll=cx.global::<SettingsGlobal>().model.read(cx).interface.remember_scroll_position
+            .then(||cx.global::<Models>().library_scroll_offsets.get("online-playlists").copied()).flatten()
+            .filter(|y|y.is_finite());
         Self {
             view,
             state,
@@ -125,7 +129,13 @@ impl OnlinePlaylistHost {
             covers,
             pending: None,
             loaded: false,
+            initial_scroll,
         }
+    }
+    pub(crate) fn persisted_scroll(&self,cx:&App)->Option<f32>{
+        if !self.state.remember_scroll{return None;}
+        self.initial_scroll.or_else(||(!self.rows.is_empty()).then(||
+            f32::from(-self.view.read(cx).scroll_handle().0.borrow().base_handle.offset().y).max(0.)))
     }
     fn on_route(&mut self, cx: &mut Context<Self>) {
         if is_scope(cx) {
@@ -382,6 +392,7 @@ impl OnlinePlaylistHost {
             style: if settings.motion_style.is_bright(){OnlinePlaylistMotionStyle::Bright}else{OnlinePlaylistMotionStyle::Elegant},
         };
         self.state.remember_scroll = settings.remember_scroll_position;
+        if !self.state.remember_scroll {self.initial_scroll=None;}
         let p = provider(self.state.platform);
         self.state.capabilities.allow_sort = p.supports_sort();
         self.state.capabilities.allow_open_collection = p.detail_provider().is_some();
@@ -435,6 +446,14 @@ impl OnlinePlaylistHost {
         self.view.update(cx, |v, cx| {
             v.sync_snapshot(Arc::new(self.state.clone()), cx)
         });
+        if self.state.remember_scroll && self.loaded && !self.rows.is_empty() && is_scope(cx)
+            && let Some(y)=self.initial_scroll.take(){
+            self.view.update(cx,|view,cx|{
+                let mut saved=view.save_navigation_state();
+                saved.scroll_y=y.max(0.);
+                view.restore_navigation_state(&saved,cx);
+            });
+        }
         cx.notify();
     }
 }

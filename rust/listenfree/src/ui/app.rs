@@ -1057,6 +1057,7 @@ pub fn run() -> anyhow::Result<()> {
             playback_session.shuffle,
             initial_repeat,
         );
+        super::scroll_checkpoint::setup(cx,&data_dir.join("app_data.json"));
         startup_step!("models built");
 
         // 唤醒恢复出来的在线队列条目：签名流 URL 在应用关闭期间过期了，
@@ -1281,6 +1282,7 @@ pub fn run() -> anyhow::Result<()> {
                 // （改它需要把守卫逻辑挪进本闭包，超出最小改动）。
                 crate::ui::desktop_lyrics::persist_now(cx);
                 let data = capture_storage_data(cx);
+                let scroll=super::scroll_checkpoint::finish(cx,data.library_scroll_offsets.clone());
                 let storage = storage.clone();
 
                 // 刷出最后那段未听完的记录，免得一次会话的最后几秒丢失。
@@ -1294,6 +1296,7 @@ pub fn run() -> anyhow::Result<()> {
                 let stats_pool = cx.global::<Pool>().0.clone();
 
                 cx.background_executor().spawn(async move {
+                    if let Some(scroll)=scroll {scroll.execute();}
                     storage.save(&data);
                     if !pending_rows.is_empty() {
                         meliora_core::RUNTIME

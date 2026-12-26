@@ -404,7 +404,7 @@ where
                 view_mode,
                 grid_scroll_handle,
                 items: None,
-                unfiltered_items:None,route_index:None,route_query,applied_route_query:String::new(),route_load_pending:false,filter_scrolls:Default::default(),pending_filter_scroll:None,
+                unfiltered_items:None,route_index:None,route_query,applied_route_query:String::new(),route_load_pending:false,filter_scrolls:Default::default(),pending_filter_scroll:initial_scroll_offset,
                 rows_generation: 0,
                 prefetch_state,
                 sort_method,
@@ -526,6 +526,7 @@ where
     }
 
     pub fn get_scroll_offset(&self, cx: &App) -> f32 {
+        if let Some(pending)=self.pending_filter_scroll {return pending;}
         let offset = match *self.view_mode.read(cx) {
             TableViewMode::List => self
                 .list_vertical_scroll_handle

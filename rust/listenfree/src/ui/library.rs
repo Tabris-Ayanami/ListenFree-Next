@@ -62,6 +62,7 @@ struct ScrollStateStorage {
     /// 歌手/歌单。存取两侧都是原始 offset 值的原样往返（不做符号归一）。
     scroll_offsets: FxHashMap<ViewSwitchMessage, f32>,
     flow_album_index: Option<usize>,
+    online_offsets: std::collections::HashMap<String,f32>,
     files_expanded: Vec<PathBuf>,
     my_lists_state: Option<my_lists::MyListsNavigationState>,
 }
@@ -102,6 +103,15 @@ fn parse_persisted_scroll_key(key: &str) -> Option<ViewSwitchMessage> {
     })
 }
 
+pub(crate) fn valid_online_scroll_key(key:&str)->bool {
+    matches!(key,"online-discover"|"online-playlists"|"online-search/songs"|"online-search/albums"|"online-search/playlists")
+    || key.strip_prefix("online-detail/").is_some_and(|hash|
+        hash.len()==64 && hash.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+pub(crate) fn valid_persisted_scroll_key(key:&str)->bool{
+    key=="album-flow" || parse_persisted_scroll_key(key).is_some() || valid_online_scroll_key(key)
+}
+
 impl ScrollStateStorage {
     fn from_saved(saved: &std::collections::HashMap<String, f32>) -> Self {
         let scroll_offsets = saved
@@ -120,6 +130,8 @@ impl ScrollStateStorage {
         Self {
             scroll_offsets,
             flow_album_index:saved.get("album-flow").filter(|v|v.is_finite()&&**v>=0.).map(|v|*v as usize),
+            online_offsets:saved.iter().filter(|(k,v)|valid_online_scroll_key(k)&&v.is_finite())
+                .map(|(k,v)|(k.clone(),*v)).collect(),
             my_lists_state,
             files_expanded: Vec::new(),
         }
@@ -136,6 +148,7 @@ impl ScrollStateStorage {
             })
             .collect();
         if let Some(index)=self.flow_album_index{offsets.insert("album-flow".into(),index as f32);}
+        offsets.extend(self.online_offsets.iter().map(|(k,v)|(k.clone(),*v)));
         offsets
     }
 }
@@ -583,11 +596,17 @@ impl Library {
                 Some(v.read(cx).get_scroll_offset()),
             ),
             #[cfg(feature = "online_sources")]
-            LibraryView::OnlineCatalog(_) => (ViewSwitchMessage::OnlineSearch, None),
+            LibraryView::OnlineCatalog(v) => {
+                if let Some((key,y))=v.read(cx).persisted_scroll(cx) {scroll_state.online_offsets.insert(key,y);}
+                (ViewSwitchMessage::OnlineSearch,None)
+            },
             #[cfg(feature = "online_sources")]
             LibraryView::Radio(_) => (ViewSwitchMessage::Radio, None),
             #[cfg(feature = "online_sources")]
-            LibraryView::OnlinePlaylists(_) => (ViewSwitchMessage::OnlinePlaylists, None),
+            LibraryView::OnlinePlaylists(v) => {
+                if let Some(y)=v.read(cx).persisted_scroll(cx) {scroll_state.online_offsets.insert("online-playlists".into(),y);}
+                (ViewSwitchMessage::OnlinePlaylists,None)
+            },
             // 在线页的滚动记忆暂不持久化（页面每次切标签重建）
             #[cfg(feature = "kugou")]
             LibraryView::KugouPlaylists(_) => (ViewSwitchMessage::KugouPlaylists, None),
@@ -771,7 +790,10 @@ impl Library {
             cx.subscribe(
                 &switcher_model,
                 move |this: &mut Library, m, message, cx| {
-                    if this.try_close_flow_collection(*message,&m,cx){return;}
+                    if this.try_close_flow_collection(*message,&m,cx){
+                        super::scroll_checkpoint::schedule(cx);
+                        return;
+                    }
                     let previous=m.read(cx).current();
                     let candidate=match (&this.view,*message){
                         (LibraryView::Album(album),ViewSwitchMessage::Release(id,None)) if !two_column_enabled(cx) => {
@@ -871,6 +893,9 @@ impl Library {
                         }
                     }
                     this.sync_visible_views(&m, cx);
+                    if destination!=previous || *message==ViewSwitchMessage::Refresh {
+                        super::scroll_checkpoint::schedule(cx);
+                    }
                     cx.notify();
                 },
             )
@@ -1283,7 +1308,31 @@ impl Render for Library {
             .max_w_full()
             .max_h_full()
             .overflow_hidden()
+            .relative()
+            .capture_key_down(|event,_,cx|{
+                if matches!(event.keystroke.key.as_str(),"up"|"down"|"left"|"right"|"pageup"|"pagedown"|"home"|"end"){
+                    super::scroll_checkpoint::schedule(cx);
+                }
+            })
             .child(content)
+            .child(canvas(|_,_,_|(),|bounds,_,window,_|{
+                window.on_mouse_event(move |event:&ScrollWheelEvent,phase,_,cx|{
+                    if phase==DispatchPhase::Capture && bounds.contains(&event.position) {
+                        super::scroll_checkpoint::schedule(cx);
+                    }
+                });
+                window.on_mouse_event(move |event:&MouseMoveEvent,phase,_,cx|{
+                    if phase==DispatchPhase::Capture && event.pressed_button==Some(MouseButton::Left)
+                        && bounds.contains(&event.position) {
+                        super::scroll_checkpoint::schedule(cx);
+                    }
+                });
+                window.on_mouse_event(move |event:&MouseUpEvent,phase,_,cx|{
+                    if phase==DispatchPhase::Capture && event.button==MouseButton::Left {
+                        super::scroll_checkpoint::schedule(cx);
+                    }
+                });
+            }).absolute().inset_0())
             .child(self.update_playlist.clone())
     }
 }

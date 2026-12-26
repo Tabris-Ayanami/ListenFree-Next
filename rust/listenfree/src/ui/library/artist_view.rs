@@ -156,7 +156,8 @@ impl ArtistView {
     }
 
     pub fn get_scroll_offset(&self, _cx: &App) -> f32 {
-        (-self.scroll.0.borrow().base_handle.offset().y).into()
+        self.restore.or(self.pending_filter_scroll).unwrap_or_else(||
+            (-self.scroll.0.borrow().base_handle.offset().y).into())
     }
 }
 

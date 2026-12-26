@@ -540,7 +540,8 @@ impl MyListsView {
 
     /// Returns the current vertical scroll offset (`>= 0.0`) for scroll memory.
     pub fn get_scroll_offset(&self, _cx: &App) -> f32 {
-        let offset: f32 = (-self.scroll.0.borrow().base_handle.offset().y).into();
+        let offset: f32 = self.restore_scroll.unwrap_or_else(||
+            (-self.scroll.0.borrow().base_handle.offset().y).into());
         offset.max(0.0)
     }
 
@@ -553,7 +554,8 @@ impl MyListsView {
     }
 
     fn get_scroll_offset_unchecked(&self) -> f32 {
-        let offset: f32 = (-self.scroll.0.borrow().base_handle.offset().y).into();
+        let offset: f32 = self.restore_scroll.unwrap_or_else(||
+            (-self.scroll.0.borrow().base_handle.offset().y).into());
         offset.max(0.0)
     }
 
