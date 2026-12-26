@@ -136,11 +136,15 @@ fn bool_setting(key: &str, s: &Settings) -> Option<bool> {
         "window.startInFullScreen" => Some(s.interface.start_in_full_screen),
         "window.askBeforeClosing" => Some(s.interface.ask_before_closing),
         #[cfg(windows)]
+        "tray.enabled" => Some(s.interface.tray_enabled),
+        #[cfg(windows)]
         "window.showTaskbarProgress" => Some(s.interface.show_taskbar_progress),
         _ => None,
     }
 }
 fn toggle(key: &str, cx: &mut App) {
+    #[cfg(windows)]
+    if key=="tray.enabled" && !crate::tray::tray_settings_available() {return;}
     #[cfg(windows)]
     if key == "window.showTaskbarProgress" && !crate::controllers::taskbar::available(cx) { return; }
     let s = cx.global::<SettingsGlobal>().model.read(cx);
@@ -180,6 +184,8 @@ fn toggle(key: &str, cx: &mut App) {
         "window.startInFullScreen" => s.interface.start_in_full_screen = !old,
         "window.askBeforeClosing" => s.interface.ask_before_closing = !old,
         #[cfg(windows)]
+        "tray.enabled" => s.interface.tray_enabled = !old,
+        #[cfg(windows)]
         "window.showTaskbarProgress" => s.interface.show_taskbar_progress = !old,
         _ => {}
     });
@@ -215,11 +221,13 @@ fn select_value(key: &str, s: &Settings) -> Option<&'static str> {
             _ => "Dark",
         }),
         #[cfg(windows)]
-        "window.closeAction" => Some(if s.interface.close_to_tray {
+        "window.closeAction" => Some(if s.interface.tray_enabled && s.interface.close_to_tray {
             "MinimizeToTray"
         } else {
             "Quit"
         }),
+        #[cfg(windows)]
+        "tray.iconStyle" => Some(s.interface.tray_icon_style.setting_value()),
         _ => None,
     }
 }
@@ -303,9 +311,17 @@ fn select(key: &str, value: &str, cx: &mut App) {
             save(cx, |s| s.interface.theme = Some(theme.to_string()));
         }
         #[cfg(windows)]
-        ("window.closeAction", "Quit" | "MinimizeToTray") if crate::tray::tray_available() => save(cx, |s| {
-            s.interface.close_to_tray = value == "MinimizeToTray"
+        ("window.closeAction", "Quit" | "MinimizeToTray") if crate::tray::tray_settings_available() => save(cx, |s| {
+            if s.interface.tray_enabled {
+                s.interface.close_to_tray = value == "MinimizeToTray";
+            }
         }),
+        #[cfg(windows)]
+        ("tray.iconStyle", value) if crate::tray::tray_settings_available() => {
+            if let Some(style)=meliora_settings::interface::TrayIconStyle::from_setting(value) {
+                save(cx,|s|if s.interface.tray_enabled {s.interface.tray_icon_style=style;});
+            }
+        },
         _ => {}
     }
 }
@@ -1269,16 +1285,26 @@ impl OriginalSettings {
                 }).into_any_element();
             }
         }
+        #[cfg(windows)]
+        if matches!(r.key,"window.closeAction"|"tray.iconStyle") && !s.interface.tray_enabled {
+            let selected=select_value(r.key,s).unwrap_or("Quit");
+            let label=r.options.iter().find(|o|o.value==selected).map(|o|o.label.get(chinese)).unwrap_or(r.initial.get(chinese));
+            return div().w(px(206.)).h(px(34.)).rounded(px(5.)).items_center().flex()
+                .px(px(10.)).border_1().border_color(rgba(p.divider_rgba)).opacity(0.55)
+                .child(label).into_any_element();
+        }
         let toggle_value = bool_setting(r.key, s).filter(|_| {
             #[cfg(windows)]
             if r.key == "window.showTaskbarProgress" {
                 return crate::controllers::taskbar::available(cx);
             }
+            #[cfg(windows)]
+            if r.key=="tray.enabled" {return crate::tray::tray_settings_available();}
             true
         });
         let select_value = select_value(r.key, s).filter(|_| {
             #[cfg(windows)]
-            if r.key == "window.closeAction" { return crate::tray::tray_available(); }
+            if matches!(r.key,"window.closeAction"|"tray.iconStyle") { return crate::tray::tray_settings_available(); }
             true
         });
         if let Some(value) = toggle_value {
@@ -1414,7 +1440,7 @@ impl OriginalSettings {
         }
         let pending = if matches!(r.key, "account.netease.inputCookie" | "account.bilibili.inputCookie") {
             L("安全凭据服务仅支持 Windows 构建", "Protected credentials require the Windows build").get(chinese)
-        } else if matches!(r.key, "window.showTaskbarProgress" | "window.closeAction") {
+        } else if matches!(r.key, "window.showTaskbarProgress" | "window.closeAction" | "tray.enabled" | "tray.iconStyle") {
             L("当前系统不可用", "Unavailable on this system").get(chinese)
         } else { L("待接入", "Not implemented").get(chinese) };
         let disabled = match r.kind {
@@ -1431,7 +1457,7 @@ impl OriginalSettings {
                         .flex()
                         .items_center()
                         .px(px(2.))
-                        .when(if r.key == "window.showTaskbarProgress" { s.interface.show_taskbar_progress } else { r.initial.0 == "开启" }, |d| d.justify_end())
+                        .when(if r.key == "window.showTaskbarProgress" { s.interface.show_taskbar_progress } else if r.key=="tray.enabled" {s.interface.tray_enabled} else { r.initial.0 == "开启" }, |d| d.justify_end())
                         .opacity(0.55)
                         .child(div().size(px(22.)).rounded_full().bg(rgb(0xffffff))),
                 )

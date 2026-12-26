@@ -69,17 +69,18 @@ pub(crate) fn request_quit(window: &mut Window, cx: &mut App) -> bool {
     if pending(cx) || window.has_active_prompt() {
         return false;
     }
-    let (ask, chinese) = cx.try_global::<SettingsGlobal>().map(|global| {
+    let (ask, chinese, tray_enabled) = cx.try_global::<SettingsGlobal>().map(|global| {
         let settings=global.model.read(cx);
         (settings.interface.ask_before_closing,
-         settings.interface.language.is_empty() || settings.interface.language.starts_with("zh"))
-    }).unwrap_or((true,true));
+         settings.interface.language.is_empty() || settings.interface.language.starts_with("zh"), settings.interface.tray_enabled)
+    }).unwrap_or((true,true,true));
     let core_tray = cx.try_global::<PlaybackInterface>()
         .is_some_and(|interface| interface.remote_tray_profile().is_some());
     let remote = cx.try_global::<PlaybackInterface>().is_some_and(PlaybackInterface::is_remote)
-        && !core_tray;
+        && !core_tray && tray_enabled;
+    let quit_core = core_tray || !tray_enabled;
     if !ask {
-        if core_tray { quit_player(cx); } else { cx.quit(); }
+        if quit_core { quit_player(cx); } else { cx.quit(); }
         return false;
     }
 
@@ -112,7 +113,7 @@ pub(crate) fn request_quit(window: &mut Window, cx: &mut App) -> bool {
             // that asked for confirmation has been destroyed.
             if accepted && crate::ui::app::find_main_window(cx).is_some_and(|main|
                 AnyWindowHandle::from(main).window_id() == window_id) {
-                if core_tray { quit_player(cx); } else { cx.quit(); }
+                if quit_core { quit_player(cx); } else { cx.quit(); }
             }
         });
     }).detach();

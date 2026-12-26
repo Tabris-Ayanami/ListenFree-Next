@@ -8,6 +8,7 @@ use crate::{
 };
 use anyhow::{Context as _, Result, ensure};
 use sha2::{Digest, Sha256};
+use meliora_settings::interface::TrayIconStyle;
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
@@ -30,9 +31,9 @@ use windows::{
             Shell::{ExtractIconExW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
                 NOTIFYICONDATAW, NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_MESSAGE, Shell_NotifyIconW},
             WindowsAndMessaging::{
-                AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW,
+                AllowSetForegroundWindow, AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW,
                 DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-                FindWindowExW, GetCursorPos, GetWindowThreadProcessId, HICON, HMENU, HWND_MESSAGE,
+                FindWindowExW, GetCursorPos, GetWindowThreadProcessId, HICON, HMENU, HWND_MESSAGE, IMAGE_FLAGS,
                 MF_SEPARATOR, MF_STRING, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
                 PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT, RegisterClassW,
                 RegisterWindowMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetForegroundWindow,
@@ -240,7 +241,10 @@ impl Wake {
     fn notify(&self) { let _ = unsafe { SetEvent(self.handle()) }; }
 }
 impl Drop for Wake { fn drop(&mut self) { let _ = unsafe { CloseHandle(self.handle()) }; } }
+type Config = (bool, TrayIconStyle, mpsc::SyncSender<Result<()>>);
 struct Shared {
+    config: mpsc::SyncSender<Config>,
+    enabled: AtomicBool,
     state: Mutex<TrayState>, wake: Wake, stop: AtomicBool, active: AtomicBool, hwnd: AtomicUsize,
 }
 #[derive(Clone)]
@@ -248,22 +252,35 @@ pub(crate) struct TrayEvents(Arc<Shared>);
 impl TrayEvents {
     pub(crate) fn publish(&self, event: &PlaybackEvent) {
         if self.0.stop.load(Ordering::Acquire) { return; }
-        if self.0.state.lock().unwrap_or_else(|p| p.into_inner()).ingest(event) { self.0.wake.notify(); }
+        if self.0.state.lock().unwrap_or_else(|p| p.into_inner()).ingest(event)
+            && self.0.enabled.load(Ordering::Acquire) { self.0.wake.notify(); }
+    }
+    pub(crate) fn configure(&self, enabled: bool, style: TrayIconStyle) -> Result<()> {
+        ensure!(!self.0.stop.load(Ordering::Acquire), "core tray stopped");
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.0.config.try_send((enabled, style, tx)).map_err(|_| anyhow::anyhow!("core tray request unavailable"))?;
+        self.0.wake.notify();
+        // A configuration request must not wait indefinitely for a nested
+        // notification-area popup menu.
+        let hwnd = self.0.hwnd.load(Ordering::Acquire);
+        if hwnd != 0 { let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), WM_CANCELMODE, WPARAM(0), LPARAM(0)) }; }
+        rx.recv_timeout(Duration::from_secs(3)).context("notification area did not confirm the preference")?
     }
 }
 pub(crate) struct CoreTrayService { shared: Arc<Shared>, done: mpsc::Receiver<()> }
 impl CoreTrayService {
     pub(crate) fn start(sender: UnboundedSender<PlaybackCommand>, profile: &Path,
-        instance: [u8;16], authorized: bool, language: &str) -> Result<Option<Self>> {
+        instance: [u8;16], authorized: bool, language: &str, enabled: bool, style: TrayIconStyle) -> Result<Option<Self>> {
         let Some(relay) = GuiRelay::from_launch(profile, instance, authorized)? else { return Ok(None); };
-        let shared = Arc::new(Shared { state: Mutex::new(TrayState::default()), wake: Wake::new()?,
+        let (config, configs) = mpsc::sync_channel(4);
+        let shared = Arc::new(Shared { config, enabled: AtomicBool::new(enabled), state: Mutex::new(TrayState::default()), wake: Wake::new()?,
             stop: AtomicBool::new(false), active: AtomicBool::new(false), hwnd: AtomicUsize::new(0) });
         let state = shared.clone();
         let labels = TrayLabels::from_language(language);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (done_tx, done) = mpsc::sync_channel(1);
         std::thread::Builder::new().name("lf-core-tray".into()).spawn(move || {
-            let result = run(state, sender, relay, labels, ready_tx);
+            let result = run(state, sender, relay, labels, ready_tx, configs, style);
             if let Err(error) = result { tracing::warn!(%error, "independent tray unavailable"); }
             let _ = done_tx.send(());
         })?;
@@ -296,9 +313,24 @@ thread_local! { static CONTEXT: RefCell<Option<Rc<Context>>> = const { RefCell::
 struct ClearContext;
 impl Drop for ClearContext { fn drop(&mut self) { CONTEXT.with(|c| c.borrow_mut().take()); } }
 
-struct Icon(HICON);
-impl Drop for Icon { fn drop(&mut self) { let _ = unsafe { DestroyIcon(self.0) }; } }
-struct ShellWindow(HWND, Icon, Arc<Shared>);
+/// One independently owned icon; never destroy a shared resource handle.
+pub struct NativeTrayIcon(HICON);
+impl NativeTrayIcon {
+    pub fn load(executable: &Path, style: TrayIconStyle) -> Result<Self> {
+        if let Some(resource) = crate::tray_session_state::styled_tray_icon_resource(style) {
+            let icon = unsafe { CreateIconFromResourceEx(&resource, true, 0x0003_0000, 0, 0, IMAGE_FLAGS(0))? };
+            return Ok(Self(icon));
+        }
+        let mut icon = HICON::default();
+        let path = wide_path(executable);
+        let count = unsafe { ExtractIconExW(PCWSTR(path.as_ptr()), 0, None, Some(&mut icon), 1) };
+        ensure!(count == 1 && !icon.0.is_null(), "could not load existing application tray icon");
+        Ok(Self(icon))
+    }
+    pub fn handle(&self) -> HICON { self.0 }
+}
+impl Drop for NativeTrayIcon { fn drop(&mut self) { let _ = unsafe { DestroyIcon(self.0) }; } }
+struct ShellWindow(HWND, NativeTrayIcon, Arc<Shared>);
 impl Drop for ShellWindow {
     fn drop(&mut self) {
         self.2.hwnd.store(0, Ordering::Release);
@@ -316,13 +348,9 @@ fn notification(hwnd: HWND, icon: HICON, message: NOTIFY_ICON_MESSAGE, text: &st
 }
 
 fn run(shared: Arc<Shared>, sender: UnboundedSender<PlaybackCommand>, relay: GuiRelay,
-    labels: TrayLabels, ready: mpsc::SyncSender<()>) -> Result<()> {
+    labels: TrayLabels, ready: mpsc::SyncSender<()>, configs: mpsc::Receiver<Config>, mut style: TrayIconStyle) -> Result<()> {
     let hinstance = HINSTANCE(unsafe { GetModuleHandleW(PCWSTR::null())? }.0);
-    let mut icon = HICON::default();
-    let path = wide_path(&relay.executable);
-    let count = unsafe { ExtractIconExW(PCWSTR(path.as_ptr()), 0, None, Some(&mut icon), 1) };
-    ensure!(count == 1 && !icon.0.is_null(), "could not load existing GUI tray icon");
-    let icon = Icon(icon);
+    let icon = NativeTrayIcon::load(&relay.executable, style)?;
     let context = Rc::new(Context { shared: shared.clone(), sender, relay, labels,
         taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         rebuild: Cell::new(false), menu_open: Cell::new(false) });
@@ -334,19 +362,23 @@ fn run(shared: Arc<Shared>, sender: UnboundedSender<PlaybackCommand>, relay: Gui
     // Hidden top-level, not HWND_MESSAGE: explorer broadcasts TaskbarCreated.
     let hwnd = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, SHELL_CLASS, PCWSTR::null(), WS_OVERLAPPED,
         0, 0, 0, 0, None, None, Some(hinstance), None)? };
-    let shell = ShellWindow(hwnd, icon, shared.clone());
+    let mut shell = ShellWindow(hwnd, icon, shared.clone());
     shared.hwnd.store(hwnd.0 as usize, Ordering::Release);
-    ensure!(notification(hwnd, shell.1.0, NIM_ADD, &context.labels.name), "notification area rejected core icon");
+    let mut registered = shared.enabled.load(Ordering::Acquire)
+        && notification(hwnd, shell.1.0, NIM_ADD, &context.labels.name);
+    // Have a live activation/configuration service even when the icon was
+    // disabled at startup. A missing icon is never a confirmed reopen route.
     if shared.stop.load(Ordering::Acquire) || ready.send(()).is_err() { return Ok(()); }
     // Reuse original 30-second shell heartbeat and bounded retry cadence.
     // Content changes wake the worker; no position polling or rendering.
     let mut last = context.labels.name.clone();
-    let mut retry = 0u32;
-    let mut next_service = Instant::now() + Duration::from_secs(30);
+    let mut retry = u32::from(shared.enabled.load(Ordering::Acquire) && !registered);
+    let mut next_service = Instant::now() + if retry>0 {Duration::from_millis(200)} else {Duration::from_secs(30)};
     let handles = [shared.wake.handle()];
     while !shared.stop.load(Ordering::Acquire) {
         let until = next_service.saturating_duration_since(Instant::now());
-        let timeout = if until.is_zero() { 0 } else { (until.as_millis() + 1).min(u32::MAX as u128) as u32 };
+        let timeout = if !shared.enabled.load(Ordering::Acquire) { u32::MAX }
+            else if until.is_zero() { 0 } else { (until.as_millis() + 1).min(u32::MAX as u128) as u32 };
         let result = unsafe { MsgWaitForMultipleObjectsEx(Some(&handles), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
         if result.0 == WAIT_OBJECT_0.0 + 1 {
             let mut message = MSG::default();
@@ -359,8 +391,39 @@ fn run(shared: Arc<Shared>, sender: UnboundedSender<PlaybackCommand>, relay: Gui
         let tip = shared.state.lock().unwrap_or_else(|p| p.into_inner()).tooltip(&context.labels.name);
         let rebuild = context.rebuild.replace(false);
         let now = Instant::now();
+        while let Ok((enabled, requested_style, reply)) = configs.try_recv() {
+            let result = (|| -> Result<()> {
+                if !enabled {
+                    shared.enabled.store(false, Ordering::Release);
+                    let removed=notification(hwnd, shell.1.0, NIM_DELETE, "");
+                    registered = false;
+                    retry = 0;
+                    ensure!(removed || !notification(hwnd,shell.1.0,NIM_MODIFY,&tip),
+                        "notification area did not remove core icon");
+                    return Ok(());
+                }
+                // Build the replacement before releasing the current icon.
+                if requested_style != style {
+                    let next = NativeTrayIcon::load(&context.relay.executable, requested_style)?;
+                    shell.1 = next;
+                    style = requested_style;
+                }
+                shared.enabled.store(true, Ordering::Release);
+                registered = (registered && notification(hwnd, shell.1.0, NIM_MODIFY, &tip))
+                    || notification(hwnd, shell.1.0, NIM_ADD, &tip)
+                    || notification(hwnd, shell.1.0, NIM_MODIFY, &tip);
+                retry = u32::from(!registered);
+                next_service = now + if registered {Duration::from_secs(30)} else {Duration::from_millis(200)};
+                last = tip.clone();
+                ensure!(registered, "notification area rejected core icon");
+                Ok(())
+            })();
+            let _ = reply.send(result);
+        }
+        if !shared.enabled.load(Ordering::Acquire) { continue; }
         if rebuild || (retry != 0 && now >= next_service) {
-            if notification(hwnd, shell.1.0, NIM_ADD, &tip) || notification(hwnd, shell.1.0, NIM_MODIFY, &tip) {
+            registered = notification(hwnd, shell.1.0, NIM_ADD, &tip) || notification(hwnd, shell.1.0, NIM_MODIFY, &tip);
+            if registered {
                 retry = 0; last = tip; next_service = now + Duration::from_secs(30);
             } else {
                 retry = retry.saturating_add(1);
@@ -368,7 +431,8 @@ fn run(shared: Arc<Shared>, sender: UnboundedSender<PlaybackCommand>, relay: Gui
                     else { (Duration::from_millis(200) * (1u32 << (retry - 1).min(6))).min(Duration::from_secs(10)) };
             }
         } else if retry == 0 && (last != tip || now >= next_service) {
-            if notification(hwnd, shell.1.0, NIM_MODIFY, &tip) {
+            registered = notification(hwnd, shell.1.0, NIM_MODIFY, &tip);
+            if registered {
                 last = tip; next_service = now + Duration::from_secs(30);
             } else {
                 retry = 1; next_service = now + Duration::from_millis(200);
@@ -382,7 +446,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lpar
     let context = CONTEXT.with(|c| c.borrow().clone());
     if let Some(ctx) = context {
         if message == WM_TRAY_CALLBACK {
-            if !ctx.shared.active.load(Ordering::Acquire) || ctx.shared.stop.load(Ordering::Acquire) {
+            if !ctx.shared.active.load(Ordering::Acquire) || !ctx.shared.enabled.load(Ordering::Acquire) || ctx.shared.stop.load(Ordering::Acquire) {
                 return LRESULT(0);
             }
             match lparam.0 as u32 & 0xffff {

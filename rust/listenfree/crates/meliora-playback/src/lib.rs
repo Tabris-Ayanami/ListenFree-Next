@@ -25,7 +25,7 @@ pub mod windows_tray_service;
 #[cfg(any(windows,test))]
 mod tray_session_state;
 #[cfg(windows)]
-pub use tray_session_state::{write_tray_tip, can_unload_interface};
+pub use tray_session_state::{write_tray_tip, can_unload_interface, effective_close_to_tray};
 #[cfg(any(windows,test))]
 mod media_session_state;
 pub mod dsp;

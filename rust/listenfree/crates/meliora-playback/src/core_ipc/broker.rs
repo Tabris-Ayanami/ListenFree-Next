@@ -77,6 +77,13 @@ impl RemoteControl {
     pub(crate) fn history_owned(&self) -> bool { self.history_owned }
     pub(crate) fn system_media_owned(&self) -> bool {self.system_media_owned}
     pub(crate) fn tray_owned(&self) -> bool { self.tray_owned }
+    #[cfg(windows)]
+    pub(crate) fn tray_request(&self, enabled: bool, style: meliora_settings::interface::TrayIconStyle) -> Result<super::CoreTrayRequest> {
+        let state=self.state.lock_recovered();
+        let snapshot=state.snapshot.as_ref().ok_or_else(|| anyhow::anyhow!("playback core snapshot unavailable"))?;
+        anyhow::ensure!(self.tray_owned, "core tray unavailable");
+        Ok(super::CoreTrayRequest { profile:self.profile.clone(), instance:snapshot.instance, enabled, style })
+    }
     pub(crate) fn shutdown_request(&self) -> Result<super::CoreShutdownRequest> {
         let state = self.state.lock_recovered();
         let snapshot = state.snapshot.as_ref()

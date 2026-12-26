@@ -54,6 +54,7 @@ macro_rules! booleans {
             "other", "search.focusOnLaunch", interface.focus_search_on_launch;
             "other", "list.rememberScrollPosition", interface.remember_scroll_position;
             "other", "window.askBeforeClosing", interface.ask_before_closing;
+            "other", "tray.enabled", interface.tray_enabled;
             "shortcuts", "shortcuts.application.enabled", interface.application_shortcuts_enabled;
             "shortcuts", "shortcuts.global.enabled", interface.global_shortcuts_enabled;
         }
@@ -99,7 +100,7 @@ fn category(key: &str) -> Option<&'static str> {
         | "background.autoBlurPx"
         | "background.blur"
         | "background.type" => Some("appearance"),
-        "appearance.mode" | "window.closeAction" => Some("other"),
+        "appearance.mode" | "window.closeAction" | "tray.iconStyle" => Some("other"),
         _ => None,
     }
 }
@@ -223,6 +224,7 @@ fn values(s: &Settings) -> Values {
             "Quit"
         }),
     );
+    add("tray.iconStyle",json!(s.interface.tray_icon_style.setting_value()));
     for action in ShortcutAction::ALL {
         let i = action.index();
         let binding = if i < 5 {
@@ -387,6 +389,10 @@ fn set(s: &mut Settings, key: &str, v: &Value) -> Result<()> {
                 }
                 .into(),
             )
+        }
+        "tray.iconStyle" => {
+            s.interface.tray_icon_style=meliora_settings::interface::TrayIconStyle::from_setting(enum_text(v,&["Auto","Light","Dark"])?)
+                .ok_or("invalid tray style")?;
         }
         "window.closeAction" => {
             s.interface.close_to_tray =
@@ -777,6 +783,27 @@ mod tests {
         assert!(!reset(&imported,&ids(&["other"])).unwrap().interface.focus_search_on_launch);
         let general=export_bytes(&s,&ids(&["general"]),true).unwrap();
         assert!(!String::from_utf8_lossy(&general).contains("search.focusOnLaunch"));
+    }
+    #[test]
+    fn tray_preferences_roundtrip_other_without_changing_close_preference() {
+        use meliora_settings::interface::TrayIconStyle;
+        let mut s=Settings::default();
+        s.interface.tray_enabled=false;
+        s.interface.tray_icon_style=TrayIconStyle::Light;
+        s.interface.close_to_tray=true;
+        let raw=export_bytes(&s,&ids(&["other"]),true).unwrap();
+        let imported=inspect(&raw).unwrap().apply(&Settings::default(),&ids(&["other"])).unwrap();
+        assert!(!imported.interface.tray_enabled);
+        assert_eq!(imported.interface.tray_icon_style,TrayIconStyle::Light);
+        assert!(imported.interface.close_to_tray);
+        let reset=reset(&imported,&ids(&["other"])).unwrap();
+        assert!(reset.interface.tray_enabled);
+        assert_eq!(reset.interface.tray_icon_style,TrayIconStyle::Auto);
+        assert!(!reset.interface.close_to_tray);
+        let general=export_bytes(&s,&ids(&["general"]),true).unwrap();
+        assert!(!String::from_utf8_lossy(&general).contains("tray.enabled"));
+        let invalid=json!({"format":"ListenFree.Settings","version":1,"categories":["other"],"settings":{"tray.iconStyle":"Unknown"}});
+        assert!(inspect(&serde_json::to_vec(&invalid).unwrap()).is_err());
     }
     #[test]
     fn close_confirmation_is_portable_but_os_startup_registration_is_not() {

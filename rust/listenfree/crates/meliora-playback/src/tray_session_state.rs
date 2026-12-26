@@ -66,6 +66,59 @@ pub fn can_unload_interface(core_tray: bool, global_keys: bool, desktop_lyrics: 
     core_tray && !global_keys && !desktop_lyrics && !secondary_window && !pending
 }
 
+/// Original platform_settings.cpp glyph, generated only on preference change.
+pub fn styled_tray_icon_resource(style: meliora_settings::interface::TrayIconStyle) -> Option<Vec<u8>> {
+    use meliora_settings::interface::TrayIconStyle::*;
+    let (outer, inner) = match style {
+        Auto => return None,
+        Light => ([255,255,255], [0x30,0x34,0x3b]),
+        Dark => ([0x30,0x34,0x3b], [255,255,255]),
+    };
+    // 32×32 icon DIB (bottom-up BGRA, height includes 1-bit AND mask).
+    // 4×4 subpixel coverage reproduces the original antialiased circle
+    // and triangle without a second asset or a renderer in the core.
+    let mut dib = vec![0u8; 40+32*32*4+32*4];
+    dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+    dib[4..8].copy_from_slice(&32i32.to_le_bytes());
+    dib[8..12].copy_from_slice(&64i32.to_le_bytes());
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+    dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+    for row in 0..32 {
+        let y = 31-row;
+        for x in 0..32 {
+            let mut count=0u16;
+            let mut rgb=[0u16;3];
+            for dy in 0..4 {
+                for dx in 0..4 {
+                    let sx=x as f32+(dx as f32+0.5)/4.;
+                    let sy=y as f32+(dy as f32+0.5)/4.;
+                    if (sx-16.).powi(2)+(sy-16.).powi(2)>14.*14. {continue;}
+                    let inside=sx>=13. && sx<=24. && (sy-16.).abs()<=(24.-sx)*7./11.;
+                    let color=if inside {inner} else {outer};
+                    for i in 0..3 {rgb[i]+=color[i] as u16;}
+                    count+=1;
+                }
+            }
+            let i=40+(row*32+x)*4;
+            if count>0 {
+                dib[i]=(rgb[2]/count) as u8;
+                dib[i+1]=(rgb[1]/count) as u8;
+                dib[i+2]=(rgb[0]/count) as u8;
+                dib[i+3]=((count*255+8)/16) as u8;
+            } else {
+                dib[40+32*32*4+row*4+x/8] |= 0x80>>(x%8);
+            }
+        }
+    }
+    Some(dib)
+}
+
+/// The close decision must use both the preference and a confirmed icon.
+/// A stored hide preference alone cannot strand the last visible window.
+pub fn effective_close_to_tray(enabled: bool, registered: bool, preferred: bool) -> bool {
+    enabled && registered && preferred
+}
+
 /// Preserve the original Windows 127 UTF-16 unit limit without splitting a
 /// surrogate pair. Shared by the GUI fallback and independent icon.
 pub fn write_tray_tip(buf: &mut [u16; 128], text: &str) {
@@ -112,6 +165,23 @@ mod tests {
         assert!(!can_unload_interface(true, false, true, false, false));
         assert!(!can_unload_interface(true, false, false, true, false));
         assert!(!can_unload_interface(true, false, false, false, true));
+    }
+    #[test]
+    fn tray_preferences_never_hide_without_confirmed_shell() {
+        assert!(effective_close_to_tray(true,true,true));
+        assert!(!effective_close_to_tray(false,true,true));
+        assert!(!effective_close_to_tray(true,false,true));
+        assert!(!effective_close_to_tray(true,true,false));
+        use meliora_settings::interface::TrayIconStyle::*;
+        assert!(styled_tray_icon_resource(Auto).is_none());
+        let light=styled_tray_icon_resource(Light).unwrap();
+        let dark=styled_tray_icon_resource(Dark).unwrap();
+        let pixel=|x:usize,y:usize|40+((31-y)*32+x)*4;
+        assert_eq!(&light[pixel(0,0)..pixel(0,0)+4], &[0,0,0,0]);
+        assert_eq!(&light[pixel(8,16)..pixel(8,16)+4], &[255,255,255,255]);
+        assert_eq!(&light[pixel(18,16)..pixel(18,16)+4], &[0x3b,0x34,0x30,255]);
+        assert_eq!(&dark[pixel(18,16)..pixel(18,16)+4], &[255,255,255,255]);
+        assert!(light[40..40+4096].chunks_exact(4).any(|p| p[3]>0 && p[3]<255));
     }
     #[test]
     fn original_utf16_boundary_and_clear() {

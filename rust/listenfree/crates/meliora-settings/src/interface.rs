@@ -161,6 +161,25 @@ pub fn clamp_grid_min_item_width(value: f32) -> f32 {
     value.clamp(MIN_GRID_MIN_ITEM_WIDTH, MAX_GRID_MIN_ITEM_WIDTH)
 }
 
+/// Original tray.iconStyle: Auto keeps the application icon, Light/Dark
+/// use the original contrasting play-button glyph.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrayIconStyle {
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+impl TrayIconStyle {
+    pub fn setting_value(self) -> &'static str {
+        match self { Self::Auto => "Auto", Self::Light => "Light", Self::Dark => "Dark" }
+    }
+    pub fn from_setting(value: &str) -> Option<Self> {
+        match value { "Auto" => Some(Self::Auto), "Light" => Some(Self::Light),
+            "Dark" => Some(Self::Dark), _ => None }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct InterfaceSettings {
     #[serde(default = "default_language")]
@@ -269,6 +288,12 @@ pub struct InterfaceSettings {
     /// 该设置在那里无效）。
     #[serde(default = "default_close_to_tray")]
     pub close_to_tray: bool,
+    /// Original tray.enabled, default on. Disabling the icon must never
+    /// permit hiding the last GUI entry point.
+    #[serde(default = "default_enabled")]
+    pub tray_enabled: bool,
+    #[serde(default)]
+    pub tray_icon_style: TrayIconStyle,
     /// Original window.askBeforeClosing; only when closing would actually quit.
     #[serde(default = "default_enabled")]
     pub ask_before_closing: bool,
@@ -415,6 +440,8 @@ impl Default for InterfaceSettings {
             desktop_lyrics: false,
             desktop_lyrics_pos: None,
             close_to_tray: default_close_to_tray(),
+            tray_enabled: true,
+            tray_icon_style: TrayIconStyle::Auto,
             ask_before_closing: true,
             start_minimized: false,
         }
@@ -493,6 +520,21 @@ mod original_defaults {
         let disabled: InterfaceSettings = serde_json::from_str(r#"{"ask_before_closing":false}"#).unwrap();
         let restored: InterfaceSettings = serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
         assert!(!restored.ask_before_closing);
+    }
+    #[test]
+    fn original_tray_defaults_and_style_roundtrip() {
+        let default: InterfaceSettings = serde_json::from_str("{}").unwrap();
+        assert!(default.tray_enabled);
+        assert_eq!(default.tray_icon_style, TrayIconStyle::Auto);
+        for style in [TrayIconStyle::Auto, TrayIconStyle::Light, TrayIconStyle::Dark] {
+            let mut settings = default.clone();
+            settings.tray_enabled = false;
+            settings.tray_icon_style = style;
+            settings.close_to_tray = true; // preference preserved, effective action is Quit
+            let restored: InterfaceSettings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+            assert_eq!(restored, settings);
+            assert_eq!(TrayIconStyle::from_setting(style.setting_value()), Some(style));
+        }
     }
     #[test]
     fn original_close_action_and_language_are_consistent() {

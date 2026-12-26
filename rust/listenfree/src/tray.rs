@@ -134,17 +134,20 @@ impl PlatformTray {
 /// 托盘壳是否可用（init 成功置位）。关闭决策以此为前置：壳不在时
 /// "关闭到托盘"必须退化为退出，否则用户将失去唤回窗口的入口。
 static TRAY_AVAILABLE: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static TRAY_HOST_AVAILABLE: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+pub(crate) fn tray_settings_available() -> bool {
+    TRAY_HOST_AVAILABLE.load(Ordering::Acquire)
+}
 
 pub(crate) fn tray_available() -> bool {
     TRAY_AVAILABLE.load(Ordering::Relaxed)
 }
 
 fn close_to_tray(cx: &App) -> bool {
-    cx.global::<SettingsGlobal>()
-        .model
-        .read(cx)
-        .interface
-        .close_to_tray
+    let settings=&cx.global::<SettingsGlobal>().model.read(cx).interface;
+    meliora_playback::effective_close_to_tray(settings.tray_enabled, tray_available(), settings.close_to_tray)
 }
 
 /// 创建托盘并接线。调用点：`ui::app::run` 主窗口建起之后（需要 `Models` /
@@ -157,7 +160,10 @@ pub fn init(cx: &mut App) {
         tracing::warn!("tray: shell unavailable, running without tray icon");
         return;
     }
+    #[cfg(not(windows))]
     TRAY_AVAILABLE.store(true, Ordering::Relaxed);
+    #[cfg(windows)]
+    TRAY_HOST_AVAILABLE.store(true, Ordering::Release);
     #[cfg(windows)]
     crate::ui::settings::shortcut_host::register_saved_global(cx);
 
@@ -176,20 +182,12 @@ pub fn init(cx: &mut App) {
     #[cfg(not(windows))]
     let startup_action: Option<String> = None;
 
-    // 启动即入托盘。
+    #[cfg(windows)]
+    install_windows_preference_sync(platform.clone(), startup_action.clone(), cx);
+    #[cfg(not(windows))]
     if startup_action.is_none() && close_to_tray(cx)
-        && cx
-            .global::<SettingsGlobal>()
-            .model
-            .read(cx)
-            .interface
-            .start_minimized
+        && cx.global::<SettingsGlobal>().model.read(cx).interface.start_minimized
     {
-        if let Some(handle) = crate::ui::app::find_main_window(cx)
-            && try_detach_to_core(cx, AnyWindowHandle::from(handle).window_id())
-        {
-            return;
-        }
         hide_main_window(cx);
     }
 
@@ -234,6 +232,7 @@ pub fn init(cx: &mut App) {
         refresh(cx);
     }
 
+    #[cfg(not(windows))]
     if startup_action.as_deref() == Some("settings") {
         crate::ui::settings::open_settings_window(cx);
         // The old detached/minimized entry opened settings without displaying
@@ -265,6 +264,78 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
+#[cfg(windows)]
+fn install_windows_preference_sync(platform: Rc<PlatformTray>, startup_action: Option<String>, cx: &mut App) {
+    use meliora_settings::interface::TrayIconStyle;
+    use std::cell::Cell;
+    let settings=cx.global::<SettingsGlobal>().model.clone();
+    let remote=cx.global::<PlaybackInterface>().remote_tray_profile().is_some();
+    let latest=Rc::new(Cell::new(None::<(u64,bool,TrayIconStyle)>));
+    let (tx, mut rx)=tokio::sync::mpsc::unbounded_channel::<(u64,bool,TrayIconStyle)>();
+    // Serial worker: several rapid preference edits cannot arrive out of
+    // order at the core, nor can an old acknowledgement make hiding safe.
+    let current=latest.clone();
+    cx.spawn(async move |cx| {
+        while let Some(mut request)=rx.recv().await {
+            while let Ok(newer)=rx.try_recv() {request=newer;}
+            let (generation,enabled,style)=request;
+            let result=if remote {
+                let ticket=cx.update(|cx|cx.global::<PlaybackInterface>().remote_tray_request(enabled,style));
+                match ticket {
+                    Ok(Some(ticket)) => cx.background_executor().spawn(async move {ticket.execute()}).await,
+                    _ => Err(anyhow::anyhow!("core tray request unavailable")),
+                }
+            } else {
+                cx.update(|_|match platform.as_ref() {
+                    PlatformTray::Windows(tray)=>tray.configure(enabled,style),
+                    _=>Err(anyhow::anyhow!("native tray unavailable")),
+                })
+            };
+            cx.update(|cx| {
+                if current.get()!=Some(request) {return;}
+                TRAY_AVAILABLE.store(enabled && result.is_ok(),Ordering::Release);
+                if let Err(error)=result {
+                    tracing::warn!(%error,"notification area preference not confirmed");
+                    meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::warning(
+                        tr!("LF_TRAY_PREFERENCE_FAILED","Could not update the system tray. The window will remain available.")));
+                    show_main_window(cx);
+                }
+                if generation==0 {
+                    if startup_action.as_deref()==Some("settings") {
+                        crate::ui::settings::open_settings_window(cx);
+                        if tray_available() && cx.windows().len()>1 {hide_main_window(cx);}
+                    } else if startup_action.is_none() && close_to_tray(cx)
+                        && cx.global::<SettingsGlobal>().model.read(cx).interface.start_minimized {
+                        hide_main_window(cx);
+                    }
+                }
+                cx.refresh_windows();
+            });
+        }
+    }).detach();
+    let apply=move |cx:&mut App| {
+        let interface=&settings.read(cx).interface;
+        let (enabled,style)=(interface.tray_enabled,interface.tray_icon_style);
+        let old=latest.get();
+        if old.is_some_and(|(_,e,s)|e==enabled && s==style) {return;}
+        let generation=old.map_or(0,|(g,_,_)|g.wrapping_add(1));
+        let request=(generation,enabled,style);
+        latest.set(Some(request));
+        TRAY_AVAILABLE.store(false,Ordering::Release);
+        // Original PlatformSettings::updateTray restores a hidden main
+        // window before removing its last reopen path. Keep settings open.
+        if !enabled && old.is_some() {
+            let visible=crate::ui::app::find_main_window(cx).is_some_and(|handle|
+                handle.update(cx,|_,window,_|platform_window_visible(window)).unwrap_or(false));
+            if !visible {show_main_window(cx);}
+        }
+        let _=tx.send(request);
+    };
+    apply(cx);
+    let observed=cx.global::<SettingsGlobal>().model.clone();
+    cx.observe(&observed, move |_,cx|apply(cx)).detach();
+}
+
 /// 键盘关闭入口：主窗收敛到 [`handle_close_request`] 同一决策（隐藏到托盘或
 /// 退出），与 ✕ / Alt+F4 同路径；次级窗无拦截语义直接移除。原先 Ctrl+W 直接
 /// `remove_window` 会绕过托盘决策真销毁主窗（close_to_tray 开启时）。
@@ -286,12 +357,12 @@ pub fn close_for_shortcut(window: &mut Window, cx: &mut App) {
 fn try_detach_to_core(cx: &mut App, main_id: gpui::WindowId) -> bool {
     #[cfg(windows)]
     {
-        let core_owns = cx.global::<PlaybackInterface>().remote_tray_profile().is_some();
+        let core_owns = tray_available() && cx.global::<PlaybackInterface>().remote_tray_profile().is_some();
         let settings = cx.global::<SettingsGlobal>().model.read(cx);
         let global_keys = settings.interface.global_shortcuts_enabled || global_hotkeys_enabled();
         let desktop_lyrics = settings.interface.desktop_lyrics;
         let secondary_window = cx.windows().iter().any(|window| window.window_id() != main_id);
-        if meliora_playback::can_unload_interface(core_owns, global_keys, desktop_lyrics,
+        if meliora_playback::can_unload_interface(core_owns && settings.interface.tray_enabled, global_keys, desktop_lyrics,
             secondary_window, crate::ui::close_request::pending(cx))
         {
             cx.quit(); // normal UI exit, not explicit whole-player quit
@@ -343,7 +414,7 @@ pub fn activate_existing_instance() -> bool {
 fn handle_command(command: TrayCommand, cx: &mut App) {
     match command {
         #[cfg(any(windows, target_os = "macos"))]
-        TrayCommand::ToggleWindow => toggle_main_window(cx),
+        TrayCommand::ToggleWindow => if tray_available() {toggle_main_window(cx)} else {show_main_window(cx)},
         #[cfg(any(windows, target_os = "macos"))]
         TrayCommand::ShowWindow => show_main_window(cx),
         TrayCommand::Quit => crate::ui::close_request::quit_player(cx),
@@ -428,6 +499,7 @@ pub(crate) fn show_main_window(cx: &mut App) {
 
 #[cfg(any(windows, target_os = "macos"))]
 fn hide_main_window(cx: &mut App) {
+    if !tray_available() {return;}
     if let Some(handle) = crate::ui::app::find_main_window(cx) {
         if try_detach_to_core(cx, AnyWindowHandle::from(handle).window_id()) { return; }
         let _ = handle.update(cx, |_, window, _| platform_hide_window(window));

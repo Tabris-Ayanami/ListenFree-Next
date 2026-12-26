@@ -76,6 +76,7 @@ pub enum Action {
     Mode { mode: PlaybackMode },
     Local { control: LocalControl },
     Spectrum { active: bool, after: Option<u64> },
+    ConfigureTray { enabled: bool, style: meliora_settings::interface::TrayIconStyle },
     Shutdown,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -497,6 +498,27 @@ impl CoreClient {
     }
 }
 
+/// Authenticated, exact-instance tray preference; executed off the GPUI
+/// thread and never routed through the audio thread or queue revision gate.
+#[cfg(windows)]
+pub struct CoreTrayRequest {
+    pub(crate) profile: PathBuf,
+    pub(crate) instance: [u8; 16],
+    pub(crate) enabled: bool,
+    pub(crate) style: meliora_settings::interface::TrayIconStyle,
+}
+#[cfg(windows)]
+impl CoreTrayRequest {
+    pub fn execute(self) -> Result<()> {
+        let mut client=CoreClient::connect(&self.profile)?;
+        ensure!(client.instance==self.instance, "playback core instance changed");
+        let reply=client.request(&Request { action: Action::ConfigureTray { enabled: self.enabled, style: self.style },
+            known_revision: None, expected_instance: Some(self.instance), expected_revision: None, expected_uid: None })?;
+        ensure!(reply.accepted, "notification area preference was not accepted: {}", reply.message.unwrap_or_default());
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct EventState {
     cursor: u64,
@@ -519,6 +541,8 @@ struct Host {
     history_owned: bool,
     system_media_owned: bool,
     tray_owned: bool,
+    #[cfg(windows)]
+    tray_control: Option<crate::windows_tray_service::TrayEvents>,
     endpoint: Endpoint,
     address: SocketAddrV4,
 }
@@ -622,6 +646,19 @@ impl Host {
                 snapshot: None,
                 spectrum,
             });
+        }
+        if let Action::ConfigureTray { enabled, style } = &request.action {
+            ensure!(same_instance && self.running.load(Ordering::Acquire)
+                && request.expected_revision.is_none() && request.expected_uid.is_none(),
+                "invalid core tray request");
+            #[cfg(windows)]
+            {
+                let tray = self.tray_control.as_ref().context("core tray unavailable")?;
+                tray.configure(*enabled,*style)?;
+                return Ok(Response { accepted: true, message: None, snapshot: None, spectrum: None });
+            }
+            #[cfg(not(windows))]
+            { let _ = (enabled, style); bail!("native core tray only supported on Windows"); }
         }
         let known = if same_instance {
             request.known_revision
@@ -765,7 +802,7 @@ impl Host {
                 Some(control.resolve(self.authorized_source_profile.is_some())?)
             }
 
-            Action::Spectrum { .. } => unreachable!("spectrum handled before command gate"),
+            Action::Spectrum { .. } | Action::ConfigureTray { .. } => unreachable!("shell/spectrum handled before command gate"),
             Action::Shutdown => Some(PlaybackCommand::Pause),
         };
         let reply = self.reply(request.expected_revision, request.expected_uid, command)?;
@@ -1040,6 +1077,10 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
         .map(|item| item.get_path().clone());
     #[cfg(windows)]
     let mut tray_language = String::new();
+    #[cfg(windows)]
+    let mut tray_enabled = true;
+    #[cfg(windows)]
+    let mut tray_style = meliora_settings::interface::TrayIconStyle::Auto;
     let mut settings = if let Some(catalog) = &catalog {
         // Honor the already persisted playback policy and quality in the
         // bound profile before any online preparation/restore. Never write
@@ -1049,7 +1090,7 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
         match meliora_settings::create_settings(&settings_path) {
             meliora_settings::SettingsLoadOutcome::Loaded(settings) => {
                 #[cfg(windows)]
-                { tray_language = settings.interface.language.clone(); }
+                { tray_language = settings.interface.language.clone(); tray_enabled=settings.interface.tray_enabled; tray_style=settings.interface.tray_icon_style; }
                 settings.playback
             },
             meliora_settings::SettingsLoadOutcome::Corrupt { .. } => {
@@ -1110,7 +1151,7 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
     #[cfg(windows)]
     let tray_service = if catalog.is_some() {
         match crate::windows_tray_service::CoreTrayService::start(
-            sender.clone(), profile, endpoint.instance, authorized_source_profile.is_some(), &tray_language,
+            sender.clone(), profile, endpoint.instance, authorized_source_profile.is_some(), &tray_language, tray_enabled, tray_style,
         ) {
             Ok(service) => service,
             Err(error) => { tracing::warn!(%error, "core tray unavailable; GUI fallback"); None }
@@ -1217,6 +1258,8 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
         system_media_owned: false,
         #[cfg(windows)]
         tray_owned: tray_service.is_some(),
+        #[cfg(windows)]
+        tray_control: tray_service.as_ref().map(|service| service.events()),
         #[cfg(not(windows))]
         tray_owned: false,
         endpoint,

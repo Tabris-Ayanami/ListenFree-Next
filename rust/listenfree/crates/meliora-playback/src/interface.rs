@@ -82,6 +82,11 @@ impl PlaybackInterface {
         self.remote.as_ref().filter(|remote| remote.tray_owned()).map(|remote| remote.profile().to_owned())
     }
 
+    #[cfg(windows)]
+    pub fn remote_tray_request(&self, enabled: bool, style: meliora_settings::interface::TrayIconStyle) -> anyhow::Result<Option<crate::core_ipc::CoreTrayRequest>> {
+        self.remote.as_ref().filter(|r| r.tray_owned()).map(|r|r.tray_request(enabled,style)).transpose()
+    }
+
     pub fn remote_spectrum_profile(&self) -> Option<std::path::PathBuf> {
         self.remote.as_ref().map(|v|v.profile().to_owned())
     }

@@ -49,6 +49,35 @@ fn tone(path: &Path, frequency: f32) {
     file.write_all(&data).unwrap();
 }
 #[test]
+fn tray_configuration_requires_exact_core_instance_and_owned_shell() {
+    use meliora_settings::interface::TrayIconStyle;
+    let temp=TestDir::new("lf-core-tray-protocol");
+    let profile=temp.path().canonicalize().unwrap();
+    let mut host=Host(Command::new(env!("CARGO_BIN_EXE_listenfree-core"))
+        .arg("serve").arg(&profile).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+    let endpoint=profile.join("listenfree-core/endpoint-v1.json");
+    for _ in 0..100 {
+        if endpoint.is_file(){break;}
+        assert!(host.0.try_wait().unwrap().is_none());
+        sleep(Duration::from_millis(50));
+    }
+    let mut client=CoreClient::connect(&profile).unwrap();
+    let initial=client.request(&Request::snapshot(None)).unwrap().snapshot.unwrap();
+    assert!(!initial.tray_owned);
+    for (instance,revision) in [(None,None),(Some(initial.instance),Some(initial.queue_revision)),(Some(initial.instance),None)] {
+        let answer=client.request(&Request { action: Action::ConfigureTray {enabled:false,style:TrayIconStyle::Dark},
+            expected_instance:instance,expected_revision:revision,known_revision:None,expected_uid:None }).unwrap();
+        assert!(!answer.accepted);
+        assert!(answer.snapshot.is_none());
+    }
+    let after=client.request(&Request::snapshot(None)).unwrap().snapshot.unwrap();
+    assert_eq!(initial.queue_revision,after.queue_revision);
+    assert_eq!(initial.state,after.state);
+    assert_eq!(initial.current_uid,after.current_uid);
+    assert!(client.request(&Request {action:Action::Shutdown,known_revision:None,expected_instance:Some(initial.instance),
+        expected_revision:None,expected_uid:None}).unwrap().accepted);
+}
+#[test]
 #[ignore = "requires an actual default audio device or isolated virtual PulseAudio sink"]
 fn actual_core_client_keeps_queue_identity_and_reconnects() {
     let temp = TestDir::new("lf-core-client-process");

@@ -17,10 +17,12 @@
 
 use meliora_core::sync::RecoveredMutex;
 use meliora_playback::{
-    windows_tray_service::{activation_title, GUI_TRAY_CLASS, GUI_TOGGLE, GUI_SETTINGS, GUI_QUIT_PLAYER, GUI_VISIBLE},
+    windows_tray_service::{activation_title, NativeTrayIcon, GUI_TRAY_CLASS, GUI_TOGGLE, GUI_SETTINGS, GUI_QUIT_PLAYER, GUI_VISIBLE},
     write_tray_tip as write_tip,
 };
 
+use meliora_settings::interface::TrayIconStyle;
+use std::cell::{Cell, RefCell};
 use std::sync::{
     Mutex, OnceLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -40,9 +42,9 @@ use windows::{
             WindowsAndMessaging::{
                 AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW,
                 DefWindowProcW, DestroyMenu, DestroyWindow, FindWindowExW, GetCursorPos,
-                GetSystemMetrics, GetWindowThreadProcessId, HICON, HMENU, HWND_MESSAGE, IMAGE_ICON,
-                IsIconic, IsWindowVisible, LR_SHARED, LoadImageW, MF_SEPARATOR, MF_STRING,
-                PostMessageW, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON,
+                GetWindowThreadProcessId, HICON, HMENU, HWND_MESSAGE,
+                IsIconic, IsWindowVisible, MF_SEPARATOR, MF_STRING,
+                PostMessageW, RegisterClassW, RegisterWindowMessageW,
                 SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindowAsync, TPM_RETURNCMD,
                 TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WM_DESTROY, WM_LBUTTONUP,
                 WM_MBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
@@ -62,6 +64,7 @@ static TRAY_TX: OnceLock<Sender<TrayCommand>> = OnceLock::new();
 /// 主窗口 HWND（供菜单标签判断显隐）。显隐/轮询命令经 gpui 路径刷新。
 static MAIN_HWND: AtomicUsize = AtomicUsize::new(0);
 static CORE_RELAY: AtomicBool = AtomicBool::new(false);
+static LOCAL_ICON_ENABLED: AtomicBool = AtomicBool::new(false);
 mod hotkeys;
 pub(crate) use hotkeys::{global_hotkeys_available, global_hotkeys_enabled, replace_global_hotkeys, global_hotkey_event_current, global_hotkey_error, global_hotkeys_bindings};
 
@@ -188,13 +191,47 @@ const IDM_SETTINGS: usize = 1006;
 /// 托盘壳句柄。Drop 时摘除图标并销毁 message-only 窗口。
 pub(super) struct WindowsTray {
     hwnd: HWND,
-    /// ADD 时的图标句柄（`LR_SHARED`，无需销毁）。NIM_MODIFY 重发完整
-    /// flags 时需要它——只发 NIF_TIP 在部分 shell 版本上不可靠。
-    icon: Option<HICON>,
+    icon: RefCell<Option<NativeTrayIcon>>,
     owns_icon: bool,
+    style: Cell<TrayIconStyle>,
 }
 
 impl WindowsTray {
+    fn icon_handle(&self) -> Option<HICON> {
+        self.icon.borrow().as_ref().map(NativeTrayIcon::handle)
+    }
+
+    /// Keep the message-only window and registered global hotkeys alive
+    /// when the user hides the notification-area icon.
+    pub(super) fn configure(&self, enabled: bool, style: TrayIconStyle) -> anyhow::Result<()> {
+        anyhow::ensure!(self.owns_icon,"core owns notification area");
+        if !enabled {
+            LOCAL_ICON_ENABLED.store(false,Ordering::Release);
+            *RECOVERY.lock_recovered()=ShellRecovery::INIT;
+            let removed=unsafe { notify("delete",self.hwnd,NIM_DELETE,NOTIFY_ICON_DATA_FLAGS(0),None,None) };
+            // NIM_DELETE may report false if already absent. A successful
+            // modify afterwards, however, proves the shell still owns it.
+            anyhow::ensure!(removed || !self.modify(&tooltip_cache_text()), "notification area did not remove GUI icon");
+            return Ok(());
+        }
+        if self.icon.borrow().is_none() || self.style.get()!=style {
+            let icon=NativeTrayIcon::load(&std::env::current_exe()?,style)?;
+            self.icon.replace(Some(icon));
+            self.style.set(style);
+        }
+        let was_enabled=LOCAL_ICON_ENABLED.swap(true,Ordering::AcqRel);
+        let text=tooltip_cache_text();
+        let added=(was_enabled && self.modify(&text)) || unsafe {
+            notify("add",self.hwnd,NIM_ADD,NIF_ICON|NIF_MESSAGE|NIF_TIP,Some(&text),self.icon_handle())
+        } || self.modify(&text);
+        if added {
+            *RECOVERY.lock_recovered()=ShellRecovery::idle_at(Instant::now());
+        } else {
+            arm_reregister();
+        }
+        anyhow::ensure!(added,"notification area rejected GUI icon");
+        Ok(())
+    }
     /// 与 ADD 同一套完整 flags（参考实现的 GetData() 模式）：只发 NIF_TIP 时
     /// 部分 shell 版本不会更新 infotip。
     fn modify(&self, text: &str) -> bool {
@@ -205,7 +242,7 @@ impl WindowsTray {
                 NIM_MODIFY,
                 NIF_ICON | NIF_MESSAGE | NIF_TIP,
                 Some(text),
-                self.icon,
+                self.icon_handle(),
             )
         }
     }
@@ -215,10 +252,12 @@ impl WindowsTray {
         // 先记文本再走 IPC：挂起期间这次 MODIFY 必然被拒，缓存下来由重注册的
         // `NIM_ADD` 代发（也免掉被拒日志刷屏）。
         *LAST_TOOLTIP.lock_recovered() = Some(text.to_owned());
+        if !LOCAL_ICON_ENABLED.load(Ordering::Acquire) {return;}
         if recovery_pending() {
             return;
         }
         if !self.modify(text) {
+            super::TRAY_AVAILABLE.store(false,Ordering::Release);
             arm_reregister();
         }
     }
@@ -230,7 +269,7 @@ impl WindowsTray {
     /// `SHELL_PROBE_INTERVAL` 发一次内容不变的 `NIM_MODIFY` 作心跳探针——它唯一
     /// 的用途是拿回「壳还认不认这个注册」这个答复。
     pub(super) fn service_shell_recovery(&self) {
-        if !self.owns_icon { return; }
+        if !self.owns_icon || !LOCAL_ICON_ENABLED.load(Ordering::Acquire) { return; }
         let now = Instant::now();
         let mut state = RECOVERY.lock_recovered();
         if let Some(at) = state.retry_at {
@@ -239,7 +278,7 @@ impl WindowsTray {
             }
             state.attempts += 1;
             let attempts = state.attempts;
-            // 图标句柄也重取：旧 explorer 的共享句柄不再可信。
+            // Owned icon remains valid across explorer restarts.
             let added = unsafe {
                 notify(
                     "add",
@@ -247,12 +286,13 @@ impl WindowsTray {
                     NIM_ADD,
                     NIF_ICON | NIF_MESSAGE | NIF_TIP,
                     Some(&tooltip_cache_text()),
-                    load_icon(),
+                    self.icon_handle(),
                 )
             };
             if added {
                 tracing::warn!(attempts, "tray shell: icon re-registered");
                 *state = ShellRecovery::idle_at(now);
+                super::TRAY_AVAILABLE.store(true, Ordering::Release);
             } else if attempts >= REREGISTER_MAX_ATTEMPTS {
                 tracing::error!(
                     attempts,
@@ -274,7 +314,10 @@ impl WindowsTray {
         // 探针失败要 arm_reregister，必须先放锁——std Mutex 不可重入。
         drop(state);
         if !self.modify(&tooltip_cache_text()) {
+            super::TRAY_AVAILABLE.store(false,Ordering::Release);
             arm_reregister();
+        } else {
+            super::TRAY_AVAILABLE.store(true,Ordering::Release);
         }
     }
 }
@@ -283,6 +326,7 @@ impl Drop for WindowsTray {
     fn drop(&mut self) {
         hotkeys::clear_receiver(self.hwnd);
         CORE_RELAY.store(false, Ordering::Release);
+        LOCAL_ICON_ENABLED.store(false,Ordering::Release);
         unsafe {
             if self.owns_icon {
                 notify("delete", self.hwnd, NIM_DELETE, NOTIFY_ICON_DATA_FLAGS(0), None, None);
@@ -330,7 +374,7 @@ pub(super) fn init(tx: Sender<TrayCommand>, core_profile: Option<&std::path::Pat
         // activation/hotkey receiver in this visible GUI process.
         CORE_RELAY.store(true, Ordering::Release);
         hotkeys::set_receiver(hwnd);
-        return Some(WindowsTray { hwnd, icon: None, owns_icon: false });
+        return Some(WindowsTray { hwnd, icon: RefCell::new(None), owns_icon: false, style: Cell::new(TrayIconStyle::Auto) });
     }
     // 0 = 注册失败。必须挡掉：`tray_wndproc` 用「消息号 == 存储值」匹配，而
     // `open_menu` 会自发 `WM_NULL`(=0)，两者一旦相等每次右键菜单收尾都会误触发
@@ -340,28 +384,10 @@ pub(super) fn init(tx: Sender<TrayCommand>, core_profile: Option<&std::path::Pat
         let _ = TASKBAR_CREATED_MSG.set(taskbar_created);
     }
 
-    let icon = unsafe { load_icon() };
-    let added = unsafe {
-        notify(
-            "add",
-            hwnd,
-            NIM_ADD,
-            NIF_ICON | NIF_MESSAGE | NIF_TIP,
-            Some(&super::app_name_label()),
-            icon,
-        )
-    };
-    if !added {
-        // 壳拒绝（explorer 未就绪等）：销毁窗口，返回 None 降级。
-        unsafe {
-            let _ = DestroyWindow(hwnd);
-        }
-        return None;
-    }
-    // 不调 NIM_SETVERSION：v0（经典行为）的 tooltip 路径最可靠，
-    // 而我们用不到 v4 的焦点语义。
+    // Register the activation/hotkey receiver regardless of icon preference.
+    // The preference observer performs the actual initial NIM_ADD.
     hotkeys::set_receiver(hwnd);
-    Some(WindowsTray { hwnd, icon, owns_icon: true })
+    Some(WindowsTray { hwnd, icon:RefCell::new(None), owns_icon:true, style:Cell::new(TrayIconStyle::Auto) })
 }
 
 /// 记录主窗口句柄（菜单标签的显隐判断用；不改变任何行为）。
@@ -478,32 +504,6 @@ fn window_hwnd(window: &gpui::Window) -> Option<HWND> {
     Some(HWND(win32.hwnd.get() as *mut _))
 }
 
-unsafe fn load_icon() -> Option<HICON> {
-    let hinstance = HINSTANCE(unsafe { GetModuleHandleW(PCWSTR::null()).ok()?.0 });
-    let cx = unsafe { GetSystemMetrics(SM_CXSMICON) };
-    let cy = unsafe { GetSystemMetrics(SM_CYSMICON) };
-    // 资源 id 1 = assets/icon.rc 的 `1 ICON "app.ico"`（embed-resource 已
-    // 把它链进 exe）。LR_SHARED：共享图标无需 DestroyIcon。
-    //
-    // `PCWSTR(1 as *const u16)` 是 MAKEINTRESOURCE(1)：指针位置承载的是
-    // 整数资源 id 而非地址，windows-rsc文档里的标准写法。
-    // clippy::manual_dangling_ptr 在此为误报（建议的
-    // `std::ptr::dangling::<u16>()` 语义是"对齐地址 2"，会传错 id）。
-    #[allow(clippy::manual_dangling_ptr)]
-    let icon = unsafe {
-        LoadImageW(
-            Some(hinstance),
-            PCWSTR(1 as *const u16),
-            IMAGE_ICON,
-            cx,
-            cy,
-            LR_SHARED,
-        )
-    }
-    .ok()?;
-    Some(HICON(icon.0))
-}
-
 /// `Shell_NotifyIconW` 薄封装：统一填公共字段，按需写 tip / icon。
 ///
 /// `kind` 只进日志。之前没有它，事故取证时无法区分「`NIM_ADD` 被拒」与
@@ -584,7 +584,7 @@ unsafe extern "system" fn tray_wndproc(
 ) -> LRESULT {
     unsafe {
         match msg {
-            WM_APP_CALLBACK => {
+            WM_APP_CALLBACK if LOCAL_ICON_ENABLED.load(Ordering::Acquire) => {
                 // lparam 的低位字是鼠标事件。
                 match lparam.0 as u32 & 0xFFFF {
                     x if x == WM_LBUTTONUP => send(TrayCommand::ToggleWindow),
@@ -597,7 +597,7 @@ unsafe extern "system" fn tray_wndproc(
             // explorer 重启的广播。message-only 窗口收不到它（模块文档引了 MSDN
             // 原文），所以这条只是保险：窗口类型若改成顶层隐藏窗它会立即生效。
             // 真正的检测在 `service_shell_recovery` 的心跳探针里。
-            m if Some(m) == TASKBAR_CREATED_MSG.get().copied() => {
+            m if Some(m) == TASKBAR_CREATED_MSG.get().copied() && LOCAL_ICON_ENABLED.load(Ordering::Acquire) => {
                 arm_reregister();
                 LRESULT(0)
             }
