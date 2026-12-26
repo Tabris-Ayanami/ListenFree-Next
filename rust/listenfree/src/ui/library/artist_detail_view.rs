@@ -79,9 +79,39 @@ fn same_album_group_structure(lhs: &[ArtistAlbumGroup], rhs: &[ArtistAlbumGroup]
         })
 }
 
+fn artist_filter_index(tracks:&[Track],groups:&[ArtistAlbumGroup],artist:&str)->meliora_ui_core::route_filter::RouteFilterIndex {
+    use meliora_ui_core::route_filter::{FilterText,RouteFilterIndex};
+    RouteFilterIndex::new(groups.iter().flat_map(|group|{
+        let album=group.title.as_ref().map(|a|a.as_ref()).unwrap_or("");
+        let album_artist=group.album.as_ref().and_then(|a|a.artist_display_override.as_ref()).map(|x|x.0.as_ref()).unwrap_or(artist);
+        group.deduped_indices.iter().filter_map(move|idx|tracks.get(*idx).map(|track|{
+            let name=track.artist_names.as_ref().map(|x|x.0.as_ref()).filter(|s|!s.trim().is_empty()).unwrap_or(album_artist);
+            (track.id,FilterText::new(track.title.0.to_string(),[name.to_owned(),album.to_owned()]))
+        }))
+    }))
+}
+fn remap_filtered_groups(groups:&[ArtistAlbumGroup],selected:&[usize],tracks:&[Track])->Vec<ArtistAlbumGroup>{
+    let mut map=vec![None;tracks.len()];
+    for (new,&old) in selected.iter().enumerate(){if let Some(slot)=map.get_mut(old){*slot=Some(new);}}
+    groups.iter().filter_map(|group|{
+        let retained:Vec<(usize,usize)>=group.deduped_indices.iter().filter_map(|&old|map.get(old).copied().flatten().map(|new|(old,new))).collect();
+        if retained.is_empty(){return None;}
+        let mut filtered=group.clone();
+        filtered.cover_track_id=tracks.get(retained[0].0).map(|t|t.id);
+        filtered.deduped_indices=retained.into_iter().map(|(_,new)|new).collect();
+        Some(filtered)
+    }).collect()
+}
+
 pub struct ArtistDetailView {
     artist_id: i64,
     artist_name: Option<DBString>,
+    all_tracks: Arc<Vec<Track>>,
+    all_tracks_available: Arc<Vec<bool>>,
+    all_groups: Vec<ArtistAlbumGroup>,
+    route_query:String,
+    route_suggestions:Vec<String>,
+    route_index:meliora_ui_core::route_filter::RouteFilterIndex,
     deduped_tracks: Arc<Vec<Track>>,
     deduped_tracks_available: Arc<Vec<bool>>,
     album_groups: Vec<ArtistAlbumGroup>,
@@ -134,6 +164,12 @@ impl ArtistDetailView {
             let mut this = Self {
                 artist_id,
                 artist_name: None,
+                all_tracks:Arc::new(Vec::new()),
+                all_tracks_available:Arc::new(Vec::new()),
+                all_groups:Vec::new(),
+                route_query:String::new(),
+                route_suggestions:Vec::new(),
+                route_index:Default::default(),
                 deduped_tracks: Arc::new(Vec::new()),
                 deduped_tracks_available: Arc::new(Vec::new()),
                 album_groups: Vec::new(),
@@ -155,6 +191,19 @@ impl ArtistDetailView {
             };
             this.reload(cx);
 
+            cx.observe(&nav_model,|this:&mut Self,nav,cx|{
+                if !this.loaded||nav.read(cx).current()!=super::ViewSwitchMessage::Artist(this.artist_id){return;}
+                let scope=super::ViewSwitchMessage::Artist(this.artist_id);
+                let query=nav.read(cx).route_filter(scope).to_owned();
+                if query!=this.route_query {
+                    this.pending_scroll_restore=Some(this.get_scroll_offset());
+                    this.route_query=query;
+                    this.refresh_visible(cx);
+                }else if nav.read(cx).route_suggestions(scope)!=this.route_suggestions.as_slice()
+                    ||nav.read(cx).route_title(scope)!=Some(this.artist_name.as_ref().map(|a|a.0.as_ref()).unwrap_or("")) {
+                    this.publish_route_metadata(cx);
+                }
+            }).detach();
             // Refresh open detail views after library rescans (matches ReleaseView).
             let scan_state = cx.global::<crate::ui::models::Models>().scan_state.clone();
             cx.observe(&scan_state, |this: &mut Self, e, cx| {
@@ -322,27 +371,54 @@ impl ArtistDetailView {
                 this.artist_name = artist.and_then(|a| a.name.clone());
                 this.loaded = true;
 
-                let content_changed = *this.deduped_tracks != *deduped_tracks
-                    || !same_album_group_structure(&this.album_groups, &album_groups);
-                this.deduped_tracks = deduped_tracks;
-                this.deduped_tracks_available = availability_map(cx, &this.deduped_tracks);
-                this.album_groups = album_groups;
-
-                if content_changed {
-                    this.track_cell_views.update(cx, |views, _| views.clear());
-                }
-
-                let current_sel = *this.selected_track_id.read(cx);
-                if let Some(sel_id) = current_sel
-                    && !this.deduped_tracks.iter().any(|t| t.id == sel_id)
-                {
-                    this.selected_track_id.update(cx, |slot, _| *slot = None);
-                }
-
+                this.all_tracks=deduped_tracks;
+                this.all_tracks_available=availability_map(cx,&this.all_tracks);
+                this.all_groups=album_groups;
+                let artist=this.artist_name.as_ref().map(|a|a.0.as_ref()).unwrap_or("");
+                this.route_index=artist_filter_index(&this.all_tracks,&this.all_groups,artist);
+                let scope=super::ViewSwitchMessage::Artist(this.artist_id);
+                this.route_query=this.nav_model.read(cx).route_filter(scope).to_owned();
+                this.refresh_visible(cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn refresh_visible(&mut self,cx:&mut Context<Self>){
+        let (tracks,available,groups,suggestions)=if self.route_query.is_empty(){
+            (self.all_tracks.clone(),self.all_tracks_available.clone(),self.all_groups.clone(),Vec::new())
+        }else{
+            let ordered=(0..self.all_tracks.len()).collect::<Vec<_>>();
+            let (selected,suggestions)=self.route_index.select(&ordered,|i|self.all_tracks.get(*i).map(|t|t.id),&self.route_query);
+            (Arc::new(selected.iter().map(|i|self.all_tracks[*i].clone()).collect()),
+                Arc::new(selected.iter().map(|i|self.all_tracks_available[*i]).collect()),
+                remap_filtered_groups(&self.all_groups,&selected,&self.all_tracks),suggestions)
+        };
+        if self.deduped_tracks!=tracks||self.deduped_tracks_available!=available||!same_album_group_structure(&self.album_groups,&groups){
+            self.track_cell_views.update(cx,|views,_|views.clear());
+        }
+        self.deduped_tracks=tracks;
+        self.deduped_tracks_available=available;
+        self.album_groups=groups;
+        if (*self.selected_track_id.read(cx)).is_some_and(|id|!self.deduped_tracks.iter().any(|t|t.id==id)){
+            self.selected_track_id.update(cx,|v,cx|{*v=None;cx.notify();});
+        }
+        self.route_suggestions=suggestions;
+        self.publish_route_metadata(cx);
+        cx.notify();
+    }
+
+    fn publish_route_metadata(&self,cx:&mut Context<Self>){
+        let title=self.artist_name.as_ref().map(|v|v.0.to_string()).unwrap_or_default();
+        let query=self.route_query.clone();let nav=self.nav_model.clone();
+        let scope=super::ViewSwitchMessage::Artist(self.artist_id);
+        let suggestions=self.route_suggestions.clone();
+        cx.defer(move|cx|nav.update(cx,|nav,cx|{
+            let changed=nav.set_route_title(scope,title);
+            let suggested=nav.set_route_suggestions(scope,&query,suggestions);
+            if changed||suggested{cx.notify();}
+        }));
     }
 
     fn current_sections_layout(
@@ -373,7 +449,7 @@ impl ArtistDetailView {
             .iter()
             .map(|group| group.deduped_indices.len())
             .collect();
-        let show_utility_bar = !self.deduped_tracks.is_empty();
+        let show_utility_bar = !self.all_tracks.is_empty();
         let sections_layout = album_sections::compute_sections_layout(
             page_w,
             hero_metrics.expanded_height,
@@ -512,10 +588,10 @@ impl Render for ArtistDetailView {
 
         let current_track_in_artist = contains_current_track(
             current_path,
-            &self.deduped_tracks,
-            &self.deduped_tracks_available,
+            &self.all_tracks,
+            &self.all_tracks_available,
         );
-        let has_available_artist_tracks = self.deduped_tracks_available.iter().any(|&a| a);
+        let has_available_artist_tracks = self.all_tracks_available.iter().any(|&a| a);
 
         let (_, page_h, hero_metrics, sections_layout) = self.current_sections_layout();
         let scroll_offset =
@@ -534,11 +610,11 @@ impl Render for ArtistDetailView {
             tr!("ARTIST_GRID_UNKNOWN").into()
         };
 
-        let cover_source = self.deduped_tracks.first().and_then(|track| {
+        let cover_source = self.all_tracks.first().and_then(|track| {
             hero_layout::select_artist_fallback_cover(track.album_id, Some(track.id))
         });
-        let has_all_tracks = !self.deduped_tracks.is_empty();
-        let all_tracks_for_hero = self.deduped_tracks.clone();
+        let has_all_tracks = !self.all_tracks.is_empty();
+        let all_tracks_for_hero = self.all_tracks.clone();
         let hero_queue_provider: listenfree_hero::TrackListingProvider =
             Rc::new(move |_cx| queue_items_from_tracks(&all_tracks_for_hero));
         let utility_queue_provider = hero_queue_provider.clone();
@@ -827,9 +903,47 @@ impl Render for ArtistDetailView {
                     )
                     .when_some(restore_scroll_probe, |this, probe| this.child(probe))
                     .child(sticky_hero)
+                    .when(self.loaded&&!self.route_query.is_empty()&&self.deduped_tracks.is_empty(),|d|{
+                        let lang=&cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.language;
+                        d.child(div().absolute().inset_0().flex().items_center().justify_center()
+                            .text_size(px(14.)).text_color(rgb(0xbdc6cd)).child(
+                                if lang.is_empty()||lang.starts_with("zh") {"未找到相关歌曲"}else{"No matching songs"}))
+                    })
                     .child(
                         floating_scrollbar("artist_detail_scrollbar", scroll_handle).right(px(4.0)),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod route_filter_tests {
+    use super::{artist_filter_index,remap_filtered_groups,ArtistAlbumGroup,SectionKey};
+    use meliora_library::types::{DBString,Track};
+    use gpui::SharedString;
+    fn track(id:i64,title:&str,album:i64)->Track{
+        Track{id,title:DBString::from(title),album_id:Some(album),track_number:None,disc_number:None,
+            duration:100,location:std::path::PathBuf::from(format!("/synthetic/{id}.flac")),
+            artist_names:Some(DBString::from("Synthetic Artist")),disc_subtitle:None}
+    }
+    #[test]
+    fn filtered_artist_groups_remap_only_matching_visible_tracks_and_keep_album_identity(){
+        let tracks=vec![track(5,"Song A",1),track(9,"Other",1),track(3,"Song B",2)];
+        let groups=vec![
+            ArtistAlbumGroup{key:SectionKey::Album(1),title:Some(SharedString::from("Collection")),
+                album:None,cover_track_id:Some(5),deduped_indices:vec![0,1]},
+            ArtistAlbumGroup{key:SectionKey::Album(2),title:Some(SharedString::from("Collection")),
+                album:None,cover_track_id:Some(3),deduped_indices:vec![2]},
+        ];
+        let index=artist_filter_index(&tracks,&groups,"Artist");
+        let (selected,suggestions)=index.select(&[0usize,1,2],|i|Some(tracks[*i].id),"song");
+        assert_eq!(selected,vec![0,2]);assert_eq!(suggestions,vec!["Song A","Song B"]);
+        let filtered=remap_filtered_groups(&groups,&selected,&tracks);
+        assert_eq!(filtered.len(),2);
+        assert_eq!(filtered[0].deduped_indices,vec![0]);assert_eq!(filtered[1].deduped_indices,vec![1]);
+        assert_eq!(filtered[1].cover_track_id,Some(3));
+        let (selected,_)=index.select(&[0usize,1,2],|i|Some(tracks[*i].id),"other synthetic artist");
+        let only=remap_filtered_groups(&groups,&selected,&tracks);
+        assert_eq!(only.len(),1);assert_eq!(only[0].cover_track_id,Some(9));assert_eq!(only[0].deduped_indices,vec![0]);
     }
 }

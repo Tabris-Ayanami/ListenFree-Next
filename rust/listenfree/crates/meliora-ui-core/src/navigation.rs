@@ -14,6 +14,7 @@ pub struct NavigationHistory {
     cursor: usize,
     filters: HashMap<ViewSwitchMessage, String>,
     filter_suggestions: HashMap<ViewSwitchMessage, Vec<String>>,
+    filter_route_titles: HashMap<ViewSwitchMessage,String>,
 }
 
 impl NavigationHistory {
@@ -24,6 +25,7 @@ impl NavigationHistory {
             cursor: 0,
             filters: HashMap::new(),
             filter_suggestions: HashMap::new(),
+            filter_route_titles: HashMap::new(),
         }
     }
 
@@ -31,35 +33,53 @@ impl NavigationHistory {
         self.history[self.cursor]
     }
 
+    // Original AppShell keeps filterText by route kind "detail/album",
+    // but result suggestions/title are bound to the actual current album.
+    fn filter_key(route:ViewSwitchMessage)->ViewSwitchMessage{
+        match route{ViewSwitchMessage::Release(..)=>ViewSwitchMessage::Release(0,None),ViewSwitchMessage::Artist(..)=>ViewSwitchMessage::Artist(0),_=>route}
+    }
+    fn filter_result_key(route:ViewSwitchMessage)->ViewSwitchMessage{
+        match route{ViewSwitchMessage::Release(id,_)=>ViewSwitchMessage::Release(id,None),_=>route}
+    }
+
     /// Route-scoped local filter, independent from the global search palette.
     pub fn route_filter(&self, route: ViewSwitchMessage) -> &str {
-        self.filters.get(&route).map(String::as_str).unwrap_or("")
+        self.filters.get(&Self::filter_key(route)).map(String::as_str).unwrap_or("")
     }
-
     pub fn set_route_filter(&mut self, route: ViewSwitchMessage, text: &str) -> bool {
         let value = text.trim();
-        if self.route_filter(route) == value {
-            return false;
-        }
-        self.filter_suggestions.remove(&route);
-        if value.is_empty() {
-            self.filters.remove(&route);
-        } else {
-            self.filters.insert(route, value.to_owned());
-        }
+        if self.route_filter(route) == value {return false;}
+        let key=Self::filter_key(route);
+        self.filter_suggestions.retain(|scope,_|Self::filter_key(*scope)!=key);
+        if value.is_empty(){self.filters.remove(&key);}else{self.filters.insert(key,value.to_owned());}
         true
     }
-
     /// Only a result associated with the exact current scoped query may
     /// publish suggestions; late library tasks cannot repopulate an old draft.
     pub fn set_route_suggestions(&mut self,route:ViewSwitchMessage,query:&str,rows:Vec<String>)->bool {
         if self.route_filter(route)!=query || query.is_empty(){return false;}
+        if matches!(route,ViewSwitchMessage::Release(..)|ViewSwitchMessage::Artist(..))&&Self::filter_result_key(self.current())!=Self::filter_result_key(route){return false;}
         if self.route_suggestions(route)==rows.as_slice(){return false;}
-        self.filter_suggestions.insert(route,rows.into_iter().take(8).collect());
+        self.filter_suggestions.insert(Self::filter_result_key(route),rows.into_iter().take(8).collect());
         true
     }
     pub fn route_suggestions(&self,route:ViewSwitchMessage)->&[String]{
-        self.filter_suggestions.get(&route).map(Vec::as_slice).unwrap_or(&[])
+        self.filter_suggestions.get(&Self::filter_result_key(route)).map(Vec::as_slice).unwrap_or(&[])
+    }
+    pub fn route_title(&self,route:ViewSwitchMessage)->Option<&str>{
+        self.filter_route_titles.get(&Self::filter_result_key(route)).map(String::as_str)
+    }
+    pub fn set_route_title(&mut self,route:ViewSwitchMessage,title:String)->bool {
+        if Self::filter_result_key(self.current())!=Self::filter_result_key(route){return false;}
+        if self.route_title(route)==Some(title.as_str()){return false;}
+        let key=Self::filter_result_key(route);
+        self.filter_route_titles.insert(key,title);
+        true
+    }
+    fn prune_filter_results(&mut self) {
+        let keys:std::collections::HashSet<_>=self.history.iter().map(|r|Self::filter_result_key(*r)).collect();
+        self.filter_route_titles.retain(|k,_|keys.contains(k));
+        self.filter_suggestions.retain(|k,_|!matches!(k,ViewSwitchMessage::Release(..)|ViewSwitchMessage::Artist(..))||keys.contains(k));
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -134,6 +154,7 @@ impl NavigationHistory {
 
         self.history.push(message);
         self.cursor = self.history.len() - 1;
+        self.prune_filter_results();
         true
     }
 
@@ -420,4 +441,27 @@ mod tests {
             seen.len()
         );
     }
+    #[test]
+    fn album_detail_filter_shared_by_route_but_titles_and_suggestions_are_identity_bound(){
+        let mut h=NavigationHistory::new(ViewSwitchMessage::Albums);
+        let a=ViewSwitchMessage::Release(8,None);
+        let b=ViewSwitchMessage::Release(9,None);
+        assert!(h.navigate(a));
+        assert!(h.set_route_filter(a," Title Artist "));
+        assert!(h.set_route_title(a,"Album A".into()));
+        assert!(h.set_route_suggestions(a,"Title Artist",vec!["Song A".into()]));
+        assert!(h.navigate(ViewSwitchMessage::Release(8,Some(40))));
+        assert_eq!(h.route_filter(h.current()),"Title Artist");
+        assert_eq!(h.route_title(h.current()),Some("Album A"));
+        assert_eq!(h.route_suggestions(h.current()),&["Song A".to_owned()]);
+        assert!(h.navigate(b));
+        assert_eq!(h.route_filter(b),"Title Artist");
+        assert!(h.route_suggestions(b).is_empty());
+        assert!(!h.set_route_suggestions(a,"Title Artist",vec!["late".into()]));
+        assert!(h.set_route_filter(b," other "));
+        assert!(h.route_suggestions(a).is_empty());
+        assert_eq!(h.go_back(),Some(ViewSwitchMessage::Release(8,Some(40))));
+        assert_eq!(h.route_filter(a),"other");
+    }
+
 }

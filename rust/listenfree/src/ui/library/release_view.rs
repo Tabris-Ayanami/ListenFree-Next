@@ -86,6 +86,15 @@ fn placeholder_album(album_id: i64) -> Album {
     }
 }
 
+fn release_filter_index(tracks:&[Track],album:&str,album_artist:&str)->meliora_ui_core::route_filter::RouteFilterIndex {
+    use meliora_ui_core::route_filter::{RouteFilterIndex,FilterText};
+    RouteFilterIndex::new(tracks.iter().map(|track|{
+        let title=track.title.0.to_string();
+        let artist=track.artist_names.as_ref().map(|a|a.0.as_ref()).filter(|s|!s.trim().is_empty()).unwrap_or(album_artist);
+        (track.id,FilterText::new(title,[artist.to_owned(),album.to_owned()]))
+    }))
+}
+
 fn compute_all_liked(cx: &App, tracks: &[Track]) -> bool {
     if tracks.is_empty() {
         return false;
@@ -149,6 +158,11 @@ impl TrackListing {
 pub struct ReleaseView {
     album: Arc<Album>,
     artist_name: Option<DBString>,
+    all_tracks: Arc<Vec<Track>>,
+    all_tracks_available: Arc<Vec<bool>>,
+    route_query: String,
+    route_suggestions:Vec<String>,
+    route_index: meliora_ui_core::route_filter::RouteFilterIndex,
     tracks: Arc<Vec<Track>>,
     /// 逐曲目的可用性，加载时算一次，而不是每帧 N 次 stat。
     tracks_available: Arc<Vec<bool>>,
@@ -202,7 +216,7 @@ impl ReleaseView {
         cx.new(|cx| {
             let liked_ids = cx.global::<Models>().liked_ids.clone();
             cx.observe(&liked_ids, |this: &mut Self, _, cx| {
-                let new_all_liked = compute_all_liked(cx, &this.tracks);
+                let new_all_liked = compute_all_liked(cx, &this.all_tracks);
                 if new_all_liked != this.all_liked {
                     this.all_liked = new_all_liked;
                     cx.notify();
@@ -238,6 +252,11 @@ impl ReleaseView {
             let mut this = Self {
                 album: placeholder,
                 artist_name: None,
+                all_tracks: Arc::new(Vec::new()),
+                all_tracks_available: Arc::new(Vec::new()),
+                route_query:String::new(),
+                route_suggestions:Vec::new(),
+                route_index:Default::default(),
                 tracks: Arc::new(Vec::new()),
                 tracks_available: Arc::new(Vec::new()),
                 track_listing: Arc::new(TrackListing::new(
@@ -287,6 +306,23 @@ impl ReleaseView {
 
             this.reload(cx, target_track_id);
 
+            let nav=cx.global::<Models>().switcher_model.clone();
+            cx.observe(&nav,|this:&mut Self,nav,cx|{
+                if !this.loaded||!matches!(nav.read(cx).current(),super::ViewSwitchMessage::Release(id,_) if id==this.album.id){return;}
+                let scope=super::ViewSwitchMessage::Release(this.album.id,None);
+                let query=nav.read(cx).route_filter(scope).to_owned();
+                if query!=this.route_query{
+                    // Clamp the previous logical scroll position to the new real
+                    // row count instead of reusing an invalid absolute row.
+                    this.pending_restore=Some(this.get_scroll_offset());
+                    this.restore_layout_frames=0;
+                    this.route_query=query;
+                    this.refresh_visible(None,false,cx);
+                } else if nav.read(cx).route_title(scope)!=Some(this.album.title.0.as_ref())
+                    || nav.read(cx).route_suggestions(scope)!=this.route_suggestions.as_slice(){
+                    this.publish_route_metadata(cx);
+                }
+            }).detach();
             let scan_state = cx.global::<Models>().scan_state.clone();
             cx.observe(&scan_state, |this: &mut Self, e, cx| {
                 if e.read(cx).is_complete_with_changes() {
@@ -445,38 +481,15 @@ impl ReleaseView {
         }
 
         self.track_ids = tracks.iter().map(|track| track.id).collect();
-        let new_available = Arc::new(
-            tracks
-                .iter()
-                .map(|track| is_track_available_snapshot(cx, track))
-                .collect(),
-        );
-        let listing_changed = self.tracks != tracks
-            || self.tracks_available != new_available
-            || prev_title != self.album.title
-            || prev_artist_name != self.artist_name
-            || prev_vinyl_numbering != self.album.vinyl_numbering;
-
-        self.tracks = tracks.clone();
-        self.tracks_available = new_available;
-
-        if listing_changed {
-            self.track_listing = Arc::new(TrackListing::new(
-                tracks.clone(),
-                self.album.title.0.clone(),
-                self.artist_name.clone(),
-                self.album.vinyl_numbering,
-                self.selected_track_id.clone(),
-                self.focus_handle.clone(),
-                self.table_layout.clone(),
-            ));
-            self.row_views.update(cx, |views, _| views.clear());
-            self.render_counter.update(cx, |counter, _| *counter = 0);
-            self.list_state.reset_with_uniform_height(
-                release_list_item_count(tracks.len()),
-                px(ROW_HEIGHT_HINT_PX),
-            );
-        }
+        self.all_tracks=tracks.clone();
+        self.all_tracks_available=Arc::new(tracks.iter().map(|track|is_track_available_snapshot(cx,track)).collect());
+        let album=self.album.title.0.to_string();
+        let artist=self.artist_name.as_ref().map(|a|a.0.to_string()).unwrap_or_default();
+        self.route_index=release_filter_index(&tracks,&album,&artist);
+        let scope=super::ViewSwitchMessage::Release(self.album.id,None);
+        self.route_query=cx.global::<Models>().switcher_model.read(cx).route_filter(scope).to_owned();
+        self.refresh_visible(target_track_id,
+            prev_title!=self.album.title||prev_artist_name!=self.artist_name||prev_vinyl_numbering!=self.album.vinyl_numbering,cx);
 
         self.collection_summary = format_collection_summary(
             tracks.len() as i64,
@@ -492,34 +505,53 @@ impl ReleaseView {
         self.year_and_tracks =
             SharedString::from(format_album_year_and_tracks(year, &track_count_label));
 
-        if let Some(target_id) = target_track_id {
-            let target_pos = tracks
-                .iter()
-                .position(|track| track.id == target_id && is_track_available_snapshot(cx, track));
-            self.pending_scroll = target_pos;
-            if target_pos.is_some() {
-                self.selected_track_id.update(cx, |slot, cx| {
-                    *slot = Some(target_id);
-                    cx.notify();
-                });
-            }
-        } else {
-            self.pending_scroll = None;
-            let current_sel = *self.selected_track_id.read(cx);
-            if let Some(sel) = current_sel
-                && !tracks.iter().any(|track| track.id == sel)
-            {
-                self.selected_track_id.update(cx, |slot, cx| {
-                    *slot = None;
-                    cx.notify();
-                });
-            }
-        }
-
         self.all_liked = all_liked;
-        self.has_available_tracks = self.tracks_available.iter().any(|&a| a);
+        self.has_available_tracks = self.all_tracks_available.iter().any(|&a| a);
         self.current_track_in_album = self.compute_current_track_in_album(cx);
+        cx.notify();
+    }
 
+    fn publish_route_metadata(&self,cx:&mut Context<Self>) {
+        let scope=super::ViewSwitchMessage::Release(self.album.id,None);
+        let nav=cx.global::<Models>().switcher_model.clone();
+        let title=self.album.title.0.to_string();
+        let query=self.route_query.clone();
+        let suggestions=self.route_suggestions.clone();
+        cx.defer(move|cx|nav.update(cx,|nav,cx|{
+            let changed=nav.set_route_title(scope,title);
+            let suggested=nav.set_route_suggestions(scope,&query,suggestions);
+            if changed||suggested{cx.notify();}
+        }));
+    }
+
+    fn refresh_visible(&mut self,target_track_id:Option<i64>,force:bool,cx:&mut Context<Self>){
+        let (tracks,available,suggestions)=if self.route_query.is_empty(){
+            (self.all_tracks.clone(),self.all_tracks_available.clone(),Vec::new())
+        }else{
+            let ordered=(0..self.all_tracks.len()).collect::<Vec<_>>();
+            let (selected,suggestions)=self.route_index.select(&ordered,
+                |i|self.all_tracks.get(*i).map(|t|t.id),&self.route_query);
+            (Arc::new(selected.iter().map(|i|self.all_tracks[*i].clone()).collect()),
+                Arc::new(selected.iter().map(|i|self.all_tracks_available[*i]).collect()),suggestions)
+        };
+        if force||self.tracks!=tracks||self.tracks_available!=available {
+            self.tracks=tracks.clone();self.tracks_available=available;
+            self.track_listing=Arc::new(TrackListing::new(tracks.clone(),self.album.title.0.clone(),
+                self.artist_name.clone(),self.album.vinyl_numbering,self.selected_track_id.clone(),
+                self.focus_handle.clone(),self.table_layout.clone()));
+            self.row_views.update(cx,|views,_|views.clear());
+            self.render_counter.update(cx,|n,_|*n=0);
+            self.list_state.reset_with_uniform_height(release_list_item_count(tracks.len()),px(ROW_HEIGHT_HINT_PX));
+        }
+        if let Some(target)=target_track_id {
+            self.pending_scroll=tracks.iter().position(|t|t.id==target&&is_track_available_snapshot(cx,t));
+            if self.pending_scroll.is_some(){self.selected_track_id.update(cx,|v,cx|{*v=Some(target);cx.notify();});}
+        }else{self.pending_scroll=None;}
+        if (*self.selected_track_id.read(cx)).is_some_and(|sel|!tracks.iter().any(|t|t.id==sel)){
+            self.selected_track_id.update(cx,|v,cx|{*v=None;cx.notify();});
+        }
+        self.route_suggestions=suggestions;
+        self.publish_route_metadata(cx);
         cx.notify();
     }
 
@@ -530,9 +562,9 @@ impl ReleaseView {
             .as_ref()
             .map(|current| current.get_path().as_path())
             .is_some_and(|current| {
-                self.tracks
+                self.all_tracks
                     .iter()
-                    .zip(self.tracks_available.iter())
+                    .zip(self.all_tracks_available.iter())
                     .any(|(track, &available)| available && current == track.location.as_path())
             })
     }
@@ -669,7 +701,7 @@ impl ReleaseView {
             self.has_available_tracks,
             self.current_track_in_album,
             is_playing,
-            self.tracks.len(),
+            self.all_tracks.len(),
         );
 
         AlbumMetaProps {
@@ -682,7 +714,7 @@ impl ReleaseView {
             cover_glyph_size: window_metrics.cover_glyph_size,
             action_state,
             all_liked: self.all_liked,
-            tracks: self.tracks.clone(),
+            tracks: self.all_tracks.clone(),
             track_ids: self.track_ids.clone(),
             side_by_side_narrow: window_metrics.mode == AlbumWindowMode::StackedNarrow
                 && window_metrics.narrow_header_side_by_side,
@@ -824,6 +856,7 @@ impl Render for ReleaseView {
             .model
             .read(cx);
         let reduced_motion = settings.interface.reduced_motion;
+        let chinese=settings.interface.language.is_empty()||settings.interface.language.starts_with("zh");
         if self.pending_scroll.is_some()
             || (self.loaded && self.pending_restore.is_some())
             || self.scroll_follow.is_active()
@@ -857,6 +890,9 @@ impl Render for ReleaseView {
             || self.album.release_date.is_some()
             || self.album.isrc.is_some();
         let show_empty_hint = self.loaded && self.tracks.is_empty();
+        let empty_label:SharedString=if !self.route_query.is_empty() {
+            (if chinese{"未找到相关歌曲"}else{"No matching songs"}).into()
+        }else{tr!("LIKE_UNAVAILABLE").into()};
         let is_narrow = window_metrics.mode == AlbumWindowMode::StackedNarrow;
         let prune_gate = Cell::new(false);
 
@@ -981,7 +1017,7 @@ impl Render for ReleaseView {
                                 .justify_center()
                                 .text_size(px(layout::META_FONT_SIZE))
                                 .text_color(rgb(layout::ROW_MUTED_TEXT_RGB))
-                                .child(tr!("LIKE_UNAVAILABLE")),
+                                .child(empty_label.clone()),
                         )
                     })
                     .child(
@@ -1041,7 +1077,7 @@ impl Render for ReleaseView {
                                         .justify_center()
                                         .text_size(px(layout::META_FONT_SIZE))
                                         .text_color(rgb(layout::ROW_MUTED_TEXT_RGB))
-                                        .child(tr!("LIKE_UNAVAILABLE")),
+                                        .child(empty_label.clone()),
                                 )
                             })
                             .child(
@@ -1144,4 +1180,23 @@ mod tests {
         // 页脚紧跟最后一曲且是最后一个条目
         assert_eq!(track_list_index(n - 1) + 1, release_list_item_count(n) - 1);
     }
+    #[test]
+    fn album_detail_filter_keeps_disc_order_and_original_playback_row_identity(){
+        let mut a=track(4,Some(2),Some(1));
+        a.title=DBString::from("Étoile");
+        a.artist_names=Some(DBString::from("合成歌手"));
+        let mut b=track(7,Some(1),Some(2));
+        b.title=DBString::from("Other");
+        let mut c=track(2,Some(3),Some(2));
+        c.title=DBString::from("Étoile");
+        let rows=vec![a,b,c];
+        let idx=super::release_filter_index(&rows,"Synthetic Album","Fallback Artist");
+        let (selected,suggestions)=idx.select(&[0usize,1,2],|i|Some(rows[*i].id),"ÉTOILE");
+        assert_eq!(selected,vec![0,2]);assert_eq!(suggestions,vec!["Étoile".to_owned()]);
+        assert_eq!(idx.select(&[0usize,1,2],|i|Some(rows[*i].id),"Fallback Artist").0,vec![1,2]);
+        assert_eq!(idx.select(&[0usize,1,2],|i|Some(rows[*i].id),"étoile 合成歌手").0,vec![0]);
+        assert!(idx.select(&[0usize,1,2],|i|Some(rows[*i].id),"unmatched").0.is_empty());
+        assert_eq!(rows.iter().map(|t|t.id).collect::<Vec<_>>(),vec![4,7,2]); // full album actions remain unchanged
+    }
+
 }

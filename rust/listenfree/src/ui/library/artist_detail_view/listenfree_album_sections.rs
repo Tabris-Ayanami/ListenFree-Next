@@ -74,6 +74,7 @@ const LISTENFREE_PLAY_NEXT: &str = "!bundled:icons/listenfree-playNext.svg";
 
 /// Resolved album section metadata held in memory by `ArtistDetailView` so
 /// rendering and context menus never issue UI-thread DB queries.
+#[derive(Clone)]
 pub(crate) struct ArtistAlbumGroup {
     pub(crate) key: SectionKey,
     /// Trimmed non-empty album title when known; `None` displays `UNKNOWN_ALBUM`.

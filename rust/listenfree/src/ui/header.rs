@@ -260,11 +260,25 @@ fn traffic_cluster(window: &mut Window, cx: &mut App) -> impl IntoElement {
 
 fn library_filter_scope(cx:&App)->Option<ViewSwitchMessage>{
     let route=cx.global::<Models>().switcher_model.read(cx).current();
-    matches!(route,ViewSwitchMessage::Albums|ViewSwitchMessage::Tracks|ViewSwitchMessage::Artists).then_some(route)
+    match route{
+        ViewSwitchMessage::Albums|ViewSwitchMessage::Tracks|ViewSwitchMessage::Artists=>Some(route),
+        ViewSwitchMessage::Release(id,_)=>Some(ViewSwitchMessage::Release(id,None)),
+        ViewSwitchMessage::Artist(id)=>Some(ViewSwitchMessage::Artist(id)),
+        _=>None,
+    }
 }
 fn album_filter_placeholder(cx:&App)->SharedString {
-    let cn=cx.global::<SettingsGlobal>().model.read(cx).interface.language.starts_with("zh");
+    let language=&cx.global::<SettingsGlobal>().model.read(cx).interface.language;
+    let cn=language.is_empty()||language.starts_with("zh");
     match (library_filter_scope(cx),cn) {
+        (Some(route @ (ViewSwitchMessage::Release(..)|ViewSwitchMessage::Artist(..))),_)=>{
+            let nav=cx.global::<Models>().switcher_model.read(cx);
+            let title=nav.route_title(route).filter(|t|!t.is_empty()).unwrap_or(match (route,cn){
+                (ViewSwitchMessage::Artist(_),true)=>"艺术家",(ViewSwitchMessage::Artist(_),false)=>"Artist",
+                (_,true)=>"专辑",(_,false)=>"Album",
+            });
+            if cn {format!("在{title}中搜索").into()}else{format!("Search in {title}").into()}
+        }
         (Some(ViewSwitchMessage::Tracks),true)=>"在歌曲中搜索".into(),
         (Some(ViewSwitchMessage::Tracks),false)=>"Search in Songs".into(),
         (Some(ViewSwitchMessage::Artists),true)=>"在艺术家中搜索".into(),

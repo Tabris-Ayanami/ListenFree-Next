@@ -17,7 +17,15 @@ pub enum WriteLeaseError {
     #[error("Cannot establish safe media write lease: {0}")]
     Io(#[from] io::Error),
 }
-pub struct MediaLease(#[allow(dead_code)] File);
+pub struct MediaLease(File);
+impl Drop for MediaLease {
+    fn drop(&mut self) {
+        // Explicitly release before close. On Unix a concurrent fork/exec may
+        // briefly inherit the open file description, so relying on close alone
+        // can defer the release until the child execs. Close remains the fallback.
+        let _ = self.0.unlock();
+    }
+}
 const STRIPES: usize = 1024;
 
 fn plain(meta: &fs::Metadata) -> bool {
@@ -171,5 +179,49 @@ mod tests {
         drop(writer);
         rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
         thread.join().unwrap();
+    }
+    #[test]
+    fn child_reader_process() {
+        // Only the dedicated synthetic child invocation exercises this case.
+        let Some(root) = std::env::var_os("LF_LEASE_TEST_ROOT").map(PathBuf::from) else {
+            return;
+        };
+        let audio = root.join("fixture.wav");
+        let _read = reader_at(&root, &audio).unwrap();
+        fs::write(root.join("ready"), b"1").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !root.join("release").exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "parent release timeout"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn independent_process_decoder_lease_blocks_replacement() {
+        let dir = meliora_test_support::TestDir::new("cross-process-media-lease");
+        let audio = dir.join("fixture.wav");
+        fs::write(&audio, b"synthetic PCM fixture").unwrap();
+        let root = audio.parent().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "media::local_write_lease::tests::child_reader_process",
+            ])
+            .env("LF_LEASE_TEST_ROOT", root)
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !root.join("ready").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let ready = root.join("ready").exists();
+        let busy = matches!(writer_at(root, &audio), Err(WriteLeaseError::Busy));
+        fs::write(root.join("release"), b"1").unwrap();
+        let status = child.wait().unwrap();
+        assert!(ready && busy && status.success());
+        assert!(writer_at(root, &audio).is_ok());
     }
 }

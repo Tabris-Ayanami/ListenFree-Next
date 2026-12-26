@@ -7,16 +7,18 @@ use std::collections::{HashMap, HashSet};
 pub struct FilterText {
     title: String,
     title_folded: String,
-    other_fields: Vec<String>,
+    joined_fields: String,
 }
 impl FilterText {
     pub fn new(title: String, fields: impl IntoIterator<Item = String>) -> Self {
         let title_folded = title.to_lowercase();
-        Self {
-            title,
-            title_folded,
-            other_fields: fields.into_iter().map(|x| x.to_lowercase()).collect(),
+        let mut joined_fields=String::new();
+        for field in fields {
+            if joined_fields.is_empty(){joined_fields.push_str(&title_folded);}
+            joined_fields.push(' ');
+            joined_fields.push_str(&field.to_lowercase());
         }
+        Self {title,title_folded,joined_fields}
     }
 }
 #[derive(Debug, Default)]
@@ -49,12 +51,7 @@ impl RouteFilterIndex {
                 continue;
             };
             let title_match = fields.title_folded.contains(&term);
-            if title_match
-                || fields
-                    .other_fields
-                    .iter()
-                    .any(|field| field.contains(&term))
-            {
+            if title_match || fields.joined_fields.contains(&term) {
                 result.push(row.clone());
             }
             if title_match
@@ -113,4 +110,13 @@ mod tests {
         assert_eq!(s.len(), 8);
         assert_eq!(s[0], "Track 19");
     }
+    #[test]
+    fn original_joined_title_artist_album_substring_and_title_only_suggestions(){
+        let index=RouteFilterIndex::new([(42,FilterText::new("Song".into(),["Artist".into(),"Album".into()]))]);
+        assert_eq!(index.select(&[42],|v|Some(*v),"song artist"),(vec![42],vec![]));
+        assert_eq!(index.select(&[42],|v|Some(*v),"artist album"),(vec![42],vec![]));
+        assert_eq!(index.select(&[42],|v|Some(*v),"song"),(vec![42],vec!["Song".into()]));
+        assert!(index.select(&[42],|v|Some(*v),"album song").0.is_empty());
+    }
+
 }
