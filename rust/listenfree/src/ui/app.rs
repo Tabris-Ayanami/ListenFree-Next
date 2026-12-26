@@ -125,8 +125,7 @@ pub(crate) struct MainWindow {
 }
 
 fn route_draws_under_island(route: super::library::ViewSwitchMessage) -> bool {
-    use super::library::ViewSwitchMessage::*;
-    matches!(route, Tracks | Albums | Artists | MyLists)
+    route.draws_under_playback_island()
 }
 
 impl MainWindow{
@@ -228,9 +227,10 @@ impl Render for MainWindow {
         let show_lyrics = *self.show_lyrics.read(cx);
         let show_sidebar = show_queue || show_lyrics;
         let mosaic = self.album_mosaic.read(cx).active();
-        // These original QML grids/tables already own their trailing scroll
-        // clearance. The floating island overlays them without covering the last
-        // selectable row; non-migrated scroll hosts still use the reserved dock.
+        // AppShell.qml contentLoader takes the entire page height. Every
+        // migrated route owns its tail clearance, so real scrolling content
+        // is captured through the floating island's optical GPU pass without
+        // obscuring the last playable item. Modal/legacy hosts retain a dock.
         let float_over_content = !mosaic && route_draws_under_island(
             cx.global::<Models>().switcher_model.read(cx).current(),
         );

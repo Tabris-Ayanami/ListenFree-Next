@@ -821,7 +821,7 @@ where
         let island_clearance = if is_song_layout && matches!(
             cx.global::<Models>().switcher_model.read(cx).current(),
             crate::navigation::ViewSwitchMessage::Tracks
-        ) { px(98.0) } else { Pixels::ZERO };
+        ) { px(crate::navigation::FLOATING_ISLAND_SCROLL_CLEARANCE) } else { Pixels::ZERO };
 
         let header_height = song_layout.map_or(TABLE_HEADER_HEIGHT, |l| l.header_height);
         let row_height = song_layout.map_or(ROW_HEIGHT, |l| l.row_height);

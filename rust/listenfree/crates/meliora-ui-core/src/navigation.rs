@@ -284,7 +284,28 @@ pub enum ViewSwitchMessage {
     Refresh,
 }
 
+/// Keep the last selectable row above the expanded 80-DIP floating
+/// player (14-DIP edge margin, four-DIP interaction gap). This is scrolling
+/// content extent, never a reserved viewport strip. Collapsing the player
+/// therefore does not reflow the list or move the current scroll anchor.
+pub const FLOATING_ISLAND_SCROLL_CLEARANCE: f32 = 98.0;
+
 impl ViewSwitchMessage {
+    /// AppShell.qml contentLoader fills the full height under the floating
+    /// player. Enable that composition only for pages with real scroll-tail
+    /// clearance. The modal album detail and legacy file route retain their
+    /// independent dock until their compact geometry can also expose every
+    /// control. Mosaic is separately composed by its existing canvas host.
+    pub fn draws_under_playback_island(&self) -> bool {
+        match self {
+            Self::Tracks | Self::Albums | Self::Artists | Self::MyLists |
+            Self::Playlist(_) | Self::Artist(_) => true,
+            #[cfg(feature="online_sources")]
+            Self::OnlineDiscover | Self::OnlineSearch | Self::OnlinePlaylists |
+            Self::Radio | Self::OnlineCollection(..) => true,
+            _ => false,
+        }
+    }
     pub fn is_detail_page(&self) -> bool {
         match self {
             ViewSwitchMessage::Release(_, _) | ViewSwitchMessage::Artist(_) => true,
@@ -308,6 +329,23 @@ mod tests {
     // 刻意不写 `use super::*`：把本模块的 GPUI glob 再导入一次会让 `#[test]`
     // 的展开超过默认递归上限。
     use super::{NavigationHistory, ViewSwitchMessage};
+
+    #[test]
+    fn full_height_island_routes_are_explicit() {
+        use ViewSwitchMessage::*;
+        for route in [Tracks, Albums, Artists, MyLists, Playlist(7), Artist(3)] {
+            assert!(route.draws_under_playback_island(), "{route:?}");
+        }
+        for route in [Files, Release(2,None), Back, Forward, Refresh] {
+            assert!(!route.draws_under_playback_island(), "{route:?}");
+        }
+        #[cfg(feature="online_sources")]
+        for route in [OnlineDiscover, OnlineSearch, OnlinePlaylists, Radio,
+            OnlineCollection(9,super::OnlineCollectionKind::Playlist),
+            OnlineCollection(8,super::OnlineCollectionKind::Album)] {
+            assert!(route.draws_under_playback_island(), "{route:?}");
+        }
+    }
 
     fn history() -> NavigationHistory {
         NavigationHistory::new(ViewSwitchMessage::Albums)

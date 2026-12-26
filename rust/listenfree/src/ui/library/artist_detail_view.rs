@@ -519,7 +519,8 @@ impl ArtistDetailView {
                         let max_scroll: f32 = self.scroll_handle.max_offset().y.max(px(0.0)).into();
                         if let Some(target_offset) = album_sections::scroll_target_for_rect(
                             scroll_offset,
-                            page_h,
+                            (page_h-meliora_ui_core::navigation::FLOATING_ISLAND_SCROLL_CLEARANCE)
+                                .max(hero_metrics.hero_height),
                             hero_metrics.hero_height,
                             item_y,
                             sections_layout.cell_metrics.row_height,
@@ -913,7 +914,9 @@ impl Render for ArtistDetailView {
                                     .id("artist-album-sections-canvas")
                                     .relative()
                                     .w_full()
-                                    .h(px(sections_layout.total_height))
+                                    .h(px(sections_layout.total_height
+                                        + (meliora_ui_core::navigation::FLOATING_ISLAND_SCROLL_CLEARANCE
+                                            - album_sections::SECTION_FOOTER_HEIGHT).max(0.)))
                                     .flex_shrink_0()
                                     .children(canvas_children),
                             ),

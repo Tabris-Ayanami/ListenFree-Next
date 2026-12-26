@@ -575,6 +575,7 @@ impl PlaylistView {
             .size
             .height
             .into();
+        let viewport_h=(viewport_h-meliora_ui_core::navigation::FLOATING_ISLAND_SCROLL_CLEARANCE).max(0.);
         let row_height = self.table_layout.read(cx).row_height;
 
         let Some(action) = resolve_nav_action(
@@ -1678,7 +1679,8 @@ impl Render for PlaylistView {
                                 .h_full()
                                 .flex()
                                 .flex_col()
-                                .track_scroll(&scroll_handle),
+                                .track_scroll(&scroll_handle)
+                                .trailing_clearance(px(meliora_ui_core::navigation::FLOATING_ISLAND_SCROLL_CLEARANCE)),
                             )
                             .when_some(restore_scroll_probe, |this, probe| this.child(probe))
                             .child(

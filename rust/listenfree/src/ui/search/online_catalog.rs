@@ -1938,6 +1938,7 @@ impl OnlineCatalog {
                 },
             )
             .track_scroll(&entry.scroll)
+            .trailing_clearance(px(meliora_ui_core::navigation::FLOATING_ISLAND_SCROLL_CLEARANCE))
             .size_full()
             .into_any_element()
         } else {
@@ -2239,7 +2240,7 @@ impl Render for OnlineCatalog {
             .child(probe)
             .track_focus(&self.song_menu_focus)
             .child(content)
-            .when(self.partial, |d| d.child(div().absolute().right(px(12.)).bottom(px(10.)).rounded(px(8.)).px(px(10.)).py(px(5.))
+            .when(self.partial, |d| d.child(div().absolute().right(px(12.)).bottom(px(10.+meliora_ui_core::navigation::FLOATING_ISLAND_SCROLL_CLEARANCE)).rounded(px(8.)).px(px(10.)).py(px(5.))
                 .bg(rgba(0x252d36ee)).text_color(rgb(0xffffff)).text_size(px(11.))
                 .child(localized(language(cx),"部分视频详情加载失败，结果不完整。","Some video details could not be loaded."))))
             .child(div().absolute().inset_0().child(self.song_menu.clone()))
