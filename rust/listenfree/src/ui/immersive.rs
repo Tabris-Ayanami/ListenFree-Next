@@ -38,6 +38,7 @@
 pub(crate) mod listenfree_layout;
 mod ambient_field;
 use self::ambient_field::{AmbientField, Surface as AmbientSurface};
+use crate::ui::lyrics::row_stagger::{ROW_MIN_HEIGHT, ROW_VERTICAL_PAD, ROW_RADIUS, row_spacing, wrap_lyric_row};
 use crate::ui::lyrics::{lyric_text_align, lyric_flow_align, lyric_anchor_ratio, presentation_motion::{LyricBlurMotion, LyricSpringFollow, scroll_params, virtual_lyric_count, virtual_lyric_index, lyric_index_from_virtual, lyric_edge_margin}};
 
 use std::{
@@ -63,7 +64,7 @@ use self::listenfree_layout::{
     compute_classic_layout, compute_lyric_scroll_target, discrete_classic_lyric_font_size,
     format_artist_album, format_elapsed_and_remaining, format_mm_ss, is_single_word_active,
     progress_fraction, should_notify_classic_lyrics,
-    should_notify_classic_progress, snapped_emphasis_step,
+    should_notify_classic_progress,
 };
 #[cfg(feature = "kugou")]
 use crate::ui::kugou::{
@@ -164,8 +165,6 @@ const BACKDROP_PREFETCH_DELAY: Duration = Duration::from_secs(3);
 /// Classic 歌词滚动跟随与行强调动画参数（离散字号档位防图集泄漏）。
 const CLASSIC_LYRICS_EMPHASIS_DURATION: Duration = Duration::from_millis(180);
 const CLASSIC_LYRICS_INTERACTION_TIMEOUT: Duration = Duration::from_millis(crate::ui::lyrics::original_presentation::RETURN_TO_FOCUS_DELAY_MS as u64);
-const CLASSIC_LYRICS_BASE_PAD_Y: f32 = 8.0;
-const CLASSIC_LYRICS_ACTIVE_PAD_Y: f32 = 10.0;
 
 /// Classic Now Playing is a page inside AppShell, not an OS fullscreen
 /// command. Preserve the existing explicit immersive shortcut/utility action.
@@ -510,6 +509,7 @@ struct ClassicLyricsView {
     scroll_follow: LyricSpringFollow,
     blur_motion: LyricBlurMotion,
     follow_seek: bool,
+    follow_stagger: bool,
     lyric_edge: Pixels,
     last_user_interaction_at: Option<Instant>,
     return_to_focus_task: Option<gpui::Task<()>>,
@@ -621,6 +621,7 @@ impl ClassicLyricsView {
                     this.return_to_focus_task = None;
                     this.scroll_follow.cancel();
                     this.follow_seek = true;
+                    this.follow_stagger = false;
                     this.follow_pending = this.current_line.is_some();
                 }
 
@@ -635,6 +636,7 @@ impl ClassicLyricsView {
                     }
                     let reduced_motion = reduced_motion_enabled(cx);
                     this.follow_seek |= pos_ms.abs_diff(prev_pos_ms) > 650;
+                    this.follow_stagger = !this.follow_seek && prev_line.is_some() && new_line.is_some();
                     if !this.has_recent_user_interaction() { this.start_line_emphasis_animation(new_line, reduced_motion); }
                     this.current_line = new_line;
                     this.follow_pending = new_line.is_some();
@@ -696,6 +698,7 @@ impl ClassicLyricsView {
                 scroll_follow: LyricSpringFollow::default(),
                 blur_motion: LyricBlurMotion::default(),
                 follow_seek: false,
+                follow_stagger: false,
                 lyric_edge: px(0.0),
                 last_user_interaction_at: None,
                 return_to_focus_task: None,
@@ -721,6 +724,7 @@ impl ClassicLyricsView {
         self.scroll_follow.cancel();
         self.blur_motion.reset();
         self.follow_seek = false;
+        self.follow_stagger = false;
         self.last_user_interaction_at = None;
         self.return_to_focus_task = None;
         self.line_emphasis_started_at = None;
@@ -739,6 +743,7 @@ impl ClassicLyricsView {
         self.scroll_follow.cancel();
         self.blur_motion.reset();
         self.follow_seek = false;
+        self.follow_stagger = false;
         self.last_user_interaction_at = None;
         self.return_to_focus_task = None;
         self.line_emphasis_started_at = None;
@@ -773,6 +778,7 @@ impl ClassicLyricsView {
         self.scroll_follow.cancel();
         self.blur_motion.reset();
         self.follow_seek = false;
+        self.follow_stagger = false;
         self.last_user_interaction_at = None;
         self.return_to_focus_task = None;
         self.line_emphasis_start_values.clear();
@@ -780,7 +786,7 @@ impl ClassicLyricsView {
         self.line_emphasis_start_values.resize(line_count, 0.0);
         self.line_emphasis_target_values.resize(line_count, 0.0);
         self.list_state
-            .reset_with_uniform_height(virtual_lyric_count(line_count), px(64.0));
+            .reset_with_uniform_height(virtual_lyric_count(line_count), px(90.0));
         self.plain_scroll.set_offset(point(px(0.0), px(0.0)));
 
         let pos_ms = *self.position.read(cx);
@@ -848,6 +854,7 @@ impl ClassicLyricsView {
         if self.lyric_edge == margin { return false; }
         self.lyric_edge = margin;
         self.scroll_follow.cancel();
+        self.follow_stagger = false;
         let last = virtual_lyric_count(count) - 1;
         self.list_state.remeasure_items(0..1);
         self.list_state.remeasure_items(last..last + 1);
@@ -870,6 +877,8 @@ impl ClassicLyricsView {
         if self.follow_pending {
             match self.compute_follow_target(lyric_anchor_ratio(cx)) {
                 ClassicFollowTarget::PendingLayout => {
+                    self.scroll_follow.cancel();
+                    self.follow_stagger = false;
                     self.schedule_follow_frame(window, cx);
                     // ListState navigation is imperative and does not notify
                     // its owner. Repaint the newly revealed virtual range.
@@ -878,14 +887,18 @@ impl ClassicLyricsView {
                 ClassicFollowTarget::NoScrollNeeded => {
                     self.follow_pending = false;
                     self.follow_seek = false;
+                    self.follow_stagger = false;
                     self.scroll_follow.cancel();
                     return false;
                 }
                 ClassicFollowTarget::Target(target_scroll_top) => {
                     let scroll_handle: ScrollableHandle = self.list_state.clone().into();
                     let params = scroll_params(self.parsed.as_deref().map(Vec::as_slice), self.current_line, self.position_ms, self.follow_seek);
-                    changed |= self.scroll_follow.follow_to(&scroll_handle, target_scroll_top, snap, params);
+                    let stagger = (!self.follow_seek && self.follow_stagger).then_some(
+                        (&self.list_state, self.parsed.as_ref().map_or(0, |lines| lines.len()), self.current_line));
+                    changed |= self.scroll_follow.follow_to(&scroll_handle, target_scroll_top, snap, params, stagger);
                     self.follow_seek = false;
+                    self.follow_stagger = false;
                     self.follow_pending = false;
                 }
             }
@@ -913,7 +926,8 @@ impl ClassicLyricsView {
         };
         // The inert edge rows are part of the measured virtual list.
         let paint_top = item_bounds.origin.y;
-        if paint_top + item_bounds.size.height <= viewport.top() || paint_top >= viewport.bottom() {
+        let row_height = (item_bounds.size.height - row_spacing(active_line, self.parsed.as_ref().map_or(0, |lines| lines.len()))).max(px(0.0));
+        if paint_top + row_height <= viewport.top() || paint_top >= viewport.bottom() {
             self.list_state.scroll_to_reveal_item(virtual_lyric_index(active_line));
             return ClassicFollowTarget::PendingLayout;
         }
@@ -927,7 +941,7 @@ impl ClassicLyricsView {
         let current_scroll_top = (-self.list_state.scroll_px_offset_for_scrollbar().y).as_f32();
         match compute_lyric_scroll_target(
             paint_top.as_f32(),
-            item_bounds.size.height.as_f32(),
+            row_height.as_f32(),
             viewport.origin.y.as_f32(),
             viewport.size.height.as_f32(),
             current_scroll_top,
@@ -1026,6 +1040,7 @@ impl ClassicLyricsView {
         let now = Instant::now();
         self.last_user_interaction_at = Some(now);
         self.scroll_follow.cancel();
+        self.follow_stagger = false;
         self.follow_pending = self.current_line.is_some();
         // Keep at most one timer; no idle repaint loop while browsing.
         self.return_to_focus_task = Some(cx.spawn(async move |this, cx| {
@@ -1035,6 +1050,7 @@ impl ClassicLyricsView {
                     this.last_user_interaction_at = None;
                     this.blur_motion.clear_browsing();
                     this.start_line_emphasis_animation(this.current_line, reduced_motion_enabled(cx));
+                    this.follow_stagger = false;
                     this.follow_pending = this.current_line.is_some();
                     cx.notify();
                 }
@@ -1093,6 +1109,7 @@ impl Render for ClassicLyricsView {
             }
             self.lyric_viewport_signature = Some(viewport_signature);
             self.scroll_follow.cancel();
+            self.follow_stagger = false;
             self.follow_pending = self.current_line.is_some();
             if let Some(lines) = &self.parsed {
                 self.list_state.remeasure_items(0..virtual_lyric_count(lines.len()));
@@ -1129,11 +1146,13 @@ impl Render for ClassicLyricsView {
                 let lyric_options = cx.global::<SettingsGlobal>().model.read(cx).interface.lyric_display_options();
                 let time_ms = line.time_ms;
                 let seek_view = this_entity.downgrade();
+                let count = this.parsed.as_ref().map_or(0, |lines| lines.len());
+                let offset = this.scroll_follow.row_offset(virtual_index);
                 if line.text.is_empty() {
-                    return div()
+                    let row = div()
                         .id(("classic-lyric", idx))
                         .cursor_pointer()
-                        .h(px(18.0))
+                        .h(px(ROW_MIN_HEIGHT))
                         .w_full()
                         .on_click(move |_, _, cx| {
                             if let Some(view) = seek_view.upgrade() {
@@ -1141,6 +1160,7 @@ impl Render for ClassicLyricsView {
                                     view.last_user_interaction_at = None;
                                     view.blur_motion.clear_browsing();
                                     view.follow_seek = true;
+                                    view.follow_stagger = false;
                                     view.karaoke_clock.mark_seek();
                                     view.start_line_emphasis_animation(view.current_line, reduced_motion_enabled(cx));
                                     view.return_to_focus_task = None;
@@ -1157,6 +1177,7 @@ impl Render for ClassicLyricsView {
                             }
                         })
                         .into_any_element();
+                    return wrap_lyric_row(idx, count, offset, row);
                 }
 
                 let emphasis = this.line_emphasis_for(idx);
@@ -1165,27 +1186,26 @@ impl Render for ClassicLyricsView {
                 let active_color = Rgba::new(1.0, 0.992, 0.992, 1.0);
                 let inactive_color = Rgba::new(1.0, 1.0, 1.0, 0.42);
                 let text_color = lerp_color(inactive_color, active_color, emphasis);
-                let snapped = snapped_emphasis_step(emphasis);
                 let font_size = discrete_classic_lyric_font_size(
                     if playing { lyric_options.primary_inactive_size() } else { lyric_options.primary_size() },
                     lyric_options.primary_size(),
                     emphasis,
                 );
                 let line_height = (font_size * 1.28).round();
-                let pad_y = CLASSIC_LYRICS_BASE_PAD_Y
-                    + (CLASSIC_LYRICS_ACTIVE_PAD_Y - CLASSIC_LYRICS_BASE_PAD_Y) * snapped;
                 let translation_color = lerp_color(
                     Rgba::new(1.0, 1.0, 1.0, 0.34),
                     Rgba::new(1.0, 1.0, 1.0, 0.72),
                     emphasis,
                 );
 
-                div()
+                let row = div()
                     .id(("classic-lyric", idx))
                     .w_full()
                     .px(px(18.0))
-                    .py(px(pad_y))
-                    .rounded(px(10.0))
+                    .py(px(ROW_VERTICAL_PAD))
+                    .min_h(px(ROW_MIN_HEIGHT))
+                    .flex().flex_col().justify_center()
+                    .rounded(px(ROW_RADIUS))
                     .cursor_pointer()
                     .hover(|s| s.bg(Rgba::new(1.0, 1.0, 1.0, 0.06)))
                     .on_click(move |_, _, cx| {
@@ -1194,6 +1214,7 @@ impl Render for ClassicLyricsView {
                                     view.last_user_interaction_at = None;
                                     view.blur_motion.clear_browsing();
                                     view.follow_seek = true;
+                                    view.follow_stagger = false;
                                     view.karaoke_clock.mark_seek();
                                     view.start_line_emphasis_animation(view.current_line, reduced_motion_enabled(cx));
                                     view.return_to_focus_task = None;
@@ -1234,10 +1255,10 @@ impl Render for ClassicLyricsView {
                                     line.text.clone().into_any_element()
                                 },
                             )
-                            .children(lyric_options.secondary_lines(line.translation.as_ref(), line.romanization.as_ref()).into_iter().flatten().map(|translation| {
+                            .children(lyric_options.secondary_lines(line.translation.as_ref(), line.romanization.as_ref()).into_iter().flatten().enumerate().map(|(aux_idx, translation)| {
                                     lyric_text_align(div(), lyric_options.alignment)
                                         .w_full()
-                                        .mt(px(7.0))
+                                        .mt(px(if aux_idx == 0 { 7.0 } else { 0.0 }))
                                         .text_size(px(lyric_options.secondary_size()))
                                         .line_height(px((lyric_options.secondary_size() * 1.28).round()))
                                         .font_weight(FontWeight::NORMAL)
@@ -1245,7 +1266,8 @@ impl Render for ClassicLyricsView {
                                         .child(translation.clone())
                             })),
                     )
-                    .into_any_element()
+                    .into_any_element();
+                wrap_lyric_row(idx, count, offset, row)
             });
 
             div()

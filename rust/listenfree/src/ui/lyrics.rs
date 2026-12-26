@@ -7,6 +7,8 @@ pub(crate) mod listenfree_match;
 pub(crate) mod original_presentation;
 pub(crate) mod presentation_motion;
 pub(crate) mod karaoke;
+pub(crate) mod row_stagger;
+use row_stagger::{ROW_MIN_HEIGHT, ROW_VERTICAL_PAD, ROW_RADIUS, row_spacing, wrap_lyric_row};
 use karaoke::{LyricPlayhead, word_element};
 use presentation_motion::{LyricBlurMotion, LyricSpringFollow, scroll_params, virtual_lyric_count, virtual_lyric_index, lyric_index_from_virtual, lyric_edge_margin};
 use original_presentation::{LyricAlignment, LyricLineAnchor};
@@ -69,8 +71,6 @@ use std::{
 
 const LYRICS_ACTIVE_LINE_ANIMATION_DURATION: Duration = Duration::from_millis(180);
 const LYRICS_USER_INTERACTION_TIMEOUT: Duration = Duration::from_millis(original_presentation::RETURN_TO_FOCUS_DELAY_MS as u64);
-const LYRICS_BASE_VERTICAL_PADDING: f32 = 7.0;
-const LYRICS_ACTIVE_VERTICAL_PADDING: f32 = 9.0;
 /// 上下渐隐遮罩高度：掩盖滚动边缘的硬裁切，越靠面板边缘越透明。
 const LYRICS_FADE_MASK_HEIGHT: f32 = 56.0;
 /// 按曲目歌词缓存容量（LRU 逐出）：覆盖来回切歌重访的最近曲目。
@@ -141,6 +141,7 @@ pub struct Lyrics {
     scroll_follow: LyricSpringFollow,
     blur_motion: LyricBlurMotion,
     follow_seek: bool,
+    follow_stagger: bool,
     lyric_edge: Pixels,
     last_user_interaction_at: Option<Instant>,
     return_to_focus_task: Option<gpui::Task<()>>,
@@ -192,6 +193,7 @@ impl Lyrics {
                     if let Some(lines) = &this.parsed {
                         this.list_state.remeasure_items(0..virtual_lyric_count(lines.len()));
                     }
+                    this.follow_stagger = false;
                     this.follow_pending = this.last_active_line.is_some();
                     cx.notify();
                 }
@@ -295,6 +297,7 @@ impl Lyrics {
                     this.return_to_focus_task = None;
                     this.scroll_follow.cancel();
                     this.follow_seek = true;
+                    this.follow_stagger = false;
                     this.follow_pending = this.last_active_line.is_some();
                 }
                 if let Some(parsed) = &this.parsed {
@@ -309,6 +312,7 @@ impl Lyrics {
                         }
                         let reduced_motion = reduced_motion_enabled(cx);
                         this.follow_seek |= pos_ms.abs_diff(previous_pos_ms) > 650;
+                        this.follow_stagger = !this.follow_seek && this.last_active_line.is_some() && new_line.is_some();
                         if !this.has_recent_user_interaction() { this.start_line_emphasis_animation(new_line, reduced_motion); }
                         this.last_active_line = new_line;
                         this.follow_pending = new_line.is_some();
@@ -401,6 +405,7 @@ impl Lyrics {
                 scroll_follow: LyricSpringFollow::default(),
                 blur_motion: LyricBlurMotion::default(),
                 follow_seek: false,
+                follow_stagger: false,
                 lyric_edge: px(0.0),
                 last_user_interaction_at: None,
                 return_to_focus_task: None,
@@ -516,6 +521,7 @@ impl Lyrics {
         self.scroll_follow.cancel();
         self.blur_motion.reset();
         self.follow_seek = false;
+        self.follow_stagger = false;
         self.last_user_interaction_at = None;
         self.return_to_focus_task = None;
         self.line_emphasis_started_at = None;
@@ -556,6 +562,7 @@ impl Lyrics {
         self.scroll_follow.cancel();
         self.blur_motion.reset();
         self.follow_seek = false;
+        self.follow_stagger = false;
         self.last_user_interaction_at = None;
         self.return_to_focus_task = None;
         // clear + resize 复用容量：切歌时行数通常相近，稳态零分配。
@@ -567,7 +574,7 @@ impl Lyrics {
         // 收敛它之前大致正确。`reset` 同时把视图送回顶部，这本就是原有的
         // 按曲目滚动行为。
         self.list_state
-            .reset_with_uniform_height(virtual_lyric_count(line_count), px(60.0));
+            .reset_with_uniform_height(virtual_lyric_count(line_count), px(90.0));
         if self.parsed.is_none() {
             // 纯文本回退分支仍然经 `scroll_handle` 滚动
             self.scroll_handle.set_offset(gpui::Point {
@@ -1051,6 +1058,7 @@ impl Render for Lyrics {
             }
             self.lyric_viewport_signature = Some(viewport_signature);
             self.scroll_follow.cancel();
+            self.follow_stagger = false;
             self.follow_pending = self.last_active_line.is_some();
             if let Some(lines) = &self.parsed {
                 self.list_state.remeasure_items(0..virtual_lyric_count(lines.len()));
@@ -1111,7 +1119,9 @@ impl Render for Lyrics {
                 let lyric_options = cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.lyric_display_options();
                 let time_ms = line.time_ms;
                 let seek_view = this_entity.downgrade();
-                if line.text.is_empty() {
+                let count = this.parsed.as_ref().map_or(0, |lines| lines.len());
+                let offset = this.scroll_follow.row_offset(virtual_index);
+                let row = if line.text.is_empty() {
                     // 空白的间奏行同样可点击，这样跳到纯器乐段开头也能生效
                     div()
                         .id(("lyric", idx))
@@ -1121,6 +1131,7 @@ impl Render for Lyrics {
                                     view.last_user_interaction_at = None;
                                     view.blur_motion.clear_browsing();
                                     view.follow_seek = true;
+                                    view.follow_stagger = false;
                                     view.karaoke_clock.mark_seek();
                                     view.start_line_emphasis_animation(view.last_active_line, reduced_motion_enabled(cx));
                                     view.return_to_focus_task = None;
@@ -1133,7 +1144,7 @@ impl Render for Lyrics {
                             interface.seek(time_ms as f64 / 1000_f64 + 0.1);
                         })
                         .cursor_pointer()
-                        .h(px(16.0))
+                        .h(px(ROW_MIN_HEIGHT))
                         .w_full()
                         .into_any_element()
                 } else {
@@ -1168,6 +1179,7 @@ impl Render for Lyrics {
                                     view.last_user_interaction_at = None;
                                     view.blur_motion.clear_browsing();
                                     view.follow_seek = true;
+                                    view.follow_stagger = false;
                                     view.karaoke_clock.mark_seek();
                                     view.start_line_emphasis_animation(view.last_active_line, reduced_motion_enabled(cx));
                                     view.return_to_focus_task = None;
@@ -1184,11 +1196,11 @@ impl Render for Lyrics {
                         .w_full()
                         .overflow_x_hidden()
                         .px(px(18.0))
-                        .py(px(lerp(
-                            LYRICS_BASE_VERTICAL_PADDING,
-                            LYRICS_ACTIVE_VERTICAL_PADDING,
-                            snapped_emphasis,
-                        )))
+                        .py(px(ROW_VERTICAL_PAD))
+                        .min_h(px(ROW_MIN_HEIGHT))
+                        .rounded(px(ROW_RADIUS))
+                        .flex().flex_col().justify_center()
+                        .hover(|s| s.bg(Rgba::new(1.0, 1.0, 1.0, 0.07)))
                         .text_size(px(font_size))
                         // The QML Text uses intrinsic line metrics; do not let the
                         // formerly fixed 16px rem clip the 48px setting.
@@ -1215,10 +1227,10 @@ impl Render for Lyrics {
                                 } else {
                                     line.text.clone().into_any_element()
                                 })
-                                .children(lyric_options.secondary_lines(line.translation.as_ref(), line.romanization.as_ref()).into_iter().flatten().map(|translation| {
+                                .children(lyric_options.secondary_lines(line.translation.as_ref(), line.romanization.as_ref()).into_iter().flatten().enumerate().map(|(aux_idx, translation)| {
                                         lyric_text_align(div(), lyric_options.alignment)
                                             .w_full()
-                                            .mt(px(7.0))
+                                            .mt(px(if aux_idx == 0 { 7.0 } else { 0.0 }))
                                             .text_size(px(lyric_options.secondary_size()))
                                             .line_height(px((lyric_options.secondary_size() * 1.28).round()))
                                             .font_weight(FontWeight::NORMAL)
@@ -1227,7 +1239,8 @@ impl Render for Lyrics {
                                 })),
                         )
                         .into_any_element()
-                }
+                };
+                wrap_lyric_row(idx, count, offset, row)
             });
 
             div()
@@ -1365,6 +1378,7 @@ impl Lyrics {
         if self.lyric_edge == margin { return false; }
         self.lyric_edge = margin;
         self.scroll_follow.cancel();
+        self.follow_stagger = false;
         let last = virtual_lyric_count(count) - 1;
         self.list_state.remeasure_items(0..1);
         self.list_state.remeasure_items(last..last + 1);
@@ -1387,6 +1401,8 @@ impl Lyrics {
         if self.follow_pending {
             match self.compute_follow_target(lyric_anchor_ratio(cx)) {
                 FollowTarget::PendingLayout => {
+                    self.scroll_follow.cancel();
+                    self.follow_stagger = false;
                     self.schedule_follow_frame(window, cx);
                     // ListState navigation is imperative and does not notify
                     // its owner. Repaint the newly revealed virtual range.
@@ -1395,14 +1411,18 @@ impl Lyrics {
                 FollowTarget::NoScrollNeeded => {
                     self.follow_pending = false;
                     self.follow_seek = false;
+                    self.follow_stagger = false;
                     self.scroll_follow.cancel();
                     return false;
                 }
                 FollowTarget::Target(target_scroll_top) => {
                     let scroll_handle: ScrollableHandle = self.list_state.clone().into();
                     let params = scroll_params(self.parsed.as_deref().map(Vec::as_slice), self.last_active_line, self.position_ms, self.follow_seek);
-                    changed |= self.scroll_follow.follow_to(&scroll_handle, target_scroll_top, snap, params);
+                    let stagger = (!self.follow_seek && self.follow_stagger).then_some(
+                        (&self.list_state, self.parsed.as_ref().map_or(0, |lines| lines.len()), self.last_active_line));
+                    changed |= self.scroll_follow.follow_to(&scroll_handle, target_scroll_top, snap, params, stagger);
                     self.follow_seek = false;
+                    self.follow_stagger = false;
                     self.follow_pending = false;
                 }
             }
@@ -1436,7 +1456,8 @@ impl Lyrics {
         // The inert edge rows are part of the measured virtual list, so these
         // bounds are the actual painted lyric origin (no extra padding).
         let paint_top = item_bounds.origin.y;
-        if paint_top + item_bounds.size.height <= viewport.top() || paint_top >= viewport.bottom() {
+        let row_height = (item_bounds.size.height - row_spacing(active_line, self.parsed.as_ref().map_or(0, |lines| lines.len()))).max(px(0.0));
+        if paint_top + row_height <= viewport.top() || paint_top >= viewport.bottom() {
             self.list_state.scroll_to_reveal_item(virtual_lyric_index(active_line));
             return FollowTarget::PendingLayout;
         }
@@ -1445,7 +1466,7 @@ impl Lyrics {
         let current_scroll_top = -self.list_state.scroll_px_offset_for_scrollbar().y;
         match crate::ui::immersive::listenfree_layout::compute_lyric_scroll_target(
             paint_top.as_f32(),
-            item_bounds.size.height.as_f32(),
+            row_height.as_f32(),
             viewport.origin.y.as_f32(),
             viewport.size.height.as_f32(),
             current_scroll_top.as_f32(),
@@ -1554,6 +1575,7 @@ impl Lyrics {
         let now = Instant::now();
         self.last_user_interaction_at = Some(now);
         self.scroll_follow.cancel();
+        self.follow_stagger = false;
         self.follow_pending = self.last_active_line.is_some();
         // Keep at most one timer; no idle repaint loop while browsing.
         self.return_to_focus_task = Some(cx.spawn(async move |this, cx| {
@@ -1563,6 +1585,7 @@ impl Lyrics {
                     this.last_user_interaction_at = None;
                     this.blur_motion.clear_browsing();
                     this.start_line_emphasis_animation(this.last_active_line, reduced_motion_enabled(cx));
+                    this.follow_stagger = false;
                     this.follow_pending = this.last_active_line.is_some();
                     cx.notify();
                 }

@@ -4,7 +4,8 @@
 use std::time::{Duration, Instant};
 
 use crate::ui::components::scrollbar::ScrollableHandle;
-use gpui::{Pixels, px};
+use gpui::{ListState, Pixels, px};
+use super::row_stagger::{StaggeredRows, measured_schedule};
 
 use super::{
     lrc::LrcLine,
@@ -174,51 +175,54 @@ pub(crate) fn lyric_edge_margin(viewport_height: Pixels) -> Pixels {
     px((viewport_height.as_f32() * 0.5).max(0.0))
 }
 
-/// Actual spring follower using the original velocity-preserving oscillator.
-/// The virtual list remains a single measured scroll surface for now; per-row
-/// stagger is a separate geometry step, never emulated by delaying playback.
+/// Common virtual-list spring plus independent row springs. The common
+/// surface maintains virtualization; each measured row receives a relative
+/// correction, equivalent to its own original delayed position spring.
 pub(crate) struct LyricSpringFollow {
     spring: LyricSpringState,
+    rows: StaggeredRows,
     last: Option<Instant>,
 }
 impl Default for LyricSpringFollow {
     fn default() -> Self {
         Self {
             spring: LyricSpringState::new(LyricSpringParams::LINE_SEEK, true),
+            rows: StaggeredRows::default(),
             last: None,
         }
     }
 }
 impl LyricSpringFollow {
-    pub(crate) fn cancel(&mut self) {
-        *self = Self::default();
-    }
-    pub(crate) fn is_active(&self) -> bool {
-        self.spring.running()
+    pub(crate) fn cancel(&mut self) { *self = Self::default(); }
+    pub(crate) fn is_active(&self) -> bool { self.spring.running() || self.rows.active() }
+    pub(crate) fn row_offset(&self, index: usize) -> Pixels {
+        self.rows.offset(index)
     }
     pub(crate) fn follow_to(
-        &mut self,
-        handle: &ScrollableHandle,
-        target: Pixels,
-        snap: bool,
-        params: LyricSpringParams,
+        &mut self, handle: &ScrollableHandle, target: Pixels, snap: bool,
+        params: LyricSpringParams, stagger: Option<(&ListState, usize, Option<usize>)>,
     ) -> bool {
         let now = Instant::now();
         if self.is_active() {
             let _ = self.advance_at(handle, false, now);
         } else {
             self.spring = LyricSpringState::new(params, true);
-            self.spring
-                .retarget((-handle.offset().y).as_f32() as f64, params);
+            self.spring.retarget((-handle.offset().y).as_f32() as f64, params);
+        }
+        let from = (-handle.offset().y).as_f32() as f64;
+        let target = target.max(px(0.0)).min(handle.max_offset().y.max(px(0.0))).as_f32() as f64;
+        if snap {
+            self.rows.clear();
+        } else {
+            let schedule = stagger.map_or_else(Vec::new, |(list, count, focus)|
+                measured_schedule(list, count, focus, from, target));
+            self.rows.retarget(self.spring, from, target, params, &schedule, stagger.is_some(), now);
         }
         self.spring.set_enabled(!snap);
-        self.spring.retarget(target.as_f32() as f64, params);
+        self.spring.retarget(target, params);
         self.last = Some(now);
-        if snap {
-            return Self::set_position(handle, self.spring.target());
-        }
-        if !self.spring.running() {
-            return Self::set_position(handle, self.spring.target());
+        if snap || !self.spring.running() {
+            return Self::set_position(handle, self.spring.target()) || self.rows.active();
         }
         true
     }
@@ -226,35 +230,29 @@ impl LyricSpringFollow {
         self.advance_at(handle, snap, Instant::now())
     }
     fn advance_at(&mut self, handle: &ScrollableHandle, snap: bool, now: Instant) -> bool {
-        if !self.spring.running() {
-            return false;
-        }
+        if !self.is_active() { return false; }
         if snap {
+            let changed = self.rows.active();
+            self.rows.clear();
             self.spring.set_enabled(false);
-        } else {
-            let dt = self.last.map_or(0.0, |last| {
-                now.saturating_duration_since(last).as_secs_f64()
-            });
-            self.spring.advance(dt);
+            self.last = Some(now);
+            return Self::set_position(handle, self.spring.target()) || changed;
         }
+        let dt = self.last.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f64());
+        if self.spring.running() { self.spring.advance(dt); }
         self.last = Some(now);
         let changed = Self::set_position(handle, self.spring.value());
-        changed || self.spring.running()
+        let row_changed = self.rows.advance((-handle.offset().y).as_f32() as f64, now);
+        let cleared = self.rows.clear_if_settled(self.spring.running());
+        changed || row_changed || cleared || self.is_active()
     }
     fn set_position(handle: &ScrollableHandle, value: f64) -> bool {
         let offset = handle.offset();
-        // Integer logical-pixel snapping retains the existing stable glyph
-        // atlas key discipline; the oscillator itself remains continuous.
-        let top = px(value.round() as f32)
-            .max(px(0.0))
-            .min(handle.max_offset().y.max(px(0.0)));
-        if offset.y == -top {
-            return false;
-        }
-        handle.set_offset(gpui::Point {
-            x: offset.x,
-            y: -top,
-        });
+        // Integer logical-pixel snapping retains stable glyph atlas keys;
+        // every individual oscillator remains continuous.
+        let top = px(value.round() as f32).max(px(0.0)).min(handle.max_offset().y.max(px(0.0)));
+        if offset.y == -top { return false; }
+        handle.set_offset(gpui::Point { x: offset.x, y: -top });
         true
     }
 }

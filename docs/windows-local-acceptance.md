@@ -15,7 +15,7 @@
    ```
 
    仅缓存播放器工作区不足以离线构建 SourceHost。低内存可 `-Jobs 1`；快速开发版 `-Profile dev`；需要单元测试加 `-RunTests`。
-4. 脚本在成功链接后才生成全新便携目录，其中包括 `ListenFreeNext.exe`、同目录的 `listenfree-sourcehost.exe`、精确 `ListenFreeNext.portable` 标记、`BUILD.txt`（记录两份 EXE 的 SHA-256）及许可声明；不自动运行、不自动扫音乐、不上传、不发布。便携目录应整体保留。开发构建不得重新分发，依赖和 AAC 等许可核对仍需完成。可自行双击播放器 EXE。
+4. 脚本在成功链接后才生成全新便携目录，其中包括 `ListenFreeNext.exe`、同目录的 `listenfree-sourcehost.exe` 与 `listenfree-core.exe`、精确 `ListenFreeNext.portable` 标记、`BUILD.txt`（记录三份 EXE 的 SHA-256）及许可声明；不自动运行、不自动扫音乐、不上传、不发布。便携目录应整体保留；包含核心 EXE 不代表普通 UI 启动已默认分离进程。开发构建不得重新分发，依赖和 AAC 等许可核对仍需完成。可自行双击播放器 EXE。
 
 ## 最小本机冒烟验收（#28）
 
@@ -35,6 +35,21 @@ New-Item -ItemType Directory -Path $smoke | Out-Null
 4. 正常退出后重启，确认曲库保留、播放状态符合当前原版设置。记录 `BUILD.txt` 中的源代码 SHA、实际观察结果及失败日志。
 
 这是本地音乐的首轮快速验收，不表示完整界面、音频、性能或 SourceHost 隔离验收已通过；下列清单继续单独执行。
+
+## 第一批五个视觉场景（仅一次导入）
+
+如果本机已有 Python 和 FFmpeg/ffprobe，在同一新便携构建中一次生成并导入合成专用曲库。保留上面三个 WAV 作为最简音频输出诊断，不需要额外购买或安装任何工具才能做基本冒烟。两个仓库自带脚本在云端实际生成并验证了 3 首含不同封面/无封面和逐字/逐行歌词的 FLAC，加 48 首滚动填充 FLAC，共 51 首；未在用户 Windows 上执行以下 PowerShell。
+
+```powershell
+$visual = Join-Path $env:TEMP ('ListenFreeNext-Visual-' + [Guid]::NewGuid().ToString('N'))
+python ./scripts/smoke-now-playing.py "$visual"
+if ($LASTEXITCODE -ne 0) { throw 'Now Playing fixture generation failed' }
+python ./scripts/smoke-local-songs-fixtures.py "${visual}-scroll" --count 48
+if ($LASTEXITCODE -ne 0) { throw 'Scroll fixture generation failed' }
+Copy-Item -Path (Join-Path "${visual}-scroll" 'library\*.flac') -Destination (Join-Path $visual 'library')
+```
+
+仅导入 `$visual\library`，在歌曲页播放标题以「合成测试」开头的 24 秒曲目（非对称嵌入封面、明文 KRC 真实定时，约 1.0、6.5、16.0 秒进入歌词）。滚动歌曲列表穿过浮岛，展开/收起浮岛，悬停并拖动音量胶囊，点击封面进出播放详情。在设置的「播放详情背景样式」选择「动态流转」，回到详情定位约 6 秒继续播放，观察词内扫光、浮动及自动滚动，再暂停确认背景和歌词动画停绘。手动切到 “Synthetic C · No lyrics” 检查新封面、环境色与无歌词状态；中间曲目验证无封面回退和仅逐行歌词。48 首 1 秒填充曲只用于滚动，不用于听音评估。记录 BUILD.txt 中 Source 及第一个失败场景；如方便保存一段本机短录像。无需个人音乐、真实账号、权限调整或性能采集；正式 165 Hz/Qt 同条件对照另测。
 
 ## 实机首版验收清单
 
