@@ -2461,7 +2461,13 @@ impl ImmersiveView {
         // 未 detach 的 Task 在替换/置空时即取消（equalizer 防抖同款语义）。
         self.backdrop_task = None;
         let Some(key) = key else {
-            // 无封面曲目：立即失显（渲染以槽位图层为准，两槽都要清）。
+            // A coverless song should transition to the neutral optical
+            // palette rather than snap out of a still-visible colour field.
+            if self.background_style==NowPlayingBackgroundStyle::DynamicFlow
+                && self.ambient_palettes[self.backdrop_active].is_some(){
+                self.fade_backdrop_to_empty(cx);
+                return;
+            }
             self.backdrop_key = None;
             self.backdrop_layers = [None, None];
             self.ambient_palettes = [None, None];
@@ -2662,7 +2668,11 @@ impl ImmersiveView {
     }
 
     fn needs_animation_frame(&self) -> bool {
-        self.backdrop_fade_started.is_some() || self.has_active_lyric_animation()
+        // The ambient field is independently animated and retains only
+        // three colours, not a retiring GPU texture. Never schedule the
+        // whole detail page solely for its colour transition.
+        (self.background_style!=NowPlayingBackgroundStyle::DynamicFlow && self.backdrop_fade_started.is_some())
+            || self.has_active_lyric_animation()
     }
 
     fn schedule_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
