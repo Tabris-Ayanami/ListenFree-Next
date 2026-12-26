@@ -38,7 +38,7 @@
 pub(crate) mod listenfree_layout;
 mod ambient_field;
 use self::ambient_field::{AmbientField, Surface as AmbientSurface};
-use crate::ui::lyrics::{lyric_text_align, lyric_flow_align, lyric_anchor_ratio, presentation_motion::{LyricBlurMotion, LyricSpringFollow, scroll_params}};
+use crate::ui::lyrics::{lyric_text_align, lyric_flow_align, lyric_anchor_ratio, presentation_motion::{LyricBlurMotion, LyricSpringFollow, scroll_params, virtual_lyric_count, virtual_lyric_index, lyric_index_from_virtual, lyric_edge_margin}};
 
 use std::{
     path::PathBuf,
@@ -509,6 +509,7 @@ struct ClassicLyricsView {
     scroll_follow: LyricSpringFollow,
     blur_motion: LyricBlurMotion,
     follow_seek: bool,
+    lyric_edge: Pixels,
     last_user_interaction_at: Option<Instant>,
     return_to_focus_task: Option<gpui::Task<()>>,
     line_emphasis_start_values: Vec<f32>,
@@ -528,7 +529,7 @@ impl ClassicLyricsView {
                 if next != shown_options {
                     shown_options = next;
                     if let Some(lines) = &this.parsed {
-                        this.list_state.remeasure_items(0..lines.len());
+                        this.list_state.remeasure_items(0..virtual_lyric_count(lines.len()));
                     }
                     this.follow_pending = this.current_line.is_some();
                     if *this.visible.read(cx) { cx.notify(); }
@@ -591,7 +592,7 @@ impl ClassicLyricsView {
                 if this.playing != playing {
                     this.playing = playing;
                     if let Some(lines) = &this.parsed {
-                        this.list_state.remeasure_items(0..lines.len());
+                        this.list_state.remeasure_items(0..virtual_lyric_count(lines.len()));
                     }
                     this.follow_pending = this.current_line.is_some();
                     if *this.visible.read(cx) { cx.notify(); }
@@ -614,7 +615,7 @@ impl ClassicLyricsView {
                     .and_then(|parsed| active_line_by(parsed, pos_ms, |line| line.time_ms));
                 if new_line != prev_line {
                     if let Some(prev) = prev_line {
-                        this.list_state.remeasure_items(prev..prev + 1);
+                        this.list_state.remeasure_items(virtual_lyric_index(prev)..virtual_lyric_index(prev) + 1);
                     }
                     let reduced_motion = reduced_motion_enabled(cx);
                     this.follow_seek |= pos_ms.abs_diff(prev_pos_ms) > 650;
@@ -675,6 +676,7 @@ impl ClassicLyricsView {
                 scroll_follow: LyricSpringFollow::default(),
                 blur_motion: LyricBlurMotion::default(),
                 follow_seek: false,
+                lyric_edge: px(0.0),
                 last_user_interaction_at: None,
                 return_to_focus_task: None,
                 line_emphasis_start_values: Vec::new(),
@@ -740,6 +742,7 @@ impl ClassicLyricsView {
             .map(|t| t.get_path().clone());
         self.synced_generation = generation;
         self.parsed = parsed;
+        self.lyric_viewport_signature = None;
         self.plain_text = plain_text;
 
         let line_count = self.parsed.as_ref().map_or(0, |lines| lines.len());
@@ -755,7 +758,7 @@ impl ClassicLyricsView {
         self.line_emphasis_start_values.resize(line_count, 0.0);
         self.line_emphasis_target_values.resize(line_count, 0.0);
         self.list_state
-            .reset_with_uniform_height(line_count, px(64.0));
+            .reset_with_uniform_height(virtual_lyric_count(line_count), px(64.0));
         self.plain_scroll.set_offset(point(px(0.0), px(0.0)));
 
         let pos_ms = *self.position.read(cx);
@@ -790,6 +793,7 @@ impl ClassicLyricsView {
         reduced_motion: bool,
     ) {
         let mut changed = false;
+        if self.refresh_lyric_edge(window, cx) { return; }
         if self.has_recent_user_interaction() {
             self.scroll_follow.cancel();
         } else {
@@ -804,6 +808,25 @@ impl ClassicLyricsView {
         if changed {
             cx.notify();
         }
+    }
+
+    fn refresh_lyric_edge(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let count = self.parsed.as_ref().map_or(0, |lines| lines.len());
+        let height = self.list_state.viewport_bounds().size.height;
+        if count == 0 || height <= px(0.0) { return false; }
+        let margin = lyric_edge_margin(height);
+        if self.lyric_edge == margin { return false; }
+        self.lyric_edge = margin;
+        self.scroll_follow.cancel();
+        let last = virtual_lyric_count(count) - 1;
+        self.list_state.remeasure_items(0..1);
+        self.list_state.remeasure_items(last..last + 1);
+        self.follow_pending = self.current_line.is_some();
+        if self.follow_pending && !self.has_recent_user_interaction() {
+            self.schedule_follow_frame(window, cx);
+        }
+        cx.notify();
+        true
     }
 
     fn advance_follow_animation(
@@ -849,20 +872,19 @@ impl ClassicLyricsView {
         if viewport.size.height <= px(0.0) {
             return ClassicFollowTarget::PendingLayout;
         }
-        let Some(item_bounds) = self.list_state.bounds_for_item(active_line) else {
+        let Some(item_bounds) = self.list_state.bounds_for_item(virtual_lyric_index(active_line)) else {
             // Distant seeks/first render: the target is unmeasured. A logical
             // item offset reveals it independently of estimated row heights.
             self.list_state.scroll_to(gpui::ListOffset {
-                item_ix: active_line,
+                item_ix: virtual_lyric_index(active_line),
                 offset_in_item: px(0.0),
             });
             return ClassicFollowTarget::PendingLayout;
         };
-        // GPUI ListState bounds omit the list's vertical padding, while its
-        // painted row origin includes it. Use the painted position for anchors.
-        let paint_top = item_bounds.origin.y + px(48.0);
+        // The inert edge rows are part of the measured virtual list.
+        let paint_top = item_bounds.origin.y;
         if paint_top + item_bounds.size.height <= viewport.top() || paint_top >= viewport.bottom() {
-            self.list_state.scroll_to_reveal_item(active_line);
+            self.list_state.scroll_to_reveal_item(virtual_lyric_index(active_line));
             return ClassicFollowTarget::PendingLayout;
         }
 
@@ -1022,14 +1044,18 @@ impl Render for ClassicLyricsView {
         let viewport_signature = (window.viewport_size(), px(0.0));
         let geometry_changed = self.lyric_viewport_signature != Some(viewport_signature);
         if geometry_changed {
+            if self.lyric_edge <= px(0.0) {
+                let measured = self.list_state.viewport_bounds().size.height;
+                self.lyric_edge = lyric_edge_margin(if measured > px(0.0) { measured } else { px(compute_classic_layout(window.viewport_size().width.as_f32(), window.viewport_size().height.as_f32()).lyrics_height) });
+            }
             self.lyric_viewport_signature = Some(viewport_signature);
             self.scroll_follow.cancel();
             self.follow_pending = self.current_line.is_some();
             if let Some(lines) = &self.parsed {
-                self.list_state.remeasure_items(0..lines.len());
+                self.list_state.remeasure_items(0..virtual_lyric_count(lines.len()));
             }
         }
-        if geometry_changed && self.follow_pending {
+        if geometry_changed && self.parsed.is_some() {
             // Wait until the resized list has been measured, then target the
             // active line with the new real viewport and wrapped row heights.
             self.schedule_follow_frame(window, cx);
@@ -1049,8 +1075,11 @@ impl Render for ClassicLyricsView {
             let lyrics_weak = cx.entity().downgrade();
             let this_entity = cx.entity();
 
-            let lyrics_list = list(self.list_state.clone(), move |idx, _window, cx| {
+            let lyrics_list = list(self.list_state.clone(), move |virtual_index, _window, cx| {
                 let this = this_entity.read(cx);
+                let Some(idx) = lyric_index_from_virtual(virtual_index, this.parsed.as_ref().map_or(0, |lines| lines.len())) else {
+                    return div().w_full().h(this.lyric_edge).into_any_element();
+                };
                 let Some(line) = this.parsed.as_ref().and_then(|parsed| parsed.get(idx)) else {
                     return div().into_any_element();
                 };
@@ -1196,7 +1225,7 @@ impl Render for ClassicLyricsView {
                     this.register_user_interaction(matches!(event.delta, gpui::ScrollDelta::Pixels(_)), cx);
                     cx.notify();
                 }))
-                .child(lyrics_list.flex().flex_col().size_full().py(px(48.0)))
+                .child(lyrics_list.flex().flex_col().size_full())
                 .child(
                     floating_scrollbar(
                         "classic-lyrics-scrollbar",

@@ -6,7 +6,7 @@ pub(crate) mod listenfree_match;
 #[allow(dead_code)]
 pub(crate) mod original_presentation;
 pub(crate) mod presentation_motion;
-use presentation_motion::{LyricBlurMotion, LyricSpringFollow, scroll_params};
+use presentation_motion::{LyricBlurMotion, LyricSpringFollow, scroll_params, virtual_lyric_count, virtual_lyric_index, lyric_index_from_virtual, lyric_edge_margin};
 use original_presentation::{LyricAlignment, LyricLineAnchor};
 
 /// GPUI shapes/wraps the real text; its flex justify distributes each
@@ -138,6 +138,7 @@ pub struct Lyrics {
     scroll_follow: LyricSpringFollow,
     blur_motion: LyricBlurMotion,
     follow_seek: bool,
+    lyric_edge: Pixels,
     last_user_interaction_at: Option<Instant>,
     return_to_focus_task: Option<gpui::Task<()>>,
     line_emphasis_start_values: Vec<f32>,
@@ -186,7 +187,7 @@ impl Lyrics {
                 if next != shown_options {
                     shown_options = next;
                     if let Some(lines) = &this.parsed {
-                        this.list_state.remeasure_items(0..lines.len());
+                        this.list_state.remeasure_items(0..virtual_lyric_count(lines.len()));
                     }
                     this.follow_pending = this.last_active_line.is_some();
                     cx.notify();
@@ -283,7 +284,7 @@ impl Lyrics {
                         // 最后一次测量到的高度；重新测量它，总高度（以及滚动条）
                         // 才不会漂移一个 emphasis 档位差。
                         if let Some(prev) = this.last_active_line {
-                            this.list_state.remeasure_items(prev..prev + 1);
+                            this.list_state.remeasure_items(virtual_lyric_index(prev)..virtual_lyric_index(prev) + 1);
                         }
                         let reduced_motion = reduced_motion_enabled(cx);
                         this.follow_seek |= pos_ms.abs_diff(previous_pos_ms) > 650;
@@ -323,7 +324,7 @@ impl Lyrics {
 
             cx.observe(&playback_state, |this, _state, cx| {
                 if let Some(lines) = &this.parsed {
-                    this.list_state.remeasure_items(0..lines.len());
+                    this.list_state.remeasure_items(0..virtual_lyric_count(lines.len()));
                 }
                 this.follow_pending = this.last_active_line.is_some();
 
@@ -382,6 +383,7 @@ impl Lyrics {
                 scroll_follow: LyricSpringFollow::default(),
                 blur_motion: LyricBlurMotion::default(),
                 follow_seek: false,
+                lyric_edge: px(0.0),
                 last_user_interaction_at: None,
                 return_to_focus_task: None,
                 line_emphasis_start_values: Vec::new(),
@@ -527,6 +529,7 @@ impl Lyrics {
             content.map(SharedString::from)
         };
         self.parsed = parsed;
+        self.lyric_viewport_signature = None;
         self.parsed_generation += 1;
         let line_count = self.parsed.as_ref().map_or(0, |parsed| parsed.len());
         self.last_active_line = None;
@@ -545,7 +548,7 @@ impl Lyrics {
         // 收敛它之前大致正确。`reset` 同时把视图送回顶部，这本就是原有的
         // 按曲目滚动行为。
         self.list_state
-            .reset_with_uniform_height(line_count, px(60.0));
+            .reset_with_uniform_height(virtual_lyric_count(line_count), px(60.0));
         if self.parsed.is_none() {
             // 纯文本回退分支仍然经 `scroll_handle` 滚动
             self.scroll_handle.set_offset(gpui::Point {
@@ -1019,14 +1022,18 @@ impl Render for Lyrics {
         let viewport_signature = (window.viewport_size(), *cx.global::<Models>().queue_width.read(cx));
         let geometry_changed = self.lyric_viewport_signature != Some(viewport_signature);
         if geometry_changed {
+            if self.lyric_edge <= px(0.0) {
+                let measured = self.list_state.viewport_bounds().size.height;
+                self.lyric_edge = lyric_edge_margin(if measured > px(0.0) { measured } else { window.viewport_size().height });
+            }
             self.lyric_viewport_signature = Some(viewport_signature);
             self.scroll_follow.cancel();
             self.follow_pending = self.last_active_line.is_some();
             if let Some(lines) = &self.parsed {
-                self.list_state.remeasure_items(0..lines.len());
+                self.list_state.remeasure_items(0..virtual_lyric_count(lines.len()));
             }
         }
-        if geometry_changed && self.follow_pending {
+        if geometry_changed && self.parsed.is_some() {
             // Wait until the resized list has been measured, then target the
             // active line with the new real viewport and wrapped row heights.
             self.schedule_follow_frame(window, cx);
@@ -1070,8 +1077,11 @@ impl Render for Lyrics {
             // 整首歌词不再按卡拉OK重绘频率重建每一行的元素（准则 §10）。
             // 视图状态经实体句柄读取——等到列表给条目排版时（paint 阶段），
             // 本视图的 render lease 早已释放。
-            let lyrics_list = list(self.list_state.clone(), move |idx, _window, cx| {
+            let lyrics_list = list(self.list_state.clone(), move |virtual_index, _window, cx| {
                 let this = this_entity.read(cx);
+                let Some(idx) = lyric_index_from_virtual(virtual_index, this.parsed.as_ref().map_or(0, |lines| lines.len())) else {
+                    return div().w_full().h(this.lyric_edge).into_any_element();
+                };
                 let Some(line) = this.parsed.as_ref().and_then(|parsed| parsed.get(idx)) else {
                     return div().into_any_element();
                 };
@@ -1217,7 +1227,7 @@ impl Render for Lyrics {
                     this.register_user_interaction(matches!(event.delta, ScrollDelta::Pixels(_)), cx);
                     cx.notify();
                 }))
-                .child(lyrics_list.flex().flex_col().w_full().h_full().py(px(9.0)))
+                .child(lyrics_list.flex().flex_col().w_full().h_full())
                 .child(fade_top)
                 .child(fade_bottom)
                 .child(
@@ -1299,6 +1309,7 @@ impl Lyrics {
         reduced_motion: bool,
     ) {
         let mut changed = false;
+        if self.refresh_lyric_edge(window, cx) { return; }
 
         if self.has_recent_user_interaction() {
             self.scroll_follow.cancel();
@@ -1316,6 +1327,25 @@ impl Lyrics {
         if changed {
             cx.notify();
         }
+    }
+
+    fn refresh_lyric_edge(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let count = self.parsed.as_ref().map_or(0, |lines| lines.len());
+        let height = self.list_state.viewport_bounds().size.height;
+        if count == 0 || height <= px(0.0) { return false; }
+        let margin = lyric_edge_margin(height);
+        if self.lyric_edge == margin { return false; }
+        self.lyric_edge = margin;
+        self.scroll_follow.cancel();
+        let last = virtual_lyric_count(count) - 1;
+        self.list_state.remeasure_items(0..1);
+        self.list_state.remeasure_items(last..last + 1);
+        self.follow_pending = self.last_active_line.is_some();
+        if self.follow_pending && !self.has_recent_user_interaction() {
+            self.schedule_follow_frame(window, cx);
+        }
+        cx.notify();
+        true
     }
 
     fn advance_follow_animation(
@@ -1366,20 +1396,20 @@ impl Lyrics {
 
         // 滚动顶部之上的行 `bounds_for_item` 返回 None，所以用户已经滚过去的
         // 新活动行会一直挂着不办：直接 reveal 它，而不是从屏幕外动画进来。
-        let Some(item_bounds) = self.list_state.bounds_for_item(active_line) else {
+        let Some(item_bounds) = self.list_state.bounds_for_item(virtual_lyric_index(active_line)) else {
             // Distant seeks/first render: the target is unmeasured. A logical
             // item offset reveals it independently of estimated row heights.
             self.list_state.scroll_to(gpui::ListOffset {
-                item_ix: active_line,
+                item_ix: virtual_lyric_index(active_line),
                 offset_in_item: px(0.0),
             });
             return FollowTarget::PendingLayout;
         };
-        // GPUI ListState bounds omit the list's vertical padding, while its
-        // painted row origin includes it. Use the painted position for anchors.
-        let paint_top = item_bounds.origin.y + px(9.0);
+        // The inert edge rows are part of the measured virtual list, so these
+        // bounds are the actual painted lyric origin (no extra padding).
+        let paint_top = item_bounds.origin.y;
         if paint_top + item_bounds.size.height <= viewport.top() || paint_top >= viewport.bottom() {
-            self.list_state.scroll_to_reveal_item(active_line);
+            self.list_state.scroll_to_reveal_item(virtual_lyric_index(active_line));
             return FollowTarget::PendingLayout;
         }
 

@@ -154,6 +154,26 @@ impl LyricBlurMotion {
     }
 }
 
+/// Virtualized ListState does not support Qt's content edge margins when
+/// total vertical padding equals the viewport height. Two inert virtual rows
+/// model exactly the original half-screen margins without affecting lyric IDs.
+pub(crate) fn virtual_lyric_count(count: usize) -> usize {
+    if count == 0 {
+        0
+    } else {
+        count.saturating_add(2)
+    }
+}
+pub(crate) fn virtual_lyric_index(index: usize) -> usize {
+    index.saturating_add(1)
+}
+pub(crate) fn lyric_index_from_virtual(index: usize, count: usize) -> Option<usize> {
+    index.checked_sub(1).filter(|&i| i < count)
+}
+pub(crate) fn lyric_edge_margin(viewport_height: Pixels) -> Pixels {
+    px((viewport_height.as_f32() * 0.5).max(0.0))
+}
+
 /// Actual spring follower using the original velocity-preserving oscillator.
 /// The virtual list remains a single measured scroll surface for now; per-row
 /// stagger is a separate geometry step, never emulated by delaying playback.
@@ -265,6 +285,46 @@ pub(crate) fn scroll_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn virtual_edges_never_change_lyric_identity_or_time() {
+        assert_eq!(virtual_lyric_count(0), 0);
+        assert_eq!(virtual_lyric_count(1), 3);
+        assert_eq!(virtual_lyric_count(10), 12);
+        assert_eq!(lyric_index_from_virtual(0, 10), None);
+        assert_eq!(lyric_index_from_virtual(11, 10), None);
+        for i in 0..10 {
+            assert_eq!(
+                lyric_index_from_virtual(virtual_lyric_index(i), 10),
+                Some(i)
+            );
+        }
+        assert_eq!(lyric_edge_margin(px(1000.0)), px(500.0));
+        assert_eq!(lyric_edge_margin(px(551.0)), px(275.5));
+        assert_eq!(lyric_edge_margin(px(0.0)), px(0.0));
+    }
+    #[test]
+    fn half_viewport_edges_allow_first_and_last_centers() {
+        use crate::ui::immersive::listenfree_layout::compute_lyric_scroll_target;
+        for height in [480.0, 720.0, 1600.0] {
+            let margin = lyric_edge_margin(px(height)).as_f32();
+            let row = 72.0;
+            let count = 13.0;
+            let content = margin * 2.0 + count * row;
+            let max = content - height;
+            let first = compute_lyric_scroll_target(margin, row, 0.0, height, 0.0, max, 0.5);
+            assert_eq!(first, Some(row / 2.0));
+            let last = compute_lyric_scroll_target(
+                margin + (count - 1.0) * row,
+                row,
+                0.0,
+                height,
+                0.0,
+                max,
+                0.5,
+            );
+            assert_eq!(last, Some(max - row / 2.0));
+        }
+    }
     #[test]
     fn blur_real_radius_incoming_outgoing_and_interrupted() {
         let mut motion = LyricBlurMotion::default();
