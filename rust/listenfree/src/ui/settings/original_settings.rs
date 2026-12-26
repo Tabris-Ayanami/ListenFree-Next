@@ -89,6 +89,7 @@ pub(super) struct OriginalSettings {
     startup_registration: Registration,
     startup_update_failed: bool,
     clear_collections_pending:bool,
+    duplicate_analysis:Option<Entity<super::duplicate_analysis::DuplicateAnalysis>>,
     #[cfg(feature = "online_sources")]
     account_host: Option<account_host::AccountHost>,
 
@@ -435,6 +436,7 @@ impl OriginalSettings {
                 startup_registration: if category == SettingsCategory::General { launch_at_login::read() } else { Registration::Unavailable },
                 startup_update_failed: false,
                 clear_collections_pending:false,
+                duplicate_analysis:None,
                 #[cfg(feature = "online_sources")]
                 account_host: if category == SettingsCategory::Accounts {account_host::AccountHost::new(cx)} else {None},
 
@@ -1228,6 +1230,12 @@ impl OriginalSettings {
             "settingsBackup.export"=>self.open_transfer(TransferOperation::Export,cx),
             "settingsBackup.import"=>self.open_transfer(TransferOperation::Import,cx),
             "settings.resetDefaults"=>self.open_transfer(TransferOperation::Reset,cx),
+            "library.analyzeDuplicates"=>{
+                if self.duplicate_analysis.as_ref().is_none_or(|view|!view.read(cx).is_open()){
+                    self.duplicate_analysis=Some(super::duplicate_analysis::DuplicateAnalysis::new(cx));
+                    cx.notify();
+                }
+            }
             "library.addFolder" => self.add_folder(cx),
             "library.rescan" => {
                 let state = cx.global::<Models>().scan_state.read(cx);
@@ -1550,6 +1558,7 @@ impl OriginalSettings {
         if matches!(
             r.key,
             "library.addFolder"
+                | "library.analyzeDuplicates"
                 | "library.rescan"
                 | "source.manage"
                 | "background.chooseImage"
@@ -1920,6 +1929,9 @@ impl Render for OriginalSettings {
             let [r,g,b,a]=s.interface.background_color_rgba.to_be_bytes();
             let picker=self.color_picker(ColorPickerSnapshot{open,selected_color:ColorRgba::new(r,g,b,a),dark_mode:p.is_dark,chinese,reduced_motion:s.interface.reduced_motion,motion_style_bright:s.interface.motion_style.is_bright(),overlay_corner_radius:if window.is_maximized(){0.}else{32.}},cx);
             if open{cx.global::<crate::ui::components::modal::ModalActive>().mark(window.window_handle().window_id());page=page.child(picker);}
+        }
+        if category==SettingsCategory::Library && let Some(analysis)=self.duplicate_analysis.clone(){
+            page=page.child(analysis);
         }
         if category == SettingsCategory::Sources && let Some(manager) = self.source.clone() {
             page=page.child(manager);

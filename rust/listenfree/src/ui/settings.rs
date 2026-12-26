@@ -1,6 +1,7 @@
 mod about;
 pub mod corrupt_settings_dialog;
 mod debounced_save;
+mod duplicate_analysis;
 mod equalizer;
 mod interface;
 #[cfg(feature = "kugou")]
