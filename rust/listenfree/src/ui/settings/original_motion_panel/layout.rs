@@ -102,7 +102,7 @@ pub const REFRESH_BUTTON_HEIGHT: f32 = 30.0;
 pub const REFRESH_BUTTON_RADIUS: f32 = 15.0;
 pub const REFRESH_BUTTON_BORDER_WIDTH: f32 = 1.0;
 pub const REFRESH_BUTTON_FONT_SIZE: f32 = 12.0;
-pub const REFRESH_BUTTON_COUNT: usize = 3;
+pub const REFRESH_BUTTON_COUNT: usize = 4;
 
 /// `AppTheme.qml:82`: `motionScale: motionStyle === "Bright" ? 0.72 : 1.0`.
 pub const ELEGANT_MOTION_SCALE: f32 = 1.0;
@@ -248,6 +248,8 @@ pub struct MotionPanelLayout {
     pub tab_total_height: f32,
     pub refresh_button_width: f32,
     pub refresh_row_width: f32,
+    pub refresh_gap: f32,
+    pub refresh_columns: usize,
     pub refresh_allow_wrap: bool,
 }
 
@@ -273,19 +275,19 @@ pub fn compute_panel_layout(container_width: f32) -> MotionPanelLayout {
     };
     let tab_total_width = tab_cell_width * (TAB_COUNT as f32) + TAB_OUTER_PADDING * 2.0;
 
-    let refresh_full_row = REFRESH_BUTTON_WIDTH * (REFRESH_BUTTON_COUNT as f32)
-        + REFRESH_BUTTON_SPACING * ((REFRESH_BUTTON_COUNT - 1) as f32);
-    let refresh_button_width = if inner_width >= refresh_full_row {
-        REFRESH_BUTTON_WIDTH
-    } else {
-        ((inner_width - REFRESH_BUTTON_SPACING * ((REFRESH_BUTTON_COUNT - 1) as f32))
-            / (REFRESH_BUTTON_COUNT as f32))
-            .clamp(0.0, REFRESH_BUTTON_WIDTH)
-    };
-    let refresh_row_width = refresh_button_width * (REFRESH_BUTTON_COUNT as f32)
-        + REFRESH_BUTTON_SPACING * ((REFRESH_BUTTON_COUNT - 1) as f32);
+    // Preserve original pill size and order on wide windows. At small
+    // widths use two rows rather than clipping the new fourth option.
+    let refresh_columns = if inner_width >=
+        REFRESH_BUTTON_MIN_WIDTH * REFRESH_BUTTON_COUNT as f32
+            + REFRESH_BUTTON_SPACING * (REFRESH_BUTTON_COUNT - 1) as f32
+    { REFRESH_BUTTON_COUNT } else { 2 };
+    let refresh_gap = REFRESH_BUTTON_SPACING.min(inner_width / (refresh_columns - 1) as f32);
+    let refresh_button_width = ((inner_width - refresh_gap * (refresh_columns - 1) as f32)
+        / refresh_columns as f32).clamp(0.0,REFRESH_BUTTON_WIDTH);
+    let refresh_row_width = refresh_button_width * refresh_columns as f32
+        + refresh_gap * (refresh_columns - 1) as f32;
     // Keep exact 108px card height whenever the single-line subtitle comfortably fits.
-    let refresh_allow_wrap = cw < 420.0;
+    let refresh_allow_wrap = cw < 420.0 || refresh_columns < REFRESH_BUTTON_COUNT;
 
     MotionPanelLayout {
         container_width: cw,
@@ -296,6 +298,8 @@ pub fn compute_panel_layout(container_width: f32) -> MotionPanelLayout {
         tab_total_height: TAB_TOTAL_HEIGHT,
         refresh_button_width,
         refresh_row_width,
+        refresh_gap,
+        refresh_columns,
         refresh_allow_wrap,
     }
 }

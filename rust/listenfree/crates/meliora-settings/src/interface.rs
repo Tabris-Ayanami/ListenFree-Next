@@ -51,7 +51,8 @@ impl UiMotionStyle {
     }
 }
 
-/// Original ui.refreshRateLimit: animation/lyric cadence only, not display Hz.
+/// Original ui.refreshRateLimit plus the owner-approved Unlimited setting.
+/// This is an animation-only software limit, not the monitor's display mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UiAnimationRate {
     #[default]
@@ -61,13 +62,25 @@ pub enum UiAnimationRate {
     Hz90,
     #[serde(rename = "120")]
     Hz120,
+    #[serde(rename = "Unlimited")]
+    Unlimited,
 }
 impl UiAnimationRate {
-    pub const fn as_hz(self) -> u16 {
-        match self { Self::Hz60 => 60, Self::Hz90 => 90, Self::Hz120 => 120 }
+    /// None removes only the application's animation cadence limit.
+    pub const fn limit_hz(self) -> Option<u16> {
+        match self { Self::Hz60 => Some(60), Self::Hz90 => Some(90), Self::Hz120 => Some(120), Self::Unlimited => None }
     }
     pub const fn from_hz(hz: u32) -> Option<Self> {
         match hz { 60=>Some(Self::Hz60),90=>Some(Self::Hz90),120=>Some(Self::Hz120),_=>None }
+    }
+    pub const fn setting_value(self) -> &'static str {
+        match self { Self::Hz60=>"60",Self::Hz90=>"90",Self::Hz120=>"120",Self::Unlimited=>"Unlimited" }
+    }
+    pub fn from_setting_str(value:&str)->Option<Self> {
+        match value {
+            "60"=>Some(Self::Hz60),"90"=>Some(Self::Hz90),"120"=>Some(Self::Hz120),
+            "Unlimited"=>Some(Self::Unlimited),_=>None
+        }
     }
 }
 
@@ -178,7 +191,7 @@ pub struct InterfaceSettings {
     /// Original two-option global motion rhythm (not media timing).
     #[serde(default, deserialize_with = "crate::deserialize_lenient")]
     pub motion_style: UiMotionStyle,
-    /// Original 60/90/120 Hz maximum animation cadence.
+    /// Original 60/90/120 Hz and owner-approved unlimited animation cadence.
     #[serde(default, deserialize_with = "crate::deserialize_lenient")]
     pub animation_refresh_rate: UiAnimationRate,
     /// Original source.nameStyle: Alias by default; only changes labels.
@@ -529,5 +542,23 @@ mod motion_style_tests {
         fields.remove("motion_style");
         let prior:InterfaceSettings=serde_json::from_value(serde_json::Value::Object(fields)).unwrap();
         assert_eq!(prior.motion_style,UiMotionStyle::Elegant);
+    }
+}
+
+#[cfg(test)]
+mod animation_rate_tests {
+    use super::*;
+    #[test]
+    fn unlimited_has_no_software_limit_and_round_trips() {
+        let mut settings=InterfaceSettings::default();
+        assert_eq!(settings.animation_refresh_rate.limit_hz(),Some(60));
+        settings.animation_refresh_rate=UiAnimationRate::Unlimited;
+        assert_eq!(settings.animation_refresh_rate.limit_hz(),None);
+        assert_eq!(UiAnimationRate::from_hz(0),None);
+        let json=serde_json::to_value(&settings).unwrap();
+        assert_eq!(json["animation_refresh_rate"],"Unlimited");
+        let decoded:InterfaceSettings=serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.animation_refresh_rate,UiAnimationRate::Unlimited);
+        assert_eq!(UiAnimationRate::from_setting_str("165"),None);
     }
 }

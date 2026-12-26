@@ -151,70 +151,41 @@ impl MotionStyle {
     }
 }
 
-/// Exact `ui.refreshRateLimit` values (`SettingsPage.qml:12, 692`).
-/// Intentionally contains ONLY `60 / 90 / 120 Hz` (no 144/165 added).
+/// Original QML options plus the explicit owner-approved Unlimited option.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum RefreshRateLimit {
     #[default]
     Hz60,
     Hz90,
     Hz120,
+    Unlimited,
 }
 
 impl RefreshRateLimit {
-    pub const ALL: [Self; 3] = [Self::Hz60, Self::Hz90, Self::Hz120];
+    pub const ALL: [Self; 4] = [Self::Hz60, Self::Hz90, Self::Hz120, Self::Unlimited];
 
-    #[inline]
-    pub const fn as_hz(self) -> u32 {
-        match self {
-            Self::Hz60 => 60,
-            Self::Hz90 => 90,
-            Self::Hz120 => 120,
-        }
+    pub const fn limit_hz(self) -> Option<u32> {
+        match self { Self::Hz60=>Some(60),Self::Hz90=>Some(90),Self::Hz120=>Some(120),Self::Unlimited=>None }
     }
-
-    #[inline]
     pub const fn as_setting_str(self) -> &'static str {
-        match self {
-            Self::Hz60 => "60",
-            Self::Hz90 => "90",
-            Self::Hz120 => "120",
-        }
+        match self { Self::Hz60=>"60",Self::Hz90=>"90",Self::Hz120=>"120",Self::Unlimited=>"Unlimited" }
     }
-
-    #[inline]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Hz60 => "60 Hz",
-            Self::Hz90 => "90 Hz",
-            Self::Hz120 => "120 Hz",
-        }
+    pub const fn label(self, chinese:bool) -> &'static str {
+        match self { Self::Hz60=>"60 Hz",Self::Hz90=>"90 Hz",Self::Hz120=>"120 Hz",
+            Self::Unlimited if chinese=>"无上限", Self::Unlimited=>"Unlimited" }
     }
-
-    /// Strictly accepts only `60`, `90`, or `120`.
+    /// Other arbitrary numeric rates remain unsupported. Unlimited is not 0 Hz.
     pub const fn try_from_hz(hz: u32) -> Option<Self> {
-        match hz {
-            60 => Some(Self::Hz60),
-            90 => Some(Self::Hz90),
-            120 => Some(Self::Hz120),
-            _ => None,
-        }
+        match hz { 60=>Some(Self::Hz60),90=>Some(Self::Hz90),120=>Some(Self::Hz120),_=>None }
     }
-
-    /// Clamps any out-of-range value back to the original default (`60 Hz`).
     pub const fn from_hz_or_default(hz: u32) -> Self {
-        match Self::try_from_hz(hz) {
-            Some(rate) => rate,
-            None => Self::Hz60,
-        }
+        match Self::try_from_hz(hz) { Some(rate)=>rate,None=>Self::Hz60 }
     }
-
-    pub fn try_from_setting_str(value: &str) -> Option<Self> {
-        let hz = value.trim().parse::<u32>().ok()?;
-        Self::try_from_hz(hz)
+    pub fn try_from_setting_str(value:&str)->Option<Self>{
+        if value.trim()=="Unlimited" {return Some(Self::Unlimited);}
+        Self::try_from_hz(value.trim().parse::<u32>().ok()?)
     }
-
-    pub fn from_setting_str_or_default(value: &str) -> Self {
+    pub fn from_setting_str_or_default(value:&str)->Self {
         Self::try_from_setting_str(value).unwrap_or_default()
     }
 }

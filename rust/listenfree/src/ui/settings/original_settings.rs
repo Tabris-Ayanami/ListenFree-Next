@@ -416,7 +416,7 @@ impl OriginalSettings {
             // OS-level accessibility state is not a separately wired setting.
             motion_enabled:!s.interface.reduced_motion,
             motion_style:if s.interface.motion_style.is_bright(){MotionStyle::Bright}else{MotionStyle::Elegant},
-            refresh_rate_limit:RefreshRateLimit::from_hz_or_default(u32::from(s.interface.animation_refresh_rate.as_hz())),
+            refresh_rate_limit:RefreshRateLimit::from_setting_str_or_default(s.interface.animation_refresh_rate.setting_value()),
             capabilities:MotionPanelCapabilities{refresh_rate_available:true,motion_style_available:true,..Default::default()},
             ..MotionPanelSnapshot::original_default()
         };
@@ -433,7 +433,7 @@ impl OriginalSettings {
                     MotionPanelIntent::SetMotionEnabled(value) =>
                         save(cx,|s|s.interface.reduced_motion=!value),
                     MotionPanelIntent::SetRefreshLimit(value) => {
-                        if let Some(rate)=meliora_settings::interface::UiAnimationRate::from_hz(value.as_hz()) {
+                        if let Some(rate)=meliora_settings::interface::UiAnimationRate::from_setting_str(value.as_setting_str()) {
                             save(cx,|s|s.interface.animation_refresh_rate=rate);
                         }
                     }

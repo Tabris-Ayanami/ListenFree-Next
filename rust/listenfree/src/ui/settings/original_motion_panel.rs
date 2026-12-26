@@ -80,7 +80,7 @@ pub struct OriginalMotionPanel {
     state: MotionPanelState,
     switch_focus: FocusHandle,
     style_focus: [FocusHandle; 2],
-    refresh_focus: [FocusHandle; 3],
+    refresh_focus: [FocusHandle; 4],
     origin_instant: Instant,
     container_width_override: Option<f32>,
     on_intent: Option<MotionPanelIntentHandler>,
@@ -93,7 +93,7 @@ impl OriginalMotionPanel {
             state: MotionPanelState::new(snapshot),
             switch_focus: cx.focus_handle(),
             style_focus: [cx.focus_handle(), cx.focus_handle()],
-            refresh_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
+            refresh_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             origin_instant: Instant::now(),
             container_width_override: None,
             on_intent: None,
@@ -559,7 +559,10 @@ impl OriginalMotionPanel {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(layout::REFRESH_BUTTON_SPACING))
+            .gap(px(panel_layout.refresh_gap))
+            .min_w(px(0.0))
+            .w(px(panel_layout.refresh_row_width))
+            .when(panel_layout.refresh_columns < layout::REFRESH_BUTTON_COUNT, |d| d.flex_wrap())
             .when(!enabled, |this| this.opacity(layout::UNAVAILABLE_CONTROL_OPACITY))
             .when_some(tip, |this, text| this.tooltip(build_tooltip(text)));
 
@@ -581,6 +584,13 @@ impl OriginalMotionPanel {
                 .items_center()
                 .justify_center()
                 .flex_shrink_0()
+                .when(rate == RefreshRateLimit::Unlimited, |d| {
+                    d.tooltip(build_tooltip(if chinese {
+                        "取消应用动画帧率上限，仍遵循显示器、后台及温控策略。"
+                    } else {
+                        "Remove the app animation cap; display, background and thermal policy still apply."
+                    }))
+                })
                 .when(enabled, |this| {
                     this.track_focus(&self.refresh_focus[idx])
                         .key_context("OriginalMotionControl")
@@ -616,7 +626,9 @@ impl OriginalMotionPanel {
                         .whitespace_nowrap()
                         .text_size(px(layout::REFRESH_BUTTON_FONT_SIZE))
                         .text_color(rgb(palette.primary_text_rgb))
-                        .child(rate.label()),
+                        .min_w(px(0.0))
+                        .overflow_hidden().text_ellipsis()
+                        .child(rate.label(chinese)),
                 );
 
             buttons = buttons.child(btn);

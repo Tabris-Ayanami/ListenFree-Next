@@ -1007,8 +1007,8 @@ pub fn run() -> anyhow::Result<()> {
         // 结构体没有 skip/自定义序列化字段，两种判据等价，但克隆省掉每次
         // 通知（滑条拖动可达 60Hz）建一整棵 JSON AST 的分配。
         let mut rendered_settings = settings_model.read(cx).clone();
-        cx.set_animation_frame_rate_limit(Some(rendered_settings.interface.animation_refresh_rate.as_hz()));
-        tracing::info!(hz=rendered_settings.interface.animation_refresh_rate.as_hz(), "animation-only refresh policy");
+        cx.set_animation_frame_rate_limit(rendered_settings.interface.animation_refresh_rate.limit_hz());
+        tracing::info!(cap_hz=?rendered_settings.interface.animation_refresh_rate.limit_hz(), "animation-only refresh policy");
         cx.observe(&settings_model, move |model, cx| {
             let current = model.read(cx);
             if *current == rendered_settings {
@@ -1035,8 +1035,8 @@ pub fn run() -> anyhow::Result<()> {
             let refresh_changed=current.interface.animation_refresh_rate != rendered_settings.interface.animation_refresh_rate;
             rendered_settings = current.clone();
             if refresh_changed {
-                cx.set_animation_frame_rate_limit(Some(rendered_settings.interface.animation_refresh_rate.as_hz()));
-                tracing::info!(hz=rendered_settings.interface.animation_refresh_rate.as_hz(), "animation-only refresh policy");
+                cx.set_animation_frame_rate_limit(rendered_settings.interface.animation_refresh_rate.limit_hz());
+                tracing::info!(cap_hz=?rendered_settings.interface.animation_refresh_rate.limit_hz(), "animation-only refresh policy");
             }
             cx.refresh_windows();
         })

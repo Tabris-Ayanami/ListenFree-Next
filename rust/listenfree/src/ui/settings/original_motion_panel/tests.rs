@@ -191,8 +191,10 @@ fn multi_width_layout_and_non_finite_guards() {
         let l = compute_panel_layout(body_w);
         approx_eq(l.tab_cell_width, 88.0, 1e-4);
         approx_eq(l.tab_total_width, 178.0, 1e-4);
-        approx_eq(l.refresh_button_width, 88.0, 1e-4);
-        approx_eq(l.refresh_row_width, 282.0, 1e-4);
+        assert_eq!(l.refresh_columns,4);
+        let expected=((l.inner_width-27.0)/4.0).min(88.0);
+        approx_eq(l.refresh_button_width, expected, 1e-4);
+        approx_eq(l.refresh_row_width, expected*4.0+27.0, 1e-4);
         approx_eq(l.animation_detail_max_width, body_w - 98.0, 1e-4);
         assert_eq!(l.refresh_allow_wrap, body_w < 420.0);
     }
@@ -201,7 +203,8 @@ fn multi_width_layout_and_non_finite_guards() {
     let narrow = compute_panel_layout(260.0);
     assert!(narrow.tab_total_width <= narrow.inner_width + 1e-4);
     assert!(narrow.refresh_row_width <= narrow.inner_width + 1e-4);
-    assert!(narrow.refresh_button_width < 88.0);
+    assert_eq!(narrow.refresh_columns,2);
+    assert!(narrow.refresh_button_width >= 56.0);
     assert!(narrow.refresh_allow_wrap);
 
     // Ultra-narrow shrinks both segmented tabs and refresh pills safely.
@@ -209,6 +212,7 @@ fn multi_width_layout_and_non_finite_guards() {
     assert!(tiny.tab_cell_width < 88.0);
     assert!(tiny.tab_total_width <= tiny.inner_width + 1e-4);
     assert!(tiny.refresh_row_width <= tiny.inner_width + 1e-4);
+    assert_eq!(tiny.refresh_columns,2);
 
     // Non-finite / negative guards never produce NaN.
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -42.0] {
@@ -429,10 +433,10 @@ fn mid_flight_style_reversal_rhythm_switch_and_reduced_motion_snap() {
 }
 
 #[test]
-fn refresh_rate_strictly_keeps_original_60_90_120_and_clamps_out_of_range() {
+fn refresh_rate_preserves_numeric_options_and_accepts_unlimited() {
     assert_eq!(
-        RefreshRateLimit::ALL.map(RefreshRateLimit::as_hz),
-        [60, 90, 120]
+        RefreshRateLimit::ALL.map(RefreshRateLimit::limit_hz),
+        [Some(60), Some(90), Some(120), None]
     );
     assert_eq!(RefreshRateLimit::default(), RefreshRateLimit::Hz60);
     assert_eq!(RefreshRateLimit::try_from_hz(60), Some(RefreshRateLimit::Hz60));
@@ -445,6 +449,9 @@ fn refresh_rate_strictly_keeps_original_60_90_120_and_clamps_out_of_range() {
     }
     assert_eq!(RefreshRateLimit::from_setting_str_or_default("165"), RefreshRateLimit::Hz60);
     assert_eq!(RefreshRateLimit::from_setting_str_or_default("90"), RefreshRateLimit::Hz90);
+    assert_eq!(RefreshRateLimit::try_from_setting_str("Unlimited"),Some(RefreshRateLimit::Unlimited));
+    assert_eq!(RefreshRateLimit::Unlimited.label(true),"无上限");
+    assert_eq!(RefreshRateLimit::Unlimited.label(false),"Unlimited");
     assert_eq!(RefreshRateLimit::from_setting_str_or_default("oops"), RefreshRateLimit::Hz60);
     assert_eq!(MotionStyle::from_str_or_default("Unknown"), MotionStyle::Elegant);
     assert_eq!(MotionStyle::try_from_str("Fast"), None);

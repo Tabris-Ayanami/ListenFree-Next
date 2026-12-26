@@ -274,3 +274,11 @@ without artwork), pause, stop and explicitly shut down the core. Confirm
 the hidden session disappears after shutdown and that legacy-core fallback
 continues to work while visible. GNU cross-link and mailbox tests do not
 prove that the OS accepts the hidden HWND or dispatches actual media keys.
+
+2026-12-26：用户明确批准「无上限」第四档。基本 → 显示设置中
+保留 60/90/120 Hz，另有无上限。选择无上限后执行浮岛伸缩、
+详情切换及歌词滚动（165Hz 目标显示器）；应用动画 cadence 日志应为
+`cap_hz=None`，而不是 0 或 165 的模拟值。切回 60Hz 后应立即恢复限制，
+退出重启及 General 分类备份导入保留所选项。测试窄 640×420 页面
+控制按钮的两行布局、鼠标及键盘可操作；后台、静止与过热时的系统
+节流仍保留。以实际 GPU/显示提交测量高刷，不将该档位当实测 FPS。

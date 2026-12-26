@@ -139,7 +139,10 @@ fn values(s: &Settings) -> Values {
     );
     add("ui.motionEnabled", json!(!s.interface.reduced_motion));
     add("ui.motionStyle",json!(s.interface.motion_style.setting_value()));
-    add("ui.refreshRateLimit",json!(s.interface.animation_refresh_rate.as_hz()));
+    add("ui.refreshRateLimit",match s.interface.animation_refresh_rate.limit_hz() {
+        Some(hz)=>json!(hz),
+        None=>json!("Unlimited"),
+    });
     add("source.nameStyle",json!(if s.interface.source_original_names {"Original"}else{"Alias"}));
     if valid_font_name(&s.interface.font_family) {
         add("ui.fontFamily", json!(&s.interface.font_family));
@@ -288,8 +291,12 @@ fn set(s: &mut Settings, key: &str, v: &Value) -> Result<()> {
             meliora_settings::interface::UiMotionStyle::from_setting(enum_text(v,&["Elegant","Bright"])?)
                 .ok_or("invalid motion style")?,
         "ui.refreshRateLimit" => s.interface.animation_refresh_rate =
-            meliora_settings::interface::UiAnimationRate::from_hz(integer(v,60,120)?)
-                .ok_or("invalid animation refresh rate")?,
+            if v.as_str()==Some("Unlimited") {
+                meliora_settings::interface::UiAnimationRate::Unlimited
+            } else {
+                meliora_settings::interface::UiAnimationRate::from_hz(integer(v,60,120)?)
+                    .ok_or("invalid animation refresh rate")?
+            },
         "source.nameStyle" => s.interface.source_original_names=enum_text(v,&["Original","Alias"])?=="Original",
         "ui.fontFamily" => {
             s.interface.font_family = v
@@ -714,7 +721,12 @@ mod tests {
         let imported=inspect(&raw).unwrap().apply(&Settings::default(),&ids(&["general"])).unwrap();
         assert_eq!(imported.interface.animation_refresh_rate,UiAnimationRate::Hz120);
         assert_eq!(reset(&imported,&ids(&["general"])).unwrap().interface.animation_refresh_rate,UiAnimationRate::Hz60);
-        for invalid in [json!(165),json!(75),json!("120"),json!(90.5)] {
+        s.interface.animation_refresh_rate=UiAnimationRate::Unlimited;
+        let raw=export_bytes(&s,&ids(&["general"]),true).unwrap();
+        let imported=inspect(&raw).unwrap().apply(&Settings::default(),&ids(&["general"])).unwrap();
+        assert_eq!(imported.interface.animation_refresh_rate,UiAnimationRate::Unlimited);
+        assert_eq!(imported.interface.animation_refresh_rate.limit_hz(),None);
+        for invalid in [json!(165),json!(75),json!("120"),json!(90.5),json!(0),json!("unlimited")] {
             let raw=json!({"format":"ListenFree.Settings","version":1,"categories":["general"],
               "settings":{"ui.refreshRateLimit":invalid}});
             assert!(inspect(&serde_json::to_vec(&raw).unwrap()).is_err());
