@@ -439,6 +439,17 @@ impl Header {
         if cx.global::<Models>().switcher_model.read(cx).current()==ViewSwitchMessage::MyLists{return Some(self.local_filter.read(cx).focus_handle(cx));}
         None
     }
+    /// Original current-route search field, including online collection
+    /// detail filters now hosted by the same local input.
+    pub(crate) fn route_search_focus(&self,cx:&App)->Option<FocusHandle>{
+        if let Some(focus)=self.library_focus_handle(cx){return Some(focus);}
+        #[cfg(feature="online_sources")]
+        if crate::ui::search::online_catalog::is_scope(cx)||crate::ui::library::radio_host::is_scope(cx)
+            ||crate::ui::library::online_playlist_host::is_scope(cx){
+            return Some(self.online_focus_handle(cx));
+        }
+        None
+    }
     #[cfg(feature = "online_sources")]
     pub(crate) fn online_focus_handle(&self,cx:&App)->FocusHandle {
         self.online_filter.read(cx).focus_handle(cx)

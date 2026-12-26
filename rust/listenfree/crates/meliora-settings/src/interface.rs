@@ -250,6 +250,8 @@ pub struct InterfaceSettings {
     pub global_shortcuts_enabled: bool,
     #[serde(default = "default_global_shortcuts")]
     pub global_shortcuts: [String; 5],
+    #[serde(default)]
+    pub focus_search_on_launch: bool,
     #[serde(default = "default_remember_scroll_position")]
     pub remember_scroll_position: bool,
     #[serde(default)]
@@ -405,6 +407,7 @@ impl Default for InterfaceSettings {
             application_shortcuts: default_application_shortcuts(),
             global_shortcuts_enabled: false,
             global_shortcuts: default_global_shortcuts(),
+            focus_search_on_launch:false,
             remember_scroll_position: true,
             always_show_scrollbars: false,
             slim_scrollbars: true,
@@ -421,6 +424,14 @@ impl Default for InterfaceSettings {
 #[cfg(test)]
 mod original_defaults {
     use super::*;
+    #[test]
+    fn original_focus_on_launch_is_disabled_and_persists(){
+        let mut default:InterfaceSettings=serde_json::from_str("{}").unwrap();
+        assert!(!default.focus_search_on_launch);
+        default.focus_search_on_launch=true;
+        let again:InterfaceSettings=serde_json::from_str(&serde_json::to_string(&default).unwrap()).unwrap();
+        assert!(again.focus_search_on_launch);
+    }
     #[test]
     fn original_now_playing_background_values_and_defaults() {
         let default: InterfaceSettings = serde_json::from_str("{}").unwrap();

@@ -66,7 +66,31 @@ use super::{
     theme::setup_theme_with_options,
 };
 
+/// Original search.focusOnLaunch is a one-shot on the first main-window
+/// activation; a scheduled focus waits until real children have been laid out.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+enum InitialSearchFocus{
+    #[default]
+    Waiting,
+    Scheduled,
+    Done,
+}
+impl InitialSearchFocus{
+    fn schedule(&mut self,active:bool,enabled:bool)->bool{
+        if !active||*self!=Self::Waiting{return false;}
+        *self=if enabled{Self::Scheduled}else{Self::Done};
+        enabled
+    }
+    fn complete(&mut self,active:bool,blocked:bool)->bool{
+        if *self!=Self::Scheduled{return false;}
+        if !active{*self=Self::Waiting;return false;}
+        *self=Self::Done;
+        !blocked
+    }
+}
+
 pub(crate) struct MainWindow {
+    initial_search_focus:InitialSearchFocus,
     pub controls: Entity<Controls>,
     pub sidebar: Entity<Sidebar>,
     pub right_sidebar: RightSidebar,
@@ -105,9 +129,34 @@ fn route_draws_under_island(route: super::library::ViewSwitchMessage) -> bool {
     matches!(route, Tracks | Albums | Artists | MyLists)
 }
 
+impl MainWindow{
+    pub(crate) fn focus_route_search(&self,window:&mut Window,cx:&mut App){
+        if !*self.immersive.read(cx) {
+            if let Some(focus)=self.header.read(cx).route_search_focus(cx){
+                focus.focus(window,cx);return;
+            }
+        }
+        // Routes without a local header search retain the existing independent
+        // cross-library Search action rather than focusing a hidden input.
+        window.dispatch_action(Box::new(super::global_actions::Search),cx);
+    }
+    fn schedule_initial_search_focus(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        if self.initial_search_focus!=InitialSearchFocus::Waiting||!window.is_window_active(){return;}
+        let enabled=cx.global::<SettingsGlobal>().model.read(cx).interface.focus_search_on_launch;
+        if !self.initial_search_focus.schedule(true,enabled){return;}
+        cx.on_next_frame(window,|this,window,cx|{
+            let blocked=cx.global::<ModalActive>().active_in(window.window_handle().window_id())||*this.immersive.read(cx);
+            if this.initial_search_focus.complete(window.is_window_active(),blocked){
+                this.focus_route_search(window,cx);
+            }
+        });
+        window.request_animation_frame();
+    }
+}
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render = crate::tally_render(crate::RenderedView::MainWindow);
+        self.schedule_initial_search_focus(window,cx);
         // 启动可观测性：首帧落地的时刻直接读日志行的前缀（logging.rs 用的是
         // `fmt::time::uptime()`，即进程年龄），所以这里不需要自带耗时字段。
         // 代价 = 每次重绘一次 `Once` 的原子读。
@@ -570,7 +619,8 @@ fn build_main_window(
     let mut view_build_us: Vec<(&'static str, u128)> = Vec::new();
 
     let window_root = cx.new(|cx| {
-        cx.observe_window_activation(window, |_, window, cx| {
+        cx.observe_window_activation(window, |this:&mut MainWindow, window, cx| {
+            this.schedule_initial_search_focus(window,cx);
             if !window.is_window_active() { super::settings::shortcut_host::clear_pressed(cx); }
             #[cfg(windows)]
             if window.is_window_active() { crate::controllers::taskbar::refresh(cx); }
@@ -697,6 +747,7 @@ fn build_main_window(
             if over_content != now { over_content = now; cx.notify(); }
         }).detach();
         MainWindow {
+            initial_search_focus:InitialSearchFocus::default(),
             canvas_transition: Default::default(),
             artwork_background: timed_build("artwork_background", &mut view_build_us, || cx.new(super::global_background::GlobalBackground::new)),
             detail_motion: DetailMotion::new(*immersive.read(cx)),
@@ -1621,4 +1672,32 @@ fn parse_args_and_prepare(interface: &PlaybackInterface) -> bool {
     }
 
     !files.is_empty()
+}
+
+
+#[cfg(test)]
+mod initial_search_focus_tests{
+    use super::InitialSearchFocus;
+    #[test]
+    fn disabled_and_inactive_launch_never_steal_focus(){
+        let mut state=InitialSearchFocus::default();
+        assert!(!state.schedule(false,true));
+        assert!(!state.schedule(true,false)); // first actual activation consumes disabled setting
+        assert!(!state.schedule(true,true));
+        assert!(!state.complete(true,false));
+    }
+    #[test]
+    fn first_active_frame_only_and_startup_modal_is_respected(){
+        let mut state=InitialSearchFocus::default();
+        assert!(state.schedule(true,true));
+        assert!(!state.schedule(true,true));
+        assert!(!state.complete(false,false)); // window lost activation before laid-out frame
+        assert!(state.schedule(true,true));
+        assert!(state.complete(true,false));
+        assert!(!state.schedule(true,true));
+        assert!(!state.complete(true,false));
+        let mut modal=InitialSearchFocus::default();
+        assert!(modal.schedule(true,true));assert!(!modal.complete(true,true));
+        assert!(!modal.schedule(true,true));
+    }
 }

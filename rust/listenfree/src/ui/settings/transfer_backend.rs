@@ -51,6 +51,7 @@ macro_rules! booleans {
             "appearance", "lyrics.wordTimingEnabled", interface.lyrics_word_timing;
             "appearance", "lyrics.karaokeEnabled", interface.lyrics_karaoke;
             "source", "account.bilibili.sourceEnabled", interface.bilibili_source_enabled;
+            "other", "search.focusOnLaunch", interface.focus_search_on_launch;
             "other", "list.rememberScrollPosition", interface.remember_scroll_position;
             "other", "window.askBeforeClosing", interface.ask_before_closing;
             "shortcuts", "shortcuts.application.enabled", interface.application_shortcuts_enabled;
@@ -762,6 +763,20 @@ mod tests {
         let invalid=json!({"format":"ListenFree.Settings","version":1,"categories":["source"],
           "settings":{"source.nameStyle":"Unrecognized"}});
         assert!(inspect(&serde_json::to_vec(&invalid).unwrap()).is_err());
+    }
+    #[test]
+    fn original_launch_search_focus_round_trips_only_other_category(){
+        let mut s=Settings::default();
+        assert!(!s.interface.focus_search_on_launch);
+        s.interface.focus_search_on_launch=true;
+        let raw=export_bytes(&s,&ids(&["other"]),true).unwrap();
+        let text=String::from_utf8_lossy(&raw);
+        assert!(text.contains("search.focusOnLaunch"));
+        let imported=inspect(&raw).unwrap().apply(&Settings::default(),&ids(&["other"])).unwrap();
+        assert!(imported.interface.focus_search_on_launch);
+        assert!(!reset(&imported,&ids(&["other"])).unwrap().interface.focus_search_on_launch);
+        let general=export_bytes(&s,&ids(&["general"]),true).unwrap();
+        assert!(!String::from_utf8_lossy(&general).contains("search.focusOnLaunch"));
     }
     #[test]
     fn close_confirmation_is_portable_but_os_startup_registration_is_not() {
