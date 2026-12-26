@@ -240,6 +240,7 @@ mod tests {
             position_broadcast_active: false,
             spectrum_active: false,
             authorized_source_profile: None,
+            catalog_profile: None,
             metadata: None,
             last_error: None,
             failure: None,

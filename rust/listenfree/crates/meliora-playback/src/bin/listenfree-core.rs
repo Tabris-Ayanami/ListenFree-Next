@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use meliora_playback::core_ipc::{
     CoreClient, CoreLaunchMode, Request, ensure_core_running, serve, serve_authorized,
+    serve_library,
 };
 use std::{
     io::{Read, Write},
@@ -17,7 +18,7 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let verb = args.next().context(
-        "usage: listenfree-core serve|serve-authorized|ensure|request <absolute-profile>",
+        "usage: listenfree-core serve|serve-library|serve-authorized|ensure|ensure-library|request <absolute-profile>",
     )?;
     let profile = PathBuf::from(args.next().context("explicit core profile required")?);
     ensure!(
@@ -26,12 +27,19 @@ fn main() -> Result<()> {
     );
     if verb == "serve" {
         serve(&profile)
+    } else if verb == "serve-library" {
+        serve_library(&profile)
     } else if verb == "serve-authorized" {
         serve_authorized(&profile)
     } else if verb == "ensure" {
         // Same launch path as the GUI; useful for lifecycle acceptance without
         // requiring a window or an audio device. No arbitrary executable path.
         ensure_core_running(&profile, CoreLaunchMode::Local)
+    } else if verb == "ensure-library" {
+        // Same catalog-bound launcher as the real GUI, in an explicitly
+        // selected diagnostic portable profile.
+        meliora_core::paths::initialize_preview_paths(&std::env::current_exe()?)?;
+        ensure_core_running(&profile, CoreLaunchMode::Library)
     } else if verb == "request" {
         // Request bodies arrive over stdin, not argv. The endpoint key never
         // leaves its protected profile except in the process that owns it.
@@ -49,7 +57,7 @@ fn main() -> Result<()> {
         Ok(())
     } else {
         anyhow::bail!(
-            "usage: listenfree-core serve|serve-authorized|ensure|request <absolute-profile>"
+            "usage: listenfree-core serve|serve-library|serve-authorized|ensure|ensure-library|request <absolute-profile>"
         )
     }
 }

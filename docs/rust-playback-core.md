@@ -6,9 +6,10 @@ without GPUI. Client processes can disconnect/reconnect without stopping audio.
 The normal GUI still owns its playback thread by default; the existing
 opt-in independent core supports local files and, on Windows with a bound
 portable profile, approved LX and authorized Bilibili items. The explicit independent-mode GUI can now start its private sibling core or
-reattach to an already running authenticated instance. Default product startup
-and shutdown lifecycle, autonomous catalog/Endless, OS media/session controls
-and full background library/statistics ownership remain integration work.
+reattach to an already running authenticated instance. The explicit GUI-bound core now also owns autonomous Endless continuation
+from the same read-only local SQLite catalog. Default product startup and
+shutdown lifecycle, OS media/session controls and full background library/
+statistics ownership remain integration work.
 
 The Windows portable developer build script includes this binary beside the GUI. Ordinary product startup does not launch it automatically; the explicit acceptance route below does. Build it separately from `rust/listenfree`:
 
@@ -68,8 +69,12 @@ running host. It never silently starts a second in-process decoder or bypasses
 bad authentication. The host survives GUI exit; reopening reuses the same
 instance. An incompatible or inaccessible running host remains a visible
 startup error, not something the GUI terminates. The command-line
-`listenfree-core ensure <absolute-profile>` exercises the same local startup
-routine without GPUI. From the repository root, run
+`listenfree-core ensure <absolute-profile>` exercises catalog-free local startup
+without GPUI. The GUI uses the sibling `serve-library` path; for a diagnostic
+portable bundle `listenfree-core ensure-library <absolute-profile>` exercises
+its exact catalog-bound launcher. A previously running catalog-free `serve`
+host stays alive but cannot be reattached as a library-bound GUI host; explicitly
+shut it down before testing this new mode. From the repository root, run
 `python scripts/test-listenfree-core-autostart.py <absolute-core-executable>`.
 The actual Linux regression launched eight concurrent short-lived startup
 clients, reattached to the same instance after every client exited, verified
@@ -90,7 +95,7 @@ position-event lease is released when the last visible subscriber leaves.
 An explicit core shutdown persists its isolated session; reconnect to a newly
 started host resets its instance identity. Use the normal application without
 the variable for online sources not yet integrated in the core, or features
-such as Endless, system media controls and history when
+such as system media controls and history when
 no GUI is running, and other not-yet-integrated services.
 
 Cloud actual Linux GPUI/PulseAudio acceptance covers three generated local
@@ -155,10 +160,47 @@ validates the same generation, obtains only account-authorized DASH audio,
 and sends the CDN only the exact provider-returned HTTPS URI and video
 referrer, never the Cookie. No signed URI is persisted or sent over IPC.
 Disabling or signing out invalidates prepared/active media. Other provider
-identities, arbitrary HTTP URLs and Endless catalog mode are not accepted
-by this core route. Protocol v2 rejects an older independently running v1
+identities and arbitrary HTTP URLs are not accepted by this core route. Endless
+uses only the same explicit local catalog, never an implicit network search. Protocol v2 rejects an older independently running v1
 core; shut the old instance down before testing the new portable bundle.
 Linux explicitly rejects `serve-authorized`; no unsandboxed source execution
 fallback is provided. Explicit Windows runtime verification of the LPAC and
 actual authorized source is required; cloud tests use synthetic identity,
 grant, local files and rejection tests only, never external protected music.
+
+## Independent Endless continuation
+
+The existing five playback modes remain unchanged. In explicit GUI independent
+mode, long-press the original mode button to select Endless (无尽); the core
+now uses the identical bounded catalog selector as the in-process GUI.
+Catalog identity is derived from the actual same sibling application profile,
+not from a path sent by a client. It is bound to the authenticated endpoint;
+attachment/reconnect rejects a changed library profile. Plain `serve` and
+`ensure` retain the standalone catalog-free behavior and reject Endless.
+Authorized Windows mode also has the local-catalog binding, independently
+of the existing online source permission.
+
+The core opens the actual `library.db` read-only on each requested candidate;
+there is no migration, library write, import scan, idle connection or second
+catalog copy. It validates database and SQLite sidecar paths, observes a
+library that is created or refreshed after startup, skips missing/remote
+entries, preserves catalog IDs, and prefers a different local track. Database
+and file metadata work occurs off the playback pump, with one blocking
+file-stat batch, a bounded timeout and generation cancellation. The audio
+engine still owns pre-opening, queue mutation, cancellation and actual EOF
+continuation. Mode changes cancel stale candidates; the UI does not need to
+remain open to run this logic.
+
+From the repository root with an actual working audio endpoint:
+`python scripts/test-listenfree-core-endless.py <absolute-core-executable>`.
+The test creates a temporary, verified portable bundle, synthetic tones and
+an isolated SQLite catalog; it never opens a real user profile. Linux
+PulseAudio null-sink execution accepted the catalog created after host
+startup, advanced at actual EOF after every client disconnected, appended
+the correct different track with its actual database IDs, rejected Endless
+in a catalog-free host, retained the same core instance on reconnect,
+stopped after canceling Endless, and persisted the mode without autoplay
+on restart. The SQLite file remained unchanged. The actual virtual sink
+captured 614,326 s16le samples, 571,968 nonzero. The existing standalone
+core and local UI catalog tests remain separate. This is real virtual
+audio, not a physical Windows sound-device or gapless timing measurement.

@@ -32,6 +32,7 @@ rustc-hash = "2"
 serde = { version = "1", features = ["derive","rc"] }
 serde_json = "1"
 smallvec = "1"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros", "io-util"] }
 tracing = "0.1"
 

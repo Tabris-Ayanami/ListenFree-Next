@@ -4,6 +4,9 @@
 //! cursors. Indexed mutations are guarded at execution, not at dispatch.
 pub(crate) mod broker;
 pub mod client_session;
+mod catalog;
+pub use catalog::catalog_profile_identity;
+use catalog::{CatalogBinding, CatalogWorker};
 mod endpoint;
 mod launch;
 pub use launch::{CoreLaunchMode, ensure_core_running};
@@ -166,6 +169,9 @@ pub struct Snapshot {
     /// Hash of the explicitly bound portable GUI data profile; no path or credential is sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorized_source_profile: Option<[u8; 32]>,
+    /// Read-only GUI catalog capability, independently authenticated from online sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_profile: Option<[u8; 32]>,
     pub metadata: Option<DisplayMetadata>,
     pub last_error: Option<String>,
     #[serde(default)]
@@ -497,6 +503,7 @@ struct Host {
     active_viewers: AtomicUsize,
     spectrum: SpectrumService,
     authorized_source_profile: Option<[u8; 32]>,
+    catalog_profile: Option<[u8; 32]>,
     endpoint: Endpoint,
     address: SocketAddrV4,
 }
@@ -565,6 +572,7 @@ impl Host {
             position_broadcast_active: self.active_viewers.load(Ordering::Acquire) > 0,
             spectrum_active: self.spectrum.active(),
             authorized_source_profile: self.authorized_source_profile,
+            catalog_profile: self.catalog_profile,
             metadata,
             last_error,
             failure,
@@ -706,7 +714,7 @@ impl Host {
             }
             Action::Mode { mode } => {
                 ensure!(
-                    mode != PlaybackMode::Endless,
+                    mode != PlaybackMode::Endless || self.catalog_profile.is_some(),
                     "endless mode requires core-owned catalog service"
                 );
                 Some(PlaybackCommand::SetPlaybackMode(mode))
@@ -733,6 +741,8 @@ impl Host {
                 ))
             }
             Action::Local { control } => {
+                ensure!(!matches!(&control, LocalControl::ToggleEndless) || self.catalog_profile.is_some(),
+                    "endless mode requires core-owned catalog service");
                 Some(control.resolve(self.authorized_source_profile.is_some())?)
             }
 
@@ -786,7 +796,7 @@ fn local_queue(paths: Vec<PathBuf>) -> Result<Vec<QueueItemData>> {
         })
         .collect()
 }
-fn is_local_path(path: &Path) -> bool {
+pub(crate) fn is_local_path(path: &Path) -> bool {
     if !path.is_absolute() || path.to_str().is_none() || meliora_core::media::is_http_path(path) {
         return false;
     }
@@ -944,7 +954,18 @@ pub fn source_profile_identity(data_dir: &Path) -> Result<[u8; 32]> {
 }
 
 pub fn serve(profile: &Path) -> Result<()> {
-    serve_bound(profile, None)
+    serve_bound(profile, None, None)
+}
+
+/// Serve the actual sibling GUI's isolated library read-only. The core session
+/// directory is separate and no arbitrary database path can arrive over IPC.
+pub fn serve_library(profile: &Path) -> Result<()> {
+    meliora_core::paths::initialize_preview_paths(&std::env::current_exe()?)?;
+    let data_dir = meliora_core::paths::data_dir().canonicalize()?;
+    let profile = profile.canonicalize()?;
+    ensure!(profile != data_dir && !profile.starts_with(&data_dir),
+        "core session profile must be distinct from the GUI catalog profile");
+    serve_bound(&profile, None, Some(CatalogBinding::new(&data_dir)?))
 }
 
 /// The user's explicit opt-in: access only the existing approved LX store in
@@ -976,7 +997,7 @@ pub fn serve_authorized(profile: &Path) -> Result<()> {
             core_profile != canonical && !core_profile.starts_with(&canonical),
             "core session profile must be distinct from the GUI source profile"
         );
-        serve_bound(&core_profile, Some(source_profile_identity(&canonical)?))
+        serve_bound(&core_profile, Some(source_profile_identity(&canonical)?), Some(CatalogBinding::new(&canonical)?))
     }
     #[cfg(not(all(windows, feature = "online_sources")))]
     {
@@ -987,7 +1008,7 @@ pub fn serve_authorized(profile: &Path) -> Result<()> {
     }
 }
 
-fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>) -> Result<()> {
+fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, catalog: Option<CatalogBinding>) -> Result<()> {
     let dir = endpoint::state_directory(profile, true)?;
     let _lock = endpoint::acquire_host_lock(&dir)?;
     let session_path = dir.join("playback-session.json");
@@ -998,11 +1019,11 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>) -> R
     let initial_path = initial_position
         .and_then(|index| session.queue.get(index))
         .map(|item| item.get_path().clone());
-    let mut settings = if authorized_source_profile.is_some() {
+    let mut settings = if let Some(catalog) = &catalog {
         // Honor the already persisted playback policy and quality in the
         // bound profile before any online preparation/restore. Never write
         // the GUI's settings or adopt defaults on corrupt approval profile.
-        let settings_path = meliora_core::paths::data_dir().join("settings.json");
+        let settings_path = catalog.settings_path();
         let _ = state_file(&settings_path, 2 * 1024 * 1024)?;
         match meliora_settings::create_settings(&settings_path) {
             meliora_settings::SettingsLoadOutcome::Loaded(settings) => settings.playback,
@@ -1013,10 +1034,14 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>) -> R
     } else {
         PlaybackSettings::default()
     };
+    if authorized_source_profile.is_none() {
+        settings.audio_cache_enabled = false;
+    }
+    settings.download_dir = None;
     settings.default_mode = last
         .mode
         .or(settings.default_mode)
-        .filter(|mode| *mode != PlaybackMode::Endless);
+        .filter(|mode| *mode != PlaybackMode::Endless || catalog.is_some());
     let restore_position = settings.restore_position;
     let queue = Arc::new(RwLock::new(session.queue.clone()));
     let (storage_tx, storage_rx) = tokio::sync::watch::channel(session.clone());
@@ -1043,10 +1068,20 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>) -> R
     drop(interface);
     let sequence = Arc::new((Mutex::new(EventState::default()), Condvar::new()));
     let seq = sequence.clone();
+    let catalog_profile = catalog.as_ref().map(|binding| binding.identity);
+    let mut catalog_worker = CatalogWorker::new(catalog, sender.clone());
     std::thread::Builder::new()
         .name("lf-core-events".into())
         .spawn(move || {
             while let Some(event) = events.blocking_recv() {
+                // Real disk catalog I/O is scheduled on the existing data
+                // runtime, not the audio pump or the IPC sequence lock.
+                match &event {
+                    PlaybackEvent::EndlessCandidateRequested { ticket, current } =>
+                        catalog_worker.request(*ticket, current.clone()),
+                    PlaybackEvent::EndlessCandidateCancelled(ticket) => catalog_worker.cancel(*ticket),
+                    _ => {}
+                }
                 let mut state = seq.0.lock_recovered();
                 match event {
                     PlaybackEvent::SongChanged(path) => {
@@ -1103,6 +1138,7 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>) -> R
         active_viewers: AtomicUsize::new(0),
         spectrum,
         authorized_source_profile,
+        catalog_profile,
         endpoint,
         address,
     });

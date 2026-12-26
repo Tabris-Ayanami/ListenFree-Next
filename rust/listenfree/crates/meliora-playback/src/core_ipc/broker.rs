@@ -289,6 +289,13 @@ pub(crate) fn attach(profile: &Path, queue: Queue) -> Result<Attached> {
             "authorized playback core belongs to a different GUI source profile"
         );
     }
+    let expected_catalog_profile = subscription.snapshot().catalog_profile;
+    if let Some(bound) = expected_catalog_profile {
+        anyhow::ensure!(
+            bound == super::catalog_profile_identity(&meliora_core::paths::data_dir())?,
+            "independent core belongs to a different library profile"
+        );
+    }
     let command_client = CoreClient::connect(profile)?;
     let state = Arc::new(Mutex::new(Published::default()));
     let stop = Arc::new(AtomicBool::new(false));
@@ -354,7 +361,8 @@ pub(crate) fn attach(profile: &Path, queue: Queue) -> Result<Attached> {
                             thread::sleep(Duration::from_millis(500));
                             if let Ok(update) = subscription.reconnect(&profile) {
                                 lease = false;
-                                if subscription.snapshot().authorized_source_profile != expected_source_profile {
+                                if subscription.snapshot().authorized_source_profile != expected_source_profile
+                                    || subscription.snapshot().catalog_profile != expected_catalog_profile {
                                     // The newly started host belongs to a
                                     // different capability/profile. Do not
                                     // silently change source authorization.

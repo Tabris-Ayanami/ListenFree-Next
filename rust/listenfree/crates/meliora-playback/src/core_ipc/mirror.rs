@@ -40,6 +40,7 @@ impl LocalMirror {
         if let Some(last) = &self.last {
             ensure!(last.authorized_source_profile == current.authorized_source_profile,
                 "core source profile changed");
+            ensure!(last.catalog_profile == current.catalog_profile, "core library profile changed");
         }
         let same_host = self
             .last
@@ -275,6 +276,7 @@ mod tests {
             position_broadcast_active: false,
             spectrum_active: false,
             authorized_source_profile: None,
+            catalog_profile: None,
             metadata: Some(DisplayMetadata {
                 title: Some("diagnostic".into()),
                 artist: None,
@@ -295,6 +297,24 @@ mod tests {
             authorized: None,
         }
     }
+    #[test]
+    fn catalog_binding_cannot_change_on_reconnect_and_endless_requires_binding() {
+        use crate::core_ipc::Request;
+        use crate::events::PlaybackCommand;
+        let queue = Arc::new(RwLock::new(Arc::new(Vec::new())));
+        let mut mirror = LocalMirror::new(queue.clone());
+        let mut original = snapshot(1, 2, 5, Some(vec![entry(10, "local-a.wav")]));
+        assert!(Request::from_local_command(PlaybackCommand::ToggleEndless, &original).is_err());
+        original.catalog_profile = Some([1; 32]);
+        assert!(Request::from_local_command(PlaybackCommand::ToggleEndless, &original).is_ok());
+        mirror.ingest(original).unwrap();
+        let mut wrong = snapshot(2, 1, 1, Some(vec![entry(10, "local-a.wav")]));
+        wrong.catalog_profile = Some([2; 32]);
+        assert!(mirror.ingest(wrong).is_err());
+        assert_eq!(queue.read().unwrap().len(), 1);
+        assert_eq!(mirror.snapshot().unwrap().catalog_profile, Some([1; 32]));
+    }
+
     #[test]
     fn reconnect_and_reorder_preserve_local_uid_until_host_changes() {
         let queue = Arc::new(RwLock::new(Arc::new(Vec::new())));

@@ -8,6 +8,7 @@ static COUNTING_ALLOCATOR: meliora_test_support::alloc_guard::CountingAllocator 
 
 pub mod core_control;
 pub mod core_ipc;
+pub mod endless_catalog;
 pub mod dsp;
 pub mod events;
 pub mod interface;

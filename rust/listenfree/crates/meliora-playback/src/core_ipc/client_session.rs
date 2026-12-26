@@ -54,6 +54,8 @@ impl LocalClientSession {
         // profile/capability.
         ensure!(response.snapshot.as_ref().unwrap().authorized_source_profile
             == self.snapshot().authorized_source_profile, "core source profile changed on reconnect");
+        ensure!(response.snapshot.as_ref().unwrap().catalog_profile == self.snapshot().catalog_profile,
+            "core library profile changed on reconnect");
         let update = self.ingest(response)?;
         self.client = replacement;
         Ok(update)

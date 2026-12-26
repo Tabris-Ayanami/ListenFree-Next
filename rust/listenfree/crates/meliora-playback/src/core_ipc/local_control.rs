@@ -143,6 +143,7 @@ pub enum LocalControl {
         enabled: Option<bool>,
     },
     CycleMode,
+    ToggleEndless,
     StopAfterCurrent,
     Settings {
         settings: PlaybackSettings,
@@ -247,6 +248,7 @@ impl LocalControl {
                 None => PlaybackCommand::ToggleShuffle,
             },
             Self::CycleMode => PlaybackCommand::CyclePlaybackMode,
+            Self::ToggleEndless => PlaybackCommand::ToggleEndless,
             Self::StopAfterCurrent => PlaybackCommand::StopAfterCurrent,
             Self::Settings { mut settings } => {
                 // Host retains its actual mode. Download remains a GUI
@@ -322,7 +324,7 @@ impl Request {
             P::SetVolume(value) => Action::Volume { value },
             P::SetPlaybackMode(mode) => {
                 ensure!(
-                    mode != PlaybackMode::Endless,
+                    mode != PlaybackMode::Endless || snapshot.catalog_profile.is_some(),
                     "endless requires core catalog"
                 );
                 Action::Mode { mode }
@@ -387,6 +389,10 @@ impl Request {
             },
             P::CyclePlaybackMode => Action::Local {
                 control: LocalControl::CycleMode,
+            },
+            P::ToggleEndless => {
+                ensure!(snapshot.catalog_profile.is_some(), "endless requires core catalog");
+                Action::Local { control: LocalControl::ToggleEndless }
             },
             P::StopAfterCurrent => Action::Local {
                 control: LocalControl::StopAfterCurrent,

@@ -789,7 +789,7 @@ pub fn run() -> anyhow::Result<()> {
         let mode = meliora_playback::core_ipc::CoreLaunchMode::from_env(
             std::env::var_os("LISTENFREE_CORE_MODE").as_deref(),
         )?;
-        meliora_playback::core_ipc::ensure_core_running(&profile, mode)?;
+        meliora_playback::core_ipc::ensure_core_running(&profile, mode.for_gui())?;
         let interface = PlaybackInterface::attach_remote(&profile, remote_queue.as_ref().unwrap().clone())?;
         tracing::info!("[startup] independent local playback core connected; GUI has no decoder/device");
         Some(interface)

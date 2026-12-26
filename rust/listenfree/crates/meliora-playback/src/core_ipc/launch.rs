@@ -1,6 +1,6 @@
 //! Explicit independent-core startup and reconnect. No installation, startup
 //! registration, global services, PATH lookup or in-process audio fallback.
-use super::{CoreClient, Request, endpoint, source_profile_identity};
+use super::{CoreClient, Request, catalog_profile_identity, endpoint, source_profile_identity};
 use anyhow::{Context, Result, ensure};
 use std::{
     path::{Path, PathBuf},
@@ -12,6 +12,7 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoreLaunchMode {
     Local,
+    Library,
     Authorized,
 }
 
@@ -31,9 +32,19 @@ impl CoreLaunchMode {
         }
     }
 
+    /// GUI's existing independent local mode uses a read-only bound library.
+    /// Standalone CLI diagnostics keep their separate catalog-free endpoint.
+    pub fn for_gui(self) -> Self {
+        match self {
+            Self::Local => Self::Library,
+            other => other,
+        }
+    }
+
     fn verb(self) -> &'static str {
         match self {
             Self::Local => "serve",
+            Self::Library => "serve-library",
             Self::Authorized => "serve-authorized",
         }
     }
@@ -92,16 +103,23 @@ fn ready(profile: &Path, mode: CoreLaunchMode) -> Result<bool> {
     let Ok(mut client) = CoreClient::connect(profile) else {
         return Ok(false);
     };
-    if mode == CoreLaunchMode::Authorized {
-        let expected = source_profile_identity(&meliora_core::paths::data_dir())?;
+    if mode != CoreLaunchMode::Local {
+        let root = meliora_core::paths::data_dir();
+        let expected = catalog_profile_identity(&root)?;
         let reply = client.request(&Request::snapshot(None))?;
+        let snapshot = reply
+            .snapshot
+            .context("running core did not return a snapshot")?;
         ensure!(
-            reply.accepted
-                && reply
-                    .snapshot
-                    .is_some_and(|s| s.authorized_source_profile == Some(expected)),
-            "running playback core is not authorized for this portable profile; stop it before changing core mode"
+            reply.accepted && snapshot.catalog_profile == Some(expected),
+            "running core is not bound to this GUI library; stop the older standalone core first"
         );
+        if mode == CoreLaunchMode::Authorized {
+            ensure!(
+                snapshot.authorized_source_profile == Some(source_profile_identity(&root)?),
+                "running playback core is not authorized for this portable profile; stop it before changing core mode"
+            );
+        }
     }
     Ok(true)
 }
