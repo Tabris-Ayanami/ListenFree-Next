@@ -115,10 +115,11 @@ fn private_open(path: &Path) -> Result<File> {
     );
     Ok(f)
 }
-/// Hold the OS lock for the entire server lifetime. A crashed host's file can
-/// remain, but no second host starts while the first retains its lock.
-pub fn acquire_host_lock(dir: &Path) -> Result<File> {
-    let path = dir.join("host.lock");
+/// Try the existing private per-profile lock without conflating an unsafe
+/// path or I/O failure with a lock held by another live process.
+pub(super) fn try_profile_lock(dir: &Path, name: &str) -> Result<Option<File>> {
+    ensure!(matches!(name, "host.lock" | "launch.lock"), "invalid core lock name");
+    let path = dir.join(name);
     let f = match private_new(&path) {
         Ok(f) => f,
         Err(_) => {
@@ -138,9 +139,17 @@ pub fn acquire_host_lock(dir: &Path) -> Result<File> {
         regular(&meta) && meta.is_file() && same_user_private(&meta),
         "unsafe core lock file"
     );
-    f.try_lock()
-        .map_err(|_| anyhow::anyhow!("playback core is already running for this profile"))?;
-    Ok(f)
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+/// Hold the host lock for the entire server lifetime. A crashed host's file can
+/// remain, but no second host starts while the first retains its lock.
+pub fn acquire_host_lock(dir: &Path) -> Result<File> {
+    try_profile_lock(dir, "host.lock")?
+        .context("playback core is already running for this profile")
 }
 impl Endpoint {
     pub fn new(port: u16) -> Self {

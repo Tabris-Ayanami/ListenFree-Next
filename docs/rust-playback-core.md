@@ -5,11 +5,12 @@ audio decoder, device, queue, natural next-track handling and session storage
 without GPUI. Client processes can disconnect/reconnect without stopping audio.
 The normal GUI still owns its playback thread by default; the existing
 opt-in independent core supports local files and, on Windows with a bound
-portable profile, approved LX and authorized Bilibili items. Default startup
+portable profile, approved LX and authorized Bilibili items. The explicit independent-mode GUI can now start its private sibling core or
+reattach to an already running authenticated instance. Default product startup
 and shutdown lifecycle, autonomous catalog/Endless, OS media/session controls
 and full background library/statistics ownership remain integration work.
 
-The Windows portable developer build script includes this binary beside the GUI; it does not launch it automatically. Build it separately from `rust/listenfree`:
+The Windows portable developer build script includes this binary beside the GUI. Ordinary product startup does not launch it automatically; the explicit acceptance route below does. Build it separately from `rust/listenfree`:
 
 ```powershell
 cargo build --locked -p meliora-playback --features online_sources --bin listenfree-core
@@ -47,19 +48,37 @@ developer bundle, and select a distinct, existing core profile directory.
 Never point the test at personal account/source data.
 
 ```powershell
-# Terminal A, in the built portable directory.
+# In the built portable directory; no separate host terminal required.
 $coreProfile = Join-Path $env:TEMP "ListenFreeCoreAcceptance"
 New-Item -ItemType Directory -Force $coreProfile | Out-Null
-.\listenfree-core.exe serve $coreProfile
-
-# Terminal B, in the same portable directory; same absolute profile.
-$env:LISTENFREE_CORE_PROFILE = Join-Path $env:TEMP "ListenFreeCoreAcceptance"
+$env:LISTENFREE_CORE_PROFILE = $coreProfile
+$env:LISTENFREE_CORE_MODE = "local"
 .\ListenFreeNext.exe
 
-# Explicitly shut down the independent core after testing, from Terminal B:
+# Explicitly shut down the independent core after testing:
 '{"action":{"op":"shutdown"}}' | .\listenfree-core.exe request $env:LISTENFREE_CORE_PROFILE
 Remove-Item Env:LISTENFREE_CORE_PROFILE
+Remove-Item Env:LISTENFREE_CORE_MODE
 ```
+
+The GUI now checks the authenticated endpoint before starting the exact sibling
+executable; two concurrent starts share a private launch lock and the existing
+exclusive host lock protects the audio device. A stale lock file is not a
+running host. It never silently starts a second in-process decoder or bypasses
+bad authentication. The host survives GUI exit; reopening reuses the same
+instance. An incompatible or inaccessible running host remains a visible
+startup error, not something the GUI terminates. The command-line
+`listenfree-core ensure <absolute-profile>` exercises the same local startup
+routine without GPUI. From the repository root, run
+`python scripts/test-listenfree-core-autostart.py <absolute-core-executable>`.
+The actual Linux regression launched eight concurrent short-lived startup
+clients, reattached to the same instance after every client exited, verified
+retained volume, rejected a second host and obtained a distinct stopped
+instance after explicit shutdown. A separate actual Unix host lock without an
+endpoint blocked auto-start and remained intact; releasing it allowed recovery.
+This test uses no audio device or media;
+it does not certify Windows process/WASAPI behavior. These are development/acceptance environment options,
+not new SettingsPage product rows or OS startup registrations.
 
 The existing library, queue, floating island, Now Playing and embedded lyric
 UI use the authenticated IPC command path. The core is authoritative for the
@@ -92,7 +111,7 @@ the FFT scratch and parks its original decoder tap.
 ## Optional Windows authorized online core
 
 The ordinary core CLI `serve` remains local-only. On Windows, an explicitly
-started `serve-authorized` core can own approved LuoXue JS and explicitly
+selected authorized mode (or manually started `serve-authorized` core) can own approved LuoXue JS and explicitly
 authorized Bilibili playback queues (including mixed local entries). It must be the
 `listenfree-core.exe` in the **same verified portable bundle** as
 `ListenFreeNext.exe` and the official sibling `listenfree-sourcehost.exe`.
@@ -110,16 +129,21 @@ Do not send source scripts or credentials to anyone. Quit the ordinary GUI,
 then in the same portable directory:
 
 ```powershell
-# Terminal A; choose an isolated directory, not the GUI's data directory.
+# Same verified bundle; isolated absolute core session directory.
 $coreProfile = Join-Path $env:TEMP "ListenFreeAuthorizedCoreAcceptance"
 New-Item -ItemType Directory -Force $coreProfile | Out-Null
-.\listenfree-core.exe serve-authorized $coreProfile
-
-# Terminal B; same verified bundle and absolute core session directory.
-$env:LISTENFREE_CORE_PROFILE = Join-Path $env:TEMP "ListenFreeAuthorizedCoreAcceptance"
+$env:LISTENFREE_CORE_PROFILE = $coreProfile
+$env:LISTENFREE_CORE_MODE = "authorized"
 .\ListenFreeNext.exe
+
+# After testing, explicitly stop the core and remove both environment options:
+'{"action":{"op":"shutdown"}}' | .\listenfree-core.exe request $coreProfile
+Remove-Item Env:LISTENFREE_CORE_PROFILE
+Remove-Item Env:LISTENFREE_CORE_MODE
 ```
 
+The authorized choice is explicit, Windows-only, and refuses an already running
+local-only core; it does not silently upgrade permissions or change accounts.
 A fresh GUI must still explicitly reconnect the selected source in Settings
 to enable the existing catalog and lyric controls. Core playback itself
 uses its durable approved identity, independently of a live GUI probe.

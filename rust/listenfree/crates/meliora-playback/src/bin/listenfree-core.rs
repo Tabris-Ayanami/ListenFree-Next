@@ -1,7 +1,9 @@
 //! Formal local headless playback executable. The profile is explicit;
 //! development tests use an isolated directory, not the existing GUI data.
 use anyhow::{Context, Result, ensure};
-use meliora_playback::core_ipc::{CoreClient, Request, serve, serve_authorized};
+use meliora_playback::core_ipc::{
+    CoreClient, CoreLaunchMode, Request, ensure_core_running, serve, serve_authorized,
+};
 use std::{
     io::{Read, Write},
     path::PathBuf,
@@ -14,9 +16,9 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let verb = args
-        .next()
-        .context("usage: listenfree-core serve|serve-authorized|request <absolute-profile>")?;
+    let verb = args.next().context(
+        "usage: listenfree-core serve|serve-authorized|ensure|request <absolute-profile>",
+    )?;
     let profile = PathBuf::from(args.next().context("explicit core profile required")?);
     ensure!(
         profile.is_absolute() && args.next().is_none(),
@@ -26,6 +28,10 @@ fn main() -> Result<()> {
         serve(&profile)
     } else if verb == "serve-authorized" {
         serve_authorized(&profile)
+    } else if verb == "ensure" {
+        // Same launch path as the GUI; useful for lifecycle acceptance without
+        // requiring a window or an audio device. No arbitrary executable path.
+        ensure_core_running(&profile, CoreLaunchMode::Local)
     } else if verb == "request" {
         // Request bodies arrive over stdin, not argv. The endpoint key never
         // leaves its protected profile except in the process that owns it.
@@ -42,6 +48,8 @@ fn main() -> Result<()> {
         out.write_all(b"\n")?;
         Ok(())
     } else {
-        anyhow::bail!("usage: listenfree-core serve|serve-authorized|request <absolute-profile>")
+        anyhow::bail!(
+            "usage: listenfree-core serve|serve-authorized|ensure|request <absolute-profile>"
+        )
     }
 }

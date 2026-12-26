@@ -773,9 +773,10 @@ pub fn run() -> anyhow::Result<()> {
         )
     })?;
 
-    // Explicit developer/acceptance route. A bad endpoint is a startup error,
-    // never a fallback that could run a second audio device. The normal
-    // product route is unchanged until source/OS/stats/spectrum integration.
+    // Explicit developer/acceptance route. The verified sibling core starts
+    // only for this distinct profile when there is no running host. A bad
+    // endpoint is a startup error, never a second in-process audio device.
+    // Normal startup is unchanged until independent mode has feature parity.
     let remote_profile = std::env::var_os("LISTENFREE_CORE_PROFILE").map(std::path::PathBuf::from);
     let using_remote = remote_profile.is_some();
     let remote_queue: Option<Arc<RwLock<Arc<Vec<QueueItemData>>>>> =
@@ -785,6 +786,10 @@ pub fn run() -> anyhow::Result<()> {
         let gui_data = data_dir.canonicalize()?;
         anyhow::ensure!(profile != gui_data && !profile.starts_with(&gui_data),
             "use a separate independent-core test profile");
+        let mode = meliora_playback::core_ipc::CoreLaunchMode::from_env(
+            std::env::var_os("LISTENFREE_CORE_MODE").as_deref(),
+        )?;
+        meliora_playback::core_ipc::ensure_core_running(&profile, mode)?;
         let interface = PlaybackInterface::attach_remote(&profile, remote_queue.as_ref().unwrap().clone())?;
         tracing::info!("[startup] independent local playback core connected; GUI has no decoder/device");
         Some(interface)

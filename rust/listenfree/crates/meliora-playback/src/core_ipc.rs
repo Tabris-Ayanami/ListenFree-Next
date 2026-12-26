@@ -5,6 +5,8 @@
 pub(crate) mod broker;
 pub mod client_session;
 mod endpoint;
+mod launch;
+pub use launch::{CoreLaunchMode, ensure_core_running};
 pub mod local_control;
 pub mod mirror;
 #[cfg(feature = "online_sources")]
