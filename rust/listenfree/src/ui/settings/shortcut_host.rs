@@ -344,7 +344,7 @@ pub(crate) fn install(cx: &mut App) {
         let action = ShortcutAction::APP_ACTIONS[index];
         // Don't hijack ordinary editing (Ctrl+Left/Right) or single-character
         // typing. Esc retains native widget/modal cancellation priority.
-        let modal = cx
+        let modal = contains("ListenFreeLyricContextMenu") || cx
             .global::<ModalActive>()
             .active_in(window.window_handle().window_id());
         if contains("TextInput") && action != ShortcutAction::AppBack {

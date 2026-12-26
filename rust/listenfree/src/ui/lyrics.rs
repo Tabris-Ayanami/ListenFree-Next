@@ -1,6 +1,8 @@
 pub(crate) mod krc;
 pub(crate) mod lrc;
 mod chinese_conversion;
+#[cfg(feature = "online_sources")]
+pub(crate) mod matched_online;
 use meliora_settings::interface::LyricChineseConversion;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[allow(dead_code, unused_imports)] // Controlled component; real authorized match/save host not yet attached.
@@ -183,6 +185,20 @@ pub(crate) fn source_capability_changed(cx: &mut App) {
         this.load_pending = !Lyrics::visible(cx);
         if !this.load_pending { this.load_lyrics_for_track(track, cx); }
         else { cx.notify(); }
+    });
+}
+
+#[cfg(feature = "online_sources")]
+pub(crate) fn refresh_matched_online(path: &std::path::Path, cx: &mut App) {
+    let Some(model) = cx.try_global::<crate::ui::desktop_lyrics::DesktopLyricsState>()
+        .map(|state| state.lyrics.clone()) else {return};
+    model.update(cx, |this,cx| {
+        let track=cx.global::<PlaybackInfo>().current_track.read(cx).clone();
+        if !track.as_ref().is_some_and(|t| t.get_path()==path) {return;}
+        this.load_generation=this.load_generation.wrapping_add(1);
+        this.load_pending=!Lyrics::visible(cx);
+        if this.load_pending {this.reset_track_state();cx.notify();}
+        else {this.load_lyrics_for_track(track,cx);}
     });
 }
 
@@ -902,7 +918,7 @@ impl Lyrics {
     }
 
     #[cfg(feature = "online_sources")]
-    fn authorized_item(path: &std::path::Path, cx: &App) -> Option<(
+    pub(crate) fn authorized_item(path: &std::path::Path, cx: &App) -> Option<(
         meliora_core::online_sources::lx_resolver::AuthorizedLxTrack,
         meliora_core::online_sources::OnlineDisplay,
     )> {
@@ -934,9 +950,33 @@ impl Lyrics {
         self.load_pending = false;
         let catalog = key.catalog_from_display(&display);
         let expected = key.clone();
-        // No persistent/cross-generation cache. The session and its broker
+        let pool = cx.global::<crate::ui::app::Pool>().0.clone();
+        // Explicit user-selected overrides are keyed by exact authorization,
+        // not by a CDN URL or an automatic response cache.
+        // No persistent/cross-generation cache for automatic results. The session and its broker
         // independently check authorization, including during result return.
         cx.spawn(async move |this, cx| {
+            let saved_key = key.clone();
+            if let Some((raw, parsed, grant)) = meliora_core::RUNTIME.spawn(async move {
+                let approved=meliora_core::source_store::ApprovedSource::capture_for_selection(
+                    &meliora_core::source_store::profile_store(),saved_key.selection()).ok()?;
+                let raw=matched_online::load(&pool,&saved_key).await.ok().flatten()?;
+                let parsed=parse_lyrics(&raw).map(Arc::new);
+                Some((raw,parsed,approved.grant().clone()))
+            }).await.ok().flatten() {
+                this.update(cx, |this,cx| {
+                    if this.load_generation != generation ||
+                        !cx.global::<PlaybackInfo>().current_track.read(cx).as_ref().is_some_and(|t| t.get_path()==&path) ||
+                        Self::authorized_item(&path,cx).is_none_or(|(k,_)| k!=expected) ||
+                        !can_request_lyrics(&expected) || !grant.is_current() {
+                        return;
+                    }
+                    if !Self::visible(cx) {this.load_pending=true;return;}
+                    this.position_ms=*cx.global::<PlaybackInfo>().position.read(cx);
+                    this.apply_loaded_lyrics(Some(raw),parsed,cx);
+                }).ok();
+                return;
+            }
             let result = meliora_core::RUNTIME.spawn(async move {
                 let store = meliora_core::source_store::profile_store();
                 let result = key.resolve_lyrics(&store, &catalog).await.ok()?;

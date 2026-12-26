@@ -43,12 +43,20 @@ impl VerifiedRow {
         self.result.is_current(&self.key)
     }
 }
+#[derive(Clone)]
+enum Target {
+    Editor {
+        editor: WeakEntity<TrackEditorDialog>,
+        generation: u64,
+        track_id: i64,
+        path: String,
+    },
+    Online(AuthorizedLxTrack),
+}
 struct Host {
     snapshot: LyricMatchSnapshot,
-    editor: WeakEntity<TrackEditorDialog>,
-    editor_generation: u64,
-    track_id: i64,
-    track_path: String,
+    target: Target,
+    applying: bool,
     seed: Seed,
     rows: HashMap<String, VerifiedRow>,
     epoch: u64,
@@ -62,17 +70,28 @@ impl Drop for Host {
 }
 impl Host {
     fn current(&self, cx: &App) -> bool {
-        self.editor.upgrade().is_some_and(|e| {
-            let s = e.read(cx).session();
-            s.is_open()
-                && !s.is_saving()
-                && s.session_generation() == self.editor_generation
-                && s.draft()
-                    .is_some_and(|d| d.matches_identity(self.track_id, &self.track_path))
-        })
+        match &self.target {
+            Target::Editor {
+                editor,
+                generation,
+                track_id,
+                path,
+            } => editor.upgrade().is_some_and(|e| {
+                let s = e.read(cx).session();
+                s.is_open()
+                    && !s.is_saving()
+                    && s.session_generation() == *generation
+                    && s.draft()
+                        .is_some_and(|d| d.matches_identity(*track_id, path))
+            }),
+            Target::Online(key) => online_target_matches(key, cx),
+        }
     }
     fn matches(&self, generation: LyricMatchGeneration, cx: &App) -> bool {
-        self.snapshot.open && generation == self.snapshot.generation && self.current(cx)
+        self.snapshot.open
+            && !self.applying
+            && generation == self.snapshot.generation
+            && self.current(cx)
     }
     fn zh(&self) -> bool {
         self.snapshot.locale == LyricMatchLocale::ZhCn
@@ -603,9 +622,9 @@ fn event(
             generation,
             into_editor,
         } => {
-            let (editor, id, path, session, raw) = {
+            let (target, raw) = {
                 let s = h.borrow();
-                if !into_editor
+                if into_editor != s.snapshot.into_editor
                     || !s.matches(generation, cx)
                     || s.snapshot.preview.generation != preview_generation
                     || s.snapshot.preview.candidate_key.as_deref() != Some(&key)
@@ -615,21 +634,83 @@ fn event(
                 let Some(row) = s.rows.get(&key).filter(|r| r.current()) else {
                     return;
                 };
-                let Some(editor) = s.editor.upgrade() else {
-                    return;
-                };
-                (
-                    editor,
-                    s.track_id,
-                    s.track_path.clone(),
-                    s.editor_generation,
-                    row.raw.clone(),
-                )
+                if let Target::Online(target) = &s.target {
+                    if row.key.selection() != target.selection() {
+                        return;
+                    }
+                }
+                (s.target.clone(), row.raw.clone())
             };
-            if editor.update(cx, |e, cx| {
-                e.apply_lyrics_match(id, &path, session, raw, cx)
-            }) {
-                dismiss(d, h, cx);
+            match target {
+                Target::Editor {
+                    editor,
+                    generation,
+                    track_id,
+                    path,
+                } => {
+                    if let Some(editor) = editor.upgrade() {
+                        if editor.update(cx, |e, cx| {
+                            e.apply_lyrics_match(track_id, &path, generation, raw, cx)
+                        }) {
+                            dismiss(d, h, cx);
+                        }
+                    }
+                }
+                Target::Online(target) => {
+                    let state = h.clone();
+                    {
+                        let mut s = h.borrow_mut();
+                        s.applying = true;
+                        s.cancel();
+                        s.snapshot.busy = false;
+                        s.snapshot.capabilities.apply = false;
+                        s.snapshot.capabilities.search = false;
+                        s.snapshot.capabilities.preview = false;
+                    }
+                    sync(d, h, cx);
+                    let path = target.queue_marker();
+                    let pool = cx.global::<crate::ui::app::Pool>().0.clone();
+                    cx.spawn(async move |this, cx| {
+                        let result = meliora_core::RUNTIME
+                            .spawn(async move {
+                                let current = meliora_core::source_store::current_selection(
+                                    &meliora_core::source_store::profile_store(),
+                                )
+                                .ok()
+                                .flatten();
+                                if current.as_ref() != Some(target.selection()) {
+                                    return false;
+                                }
+                                crate::ui::lyrics::matched_online::save(&pool, &target, &raw)
+                                    .await
+                                    .is_ok()
+                            })
+                            .await
+                            .unwrap_or(false);
+                        let _ = this.update(cx, |dialog, cx| {
+                            if result {
+                                cx.defer(move |cx| {
+                                    crate::ui::lyrics::refresh_matched_online(&path, cx)
+                                });
+                                dismiss(dialog, &state, cx);
+                            } else {
+                                {
+                                    let mut h = state.borrow_mut();
+                                    h.applying = false;
+                                    h.snapshot.capabilities.apply = true;
+                                    h.snapshot.capabilities.search = true;
+                                    h.snapshot.capabilities.preview = true;
+                                    h.snapshot.error = Some(h.msg(
+                                        "歌词保存失败或音源授权已变更",
+                                        "Could not save lyrics or source authorization changed.",
+                                    ));
+                                }
+                                sync(dialog, &state, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
             }
         }
         LyricMatchEvent::Dismiss { generation } => {
@@ -648,26 +729,6 @@ pub(super) fn open(
     cx: &mut App,
 ) -> Entity<ListenFreeLyricsMatchDialog> {
     let session = editor.read(cx).session().session_generation();
-    let clean = |v: &str| {
-        let v = v.trim();
-        if [
-            "未知歌曲",
-            "未知标题",
-            "未知艺术家",
-            "未知专辑",
-            "Unknown",
-            "Unknown Title",
-            "Unknown Artist",
-            "Unknown Album",
-        ]
-        .iter()
-        .any(|s| v.eq_ignore_ascii_case(s))
-        {
-            String::new()
-        } else {
-            v.to_owned()
-        }
-    };
     let mut title = clean(&draft.fields.title);
     let artist = clean(&draft.fields.artist);
     let query_from_filename = title.is_empty();
@@ -683,9 +744,137 @@ pub(super) fn open(
     } else {
         format!("{title} {artist}").trim().to_owned()
     };
+    let seed = Seed {
+        title,
+        artist,
+        album: clean(&draft.fields.album),
+        duration_ms: Some(duration_ms),
+    };
+    let focus = editor.read(cx).lyric_return_focus(cx);
+    open_target(
+        Target::Editor {
+            editor: editor.downgrade(),
+            generation: session,
+            track_id: draft.track_id,
+            path: draft.track_path,
+        },
+        seed,
+        query,
+        query_from_filename,
+        Some(focus),
+        cx,
+    )
+}
+
+fn clean(v: &str) -> String {
+    let v = v.trim();
+    if [
+        "未知歌曲",
+        "未知标题",
+        "未知艺术家",
+        "未知专辑",
+        "Unknown",
+        "Unknown Title",
+        "Unknown Artist",
+        "Unknown Album",
+    ]
+    .iter()
+    .any(|s| v.eq_ignore_ascii_case(s))
+    {
+        String::new()
+    } else {
+        v.to_owned()
+    }
+}
+
+fn online_target_matches(key: &AuthorizedLxTrack, cx: &App) -> bool {
+    use crate::ui::models::{Models, PlaybackInfo};
+    let path = key.queue_marker();
+    *cx.global::<Models>().immersive.read(cx)
+        && cx
+            .global::<PlaybackInfo>()
+            .current_track
+            .read(cx)
+            .as_ref()
+            .is_some_and(|t| t.get_path() == &path)
+        && crate::ui::lyrics::Lyrics::authorized_item(&path, cx).is_some_and(|(k, _)| k == *key)
+        && meliora_core::online_sources::lx_resolver::can_request_lyrics(key)
+}
+pub(crate) fn online_available(cx: &App) -> bool {
+    use crate::ui::models::PlaybackInfo;
+    let Some(track) = cx.global::<PlaybackInfo>().current_track.read(cx).as_ref() else {
+        return false;
+    };
+    crate::ui::lyrics::Lyrics::authorized_item(track.get_path(), cx)
+        .is_some_and(|(key, _)| online_target_matches(&key, cx))
+}
+pub(crate) fn open_online(focus: Option<gpui::FocusHandle>, cx: &mut App) {
+    use crate::ui::models::PlaybackInfo;
+    let Some(track) = cx.global::<PlaybackInfo>().current_track.read(cx).as_ref() else {
+        return;
+    };
+    let Some((key, display)) = crate::ui::lyrics::Lyrics::authorized_item(track.get_path(), cx)
+    else {
+        return;
+    };
+    if !online_target_matches(&key, cx) {
+        return;
+    }
+    let item = key.catalog_from_display(&display);
+    let seed = Seed {
+        title: clean(&item.title),
+        artist: clean(&item.artist),
+        album: clean(&item.album),
+        duration_ms: item.duration_ms,
+    };
+    let query = format!("{} {}", seed.title, seed.artist).trim().to_owned();
+    if !query_is_safe(&query) {
+        return;
+    }
+    cx.defer(move |cx| {
+        if !online_target_matches(&key, cx) {
+            return;
+        }
+        let Some(window) = crate::ui::app::find_main_window(cx) else {
+            return;
+        };
+        let _ = window.update(cx, |main, _, cx| {
+            if main
+                .lyric_match
+                .as_ref()
+                .is_some_and(|d| d.read(cx).is_open())
+                || main
+                    .track_editor
+                    .as_ref()
+                    .is_some_and(|e| e.read(cx).session().is_open())
+            {
+                return;
+            }
+            main.lyric_match = Some(open_target(
+                Target::Online(key),
+                seed,
+                query,
+                false,
+                focus,
+                cx,
+            ));
+            cx.notify();
+        });
+    });
+}
+
+fn open_target(
+    target: Target,
+    source_seed: Seed,
+    query: String,
+    query_from_filename: bool,
+    return_focus: Option<gpui::FocusHandle>,
+    cx: &mut App,
+) -> Entity<ListenFreeLyricsMatchDialog> {
+    let into_editor = matches!(target, Target::Editor { .. });
     let seed = LyricMatchSeed {
-        title: title.clone(),
-        artist: artist.clone(),
+        title: source_seed.title.clone(),
+        artist: source_seed.artist.clone(),
         query: query.clone(),
         query_from_filename,
     };
@@ -707,7 +896,7 @@ pub(super) fn open(
         open: true,
         generation: LyricMatchGeneration(1),
         seed,
-        into_editor: true,
+        into_editor,
         sources: source_status,
         capabilities: LyricMatchCapabilities {
             search: true,
@@ -736,25 +925,17 @@ pub(super) fn open(
     };
     let state = Rc::new(RefCell::new(Host {
         snapshot: snapshot.clone(),
-        editor: editor.downgrade(),
-        editor_generation: session,
-        track_id: draft.track_id,
-        track_path: draft.track_path,
-        seed: Seed {
-            title,
-            artist,
-            album: clean(&draft.fields.album),
-            duration_ms: Some(duration_ms),
-        },
+        target,
+        applying: false,
+        seed: source_seed,
         rows: HashMap::new(),
         epoch: 0,
         preview_epoch: 0,
         search_abort: None,
     }));
-    let return_focus = editor.read(cx).lyric_return_focus(cx);
     let dialog = cx.new(|cx| {
         let mut d = ListenFreeLyricsMatchDialog::new(Arc::new(snapshot), cx);
-        d.set_return_focus(Some(return_focus));
+        d.set_return_focus(return_focus);
         let release = state.clone();
         cx.on_release(move |_, _| {
             let mut h = release.borrow_mut();
@@ -763,6 +944,35 @@ pub(super) fn open(
             h.snapshot.open = false;
         })
         .detach();
+        if !into_editor {
+            let track = cx
+                .global::<crate::ui::models::PlaybackInfo>()
+                .current_track
+                .clone();
+            let active = cx.global::<crate::ui::models::Models>().immersive.clone();
+            let track_state = state.clone();
+            cx.observe(&track, move |dialog, _, cx| {
+                let stale = {
+                    let s = track_state.borrow();
+                    s.snapshot.open && !s.current(cx)
+                };
+                if stale {
+                    dismiss(dialog, &track_state, cx);
+                }
+            })
+            .detach();
+            let page_state = state.clone();
+            cx.observe(&active, move |dialog, _, cx| {
+                let stale = {
+                    let s = page_state.borrow();
+                    s.snapshot.open && !s.current(cx)
+                };
+                if stale {
+                    dismiss(dialog, &page_state, cx);
+                }
+            })
+            .detach();
+        }
         let weak = cx.entity().downgrade();
         let state = state.clone();
         d.set_on_event(Rc::new(move |ev, _, cx| {

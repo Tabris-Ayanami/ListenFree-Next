@@ -37,6 +37,7 @@
 
 pub(crate) mod listenfree_layout;
 mod ambient_field;
+mod lyric_context;
 use self::ambient_field::{AmbientField, Surface as AmbientSurface};
 use crate::ui::lyrics::row_stagger::{ROW_MIN_HEIGHT, ROW_VERTICAL_PAD, ROW_RADIUS, row_spacing, wrap_lyric_row};
 use crate::ui::lyrics::{lyric_text_align, lyric_flow_align, lyric_anchor_ratio, presentation_motion::{LyricBlurMotion, LyricSpringFollow, scroll_params, virtual_lyric_count, virtual_lyric_index, lyric_index_from_virtual, lyric_edge_margin}};
@@ -503,6 +504,9 @@ struct ClassicLyricsView {
     playing: bool,
     list_state: ListState,
     plain_scroll: ScrollHandle,
+    lyric_menu: Option<(f32, f32, Instant, bool)>,
+    lyric_menu_focus: FocusHandle,
+    lyric_menu_return_focus: Option<FocusHandle>,
     follow_pending: bool,
     lyric_viewport_signature: Option<(gpui::Size<gpui::Pixels>, gpui::Pixels)>,
     follow_frame_scheduled: bool,
@@ -692,6 +696,9 @@ impl ClassicLyricsView {
                 playing: initial_playing,
                 list_state: ListState::new(0, ListAlignment::Top, px(400.0)),
                 plain_scroll: ScrollHandle::new(),
+                lyric_menu: None,
+                lyric_menu_focus: cx.focus_handle(),
+                lyric_menu_return_focus: None,
                 follow_pending: false,
                 lyric_viewport_signature: None,
                 follow_frame_scheduled: false,
@@ -715,6 +722,8 @@ impl ClassicLyricsView {
     }
 
     fn release_mirror(&mut self) {
+        self.lyric_menu = None;
+        self.lyric_menu_return_focus = None;
         self.karaoke_clock.reset(self.position_ms, Instant::now());
         self.parsed = None;
         self.plain_text = None;
@@ -1083,6 +1092,19 @@ impl ClassicLyricsView {
     }
 }
 
+impl ClassicLyricsView {
+    fn hide_lyric_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((x,y,_,true))=self.lyric_menu {
+            self.lyric_menu=if reduced_motion_enabled(cx) {None} else {Some((x,y,Instant::now(),false))};
+        }
+        if let Some(focus) = self.lyric_menu_return_focus.take() {
+            focus.focus(window, cx);
+        } else if self.lyric_menu_focus.is_focused(window) {
+            window.blur();
+        }
+        cx.notify();
+    }
+}
 impl Render for ClassicLyricsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render = crate::tally_render(crate::RenderedView::ClassicLyrics);
@@ -1358,7 +1380,92 @@ impl Render for ClassicLyricsView {
                 .into_any_element()
         };
 
-        div().size_full().overflow_hidden().child(inner)
+        let layout = compute_classic_layout(window.viewport_size().width.as_f32(), window.viewport_size().height.as_f32());
+        let menu = self.lyric_menu.and_then(|(x, y, started, open)| {
+            let (x, y, width, height) = lyric_context::placement(layout.lyrics_width, layout.lyrics_height, x, y);
+            let duration = |ms| crate::ui::util::motion_duration_ms(cx,ms).max(1) as f32;
+            let age = started.elapsed().as_secs_f32() * 1000.;
+            let alpha_t = if reduced_motion {1.} else {(age/duration(if open {170}else{120})).clamp(0.,1.)};
+            let scale_t = if reduced_motion {1.} else {(age/duration(if open {190}else{120})).clamp(0.,1.)};
+            let alpha = if open {1.-(1.-alpha_t).powi(3)} else {1.-alpha_t.powi(3)};
+            let scale=if open {0.97+0.03*(1.-(1.-scale_t).powi(3))} else {1.-0.03*scale_t.powi(3)};
+            if !open && scale_t>=1. {return None;}
+            if alpha_t<1. || scale_t<1. {window.request_animation_frame();}
+            if open {
+                if let Some(active) = cx.try_global::<crate::ui::components::modal::ModalActive>() {
+                    active.mark(window.window_handle().window_id());
+                }
+            }
+            let (bg,border)=lyric_context::surface(cx);
+            let content=if open {
+                let weak=cx.entity().downgrade();
+                lyric_context::content(cx,true,move |_,window,cx|{
+                    cx.stop_propagation();
+                    #[cfg(feature="online_sources")]
+                    if let Some(view)=weak.upgrade(){
+                        let focus=view.update(cx,|this,cx|{
+                            let focus=this.lyric_menu_return_focus.clone();
+                            this.hide_lyric_menu(window,cx);
+                            // The match dialog takes precedence over the old menu's
+                            // exit layer, and no longer needs to wait for its fade.
+                            this.lyric_menu=None;
+                            focus
+                        });
+                        crate::ui::library::lyric_match_host::open_online(focus,cx);
+                    }
+                })
+            } else {lyric_context::content(cx,false,|_,_,_|{})};
+            let card=div().id("classic-lyric-context-menu").absolute()
+                .left(px(layout.lyrics_x+x)).top(px(layout.lyrics_y+y))
+                .w(px(width*scale)).h(px(height*scale)).rounded(px(18.*scale))
+                .opacity(alpha).border_1().border_color(border)
+                .backdrop_filter(meliora_ui_core::glass::Material::Popover.filters())
+                .bg(meliora_ui_core::glass::Material::Popover.tint_color(bg))
+                .shadow_lg().overflow_hidden()
+                .when(open, |card|card
+                    .occlude().track_focus(&self.lyric_menu_focus).role(gpui::Role::Menu)
+                    .key_context("ListenFreeLyricContextMenu")
+                    .on_any_mouse_down(|_,_,cx|cx.stop_propagation())
+                    .on_key_down(cx.listener(|this,e:&gpui::KeyDownEvent,window,cx|{
+                        if e.keystroke.key=="escape" {
+                            cx.stop_propagation();this.hide_lyric_menu(window,cx);
+                        } else if matches!(e.keystroke.key.as_str(),"space"|" "|"enter"|"return") {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .on_action(cx.listener(|this,_:&crate::ui::components::context::CloseContextMenu,window,cx|{
+                        cx.stop_propagation();this.hide_lyric_menu(window,cx);
+                    }))
+                    .on_action(cx.listener(|this,_:&crate::ui::components::modal::CloseModal,window,cx|{
+                        cx.stop_propagation();this.hide_lyric_menu(window,cx);
+                    })))
+                .child(div().id("classic-lyric-menu-scroll").size_full().overflow_y_scroll().child(content));
+            let vp=window.viewport_size();
+            Some(anchored().position(point(px(0.),px(0.))).child(deferred(
+                div().id("classic-lyric-menu-modal").w(vp.width).h(vp.height)
+                    .when(open,|d|d.occlude()
+                        .on_any_mouse_down(cx.listener(|this,_,window,cx|{
+                            cx.stop_propagation();this.hide_lyric_menu(window,cx);
+                        })).on_scroll_wheel(|_,_,cx|cx.stop_propagation()))
+                    .child(div().relative().size_full().child(card))
+            )))
+        });
+        if self.lyric_menu.is_some_and(|(_,_,_,open)|!open) && menu.is_none() {self.lyric_menu=None;}
+        div().id("classic-lyrics-context-host").relative().size_full().overflow_hidden()
+            .on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if event.is_right_click() {
+                    cx.stop_propagation();
+                    let pos=event.position();
+                    if !this.lyric_menu.is_some_and(|(_,_,_,open)|open) {
+                        this.lyric_menu_return_focus=window.focused(cx);
+                    }
+                    this.lyric_menu=Some((pos.x.as_f32()-layout.lyrics_x,
+                        pos.y.as_f32()-layout.lyrics_y, Instant::now(), true));
+                    this.lyric_menu_focus.focus(window,cx);
+                    cx.notify();
+                }
+            }))
+            .child(inner).children(menu)
     }
 }
 
@@ -1784,6 +1891,11 @@ impl ImmersiveView {
 
     /// `Models::immersive` 在视图仍活着（住在 `MainWindow` 里）时被翻转为
     /// 开/关。
+    pub(super) fn lyric_context_open(&self,cx:&App)->bool {
+        self.active && self.stage_mode==ImmersiveStageMode::Classic
+            && self.classic_lyrics.read(cx).lyric_menu.is_some_and(|(_,_,_,open)|open)
+    }
+
     pub(crate) fn restore_focus_after_editor(&mut self, cx: &mut Context<Self>) {
         if self.active {
             self.focus_pending = true;

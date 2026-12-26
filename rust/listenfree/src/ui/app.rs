@@ -139,6 +139,9 @@ impl Render for MainWindow {
         self.controls.update(cx, |controls,cx| controls.set_detail_transition(morph.moving,cx));
         self.right_sidebar.set_detail_presentation(immersive&&!morph.moving,cx);
         if immersive && !morph.moving {
+            if self.immersive_view.read(cx).lyric_context_open(cx) {
+                cx.global::<ModalActive>().mark(window.window_handle().window_id());
+            }
             let detail_queue = cx.global::<Models>().detail_show_queue.clone();
             let detail_queue_open = *detail_queue.read(cx);
             let (queue_phase,queue_moving)=self.detail_queue_motion.update_with_style(std::time::Instant::now(),detail_queue_open,super::util::reduced_motion_enabled(cx),super::util::motion_style(cx));

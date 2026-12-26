@@ -3,15 +3,17 @@ mod collection_morph;
 #[cfg(feature = "online_sources")]
 mod metadata_match_host;
 #[cfg(feature = "online_sources")]
-mod lyric_match_host;
+pub(crate) mod lyric_match_host;
 #[cfg(feature = "online_sources")]
 pub(crate) fn dismiss_lyric_match_on_source_change(cx:&mut gpui::App) {
     cx.defer(|cx| {
         if let Some(window)=crate::ui::app::find_main_window(cx) {
             let _=window.update(cx,|main,window,cx|{
                 if main.lyric_match.take().is_some() {
-                    if let Some(editor)=main.track_editor.as_ref() {
+                    if let Some(editor)=main.track_editor.as_ref().filter(|e|e.read(cx).session().is_open()) {
                         editor.read(cx).lyric_return_focus(cx).focus(window,cx);
+                    } else {
+                        main.immersive_view.update(cx,|v,cx|v.restore_focus_after_editor(cx));
                     }
                     cx.notify();
                 }
