@@ -42,7 +42,7 @@ pub fn start_broadcast(interface: &mut PlaybackInterface, app: &mut App) {
     let power_manager = app.global::<PowerManager>().clone();
     // The independent core records real engine events even without a GUI.
     // Its synthetic mirror events are never counted a second time.
-    let record_locally = !interface.is_remote();
+    let record_locally = !interface.remote_history_owned();
     let stats = app.global::<crate::stats::StatsHandle>().0.clone();
     let stats_pool = app.global::<Pool>().0.clone();
 

@@ -40,6 +40,7 @@ tracing = "0.1"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Power", "Win32_System_SystemServices", "Win32_System_Threading"] }
 # meliora-core Windows memory statistics reference the same allocator as GUI.
 mimalloc = { version = "0.1", features = ["no_thp"] }
 

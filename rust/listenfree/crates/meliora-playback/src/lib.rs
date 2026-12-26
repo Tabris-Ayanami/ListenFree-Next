@@ -10,6 +10,7 @@ pub mod core_control;
 pub mod core_ipc;
 pub mod endless_catalog;
 pub mod history;
+pub mod idle_power;
 pub mod dsp;
 pub mod events;
 pub mod interface;

@@ -130,6 +130,7 @@ def exercise(executable, root):
         # that exact portable profile exists on disk.
         cli("ensure")
         initial = request("snapshot")
+        assert not initial.get("history_owned") and not initial.get("idle_power_owned")
         request("replace", paths=[str(first)], index=0, expected_revision=initial["queue_revision"])
         until(lambda v: v["state"] == "Playing" and v["position_ms"] >= 2500)
         request("pause")
@@ -137,7 +138,8 @@ def exercise(executable, root):
         assert history() == []
         cli("ensure-library")
         initial = request("snapshot")
-        assert initial.get("catalog_profile")
+        assert initial.get("catalog_profile") and initial.get("history_owned")
+        assert bool(initial.get("idle_power_owned")) == (sys.platform == "win32")
         request("volume", value=.15)
         request("replace", paths=[str(first), str(second)], index=0, expected_revision=initial["queue_revision"])
         until(lambda v: v["state"] == "Playing" and v["position_ms"] >= 200)

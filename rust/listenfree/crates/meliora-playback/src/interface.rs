@@ -62,6 +62,13 @@ impl PlaybackInterface {
             spectrum_tap: None, remote: Some(attached.control), seek_revision: AtomicU64::new(0) })
     }
     pub fn is_remote(&self) -> bool { self.remote.is_some() }
+    pub fn remote_idle_power_owned(&self) -> bool {
+        self.remote.as_ref().is_some_and(|remote| remote.idle_power_owned())
+    }
+    pub fn remote_history_owned(&self) -> bool {
+        self.remote.as_ref().is_some_and(|remote| remote.history_owned())
+    }
+
     pub fn remote_spectrum_profile(&self) -> Option<std::path::PathBuf> {
         self.remote.as_ref().map(|v|v.profile().to_owned())
     }

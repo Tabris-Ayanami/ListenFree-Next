@@ -136,6 +136,7 @@ pub struct PlaybackThread {
     /// 位置更新是否应当按满频率发出。
     position_broadcast_active: bool,
     core_history: Option<crate::history::CoreRecorder>,
+    core_power: Option<crate::idle_power::CorePowerControl>,
     engine: AudioEngine,
     queue: QueueManager,
     /// 启动时要应用的音量（从持久化设置恢复）。
@@ -320,16 +321,17 @@ impl PlaybackThread {
         session: PlaybackSessionData,
         storage_tx: watch::Sender<PlaybackSessionData>,
     ) -> PlaybackInterface {
-        Self::start_with_history(queue, playback_settings, last_volume, session, storage_tx, None)
+        Self::start_with_services(queue, playback_settings, last_volume, session, storage_tx, None, None)
     }
 
-    pub(crate) fn start_with_history(
+    pub(crate) fn start_with_services(
         queue: Arc<RwLock<Arc<Vec<QueueItemData>>>>,
         playback_settings: PlaybackSettings,
         last_volume: f64,
         session: PlaybackSessionData,
         storage_tx: watch::Sender<PlaybackSessionData>,
         core_history: Option<crate::history::CoreRecorder>,
+        core_power: Option<crate::idle_power::CorePowerControl>,
     ) -> PlaybackInterface {
         let (commands_tx, commands_rx) = unbounded_channel();
         let (events_tx, events_rx) = unbounded_channel();
@@ -366,6 +368,7 @@ impl PlaybackThread {
                     last_broadcast_timestamp: u64::MAX,
                     position_broadcast_active: true,
                     core_history,
+                    core_power,
                     engine: AudioEngine::new(engine_events_tx, tap),
                     queue: queue_manager,
                     initial_volume: last_volume,
@@ -2088,6 +2091,9 @@ impl PlaybackThread {
 
     /// 处理播放设置发生变更。
     fn settings_changed(&mut self, mut settings: PlaybackSettings) {
+        if let Some(power) = &mut self.core_power {
+            power.enabled(settings.prevent_idle);
+        }
         settings.default_mode = self.playback_settings.default_mode;
         if self.playback_settings.default_mode.is_some() { settings.always_repeat = false; }
         let shuffle_history_changed = self.playback_settings.clear_shuffle_history != settings.clear_shuffle_history;
@@ -2225,6 +2231,11 @@ impl PlaybackThread {
     }
 
     fn send_event(&mut self, event: PlaybackEvent) {
+        if let Some(power) = &mut self.core_power
+            && let PlaybackEvent::StateChanged(state) = &event
+        {
+            power.state(*state);
+        }
         if let Some(history) = &mut self.core_history {
             match &event {
                 PlaybackEvent::SongChanged(path) => {
@@ -2299,6 +2310,7 @@ mod tests {
             last_broadcast_timestamp: u64::MAX,
             position_broadcast_active: true,
             core_history: None,
+            core_power: None,
             engine: AudioEngine::new(events_tx, spectrum_tap().0),
             queue: queue_manager,
             initial_volume: 1.0,

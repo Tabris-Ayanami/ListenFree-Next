@@ -59,6 +59,8 @@ pub(crate) struct RemoteControl {
     stop: Arc<AtomicBool>,
     desired_active: Arc<AtomicBool>,
     profile: PathBuf,
+    idle_power_owned: bool,
+    history_owned: bool,
 }
 impl Drop for RemoteControl {
     fn drop(&mut self) {
@@ -69,6 +71,8 @@ impl RemoteControl {
     pub(crate) fn profile(&self) -> &Path {
         &self.profile
     }
+    pub(crate) fn idle_power_owned(&self) -> bool { self.idle_power_owned }
+    pub(crate) fn history_owned(&self) -> bool { self.history_owned }
     /// Freeze the visible snapshot at command enqueue, not after a slow
     /// network request or another queue mutation. Never silently retry edits.
     pub(crate) fn submit(&self, command: PlaybackCommand) -> bool {
@@ -312,6 +316,8 @@ pub(crate) fn attach(profile: &Path, queue: Queue) -> Result<Attached> {
         stop: stop.clone(),
         desired_active: desired_active.clone(),
         profile: profile.to_owned(),
+        idle_power_owned: subscription.snapshot().idle_power_owned,
+        history_owned: subscription.snapshot().history_owned,
     };
     let _ = publish(
         initial,

@@ -241,6 +241,8 @@ mod tests {
             spectrum_active: false,
             authorized_source_profile: None,
             catalog_profile: None,
+            idle_power_owned: false,
+            history_owned: false,
             metadata: None,
             last_error: None,
             failure: None,

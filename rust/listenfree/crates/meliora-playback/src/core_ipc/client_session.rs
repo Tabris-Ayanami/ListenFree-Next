@@ -56,6 +56,9 @@ impl LocalClientSession {
             == self.snapshot().authorized_source_profile, "core source profile changed on reconnect");
         ensure!(response.snapshot.as_ref().unwrap().catalog_profile == self.snapshot().catalog_profile,
             "core library profile changed on reconnect");
+        ensure!(response.snapshot.as_ref().unwrap().idle_power_owned == self.snapshot().idle_power_owned
+            && response.snapshot.as_ref().unwrap().history_owned == self.snapshot().history_owned,
+            "core background ownership changed; reopen the GUI to reconnect safely");
         let update = self.ingest(response)?;
         self.client = replacement;
         Ok(update)

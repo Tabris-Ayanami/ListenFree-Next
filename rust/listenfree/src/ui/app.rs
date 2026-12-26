@@ -1094,7 +1094,10 @@ pub fn run() -> anyhow::Result<()> {
         })
         .detach();
 
-        let power_manager = PowerManager::new(cx, playback_settings.prevent_idle);
+        // A bound Windows core keeps the original OS request alive while the
+        // GUI is unloaded. Its visible mirror does not request it again.
+        let power_manager = PowerManager::new(cx, playback_settings.prevent_idle,
+            cfg!(windows) && remote_interface.as_ref().is_some_and(PlaybackInterface::remote_idle_power_owned));
         cx.set_global(power_manager);
 
         register_actions(cx);
@@ -1462,7 +1465,8 @@ fn apply_settings_side_effects(
         cx.global::<ScanInterface>()
             .update_settings(settings.scanning.clone());
     }
-    // prevent_idle 不在播放线程的 SettingsChanged 消费路径里：
+    // Embedded mode also applies prevent_idle on the GUI power manager.
+    // Independent Windows mode applies the same setting in the core worker.
     // 电源管理器需要自己那条 diff 推送，否则手工改的
     // settings.json 要等到重启才生效。
     if current.playback.prevent_idle != settings.playback.prevent_idle

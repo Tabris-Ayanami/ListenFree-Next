@@ -174,6 +174,11 @@ pub struct Snapshot {
     /// Read-only GUI catalog capability, independently authenticated from online sources.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_profile: Option<[u8; 32]>,
+    /// Ownership capabilities, not whether a native request is active.
+    #[serde(default)]
+    pub idle_power_owned: bool,
+    #[serde(default)]
+    pub history_owned: bool,
     pub metadata: Option<DisplayMetadata>,
     pub last_error: Option<String>,
     #[serde(default)]
@@ -506,6 +511,8 @@ struct Host {
     spectrum: SpectrumService,
     authorized_source_profile: Option<[u8; 32]>,
     catalog_profile: Option<[u8; 32]>,
+    idle_power_owned: bool,
+    history_owned: bool,
     endpoint: Endpoint,
     address: SocketAddrV4,
 }
@@ -575,6 +582,8 @@ impl Host {
             spectrum_active: self.spectrum.active(),
             authorized_source_profile: self.authorized_source_profile,
             catalog_profile: self.catalog_profile,
+            idle_power_owned: self.idle_power_owned,
+            history_owned: self.history_owned,
             metadata,
             last_error,
             failure,
@@ -1061,8 +1070,20 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
         }
         None => (None, None),
     };
-    let mut interface = PlaybackThread::start_with_history(
-        queue, settings, last.volume, session, storage_tx, history_recorder,
+    #[cfg(windows)]
+    let (power_worker, power_control) = if catalog.is_some() {
+        match crate::idle_power::CorePowerService::start(settings.prevent_idle) {
+            Ok((worker, control)) => (Some(worker), Some(control)),
+            Err(error) => {
+                tracing::warn!("independent power worker could not start: {error}");
+                (None, None)
+            }
+        }
+    } else { (None, None) };
+    #[cfg(not(windows))]
+    let (power_worker, power_control): (Option<crate::idle_power::CorePowerService>, Option<crate::idle_power::CorePowerControl>) = (None, None);
+    let mut interface = PlaybackThread::start_with_services(
+        queue, settings, last.volume, session, storage_tx, history_recorder, power_control,
     );
     interface.set_position_broadcast_active(false);
     let sender = interface.get_sender();
@@ -1150,6 +1171,8 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
         spectrum,
         authorized_source_profile,
         catalog_profile,
+        idle_power_owned: power_worker.is_some(),
+        history_owned: history_writer.is_some(),
         endpoint,
         address,
     });
@@ -1211,6 +1234,7 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
         }
     }
     // Shutdown is explicit and authenticated; the UI disconnect is not exit.
+    if let Some(power) = power_worker { power.finish(); }
     if let Some(writer) = &history_writer
         && let Err(error) = writer.finish()
     {

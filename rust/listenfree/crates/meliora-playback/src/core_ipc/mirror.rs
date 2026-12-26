@@ -41,6 +41,8 @@ impl LocalMirror {
             ensure!(last.authorized_source_profile == current.authorized_source_profile,
                 "core source profile changed");
             ensure!(last.catalog_profile == current.catalog_profile, "core library profile changed");
+            ensure!(last.idle_power_owned == current.idle_power_owned && last.history_owned == current.history_owned,
+                "core background ownership changed; reopen the GUI");
         }
         let same_host = self
             .last
@@ -277,6 +279,8 @@ mod tests {
             spectrum_active: false,
             authorized_source_profile: None,
             catalog_profile: None,
+            idle_power_owned: false,
+            history_owned: false,
             metadata: Some(DisplayMetadata {
                 title: Some("diagnostic".into()),
                 artist: None,
@@ -313,6 +317,25 @@ mod tests {
         assert!(mirror.ingest(wrong).is_err());
         assert_eq!(queue.read().unwrap().len(), 1);
         assert_eq!(mirror.snapshot().unwrap().catalog_profile, Some([1; 32]));
+    }
+
+    #[test]
+    fn writer_capabilities_are_backward_compatible_and_cannot_flip_behind_gui() {
+        let old=snapshot(1,2,5,Some(vec![entry(10,"local-a.wav")]));
+        let mut wire=serde_json::to_value(&old).unwrap();
+        wire.as_object_mut().unwrap().remove("idle_power_owned");
+        wire.as_object_mut().unwrap().remove("history_owned");
+        let legacy:Snapshot=serde_json::from_value(wire).unwrap();
+        assert!(!legacy.idle_power_owned && !legacy.history_owned);
+        let queue=Arc::new(RwLock::new(Arc::new(Vec::new())));
+        let mut mirror=LocalMirror::new(queue.clone());
+        mirror.ingest(legacy).unwrap();
+        let mut new=snapshot(2,1,1,Some(vec![entry(20,"local-b.wav")]));
+        new.idle_power_owned=true;
+        new.history_owned=true;
+        assert!(mirror.ingest(new).is_err());
+        assert_eq!(queue.read().unwrap()[0].get_path(),&std::env::temp_dir().join("local-a.wav"));
+        assert!(!mirror.snapshot().unwrap().history_owned);
     }
 
     #[test]

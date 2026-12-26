@@ -256,3 +256,12 @@ decorative durations at the original rounded 72% ratio (e.g. 280→202ms,
 restarting must restore the selected original behavior; export/import the
 General category to test the original `ui.motionStyle` key. This is a
 duration contract, not a measured Windows frame rate.
+
+In the Windows independent-core acceptance mode, verify the original
+“prevent system sleep during playback” setting using read-only
+`powercfg /requests`: play a local diagnostic track, close the UI, then
+pause/stop and toggle the existing preference after reconnecting. When
+enabled and playing, only the core should own the original display/system
+request (not a duplicate UI request); disabled, paused, stopped and an
+explicit core shutdown must release it. No actual physical power request
+or measured energy use is claimed by Linux tests or a GNU cross-link.

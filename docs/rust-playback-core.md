@@ -230,3 +230,24 @@ Uses only synthetic WAV and a temporary portable profile, verifies detached
 play, paused seek, history identity and metadata, partial-row shutdown, and
 no duplication on restart. Physical Windows playback and UI reattachment
 still require the Windows acceptance path.
+
+### Existing Windows power preference during independent playback
+
+The original `playback.preventSystemSleep` now belongs to the GUI-profile
+bound Windows core when independent mode is selected. It uses the same
+Win32 PowerRequest DisplayRequired + SystemRequired backend as embedded
+playback, only while the real engine is Playing and the existing preference
+is enabled. The GUI mirror never duplicates this request. Pause, stop,
+disabling the setting, explicit authenticated shutdown and handle drop
+release it; an unbound diagnostic core never acquires it. The dedicated
+worker coalesces state edges without polling, and the audio thread does not
+call Windows power APIs. Worker termination is bounded even if a native
+request fails. No operating-system setting or permission is changed.
+The Linux worker policy test does not exercise Windows power requests.
+
+The authenticated snapshot advertises native power and history ownership
+separately. A legacy core lacking these capability fields leaves the
+visible GUI's previous behavior intact. A replacement core that changes
+ownership cannot silently reattach behind the old window; reopen the GUI
+so there is exactly one owner. This avoids double history/power ownership
+while allowing old local diagnostic hosts to finish without being killed.

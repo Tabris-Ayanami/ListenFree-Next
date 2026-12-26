@@ -2,100 +2,9 @@ use gpui::{AppContext, Entity, Global};
 
 use meliora_playback::thread::PlaybackState;
 
-// --- Windows：Win32 PowerRequest（DisplayRequired + SystemRequired）---
-
+// Windows embedded and independent modes reuse the same real Win32 handle.
 #[cfg(target_os = "windows")]
-use windows::{
-    Win32::{
-        Foundation::{CloseHandle, HANDLE},
-        System::{
-            Power::{
-                PowerClearRequest, PowerCreateRequest, PowerRequestDisplayRequired,
-                PowerRequestSystemRequired, PowerSetRequest,
-            },
-            SystemServices::POWER_REQUEST_CONTEXT_VERSION,
-            Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0},
-        },
-    },
-    core::{PWSTR, w},
-};
-
-#[cfg(target_os = "windows")]
-struct PlatformPower {
-    handle: Option<HANDLE>,
-}
-
-#[cfg(target_os = "windows")]
-impl PlatformPower {
-    fn new() -> Self {
-        Self { handle: None }
-    }
-
-    fn inhibit(&mut self) {
-        // 与 macOS 分支对齐的重入门：重复 inhibit 会覆盖旧 POWER_REQUEST
-        // 句柄，旧句柄从此再无 CloseHandle 机会。
-        if self.handle.is_some() {
-            return;
-        }
-        let reason = w!("Playing music");
-
-        unsafe {
-            let context = REASON_CONTEXT {
-                Version: POWER_REQUEST_CONTEXT_VERSION,
-                Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
-                Reason: REASON_CONTEXT_0 {
-                    // 真"妙"：字符串从不被修改，接口却硬要一个 mut 指针——Windows API 的风格。
-                    SimpleReasonString: PWSTR(reason.as_ptr().cast_mut()),
-                },
-            };
-
-            let Ok(handle) = PowerCreateRequest(&context) else {
-                tracing::error!("Failed to create power request handle, not inhibiting");
-                return;
-            };
-
-            // DisplayRequired 挡屏保与显示关闭,SystemRequired 挡空闲休眠
-            // (DisplayRequired 不覆盖休眠),两个请求叠加在同一句柄上。
-            let display = PowerSetRequest(handle, PowerRequestDisplayRequired);
-            let system = PowerSetRequest(handle, PowerRequestSystemRequired);
-
-            if let Err(e) = &display {
-                tracing::error!("Failed to set display power request: {:?}", e)
-            }
-            if let Err(e) = &system {
-                tracing::error!("Failed to set system power request: {:?}", e)
-            }
-
-            if display.is_ok() && system.is_ok() {
-                self.handle = Some(handle);
-            } else {
-                // 任一请求失败立即释放句柄并保持 handle 为 None；本次抑制就此
-                // 缺席，不会自动重试——上游 set_state/set_prevent_idle 对未变化
-                // 的状态早退，只有播放/抑制状态真正翻转（暂停后再播放、设置
-                // 开关往返）才会再次进入 inhibit()。
-                if let Err(e) = CloseHandle(handle) {
-                    tracing::error!("Failed to close power request handle: {:?}", e)
-                }
-            }
-        }
-    }
-
-    fn uninhibit(&mut self) {
-        unsafe {
-            if let Some(handle) = self.handle.take() {
-                for request_type in [PowerRequestDisplayRequired, PowerRequestSystemRequired] {
-                    if let Err(e) = PowerClearRequest(handle, request_type) {
-                        tracing::error!("Failed to clear power request: {:?}", e)
-                    }
-                }
-
-                if let Err(e) = CloseHandle(handle) {
-                    tracing::error!("Failed to close power request handle: {:?}", e)
-                }
-            }
-        }
-    }
-}
+use meliora_playback::idle_power::WindowsIdleRequest as PlatformPower;
 
 // --- macOS：NSProcessInfo beginActivity/endActivity ---
 
@@ -261,14 +170,16 @@ struct PowerManagerInner {
     platform: PlatformPower,
     playing: bool,
     prevent_idle: bool,
+    delegated: bool,
 }
 
 impl PowerManagerInner {
-    fn new(prevent_idle: bool) -> Self {
+    fn new(prevent_idle: bool, delegated: bool) -> Self {
         Self {
             platform: PlatformPower::new(),
             playing: false,
             prevent_idle,
+            delegated,
         }
     }
 
@@ -290,7 +201,7 @@ impl PowerManagerInner {
     }
 
     fn update(&mut self) {
-        if self.playing && self.prevent_idle {
+        if self.playing && self.prevent_idle && !self.delegated {
             self.platform.inhibit();
         } else {
             self.platform.uninhibit();
@@ -304,8 +215,8 @@ pub struct PowerManager(Entity<PowerManagerInner>);
 impl Global for PowerManager {}
 
 impl PowerManager {
-    pub fn new(cx: &mut gpui::App, prevent_idle: bool) -> Self {
-        Self(cx.new(|_| PowerManagerInner::new(prevent_idle)))
+    pub fn new(cx: &mut gpui::App, prevent_idle: bool, delegated: bool) -> Self {
+        Self(cx.new(|_| PowerManagerInner::new(prevent_idle, delegated)))
     }
 
     pub fn set_state<C: AppContext>(&self, cx: &mut C, state: PlaybackState) {
