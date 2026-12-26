@@ -1597,6 +1597,21 @@ pub(crate) fn mixed_item(row:&MixedPlaylistRow,cx:&App)->Option<QueueItemData>{
     }
 }
 pub(crate) fn mixed_queue(rows:&[MixedPlaylistRow],cx:&App)->Option<Vec<QueueItemData>>{
+    #[cfg(feature="online_sources")]
+    let items:Option<Vec<_>>={
+        use crate::ui::library::mixed_catalog::{self,CatalogPlaybackAuthority};
+        let mut authority=std::collections::HashMap::new();
+        rows.iter().map(|row|match row {
+            MixedPlaylistRow::Local{..}=>mixed_item(row,cx),
+            MixedPlaylistRow::Catalog(row)=>{
+                let catalog=mixed_catalog::to_catalog(&row.track)?;
+                authority.entry(catalog.provider)
+                    .or_insert_with(||CatalogPlaybackAuthority::for_play(catalog.provider,cx))
+                    .as_ref()?.queue_item(&catalog)
+            }
+        }).collect()
+    };
+    #[cfg(not(feature="online_sources"))]
     let items:Option<Vec<_>>=rows.iter().map(|r|mixed_item(r,cx)).collect();
     if items.is_none() {
         let zh=cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.language.starts_with("zh");

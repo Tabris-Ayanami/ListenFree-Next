@@ -162,12 +162,7 @@ fn localized(zh: bool, a: &'static str, b: &'static str) -> &'static str {
 }
 
 fn source_playback_available(provider:CatalogProvider,cx:&App)->bool {
-    if provider==CatalogProvider::Bilibili {
-        // Cheap UI eligibility only; the explicit activation and independent
-        // core require the actual protected account and verified response.
-        return cfg!(windows) && cx.global::<SettingsGlobal>().model.read(cx).interface.bilibili_source_enabled;
-    }
-    meliora_core::online_sources::lx_resolver::probe_supports(provider)
+    crate::ui::library::mixed_catalog::playback_available(provider,cx)
 }
 fn catalog_menu_capabilities(locale: SongContextLocale, provider: CatalogProvider,cx:&App) -> SongContextCapabilities {
     let mut capabilities = SongContextCapabilities::online_metadata_only(locale);

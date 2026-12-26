@@ -302,6 +302,26 @@ mod tests {
         assert!(!access.validate_path(Path::new(raw)));
     }
     #[test]
+    fn playback_endpoint_carries_only_canonical_catalog_key_and_advertised_format() {
+        let key = BiliCatalogKey::parse("BV1abcdefgh0_42").unwrap();
+        let nav = json!({"code":0,"data":{"wbi_img":{
+            "img_url":"https://i0.hdslb.com/bfs/wbi/0123456789abcdef0123456789abcdef.png",
+            "sub_url":"https://i1.hdslb.com/bfs/wbi/fedcba9876543210fedcba9876543210.png"
+        }}});
+        let url = playback_endpoint(&key, &nav).unwrap();
+        assert_eq!(url.host_str(), Some("api.bilibili.com"));
+        assert_eq!(url.path(), "/x/player/wbi/playurl");
+        let query: std::collections::BTreeMap<_, _> = url.query_pairs().collect();
+        assert_eq!(query["bvid"], "BV1abcdefgh0");
+        assert_eq!(query["cid"], "42");
+        assert_eq!(query["fnval"], "1040");
+        assert_eq!(query["w_rid"].len(), 32);
+        assert_eq!(query.len(), 7);
+        let mut refused = nav;
+        refused["data"]["wbi_img"]["img_url"] = json!("https://evil.invalid/a.png");
+        assert!(playback_endpoint(&key, &refused).is_none());
+    }
+    #[test]
     fn selects_available_quality_only_and_rejects_previews() {
         let row = |rate, id| json!({"mimeType":"audio/mp4","bandwidth":rate,"baseUrl":format!("https://fixture.bilivideo.com/a{id}.m4s?fixture=1")});
         let root = json!({"code":0,"data":{"is_preview":0,"dash":{"audio":[row(64000,1),row(128000,2),row(192000,3)],"flac":{"audio":row(800000,4)}}}});
@@ -336,18 +356,13 @@ impl BiliAuthorization {
         ))
     }
     pub fn track(&self, item: &CatalogItem) -> Option<AuthorizedBiliTrack> {
+        // A batch uses one captured local grant. The independent decoder
+        // rechecks the durable revision on every resolve, request and resume;
+        // a revoked batch cannot become playable, even if queued meanwhile.
         let key = BiliCatalogKey::from_catalog(item)?;
-        self.0
-            .current()
-            .then(|| AuthorizedBiliTrack::new(key, self.0.revision().to_owned()))
-            .flatten()
+        AuthorizedBiliTrack::new(key, self.0.revision().to_owned())
     }
 }
-pub fn authorize_catalog(item: &CatalogItem) -> Option<AuthorizedBiliTrack> {
-    BiliCatalogKey::from_catalog(item)?;
-    BiliAuthorization::for_play()?.track(item)
-}
-
 /// Playback API endpoint, constructed exclusively from a canonical catalog
 /// key and a provider-issued navigation signature. No caller-defined request
 /// URL, arbitrary query parameter, or alternate endpoint is accepted.

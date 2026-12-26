@@ -221,7 +221,9 @@ pub fn open_http_media_with_access(
             .ok_or_else(|| anyhow::anyhow!("invalid media path"))?,
     )
     .map_err(|_| anyhow::anyhow!("invalid media URL"))?;
-    let ext = url_extension(&url);
+    // Bilibili DASH uses fragmented audio MP4 even when the provider labels
+    // the URL .m4a/.mp4. Select its EOF/seek compatibility path by authority.
+    let ext=if matches!(&access,MediaAccess::Bilibili{..}){Some("m4s".to_owned())}else{url_extension(&url)};
     let source = HttpRangeSource::connect_with_access(url, refresh, access)
         .map_err(|e| anyhow::anyhow!("restricted media open failed: {e}"))?;
     let source = crate::media::prefetch::PrefetchSource::new(source);
@@ -1217,6 +1219,17 @@ mod tests {
             stream.start_playback().unwrap();
             let channels=usize::from(stream.channels().unwrap().count());
             let (mut producers,mut consumers)=ChannelBuffers::new(channels,65_536).split();
+            // Seek before the demuxer has seen every fragment, then move
+            // backward while it still has a pending atom.
+            stream.seek(1.25).expect("forward seek across fragments");
+            let mut seek_samples=0usize;
+            for _ in 0..6 {
+                let DecodeResult::Decoded{frames,..}=stream.decode_into(&mut producers).unwrap() else{break;};
+                assert_eq!(consumers.try_read_to_staging(frames),frames);
+                seek_samples+=consumers.staging()[0][..frames].iter().filter(|s|s.abs()>1e-5).count();
+            }
+            assert!(seek_samples>1000,"forward fragmented seek resumed no PCM");
+            stream.seek(0.0).expect("backward seek across fragments");
             let mut samples=0usize;
             let mut nonzero=0usize;
             while let DecodeResult::Decoded{frames,..}=stream.decode_into(&mut producers).unwrap(){
@@ -1225,6 +1238,16 @@ mod tests {
                 nonzero+=consumers.staging()[0][..frames].iter().filter(|s|s.abs()>1e-5).count();
             }
             assert!(samples>30_000 && nonzero>10_000,"decoded {samples}, nonzero {nonzero}");
+            eprintln!("synthetic fMP4 decoded {samples} frames, {nonzero} nonzero on first channel");
+            stream.seek(0.75).expect("fragmented MP4 seek");
+            let mut after_seek=0usize;
+            for _ in 0..12{
+                let DecodeResult::Decoded{frames,..}=stream.decode_into(&mut producers).unwrap() else{break;};
+                assert_eq!(consumers.try_read_to_staging(frames),frames);
+                after_seek+=consumers.staging()[0][..frames].iter().filter(|s|s.abs()>1e-5).count();
+            }
+            assert!(after_seek>1000,"seek must resume nonzero PCM: {after_seek}");
+            eprintln!("seek to 0.75s decoded {after_seek} nonzero samples");
             stream.close();
         });
         stop.store(true,Ordering::Relaxed);

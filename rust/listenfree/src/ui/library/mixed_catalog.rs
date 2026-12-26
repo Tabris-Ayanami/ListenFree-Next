@@ -73,6 +73,34 @@ pub(crate) fn toast(cx: &App, chinese: &str, english: &str) {
         (if zh(cx) { chinese } else { english }).to_owned().into(),
     ));
 }
+/// Render-only capability hint. Never decrypt credentials, create grants,
+/// dispatch provider requests or construct a playable queue item here.
+pub(crate) fn playback_available(provider:CatalogProvider,cx:&App)->bool {
+    if provider==CatalogProvider::Bilibili {
+        return cfg!(windows) && cx.global::<SettingsGlobal>().model.read(cx).interface.bilibili_source_enabled;
+    }
+    lx_resolver::probe_supports(provider)
+}
+pub(crate) fn playback_available_id(provider:&str,cx:&App)->bool {
+    match provider {
+        "kw"=>playback_available(CatalogProvider::Kuwo,cx),
+        "wy"=>playback_available(CatalogProvider::Netease,cx),
+        "bili"=>playback_available(CatalogProvider::Bilibili,cx),
+        _=>false,
+    }
+}
+pub(crate) fn is_current_catalog_key(provider:&str,id:&str,cx:&App)->bool {
+    use meliora_core::{sync::RecoveredRwLock,online_sources::OnlineIdentity};
+    let Some(current)=cx.global::<crate::ui::models::PlaybackInfo>().current_track.read(cx).as_ref() else{return false;};
+    let queue=cx.global::<Models>().queue.read(cx);
+    let data=queue.data.read_recovered();
+    let Some(item)=data.get(queue.position).filter(|i|i.get_path()==current.get_path()) else{return false;};
+    match item.online_identity() {
+        Some(OnlineIdentity::AuthorizedLx(track))=>track.platform().id()==provider && track.track_id()==id,
+        Some(OnlineIdentity::AuthorizedBili(track))=>provider=="bili" && track.key().catalog_id()==id,
+        _=>false,
+    }
+}
 pub(crate) enum CatalogPlaybackAuthority {
     Bili(meliora_core::online_sources::bilibili_playback::BiliAuthorization),
     Lx(meliora_core::source_store::SourceSelection,LxQuality),

@@ -1005,6 +1005,13 @@ impl PlaybackThread {
 
         self.send_event(PlaybackEvent::SongChanged(open_path));
 
+        #[cfg(feature = "online_sources")]
+        let duration=if duration.is_none_or(|v|v==0) && matches!(self.queue.current_online_identity(),Some(meliora_core::online_sources::OnlineIdentity::AuthorizedBili(_))) {
+            // Fragmented MP4 init atoms may not contain a complete duration.
+            // Use the original provider catalog's verified duration for the
+            // timeline and prefetch lead; actual decoder EOF remains decisive.
+            self.queue.current_display().and_then(|d|d.2).and_then(|s|u64::try_from(s).ok()).filter(|s|*s>0).and_then(|s|s.checked_mul(1000)).or(duration)
+        }else{duration};
         self.duration_ms = duration;
         self.send_event(PlaybackEvent::DurationChanged(duration.unwrap_or(0)));
 

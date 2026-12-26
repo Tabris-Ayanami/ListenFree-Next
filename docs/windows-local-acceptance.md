@@ -172,7 +172,7 @@ Windows 实机验收（不可用交叉构建代替）：在全新便携配置打
 
 正式账号页保留原 QML 的两条登录/登出行以及默认关闭的 B 站音源开关。Windows 独立便携配置中，先观察未登录；只在本人本机明确输入合法 Cookie 时提交（脱敏输入、用户主动粘贴、保存后清空）。网易云使用原版 WEAPI 请求封装，B 站使用固定 nav 接口；请求失败不能显示已登录，成功才保存当前 Windows 用户 DPAPI 密文。切换账号页面或关闭窗口期间，旧请求不得写入凭据；关闭 B 站音源后旧搜索结果和请求清理。账号页再次打开时重新验证，登出删除当前便携配置内对应密文。请勿在截图、日志、Issue、PR 或聊天中粘贴真实 Cookie，也不需要把凭据交给 Dot。
 
-不含真实账号的 Windows 测试：先依照构建脚本准备固定 GPUI 源码，然后在 `rust/listenfree` 执行 `cargo test --locked -p meliora-core --features online_sources dpapi_is_encrypted_scoped_and_removable`，仅使用测试创建的合成凭据并检查同用户读取、跨 provider 拒绝、删除。B 站开关打开后发现页搜索仅出现「歌曲/歌单」，单 P 视频是歌曲，按 P 序排列的多 P 是一个歌单（不是专辑）；同一页两类结果共享 120 秒纯元数据缓存，登录/登出退役旧缓存。目录查询不访问播放 URL，B 站音频输出仍须后续授权播放链路验收。云端仅运行匿名公开元数据，无实际用户账号 Cookie；Windows DPAPI、真实账户验证及 UI Runtime 待此本机验收，不能以 Linux 或 GNU 交叉链接替代。
+不含真实账号的 Windows 测试：先依照构建脚本准备固定 GPUI 源码，然后在 `rust/listenfree` 执行 `cargo test --locked -p meliora-core --features online_sources dpapi_is_encrypted_scoped_and_removable`，仅使用测试创建的合成凭据并检查同用户读取、跨 provider 拒绝、删除。B 站开关打开后发现页搜索仅出现「歌曲/歌单」，单 P 视频是歌曲，按 P 序排列的多 P 是一个歌单（不是专辑）；同一页两类结果共享 120 秒纯元数据缓存，登录/登出退役旧缓存。目录查询不访问播放 URL；独立授权播放链路见下方本机验收步骤。云端仅运行匿名公开元数据，无实际用户账号 Cookie；Windows DPAPI、真实账户验证及 UI Runtime 待此本机验收，不能以 Linux 或 GNU 交叉链接替代。
 
 ### 本地和在线统一收藏／歌单
 
@@ -187,3 +187,9 @@ Windows 实机验收（不可用交叉构建代替）：在全新便携配置打
 按原版 PortableSession（search.history）规则，在发现页依次明确提交三个关键词（其中一个重复），应按最新使用顺序去重且最多二十条；粘贴 HTTP(S) 链接不进入历史，网易云／酷我精确域名只切换对应搜索来源。正常退出重启后，既有历史胶囊可重新发起实际搜索并前移；点击「清除」后退出重启不应恢复旧条目。搜索词仅保存在独立本地 SQLite 配置，不进入设置备份、日志或仓库。
 
 发现/搜索顶部输入：原版 AppShell.qml 1128–1220 的 180ms 输入防抖、最多八条真实目录建议、210/244px 搜索胶囊、36px 行高及 3.2/.78 高度弹簧、140ms 行淡入。验证酷我/网易云建议、上下键高亮、回车和鼠标选择发起正式搜索、Esc/点击外部收起、快速换词不显示过期结果、缩窗与减少动效；只有正式提交才记入历史。B 站原版没有建议接口，其他未接通的目录来源不伪造建议。云端实际酷我/网易云均返回建议，但网易云正式搜索的当前目录响应仍可能不支持，勿将建议成功当成完整播放能力。
+
+### B 站播放（账号授权、混合队列）
+
+在独立便携配置中仅由本人本机启用原版 B 站音源开关并登录合法账户；不要向 Dot 发送 Cookie。选择自己有权访问的音频内容，测试发现页单 P 歌曲、多 P 歌单的播放全部、下一首、入队、收藏及本地→B 站→本地连续播放。按原三档音质请求服务实际提供的 AAC 或 FLAC DASH 音频，不绕过服务拒绝或预览限制。拖动进度、暂停恢复、切歌预加载后检查声音与元数据；B 站无原生歌词时应如实为空，不生成伪歌词。关闭音源或登出必须让正在播放／预加载的旧授权停止且不能从旧队列复活，重新开启后显式选曲才可生成新授权。核对队列仅保存 BV/CID、无秘密的授权代次和展示数据，不包含 Cookie、签名媒体 URL 或媒体缓存。独立核心协议 v2，换用新版本前正常退出旧核心；本机独立核心不需要 UI 提供 Cookie。
+
+云端可复现实测使用两秒合成诊断正弦信号，FFmpeg `-frag_duration 500000 -movflags empty_moov+frag_keyframe+default_base_moof+global_sidx` 生成 AAC / FLAC-in-MP4 音频，设置 `LISTENFREE_TEST_BILI_FMP4` 为自己生成的文件后执行 `cargo test --locked -p meliora-core --features online_sources synthetic_bili_fragmented_mp4_decodes_over_http_range -- --ignored --nocapture`。测试通过本机 loopback HTTP Range、预读和正式音频解码链验证，不访问第三方音乐或真实账号。Windows 真实 DPAPI、服务返回、WASAPI 声音、GPU 和 165Hz 另行验收。

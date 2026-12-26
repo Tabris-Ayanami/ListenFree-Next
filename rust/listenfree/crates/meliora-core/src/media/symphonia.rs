@@ -1,5 +1,5 @@
 use smallvec::SmallVec;
-use std::{ffi::OsStr, fs::File};
+use std::{ffi::OsStr, fs::File, io::{Seek, SeekFrom}};
 use symphonia::{
     core::{
         audio::{Audio, GenericAudioBufferRef},
@@ -200,6 +200,11 @@ pub struct SymphoniaStream {
     loop_end_seconds: Option<f64>,
     pending_loop_seek: bool,
     needs_loop_start_trim: bool,
+    /// The 0.6.1 ISO MP4 atom iterator drops its pending atom when the last
+    /// fragment reaches EOF. Seeking a known fragment then appears to succeed
+    /// but the first packet fails with "no atom pending read".
+    fragmented_mp4: bool,
+    demux_eof: bool,
 }
 
 impl SymphoniaStream {
@@ -254,10 +259,33 @@ impl SymphoniaStream {
             .ok_or(ChannelRetrievalError::NothingToPlay)
     }
 
+    /// Only fragmented MP4 at EOF needs a new demux cursor. Reuse the actual
+    /// seekable media source (including its existing restricted HTTP grant and
+    /// refresh hook), not a new URL or a whole-file cache. Normal mid-track
+    /// seeks and other audio formats keep their existing fast path.
+    fn reprobe_exhausted_fragmented_mp4(&mut self) -> Result<(), SeekError> {
+        if !self.fragmented_mp4 || !self.demux_eof { return Ok(()); }
+        let format=self.format.take().ok_or(SeekError::InvalidState)?;
+        let mut source=format.into_inner();
+        source.seek(SeekFrom::Start(0)).map_err(|e|SeekError::Unknown(e.to_string()))?;
+        let mut hint=Hint::new();
+        hint.with_extension("m4s");
+        let mut format=symphonia::default::get_probe().probe(
+            &hint,source,FormatOptions::default(),MetadataOptions::default())
+            .map_err(|e|SeekError::Unknown(e.to_string()))?;
+        self.read_base_metadata(&mut *format);
+        self.format=Some(format);
+        self.current_length=None;
+        self.start_playback().map_err(|e|SeekError::Unknown(format!("fragmented MP4 restart: {e}")))?;
+        self.demux_eof=false;
+        Ok(())
+    }
+
     fn loop_seek_if_pending(&mut self) -> Result<(), PlaybackReadError> {
         if !self.pending_loop_seek {
             return Ok(());
         }
+        self.reprobe_exhausted_fragmented_mp4().map_err(|e|PlaybackReadError::DecodeFatal(format!("fragmented MP4 loop: {e}")))?;
         let Some(format) = self.format.as_mut() else {
             return Err(PlaybackReadError::InvalidState);
         };
@@ -369,6 +397,7 @@ impl SymphoniaProvider {
             .map_err(map_probe_error)?;
 
         let mut stream = SymphoniaStream::default();
+        stream.fragmented_mp4=ext.and_then(OsStr::to_str).is_some_and(|ext|ext.eq_ignore_ascii_case("m4s")) && format.format_info().short_name=="isomp4";
         stream.read_base_metadata(&mut *format);
         stream.format = Some(format);
 
@@ -531,6 +560,7 @@ impl MediaStream for SymphoniaStream {
     }
 
     fn seek(&mut self, time: f64) -> Result<(), SeekError> {
+        self.reprobe_exhausted_fragmented_mp4()?;
         let timebase = self.current_timebase;
         let Some(format) = &mut self.format else {
             return Err(SeekError::InvalidState);
@@ -642,6 +672,7 @@ impl MediaStream for SymphoniaStream {
             let packet = match next_packet(format.as_mut()) {
                 Ok(Some(packet)) => packet,
                 Ok(None) => {
+                    self.demux_eof=true;
                     if self.try_loop_on_eof() {
                         continue;
                     }

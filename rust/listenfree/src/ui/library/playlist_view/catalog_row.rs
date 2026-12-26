@@ -10,7 +10,7 @@ use crate::ui::{
         LISTENFREE_HEART, LISTENFREE_HEART_FILLED, LISTENFREE_MUSIC, LISTENFREE_PLAY, icon,
     },
     components::tooltip::build_tooltip,
-    models::{Models, PlaybackInfo},
+    models::Models,
 };
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, Entity, FocusHandle, FontWeight, InteractiveElement,
@@ -221,15 +221,12 @@ pub(super) fn render(
     let key = -entry.id;
     let selected_now = *selected.read(cx) == Some(key);
     let focus_flag = *focused.read(cx);
-    let item = mixed_item(&MixedPlaylistRow::Catalog(entry.clone()), cx);
-    let can_play = item.is_some();
-    let current = item.as_ref().is_some_and(|i| {
-        cx.global::<PlaybackInfo>()
-            .current_track
-            .read(cx)
-            .as_ref()
-            .is_some_and(|c| c.get_path() == i.get_path())
-    });
+    #[cfg(feature = "online_sources")]
+    let can_play=mixed_catalog::playback_available_id(&entry.track.provider,cx);
+    #[cfg(feature = "online_sources")]
+    let current=mixed_catalog::is_current_catalog_key(&entry.track.provider,&entry.track.catalog_id,cx);
+    #[cfg(not(feature = "online_sources"))]
+    let (can_play,current)=(false,false);
     #[cfg(feature = "online_sources")]
     let liked = mixed_catalog::is_liked(&entry.track.provider, &entry.track.catalog_id, cx);
     #[cfg(not(feature = "online_sources"))]
