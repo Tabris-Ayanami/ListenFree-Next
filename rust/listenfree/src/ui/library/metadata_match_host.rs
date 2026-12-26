@@ -92,6 +92,7 @@ fn start_search(dialog:&mut ListenFreeMetadataMatchDialog,state:&Shared,source:M
                         use meliora_core::online_sources::catalog_search::CatalogError;
                         h.snapshot.error=Some(match err{
                             CatalogError::UnsupportedResponse|CatalogError::Service=>h.message("当前来源未提供可用目录响应，请切换来源或稍后重试","The service did not return supported catalog data."),
+                            CatalogError::OverseasCatalog=>h.message("网易云返回海外地区的不可解析目录格式，未绕过该限制，可切换其他来源或稍后重试","NetEase returned an opaque overseas catalog response; this limit was not bypassed."),
                             CatalogError::InvalidQuery=>h.message("请输入歌曲或艺术家名称，请勿发送文件路径","Enter song or artist names, not local file paths."),
                             _=>h.message("搜索失败，请重试或切换来源","Search failed. Retry or switch source.")
                         });

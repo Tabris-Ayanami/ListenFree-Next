@@ -68,6 +68,8 @@ pub enum CatalogError {
     Limit,
     #[error("catalog response is not supported")]
     UnsupportedResponse,
+    #[error("provider returned an opaque overseas catalog response")]
+    OverseasCatalog,
     #[error("catalog service rejected request")]
     Service,
     #[error("stored provider account invalid, revoked, or unavailable")]
@@ -1191,7 +1193,14 @@ fn parse_response(
             // An opaque/string result (including the provider's overseas
             // response) is NOT an empty result; do not decrypt/bypass it.
             if !v["result"].is_object() {
-                return Err(CatalogError::UnsupportedResponse);
+                // Distinguish the observed provider flag from a generic
+                // malformed payload; do not infer region from a status code,
+                // decrypt the opaque body, or retry via a different network.
+                return Err(if v["abroad"].as_bool() == Some(true) && v["result"].is_string() {
+                    CatalogError::OverseasCatalog
+                } else {
+                    CatalogError::UnsupportedResponse
+                });
             }
             (
                 &v["result"],
@@ -1486,8 +1495,20 @@ mod tests {
                 CatalogCategory::Songs,
                 br#"{"code":200,"result":"opaque","abroad":true}"#
             ),
-            Err(CatalogError::UnsupportedResponse)
+            Err(CatalogError::OverseasCatalog)
         );
+        for response in [
+            br#"{"code":200,"result":"opaque"}"#.as_slice(),
+            br#"{"code":200,"result":"opaque","abroad":false}"#.as_slice(),
+            br#"{"code":200,"result":null,"abroad":true}"#.as_slice(),
+        ] {
+            assert_eq!(parse_response(CatalogProvider::Netease, CatalogCategory::Songs, response),
+                Err(CatalogError::UnsupportedResponse));
+        }
+        let readable = parse_response(CatalogProvider::Netease, CatalogCategory::Songs,
+            br#"{"code":200,"abroad":true,"result":{"songCount":0,"songs":[]}}"#).unwrap();
+        assert!(readable.rows.is_empty());
+
         assert!(
             parse_response(
                 CatalogProvider::Netease,

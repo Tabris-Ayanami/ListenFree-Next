@@ -907,6 +907,11 @@ impl OnlineCatalog {
                                     "该来源返回的目录格式暂不支持",
                                     "Unsupported catalog response",
                                 ),
+                                Ok(Err(CatalogError::OverseasCatalog)) => localized(
+                                    zh,
+                                    "网易云返回海外地区的不可解析目录格式，未绕过该限制。可稍后在正常授权网络环境重试。",
+                                    "NetEase returned an opaque overseas catalog response. This limit was not bypassed; retry later on your usual authorized network.",
+                                ),
                                 Ok(Err(CatalogError::Account)) => localized(zh,"当前来源账号凭据无效、已撤销或不可读取，请在设置中检查。","Provider credential invalid or revoked. Check Accounts in Settings."),
                                 Ok(Err(CatalogError::Service)) => localized(
                                     zh,
