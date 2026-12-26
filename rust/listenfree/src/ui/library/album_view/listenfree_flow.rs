@@ -13,44 +13,13 @@
 //! - `music_player_desktop/pages/SettingsPage.qml` (line 848)
 //! - `music_player_desktop/translations/en_US.json`
 //!
-//! Integration boundaries & honest limitations:
-//! - **Controlled widget (no SQLite, networking, routing, or settings writes)**:
-//!   hosts inject [`FlowSnapshot`] and [`FlowConfig`], and subscribe to
-//!   [`FlowEvent`] via [`Self::set_on_event`] (always dispatched through
-//!   `cx.defer`). Does not alter `album_view.rs`, `Cargo.toml`, or settings.
-//! - **True ±28° Y-axis perspective requires Dot's GPU renderer callback**:
-//!   [`Self::set_perspective_renderer`] receives [`FlowCardRenderPayload`] with
-//!   exact 3D-projected `corners`, `artwork_corners`, `angle_deg`, `center`,
-//!   `clip_rect`, and shared `cover_target` / `cover_pixel_size` in
-//!   `#albumFlow`-local logical coordinates. While attached, pointer hover/click
-//!   hit-testing runs at stage level across each interactive card's actual
-//!   projected 4-corner quad (or flat rect on per-card fallback) in reverse
-//!   `(z_index, album_index)` order, and `OpenAlbumRequested` resolves
-//!   `source_frame`/`source_artwork` to projected geometry while also supplying
-//!   flat fallback geometry. When unset, this component renders honest flat GPUI
-//!   card chrome (exact `GlassSurface` gradient, border, shadow, cover
-//!   placeholder/image, typography, scale, opacity, offsets, and z-order) with
-//!   flat rectangular hitboxes and **NO** fake 2D skew/shear or horizontal
-//!   squash masquerading as 3D perspective.
-//! - **Vertically flipped artwork reflection requires Dot's GPU callback**:
-//!   [`Self::set_reflection_renderer`] receives [`FlowReflectionRenderPayload`]
-//!   (`274 * layoutScale`, `flip_y = true`, `layer_opacity = 0.18`,
-//!   `item_opacity = [1.0, 0.82, 0.42, 0.0]`, 3-stop mask, shared decode key)
-//!   in the same `#albumFlow`-local coordinate space. When unset, only the
-//!   clipped `#reflectionClip` slot and 3-stop fade mask are mounted — **NO**
-//!   unflipped upright image pretending to be a vertical reflection.
-//! - **Not marked production-ready until both GPU callbacks are wired**:
-//!   [`Self::is_production_flow_ready`] returns `false` unless both
-//!   `perspective_renderer` and `reflection_renderer` are supplied.
-//! - **No network cover fetches**: `http(s)://` / `image://` URIs fall back to
-//!   the `#8597a5` + music glyph placeholder; local DB albums reuse
-//!   `ManagedImageKey::Album(id)`, local paths use `ManagedImageKey::track_file`,
-//!   and `!db://` / `!bundled:` internal assets use `gpui::img`.
-//! - **Bounded window & cache-friendly decode**: at most 9 delegates (`±4`) and
-//!   at most 7 loaded covers (`±3`) are active, fitting inside `ManagedImage`'s
-//!   16-slot global `RENDER_CACHE` without cache thrashing or full-library scans.
-//! - **Zero idle redraws**: `window.request_animation_frame()` is invoked only
-//!   while [`FlowState::tick`] reports active motion.
+//! The production native path uses GPUI's isolated projective-layer shader on
+//! D3D11/WGPU (Metal companion), exact projected hit targets, and a flipped,
+//! alpha-masked reflection of the same decoded cover. The old controlled GPU
+//! callback contracts remain available without introducing a second layout.
+//! No per-card database/network requests: bounded ±4 delegates and ±3 cover
+//! decode prefetch share the existing ManagedImage LRU. Static frames do not
+//! request animation. The host owns routing, filtering and persisted index.
 
 pub mod layout;
 pub mod model;
@@ -60,10 +29,10 @@ mod tests;
 use std::{cell::Cell, path::Path, rc::Rc, time::Instant};
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, CursorStyle, ElementId, FocusHandle, Focusable,
+    AnyElement, App, Bounds, ClickEvent, Context, CursorStyle, Element, ElementId, FocusHandle, Focusable, GlobalElementId, InspectorElementId, LayoutId, Pixels,
     FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollWheelEvent, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img, linear_color_stop,
+    StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img, linear_color_stop, point, size,
     linear_gradient, prelude::FluentBuilder, px, rgb, rgba,
 };
 
@@ -181,6 +150,46 @@ fn three_stop_vertical_gradient(
         )
 }
 
+/// Paint-only wrapper around the existing exact card visual. Its child lays out
+/// in a centered staging rectangle; projected hit testing stays in FlowState.
+struct ProjectedVisual {
+    child: AnyElement,
+    source: RectF32,
+    source_center: PointF32,
+    target_center: PointF32,
+    clip: RectF32,
+    angle: f32,
+    distance: f32,
+    flip_y: bool,
+}
+impl IntoElement for ProjectedVisual {
+    type Element = Self;
+    fn into_element(self) -> Self { self }
+}
+impl Element for ProjectedVisual {
+    type RequestLayoutState=();
+    type PrepaintState=();
+    fn id(&self) -> Option<ElementId> { None }
+    fn source_location(&self)->Option<&'static std::panic::Location<'static>> { None }
+    fn request_layout(&mut self,_:Option<&GlobalElementId>,_:Option<&InspectorElementId>,
+        window:&mut Window,cx:&mut App)->(LayoutId,()) {
+        (self.child.request_layout(window,cx),())
+    }
+    fn prepaint(&mut self,_:Option<&GlobalElementId>,_:Option<&InspectorElementId>,
+        _:Bounds<Pixels>,_:&mut (),window:&mut Window,cx:&mut App) {
+        self.child.prepaint(window,cx);
+    }
+    fn paint(&mut self,_:Option<&GlobalElementId>,_:Option<&InspectorElementId>,
+        bounds:Bounds<Pixels>,_:&mut (),_:&mut (),window:&mut Window,cx:&mut App) {
+        let origin=point(bounds.origin.x-px(self.source.x),bounds.origin.y-px(self.source.y));
+        let mk_point=|p:PointF32|point(origin.x+px(p.x),origin.y+px(p.y));
+        let mk_bounds=|r:RectF32|Bounds{origin:mk_point(PointF32::new(r.x,r.y)),size:size(px(r.width),px(r.height))};
+        window.with_projective_layer(mk_bounds(self.source),mk_point(self.source_center),
+            mk_point(self.target_center),mk_bounds(self.clip),self.angle,self.distance,
+            self.flip_y,|window|self.child.paint(window,cx));
+    }
+}
+
 /// Controlled GPUI view for ListenFree's original album Cover Flow page.
 pub struct ListenFreeAlbumFlow {
     id: ElementId,
@@ -189,6 +198,7 @@ pub struct ListenFreeAlbumFlow {
     state: FlowState,
     viewport_override: Option<(f32, f32)>,
     on_event: Option<FlowEventHandler>,
+    native_gpu: bool,
     perspective_renderer: Option<FlowPerspectiveCardRenderer>,
     reflection_renderer: Option<FlowReflectionRenderer>,
     /// Window-space logical origin of `#library-album-flow`, updated in `canvas` prepaint.
@@ -209,6 +219,7 @@ impl ListenFreeAlbumFlow {
             state: FlowState::new(config),
             viewport_override: None,
             on_event: None,
+            native_gpu: false,
             perspective_renderer: None,
             reflection_renderer: None,
             stage_origin: Rc::new(Cell::new(None)),
@@ -222,9 +233,15 @@ impl ListenFreeAlbumFlow {
         self.on_event = handler;
     }
 
+    /// Activate the pinned GPUI device-space isolation/composite implementation.
+    pub fn enable_native_gpu(&mut self) {
+        self.native_gpu = true;
+        self.state.set_geometry_mode(FlowGeometryMode::Projected3D);
+    }
+
     /// Attaches Dot's GPU renderer for true ±28° Y-axis perspective cards.
     pub fn set_perspective_renderer(&mut self, renderer: Option<FlowPerspectiveCardRenderer>) {
-        let mode = if renderer.is_some() {
+        let mode = if self.native_gpu || renderer.is_some() {
             FlowGeometryMode::Projected3D
         } else {
             FlowGeometryMode::FlatFallback
@@ -266,11 +283,11 @@ impl ListenFreeAlbumFlow {
     }
 
     pub fn supports_true_perspective(&self) -> bool {
-        self.perspective_renderer.is_some()
+        self.native_gpu || self.perspective_renderer.is_some()
     }
 
     pub fn supports_flipped_reflection(&self) -> bool {
-        self.reflection_renderer.is_some()
+        self.native_gpu || self.reflection_renderer.is_some()
     }
 
     /// Returns `true` only once both GPU perspective and flipped-reflection
@@ -388,9 +405,8 @@ impl ListenFreeAlbumFlow {
         }
     }
 
-    /// Flat honest GPUI fallback chrome used ONLY while Dot's GPU ±28° Y-axis
-    /// perspective callback is unattached. Deliberately avoids any 2D skew or
-    /// horizontal squash so planar tilt never masquerades as 3D perspective.
+    /// Original flat card visual. The native projection transforms this entire
+    /// subtree, including both text lines, cover, border and shadow together.
     fn render_flat_card_visual(
         &self,
         payload: &FlowCardRenderPayload,
@@ -514,6 +530,48 @@ impl ListenFreeAlbumFlow {
             .into_any_element()
     }
 
+    fn render_native_card(&self,payload:&FlowCardRenderPayload,metrics:&FlowMetrics,
+        palette:FlowPalette,dpr:f32)->AnyElement {
+        // The center card can draw normally: zero rotation is identical.
+        if payload.angle_deg.abs()<0.0001 {
+            return self.render_flat_card_visual(payload,metrics,palette,dpr);
+        }
+        let mut staged=payload.clone();
+        let b=payload.unprojected_bounds;
+        let x=((metrics.flow_width-b.width)*0.5).max(0.0);
+        let y=((metrics.flow_height-b.height)*0.5).max(0.0);
+        staged.unprojected_bounds.x=x;
+        staged.unprojected_bounds.y=y;
+        staged.artwork_unprojected_rect.x+=x-b.x;
+        staged.artwork_unprojected_rect.y+=y-b.y;
+        let child=self.render_flat_card_visual(&staged,metrics,palette,dpr);
+        let source=RectF32::new(x,y,b.width,b.height+layout::GLASS_SHADOW_OFFSET_Y);
+        ProjectedVisual { child,source,source_center:PointF32::new(x+b.width*0.5,y+b.height*0.5),
+            target_center:payload.center,clip:payload.clip_rect,angle:payload.angle_deg,
+            distance:payload.perspective_distance_px,flip_y:false }.into_any_element()
+    }
+
+    fn render_native_reflection(&self,payload:&FlowReflectionRenderPayload,metrics:&FlowMetrics)
+        ->Option<AnyElement> {
+        if payload.item_opacity<=0.001 || payload.rect.width<=0. || payload.rect.height<=0.
+            || payload.clip_rect.height<=0. { return None; }
+        let r=payload.rect;
+        let c=payload.clip_rect;
+        if r.x+r.width<c.x||r.x>c.x+c.width||r.y+r.height<c.y||r.y>c.y+c.height{return None;}
+        let x=((metrics.flow_width-r.width)*0.5).max(0.0);
+        let y=((metrics.flow_height-r.height)*0.5).max(0.0);
+        let source=RectF32::new(x,y,r.width,r.height);
+        let id=ElementId::Name(SharedString::from(format!("flow-reflect:{}:{}",payload.binding.album_index,payload.binding.album_id)));
+        let cover=render_cover_layer(id,&payload.cover_target,payload.cover_pixel_size)?;
+        let child=div().absolute().left(px(x)).top(px(y)).w(px(r.width)).h(px(r.height))
+            .overflow_hidden().opacity(payload.effective_opacity).child(cover).into_any_element();
+        // Compose only the reflected artwork; native shader applies the three
+        // original mask stops against the actual current background.
+        Some(ProjectedVisual {child,source,source_center:PointF32::new(x+r.width*0.5,y+r.height*0.5),
+            target_center:payload.center,clip:payload.clip_rect,angle:0.,
+            distance:layout::DEFAULT_PERSPECTIVE_DISTANCE_PX,flip_y:true}.into_any_element())
+    }
+
     /// Flat fallback rectangular hitbox used ONLY when no interactive card is
     /// rendered through Dot's GPU perspective callback.
     fn render_card_hitbox(
@@ -599,13 +657,24 @@ impl Render for ListenFreeAlbumFlow {
         let mut visual_elements = Vec::with_capacity(frame.cards.len());
         let mut flat_hitbox_cards = Vec::with_capacity(frame.cards.len());
         for card in &frame.cards {
-            if !card.visual_loaded {
+            if !card.visual_loaded { continue; }
+            let rect=card.corners.bounding_rect();
+            let clip=card.clip_rect;
+            if self.native_gpu && (card.opacity<=0.001 || rect.x+rect.width<clip.x ||
+                rect.x>clip.x+clip.width || rect.y+rect.height+layout::GLASS_SHADOW_OFFSET_Y<clip.y ||
+                rect.y>clip.y+clip.height || clip.width<=0. || clip.height<=0.) {
+                // The QML loader keeps distance-three covers ready. Lay out an
+                // invisible zero-sized image only; no draw or isolation pass.
+                let id=ElementId::Name(SharedString::from(format!("flow-art:{}:{}",card.binding.album_index,card.binding.album_id)));
+                if let Some(cover)=render_cover_layer(id,&card.cover_target,card.cover_pixel_size){
+                    visual_elements.push(div().absolute().size(px(0.)).child(cover).into_any_element());
+                }
                 continue;
             }
-            let projected_visual = self
-                .perspective_renderer
-                .as_ref()
-                .and_then(|renderer| renderer(card, &metrics, window, cx));
+            let projected_visual = if self.native_gpu {
+                Some(self.render_native_card(card,&metrics,palette,cfg.dpr))
+            } else { self.perspective_renderer.as_ref()
+                .and_then(|renderer| renderer(card, &metrics, window, cx)) };
             let card_mode = if projected_visual.is_some() {
                 FlowGeometryMode::Projected3D
             } else {
@@ -641,7 +710,11 @@ impl Render for ListenFreeAlbumFlow {
         // Build reflection elements ONLY via Dot's GPU flipped-UV renderer;
         // never emit an unflipped copy pretending to be a reflection.
         let mut reflection_elements = Vec::with_capacity(frame.reflections.len());
-        if let Some(renderer) = self.reflection_renderer.as_ref() {
+        if self.native_gpu {
+            for reflection in &frame.reflections {
+                if let Some(el)=self.render_native_reflection(reflection,&metrics) {reflection_elements.push(el);}
+            }
+        } else if let Some(renderer) = self.reflection_renderer.as_ref() {
             for reflection in &frame.reflections {
                 if let Some(el) = renderer(reflection, window, cx) {
                     reflection_elements.push(el);
@@ -656,6 +729,7 @@ impl Render for ListenFreeAlbumFlow {
         div()
             .id(self.id.clone())
             .track_focus(&self.focus_handle)
+            .tab_index(0)
             .relative()
             .w_full()
             .h_full()
@@ -809,7 +883,9 @@ impl Render for ListenFreeAlbumFlow {
                         // Reflection clip slot at z = 0 behind cards (`LibraryPage.qml:378-448`;
                         // cards have `z = 26..=30`). When `reflection_renderer` is unattached,
                         // keep the slot empty rather than painting an unflipped copy or mask slab.
-                        .child(
+                        .map(|stage| {
+                          if self.native_gpu { stage.children(reflection_elements) }
+                          else { stage.child(
                             div()
                                 .id("library-album-flow-reflections")
                                 .absolute()
@@ -841,7 +917,7 @@ impl Render for ListenFreeAlbumFlow {
                                             stops[1].0, stops[0].1, stops[1].1, stops[2].1,
                                         ))
                                 }),
-                        )
+                        ) } })
                         // Visual cards back-to-front (`z = 26..=30`).
                         .children(visual_elements)
                         // Flat fallback hitboxes only; empty in GPU true-perspective mode.

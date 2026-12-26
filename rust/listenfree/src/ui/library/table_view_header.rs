@@ -138,10 +138,7 @@ where
         let table_ref = self.table.clone();
         let is_album = Table::<T,C>::get_table_key() == "albums";
         let right = if is_album {
-            let s=cx.global::<meliora_settings::SettingsGlobal>().model.read(cx);
-            if s.interface.album_layout==meliora_settings::interface::AlbumLayout::Flow {
-                Some(div().text_size(px(12.)).text_color(theme.text_secondary).child(if s.interface.language.starts_with("zh") {"轮转待接入，暂用网格"} else {"Cover flow unavailable; showing grid"}))
-            } else {None}
+            None
         } else if T::supports_grid_view() {
             let view_mode = table_ref.read(cx).get_view_mode(cx);
             let is_grid = view_mode == TableViewMode::Grid;

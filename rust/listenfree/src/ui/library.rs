@@ -39,6 +39,7 @@ struct ScrollStateStorage {
     /// 「页面实例」粒度，四个固定字段装不下，哈希键天然覆盖任意多的专辑/
     /// 歌手/歌单。存取两侧都是原始 offset 值的原样往返（不做符号归一）。
     scroll_offsets: FxHashMap<ViewSwitchMessage, f32>,
+    flow_album_index: Option<usize>,
     files_expanded: Vec<PathBuf>,
     my_lists_state: Option<my_lists::MyListsNavigationState>,
 }
@@ -96,13 +97,14 @@ impl ScrollStateStorage {
         });
         Self {
             scroll_offsets,
+            flow_album_index:saved.get("album-flow").filter(|v|v.is_finite()&&**v>=0.).map(|v|*v as usize),
             my_lists_state,
             files_expanded: Vec::new(),
         }
     }
 
     fn persisted(&self) -> std::collections::HashMap<String, f32> {
-        self.scroll_offsets
+        let mut offsets:std::collections::HashMap<String,f32>=self.scroll_offsets
             .iter()
             .filter_map(|(k, v)| {
                 if !v.is_finite() {
@@ -110,7 +112,9 @@ impl ScrollStateStorage {
                 }
                 Some((persisted_scroll_key(*k)?, *v))
             })
-            .collect()
+            .collect();
+        if let Some(index)=self.flow_album_index{offsets.insert("album-flow".into(),index as f32);}
+        offsets
     }
 }
 
@@ -137,6 +141,7 @@ pub(crate) fn capture_library_scroll(cx: &App) -> std::collections::HashMap<Stri
         let view = view.read(cx);
         let mut state = view.scroll_state.clone();
         Library::save_scroll_state(&view.view, &mut state, cx);
+        Library::save_left_flow(&view.view,view.left_view.as_ref(),&mut state,cx);
         state.persisted()
     } else {
         cx.global::<Models>().library_scroll_offsets.clone()
@@ -325,6 +330,7 @@ pub struct Library {
     scroll_state: ScrollStateStorage,
     reclaim_focus: bool,
     remember_scroll: bool,
+    album_layout: meliora_settings::interface::AlbumLayout,
     _focus_lost_sub: Option<Subscription>,
 }
 
@@ -376,6 +382,7 @@ fn make_view(
                 .scroll_offsets
                 .get(&scroll_storage_key(message))
                 .copied(),
+            scroll_state.flow_album_index,
         )),
         ViewSwitchMessage::Tracks => LibraryView::Tracks(TrackView::new(
             cx,
@@ -489,10 +496,12 @@ impl Library {
     /// 这样重建出来的视图能恢复读者读到的位置。
     fn save_scroll_state(view: &LibraryView, scroll_state: &mut ScrollStateStorage, cx: &App) {
         let (key, offset): (ViewSwitchMessage, Option<f32>) = match view {
-            LibraryView::Album(v) => (
-                ViewSwitchMessage::Albums,
-                Some(v.read(cx).get_scroll_offset(cx)),
-            ),
+            LibraryView::Album(v) => {
+                if let Some(index)=v.read(cx).flow_index(cx){
+                    scroll_state.flow_album_index=Some(index);
+                    (ViewSwitchMessage::Albums,None)
+                } else {(ViewSwitchMessage::Albums,Some(v.read(cx).get_scroll_offset(cx)))}
+            },
             LibraryView::Tracks(v) => (
                 ViewSwitchMessage::Tracks,
                 Some(v.read(cx).get_scroll_offset(cx)),
@@ -542,6 +551,16 @@ impl Library {
         };
         if let Some(offset) = offset {
             scroll_state.scroll_offsets.insert(key, offset);
+        }
+    }
+
+    // A two-column detail page may leave Cover Flow interactive on the left.
+    // Capture its actual index too, without overwriting a regular grid offset.
+    fn save_left_flow(view:&LibraryView,left:Option<&LibraryView>,state:&mut ScrollStateStorage,cx:&App){
+        if !matches!(view,LibraryView::Album(_)) {
+            if let Some(LibraryView::Album(album))=left {
+                if let Some(index)=album.read(cx).flow_index(cx){state.flow_album_index=Some(index);}
+            }
         }
     }
 
@@ -607,6 +626,7 @@ impl Library {
                 &switcher_model,
                 move |this: &mut Library, m, message, cx| {
                     Self::save_scroll_state(&this.view, &mut this.scroll_state, cx);
+                    Self::save_left_flow(&this.view,this.left_view.as_ref(),&mut this.scroll_state,cx);
 
                     // 如果我们要离开一个偷走了焦点的视图（例如 PlaylistView），
                     // 就安排一次焦点回收，让 Library 的 div 在下一次渲染时重新拿到焦点。
@@ -760,9 +780,25 @@ impl Library {
                     if this.remember_scroll && !remember {
                         this.scroll_state = ScrollStateStorage::default();
                         let route = switcher_model.read(cx).current();
-                        this.view = make_view(&route, cx, &switcher_model, &this.scroll_state);
-                        this.left_view = None;
-                        this.right_view = None;
+                        // Native Flow already observes this setting and resets
+                        // its selected index to 0 like LibraryPage.qml.
+                        if !matches!(&this.view,LibraryView::Album(album) if album.read(cx).is_flow()) {
+                            this.view = make_view(&route, cx, &switcher_model, &this.scroll_state);
+                            this.left_view = None;
+                            this.right_view = None;
+                        }
+                    }
+                    let album_layout=changed.read(cx).interface.album_layout;
+                    if this.album_layout!=album_layout {
+                        if remember {
+                            Library::save_scroll_state(&this.view,&mut this.scroll_state,cx);
+                            Library::save_left_flow(&this.view,this.left_view.as_ref(),&mut this.scroll_state,cx);
+                        }
+                        this.album_layout=album_layout;
+                        let route=switcher_model.read(cx).current();
+                        this.view=make_view(&route,cx,&switcher_model,&this.scroll_state);
+                        this.left_view=None;
+                        this.right_view=None;
                     }
                     this.remember_scroll = remember;
                     this.sync_visible_views(&switcher_model, cx);
@@ -781,6 +817,7 @@ impl Library {
                 scroll_state,
                 reclaim_focus: true,
                 remember_scroll,
+                album_layout:settings.read(cx).interface.album_layout,
                 _focus_lost_sub: None,
             };
             library.sync_visible_views(&switcher_model, cx);
@@ -822,7 +859,7 @@ impl Render for Library {
                 // name editor. Do not steal focus from those controls.
                 #[cfg(feature = "online_sources")]
                 if matches!(this.view, LibraryView::OnlineCatalog(_) | LibraryView::Radio(_) | LibraryView::OnlinePlaylists(_)) { return; }
-                if !matches!(this.view, LibraryView::MyLists(_)) {
+                if !matches!(this.view, LibraryView::MyLists(_) | LibraryView::Album(_)) {
                     this.focus_handle.focus(window, _cx);
                 }
             }));
@@ -868,6 +905,7 @@ impl Render for Library {
                 .w_full()
                 .when(
                     !full_width
+                        && !matches!(view, LibraryView::Album(album) if album.read(cx).is_flow())
                         && !matches!(
                             view,
                             LibraryView::MyLists(_)
@@ -1108,5 +1146,20 @@ pub(crate) fn observe_scan_for_table<
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod flow_scroll_storage_tests {
+    use super::*;
+    #[::core::prelude::v1::test]
+    fn cover_flow_index_is_not_grid_scroll_pixels(){
+        let saved=std::collections::HashMap::from([("albums".to_string(),-428.0),("album-flow".to_string(),13.)]);
+        let state=ScrollStateStorage::from_saved(&saved);
+        assert_eq!(state.flow_album_index,Some(13));
+        assert_eq!(state.scroll_offsets.get(&ViewSwitchMessage::Albums),Some(&-428.));
+        assert_eq!(state.persisted(),saved);
+        let invalid=std::collections::HashMap::from([("album-flow".into(),f32::NAN)]);
+        assert_eq!(ScrollStateStorage::from_saved(&invalid).flow_album_index,None);
     }
 }

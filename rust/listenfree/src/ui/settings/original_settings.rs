@@ -267,9 +267,9 @@ fn select(key: &str, value: &str, cx: &mut App) {
                 }
             });
         }
-        ("appearance.albumLayout", "Grid" | "Mosaic") => {
+        ("appearance.albumLayout", "Flow" | "Grid" | "Mosaic") => {
             use meliora_settings::interface::AlbumLayout;
-            save(cx, |s| s.interface.album_layout = if value == "Mosaic" { AlbumLayout::Mosaic } else { AlbumLayout::Grid });
+            save(cx, |s| s.interface.album_layout = match value {"Mosaic"=>AlbumLayout::Mosaic,"Flow"=>AlbumLayout::Flow,_=>AlbumLayout::Grid});
             cx.refresh_windows();
         }
         ("nowPlaying.backgroundStyle", "SolidMaterial" | "BlurredArtwork" | "DynamicFlow") => {
@@ -1236,9 +1236,7 @@ impl OriginalSettings {
             let key = r.key;
             let mut d = dropdown::<&'static str>(key).w(px(206.)).selected(value);
             for o in r.options {
-                d = if key == "appearance.albumLayout" && o.value == "Flow" {
-                    d.disabled_option(o.value, L("轮转（待接入）", "Cover flow (pending)").get(chinese))
-                } else if key == "background.type" {
+                d = if key == "background.type" {
                     match o.value {
                         "Color" => d.option(o.value,o.label.get(chinese)),
                         "AutoCover" => d.option(o.value,o.label.get(chinese)),

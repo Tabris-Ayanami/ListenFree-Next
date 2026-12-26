@@ -218,10 +218,26 @@ index 94ac002..0f14b3f 100644
  
                      let items = if y_flipped {
 diff --git a/crates/gpui/src/scene.rs b/crates/gpui/src/scene.rs
-index 0a8205c..3db31ea 100644
+index 0a8205c..ab409fd 100644
 --- a/crates/gpui/src/scene.rs
 +++ b/crates/gpui/src/scene.rs
-@@ -100,9 +100,12 @@ impl Scene {
+@@ -43,6 +43,7 @@ pub struct Scene {
+     pub(crate) paint_operations: Vec<PaintOperation>,
+     primitive_bounds: BoundsTree<ScaledPixels>,
+     layer_stack: Vec<DrawOrder>,
++    projective_barrier_floor: DrawOrder,
+     pub shadows: Vec<Shadow>,
+     pub quads: Vec<Quad>,
+     pub paths: Vec<Path<ScaledPixels>>,
+@@ -61,6 +62,7 @@ impl Scene {
+         self.paint_operations.clear();
+         self.primitive_bounds.clear();
+         self.layer_stack.clear();
++        self.projective_barrier_floor=0;
+         self.paths.clear();
+         self.shadows.clear();
+         self.quads.clear();
+@@ -100,9 +102,12 @@ impl Scene {
  
      pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
          let mut primitive = primitive.into();
@@ -237,7 +253,29 @@ index 0a8205c..3db31ea 100644
  
          // Content-filter boundaries must always be inserted as matched pairs — dropping one
          // (e.g. for an empty clipped region) would orphan its partner and corrupt the renderer's
-@@ -706,7 +709,7 @@ impl From<Quad> for Primitive {
+@@ -131,6 +136,7 @@ impl Scene {
+             self.layer_stack
+                 .last()
+                 .copied()
++                .filter(|order| *order >= self.projective_barrier_floor)
+                 .unwrap_or_else(|| self.primitive_bounds.insert(clipped_bounds))
+         };
+         match &mut primitive {
+@@ -173,6 +179,13 @@ impl Scene {
+             }
+             Primitive::FilterBoundary(boundary) => {
+                 boundary.order = order;
++                if boundary.projection.is_some() {
++                    // The staged source need not overlap its projected destination.
++                    // Force both the source and later siblings across the drawing
++                    // barrier, even under an older enclosing paint_layer.
++                    self.projective_barrier_floor=order+1;
++                    self.primitive_bounds.set_order_floor(order+1);
++                }
+                 if !boundary.is_start {
+                     // A closed content-filter group is a draw-order barrier: everything painted
+                     // afterwards must sort above the group's end marker so it can't fall back
+@@ -706,7 +719,7 @@ impl From<Quad> for Primitive {
  #[expect(missing_docs)]
  pub struct Underline {
      pub order: DrawOrder,
@@ -246,7 +284,85 @@ index 0a8205c..3db31ea 100644
      pub bounds: Bounds<ScaledPixels>,
      pub content_mask: ContentMask<ScaledPixels>,
      pub color: SceneHsla,
-@@ -891,6 +894,22 @@ impl TransformationMatrix {
+@@ -770,6 +783,69 @@ impl From<BackdropFilter> for Primitive {
+     }
+ }
+ 
++/// A device-space projective transform of one isolated UI subtree. The source
++/// and destination centers can differ, permitting a visible card to be painted
++/// into the same reusable on-screen staging rectangle before projection.
++#[derive(Debug, Clone, Copy)]
++#[expect(missing_docs)]
++pub struct LayerProjection {
++    pub source: Bounds<ScaledPixels>,
++    pub source_center: Point<ScaledPixels>,
++    pub destination_center: Point<ScaledPixels>,
++    pub sin_y: f32,
++    pub cos_y: f32,
++    pub distance: f32,
++    pub flip_y: bool,
++    pub fade_region: [f32;4],
++}
++
++impl LayerProjection {
++    /// Return a conservative bounding box of the actual perspective plane.
++    pub fn destination_bounds(&self) -> Bounds<ScaledPixels> {
++        let mut lo = [f32::INFINITY; 2];
++        let mut hi = [f32::NEG_INFINITY; 2];
++        for x in [self.source.left().0, self.source.right().0] {
++            for y in [self.source.top().0, self.source.bottom().0] {
++                let lx = x - self.source_center.x.0;
++                let ly = (y - self.source_center.y.0) * if self.flip_y { -1.0 } else { 1.0 };
++                let q = self.distance / (self.distance + lx * self.sin_y);
++                let p = [self.destination_center.x.0 + lx * self.cos_y * q,
++                         self.destination_center.y.0 + ly * q];
++                for i in 0..2 { lo[i] = lo[i].min(p[i]); hi[i] = hi[i].max(p[i]); }
++            }
++        }
++        // One-pixel apron for bilinear edge sampling; the fragment rejects
++        // pixels outside the source plane.
++        Bounds::from_corners(point(ScaledPixels(lo[0].floor()-1.0), ScaledPixels(lo[1].floor()-1.0)),
++            point(ScaledPixels(hi[0].ceil()+1.0), ScaledPixels(hi[1].ceil()+1.0)))
++    }
++
++    /// Region that must be cleared before rendering this source, including the
++    /// bilinear sample apron. Coordinates are clamped to the actual target.
++    pub fn clear_rect(&self,width:u32,height:u32)->[u32;4] {
++        let x0=(self.source.left().0.floor()-2.).clamp(0.,width as f32) as u32;
++        let y0=(self.source.top().0.floor()-2.).clamp(0.,height as f32) as u32;
++        let x1=(self.source.right().0.ceil()+2.).clamp(0.,width as f32) as u32;
++        let y1=(self.source.bottom().0.ceil()+2.).clamp(0.,height as f32) as u32;
++        [x0,y0,x1.saturating_sub(x0),y1.saturating_sub(y0)]
++    }
++
++    /// Shader uniform (sin, cos, camera distance, normal or vertically flipped).
++    pub fn coefficients(&self) -> [f32; 4] {
++        [self.sin_y,self.cos_y,self.distance,if self.flip_y { -1.0 } else { 1.0 }]
++    }
++
++    /// Shader uniform: source center XY, destination center XY, in device pixels.
++    pub fn centers(&self) -> [f32; 4] {
++        [self.source_center.x.0,self.source_center.y.0,self.destination_center.x.0,self.destination_center.y.0]
++    }
++
++    /// Shader uniform: source origin and extent in device pixels.
++    pub fn source_rect(&self) -> [f32; 4] {
++        [self.source.origin.x.0,self.source.origin.y.0,self.source.size.width.0,self.source.size.height.0]
++    }
++}
++
+ /// The start or end marker of a content-filter (`filter`) isolation group. The element's
+ /// subtree is painted between a matched start/end pair; the renderer redirects that span into
+ /// an offscreen target, filters it, and composites it back at `bounds`. Produces the CSS
+@@ -786,6 +862,7 @@ pub struct FilterBoundary {
+     /// Inline capacity 4 (same struct size as 1 here — see [`BackdropFilter::filters`]).
+     pub filters: SmallVec<[ScaledFilter; 4]>,
+     pub opacity: f32,
++    pub projection: Option<LayerProjection>,
+     /// `true` for the start marker (opens the group), `false` for the end marker (closes it).
+     pub is_start: bool,
+ }
+@@ -891,6 +968,22 @@ impl TransformationMatrix {
          }
      }
  
@@ -269,7 +385,7 @@ index 0a8205c..3db31ea 100644
      /// Apply transformation to a point, mainly useful for debugging
      pub fn apply(&self, point: Point<Pixels>) -> Point<Pixels> {
          let input = [point.x.0, point.y.0];
-@@ -910,11 +929,141 @@ impl Default for TransformationMatrix {
+@@ -910,11 +1003,141 @@ impl Default for TransformationMatrix {
      }
  }
  
@@ -411,7 +527,7 @@ index 0a8205c..3db31ea 100644
      pub pad: u32,
      pub bounds: Bounds<ScaledPixels>,
      pub content_mask: ContentMask<ScaledPixels>,
-@@ -953,7 +1102,8 @@ impl From<SubpixelSprite> for Primitive {
+@@ -953,7 +1176,8 @@ impl From<SubpixelSprite> for Primitive {
  #[expect(missing_docs)]
  pub struct PolychromeSprite {
      pub order: DrawOrder,
@@ -421,6 +537,39 @@ index 0a8205c..3db31ea 100644
      pub grayscale: PaddedBool32,
      pub opacity: f32,
      pub bounds: Bounds<ScaledPixels>,
+@@ -1223,6 +1447,7 @@ mod tests {
+             corner_radii: Corners::default(),
+             filters: smallvec::smallvec![ScaledFilter::Blur(sp(8.0))],
+             opacity: 1.0,
++            projection: None,
+             is_start,
+         }
+     }
+@@ -1275,6 +1500,24 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn projective_group_orders_nonoverlapping_source_under_older_layer() {
++        let mut scene=Scene::default();
++        scene.push_layer(full_bounds());
++        scene.insert_primitive(quad());
++        let source=detached_quad().bounds;
++        let p=LayerProjection{source,source_center:source.center(),destination_center:full_bounds().center(),
++            sin_y:0.0,cos_y:1.0,distance:400.,flip_y:false,fade_region:[0.;4]};
++        let start=FilterBoundary{projection:Some(p),bounds:p.destination_bounds(),filters:SmallVec::new(),..boundary(true)};
++        scene.insert_primitive(start.clone());
++        scene.insert_primitive(detached_quad());
++        scene.insert_primitive(FilterBoundary{is_start:false,..start});
++        scene.insert_primitive(quad());
++        scene.pop_layer();
++        assert_eq!(batch_kinds(&mut scene),vec!["quad","start","quad","end","quad"]);
++        assert_eq!(p.clear_rect(256,256),[198,198,58,58]);
++    }
++
+     // Note: this validates only the *scene ordering* of nested filter boundaries (start/child/
+     // end interleaving), not that a renderer actually isolates both levels — that depends on the
+     // backend's group-texture pool (see MAX_FILTER_DEPTH) and is exercised by the `blur` example.
 diff --git a/crates/gpui/src/style.rs b/crates/gpui/src/style.rs
 index 63fb973..8b690e7 100644
 --- a/crates/gpui/src/style.rs
@@ -522,7 +671,7 @@ index 63fb973..8b690e7 100644
                          BackgroundTag::LinearGradient => color
                              .colors
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index dfacb4f..4ffa6f5 100644
+index dfacb4f..7dada68 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
 @@ -1070,6 +1070,88 @@ enum InputModality {
@@ -809,7 +958,67 @@ index dfacb4f..4ffa6f5 100644
              .map(|filter| filter.scale(scale_factor))
              .collect();
          if filters.is_empty() {
-@@ -4271,6 +4440,72 @@ impl Window {
+@@ -4076,6 +4245,7 @@ impl Window {
+             corner_radii: corner_radii.scale(scale_factor),
+             filters,
+             opacity: 1.0,
++            projection: None,
+             is_start: true,
+         };
+ 
+@@ -4089,6 +4259,51 @@ impl Window {
+         result
+     }
+ 
++    /// Paint a visual-only subtree into an isolated GPU texture and apply a
++    /// genuine Y-axis pinhole projection (or vertical reflection) as a single
++    /// composite. The caller owns projected hit-testing. The source is painted
++    /// in window coordinates, while the destination is clipped by the current
++    /// content mask and the supplied destination clip; no source content leaks.
++    #[allow(clippy::too_many_arguments)]
++    pub fn with_projective_layer<R>(
++        &mut self,
++        source: Bounds<Pixels>,
++        source_center: Point<Pixels>,
++        destination_center: Point<Pixels>,
++        clip: Bounds<Pixels>,
++        angle_degrees: f32,
++        camera_distance: f32,
++        flip_y: bool,
++        f: impl FnOnce(&mut Self) -> R,
++    ) -> R {
++        self.invalidator.debug_assert_paint();
++        let scale = self.scale_factor();
++        let source = self.snap_bounds(source);
++        let (sin_y, cos_y) = angle_degrees.clamp(-60.0, 60.0).to_radians().sin_cos();
++        let source_center = source_center.map(|p| ScaledPixels(p.0 * scale));
++        let destination_center = destination_center.map(|p| ScaledPixels(p.0 * scale));
++        // Keep the entire plane strictly in front of the camera.
++        let max_x = (source.left().0 - source_center.x.0).abs().max((source.right().0-source_center.x.0).abs());
++        let distance = (camera_distance * scale).max(max_x * sin_y.abs() + 1.0);
++        let projection = crate::LayerProjection { source, source_center, destination_center,
++            sin_y, cos_y, distance, flip_y, fade_region: if flip_y { [clip.origin.y.0*scale, clip.size.height.0*scale, 0.48, 1.0] } else { [0.0;4] } };
++        let content_mask = ContentMask { bounds: self.snapped_content_mask().bounds.intersect(&self.snap_bounds(clip)) };
++        let boundary = FilterBoundary {
++            order: 0, bounds: projection.destination_bounds(), content_mask,
++            corner_radii: Corners::default(), filters: SmallVec::new(),
++            opacity: 1.0, projection: Some(projection), is_start: true,
++        };
++        self.next_frame.scene.insert_primitive(boundary.clone());
++        // The source is offscreen and must not be clipped by the destination
++        // stage. Children still apply their normal masks to their source bounds.
++        let inv = 1.0 / scale;
++        self.content_mask_stack.push(ContentMask { bounds: source.map(|p| Pixels(p.0 * inv)) });
++        let result = f(self);
++        self.content_mask_stack.pop();
++        self.next_frame.scene.insert_primitive(FilterBoundary { is_start: false, ..boundary });
++        result
++    }
++
+     /// Paint one or more quads into the scene for the next frame at the current stacking context.
+     /// Quads are colored rectangular regions with an optional background, border, and corner radius.
+     /// see [`fill`], [`outline`], and [`quad`] to construct this type.
+@@ -4271,6 +4486,72 @@ impl Window {
          });
      }
  
@@ -882,7 +1091,7 @@ index dfacb4f..4ffa6f5 100644
      /// Paints a monochrome (non-emoji) glyph into the scene for the next frame at the current z-index.
      ///
      /// The y component of the origin is the baseline of the glyph.
-@@ -4326,31 +4561,40 @@ impl Window {
+@@ -4326,31 +4607,40 @@ impl Window {
                      Ok(Some((size, Cow::Owned(bytes))))
                  })?
                  .expect("Callback above only errors or returns Some");
@@ -930,7 +1139,7 @@ index dfacb4f..4ffa6f5 100644
                  });
              }
          }
-@@ -4392,6 +4636,7 @@ impl Window {
+@@ -4392,6 +4682,7 @@ impl Window {
          font_size: Pixels,
      ) -> Result<()> {
          self.invalidator.debug_assert_paint();
@@ -938,7 +1147,7 @@ index dfacb4f..4ffa6f5 100644
  
          let scale_factor = self.scale_factor();
          let glyph_origin = origin.scale(scale_factor);
-@@ -4417,19 +4662,46 @@ impl Window {
+@@ -4417,19 +4708,46 @@ impl Window {
                  })?
                  .expect("Callback above only errors or returns Some");
  
@@ -989,7 +1198,7 @@ index dfacb4f..4ffa6f5 100644
                  content_mask,
                  tile,
                  opacity,
-@@ -4519,8 +4791,26 @@ impl Window {
+@@ -4519,8 +4837,26 @@ impl Window {
          data: Arc<RenderImage>,
          frame_index: usize,
          grayscale: bool,
@@ -1016,7 +1225,7 @@ index dfacb4f..4ffa6f5 100644
  
          let visible_bounds = bounds.intersect(&image_bounds);
          if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
-@@ -4598,7 +4888,7 @@ impl Window {
+@@ -4598,7 +4934,7 @@ impl Window {
  
          self.next_frame.scene.insert_primitive(PolychromeSprite {
              order: 0,
@@ -1026,7 +1235,7 @@ index dfacb4f..4ffa6f5 100644
              bounds: visible_bounds_snapped,
              content_mask,
 diff --git a/crates/gpui_macos/src/metal_renderer.rs b/crates/gpui_macos/src/metal_renderer.rs
-index 7c5aef6..a8b9f3f 100644
+index 7c5aef6..9905260 100644
 --- a/crates/gpui_macos/src/metal_renderer.rs
 +++ b/crates/gpui_macos/src/metal_renderer.rs
 @@ -21,6 +21,7 @@ use gpui::{
@@ -1037,8 +1246,52 @@ index 7c5aef6..a8b9f3f 100644
      })
  }
  #[cfg(any(test, feature = "test-support"))]
+@@ -195,7 +196,16 @@ struct BlurUniform {
+     /// Spacing between taps in pixels (gaussian passes only); >1 lets `tap_count` taps span very
+     /// large radii without truncating the gaussian, matching the wgpu backend.
+     tap_step: f32,
++    projection: [f32; 4],
++    projection_centers: [f32; 4],
++    projection_source: [f32; 4],
++    projection_fade: [f32; 4],
+ }
++const _: () = {
++    assert!(std::mem::size_of::<BlurUniform>() == 144);
++    assert!(std::mem::offset_of!(BlurUniform, projection) == 80);
++};
++
+ 
+ impl Default for BlurUniform {
+     fn default() -> Self {
+@@ -210,6 +220,10 @@ impl Default for BlurUniform {
+             clip_rounded: 0.0,
+             downsample: 0.0,
+             tap_step: 0.0,
++            projection: [0.0; 4],
++            projection_centers: [0.0; 4],
++            projection_source: [0.0; 4],
++            projection_fade: [0.0;4],
+         }
+     }
+ }
+@@ -1151,7 +1165,14 @@ impl MetalRenderer {
+                     } else if let Some((boundary, parent, isolated)) = filter_stack.pop() {
+                         if isolated {
+                             command_encoder.end_encoding();
+-                            if let (Some(ping), Some(pong)) =
++                            if let Some(p) = boundary.projection {
++                                self.run_metal_blur_pass(command_buffer,&self.blur_composite_pipeline_state,
++                                    parent,current_target,viewport_size,
++                                    BlurUniform { bounds: boundary.bounds, content_mask: boundary.content_mask.bounds,
++                                        opacity: boundary.opacity,projection:p.coefficients(),
++                                        projection_centers:p.centers(),projection_source:p.source_rect(),projection_fade:p.fade_region,
++                                        ..Default::default() },true);
++                            } else if let (Some(ping), Some(pong)) =
+                                 (blur_ping_owned.as_deref(), blur_pong_owned.as_deref())
+                             {
+                                 self.metal_blur_and_composite(
 diff --git a/crates/gpui_macos/src/shaders.metal b/crates/gpui_macos/src/shaders.metal
-index 155ceae..b5076b9 100644
+index 155ceae..63c5f31 100644
 --- a/crates/gpui_macos/src/shaders.metal
 +++ b/crates/gpui_macos/src/shaders.metal
 @@ -618,10 +618,49 @@ fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
@@ -1230,8 +1483,44 @@ index 155ceae..b5076b9 100644
      case 3: {
          // checkerboard
          float size = background.gradient_angle_or_pattern_height;
+@@ -1304,6 +1399,10 @@ struct BlurParams {
+   // Spacing between taps in pixels (gaussian passes only); >1 lets `tap_count` taps span very
+   // large radii without truncating the gaussian.
+   float tap_step;
++  float4 projection;
++  float4 projection_centers;
++  float4 projection_source;
++  float4 projection_fade;
+ };
+ 
+ struct BlurVertexOutput {
+@@ -1390,6 +1489,24 @@ fragment float4 blur_composite_fragment(
+     constant BlurParams &params [[buffer(1)]],
+     constant Size_DevicePixels *viewport_size [[buffer(2)]]) {
+   constexpr sampler s(mag_filter::linear, min_filter::linear);
++  if (abs(params.projection.w)>0.5) {
++    float2 p=input.position.xy-params.projection_centers.zw;
++    float d=params.projection.z;
++    float denom=d*params.projection.y-p.x*params.projection.x;
++    if (denom<=0.0) return float4(0.0);
++    float x=p.x*d/denom;
++    float y=p.y*(d+x*params.projection.x)/d*params.projection.w;
++    float2 src=params.projection_centers.xy+float2(x,y);
++    float2 lo=params.projection_source.xy, hi=lo+params.projection_source.zw;
++    float2 span=float2(float(source.get_width()),float(source.get_height()));
++    if(any(src<lo)||any(src>=hi)||any(src<0.0)||any(src>=span)) return float4(0.0);
++    float coverage=1.0;
++    if(params.projection_fade.w>0.5){
++      float t=clamp((input.position.y-params.projection_fade.x)/max(params.projection_fade.y,1.0),0.0,1.0);
++      coverage=t<0.48?mix(1.0-22.0/255.0,1.0-184.0/255.0,t/0.48):mix(1.0-184.0/255.0,0.0,(t-0.48)/0.52);
++    }
++    return source.sample(s,src/span)*params.opacity*coverage;
++  }
+   // Sample the half-res blur by screen position, on the SAME fixed 2:1 grid the snapped downsample
+   // wrote (anchored at the origin, independent of viewport parity): 2 * the half-res texture size
+   // maps screen pixel p to half-res texel p/2 at every window size, so it doesn't wobble on resize.
 diff --git a/crates/gpui_wgpu/src/shaders.wgsl b/crates/gpui_wgpu/src/shaders.wgsl
-index 18e9a1f..0e1a26f 100644
+index 18e9a1f..1f51406 100644
 --- a/crates/gpui_wgpu/src/shaders.wgsl
 +++ b/crates/gpui_wgpu/src/shaders.wgsl
 @@ -407,6 +407,10 @@ fn prepare_gradient_color(tag: u32, color_space: u32,
@@ -1448,11 +1737,15 @@ index 18e9a1f..0e1a26f 100644
  }
  
  // --- surfaces --- //
-@@ -1382,11 +1500,13 @@ struct BlurParams {
+@@ -1382,11 +1500,17 @@ struct BlurParams {
      // 1.0 = snapped 2:1 box downsample (anchor the half-res grid to a fixed 2px grid at the origin
      // so a stationary element blurs identically at every window size); 0.0 = 1:1 copy (scene blit).
      downsample: f32,
 +    glass: vec4<f32>,
++    projection: vec4<f32>,
++    projection_centers: vec4<f32>,
++    projection_source: vec4<f32>,
++    projection_fade: vec4<f32>,
  }
  
  @group(1) @binding(0) var<uniform> blur_locals: BlurParams;
@@ -1462,7 +1755,40 @@ index 18e9a1f..0e1a26f 100644
  
  struct BlurVarying {
      @builtin(position) position: vec4<f32>,
-@@ -1460,7 +1580,7 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
+@@ -1407,6 +1531,7 @@ fn vs_blur_fullscreen(@builtin(vertex_index) vertex_id: u32) -> BlurVarying {
+ 
+ @fragment
+ fn fs_blur_downsample(input: BlurVarying) -> @location(0) vec4<f32> {
++    if (blur_locals.projection.w > 1.5) {return vec4<f32>(0.0);}
+     if (blur_locals.downsample > 0.5) {
+         // Snapped 2:1 box downsample. Half-res texel `px` samples source at full-res coordinate
+         // 2*px + 1 (the boundary between source texels 2*px and 2*px+1), so one bilinear tap
+@@ -1454,13 +1579,32 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
+         return vec4<f32>(0.0);
+     }
+ 
++    if (abs(blur_locals.projection.w) > 0.5) {
++        let p = input.position.xy - blur_locals.projection_centers.zw;
++        let d = blur_locals.projection.z;
++        let denom = d*blur_locals.projection.y-p.x*blur_locals.projection.x;
++        if (denom <= 0.0) { return vec4<f32>(0.0); }
++        let x=p.x*d/denom;
++        let y=p.y*(d+x*blur_locals.projection.x)/d*blur_locals.projection.w;
++        let src=blur_locals.projection_centers.xy+vec2<f32>(x,y);
++        let lo=blur_locals.projection_source.xy;
++        let hi=lo+blur_locals.projection_source.zw;
++        let span=vec2<f32>(textureDimensions(t_blur,0));
++        if (any(src<lo)||any(src>=hi)||any(src<vec2<f32>(0.0))||any(src>=span)) {return vec4<f32>(0.0);}
++        var coverage=1.0;
++        if(blur_locals.projection_fade.w>0.5){
++            let t=saturate((input.position.y-blur_locals.projection_fade.x)/max(blur_locals.projection_fade.y,1.0));
++            coverage=select(mix(1.0-184.0/255.0,0.0,(t-0.48)/0.52),mix(1.0-22.0/255.0,1.0-184.0/255.0,t/0.48),t<0.48);
++        }
++        return textureSampleLevel(t_blur,s_blur,src/span,0.0)*blur_locals.opacity*coverage;
++    }
+     // Sample the half-res blur by screen position, using the SAME fixed 2:1 grid the snapped
+     // downsample wrote (anchored at the origin, independent of viewport parity). `2*floor(W/2)` is
+     // the source span the half-res texture covers; dividing by it maps screen pixel p to half-res
      // texel p/2 at every window size, so the composite stays put rather than wobbling on resize.
      let blur_span = 2.0 * floor(globals.viewport_size * 0.5);
      let uv = input.position.xy / blur_span;
@@ -1471,7 +1797,7 @@ index 18e9a1f..0e1a26f 100644
  
      let corner_radii = Corners(
          blur_locals.corner_radii.x,
-@@ -1473,6 +1593,58 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
+@@ -1473,6 +1617,58 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
      // isn't sharply truncated at the edge; its shape comes from the blurred group's own alpha.
      let distance = quad_sdf(input.position.xy, blur_locals.bounds, corner_radii);
      let coverage = select(1.0, saturate(0.5 - distance), blur_locals.clip_rounded > 0.5);
@@ -1582,7 +1908,7 @@ index 8fd9364..455d96a 100644
      return out;
  }
 diff --git a/crates/gpui_wgpu/src/wgpu_renderer.rs b/crates/gpui_wgpu/src/wgpu_renderer.rs
-index fb63e9a..504fd77 100644
+index fb63e9a..3a0af5f 100644
 --- a/crates/gpui_wgpu/src/wgpu_renderer.rs
 +++ b/crates/gpui_wgpu/src/wgpu_renderer.rs
 @@ -17,6 +17,7 @@ use log::warn;
@@ -1593,16 +1919,26 @@ index fb63e9a..504fd77 100644
      })
  }
  #[cfg(not(target_family = "wasm"))]
-@@ -87,6 +88,8 @@ struct BlurParams {
+@@ -87,7 +88,18 @@ struct BlurParams {
      /// origin, so a stationary element blurs identically at every window size); 0.0 = 1:1 copy
      /// (the scene blit, which must not downsample). Downsample pass only.
      downsample: f32,
 +    // edge width, optical thickness, reflection intensity, zero or 2 + light_x
 +    glass: [f32; 4],
++    projection: [f32; 4],
++    projection_centers: [f32; 4],
++    projection_source: [f32; 4],
++    projection_fade: [f32; 4],
  }
++const _: () = {
++    assert!(std::mem::size_of::<BlurParams>() == 160);
++    assert!(std::mem::offset_of!(BlurParams, projection) == 96);
++};
++
  
  #[repr(C)]
-@@ -193,6 +196,9 @@ struct WgpuResources {
+ #[derive(Clone, Copy, Pod, Zeroable)]
+@@ -193,6 +205,9 @@ struct WgpuResources {
      blur_ping_view: Option<wgpu::TextureView>,
      blur_pong_texture: Option<wgpu::Texture>,
      blur_pong_view: Option<wgpu::TextureView>,
@@ -1612,7 +1948,7 @@ index fb63e9a..504fd77 100644
      /// Full-resolution offscreen targets a content-filter (`filter`) group renders into before
      /// being blurred and composited back. One per nesting level (indexed by depth) so nested
      /// content blurs isolate correctly, up to [`MAX_FILTER_DEPTH`]; deeper nests render inline.
-@@ -212,6 +218,8 @@ impl WgpuResources {
+@@ -212,6 +227,8 @@ impl WgpuResources {
          self.blur_ping_view = None;
          self.blur_pong_texture = None;
          self.blur_pong_view = None;
@@ -1621,7 +1957,7 @@ index fb63e9a..504fd77 100644
          self.group_textures.clear();
          self.group_views.clear();
      }
-@@ -606,6 +614,8 @@ impl WgpuRenderer {
+@@ -606,6 +623,8 @@ impl WgpuRenderer {
              blur_ping_view: None,
              blur_pong_texture: None,
              blur_pong_view: None,
@@ -1630,7 +1966,7 @@ index fb63e9a..504fd77 100644
              group_textures: Vec::new(),
              group_views: Vec::new(),
          };
-@@ -774,6 +784,16 @@ impl WgpuRenderer {
+@@ -774,6 +793,16 @@ impl WgpuRenderer {
                      ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                      count: None,
                  },
@@ -1647,7 +1983,7 @@ index fb63e9a..504fd77 100644
              ],
          });
  
-@@ -1213,6 +1233,7 @@ impl WgpuRenderer {
+@@ -1213,6 +1242,7 @@ impl WgpuRenderer {
                  &resources.scene_color_texture,
                  &resources.blur_ping_texture,
                  &resources.blur_pong_texture,
@@ -1655,7 +1991,7 @@ index fb63e9a..504fd77 100644
              ]
              .into_iter()
              .flatten()
-@@ -1295,6 +1316,21 @@ impl WgpuRenderer {
+@@ -1295,6 +1325,21 @@ impl WgpuRenderer {
              resources.group_views.push(v);
          }
      }
@@ -1677,7 +2013,7 @@ index fb63e9a..504fd77 100644
  
      pub fn set_subpixel_layout(&mut self, is_bgr: bool) {
          self.is_bgr = is_bgr;
-@@ -1437,6 +1473,20 @@ impl WgpuRenderer {
+@@ -1437,6 +1482,20 @@ impl WgpuRenderer {
              !scene.backdrop_filters.is_empty() || !scene.filter_boundaries.is_empty();
          if use_offscreen {
              self.ensure_blur_textures();
@@ -1698,15 +2034,72 @@ index fb63e9a..504fd77 100644
          }
  
          let frame_view = frame
-@@ -1702,6 +1752,7 @@ impl WgpuRenderer {
+@@ -1662,7 +1721,8 @@ impl WgpuRenderer {
+                                     drop(pass);
+                                     let parent = current_target.clone();
+                                     current_target = group_views[depth].clone();
+-                                    filter_stack.push((boundary, parent, true));
++                                    let projection=boundary.projection;
++                                    filter_stack.push((boundary, parent.clone(), true));
+                                     pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                         label: Some("filter_group"),
+                                         color_attachments: &[Some(
+@@ -1670,9 +1730,8 @@ impl WgpuRenderer {
+                                                 view: &current_target,
+                                                 resolve_target: None,
+                                                 ops: wgpu::Operations {
+-                                                    load: wgpu::LoadOp::Clear(
+-                                                        wgpu::Color::TRANSPARENT,
+-                                                    ),
++                                                    load: if projection.is_some() {wgpu::LoadOp::Load}
++                                                          else {wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)},
+                                                     store: wgpu::StoreOp::Store,
+                                                 },
+                                                 depth_slice: None,
+@@ -1681,12 +1740,32 @@ impl WgpuRenderer {
+                                         depth_stencil_attachment: None,
+                                         ..Default::default()
+                                     });
++                                    if let Some(p)=projection {
++                                        let [x,y,w,h]=p.clear_rect(self.surface_config.width,self.surface_config.height);
++                                        if w>0&&h>0 {
++                                            // Replace only the reused source rectangle + sample
++                                            // apron, never clear the whole window for each card.
++                                            let bind=self.make_blur_bind_group(BlurParams{
++                                                projection:[0.0,0.0,0.0,2.0],..Default::default()
++                                            },&parent,&parent);
++                                            let resources=self.resources();
++                                            pass.set_pipeline(&resources.pipelines.blur_downsample);
++                                            pass.set_bind_group(0,&resources.globals_bind_group,&[]);
++                                            pass.set_bind_group(1,&bind,&[]);
++                                            pass.set_scissor_rect(x,y,w,h);
++                                            pass.draw(0..3,0..1);
++                                            pass.set_scissor_rect(0,0,self.surface_config.width,self.surface_config.height);
++                                        }
++                                    }
+                                 } else {
+                                     filter_stack.push((boundary, current_target.clone(), false));
+                                 }
+                             } else if let Some((boundary, parent, isolated)) = filter_stack.pop() {
+                                 if isolated {
+                                     drop(pass);
++                                    if let Some(p) = boundary.projection {
++                                        self.projective_composite(&mut encoder, &current_target, &parent, &boundary, p);
++                                    } else {
+                                     self.blur_and_composite(
+                                         &mut encoder,
+                                         &current_target,
+@@ -1702,7 +1781,9 @@ impl WgpuRenderer {
                                          max_blur_radius(&boundary.filters),
                                          boundary.opacity,
                                          false,
 +                                        [0.0; 4],
                                      );
++                                    }
                                      current_target = parent;
                                      pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-@@ -1915,6 +1966,7 @@ impl WgpuRenderer {
+                                         label: Some("main_pass_continued"),
+@@ -1915,6 +1996,7 @@ impl WgpuRenderer {
          &self,
          params: BlurParams,
          source: &wgpu::TextureView,
@@ -1714,7 +2107,7 @@ index fb63e9a..504fd77 100644
      ) -> wgpu::BindGroup {
          let resources = self.resources();
          let slot = self.blur_params_slot.get() % BLUR_PARAMS_SLOTS;
-@@ -1947,6 +1999,10 @@ impl WgpuRenderer {
+@@ -1947,6 +2029,10 @@ impl WgpuRenderer {
                          binding: 2,
                          resource: wgpu::BindingResource::Sampler(&resources.surface_sampler),
                      },
@@ -1725,7 +2118,7 @@ index fb63e9a..504fd77 100644
                  ],
              })
      }
-@@ -1964,7 +2020,7 @@ impl WgpuRenderer {
+@@ -1964,7 +2050,7 @@ impl WgpuRenderer {
          params: BlurParams,
          scissor: [u32; 4],
      ) {
@@ -1734,7 +2127,37 @@ index fb63e9a..504fd77 100644
          let resources = self.resources();
          let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
              label: Some(label),
-@@ -2003,6 +2059,7 @@ impl WgpuRenderer {
+@@ -1987,6 +2073,29 @@ impl WgpuRenderer {
+         pass.draw(0..3, 0..1);
+     }
+ 
++    // Direct full-resolution projection. Reuses the isolated group texture and
++    // the normal composite pipeline; only its destination bounding quad is shaded.
++    fn projective_composite(&self, encoder: &mut wgpu::CommandEncoder,
++        source: &wgpu::TextureView, target: &wgpu::TextureView,
++        boundary: &FilterBoundary, p: gpui::LayerProjection) {
++        let params = BlurParams { bounds: boundary.bounds.into(),
++            content_mask: boundary.content_mask.bounds.into(), opacity: boundary.opacity,
++            projection: p.coefficients(), projection_centers: p.centers(),
++            projection_source: p.source_rect(), projection_fade:p.fade_region, ..Default::default() };
++        let bind_group = self.make_blur_bind_group(params,source,source);
++        let resources=self.resources();
++        let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
++            label:Some("projective_composite"), color_attachments:&[Some(wgpu::RenderPassColorAttachment {
++                view:target,resolve_target:None,
++                ops:wgpu::Operations{load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store},
++                depth_slice:None })], depth_stencil_attachment:None, ..Default::default()
++        });
++        pass.set_pipeline(&resources.pipelines.blur_composite);
++        pass.set_bind_group(0,&resources.globals_bind_group,&[]);
++        pass.set_bind_group(1,&bind_group,&[]);
++        pass.draw(0..4,0..1);
++    }
++
+     /// Blur `source` (full-resolution) and composite the result into `target`, clipped to
+     /// `bounds`/`corner_radii`/`content_mask` and modulated by `opacity`. Shared by the backdrop
+     /// and content-filter paths. Uses the half-resolution ping/pong textures as scratch.
+@@ -2003,6 +2112,7 @@ impl WgpuRenderer {
          opacity: f32,
          // Backdrop clips to the rounded rect; content (`filter`) bleeds past its bounds.
          clip_rounded: bool,
@@ -1742,7 +2165,7 @@ index fb63e9a..504fd77 100644
      ) {
          // Sigma is halved because the blur runs at half resolution.
          let sigma = (blur_radius * 0.5).max(0.0);
-@@ -2019,9 +2076,15 @@ impl WgpuRenderer {
+@@ -2019,9 +2129,15 @@ impl WgpuRenderer {
          let blur_width = (full_w / 2).max(1) as f32;
          let blur_height = (full_h / 2).max(1) as f32;
  
@@ -1761,7 +2184,7 @@ index fb63e9a..504fd77 100644
          let hw = (full_w / 2).max(1);
          let hh = (full_h / 2).max(1);
          let x0 = (((bounds.origin.x.0 - dilation) * 0.5).floor().max(0.0) as u32).min(hw);
-@@ -2053,12 +2116,20 @@ impl WgpuRenderer {
+@@ -2053,12 +2169,20 @@ impl WgpuRenderer {
              }
          };
  
@@ -1784,7 +2207,7 @@ index fb63e9a..504fd77 100644
              source,
              BlurParams {
                  downsample: 1.0,
-@@ -2071,7 +2142,7 @@ impl WgpuRenderer {
+@@ -2071,7 +2195,7 @@ impl WgpuRenderer {
              "blur_horizontal",
              &self.resources().pipelines.blur,
              &pong,
@@ -1793,7 +2216,7 @@ index fb63e9a..504fd77 100644
              BlurParams {
                  direction: [1.0 / blur_width, 0.0],
                  sigma,
-@@ -2112,9 +2183,11 @@ impl WgpuRenderer {
+@@ -2112,9 +2236,11 @@ impl WgpuRenderer {
              corner_radii,
              opacity,
              clip_rounded: if clip_rounded { 1.0 } else { 0.0 },
@@ -1806,7 +2229,7 @@ index fb63e9a..504fd77 100644
          let resources = self.resources();
          let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
              label: Some("blur_composite"),
-@@ -2158,6 +2231,11 @@ impl WgpuRenderer {
+@@ -2158,6 +2284,11 @@ impl WgpuRenderer {
              max_blur_radius(&filter.filters),
              filter.opacity,
              true,
@@ -1818,7 +2241,7 @@ index fb63e9a..504fd77 100644
          );
      }
  
-@@ -2168,7 +2246,7 @@ impl WgpuRenderer {
+@@ -2168,7 +2299,7 @@ impl WgpuRenderer {
          source: &wgpu::TextureView,
          frame_view: &wgpu::TextureView,
      ) {
@@ -1828,7 +2251,7 @@ index fb63e9a..504fd77 100644
          let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
              label: Some("scene_blit"),
 diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
-index ba71c34..4c9e254 100644
+index ba71c34..784cd8e 100644
 --- a/crates/gpui_windows/src/directx_renderer.rs
 +++ b/crates/gpui_windows/src/directx_renderer.rs
 @@ -7,7 +7,7 @@ use anyhow::{Context, Result};
@@ -1885,7 +2308,43 @@ index ba71c34..4c9e254 100644
                              )?;
                          }
                          Ok::<(), anyhow::Error>(())
-@@ -569,6 +579,7 @@ impl DirectXRenderer {
+@@ -550,7 +560,13 @@ impl DirectXRenderer {
+                             self.active_render_target = current_rtv.clone();
+                             unsafe {
+                                 if let Some(rtv) = current_rtv.as_ref() {
+-                                    ctx.ClearRenderTargetView(rtv, &[0.0; 4]);
++                                    if let (Some(p),Ok(ctx1))=(boundary.projection,ctx.cast::<ID3D11DeviceContext1>()) {
++                                        let [x,y,w,h]=p.clear_rect(self.width,self.height);
++                                        if w>0&&h>0 {
++                                            let rect=RECT{left:x as i32,top:y as i32,right:(x+w) as i32,bottom:(y+h) as i32};
++                                            ctx1.ClearView(rtv,&[0.0;4],Some(slice::from_ref(&rect)));
++                                        }
++                                    } else {ctx.ClearRenderTargetView(rtv, &[0.0; 4]);}
+                                 }
+                                 ctx.OMSetRenderTargets(Some(slice::from_ref(&current_rtv)), None);
+                             }
+@@ -559,7 +575,19 @@ impl DirectXRenderer {
+                         }
+                         Ok(())
+                     } else if let Some((parent_rtv, parent_srv, isolated)) = filter_stack.pop() {
+-                        let result = if isolated {
++                        let result = if isolated && boundary.projection.is_some() {
++                            let p = boundary.projection.unwrap();
++                            let viewport = self.resources.as_ref().context("resources missing")?.viewport;
++                            self.dx_blur_pass(
++                                &self.pipelines.blur_composite_vertex,&self.pipelines.blur_composite_fragment,
++                                &self.pipelines.blur_blend_composite,&parent_rtv,&current_srv,None,
++                                BlurParams { bounds: boundary.bounds, content_mask: boundary.content_mask.bounds,
++                                    opacity: boundary.opacity, projection: p.coefficients(),
++                                    projection_centers: p.centers(), projection_source: p.source_rect(), projection_fade:p.fade_region,
++                                    ..Default::default() },
++                                &viewport,D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,4,false,None,
++                            )
++                        } else if isolated {
+                             self.dx_blur_and_composite(
+                                 &current_srv,
+                                 &parent_rtv,
+@@ -569,6 +597,7 @@ impl DirectXRenderer {
                                  max_blur_radius(&boundary.filters),
                                  boundary.opacity,
                                  false,
@@ -1893,7 +2352,7 @@ index ba71c34..4c9e254 100644
                              )
                          } else {
                              Ok(())
-@@ -974,11 +985,13 @@ impl DirectXRenderer {
+@@ -974,11 +1003,13 @@ impl DirectXRenderer {
          blend: &ID3D11BlendState,
          target_rtv: &Option<ID3D11RenderTargetView>,
          source_srv: &Option<ID3D11ShaderResourceView>,
@@ -1907,7 +2366,7 @@ index ba71c34..4c9e254 100644
      ) -> Result<()> {
          let devices = self.devices.as_ref().context("devices missing")?;
          let ctx = &devices.device_context;
-@@ -988,7 +1001,18 @@ impl DirectXRenderer {
+@@ -988,7 +1019,18 @@ impl DirectXRenderer {
          unsafe {
              // Unbind any SRV at slot 0 so the target texture isn't simultaneously bound as input.
              ctx.PSSetShaderResources(0, Some(&null_srv));
@@ -1927,7 +2386,7 @@ index ba71c34..4c9e254 100644
                  ctx.ClearRenderTargetView(
                      target_rtv.as_ref().context("blur target view missing")?,
                      &[0.0; 4],
-@@ -1005,10 +1029,17 @@ impl DirectXRenderer {
+@@ -1005,10 +1047,17 @@ impl DirectXRenderer {
              ctx.PSSetConstantBuffers(1, Some(&blur_params));
              ctx.PSSetSamplers(0, Some(slice::from_ref(&self.globals.sampler)));
              ctx.PSSetShaderResources(0, Some(slice::from_ref(source_srv)));
@@ -1945,7 +2404,7 @@ index ba71c34..4c9e254 100644
          }
          Ok(())
      }
-@@ -1028,6 +1059,7 @@ impl DirectXRenderer {
+@@ -1028,6 +1077,7 @@ impl DirectXRenderer {
          opacity: f32,
          // Backdrop clips to the rounded rect; content (`filter`) bleeds past its bounds.
          clip_rounded: bool,
@@ -1953,7 +2412,7 @@ index ba71c34..4c9e254 100644
      ) -> Result<()> {
          // Sigma is halved because the blur runs at half resolution.
          let sigma = (blur_radius * 0.5).max(0.0);
-@@ -1047,6 +1079,34 @@ impl DirectXRenderer {
+@@ -1047,6 +1097,34 @@ impl DirectXRenderer {
          };
          let half_w = (self.width / 2).max(1);
          let half_h = (self.height / 2).max(1);
@@ -1988,7 +2447,7 @@ index ba71c34..4c9e254 100644
          let half_vp = D3D11_VIEWPORT {
              TopLeftX: 0.0,
              TopLeftY: 0.0,
-@@ -1066,13 +1126,31 @@ impl DirectXRenderer {
+@@ -1066,13 +1144,31 @@ impl DirectXRenderer {
              )
          };
  
@@ -2022,7 +2481,7 @@ index ba71c34..4c9e254 100644
              BlurParams {
                  downsample: 1.0,
                  ..Default::default()
-@@ -1081,13 +1159,15 @@ impl DirectXRenderer {
+@@ -1081,13 +1177,15 @@ impl DirectXRenderer {
              D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
              3,
              true,
@@ -2039,7 +2498,7 @@ index ba71c34..4c9e254 100644
              BlurParams {
                  direction: [1.0 / half_w as f32, 0.0],
                  sigma,
-@@ -1099,6 +1179,7 @@ impl DirectXRenderer {
+@@ -1099,6 +1197,7 @@ impl DirectXRenderer {
              D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
              3,
              true,
@@ -2047,7 +2506,7 @@ index ba71c34..4c9e254 100644
          )?;
          self.dx_blur_pass(
              &self.pipelines.blur_vertex,
-@@ -1106,6 +1187,7 @@ impl DirectXRenderer {
+@@ -1106,6 +1205,7 @@ impl DirectXRenderer {
              &self.pipelines.blur_blend_replace,
              &ping_rtv,
              &pong_srv,
@@ -2055,7 +2514,7 @@ index ba71c34..4c9e254 100644
              BlurParams {
                  direction: [0.0, 1.0 / half_h as f32],
                  sigma,
-@@ -1117,6 +1199,7 @@ impl DirectXRenderer {
+@@ -1117,6 +1217,7 @@ impl DirectXRenderer {
              D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
              3,
              true,
@@ -2063,7 +2522,7 @@ index ba71c34..4c9e254 100644
          )?;
          // Composite the blurred result into the target (preserving its contents).
          self.dx_blur_pass(
-@@ -1125,18 +1208,21 @@ impl DirectXRenderer {
+@@ -1125,18 +1226,21 @@ impl DirectXRenderer {
              &self.pipelines.blur_blend_composite,
              target_rtv,
              &ping_srv,
@@ -2085,7 +2544,7 @@ index ba71c34..4c9e254 100644
          )?;
          Ok(())
      }
-@@ -1158,11 +1244,13 @@ impl DirectXRenderer {
+@@ -1158,11 +1262,13 @@ impl DirectXRenderer {
              &self.pipelines.blur_blend_replace,
              target_rtv,
              source_srv,
@@ -2099,7 +2558,7 @@ index ba71c34..4c9e254 100644
          )
      }
  
-@@ -1376,6 +1464,7 @@ impl DirectXRenderPipelines {
+@@ -1376,6 +1482,7 @@ impl DirectXRenderPipelines {
          // Premultiplied (One / InvSrcAlpha) — the composite outputs a premultiplied blurred sample;
          // straight-alpha blending would darken the faded edges.
          let blur_blend_composite = create_blend_state_for_path_sprite(device)?;
@@ -2107,7 +2566,7 @@ index ba71c34..4c9e254 100644
  
          Ok(Self {
              shadow_pipeline,
-@@ -1395,6 +1484,7 @@ impl DirectXRenderPipelines {
+@@ -1395,6 +1502,7 @@ impl DirectXRenderPipelines {
              blur_params_buffer,
              blur_blend_replace,
              blur_blend_composite,
@@ -2115,33 +2574,47 @@ index ba71c34..4c9e254 100644
          })
      }
  }
-@@ -1473,7 +1563,7 @@ struct GlobalParams {
+@@ -1473,7 +1581,7 @@ struct GlobalParams {
      _pad: [u32; 3],
  }
  
 -/// Mirrors the `BlurParams` cbuffer (register b1) in `shaders.hlsl`. 80 bytes (a multiple of 16,
-+/// Mirrors the `BlurParams` cbuffer (register b1) in `shaders.hlsl`. 96 bytes (a multiple of 16,
++/// Mirrors the `BlurParams` cbuffer (register b1) in `shaders.hlsl` (a multiple of 16,
  /// as constant buffers require). Updated per blur pass via `update_buffer`.
  #[repr(C)]
  #[derive(Clone, Copy)]
-@@ -1495,6 +1585,8 @@ struct BlurParams {
+@@ -1495,7 +1603,18 @@ struct BlurParams {
      /// Spacing between taps in pixels (gaussian passes only); >1 lets `tap_count` taps span very
      /// large radii without truncating the gaussian, matching the wgpu backend.
      tap_step: f32,
 +    // edge width, optical thickness, reflection intensity, zero or 2 + light_x
 +    glass: [f32; 4],
++    projection: [f32; 4],
++    projection_centers: [f32; 4],
++    projection_source: [f32; 4],
++    projection_fade: [f32; 4],
  }
++const _: () = {
++    assert!(std::mem::size_of::<BlurParams>() == 160);
++    assert!(std::mem::offset_of!(BlurParams, projection) == 96);
++};
++
  
  impl Default for BlurParams {
-@@ -1510,6 +1602,7 @@ impl Default for BlurParams {
+     fn default() -> Self {
+@@ -1510,6 +1629,11 @@ impl Default for BlurParams {
              clip_rounded: 0.0,
              downsample: 0.0,
              tap_step: 0.0,
 +            glass: [0.0; 4],
++            projection: [0.0; 4],
++            projection_centers: [0.0; 4],
++            projection_source: [0.0; 4],
++            projection_fade: [0.0;4],
          }
      }
  }
-@@ -1950,7 +2043,7 @@ fn set_viewport(device_context: &ID3D11DeviceContext, width: f32, height: f32) -
+@@ -1950,7 +2074,7 @@ fn set_viewport(device_context: &ID3D11DeviceContext, width: f32, height: f32) -
  }
  
  #[inline]
@@ -2150,7 +2623,7 @@ index ba71c34..4c9e254 100644
      let desc = D3D11_RASTERIZER_DESC {
          FillMode: D3D11_FILL_SOLID,
          CullMode: D3D11_CULL_NONE,
-@@ -1959,7 +2052,7 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
+@@ -1959,7 +2083,7 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
          DepthBiasClamp: 0.0,
          SlopeScaledDepthBias: 0.0,
          DepthClipEnable: true.into(),
@@ -2159,7 +2632,7 @@ index ba71c34..4c9e254 100644
          MultisampleEnable: true.into(),
          AntialiasedLineEnable: false.into(),
      };
-@@ -1968,6 +2061,11 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
+@@ -1968,6 +2092,11 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
          device.CreateRasterizerState(&desc, Some(&mut state))?;
          state.unwrap()
      };
@@ -2172,7 +2645,7 @@ index ba71c34..4c9e254 100644
      Ok(())
  }
 diff --git a/crates/gpui_windows/src/shaders.hlsl b/crates/gpui_windows/src/shaders.hlsl
-index 579ac8d..b306e22 100644
+index 579ac8d..73062c1 100644
 --- a/crates/gpui_windows/src/shaders.hlsl
 +++ b/crates/gpui_windows/src/shaders.hlsl
 @@ -10,6 +10,7 @@ cbuffer GlobalParams: register(b0) {
@@ -2411,15 +2884,46 @@ index 579ac8d..b306e22 100644
      return color;
  }
  
-@@ -1281,6 +1398,7 @@ cbuffer BlurParams: register(b1) {
+@@ -1281,6 +1398,11 @@ cbuffer BlurParams: register(b1) {
      // Spacing between taps in pixels (gaussian passes only); >1 lets `blur_tap_count` taps span
      // very large radii without truncating the gaussian.
      float blur_tap_step;
 +    float4 blur_glass; // edge, optical thickness, reflection, zero or 2 + light_x
++    float4 blur_projection; // (sin Y, cos Y, camera distance, 0 or +/-1 for flip)
++    float4 blur_projection_centers;
++    float4 blur_projection_source;
++    float4 blur_projection_fade;
  };
  
  struct BlurVertexOutput {
-@@ -1368,6 +1486,51 @@ float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
+@@ -1352,6 +1474,26 @@ BlurCompositeVertexOutput blur_composite_vertex(uint vertex_id: SV_VertexID) {
+ }
+ 
+ float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
++    if (abs(blur_projection.w) > 0.5) {
++        float2 p = input.position.xy - blur_projection_centers.zw;
++        float d = blur_projection.z;
++        float denom = d * blur_projection.y - p.x * blur_projection.x;
++        if (denom <= 0.0) return 0.0;
++        float x = p.x * d / denom;
++        float y = p.y * (d + x * blur_projection.x) / d * blur_projection.w;
++        float2 src = blur_projection_centers.xy + float2(x, y);
++        float2 lo = blur_projection_source.xy;
++        float2 hi = lo + blur_projection_source.zw;
++        uint w,h; t_sprite.GetDimensions(w,h);
++        if (any(src < lo) || any(src >= hi) || any(src < 0.0) || any(src >= float2(w,h))) return 0.0;
++        float coverage = 1.0;
++        if (blur_projection_fade.w > 0.5) {
++            float t=saturate((input.position.y-blur_projection_fade.x)/max(blur_projection_fade.y,1.0));
++            float a= t<0.48 ? lerp(1.0-22.0/255.0,1.0-184.0/255.0,t/0.48) : lerp(1.0-184.0/255.0,0.0,(t-0.48)/0.52);
++            coverage=a;
++        }
++        return t_sprite.SampleLevel(s_sprite,src/float2(w,h),0.0) * blur_opacity * coverage;
++    }
+     // Sample the half-res blur by screen position, on the SAME fixed 2:1 grid the snapped downsample
+     // wrote (anchored at the origin, independent of viewport parity): 2 * the half-res texture size
+     // maps screen pixel p to half-res texel p/2 at every window size, so it doesn't wobble on resize.
+@@ -1368,6 +1510,51 @@ float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
      // Backdrop clips to the rounded rect (the panel has a defined shape); content blur bleeds past
      // its bounds like CSS `filter: blur`, so its shape comes from the blurred group's own alpha.
      float coverage = blur_clip_rounded > 0.5 ? saturate(0.5 - distance) : 1.0;
