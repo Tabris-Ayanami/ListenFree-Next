@@ -461,6 +461,74 @@ pub async fn list(
         .collect()
 }
 
+
+/// Narrow snapshot of actual searchable fields, keyed by stable playlist entry
+/// (local positive, catalog negative). No file paths, artwork or media requests.
+pub async fn filter_fields(
+    pool: &SqlitePool,
+    playlist_id: i64,
+) -> sqlx::Result<Vec<(i64, String, String, String)>> {
+    sqlx::query_as(
+        "SELECT pi.id,t.title,COALESCE(NULLIF(TRIM(t.artist_names),''),a.artist_display_override,''),COALESCE(a.title,'')
+         FROM playlist_item pi JOIN track t ON t.id=pi.track_id
+         LEFT JOIN album a ON a.id=t.album_id WHERE pi.playlist_id=?1
+         UNION ALL SELECT -id,title,COALESCE(artist,''),COALESCE(album,'')
+         FROM online_playlist_item WHERE playlist_id=?1",
+    )
+    .bind(playlist_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Reorder a stable entry relative to another stable entry in the complete
+/// playlist, not relative to the currently filtered indices. Both positions
+/// are read in the same transaction; hidden entries retain relative order.
+pub async fn move_relative(
+    pool: &SqlitePool,
+    playlist_id: i64,
+    source: i64,
+    anchor: i64,
+    after: bool,
+) -> sqlx::Result<bool> {
+    if source == anchor || source == 0 || anchor == 0 {
+        return Ok(false);
+    }
+    async fn position(
+        conn: &mut SqliteConnection,
+        playlist_id: i64,
+        key: i64,
+    ) -> sqlx::Result<Option<i64>> {
+        let id = key.checked_abs().ok_or_else(|| sqlx::Error::Protocol("invalid playlist key".into()))?;
+        let stmt = if key > 0 {
+            "SELECT position FROM playlist_item WHERE playlist_id=? AND id=?"
+        } else {
+            "SELECT position FROM online_playlist_item WHERE playlist_id=? AND id=?"
+        };
+        sqlx::query_scalar(stmt).bind(playlist_id).bind(id).fetch_optional(conn).await
+    }
+    let mut tx = pool.begin().await?;
+    let Some(old) = position(&mut tx, playlist_id, source).await? else {return Ok(false)};
+    let Some(anchor) = position(&mut tx, playlist_id, anchor).await? else {return Ok(false)};
+    // Move directly adjacent to the actual anchor, adjusted for removal.
+    let target = anchor.saturating_add(i64::from(after)).saturating_sub(i64::from(old < anchor));
+    if old == target {return Ok(false)}
+    let (lo, hi, delta) = if target < old {(target,old-1,1)} else {(old+1,target,-1)};
+    for stmt in [
+        "UPDATE playlist_item SET position=position+? WHERE playlist_id=? AND position BETWEEN ? AND ?",
+        "UPDATE online_playlist_item SET position=position+? WHERE playlist_id=? AND position BETWEEN ? AND ?",
+    ] {
+        sqlx::query(stmt).bind(delta).bind(playlist_id).bind(lo).bind(hi).execute(&mut *tx).await?;
+    }
+    let stmt=if source>0 {
+        "UPDATE playlist_item SET position=? WHERE playlist_id=? AND id=?"
+    }else{
+        "UPDATE online_playlist_item SET position=? WHERE playlist_id=? AND id=?"
+    };
+    sqlx::query(stmt).bind(target).bind(playlist_id).bind(source.abs()).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// Local-only playlists retain their existing indexed query and prefetch path.
 pub async fn list_for_view(
     pool: &SqlitePool,
@@ -586,6 +654,43 @@ mod tests {
         assert!(contains(&pool, copy, "kw", "64").await.unwrap());
         db::delete_playlist(&pool, copy).await.unwrap();
         assert_eq!(online_count(&pool, copy).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn filtered_relative_moves_preserve_hidden_entries_and_same_title_identity() {
+        let (_dir,pool)=create_test_pool("filtered-playlist-relative").await;
+        seed_library(&pool,1,5,1).await;
+        let pl=1;
+        let a=db::add_playlist_item(&pool,pl,1).await.unwrap();
+        assert!(add(&pool,pl,track("61","Hidden catalog")).await.unwrap());
+        let b=db::add_playlist_item(&pool,pl,2).await.unwrap();
+        // Current product deduplicates the exact same track ID; the fixture
+        // exercises same-title *different* local files with distinct entries.
+        sqlx::query("UPDATE track SET title=(SELECT title FROM track WHERE id=1) WHERE id=3").execute(&pool).await.unwrap();
+        let dup=db::add_playlist_item(&pool,pl,3).await.unwrap();
+        assert!(add(&pool,pl,track("62","Visible catalog")).await.unwrap());
+        let rows=list(&pool,pl,PlaylistTrackSortMethod::Custom).await.unwrap();
+        let hidden=rows[1].selection_key();
+        let visible=rows[4].selection_key();
+        assert_ne!(a,dup);
+        let fields=filter_fields(&pool,pl).await.unwrap();
+        assert_eq!(fields.len(),5);
+        assert_eq!(fields.iter().find(|x|x.0==hidden).unwrap().1,"Hidden catalog");
+        assert_eq!(fields.iter().find(|x|x.0==a).unwrap().1,fields.iter().find(|x|x.0==dup).unwrap().1);
+        assert!(move_relative(&pool,pl,dup,a,false).await.unwrap());
+        let keys=|rows:Vec<MixedPlaylistRow>| {
+            assert_eq!(rows.iter().map(MixedPlaylistRow::position).collect::<Vec<_>>(),vec![1,2,3,4,5]);
+            rows.iter().map(MixedPlaylistRow::selection_key).collect::<Vec<_>>()
+        };
+        assert_eq!(keys(list(&pool,pl,PlaylistTrackSortMethod::Custom).await.unwrap()),vec![dup,a,hidden,b,visible]);
+        assert!(move_relative(&pool,pl,a,visible,true).await.unwrap());
+        assert_eq!(keys(list(&pool,pl,PlaylistTrackSortMethod::Custom).await.unwrap()),vec![dup,hidden,b,visible,a]);
+        assert!(move_relative(&pool,pl,visible,dup,false).await.unwrap());
+        assert_eq!(keys(list(&pool,pl,PlaylistTrackSortMethod::Custom).await.unwrap()),vec![visible,dup,hidden,b,a]);
+        assert!(!move_relative(&pool,pl,visible,dup,false).await.unwrap());
+        assert!(!move_relative(&pool,pl,a,-99999,false).await.unwrap());
+        assert!(!move_relative(&pool,pl,99999,a,true).await.unwrap());
+        assert_eq!(keys(list(&pool,pl,PlaylistTrackSortMethod::Custom).await.unwrap()),vec![visible,dup,hidden,b,a]);
     }
     #[test]
     fn identity_and_artwork_are_not_media_authority() {

@@ -36,7 +36,7 @@ impl NavigationHistory {
     // Original AppShell keeps filterText by route kind "detail/album",
     // but result suggestions/title are bound to the actual current album.
     fn filter_key(route:ViewSwitchMessage)->ViewSwitchMessage{
-        match route{ViewSwitchMessage::Release(..)=>ViewSwitchMessage::Release(0,None),ViewSwitchMessage::Artist(..)=>ViewSwitchMessage::Artist(0),_=>route}
+        match route{ViewSwitchMessage::Release(..)=>ViewSwitchMessage::Release(0,None),ViewSwitchMessage::Artist(..)=>ViewSwitchMessage::Artist(0),ViewSwitchMessage::Playlist(..)=>ViewSwitchMessage::Playlist(0),_=>route}
     }
     fn filter_result_key(route:ViewSwitchMessage)->ViewSwitchMessage{
         match route{ViewSwitchMessage::Release(id,_)=>ViewSwitchMessage::Release(id,None),_=>route}
@@ -58,7 +58,7 @@ impl NavigationHistory {
     /// publish suggestions; late library tasks cannot repopulate an old draft.
     pub fn set_route_suggestions(&mut self,route:ViewSwitchMessage,query:&str,rows:Vec<String>)->bool {
         if self.route_filter(route)!=query || query.is_empty(){return false;}
-        if matches!(route,ViewSwitchMessage::Release(..)|ViewSwitchMessage::Artist(..))&&Self::filter_result_key(self.current())!=Self::filter_result_key(route){return false;}
+        if matches!(route,ViewSwitchMessage::Release(..)|ViewSwitchMessage::Artist(..)|ViewSwitchMessage::Playlist(..))&&Self::filter_result_key(self.current())!=Self::filter_result_key(route){return false;}
         if self.route_suggestions(route)==rows.as_slice(){return false;}
         self.filter_suggestions.insert(Self::filter_result_key(route),rows.into_iter().take(8).collect());
         true
@@ -79,7 +79,7 @@ impl NavigationHistory {
     fn prune_filter_results(&mut self) {
         let keys:std::collections::HashSet<_>=self.history.iter().map(|r|Self::filter_result_key(*r)).collect();
         self.filter_route_titles.retain(|k,_|keys.contains(k));
-        self.filter_suggestions.retain(|k,_|!matches!(k,ViewSwitchMessage::Release(..)|ViewSwitchMessage::Artist(..))||keys.contains(k));
+        self.filter_suggestions.retain(|k,_|!matches!(k,ViewSwitchMessage::Release(..)|ViewSwitchMessage::Artist(..)|ViewSwitchMessage::Playlist(..))||keys.contains(k));
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -464,4 +464,20 @@ mod tests {
         assert_eq!(h.route_filter(a),"other");
     }
 
+    #[test]
+    fn playlist_detail_query_shared_but_suggestions_and_title_are_entry_bound(){
+        let mut h=NavigationHistory::new(ViewSwitchMessage::MyLists);
+        let a=ViewSwitchMessage::Playlist(1);let b=ViewSwitchMessage::Playlist(2);
+        h.navigate(a);assert!(h.set_route_filter(a," Song "));
+        assert!(h.set_route_title(a,"One".into()));
+        assert!(h.set_route_suggestions(a,"Song",vec!["Song A".into()]));
+        h.navigate(b);assert_eq!(h.route_filter(b),"Song");
+        assert!(h.route_suggestions(b).is_empty());
+        assert!(!h.set_route_suggestions(a,"Song",vec!["Stale".into()]));
+        assert!(!h.set_route_title(a,"wrong".into()));
+        assert!(h.set_route_filter(b,"new"));
+        assert!(h.route_suggestions(a).is_empty());
+        assert_eq!(h.go_back(),Some(a));assert_eq!(h.route_filter(a),"new");
+        assert_eq!(h.route_title(a),Some("One"));
+    }
 }

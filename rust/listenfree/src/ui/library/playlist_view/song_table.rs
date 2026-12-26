@@ -468,6 +468,7 @@ impl PlaylistSongRow {
         drag_drop_manager: Entity<DragDropListManager>,
         list_id: gpui::ElementId,
         drag_enabled: bool,
+        row_generation: u64,
     ) -> Entity<Self> {
         let track_id = track.id;
         let album_id = track.album_id;
@@ -542,7 +543,8 @@ impl PlaylistSongRow {
                     track.location.clone(),
                     drag_title.clone(),
                 )
-                .with_reorder_info(list_id, idx),
+                .with_reorder_info(list_id, idx)
+                .with_playlist_entry_snapshot(playlist_item_id,row_generation),
             )
         } else {
             None

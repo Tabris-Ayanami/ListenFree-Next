@@ -264,6 +264,7 @@ fn library_filter_scope(cx:&App)->Option<ViewSwitchMessage>{
         ViewSwitchMessage::Albums|ViewSwitchMessage::Tracks|ViewSwitchMessage::Artists=>Some(route),
         ViewSwitchMessage::Release(id,_)=>Some(ViewSwitchMessage::Release(id,None)),
         ViewSwitchMessage::Artist(id)=>Some(ViewSwitchMessage::Artist(id)),
+        ViewSwitchMessage::Playlist(id)=>Some(ViewSwitchMessage::Playlist(id)),
         _=>None,
     }
 }
@@ -271,10 +272,11 @@ fn album_filter_placeholder(cx:&App)->SharedString {
     let language=&cx.global::<SettingsGlobal>().model.read(cx).interface.language;
     let cn=language.is_empty()||language.starts_with("zh");
     match (library_filter_scope(cx),cn) {
-        (Some(route @ (ViewSwitchMessage::Release(..)|ViewSwitchMessage::Artist(..))),_)=>{
+        (Some(route @ (ViewSwitchMessage::Release(..)|ViewSwitchMessage::Artist(..)|ViewSwitchMessage::Playlist(..))),_)=>{
             let nav=cx.global::<Models>().switcher_model.read(cx);
             let title=nav.route_title(route).filter(|t|!t.is_empty()).unwrap_or(match (route,cn){
                 (ViewSwitchMessage::Artist(_),true)=>"艺术家",(ViewSwitchMessage::Artist(_),false)=>"Artist",
+                (ViewSwitchMessage::Playlist(_),true)=>"歌单",(ViewSwitchMessage::Playlist(_),false)=>"Playlist",
                 (_,true)=>"专辑",(_,false)=>"Album",
             });
             if cn {format!("在{title}中搜索").into()}else{format!("Search in {title}").into()}

@@ -25,6 +25,7 @@ pub(crate) struct CatalogPlaylistDrag {
     pub playlist_id: i64,
     pub item_id: i64,
     pub source_index: usize,
+    pub generation: u64,
     pub track: meliora_library::mixed_playlist::OnlineTrackRef,
 }
 
@@ -556,6 +557,7 @@ pub(super) fn render(
         playlist_id,
         item_id: entry.id,
         source_index: idx,
+        generation,
         track: entry.track,
     };
     div()

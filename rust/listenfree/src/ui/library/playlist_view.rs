@@ -24,7 +24,7 @@ use crate::ui::{
         drag_drop::{
             AlbumDragData, DragDropListConfig, DragDropListManager, DropPosition, TrackDragData,
             check_drag_cancelled, handle_external_drag_move, handle_track_drag_move,
-            handle_track_drop, request_edge_scroll,
+            request_edge_scroll,
         },
         dropdown::dropdown,
         icons::{SORT_ASCENDING, SORT_DESCENDING, icon},
@@ -261,7 +261,15 @@ pub struct PlaylistView {
     /// 汇总行在构造与 reload 时由 `playlist` 推导；render 只 clone 它
     /// （预先算好的字段，与 `ReleaseView` 同法）。
     collection_summary: SharedString,
+    // Full sorted playlist is the header's play/shuffle/download/export source.
+    all_playlist_rows: Arc<Vec<MixedPlaylistRow>>,
+    // Only this visible snapshot feeds row playback, keyboard, menus and drag indices.
     playlist_track_ids: Arc<Vec<MixedPlaylistRow>>,
+    route_query: String,
+    route_index: Option<meliora_ui_core::route_filter::RouteFilterIndex>,
+    route_suggestions: Vec<String>,
+    row_generation: u64,
+    reload_pending: bool,
     /// 每次加载都自增，使晚于新一轮完成的慢加载不能把它覆盖（与
     /// `Table::reload_rows` 同一个守卫）。
     load_generation: u64,
@@ -319,6 +327,33 @@ fn placeholder_playlist(playlist_id: i64) -> Playlist {
         track_count: 0,
         total_duration: 0,
     }
+}
+
+fn playlist_filter_index(rows:&[MixedPlaylistRow],fields:Vec<(i64,String,String,String)>)
+    ->Option<meliora_ui_core::route_filter::RouteFilterIndex>{
+    use meliora_ui_core::route_filter::{FilterText,RouteFilterIndex};
+    let keys:FxHashSet<_>=rows.iter().map(MixedPlaylistRow::selection_key).collect();
+    if keys.len()!=rows.len()||fields.len()!=rows.len()
+        ||fields.iter().map(|f|f.0).collect::<FxHashSet<_>>()!=keys{return None;}
+    Some(RouteFilterIndex::new(fields.into_iter().map(|(id,title,artist,album)|
+        (id,FilterText::new(title,[artist,album])))))
+}
+fn playlist_visible_rows(rows:&Arc<Vec<MixedPlaylistRow>>,index:&meliora_ui_core::route_filter::RouteFilterIndex,query:&str)
+    ->(Arc<Vec<MixedPlaylistRow>>,Vec<String>){
+    if query.trim().is_empty(){return (rows.clone(),Vec::new());}
+    let (visible,suggestions)=index.select(rows.as_slice(),|r|Some(r.selection_key()),query);
+    (Arc::new(visible),suggestions)
+}
+fn playlist_drop_anchor(rows:&[MixedPlaylistRow],source_index:usize,source_key:i64,
+    target_index:usize,position:DropPosition)->Option<i64>{
+    let source=rows.get(source_index)?;
+    if source.selection_key()!=source_key{return None;}
+    // Adjacent no-op in the visible projection remains a no-op. Otherwise
+    // the exact target entry is the anchor, not the post-removal visible index.
+    let final_index=crate::ui::components::drag_drop::calculate_move_target(source_index,target_index,position);
+    if source_index==final_index{return None;}
+    if let Some(row)=rows.get(target_index){return Some(row.selection_key());}
+    None
 }
 
 impl PlaylistView {
@@ -411,7 +446,13 @@ impl PlaylistView {
             let mut this = Self {
                 playlist: placeholder,
                 collection_summary,
+                all_playlist_rows: Arc::new(Vec::new()),
                 playlist_track_ids: Arc::new(Vec::new()),
+                route_query: String::new(),
+                route_index: None,
+                route_suggestions: Vec::new(),
+                row_generation: 0,
+                reload_pending: false,
                 load_generation: 0,
                 views,
                 render_counter,
@@ -444,13 +485,32 @@ impl PlaylistView {
             // 打开视图时在运行时上加载歌单头部 + 其排序后的曲目列表（见 reload）；
             // 结果落地前视图显示占位头部与空列表。
             this.reload(cx);
+            let nav=cx.global::<Models>().switcher_model.clone();
+            cx.observe(&nav,|this:&mut Self,nav,cx|{
+                let scope=super::ViewSwitchMessage::Playlist(this.playlist_id);
+                if nav.read(cx).current()!=scope{return;}
+                let query=nav.read(cx).route_filter(scope).to_owned();
+                if query!=this.route_query {
+                    this.pending_scroll_restore=Some(this.get_scroll_offset());
+                    this.route_query=query;
+                    this.refresh_visible(cx);
+                    if this.route_index.is_none()&&!this.reload_pending&&!this.route_query.is_empty(){this.reload(cx);}
+                } else if nav.read(cx).route_title(scope)!=Some(this.route_title(cx).as_str())
+                    ||nav.read(cx).route_suggestions(scope)!=this.route_suggestions.as_slice(){
+                    this.publish_route_metadata(cx);
+                }
+            }).detach();
+            let scan_state=cx.global::<Models>().scan_state.clone();
+            cx.observe(&scan_state,|this:&mut Self,event,cx|{
+                if event.read(cx).is_complete_with_changes(){this.reload(cx);}
+            }).detach();
             this
         })
     }
 
     #[cfg(feature="online_sources")]
     fn catalog_menu_command(&mut self,command:crate::ui::search::listenfree_song_context::SongContextCommand,target:crate::ui::search::listenfree_song_context::SongContextTarget,cx:&mut Context<Self>){
-        if target.generation!=self.load_generation{return;}
+        if target.generation!=self.row_generation||self.reload_pending{return;}
         let Some(MixedPlaylistRow::Catalog(row))=self.playlist_track_ids.get(target.row_index) else{return;};
         if row.track.provider!=target.provider.as_str()||row.track.catalog_id!=target.track_id.as_str(){return;}
         catalog_row::command(cx,self.playlist_id,&self.playlist_track_ids,-row.id,command);
@@ -592,6 +652,8 @@ impl PlaylistView {
     /// 加载取代的结果。
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.load_generation = self.load_generation.wrapping_add(1);
+        self.reload_pending=true;
+        self.drag_drop_manager.update(cx,|m,_|m.state.end_drag());
         let generation = self.load_generation;
         let playlist_id = self.playlist.id;
         let sort_method = self.sort_method;
@@ -657,11 +719,13 @@ impl PlaylistView {
                                 .collect::<FxHashMap<_, _>>(),
                         )
                     });
-                    (playlist, tracks, cover, labels)
+                    let filter_fields=mixed_playlist::filter_fields(&pool,playlist_id).await
+                        .inspect_err(|err|tracing::warn!(error=%err,"playlist filter metadata query failed")).ok();
+                    (playlist, tracks, cover, labels, filter_fields)
                 })
                 .await
                 .inspect_err(|err| tracing::warn!(error = ?err, "playlist reload task failed"))
-                .unwrap_or((None, None, None, None));
+                .unwrap_or((None, None, None, None,None));
 
             let _ = this.update(cx, |this, cx| {
                 // 更新的加载已取代这一轮：本结果陈旧。
@@ -669,13 +733,21 @@ impl PlaylistView {
                     return;
                 }
 
+                this.reload_pending=false;
                 if let Some(playlist) = loaded.0 {
                     this.collection_summary =
                         format_collection_summary(playlist.track_count, playlist.total_duration);
                     this.playlist = playlist;
                 }
-                if let Some(tracks) = loaded.1 {
-                    this.playlist_track_ids = tracks;
+                // Only replace the rows and index together. A failed/racing
+                // metadata query cannot silently turn an existing filter into
+                // an empty playlist or pair identities from distinct snapshots.
+                if let Some(tracks)=loaded.1 {
+                    // Keep ordinary playlist access available even if the
+                    // supplemental metadata index cannot be read.
+                    this.route_index=loaded.4.and_then(|fields|playlist_filter_index(&tracks,fields));
+                    if this.route_index.is_none(){tracing::warn!("playlist filter index unavailable");}
+                    this.all_playlist_rows=tracks;
                 }
                 if let Some((cover_source,catalog_cover)) = loaded.2 {
                     this.cover_source = cover_source;
@@ -684,15 +756,84 @@ impl PlaylistView {
                 if let Some(labels) = loaded.3 {
                     this.album_labels = labels;
                 }
-                this.views = cx.new(|_| FxHashMap::default());
-                this.render_counter = cx.new(|_| 0);
-                // 缓存行绝不得比 reload 活得更久：曲目列表（连同每一个 track_id）
-                // 可能在它们脚下变化；世代号自增同时使在途预取任务失效
+                let scope=super::ViewSwitchMessage::Playlist(this.playlist_id);
+                this.route_query=cx.global::<Models>().switcher_model.read(cx).route_filter(scope).to_owned();
                 clear_prefetched_rows(&this.track_row_cache);
-                cx.notify();
+                this.refresh_visible(cx);
             });
         })
         .detach();
+    }
+
+    fn route_title(&self,_cx:&App)->String {
+        if self.playlist.is_liked_songs(){tr!("LIKED_SONGS").to_string()}
+        else{self.playlist.name.0.to_string()}
+    }
+
+    fn publish_route_metadata(&self,cx:&mut Context<Self>){
+        let scope=super::ViewSwitchMessage::Playlist(self.playlist_id);
+        let nav=cx.global::<Models>().switcher_model.clone();
+        let title=self.route_title(cx);
+        let query=self.route_query.clone();
+        let suggestions=self.route_suggestions.clone();
+        cx.defer(move|cx|nav.update(cx,|nav,cx|{
+            let changed=nav.set_route_title(scope,title);
+            let suggested=nav.set_route_suggestions(scope,&query,suggestions);
+            if changed||suggested{cx.notify();}
+        }));
+    }
+
+    fn refresh_visible(&mut self,cx:&mut Context<Self>){
+        let (rows,suggestions)=self.route_index.as_ref().map_or_else(
+            ||(self.all_playlist_rows.clone(),Vec::new()),
+            |index|playlist_visible_rows(&self.all_playlist_rows,index,&self.route_query));
+        self.playlist_track_ids=rows;
+        self.row_generation=self.row_generation.wrapping_add(1);
+        self.route_suggestions=suggestions;
+        self.views=cx.new(|_|FxHashMap::default());
+        self.render_counter=cx.new(|_|0);
+        self.prefetch_state.set((u64::MAX,usize::MAX));
+        self.drag_drop_manager.update(cx,|m,_|m.state.end_drag());
+        if (*self.selected_item_id.read(cx)).is_some_and(|sel|!self.playlist_track_ids.iter().any(|row|row.selection_key()==sel)){
+            self.selected_item_id.update(cx,|slot,cx|{*slot=None;cx.notify();});
+        }
+        if self.playlist_track_ids.is_empty(){
+            self.pending_scroll_restore=None;
+            self.scroll_handle.0.borrow().base_handle.set_offset(gpui::point(px(0.),px(0.)));
+        }
+        self.publish_route_metadata(cx);
+        cx.notify();
+    }
+
+    fn reorder_visible_entry(&mut self,source_index:usize,source_key:i64,generation:u64,
+        target:Option<(usize,DropPosition)>,cx:&mut Context<Self>){
+        self.drag_drop_manager.update(cx,|m,_|m.state.end_drag());
+        if self.reload_pending||!self.is_custom_sort()||generation!=self.row_generation {
+            cx.notify();return;
+        }
+        let Some((idx,pos))=target else{cx.notify();return;};
+        let Some(anchor)=playlist_drop_anchor(&self.playlist_track_ids,source_index,source_key,idx,pos)
+            else{cx.notify();return;};
+        let pool=cx.global::<Pool>().0.clone();
+        let playlist_id=self.playlist_id;
+        let tracker=cx.global::<Models>().playlist_tracker.clone();
+        // Until the committed row order comes back, stale drag targets cannot
+        // produce a second move based on the former order.
+        self.reload_pending=true;
+        cx.spawn(async move|this,cx|{
+            let task=meliora_core::RUNTIME.spawn(async move{
+                mixed_playlist::move_relative(&pool,playlist_id,source_key,anchor,pos==DropPosition::After).await
+            });
+            let result=task.await;
+            match result {
+                Ok(Ok(true))=>announce_playlist_update(&tracker,cx,playlist_id),
+                other=>{
+                    if !matches!(&other,Ok(Ok(false))){tracing::warn!(?other,"playlist relative move failed");}
+                    let _=this.update(cx,|this,cx|this.reload(cx));
+                }
+            }
+        }).detach();
+        cx.notify();
     }
 
     fn update_sort_method(&mut self, sort_method: PlaylistTrackSortMethod, cx: &mut Context<Self>) {
@@ -914,7 +1055,7 @@ impl Render for PlaylistView {
 
         let items_clone = self.playlist_track_ids.clone();
         let catalog_menu=self.catalog_menu.clone();
-        let catalog_generation=self.load_generation;
+        let catalog_generation=self.row_generation;
         let views_model = self.views.clone();
         let render_counter = self.render_counter.clone();
         let pl_id = self.playlist.id;
@@ -927,6 +1068,7 @@ impl Render for PlaylistView {
         let item_count = items_clone.len();
         let playlist_id = self.playlist.id;
         let is_custom_sort = self.is_custom_sort();
+        let drag_enabled = is_custom_sort && !self.reload_pending;
         let current_sort = self.sort_method;
         let collection_summary = self.collection_summary.clone();
 
@@ -959,6 +1101,12 @@ impl Render for PlaylistView {
         }
 
         let theme = meliora_ui_core::canvas_background::theme(cx).clone();
+        let show_no_match=self.route_index.is_some()&&!self.route_query.is_empty()&&item_count==0;
+        let show_filter_error=self.route_index.is_none()&&!self.route_query.is_empty()&&!self.reload_pending;
+        let language=&cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.language;
+        let cn=language.is_empty()||language.starts_with("zh");
+        let no_match=if cn{"未找到相关歌曲"}else{"No matching songs"};
+        let filter_error=if cn{"暂时无法筛选歌单，显示全部歌曲"}else{"Playlist filtering is unavailable; showing all songs"};
         let full_width = crate::ui::util::full_width_enabled(cx);
 
         let (page_w, page_h) = self
@@ -1057,13 +1205,10 @@ impl Render for PlaylistView {
         });
 
         let queue_provider: TrackListingProvider = {
-            // 点击时按屏上快照建队列（所见即所得）：
-            // 播放的顺序正是用户看到的顺序，而不是在
-            // UI 线程 block_on 下重跑排序聚合查询。
-            // PlaylistUpdated 时的 reload() 把快照的
-            // 陈旧窗口压得很小；下面的阻塞兜底纯属防御
-            // （空列表时按钮不带 on_click 渲染，无法触发）。
-            let snapshot = items_clone.clone();
+            // CollectionPage.qml sends header play/shuffle the complete
+            // sorted collection, not the visible filtered playback context.
+            // Avoid an extra synchronous SQL query when the snapshot is loaded.
+            let snapshot = self.all_playlist_rows.clone();
             Rc::new(move |cx| {
                 let playlist_tracks = if snapshot.is_empty() {
                     cx.list_mixed_playlist_tracks_sorted(playlist_id, current_sort)
@@ -1094,7 +1239,7 @@ impl Render for PlaylistView {
                 cover_source: self.cover_source,
                 catalog_cover_source: self.catalog_cover_source.clone(),
                 is_system_playlist,
-                track_count: item_count,
+                track_count: self.all_playlist_rows.len(),
                 page_width: page_w,
                 page_height: page_h,
                 queue_provider,
@@ -1253,6 +1398,16 @@ impl Render for PlaylistView {
                                       event: &DragMoveEvent<TrackDragData>,
                                       window,
                                       cx| {
+                                    let drag=event.drag(cx);
+                                    if drag.source_list_id.as_ref().is_some_and(|id|*id==this.list_id)
+                                        && (this.reload_pending||!this.is_custom_sort()||
+                                            !drag.playlist_entry_snapshot.is_some_and(|(id,generation)|{
+                                                generation==this.row_generation&&drag.source_index.and_then(|i|this.playlist_track_ids.get(i))
+                                                    .is_some_and(|row|row.selection_key()==id)
+                                            })) {
+                                        this.drag_drop_manager.update(cx,|m,_|m.state.end_drag());
+                                        cx.notify();return;
+                                    }
                                     let before = {
                                         let manager = this.drag_drop_manager.read(cx);
                                         (manager.state.is_dragging, manager.state.drop_target)
@@ -1308,7 +1463,8 @@ impl Render for PlaylistView {
                                     let scrolled=handle_external_drag_move(this.drag_drop_manager.clone(),this.scroll_handle.clone().into(),
                                         event.event.position,event.bounds,item_count,cx,reduced_motion);
                                     let drag=event.drag(cx);
-                                    let internal=(drag.playlist_id==this.playlist.id && this.is_custom_sort()).then_some(drag.source_index);
+                                    let internal=(drag.playlist_id==this.playlist.id && this.is_custom_sort() && !this.reload_pending && drag.generation==this.row_generation
+                                        && this.playlist_track_ids.get(drag.source_index).is_some_and(|row|row.selection_key()==-drag.item_id)).then_some(drag.source_index);
                                     if let Some(index)=internal {
                                         this.drag_drop_manager.update(cx,|m,_|m.state.dragging_indices=vec![index]);
                                     }
@@ -1325,19 +1481,14 @@ impl Render for PlaylistView {
                                     let track=drag.track.clone();
                                     let id=drag.item_id;
                                     let internal=drag.playlist_id==playlist_id;
-                                    let position=if internal{
-                                        if !this.is_custom_sort() || !matches!(this.playlist_track_ids.get(drag.source_index),
-                                            Some(MixedPlaylistRow::Catalog(row)) if row.id==id){cx.notify();return;}
-                                        let Some((idx,pos))=target else{cx.notify();return;};
-                                        let destination=crate::ui::components::drag_drop::calculate_move_target(drag.source_index,idx,pos);
-                                        if destination==drag.source_index{cx.notify();return;}
-                                        this.playlist_track_ids.get(destination).and_then(|row|entry_position(row,cx))
-                                    } else if this.is_custom_sort(){this.resolve_target_position(target,cx)} else {None};
-                                    if internal && position.is_none(){cx.notify();return;}
+                                    if internal{
+                                        this.reorder_visible_entry(drag.source_index,-id,drag.generation,target,cx);
+                                        return;
+                                    }
+                                    let position=if this.is_custom_sort(){this.resolve_target_position(target,cx)}else{None};
                                     cx.spawn(async move|_,cx|{
                                         let task=meliora_core::RUNTIME.spawn(async move{
-                                            if internal{mixed_playlist::move_online(&pool,playlist_id,id,position.unwrap()).await.map(|_|true)}
-                                            else{mixed_playlist::add_at(&pool,playlist_id,track,position).await}
+                                            mixed_playlist::add_at(&pool,playlist_id,track,position).await
                                         });
                                         match task.await{
                                             Ok(Ok(true))=>announce_playlist_update(&tracker,cx,playlist_id),
@@ -1355,63 +1506,17 @@ impl Render for PlaylistView {
                                         .as_ref()
                                         .is_some_and(|id| *id == this.list_id);
 
-                                    if is_internal && this.is_custom_sort() {
-                                        let playlist_track_ids = this.playlist_track_ids.clone();
-                                        let playlist_id = this.playlist.id;
-
-                                        handle_track_drop(
-                                            this.drag_drop_manager.clone(),
-                                            drag_data,
-                                            cx,
-                                            |from_idx, to_idx, cx| {
-                                                // 拖拽起点到落点之间列表可能已 reload
-                                                // （异步 PlaylistUpdated）：陈旧的源索
-                                                // 引在这里绝不能 panic。
-                                                let Some(source_row) =
-                                                    playlist_track_ids.get(from_idx).and_then(MixedPlaylistRow::local)
-                                                else {
-                                                    return;
-                                                };
-                                                // 契约 4 的歌单侧落地：from_idx 是拖拽
-                                                // 开始冻结的索引，reload 后当下该索引
-                                                // 处的行可能已换人——载荷里的 track_id
-                                                // 是拖拽开始冻结的身份，与当下行不符就
-                                                // 取消本次移动（取消而非混算坐标，与队
-                                                // 列 InternalDragLedger 同语义）。
-                                                if let Some(frozen_track_id) =
-                                                    drag_data.track_id
-                                                    && frozen_track_id != source_row.track_id
-                                                {
-                                                    tracing::debug!(
-                                                        frozen_track_id,
-                                                        found_track_id = source_row.track_id,
-                                                        "playlist drag cancelled: row at source index changed mid-drag"
-                                                    );
-                                                    return;
-                                                }
-                                                let item_id = source_row.playlist_item_id;
-
-                                                let new_position=if let Some(target)=playlist_track_ids.get(to_idx){
-                                                    entry_position(target,cx)
-                                                }else{
-                                                    playlist_track_ids.last().and_then(|row|entry_position(row,cx)).map(|p|p+1)
-                                                };
-                                                let Some(new_position)=new_position else{return;};
-
-                                                if let Err(e) = cx.move_playlist_item(item_id, new_position)
-                                                {
-                                                    error!("Failed to move playlist item: {}", e);
-                                                    return;
-                                                }
-
-                                                let tracker =
-                                                    cx.global::<Models>().playlist_tracker.clone();
-                                                announce_playlist_update(&tracker, cx, playlist_id);
-                                            },
-                                        );
+                                    if is_internal {
+                                        let target=this.drag_drop_manager.read(cx).state.drop_target;
+                                        if let (Some(index),Some((id,generation)))=(drag_data.source_index,drag_data.playlist_entry_snapshot){
+                                            if this.playlist_track_ids.get(index).and_then(MixedPlaylistRow::local).is_some_and(|row|
+                                                row.playlist_item_id==id&&Some(row.track_id)==drag_data.track_id) {
+                                                this.reorder_visible_entry(index,id,generation,target,cx);
+                                            }else{this.drag_drop_manager.update(cx,|m,_|m.state.end_drag());}
+                                        }else{this.drag_drop_manager.update(cx,|m,_|m.state.end_drag());}
                                     } else if let Some(track_id) = drag_data.track_id {
                                         let drop_target = this.drag_drop_manager.read(cx).state.drop_target;
-                                        let target_position = this.resolve_target_position(drop_target, cx);
+                                        let target_position = if this.is_custom_sort(){this.resolve_target_position(drop_target,cx)}else{None};
                                         this.add_tracks_to_playlist(vec![track_id], target_position, cx);
                                         this.drag_drop_manager.update(cx, |m, _| m.state.end_drag());
                                     } else {
@@ -1423,7 +1528,7 @@ impl Render for PlaylistView {
                             .on_drop(cx.listener(
                                 move |this: &mut PlaylistView, drag_data: &AlbumDragData, _, cx| {
                                     let drop_target = this.drag_drop_manager.read(cx).state.drop_target;
-                                    let target_position = this.resolve_target_position(drop_target, cx);
+                                    let target_position = if this.is_custom_sort(){this.resolve_target_position(drop_target,cx)}else{None};
 
                                     if let Ok(tracks) = cx.list_tracks_in_album(drag_data.album_id) {
                                         let track_ids: Vec<i64> = tracks.iter().map(|t| t.id).collect();
@@ -1508,7 +1613,8 @@ impl Render for PlaylistView {
                                                                 table_focus_handle,
                                                                 drag_drop_manager.clone(),
                                                                 list_id.clone(),
-                                                                is_custom_sort,
+                                                                drag_enabled,
+                                                                catalog_generation,
                                                             )
                                                         };
 
@@ -1583,6 +1689,10 @@ impl Render for PlaylistView {
                             ),
                     ),
             )
+            .when(show_no_match,|d|d.child(div().absolute().inset_0().flex().items_center().justify_center()
+                .text_size(px(14.)).text_color(theme.text_secondary).child(no_match)))
+            .when(show_filter_error,|d|d.child(div().absolute().top(px(4.)).left(px(24.)).right(px(24.))
+                .text_size(px(12.)).text_color(theme.text_secondary).child(filter_error)))
             .child(catalog_row::overlay(&self.catalog_menu))
     }
 }
@@ -1636,5 +1746,41 @@ pub fn find_playlist_tracks(cx: &mut App, playlist_id: i64) -> Option<Vec<QueueI
             tracing::warn!("playlist {playlist_id}: could not load tracks: {err}");
             None
         }
+    }
+}
+
+
+#[cfg(test)]
+mod route_filter_tests {
+    use super::*;
+    use meliora_library::mixed_playlist::{OnlinePlaylistEntry,OnlineTrackRef};
+    fn local(entry:i64,track:i64)->MixedPlaylistRow{
+        MixedPlaylistRow::Local{row:db::PlaylistTrackRow{playlist_item_id:entry,track_id:track,album_id:1,location:format!("fixture-{track}.flac").into()},position:0}
+    }
+    fn catalog(entry:i64)->MixedPlaylistRow{
+        MixedPlaylistRow::Catalog(OnlinePlaylistEntry{id:entry,position:2,track:OnlineTrackRef{provider:"kw".into(),catalog_id:"62".into(),
+            title:"same".into(),artist:"Remote".into(),album:"Online".into(),album_id:None,duration_ms:None,artwork:None}})
+    }
+    #[test]
+    fn mixed_filter_preserves_entry_identity_order_and_shared_full_snapshot(){
+        let rows=Arc::new(vec![local(10,1),catalog(10),local(11,2),local(12,1)]);
+        let fields=vec![(10,"same".into(),"Local".into(),"Album".into()),(-10,"same".into(),"Remote".into(),"Online".into()),
+            (11,"Hidden".into(),"Other".into(),"Album".into()),(12,"same".into(),"Local".into(),"Album".into())];
+        let index=playlist_filter_index(&rows,fields.clone()).unwrap();
+        let (all,_)=playlist_visible_rows(&rows,&index," ");
+        assert!(Arc::ptr_eq(&all,&rows));
+        let (visible,suggestions)=playlist_visible_rows(&rows,&index," same ");
+        assert_eq!(visible.iter().map(MixedPlaylistRow::selection_key).collect::<Vec<_>>(),vec![10,-10,12]);
+        assert_eq!(suggestions,vec!["same"]);
+        let (album,s)=playlist_visible_rows(&rows,&index,"local album");
+        assert_eq!(album.iter().map(MixedPlaylistRow::selection_key).collect::<Vec<_>>(),vec![10,12]);assert!(s.is_empty());
+        assert!(playlist_visible_rows(&rows,&index,"nothing").0.is_empty());
+        assert_eq!(rows.len(),4);
+        assert!(playlist_filter_index(&rows,fields.into_iter().take(3).collect()).is_none());
+        assert_eq!(playlist_drop_anchor(&visible,2,12,0,DropPosition::Before),Some(10));
+        assert_eq!(playlist_drop_anchor(&visible,0,10,2,DropPosition::After),Some(12));
+        assert_eq!(playlist_drop_anchor(&visible,0,12,2,DropPosition::After),None);
+        assert_eq!(playlist_drop_anchor(&visible,0,10,1,DropPosition::Before),None);
+        assert_eq!(playlist_drop_anchor(&visible,0,10,3,DropPosition::After),None);
     }
 }

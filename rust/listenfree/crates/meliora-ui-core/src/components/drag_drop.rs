@@ -46,6 +46,8 @@ pub struct TrackDragData {
     /// 来源列表 ID，仅当从可重排列表（如歌单或队列）拖出时提供。
     pub source_list_id: Option<ElementId>,
     pub source_index: Option<usize>,
+    /// A playlist drag is tied to a stable entry (not merely track id) and view snapshot.
+    pub playlist_entry_snapshot: Option<(i64,u64)>,
     /// 从列表拖出多个条目时附带的其余选中索引。共享 `Arc<[usize]>`（不是 `Vec`）：拖拽进行期间
     /// 每帧都会从缓存的基准载荷重新盖章，所以这个成员必须按引用计数克隆，而不是重新分配索引列表。
     /// `all_indices()` / 投放路径只通过切片访问读取它，因此它们感知不到容器类型。
@@ -61,6 +63,7 @@ impl TrackDragData {
             display_name: display_name.into(),
             source_list_id: None,
             source_index: None,
+            playlist_entry_snapshot: None,
             additional_indices: Arc::from([]),
         }
     }
@@ -78,6 +81,7 @@ impl TrackDragData {
             display_name: display_name.into(),
             source_list_id: None,
             source_index: None,
+            playlist_entry_snapshot: None,
             additional_indices: Arc::from([]),
         }
     }
@@ -85,6 +89,11 @@ impl TrackDragData {
     pub fn with_reorder_info(mut self, list_id: impl Into<ElementId>, index: usize) -> Self {
         self.source_list_id = Some(list_id.into());
         self.source_index = Some(index);
+        self
+    }
+
+    pub fn with_playlist_entry_snapshot(mut self, id:i64, generation:u64)->Self {
+        self.playlist_entry_snapshot=Some((id,generation));
         self
     }
 
