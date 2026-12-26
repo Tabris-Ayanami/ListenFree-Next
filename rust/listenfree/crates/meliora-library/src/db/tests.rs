@@ -24,6 +24,40 @@ fn in_placeholders_paired_allocation_bench() {
     assert_eq!(in_placeholders(3), "?,?,?");
 }
 
+#[tokio::test]
+async fn clear_saved_collections_preserves_library_and_system_containers(){
+    let (_dir,pool)=crate::testing::create_test_pool("clear-original-collections").await;
+    crate::testing::seed_library(&pool,2,5,2).await;
+    let manual=create_playlist(&pool,"Synthetic manual").await.unwrap();
+    add_playlist_item(&pool,manual,1).await.unwrap();
+    add_playlist_item(&pool,1,2).await.unwrap();
+    let favorite=crate::local_collection::set_saved(&pool,crate::local_collection::LocalCollectionKey::Album(1),
+        true,&[5,6],"Synthetic album","Album").await.unwrap().playlist_id.unwrap();
+    let other=sqlx::query("INSERT INTO playlist(name,type,position) VALUES('System fixture',1,999)")
+        .execute(&pool).await.unwrap().last_insert_rowid();
+    add_playlist_item(&pool,other,3).await.unwrap();
+    for id in [manual,1] {
+        sqlx::query("INSERT INTO online_playlist_item(playlist_id,provider,catalog_id,title,position)
+            VALUES(?,'kw','123','Synthetic catalog',2)").bind(id).execute(&pool).await.unwrap();
+    }
+    sqlx::query("INSERT INTO saved_catalog_collection(provider,category,catalog_id,title,position)
+        VALUES('wy','playlist','42','Synthetic collection',888)").execute(&pool).await.unwrap();
+    let before=sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM track").fetch_one(&pool).await.unwrap();
+    let removed=clear_saved_collections(&pool).await.unwrap();
+    assert_eq!(removed.iter().copied().collect::<std::collections::HashSet<_>>(),
+        std::collections::HashSet::from([manual,favorite]));
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM track").fetch_one(&pool).await.unwrap(),before);
+    assert_eq!(list_playlist_tracks(&pool,1).await.unwrap().len(),0);
+    assert_eq!(list_playlist_tracks(&pool,other).await.unwrap().len(),1);
+    assert!(get_playlist(&pool,1).await.unwrap().is_liked_songs());
+    assert!(crate::local_collection::list_saved(&pool).await.unwrap().is_empty());
+    for query in ["SELECT COUNT(*) FROM saved_catalog_collection","SELECT COUNT(*) FROM online_playlist_item"]{
+        let count=sqlx::query_scalar::<_,i64>(query).fetch_one(&pool).await.unwrap();
+        assert_eq!(count,0);
+    }
+    assert!(clear_saved_collections(&pool).await.unwrap().is_empty());
+}
+
 /// 默认排序的语义契约：返回的行必须严格按 `playlist_item.position` 升序。
 /// 排序由 SQL 的 `ORDER BY pl.position` 保证（搬去 Rust 的尝试已回滚），
 /// 这条断言把契约钉住——position 与 track_id 刻意反序，任何"忘了排序"

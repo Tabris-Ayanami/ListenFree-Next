@@ -184,7 +184,7 @@ pub(crate) fn likes_host(cx: &mut App) -> Entity<CatalogLikes> {
         cx.subscribe(
             &tracker,
             |this: &mut CatalogLikes, _, ev: &PlaylistEvent, cx| {
-                if *ev == PlaylistEvent::PlaylistUpdated(LIKED_SONGS_PLAYLIST_ID) {
+                if matches!(ev,PlaylistEvent::PlaylistUpdated(LIKED_SONGS_PLAYLIST_ID)|PlaylistEvent::SavedCollectionsCleared) {
                     this.reload(cx);
                 }
             },
@@ -200,6 +200,9 @@ pub(crate) fn likes_host(cx: &mut App) -> Entity<CatalogLikes> {
     cx.set_global(LikesGlobal(entity.clone()));
     entity.update(cx, |this, cx| this.reload(cx));
     entity
+}
+pub(crate) fn collection_mutation_busy(cx:&App)->bool{
+    cx.try_global::<LikesGlobal>().is_some_and(|g|!g.0.read(cx).pending.is_empty())
 }
 pub(crate) fn is_liked(provider: &str, id: &str, cx: &App) -> bool {
     cx.try_global::<LikesGlobal>().is_some_and(|g| {

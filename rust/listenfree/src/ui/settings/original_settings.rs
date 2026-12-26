@@ -88,6 +88,7 @@ pub(super) struct OriginalSettings {
     transfer_manual: Option<ManualTransferPicker>,
     startup_registration: Registration,
     startup_update_failed: bool,
+    clear_collections_pending:bool,
     #[cfg(feature = "online_sources")]
     account_host: Option<account_host::AccountHost>,
 
@@ -374,6 +375,7 @@ impl OriginalSettings {
                 transfer_manual:None,
                 startup_registration: if category == SettingsCategory::General { launch_at_login::read() } else { Registration::Unavailable },
                 startup_update_failed: false,
+                clear_collections_pending:false,
                 #[cfg(feature = "online_sources")]
                 account_host: if category == SettingsCategory::Accounts {account_host::AccountHost::new(cx)} else {None},
 
@@ -1075,8 +1077,84 @@ impl OriginalSettings {
             });
         }).detach();
     }
+    fn clear_saved_collections(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        if self.clear_collections_pending{return;}
+        let chinese=zh(self.settings.read(cx));
+        self.clear_collections_pending=true;cx.notify();
+        let title=L("清空歌单","Clear saved playlists").get(chinese);
+        let detail=L("确定清空所有本地创建和收藏的歌单（包括喜欢的歌曲）？不会删除音乐文件、电台收藏、播放队列或远端歌单。",
+            "Clear all locally created and saved playlists, including liked songs? Music files, radio favorites, the playback queue and remote playlists are preserved.").get(chinese);
+        let reply=window.prompt(gpui::PromptLevel::Warning,title,Some(detail),&[
+            gpui::PromptButton::cancel(L("取消","Cancel").get(chinese)),
+            gpui::PromptButton::new(L("清空","Clear").get(chinese)),
+        ],cx);
+        cx.spawn(async move|owner,cx|{
+            if !matches!(reply.await,Ok(1)){
+                let _=owner.update(cx,|this,cx|{this.clear_collections_pending=false;cx.notify();});
+                return;
+            }
+            let pool=cx.update(|cx|{
+                let busy=crate::ui::library::local_favorites::collection_mutation_busy(cx);
+                #[cfg(feature="online_sources")]
+                let busy=busy||crate::ui::library::mixed_catalog::collection_mutation_busy(cx)
+                    ||crate::ui::library::saved_catalog::collection_mutation_busy(cx);
+                if busy {
+                    meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(
+                        L("请先等当前收藏操作完成，再清空歌单。","Wait for the current collection operation to finish, then try again.").get(chinese).into()));
+                    None
+                } else{Some(cx.global::<Pool>().0.clone())}
+            });
+            if let Some(pool)=pool{
+                let result=meliora_core::RUNTIME.spawn(async move{
+                    meliora_library::db::clear_saved_collections(&pool).await
+                }).await;
+                cx.update(|cx|match result{
+                    Ok(Ok(removed))=>{
+                        let removed:std::collections::HashSet<_>=removed.into_iter().collect();
+                        let models=cx.global::<Models>();
+                        let navigation=models.switcher_model.clone();
+                        let sorts=models.playlist_sort_methods.clone();
+                        let tracker=models.playlist_tracker.clone();
+                        sorts.update(cx,|sorts,_|sorts.retain(|id,_|!removed.contains(id)));
+                        use crate::ui::library::ViewSwitchMessage;
+                        navigation.update(cx,|nav,cx|{
+                            let before=nav.current();
+                            nav.retain(|route|!matches!(route,ViewSwitchMessage::Playlist(id) if removed.contains(id)));
+                            if matches!(nav.current(),ViewSwitchMessage::Playlist(id) if removed.contains(&id)){
+                                cx.emit(ViewSwitchMessage::MyLists);
+                            }else if before!=nav.current(){cx.emit(ViewSwitchMessage::Refresh);}
+                            cx.notify();
+                        });
+                        // A single database commit, a single notification:
+                        // every view reloads the emptied collection snapshot.
+                        tracker.update(cx,|_,cx|cx.emit(crate::ui::models::PlaylistEvent::SavedCollectionsCleared));
+                        meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(
+                            L("歌单收藏已清空","Saved playlists cleared").get(chinese).into()));
+                    },
+                    other=>{
+                        tracing::warn!(?other,"saved collection clear failed");
+                        meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::warning(
+                            L("未能清空歌单收藏，未完成的修改已回滚。","Could not clear saved playlists; incomplete changes were rolled back.").get(chinese).into()));
+                    }
+                });
+            }
+            let _=owner.update(cx,|this,cx|{this.clear_collections_pending=false;cx.notify();});
+        }).detach();
+    }
+
     fn action(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         match key {
+            "cache.resources.clear" => {
+                // Only re-creatable decoded UI resources. The existing
+                // reference/age gate retires GPU tiles after they are no
+                // longer drawable, not in the middle of a frame.
+                crate::ui::components::managed_image::render_cache_shrink(0);
+                crate::ui::components::managed_image::backdrop_cache_shrink(0);
+                meliora_ui_core::assets::db::clear_shrunk_thumb_cache();
+                meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(
+                    L("已清理可回收的界面资源缓存","Reclaimable interface resources cleared").get(zh(self.settings.read(cx))).into()));
+            }
+            "playlist.clearSavedLists"=>self.clear_saved_collections(window,cx),
             "settingsBackup.export"=>self.open_transfer(TransferOperation::Export,cx),
             "settingsBackup.import"=>self.open_transfer(TransferOperation::Import,cx),
             "settings.resetDefaults"=>self.open_transfer(TransferOperation::Reset,cx),
@@ -1401,10 +1479,16 @@ impl OriginalSettings {
                 | "source.manage"
                 | "background.chooseImage"
                 | "diagnostics.copy"
+                | "cache.resources.clear"
+                | "playlist.clearSavedLists"
                 | "updates.openReleasePage"
                 | "settingsBackup.export" | "settingsBackup.import" | "settings.resetDefaults"
         ) {
             let key = r.key;
+            if key=="playlist.clearSavedLists" && self.clear_collections_pending{
+                return div().rounded(px(6.)).px(px(10.)).py(px(8.)).opacity(0.55)
+                    .child(L("处理中","Working").get(chinese)).into_any_element();
+            }
             let label =
                 if key == "library.rescan" && scanning(cx.global::<Models>().scan_state.read(cx)) {
                     L("取消", "Cancel").get(chinese)

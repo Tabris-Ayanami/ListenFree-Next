@@ -395,9 +395,9 @@ impl PlaylistView {
             cx.subscribe(
                 &playlist_tracker,
                 move |this: &mut Self, _, ev: &PlaylistEvent, cx| {
-                    if let PlaylistEvent::PlaylistUpdated(id) = ev
-                        && *id == this.playlist.id
-                    {
+                    if matches!(ev,PlaylistEvent::PlaylistUpdated(id) if *id==this.playlist.id)
+                        || matches!(ev,PlaylistEvent::SavedCollectionsCleared)
+                            && this.playlist_id==crate::ui::models::LIKED_SONGS_PLAYLIST_ID {
                         this.reload(cx);
                     }
                 },

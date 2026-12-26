@@ -22,6 +22,7 @@ pub struct PlaylistInfoTransfer;
 pub enum PlaylistEvent {
     PlaylistUpdated(i64),
     PlaylistDeleted(i64),
+    SavedCollectionsCleared,
 }
 
 impl EventEmitter<PlaylistEvent> for PlaylistInfoTransfer {}

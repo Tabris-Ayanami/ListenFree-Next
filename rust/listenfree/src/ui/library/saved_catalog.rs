@@ -148,6 +148,9 @@ async fn mutate(pool:&SqlitePool, action:Mutation) -> Result<()> {
 #[derive(Clone)]
 struct GlobalSaved(Entity<SavedCatalog>);
 impl Global for GlobalSaved {}
+pub(crate) fn collection_mutation_busy(cx:&App)->bool{
+    cx.try_global::<GlobalSaved>().is_some_and(|g|g.0.read(cx).busy)
+}
 pub(crate) fn host(cx:&mut App)->Entity<SavedCatalog> {
     if let Some(g)=cx.try_global::<GlobalSaved>() { return g.0.clone(); }
     let e=cx.new(|cx| {

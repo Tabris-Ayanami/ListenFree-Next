@@ -308,7 +308,7 @@ pub fn build_models(
     reload_liked_ids(cx);
     let tracker = cx.global::<Models>().playlist_tracker.clone();
     cx.subscribe(&tracker, |_, ev, cx| {
-        if *ev == PlaylistEvent::PlaylistUpdated(LIKED_SONGS_PLAYLIST_ID) {
+        if matches!(ev,PlaylistEvent::PlaylistUpdated(LIKED_SONGS_PLAYLIST_ID)|PlaylistEvent::SavedCollectionsCleared) {
             reload_liked_ids(cx);
         }
     })

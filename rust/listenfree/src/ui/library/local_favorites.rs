@@ -21,6 +21,9 @@ fn chinese(cx:&App)->bool{
     let lang=&cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.language;
     lang.is_empty()||lang.starts_with("zh")
 }
+pub(crate) fn collection_mutation_busy(cx:&App)->bool{
+    cx.try_global::<GlobalFavorites>().is_some_and(|g|g.0.read(cx).busy)
+}
 pub(crate) fn host(cx:&mut App)->Entity<LocalFavorites>{
     if let Some(host)=cx.try_global::<GlobalFavorites>().map(|h|h.0.clone()){
         if host.read(cx).failed&&!host.read(cx).loading&&!host.read(cx).busy{
@@ -31,9 +34,15 @@ pub(crate) fn host(cx:&mut App)->Entity<LocalFavorites>{
     let entity=cx.new(|cx|{
         let tracker=cx.global::<Models>().playlist_tracker.clone();
         cx.subscribe(&tracker,|this:&mut LocalFavorites,_,event:&PlaylistEvent,cx|{
-            if let PlaylistEvent::PlaylistDeleted(id)=event{
-                this.rows.retain(|_,playlist|*playlist!=*id);
-                this.reload(cx);cx.notify();
+            match event{
+                PlaylistEvent::PlaylistDeleted(id)=>{
+                    this.rows.retain(|_,playlist|*playlist!=*id);
+                    this.reload(cx);cx.notify();
+                },
+                PlaylistEvent::SavedCollectionsCleared=>{
+                    this.rows.clear();this.reload(cx);cx.notify();
+                },
+                _=>{}
             }
         }).detach();
         let scan=cx.global::<Models>().scan_state.clone();

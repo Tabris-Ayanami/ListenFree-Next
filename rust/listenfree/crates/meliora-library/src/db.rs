@@ -742,6 +742,27 @@ pub async fn delete_playlist(pool: &SqlitePool, playlist_id: i64) -> sqlx::Resul
     Ok(())
 }
 
+/// Original CollectionService::clear, explicitly confirmed by the GUI.
+/// Only editable local playlists and local saved catalog references are
+/// removed; the reserved liked-songs container is emptied, never deleted.
+/// Track/artist/album records, radio favorites, remote provider lists,
+/// playback queue/session and all music files are outside this transaction.
+pub async fn clear_saved_collections(pool:&SqlitePool)->sqlx::Result<Vec<i64>>{
+    let mut tx=pool.begin().await?;
+    let removed:Vec<i64>=sqlx::query_scalar("SELECT id FROM playlist WHERE type=0")
+        .fetch_all(&mut *tx).await?;
+    // Foreign keys cascade local/online playlist entries and the stable
+    // saved-local-collection mapping. Other system playlists stay intact.
+    sqlx::query("DELETE FROM playlist WHERE type=0").execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM playlist_item WHERE playlist_id IN
+        (SELECT id FROM playlist WHERE type=1 AND name='Liked Songs')").execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM online_playlist_item WHERE playlist_id IN
+        (SELECT id FROM playlist WHERE type=1 AND name='Liked Songs')").execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM saved_catalog_collection").execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(removed)
+}
+
 pub async fn rename_playlist(pool: &SqlitePool, playlist_id: i64, name: &str) -> sqlx::Result<()> {
     let query = include_str!("../../../queries/playlist/rename_playlist.sql");
 
