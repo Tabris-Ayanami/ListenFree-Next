@@ -3,6 +3,7 @@
 No private input, network, or player simulation. Requires ffmpeg and ffprobe.
 """
 import argparse
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -127,9 +128,22 @@ def main():
             report.append(result)
             if lyric == "krc":
                 # UTF-8 plaintext sidecar supported by Meliora, not encrypted KRC.
+                # Independent synthetic auxiliary streams exercise the original
+                # translation/romanization order without changing word timing.
+                auxiliary = {"content": [
+                    {"type": 1, "lyricContent": [["Timed diagnostic"], ["Seek diagnostic"],
+                                               ["Mixed glyph diagnostic"], ["End of synthetic test"]]},
+                    {"type": 0, "lyricContent": [["zhu zi ce"], ["shi jin du"],
+                                               ["Synth · CPU · bian yuan"], ["he cheng zhong dian"]]},
+                ]}
+                encoded = base64.b64encode(json.dumps(auxiliary, ensure_ascii=False).encode("utf-8")).decode("ascii")
                 flac.with_suffix(".krc").write_text(
+                    f"[language:{encoded}]\n"
                     "[1000,3000]<0,1000,0>逐<1000,1000,0>字<2000,1000,0>测\n"
                     "[6500,3000]<0,700,0>试<700,1300,0>进<2000,1000,0>度\n"
+                    # Adjacent Latin syllables for sustained emphasis, then
+                    # a visibly colored emoji and short/long CJK tokens.
+                    "[10500,4500]<0,500,0>Syn<500,700,0>th<1200,280,0> <1480,900,0>🔷 <2380,500,0>CPU<2880,1620,0>边缘\n"
                     "[16000,4000]<0,2000,0>合成<2000,2000,0>终点\n",
                     encoding="utf-8")
                 flac.with_suffix(".lrc").write_text(
