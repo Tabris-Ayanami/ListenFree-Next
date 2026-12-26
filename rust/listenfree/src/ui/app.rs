@@ -97,6 +97,8 @@ pub(crate) struct MainWindow {
     pub library: Entity<Library>,
     pub album_mosaic: Entity<AlbumMosaicHost>,
     pub header: Entity<Header>,
+    #[cfg(feature = "online_sources")]
+    downloads: Entity<super::downloads::DownloadHost>,
     pub search: Entity<SearchView>,
     pub artist_picker: Entity<ArtistPickerView>,
     pub show_queue: Entity<bool>,
@@ -220,6 +222,12 @@ impl Render for MainWindow {
                 .when_some(self.metadata_match.clone(), |this, dialog| this.child(dialog))
                 .when_some(self.lyric_match.clone(), |this, dialog| this.child(dialog))
                 .child(self.toast_layer.clone())
+                .when(cfg!(feature="online_sources"),|d|{
+                    #[cfg(feature="online_sources")]
+                    {d.child(self.downloads.clone())}
+                    #[cfg(not(feature="online_sources"))]
+                    {d}
+                })
                 .child(self.source_update_dialog.clone());
         }
         self.detail_queue_motion=QueueMotion::new();
@@ -250,6 +258,8 @@ impl Render for MainWindow {
                 let controls = self.controls.clone();
                 let header=self.header.clone();
                 move |_: &super::library::EscapeBack, window, cx| {
+                    #[cfg(feature="online_sources")]
+                    if super::downloads::dismiss_top(cx) {cx.stop_propagation();return;}
                     if header.read(cx).album_filter_is_focused(window,cx) || header.read(cx).online_filter_is_focused(window,cx) {
                         window.blur();cx.stop_propagation();return;
                     }
@@ -396,6 +406,12 @@ impl Render for MainWindow {
                             .child(self.controls.read(cx).morph_cover(cover,cx)))
                     })
                     .child(self.toast_layer.clone())
+            })
+            .when(cfg!(feature="online_sources"),|d|{
+                #[cfg(feature="online_sources")]
+                {d.child(self.downloads.clone())}
+                #[cfg(not(feature="online_sources"))]
+                {d}
             })
             .child(self.source_update_dialog.clone())
     }
@@ -762,6 +778,8 @@ fn build_main_window(
             right_sidebar,
             library: timed_build("library", &mut view_build_us, || Library::new(cx)),
             header: timed_build("header", &mut view_build_us, || Header::new(cx)),
+            #[cfg(feature="online_sources")]
+            downloads: super::downloads::host(cx),
             search: timed_build("search", &mut view_build_us, || SearchView::new(cx)),
             artist_picker: timed_build("artist_picker", &mut view_build_us, || {
                 ArtistPickerView::new(cx)
@@ -1283,6 +1301,8 @@ pub fn run() -> anyhow::Result<()> {
                 crate::ui::desktop_lyrics::persist_now(cx);
                 let data = capture_storage_data(cx);
                 let scroll=super::scroll_checkpoint::finish(cx,data.library_scroll_offsets.clone());
+                #[cfg(feature="online_sources")]
+                let downloads=super::downloads::finish(cx);
                 let storage = storage.clone();
 
                 // 刷出最后那段未听完的记录，免得一次会话的最后几秒丢失。
@@ -1297,6 +1317,8 @@ pub fn run() -> anyhow::Result<()> {
 
                 cx.background_executor().spawn(async move {
                     if let Some(scroll)=scroll {scroll.execute();}
+                    #[cfg(feature="online_sources")]
+                    if let Some(downloads)=downloads {let _=downloads.execute();}
                     storage.save(&data);
                     if !pending_rows.is_empty() {
                         meliora_core::RUNTIME

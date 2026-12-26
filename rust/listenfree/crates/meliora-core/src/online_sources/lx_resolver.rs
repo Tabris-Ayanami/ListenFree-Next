@@ -271,6 +271,19 @@ impl AuthorizedLxTrack {
         let result = Session::run_approved(store, &self.selection, event).await?;
         self.finish(result)
     }
+    /// Revalidate the requested specification in the exact newly initialized
+    /// child. No alternate source or implicit quality fallback is allowed.
+    pub async fn resolve_download(
+        &self, store: &Path, item: &CatalogItem, quality: &str,
+    ) -> Result<ResolvedLxMedia, HostError> {
+        if !matches!(quality, "128k" | "192k" | "320k" | "flac") {
+            return Err(HostError::Rejected);
+        }
+        let mut event = self.music_event(item)?;
+        event["info"]["type"] = json!(quality);
+        let result = Session::run_approved_exact(store, &self.selection, event).await?;
+        self.finish(result)
+    }
     fn finish(&self, result: ApprovedResult) -> Result<ResolvedLxMedia, HostError> {
         if !result.broker.bound_to_selection(&self.selection) {
             return Err(HostError::NetworkPolicy);
@@ -322,7 +335,7 @@ pub fn remember_probe(selection: SourceSelection, declarations: Vec<super::lx_ho
 fn supports(declarations: &[super::lx_host::DeclaredSource], provider: CatalogProvider) -> bool {
     LxCatalogPlatform::from_catalog(provider).is_some() && declarations.iter().any(|source| source.platform == provider.id()
         && source.actions.iter().any(|action| action == "musicUrl")
-        && source.qualities.iter().any(|quality| matches!(quality.as_str(), "flac" | "320k" | "128k" | "flac24bit")))
+        && source.qualities.iter().any(|quality| matches!(quality.as_str(), "flac" | "320k" | "192k" | "128k" | "flac24bit")))
 }
 /// Cheap display capability; this is not authority and can never execute a script.
 pub fn probe_supports(provider: CatalogProvider) -> bool {
@@ -389,6 +402,16 @@ pub fn selection_for_play(provider: CatalogProvider) -> Option<SourceSelection> 
     };
     (crate::source_store::current_selection(&crate::source_store::profile_store())
         .ok().flatten().as_ref() == Some(&selection)).then_some(selection)
+}
+
+/// Display-only download specification projection, revalidated after the
+/// picker and by the exact child. Preserve original 128/192/320/FLAC order.
+pub fn download_qualities(provider: CatalogProvider) -> Vec<&'static str> {
+    if !cfg!(windows) || LxCatalogPlatform::from_catalog(provider).is_none() { return vec![]; }
+    let Ok(guard)=PROBE.lock() else { return vec![]; };
+    let Some(probe)=guard.as_ref() else { return vec![]; };
+    let Some(declaration)=probe.declarations.iter().find(|d|d.platform==provider.id() && d.actions.iter().any(|a|a=="musicUrl")) else { return vec![]; };
+    ["128k","192k","320k","flac"].into_iter().filter(|q|declaration.qualities.iter().any(|x|x==q)).collect()
 }
 
 /// A bounded, typed response from the documented LX lyric API. No URL,

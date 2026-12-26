@@ -3,7 +3,8 @@
 use crate::db::{PlaylistTrackRow, PlaylistTrackSortMethod};
 use sqlx::{SqliteConnection, SqlitePool};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OnlineTrackRef {
     pub provider: String,
     pub catalog_id: String,

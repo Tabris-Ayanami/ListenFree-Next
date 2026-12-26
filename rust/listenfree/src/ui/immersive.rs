@@ -3298,6 +3298,12 @@ impl ImmersiveView {
             .map(|t| t.get_path().clone())
             .filter(|p| !meliora_core::media::is_http_path(p) && p.is_absolute());
         let can_edit_current = local_editor_path.is_some();
+        #[cfg(feature="online_sources")]
+        let online_to_download=crate::ui::library::mixed_catalog::current_catalog(cx).filter(|item|crate::ui::downloads::can_request(item.provider,cx));
+        #[cfg(feature="online_sources")]
+        let can_download_current=online_to_download.is_some();
+        #[cfg(not(feature="online_sources"))]
+        let can_download_current=false;
         let local_id = self.current_library_track.as_ref().map_or(0, |t| t.id);
         let media_info_button = div()
             .relative()
@@ -3306,22 +3312,35 @@ impl ImmersiveView {
                 Self::classic_round_button(
                     "classic-np-media-info-button",
                     layout.title_action_size,
-                    can_edit_current,
+                    can_edit_current||can_download_current,
                 )
                 .child(
                     icon(if can_edit_current {"!bundled:icons/listenfree-info.svg"} else {"!bundled:icons/listenfree-download.svg"})
                         .size(px((layout.title_action_size * 0.56).max(14.0)))
-                        .text_color(if can_edit_current { icon_soft } else { icon_disabled }),
+                        .text_color(if can_edit_current||can_download_current { icon_soft } else { icon_disabled }),
                 )
                 .tooltip(build_tooltip(if can_edit_current {
                     tr!("LF_TRACK_EDITOR_OPEN")
+                } else if can_download_current {
+                    tr!("LF_DOWNLOAD_TRACK", "下载歌曲")
                 } else {
-                    tr!("LF_TRACK_EDITOR_DOWNLOAD_UNAVAILABLE", "Online download is not connected")
+                    tr!("LF_TRACK_EDITOR_DOWNLOAD_UNAVAILABLE", "Online download requires an authorized source")
                 }))
                 .when_some(local_editor_path, |el, path| {
                     el.on_click(move |_, _, cx| {
                         crate::ui::library::track_editor_host::open_path(cx, local_id, path.clone());
                     })
+                })
+                .when(can_download_current,|el|{
+                    #[cfg(feature="online_sources")]
+                    {el.on_click(move|_,_,cx|{
+                        if let Some(current)=crate::ui::library::mixed_catalog::current_catalog(cx)
+                            && online_to_download.as_ref().is_some_and(|old|old.provider==current.provider&&old.id==current.id){
+                            crate::ui::downloads::choose(vec![current],cx);
+                        }
+                    })}
+                    #[cfg(not(feature="online_sources"))]
+                    {el}
                 }),
             );
 

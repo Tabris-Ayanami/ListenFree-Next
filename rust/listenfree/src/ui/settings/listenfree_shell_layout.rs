@@ -165,7 +165,7 @@ impl SettingsCategory {
     /// True for QML categories that have no backing engine yet (rendered via
     /// an honest `UnavailableCard` with zero fake toggles/logins/persistence).
     pub(crate) fn is_unavailable(self) -> bool {
-        self==Self::Downloads || (self==Self::Accounts && !cfg!(feature="online_sources"))
+        matches!(self,Self::Downloads|Self::Accounts) && !cfg!(feature="online_sources")
     }
 
     /// True for sections that occupy full content height without outer scroll.
@@ -1069,8 +1069,8 @@ mod tests {
         assert!(!SettingsCategory::Equalizer.cacheable());
         assert!(SettingsCategory::Equalizer.fills_height());
 
-        assert!(SettingsCategory::Downloads.is_unavailable());
-        assert!(!SettingsCategory::Downloads.cacheable());
+        assert_eq!(SettingsCategory::Downloads.is_unavailable(),!cfg!(feature="online_sources"));
+        assert_eq!(SettingsCategory::Downloads.cacheable(),cfg!(feature="online_sources"));
         assert!(!SettingsCategory::Downloads.fills_height());
         assert_eq!(SettingsCategory::Accounts.is_unavailable(),!cfg!(feature="online_sources"));
         assert!(!SettingsCategory::Accounts.cacheable());

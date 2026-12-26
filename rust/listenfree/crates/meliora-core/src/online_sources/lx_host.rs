@@ -277,7 +277,7 @@ fn parse_declarations(value: &Value) -> Result<Vec<DeclaredSource>> {
         let mut qualities: Vec<_> = qualities
             .iter()
             .filter_map(Value::as_str)
-            .filter(|s| matches!(*s, "128k" | "320k" | "flac" | "flac24bit"))
+            .filter(|s| matches!(*s, "128k" | "192k" | "320k" | "flac" | "flac24bit"))
             .map(str::to_owned)
             .collect();
         // QML SourceController::resolve selects the first declared quality
@@ -324,7 +324,7 @@ fn validate_event_shape(event: &Value) -> Result<(&str, &'static str)> {
     if action == "musicUrl"
         && !matches!(
             info.get("type").and_then(Value::as_str),
-            Some("128k" | "320k" | "flac" | "flac24bit")
+            Some("128k" | "192k" | "320k" | "flac" | "flac24bit")
         )
     {
         return Err(HostError::Protocol);
@@ -335,7 +335,10 @@ fn validate_event_shape(event: &Value) -> Result<(&str, &'static str)> {
 /// The exact initialized session must advertise the requested platform and
 /// action. Match the original SourceController::resolve quality fallback:
 /// selected preference, then 320k, then first supported declared quality.
-fn gate_declared_event(initialized: &Value, mut event: Value) -> Result<Value> {
+fn gate_declared_event(initialized: &Value, event: Value) -> Result<Value> {
+    gate_declared_event_mode(initialized, event, false)
+}
+fn gate_declared_event_mode(initialized: &Value, mut event: Value, exact_quality: bool) -> Result<Value> {
     let (source, action) = validate_event_shape(&event)?;
     let declared = parse_declarations(initialized)?;
     let provider = declared
@@ -351,8 +354,8 @@ fn gate_declared_event(initialized: &Value, mut event: Value) -> Result<Value> {
             .qualities
             .iter()
             .find(|q| q.as_str() == requested)
-            .or_else(|| provider.qualities.iter().find(|q| q.as_str() == "320k"))
-            .or_else(|| provider.qualities.first())
+            .or_else(|| (!exact_quality).then(|| provider.qualities.iter().find(|q| q.as_str() == "320k")).flatten())
+            .or_else(|| (!exact_quality).then(|| provider.qualities.first()).flatten())
             .ok_or(HostError::Rejected)?
             .clone()
     } else {
@@ -421,7 +424,7 @@ impl Session {
         script: &str,
         event: Value,
     ) -> Result<Value> {
-        Self::run_session(exe, broker, script, Some(event)).await
+        Self::run_session(exe, broker, script, Some(event), false).await
     }
 
     /// Capture the user's explicitly selected script and exact current
@@ -433,7 +436,17 @@ impl Session {
         selection: &crate::source_store::SourceSelection,
         event: Value,
     ) -> Result<ApprovedResult> {
-        Self::run_approved_session(store, selection, Some(event)).await
+        Self::run_approved_session(store, selection, Some(event), false).await
+    }
+    /// Explicit download specification must match the same isolated child's
+    /// initialized declaration. Unlike playback, never silently replace a
+    /// user's requested lossless or bitrate selection with another quality.
+    pub(crate) async fn run_approved_exact(
+        store: &Path,
+        selection: &crate::source_store::SourceSelection,
+        event: Value,
+    ) -> Result<ApprovedResult> {
+        Self::run_approved_session(store, selection, Some(event), true).await
     }
     /// The original source-manager reconnect action initializes a selected
     /// source but does not resolve, play or download a track.
@@ -441,17 +454,18 @@ impl Session {
         store: &Path,
         selection: &crate::source_store::SourceSelection,
     ) -> Result<Vec<DeclaredSource>> {
-        let result = Self::run_approved_session(store, selection, None).await?;
+        let result = Self::run_approved_session(store, selection, None, false).await?;
         parse_declarations(&result.value)
     }
     async fn run_approved_session(
         store: &Path,
         selection: &crate::source_store::SourceSelection,
         event: Option<Value>,
+        exact_quality: bool,
     ) -> Result<ApprovedResult> {
         #[cfg(not(windows))]
         {
-            let _ = (store, selection, event);
+            let _ = (store, selection, event, exact_quality);
             Err(HostError::Launch)
         }
         #[cfg(windows)]
@@ -470,7 +484,7 @@ impl Session {
             }
             let broker =
                 std::sync::Arc::new(ApprovedHttpsBroker::from_grant(approved.grant().clone())?);
-            let result = Self::run_session(&exe, broker.clone(), approved.script(), event).await?;
+            let result = Self::run_session(&exe, broker.clone(), approved.script(), event, exact_quality).await?;
             if !approved.grant().is_current() {
                 return Err(HostError::NetworkPolicy);
             }
@@ -486,6 +500,7 @@ impl Session {
         broker: std::sync::Arc<dyn SourceHostTransport>,
         script: &str,
         event: Option<Value>,
+        exact_quality: bool,
     ) -> Result<Value> {
         if !exe.is_absolute() || script.len() > 1024 * 1024 {
             return Err(HostError::Limit);
@@ -557,7 +572,7 @@ impl Session {
         let initialized = s.drive(true).await?;
         s.broker.check_authorization()?;
         let result = if let Some(event) = event {
-            let event = gate_declared_event(&initialized, event)?;
+            let event = gate_declared_event_mode(&initialized, event, exact_quality)?;
             s.broker.check_authorization()?;
             s.send(json!({"type":"call","id":"resolve-1","event":event}))
                 .await?;
@@ -952,7 +967,7 @@ async fn trusted_child_initialization_declares_capabilities_without_track_reques
     let exe = std::path::PathBuf::from(exe);
     let broker = std::sync::Arc::new(FixtureBroker::new("http://127.0.0.1:12345").unwrap());
     let script = r#"lx.on('request',()=>{throw new Error('track request forbidden in probe')});lx.send('inited',{sources:{kw:{name:'Synthetic',type:'music',actions:['musicUrl'],qualitys:['flac']}}});"#;
-    let value = Session::run_session(&exe, broker, script, None)
+    let value = Session::run_session(&exe, broker, script, None, false)
         .await
         .unwrap();
     let declared = parse_declarations(&value).unwrap();
@@ -1022,6 +1037,7 @@ async fn actual_child_receives_only_declared_action_and_fallback_quality() {
         broker.clone(),
         script,
         Some(event.clone()),
+        false,
     )
     .await
     .unwrap();
@@ -1033,9 +1049,20 @@ async fn actual_child_receives_only_declared_action_and_fallback_quality() {
     denied["source"] = json!("wy");
     denied["info"]["musicInfo"]["source"] = json!("wy");
     assert_eq!(
-        Session::run_session(std::path::Path::new(&exe), broker, script, Some(denied))
+        Session::run_session(std::path::Path::new(&exe), broker, script, Some(denied), false)
             .await
             .unwrap_err(),
         HostError::Rejected
     );
+}
+
+
+#[cfg(test)]
+#[test]
+fn download_quality_requires_exact_initialized_declaration() {
+    let init = json!({"sources":{"kw":{"type":"music","actions":["musicUrl"],"qualitys":["192k","320k"]}}});
+    let event = |quality: &str| json!({"source":"kw","action":"musicUrl","info":{"type":quality,"musicInfo":{"source":"kw","id":"123"}}});
+    assert_eq!(gate_declared_event_mode(&init, event("192k"), true).unwrap()["info"]["type"], "192k");
+    assert!(gate_declared_event_mode(&init, event("flac"), true).is_err());
+    assert_eq!(gate_declared_event(&init,event("flac")).unwrap()["info"]["type"], "320k");
 }

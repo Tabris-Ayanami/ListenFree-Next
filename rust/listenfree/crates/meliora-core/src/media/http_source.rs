@@ -170,17 +170,36 @@ impl MediaAccess {
         }
     }
 
-    async fn get_range(
+    // Explicit user-initiated download uses the same exact origin/DNS and
+    // revocation policy as playback, never the ambient legacy client.
+    pub(crate) async fn get_download_response(
+        &self, url: &Url, resume: Option<(u64, &str)>,
+    ) -> io::Result<zed_reqwest::Response> {
+        if !self.can_resolve_queue_marker() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "download grant unavailable"));
+        }
+        let range=resume.map(|(offset,_)|format!("bytes={offset}-"));
+        self.get_response(url, range, resume.map(|(_,validator)|validator)).await
+    }
+
+    async fn get_range(&self,url:&Url,range:Option<String>)->io::Result<zed_reqwest::Response>{
+        self.get_response(url,range,None).await
+    }
+
+    async fn get_response(
         &self,
         url: &Url,
         range: Option<String>,
+        validator: Option<&str>,
     ) -> io::Result<zed_reqwest::Response> {
         let client = self.client(url).await?;
         let mut req = client.get(url.clone());
+        if !matches!(self, Self::Legacy) { req = req.header("Accept-Encoding", "identity"); }
         if let Self::Bilibili { broker } = self { req=req.header("Referer",broker.referer()).header("User-Agent","ListenFree Next"); }
         if let Some(range) = range {
             req = req.header(RANGE, range);
         }
+        if let Some(validator)=validator { req=req.header("If-Range",validator); }
         let response = req
             .send()
             .await

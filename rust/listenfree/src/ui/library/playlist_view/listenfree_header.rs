@@ -75,6 +75,7 @@ pub(crate) struct PlaylistHeaderProps {
     pub(crate) page_width: f32,
     pub(crate) page_height: f32,
     pub(crate) queue_provider: TrackListingProvider,
+    pub(crate) download_action: Option<Rc<dyn Fn(&mut App)>>,
     pub(crate) sort_direction_button: Option<AnyElement>,
     pub(crate) sort_dropdown: AnyElement,
 }
@@ -432,6 +433,7 @@ fn render_core_actions(
     caps: layout::PlaylistHeaderCapabilities,
     colors: PlaylistHeaderColors,
     queue_provider: &TrackListingProvider,
+    download_action: Option<Rc<dyn Fn(&mut App)>>,
     stacked: bool,
     playlist_id: i64,
     window: &mut Window,
@@ -458,6 +460,17 @@ fn render_core_actions(
         .into()
     };
 
+    let download_button=if let Some(action)=download_action{
+        let zh=cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.language.starts_with("zh");
+        div().id("playlist-download-button").size(px(layout::ROUND_BUTTON_DIAMETER)).rounded_full().flex().flex_shrink_0().items_center().justify_center()
+            .cursor_pointer().hover(|d|d.bg(rgba(colors.action_hover_rgba))).active(|d|d.bg(rgba(colors.action_pressed_rgba)))
+            .tooltip(build_tooltip(if zh{"下载歌单"}else{"Download playlist"}))
+            .on_click(move|_,_,cx|action(cx))
+            .child(icon(LISTENFREE_DOWNLOAD).size(px(layout::round_button_glyph_size(layout::ROUND_BUTTON_DIAMETER))).text_color(rgb(colors.canvas_text_rgb))).into_any_element()
+    }else{
+        render_disabled_round_icon_button("playlist-download-button",LISTENFREE_DOWNLOAD,
+            tr!("PLAYLIST_HEADER_DOWNLOAD_UNAVAILABLE","No authorized online tracks available to download").into(),colors)
+    };
     div()
         .flex()
         .flex_shrink_0()
@@ -495,16 +508,7 @@ fn render_core_actions(
                 replace_queue(tracks, cx);
             },
         ))
-        .child(render_disabled_round_icon_button(
-            "playlist-download-button",
-            LISTENFREE_DOWNLOAD,
-            tr!(
-                "PLAYLIST_HEADER_DOWNLOAD_UNAVAILABLE",
-                "Playlist download is not yet available"
-            )
-            .into(),
-            colors,
-        ))
+        .child(download_button)
         .child(render_disabled_round_icon_button(
             "playlist-save-button",
             save_icon,
@@ -563,6 +567,7 @@ pub(crate) fn render_listenfree_playlist_header(
         caps,
         colors,
         &props.queue_provider,
+        props.download_action,
         metrics.stacked,
         props.playlist_id,
         window,

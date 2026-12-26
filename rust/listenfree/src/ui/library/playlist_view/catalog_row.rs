@@ -167,6 +167,7 @@ pub(super) fn command(
         return;
     };
     match command {
+        SongContextCommand::Download=>{if let Some(item)=mixed_catalog::to_catalog(&row.track){crate::ui::downloads::choose(vec![item],cx);}}
         SongContextCommand::Favorite => {
             if let Some(item) = mixed_catalog::to_catalog(&row.track) {
                 mixed_catalog::toggle_like(item, cx);
@@ -228,6 +229,12 @@ pub(super) fn render(
     let current=mixed_catalog::is_current_catalog_key(&entry.track.provider,&entry.track.catalog_id,cx);
     #[cfg(not(feature = "online_sources"))]
     let (can_play,current)=(false,false);
+    #[cfg(feature="online_sources")]
+    let can_download=mixed_catalog::to_catalog(&entry.track).is_some_and(|item|crate::ui::downloads::can_request(item.provider,cx));
+    #[cfg(not(feature="online_sources"))]
+    let can_download=false;
+    #[cfg(feature="online_sources")]
+    let download_rows=snapshot.clone();
     #[cfg(feature = "online_sources")]
     let liked = mixed_catalog::is_liked(&entry.track.provider, &entry.track.catalog_id, cx);
     #[cfg(not(feature = "online_sources"))]
@@ -364,13 +371,21 @@ pub(super) fn render(
             d.opacity(0.).group_hover(group.clone(), |x| x.opacity(1.))
         })
         .child(
-            div()
+            div().id(("mixed-download",entry.id as u64))
                 .w(px(m.action_slot_width))
                 .h(px(34.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .opacity(0.3)
+                .when(!can_download,|d|d.opacity(0.3))
+                .when(can_download,|d|{
+                    #[cfg(feature="online_sources")]
+                    {d.cursor_pointer().on_click(move|_,_,cx|{
+                        cx.stop_propagation();command(cx,playlist_id,&download_rows,key,SongContextCommand::Download);
+                    })}
+                    #[cfg(not(feature="online_sources"))]
+                    {d}
+                })
                 .child(
                     icon("!bundled:icons/listenfree-download.svg")
                         .size(px(18.))
@@ -514,6 +529,7 @@ pub(super) fn render(
             caps.favorite = ActionCapability::Enabled;
             caps.add_to_playlist = ActionCapability::Enabled;
             caps.remove_from_playlist = ActionCapability::Enabled;
+            if can_download{caps.download=ActionCapability::Enabled;}
             if can_play {
                 caps.play_now = ActionCapability::Enabled;
                 caps.play_next = ActionCapability::Enabled;

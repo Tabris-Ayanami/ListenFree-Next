@@ -11,6 +11,8 @@ pub use meliora_ui_core::constants;
 mod controls;
 pub use meliora_ui_core::design;
 pub mod desktop_lyrics;
+#[cfg(feature = "online_sources")]
+pub(crate) mod downloads;
 mod equalizer;
 mod global_actions;
 mod global_background;

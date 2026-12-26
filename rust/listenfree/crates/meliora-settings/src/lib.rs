@@ -1,3 +1,4 @@
+pub mod download;
 pub mod equalizer;
 pub mod interface;
 pub mod playback;
@@ -35,6 +36,8 @@ pub struct Settings {
     pub interface: interface::InterfaceSettings,
     #[serde(default)]
     pub update: update::UpdateSettings,
+    #[serde(default)]
+    pub download: download::DownloadSettings,
 }
 
 impl Settings {
@@ -45,6 +48,7 @@ impl Settings {
     /// 增益），回退前置增益同理；非有限值则让整个增益计算失控。
     fn sanitize(&mut self) {
         use crate::equalizer::clamp_finite;
+        self.download.max_concurrent = self.download.max_concurrent.clamp(1,6);
         self.playback.replaygain.preamp_db =
             clamp_finite(self.playback.replaygain.preamp_db, -6.0, 6.0, 0.0);
         self.playback.replaygain.fallback_preamp_db =
@@ -167,6 +171,7 @@ fn settings_from_value(value: &serde_json::Value) -> Option<Settings> {
         playback: section_or_default(object, "playback"),
         interface: section_or_default(object, "interface"),
         update: section_or_default(object, "update"),
+        download: section_or_default(object, "download"),
     })
 }
 

@@ -170,6 +170,7 @@ fn catalog_menu_capabilities(locale: SongContextLocale, provider: CatalogProvide
     let mut capabilities = SongContextCapabilities::online_metadata_only(locale);
     capabilities.favorite = ActionCapability::Enabled;
     capabilities.add_to_playlist = ActionCapability::Enabled;
+    if crate::ui::downloads::can_request(provider,cx){capabilities.download=ActionCapability::Enabled;}
     if source_playback_available(provider,cx) {
         capabilities.play_now = ActionCapability::Enabled;
         capabilities.play_next = ActionCapability::Enabled;
@@ -611,6 +612,7 @@ impl OnlineCatalog {
                                     DiscoverTrackCommand::PlayNow => SongContextCommand::PlayNow,
                                     DiscoverTrackCommand::PlayNext => SongContextCommand::PlayNext,
                                     DiscoverTrackCommand::Favorite => SongContextCommand::Favorite,
+                                    DiscoverTrackCommand::Download => SongContextCommand::Download,
                                     _ => return,
                                 };
                                 this.discover_command(generation, &context, row_index,
@@ -1508,7 +1510,7 @@ impl OnlineCatalog {
                 allow_refresh: true,
                 allow_collection_activate: true,
                 allow_track_activate: meliora_core::online_sources::lx_resolver::probe_supports(CatalogProvider::Netease),
-                allow_track_download: false,
+                allow_track_download: crate::ui::downloads::can_request(CatalogProvider::Netease,cx),
                 allow_track_favorite: true,
                 allow_track_play_next: meliora_core::online_sources::lx_resolver::probe_supports(CatalogProvider::Netease),
                 allow_track_context_menu: true,
@@ -1570,6 +1572,9 @@ impl OnlineCatalog {
         command: SongContextCommand, from_double_click: bool, cx: &mut Context<Self>) {
         use meliora_playback::queue::QueueItemData;
         let Some(item) = rows.get(row_index).filter(|row| row.provider.id() == provider && row.id == id && row.category == CatalogCategory::Songs) else { return; };
+        if command == SongContextCommand::Download {
+            crate::ui::downloads::choose(vec![item.clone()],cx);return;
+        }
         if command == SongContextCommand::Favorite {
             crate::ui::library::mixed_catalog::toggle_like(item.clone(),cx);
             return;
@@ -1764,6 +1769,10 @@ impl OnlineCatalog {
         let weak = cx.entity().downgrade();
         let liked=crate::ui::library::mixed_catalog::likes_host(cx).read(cx).snapshot();
         let bili_ready=source_playback_available(CatalogProvider::Bilibili,cx);
+        let download_ready=[
+            (CatalogProvider::Kuwo,crate::ui::downloads::can_request(CatalogProvider::Kuwo,cx)),
+            (CatalogProvider::Netease,crate::ui::downloads::can_request(CatalogProvider::Netease,cx)),
+            (CatalogProvider::Bilibili,crate::ui::downloads::can_request(CatalogProvider::Bilibili,cx))];
         let row_view = move |i: usize, row: &CatalogItem, fallback: Option<&str>| {
             let menu = menu.clone();
             let weak = weak.clone();
@@ -1774,6 +1783,7 @@ impl OnlineCatalog {
             let next_id = track_id.clone();
             let next_weak = weak.clone();
             let playback_ready = if provider==CatalogProvider::Bilibili {bili_ready} else {meliora_core::online_sources::lx_resolver::probe_supports(provider)};
+            let downloadable=download_ready.iter().any(|(p,ready)|*p==provider&&*ready);
             let is_liked=liked.contains(&(provider.id().to_owned(),row.id.clone()));
 
             let target = SongContextTarget::new(
@@ -1950,8 +1960,9 @@ impl OnlineCatalog {
                             ]
                             .map(|glyph| {
                                 let is_heart=glyph==LISTENFREE_HEART||glyph==crate::ui::components::icons::LISTENFREE_HEART_FILLED;
-                                let eligible = is_heart || (glyph == "!bundled:icons/listenfree-playNext.svg" && playback_ready);
-                                let command=if is_heart{SongContextCommand::Favorite}else{SongContextCommand::PlayNext};
+                                let is_download=glyph=="!bundled:icons/listenfree-download.svg";
+                                let eligible = is_heart || (is_download&&downloadable) || (glyph == "!bundled:icons/listenfree-playNext.svg" && playback_ready);
+                                let command=if is_heart{SongContextCommand::Favorite}else if is_download{SongContextCommand::Download}else{SongContextCommand::PlayNext};
                                 let weak = next_weak.clone();
                                 let track = next_id.clone();
                                 div()
@@ -2122,7 +2133,7 @@ impl OnlineCatalog {
         }
         let cover = geo::qml_cover_size(self.width, self.height);
         let controls = geo::header_color_roles(self.state.canvas_dark);
-        let disabled_hint: SharedString = localized(zh, "下载尚未接入", "Download is not yet connected").into();
+        let disabled_hint: SharedString = localized(zh, "请先选择支持该平台的已授权音源，并完整加载歌单。", "Connect an authorized source and load the full collection first.").into();
         let complete = detail.is_some_and(collection_complete);
         let source_ready = source_playback_available(item.provider,cx);
         let can_play = complete && source_ready;
@@ -2165,18 +2176,19 @@ impl OnlineCatalog {
                     });
                 }))
             .child(icon(if saved {LISTENFREE_HEART_FILLED} else {LISTENFREE_HEART}).size(px(18.)).text_color(c.text));
-        let disabled_icon = |path: &'static str| {
-            div()
-                .id(path)
-                .size(px(36.))
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .opacity(0.38)
-                .tooltip(build_tooltip(disabled_hint.clone()))
-                .child(icon(path).size(px(18.)).text_color(c.text))
-        };
+        let can_download=complete&&crate::ui::downloads::can_request(item.provider,cx);
+        let download_weak=cx.weak_entity();
+        let download_button=div().id("lf-online-collection-download").size(px(36.)).rounded_full().flex().items_center().justify_center()
+            .tooltip(build_tooltip(if can_download{localized(zh,"下载","Download").into()}else{disabled_hint.clone()}))
+            .when(!can_download,|d|d.opacity(0.38))
+            .when(can_download,|d|d.cursor_pointer().hover(|s|s.bg(rgba(0x80808028))).on_click(move|_,_,cx|{
+                let _=download_weak.update(cx,|this,cx|{
+                    if !matches!(cx.global::<Models>().switcher_model.read(cx).current(),ViewSwitchMessage::OnlineCollection(route_id,_) if route_id==id){return;}
+                    let Some(detail)=this.details.get(&id).and_then(|entry|entry.result.as_ref()?.as_ref().ok())else{return;};
+                    if collection_complete(detail){crate::ui::downloads::choose(detail.tracks.clone(),cx);}
+                });
+            })).child(icon("!bundled:icons/listenfree-download.svg").size(px(18.)).text_color(c.text));
+
         div()
             .size_full()
             .relative()
@@ -2257,7 +2269,7 @@ impl OnlineCatalog {
                             .gap(px(14.))
                             .child(div().id("lf-online-collection-play-hint").when(!can_play, |d|d.tooltip(build_tooltip(play_hint.clone()))).child(play_button))
                             .child(div().id("lf-online-collection-shuffle-hint").when(!can_play, |d|d.tooltip(build_tooltip(play_hint.clone()))).child(shuffle_button))
-                            .child(disabled_icon("!bundled:icons/listenfree-download.svg"))
+                            .child(download_button)
                             .child(heart),
                     ),
             )

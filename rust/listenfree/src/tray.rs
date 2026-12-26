@@ -362,6 +362,8 @@ fn try_detach_to_core(cx: &mut App, main_id: gpui::WindowId) -> bool {
         let global_keys = settings.interface.global_shortcuts_enabled || global_hotkeys_enabled();
         let desktop_lyrics = settings.interface.desktop_lyrics;
         let secondary_window = cx.windows().iter().any(|window| window.window_id() != main_id);
+        #[cfg(feature="online_sources")]
+        let secondary_window=secondary_window||crate::ui::downloads::busy(cx); // preserve active user downloads on UI hide
         if meliora_playback::can_unload_interface(core_owns && settings.interface.tray_enabled, global_keys, desktop_lyrics,
             secondary_window, crate::ui::close_request::pending(cx))
         {

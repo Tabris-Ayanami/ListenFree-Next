@@ -1222,6 +1222,26 @@ impl Render for PlaylistView {
             })
         };
 
+        // The original CollectionPage "download playlist" sends collection
+        // rows. Local songs are already files; only actual online identities
+        // enter the same quality picker used by single-row actions.
+        let download_action:Option<Rc<dyn Fn(&mut App)>>={
+            #[cfg(feature="online_sources")]
+            {
+                let online=self.all_playlist_rows.iter().filter_map(|row|match row{
+                    MixedPlaylistRow::Catalog(r)=>crate::ui::library::mixed_catalog::to_catalog(&r.track),
+                    _=>None,
+                }).collect::<Vec<_>>();
+                let can=online.iter().any(|item|crate::ui::downloads::can_request(item.provider,cx));
+                can.then(||Rc::new(move|cx:&mut App|{
+                    if matches!(cx.global::<Models>().switcher_model.read(cx).current(),crate::ui::library::ViewSwitchMessage::Playlist(id) if id==playlist_id){
+                        crate::ui::downloads::choose(online.clone(),cx);
+                    }
+                }) as Rc<dyn Fn(&mut App)>)
+            }
+            #[cfg(not(feature="online_sources"))]
+            {None}
+        };
         let display_title: SharedString = if self.playlist.is_liked_songs() {
             tr!("LIKED_SONGS").into()
         } else {
@@ -1244,6 +1264,7 @@ impl Render for PlaylistView {
                 page_width: page_w,
                 page_height: page_h,
                 queue_provider,
+                download_action,
                 sort_direction_button,
                 sort_dropdown: sort_dropdown.into_any_element(),
             },

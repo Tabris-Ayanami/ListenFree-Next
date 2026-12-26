@@ -3,6 +3,8 @@ pub mod local_write_lease;
 // 在线音源（酷狗）共用的下载 IO 层。
 #[cfg(feature = "online_sources")]
 pub mod download;
+#[cfg(feature = "online_sources")]
+pub mod authorized_download;
 // 在线音源（酷狗等）使用的 HTTP(S) range 请求媒体源。
 #[cfg(feature = "online_sources")]
 pub mod http_source;

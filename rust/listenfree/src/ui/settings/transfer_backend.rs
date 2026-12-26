@@ -51,6 +51,16 @@ macro_rules! booleans {
             "appearance", "lyrics.wordTimingEnabled", interface.lyrics_word_timing;
             "appearance", "lyrics.karaokeEnabled", interface.lyrics_karaoke;
             "source", "account.bilibili.sourceEnabled", interface.bilibili_source_enabled;
+            "download", "download.enabled", download.enabled;
+            "download", "download.lyrics.externalFile", download.external_lyrics;
+            "download", "download.lyrics.content.Original", download.lyric_original;
+            "download", "download.lyrics.content.Translation", download.lyric_translation;
+            "download", "download.lyrics.content.Romanization", download.lyric_romanization;
+            "download", "download.lyrics.content.WordTiming", download.lyric_word_timing;
+            "download", "download.embedContent.Artwork", download.embed_artwork;
+            "download", "download.embedContent.Lyrics", download.embed_lyrics;
+            "download", "download.embedContent.Artist", download.embed_artist;
+            "download", "download.embedContent.Album", download.embed_album;
             "other", "search.focusOnLaunch", interface.focus_search_on_launch;
             "other", "list.rememberScrollPosition", interface.remember_scroll_position;
             "other", "window.askBeforeClosing", interface.ask_before_closing;
@@ -85,6 +95,7 @@ fn category(key: &str) -> Option<&'static str> {
     match key {
         "ui.language" | "ui.motionEnabled" | "ui.motionStyle" | "ui.fontFamily" | "ui.refreshRateLimit" => Some("general"),
         "source.nameStyle" => Some("source"),
+        "download.fileNameTemplate"|"download.maxConcurrent"|"download.existingFilePolicy"|"download.lyrics.encoding"=>Some("download"),
         "playback.defaultMode" | "playback.playActionBehavior" | "playback.quality" | "window.showTaskbarProgress" => {
             Some("playback")
         }
@@ -147,6 +158,10 @@ fn values(s: &Settings) -> Values {
         None=>json!("Unlimited"),
     });
     add("source.nameStyle",json!(if s.interface.source_original_names {"Original"}else{"Alias"}));
+    add("download.fileNameTemplate",json!(s.download.file_name_template.setting_value()));
+    add("download.maxConcurrent",json!(s.download.limit()));
+    add("download.existingFilePolicy",json!(s.download.existing_file_policy.setting_value()));
+    add("download.lyrics.encoding",json!(s.download.lyric_encoding.setting_value()));
     if valid_font_name(&s.interface.font_family) {
         add("ui.fontFamily", json!(&s.interface.font_family));
     }
@@ -354,6 +369,10 @@ fn set(s: &mut Settings, key: &str, v: &Value) -> Result<()> {
             ).ok_or("invalid quality")?;
         }
         "window.showTaskbarProgress" => s.interface.show_taskbar_progress = b()?,
+        "download.fileNameTemplate"=>s.download.file_name_template=meliora_settings::download::FileNameTemplate::parse(enum_text(v,&["TitleArtist","ArtistTitle","TitleOnly"])?).ok_or("invalid filename template")?,
+        "download.maxConcurrent"=>s.download.max_concurrent=integer(v,1,6)? as u8,
+        "download.existingFilePolicy"=>s.download.existing_file_policy=meliora_settings::download::ExistingFilePolicy::parse(enum_text(v,&["Skip","AutoRename","Overwrite"])?).ok_or("invalid existing file policy")?,
+        "download.lyrics.encoding"=>s.download.lyric_encoding=meliora_settings::download::LyricEncoding::parse(enum_text(v,&["Utf8","Gbk"])?).ok_or("invalid lyric encoding")?,
         "lyrics.chineseConversion" => {
             s.interface.lyrics_chinese_conversion = meliora_settings::interface::LyricChineseConversion::from_setting(
                 enum_text(v, &["Off", "Simplified", "Traditional"])?

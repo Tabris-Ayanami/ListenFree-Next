@@ -26,6 +26,25 @@ pub(crate) fn pending(cx: &App) -> bool {
 /// must confirm shutdown off the UI thread before the window is destroyed.
 pub(crate) fn quit_player(cx: &mut App) {
     if pending(cx) { return; }
+    #[cfg(feature="online_sources")]
+    if let Some(mut idle)=crate::ui::downloads::pause_for_quit(cx){
+        cx.set_global(PlayerQuitPending(true));
+        cx.spawn(async move|cx|{
+            let done=meliora_core::RUNTIME.spawn(async move{
+                tokio::time::timeout(std::time::Duration::from_secs(30),async{
+                    loop{
+                        if *idle.borrow_and_update(){break true;}
+                        if idle.changed().await.is_err(){break false;}
+                    }
+                }).await.unwrap_or(false)
+            }).await.unwrap_or(false);
+            let _=cx.update(|cx|{
+                cx.set_global(PlayerQuitPending(false));
+                if done{quit_player(cx);}else{emit_toast(Toast::warning("下载任务仍在安全保存，请稍后重试退出 / Downloads are still safely finalizing; retry exit.".into()));}
+            });
+        }).detach();
+        return;
+    }
     let ticket = match cx.try_global::<PlaybackInterface>()
         .map(|playback| playback.remote_shutdown_request()).transpose() {
         Ok(ticket) => ticket.flatten(),

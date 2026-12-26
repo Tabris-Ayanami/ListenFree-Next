@@ -755,17 +755,22 @@ impl Render for Header {
         let collapsed = *cx.global::<Models>().sidebar_collapsed.read(cx);
         let sidebar_width = *cx.global::<Models>().animated_sidebar_width.read(cx);
         let viewport_width = f32::from(window.viewport_size().width);
+        #[cfg(feature="online_sources")]
+        let show_download=super::downloads::enabled(cx);
+        #[cfg(not(feature="online_sources"))]
+        let show_download=false;
+        let metrics_width=viewport_width-if show_download {TOOLBAR_CONTROL_HEIGHT+HEADER_RIGHT_GAP}else{0.};
 
         #[cfg(not(target_os = "macos"))]
         let search_metrics =
-            compute_header_search_metrics(viewport_width, f32::from(sidebar_width), true);
+            compute_header_search_metrics(metrics_width, f32::from(sidebar_width), true);
         #[cfg(target_os = "macos")]
         let search_metrics =
-            compute_header_search_metrics(viewport_width, MACOS_TRAFFIC_LIGHT_SPACER, false);
+            compute_header_search_metrics(metrics_width, MACOS_TRAFFIC_LIGHT_SPACER, false);
 
         let filter_width=if library_active {
             super::library::sidebar::listenfree_navigation::compute_header_search_metrics_for_preferred(
-                viewport_width,
+                metrics_width,
                 { #[cfg(target_os="macos")] {MACOS_TRAFFIC_LIGHT_SPACER} #[cfg(not(target_os="macos"))] {f32::from(sidebar_width)} },
                 !cfg!(target_os="macos"),
                 self.mosaic_search_width(mosaic_search_focused,window,cx)
@@ -921,6 +926,18 @@ impl Render for Header {
             .flex_shrink_0()
             .gap(px(HEADER_RIGHT_GAP))
             .child(self.scan_status.clone())
+            .when(show_download,|d|{
+                #[cfg(feature="online_sources")]
+                {
+                    let selected=super::downloads::drawer_open(cx);
+                    d.child(header_round_button("topDownloadButton","!bundled:icons/listenfree-download.svg",
+                        if self.settings.read(cx).interface.language.starts_with("zh"){"下载管理".into()}else{"Downloads".into()},true,&theme)
+                        .when(selected,|b|b.bg(theme.nav_button_active))
+                        .on_click(|_,_,cx|super::downloads::toggle_drawer(cx)))
+                }
+                #[cfg(not(feature="online_sources"))]
+                {d}
+            })
             .child(theme_button)
             .child(settings_button);
 

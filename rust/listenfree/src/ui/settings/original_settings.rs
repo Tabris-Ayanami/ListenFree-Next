@@ -116,6 +116,27 @@ fn save(cx: &mut App, f: impl FnOnce(&mut Settings)) {
 fn bool_setting(key: &str, s: &Settings) -> Option<bool> {
     match key {
         "ui.motionEnabled" => Some(!s.interface.reduced_motion),
+        #[cfg(feature="online_sources")]
+        "download.enabled" => Some(s.download.enabled),
+        #[cfg(feature="online_sources")]
+        "download.lyrics.externalFile" => Some(s.download.external_lyrics),
+        #[cfg(feature="online_sources")]
+        "download.lyrics.content.Original" => Some(s.download.lyric_original),
+        #[cfg(feature="online_sources")]
+        "download.lyrics.content.Translation" => Some(s.download.lyric_translation),
+        #[cfg(feature="online_sources")]
+        "download.lyrics.content.Romanization" => Some(s.download.lyric_romanization),
+        #[cfg(feature="online_sources")]
+        "download.lyrics.content.WordTiming" => Some(s.download.lyric_word_timing),
+        #[cfg(feature="online_sources")]
+        "download.embedContent.Artwork" => Some(s.download.embed_artwork),
+        #[cfg(feature="online_sources")]
+        "download.embedContent.Lyrics" => Some(s.download.embed_lyrics),
+        #[cfg(feature="online_sources")]
+        "download.embedContent.Artist" => Some(s.download.embed_artist),
+        #[cfg(feature="online_sources")]
+        "download.embedContent.Album" => Some(s.download.embed_album),
+
         #[cfg(feature = "online_sources")]
         "account.bilibili.sourceEnabled" => Some(s.interface.bilibili_source_enabled),
         "lyrics.currentLineScaleEnabled" => Some(s.interface.lyrics_current_line_scale),
@@ -164,6 +185,27 @@ fn toggle(key: &str, cx: &mut App) {
     }
     save(cx, |s| match key {
         "ui.motionEnabled" => s.interface.reduced_motion = old,
+        #[cfg(feature="online_sources")]
+        "download.enabled" => s.download.enabled=!old,
+        #[cfg(feature="online_sources")]
+        "download.lyrics.externalFile" => s.download.external_lyrics=!old,
+        #[cfg(feature="online_sources")]
+        "download.lyrics.content.Original" => s.download.lyric_original=!old,
+        #[cfg(feature="online_sources")]
+        "download.lyrics.content.Translation" => s.download.lyric_translation=!old,
+        #[cfg(feature="online_sources")]
+        "download.lyrics.content.Romanization" => s.download.lyric_romanization=!old,
+        #[cfg(feature="online_sources")]
+        "download.lyrics.content.WordTiming" => s.download.lyric_word_timing=!old,
+        #[cfg(feature="online_sources")]
+        "download.embedContent.Artwork" => s.download.embed_artwork=!old,
+        #[cfg(feature="online_sources")]
+        "download.embedContent.Lyrics" => s.download.embed_lyrics=!old,
+        #[cfg(feature="online_sources")]
+        "download.embedContent.Artist" => s.download.embed_artist=!old,
+        #[cfg(feature="online_sources")]
+        "download.embedContent.Album" => s.download.embed_album=!old,
+
         #[cfg(feature = "online_sources")]
         "account.bilibili.sourceEnabled" => s.interface.bilibili_source_enabled = !old,
         "lyrics.currentLineScaleEnabled" => s.interface.lyrics_current_line_scale = !old,
@@ -195,6 +237,7 @@ fn toggle(key: &str, cx: &mut App) {
         meliora_settings::flush_pending_settings();
         if let Some(playback)=cx.try_global::<meliora_playback::interface::PlaybackInterface>() { playback.source_authorization_changed(); }
     }
+    if key=="download.enabled"{cx.refresh_windows();}
     if key == "playback.preventSystemSleep" && cx.has_global::<crate::power::PowerManager>() {
         let power = cx.global::<crate::power::PowerManager>().clone();
         power.set_prevent_idle(cx, !old);
@@ -203,6 +246,14 @@ fn toggle(key: &str, cx: &mut App) {
 fn select_value(key: &str, s: &Settings) -> Option<&'static str> {
     match key {
         "playback.defaultMode" => Some(s.playback.default_mode.unwrap_or_default().as_setting_value()),
+        #[cfg(feature="online_sources")]
+        "download.fileNameTemplate"=>Some(s.download.file_name_template.setting_value()),
+        #[cfg(feature="online_sources")]
+        "download.maxConcurrent"=>Some(s.download.limit_setting()),
+        #[cfg(feature="online_sources")]
+        "download.existingFilePolicy"=>Some(s.download.existing_file_policy.setting_value()),
+        #[cfg(feature="online_sources")]
+        "download.lyrics.encoding"=>Some(s.download.lyric_encoding.setting_value()),
         "playback.playActionBehavior" => Some(s.playback.play_action_behavior.as_setting_value()),
         #[cfg(all(windows, feature = "online_sources"))]
         "playback.quality" => Some(s.playback.lx_streaming_quality.as_setting_value()),
@@ -234,6 +285,14 @@ fn select_value(key: &str, s: &Settings) -> Option<&'static str> {
 }
 fn select(key: &str, value: &str, cx: &mut App) {
     match (key, value) {
+        #[cfg(feature="online_sources")]
+        ("download.fileNameTemplate",value)=>{if let Some(v)=meliora_settings::download::FileNameTemplate::parse(value){save(cx,|s|s.download.file_name_template=v);}}
+        #[cfg(feature="online_sources")]
+        ("download.maxConcurrent",value)=>{if let Ok(v)=value.parse::<u8>()&& (1..=6).contains(&v){save(cx,|s|s.download.max_concurrent=v);}}
+        #[cfg(feature="online_sources")]
+        ("download.existingFilePolicy",value)=>{if let Some(v)=meliora_settings::download::ExistingFilePolicy::parse(value){save(cx,|s|s.download.existing_file_policy=v);}}
+        #[cfg(feature="online_sources")]
+        ("download.lyrics.encoding",value)=>{if let Some(v)=meliora_settings::download::LyricEncoding::parse(value){save(cx,|s|s.download.lyric_encoding=v);}}
         ("source.nameStyle", "Original" | "Alias") => {
             save(cx, |s|s.interface.source_original_names = value=="Original");
         }
@@ -1144,6 +1203,16 @@ impl OriginalSettings {
 
     fn action(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         match key {
+            #[cfg(feature="online_sources")]
+            "download.folder"=>{
+                let future=cx.prompt_for_paths(PathPromptOptions{files:false,directories:true,multiple:false,prompt:Some("选择下载目录 / Choose download folder".into())});
+                cx.spawn(async move|_,cx|{
+                    let Ok(Ok(Some(paths)))=future.await else{return;};
+                    let Some(path)=paths.into_iter().next().filter(|p|p.is_absolute())else{return;};
+                    let selected=meliora_core::RUNTIME.spawn_blocking(move||path.canonicalize().ok().filter(|p|p.is_dir())).await.ok().flatten();
+                    if let Some(path)=selected{cx.update(|cx|save(cx,|s|s.download.folder=Some(path)));}
+                }).detach();
+            }
             "about.licenses" => super::original_licenses::open(zh(self.settings.read(cx)),cx),
             "cache.resources.clear" => {
                 // Only re-creatable decoded UI resources. The existing
@@ -1473,6 +1542,11 @@ impl OriginalSettings {
                 .child(value)
                 .into_any_element();
         }
+        #[cfg(feature="online_sources")]
+        if r.key=="download.folder"{
+            return button().style(ButtonStyle::Regular).intent(ButtonIntent::Secondary).id(r.key).child(r.initial.get(chinese))
+                .on_click(cx.listener(|this,_,window,cx|this.action("download.folder",window,cx))).into_any_element();
+        }
         if matches!(
             r.key,
             "library.addFolder"
@@ -1526,6 +1600,8 @@ impl OriginalSettings {
         }
         let pending = if matches!(r.key, "account.netease.inputCookie" | "account.bilibili.inputCookie") {
             L("安全凭据服务仅支持 Windows 构建", "Protected credentials require the Windows build").get(chinese)
+        } else if r.key=="download.tryAlternateSource" {
+            L("待独立音源授权","Separate source authorization required").get(chinese)
         } else if matches!(r.key, "window.showTaskbarProgress" | "window.closeAction" | "tray.enabled" | "tray.iconStyle") {
             L("当前系统不可用", "Unavailable on this system").get(chinese)
         } else { L("待接入", "Not implemented").get(chinese) };
@@ -1800,6 +1876,8 @@ impl Render for OriginalSettings {
                     if a==255 {format!("#{r:02x}{g:02x}{b:02x}").into()}else{format!("#{a:02x}{r:02x}{g:02x}{b:02x}").into()}
                 }else if r.key=="background.chooseImage"{
                     if !self.background_image_notice.is_empty(){self.background_image_notice.clone().into()}else if super::super::custom_background::selected_image_unavailable() && s.interface.background_image_path.is_some(){L("背景图片不可用，请重新选择。","Background image unavailable; choose it again.").get(chinese).into()}else{s.interface.background_image_path.as_ref().map(|p|p.to_string_lossy().into_owned().into()).unwrap_or_else(||r.detail.get(chinese).into())}
+                }else if r.key=="download.folder" && cfg!(feature="online_sources"){
+                    s.download.effective_folder().map(|path|path.to_string_lossy().into_owned().into()).unwrap_or_else(||r.detail.get(chinese).into())
                 }else{r.detail.get(chinese).into()};
                 card = card.child(self.row(title, detail, control, p, compact));
                 n += 1;
