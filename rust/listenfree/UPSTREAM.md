@@ -35,3 +35,10 @@ metrics credit AMLL revision `9a1bd986` for lyric-line emphasis. This is a
 native atlas-based semantic migration in the existing pinned GPUI companion,
 not the AMLL framework or copied Apple implementation. Retain these
 attributions and resolve licensing before any external distribution.
+
+The original lyric Chinese display conversion uses locked
+[opencc-fmmseg 0.13.3](https://crates.io/crates/opencc-fmmseg/0.13.3)
+(MIT) and its OpenCC lexicons (Apache-2.0). The exact package notices,
+including its decoder and hashing components, are retained under
+`vendor/notices/opencc-fmmseg-0.13.3/`. No lyrics are bundled by this
+feature; conversion takes place offline on display copies only.

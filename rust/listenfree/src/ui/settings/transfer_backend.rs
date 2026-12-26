@@ -88,6 +88,7 @@ fn category(key: &str) -> Option<&'static str> {
         }
         "appearance.albumLayout"
         | "nowPlaying.backgroundStyle"
+        | "lyrics.chineseConversion"
         | "lyrics.alignment"
         | "lyrics.currentLineAnchor"
         | "lyrics.secondaryLineOrder"
@@ -172,6 +173,7 @@ fn values(s: &Settings) -> Values {
         json!(s.interface.show_taskbar_progress),
     );
     let l = s.interface.lyric_display_options();
+    add("lyrics.chineseConversion", json!(l.chinese_conversion.setting_value()));
     add("lyrics.alignment", json!(l.alignment));
     add("lyrics.currentLineAnchor", json!(l.anchor));
     add("lyrics.textSize", json!(l.text_size_px));
@@ -349,6 +351,11 @@ fn set(s: &mut Settings, key: &str, v: &Value) -> Result<()> {
             ).ok_or("invalid quality")?;
         }
         "window.showTaskbarProgress" => s.interface.show_taskbar_progress = b()?,
+        "lyrics.chineseConversion" => {
+            s.interface.lyrics_chinese_conversion = meliora_settings::interface::LyricChineseConversion::from_setting(
+                enum_text(v, &["Off", "Simplified", "Traditional"])?
+            ).ok_or("invalid conversion")?;
+        }
         "lyrics.alignment" => {
             s.interface.lyrics_alignment = enum_text(v, &["Left", "Center", "Right"])?.into()
         }
@@ -661,6 +668,16 @@ mod tests {
                 .background_mask,
             0
         );
+    }
+    #[test]
+    fn original_lyric_chinese_conversion_portable_and_resettable() {
+        use meliora_settings::interface::LyricChineseConversion as Mode;
+        let mut source = Settings::default();
+        source.interface.lyrics_chinese_conversion = Mode::Traditional;
+        let raw = export_bytes(&source, &ids(&["appearance"]), true).unwrap();
+        let imported = inspect(&raw).unwrap().apply(&Settings::default(), &ids(&["appearance"])).unwrap();
+        assert_eq!(imported.interface.lyrics_chinese_conversion, Mode::Traditional);
+        assert_eq!(reset(&imported, &ids(&["appearance"])).unwrap().interface.lyrics_chinese_conversion, Mode::Off);
     }
     #[test]
     fn original_lyric_blur_and_spring_portable_and_resettable() {

@@ -1,5 +1,8 @@
 pub(crate) mod krc;
 pub(crate) mod lrc;
+mod chinese_conversion;
+use meliora_settings::interface::LyricChineseConversion;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[allow(dead_code, unused_imports)] // Controlled component; real authorized match/save host not yet attached.
 pub(crate) mod listenfree_match;
 // The production adapter uses these descriptors; unused per-row geometry helpers are retained.
@@ -109,6 +112,11 @@ pub struct Lyrics {
     /// 每次应用加载（本地、缓存命中或在线抓取）都自增：让其他消费者（沉浸视图）
     /// 能镜像 `parsed`，无关的 notify 不会重复克隆它。
     parsed_generation: u64,
+    /// Source snapshot never converted in-place; Off instantly restores it.
+    original_display: chinese_conversion::DisplaySnapshot,
+    conversion_generation: u64,
+    conversion_cancel: Option<Arc<AtomicBool>>,
+    converter: Option<Arc<opencc_fmmseg::OpenCC>>,
     last_active_line: Option<usize>,
     /// 每次切歌自增；后台加载只有代际仍匹配才落地，所以快速切换绝不会应用
     /// 过期歌词。
@@ -189,7 +197,9 @@ impl Lyrics {
             cx.observe(&settings, move |this: &mut Lyrics, model, cx| {
                 let next = model.read(cx).interface.lyric_display_options();
                 if next != shown_options {
+                    let conversion_changed = shown_options.chinese_conversion != next.chinese_conversion;
                     shown_options = next;
+                    if conversion_changed { this.refresh_chinese_conversion(cx); }
                     if let Some(lines) = &this.parsed {
                         this.list_state.remeasure_items(0..virtual_lyric_count(lines.len()));
                     }
@@ -392,6 +402,10 @@ impl Lyrics {
                 load_generation: 0,
                 load_pending: !startup_visible,
                 parsed_generation: 0,
+                original_display: (None, None),
+                conversion_generation: 0,
+                conversion_cancel: None,
+                converter: None,
                 lyric_cache: FxHashMap::default(),
                 lyric_cache_order: Vec::new(),
                 last_active_line: None,
@@ -511,6 +525,8 @@ impl Lyrics {
     /// 为新选中的曲目重置歌词显示状态。
     #[cfg_attr(not(feature = "kugou"), allow(dead_code))]
     fn reset_track_state(&mut self) {
+        self.cancel_conversion();
+        self.original_display = (None, None);
         self.content = None;
         self.parsed = None;
         self.parsed_generation += 1;
@@ -554,6 +570,7 @@ impl Lyrics {
             content.map(SharedString::from)
         };
         self.parsed = parsed;
+        self.original_display = (self.content.clone(), self.parsed.clone());
         self.lyric_viewport_signature = None;
         self.parsed_generation += 1;
         let line_count = self.parsed.as_ref().map_or(0, |parsed| parsed.len());
@@ -600,7 +617,83 @@ impl Lyrics {
             let reduced_motion = reduced_motion_enabled(cx);
             self.start_line_emphasis_animation(active, reduced_motion);
         }
+        self.refresh_chinese_conversion(cx);
         cx.notify();
+    }
+
+    fn cancel_conversion(&mut self) {
+        self.conversion_generation = self.conversion_generation.wrapping_add(1);
+        if let Some(token) = self.conversion_cancel.take() {
+            token.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn publish_converted_display(&mut self, snapshot: chinese_conversion::DisplaySnapshot, cx: &mut Context<Self>) {
+        let same_parsed = match (&self.parsed, &snapshot.1) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a,b),
+            (None,None) => true,
+            _ => false,
+        };
+        if same_parsed && self.content == snapshot.0 { return; }
+        (self.content, self.parsed) = snapshot;
+        self.parsed_generation = self.parsed_generation.wrapping_add(1);
+        if let Some(lines) = &self.parsed {
+            self.list_state.remeasure_items(0..virtual_lyric_count(lines.len()));
+        }
+        self.lyric_viewport_signature = None;
+        self.follow_pending = self.last_active_line.is_some();
+        self.follow_stagger = false;
+        cx.notify();
+    }
+
+    fn refresh_chinese_conversion(&mut self, cx: &mut Context<Self>) {
+        let mode = cx.global::<meliora_settings::SettingsGlobal>().model.read(cx)
+            .interface.lyrics_chinese_conversion;
+        self.cancel_conversion();
+        self.publish_converted_display(self.original_display.clone(), cx);
+        if mode == LyricChineseConversion::Off {
+            self.converter = None;
+            return;
+        }
+        let original = self.original_display.clone();
+        if original.0.is_none() && original.1.is_none() { return; }
+        let generation = self.conversion_generation;
+        let token = Arc::new(AtomicBool::new(false));
+        self.conversion_cancel = Some(token.clone());
+        let cc = self.converter.clone();
+        cx.spawn(async move |this, cx| {
+            let result = meliora_core::RUNTIME.spawn_blocking(move || {
+                if token.load(Ordering::Relaxed) { return Err("cancelled".to_owned()); }
+                let cc = match cc { Some(cc) => cc, None => chinese_conversion::converter()? };
+                let converted = chinese_conversion::convert_document(&cc, mode, &original, &token)?;
+                Ok::<_, String>((cc, converted))
+            }).await;
+            this.update(cx, |this, cx| {
+                if generation != this.conversion_generation { return; }
+                this.conversion_cancel = None;
+                let model = cx.global::<meliora_settings::SettingsGlobal>().model.clone();
+                if model.read(cx).interface.lyrics_chinese_conversion != mode { return; }
+                match result {
+                    Ok(Ok((cc, converted))) => {
+                        this.converter = Some(cc);
+                        this.publish_converted_display(converted, cx);
+                    }
+                    _ => {
+                        // Fail honestly and restore the reversible Off setting.
+                        this.converter = None;
+                        let chinese = model.read(cx).interface.language.starts_with("zh");
+                        model.update(cx, |settings,cx| {
+                            settings.interface.lyrics_chinese_conversion = LyricChineseConversion::Off;
+                            meliora_settings::save_settings(cx, settings);
+                            cx.notify();
+                        });
+                        meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::error(
+                            (if chinese { "无法转换歌词，已恢复原文。" } else { "Lyric conversion failed; original text restored." }).into()
+                        ));
+                    }
+                }
+            }).ok();
+        }).detach();
     }
 
     /// 缓存查询：正结果原样返回；在线负结果在 TTL 内返回空（免重发

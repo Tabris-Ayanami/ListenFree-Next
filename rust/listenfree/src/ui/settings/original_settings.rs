@@ -199,6 +199,7 @@ fn select_value(key: &str, s: &Settings) -> Option<&'static str> {
         "playback.quality" => Some(s.playback.lx_streaming_quality.as_setting_value()),
         "ui.language" => Some(if zh(s) { "ZhCn" } else { "EnUs" }),
         "source.nameStyle" => Some(if s.interface.source_original_names { "Original" } else { "Alias" }),
+        "lyrics.chineseConversion" => Some(s.interface.lyrics_chinese_conversion.setting_value()),
         "lyrics.alignment" => Some(s.interface.lyric_display_options().alignment),
         "lyrics.currentLineAnchor" => Some(s.interface.lyric_display_options().anchor),
         "lyrics.secondaryLineOrder" if s.interface.lyrics_show_translation && s.interface.lyrics_show_romanization =>
@@ -258,6 +259,11 @@ fn select(key: &str, value: &str, cx: &mut App) {
             } else {
                 PlayActionBehavior::AppendToQueue
             });
+        }
+        ("lyrics.chineseConversion", value) => {
+            if let Some(mode) = meliora_settings::interface::LyricChineseConversion::from_setting(value) {
+                save(cx, |s| s.interface.lyrics_chinese_conversion = mode);
+            }
         }
         ("lyrics.alignment", "Left" | "Center" | "Right") => {
             save(cx, |s| s.interface.lyrics_alignment = value.to_owned());

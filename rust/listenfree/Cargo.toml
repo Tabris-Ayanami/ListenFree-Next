@@ -77,6 +77,7 @@ lofty = "0.25"
 qrcode = { version = "0.14", optional = true, default-features = false, features = ["image"] }
 notify = "8"
 nucleo = "0.5"
+opencc-fmmseg = { version = "=0.13.3", default-features = false }
 palette = "0.7"
 rand = "0.9"
 raw-window-handle = "0.6"

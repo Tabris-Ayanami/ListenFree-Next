@@ -84,6 +84,23 @@ impl UiAnimationRate {
     }
 }
 
+/// Original lyrics.chineseConversion; applies only to displayed lyric text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LyricChineseConversion {
+    #[default]
+    Off,
+    Simplified,
+    Traditional,
+}
+impl LyricChineseConversion {
+    pub const fn setting_value(self) -> &'static str {
+        match self { Self::Off => "Off", Self::Simplified => "Simplified", Self::Traditional => "Traditional" }
+    }
+    pub fn from_setting(value: &str) -> Option<Self> {
+        match value { "Off" => Some(Self::Off), "Simplified" => Some(Self::Simplified), "Traditional" => Some(Self::Traditional), _ => None }
+    }
+}
+
 /// Original settings_schema.h nowPlaying.backgroundStyle (default SolidMaterial).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NowPlayingBackgroundStyle {
@@ -223,6 +240,8 @@ pub struct InterfaceSettings {
     pub lyrics_word_timing: bool,
     #[serde(default = "default_enabled")]
     pub lyrics_karaoke: bool,
+    #[serde(default, deserialize_with = "crate::deserialize_lenient")]
+    pub lyrics_chinese_conversion: LyricChineseConversion,
     #[serde(default = "default_enabled")]
     pub application_shortcuts_enabled: bool,
     #[serde(default = "default_application_shortcuts")]
@@ -283,6 +302,7 @@ pub struct LyricDisplayOptions {
     pub romanization_first: bool,
     pub word_timing: bool,
     pub karaoke: bool,
+    pub chinese_conversion: LyricChineseConversion,
 }
 fn default_lyric_text_size() -> u32 { 28 }
 fn default_lyric_center() -> String { "Center".to_owned() }
@@ -328,6 +348,7 @@ impl InterfaceSettings {
             romanization_first: self.lyrics_romanization_first,
             word_timing: self.lyrics_word_timing,
             karaoke: self.lyrics_karaoke,
+            chinese_conversion: self.lyrics_chinese_conversion,
         }
     }
     pub fn lyric_fill_enabled(&self) -> bool {
@@ -379,6 +400,7 @@ impl Default for InterfaceSettings {
             lyrics_romanization_first: false,
             lyrics_word_timing: true,
             lyrics_karaoke: true,
+            lyrics_chinese_conversion: LyricChineseConversion::Off,
             application_shortcuts_enabled: true,
             application_shortcuts: default_application_shortcuts(),
             global_shortcuts_enabled: false,
@@ -561,4 +583,18 @@ mod animation_rate_tests {
         assert_eq!(decoded.animation_refresh_rate,UiAnimationRate::Unlimited);
         assert_eq!(UiAnimationRate::from_setting_str("165"),None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn original_chinese_conversion_roundtrip_and_default() {
+    let mut s = InterfaceSettings::default();
+    assert_eq!(s.lyric_display_options().chinese_conversion, LyricChineseConversion::Off);
+    s.lyrics_chinese_conversion = LyricChineseConversion::Traditional;
+    let serialized = serde_json::to_value(&s).unwrap();
+    let restored: InterfaceSettings = serde_json::from_value(serialized.clone()).unwrap();
+    assert_eq!(restored.lyrics_chinese_conversion, LyricChineseConversion::Traditional);
+    let mut legacy = serialized;
+    legacy.as_object_mut().unwrap().remove("lyrics_chinese_conversion");
+    assert_eq!(serde_json::from_value::<InterfaceSettings>(legacy).unwrap().lyrics_chinese_conversion, LyricChineseConversion::Off);
 }
