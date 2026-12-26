@@ -125,6 +125,11 @@ try {
     Copy-Item -LiteralPath (Join-Path $source "vendor/gpui-ce/LICENSE.md") -Destination (Join-Path $notices "GPUI-CE-LICENSE.md")
     Copy-Item -LiteralPath (Join-Path $source "vendor/gpui-ce-optics/README.md") -Destination (Join-Path $notices "GPUI-CE-OPTICS.md")
     Copy-Item -LiteralPath (Join-Path $hostSource "DEPENDENCIES.md") -Destination (Join-Path $notices "SourceHost-DEPENDENCIES.md")
+    # Keep the complete nested attribution directories (relative references in
+    # the upstream notices remain valid). This is not distribution clearance.
+    Copy-Item -LiteralPath (Join-Path $source 'vendor/notices/opencc-fmmseg-0.13.3') -Destination $notices -Recurse
+    Copy-Item -LiteralPath (Join-Path $root 'docs/third-party/account-crypto') -Destination $notices -Recurse
+    Copy-Item -LiteralPath (Join-Path $root 'docs/third-party/quick-xml-0.41.0-LICENSE-MIT.md') -Destination $notices
     [IO.File]::WriteAllText((Join-Path $out 'BUILD.txt'), "Source: $sha`nTarget: $target`nProfile: $Profile`nSHA256: $((Get-FileHash -Algorithm SHA256 -LiteralPath $destination).Hash)`nSourceHost SHA256: $((Get-FileHash -Algorithm SHA256 -LiteralPath $hostDestination).Hash)`nPlaybackCore SHA256: $((Get-FileHash -Algorithm SHA256 -LiteralPath $coreDestination).Hash)`nPrivate developer build; no redistribution clearance.`n", (New-Object Text.UTF8Encoding($false)))
     Write-Host "Built $destination. No application was launched. See docs/windows-local-acceptance.md."
 } finally {

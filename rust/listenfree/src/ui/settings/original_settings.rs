@@ -1144,6 +1144,7 @@ impl OriginalSettings {
 
     fn action(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         match key {
+            "about.licenses" => super::original_licenses::open(zh(self.settings.read(cx)),cx),
             "cache.resources.clear" => {
                 // Only re-creatable decoded UI resources. The existing
                 // reference/age gate retires GPU tiles after they are no
@@ -1481,6 +1482,7 @@ impl OriginalSettings {
                 | "diagnostics.copy"
                 | "cache.resources.clear"
                 | "playlist.clearSavedLists"
+                | "about.licenses"
                 | "updates.openReleasePage"
                 | "settingsBackup.export" | "settingsBackup.import" | "settings.resetDefaults"
         ) {

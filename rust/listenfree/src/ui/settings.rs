@@ -12,6 +12,7 @@ mod listenfree_shell_layout;
 #[cfg(feature = "kugou")]
 mod online_common;
 mod original_rows;
+mod original_licenses;
 mod original_settings;
 mod original_slider;
 mod original_motion_panel;
@@ -164,6 +165,10 @@ pub(super) fn close_orphaned_settings_windows(cx: &mut App) {
         .into_iter()
         .filter_map(|window| window.downcast::<SettingsWindow>())
         .collect::<Vec<_>>();
+
+    for licenses in cx.windows().into_iter().filter_map(|window| window.downcast::<original_licenses::LicenseWindow>()).collect::<Vec<_>>() {
+        cx.update_window(*licenses, |_, window, _| window.remove_window()).ok();
+    }
 
     for settings_window in settings_windows {
         cx.update_window(*settings_window, |_, window, _| {
