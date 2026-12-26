@@ -76,6 +76,8 @@ pub enum EngineCycleResult {
     FatalError(String),
     /// Output-device recovery failed; this is not a media failure.
     DeviceFatalError(String),
+    /// Actual named output disappeared; stop the transport without skipping.
+    SelectedOutputDisconnected,
     /// 无事可做——不在播放态，或没有可用的流。
     NothingToDo,
     /// 设备处于重建退避窗（[`DEVICE_RECREATE_BACKOFF_INITIAL`] 起步的阶梯）：
@@ -111,6 +113,7 @@ impl std::error::Error for EngineError {}
 pub struct AudioEngine {
     media: MediaController,
     device: DeviceController,
+    pause_on_device_removal: bool,
     pipeline: Option<AudioPipeline>,
     resampler: Option<Resampler>,
     /// 源声道重采样输出与设备声道输入之间的混音器。
@@ -214,6 +217,7 @@ impl AudioEngine {
         Self {
             media: MediaController::new(),
             device: DeviceController::new(),
+            pause_on_device_removal: true,
             pipeline: None,
             resampler: None,
             mixer: None,
@@ -236,6 +240,12 @@ impl AudioEngine {
             unknown_decode_logged: false,
             needs_device_after_revocation: false,
         }
+    }
+
+    /// Apply the persisted route before the provider opens its first stream.
+    pub fn configure_initial_output(&mut self, settings: &PlaybackSettings) {
+        self.device.set_requested_output(Some(settings.output_device_id.clone()));
+        self.pause_on_device_removal = settings.pause_on_device_removal;
     }
 
     /// 初始化音频引擎的各提供者并创建初始设备流。
@@ -936,6 +946,10 @@ impl AudioEngine {
     /// 与流实际格式一致——检测见 [`AudioEngine::rebuild_pipeline_if_device_format_drifted`]。
     fn recreate_stream(&mut self) -> Result<(), DeviceError> {
         let channels = self.device.current_format().map(|f| f.channels.clone());
+        self.replace_output_stream(channels, true)
+    }
+
+    fn replace_output_stream(&mut self, channels: Option<ChannelSpec>, start: bool) -> Result<(), DeviceError> {
         self.device.create_stream(channels).map(|_| ())?;
         self.rebuild_pipeline_if_device_format_drifted();
         self.sync_eq_format();
@@ -943,7 +957,7 @@ impl AudioEngine {
         // 不该有回调来拉空 device_input，所以放在最后。漏掉它时表现为
         // 「WriteTimeout 后重建收敛不了」的静音挂死——新流无回调 → 应用环恒满
         // → 每周期再 WriteTimeout → 无限重建。play 对已在播的流幂等。
-        self.device.play()?;
+        if start { self.device.play()?; }
         Ok(())
     }
 
@@ -1041,6 +1055,16 @@ impl AudioEngine {
     /// 更新影响播放的设置。
     pub fn update_settings(&mut self, settings: &PlaybackSettings) {
         self.eq.set_config(&settings.equalizer);
+        self.pause_on_device_removal = settings.pause_on_device_removal;
+        if self.device.set_requested_output(Some(settings.output_device_id.clone())) {
+            self.device_recreate_defer = None;
+            let playing = self.state == EngineState::Playing;
+            // A newly selected endpoint gets its own native channel/rate
+            // configuration rather than inheriting the previous endpoint's.
+            if let Err(error) = self.replace_output_stream(None, playing) {
+                warn!(?error, "Unable to switch output; recovery remains available");
+            }
+        }
     }
 
     /// 实时应用新的均衡器设置。
@@ -1209,6 +1233,18 @@ impl AudioEngine {
             // 开着就会每周期分配一个 `Span`（Arc），而这里每个播放周期都跑
             // （性能准则 §8）。下面四条诊断都保住各自的 span 父级。
             let s = trace_span!("consume_from").entered();
+            // Only a verified disappearance of the explicitly active endpoint
+            // is a disconnect. Generic timeout, bad format, or default-device
+            // changes must not trigger this user setting.
+            if self.pause_on_device_removal && self.device.selected_output_disconnected() {
+                // Re-open fallback without starting it. The playback thread
+                // applies the ordinary pause event/session semantics below.
+                self.device_recreate_defer = None;
+                if let Err(error) = self.replace_output_stream(None, false) {
+                    warn!(?error, "Selected output disconnected and fallback is unavailable");
+                }
+                return EngineCycleResult::SelectedOutputDisconnected;
+            }
             // WriteTimeout 每个周期都复现的设备，靠重建永远收敛不了；用一个逐步
             // 变大的推迟窗口给重建定拍，而不是每周期翻弄这条流。上面那次 consume
             // 尝试仍每周期执行，所以它的超时继续给循环定拍，而持续到窗口之后的

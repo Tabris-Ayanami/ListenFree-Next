@@ -90,6 +90,10 @@ pub struct DeviceController {
     device: Option<Box<dyn Device>>,
     stream: Option<Box<dyn OutputStream>>,
     current_format: Option<FormatInfo>,
+    // None is the system-default policy, not a named physical endpoint.
+    requested_output_id: Option<String>,
+    // Only Some if this stream is actually open on the named endpoint.
+    active_output_id: Option<String>,
     last_volume: f64,
     last_replaygain: f64,
 }
@@ -101,6 +105,8 @@ impl DeviceController {
             device: None,
             stream: None,
             current_format: None,
+            requested_output_id: None,
+            active_output_id: None,
             last_volume: 1.0,
             last_replaygain: 1.0,
         }
@@ -148,8 +154,70 @@ impl DeviceController {
             .as_mut()
             .ok_or(DeviceError::NoProvider)?;
 
-        let mut device = device_provider.get_default_device()?;
+        let mut active_id = None;
+        let selected = self.requested_output_id.as_deref().and_then(|id| {
+            match device_provider.get_output_device(id) {
+                Ok(device) => match Self::open_on_device(device, channels.clone()) {
+                    Ok(opened) => { active_id = Some(id.to_owned()); Some(opened) }
+                    Err(error) => {
+                        warn!(?error, "Selected output could not be opened; using system default");
+                        None
+                    }
+                },
+                Err(error) => {
+                    warn!(?error, "Selected output unavailable; using system default");
+                    None
+                }
+            }
+        });
+        let (device, mut stream, opened_format) = match selected {
+            Some(opened) => opened,
+            None => Self::open_on_device(device_provider.get_default_device()?, channels)?,
+        };
 
+        // 在新流上恢复上一次生效的音量 / ReplayGain
+        stream.set_volume(self.last_volume).ok();
+        stream.set_replaygain(self.last_replaygain).ok();
+
+        self.stream = Some(stream);
+        self.current_format = Some(opened_format.clone());
+        self.device = Some(device);
+        self.active_output_id = active_id;
+
+        info!(
+            "Opened device: {:?}, format: {:?}, rate: {}, channel_count: {}",
+            self.device.as_ref().and_then(|d| d.get_name().ok()),
+            opened_format.sample_type,
+            opened_format.sample_rate,
+            opened_format.channels.count()
+        );
+
+        Ok(opened_format)
+    }
+
+    /// Changes the requested route only; the engine controls when to rebuild
+    /// and whether the new stream should be started.
+    pub fn set_requested_output(&mut self, id: Option<String>) -> bool {
+        let id = id.filter(|value| !value.is_empty() && value != "default");
+        if self.requested_output_id == id { return false; }
+        self.requested_output_id = id;
+        true
+    }
+
+    /// An error or device event has happened. Verify the actually active
+    /// explicitly selected endpoint is absent before applying disconnect policy.
+    /// Unknown backend errors are not evidence of a physical disconnection.
+    pub fn selected_output_disconnected(&mut self) -> bool {
+        self.active_output_id.as_deref().zip(self.device_provider.as_mut())
+            .is_some_and(|(id, provider)| matches!(
+                provider.get_output_device(id), Err(FindError::DeviceDoesNotExist)
+            ))
+    }
+
+    fn open_on_device(
+        mut device: Box<dyn Device>,
+        channels: Option<ChannelSpec>,
+    ) -> Result<(Box<dyn Device>, Box<dyn OutputStream>, FormatInfo), DeviceError> {
         let default_format = device
             .get_default_format()
             .map_err(|_| DeviceError::NoDevice)?;
@@ -160,7 +228,7 @@ impl DeviceController {
             ..default_format.clone()
         });
 
-        let (mut stream, opened_format) = if let Some(req) = requested {
+        let (stream, opened_format) = if let Some(req) = requested {
             match device.open_device(req.clone()) {
                 Ok(stream) => (stream, req),
                 Err(e) => {
@@ -176,23 +244,7 @@ impl DeviceController {
             (device.open_device(default_format.clone())?, default_format)
         };
 
-        // 在新流上恢复上一次生效的音量 / ReplayGain
-        stream.set_volume(self.last_volume).ok();
-        stream.set_replaygain(self.last_replaygain).ok();
-
-        self.stream = Some(stream);
-        self.current_format = Some(opened_format.clone());
-        self.device = Some(device);
-
-        info!(
-            "Opened device: {:?}, format: {:?}, rate: {}, channel_count: {}",
-            self.device.as_ref().and_then(|d| d.get_name().ok()),
-            opened_format.sample_type,
-            opened_format.sample_rate,
-            opened_format.channels.count()
-        );
-
-        Ok(opened_format)
+        Ok((device, stream, opened_format))
     }
 
     /// 关闭当前流。
@@ -203,6 +255,8 @@ impl DeviceController {
             warn!("Failed to close stream: {:?}", e);
         }
         self.current_format = None;
+        self.active_output_id = None;
+        self.device = None;
     }
 
     /// 在当前流上开始播放。
@@ -278,5 +332,28 @@ impl DeviceController {
     /// 取当前流格式，前提是有流处于打开状态。
     pub fn current_format(&self) -> Option<&FormatInfo> {
         self.current_format.as_ref()
+    }
+}
+
+
+#[cfg(test)]
+mod selected_output_tests {
+    use super::*;
+
+    #[test]
+    fn requested_endpoint_opens_and_missing_endpoint_falls_back() {
+        let mut controller = DeviceController::new();
+        controller.initialize_provider_by_name("dummy");
+        assert!(!controller.set_requested_output(Some("default".into())));
+        assert!(controller.set_requested_output(Some("dummy:fixture".into())));
+        controller.create_stream(None).unwrap();
+        assert_eq!(controller.active_output_id.as_deref(), Some("dummy:fixture"));
+        assert!(!controller.selected_output_disconnected());
+        assert!(!controller.set_requested_output(Some("dummy:fixture".into())));
+        assert!(controller.set_requested_output(Some("dummy:missing".into())));
+        controller.create_stream(None).unwrap();
+        assert!(controller.has_stream());
+        assert_eq!(controller.active_output_id, None);
+        assert!(!controller.selected_output_disconnected());
     }
 }

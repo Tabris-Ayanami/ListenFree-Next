@@ -64,6 +64,9 @@ pub(super) struct OriginalSettings {
     count_failed: bool,
     filter: String,
     count_generation: u64,
+    output_endpoints: Vec<meliora_core::devices::traits::OutputDeviceInfo>,
+    output_loading: bool,
+    output_failed: bool,
     source: Option<Entity<SourceSettings>>,
     source_summary_hovered: bool,
     source_summary_color: Option<super::listenfree_source_manager::layout::ColorTrack>,
@@ -123,6 +126,7 @@ fn bool_setting(key: &str, s: &Settings) -> Option<bool> {
         "lyrics.karaokeEnabled" => Some(s.interface.lyrics_karaoke),
         "library.autoWatch" => Some(s.scanning.watch_for_changes),
         "playback.preventSystemSleep" => Some(s.playback.prevent_idle),
+        "audio.pauseOnDeviceRemoval" => Some(s.playback.pause_on_device_removal),
         "list.rememberScrollPosition" => Some(s.interface.remember_scroll_position),
         "playback.autoPlayOnLaunch" => Some(s.playback.auto_play_on_launch),
         "playback.restorePosition" => Some(s.playback.restore_position),
@@ -165,6 +169,7 @@ fn toggle(key: &str, cx: &mut App) {
         "lyrics.karaokeEnabled" => s.interface.lyrics_karaoke = !old,
         "library.autoWatch" => s.scanning.watch_for_changes = !old,
         "playback.preventSystemSleep" => s.playback.prevent_idle = !old,
+        "audio.pauseOnDeviceRemoval" => s.playback.pause_on_device_removal = !old,
         "list.rememberScrollPosition" => s.interface.remember_scroll_position = !old,
         "playback.autoPlayOnLaunch" => s.playback.auto_play_on_launch = !old,
         "playback.restorePosition" => s.playback.restore_position = !old,
@@ -321,6 +326,9 @@ impl OriginalSettings {
                 count_failed: false,
                 filter: String::new(),
                 count_generation: 0,
+                output_endpoints: Vec::new(),
+                output_loading: false,
+                output_failed: false,
                 source: None,
                 source_summary_hovered: false,
                 source_summary_color: None,
@@ -352,6 +360,7 @@ impl OriginalSettings {
             if category == SettingsCategory::Library {
                 this.reload_count(cx);
             }
+            if category == SettingsCategory::Playback { this.reload_output_endpoints(cx); }
             #[cfg(feature = "online_sources")]
             if category == SettingsCategory::Accounts {this.restore_accounts(cx);}
             this
@@ -365,6 +374,10 @@ impl OriginalSettings {
         }
     }
     pub(super) fn refresh_startup_registration(&mut self, cx: &mut Context<Self>) {
+        if self.category == SettingsCategory::Playback {
+            self.reload_output_endpoints(cx);
+            return;
+        }
         if self.category != SettingsCategory::General { return; }
         let state = launch_at_login::read();
         if self.startup_registration != state {
@@ -486,6 +499,38 @@ impl OriginalSettings {
             picker
         });
         self.color_picker=Some(picker.clone());picker
+    }
+
+    /// Only enumerate while visiting the playback settings. CPAL discovery
+    /// can block on host COM/audio services and must not run on the UI thread.
+    fn reload_output_endpoints(&mut self, cx: &mut Context<Self>) {
+        if self.output_loading { return; }
+        self.output_loading = true;
+        self.output_failed = false;
+        cx.spawn(async move |this, cx| {
+            let result = meliora_core::RUNTIME.spawn_blocking(|| {
+                use meliora_core::devices::{
+                    cpal::CpalProvider, dummy::DummyDeviceProvider, traits::DeviceProvider,
+                };
+                let provider: Box<dyn DeviceProvider> = if std::env::var("DEVICE_PROVIDER").as_deref() == Ok("dummy") {
+                    Box::new(DummyDeviceProvider::new())
+                } else { Box::new(CpalProvider::default()) };
+                provider.output_devices()
+            }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.output_loading = false;
+                match result {
+                    Ok(Ok(mut endpoints)) => {
+                        // Deterministic order: duplicate display names are
+                        // legal and must not collapse distinct endpoint IDs.
+                        endpoints.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+                        this.output_endpoints = endpoints;
+                    }
+                    _ => { this.output_endpoints.clear(); this.output_failed = true; }
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 
     fn reload_count(&mut self, cx: &mut Context<Self>) {
@@ -1167,6 +1212,37 @@ impl OriginalSettings {
 
         if r.key == "app.launchAtLogin" {
             return self.startup_control(r, chinese, p, cx);
+        }
+        if r.key == "audio.outputDeviceId" {
+            let requested = s.playback.output_device_id.as_str();
+            let selected = if requested.is_empty() { "default" } else { requested };
+            let mut picker = dropdown::<SharedString>(r.key)
+                .w(px(206.))
+                .selected(SharedString::from(selected.to_owned()))
+                .option(SharedString::from("default"), L("系统默认", "System default").get(chinese));
+            for endpoint in &self.output_endpoints {
+                picker = picker.option(SharedString::from(endpoint.id.clone()), endpoint.name.clone());
+            }
+            if selected != "default" && !self.output_endpoints.iter().any(|endpoint| endpoint.id == selected) {
+                picker = picker.disabled_option(SharedString::from(selected.to_owned()),
+                    if self.output_loading { L("正在读取设备", "Checking devices").get(chinese) }
+                    else { L("设备不可用（系统默认）", "Unavailable (system default)").get(chinese) });
+            }
+            let owner = cx.entity().downgrade();
+            let picker = picker.on_change(move |value, _, cx| {
+                // Never persist a display name, stale synthetic option, or
+                // unrelated ID. The core independently revalidates a route.
+                if owner.read_with(cx, |this, _| value.as_ref() == "default" ||
+                    this.output_endpoints.iter().any(|endpoint| endpoint.id.as_str() == value.as_ref()))
+                    .unwrap_or(false) {
+                    save(cx, |s| s.playback.output_device_id = value.to_string());
+                }
+            });
+            return div().flex().flex_col().items_end().child(picker)
+                .when(self.output_failed, |d| d.child(
+                    div().text_size(px(10.)).text_color(rgb(p.canvas_secondary_rgb))
+                        .child(L("无法读取设备列表", "Could not read output devices").get(chinese))))
+                .into_any_element();
         }
         if r.key == "ui.fontFamily" {
             use meliora_ui_core::ui_font::{UiFontCatalog, SYSTEM_DEFAULT};

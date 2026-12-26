@@ -91,6 +91,7 @@ pub fn run_to_eof(engine: &mut AudioEngine, max_cycles: usize) -> usize {
     for cycle in 0..max_cycles {
         match engine.process_cycle() {
             EngineCycleResult::Eof => return cycle,
+            EngineCycleResult::SelectedOutputDisconnected => panic!("unexpected selected output disconnection"),
             // 退避窗内的静默无产出：对 run_to_eof 与 NothingToDo 同义（继续轮询）。
             EngineCycleResult::Continue
             | EngineCycleResult::NothingToDo

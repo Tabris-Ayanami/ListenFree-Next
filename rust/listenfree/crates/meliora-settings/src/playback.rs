@@ -152,6 +152,13 @@ pub struct PlaybackSettings {
     #[serde(default)]
     pub equalizer: EqualizerSettings,
 
+    /// Original audio.outputDeviceId; the literal default follows the OS.
+    #[serde(default = "default_output_device_id", deserialize_with = "crate::deserialize_lenient")]
+    pub output_device_id: String,
+    /// Original audio.pauseOnDeviceRemoval, only for an explicitly chosen endpoint.
+    #[serde(default = "default_pause_on_device_removal")]
+    pub pause_on_device_removal: bool,
+
     /// 播放时是否阻止系统屏保与睡眠。
     #[serde(default = "default_prevent_idle")]
     pub prevent_idle: bool,
@@ -215,6 +222,8 @@ pub fn default_download_dir() -> PathBuf {
 }
 
 fn default_restore_position() -> bool { true }
+fn default_output_device_id() -> String { "default".to_owned() }
+fn default_pause_on_device_removal() -> bool { true }
 fn default_clear_shuffle_history() -> bool { true }
 fn default_skip_on_error() -> bool { true }
 
@@ -226,6 +235,8 @@ impl Default for PlaybackSettings {
             keep_current_on_queue_clear: default_keep_current_on_queue_clear(),
             replaygain: ReplayGainSettings::default(),
             equalizer: EqualizerSettings::default(),
+            output_device_id: default_output_device_id(),
+            pause_on_device_removal: default_pause_on_device_removal(),
             prevent_idle: default_prevent_idle(),
             auto_play_on_launch: false,
             restore_position: default_restore_position(),

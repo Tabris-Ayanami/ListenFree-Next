@@ -7,6 +7,14 @@ use super::{
     format::FormatInfo,
 };
 
+/// A real output endpoint. The opaque identifier is local to the host and
+/// stable across enumeration; display names are not identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputDeviceInfo {
+    pub id: String,
+    pub name: String,
+}
+
 /// DeviceProvider 定义与设备提供方交互所需的方法。设备提供方负责给出系统可用
 /// 设备列表，并在这些设备上开关流。
 pub trait DeviceProvider {
@@ -14,6 +22,18 @@ pub trait DeviceProvider {
     fn initialize(&mut self);
     /// 返回该设备提供方的默认设备。
     fn get_default_device(&mut self) -> Result<Box<dyn Device>, FindError>;
+
+    /// Enumerate selectable output endpoints, never input-only devices.
+    /// Called by the settings worker, not the real-time audio callback.
+    fn output_devices(&self) -> Result<Vec<OutputDeviceInfo>, FindError> {
+        Ok(Vec::new())
+    }
+
+    /// Resolve a particular output endpoint by its exact, opaque ID.
+    /// Default fallback is a caller policy, never an implicit lookup.
+    fn get_output_device(&mut self, _id: &str) -> Result<Box<dyn Device>, FindError> {
+        Err(FindError::DeviceDoesNotExist)
+    }
 }
 
 pub trait Device {

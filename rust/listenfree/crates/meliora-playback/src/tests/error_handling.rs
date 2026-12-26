@@ -252,3 +252,57 @@ fn paused_seek_does_not_replay_stale_pipeline_frames() {
         );
     }
 }
+
+
+#[test]
+fn selected_device_removal_pauses_only_when_requested() {
+    let _guard = engine_lock();
+    let rate = 44_100;
+    let dir = TestDir::new("selected-device-removal");
+    let path = dir.join("track.wav");
+    write_wav_i16(&path, rate, CHANNELS, &constant_signal(80_000, 7_000));
+    struct ResetFixture;
+    impl Drop for ResetFixture {
+        fn drop(&mut self) { dummy::set_fixture_removed(false); }
+    }
+    let _reset = ResetFixture;
+    for (selected, pause_on_removal, expect_pause) in [
+        ("dummy:fixture", true, true),
+        ("dummy:fixture", false, false),
+        ("default", true, false),
+    ] {
+        configure_dummy_device(rate, "S16", CHANNELS);
+        configure_device_death(1_000);
+        dummy::set_fixture_removed(false);
+        register_test_media_providers();
+        let mut engine = AudioEngine::new(unbounded_channel().0, spectrum_tap().0);
+        let mut settings = meliora_settings::playback::PlaybackSettings::default();
+        settings.output_device_id = selected.into();
+        settings.pause_on_device_removal = pause_on_removal;
+        engine.configure_initial_output(&settings);
+        engine.initialize().unwrap();
+        engine.open(&path, false, None).unwrap();
+        dummy::set_fixture_removed(true);
+        let mut paused = false;
+        let mut eof = false;
+        for _ in 0..MAX_CYCLES {
+            match engine.process_cycle() {
+                EngineCycleResult::SelectedOutputDisconnected => {
+                    assert!(expect_pause && !paused);
+                    // The transport applies the same pause contract as the
+                    // thread's normal PlaybackEvent/queue persistence path.
+                    engine.pause().unwrap();
+                    assert_eq!(engine.state(), EngineState::Paused);
+                    assert_eq!(engine.process_cycle(), EngineCycleResult::NothingToDo);
+                    paused = true;
+                    engine.play().unwrap();
+                }
+                EngineCycleResult::Eof => { eof = true; break; }
+                EngineCycleResult::FatalError(msg) | EngineCycleResult::DeviceFatalError(msg) => panic!("{msg}"),
+                _ => {}
+            }
+        }
+        assert!(eof && paused == expect_pause);
+        engine.stop();
+    }
+}

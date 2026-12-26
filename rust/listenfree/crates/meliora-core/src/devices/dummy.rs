@@ -16,7 +16,7 @@ use crate::{
             CloseError, FindError, InfoError, OpenError, ResetError, StateError, SubmissionError,
         },
         format::{BufferSize, ChannelSpec, FormatInfo, SampleFormat},
-        traits::{Device, DeviceProvider, OutputStream},
+        traits::{Device, DeviceProvider, OutputDeviceInfo, OutputStream},
     },
     media::pipeline::ChannelConsumers,
 };
@@ -93,6 +93,17 @@ fn capture_samples<T: Copy + Into<f64>>(staging: &[Vec<T>], read: usize) {
 /// 同构，把「按管线声道数交织进新声道布局」从静默垃圾音频变为显式错误。
 pub struct DummyDeviceProvider {}
 
+thread_local! {
+    // Only the test provider uses this; scoped to the engine's producer
+    // thread so parallel dummy and CPAL tests cannot change each other's routes.
+    static FIXTURE_REMOVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[doc(hidden)]
+pub fn set_fixture_removed(removed: bool) {
+    FIXTURE_REMOVED.with(|state| state.set(removed));
+}
+
 impl DummyDeviceProvider {
     pub fn new() -> Self {
         Self {}
@@ -114,6 +125,16 @@ impl DeviceProvider for DummyDeviceProvider {
     fn get_default_device(&mut self) -> Result<Box<dyn Device>, FindError> {
         debug!("Creating new dummy device");
         Ok(Box::new(DummyDevice {}) as Box<dyn Device>)
+    }
+
+    fn output_devices(&self) -> Result<Vec<OutputDeviceInfo>, FindError> {
+        if FIXTURE_REMOVED.with(|state| state.get()) { return Ok(Vec::new()); }
+        Ok(vec![OutputDeviceInfo { id: "dummy:fixture".into(), name: "Dummy output".into() }])
+    }
+
+    fn get_output_device(&mut self, id: &str) -> Result<Box<dyn Device>, FindError> {
+        if id == "dummy:fixture" && !FIXTURE_REMOVED.with(|state| state.get()) { self.get_default_device() }
+        else { Err(FindError::DeviceDoesNotExist) }
     }
 }
 
@@ -377,5 +398,22 @@ impl OutputStream for BoundedDummyStream {
         capture_samples(input.staging(), read);
         self.fill += read;
         Ok(read)
+    }
+}
+
+
+#[cfg(test)]
+mod output_endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn dummy_endpoint_identity_is_exact_and_missing_is_not_default() {
+        let mut provider = DummyDeviceProvider::new();
+        let endpoints = provider.output_devices().unwrap();
+        assert_eq!(endpoints.len(), 1);
+        assert!(provider.get_output_device(&endpoints[0].id).is_ok());
+        for invalid in ["default", "Dummy output", "dummy:fixture2", ""] {
+            assert!(matches!(provider.get_output_device(invalid), Err(FindError::DeviceDoesNotExist)));
+        }
     }
 }

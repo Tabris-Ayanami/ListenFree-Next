@@ -6,7 +6,7 @@ use crate::{
         },
         format::{BufferSize, ChannelSpec, FormatInfo, SampleFormat},
         resample::SampleFrom,
-        traits::{Device, DeviceProvider, OutputStream},
+        traits::{Device, DeviceProvider, OutputDeviceInfo, OutputStream},
         util::{AtomicF64, DitherLsb, GAIN_RAMP_MS, GainRamp, Scale, soft_limit, tpdf},
     },
     media::pipeline::{
@@ -129,6 +129,38 @@ impl DeviceProvider for CpalProvider {
             .default_output_device()
             .ok_or(FindError::DeviceDoesNotExist)
             .map(|dev| Box::new(CpalDevice::from(dev)) as Box<dyn Device>)
+    }
+
+    fn output_devices(&self) -> Result<Vec<OutputDeviceInfo>, FindError> {
+        let devices = self.host.output_devices()
+            .map_err(|e| FindError::Unknown(e.to_string()))?;
+        let mut seen = std::collections::HashSet::new();
+        let mut endpoints = Vec::new();
+        for device in devices {
+            let (Ok(id), Ok(description)) = (device.id(), device.description()) else {
+                // A device may disappear during enumeration.
+                continue;
+            };
+            let id = id.to_string();
+            if seen.insert(id.clone()) {
+                endpoints.push(OutputDeviceInfo { id, name: description.name().to_owned() });
+            }
+        }
+        Ok(endpoints)
+    }
+
+    fn get_output_device(&mut self, id: &str) -> Result<Box<dyn Device>, FindError> {
+        let id: cpal::DeviceId = id.parse().map_err(|_| FindError::DeviceDoesNotExist)?;
+        if id.host() != self.host.id() {
+            return Err(FindError::DeviceDoesNotExist);
+        }
+        // Enumerate output devices specifically; a matching input-only ID must
+        // not become an output route. No fallback here.
+        self.host.output_devices()
+            .map_err(|e| FindError::Unknown(e.to_string()))?
+            .find(|device| device.id().ok().as_ref() == Some(&id))
+            .map(|dev| Box::new(CpalDevice::from(dev)) as Box<dyn Device>)
+            .ok_or(FindError::DeviceDoesNotExist)
     }
 }
 

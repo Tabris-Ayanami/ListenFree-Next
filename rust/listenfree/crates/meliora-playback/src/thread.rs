@@ -404,6 +404,7 @@ impl PlaybackThread {
     /// 初始化引擎并运行主循环。
     pub fn run(&mut self) {
         // 初始化音频引擎（媒体提供者、设备提供者、初始流）
+        self.engine.configure_initial_output(&self.playback_settings);
         if let Err(e) = self.engine.initialize() {
             error!("Failed to initialize audio engine: {:?}", e);
         }
@@ -2165,6 +2166,10 @@ impl PlaybackThread {
                 // Even during a previously active recovery window, the cause
                 // comes from the engine's typed result, not a timing heuristic.
                 self.fail_track(true, false);
+                true
+            }
+            EngineCycleResult::SelectedOutputDisconnected => {
+                self.pause();
                 true
             }
             EngineCycleResult::NothingToDo => false,
