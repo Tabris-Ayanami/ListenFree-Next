@@ -46,6 +46,12 @@ pub(crate) const RESTART_HANDOFF_ENV: &str = "LISTENFREE_PREVIEW_RESTART_HANDOFF
 static ALLOC_GUARD: test_support::alloc_guard::CountingAllocator =
     test_support::alloc_guard::CountingAllocator;
 
+// Windows test harness uses CountingAllocator, but the core's existing
+// native memory-statistics symbols still require the mimalloc library.
+// Link it without changing the allocator or running production tuning.
+#[cfg(all(windows, test))]
+extern crate mimalloc as _;
+
 // 非测试构建用 mimalloc：NT 堆从不把中等大小的空闲段归还给 OS，所以即使没有泄漏，
 // 交互抖动也会把 private 字节棘轮式抬上去；mimalloc 会对空闲页去提交，活动停止后
 // 已提交内存能回落。测试仍使用上面的计数分配器。

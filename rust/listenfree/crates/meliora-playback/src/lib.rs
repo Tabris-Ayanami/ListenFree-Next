@@ -6,6 +6,11 @@
 static COUNTING_ALLOCATOR: meliora_test_support::alloc_guard::CountingAllocator =
     meliora_test_support::alloc_guard::CountingAllocator;
 
+// The Windows test harness uses CountingAllocator, not MiMalloc, but
+// dependencies may reference the existing native memory-statistics symbols.
+#[cfg(all(windows, test))]
+extern crate mimalloc as _;
+
 pub mod core_control;
 pub mod core_ipc;
 pub mod endless_catalog;
