@@ -534,6 +534,16 @@ fn main() {
                 tile,
                 transform: [1.125, 0., 0., 1.125, -2.5, -5.5],
             },
+            // Equivalent dual-source instance, thirteen pixels left.
+            Mono {
+                order: 0,
+                pad: 0,
+                bounds: [27., 32., 8., 8.],
+                clip,
+                color: [0., 0., 1., 1.],
+                tile,
+                transform: [1.125, 0., 0., 1.125, -0.875, -5.5],
+            },
         ]),
         w::BufferUsages::STORAGE,
     );
@@ -613,6 +623,7 @@ fn main() {
                 pass.set_bind_group(0, g0, &[]);
                 pass.set_bind_group(1, g1, &[]);
                 pass.draw(0..4, 2..3);
+                pass.draw(0..4, 4..5);
             }
         }
         enc.copy_texture_to_buffer(
@@ -647,9 +658,9 @@ fn main() {
         drop(bytes);
         read.unmap();
     }
-    assert_eq!(
-        rendered[0], rendered[1],
-        "halo leaked from neighboring atlas tile"
+    assert!(
+        rendered[0] == rendered[1],
+        "glyph or halo leaked from neighboring atlas tile"
     );
     let pixels = &rendered[0];
     let a = |x: u32, y: u32, c: u32| pixels[((y * WIDTH + x) * 4 + c) as usize] as i32;
@@ -684,4 +695,12 @@ fn main() {
     assert_eq!(a(41, 35, 3), 0);
     assert!(a(47, 35, 3) >= 250);
     assert_eq!(a(51, 35, 3), 0);
+    if dual {
+        for y in 30..40 {
+            for x in 41..52 {
+                assert!((a(x, y, 3) - a(x - 13, y, 0)).abs() <= 2);
+            }
+        }
+        println!("Transformed mono and dual-source glyph coverage matched.");
+    }
 }

@@ -403,6 +403,8 @@ impl WordAccent {
         }
     }
     /// Scale and translation in em; stable shaped advances and atlas keys.
+    /// The original center-out spread is bounded for malformed, very long
+    /// timed tokens, so a single lyric cannot dilate a paint layer arbitrarily.
     fn geometry(self, ordinal: usize, focus: f32) -> (f32, f32, f32) {
         let env = self.envelope(ordinal, focus);
         if self.group.emphasized {
@@ -410,7 +412,7 @@ impl WordAccent {
             let ordinal = (self.offset + ordinal) as f32;
             (
                 1.0 + 0.1 * e,
-                -0.03 * e * (self.group.count as f32 / 2.0 - ordinal),
+                (-0.03 * e * (self.group.count as f32 / 2.0 - ordinal)).clamp(-1.0, 1.0),
                 -0.025 * e,
             )
         } else {
@@ -562,7 +564,9 @@ impl Element for KaraokeWord {
         let baseline = (layout.line_height - line.ascent - line.descent) / 2.0 + line.ascent;
         let mut tint: gpui::Hsla = self.foreground.into_color();
         tint.alpha = 1.0;
-        let padding = layout.font_size * (0.6 + self.accent.group.count as f32 * 0.025) + px(2.0);
+        // Cover the maximum bounded spread, halo radius and scaled word width.
+        // Ordinary short words still have a strictly local paint layer.
+        let padding = layout.font_size * 1.8 + line.width() * 0.06 + px(2.0);
         let layer =
             Bounds::new(origin, gpui::size(line.width(), layout.line_height)).dilate(padding);
         let trimmed = self.text.trim();
@@ -813,6 +817,40 @@ mod tests {
         assert!(!accent.active());
         assert!(effect_window(&words, 1500.));
         assert!(!effect_window(&words, 2200.));
+    }
+
+    #[test]
+    fn geometry_is_staggered_bounded_and_resets_without_relayout() {
+        let group = AccentGroup {
+            emphasized: true,
+            start: 0.,
+            duration: 2000.,
+            glow: 0.6,
+            amount: 1.2,
+            count: 4,
+        };
+        let mut accent = WordAccent {
+            group,
+            offset: 0,
+            count: 4,
+            start: 0.,
+            duration: 2000.,
+            position: 500.,
+            enabled: true,
+        };
+        let (scale, dx, dy) = accent.geometry(0, 1.);
+        assert!(scale > 1.0 && scale <= 1.12);
+        assert!(dx < 0.0 && dy < 0.0);
+        assert_eq!(accent.geometry(3, 1.), (1., 0., 0.));
+        accent.position = 1500.;
+        assert!(accent.geometry(3, 1.).1 > 0.0);
+        accent.position = 4000.;
+        assert_eq!(accent.geometry(0, 1.), (1., 0., 0.));
+        accent.group.count = 100_000;
+        accent.position = 1000.;
+        assert_eq!(accent.geometry(0, 1.).1, -1.0);
+        accent.enabled = false;
+        assert_eq!(accent.geometry(0, 1.), (1., 0., 0.));
     }
 
     #[test]

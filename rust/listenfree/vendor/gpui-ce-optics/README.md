@@ -103,7 +103,7 @@ corner tuple in the glyph-only path. Unswept glyphs and ordinary images keep
 their original rendering; no additional texture, vertex stride, glyph atlas
 key, or render pass is introduced. D3D11, WGPU and Metal implement the same
 packed edge and opacity formula. The real shaped token keeps its advance;
-movement consists of device-pixel-snapped vertical lift, not animated font size.
+movement begins with device-pixel-snapped vertical lift and uses paint-time geometry (below), not animated font size.
 
 The Linux headless regression script scripts/test-gpui-glyph-sweep-linux.sh
 runs the exact production WGPU module against synthetic atlas coverage and
@@ -121,8 +121,7 @@ from `LyricsPanel.qml` and `lyric_text_metrics.h`: adjacent non-CJK syllables
 share one real timing group, grapheme ordinals stagger the envelope, and
 the last sung group retains its duration/glow boost. The primary glyph
 layout and native shape remain unchanged. Only active revealed glyphs emit
-a halo; color emoji keep sharp native paint without a new halo. Geometric
-grapheme expansion remains a separate motion improvement.
+a halo; color emoji keep sharp native paint without a new halo.
 
 The renderer adds an opt-in halo-only sprite using the same existing glyph
 atlas tile, instance layout and 32-bit tagged padding. The shader evaluates
@@ -140,3 +139,23 @@ all rendered pixels identical; mono and dual-source coverage matched. The
 existing sweep remained 255/186/102. These are actual shader output pixels,
 not a full player screenshot, Windows physical GPU, frame-time or power
 measurement. Native D3D11/HLSL and Metal runtime remain unverified here.
+
+
+## Paint-time lyric glyph geometry
+
+The same real, once-shaped glyph and its halo now share the original
+short-token scale envelope (up to 1.015×) or staggered sustained-note
+grapheme envelope (up to 1.12× plus center-out offset and vertical lift).
+Transforms preserve layout advance, raster font size, glyph atlas keys, and
+sweep coordinates; colored emoji retain their native texture and their
+transformed sweep. Geometry is clamped against malformed long-token spread,
+and culling/order uses the transformed device-space sprite bounds.
+
+The actual WGPU transformed ink regression reproduces a 1.125× paint
+scale and offset on synthetic glyphs. Linear filtering of mono/subpixel
+ink must clamp to its own atlas allocation (as color glyphs already do).
+With adjacent texels changed from transparent to fully opaque the complete
+regression image is identical, and the transformed stroke samples
+outside/center/right at 0/255/0. Previous sweep and halo samples remain
+unchanged. This is real GPU pipeline output on software Vulkan; actual
+Windows HLSL, native shaping appearance and motion cost remain local tests.
