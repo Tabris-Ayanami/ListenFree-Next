@@ -1965,3 +1965,43 @@ async fn update_metadata_adopt_keeps_track_artist_links() {
             .unwrap();
     assert_eq!(album_links, [("Album Artist".to_string(),)]);
 }
+
+
+#[tokio::test]
+async fn scanner_never_reuses_deleted_track_identity_and_upsert_keeps_same_id() {
+    let (dir,pool)=create_test_pool("stable-track-id-floor").await;
+    let mut conn=pool.acquire().await.unwrap();
+    let first=dir.utf8_join("first.flac");let second=dir.utf8_join("second.flac");
+    let metadata=track_metadata("Album","Artist","Synthetic track",1);
+    insert_metadata(&mut conn,&metadata,&first).await.unwrap();
+    let first_id:i64=sqlx::query_scalar("SELECT id FROM track WHERE location=?").bind(first.as_str()).fetch_one(&mut *conn).await.unwrap();
+    // Simulate a real scan removing its last track. A retained playback queue
+    // may still contain first_id, which must not identify the new song.
+    sqlx::query("DELETE FROM track WHERE id=?").bind(first_id).execute(&mut *conn).await.unwrap();
+    insert_metadata(&mut conn,&metadata,&second).await.unwrap();
+    let second_id:i64=sqlx::query_scalar("SELECT id FROM track WHERE location=?").bind(second.as_str()).fetch_one(&mut *conn).await.unwrap();
+    assert!(second_id>first_id);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT id FROM track WHERE id=?").bind(first_id).fetch_optional(&mut *conn).await.unwrap(),None);
+    let changed=track_metadata("Album","Artist","Renamed metadata",1);
+    insert_metadata(&mut conn,&changed,&second).await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT id FROM track WHERE location=?").bind(second.as_str()).fetch_one(&mut *conn).await.unwrap(),second_id);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT last_id FROM track_identity_floor WHERE singleton=1").fetch_one(&mut *conn).await.unwrap(),second_id);
+    sqlx::query("DELETE FROM track").execute(&mut *conn).await.unwrap();
+    let third=dir.utf8_join("third.flac");insert_metadata(&mut conn,&metadata,&third).await.unwrap();
+    let third_id:i64=sqlx::query_scalar("SELECT id FROM track WHERE location=?").bind(third.as_str()).fetch_one(&mut *conn).await.unwrap();
+    assert!(third_id>second_id);
+}
+
+#[tokio::test]
+async fn track_identity_migration_initializes_from_existing_library_rows() {
+    use sqlx::sqlite::SqlitePoolOptions;
+    let pool=SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+    sqlx::query("CREATE TABLE track(id INTEGER PRIMARY KEY,location TEXT)").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO track VALUES(3,'synthetic-1'),(77,'synthetic-2')").execute(&pool).await.unwrap();
+    sqlx::raw_sql(include_str!("../../../../../migrations/20261226000600_track_identity_floor.sql")).execute(&pool).await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT last_id FROM track_identity_floor").fetch_one(&pool).await.unwrap(),77);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM track").fetch_one(&pool).await.unwrap(),2);
+    sqlx::query("INSERT INTO track VALUES(99,'synthetic-import')").execute(&pool).await.unwrap();
+    sqlx::query("DELETE FROM track WHERE id=99").execute(&pool).await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT last_id FROM track_identity_floor").fetch_one(&pool).await.unwrap(),99);
+}

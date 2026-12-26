@@ -1,9 +1,10 @@
-INSERT INTO track (title, title_sortable, album_id, track_number, disc_number, duration,
+INSERT INTO track (id, title, title_sortable, album_id, track_number, disc_number, duration,
                    location, genres, artist_names, folder, rg_track_gain, rg_track_peak,
                    rg_album_gain, rg_album_peak, disc_subtitle, artists, artist_sort,
                    album_artist_keys, art_hash, release_date, date_precision)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-            $19, $20, $21)
+    SELECT last_id + 1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
+            $19, $20, $21
+    FROM track_identity_floor WHERE singleton = 1 AND last_id < 9223372036854775807
     ON CONFLICT (location) DO UPDATE SET
         title = EXCLUDED.title,
         title_sortable = EXCLUDED.title_sortable,
