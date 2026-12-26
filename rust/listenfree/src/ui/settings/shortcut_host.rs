@@ -396,6 +396,19 @@ fn dispatch(
                         });
                     }
                 });
+            } else if matches!(cx.global::<crate::ui::models::Models>().switcher_model.read(cx).current(),
+                crate::ui::library::ViewSwitchMessage::Tracks|crate::ui::library::ViewSwitchMessage::Albums|
+                crate::ui::library::ViewSwitchMessage::Artists|crate::ui::library::ViewSwitchMessage::MyLists) {
+                // Original configurable Focus Search shortcut targets the
+                // current route. Existing Ctrl+F / Ctrl+P Search action still
+                // opens the independent cross-library palette.
+                cx.defer(|cx|{
+                    if let Some(main)=crate::ui::app::find_main_window(cx){
+                        let _=main.update(cx,|main,window,cx|{
+                            if let Some(focus)=main.header.read(cx).library_focus_handle(cx){focus.focus(window,cx);}
+                        });
+                    }
+                });
             } else {
                 window.dispatch_action(Box::new(global_actions::Search), cx);
             }

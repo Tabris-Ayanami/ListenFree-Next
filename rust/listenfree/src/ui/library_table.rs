@@ -466,6 +466,16 @@ impl TableData<AlbumColumn> for Album {
     fn get_table_key() -> &'static str {
         "albums"
     }
+    fn route_filter_scope()->Option<meliora_ui_core::navigation::ViewSwitchMessage>{Some(meliora_ui_core::navigation::ViewSwitchMessage::Albums)}
+    fn route_filter_id(id:&Self::Identifier)->Option<i64>{Some(i64::from(id.0))}
+    fn load_route_filter_index(pool:sqlx::SqlitePool)->Option<BoxFuture<'static,anyhow::Result<meliora_ui_core::route_filter::RouteFilterIndex>>>{
+        Some(Box::pin(async move{
+            use meliora_ui_core::route_filter::{FilterText,RouteFilterIndex};
+            let rows=db::list_route_filter_albums(&pool).await?;
+            Ok(tokio::task::spawn_blocking(move||RouteFilterIndex::new(rows.into_iter().map(|(id,title)|(id,FilterText::new(title,[]))))).await?)
+        }))
+    }
+
 
     fn get_rows(
         pool: sqlx::SqlitePool,
@@ -768,6 +778,16 @@ impl TableData<TrackColumn> for Track {
     fn get_table_key() -> &'static str {
         "tracks"
     }
+    fn route_filter_scope()->Option<meliora_ui_core::navigation::ViewSwitchMessage>{Some(meliora_ui_core::navigation::ViewSwitchMessage::Tracks)}
+    fn route_filter_id(id:&Self::Identifier)->Option<i64>{Some(id.0)}
+    fn load_route_filter_index(pool:sqlx::SqlitePool)->Option<BoxFuture<'static,anyhow::Result<meliora_ui_core::route_filter::RouteFilterIndex>>>{
+        Some(Box::pin(async move{
+            use meliora_ui_core::route_filter::{FilterText,RouteFilterIndex};
+            let rows=db::list_route_filter_tracks(&pool).await?;
+            Ok(tokio::task::spawn_blocking(move||RouteFilterIndex::new(rows.into_iter().map(|(id,title,artist,album)|(id,FilterText::new(title,[artist,album.unwrap_or_default()]))))).await?)
+        }))
+    }
+
 
     fn get_rows(
         pool: sqlx::SqlitePool,
@@ -1302,6 +1322,38 @@ impl TableData<ArtistColumn> for ArtistWithCounts {
 #[cfg(test)]
 mod tests {
     use super::{album_release_date_format, parse_album_release_date};
+
+    #[test]
+    fn original_route_filter_uses_real_sorted_catalog_metadata_and_stable_ids(){
+        use super::{Album,AlbumColumn,Track,TrackColumn};
+        use crate::ui::components::table::table_data::{TableData,TableSort};
+        meliora_core::RUNTIME.block_on(async{
+            let (_dir,pool)=meliora_library::testing::create_test_pool("catalog-route-filter").await;
+            meliora_library::testing::seed_library(&pool,3,4,3).await;
+            sqlx::query("UPDATE album SET title='ÉTÉ Album' WHERE id=1").execute(&pool).await.unwrap();
+            sqlx::query("UPDATE track SET title='Étoile',title_sortable='Étoile',artist_names='ÉDITION' WHERE id=0").execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO track(id,title,title_sortable,artist_names,duration,location) VALUES(100,'Single 独立','Single 独立','ÉDITION',20,'synthetic-single.flac')").execute(&pool).await.unwrap();
+            let tracks=<Track as TableData<TrackColumn>>::get_rows(pool.clone(),Some(TableSort{column:TrackColumn::Title,ascending:false})).await.unwrap();
+            let index=<Track as TableData<TrackColumn>>::load_route_filter_index(pool.clone()).unwrap().await.unwrap();
+            let select=|query|index.select(&tracks,|row|Some(row.0),query);
+            let expected:Vec<_>=tracks.iter().filter(|r|r.1==Some(1)).cloned().collect();
+            let (by_album,suggestions)=select(" été ALBUM ");
+            assert_eq!(by_album,expected);
+            assert_eq!(by_album.len(),4);
+            assert!(suggestions.is_empty(),"album match must not create a song-title suggestion");
+            let (edition,suggestions)=select("édition");
+            assert_eq!(edition,tracks.iter().filter(|r|r.0==0||r.0==100).cloned().collect::<Vec<_>>());
+            assert!(suggestions.is_empty());
+            assert_eq!(select("éTOILE").1,vec!["Étoile".to_owned()]);
+            assert_eq!(select("独立").0[0].0,100);
+            assert_eq!(select("").0,tracks);
+            let albums=<Album as TableData<AlbumColumn>>::get_rows(pool.clone(),None).await.unwrap();
+            let albums_index=<Album as TableData<AlbumColumn>>::load_route_filter_index(pool).unwrap().await.unwrap();
+            let (filtered,suggestions)=albums_index.select(&albums,|r|Some(i64::from(r.0)),"été");
+            assert_eq!(filtered.len(),1);assert_eq!(filtered[0].0,1);assert_eq!(suggestions,vec!["ÉTÉ Album".to_owned()]);
+            assert!(albums_index.select(&albums,|r|Some(i64::from(r.0)),"artist-").0.is_empty());
+        });
+    }
 
     #[test]
     fn only_album_table_opts_into_original_fixed_grid_geometry() {

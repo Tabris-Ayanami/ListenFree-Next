@@ -290,7 +290,7 @@ pub trait TableData<C>: Sized
 where
     C: Column,
 {
-    type Identifier: Clone + Debug + Send + 'static;
+    type Identifier: Clone + Debug + Send + Sync + 'static;
     type ContextMenuContext: Clone;
 
     /// 取表格名称。
@@ -310,6 +310,11 @@ where
         pool: sqlx::SqlitePool,
         sort: Option<TableSort<C>>,
     ) -> BoxFuture<'static, anyhow::Result<Vec<Self::Identifier>>>;
+
+    /// Original top-level route filter support. Other tables are unchanged.
+    fn route_filter_scope() -> Option<crate::navigation::ViewSwitchMessage> { None }
+    fn route_filter_id(_id:&Self::Identifier)->Option<i64>{None}
+    fn load_route_filter_index(_pool:sqlx::SqlitePool)->Option<BoxFuture<'static,anyhow::Result<crate::route_filter::RouteFilterIndex>>>{None}
 
     /// 取表格的某一特定行。返回指向表格数据的 Arc，可用它把列取成 SharedString。id 参数用于
     /// 定位要取回的行。

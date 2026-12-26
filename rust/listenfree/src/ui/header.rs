@@ -258,10 +258,19 @@ fn traffic_cluster(window: &mut Window, cx: &mut App) -> impl IntoElement {
         .child(traffic_button(TrafficAction::Close, reveal_glyph, window))
 }
 
+fn library_filter_scope(cx:&App)->Option<ViewSwitchMessage>{
+    let route=cx.global::<Models>().switcher_model.read(cx).current();
+    matches!(route,ViewSwitchMessage::Albums|ViewSwitchMessage::Tracks|ViewSwitchMessage::Artists).then_some(route)
+}
 fn album_filter_placeholder(cx:&App)->SharedString {
-    if cx.global::<SettingsGlobal>().model.read(cx).interface.language.starts_with("zh") {
-        "在专辑中搜索".into()
-    } else {"Search in Albums".into()}
+    let cn=cx.global::<SettingsGlobal>().model.read(cx).interface.language.starts_with("zh");
+    match (library_filter_scope(cx),cn) {
+        (Some(ViewSwitchMessage::Tracks),true)=>"在歌曲中搜索".into(),
+        (Some(ViewSwitchMessage::Tracks),false)=>"Search in Songs".into(),
+        (Some(ViewSwitchMessage::Artists),true)=>"在艺术家中搜索".into(),
+        (Some(ViewSwitchMessage::Artists),false)=>"Search in Artists".into(),
+        (_,true)=>"在专辑中搜索".into(),(_,false)=>"Search in Albums".into(),
+    }
 }
 
 pub struct Header {
@@ -278,6 +287,13 @@ pub struct Header {
     #[cfg(feature="online_sources")]
     online_field_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
 
+    local_suggestion_scope:Option<ViewSwitchMessage>,
+    local_suggestion_query:String,
+    local_suggestion_rows:Vec<String>,
+    local_suggestion_index:Option<usize>,
+    local_suggestion_fade:Option<std::time::Instant>,
+    local_suggestion_spring:SearchCapsuleSpring,
+    local_field_bounds:std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     album_focus_observers: Option<(Subscription,Subscription)>,
     search_width_motion: (f32,f32,std::time::Instant),
 }
@@ -286,7 +302,6 @@ pub struct Header {
 /// default mass 1, epsilon .1. A fixed 16ms mathematical recurrence makes
 /// the response independent of actual screen cadence; excess hidden time
 /// snaps rather than replaying a burst of missed animation frames.
-#[cfg(feature="online_sources")]
 #[derive(Default)]
 struct SearchCapsuleSpring {
     height:f64,
@@ -294,7 +309,6 @@ struct SearchCapsuleSpring {
     last:Option<std::time::Instant>,
     remainder:f64,
 }
-#[cfg(feature="online_sources")]
 impl SearchCapsuleSpring {
     fn reset(&mut self){*self=Self::default();}
     fn sample(&mut self,now:std::time::Instant,target:f32,reduced:bool)->(f32,bool){
@@ -321,7 +335,7 @@ impl SearchCapsuleSpring {
         (self.height.max(0.) as f32,true)
     }
 }
-#[cfg(all(test,feature="online_sources"))]
+#[cfg(test)]
 mod search_capsule_tests{
     use super::SearchCapsuleSpring;
     use std::time::{Duration,Instant};
@@ -388,7 +402,13 @@ impl Header {
     }
 
     pub fn album_filter_is_focused(&self, window:&Window, cx:&App)->bool {
-        crate::ui::library::album_view::mosaic_host::mosaic_active(cx) && self.album_filter.read(cx).focus_handle(cx).is_focused(window)
+        (library_filter_scope(cx).is_some() && self.album_filter.read(cx).focus_handle(cx).is_focused(window))
+            || (cx.global::<Models>().switcher_model.read(cx).current()==ViewSwitchMessage::MyLists && self.local_filter.read(cx).focus_handle(cx).is_focused(window))
+    }
+    pub(crate) fn library_focus_handle(&self,cx:&App)->Option<FocusHandle>{
+        if library_filter_scope(cx).is_some(){return Some(self.album_filter.read(cx).focus_handle(cx));}
+        if cx.global::<Models>().switcher_model.read(cx).current()==ViewSwitchMessage::MyLists{return Some(self.local_filter.read(cx).focus_handle(cx));}
+        None
     }
     #[cfg(feature = "online_sources")]
     pub(crate) fn online_focus_handle(&self,cx:&App)->FocusHandle {
@@ -453,6 +473,37 @@ impl Header {
             }
         }
     }
+    fn local_suggestions_visible(&self,cx:&App)->bool {
+        let nav=cx.global::<Models>().switcher_model.read(cx);
+        library_filter_scope(cx)==self.local_suggestion_scope
+            && self.local_suggestion_scope.is_some()
+            && !self.local_suggestion_rows.is_empty()
+            && self.local_suggestion_scope.is_some_and(|scope|nav.route_filter(scope)==self.local_suggestion_query)
+    }
+    fn submit_library_filter(&mut self,chosen:Option<String>,window:&mut Window,cx:&mut Context<Self>){
+        let Some(scope)=library_filter_scope(cx) else{return;};
+        let query=chosen.or_else(||self.local_suggestions_visible(cx).then(||self.local_suggestion_index.and_then(|i|self.local_suggestion_rows.get(i).cloned())).flatten())
+            .unwrap_or_else(||self.album_filter.read(cx).content.trim().to_owned());
+        let nav=cx.global::<Models>().switcher_model.clone();
+        nav.update(cx,|nav,cx|{if nav.set_route_filter(scope,&query){cx.notify();}});
+        self.album_filter.update(cx,|input,cx|input.set_value(cx,query.into()));
+        self.local_suggestion_index=None;
+        window.blur();
+        cx.notify();
+    }
+    fn local_input_action(&mut self,action:EnrichedInputAction,window:&mut Window,cx:&mut Context<Self>){
+        match action {
+            EnrichedInputAction::Accept=>self.submit_library_filter(None,window,cx),
+            EnrichedInputAction::Next|EnrichedInputAction::Previous=>{
+                if self.local_suggestions_visible(cx){
+                    let last=self.local_suggestion_rows.len()-1;
+                    let i=if matches!(action,EnrichedInputAction::Next){self.local_suggestion_index.map_or(0,|i|(i+1).min(last))}
+                    else{self.local_suggestion_index.map_or(0,|i|i.saturating_sub(1))};
+                    self.local_suggestion_index=Some(i);cx.notify();
+                }
+            }
+        }
+    }
     pub fn new(cx: &mut App) -> Entity<Self> {
         cx.new(|cx| {
             let animated_sidebar_width = cx.global::<Models>().animated_sidebar_width.clone();
@@ -502,24 +553,40 @@ impl Header {
 
             let afocus=cx.focus_handle();
             let placeholder=album_filter_placeholder(cx);
-            let album_filter=TextInput::new(cx,afocus,None,Some(placeholder),Some(Box::new(|action,window,_| {
-                if matches!(action,EnrichedInputAction::Accept) {window.blur();}
+            let weak=cx.weak_entity();
+            let album_filter=TextInput::new(cx,afocus,None,Some(placeholder),Some(Box::new(move|action,window,cx|{
+                let weak=weak.clone();
+                window.defer(cx,move|window,cx|{let _=weak.update(cx,|this,cx|this.local_input_action(action,window,cx));});
             })));
             album_filter.update(cx,|input,cx|input.set_placeholder_contrast(palette::IntoColor::into_color(rgb(0xd4dce5)),palette::IntoColor::into_color(rgb(0x646b73)),cx));
             let afnav=nav_model.clone();
-            cx.subscribe(&album_filter,move |_: &mut Header,_,text:&SharedString,cx| {
-                if crate::ui::library::album_view::mosaic_host::mosaic_active(cx) {
-                    afnav.update(cx,|nav,cx| {
-                        if nav.set_route_filter(ViewSwitchMessage::Albums,text.as_ref()) { cx.notify(); }
-                    });
+            cx.subscribe(&album_filter,move |this:&mut Header,_,text:&SharedString,cx|{
+                if let Some(scope)=library_filter_scope(cx){
+                    this.local_suggestion_index=None;
+                    afnav.update(cx,|nav,cx|{if nav.set_route_filter(scope,text.as_ref()){cx.notify();}});
                 }
             }).detach();
-            cx.observe(&nav_model,|this:&mut Header,nav,cx| {
-                let value=nav.read(cx).route_filter(ViewSwitchMessage::Albums);
-                if this.album_filter.read(cx).content.as_ref().trim()!=value {
-                    let value:SharedString=value.to_owned().into();
-                    this.album_filter.update(cx,|input,cx|input.set_value(cx,value));
+            cx.observe(&nav_model,|this:&mut Header,nav,cx|{
+                let scope=library_filter_scope(cx);
+                if let Some(scope)=scope {
+                    let query=nav.read(cx).route_filter(scope).to_owned();
+                    let rows=nav.read(cx).route_suggestions(scope).to_vec();
+                    if this.local_suggestion_scope!=Some(scope) || this.local_suggestion_query!=query || this.local_suggestion_rows!=rows {
+                        this.local_suggestion_scope=Some(scope);this.local_suggestion_query=query.clone();
+                        this.local_suggestion_rows=rows;
+                        this.local_suggestion_index=None;
+                        this.local_suggestion_fade=(!this.local_suggestion_rows.is_empty()).then(std::time::Instant::now);
+                    }
+                    let placeholder=album_filter_placeholder(cx);
+                    this.album_filter.update(cx,|input,cx|input.set_placeholder(cx,placeholder));
+                    if this.album_filter.read(cx).content.as_ref().trim()!=query {
+                        this.album_filter.update(cx,|input,cx|input.set_value(cx,query.into()));
+                    }
+                }else{
+                    this.local_suggestion_scope=None;this.local_suggestion_rows.clear();
+                    this.local_suggestion_index=None;this.local_suggestion_spring.reset();
                 }
+                cx.notify();
             }).detach();
             #[cfg(feature = "online_sources")]
             let online_filter = {
@@ -595,6 +662,9 @@ impl Header {
                 suggestion_state:SuggestionState::default(),
                 #[cfg(feature="online_sources")]
                 online_field_bounds:std::rc::Rc::new(std::cell::Cell::new(None)),
+                local_suggestion_scope:None,local_suggestion_query:String::new(),local_suggestion_rows:Vec::new(),
+                local_suggestion_index:None,local_suggestion_fade:None,local_suggestion_spring:SearchCapsuleSpring::default(),
+                local_field_bounds:std::rc::Rc::new(std::cell::Cell::new(None)),
                 album_focus_observers: None,
                 search_width_motion: (210.,210.,std::time::Instant::now()),
             }
@@ -610,14 +680,15 @@ impl Render for Header {
         let online_active=crate::ui::search::online_catalog::is_scope(cx)||crate::ui::library::radio_host::is_scope(cx)||crate::ui::library::online_playlist_host::is_scope(cx);
         #[cfg(not(feature = "online_sources"))]
         let online_active=false;
-        if !mosaic && !online_active {self.search_width_motion=(210.,210.,std::time::Instant::now());}
+        let library_active=library_filter_scope(cx).is_some();
+        if !library_active && !online_active {self.search_width_motion=(210.,210.,std::time::Instant::now());}
         #[cfg(feature="online_sources")]
         if !online_active {self.suggestion_state.spring.reset();}
         let album_focus=self.album_filter.read(cx).focus_handle(cx);
         if self.album_focus_observers.is_none() {
-            self.album_focus_observers=Some((cx.on_focus_in(&album_focus,window,|_,_,cx|cx.notify()),cx.on_blur(&album_focus,window,|_,_,cx|cx.notify())));
+            self.album_focus_observers=Some((cx.on_focus_in(&album_focus,window,|this,_,cx|{this.local_suggestion_fade=Some(std::time::Instant::now());cx.notify();}),cx.on_blur(&album_focus,window,|this,_,cx|{this.local_suggestion_index=None;cx.notify();})));
         }
-        let mosaic_search_focused=mosaic && album_focus.is_focused(window);
+        let mosaic_search_focused=library_active && album_focus.is_focused(window);
         #[cfg(feature = "online_sources")]
         let online_focused={
             let focus=self.online_filter.read(cx).focus_handle(cx);
@@ -652,7 +723,7 @@ impl Render for Header {
         let search_metrics =
             compute_header_search_metrics(viewport_width, MACOS_TRAFFIC_LIGHT_SPACER, false);
 
-        let filter_width=if mosaic {
+        let filter_width=if library_active {
             super::library::sidebar::listenfree_navigation::compute_header_search_metrics_for_preferred(
                 viewport_width,
                 { #[cfg(target_os="macos")] {MACOS_TRAFFIC_LIGHT_SPACER} #[cfg(not(target_os="macos"))] {f32::from(sidebar_width)} },
@@ -903,8 +974,61 @@ impl Render for Header {
                     }
                     #[cfg(not(feature = "online_sources"))]
                     { div().into_any_element() }
+                } else if library_active {
+                    let focused=mosaic_search_focused;
+                    let expanded=focused && self.local_suggestions_visible(cx);
+                    let rows=if expanded{self.local_suggestion_rows.clone()}else{Vec::new()};
+                    let selected=self.local_suggestion_index;
+                    let field_bounds=self.local_field_bounds.clone();
+                    let probe_bounds=field_bounds.clone();
+                    let target_height=if expanded{8.+rows.len() as f32*36.}else{0.};
+                    let now=std::time::Instant::now();
+                    let reduced=crate::ui::util::reduced_motion_enabled(cx);
+                    let (extra_height,moving)=self.local_suggestion_spring.sample(now,target_height,reduced);
+                    let row_alpha=if reduced{1.}else{self.local_suggestion_fade.map_or(1.,|since|
+                        (now.saturating_duration_since(since).as_secs_f32()/0.140).clamp(0.,1.))};
+                    if moving || (expanded && row_alpha<1.){window.request_animation_frame();}
+                    let panel_visible=extra_height>0.25;
+                    let weak=cx.weak_entity();
+                    let origin=self.local_field_bounds.get().map(|b|point(b.origin.x,b.origin.y+px(TOOLBAR_CONTROL_HEIGHT-1.)));
+                    let popup=panel_visible.then(||{
+                        let mut panel=div().id("listenfree-library-search-suggestions").role(gpui::Role::ListBox).occlude()
+                            .w(px(filter_width)).h(px(extra_height)).overflow_hidden().bg(if focused{rgba(0xffffffff)}else{theme.background_secondary})
+                            .rounded_bl(px(10.)).rounded_br(px(10.)).border_b_1().border_l_1().border_r_1().border_color(theme.border_color)
+                            .px(px(6.)).pt(px(4.)).pb(px(4.)).flex().flex_col().on_scroll_wheel(|_,_,cx|cx.stop_propagation());
+                        for (index,name) in rows.into_iter().enumerate(){
+                            let weak=weak.clone();let value=name.clone();
+                            panel=panel.child(div().id(("listenfree-library-suggestion",index)).role(gpui::Role::ListBoxOption)
+                                .w_full().h(px(36.)).flex_shrink_0().opacity(row_alpha).rounded(px(10.)).px(px(9.)).flex().items_center()
+                                .text_size(px(12.)).text_color(rgb(0x20262b)).cursor_pointer().hover(|s|s.bg(rgb(0xedf1f5)))
+                                .when(selected==Some(index),|d|d.bg(rgb(0xedf1f5))).on_mouse_down(MouseButton::Left,swallow_titlebar_drag)
+                                .on_click(move|_,window,cx|{cx.stop_propagation();let _=weak.update(cx,|this,cx|{
+                                    if this.local_suggestions_visible(cx)&&this.local_suggestion_rows.get(index)==Some(&value){
+                                        this.submit_library_filter(Some(value.clone()),window,cx);
+                                    }
+                                });}).child(div().truncate().w_full().child(name)));
+                        }
+                        let anchor=anchored().anchor(Anchor::TopLeft);
+                        let anchor=if let Some(origin)=origin{anchor.position(origin)}else{anchor.position_mode(AnchoredPositionMode::Local).position(point(px(0.),px(TOOLBAR_CONTROL_HEIGHT-1.)))};
+                        anchor.child(deferred(panel))
+                    });
+                    div().id("listenfree-library-search-field").relative().occlude().flex().items_center().w(px(filter_width)).min_w(px(0.)).flex_shrink(1.)
+                        .h(px(TOOLBAR_CONTROL_HEIGHT)).rounded(px(10.)).bg(if focused{rgba(0xffffffff)}else{theme.background_secondary})
+                        .when(focused,|d|d.border_1().border_color(theme.border_color))
+                        .when(mosaic&&!focused,|el|el.backdrop_blur(px(24.)))
+                        .when(panel_visible,|d|d.rounded_bl(px(0.)).rounded_br(px(0.)))
+                        .on_mouse_down(MouseButton::Left,swallow_titlebar_drag)
+                        .when(focused,|d|d.on_mouse_down_out(move|ev,window,_|{
+                            if let Some(mut bounds)=field_bounds.get(){bounds.size.height+=px(extra_height);if !bounds.contains(&ev.position){window.blur();}}
+                        }))
+                        .child(canvas(|_,_,_|(),move|bounds,_,_,_|probe_bounds.set(Some(bounds))).absolute().inset_0())
+                        .child(div().w_full().h_full().flex().items_center().px(px(8.)).gap(px(6.))
+                            .child(div().id("listenfree-library-search-submit").cursor_pointer().on_click(cx.listener(|this,_,window,cx|this.submit_library_filter(None,window,cx)))
+                                .child(icon(SEARCH).size(ICON_SM).text_color(if focused{rgb(0x20262b).into()}else{theme.text_secondary})))
+                            .child(div().flex_1().min_w(px(0.)).text_xs().text_color(if focused{rgb(0x000000).into()}else{theme.text}).child(self.album_filter.clone())))
+                        .when_some(popup,|d,p|d.child(p)).into_any_element()
                 } else if cx.global::<Models>().switcher_model.read(cx).current()
-                    == ViewSwitchMessage::MyLists || mosaic
+                    == ViewSwitchMessage::MyLists
                 {
                     div()
                         .id("my-lists-route-filter")

@@ -13,6 +13,7 @@ pub struct NavigationHistory {
     history: Vec<ViewSwitchMessage>,
     cursor: usize,
     filters: HashMap<ViewSwitchMessage, String>,
+    filter_suggestions: HashMap<ViewSwitchMessage, Vec<String>>,
 }
 
 impl NavigationHistory {
@@ -22,6 +23,7 @@ impl NavigationHistory {
             history: vec![startup_view],
             cursor: 0,
             filters: HashMap::new(),
+            filter_suggestions: HashMap::new(),
         }
     }
 
@@ -39,12 +41,25 @@ impl NavigationHistory {
         if self.route_filter(route) == value {
             return false;
         }
+        self.filter_suggestions.remove(&route);
         if value.is_empty() {
             self.filters.remove(&route);
         } else {
             self.filters.insert(route, value.to_owned());
         }
         true
+    }
+
+    /// Only a result associated with the exact current scoped query may
+    /// publish suggestions; late library tasks cannot repopulate an old draft.
+    pub fn set_route_suggestions(&mut self,route:ViewSwitchMessage,query:&str,rows:Vec<String>)->bool {
+        if self.route_filter(route)!=query || query.is_empty(){return false;}
+        if self.route_suggestions(route)==rows.as_slice(){return false;}
+        self.filter_suggestions.insert(route,rows.into_iter().take(8).collect());
+        true
+    }
+    pub fn route_suggestions(&self,route:ViewSwitchMessage)->&[String]{
+        self.filter_suggestions.get(&route).map(Vec::as_slice).unwrap_or(&[])
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -287,6 +302,27 @@ mod tests {
         assert_eq!(h.route_filter(h.current()), "Alpha");
         assert!(h.set_route_filter(h.current(), "  "));
         assert_eq!(h.route_filter(h.current()), "");
+    }
+
+    #[test]
+    fn route_filter_suggestions_are_scoped_and_ignore_stale_results() {
+        let mut h=history();
+        let albums=ViewSwitchMessage::Albums;
+        let tracks=ViewSwitchMessage::Tracks;
+        assert!(h.set_route_filter(albums," Été "));
+        assert!(h.set_route_suggestions(albums,"Été",vec!["Été Album".into()]));
+        assert_eq!(h.route_suggestions(albums), &["Été Album"]);
+        h.navigate(tracks);
+        assert!(h.set_route_filter(tracks,"song"));
+        assert!(h.set_route_suggestions(tracks,"song",vec!["Song".into()]));
+        assert!(h.set_route_filter(tracks,"new"));
+        assert!(!h.set_route_suggestions(tracks,"song",vec!["Stale Song".into()]));
+        assert!(h.route_suggestions(tracks).is_empty());
+        assert_eq!(h.go_back(),Some(albums));
+        assert_eq!(h.route_filter(albums),"Été");
+        assert_eq!(h.route_suggestions(albums),&["Été Album"]);
+        assert!(h.set_route_filter(albums,""));
+        assert!(h.route_suggestions(albums).is_empty());
     }
 
     #[test]

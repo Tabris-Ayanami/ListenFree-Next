@@ -188,6 +188,7 @@ impl AlbumMosaicHost {
                 self.tracks_task = None;
                 let snapshot = self.filtered_snapshot();
                 wall.update(cx, |wall, cx| wall.sync_snapshot(snapshot, cx));
+                self.publish_filter_suggestions(cx);
             }
             self.update_config(cx);
             return;
@@ -237,6 +238,18 @@ impl AlbumMosaicHost {
             albums,
         }
     }
+    fn publish_filter_suggestions(&self,cx:&mut Context<Self>){
+        if self.filter.is_empty(){return;}
+        let needle=self.filter.to_lowercase();
+        let mut seen=std::collections::HashSet::new();
+        let rows=self.catalog.iter().zip(self.catalog_search.iter()).filter_map(|(row,key)|{
+            (key.contains(&needle)&&!row.title.is_empty()&&seen.insert(row.title.as_str())).then(||row.title.clone())
+        }).take(8).collect();
+        let nav=cx.global::<Models>().switcher_model.clone();
+        nav.update(cx,|nav,cx|{
+            if nav.set_route_suggestions(ViewSwitchMessage::Albums,&self.filter,rows){cx.notify();}
+        });
+    }
     fn reload_catalog(&mut self, cx: &mut Context<Self>) {
         let pool = cx.global::<Pool>().0.clone();
         let mount = self.mount_generation;
@@ -246,7 +259,7 @@ impl AlbumMosaicHost {
                     db::list_mosaic_albums(&pool).await.map(|rows| {
                         let search: Vec<String> = rows
                             .iter()
-                            .map(|(_, title, artist)| format!("{title} {artist}").to_lowercase())
+                            .map(|(_, title, _)| title.to_lowercase())
                             .collect();
                         let albums = rows
                             .into_iter()
@@ -278,6 +291,7 @@ impl AlbumMosaicHost {
                         this.tracks_task = None;
                         let snapshot = this.filtered_snapshot();
                         wall.update(cx, |w, cx| w.sync_snapshot(snapshot, cx));
+                        this.publish_filter_suggestions(cx);
                     }
                     _ => {
                         this.error = true;

@@ -32,6 +32,13 @@ struct ArtistGridRow {
 
 pub struct ArtistView {
     rows: Arc<Vec<ArtistGridRow>>,
+    all_rows: Arc<Vec<ArtistGridRow>>,
+    filter_index: Arc<meliora_ui_core::route_filter::RouteFilterIndex>,
+    filter_query:String,
+    applied_filter:String,
+    filter_generation:u64,
+    filter_scrolls:std::collections::HashMap<String,f32>,
+    pending_filter_scroll:Option<f32>,
     navigation: Entity<NavigationHistory>,
     scroll: UniformListScrollHandle,
     restore: Option<f32>,
@@ -42,8 +49,15 @@ pub struct ArtistView {
 impl ArtistView {
     pub(super) fn new(cx: &mut App, navigation: Entity<NavigationHistory>, initial_scroll_offset: Option<f32>) -> Entity<Self> {
         cx.new(|cx| {
+            let initial_filter=navigation.read(cx).route_filter(ViewSwitchMessage::Artists).to_owned();
+            cx.observe(&navigation,|this:&mut Self,nav,cx|{
+                let query=nav.read(cx).route_filter(ViewSwitchMessage::Artists).to_owned();
+                this.set_filter(query,cx);
+            }).detach();
             let mut this = Self {
-                rows: Arc::new(Vec::new()),
+                rows: Arc::new(Vec::new()),all_rows:Arc::new(Vec::new()),
+                filter_index:Arc::new(Default::default()),filter_query:initial_filter,applied_filter:String::new(),
+                filter_generation:0,filter_scrolls:Default::default(),pending_filter_scroll:None,
                 navigation,
                 scroll: UniformListScrollHandle::new(),
                 restore: initial_scroll_offset,
@@ -61,6 +75,55 @@ impl ArtistView {
         })
     }
 
+    fn set_filter(&mut self,query:String,cx:&mut Context<Self>){
+        if self.filter_query==query{return;}
+        let remember=cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.remember_scroll_position;
+        if remember {
+            if self.filter_scrolls.len()>=64{self.filter_scrolls.clear();}
+            self.filter_scrolls.insert(self.filter_query.clone(),self.get_scroll_offset(cx));
+        }else{self.filter_scrolls.clear();}
+        self.pending_filter_scroll=Some(if remember{self.filter_scrolls.get(&query).copied().unwrap_or(0.)}else{0.});
+        self.filter_query=query;
+        self.apply_filter(cx);
+    }
+
+    fn apply_filter(&mut self,cx:&mut Context<Self>){
+        self.filter_generation=self.filter_generation.wrapping_add(1);
+        let generation=self.filter_generation;
+        let query=self.filter_query.clone();
+        let all=self.all_rows.clone();
+        if query.is_empty() {
+            self.rows=all;
+            self.applied_filter.clear();
+            self.restore_filter_scroll();
+            cx.notify();
+            return;
+        }
+        let index=self.filter_index.clone();
+        cx.spawn(async move|this,cx|{
+            let request=query.clone();
+            let result=meliora_core::RUNTIME.spawn_blocking(move||index.select(&all,|row|Some(row.id),&request)).await;
+            let _=this.update(cx,|this,cx|{
+                if this.filter_generation!=generation{return;}
+                if let Ok((rows,suggestions))=result{
+                    this.rows=Arc::new(rows);
+                    this.applied_filter=query.clone();
+                    this.restore_filter_scroll();
+                    this.navigation.update(cx,|nav,cx|{
+                        if nav.set_route_suggestions(ViewSwitchMessage::Artists,&query,suggestions){cx.notify();}
+                    });
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+    fn restore_filter_scroll(&mut self){
+        let restored=self.restore.take();
+        if let Some(y)=self.pending_filter_scroll.take().or(restored){
+            self.scroll.0.borrow().base_handle.set_offset(point(px(0.),px(-y.max(0.))));
+        }
+    }
+
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
@@ -68,19 +131,22 @@ impl ArtistView {
         cx.spawn(async move |this, cx| {
             let loaded = meliora_core::RUNTIME.spawn(async move {
                 sqlx::query_as::<_, ArtistGridRow>(include_str!("../../../queries/library/find_artist_grid.sql"))
-                    .fetch_all(&pool).await
+                    .fetch_all(&pool).await.map(|rows|{
+                        use meliora_ui_core::route_filter::{FilterText,RouteFilterIndex};
+                        let index=RouteFilterIndex::new(rows.iter().map(|row|(row.id,FilterText::new(row.name.clone().unwrap_or_default(),[]))));
+                        (rows,index)
+                    })
             }).await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
                 }
                 match loaded {
-                    Ok(Ok(rows)) => {
-                        this.rows = Arc::new(rows);
-                        this.load_failed = false;
-                        if let Some(y) = this.restore.take() {
-                            this.scroll.0.borrow().base_handle.set_offset(point(px(0.0), px(-y.max(0.0))));
-                        }
+                    Ok(Ok((rows,index))) => {
+                        this.all_rows=Arc::new(rows);
+                        this.filter_index=Arc::new(index);
+                        this.load_failed=false;
+                        this.apply_filter(cx);
                     }
                     _ => this.load_failed = true,
                 }
@@ -227,6 +293,7 @@ impl Render for ArtistView {
                 .child(div().absolute().left(px(layout::HEADER_TITLE_X)).top(px(layout::header_subtitle_y(32.0)))
                     .text_size(px(layout::HEADER_SUBTITLE_FONT_SIZE)).text_color(theme.text_secondary)
                     .child(trn!("ARTIST_GRID_COUNT", "{{count}} artist", "{{count}} artists", count = count))))
+            .when(!self.applied_filter.is_empty() && self.applied_filter==self.filter_query && count==0 && !self.load_failed,|el|el.child(div().absolute().inset_0().flex().items_center().justify_center().text_color(theme.text_secondary).child(format!("{}“{}”",if cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.language.starts_with("zh"){"没有找到"}else{"No results for "},self.filter_query))))
             .when(self.load_failed, |this| this.child(div().px(px(layout::GRID_X)).text_color(theme.text_secondary)
                 .child(tr!("ARTIST_GRID_READ_FAILED", "Could not load artists"))))
             .child(div().flex_1().min_h(px(0.0)).w_full().px(px(layout::GRID_X)).child(

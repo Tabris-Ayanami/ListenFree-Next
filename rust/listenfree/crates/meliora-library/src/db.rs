@@ -595,6 +595,15 @@ pub async fn list_tracks_search(
     fetch_rows(pool, query).await
 }
 
+/// Exact original route-local filter inputs, not fuzzy search tokens. One
+/// narrow query (no file paths or image blobs) for the lazy normalized index.
+pub async fn list_route_filter_tracks(pool:&SqlitePool)->sqlx::Result<Vec<(i64,String,String,Option<String>)>>{
+    fetch_rows(pool,"SELECT t.id,t.title,COALESCE(t.artist_names,a.artist_display_override,''),a.title FROM track t LEFT JOIN album a ON a.id=t.album_id").await
+}
+pub async fn list_route_filter_albums(pool:&SqlitePool)->sqlx::Result<Vec<(i64,String)>>{
+    fetch_rows(pool,"SELECT id,title FROM album").await
+}
+
 /// 列出全部歌手用于搜索。返回 (id, name)。
 pub async fn list_artists_search(pool: &SqlitePool) -> sqlx::Result<Vec<(i64, String)>> {
     let query = include_str!("../../../queries/library/find_artists_search.sql");

@@ -12,6 +12,7 @@ pub mod keymap;
 pub mod library_access;
 pub mod models;
 pub mod navigation;
+pub mod route_filter;
 pub mod queue_metadata;
 pub mod scroll_follow;
 pub mod storage_data;

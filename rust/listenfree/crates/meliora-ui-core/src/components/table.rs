@@ -121,6 +121,15 @@ where
     grid_scroll_handle: UniformListScrollHandle,
 
     items: Option<Arc<Vec<T::Identifier>>>,
+    // The full sorted IDs and normalized text index are retained only while
+    // this table is mounted, never rebuilt on every keystroke.
+    unfiltered_items: Option<Arc<Vec<T::Identifier>>>,
+    route_index: Option<Arc<crate::route_filter::RouteFilterIndex>>,
+    route_query: String,
+    applied_route_query:String,
+    route_load_pending:bool,
+    filter_scrolls: std::collections::HashMap<String,f32>,
+    pending_filter_scroll: Option<f32>,
     /// 每次重载自增，这样在新的一批之后才完成的慢加载不会覆盖更新的行。
     rows_generation: u64,
     /// 上一次排定的行预取：(行世代, 可视中心)。见 `schedule_row_prefetch`。
@@ -159,68 +168,125 @@ where
     /// 在后台任务上重载行标识符，因此打开视图、改排序或扫描完成都不会在 UI 线程上跑这个
     /// （全库）查询。新行落地前表格继续显示旧行，落地后重建行视图。代际守卫会丢弃已被更新的
     /// 重载取代的结果，并记录加载耗时让成本保持可测。
+    fn route_scope_active(scope:crate::navigation::ViewSwitchMessage,cx:&App)->bool{
+        cx.global::<Models>().switcher_model.read(cx).current()==scope
+            && !(scope==crate::navigation::ViewSwitchMessage::Albums
+            && cx.global::<SettingsGlobal>().model.read(cx).interface.album_layout==meliora_settings::interface::AlbumLayout::Mosaic)
+    }
+    fn sync_route_query(&mut self,scope:crate::navigation::ViewSwitchMessage,cx:&mut Context<Self>){
+        if !Self::route_scope_active(scope,cx){
+            // The mosaic owner already has its own title index; avoid a
+            // second filter query and release text for inactive table views.
+            self.route_index=None;
+            return;
+        }
+        let query=cx.global::<Models>().switcher_model.read(cx).route_filter(scope).to_owned();
+        if query==self.route_query && !query.is_empty() && self.route_index.is_none() && !self.route_load_pending{
+            self.reload_rows(cx);
+        }else{
+            self.update_route_query(query,cx);
+        }
+    }
+
+    fn publish_filter_suggestions(&self,query:&str,rows:Vec<String>,cx:&mut Context<Self>) {
+        let Some(scope)=T::route_filter_scope() else{return;};
+        if !Self::route_scope_active(scope,cx){return;}
+        let nav=cx.global::<Models>().switcher_model.clone();
+        nav.update(cx,|nav,cx|{
+            if nav.set_route_suggestions(scope,query,rows){cx.notify();}
+        });
+    }
+
+    fn publish_rows(&mut self,items:Arc<Vec<T::Identifier>>,suggestions:Vec<String>,cx:&mut Context<Self>){
+        if T::song_row_layout(false).is_some()
+            && let Some(sel)=*self.selected_id.read(cx)
+            && !items.iter().any(|id|T::selection_key(id)==Some(sel)){
+            self.selected_id.update(cx,|slot,cx|{*slot=None;cx.notify();});
+        }
+        self.items=Some(items);
+        self.route_load_pending=false;
+        self.applied_route_query=self.route_query.clone();
+        self.clear_row_views(cx);
+        if let Some(offset)=self.pending_filter_scroll.take(){
+            let point=gpui::point(px(0.),px(-offset.max(0.)));
+            self.list_vertical_scroll_handle.0.borrow().base_handle.set_offset(point);
+            self.grid_scroll_handle.0.borrow().base_handle.set_offset(point);
+        }
+        let query=self.route_query.clone();
+        self.publish_filter_suggestions(&query,suggestions,cx);
+        cx.notify();
+    }
+
     fn reload_rows(&mut self, cx: &mut Context<Self>) {
         let pool = cx.global::<Pool>().0.clone();
         let sort = *self.sort_method.read(cx);
         self.rows_generation = self.rows_generation.wrapping_add(1);
+        self.route_load_pending=true;
         let generation = self.rows_generation;
-
-        // 预取过的行绝不能比一次重扫描活得更久；内部的世代自增同时让已在途的预取任务失效
+        // A scan/sort invalidates both ordered IDs and cached metadata. Do
+        // not let typing cancel a scan then reuse the stale index.
+        self.unfiltered_items=None;
+        self.route_index=None;
+        let query=self.route_query.clone();
         T::clear_row_cache();
 
         cx.spawn(async move |this, cx| {
-            let started = std::time::Instant::now();
-            let rows = meliora_core::RUNTIME
-                .spawn(async move { T::get_rows(pool, sort).await })
-                .await;
-            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-
-            let _ = this.update(cx, |this, cx| {
-                // 更新的重载先落地了：这个结果已过期。
-                if this.rows_generation != generation {
-                    return;
+            let started=std::time::Instant::now();
+            let rows=meliora_core::RUNTIME.spawn(async move {
+                let all=Arc::new(T::get_rows(pool.clone(),sort).await?);
+                if query.is_empty(){return Ok::<_,anyhow::Error>((all.clone(),all,None,Vec::new()));}
+                let Some(load)=T::load_route_filter_index(pool) else{return Ok((all.clone(),all,None,Vec::new()));};
+                let index=Arc::new(load.await?);
+                let (filtered,suggestions)=tokio::task::spawn_blocking({let index=index.clone();let all=all.clone();move||index.select(&all,T::route_filter_id,&query)}).await?;
+                Ok((all,Arc::new(filtered),Some(index),suggestions))
+            }).await;
+            let elapsed_ms=started.elapsed().as_secs_f64()*1000.0;
+            let _=this.update(cx,|this,cx|{
+                if this.rows_generation!=generation{return;}
+                this.route_load_pending=false;
+                match rows{
+                    Ok(Ok((all,filtered,index,suggestions)))=>{
+                        tracing::info!(table=%T::get_table_name(),rows=filtered.len(),elapsed_ms,"table rows loaded");
+                        this.unfiltered_items=Some(all);
+                        this.route_index=index.filter(|_|T::route_filter_scope().is_some_and(|scope|Self::route_scope_active(scope,cx)));
+                        this.publish_rows(filtered,suggestions,cx);
+                    }
+                    Ok(Err(err))=>{tracing::warn!(table=%T::get_table_name(),error=%err,"table rows query failed");cx.notify();}
+                    Err(err)=>{tracing::warn!(table=%T::get_table_name(),error=%err,"table rows task failed");cx.notify();}
                 }
-
-                match rows {
-                    Ok(Ok(items)) => {
-                        tracing::info!(
-                            table = %T::get_table_name(),
-                            rows = items.len(),
-                            elapsed_ms,
-                            "table rows loaded"
-                        );
-                        if T::song_row_layout(false).is_some()
-                            && let Some(sel) = *this.selected_id.read(cx)
-                            && !items.iter().any(|id| T::selection_key(id) == Some(sel))
-                        {
-                            this.selected_id.update(cx, |slot, cx| {
-                                *slot = None;
-                                cx.notify();
-                            });
-                        }
-                        this.items = Some(Arc::new(items));
-                        this.clear_row_views(cx);
-                    }
-                    Ok(Err(err)) => {
-                        tracing::warn!(
-                            table = %T::get_table_name(),
-                            error = %err,
-                            "table rows query failed"
-                        );
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            table = %T::get_table_name(),
-                            error = %err,
-                            "table rows task failed"
-                        );
-                    }
-                }
-
-                cx.notify();
             });
-        })
-        .detach();
+        }).detach();
+    }
+
+    fn update_route_query(&mut self,query:String,cx:&mut Context<Self>){
+        if self.route_query==query{return;}
+        let remember=cx.global::<SettingsGlobal>().model.read(cx).interface.remember_scroll_position;
+        if remember {
+            if self.filter_scrolls.len()>=64{self.filter_scrolls.clear();}
+            self.filter_scrolls.insert(self.route_query.clone(),self.get_scroll_offset(cx));
+        }else{self.filter_scrolls.clear();}
+        self.pending_filter_scroll=Some(if remember{self.filter_scrolls.get(&query).copied().unwrap_or(0.)}else{0.});
+        self.route_query=query.clone();
+        self.rows_generation=self.rows_generation.wrapping_add(1);
+        let generation=self.rows_generation;
+        let Some(all)=self.unfiltered_items.clone() else{self.reload_rows(cx);return;};
+        if query.is_empty(){
+            self.publish_rows(all,Vec::new(),cx);
+            return;
+        }
+        let Some(index)=self.route_index.clone() else{
+            self.reload_rows(cx);
+            return;
+        };
+        self.route_load_pending=true;
+        cx.spawn(async move|this,cx|{
+            let result=meliora_core::RUNTIME.spawn_blocking(move||index.select(&all,T::route_filter_id,&query)).await;
+            let _=this.update(cx,|this,cx|{
+                if this.rows_generation!=generation{return;}
+                this.route_load_pending=false;
+                if let Ok((items,suggestions))=result{this.publish_rows(Arc::new(items),suggestions,cx);}
+            });
+        }).detach();
     }
 
     pub fn new(
@@ -314,6 +380,16 @@ where
             })
             .detach();
 
+            let route_query=if let Some(scope)=T::route_filter_scope(){
+                let nav=cx.global::<Models>().switcher_model.clone();
+                let initial=if Self::route_scope_active(scope,cx){nav.read(cx).route_filter(scope).to_owned()}else{String::new()};
+                cx.observe(&nav,move|this:&mut Self,_,cx|this.sync_route_query(scope,cx)).detach();
+                if scope==crate::navigation::ViewSwitchMessage::Albums{
+                    let settings=cx.global::<SettingsGlobal>().model.clone();
+                    cx.observe(&settings,move|this:&mut Self,_,cx|this.sync_route_query(scope,cx)).detach();
+                }
+                initial
+            }else{String::new()};
             let mut this = Self {
                 context_menu_context,
                 default_columns,
@@ -328,6 +404,7 @@ where
                 view_mode,
                 grid_scroll_handle,
                 items: None,
+                unfiltered_items:None,route_index:None,route_query,applied_route_query:String::new(),route_load_pending:false,filter_scrolls:Default::default(),pending_filter_scroll:None,
                 rows_generation: 0,
                 prefetch_state,
                 sort_method,
@@ -775,6 +852,10 @@ where
 
         let sort_method = *self.sort_method.read(cx);
         let items = self.items.clone();
+        let filter_empty_label=if !self.applied_route_query.is_empty() && self.applied_route_query==self.route_query {
+            let cn=cx.global::<SettingsGlobal>().model.read(cx).interface.language.starts_with("zh");
+            Some(SharedString::from(if cn{format!("没有找到“{}”",self.applied_route_query)}else{format!("No results for “{}”",self.applied_route_query)}))
+        }else{None};
         let view_mode = *self.view_mode.read(cx);
         let rows_generation = self.rows_generation;
         let columns_read = self.columns.read(cx).clone();
@@ -1211,8 +1292,8 @@ where
                         .flex_col()
                         .child(header_with_context)
                         .when_some(items, |this, items| {
-                            if is_song_layout && items.is_empty() {
-                                let empty_label = T::song_empty_label().unwrap_or_default();
+                            if items.is_empty() && (is_song_layout || filter_empty_label.is_some()) {
+                                let empty_label = filter_empty_label.clone().unwrap_or_else(||T::song_empty_label().unwrap_or_default());
                                 return this.child(
                                     div()
                                         .flex_1()
@@ -1368,6 +1449,9 @@ where
                         .px(px(grid_padding))
                         .overflow_y_hidden()
                         .when_some(items, |this, items| {
+                            if items.is_empty() && let Some(label)=filter_empty_label.clone(){
+                                return this.child(div().flex_1().size_full().flex().items_center().justify_center().text_sm().text_color(text_secondary).child(label));
+                            }
                             let items_len = items.len();
                             this.child({
                                 let grid = uniform_grid(
