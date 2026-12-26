@@ -1292,8 +1292,11 @@ where
                         .flex_col()
                         .child(header_with_context)
                         .when_some(items, |this, items| {
-                            if items.is_empty() && (is_song_layout || filter_empty_label.is_some()) {
-                                let empty_label = filter_empty_label.clone().unwrap_or_else(||T::song_empty_label().unwrap_or_default());
+                            if items.is_empty() && let Some(label)=filter_empty_label.clone(){
+                                return this.child(div().flex_1().w_full().flex().items_center().justify_center().text_size(px(16.)).text_color(text_secondary).child(label));
+                            }
+                            if is_song_layout && items.is_empty() {
+                                let empty_label=T::song_empty_label().unwrap_or_default();
                                 return this.child(
                                     div()
                                         .flex_1()
@@ -1450,7 +1453,7 @@ where
                         .overflow_y_hidden()
                         .when_some(items, |this, items| {
                             if items.is_empty() && let Some(label)=filter_empty_label.clone(){
-                                return this.child(div().flex_1().size_full().flex().items_center().justify_center().text_sm().text_color(text_secondary).child(label));
+                                return this.child(div().flex_1().size_full().flex().items_center().justify_center().text_size(px(16.)).text_color(text_secondary).child(label));
                             }
                             let items_len = items.len();
                             this.child({

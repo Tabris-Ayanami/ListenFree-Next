@@ -293,7 +293,6 @@ impl Render for ArtistView {
                 .child(div().absolute().left(px(layout::HEADER_TITLE_X)).top(px(layout::header_subtitle_y(32.0)))
                     .text_size(px(layout::HEADER_SUBTITLE_FONT_SIZE)).text_color(theme.text_secondary)
                     .child(trn!("ARTIST_GRID_COUNT", "{{count}} artist", "{{count}} artists", count = count))))
-            .when(!self.applied_filter.is_empty() && self.applied_filter==self.filter_query && count==0 && !self.load_failed,|el|el.child(div().absolute().inset_0().flex().items_center().justify_center().text_color(theme.text_secondary).child(format!("{}“{}”",if cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.language.starts_with("zh"){"没有找到"}else{"No results for "},self.filter_query))))
             .when(self.load_failed, |this| this.child(div().px(px(layout::GRID_X)).text_color(theme.text_secondary)
                 .child(tr!("ARTIST_GRID_READ_FAILED", "Could not load artists"))))
             .child(div().flex_1().min_h(px(0.0)).w_full().px(px(layout::GRID_X)).child(
@@ -303,6 +302,7 @@ impl Render for ArtistView {
                     .fixed_item_height(px(layout::CELL_HEIGHT))
                     .bottom_padding(px(layout::GRID_BOTTOM_MARGIN))
             ))
+            .when(!self.applied_filter.is_empty() && self.applied_filter==self.filter_query && count==0 && !self.load_failed,|el|el.child(div().absolute().inset_0().flex().items_center().justify_center().text_size(px(16.)).text_color(theme.text_secondary).child(format!("{}“{}”",if cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.language.starts_with("zh"){"没有找到"}else{"No results for "},self.filter_query))))
     }
 }
 

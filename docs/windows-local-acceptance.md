@@ -193,3 +193,7 @@ Windows 实机验收（不可用交叉构建代替）：在全新便携配置打
 在独立便携配置中仅由本人本机启用原版 B 站音源开关并登录合法账户；不要向 Dot 发送 Cookie。选择自己有权访问的音频内容，测试发现页单 P 歌曲、多 P 歌单的播放全部、下一首、入队、收藏及本地→B 站→本地连续播放。按原三档音质请求服务实际提供的 AAC 或 FLAC DASH 音频，不绕过服务拒绝或预览限制。拖动进度、暂停恢复、切歌预加载后检查声音与元数据；B 站无原生歌词时应如实为空，不生成伪歌词。关闭音源或登出必须让正在播放／预加载的旧授权停止且不能从旧队列复活，重新开启后显式选曲才可生成新授权。核对队列仅保存 BV/CID、无秘密的授权代次和展示数据，不包含 Cookie、签名媒体 URL 或媒体缓存。独立核心协议 v2，换用新版本前正常退出旧核心；本机独立核心不需要 UI 提供 Cookie。
 
 云端可复现实测使用两秒合成诊断正弦信号，FFmpeg `-frag_duration 500000 -movflags empty_moov+frag_keyframe+default_base_moof+global_sidx` 生成 AAC / FLAC-in-MP4 音频，设置 `LISTENFREE_TEST_BILI_FMP4` 为自己生成的文件后执行 `cargo test --locked -p meliora-core --features online_sources synthetic_bili_fragmented_mp4_decodes_over_http_range -- --ignored --nocapture`。测试通过本机 loopback HTTP Range、预读和正式音频解码链验证，不访问第三方音乐或真实账号。Windows 真实 DPAPI、服务返回、WASAPI 声音、GPU 和 165Hz 另行验收。
+
+### 原版曲库页内搜索（歌曲／专辑／艺术家）
+
+基准 AppShell.qml:200、358–432、1130–1210 / LibraryPage.qml:96–107、492–495。头部直接输入本页关键词，按原版 trim + 大小写不敏感子串立即更新；歌曲匹配标题、显示歌手、专辑，专辑（含拼贴）与艺术家只匹配标题／名称。当前排序和播放列表的稳定曲目 ID 与用户看到的筛选快照一致。逐页输入不同条件，回退、移到另一页再返回、清空条件并检查行数、过滤前后选中和滚动位置；原设置关闭滚动记忆后不恢复旧偏移。建议仅标题／名称、最多八条去重，焦点 210→244px、上下键、回车、点击、Esc 与外部关闭、16px 空结果提示。F1 聚焦当前曲库搜索；已存在的 Ctrl+F / Ctrl+P 全库搜索仍可使用。所有查询是本地曲库，未将搜索内容发送至第三方。详情页的原版筛选联动另行完善。
