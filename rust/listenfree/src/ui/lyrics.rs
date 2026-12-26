@@ -172,6 +172,7 @@ pub struct Lyrics {
 /// let a callback from the prior grant update any lyrics surface.
 #[cfg(feature = "online_sources")]
 pub(crate) fn source_capability_changed(cx: &mut App) {
+    crate::ui::library::dismiss_lyric_match_on_source_change(cx);
     let Some(model) = cx.try_global::<crate::ui::desktop_lyrics::DesktopLyricsState>()
         .map(|state| state.lyrics.clone()) else { return };
     model.update(cx, |this, cx| {
@@ -1728,7 +1729,10 @@ enum FollowTarget {
 /// 不伪造缺失的逐字时间：普通 LRC 保持 `words` 为空并按整行呈现，只有真实
 /// 携带字级时间标签的歌词（如 KRC）才保留 `words`。
 pub(crate) fn parse_lyrics(content: &str) -> Option<Vec<LrcLine>> {
-    lrc::parse_source_lyrics(content, Some(content)).or_else(|| krc::parse_krc(content))
+    lrc::parse_awlrc_bundle(content)
+        .or_else(|| lrc::parse_kuwo_timed(content))
+        .or_else(|| lrc::parse_source_lyrics(content, Some(content)))
+        .or_else(|| krc::parse_krc(content))
 }
 
 fn lerp(start: f32, end: f32, progress: f32) -> f32 {

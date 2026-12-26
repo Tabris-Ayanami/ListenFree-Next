@@ -1454,6 +1454,7 @@ impl TrackEditorDialog {
     }
 
     pub(super) fn metadata_return_focus(&self)->FocusHandle {self.basic_focus_handles[0].clone()}
+    pub(super) fn lyric_return_focus(&self,cx:&App)->FocusHandle {self.lyrics_editor.read(cx).focus_handle().clone()}
 
     pub fn session(&self) -> &EditorSession {
         &self.session

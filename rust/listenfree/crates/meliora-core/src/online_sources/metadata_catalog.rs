@@ -149,13 +149,43 @@ fn strip_versions(s:&str)->(String,Vec<String>){
 /// Read-only original lyric_matching.h:94–136; weighted title, artist,
 /// duration and album relevance. The interval is not an audio fingerprint.
 pub fn score(seed:&Seed,song:&Song)->u8{
-    let (a,av)=strip_versions(&seed.title);let (b,bv)=strip_versions(&song.title);
-    let title=similarity(&seed.title,&song.title).max((similarity(&a,&b)-if av==bv{0.0}else{0.18}).max(0.0));
+    score_fields(seed,&song.title,&song.artist,&song.album,song.duration_ms)
+}
+pub fn score_fields(seed:&Seed, title:&str, artist:&str, album:&str, duration_ms:Option<u64>)->u8{
+    let (a,av)=strip_versions(&seed.title);let (b,bv)=strip_versions(title);
+    let title=similarity(&seed.title,title).max((similarity(&a,&b)-if av==bv{0.0}else{0.18}).max(0.0));
     let optional=|a:&str,b:&str|if a.is_empty()||b.is_empty(){0.55}else{similarity(a,b)};
-    let duration=match (seed.duration_ms,song.duration_ms){
+    let duration=match (seed.duration_ms,duration_ms){
         (Some(a),Some(b))if a>0&&b>0=>{let d=a.abs_diff(b) as f64/1000.0; if d<=2.0{1.0}else if d<=5.0{0.9}else if d<=10.0{0.7}else if d<=20.0{0.35}else{(1.0-d/(a.max(b)as f64/1000.0)*3.0).max(0.0)}},
         _=>0.55};
-    (title*45.0+optional(&seed.artist,&song.artist)*25.0+duration*22.0+optional(&seed.album,&song.album)*8.0).round().clamp(0.0,100.0)as u8
+    (title*45.0+optional(&seed.artist,artist)*25.0+duration*22.0+optional(&seed.album,album)*8.0).round().clamp(0.0,100.0)as u8
+}
+/// Original rankLyricCandidates thresholds, for known catalog fields.
+pub fn lyric_candidate_score(seed:&Seed,query:&str,query_from_filename:bool,title:&str,artist:&str,album:&str,duration_ms:Option<u64>)->Option<u8>{
+    let term=normalize(query);let wanted_title=normalize(&seed.title);let wanted_artist=normalize(&seed.artist);let found_artist=normalize(artist);
+    let manual=query_from_filename || (term!=wanted_title&&term!=format!("{wanted_title} {wanted_artist}").trim()&&term!=format!("{wanted_artist} {wanted_title}").trim());
+    let text=similarity(query,title).max(similarity(query,&format!("{title} {artist}"))).max(similarity(query,&format!("{artist} {title}")));
+    if manual {return (text>=0.45).then_some((100.0*text).round()as u8);}
+    let (a,av)=strip_versions(&seed.title);let (b,bv)=strip_versions(title);
+    let title_sim=similarity(&seed.title,title).max((similarity(&a,&b)-if av==bv{0.0}else{0.18}).max(0.0));
+    let score=score_fields(seed,title,artist,album,duration_ms);
+    if title_sim<0.55||score<55{return None;}
+    if !wanted_artist.is_empty()&&!found_artist.is_empty() {
+        let a=format!(" {wanted_artist} ");let b=format!(" {found_artist} ");
+        if !a.contains(&b)&&!b.contains(&a)&&similarity(&wanted_artist,&found_artist)<0.3{return None;}
+    }
+    if let (Some(a),Some(b))=(seed.duration_ms,duration_ms)&&a>0&&b>0&&a.abs_diff(b)>20_000.max(a/10){return None;}
+    Some(score)
+}
+
+#[cfg(test)]
+#[test]
+fn original_lyric_rank_rejects_wrong_recording_and_accepts_manual_query(){
+    let seed=Seed{title:"Synthetic Title".into(),artist:"Synthetic Artist".into(),album:"Test Album".into(),duration_ms:Some(90_000)};
+    assert!(lyric_candidate_score(&seed,"Synthetic Title Synthetic Artist",false,"Synthetic Title","Synthetic Artist","Test Album",Some(91_000)).is_some());
+    assert!(lyric_candidate_score(&seed,"Synthetic Title Synthetic Artist",false,"Synthetic Title","Unrelated","",Some(90_000)).is_none());
+    assert!(lyric_candidate_score(&seed,"Synthetic Title Synthetic Artist",false,"Synthetic Title","Synthetic Artist","",Some(180_000)).is_none());
+    assert!(lyric_candidate_score(&seed,"Other Query",false,"Other Query","","",None).is_some());
 }
 #[cfg(test)]
 mod tests{

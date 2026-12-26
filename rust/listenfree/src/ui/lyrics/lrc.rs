@@ -227,6 +227,128 @@ pub fn parse_source_lyrics(lyric: &str, lxlyric: Option<&str>) -> Option<Vec<Lrc
     lxlyric.and_then(parse_lxlyric).or_else(|| parse_lrc(lyric))
 }
 
+/// Decode timing tuples already present in an owner's legacy Kuwo lyric
+/// file. This does not retrieve anything from a service. The original header
+/// is octal; its decimal digits select the two timing divisors
+/// (ListenFree src/online/kuwo_lyrics.h, 09e69cfe).
+pub(crate) fn parse_kuwo_timed(content: &str) -> Option<Vec<LrcLine>> {
+    if content.len() > 2 * 1024 * 1024 { return None; }
+    let tag = content.split_once("[kuwo:")?.1.split_once(']')?.0;
+    let code = u32::from_str_radix(tag, 8).ok()?;
+    let d1 = u64::from(code / 10).checked_mul(2)?;
+    let d2 = u64::from(code % 10).checked_mul(2)?;
+    if d1 == 0 || d2 == 0 { return None; }
+    let half_up = |v: i128, d: u64| -> Option<u64> {
+        u64::try_from((v.abs() + i128::from(d / 2)) / i128::from(d)).ok()
+    };
+    let mut rows = std::collections::BTreeMap::<u64,LrcLine>::new();
+    let mut has_words = false;
+    for raw in content.lines() {
+        let mut body = raw.trim();
+        let mut stamps = Vec::new();
+        while let Some((stamp, tail)) = body.strip_prefix('[').and_then(|s| s.split_once(']')) {
+            let Some(t) = parse_time_tag(stamp) else { break; };
+            stamps.push(t);
+            body = tail;
+        }
+        if stamps.is_empty() { continue; }
+        let mut rest = body.trim();
+        let mut line_text = String::new();
+        let mut pieces = Vec::new();
+        while let Some(start) = rest.find('<') {
+            line_text.push_str(&rest[..start]);
+            let Some((tag, tail)) = rest[start+1..].split_once('>') else { return None; };
+            let mut values = tag.split(',');
+            let a: i64 = values.next()?.parse().ok()?;
+            let b: i64 = values.next()?.parse().ok()?;
+            if let Some(third) = values.next() {
+                let _:i64 = third.parse().ok()?;
+                if values.next().is_some() { return None; }
+            }
+            let offset = half_up(i128::from(a)+i128::from(b),d1)?;
+            let duration = half_up(i128::from(a)-i128::from(b),d2)?;
+            let end = tail.find('<').unwrap_or(tail.len());
+            let word = &tail[..end];
+            if !word.is_empty() {
+                line_text.push_str(word);
+                pieces.push((offset,duration,word));
+            }
+            rest = &tail[end..];
+        }
+        line_text.push_str(rest);
+        for start in stamps {
+            if let Some(previous) = rows.get_mut(&start) {
+                if previous.text.as_str() != line_text.trim() {
+                    previous.translation = Some(line_text.trim().into());
+                }
+                continue;
+            }
+            let mut words: Vec<LrcWord> = Vec::new();
+            for &(offset,duration,text) in &pieces {
+                let time_ms = start.checked_add(offset)?;
+                time_ms.checked_add(duration)?;
+                if let Some(previous) = words.last_mut() {
+                    if time_ms < previous.time_ms { return None; }
+                    previous.duration_ms = previous.duration_ms.min(time_ms - previous.time_ms);
+                }
+                words.push(LrcWord {time_ms,duration_ms:duration,text:text.into()});
+            }
+            has_words |= !words.is_empty();
+            rows.insert(start,LrcLine {time_ms:start,text:line_text.trim().into(),translation:None,romanization:None,words});
+        }
+    }
+    // Do not misrepresent an empty or malformed encrypted file as karaoke.
+    has_words.then(||rows.into_values().collect())
+}
+
+/// Attach independent subtitle tracks at their exact original timestamp.
+/// Missing translations/readings remain missing; no alignment guesses.
+fn attach_secondary(lines: &mut [LrcLine], source: Option<&str>, romanization: bool) {
+    let Some(aux) = source.and_then(parse_lrc) else { return };
+    let mut index = 0;
+    for line in lines {
+        while index < aux.len() && aux[index].time_ms < line.time_ms { index += 1; }
+        if let Some(found) = aux.get(index).filter(|a| a.time_ms == line.time_ms && !a.text.is_empty()) {
+            if romanization { line.romanization = Some(found.text.clone()); }
+            else { line.translation = Some(found.text.clone()); }
+        }
+    }
+}
+
+/// Original ListenFree src/online/kuwo_lyrics.h / lyric_matching.h, pinned
+/// 09e69cfe: an AWLRC tag contains independent base64 lyric tracks. Existing
+/// raw file/tag content is not changed. We intentionally avoid recursively
+/// decoding nested untrusted bundles and bound the aggregate input.
+pub(crate) fn parse_awlrc_bundle(content: &str) -> Option<Vec<LrcLine>> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    const TRACK_LIMIT: usize = 2 * 1024 * 1024;
+    const INPUT_LIMIT: usize = 12 * 1024 * 1024;
+    if content.len() > INPUT_LIMIT { return None; }
+    let start = content.find("[awlrc:")?;
+    let rest = &content[start + "[awlrc:".len()..];
+    let (tag, tail) = rest.split_once(']')?;
+    let mut tracks: [Option<String>; 4] = [None, None, None, None];
+    for part in tag.split(',') {
+        let Some((name, encoded)) = part.split_once(':') else { continue; };
+        let i = match name { "awlrc" => 0, "lrc" => 1, "tlrc" => 2, "rlrc" => 3, _ => continue };
+        if encoded.len() > TRACK_LIMIT.div_ceil(3) * 4 { continue; }
+        let Ok(bytes) = STANDARD.decode(encoded) else { continue; };
+        if bytes.len() > TRACK_LIMIT { continue; }
+        let Ok(text) = String::from_utf8(bytes) else { continue; };
+        if text.contains("[awlrc:") { continue; }
+        tracks[i] = Some(text);
+    }
+    let [words, plain, translation, romanization] = tracks;
+    // Prefer actual timed words, then a valid independently supplied plain LRC,
+    // then the original appended LRC. The format is backward compatible.
+    let mut lines = words.as_deref().and_then(|text| parse_kuwo_timed(text).or_else(|| parse_lxlyric(text)))
+        .or_else(|| plain.as_deref().and_then(parse_lrc))
+        .or_else(|| parse_lrc(tail))?;
+    attach_secondary(&mut lines, translation.as_deref(), false);
+    attach_secondary(&mut lines, romanization.as_deref(), true);
+    Some(lines)
+}
+
 /// Attach the provider's independent LRC streams only at the exact original
 /// timestamp. A missing translation/reading is not guessed or moved to a
 /// different line. Retain same-time primary rows in their original order.
@@ -235,22 +357,62 @@ pub(crate) fn parse_authorized_lyrics(
     lyrics: &meliora_core::online_sources::lx_resolver::LxLyrics,
 ) -> Option<Vec<LrcLine>> {
     let mut lines = parse_source_lyrics(&lyrics.lyric, lyrics.word_timing.as_deref())?;
-    fn attach(lines: &mut [LrcLine], source: Option<&str>, romanization: bool) {
-        let Some(aux) = source.and_then(parse_lrc) else { return };
-        let mut index = 0;
-        for line in lines {
-            while index < aux.len() && aux[index].time_ms < line.time_ms { index += 1; }
-            if let Some(found) = aux.get(index).filter(|a| a.time_ms == line.time_ms && !a.text.is_empty()) {
-                if romanization { line.romanization = Some(found.text.clone()); }
-                else { line.translation = Some(found.text.clone()); }
-            }
-        }
-    }
-    attach(&mut lines, lyrics.translation.as_deref(), false);
-    attach(&mut lines, lyrics.romanization.as_deref(), true);
+    attach_secondary(&mut lines, lyrics.translation.as_deref(), false);
+    attach_secondary(&mut lines, lyrics.romanization.as_deref(), true);
     Some(lines)
 }
 
+#[cfg(test)]
+mod awlrc_bundle_tests {
+    use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    fn pack(tracks: &[(&str, &str)], fallback: &str) -> String {
+        let body = tracks.iter().map(|(k,v)| format!("{}:{}",k, STANDARD.encode(v))).collect::<Vec<_>>().join(",");
+        format!("[awlrc:{body}]\n{fallback}")
+    }
+    #[test]
+    fn original_multitrack_bundle_preserves_word_times_and_secondary_streams() {
+        let lrc = "[00:01.000]原文甲乙\n[00:03.000]第二行";
+        let document = pack(&[
+            ("lrc", lrc),
+            ("awlrc", "[00:01.000]<0,80>原文<80,120>甲乙\n[00:03.000]<9,30>第二行"),
+            ("tlrc","[00:01.000]synthetic translation\n[00:02.000]unmatched"),
+            ("rlrc","[00:03.000]di er hang"),
+        ], lrc);
+        let parsed = parse_awlrc_bundle(&document).unwrap();
+        assert_eq!(parsed.len(),2);
+        assert_eq!(parsed[0].text.as_str(),"原文甲乙");
+        assert_eq!(parsed[0].words[1].time_ms,1080);
+        assert_eq!(parsed[0].words[1].duration_ms,120);
+        assert_eq!(parsed[0].translation.as_deref(),Some("synthetic translation"));
+        assert!(parsed[1].translation.is_none());
+        assert_eq!(parsed[1].romanization.as_deref(),Some("di er hang"));
+        assert_eq!(parsed[1].words[0].time_ms,3009);
+    }
+    #[test]
+    fn original_kuwo_octal_tuple_timing_and_translation() {
+        let document = "[kuwo:13]\n[00:01.000]<100,-100,0>甲<100,100>乙\n[00:01.000]synthetic translation";
+        let parsed = parse_kuwo_timed(document).unwrap();
+        assert_eq!(parsed[0].text.as_str(),"甲乙");
+        assert_eq!(parsed[0].words[0].time_ms,1000);
+        assert_eq!(parsed[0].words[0].duration_ms,100);
+        assert_eq!(parsed[0].words[1].time_ms,1100);
+        assert_eq!(parsed[0].words[1].duration_ms,0);
+        assert_eq!(parsed[0].translation.as_deref(),Some("synthetic translation"));
+        assert!(parse_kuwo_timed("[kuwo:0]\n[00:01.000]<10,2>甲").is_none());
+    }
+    #[test]
+    fn damaged_words_do_not_fabricate_word_timing_and_nested_bundle_is_not_executed() {
+        let d = pack(&[("awlrc","[00:01.000]<bad>oops"),("lrc","[00:01.000]fallback")], "");
+        let lines = parse_awlrc_bundle(&d).unwrap();
+        assert!(lines[0].words.is_empty());
+        assert_eq!(lines[0].text.as_str(),"fallback");
+        let nested = pack(&[("awlrc","[awlrc:abc]"),("lrc","[awlrc:nested]")], "[00:02.000]safe");
+        assert_eq!(parse_awlrc_bundle(&nested).unwrap()[0].text.as_str(),"safe");
+        let bad = "[awlrc:awlrc:!!!!,lrc:////]\n[00:03.000]safe";
+        assert_eq!(parse_awlrc_bundle(bad).unwrap()[0].time_ms,3000);
+    }
+}
 #[cfg(all(test, feature = "online_sources"))]
 #[test]
 fn authorized_lyric_streams_match_exact_timestamps_and_preserve_word_timing() {

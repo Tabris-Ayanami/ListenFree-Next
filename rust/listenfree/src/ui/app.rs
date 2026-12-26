@@ -90,6 +90,7 @@ pub(crate) struct MainWindow {
     source_update_dialog: Entity<super::settings::source_update_dialog::SourceUpdateDialog>,
     pub track_editor: Option<Entity<super::library::track_editor::TrackEditorDialog>>,
     pub metadata_match: Option<Entity<super::library::metadata_match::ListenFreeMetadataMatchDialog>>,
+    pub lyric_match: Option<Entity<super::lyrics::listenfree_match::ListenFreeLyricsMatchDialog>>,
     pub track_editor_generation: u64,
     canvas_transition: meliora_ui_core::canvas_background::ColorTransition,
     artwork_background: Entity<super::global_background::GlobalBackground>,
@@ -165,6 +166,7 @@ impl Render for MainWindow {
                         .bg(queue_tint).child(self.right_sidebar.detail_queue())))
                 .when_some(self.track_editor.clone(), |this, editor| this.child(editor))
                 .when_some(self.metadata_match.clone(), |this, dialog| this.child(dialog))
+                .when_some(self.lyric_match.clone(), |this, dialog| this.child(dialog))
                 .child(self.toast_layer.clone())
                 .child(self.source_update_dialog.clone());
         }
@@ -307,6 +309,7 @@ impl Render for MainWindow {
                     .child(self.corrupt_settings_dialog.clone())
                     .when_some(self.track_editor.clone(), |this, editor| this.child(editor))
                     .when_some(self.metadata_match.clone(),|this,dialog|this.child(dialog))
+                    .when_some(self.lyric_match.clone(),|this,dialog|this.child(dialog))
                     .when(!morph.moving,|d|d.child(self.toast_layer.clone())),
             ))
             .when_some(morph_source, |outer, source| {
@@ -733,6 +736,7 @@ fn build_main_window(
             source_update_dialog: super::settings::source_update_dialog::SourceUpdateDialog::new(cx),
             track_editor: None,
             metadata_match: None,
+            lyric_match: None,
             track_editor_generation: 0,
         }
     });

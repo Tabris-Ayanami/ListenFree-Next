@@ -47,13 +47,13 @@ fn mount(main: &mut MainWindow, data: Snapshot, cx: &mut Context<MainWindow>) {
     let captured = data.clone();
     let weak = cx.entity().downgrade();
     let mount_generation=main.track_editor_generation;
-    let caps = EditorCapabilities { save: data.can_save, search_metadata:cfg!(feature="online_sources"), ..Default::default() };
+    let caps = EditorCapabilities { save: data.can_save, search_metadata:cfg!(feature="online_sources"), match_lyrics:data.can_save&&cfg!(feature="online_sources"), ..Default::default() };
     let selected_cover=std::rc::Rc::new(std::cell::RefCell::new(None::<Arc<super::metadata_artwork::StagedArtwork>>));
     let editor = TrackEditorDialog::new(cx, caps, move |command, generation, _, cx| {
         if matches!(command, EditorCommand::Close) {
             selected_cover.borrow_mut().take();
             let weak=weak.clone();
-            cx.defer(move |cx| {let _=weak.update(cx,|main,cx|{if main.track_editor_generation==mount_generation{main.metadata_match=None;cx.notify();}});});
+            cx.defer(move |cx| {let _=weak.update(cx,|main,cx|{if main.track_editor_generation==mount_generation{main.metadata_match=None;main.lyric_match=None;cx.notify();}});});
             restore_immersive_focus(cx);
             return;
         }
@@ -66,6 +66,22 @@ fn mount(main: &mut MainWindow, data: Snapshot, cx: &mut Context<MainWindow>) {
                     let Some(editor)=main.track_editor.clone()else{return;};
                     if !editor.read(cx).session().is_open()||!editor.read(cx).session().draft().is_some_and(|d|d.matches_identity(draft.track_id,&draft.track_path)){return;}
                     main.metadata_match=Some(super::metadata_match_host::open(&editor,&captured,draft,chosen,cx));
+                    cx.notify();
+                });
+            });
+            return;
+        }
+        #[cfg(feature="online_sources")]
+        if matches!(command,EditorCommand::MatchLyrics) {
+            let weak=weak.clone();let duration=captured.duration_ms;
+            cx.defer(move |cx|{
+                let _=weak.update(cx,|main,cx|{
+                    if main.track_editor_generation!=mount_generation{return;}
+                    let Some(editor)=main.track_editor.clone()else{return;};
+                    let Some(draft)=editor.read(cx).session().draft().cloned()else{return;};
+                    if !editor.read(cx).session().is_open()||editor.read(cx).session().is_saving(){return;}
+                    if main.lyric_match.as_ref().is_some_and(|m|m.read(cx).is_open()){return;}
+                    main.lyric_match=Some(super::lyric_match_host::open(&editor,draft,duration,cx));
                     cx.notify();
                 });
             });
@@ -93,6 +109,7 @@ fn mount(main: &mut MainWindow, data: Snapshot, cx: &mut Context<MainWindow>) {
     });
     editor.update(cx, |view, cx| view.open_track(data.data.clone(), EditorTab::Basic, cx));
     main.metadata_match=None;
+    main.lyric_match=None;
     main.track_editor = Some(editor);
     cx.notify();
 }

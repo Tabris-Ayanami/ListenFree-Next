@@ -350,6 +350,24 @@ fn probe_matches_play(key: &AuthorizedLxTrack) -> bool {
 pub fn can_request_lyrics(key: &AuthorizedLxTrack) -> bool {
     probe_supports_lyrics(key) || (key.platform() == LxCatalogPlatform::Netease && probe_matches_play(key))
 }
+/// Capture only a freshly verified selected session that may resolve lyrics.
+/// This is read-only and does not perform a media or lyric request.
+pub fn selection_for_lyrics(provider: CatalogProvider) -> Option<SourceSelection> {
+    if !cfg!(windows) || LxCatalogPlatform::from_catalog(provider).is_none() { return None; }
+    let selection = {
+        let guard = PROBE.lock().ok()?;
+        let probe = guard.as_ref()?;
+        let declared = probe.declarations.iter().any(|source|
+            source.platform == provider.id() && source.actions.iter().any(|action| action == "lyric"));
+        if !declared && !(provider == CatalogProvider::Netease && supports(&probe.declarations, provider)) {
+            return None;
+        }
+        probe.selection.clone()
+    };
+    (crate::source_store::current_selection(&crate::source_store::profile_store())
+        .ok().flatten().as_ref() == Some(&selection)).then_some(selection)
+}
+
 /// Click-time revalidation. Every actual resolve and transport open still
 /// verifies the current generation and exact declaration independently.
 pub fn selection_for_play(provider: CatalogProvider) -> Option<SourceSelection> {
