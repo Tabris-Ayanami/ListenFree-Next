@@ -356,7 +356,11 @@ pub(crate) fn parse_awlrc_bundle(content: &str) -> Option<Vec<LrcLine>> {
 pub(crate) fn parse_authorized_lyrics(
     lyrics: &meliora_core::online_sources::lx_resolver::LxLyrics,
 ) -> Option<Vec<LrcLine>> {
-    let mut lines = parse_source_lyrics(&lyrics.lyric, lyrics.word_timing.as_deref())?;
+    let mut lines = lyrics.word_timing.as_deref()
+        .and_then(|text|parse_kuwo_timed(text).or_else(||parse_lxlyric(text)))
+        .or_else(||parse_awlrc_bundle(&lyrics.lyric))
+        .or_else(||parse_kuwo_timed(&lyrics.lyric))
+        .or_else(||parse_lrc(&lyrics.lyric))?;
     attach_secondary(&mut lines, lyrics.translation.as_deref(), false);
     attach_secondary(&mut lines, lyrics.romanization.as_deref(), true);
     Some(lines)

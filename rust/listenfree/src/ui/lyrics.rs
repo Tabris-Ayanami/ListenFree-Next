@@ -471,38 +471,41 @@ impl Lyrics {
         pool: &sqlx::SqlitePool,
         path: std::path::PathBuf,
     ) -> (Option<String>, Option<Arc<Vec<LrcLine>>>) {
-        if let Some(stem) = path.file_stem() {
-            // 1. 优先探测同名 .krc（酷狗专用卡拉OK格式，含官方高精逐字数据）
-            let sidecar_krc = path.with_file_name(format!("{}.krc", stem.to_string_lossy()));
-            if let Ok(krc) = tokio::fs::read_to_string(&sidecar_krc).await
-                && let Some(parsed) = krc::parse_krc(&krc)
-            {
-                return (Some(krc), Some(Arc::new(parsed)));
-            }
-
-            // 2. 紧接着探测同名 .lrc（全网通用外挂歌词；UTF-8 优先、GBK 回退）
-            let sidecar_lrc = path.with_file_name(format!("{}.lrc", stem.to_string_lossy()));
-            if let Ok(bytes) = tokio::fs::read(&sidecar_lrc).await {
-                let lrc = meliora_core::media::text::decode_sidecar_text(&bytes);
-                if let Some(parsed) = parse_lyrics(&lrc) {
-                    return (Some(lrc), Some(Arc::new(parsed)));
-                }
+        // The original ListenFree PortableSession::loadLyrics first reads
+        // an existing .lrc, then embedded tags. Retain Meliora's .krc
+        // compatibility as fallback, not as an override that would mask an
+        // explicitly saved matched lyric. No existing sidecar is deleted.
+        async fn read_lyric_file(path: &std::path::Path) -> Option<Vec<u8>> {
+            use tokio::io::AsyncReadExt;
+            const LIMIT: u64 = 8 * 1024 * 1024;
+            let file = tokio::fs::File::open(path).await.ok()?;
+            let mut bytes = Vec::new();
+            file.take(LIMIT + 1).read_to_end(&mut bytes).await.ok()?;
+            (bytes.len() <= LIMIT as usize).then_some(bytes)
+        }
+        if let Some(bytes) = read_lyric_file(&path.with_extension("lrc")).await {
+            let raw = meliora_core::media::text::decode_sidecar_text(&bytes);
+            if !raw.trim().is_empty() {
+                let parsed = parse_lyrics(&raw).map(Arc::new);
+                return (Some(raw), parsed);
             }
         }
-
         let content = match meliora_library::db::get_track_by_path(pool, &path)
-            .await
-            .ok()
-            .flatten()
-        {
-            Some(track) => meliora_library::db::lyrics_for_track(pool, track.id)
-                .await
-                .ok()
-                .flatten(),
+            .await.ok().flatten() {
+            Some(track) => meliora_library::db::lyrics_for_track(pool, track.id).await.ok().flatten(),
             None => None,
         };
-        let parsed = content.as_ref().and_then(|c| parse_lyrics(c)).map(Arc::new);
-        (content, parsed)
+        if let Some(content) = content.filter(|raw| !raw.trim().is_empty()) {
+            let parsed = parse_lyrics(&content).map(Arc::new);
+            return (Some(content), parsed);
+        }
+        if let Some(bytes) = read_lyric_file(&path.with_extension("krc")).await
+            && let Ok(krc) = String::from_utf8(bytes)
+            && let Some(parsed) = krc::parse_krc(&krc)
+        {
+            return (Some(krc), Some(Arc::new(parsed)));
+        }
+        (None, None)
     }
 
     /// 在共享运行时上跑 [`Self::load_lyrics_off_thread`] 并等待结果（启动与
@@ -568,7 +571,10 @@ impl Lyrics {
         self.content = if parsed.is_some() {
             None
         } else {
-            content.map(SharedString::from)
+            content.map(|raw| {
+                let plain=raw.strip_prefix("[awlrc:").and_then(|s|s.split_once(']')).map(|(_,tail)|tail.trim_start_matches(['\r','\n']));
+                SharedString::from(plain.unwrap_or(raw.as_str()))
+            })
         };
         self.parsed = parsed;
         self.original_display = (self.content.clone(), self.parsed.clone());
@@ -1854,4 +1860,32 @@ mod allocation_bench {
         assert!(legacy_allocations >= ROUNDS as u64);
         assert_eq!(reuse_allocations, 0);
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn original_local_lyric_priority_keeps_matched_text_and_krc_fallback() {
+    use meliora_library::testing::{create_test_pool,insert_metadata,track_metadata};
+    let (dir,pool)=create_test_pool("listenfree-lyric-priority").await;
+    let path=dir.join("synthetic.flac");
+    let mut meta=track_metadata("Synthetic","Synthetic","Synthetic",1);
+    meta.lyrics=Some("[00:01.000]embedded chosen".into());
+    let mut conn=pool.acquire().await.unwrap();
+    insert_metadata(&mut conn,&meta,camino::Utf8Path::from_path(&path).unwrap()).await.unwrap();
+    drop(conn);
+    let local_lrc=path.with_extension("lrc");let krc=path.with_extension("krc");
+    std::fs::write(&local_lrc,"[00:01.000]sidecar chosen").unwrap();
+    std::fs::write(&krc,"[1000,100]<0,100,0>old krc").unwrap();
+    let (_,lines)=Lyrics::load_lyrics_off_thread(&pool,path.clone()).await;
+    assert_eq!(lines.unwrap()[0].text.as_str(),"sidecar chosen");
+    std::fs::write(&local_lrc,"explicit plain text").unwrap();
+    let (raw,lines)=Lyrics::load_lyrics_off_thread(&pool,path.clone()).await;
+    assert_eq!(raw.as_deref(),Some("explicit plain text"));assert!(lines.is_none());
+    std::fs::remove_file(&local_lrc).unwrap();
+    let (_,lines)=Lyrics::load_lyrics_off_thread(&pool,path.clone()).await;
+    assert_eq!(lines.unwrap()[0].text.as_str(),"embedded chosen");
+    let other=dir.join("no_tags.flac");std::fs::write(other.with_extension("krc"),"[1000,100]<0,100,0>fallback").unwrap();
+    let (_,lines)=Lyrics::load_lyrics_off_thread(&pool,other).await;
+    assert_eq!(lines.unwrap()[0].text.as_str(),"fallback");
+    assert!(krc.exists()); // Never remove the owner's old sidecar.
 }
