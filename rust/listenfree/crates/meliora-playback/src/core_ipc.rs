@@ -7,6 +7,8 @@ pub mod client_session;
 mod catalog;
 pub use catalog::catalog_profile_identity;
 use catalog::{CatalogBinding, CatalogWorker};
+mod history;
+use history::HistoryWriter;
 mod endpoint;
 mod launch;
 pub use launch::{CoreLaunchMode, ensure_core_running};
@@ -1052,7 +1054,16 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
         lofty::LoftyProvider, lookup_table::register_providers, symphonia::SymphoniaProvider,
     };
     register_providers(vec![Box::new(LoftyProvider), Box::new(SymphoniaProvider)]);
-    let mut interface = PlaybackThread::start(queue, settings, last.volume, session, storage_tx);
+    let (history_writer, history_recorder) = match catalog.clone() {
+        Some(binding) => {
+            let (writer, recorder) = HistoryWriter::start(binding);
+            (Some(writer), Some(recorder))
+        }
+        None => (None, None),
+    };
+    let mut interface = PlaybackThread::start_with_history(
+        queue, settings, last.volume, session, storage_tx, history_recorder,
+    );
     interface.set_position_broadcast_active(false);
     let sender = interface.get_sender();
     let mut events = interface
@@ -1200,6 +1211,11 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
         }
     }
     // Shutdown is explicit and authenticated; the UI disconnect is not exit.
+    if let Some(writer) = &history_writer
+        && let Err(error) = writer.finish()
+    {
+        tracing::warn!("core listen history shutdown flush failed: {error}");
+    }
     let reply = host.reply(None, None, None)?;
     worker.abort();
     let _ = meliora_core::RUNTIME.block_on(worker);

@@ -226,3 +226,14 @@ Windows 实机验收（不可用交叉构建代替）：在全新便携配置打
 旧的独立 `serve` 诊断核心没有曲库绑定，需要先按文档显式关闭，再启动新版 GUI。
 本路径只读该便携配置的实际 SQLite 曲库，不迁移、不修改库记录、不读取其他账号或未经授权网络媒体。
 云端已通过真实核心/虚拟音频断开续播、代次取消、重连与持久化验收；Windows WASAPI 和实机仍需独立验证。
+
+### Independent listening-history acceptance
+
+After testing the independent core's catalog-backed Endless mode, run
+`python scripts/test-listenfree-core-history.py <absolute-listenfree-core.exe>`
+with a real default Windows audio endpoint. This isolated portable-profile
+test exercises playback without a GUI viewer, paused seeking, next-track
+identity, metadata and explicit core shutdown flushing. Also attach/reopen the
+formal GUI during playback and ensure its existing history page shows the
+same records once (not duplicated by the mirror). Verify no history database
+is created or migrated by an independent core with no GUI catalog.

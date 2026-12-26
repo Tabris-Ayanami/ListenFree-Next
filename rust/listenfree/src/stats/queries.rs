@@ -1,87 +1,14 @@
 use sqlx::{Row, SqlitePool};
 
-use super::{ListenRow, TrackMeta};
+use super::ListenRow;
+#[cfg(test)]
+use super::TrackMeta;
 
-/// 持久化已完成的收听行。在线曲目自带展示元数据；本地曲目在这里（写入时、UI 线程
-/// 之外）从音乐库解析，取不到时退回文件名主体。
+/// Same transactional write path as the independent process.
 pub async fn write_rows(pool: &SqlitePool, rows: Vec<ListenRow>) {
-    for row in rows {
-        let ListenRow {
-            ts,
-            track_key,
-            seconds,
-            meta,
-        } = row;
-        let meta = match meta {
-            Some(meta) => Some(meta),
-            None => resolve_local_meta(pool, &track_key).await,
-        };
-        if let Some(meta) = &meta
-            && !meta.title.is_empty()
-            && let Err(e) = upsert_meta(pool, &track_key, meta).await
-        {
-            tracing::warn!("listen stats: meta upsert failed for {track_key}: {e}");
-        }
-        if let Err(e) = insert_event(pool, ts, &track_key, seconds).await {
-            tracing::warn!("listen stats: insert failed for {track_key}: {e}");
-        }
+    if let Err(error) = meliora_playback::history::write_rows(pool, &rows).await {
+        tracing::warn!("listen stats write failed: {error}");
     }
-}
-
-async fn insert_event(
-    pool: &SqlitePool,
-    ts: i64,
-    track_key: &str,
-    seconds: i64,
-) -> sqlx::Result<()> {
-    let sql = include_str!("../../queries/stats/insert_event.sql");
-    sqlx::query(sql)
-        .bind(ts)
-        .bind(track_key)
-        .bind(seconds)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
-async fn upsert_meta(pool: &SqlitePool, track_key: &str, meta: &TrackMeta) -> sqlx::Result<()> {
-    let sql = include_str!("../../queries/stats/upsert_meta.sql");
-    sqlx::query(sql)
-        .bind(track_key)
-        .bind(&meta.title)
-        .bind(&meta.artist)
-        .bind(&meta.album)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
-async fn resolve_local_meta(pool: &SqlitePool, track_key: &str) -> Option<TrackMeta> {
-    let path = track_key.strip_prefix("local:")?;
-    let sql = include_str!("../../queries/stats/resolve_local_meta.sql");
-    let row = match sqlx::query(sql).bind(path).fetch_optional(pool).await {
-        Ok(row) => row?,
-        Err(e) => {
-            tracing::warn!("listen stats: meta resolve failed for {path}: {e}");
-            return None;
-        }
-    };
-    let title: String = row.try_get("title").unwrap_or_default();
-    let artist: String = row.try_get("artist").unwrap_or_default();
-    let album: String = row.try_get("album").unwrap_or_default();
-    let title = if title.is_empty() {
-        std::path::Path::new(path)
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default()
-    } else {
-        title
-    };
-    Some(TrackMeta {
-        title,
-        artist,
-        album,
-    })
 }
 
 /// `(文本键, 秒数)` 二元聚合行的共用读取：按日 / 按艺人 / 按专辑三个查询只在

@@ -40,6 +40,9 @@ pub fn start_broadcast(interface: &mut PlaybackInterface, app: &mut App) {
 
     let playback_info = app.global::<PlaybackInfo>().clone();
     let power_manager = app.global::<PowerManager>().clone();
+    // The independent core records real engine events even without a GUI.
+    // Its synthetic mirror events are never counted a second time.
+    let record_locally = !interface.is_remote();
     let stats = app.global::<crate::stats::StatsHandle>().0.clone();
     let stats_pool = app.global::<Pool>().0.clone();
 
@@ -74,6 +77,13 @@ pub fn start_broadcast(interface: &mut PlaybackInterface, app: &mut App) {
                         emit_toast(Toast::error(message));
                     }
                     PlaybackEvent::MetadataUpdate(v) => {
+                        if record_locally {
+                            stats.lock_recovered().update_metadata(
+                                v.name.as_deref().unwrap_or_default(),
+                                v.artist.as_deref().unwrap_or_default(),
+                                v.album.as_deref().unwrap_or_default(),
+                            );
+                        }
                         metadata_model.write(cx, *v);
                     }
                     PlaybackEvent::AlbumArtUpdate(v) => {
@@ -103,28 +113,34 @@ pub fn start_broadcast(interface: &mut PlaybackInterface, app: &mut App) {
 
                         power_manager.set_state(cx, v);
 
-                        record_and_flush(&stats, stats_pool.clone(), |recorder| {
-                            recorder.on_state(v);
-                            recorder.take_pending()
-                        });
+                        if record_locally {
+                            record_and_flush(&stats, stats_pool.clone(), |recorder| {
+                                recorder.on_state(v);
+                                recorder.take_pending()
+                            });
+                        }
                     }
                     PlaybackEvent::PositionChanged(v) => {
                         update_if_changed(&playback_info.position, cx, v);
 
-                        record_and_flush(&stats, stats_pool.clone(), |recorder| {
-                            recorder.on_position(v);
-                            recorder.take_pending()
-                        });
+                        if record_locally {
+                            record_and_flush(&stats, stats_pool.clone(), |recorder| {
+                                recorder.on_position(v);
+                                recorder.take_pending()
+                            });
+                        }
                     }
                     PlaybackEvent::DurationChanged(v) => {
                         playback_info.duration.write(cx, v);
                     }
                     PlaybackEvent::SongChanged(path) => {
-                        let (track_key, meta) = crate::stats::song_info(&path, &queue_model, cx);
-                        record_and_flush(&stats, stats_pool.clone(), |recorder| {
-                            recorder.on_song_changed(track_key, meta);
-                            recorder.take_pending()
-                        });
+                        if record_locally {
+                            let (track_key, meta) = crate::stats::song_info(&path, &queue_model, cx);
+                            record_and_flush(&stats, stats_pool.clone(), |recorder| {
+                                recorder.on_song_changed(track_key, meta);
+                                recorder.take_pending()
+                            });
+                        }
 
                         playback_info.current_track.update(cx, |m, cx| {
                             *m = Some(CurrentTrack::new(path.clone()));

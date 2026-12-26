@@ -135,6 +135,7 @@ pub struct PlaybackThread {
     last_broadcast_timestamp: u64,
     /// 位置更新是否应当按满频率发出。
     position_broadcast_active: bool,
+    core_history: Option<crate::history::CoreRecorder>,
     engine: AudioEngine,
     queue: QueueManager,
     /// 启动时要应用的音量（从持久化设置恢复）。
@@ -319,6 +320,17 @@ impl PlaybackThread {
         session: PlaybackSessionData,
         storage_tx: watch::Sender<PlaybackSessionData>,
     ) -> PlaybackInterface {
+        Self::start_with_history(queue, playback_settings, last_volume, session, storage_tx, None)
+    }
+
+    pub(crate) fn start_with_history(
+        queue: Arc<RwLock<Arc<Vec<QueueItemData>>>>,
+        playback_settings: PlaybackSettings,
+        last_volume: f64,
+        session: PlaybackSessionData,
+        storage_tx: watch::Sender<PlaybackSessionData>,
+        core_history: Option<crate::history::CoreRecorder>,
+    ) -> PlaybackInterface {
         let (commands_tx, commands_rx) = unbounded_channel();
         let (events_tx, events_rx) = unbounded_channel();
         let engine_events_tx = events_tx.clone();
@@ -353,6 +365,7 @@ impl PlaybackThread {
                     last_timestamp: u64::MAX,
                     last_broadcast_timestamp: u64::MAX,
                     position_broadcast_active: true,
+                    core_history,
                     engine: AudioEngine::new(engine_events_tx, tap),
                     queue: queue_manager,
                     initial_volume: last_volume,
@@ -2212,6 +2225,23 @@ impl PlaybackThread {
     }
 
     fn send_event(&mut self, event: PlaybackEvent) {
+        if let Some(history) = &mut self.core_history {
+            match &event {
+                PlaybackEvent::SongChanged(path) => {
+                    // The authoritative playback cursor is already advanced.
+                    // A later queue mutation or a duplicate URL in another
+                    // entry must never attribute this song to the wrong ID.
+                    let queue = self.queue.core_queue_snapshot();
+                    let item = self.queue.current_position().and_then(|index| queue.get(index));
+                    history.song(path, item);
+                }
+                PlaybackEvent::StateChanged(state) => history.state(*state),
+                PlaybackEvent::PositionChanged(pos) => history.position(*pos),
+                PlaybackEvent::MetadataUpdate(meta) => history.metadata(meta),
+                _ => {}
+            }
+        }
+
         if matches!(event,PlaybackEvent::QueueUpdated){self.core_revision=self.core_revision.wrapping_add(1);}
         if matches!(event, PlaybackEvent::QueueUpdated | PlaybackEvent::QueuePositionChanged(_) | PlaybackEvent::SongChanged(_)) {
             let canceled_wait = self.endless.waiting_next;
@@ -2268,6 +2298,7 @@ mod tests {
             last_timestamp: u64::MAX,
             last_broadcast_timestamp: u64::MAX,
             position_broadcast_active: true,
+            core_history: None,
             engine: AudioEngine::new(events_tx, spectrum_tap().0),
             queue: queue_manager,
             initial_volume: 1.0,

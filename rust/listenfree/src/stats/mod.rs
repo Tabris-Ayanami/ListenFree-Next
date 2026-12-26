@@ -1,5 +1,4 @@
 pub mod queries;
-mod recorder;
 
 use std::{
     sync::{
@@ -13,11 +12,9 @@ use gpui::{AsyncApp, Entity, Global};
 use tracing::warn;
 
 use crate::ui::models::Queue;
-#[cfg(feature = "online_sources")]
-use meliora_core::online_sources::{OnlineIdentity, identify_path};
 
-pub use recorder::ListenRow;
-use recorder::StatsRecorder;
+pub use meliora_playback::history::{ListenRow, TrackMeta};
+use meliora_playback::history::StatsRecorder;
 
 /// 收听统计开始的年份；热力图的年份翻页器到此为止。
 pub fn epoch_year() -> i32 {
@@ -33,15 +30,6 @@ pub fn epoch_ts() -> i64 {
         .earliest()
         .map(|t| t.timestamp())
         .unwrap_or(0)
-}
-
-/// 附在收听行上的展示元数据：切歌时从在线 provider 注册表抓取，本地曲目则在写入
-/// 时从音乐库解析。
-#[derive(Clone, Debug, Default)]
-pub struct TrackMeta {
-    pub title: String,
-    pub artist: String,
-    pub album: String,
 }
 
 /// 共享的记录器句柄：播放事件循环在 UI 线程喂它，应用退出钩子把它排空。
@@ -126,78 +114,14 @@ pub fn song_info(
     cx: &mut AsyncApp,
 ) -> (String, Option<TrackMeta>) {
     if !meliora_core::media::is_http_path(path) {
-        return (format!("local:{}", path.to_string_lossy()), None);
+        return meliora_playback::history::song_info(path, None);
     }
-
-    #[cfg(feature = "online_sources")]
-    {
-        let item = queue.update(cx, |q, _| {
-            q.data
-                .read()
-                .ok()
-                .and_then(|items| items.iter().find(|item| item.get_path() == path).cloned())
-        });
-
-        let identity = item.as_ref().and_then(|item| item.online_identity());
-        // 已知口径限制：mix_song_id=0（端点省略 id 的哨兵，见 online_sources/kugou.rs
-        // 的注册表守卫）的曲目全部并进 kugou:0 一个键——去重侧已加 0 守卫（ui/kugou.rs），
-        // 统计侧改键会制造历史孤儿行，维持现状。
-        let key = match identity {
-            Some(OnlineIdentity::Kugou { mix_song_id, .. }) => format!("kugou:{mix_song_id}"),
-            Some(OnlineIdentity::AuthorizedBili(track)) => format!("bili:{}", track.key().catalog_id()),
-            Some(OnlineIdentity::AuthorizedLx(track)) => format!(
-                "lx:{}:{}:{}",
-                track.selection().digest().len(),
-                track.selection().digest(),
-                serde_json::json!([track.platform().id(), track.track_id()])
-            ),
-            Some(OnlineIdentity::ListenFreeSource {
-                script_id,
-                source,
-                track_id,
-                ..
-            }) => format!(
-                "lx:{}:{}:{}",
-                script_id.len(),
-                script_id,
-                serde_json::json!([source, track_id])
-            ),
-            None => return (format!("hash:{}", url_hash(path)), None),
-        };
-
-        // 编译期注册表会查每个已编译进来 provider 的流映射；命中就意味着这个身份
-        // （URL 只存在于产生它的那个服务的映射里）。注册表不认识该 URL 时，退回
-        // 队列条目已持久化的展示元数据。
-        let meta = identify_path(path)
-            .map(|m| TrackMeta {
-                title: m.title,
-                artist: m.artist,
-                album: m.album,
-            })
-            .or_else(|| {
-                item.as_ref().and_then(|item| item.persisted_display()).map(
-                    |(name, artist, _, _)| TrackMeta {
-                        title: name.unwrap_or_default(),
-                        artist: artist.unwrap_or_default(),
-                        album: String::new(),
-                    },
-                )
-            });
-        (key, meta)
-    }
-
-    #[cfg(not(feature = "online_sources"))]
-    {
-        let _ = (queue, cx);
-        (format!("hash:{}", url_hash(path)), None)
-    }
-}
-
-fn url_hash(path: &std::path::Path) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    path.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+    let item = queue.update(cx, |q, _| {
+        q.data.read().ok().and_then(|items| {
+            items.iter().find(|item| item.get_path() == path).cloned()
+        })
+    });
+    meliora_playback::history::song_info(path, item.as_ref())
 }
 
 #[cfg(test)]

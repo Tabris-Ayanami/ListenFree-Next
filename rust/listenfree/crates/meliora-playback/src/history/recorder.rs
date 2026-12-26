@@ -1,6 +1,6 @@
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use meliora_playback::thread::PlaybackState;
+use crate::thread::PlaybackState;
 
 use super::TrackMeta;
 
@@ -112,6 +112,27 @@ impl StatsRecorder {
             row_start_ts: ts,
             row_ms: 0,
         });
+    }
+
+    /// Improve online metadata on the actual track metadata event. Local rows
+    /// continue to resolve their library tags from SQLite at write time.
+    pub fn update_metadata(&mut self, title: &str, artist: &str, album: &str) {
+        let Some(current) = &mut self.current else {
+            return;
+        };
+        if current.key.starts_with("local:") {
+            return;
+        }
+        let meta = current.meta.get_or_insert_with(TrackMeta::default);
+        if !title.is_empty() {
+            meta.title = title.to_owned();
+        }
+        if !artist.is_empty() {
+            meta.artist = artist.to_owned();
+        }
+        if !album.is_empty() {
+            meta.album = album.to_owned();
+        }
     }
 
     pub fn take_pending(&mut self) -> Vec<ListenRow> {

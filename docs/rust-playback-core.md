@@ -204,3 +204,28 @@ on restart. The SQLite file remained unchanged. The actual virtual sink
 captured 614,326 s16le samples, 571,968 nonzero. The existing standalone
 core and local UI catalog tests remain separate. This is real virtual
 audio, not a physical Windows sound-device or gapless timing measurement.
+
+### Listening history during independent playback
+
+The profile-bound core is the single writer of playback listening statistics
+when the GUI uses independent mode. It observes authoritative song/state and
+position events in their actual playback order (250 ms background cadence);
+the GUI only mirrors those events and reads the shared statistics. Embedded
+mode retains the same accumulator and existing tables. Local tracks resolve
+metadata from the actual library; authorized online identities remain stable
+across URL/quality changes and no signed URL is persisted.
+
+The core opens the existing profile database only when a batch needs writing,
+without migrations or database creation. Both modes use the original
+`listen_event` and `listen_track_meta` tables and an atomic writer transaction.
+Pause, track change and explicit shutdown flush completed seconds; shutdown
+waits for the ordered writer barrier without blocking the audio device thread.
+The catalog selector itself remains read-only. The standalone catalog-free
+diagnostic core does not write history.
+
+With an isolated real default audio device or virtual PulseAudio sink:
+`python scripts/test-listenfree-core-history.py <absolute-core-executable>`.
+Uses only synthetic WAV and a temporary portable profile, verifies detached
+play, paused seek, history identity and metadata, partial-row shutdown, and
+no duplication on restart. Physical Windows playback and UI reattachment
+still require the Windows acceptance path.

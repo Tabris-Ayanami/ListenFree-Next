@@ -72,10 +72,10 @@ impl CatalogBinding {
         Ok(true)
     }
 
-    async fn open(&self, io: Arc<tokio::sync::Semaphore>) -> Result<Option<sqlx::SqlitePool>> {
+    pub(super) async fn checked_database_path(&self, io: Arc<tokio::sync::Semaphore>) -> Result<Option<PathBuf>> {
         let root = self.root.clone();
         let permit = io.acquire_owned().await?;
-        let checked = tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>> {
+        tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>> {
             let _permit = permit;
             ensure!(root.canonicalize()? == root, "GUI catalog profile changed");
             let database = root.join("library.db");
@@ -88,8 +88,11 @@ impl CatalogBinding {
             }
             Ok(Some(database))
         })
-        .await??;
-        let Some(path) = checked else {
+        .await?
+    }
+
+    async fn open(&self, io: Arc<tokio::sync::Semaphore>) -> Result<Option<sqlx::SqlitePool>> {
+        let Some(path) = self.checked_database_path(io).await? else {
             return Ok(None);
         };
         let options = SqliteConnectOptions::new()
