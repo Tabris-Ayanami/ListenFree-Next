@@ -6,7 +6,9 @@
 //! same colour crossfade without drawing two full-window optical surfaces.
 use std::time::{Duration, Instant};
 
-use gpui::{Context, IntoElement, ParentElement, Render, Rgba, Styled, Window, div};
+use gpui::{BoxShadow, Context, IntoElement, ParentElement, Render, Rgba, Styled, Window, div, px};
+use palette::IntoColor;
+use super::super::now_playing_morph::Frame;
 use meliora_playback::thread::PlaybackState;
 use meliora_settings::SettingsGlobal;
 
@@ -23,6 +25,8 @@ pub(super) struct Surface {
     pub palettes: [Option<Palette>; 2],
     pub active_slot: usize,
     pub fade_started: Option<Instant>,
+    /// Actual sharp cover frame in Now Playing, never a second artwork image.
+    pub halo_frame: Option<Frame>,
 }
 fn neutral()->Palette {
     [gpui::rgb(0x151820),gpui::rgb(0x2b3647),gpui::rgb(0x34303d)]
@@ -62,6 +66,58 @@ impl PaletteTransition{
         self.started=(self.from!=self.to).then_some(now);
     }
     fn snap(&mut self){*self=Self::new(self.to);}
+}
+
+const HALO_FADE:Duration=Duration::from_millis(180);
+
+/// The luminous spill follows the same cover frame. It does not participate
+/// in hit testing, duplicate artwork, or allocate a blur render target.
+/// GPUI's Windows/WGPU/Metal shadow primitive evaluates the rounded-rect
+/// soft field directly within a bounded local rectangle.
+struct HaloTransition {
+    frame:Frame,
+    from:f32,
+    to:f32,
+    started:Instant,
+}
+impl HaloTransition{
+    fn sample(&self,now:Instant)->f32{
+        let p=(now.saturating_duration_since(self.started).as_secs_f32()/HALO_FADE.as_secs_f32()).min(1.);
+        self.from+(self.to-self.from)*ease_out_cubic(p)
+    }
+    fn moving(&self,now:Instant)->bool{
+        self.from!=self.to&&now.saturating_duration_since(self.started)<HALO_FADE
+    }
+    fn update(&mut self,target:Option<Frame>,now:Instant,reduced:bool){
+        if let Some(frame)=target {self.frame=frame;}
+        let alpha=if target.is_some(){1.}else{0.};
+        if reduced {self.from=alpha;self.to=alpha;self.started=now;return;}
+        if self.to!=alpha {self.from=self.sample(now);self.to=alpha;self.started=now;}
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq)]
+struct HaloOptics {blur:f32,spread:f32,offset:f32}
+fn halo_optics(side:f32)->Option<HaloOptics>{
+    if !side.is_finite()||side<24.{return None;}
+    Some(HaloOptics{blur:(side*0.15).clamp(18.,66.),
+        spread:(side*0.026).clamp(3.,12.),offset:(side*0.028).clamp(3.,13.)})
+}
+fn cover_halo(frame:Frame,palette:Palette,alpha:f32)->Option<impl IntoElement>{
+    let optics=halo_optics(frame.w.min(frame.h))?;
+    if ![frame.x,frame.y,frame.w,frame.h,frame.radius,alpha].into_iter().all(f32::is_finite)||alpha<0.002{return None;}
+    let a=crate::ui::lyrics::lerp_color(palette[1],palette[2],0.30);
+    // Cover-derived hue, a smooth broad fade plus the nearby rim. No
+    // additive whitewash or sharp visible ellipse across the lyric column.
+    let color=Rgba::new((a.red*1.24).min(1.),(a.green*1.24).min(1.),
+        (a.blue*1.24).min(1.),0.36*alpha.clamp(0.,1.));
+    let rim=Rgba::new(a.red,a.green,a.blue,0.19*alpha.clamp(0.,1.));
+    Some(div().absolute().left(px(frame.x)).top(px(frame.y)).w(px(frame.w)).h(px(frame.h))
+        .rounded(px(frame.radius)).shadow(vec![
+            BoxShadow::new(px(0.),px(optics.offset),color.into_color())
+                .blur_radius(px(optics.blur)).spread_radius(px(optics.spread)),
+            BoxShadow::new(px(0.),px(2.),rim.into_color())
+                .blur_radius(px((optics.blur*0.40).max(8.))).spread_radius(px(1.)),
+        ]))
 }
 
 struct VisualClock {
@@ -110,6 +166,7 @@ impl VisualClock {
 pub(super) struct AmbientField {
     pub surface:Option<Surface>,
     transition:Option<PaletteTransition>,
+    halo:Option<HaloTransition>,
     clock:VisualClock,
     reduced:bool,
 }
@@ -138,6 +195,9 @@ impl AmbientField {
                 this.reduced=reduced;
                 this.clock.set_motion_enabled(!reduced,Instant::now());
                 if reduced&&let Some(palette)=&mut this.transition{palette.snap();}
+                if reduced&&let Some(halo)=&mut this.halo {
+                    halo.update(this.surface.and_then(|s|s.halo_frame),Instant::now(),true);
+                }
                 if this.surface.is_some(){cx.notify();}
             }
         }).detach();
@@ -145,7 +205,7 @@ impl AmbientField {
         let now=Instant::now();
         let mut clock=VisualClock::new(pos,playing,now);
         clock.set_motion_enabled(!reduced,now);
-        Self{surface:None,transition:None,clock,reduced}
+        Self{surface:None,transition:None,halo:None,clock,reduced}
     }
 
     pub fn sync_surface(&mut self,surface:Option<Surface>,position_ms:u64,playing:bool,cx:&mut Context<Self>){
@@ -165,12 +225,19 @@ impl AmbientField {
                 if self.reduced{palette.snap();}
                 self.transition=Some(palette);
             }
-        }else{self.transition=None;}
+            if let Some(halo)=&mut self.halo {
+                halo.update(next.halo_frame,now,self.reduced);
+            }else if let Some(frame)=next.halo_frame{
+                self.halo=Some(HaloTransition{frame,from:if self.reduced{1.}else{0.},
+                    to:1.,started:now});
+            }
+        }else{self.transition=None;self.halo=None;}
         self.surface=surface;
         cx.notify();
     }
     pub fn hide(&mut self,cx:&mut Context<Self>){
         self.transition=None;
+        self.halo=None;
         if self.surface.take().is_some(){cx.notify();}
     }
 }
@@ -181,13 +248,18 @@ impl Render for AmbientField {
         let mut field=div().absolute().inset_0().overflow_hidden();
         if let Some(palette)=&self.transition{
             let now=Instant::now();
-            let [base,a,b]=palette.sample(now);
-            if !self.reduced&&(self.clock.advancing(now)||palette.moving(now)){
+            let colors=palette.sample(now);
+            let [base,a,b]=colors;
+            if !self.reduced&&(self.clock.advancing(now)||palette.moving(now)
+                ||self.halo.as_ref().is_some_and(|halo|halo.moving(now))){
                 window.request_animation_frame();
             }
             // One opaque GPUI ambient quad at every point of the fade.
             // Foreground sharpness and field shader are unchanged.
             field=field.child(div().absolute().inset_0().bg(gpui::ambient_flow(self.clock.phase(now),base,a,b)));
+            if let Some(halo)=&self.halo && let Some(spill)=cover_halo(halo.frame,colors,halo.sample(now)){
+                field=field.child(spill);
+            }
         }
         field
     }
@@ -249,6 +321,27 @@ mod tests{
         assert!(!transition.moving(turn+BACKDROP_FADE));
         transition.retarget(a,turn+BACKDROP_FADE,true);
         assert_eq!(transition.sample(turn+BACKDROP_FADE),a);
+    }
+    #[test]
+    fn halo_is_cover_local_and_reverses_without_a_flash(){
+        let t=Instant::now();
+        let frame=Frame::new(180.,90.,360.,360.,20.);
+        let mut halo=HaloTransition{frame,from:0.,to:1.,started:t};
+        let mid=t+Duration::from_millis(70);
+        let shown=halo.sample(mid);
+        assert!(shown>0.&&shown<1.);
+        halo.update(None,mid,false);
+        assert_eq!(halo.sample(mid),shown);
+        assert_eq!(halo.sample(mid+HALO_FADE),0.);
+        halo.update(Some(frame),mid+HALO_FADE,true);
+        assert_eq!(halo.sample(mid+HALO_FADE),1.);
+        assert!(halo_optics(0.).is_none());
+        assert!(halo_optics(f32::NAN).is_none());
+        for side in [24.,140.,360.,720.]{
+            let optics=halo_optics(side).unwrap();
+            assert!((18.0..=66.0).contains(&optics.blur));
+            assert!(optics.spread<=12.&&optics.offset<=13.);
+        }
     }
     #[test]
     fn opaque_palette_interpolation_is_equivalent_to_two_field_passes(){

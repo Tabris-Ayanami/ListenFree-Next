@@ -3833,10 +3833,16 @@ impl Render for ImmersiveView {
         // and paced redraw requests. Audio and the lyric timestamps remain
         // authoritative; incoming audio samples no longer directly invalidate the whole page for ambience.
         let dynamic = self.background_style == NowPlayingBackgroundStyle::DynamicFlow;
+        let viewport=window.viewport_size();
+        let halo_frame=if dynamic&&!self.cover_in_transition
+            && self.ambient_palettes[self.backdrop_active].is_some() {
+            self.morph_cover_target(viewport.width.as_f32(),viewport.height.as_f32())
+        } else {None};
         let surface = (dynamic && self.active).then_some(AmbientSurface {
             palettes: self.ambient_palettes,
             active_slot: self.backdrop_active,
             fade_started: self.backdrop_fade_started,
+            halo_frame,
         });
         if self.ambient_field.read(cx).surface != surface {
             self.ambient_field.update(cx, |field, cx| field.sync_surface(surface, position_ms, playing, cx));
