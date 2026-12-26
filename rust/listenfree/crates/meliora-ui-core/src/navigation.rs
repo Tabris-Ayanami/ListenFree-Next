@@ -36,10 +36,28 @@ impl NavigationHistory {
     // Original AppShell keeps filterText by route kind "detail/album",
     // but result suggestions/title are bound to the actual current album.
     fn filter_key(route:ViewSwitchMessage)->ViewSwitchMessage{
-        match route{ViewSwitchMessage::Release(..)=>ViewSwitchMessage::Release(0,None),ViewSwitchMessage::Artist(..)=>ViewSwitchMessage::Artist(0),ViewSwitchMessage::Playlist(..)=>ViewSwitchMessage::Playlist(0),_=>route}
+        match route{
+            ViewSwitchMessage::Release(..)=>ViewSwitchMessage::Release(0,None),
+            ViewSwitchMessage::Artist(..)=>ViewSwitchMessage::Artist(0),
+            ViewSwitchMessage::Playlist(..)=>ViewSwitchMessage::Playlist(0),
+            #[cfg(feature="online_sources")]
+            ViewSwitchMessage::OnlineCollection(_,OnlineCollectionKind::Album)=>ViewSwitchMessage::Release(0,None),
+            #[cfg(feature="online_sources")]
+            ViewSwitchMessage::OnlineCollection(_,OnlineCollectionKind::Playlist)=>ViewSwitchMessage::Playlist(0),
+            _=>route,
+        }
     }
     fn filter_result_key(route:ViewSwitchMessage)->ViewSwitchMessage{
         match route{ViewSwitchMessage::Release(id,_)=>ViewSwitchMessage::Release(id,None),_=>route}
+    }
+
+    fn identity_bound_filter(route:ViewSwitchMessage)->bool{
+        match route{
+            ViewSwitchMessage::Release(..)|ViewSwitchMessage::Artist(..)|ViewSwitchMessage::Playlist(..)=>true,
+            #[cfg(feature="online_sources")]
+            ViewSwitchMessage::OnlineCollection(..)=>true,
+            _=>false,
+        }
     }
 
     /// Route-scoped local filter, independent from the global search palette.
@@ -58,7 +76,7 @@ impl NavigationHistory {
     /// publish suggestions; late library tasks cannot repopulate an old draft.
     pub fn set_route_suggestions(&mut self,route:ViewSwitchMessage,query:&str,rows:Vec<String>)->bool {
         if self.route_filter(route)!=query || query.is_empty(){return false;}
-        if matches!(route,ViewSwitchMessage::Release(..)|ViewSwitchMessage::Artist(..)|ViewSwitchMessage::Playlist(..))&&Self::filter_result_key(self.current())!=Self::filter_result_key(route){return false;}
+        if Self::identity_bound_filter(route)&&Self::filter_result_key(self.current())!=Self::filter_result_key(route){return false;}
         if self.route_suggestions(route)==rows.as_slice(){return false;}
         self.filter_suggestions.insert(Self::filter_result_key(route),rows.into_iter().take(8).collect());
         true
@@ -79,7 +97,7 @@ impl NavigationHistory {
     fn prune_filter_results(&mut self) {
         let keys:std::collections::HashSet<_>=self.history.iter().map(|r|Self::filter_result_key(*r)).collect();
         self.filter_route_titles.retain(|k,_|keys.contains(k));
-        self.filter_suggestions.retain(|k,_|!matches!(k,ViewSwitchMessage::Release(..)|ViewSwitchMessage::Artist(..)|ViewSwitchMessage::Playlist(..))||keys.contains(k));
+        self.filter_suggestions.retain(|k,_|!Self::identity_bound_filter(*k)||keys.contains(k));
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -209,6 +227,7 @@ impl NavigationHistory {
                 .saturating_sub(removed_before_or_at_cursor)
                 .min(self.history.len() - 1);
         }
+        self.prune_filter_results();
     }
 }
 
@@ -229,6 +248,10 @@ impl Default for NavigationHistory {
 
 impl EventEmitter<ViewSwitchMessage> for NavigationHistory {}
 
+#[cfg(feature="online_sources")]
+#[derive(Clone,Copy,Debug,Eq,PartialEq,Hash)]
+pub enum OnlineCollectionKind { Album, Playlist }
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum ViewSwitchMessage {
     Albums,
@@ -245,7 +268,7 @@ pub enum ViewSwitchMessage {
     #[cfg(feature = "online_sources")]
     OnlineSearch,
     #[cfg(feature = "online_sources")]
-    OnlineCollection(u64),
+    OnlineCollection(u64,OnlineCollectionKind),
     /// 专辑 id、曲目 id
     Release(i64, Option<i64>),
     Artist(i64),
@@ -266,7 +289,7 @@ impl ViewSwitchMessage {
         match self {
             ViewSwitchMessage::Release(_, _) | ViewSwitchMessage::Artist(_) => true,
             #[cfg(feature = "online_sources")]
-            ViewSwitchMessage::OnlineCollection(_) => true,
+            ViewSwitchMessage::OnlineCollection(..) => true,
             _ => false,
         }
     }
@@ -479,5 +502,24 @@ mod tests {
         assert!(h.route_suggestions(a).is_empty());
         assert_eq!(h.go_back(),Some(a));assert_eq!(h.route_filter(a),"new");
         assert_eq!(h.route_title(a),Some("One"));
+    }
+    #[cfg(feature="online_sources")]
+    #[test]
+    fn online_collection_filter_uses_the_original_album_or_playlist_scope(){
+        use super::OnlineCollectionKind::*;
+        let mut h=NavigationHistory::new(ViewSwitchMessage::MyLists);
+        let local=ViewSwitchMessage::Playlist(5);let remote=ViewSwitchMessage::OnlineCollection(5,Playlist);
+        let album=ViewSwitchMessage::OnlineCollection(6,Album);
+        h.navigate(local);h.set_route_filter(local,"local");
+        h.navigate(remote);assert_eq!(h.route_filter(remote),"local");
+        assert!(h.set_route_suggestions(remote,"local",vec!["Remote".into()]));
+        h.navigate(album);assert_eq!(h.route_filter(album),"");
+        h.set_route_filter(album,"album");
+        assert_eq!(h.route_filter(ViewSwitchMessage::Release(7,None)),"album");
+        assert_eq!(h.route_filter(local),"local");
+        assert!(!h.set_route_suggestions(remote,"local",vec!["Late".into()]));
+        assert!(h.set_route_title(album,"Album title".into()));
+        h.navigate(local);h.set_route_filter(local,"new");
+        assert!(h.route_suggestions(remote).is_empty());
     }
 }

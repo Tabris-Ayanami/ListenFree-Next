@@ -291,7 +291,7 @@ impl LibrarySection {
             // Release 可能出现在 Albums 或 Artists 下——保持当前分区。
             ViewSwitchMessage::Release(_, _) => None,
             #[cfg(feature = "online_sources")]
-            ViewSwitchMessage::OnlineDiscover | ViewSwitchMessage::OnlineSearch | ViewSwitchMessage::OnlineCollection(_) | ViewSwitchMessage::Radio | ViewSwitchMessage::OnlinePlaylists => None,
+            ViewSwitchMessage::OnlineDiscover | ViewSwitchMessage::OnlineSearch | ViewSwitchMessage::OnlineCollection(..) | ViewSwitchMessage::Radio | ViewSwitchMessage::OnlinePlaylists => None,
             // 酷狗页面不属于本地库分区——保持当前分区。
             #[cfg(feature = "kugou")]
             ViewSwitchMessage::KugouPlaylists | ViewSwitchMessage::KugouRanks => None,
@@ -500,7 +500,7 @@ fn make_view(
             LibraryView::KugouRanks(kugou_ranks::KugouRanksView::new(cx))
         }
         #[cfg(feature = "online_sources")]
-        ViewSwitchMessage::OnlineDiscover | ViewSwitchMessage::OnlineSearch | ViewSwitchMessage::OnlineCollection(_) => LibraryView::OnlineCatalog(crate::ui::search::online_catalog::host(cx)),
+        ViewSwitchMessage::OnlineDiscover | ViewSwitchMessage::OnlineSearch | ViewSwitchMessage::OnlineCollection(..) => LibraryView::OnlineCatalog(crate::ui::search::online_catalog::host(cx)),
         #[cfg(feature = "online_sources")]
         ViewSwitchMessage::Radio => LibraryView::Radio(radio_host::host(cx)),
         #[cfg(feature = "online_sources")]

@@ -402,7 +402,7 @@ impl Sidebar {
                         label,
                         tooltip: None,
                         message: Some(ViewSwitchMessage::OnlineDiscover),
-                        active: matches!(sidebar_view, ViewSwitchMessage::OnlineDiscover | ViewSwitchMessage::OnlineSearch | ViewSwitchMessage::OnlineCollection(_)),
+                        active: matches!(sidebar_view, ViewSwitchMessage::OnlineDiscover | ViewSwitchMessage::OnlineSearch | ViewSwitchMessage::OnlineCollection(..)),
                         enabled: true,
                     }
                 }
@@ -539,7 +539,7 @@ impl Render for Sidebar {
         let two_column = two_column_enabled(cx);
 
         let online_detail = {
-            #[cfg(feature="online_sources")] {matches!(current_view,ViewSwitchMessage::OnlineCollection(_))}
+            #[cfg(feature="online_sources")] {matches!(current_view,ViewSwitchMessage::OnlineCollection(..))}
             #[cfg(not(feature="online_sources"))] {false}
         };
         let sidebar_view = if online_detail || (two_column && current_view.is_detail_page()) {

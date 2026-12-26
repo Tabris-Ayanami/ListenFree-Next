@@ -265,6 +265,8 @@ fn library_filter_scope(cx:&App)->Option<ViewSwitchMessage>{
         ViewSwitchMessage::Release(id,_)=>Some(ViewSwitchMessage::Release(id,None)),
         ViewSwitchMessage::Artist(id)=>Some(ViewSwitchMessage::Artist(id)),
         ViewSwitchMessage::Playlist(id)=>Some(ViewSwitchMessage::Playlist(id)),
+        #[cfg(feature="online_sources")]
+        ViewSwitchMessage::OnlineCollection(..)=>Some(route),
         _=>None,
     }
 }
@@ -279,6 +281,17 @@ fn album_filter_placeholder(cx:&App)->SharedString {
                 (ViewSwitchMessage::Playlist(_),true)=>"歌单",(ViewSwitchMessage::Playlist(_),false)=>"Playlist",
                 (_,true)=>"专辑",(_,false)=>"Album",
             });
+            if cn {format!("在{title}中搜索").into()}else{format!("Search in {title}").into()}
+        }
+        #[cfg(feature="online_sources")]
+        (Some(route @ ViewSwitchMessage::OnlineCollection(_,kind)),_)=>{
+            use meliora_ui_core::navigation::OnlineCollectionKind;
+            let nav=cx.global::<Models>().switcher_model.read(cx);
+            let fallback=match (kind,cn){
+                (OnlineCollectionKind::Album,true)=>"专辑",(OnlineCollectionKind::Album,false)=>"Album",
+                (OnlineCollectionKind::Playlist,true)=>"歌单",(OnlineCollectionKind::Playlist,false)=>"Playlist",
+            };
+            let title=nav.route_title(route).filter(|t|!t.is_empty()).unwrap_or(fallback);
             if cn {format!("在{title}中搜索").into()}else{format!("Search in {title}").into()}
         }
         (Some(ViewSwitchMessage::Tracks),true)=>"在歌曲中搜索".into(),

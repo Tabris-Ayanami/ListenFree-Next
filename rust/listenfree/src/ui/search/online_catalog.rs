@@ -4,6 +4,8 @@
 //! Downloads and authorized audio remain separate.
 //! Discover refresh mirrors the original fixed public metadata endpoints.
 use super::listenfree_collection_results::*;
+use meliora_ui_core::navigation::OnlineCollectionKind;
+use meliora_ui_core::route_filter::{FilterText,RouteFilterIndex};
 use super::listenfree_discover::*;
 use super::listenfree_online_toolbar::{
     ListenFreeOnlineSearchFooter, ListenFreeOnlineSearchToolbars, OnlineSearchToolbarEvent,
@@ -88,18 +90,17 @@ pub(crate) fn open_saved_collection(key: SavedKey, cx: &mut App) {
                 if let Some((_,_,task)) = this.detail_request.take() { task.abort(); }
             }
             entry.result=None;
+            entry.clear_filter_data();
             entry.item=item.clone();
         }
         this.open_detail(item,cx);
     });
 }
+fn is_online_search_route(route:ViewSwitchMessage)->bool{
+    matches!(route,ViewSwitchMessage::OnlineDiscover|ViewSwitchMessage::OnlineSearch)
+}
 pub(crate) fn is_scope(cx: &App) -> bool {
-    matches!(
-        cx.global::<Models>().switcher_model.read(cx).current(),
-        ViewSwitchMessage::OnlineDiscover
-            | ViewSwitchMessage::OnlineSearch
-            | ViewSwitchMessage::OnlineCollection(_)
-    )
+    is_online_search_route(cx.global::<Models>().switcher_model.read(cx).current())
 }
 /// Cheap current provider snapshot, no lazy host creation or network request.
 pub(crate) fn suggestion_provider(cx:&App)->Option<CatalogProvider>{
@@ -237,11 +238,92 @@ fn discover_rows<'a>(home: Option<&'a CatalogHome>, context: &DiscoverTrackConte
 }
 
 
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+enum DetailSortColumn { Title, Album, Duration }
+#[derive(Debug,Clone,Copy,Default,PartialEq,Eq)]
+struct DetailSort(Option<(DetailSortColumn,bool)>);
+impl DetailSort{
+    fn cycle(&mut self,column:DetailSortColumn){
+        self.0=match self.0{
+            Some((c,false)) if c==column=>Some((column,true)),
+            Some((c,true)) if c==column=>None,
+            _=>Some((column,false)),
+        };
+    }
+    fn label(self,column:DetailSortColumn,label:&str)->String{
+        match self.0{
+            Some((c,false)) if c==column=>format!("{label}  ↑"),
+            Some((c,true)) if c==column=>format!("{label}  ↓"),
+            _=>label.into(),
+        }
+    }
+    fn order(self,selected:&mut [usize],rows:&[CatalogItem]){
+        use std::cmp::Reverse;
+        let Some((column,desc))=self.0 else{return;};
+        match column{
+            DetailSortColumn::Title=>if desc{selected.sort_by_cached_key(|&i|Reverse(rows[i].title.to_lowercase()))}else{selected.sort_by_cached_key(|&i|rows[i].title.to_lowercase())},
+            DetailSortColumn::Album=>if desc{selected.sort_by_cached_key(|&i|Reverse(rows[i].album.to_lowercase()))}else{selected.sort_by_cached_key(|&i|rows[i].album.to_lowercase())},
+            DetailSortColumn::Duration=>if desc{selected.sort_by_key(|&i|Reverse(rows[i].duration_ms.unwrap_or_default()))}else{selected.sort_by_key(|&i|rows[i].duration_ms.unwrap_or_default())},
+        }
+    }
+}
 struct DetailEntry {
     id: u64,
     item: CatalogItem,
     result: Option<Result<CatalogDetail, CatalogError>>,
     scroll: UniformListScrollHandle,
+    filter_query:String,
+    sort:DetailSort,
+    projection_ready:bool,
+    filter_index:Option<RouteFilterIndex>,
+    filtered:Vec<CatalogItem>,
+    suggestions:Vec<String>,
+}
+impl DetailEntry{
+    fn clear_filter_data(&mut self){
+        self.filter_query.clear();
+        self.projection_ready=false;
+        self.filter_index=None;
+        self.filtered=Vec::new();
+        self.suggestions=Vec::new();
+    }
+    fn visible_rows(&self)->&[CatalogItem]{
+        if self.filter_query.is_empty()&&self.sort.0.is_none(){
+            self.result.as_ref().and_then(|r|r.as_ref().ok()).map(|d|d.tracks.as_slice()).unwrap_or(&[])
+        }else{&self.filtered}
+    }
+    fn refresh_filter(&mut self,query:&str,force:bool)->bool{
+        if !force&&self.projection_ready&&self.filter_query==query{return false;}
+        self.filter_query=query.to_owned();
+        self.projection_ready=true;
+        self.filtered=Vec::new();
+        self.suggestions=Vec::new();
+        if query.is_empty(){
+            self.filter_index=None;
+            if self.sort.0.is_none(){return true;}
+        }
+        let Some(Ok(detail))=self.result.as_ref() else{self.filter_index=None;return true;};
+        let ordered=(0..detail.tracks.len()).collect::<Vec<_>>();
+        let (mut selected,suggestions)=if query.is_empty(){(ordered,Vec::new())}else{
+            let index=self.filter_index.get_or_insert_with(||online_detail_filter_index(&detail.tracks));
+            index.select(&ordered,|i|Some(*i as i64),query)
+        };
+        self.sort.order(&mut selected,&detail.tracks);
+        self.filtered=selected.into_iter().map(|i|detail.tracks[i].clone()).collect();
+        self.suggestions=suggestions;
+        true
+    }
+}
+fn online_detail_filter_index(rows:&[CatalogItem])->RouteFilterIndex{
+    RouteFilterIndex::new(rows.iter().enumerate().map(|(i,row)|
+        (i as i64,FilterText::new(row.title.clone(),[row.artist.clone(),row.album.clone()]))))
+}
+fn online_detail_kind(category:CatalogCategory)->Option<OnlineCollectionKind>{
+    match category{
+        CatalogCategory::Albums=>Some(OnlineCollectionKind::Album),
+        CatalogCategory::Playlists=>Some(OnlineCollectionKind::Playlist),
+        CatalogCategory::Songs=>None,
+    }
 }
 pub struct OnlineCatalog {
     saved_catalog: Entity<SavedCatalog>,
@@ -275,6 +357,7 @@ pub struct OnlineCatalog {
     details: BTreeMap<u64, DetailEntry>,
     detail_serial: u64,
     detail_request: Option<(u64, u64, tokio::task::AbortHandle)>,
+    last_navigation_route:Option<ViewSwitchMessage>,
     request_serial: u64,
     height: f32,
 }
@@ -535,7 +618,7 @@ impl OnlineCatalog {
         cx.observe_global::<Theme>(|this, cx| this.sync(cx))
             .detach();
         meliora_ui_core::canvas_background::observe_palette(cx,|this,cx| {
-            if is_scope(cx) && this.state.canvas_dark != meliora_ui_core::canvas_background::is_dark_canvas(cx) {
+            if (is_scope(cx)||matches!(cx.global::<Models>().switcher_model.read(cx).current(),ViewSwitchMessage::OnlineCollection(..))) && this.state.canvas_dark != meliora_ui_core::canvas_background::is_dark_canvas(cx) {
                 this.sync(cx);
             }
         }).detach();
@@ -594,21 +677,37 @@ impl OnlineCatalog {
             details: BTreeMap::new(),
             detail_serial: 0,
             detail_request: None,
+            last_navigation_route:None,
             request_serial: 0,
             height: 600.,
         }
     }
     fn on_route(&mut self, cx: &mut Context<Self>) {
-        self.invalidate_song_menu(cx);
         let route = cx.global::<Models>().switcher_model.read(cx).current();
+        let previous=self.last_navigation_route.replace(route);
+        let changed=previous!=Some(route);
+        if !changed {
+            if let ViewSwitchMessage::OnlineCollection(id,_)=route{
+                self.request_detail(id,cx);
+                self.refresh_detail_filter(id,false,cx);
+            }
+            return;
+        }
+        if let Some(ViewSwitchMessage::OnlineCollection(id,_))=previous{
+            // Route query and scroll remain in navigation/entry; release
+            // transient normalized metadata and duplicate filtered rows while hidden.
+            if let Some(entry)=self.details.get_mut(&id){entry.clear_filter_data();}
+        }
+        self.invalidate_song_menu(cx);
         if let Some((id, _, task)) = self.detail_request.as_ref() {
-            if route != ViewSwitchMessage::OnlineCollection(*id) {
+            if !matches!(route,ViewSwitchMessage::OnlineCollection(route_id,_) if route_id==*id) {
                 task.abort();
                 self.detail_request = None;
             }
         }
-        if let ViewSwitchMessage::OnlineCollection(id) = route {
+        if let ViewSwitchMessage::OnlineCollection(id,_) = route {
             self.request_detail(id, cx);
+            self.refresh_detail_filter(id,false,cx);
         }
         if route == ViewSwitchMessage::OnlineDiscover
             && self
@@ -697,6 +796,7 @@ impl OnlineCatalog {
     }
     fn open_detail(&mut self, item: CatalogItem, cx: &mut Context<Self>) {
         if item.provider==CatalogProvider::Bilibili && !self.state.bilibili_enabled {return;}
+        let Some(kind)=online_detail_kind(item.category) else{return;};
         let existing = self.details.iter().find_map(|(&id, entry)| {
             (entry.item.provider == item.provider
                 && entry.item.category == item.category
@@ -714,6 +814,7 @@ impl OnlineCatalog {
                 };
                 if incomplete {
                     entry.result = None;
+                    entry.clear_filter_data();
                 }
             }
             id
@@ -727,6 +828,7 @@ impl OnlineCatalog {
                     item,
                     result: None,
                     scroll: UniformListScrollHandle::new(),
+                    filter_query:String::new(),sort:DetailSort::default(),projection_ready:false,filter_index:None,filtered:Vec::new(),suggestions:Vec::new(),
                 },
             );
             // Navigation history is bounded; keep only that many identities.
@@ -736,7 +838,43 @@ impl OnlineCatalog {
             id
         };
         let nav = cx.global::<Models>().switcher_model.clone();
-        nav.update(cx, |_, cx| cx.emit(ViewSwitchMessage::OnlineCollection(id)));
+        nav.update(cx, |_, cx| cx.emit(ViewSwitchMessage::OnlineCollection(id,kind)));
+        if self.last_navigation_route==Some(ViewSwitchMessage::OnlineCollection(id,kind)){
+            self.request_detail(id,cx);
+            self.refresh_detail_filter(id,true,cx);
+        }
+    }
+    fn refresh_detail_filter(&mut self,id:u64,force:bool,cx:&mut Context<Self>){
+        let nav=cx.global::<Models>().switcher_model.clone();
+        let scope=nav.read(cx).current();
+        if !matches!(scope,ViewSwitchMessage::OnlineCollection(route_id,_) if route_id==id){return;}
+        let query=nav.read(cx).route_filter(scope).to_owned();
+        let Some(entry)=self.details.get_mut(&id) else{return;};
+        let title=entry.result.as_ref().and_then(|r|r.as_ref().ok()).map(|r|r.collection.title.clone()).unwrap_or_else(||entry.item.title.clone());
+        let changed=entry.refresh_filter(&query,force);
+        if changed{
+            let base=&entry.scroll.0.borrow().base_handle;
+            let row_height=crate::ui::library_table::listenfree_song_layout::compute_song_metrics(
+                crate::ui::library_table::listenfree_song_layout::is_compact_width((self.width-48.).max(0.))).row_height;
+            let max=(row_height*entry.visible_rows().len() as f32-f32::from(base.bounds().size.height)).max(0.);
+            let y=f32::from(base.offset().y);
+            base.set_offset(gpui::point(px(0.),px(y.clamp(-max,0.))));
+        }
+        let suggestions=entry.suggestions.clone();
+        if nav.read(cx).route_title(scope)!=Some(title.as_str()) || nav.read(cx).route_suggestions(scope)!=suggestions.as_slice(){
+            cx.defer(move|cx|nav.update(cx,|nav,cx|{
+                let title=nav.set_route_title(scope,title);
+                let rows=nav.set_route_suggestions(scope,&query,suggestions);
+                if title||rows{cx.notify();}
+            }));
+        }
+        if changed{self.invalidate_song_menu(cx);cx.notify();}
+    }
+    fn sort_detail(&mut self,id:u64,column:DetailSortColumn,cx:&mut Context<Self>){
+        if !matches!(cx.global::<Models>().switcher_model.read(cx).current(),ViewSwitchMessage::OnlineCollection(current,_) if current==id){return;}
+        let Some(entry)=self.details.get_mut(&id) else{return;};
+        entry.sort.cycle(column);
+        self.refresh_detail_filter(id,true,cx);
     }
     fn request_detail(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.detail_request.is_some() {
@@ -767,6 +905,7 @@ impl OnlineCatalog {
                 this.detail_request = None;
                 if let Some(entry) = this.details.get_mut(&id) {
                     entry.result = Some(result.unwrap_or(Err(CatalogError::Network)));
+                    entry.clear_filter_data();
                 }
                 // Keep at most four loaded collection datasets (up to 5,000
                 // rows each); old history retains only id/scroll and reloads.
@@ -776,9 +915,11 @@ impl OnlineCatalog {
                         break;
                     }
                     if other != id && entry.result.take().is_some() {
+                        entry.clear_filter_data();
                         loaded -= 1;
                     }
                 }
+                this.refresh_detail_filter(id,true,cx);
                 cx.notify();
             });
         })
@@ -994,7 +1135,7 @@ impl OnlineCatalog {
             if let Some((_, _, task)) = self.detail_request.take() { task.abort(); }
         }
         let nav = cx.global::<Models>().switcher_model.clone();
-        if let ViewSwitchMessage::OnlineCollection(id) = nav.read(cx).current() {
+        if let ViewSwitchMessage::OnlineCollection(id,_) = nav.read(cx).current() {
             if self.details.get(&id).is_some_and(|entry| entry.item.provider == provider) {
                 cx.defer(move |cx| nav.update(cx, |_, cx| cx.emit(ViewSwitchMessage::OnlineSearch)));
             }
@@ -1041,7 +1182,7 @@ impl OnlineCatalog {
                 if let Some((_,_,task))=self.detail_request.take(){task.abort();}
             }
             let nav=cx.global::<Models>().switcher_model.clone();
-            if let ViewSwitchMessage::OnlineCollection(id)=nav.read(cx).current() {
+            if let ViewSwitchMessage::OnlineCollection(id,_)=nav.read(cx).current() {
                 if self.details.get(&id).is_some_and(|entry|entry.item.provider==CatalogProvider::Bilibili) {
                     cx.defer(move |cx|nav.update(cx,|_,cx|cx.emit(ViewSwitchMessage::OnlineSearch)));
                 }
@@ -1315,10 +1456,8 @@ impl OnlineCatalog {
     fn visible_song_rows(&self, cx: &App) -> &[CatalogItem] {
         match cx.global::<Models>().switcher_model.read(cx).current() {
             ViewSwitchMessage::OnlineSearch => &self.rows,
-            ViewSwitchMessage::OnlineCollection(id) => self.details.get(&id)
-                .and_then(|entry| entry.result.as_ref())
-                .and_then(|result| result.as_ref().ok())
-                .map(|detail| detail.tracks.as_slice()).unwrap_or(&[]),
+            ViewSwitchMessage::OnlineCollection(id,_) => self.details.get(&id)
+                .map(DetailEntry::visible_rows).unwrap_or(&[]),
             _ => &[],
         }
     }
@@ -1386,7 +1525,7 @@ impl OnlineCatalog {
         use meliora_core::online_sources::lx_resolver::{self, LxQuality};
         use meliora_playback::interface::PlaybackInterface;
         use meliora_settings::playback::PlaybackMode;
-        if cx.global::<Models>().switcher_model.read(cx).current() != ViewSwitchMessage::OnlineCollection(id) { return; }
+        if !matches!(cx.global::<Models>().switcher_model.read(cx).current(),ViewSwitchMessage::OnlineCollection(route_id,_) if route_id==id){return;}
         let Some(detail) = self.details.get(&id).and_then(|entry| entry.result.as_ref()?.as_ref().ok()) else { return; };
         let items=if detail.collection.provider==CatalogProvider::Bilibili {
             collection_complete(detail).then(||{
@@ -1414,12 +1553,7 @@ impl OnlineCatalog {
 
     fn songs(&self, detail: Option<&DetailEntry>, cx: &mut Context<Self>) -> AnyElement {
         let rows = if let Some(entry) = detail {
-            entry
-                .result
-                .as_ref()
-                .and_then(|r| r.as_ref().ok())
-                .map(|d| d.tracks.as_slice())
-                .unwrap_or(&[])
+            entry.visible_rows()
         } else {
             &self.rows
         };
@@ -1444,6 +1578,18 @@ impl OnlineCatalog {
         };
         let title_width =
             (table_w - title_start - m.action_width - album_width - m.time_width - 16.).max(36.);
+        let detail_id=detail.map(|entry|entry.id);
+        let sort=detail.map(|entry|entry.sort).unwrap_or_default();
+        let sort_weak=cx.weak_entity();
+        let sortable_label=|column:DetailSortColumn,label:&str|{
+            let weak=sort_weak.clone();
+            div().id(("online-detail-sort",column as u64)).size_full().flex().items_center()
+                .when(column==DetailSortColumn::Duration,|d|d.justify_end())
+                .when_some(detail_id,|d,id|d.cursor_pointer().on_click(move|_,_,cx|{
+                    let _=weak.update(cx,|this,cx|this.sort_detail(id,column,cx));
+                }))
+                .child(sort.label(column,label))
+        };
         let head = div()
             .h(px(m.header_height))
             .relative()
@@ -1468,7 +1614,7 @@ impl OnlineCatalog {
                     .h_full()
                     .flex()
                     .items_center()
-                    .child(localized(zh, "歌曲 / 艺术家", "Song / Artist")),
+                    .child(sortable_label(DetailSortColumn::Title,localized(zh,"歌曲 / 艺术家","Song / Artist"))),
             )
             .when(!tight, |v| {
                 v.child(
@@ -1479,7 +1625,7 @@ impl OnlineCatalog {
                         .h_full()
                         .flex()
                         .items_center()
-                        .child(localized(zh, "专辑", "Album")),
+                        .child(sortable_label(DetailSortColumn::Album,localized(zh,"专辑","Album"))),
                 )
             })
             .child(
@@ -1491,7 +1637,7 @@ impl OnlineCatalog {
                     .flex()
                     .items_center()
                     .justify_end()
-                    .child(localized(zh, "时长", "Time")),
+                    .child(sortable_label(DetailSortColumn::Duration,localized(zh,"时长","Time"))),
             );
         let empty = detail.map_or_else(
             || rows.is_empty() && !self.state.busy && self.state.has_query,
@@ -1508,6 +1654,7 @@ impl OnlineCatalog {
                 Some(Err(_)) => {
                     localized(zh, "集合详情加载失败", "Could not load collection details")
                 }
+                Some(Ok(_)) if !entry.filter_query.is_empty()=>localized(zh,"未找到相关歌曲","No matching songs"),
                 Some(Ok(_)) => localized(zh, "暂无歌曲", "No tracks"),
             }
             .to_owned()
@@ -1786,7 +1933,7 @@ impl OnlineCatalog {
                     };
                     let fallback = detail.collection.artwork.as_deref();
                     range
-                        .filter_map(|i| detail.tracks.get(i).map(|row| row_view(i, row, fallback)))
+                        .filter_map(|i| entry.visible_rows().get(i).map(|row| row_view(i, row, fallback)))
                         .collect()
                 },
             )
@@ -1826,7 +1973,7 @@ impl OnlineCatalog {
                         .items_center()
                         .justify_center()
                         .gap(px(8.))
-                        .child(div().text_size(px(16.)).child(error))
+                        .child(div().text_size(px(if detail.is_some_and(|entry|!entry.filter_query.is_empty()){14.}else{16.})).child(error))
                         .when(detail.is_none(), |v| {
                             v.child(div().text_size(px(12.)).text_color(secondary).child(
                                 localized(
@@ -1924,7 +2071,7 @@ impl OnlineCatalog {
             .when(can_save, |d|d.cursor_pointer().hover(|s|s.bg(rgba(0x80808028)))
                 .on_click(move |_,_,cx| {
                     let _=save_weak.update(cx, |this,cx| {
-                        if cx.global::<Models>().switcher_model.read(cx).current()!=ViewSwitchMessage::OnlineCollection(id) { return; }
+                        if !matches!(cx.global::<Models>().switcher_model.read(cx).current(),ViewSwitchMessage::OnlineCollection(route_id,_) if route_id==id){return;}
                         let Some(current)=this.details.get(&id) else{return};
                         if SavedKey::from_item(&current.item)!=SavedKey::from_item(&save_item) { return; }
                         this.saved_catalog.update(cx, |host,cx| { host.toggle(save_item.clone(),cx); });
@@ -2068,7 +2215,7 @@ impl Render for OnlineCatalog {
             )
             .size_full(),
         );
-        if let ViewSwitchMessage::OnlineCollection(id) =
+        if let ViewSwitchMessage::OnlineCollection(id,_) =
             cx.global::<Models>().switcher_model.read(cx).current()
         {
             return div()
@@ -2171,5 +2318,71 @@ mod discover_play_tests {
         assert!(rows(chart("kw", DiscoverCollectionKind::Chart, "12")).is_empty());
         assert!(rows(chart("wy", DiscoverCollectionKind::Album, "12")).is_empty());
         assert!(rows(chart("wy", DiscoverCollectionKind::Chart, "99")).is_empty());
+    }
+}
+
+
+#[cfg(test)]
+mod detail_filter_tests {
+    use super::{CatalogItem,CatalogProvider,CatalogCategory,CatalogDetail,DetailEntry,DetailSort,DetailSortColumn,
+        OnlineCollectionKind,ViewSwitchMessage,online_detail_filter_index,online_detail_kind,is_online_search_route};
+    use gpui::UniformListScrollHandle;
+    fn make(id:&str,title:&str,artist:&str,album:&str)->CatalogItem{
+        CatalogItem{provider:CatalogProvider::Kuwo,category:CatalogCategory::Songs,id:id.into(),title:title.into(),artist:artist.into(),album:album.into(),album_id:None,duration_ms:None,count:None,artwork:None}
+    }
+    #[test]
+    fn online_detail_filter_preserves_server_order_and_title_suggestion_rules(){
+        let rows=vec![make("1","Same","Alpha","Album"),make("2","Other","同名","无损"),make("3","Same","Beta","Album")];
+        let idx=online_detail_filter_index(&rows);let order=[0,1,2];
+        let (filtered,s)=idx.select(&order,|i|Some(*i as i64),"same");
+        assert_eq!(filtered,vec![0,2]);assert_eq!(s,vec!["Same"]);
+        assert_eq!(idx.select(&order,|i|Some(*i as i64),"同名 无损"),(vec![1],vec![]));
+        assert!(idx.select(&order,|i|Some(*i as i64),"missing").0.is_empty());
+        assert_eq!(rows.len(),3);
+        assert_eq!(online_detail_kind(CatalogCategory::Albums),Some(OnlineCollectionKind::Album));
+        assert_eq!(online_detail_kind(CatalogCategory::Playlists),Some(OnlineCollectionKind::Playlist));
+        assert_eq!(online_detail_kind(CatalogCategory::Songs),None);
+    }
+    #[test]
+    fn detail_projection_keeps_full_collection_and_resets_on_query_clear(){
+        let mut collection=make("42","Fixture","Owner","");
+        collection.category=CatalogCategory::Playlists;
+        let tracks=vec![make("1","Same","Alpha","Album"),make("2","Other","Beta","No cover"),make("3","Same","Gamma","Other")];
+        let mut entry=DetailEntry{id:1,item:collection.clone(),result:Some(Ok(CatalogDetail{collection,
+            tracks:tracks.clone(),total:Some(3),play_count:None})),scroll:UniformListScrollHandle::new(),
+            filter_query:String::new(),sort:DetailSort::default(),projection_ready:false,filter_index:None,filtered:Vec::new(),suggestions:Vec::new()};
+        assert_eq!(entry.visible_rows(),tracks);
+        assert!(entry.refresh_filter("same",false));
+        assert_eq!(entry.visible_rows().iter().map(|r|r.id.as_str()).collect::<Vec<_>>(),vec!["1","3"]);
+        assert_eq!(entry.suggestions,vec!["Same"]);
+        assert_eq!(entry.result.as_ref().unwrap().as_ref().unwrap().tracks,tracks);
+        assert!(!entry.refresh_filter("same",false));
+        assert!(entry.refresh_filter("missing",false));assert!(entry.visible_rows().is_empty());
+        assert!(entry.refresh_filter("",false));assert_eq!(entry.visible_rows(),tracks);
+        assert!(entry.filter_index.is_none());
+        entry.sort.cycle(DetailSortColumn::Title);
+        assert!(entry.refresh_filter("",true));
+        assert_eq!(entry.visible_rows().iter().map(|r|r.id.as_str()).collect::<Vec<_>>(),vec!["2","1","3"]);
+        entry.sort.cycle(DetailSortColumn::Title);
+        entry.refresh_filter("",true);
+        assert_eq!(entry.visible_rows().iter().map(|r|r.id.as_str()).collect::<Vec<_>>(),vec!["1","3","2"]);
+        entry.clear_filter_data();assert!(entry.refresh_filter("",false));
+        assert_eq!(entry.visible_rows().iter().map(|r|r.id.as_str()).collect::<Vec<_>>(),vec!["1","3","2"]);
+        entry.sort.cycle(DetailSortColumn::Title);entry.refresh_filter("",true);
+        assert_eq!(entry.visible_rows(),tracks);
+    }
+    #[test]
+    fn collection_routes_never_submit_global_online_search(){
+        assert!(is_online_search_route(ViewSwitchMessage::OnlineDiscover));
+        assert!(is_online_search_route(ViewSwitchMessage::OnlineSearch));
+        assert!(!is_online_search_route(ViewSwitchMessage::OnlineCollection(10,OnlineCollectionKind::Album)));
+        assert!(!is_online_search_route(ViewSwitchMessage::OnlineCollection(11,OnlineCollectionKind::Playlist)));
+        let mut songs=vec![make("1","X","A","Beta"),make("2","Z","B","Alpha"),make("3","Y","C","Alpha")];
+        songs[0].duration_ms=Some(5000);songs[2].duration_ms=Some(1000);
+        let mut order=vec![0,1,2];let mut sort=DetailSort::default();
+        sort.cycle(DetailSortColumn::Duration);sort.order(&mut order,&songs);assert_eq!(order,vec![1,2,0]);
+        sort.cycle(DetailSortColumn::Duration);order=vec![0,1,2];sort.order(&mut order,&songs);assert_eq!(order,vec![0,2,1]);
+        sort.cycle(DetailSortColumn::Album);order=vec![0,1,2];sort.order(&mut order,&songs);assert_eq!(order,vec![1,2,0]);
+        assert_eq!(sort.label(DetailSortColumn::Album,"Album"),"Album  ↑");
     }
 }
