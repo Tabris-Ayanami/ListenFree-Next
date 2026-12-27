@@ -2,6 +2,7 @@
 No service accounts, personal scripts/music, external network, or fake HTTP.
 """
 import base64
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -89,8 +90,12 @@ def resolve_http(child, req, base):
                 "body":json.loads(raw)}
     return child.command({"type":"http_response","id":req["id"],"packet":packet})
 
-with ThreadingHTTPServer(("127.0.0.1",0),Server) as server:
-    threading.Thread(target=server.serve_forever,daemon=True).start()
+with ThreadingHTTPServer(("127.0.0.1",0),Server) as server, ExitStack() as cleanup:
+    # Stop select() before closing its socket, including on assertion failures.
+    listener = threading.Thread(target=server.serve_forever, daemon=True)
+    listener.start()
+    cleanup.callback(listener.join)
+    cleanup.callback(server.shutdown)
     base=f"http://127.0.0.1:{server.server_port}"
     script = r"""
 /** @name Synthetic LX
