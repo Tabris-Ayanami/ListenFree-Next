@@ -734,6 +734,50 @@ pub async fn create_playlist(pool: &SqlitePool, name: &str) -> sqlx::Result<i64>
         .last_insert_rowid())
 }
 
+/// Original Now Playing favorite menu is add-only, never the ordinary
+/// selection dialog's toggle. Bind the exact local track location at commit
+/// and create the new playlist/item atomically, so failures leave no orphan.
+#[derive(Clone, Copy, Debug)]
+pub enum FavoriteDestination<'a> { Existing(&'a Playlist), New(&'a str) }
+
+/// SQLite rowids can be reused after deletion, so the rendered menu binds
+/// the user's visible playlist name, creation time and kind as well as id.
+pub(crate) async fn verify_favorite_playlist(conn:&mut SqliteConnection,expected:&Playlist)->sqlx::Result<i64>{
+    let actual=sqlx::query_as::<_,(String,chrono::DateTime<chrono::Utc>,i64)>(
+        "SELECT name,created_at,type FROM playlist WHERE id=?")
+        .bind(expected.id).fetch_optional(&mut *conn).await?;
+    let Some((name,created,kind))=actual else{return Err(sqlx::Error::RowNotFound)};
+    let expected_kind=if expected.playlist_type==super::types::PlaylistType::User{0}else{1};
+    if name!=expected.name.0||created!=expected.created_at||kind!=expected_kind
+        || (kind!=0 && !(kind==1&&expected.is_liked_songs())){return Err(sqlx::Error::RowNotFound);}
+    Ok(expected.id)
+}
+
+pub async fn save_local_favorite(
+    pool: &SqlitePool, destination:FavoriteDestination<'_>, track_id:i64, location:&str,
+) -> sqlx::Result<(i64,bool)> {
+    let mut tx=pool.begin().await?;
+    let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM track WHERE id=? AND location=?)")
+        .bind(track_id).bind(location).fetch_one(&mut *tx).await?;
+    if !valid {return Err(sqlx::Error::RowNotFound);}
+    let playlist=match destination {
+        FavoriteDestination::Existing(expected)=>verify_favorite_playlist(&mut tx,expected).await?,
+        FavoriteDestination::New(name)=>{
+            let name=name.trim();
+            if name.is_empty(){return Err(sqlx::Error::Protocol("Empty playlist name".into()));}
+            sqlx::query(include_str!("../../../queries/playlist/create_playlist.sql"))
+                .bind(name).execute(&mut *tx).await?.last_insert_rowid()
+        }
+    };
+    let added=sqlx::query("INSERT INTO playlist_item(playlist_id,track_id,position)
+        SELECT ?1,?2,MAX(COALESCE((SELECT MAX(position) FROM playlist_item WHERE playlist_id=?1),0),
+        COALESCE((SELECT MAX(position) FROM online_playlist_item WHERE playlist_id=?1),0))+1
+        WHERE NOT EXISTS(SELECT 1 FROM playlist_item WHERE playlist_id=?1 AND track_id=?2)")
+        .bind(playlist).bind(track_id).execute(&mut *tx).await?.rows_affected()==1;
+    tx.commit().await?;
+    Ok((playlist,added))
+}
+
 pub async fn delete_playlist(pool: &SqlitePool, playlist_id: i64) -> sqlx::Result<()> {
     let query = include_str!("../../../queries/playlist/delete_playlist.sql");
 

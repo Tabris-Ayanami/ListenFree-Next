@@ -38,6 +38,7 @@
 pub(crate) mod listenfree_layout;
 mod ambient_field;
 mod overflow_layout;
+mod favorite_popup;
 mod lyric_context;
 use self::ambient_field::{AmbientField, Surface as AmbientSurface};
 use crate::ui::lyrics::row_stagger::{ROW_MIN_HEIGHT, ROW_VERTICAL_PAD, ROW_RADIUS, row_spacing, wrap_lyric_row};
@@ -1527,6 +1528,7 @@ pub struct ImmersiveView {
     player_style: NowPlayingPlayerStyle,
     overflow_controls: Entity<OverflowControls>,
     overflow_hide_task: Option<Task<()>>,
+    favorite_popup: Entity<favorite_popup::FavoritePopup>,
     poster_wall_scroll: ScrollHandle,
     /// 右侧中控卡片是否折叠收起。
     /// 鼠标是否靠近/悬停在右侧中控区（实现靠边自动显现、移开自动消失）
@@ -1657,6 +1659,7 @@ impl ImmersiveView {
         let initial_active = *cx.global::<Models>().immersive.read(cx);
         let classic_visible = cx.new(|_| initial_active);
         let overflow_controls=cx.new(|_|OverflowControls::default());
+        let favorite_popup=favorite_popup::FavoritePopup::new(cx);
         let classic_progress = ClassicProgressView::new(cx, classic_visible.clone(),overflow_controls.clone());
         let classic_lyrics = ClassicLyricsView::new(cx, classic_visible.clone(), lyrics.clone());
 
@@ -1855,6 +1858,7 @@ impl ImmersiveView {
                 player_style,
                 overflow_controls,
                 overflow_hide_task:None,
+                favorite_popup,
                 poster_wall_scroll: ScrollHandle::new(),
                 console_hovered: false,
                 media_info_open: false,
@@ -1969,6 +1973,7 @@ impl ImmersiveView {
             return;
         }
         self.stage_mode = mode;
+        self.favorite_popup.update(cx,|popup,cx|popup.reset(cx));
         self.overflow_hide_task=None;
         self.overflow_controls.update(cx,|s,cx|{s.reset();cx.notify();});
         let preference=cx.global::<SettingsGlobal>().model.read(cx).interface.now_playing_background;
@@ -2080,6 +2085,7 @@ impl ImmersiveView {
     }
 
     fn deactivate(&mut self, cx: &mut Context<Self>) {
+        self.favorite_popup.update(cx,|popup,cx|popup.reset(cx));
         self.overflow_hide_task=None;
         self.overflow_controls.update(cx,|s,cx|{s.reset();cx.notify();});
         self.ambient_field.update(cx, |field, cx| field.hide(cx));
@@ -2245,55 +2251,21 @@ impl ImmersiveView {
         .detach();
     }
 
-    fn favorite_state(&self, cx: &App) -> (bool, bool) {
-        if *self.playback_state.read(cx) == PlaybackState::Stopped
-            || self.current_track.read(cx).is_none()
-        {
-            return (false, false);
-        }
+    /// Snapshot the exact local or catalog identity at the moment the user
+    /// opens the original favorite menu. A later song change cannot retarget it.
+    fn favorite_target(&self,cx:&App)->Option<favorite_popup::Target>{
+        if *self.playback_state.read(cx)==PlaybackState::Stopped{return None;}
+        let current=self.current_track.read(cx).as_ref()?;
         #[cfg(feature="online_sources")]
         if let Some(item)=crate::ui::library::mixed_catalog::current_catalog(cx){
-            return (true,crate::ui::library::mixed_catalog::is_liked(item.provider.id(),&item.id,cx));
+            return crate::ui::library::mixed_catalog::from_catalog(&item).map(favorite_popup::Target::Online);
         }
-        let track_id = self.current_library_track.as_ref().map(|t| t.id);
-        #[cfg(feature = "kugou")]
-        let is_liked_filled = (track_id.is_some() && self.is_liked.is_some())
-            || (self.online_track.is_some() && self.is_online_liked);
-        #[cfg(not(feature = "kugou"))]
-        let is_liked_filled = track_id.is_some() && self.is_liked.is_some();
-        #[cfg(feature = "kugou")]
-        let has_track = track_id.is_some() || self.online_track.is_some();
-        #[cfg(not(feature = "kugou"))]
-        let has_track = track_id.is_some();
-        (has_track, is_liked_filled)
+        let track=self.current_library_track.as_ref()?;
+        if track.location!=*current.get_path(){return None;}
+        Some(favorite_popup::Target::Local{id:track.id,path:track.location.to_str()?.to_owned()})
     }
 
-    fn toggle_current_like(&mut self, cx: &mut Context<Self>) {
-        #[cfg(feature="online_sources")]
-        if let Some(item)=crate::ui::library::mixed_catalog::current_catalog(cx){
-            crate::ui::library::mixed_catalog::toggle_like(item,cx);
-            return;
-        }
-        let track_id = self.current_library_track.as_ref().map(|t| t.id);
-        if let Some(track_id) = track_id {
-            toggle_like(track_id, cx.entity(), cx);
-        } else {
-            #[cfg(feature = "kugou")]
-            if let Some(track) = self.online_track.clone() {
-                if self.is_online_liked {
-                    kugou_unlike_track(cx, &track);
-                } else {
-                    kugou_like_track(cx, &track);
-                }
-                self.is_online_liked = !self.is_online_liked;
-                cx.notify();
-            }
-        }
-    }
 
-    /// 针对此刻正在播放的曲目重新解析封面/名称/取色。由 `SongChanged` 与
-    /// `QueuePositionChanged` 双双触发；签名守卫让每次切歌的第二次触发变成
-    /// 空操作。
     fn resolve_track_presentation(&mut self, cx: &mut Context<Self>) {
         let (position, item) = {
             let queue = self.queue.read(cx);
@@ -3297,18 +3269,14 @@ impl ImmersiveView {
         let state = *self.playback_state.read(cx);
         let has_current_track =
             state != PlaybackState::Stopped && self.current_track.read(cx).is_some();
-        let (has_like_track, is_liked_filled) = self.favorite_state(cx);
+        let favorite_target=self.favorite_target(cx);
+        let can_favorite=favorite_target.is_some();
         let prev_volume = *self.prev_volume.read(cx);
         let (volume_target, _) = volume_toggle_target(volume, prev_volume);
         let classic_vol_icon = Self::classic_volume_icon(volume);
         let is_muted = volume <= 0.0;
         let image_gen = self.image_element_key;
         let image_key = has_current_track.then(|| self.image_key.clone()).flatten();
-
-        let liked_color = {
-            let theme = cx.global::<Theme>();
-            theme.liked_song
-        };
 
         let title_text: SharedString = if !has_current_track {
             tr!("NO_TRACK").into()
@@ -3385,48 +3353,18 @@ impl ImmersiveView {
                 )
             }).into_any_element() };
 
-        let favorite_button = Self::classic_round_button(
-            "classic-np-favorite-button",
-            layout.title_action_size,
-            has_like_track,
-        )
-        .child(
-            icon(if overflow {"!bundled:icons/listenfree-star.svg"}else if is_liked_filled { HEART_FILLED } else { HEART })
-                .size(px((layout.title_action_size * 0.56).max(14.0)))
-                .text_color(if !has_like_track {
-                    icon_disabled
-                } else if is_liked_filled {
-                    liked_color
-                } else {
-                    icon_soft
-                }),
-        )
-        .when(!has_like_track, |el| {
-            el.tooltip(build_tooltip(tr!("LIKE_UNAVAILABLE")))
-        })
-        .when(has_like_track, |el| {
-            let like_tip: SharedString = if is_liked_filled {
-                tr!("UNLIKE").into()
-            } else {
-                tr!("LIKE").into()
-            };
-            el.tooltip(build_tooltip(like_tip))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if this.uses_overflow() {
-                        // Reuse the actual shared playlist selection and creation
-                        // host; never substitute a fake favorite action.
-                        #[cfg(feature="online_sources")]
-                        if let Some(item)=crate::ui::library::mixed_catalog::current_catalog(cx) {
-                            if let Some(track)=crate::ui::library::mixed_catalog::from_catalog(&item){
-                                crate::ui::library::add_to_playlist::open_add_online_to_playlist(track,cx);return;
-                            }
-                        }
-                        if let Some(id)=this.current_library_track.as_ref().map(|t|t.id) {
-                            crate::ui::library::add_to_playlist::open_add_to_playlist(vec![id],cx);
-                        }
-                    } else {this.toggle_current_like(cx);}
-                }))
-        });
+        let favorite_anchor=if overflow{(geo.favorite.x,geo.favorite.y+geo.favorite.h)}else{
+            (layout.panel_x+layout.title_area_width-2.*layout.title_action_size-layout.title_action_gap,
+             layout.panel_y+layout.cover_size+layout.title_top_gap+(layout.title_area_height+layout.title_action_size)/2.)
+        };
+        let z=cx.global::<SettingsGlobal>().model.read(cx).interface.language.starts_with("zh");
+        let favorite_button=Self::classic_round_button("classic-np-favorite-button",layout.title_action_size,can_favorite)
+            .child(icon("!bundled:icons/listenfree-star.svg").size(px((layout.title_action_size*0.56).max(14.))).text_color(if can_favorite{icon_soft}else{icon_disabled}))
+            .tooltip(build_tooltip(if z{"收藏到“我的收藏”"}else{"Save to My Favorites"}))
+            .when_some(favorite_target,|el,target|el.on_click(cx.listener(move|this,_,_,cx|{
+                let focus=this.focus_handle.clone();
+                this.favorite_popup.update(cx,|popup,cx|popup.open(target.clone(),favorite_anchor,focus,cx));
+            })));
 
         // Original NowPlayingPage.qml mediaAction: local tracks open the
         // three-tab editor; online media uses the download icon (disabled
@@ -5029,7 +4967,7 @@ impl Render for ImmersiveView {
                     window,
                     cx,
                 );
-                return root.child(stage);
+                return root.child(stage).child(self.favorite_popup.clone());
             }
             ImmersiveStageMode::PosterWall => {
                 let viewport = window.viewport_size();

@@ -201,6 +201,14 @@ async fn append(
         .bind(&track.album).bind(&track.album_id).bind(track.duration_ms).bind(&track.artwork).execute(conn).await?;
     Ok(result.rows_affected() == 1)
 }
+/// Add-only Now Playing favorite choice, bound to the same playlist snapshot
+/// the user saw. Revalidate within the append transaction, including rowid reuse.
+pub async fn add_favorite(pool:&SqlitePool,expected:&crate::types::Playlist,track:OnlineTrackRef)->sqlx::Result<bool>{
+    let track=track.validated()?;let mut tx=pool.begin().await?;
+    let id=crate::db::verify_favorite_playlist(&mut tx,expected).await?;
+    let inserted=append(&mut tx,id,&track).await?;tx.commit().await?;Ok(inserted)
+}
+
 pub async fn add(pool: &SqlitePool, playlist_id: i64, track: OnlineTrackRef) -> sqlx::Result<bool> {
     add_at(pool, playlist_id, track, None).await
 }
@@ -567,6 +575,19 @@ mod tests {
             duration_ms: Some(2000),
             artwork: None,
         }
+    }
+    #[tokio::test]
+    async fn now_playing_online_favorite_is_add_only_and_refuses_stale_playlist() {
+        let (_dir,pool)=create_test_pool("now-playing-online-favorite").await;
+        let id=create_with_online(&pool,"Synthetic online favorites",track("61","one")).await.unwrap();
+        let snapshot=db::get_playlist(&pool,id).await.unwrap();
+        assert!(!add_favorite(&pool,&snapshot,track("61","one")).await.unwrap());
+        assert!(contains(&pool,id,"kw","61").await.unwrap());
+        sqlx::query("UPDATE playlist SET name='Renamed online' WHERE id=?").bind(id).execute(&pool).await.unwrap();
+        assert!(add_favorite(&pool,&snapshot,track("62","two")).await.is_err());
+        let current=db::get_playlist(&pool,id).await.unwrap();
+        assert!(add_favorite(&pool,&current,track("62","two")).await.unwrap());
+        assert_eq!(list(&pool,id,PlaylistTrackSortMethod::Custom).await.unwrap().len(),2);
     }
     #[tokio::test]
     async fn mixed_order_and_identity_survive_local_insert_move_remove_and_rename() {

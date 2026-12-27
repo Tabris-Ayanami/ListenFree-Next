@@ -829,3 +829,29 @@ async fn mosaic_catalog_preserves_album_identity_and_display_artist() {
         (3,"Other".to_string(),"".to_string()),
     ]);
 }
+
+#[tokio::test]
+async fn now_playing_favorite_is_identity_bound_add_only_and_new_list_is_atomic() {
+    let (_dir,pool)=crate::testing::create_test_pool("now-playing-favorite").await;
+    crate::testing::seed_library(&pool,2,5,2).await;
+    let path:String=sqlx::query_scalar("SELECT location FROM track WHERE id=1").fetch_one(&pool).await.unwrap();
+    let second:String=sqlx::query_scalar("SELECT location FROM track WHERE id=2").fetch_one(&pool).await.unwrap();
+    let (playlist,added)=save_local_favorite(&pool,FavoriteDestination::New("  Synthetic Favorite  "),1,&path).await.unwrap();
+    assert!(added);let snapshot=get_playlist(&pool,playlist).await.unwrap();assert_eq!(snapshot.name.0,"Synthetic Favorite");
+    assert_eq!(save_local_favorite(&pool,FavoriteDestination::Existing(&snapshot),1,&path).await.unwrap(),(playlist,false));
+    assert!(save_local_favorite(&pool,FavoriteDestination::Existing(&snapshot),1,&second).await.is_err());
+    assert!(save_local_favorite(&pool,FavoriteDestination::New("Stale track"),1,&second).await.is_err());
+    assert_eq!(list_playlist_tracks(&pool,playlist).await.unwrap().len(),1);
+    let stale:i64=sqlx::query_scalar("SELECT COUNT(*) FROM playlist WHERE name='Stale track'").fetch_one(&pool).await.unwrap();
+    assert_eq!(stale,0);
+    assert!(save_local_favorite(&pool,FavoriteDestination::New("Synthetic Favorite"),2,&second).await.is_err());
+    assert_eq!(list_playlist_tracks(&pool,playlist).await.unwrap().len(),1);
+    let system=sqlx::query("INSERT INTO playlist(name,type,position) VALUES('Not editable',1,999)").execute(&pool).await.unwrap().last_insert_rowid();
+    let system=get_playlist(&pool,system).await.unwrap();
+    assert!(save_local_favorite(&pool,FavoriteDestination::Existing(&system),1,&path).await.is_err());
+    sqlx::query("UPDATE playlist SET name='Renamed' WHERE id=?").bind(playlist).execute(&pool).await.unwrap();
+    assert!(save_local_favorite(&pool,FavoriteDestination::Existing(&snapshot),2,&second).await.is_err());
+    let refreshed=get_playlist(&pool,playlist).await.unwrap();
+    assert_eq!(save_local_favorite(&pool,FavoriteDestination::Existing(&refreshed),2,&second).await.unwrap(),(playlist,true));
+    assert_eq!(list_playlist_tracks(&pool,playlist).await.unwrap().len(),2);
+}

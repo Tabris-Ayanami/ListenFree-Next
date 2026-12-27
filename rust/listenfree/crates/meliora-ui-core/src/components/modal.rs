@@ -47,6 +47,7 @@ pub type OnExitHandler = dyn Fn(&mut Window, &mut App);
 pub struct Modal {
     div: Stateful<Div>,
     on_exit: Option<Rc<OnExitHandler>>,
+    corner_radius: Option<Pixels>,
 }
 
 impl Modal {
@@ -54,8 +55,13 @@ impl Modal {
         Modal {
             div: div().id("modal-fg"),
             on_exit: None,
+            corner_radius: None,
         }
     }
+
+    /// Preserve caller-specific original dialog geometry without changing
+    /// the shared optical surface or any other modal's default.
+    pub fn corner_radius(mut self,radius:Pixels)->Self{self.corner_radius=Some(radius);self}
 
     pub fn on_exit(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_exit = Some(Rc::new(handler));
@@ -136,7 +142,7 @@ impl RenderOnce for Modal {
                         .shadow_lg()
                         .border_color(theme.elevated_border_color)
                         .border_1()
-                        .rounded(px(theme.radius_lg))
+                        .rounded(self.corner_radius.unwrap_or(px(theme.radius_lg)))
                         .backdrop_filter(Material::Sheet.filters())
                         .bg(Material::Sheet.tint_color(theme.elevated_background))
                         // A bright custom canvas can project dark inherited
