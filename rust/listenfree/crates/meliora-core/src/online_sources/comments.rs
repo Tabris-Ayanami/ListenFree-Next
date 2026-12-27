@@ -34,7 +34,7 @@ fn endpoint(provider:CatalogProvider,id:&str,sort:Sort,offset:usize)->Result<Url
                 .append_pair("sid",id).append_pair("start",&offset.to_string()).append_pair("msgflag","1")
                 .append_pair("count","30").append_pair("newver","3").append_pair("uid","0");Ok(u)
         },
-        CatalogProvider::Bilibili|CatalogProvider::Kugou|CatalogProvider::Migu=>Err(CatalogError::InvalidQuery),
+        CatalogProvider::Bilibili|CatalogProvider::Kugou|CatalogProvider::Migu|CatalogProvider::Tencent=>Err(CatalogError::InvalidQuery),
     }
 }
 fn plain(v:&Value,max:usize,multiline:bool)->String{

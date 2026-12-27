@@ -16,6 +16,7 @@ pub enum CatalogProvider {
     Kuwo,
     Kugou,
     Migu,
+    Tencent,
     Netease,
     Bilibili,
 }
@@ -25,6 +26,7 @@ impl CatalogProvider {
             Self::Kuwo => "kw",
             Self::Kugou => "kg",
             Self::Migu => "mg",
+            Self::Tencent => "tx",
             Self::Netease => "wy",
             Self::Bilibili => "bili",
         }
@@ -100,7 +102,7 @@ fn endpoint(
     let mut url = match provider {
         CatalogProvider::Kuwo => Url::parse("https://search.kuwo.cn/r.s"),
         CatalogProvider::Netease => Url::parse("https://music.163.com/api/search/get/web"),
-        CatalogProvider::Bilibili|CatalogProvider::Kugou|CatalogProvider::Migu => return Err(CatalogError::UnsupportedResponse),
+        CatalogProvider::Bilibili|CatalogProvider::Kugou|CatalogProvider::Migu|CatalogProvider::Tencent => return Err(CatalogError::UnsupportedResponse),
     }
     .expect("static catalog endpoint");
     match provider {
@@ -131,7 +133,7 @@ fn endpoint(
                 .append_pair("limit", &PAGE_SIZE.to_string())
                 .append_pair("offset", &offset.to_string());
         }
-        CatalogProvider::Bilibili|CatalogProvider::Kugou|CatalogProvider::Migu => return Err(CatalogError::UnsupportedResponse),
+        CatalogProvider::Bilibili|CatalogProvider::Kugou|CatalogProvider::Migu|CatalogProvider::Tencent => return Err(CatalogError::UnsupportedResponse),
     }
     Ok(url)
 }
@@ -190,6 +192,10 @@ pub async fn search(
     query: &str,
     page: u32,
 ) -> Result<CatalogPage, CatalogError> {
+    if looks_like_local_path(query.trim()) { return Err(CatalogError::InvalidQuery); }
+    if provider == CatalogProvider::Tencent {
+        return super::qq_catalog::search(category,query,page).await;
+    }
     if provider == CatalogProvider::Bilibili {
         return super::bilibili_catalog::search(category, query, page).await;
     }
@@ -207,13 +213,19 @@ pub async fn search(
     parse_response(provider, category, &request_metadata(provider, url).await?)
 }
 
+/// Never transmit an obvious local file or UNC path as a catalog search.
+pub(super) fn looks_like_local_path(q:&str)->bool{
+    q.starts_with('/') || q.starts_with('\\') ||
+    q.get(..5).is_some_and(|p|p.eq_ignore_ascii_case("file:")) ||
+    (q.as_bytes().get(1)==Some(&b':') && q.as_bytes().get(2).is_some_and(|b|matches!(b,b'/'|b'\\')))
+}
 /// Original platform_catalog.cpp suggest endpoints, display-only. The caller
 /// invokes this on an actual focused draft after the original 180 ms debounce;
 /// never send pasted links or attempt playback/metadata from a suggestion.
 pub fn valid_suggestion_query(raw:&str)->bool{
     let q=raw.trim();
     !q.is_empty() && q.chars().count()<=MAX_QUERY_CHARS &&
-        !q.chars().any(char::is_control) &&
+        !q.chars().any(char::is_control) && !looks_like_local_path(q) &&
         !q.get(..4).is_some_and(|s|s.eq_ignore_ascii_case("http"))
         && !q.contains("://")
 }
@@ -222,6 +234,7 @@ pub async fn suggestions(provider:CatalogProvider,raw:&str)->Result<Vec<String>,
     let q=raw.trim();
     if provider==CatalogProvider::Kugou{return super::kugou_catalog::suggestions(q).await;}
     if provider==CatalogProvider::Migu{return super::migu_catalog::suggestions(q).await;}
+    if provider==CatalogProvider::Tencent{return super::qq_catalog::suggestions(q).await;}
     let body=match provider{
         CatalogProvider::Kuwo=>{
             let mut url=Url::parse("https://search.kuwo.cn/r.s").expect("fixed endpoint");
@@ -239,7 +252,7 @@ pub async fn suggestions(provider:CatalogProvider,raw:&str)->Result<Vec<String>,
             return if session.current(){result}else{Err(CatalogError::Account)};
         }
         // Original Bilibili route has no suggest endpoint.
-        CatalogProvider::Bilibili|CatalogProvider::Kugou|CatalogProvider::Migu=>return Ok(Vec::new()),
+        CatalogProvider::Bilibili|CatalogProvider::Kugou|CatalogProvider::Migu|CatalogProvider::Tencent=>return Ok(Vec::new()),
     };
     parse_suggestions(provider,&body)
 }
@@ -248,7 +261,7 @@ fn parse_suggestions(provider:CatalogProvider,data:&[u8])->Result<Vec<String>,Ca
     let (list,key)=match provider{
         CatalogProvider::Kuwo=>(root.get("abslist"),"SONGNAME"),
         CatalogProvider::Netease=>(root.pointer("/result/songs"),"name"),
-        CatalogProvider::Bilibili|CatalogProvider::Kugou|CatalogProvider::Migu=>return Ok(Vec::new()),
+        CatalogProvider::Bilibili|CatalogProvider::Kugou|CatalogProvider::Migu|CatalogProvider::Tencent=>return Ok(Vec::new()),
     };
     let Some(items)=list.and_then(Value::as_array) else{return Ok(Vec::new())};
     let mut seen=HashSet::new();
@@ -531,8 +544,7 @@ pub fn catalog_cover_url(raw: &str) -> Option<Url> {
             }
         }
         "y.gtimg.cn" => {
-            let mid=path.strip_prefix("/music/photo_new/T002R500x500M000")?.strip_suffix(".jpg")?;
-            if mid.is_empty() || mid.len()>64 || !mid.bytes().all(|b| b.is_ascii_alphanumeric()) {return None;}
+            if !crate::catalog_fields::qq_cover_path(path) {return None;}
         }
         "i0.hdslb.com" | "i1.hdslb.com" | "i2.hdslb.com" | "i3.hdslb.com" => {
             let file=path.strip_prefix("/bfs/archive/")?;
@@ -690,7 +702,7 @@ fn item(provider: CatalogProvider, category: CatalogCategory, v: &Value) -> Opti
             r.count = number(&v["trackCount"]);
             r.artwork = artwork(&v["coverImgUrl"]);
         }
-        (CatalogProvider::Bilibili|CatalogProvider::Kugou|CatalogProvider::Migu,_)=>return None,
+        (CatalogProvider::Bilibili|CatalogProvider::Kugou|CatalogProvider::Migu|CatalogProvider::Tencent,_)=>return None,
     }
     (!r.title.is_empty()).then_some(r)
 }
@@ -767,6 +779,7 @@ pub async fn collection_detail(item: &CatalogItem) -> Result<CatalogDetail, Cata
     }
     if item.provider==CatalogProvider::Kugou{return super::kugou_catalog::detail(item).await;}
     if item.provider==CatalogProvider::Migu{return super::migu_catalog::detail(item).await;}
+    if item.provider==CatalogProvider::Tencent{return super::qq_catalog::detail(item).await;}
     if item.provider == CatalogProvider::Kuwo && item.category == CatalogCategory::Playlists {
         return kuwo_playlist_detail(item).await;
     }
@@ -1240,7 +1253,7 @@ fn parse_response(
                 },
             )
         }
-        CatalogProvider::Bilibili|CatalogProvider::Kugou|CatalogProvider::Migu=>return Err(CatalogError::UnsupportedResponse),
+        CatalogProvider::Bilibili|CatalogProvider::Kugou|CatalogProvider::Migu|CatalogProvider::Tencent=>return Err(CatalogError::UnsupportedResponse),
     };
     let total = number(&parent[total_key]);
     let values = match parent.get(rows_key) {

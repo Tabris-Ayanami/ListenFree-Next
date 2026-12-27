@@ -79,6 +79,7 @@ fn validated_catalog_cover(track: &meliora_core::online_sources::lx_resolver::Au
         LxCatalogPlatform::Netease => matches!(url.host_str(), Some("p1.music.126.net" | "p2.music.126.net")),
         LxCatalogPlatform::Kuwo => matches!(url.host_str(), Some("img1.kuwo.cn" | "img2.kuwo.cn" | "img3.kuwo.cn" | "img4.kuwo.cn")),
         LxCatalogPlatform::Kugou=>matches!(url.host_str(),Some("imge.kugou.com"|"c1.kgimg.com")),
+        LxCatalogPlatform::Tencent => url.host_str() == Some("y.gtimg.cn"),
         LxCatalogPlatform::Migu=>url.host_str()==Some("d.musicapp.migu.cn"),
     };
     allowed.then(|| url.to_string())
@@ -203,7 +204,8 @@ impl<'de> serde::Deserialize<'de> for QueueItemData {
             .or(raw.duration);
         #[cfg(feature = "online_sources")]
         let path = match &raw.online_identity {
-            Some(OnlineIdentity::AuthorizedLx(track)) => track.queue_marker(),
+            Some(OnlineIdentity::AuthorizedLx(track)) if track.valid_catalog_identity() => track.queue_marker(),
+            Some(OnlineIdentity::AuthorizedLx(_)) => return Err(serde::de::Error::custom("invalid LX identity")),
             Some(OnlineIdentity::AuthorizedBili(track)) if track.valid() => track.queue_marker(),
             Some(OnlineIdentity::AuthorizedBili(_)) => return Err(serde::de::Error::custom("invalid Bili identity")),
             _ if meliora_core::online_sources::is_reserved_queue_path(&raw.path) =>

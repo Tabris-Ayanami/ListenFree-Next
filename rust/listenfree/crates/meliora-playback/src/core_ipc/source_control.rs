@@ -65,9 +65,8 @@ impl AuthorizedCoreQueue {
     pub(super) fn validate(&self) -> Result<()> {
         match &self.track {
             AuthorizedCoreTrack::Lx(track) => {
-                let id=track.track_id();let digest=track.selection().digest();
-                ensure!(!id.is_empty() && id.len()<=64 && id.bytes().all(|v|v.is_ascii_digit())
-                    && id.bytes().any(|v|v!=b'0') && track.album().chars().count()<=512
+                let digest=track.selection().digest();
+                ensure!(track.valid_catalog_identity() && track.album().chars().count()<=512
                     && !track.album().chars().any(char::is_control) && digest.len()==64
                     && digest.bytes().all(|v|v.is_ascii_hexdigit()),"invalid LX catalog identity");
             }
@@ -153,6 +152,34 @@ mod tests {
         let mut wrong=super::super::local_control::LocalItem::from_queue(restored).unwrap();
         wrong.path="https://fixture.bilivideo.com/private.m4s".into();
         assert!(super::super::local_control::LocalControl::Enqueue{items:vec![wrong]}.resolve(true).is_err());
+    }
+    #[test]
+    fn qq_core_wire_accepts_alphanumeric_mids_but_rejects_swapped_identity() {
+        use meliora_core::catalog_fields::{CatalogSourceFields, QqFields};
+        let selection: SourceSelection = serde_json::from_value(serde_json::json!({
+            "digest": "a".repeat(64), "activation": "b".repeat(32)
+        })).unwrap();
+        let catalog = CatalogItem {
+            provider: CatalogProvider::Tencent, category: CatalogCategory::Songs,
+            id: "SongMid".into(), title: "QQ".into(), artist: String::new(),
+            album: String::new(), album_id: Some("AlbumMid".into()), duration_ms: Some(6000),
+            count: None, artwork: Some("https://y.gtimg.cn/music/photo_new/T002R500x500M000AlbumMid.jpg".into()),
+            source_fields: Some(CatalogSourceFields::Qq(QqFields {
+                song_mid: "SongMid".into(), song_id: 456, media_mid: "MediaMid".into(),
+                quality_sizes: [100, 0, 300, 0],
+            })),
+        };
+        let key = AuthorizedLxTrack::from_catalog(selection.clone(), &catalog, LxQuality::Lossless).unwrap();
+        let item = QueueItemData::from_authorized_catalog(key, &catalog).unwrap();
+        let payload = AuthorizedCoreQueue::from_item(&item).unwrap().unwrap();
+        assert!(payload.clone().resolve(None).is_err());
+        let restored = payload.clone().resolve(Some(&selection)).unwrap();
+        assert_eq!(restored.get_path(), item.get_path());
+        assert_eq!(restored.catalog_cover(), catalog.artwork.as_deref());
+        let mut wrong = serde_json::to_value(&payload).unwrap();
+        wrong["track"]["track_id"] = serde_json::json!("AnotherMid");
+        let wrong: AuthorizedCoreQueue = serde_json::from_value(wrong).unwrap();
+        assert!(wrong.validate().is_err());
     }
     #[test]
     fn wire_identity_preserves_only_approved_catalog_selection_and_rejects_stale_generation() {

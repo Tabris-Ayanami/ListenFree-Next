@@ -224,13 +224,16 @@ pub(super) fn render(
     let selected_now = *selected.read(cx) == Some(key);
     let focus_flag = *focused.read(cx);
     #[cfg(feature = "online_sources")]
-    let can_play=mixed_catalog::playback_available_id(&entry.track.provider,cx);
+    let identity_ready = entry.track.provider != "tx" || entry.track.source_fields.as_ref()
+        .is_some_and(|fields| fields.valid_for("tx", &entry.track.catalog_id));
+    #[cfg(feature = "online_sources")]
+    let can_play=identity_ready && mixed_catalog::playback_available_id(&entry.track.provider,cx);
     #[cfg(feature = "online_sources")]
     let current=mixed_catalog::is_current_catalog_key(&entry.track.provider,&entry.track.catalog_id,cx);
     #[cfg(not(feature = "online_sources"))]
     let (can_play,current)=(false,false);
     #[cfg(feature="online_sources")]
-    let can_download=mixed_catalog::to_catalog(&entry.track).is_some_and(|item|crate::ui::downloads::can_request(item.provider,cx));
+    let can_download=identity_ready && mixed_catalog::to_catalog(&entry.track).is_some_and(|item|crate::ui::downloads::can_request(item.provider,cx));
     #[cfg(not(feature="online_sources"))]
     let can_download=false;
     #[cfg(feature="online_sources")]
