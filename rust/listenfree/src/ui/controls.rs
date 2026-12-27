@@ -1,6 +1,7 @@
 mod info_section;
 mod glass_light;
 mod island_motion;
+mod round_button_motion;
 mod disc_motion;
 mod listenfree_island_geometry;
 mod replaygain;
@@ -29,7 +30,6 @@ use crate::ui::{
         popover::ClosePopover,
         slider::{SLIDER_CHANGE_INTERVAL, slider},
         tooltip::{build_tooltip, tooltip_container},
-        transition::{HoverTransition, TransitionExt},
     },
     global_actions::{Next, PlayPause, Previous, StopAfterCurrent},
     models::{Models, POSITION_DISPLAY_QUANTUM_MS, PlaybackInfo},
@@ -47,6 +47,7 @@ use self::listenfree_island_geometry::{
 };
 use self::replaygain::ReplayGainButton;
 use self::island_motion::{Curve, MotionValue};
+use self::round_button_motion::{RoundButton,RoundStyle};
 use super::now_playing_morph::{Frame as MorphFrame, Source as MorphSource};
 
 const VOLUME_CLOSE_GRACE: Duration = Duration::from_millis(140);
@@ -206,54 +207,25 @@ fn transport_button(
     button_size: f32,
     glyph_size: f32,
     theme: &Theme,
-) -> HoverTransition {
-    div()
-        .size(px(button_size))
-        .rounded_full()
-        .border_1()
-        .border_color(theme.playback_button_border)
-        .bg(theme.playback_button)
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .cursor_pointer()
-        .id(id)
-        .active(|style| style.bg(theme.playback_button_active))
-        .on_mouse_down(MouseButton::Left, swallow_press)
-        .on_click(move |_, window, cx| action.dispatch(window, cx))
-        .child(icon(icon_path).size(px(glyph_size)).text_color(theme.text))
+) -> RoundButton {
+    RoundButton::new(id,button_size,glyph_size,icon_path,theme.text,true,RoundStyle::raised(theme,false))
+        .on_mouse_down(MouseButton::Left,swallow_press)
+        .on_click(move|_,window,cx|action.dispatch(window,cx))
         .tooltip(tooltip)
-        .into_transition(theme.playback_button, theme.playback_button_hover)
 }
 
 fn island_round_button(
-    id: &'static str,
-    diameter: f32,
-    enabled: bool,
-    theme: &Theme,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .size(px(diameter))
-        .rounded_full()
-        .border_1()
-        .border_color(theme.playback_button_border)
-        .bg(theme.playback_button)
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .when(enabled, |this| {
-            this.cursor_pointer()
-                .hover(|style| style.bg(theme.playback_button_hover))
-                .active(|style| style.bg(theme.playback_button_active))
-                .on_mouse_down(MouseButton::Left, swallow_press)
-        })
-        .when(!enabled, |this| {
-            this.cursor_default()
-                .on_mouse_down(MouseButton::Left, swallow_press)
-        })
+    id:&'static str,diameter:f32,glyph_size:f32,path:&'static str,color:Rgba,enabled:bool,theme:&Theme,
+)->RoundButton{
+    RoundButton::new(id,diameter,glyph_size,path,color,enabled,RoundStyle::raised(theme,false))
+        .on_mouse_down(MouseButton::Left,swallow_press)
+}
+fn prominent_round_button(id:&'static str,diameter:f32,glyph_size:f32,playing:bool,theme:&Theme)->RoundButton{
+    RoundButton::new(id,diameter,glyph_size,if playing{LISTENFREE_PAUSE}else{LISTENFREE_PLAY},
+        theme.button_primary_text,true,RoundStyle::raised(theme,true))
+        .on_mouse_down(MouseButton::Left,swallow_press)
+        .on_click(|_,window,cx|window.dispatch_action(Box::new(PlayPause),cx))
+        .tooltip(build_tooltip(play_pause_tooltip(playing)))
 }
 
 /// 播放栏 25×25 方形开关（ReplayGain 等共用外观）；保留签名以兼容 `replaygain.rs`。
@@ -475,43 +447,8 @@ impl Controls {
 
         let play_pause = context("collapsed-play-button-context")
             .with(
-                div()
-                    .size(px(pill.play_pause.width))
-                    .rounded_full()
-                    .bg(theme.button_primary)
-                    .text_color(theme.button_primary_text)
-                    .shadow_sm()
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .id("collapsed-play-button")
-                    .hover(|style| style.bg(theme.button_primary_hover))
-                    .active(|style| style.bg(theme.button_primary_active))
-                    .on_mouse_down(MouseButton::Left, swallow_press)
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(PlayPause), cx);
-                    })
-                    .when(state == PlaybackState::Playing, |div| {
-                        div.child(
-                            icon(LISTENFREE_PAUSE)
-                                .size(px(pill.play_pause_glyph_size))
-                                .text_color(theme.button_primary_text),
-                        )
-                    })
-                    .when(state != PlaybackState::Playing, |div| {
-                        div.child(
-                            icon(LISTENFREE_PLAY)
-                                .size(px(pill.play_pause_glyph_size))
-                                .text_color(theme.button_primary_text),
-                        )
-                    })
-                    .tooltip(build_tooltip(play_pause_tooltip(
-                        state == PlaybackState::Playing,
-                    )))
-                    ,
+                prominent_round_button("collapsed-play-button",pill.play_pause.width,
+                    pill.play_pause_glyph_size,state==PlaybackState::Playing,theme),
             )
             .child(menu().item(menu_check_item(
                 "collapsed-stop-after-current-menu-item",
@@ -525,8 +462,8 @@ impl Controls {
         // QML chevronDown rotated −90° about (12,12). Use the identical original
         // static right SVG; upstream observed DirectX runtime-transform displacement.
         let expand_button =
-            island_round_button("floating-expand-button", pill.expand.width, true, theme)
-                .child(icon(if target_collapsed { LISTENFREE_CHEVRON_RIGHT } else { LISTENFREE_CHEVRON_LEFT }).size(px(pill.expand_glyph_size)).text_color(theme.text))
+            island_round_button("floating-expand-button",pill.expand.width,pill.expand_glyph_size,
+                if target_collapsed{LISTENFREE_CHEVRON_RIGHT}else{LISTENFREE_CHEVRON_LEFT},theme.text,true,theme)
                 .tooltip(build_tooltip(if target_collapsed { tr!("EXPAND_PLAYER", "Expand Player") } else { tr!("COLLAPSE_PLAYER", "Collapse Player") }))
                 .on_click(move |_, _, cx| {
                     collapsed.update(cx, |v, cx| {
@@ -812,7 +749,6 @@ impl Render for PlaybackSection {
             window.viewport_size().width.into(),
             IslandExtrasPolicy::MelioraRetained,
         );
-        let icon_size = px(geom.button_glyph_size);
 
         div()
             .flex()
@@ -830,43 +766,8 @@ impl Render for PlaybackSection {
             .child(
                 context("header-play-button-context")
                     .with(
-                        div()
-                            .size(px(geom.button_size))
-                            .rounded_full()
-                            .bg(theme.button_primary)
-                            .text_color(theme.button_primary_text)
-                            .shadow_sm()
-                            .relative()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .id("header-play-button")
-                            .hover(|style| style.bg(theme.button_primary_hover))
-                            .active(|style| style.bg(theme.button_primary_active))
-                            .on_mouse_down(MouseButton::Left, swallow_press)
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(PlayPause), cx);
-                            })
-                            .when(state == PlaybackState::Playing, |div| {
-                                div.child(
-                                    icon(LISTENFREE_PAUSE)
-                                        .size(icon_size)
-                                        .text_color(theme.button_primary_text),
-                                )
-                            })
-                            .when(state != PlaybackState::Playing, |div| {
-                                div.child(
-                                    icon(LISTENFREE_PLAY)
-                                        .size(icon_size)
-                                        .text_color(theme.button_primary_text),
-                                )
-                            })
-                            .tooltip(build_tooltip(play_pause_tooltip(
-                                state == PlaybackState::Playing,
-                            )))
-                            ,
+                        prominent_round_button("header-play-button",geom.button_size,
+                            geom.button_glyph_size,state==PlaybackState::Playing,theme),
                     )
                     .child(menu().item(menu_check_item(
                         "stop-after-current-menu-item",
@@ -1793,7 +1694,6 @@ impl Render for SecondaryControls {
             window.viewport_size().width.into(),
             IslandExtrasPolicy::MelioraRetained,
         );
-        let icon_size = px(geom.button_glyph_size);
 
         let (has_track, is_liked_filled) = self.info_section.read(cx).favorite_state(cx);
 
@@ -1817,22 +1717,9 @@ impl Render for SecondaryControls {
         let collapsed = self.collapsed.clone();
 
         // 1. 收藏按钮（ListenFree 首位）
-        let favorite_button = island_round_button("info-like", geom.button_size, has_track, theme)
-            .child(
-                icon(if is_liked_filled {
-                    LISTENFREE_HEART_FILLED
-                } else {
-                    LISTENFREE_HEART
-                })
-                .size(icon_size)
-                .text_color(if !has_track {
-                    theme.text_disabled
-                } else if is_liked_filled {
-                    theme.liked_song
-                } else {
-                    theme.text
-                }),
-            )
+        let favorite_button=island_round_button("info-like",geom.button_size,geom.button_glyph_size,
+            if is_liked_filled{LISTENFREE_HEART_FILLED}else{LISTENFREE_HEART},
+            if is_liked_filled&&has_track{theme.liked_song}else{theme.text},has_track,theme)
             .when(!has_track, |this| {
                 this.tooltip(build_tooltip(tr!("LIKE_UNAVAILABLE", "No library track")))
             })
@@ -1850,27 +1737,17 @@ impl Render for SecondaryControls {
             });
 
         // Original RoundIconButton: short cycle, hold 700 ms for Endless.
-        let mode_base = div().id("floating-mode-button").size(px(geom.button_size))
-            .rounded_full().border_1().border_color(theme.playback_button_border)
-            .bg(theme.playback_button).flex().items_center().justify_center().flex_shrink_0()
-            .cursor_pointer().hover(|s|s.bg(theme.playback_button_hover)).active(|s|s.bg(theme.playback_button_active));
-        let bg = theme.background_primary;
-        let dark = (0.2126*bg.red + 0.7152*bg.green + 0.0722*bg.blue) < 0.5;
-        let mode_button = original_mode_button::original_mode_button(mode_base, "floating-mode-button",
-            geom.button_size, geom.button_glyph_size, if dark { rgb(0xeef2f5) } else { rgb(0x394149) }, dark, window, cx);
+        let mode_base=div().id("floating-mode-button").size(px(geom.button_size))
+            .rounded_full().flex().items_center().justify_center().flex_shrink_0().cursor_pointer();
+        let bg=theme.background_primary;
+        let dark=(0.2126*bg.red+0.7152*bg.green+0.0722*bg.blue)<0.5;
+        let mode_button=original_mode_button::original_mode_button(mode_base,"floating-mode-button",
+            geom.button_size,geom.button_glyph_size,if dark{rgb(0xeef2f5)}else{rgb(0x394149)},dark,true,window,cx);
         let theme = meliora_ui_core::canvas_background::glass_theme(cx);
 
         // 3. 队列按钮（保持与右侧歌词面板互斥）
-        let queue_button = island_round_button("queue-button", geom.button_size, true, theme)
-            .child(
-                icon(LISTENFREE_QUEUE)
-                    .size(icon_size)
-                    .text_color(if queue_active {
-                        theme.playback_button_toggled
-                    } else {
-                        theme.text
-                    }),
-            )
+        let queue_button=island_round_button("queue-button",geom.button_size,geom.button_glyph_size,LISTENFREE_QUEUE,
+            if queue_active{theme.playback_button_toggled}else{theme.text},true,theme)
             .tooltip(build_tooltip(tr!("QUEUE_TITLE")))
             .on_click(move |_, _, cx| {
                 let next = !*show_queue.read(cx);
@@ -1931,11 +1808,10 @@ impl Render for SecondaryControls {
                 let _ = weak_for_button_wheel.update(cx, |this, cx| this.cancel_volume_drag(cx));
                 let delta = volume_scroll_delta(ev);
                 cx.global::<PlaybackInterface>()
-                    .set_volume(f64::clamp(volume + delta, 0.0, 1.0));
+                    .adjust_volume(delta.clamp(-1.0, 1.0));
             })
             .child(
-                island_round_button("volume-button", geom.button_size, true, theme)
-                    .child(icon(volume_icon).size(icon_size).text_color(theme.text))
+                island_round_button("volume-button",geom.button_size,geom.button_glyph_size,volume_icon,theme.text,true,theme)
                     .when(capsule_visible, |button| button.opacity(0.0))
                     .on_click(move |_, _, cx| {
                         let _ =
@@ -1995,11 +1871,7 @@ impl Render for SecondaryControls {
                             let _ = weak_for_capsule_wheel
                                 .update(cx, |this, cx| this.cancel_volume_drag(cx));
                             let delta = volume_scroll_delta(ev);
-                            cx.global::<PlaybackInterface>().set_volume(f64::clamp(
-                                volume + delta,
-                                0.0,
-                                1.0,
-                            ));
+                            cx.global::<PlaybackInterface>().adjust_volume(delta.clamp(-1.0, 1.0));
                         })
                         .when(content_visible, |card| card.child(
                             div()
@@ -2046,25 +1918,15 @@ impl Render for SecondaryControls {
                         ))
                         .child(div().flex_1())
                         .child(
-                            div()
-                                .id("volume-capsule-mute-button")
-                                .flex_shrink_0()
-                                .size(px(capsule_w))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|style| style.bg(theme.playback_button_hover))
-                                .active(|style| style.bg(theme.playback_button_active))
+                            RoundButton::new("volume-capsule-mute-button",capsule_w,geom.button_glyph_size,
+                                volume_icon,theme.text,true,RoundStyle::flat(dark))
                                 .on_mouse_down(MouseButton::Left, swallow_press)
                                 .on_click(move |_, _, cx| {
                                     let _ = weak_for_capsule_mute
                                         .update(cx, |this, cx| this.cancel_volume_drag(cx));
                                     cx.global::<PlaybackInterface>().set_volume(volume_target);
                                 })
-                                .tooltip(build_tooltip(volume_mute_tooltip(volume <= 0.0)))
-                                .child(icon(volume_icon).size(icon_size).text_color(theme.text)),
+                                .tooltip(build_tooltip(volume_mute_tooltip(volume <= 0.0))),
                         ),
                 ))
             });
@@ -2072,8 +1934,7 @@ impl Render for SecondaryControls {
         // 5. 收起按钮（ListenFree 末位：仅 UI 层收起为 166×62 胶囊，不停播）
         // QML chevronDown +90° about (12,12) pre-rotated in the derived SVG.
         let collapse_button =
-            island_round_button("floating-collapse-button", geom.button_size, true, theme)
-                .child(icon(LISTENFREE_CHEVRON_LEFT).size(icon_size).text_color(theme.text))
+            island_round_button("floating-collapse-button",geom.button_size,geom.button_glyph_size,LISTENFREE_CHEVRON_LEFT,theme.text,true,theme)
                 .tooltip(build_tooltip(tr!("COLLAPSE_PLAYER", "Collapse Player")))
                 .on_click(move |_, _, cx| {
                     collapsed.update(cx, |v, cx| {

@@ -119,6 +119,7 @@ pub(crate) fn original_mode_button(
     glyph: f32,
     color: Rgba,
     dark: bool,
+    raised: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> Stateful<Div> {
@@ -143,8 +144,13 @@ pub(crate) fn original_mode_button(
     let outside = state.clone();
     let hover = state.clone();
     let click = state.clone();
+    let surface=if raised {
+        use super::round_button_motion::{RoundButton,RoundStyle};
+        let theme=meliora_ui_core::canvas_background::glass_theme(cx);
+        RoundButton::new("floating-mode-surface",diameter,glyph,path,color,true,RoundStyle::raised(theme,false)).into_any_element()
+    }else{icon(path).size(px(glyph)).text_color(color).into_any_element()};
     base.relative()
-        .child(icon(path).size(px(glyph)).text_color(color))
+        .child(surface)
         .tooltip(mode_tooltip)
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             let serial = down.update(cx, |s, cx| {

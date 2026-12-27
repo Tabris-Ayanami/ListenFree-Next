@@ -3404,7 +3404,7 @@ impl ImmersiveView {
             .hover(|s|s.bg(Rgba::new(1.0,1.0,1.0,0.14))).active(|s|s.bg(Rgba::new(1.0,1.0,1.0,0.24)));
         let mode_button = crate::ui::controls::original_mode_button::original_mode_button(
             mode_base,"classic-np-mode-button",layout.mode_button_size,
-            classic_round_glyph_size(layout.mode_button_size), Rgba::new(0.957,0.945,0.949,1.), true, window,cx);
+            classic_round_glyph_size(layout.mode_button_size), Rgba::new(0.957,0.945,0.949,1.), true, false, window,cx);
 
         // ListenFree Classic 走带顺序：模式 → 上首 → 播放/暂停 → 下首 → 音效。
         let transport_row = div()
