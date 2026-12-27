@@ -30,3 +30,5 @@ They are used through the existing GPUI SVG tint path as QML `IconGlyph` did thr
 - Now Playing HeaderGlyph: byte-exact owner `moon.svg` / `sun.svg` from the same pinned icon directory; used in the original 32px theme control. SHA-256:
   - 32af755c4b7be1095239f0e4a178e239d72c5740f9f09aea443814494ebbcd61  listenfree-moon.svg
   - 382bc414334d94e68365c9d4467bf565853db2ee3e16ef3cf35bc696b5a3bf95  listenfree-sun.svg
+
+- Original immersive footer: byte-exact owner `equalizer.svg` and `adjustments.svg` from ListenFree-desktop `09e69cfe03520709aa6b131adbda131516214371`; `listenfree-equalizer.svg` SHA-256 `98bff31311a0fea031749711271b3c9d1cb00475e33ec3a277bc12ba0cee027a`, `listenfree-adjustments.svg` SHA-256 `59c7a8be8bd96c02893c6ef8a40b1f9244f2e47118524635b74b35a2ff7e9cfb`.

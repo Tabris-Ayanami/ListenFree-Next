@@ -190,3 +190,7 @@ The GPUI image path now supports the original full-height artwork's horizontal a
 ## Now Playing lyric/comment door
 
 A dedicated `with_flip_layer` path permits a safe near-edge-on ±89.5° Y-axis plane using the existing projective layer and shader, while the ordinary carousel keeps its original ±60° defensive clamp. The real product swaps front/back at 90°, follows the original 280ms spline, and composites only during motion; settled faces paint directly. The Vulkan llvmpipe software-device probe exercised both near-edge directions and the existing inverse projection, clipping, reflection/fade and region-only clear. This is actual shader output, not a physical GPU performance or whole-player screenshot claim.
+
+## Original immersive article and atmospheric light
+
+`with_article_glyphs` applies the camera's affine scale and optional clockwise quarter-turn to native text atlas sprites; color glyph tiles use the corresponding inverse UV rotation, preserving rectangular emoji and ordinary text. The article shapes only visible runs and current/recent glyph marks, with two raster tiers to keep zoomed type sharp. The original atmosphere shader (`ListenFree-desktop` pinned `09e69cfe03520709aa6b131adbda131516214371`, `music_player_desktop/shaders/immersive-atmosphere.frag`) is translated into the existing D3D11/WGPU/Metal quad background ABI as two tags, with no extra offscreen texture: the 12-logical-pixel FFT-driven rim and paper fog. The GPU probe checks edge cutoffs at DPR 1/2 and moving fog; actual Windows visual and power acceptance remains separate.

@@ -45,7 +45,7 @@ impl ChangePolicy {
 }
 
 #[derive(Clone, Copy)]
-struct OriginalProgress { thickness: f32, bottom: bool, compact: bool, dark: bool, motion_ms: u64 }
+struct OriginalProgress { thickness: f32, bottom: bool, compact: bool, dark: bool, motion_ms: u64, show_handle:bool }
 #[derive(Clone, Copy)]
 struct HandleWidth { from: f32, target: f32, started: Instant }
 impl HandleWidth {
@@ -189,7 +189,12 @@ impl Slider {
     /// aligned track, and independently animated capsule handle. Other slider
     /// users keep their established paint and interaction paths.
     pub fn original_progress(mut self, thickness:f32, bottom:bool, compact:bool, dark:bool, motion_ms:u64) -> Self {
-        self.original_progress=Some(OriginalProgress {thickness,bottom,compact,dark,motion_ms}); self
+        self.original_progress=Some(OriginalProgress {thickness,bottom,compact,dark,motion_ms,show_handle:true}); self
+    }
+
+    /// Original immersive progress strip has no capsule handle.
+    pub fn original_progress_no_handle(mut self) -> Self {
+        if let Some(p)=&mut self.original_progress{p.show_handle=false;}self
     }
 
     pub fn change_interval(mut self, interval: Duration) -> Self {
@@ -349,7 +354,7 @@ impl Element for Slider {
             None => prop_value,
         };
         paint_fill(fill, window);
-        if let Some(original)=self.original_progress {
+        if let Some(original)=self.original_progress.filter(|p|p.show_handle) {
             let hover=hitbox.is_hovered(window);
             let drag=drag_entity.as_ref().is_some_and(|s|s.read(cx).dragging);
             let target=if original.compact { if drag{12.}else if hover{11.}else{10.} }

@@ -102,6 +102,7 @@ fn category(key: &str) -> Option<&'static str> {
         "appearance.albumLayout"
         | "nowPlaying.playerStyle"
         | "nowPlaying.backgroundStyle"
+        | "immersive.background" | "immersive.lyricStyle" | "immersive.visualization" | "immersive.visualHeight" | "immersive.hideDelay"
         | "lyrics.chineseConversion"
         | "lyrics.alignment"
         | "lyrics.currentLineAnchor"
@@ -168,6 +169,11 @@ fn values(s: &Settings) -> Values {
     }
     add("nowPlaying.playerStyle", json!(s.interface.now_playing_player_style.setting_value()));
     add("nowPlaying.backgroundStyle", json!(s.interface.now_playing_background.setting_value()));
+    add("immersive.background",json!(&s.interface.immersive.background));
+    add("immersive.lyricStyle",json!(&s.interface.immersive.lyric_style));
+    add("immersive.visualization",json!(&s.interface.immersive.visualization));
+    add("immersive.visualHeight",json!(s.interface.immersive.height()));
+    add("immersive.hideDelay",json!(s.interface.immersive.delay()));
     add(
         "appearance.albumLayout",
         json!(s.interface.album_layout.setting_value()),
@@ -333,6 +339,11 @@ fn set(s: &mut Settings, key: &str, v: &Value) -> Result<()> {
         "nowPlaying.backgroundStyle" => {
             s.interface.now_playing_background = meliora_settings::interface::NowPlayingBackgroundStyle::parse(enum_text(v, &["SolidMaterial", "BlurredArtwork","DynamicFlow"])?);
         }
+        "immersive.background" => s.interface.immersive.background=enum_text(v,&["aura","blur","mv"])?.into(),
+        "immersive.lyricStyle" => s.interface.immersive.lyric_style=enum_text(v,&["fume","classic","cadenza","partita","cappella","tilt","claddagh","diorama","monet","pendolo","sonnet","tempera","still"])?.into(),
+        "immersive.visualization" => s.interface.immersive.visualization=enum_text(v,&["none","spectrum","ambient"])?.into(),
+        "immersive.visualHeight" => s.interface.immersive.visual_height=v.as_u64().filter(|n|(40..=240).contains(n)).ok_or("invalid immersive height")? as u16,
+        "immersive.hideDelay" => s.interface.immersive.hide_delay=v.as_u64().filter(|n|(1..=10).contains(n)).ok_or("invalid immersive hide delay")? as u8,
         "appearance.albumLayout" => {
             s.interface.album_layout = match enum_text(v, &["Flow", "Grid", "Mosaic"])? {
                 "Grid" => AlbumLayout::Grid,
@@ -702,6 +713,15 @@ mod tests {
                 .background_mask,
             0
         );
+    }
+    #[test]
+    fn original_immersive_preferences_survive_backup_and_defaults() {
+        let mut source=Settings::default();let prefs=&mut source.interface.immersive;
+        prefs.background="blur".into();prefs.lyric_style="partita".into();prefs.visualization="ambient".into();prefs.visual_height=200;prefs.hide_delay=8;
+        let raw=export_bytes(&source,&ids(&["appearance"]),true).unwrap();
+        let imported=inspect(&raw).unwrap().apply(&Settings::default(),&ids(&["appearance"])).unwrap();
+        assert_eq!(imported.interface.immersive,source.interface.immersive);
+        assert_eq!(reset(&imported,&ids(&["appearance"])).unwrap().interface.immersive,meliora_settings::interface::ImmersivePreferences::default());
     }
     #[test]
     fn original_lyric_chinese_conversion_portable_and_resettable() {

@@ -193,6 +193,24 @@ impl TrayIconStyle {
     }
 }
 
+/// Original ImmersiveStage.qml / settings_schema.h, separate from NowPlaying.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImmersivePreferences {
+    pub background: String,
+    pub lyric_style: String,
+    pub visualization: String,
+    pub visual_height: u16,
+    pub hide_delay: u8,
+}
+impl Default for ImmersivePreferences {
+    fn default()->Self {Self{background:"aura".into(),lyric_style:"fume".into(),visualization:"none".into(),visual_height:112,hide_delay:3}}
+}
+impl ImmersivePreferences {
+    pub fn height(&self)->u16 {self.visual_height.clamp(40,240)}
+    pub fn delay(&self)->u8 {self.hide_delay.clamp(1,10)}
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct InterfaceSettings {
     #[serde(default = "default_language")]
@@ -221,6 +239,8 @@ pub struct InterfaceSettings {
     pub now_playing_background: NowPlayingBackgroundStyle,
     #[serde(default, deserialize_with = "crate::deserialize_lenient")]
     pub now_playing_player_style: NowPlayingPlayerStyle,
+    #[serde(default)]
+    pub immersive: ImmersivePreferences,
     #[serde(default, deserialize_with = "crate::deserialize_lenient")]
     pub background_mode: BackgroundMode,
     /// Original QColor, packed RRGGBBAA (preserves non-percent alpha bytes).
@@ -421,6 +441,7 @@ impl Default for InterfaceSettings {
             album_layout: AlbumLayout::default(),
             now_playing_background: NowPlayingBackgroundStyle::default(),
             now_playing_player_style: NowPlayingPlayerStyle::default(),
+            immersive: ImmersivePreferences::default(),
             background_mode: BackgroundMode::AutoCover,
             background_color_rgba: default_background_color(),
             background_auto_blur_px: None,

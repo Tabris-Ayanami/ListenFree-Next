@@ -213,6 +213,7 @@ fn main() {
             },
         ],
     });
+    verify_atmosphere(&dev,&q,&shader,&g0layout,&g0);
     let extent = w::Extent3d {
         width: N,
         height: N,
@@ -449,4 +450,23 @@ fn main() {
     println!(
         "Verified {checked} interior GPU samples against inverse projection, stage clipping, vertical flip/fade and region-only clear."
     );
+}
+
+fn verify_atmosphere(dev:&w::Device,q:&w::Queue,shader:&w::ShaderModule,g0layout:&w::BindGroupLayout,g0:&w::BindGroup) {
+    let instances=dev.create_bind_group_layout(&w::BindGroupLayoutDescriptor{label:None,entries:&[w::BindGroupLayoutEntry{binding:0,visibility:w::ShaderStages::VERTEX_FRAGMENT,ty:w::BindingType::Buffer{ty:w::BufferBindingType::Storage{read_only:true},has_dynamic_offset:false,min_binding_size:None},count:None}]});
+    let layout=dev.create_pipeline_layout(&w::PipelineLayoutDescriptor{label:None,bind_group_layouts:&[Some(g0layout),Some(&instances)],immediate_size:0});
+    let pipe=dev.create_render_pipeline(&w::RenderPipelineDescriptor{label:Some("actual article atmosphere quads"),layout:Some(&layout),vertex:w::VertexState{module:shader,entry_point:Some("vs_quad"),buffers:&[],compilation_options:Default::default()},fragment:Some(w::FragmentState{module:shader,entry_point:Some("fs_quad"),targets:&[Some(w::ColorTargetState{format:w::TextureFormat::Rgba8Unorm,blend:None,write_mask:w::ColorWrites::ALL})],compilation_options:Default::default()}),primitive:w::PrimitiveState{topology:w::PrimitiveTopology::TriangleStrip,..Default::default()},depth_stencil:None,multisample:Default::default(),multiview_mask:None,cache:None});
+    let extent=w::Extent3d{width:N,height:N,depth_or_array_layers:1};
+    let texture=dev.create_texture(&w::TextureDescriptor{label:None,size:extent,mip_level_count:1,sample_count:1,dimension:w::TextureDimension::D2,format:w::TextureFormat::Rgba8Unorm,usage:w::TextureUsages::RENDER_ATTACHMENT|w::TextureUsages::COPY_SRC,view_formats:&[]});let view=texture.create_view(&Default::default());
+    let render=|background:gpui::Background|{
+        let bounds=b(0.,0.,N as f32,N as f32);let quad=Quad{bounds,content_mask:ContentMask{bounds},background,..Default::default()};
+        let storage=dev.create_buffer_init(&w::util::BufferInitDescriptor{label:None,contents:bytes(&[quad]),usage:w::BufferUsages::STORAGE});let g1=dev.create_bind_group(&w::BindGroupDescriptor{label:None,layout:&instances,entries:&[w::BindGroupEntry{binding:0,resource:storage.as_entire_binding()}]});
+        let read=dev.create_buffer(&w::BufferDescriptor{label:None,size:(N*N*4)as u64,usage:w::BufferUsages::COPY_DST|w::BufferUsages::MAP_READ,mapped_at_creation:false});
+        let mut enc=dev.create_command_encoder(&Default::default());{let mut pass=enc.begin_render_pass(&w::RenderPassDescriptor{label:None,color_attachments:&[Some(w::RenderPassColorAttachment{view:&view,resolve_target:None,depth_slice:None,ops:w::Operations{load:w::LoadOp::Clear(w::Color::TRANSPARENT),store:w::StoreOp::Store}})],depth_stencil_attachment:None,..Default::default()});pass.set_pipeline(&pipe);pass.set_bind_group(0,g0,&[]);pass.set_bind_group(1,&g1,&[]);pass.draw(0..4,0..1);}
+        enc.copy_texture_to_buffer(w::TexelCopyTextureInfo{texture:&texture,mip_level:0,origin:w::Origin3d::ZERO,aspect:w::TextureAspect::All},w::TexelCopyBufferInfo{buffer:&read,layout:w::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(N*4),rows_per_image:Some(N)}},extent);q.submit([enc.finish()]);let slice=read.slice(..);let (tx,rx)=mpsc::channel();slice.map_async(w::MapMode::Read,move|r|tx.send(r).unwrap());dev.poll(w::PollType::wait_indefinitely()).unwrap();rx.recv().unwrap().unwrap();let out=slice.get_mapped_range().to_vec();read.unmap();out
+    };
+    let alpha=|data:&[u8],x:u32,y:u32|data[((y*N+x)*4+3)as usize];
+    let band=[0.9,0.45,0.1];let a=render(gpui::immersive_rim(band,1.));let a2=render(gpui::immersive_rim(band,2.));let quiet=render(gpui::immersive_rim([0.;3],1.));assert!(alpha(&a,0,64)>alpha(&quiet,0,64));assert_eq!(alpha(&a,12,64),0);assert_eq!(alpha(&a2,24,64),0);assert!(alpha(&a2,12,64)>0);assert_eq!(alpha(&a,64,64),0);
+    for y in 12..N-12{for x in 12..N-12{assert_eq!(alpha(&a,x,y),0);}}
+    let p=render(gpui::article_fog(0.));let p2=render(gpui::article_fog(2.));let max=p.chunks_exact(4).map(|v|v[3]).max().unwrap();assert!(max>0&&max<32);assert_ne!(p,p2);println!("Actual GPU immersive rim: 12 logical px cutoff at DPR 1 and 2; native article fog phase and bounded alpha verified.");
 }

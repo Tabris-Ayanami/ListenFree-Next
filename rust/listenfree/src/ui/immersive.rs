@@ -40,6 +40,9 @@ mod ambient_field;
 mod overflow_layout;
 mod favorite_popup;
 mod comment_flip;
+mod fume_layout;
+mod fume_view;
+mod original_stage;
 #[cfg(feature="online_sources")]
 mod comments_panel;
 mod lyric_context;
@@ -205,6 +208,7 @@ pub enum ImmersiveStageMode {
     Classic,
     PosterWall,
     KineticLyrics,
+    Original,
 }
 
 /// crossfade 槽位内容：`(封面键, 元素 id 代数, 该图解码时的设备像素目标尺寸)`。
@@ -1525,6 +1529,7 @@ pub struct ImmersiveView {
     cover_in_transition: bool,
     /// 沉浸模式下的舞台展示形态：Classic（ListenFree 经典双栏）、PosterWall（瀑布流海报墙）、KineticLyrics（随意跳动巨幕歌词）。
     stage_mode: ImmersiveStageMode,
+    original_stage: original_stage::OriginalStage,
     classic_visible: Entity<bool>,
     classic_lyrics_visible: Entity<bool>,
     comments_open: bool,
@@ -1719,7 +1724,7 @@ impl ImmersiveView {
                     let _ = this.track_lyric_line(pos_ms);
                     return;
                 }
-                let mut needs_repaint = this.track_lyric_line(pos_ms);
+                let mut needs_repaint = this.track_lyric_line(pos_ms) || this.stage_mode==ImmersiveStageMode::Original;
                 // 仅当切行或当前行存在活跃飞行的逐字变色时才重绘；
                 // 纯文本行、字间呼吸停顿或尾音结束后的间奏期，各字形像素完全静止，直接停火。
                 if !needs_repaint && this.has_active_lyric_animation() {
@@ -1773,8 +1778,10 @@ impl ImmersiveView {
                     this.overflow_controls.update(cx,|s,cx|{s.reset();cx.notify();});
                     if this.active {cx.notify();}
                 }
-                let next_background=if this.uses_overflow(){NowPlayingBackgroundStyle::BlurredArtwork}else{preference};
+                let next_background=if this.stage_mode==ImmersiveStageMode::Original {if model.read(cx).interface.immersive.background=="aura"{NowPlayingBackgroundStyle::DynamicFlow}else{NowPlayingBackgroundStyle::BlurredArtwork}}else if this.uses_overflow(){NowPlayingBackgroundStyle::BlurredArtwork}else{preference};
                 this.set_background_style(next_background,cx);
+                this.sync_spectrum_viewers(cx);
+                if this.active&&this.stage_mode==ImmersiveStageMode::Original {cx.notify();}
                 if next_lyrics != this.lyrics_stage_options {
                     this.lyrics_stage_options = next_lyrics;
                     if this.active && this.stage_mode == ImmersiveStageMode::KineticLyrics { cx.notify(); }
@@ -1802,6 +1809,7 @@ impl ImmersiveView {
                 // 读值缓存无条件更新（视图隐藏期间也不能落伍，否则激活后
                 // 泵判据是陈值）；notify 行为保持原样。
                 this.playing = *state.read(cx) == PlaybackState::Playing;
+                this.sync_spectrum_viewers(cx);
                 if this.active {
                     cx.notify();
                 }
@@ -1852,7 +1860,7 @@ impl ImmersiveView {
                 };
             if let Some(spectrum) = &spectrum_data {
                 cx.observe(spectrum, |this, _, cx| {
-                    if this.active && this.stage_mode == ImmersiveStageMode::KineticLyrics {
+                    if this.active && (this.stage_mode == ImmersiveStageMode::KineticLyrics || (this.stage_mode==ImmersiveStageMode::Original && matches!(cx.global::<SettingsGlobal>().model.read(cx).interface.immersive.visualization.as_str(),"spectrum"|"ambient"))) {
                         cx.notify();
                     }
                 })
@@ -1865,6 +1873,7 @@ impl ImmersiveView {
                 active: initial_active,
                 cover_in_transition: false,
                 stage_mode: ImmersiveStageMode::Classic,
+                original_stage: Default::default(),
                 classic_visible,
                 classic_lyrics_visible,
                 comments_open:false,
@@ -2030,14 +2039,15 @@ impl ImmersiveView {
             return;
         }
         self.stage_mode = mode;
+        self.original_stage.reset();
         self.reset_comments(cx);
         self.favorite_popup.update(cx,|popup,cx|popup.reset(cx));
         self.overflow_hide_task=None;
         self.overflow_controls.update(cx,|s,cx|{s.reset();cx.notify();});
         let preference=cx.global::<SettingsGlobal>().model.read(cx).interface.now_playing_background;
-        self.set_background_style(if self.uses_overflow(){NowPlayingBackgroundStyle::BlurredArtwork}else{preference},cx);
+        self.set_background_style(if mode==ImmersiveStageMode::Original {if cx.global::<SettingsGlobal>().model.read(cx).interface.immersive.background=="aura"{NowPlayingBackgroundStyle::DynamicFlow}else{NowPlayingBackgroundStyle::BlurredArtwork}}else if self.uses_overflow(){NowPlayingBackgroundStyle::BlurredArtwork}else{preference},cx);
         self.media_info_open = false;
-        self.sync_spectrum_viewers();
+        self.sync_spectrum_viewers(cx);
         self.sync_classic_visible(cx);
         cx.notify();
     }
@@ -2102,8 +2112,8 @@ impl ImmersiveView {
     /// 1s 驻车档（~94 次 FFT/s 后台 CPU 与 30 次/s 主线程实体更新全部归
     /// 零）；频谱 observer 的 notify 本就按舞台门控（见 new 里的观察者），
     /// 这里管的是分析器与数据产出本身。
-    fn sync_spectrum_viewers(&mut self) {
-        let want = self.active && self.stage_mode == ImmersiveStageMode::KineticLyrics;
+    fn sync_spectrum_viewers(&mut self,cx:&App) {
+        let want = self.active && (self.stage_mode == ImmersiveStageMode::KineticLyrics || (self.stage_mode==ImmersiveStageMode::Original && self.playing && matches!(cx.global::<SettingsGlobal>().model.read(cx).interface.immersive.visualization.as_str(),"spectrum"|"ambient")));
         if want == self.spectrum_viewers_registered {
             return;
         }
@@ -2138,18 +2148,19 @@ impl ImmersiveView {
         self.sync_lyrics(cx);
         // 同首歌重进（resolve 早退）时 resolve 里的预取不会执行，这里补。
         self.prefetch_next_track_art(cx);
-        self.sync_spectrum_viewers();
+        self.sync_spectrum_viewers(cx);
         self.sync_classic_visible(cx);
     }
 
     fn deactivate(&mut self, cx: &mut Context<Self>) {
+        if self.stage_mode==ImmersiveStageMode::Original {self.stage_mode=ImmersiveStageMode::Classic;self.original_stage.reset();let pref=cx.global::<SettingsGlobal>().model.read(cx).interface.now_playing_background;self.set_background_style(if self.uses_overflow(){NowPlayingBackgroundStyle::BlurredArtwork}else{pref},cx);}
         self.reset_comments(cx);
         self.favorite_popup.update(cx,|popup,cx|popup.reset(cx));
         self.overflow_hide_task=None;
         self.overflow_controls.update(cx,|s,cx|{s.reset();cx.notify();});
         self.ambient_field.update(cx, |field, cx| field.hide(cx));
         self.media_info_open = false;
-        self.sync_spectrum_viewers();
+        self.sync_spectrum_viewers(cx);
         self.sync_classic_visible(cx);
         // 退出沉浸页：取消解码任务并立即失显。已显示背景随元素 unmount
         // 推进回收漏斗，短年龄门（大图 1s，2026-11-04 决议）后像素与瓦片
@@ -2941,7 +2952,7 @@ impl ImmersiveView {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.global::<PlaybackInterface>().jump(idx);
                             this.stage_mode = ImmersiveStageMode::KineticLyrics;
-                            this.sync_spectrum_viewers();
+                            this.sync_spectrum_viewers(cx);
                             cx.notify();
                         }))
                         .child(
@@ -3812,8 +3823,8 @@ impl ImmersiveView {
             .tooltip(build_tooltip(if zh{if can_comments{"评论"}else{"此歌曲暂无可用评论接口"}}else if can_comments{"Comments"}else{"Comments unavailable"}));
         let immersive_button=Self::classic_round_button("classic-np-immersive-btn",30.,true)
             .child(icon("!bundled:icons/listenfree-immersive.svg").size(px(22.)).text_color(icon_soft))
-            .tooltip(build_tooltip(tr!("IMMERSIVE_BACK_TO_POSTER_WALL")))
-            .on_click(cx.listener(|this,_,_,cx|this.set_stage_mode(ImmersiveStageMode::PosterWall,cx)));
+            .tooltip(build_tooltip("沉浸式"))
+            .on_click(cx.listener(|this,_,_,cx|this.set_stage_mode(ImmersiveStageMode::Original,cx)));
         let utility_column = if overflow {
             div().id("overflow-np-utility-row").absolute().left(px(geo.utilities.x)).top(px(geo.utilities.y))
                 .w(px(74.)).h(px(30.)).flex().gap(px(14.)).opacity(controls_alpha)
@@ -4066,7 +4077,7 @@ impl Render for ImmersiveView {
                 )).child(self.backdrop_layer(self.backdrop_active, fade_progress.clamp(0.0, 1.0)))
             })
             .when(self.background_style == NowPlayingBackgroundStyle::BlurredArtwork, |surface| {
-                surface.child(div().absolute().inset_0().backdrop_blur(px(if overflow{viewport.width.as_f32()*0.045}else{22.})))
+                surface.child(div().absolute().inset_0().backdrop_blur(px(if self.stage_mode==ImmersiveStageMode::Original{80.}else if overflow{viewport.width.as_f32()*0.045}else{22.})))
             });
         // 整体暗度：Classic 模式强化左右平衡阅读暗幕，兼容纯白/纯黑/高饱和封面。
         let (v_top, v_bottom, r_left, r_right) = if self.background_style == NowPlayingBackgroundStyle::DynamicFlow {
@@ -4752,7 +4763,7 @@ impl Render for ImmersiveView {
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.stage_mode =
                                                             ImmersiveStageMode::PosterWall;
-                                                        this.sync_spectrum_viewers();
+                                                        this.sync_spectrum_viewers(cx);
                                                         cx.notify();
                                                     })),
                                             )
@@ -4989,13 +5000,15 @@ impl Render for ImmersiveView {
             .overflow_hidden()
             .bg(Rgba::new(0.02, 0.02, 0.03, 1.0))
             .child(backdrop)
-            .when(!overflow,|d|d.child(vertical_shade).child(right_shade))
+            .when(!overflow&&self.stage_mode!=ImmersiveStageMode::Original,|d|d.child(vertical_shade).child(right_shade))
+            .when(self.stage_mode==ImmersiveStageMode::Original,|d|d.child(div().absolute().inset_0().bg(gpui::rgba(if dynamic{0x00000050}else{0x00000085}))))
             .when(overflow,|d|d.child(div().absolute().left_0().top_0().bottom_0().w(relative(0.5))
                 .bg(linear_gradient(90.,linear_color_stop(gpui::rgba(0x00000018),0.),linear_color_stop(gpui::rgba(0x00000050),1.))))
                 .child(div().absolute().right_0().top_0().bottom_0().w(relative(0.5))
                 .bg(linear_gradient(90.,linear_color_stop(gpui::rgba(0x00000050),0.),linear_color_stop(gpui::rgba(0x000000d9),1.)))));
 
         match self.stage_mode {
+            ImmersiveStageMode::Original => {return root.child(self.render_original_stage(position_ms,duration_ms,playing,window,cx));}
             ImmersiveStageMode::Classic => {
                 let viewport = window.viewport_size();
                 let stage = self.render_classic_stage(
