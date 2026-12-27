@@ -226,7 +226,7 @@ fn values(s: &Settings) -> Values {
     if matches!(
         s.interface.background_mode,
         BackgroundMode::Color | BackgroundMode::AutoCover | BackgroundMode::Image
-    ) || (cfg!(windows)&&s.interface.background_mode==BackgroundMode::Video) {
+    ) || (cfg!(windows)&&matches!(s.interface.background_mode,BackgroundMode::Video|BackgroundMode::Wallpaper)) {
         add(
             "background.type",
             json!(s.interface.background_mode.setting_value()),
@@ -414,7 +414,7 @@ fn set(s: &mut Settings, key: &str, v: &Value) -> Result<()> {
             s.interface.background_color_rgba = parse_color(v.as_str().ok_or("invalid color")?)?
         }
         "background.type" => {
-            s.interface.background_mode=match enum_text(v,if cfg!(windows){&["Color","AutoCover","Image","Video"]}else{&["Color","AutoCover","Image"]})? {"Color"=>BackgroundMode::Color,"Image"=>BackgroundMode::Image,"Video"=>BackgroundMode::Video,_=>BackgroundMode::AutoCover};
+            s.interface.background_mode=match enum_text(v,if cfg!(windows){&["Color","AutoCover","Image","Video","Wallpaper"]}else{&["Color","AutoCover","Image"]})? {"Color"=>BackgroundMode::Color,"Image"=>BackgroundMode::Image,"Video"=>BackgroundMode::Video,"Wallpaper"=>BackgroundMode::Wallpaper,_=>BackgroundMode::AutoCover};
         }
         "appearance.mode" => {
             s.interface.theme = Some(
@@ -613,7 +613,7 @@ fn inspect(bytes: &[u8]) -> Result<Pending> {
         if !selected(c, &ids) {
             return Err("setting outside declared categories");
         }
-        if k == "background.type" && (v.as_str()==Some("Wallpaper")||(!cfg!(windows)&&v.as_str()==Some("Video"))) {
+        if k == "background.type" && (!cfg!(windows)&&matches!(v.as_str(),Some("Video"|"Wallpaper"))) {
             ignored += 1;
             continue;
         }
@@ -636,7 +636,7 @@ pub(super) fn reset(current: &Settings, ids: &[String]) -> Result<Settings> {
         ids,
     )?;
     // Absent is the original width-dependent default, not a fixed 32px.
-    if ids.iter().any(|id| id=="appearance") { next.interface.background_auto_blur_px=None; next.interface.background_image_path=None; next.interface.background_video_path=None; }
+    if ids.iter().any(|id| id=="appearance") { next.interface.background_auto_blur_px=None; next.interface.background_image_path=None; next.interface.background_video_path=None; next.interface.background_wallpaper_path=None; next.interface.background_wallpaper_folder=None; }
     Ok(next)
 }
 fn apply_values(current: &Settings, values: Values, ids: &[String]) -> Result<Settings> {
@@ -878,6 +878,14 @@ mod tests {
         let mut receiver=Settings::default();receiver.interface.background_video_path=Some("/private/receiver-video.mp4".into());
         let imported=inspect(&raw).unwrap().apply(&receiver,&ids(&["appearance"])).unwrap();assert_eq!(imported.interface.background_video_path,receiver.interface.background_video_path);
         assert_eq!(reset(&imported,&ids(&["appearance"])).unwrap().interface.background_video_path,None);
+    }
+    #[test]
+    fn wallpaper_project_and_extra_folder_are_local_only(){
+        let mut source=Settings::default();source.interface.background_mode=BackgroundMode::Wallpaper;source.interface.background_wallpaper_path=Some("/private/project.json".into());source.interface.background_wallpaper_folder=Some("/private/steam".into());
+        let raw=export_bytes(&source,&ids(&["appearance"]),true).unwrap();let text=String::from_utf8_lossy(&raw);assert!(!text.contains("/private/"));assert!(!text.contains("background.wallpaper"));
+        let mut receiver=Settings::default();receiver.interface.background_wallpaper_path=Some("/private/receiver.json".into());receiver.interface.background_wallpaper_folder=Some("/private/receiver-steam".into());
+        let imported=inspect(&raw).unwrap().apply(&receiver,&ids(&["appearance"])).unwrap();assert_eq!(imported.interface.background_wallpaper_path,receiver.interface.background_wallpaper_path);assert_eq!(imported.interface.background_wallpaper_folder,receiver.interface.background_wallpaper_folder);
+        let reset=reset(&imported,&ids(&["appearance"])).unwrap();assert!(reset.interface.background_wallpaper_path.is_none()&&reset.interface.background_wallpaper_folder.is_none());
     }
     #[test]
     fn ignored_secrets_never_previewed_and_invalid_rejected() {

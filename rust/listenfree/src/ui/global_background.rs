@@ -150,6 +150,10 @@ pub(super) struct GlobalBackground {
     #[cfg(windows)]video_sample_key:Option<(Option<PathBuf>,u64,u32,u32,u8,bool,bool)>,
     #[cfg(windows)]video_samples:u8,
     #[cfg(windows)]video_sample_after:Option<Instant>,
+    #[cfg(windows)]wallpaper_key:Option<(Option<PathBuf>,u64)>,
+    #[cfg(windows)]wallpaper_result:Option<Result<super::background_media::Media,String>>,
+    #[cfg(windows)]wallpaper_task:Option<Task<()>>,
+    #[cfg(windows)]wallpaper_generation:u64,
     viewport: Option<(u32, u32, f32)>,
     desired: Option<Request>,
     source: Option<(BackgroundSource, u64, Arc<RenderImage>)>,
@@ -189,6 +193,10 @@ impl GlobalBackground {
             #[cfg(windows)]video_sample_key:None,
             #[cfg(windows)]video_samples:0,
             #[cfg(windows)]video_sample_after:None,
+            #[cfg(windows)]wallpaper_key:None,
+            #[cfg(windows)]wallpaper_result:None,
+            #[cfg(windows)]wallpaper_task:None,
+            #[cfg(windows)]wallpaper_generation:0,
             viewport: None,
             desired: None,
             source: None,
@@ -250,6 +258,17 @@ impl GlobalBackground {
         canvas_background::set_artwork_rgb(cx, None);
         cx.notify();
     }
+    #[cfg(windows)]
+    fn sync_wallpaper(&mut self,enabled:bool,path:Option<PathBuf>,cx:&mut Context<Self>){
+        if !enabled{if self.wallpaper_key.take().is_some(){self.wallpaper_generation=self.wallpaper_generation.wrapping_add(1);self.wallpaper_task=None;self.wallpaper_result=None;}return;}
+        let key=(path.clone(),super::global_video::revision());if self.wallpaper_key.as_ref()==Some(&key){return;}
+        self.wallpaper_key=Some(key);self.wallpaper_generation=self.wallpaper_generation.wrapping_add(1);let generation=self.wallpaper_generation;self.wallpaper_task=None;self.wallpaper_result=None;
+        self.video.clear(cx);self.video_sample_key=None;self.clear(cx);
+        let Some(path)=path else{return;};
+        self.wallpaper_task=Some(cx.spawn(async move|weak,cx|{let result=meliora_core::RUNTIME.spawn_blocking(move||super::background_media::resolve_wallpaper(&path)).await.unwrap_or_else(|_|Err("无法读取壁纸项目。".into()));
+            let _=weak.update(cx,|this,cx|{if this.wallpaper_generation!=generation{return;}this.wallpaper_result=Some(result);this.refresh(cx);cx.notify();});
+        }));
+    }
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let (mode, album_layout, auto_blur, image_blur, image_path) = {
             let s = &cx.global::<SettingsGlobal>().model.read(cx).interface;
@@ -262,7 +281,10 @@ impl GlobalBackground {
             )
         };
         #[cfg(windows)]{
-            if mode==BackgroundMode::Video {
+            let project=cx.global::<SettingsGlobal>().model.read(cx).interface.background_wallpaper_path.clone();
+            self.sync_wallpaper(mode==BackgroundMode::Wallpaper,project,cx);
+            let wallpaper_static=matches!(self.wallpaper_result.as_ref(),Some(Ok(super::background_media::Media::Image(_))));
+            if mode==BackgroundMode::Video||(mode==BackgroundMode::Wallpaper&&!wallpaper_static) {
                 if self.desired.is_some()||self.current.is_some()||self.source.is_some(){self.clear(cx);}
                 let models=cx.global::<Models>();
                 let exposed=!*models.immersive.read(cx)&&!(album_layout==AlbumLayout::Mosaic&&models.switcher_model.read(cx).current()==ViewSwitchMessage::Albums);
@@ -272,6 +294,7 @@ impl GlobalBackground {
         }
         let key = match mode {
             BackgroundMode::Image => BackgroundSource::Image(image_path),
+            #[cfg(windows)]BackgroundMode::Wallpaper=>match self.wallpaper_result.as_ref(){Some(Ok(super::background_media::Media::Image(path)))=>BackgroundSource::Image(Some(path.clone())),_=>return},
             BackgroundMode::AutoCover => match Self::current_key(cx) {
                 Some(key) => BackgroundSource::Artwork(key),
                 None => {
@@ -527,10 +550,9 @@ impl Render for GlobalBackground {
             self.refresh(cx);
         }
         let s = &cx.global::<SettingsGlobal>().model.read(cx).interface;
-        let draw = matches!(
-            s.background_mode,
-            BackgroundMode::AutoCover | BackgroundMode::Image
-        );
+        #[cfg(windows)]let wallpaper_static=s.background_mode==BackgroundMode::Wallpaper&&matches!(self.wallpaper_result.as_ref(),Some(Ok(super::background_media::Media::Image(_))));
+        #[cfg(not(windows))]let wallpaper_static=false;
+        let draw = matches!(s.background_mode,BackgroundMode::AutoCover | BackgroundMode::Image)||wallpaper_static;
         let grain =
             if s.background_mode == BackgroundMode::Image && s.background_image_path.is_none() {
                 self.grain.clone()
@@ -539,10 +561,11 @@ impl Render for GlobalBackground {
             };
         let mask = f32::from(s.background_mask.min(100)) / 100.0;
         let reduced = s.reduced_motion;
-        let video_mode=cfg!(windows)&&s.background_mode==BackgroundMode::Video;
+        let video_mode=cfg!(windows)&&(s.background_mode==BackgroundMode::Video||(s.background_mode==BackgroundMode::Wallpaper&&!wallpaper_static));
         let video_blur=s.background_blur_px.min(192);
         #[cfg(windows)]let (video_frame,video_error)={
-            let path=s.background_video_path.clone();let mask_byte=s.background_mask.min(100);
+            let wallpaper_mode=s.background_mode==BackgroundMode::Wallpaper;
+            let path=if wallpaper_mode{match self.wallpaper_result.as_ref(){Some(Ok(super::background_media::Media::Video(path)))=>Some(path.clone()),_=>None}}else{s.background_video_path.clone()};let mask_byte=s.background_mask.min(100);
             let album_layout=s.album_layout;let theme=cx.global::<Theme>().background_primary;
             let dark=0.2126*theme.red+0.7152*theme.green+0.0722*theme.blue<0.5;
             let models=cx.global::<Models>();let exposed=!*models.immersive.read(cx)&&!(album_layout==AlbumLayout::Mosaic&&models.switcher_model.read(cx).current()==ViewSwitchMessage::Albums);
@@ -556,7 +579,7 @@ impl Render for GlobalBackground {
                 }
                 if frame.is_none(){self.video_sample_key=None;canvas_background::set_artwork_rgb(cx,None);}
             }else{self.video_sample_key=None;}
-            (frame,self.video.error().map(str::to_owned))
+            (frame,if wallpaper_mode{self.wallpaper_result.as_ref().and_then(|r|r.as_ref().err()).cloned().or_else(||self.video.error().map(str::to_owned))}else{self.video.error().map(str::to_owned)})
         };
         #[cfg(not(windows))]let (video_frame,video_error):(Option<Arc<RenderImage>>,Option<String>)=(None,None);
         let error_color=cx.global::<Theme>().text_secondary;

@@ -27,7 +27,17 @@ impl Source {
         let extension=path.extension().and_then(|v|v.to_str()).unwrap_or_default().to_ascii_lowercase();
         if !path.is_absolute()||!matches!(extension.as_str(),"mp4"|"mkv"|"webm"|"mov"|"avi"|"m4v"|"wmv")||!path.is_file(){bail!("请选择可读取的本地视频文件");}
         // SourceReader receives only a concrete selected file, never a URL or playlist.
-        let wide:Vec<u16>=path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut wide:Vec<u16>=path.as_os_str().encode_wide().collect();
+        // Canonical Steam project paths use the Win32 extended-path prefix.
+        // Source Reader's URL parser expects ordinary drive/UNC paths when they
+        // fit the regular limit; retain the prefix for genuinely long paths.
+        const PREFIX:[u16;4]=[92,92,63,92];
+        if wide.starts_with(&PREFIX)&&wide.len()<260 {
+            let rest=&wide[4..];
+            if rest.starts_with(&[85,78,67,92]){let mut unc=vec![92,92];unc.extend_from_slice(&rest[4..]);wide=unc;}
+            else if rest.get(1)==Some(&58){wide=rest.to_vec();}
+        }
+        wide.push(0);
         if wide[..wide.len()-1].contains(&0){bail!("无效文件名");}
         let runtime=Runtime::open()?;
         unsafe {

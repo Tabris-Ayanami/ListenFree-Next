@@ -137,6 +137,9 @@ impl UniformGrid {
         self
     }
 
+    /// QML GridView.cacheBuffer = 0 for transient local wallpaper previews.
+    pub fn overscan_rows(mut self, rows: usize) -> Self { self.overscan_rows=rows; self }
+
     pub fn gap(mut self, gap: Pixels) -> Self {
         self.gap = gap;
         self

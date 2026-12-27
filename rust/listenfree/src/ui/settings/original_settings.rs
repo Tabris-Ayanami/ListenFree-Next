@@ -81,6 +81,9 @@ pub(super) struct OriginalSettings {
     dirty_canvas: bool,
     background_image_notice: String,
     background_video_notice: String,
+    wallpaper_picker:Option<Entity<crate::ui::wallpaper_picker::WallpaperPicker>>,
+    wallpaper_button_focus:FocusHandle,
+    wallpaper_restore_focus:bool,
     background_picker_generation:u64,
     transfer_dialog: Option<Entity<OriginalTransferDialog>>,
     transfer_snapshot: TransferSnapshot,
@@ -370,8 +373,8 @@ fn select(key: &str, value: &str, cx: &mut App) {
             });
             cx.refresh_windows();
         }
-        ("background.type", "Color" | "AutoCover" | "Image" | "Video") if value!="Video"||cfg!(windows) => {
-            save(cx, |s| s.interface.background_mode = match value {"Color"=>BackgroundMode::Color,"Image"=>BackgroundMode::Image,"Video"=>BackgroundMode::Video,_=>BackgroundMode::AutoCover});
+        ("background.type", "Color" | "AutoCover" | "Image" | "Video" | "Wallpaper") if !matches!(value,"Video"|"Wallpaper")||cfg!(windows) => {
+            save(cx, |s| s.interface.background_mode = match value {"Color"=>BackgroundMode::Color,"Image"=>BackgroundMode::Image,"Video"=>BackgroundMode::Video,"Wallpaper"=>BackgroundMode::Wallpaper,_=>BackgroundMode::AutoCover});
             cx.refresh_windows();
         }
         ("appearance.mode", "System" | "Light" | "Dark") => {
@@ -439,6 +442,9 @@ impl OriginalSettings {
                 dirty_canvas:false,
                 background_image_notice:String::new(),
                 background_video_notice:String::new(),
+                wallpaper_picker:None,
+                wallpaper_button_focus:cx.focus_handle(),
+                wallpaper_restore_focus:false,
                 background_picker_generation:0,
                 transfer_dialog:None,
                 transfer_snapshot:TransferSnapshot::default(),
@@ -1167,6 +1173,19 @@ impl OriginalSettings {
             });
         }).detach();
     }
+    #[cfg(windows)]
+    fn open_wallpaper_picker(&mut self,cx:&mut Context<Self>){
+        use crate::ui::wallpaper_picker::{WallpaperPicker,Intent};
+        if self.wallpaper_picker.is_some(){return;}
+        let s=self.settings.read(cx);let selected=s.interface.background_wallpaper_path.clone();let folder=s.interface.background_wallpaper_folder.clone();let chinese=zh(s);
+        let picker=cx.new(|cx|WallpaperPicker::new(selected,folder,chinese,cx));
+        cx.subscribe(&picker,|this,_,intent:&Intent,cx|{match intent{
+            Intent::Selected(project)=>{if this.settings.read(cx).interface.background_mode==BackgroundMode::Wallpaper{crate::ui::global_video::invalidate();crate::ui::custom_background::invalidate_image();save(cx,|s|s.interface.background_wallpaper_path=Some(project.clone()));cx.refresh_windows();}},
+            Intent::Folder(path)=>{if this.settings.read(cx).interface.background_mode==BackgroundMode::Wallpaper{save(cx,|s|s.interface.background_wallpaper_folder=Some(path.clone()));}},
+            Intent::Close=>{this.wallpaper_picker=None;this.wallpaper_restore_focus=true;},
+        }cx.notify();}).detach();
+        self.wallpaper_picker=Some(picker);cx.notify();
+    }
     fn clear_saved_collections(&mut self,window:&mut Window,cx:&mut Context<Self>){
         if self.clear_collections_pending{return;}
         let chinese=zh(self.settings.read(cx));
@@ -1278,6 +1297,8 @@ impl OriginalSettings {
             "background.chooseImage" if self.settings.read(cx).interface.background_mode==BackgroundMode::Image => self.choose_background_image(cx),
             #[cfg(windows)]
             "background.chooseVideo" if self.settings.read(cx).interface.background_mode==BackgroundMode::Video => self.choose_background_video(cx),
+            #[cfg(windows)]
+            "background.chooseWallpaper" if self.settings.read(cx).interface.background_mode==BackgroundMode::Wallpaper => {self.wallpaper_button_focus.focus(window,cx);self.open_wallpaper_picker(cx);},
             "background.chooseColor" if self.settings.read(cx).interface.background_mode==BackgroundMode::Color => {
                 self.color_button_focus.focus(window,cx);
                 self.color_picker_open=true;cx.notify();
@@ -1318,12 +1339,12 @@ impl OriginalSettings {
             snapshot.value = f64::from(s.interface.lyric_display_options().text_size_px);
         } else if kind == OriginalSliderKind::BackgroundMask {
             snapshot.value = f64::from(s.interface.background_mask.min(100));
-            snapshot.host_enabled = matches!(background, BackgroundType::Color | BackgroundType::AutoCover | BackgroundType::Image)||(cfg!(windows)&&background==BackgroundType::Video);
+            snapshot.host_enabled = matches!(background, BackgroundType::Color | BackgroundType::AutoCover | BackgroundType::Image)||(cfg!(windows)&&matches!(background,BackgroundType::Video|BackgroundType::Wallpaper));
             if !snapshot.host_enabled { snapshot.unavailable_reason = Some(L("全局背景待接入", "Global background not implemented").get(zh(s)).into()); }
         } else if kind == OriginalSliderKind::BackgroundBlur && background == BackgroundType::AutoCover {
             snapshot.value = f64::from(s.interface.auto_background_blur_px(main_width));
             snapshot.host_enabled = true;
-        } else if kind==OriginalSliderKind::BackgroundBlur && (background==BackgroundType::Image||(cfg!(windows)&&background==BackgroundType::Video)) {
+        } else if kind==OriginalSliderKind::BackgroundBlur && (background==BackgroundType::Image||(cfg!(windows)&&matches!(background,BackgroundType::Video|BackgroundType::Wallpaper))) {
             snapshot.value=f64::from(s.interface.background_blur_px.min(192));snapshot.host_enabled=true;
         } else {
             snapshot.host_enabled = false;
@@ -1351,13 +1372,13 @@ impl OriginalSettings {
                         let dragging = slider_weak.read_with(cx, |slider, _| slider.is_dragging()).unwrap_or(false);
                         let applied = owner.update(cx, |this, cx| {
                             let mode = this.settings.read(cx).interface.background_mode;
-                            if kind==OriginalSliderKind::BackgroundMask && !(matches!(mode,BackgroundMode::Color|BackgroundMode::AutoCover|BackgroundMode::Image)||(cfg!(windows)&&mode==BackgroundMode::Video)) {return false;}
-                            if kind==OriginalSliderKind::BackgroundBlur && !(matches!((mode,key),(BackgroundMode::AutoCover,"background.autoBlurPx")|(BackgroundMode::Image,"background.blur"))||(cfg!(windows)&&mode==BackgroundMode::Video&&key=="background.blur")) {return false;}
+                            if kind==OriginalSliderKind::BackgroundMask && !(matches!(mode,BackgroundMode::Color|BackgroundMode::AutoCover|BackgroundMode::Image)||(cfg!(windows)&&matches!(mode,BackgroundMode::Video|BackgroundMode::Wallpaper))) {return false;}
+                            if kind==OriginalSliderKind::BackgroundBlur && !(matches!((mode,key),(BackgroundMode::AutoCover,"background.autoBlurPx")|(BackgroundMode::Image,"background.blur"))||(cfg!(windows)&&matches!(mode,BackgroundMode::Video|BackgroundMode::Wallpaper)&&key=="background.blur")) {return false;}
                             let changed = this.settings.update(cx, |s, cx| {
                                 match kind {
                                     OriginalSliderKind::LyricTextSize => {if s.interface.lyrics_text_size==value{return false;} s.interface.lyrics_text_size=value;},
                                     OriginalSliderKind::BackgroundMask => {if u32::from(s.interface.background_mask)==value{return false;} s.interface.background_mask=value as u8;},
-                                    OriginalSliderKind::BackgroundBlur => {if matches!(mode,BackgroundMode::Image|BackgroundMode::Video) {if s.interface.background_blur_px==value as u16{return false;}s.interface.background_blur_px=value as u16;}else{if s.interface.background_auto_blur_px==Some(value as u16){return false;}s.interface.background_auto_blur_px=Some(value as u16);}},
+                                    OriginalSliderKind::BackgroundBlur => {if matches!(mode,BackgroundMode::Image|BackgroundMode::Video|BackgroundMode::Wallpaper) {if s.interface.background_blur_px==value as u16{return false;}s.interface.background_blur_px=value as u16;}else{if s.interface.background_auto_blur_px==Some(value as u16){return false;}s.interface.background_auto_blur_px=Some(value as u16);}},
                                     _=>return false,
                                 }
                                 cx.notify();
@@ -1512,6 +1533,7 @@ impl OriginalSettings {
                         "Image" => d.option(o.value,o.label.get(chinese)),
                         "Video" if cfg!(windows) => d.option(o.value,o.label.get(chinese)),
                         "Video" => d.disabled_option(o.value,L("本地视频（待接入）","Local video (pending)").get(chinese)),
+                        "Wallpaper" if cfg!(windows)=>d.option(o.value,o.label.get(chinese)),
                         _ => d.disabled_option(o.value,L("Wallpaper Engine（待接入）","Wallpaper Engine (pending)").get(chinese)),
                     }
                 } else { d.option(o.value, o.label.get(chinese)) };
@@ -1519,6 +1541,9 @@ impl OriginalSettings {
             return d
                 .on_change(move |v, _, cx| select(key, v, cx))
                 .into_any_element();
+        }
+        if cfg!(windows)&&r.key=="background.chooseWallpaper"&&s.interface.background_mode==BackgroundMode::Wallpaper {
+            return div().id("wallpaper-picker-action-focus").track_focus(&self.wallpaper_button_focus).child(button().style(ButtonStyle::Regular).intent(ButtonIntent::Secondary).id(r.key).child(r.initial.get(chinese)).on_click(cx.listener(|this,_,window,cx|this.action("background.chooseWallpaper",window,cx)))).into_any_element();
         }
         if r.key=="background.chooseColor" && s.interface.background_mode==BackgroundMode::Color {
             return div().id("color-picker-action-focus").track_focus(&self.color_button_focus).child(button().style(ButtonStyle::Regular).intent(ButtonIntent::Secondary).id(r.key)
@@ -1756,6 +1781,9 @@ impl Render for OriginalSettings {
         let p = SettingsShellPalette::for_theme(is_dark_theme(cx.global::<Theme>()));
         let s = self.settings.read(cx).clone();
         let chinese = zh(&s);
+        if self.category!=SettingsCategory::Appearance||s.interface.background_mode!=BackgroundMode::Wallpaper{
+            if let Some(picker)=self.wallpaper_picker.take(){picker.update(cx,|view,cx|view.close(cx));}self.wallpaper_restore_focus=false;
+        }else if self.wallpaper_restore_focus{self.wallpaper_restore_focus=false;self.wallpaper_button_focus.focus(window,cx);}
         let compact = f32::from(window.viewport_size().width) < 760.;
         let mut page = div().id("original-settings-page").when(self.category==SettingsCategory::Backup,|d|d.track_focus(&self.modal_focus)).w_full().flex().flex_col().gap(px(13.));
         let category = self.category;
@@ -1896,6 +1924,7 @@ impl Render for OriginalSettings {
                     if !self.background_image_notice.is_empty(){self.background_image_notice.clone().into()}else if super::super::custom_background::selected_image_unavailable() && s.interface.background_image_path.is_some(){L("背景图片不可用，请重新选择。","Background image unavailable; choose it again.").get(chinese).into()}else{s.interface.background_image_path.as_ref().map(|p|p.to_string_lossy().into_owned().into()).unwrap_or_else(||r.detail.get(chinese).into())}
                 }else if r.key=="background.chooseVideo"{
                     if !self.background_video_notice.is_empty(){self.background_video_notice.clone().into()}else{s.interface.background_video_path.as_ref().map(|p|p.to_string_lossy().into_owned().into()).unwrap_or_else(||r.detail.get(chinese).into())}
+                }else if r.key=="background.chooseWallpaper"{s.interface.background_wallpaper_path.as_ref().map(|p|p.to_string_lossy().into_owned().into()).unwrap_or_else(||r.detail.get(chinese).into())
                 }else if r.key=="download.folder" && cfg!(feature="online_sources"){
                     s.download.effective_folder().map(|path|path.to_string_lossy().into_owned().into()).unwrap_or_else(||r.detail.get(chinese).into())
                 }else{r.detail.get(chinese).into()};
@@ -1941,6 +1970,7 @@ impl Render for OriginalSettings {
             let picker=self.color_picker(ColorPickerSnapshot{open,selected_color:ColorRgba::new(r,g,b,a),dark_mode:p.is_dark,chinese,reduced_motion:s.interface.reduced_motion,motion_style_bright:s.interface.motion_style.is_bright(),overlay_corner_radius:if window.is_maximized(){0.}else{32.}},cx);
             if open{cx.global::<crate::ui::components::modal::ModalActive>().mark(window.window_handle().window_id());page=page.child(picker);}
         }
+        if category==SettingsCategory::Appearance&&s.interface.background_mode==BackgroundMode::Wallpaper&&let Some(picker)=self.wallpaper_picker.clone(){cx.global::<crate::ui::components::modal::ModalActive>().mark(window.window_handle().window_id());page=page.child(picker);}
         if category==SettingsCategory::Library && let Some(analysis)=self.duplicate_analysis.clone(){
             page=page.child(analysis);
         }

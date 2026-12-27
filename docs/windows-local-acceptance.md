@@ -431,3 +431,9 @@ Optional reproducible native decoder smoke test (requires an already installed F
 - 原有模糊度 0–192 px（默认 56）应在真实视频帧上连续生效；遮罩 0–100% 与页面文字对比度按原设置工作。0 px 应保留原始视频清晰画面。视频在背景与浮岛真实玻璃同屏时观察边缘折射和文字前景是否清晰。
 - 最小化、托盘隐藏、播放详情/沉浸式、专辑 Mosaic 独立背景进入后，核查全局视频解码和旧图集资源停止；返回时从已显示时间恢复。重新选择同一个文件也应重新打开。关闭并重新打开应用后仍使用本地设置路径；便携设置备份只包含受支持的模式/参数，不含本机视频路径；恢复外观默认不删除视频文件。
 - Windows 系统缺少对应编解码器或文件损坏时，界面显示实际错误且不影响音乐；不自动下载编解码器、执行 Wallpaper Engine 项目或联网。Wallpaper Engine 项目选择器仍在单独迁移。用任务管理器及真实 GPU 采样验证资源、帧时间和功耗；交叉构建不能替代 Windows 实机视频/光学验收。
+
+### Wallpaper Engine 本地视频壁纸选择器（Windows）
+
+- 设置 → 外观 → Wallpaper Engine → 选择壁纸：应自动查找 Windows Steam 注册表位置及 `libraryfolders.vdf` 中的本地库，也可「指定目录」选择 Steam 库、壁纸项目目录或其父目录。弹窗结构、搜索、210 px 网格、165 px 行高、预览/按钮、原路径提示与滚动均来自 `WallpaperPickerPopup.qml`。
+- 使用自建合成项目（`project.json` 内容如 `{"type":"video","title":"测试壁纸","file":"fixture.mp4","preview":"preview.png"}`，视频/PNG 放同目录）；在同一目录创建另一个 `type:"web"`/`"scene"` 或缺少文件的项目，验证仅完整视频项目显示。搜索标题，点击真实预览后应关闭弹窗并应用静音循环壁纸；刷新、选择其他目录、关闭/取消、Escape 均应正确。不能执行或加载壁纸项目脚本、网页或应用，外部路径/逃逸链接不允许。
+- 验证原模糊/遮罩、浮岛玻璃、最小化及独立播放详情资源释放；重启后记住本机选择及额外目录，便携备份不包含项目路径或目录、恢复外观默认只清除选择。Steam 自动发现和 Media Foundation 视频输出由本机验收；云端合成目录及 Windows GNU 链接不是物理 Windows 视觉/功耗证据。

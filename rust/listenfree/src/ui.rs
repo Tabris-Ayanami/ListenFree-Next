@@ -18,6 +18,9 @@ mod global_actions;
 mod global_background;
 mod custom_background;
 mod background_media;
+mod wallpaper_library;
+mod wallpaper_preview;
+mod wallpaper_picker;
 #[cfg(any(windows,test))]
 mod video_clock;
 #[cfg(any(windows,test))]
