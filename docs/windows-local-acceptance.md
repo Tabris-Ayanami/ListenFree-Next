@@ -415,3 +415,12 @@ B 站已登录并开启来源、洛雪合法歌词源已明确授权并重新连
 选择「凝彩」：原版 121 个构图按曲名／艺术家及歌词行确定，保留色块、海报、空间走廊、切孔、刻线、环形、圆点、斜纹及全部原版入场参数。布局使用每种构图自己的字体缩放和阅读区域；真实逐字时间、淡入、旋转、缩放、残影、歌词点击定位和减弱动效均接入。当前行的路径在 GPUI 预先细分成三角形并缓存，每帧只改变已有顶点位置和透明度，沿用原生 GPU 绘制；切歌、变更窗口尺寸和歌词行时重新生成对应构图。原版路径允许交叠并采用奇偶填充，需特别检查开孔、细线和圆形。独立原程序对照覆盖 121 构图、两种视口、四个合成种子和三个时间点，23,736 个绘制记录的顺序、包围盒、点数、颜色、线宽、透明度和动态变换误差均小于 0.0001。Windows 实机的整页画面、DPI、帧时间及功耗尚需验收；实际文字测量来自 GPUI，不能将纯几何对照等同截图一致。十三种沉浸歌词样式已连接正式界面，MV 搜索/视频仍待接入。
 
 手动智能过渡补充验收：在 A/B/C 合成曲队列选中 B，B 进入播放后 5 秒内点击上一首，确认 B 在预备期间继续播放，待 A 准备后同流混音并准确切到 A（不得跳到 C）；验证下一首准备超时、拖动定位取消、切换模式、来源撤销、队列编辑、暂停、同路径多实例及不同采样格式的普通回退。Linux 正式引擎合成 PCM 的实测上一首混音超过三秒且切换后前四秒已消费，等待边界与取消回归通过；具体真实账号解析耗时和 Windows 输出听感仍由本机验收。
+
+### 沉浸式本地 MV（Windows Media Foundation）
+
+- 使用自己生成的静音 MP4 测试短片（例如两色画面，时间戳可读），不要提交个人视频。进入播放详情 → 沉浸式 → 换源 → 本地视频，选择普通视频文件；确认背景由封面切换为按窗口比例裁剪的真实视频，原歌词/播放控件保持原布局，音频仍由独立播放核心输出。
+- 播放、暂停、向前/向后拖动进度、画面 ±0.5s 校准；暂停后确认画面停止、继续后对齐音频；切换歌曲确认旧画面清除。切换背景到模糊专辑或动态流转应停止解码，退出沉浸页、最小化/托盘隐藏后应归还解码器与旧纹理，恢复时从当前音频时间重新定位。
+- 用系统不支持的编码、无视频轨或损坏文件测试：界面应保留封面背景并显示真实错误，不影响音乐输出。验证 Silent MP4、带有声音的视频均不会混入视频音轨；Windows 已安装的媒体组件决定实际可解码格式。观察任务管理器 CPU/GPU/内存/显存与 GPU 唤醒，不把云端交叉链接当作实际运行或性能成绩。
+- 当前版本仅本地 MV。网易云/B 站在线 MV 搜索、自动匹配、授权流解析仍待接通；没有伪造自动匹配结果。当前 Windows 实现使用 Source Reader RGB32 转换与 GPUI GPU 贴图，不宣称视频解码零拷贝或硬件加速。
+
+Optional reproducible native decoder smoke test (requires an already installed FFmpeg, no personal files): generate a 320×180, 30 fps synthetic red→blue video, e.g. `ffmpeg -f lavfi -i color=c=red:s=320x180:r=30:d=1 -f lavfi -i color=c=blue:s=320x180:r=30:d=2 -filter_complex '[0:v][1:v]concat=n=2:v=1:a=0[v]' -map '[v]' -c:v libx264 -pix_fmt yuv420p -an mv-fixture.mp4`. Set `$env:LISTENFREE_TEST_MV_PATH` to the absolute path and run `cargo test --locked --no-default-features --features online_sources reads_real_video_frames_and_seeks_without_audio_output -- --ignored --nocapture` from `rust/listenfree` on Windows. This checks actual red/blue decoded pixels, opaque alpha, dimensions and seek position. It does not replace the full visual and power tests above.

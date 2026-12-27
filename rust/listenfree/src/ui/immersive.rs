@@ -50,6 +50,14 @@ mod sonnet_layout;
 mod tempera_profiles;
 mod tempera_scene;
 mod original_stage;
+#[cfg(any(windows,test))]
+mod video_clock;
+#[cfg(windows)]
+mod video_mf;
+#[cfg(windows)]
+mod video_worker;
+#[cfg(windows)]
+mod video_backdrop;
 #[cfg(feature="online_sources")]
 mod comments_panel;
 mod lyric_context;
@@ -66,6 +74,7 @@ use std::{
 
 use cntp_i18n::tr;
 use gpui::prelude::FluentBuilder;
+use gpui::StyledImage;
 use palette::IntoColor;
 use gpui::{
     Anchor, AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, FocusHandle, Focusable,
@@ -2086,7 +2095,7 @@ impl ImmersiveView {
             return;
         }
         self.stage_mode = mode;
-        self.original_stage.reset();
+        self.original_stage.reset(cx);
         self.reset_comments(cx);
         self.favorite_popup.update(cx,|popup,cx|popup.reset(cx));
         self.overflow_hide_task=None;
@@ -2201,7 +2210,7 @@ impl ImmersiveView {
     }
 
     fn deactivate(&mut self, cx: &mut Context<Self>) {
-        if self.stage_mode==ImmersiveStageMode::Original {self.stage_mode=ImmersiveStageMode::Classic;self.original_stage.reset();let pref=cx.global::<SettingsGlobal>().model.read(cx).interface.now_playing_background;self.set_background_style(if self.uses_overflow(){NowPlayingBackgroundStyle::BlurredArtwork}else{pref},cx);}
+        if self.stage_mode==ImmersiveStageMode::Original {self.stage_mode=ImmersiveStageMode::Classic;self.original_stage.reset(cx);let pref=cx.global::<SettingsGlobal>().model.read(cx).interface.now_playing_background;self.set_background_style(if self.uses_overflow(){NowPlayingBackgroundStyle::BlurredArtwork}else{pref},cx);}
         self.reset_comments(cx);
         self.favorite_popup.update(cx,|popup,cx|popup.reset(cx));
         self.overflow_hide_task=None;
@@ -4054,6 +4063,14 @@ impl Render for ImmersiveView {
         let sample_rate = *self.sample_rate.read(cx);
         let playing = *self.playback_state.read(cx) == PlaybackState::Playing;
         let volume = *self.volume.read(cx);
+        #[cfg(windows)]
+        let video_image=if self.stage_mode==ImmersiveStageMode::Original {
+            let mv=cx.global::<SettingsGlobal>().model.read(cx).interface.immersive.background=="mv";
+            self.original_stage.video.render(self.track_epoch,mv,position_ms,playing,window,cx)
+        }else{None};
+        #[cfg(not(windows))]
+        let video_image:Option<Arc<gpui::RenderImage>>=None;
+        let video_visible=video_image.is_some();
 
         // 全屏底栏的时间/音量标签：整秒与整数百分比没跨档时复用已格式化的
         // SharedString，30Hz 重绘里绝大多数帧的输出逐字节相同。
@@ -5047,9 +5064,10 @@ impl Render for ImmersiveView {
             .size_full()
             .overflow_hidden()
             .bg(Rgba::new(0.02, 0.02, 0.03, 1.0))
-            .child(backdrop)
+            .when(!video_visible,|d|d.child(backdrop))
+            .when_some(video_image,|d,frame|d.child(gpui::img(frame).absolute().inset_0().size_full().object_fit(ObjectFit::Cover)))
             .when(!overflow&&self.stage_mode!=ImmersiveStageMode::Original,|d|d.child(vertical_shade).child(right_shade))
-            .when(self.stage_mode==ImmersiveStageMode::Original,|d|d.child(div().absolute().inset_0().bg(gpui::rgba(if dynamic{0x00000050}else{0x00000085}))))
+            .when(self.stage_mode==ImmersiveStageMode::Original,|d|d.child(div().absolute().inset_0().bg(gpui::rgba(if video_visible{0x00000060}else if dynamic{0x00000050}else{0x00000085}))))
             .when(overflow,|d|d.child(div().absolute().left_0().top_0().bottom_0().w(relative(0.5))
                 .bg(linear_gradient(90.,linear_color_stop(gpui::rgba(0x00000018),0.),linear_color_stop(gpui::rgba(0x00000050),1.))))
                 .child(div().absolute().right_0().top_0().bottom_0().w(relative(0.5))

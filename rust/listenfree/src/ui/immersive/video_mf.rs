@@ -1,0 +1,128 @@
+//! Native Windows Media Foundation video-only decoder. COM and MF objects are
+//! confined to the worker that creates them; no video audio stream is selected.
+use anyhow::{Context,Result,anyhow,bail};
+use std::{os::windows::ffi::OsStrExt,path::Path,ptr};
+use windows::{core::{GUID,Interface,PCWSTR},Win32::{Media::MediaFoundation::*,System::{Com::{CoInitializeEx,CoUninitialize,COINIT_MULTITHREADED,StructuredStorage::{PROPVARIANT,PropVariantClear,PropVariantToInt64}},Variant::VT_I8}}};
+use super::video_clock::copy_bgrx;
+
+const VIDEO:u32=MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+struct Runtime;
+impl Runtime {
+    fn open()->Result<Self>{unsafe{
+        CoInitializeEx(None,COINIT_MULTITHREADED).ok()?;
+        if let Err(error)=MFStartup(MF_VERSION,MFSTARTUP_FULL){CoUninitialize();return Err(error.into());}
+    }Ok(Self)}
+}
+impl Drop for Runtime{fn drop(&mut self){unsafe{let _=MFShutdown();CoUninitialize();}}}
+
+pub(super) struct Source {
+    reader:IMFSourceReader, // released before MF/COM shutdown
+    width:u32,height:u32,stride:i32,
+    pub duration_ms:Option<u64>,
+    _runtime:Runtime,
+}
+pub(super) struct Sample { pub pts_ms:u64, sample:IMFSample }
+impl Source {
+    pub fn open(path:&Path)->Result<Self> {
+        let extension=path.extension().and_then(|v|v.to_str()).unwrap_or_default().to_ascii_lowercase();
+        if !path.is_absolute()||!matches!(extension.as_str(),"mp4"|"mkv"|"webm"|"mov"|"avi"|"m4v")||!path.is_file(){bail!("请选择可读取的本地视频文件");}
+        // SourceReader receives only a concrete selected file, never a URL or playlist.
+        let wide:Vec<u16>=path.as_os_str().encode_wide().chain(Some(0)).collect();
+        if wide[..wide.len()-1].contains(&0){bail!("无效文件名");}
+        let runtime=Runtime::open()?;
+        unsafe {
+            let mut attrs=None;
+            MFCreateAttributes(&mut attrs,1)?;
+            let attrs=attrs.context("Media Foundation 属性创建失败")?;
+            attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,1)?;
+            let reader=MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()),&attrs).context("Windows 无法打开视频文件或缺少相应解码器")?;
+            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32,false)?;
+            reader.SetStreamSelection(VIDEO,true)?;
+            let ty=MFCreateMediaType()?;
+            ty.SetGUID(&MF_MT_MAJOR_TYPE,&MFMediaType_Video)?;
+            ty.SetGUID(&MF_MT_SUBTYPE,&MFVideoFormat_RGB32)?;
+            reader.SetCurrentMediaType(VIDEO,None,&ty).context("Windows 无法转换该视频的像素格式")?;
+            let duration_ms=reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32,&MF_PD_DURATION).ok().and_then(|mut v|{
+                let size=PropVariantToInt64(&v).ok().filter(|x|*x>0).map(|x|x as u64/10_000);
+                let _=PropVariantClear(&mut v);size
+            });
+            let mut source=Self{reader,width:0,height:0,stride:0,duration_ms,_runtime:runtime};
+            source.update_format()?;Ok(source)
+        }
+    }
+    fn update_format(&mut self)->Result<()> {unsafe{
+        let ty=self.reader.GetCurrentMediaType(VIDEO)?;
+        if ty.GetGUID(&MF_MT_SUBTYPE)?!=MFVideoFormat_RGB32{bail!("视频像素格式发生了不支持的变化");}
+        let size=ty.GetUINT64(&MF_MT_FRAME_SIZE)?;
+        let width=(size>>32)as u32;let height=size as u32;
+        if width==0||height==0||width>16384||height>16384||u64::from(width)*u64::from(height)>32*1024*1024{bail!("视频尺寸超出安全解码限制");}
+        let stride=ty.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|s|s as i32).or_else(|_|MFGetStrideForBitmapInfoHeader(MFVideoFormat_RGB32.data1,width))?;
+        if stride.unsigned_abs()<width.saturating_mul(4){bail!("无效视频行跨度");}
+        self.width=width;self.height=height;self.stride=stride;Ok(())
+    }}
+    pub fn seek(&self,target_ms:u64)->Result<()> {unsafe{
+        // The Source Reader requires a VT_I8 position in 100ns units.
+        let target=self.duration_ms.map_or(target_ms,|d|target_ms.min(d.saturating_sub(1)));
+        let mut pos=PROPVARIANT::default();
+        let raw=&mut *pos.Anonymous.Anonymous;
+        raw.vt=VT_I8;
+        raw.Anonymous.hVal=target.saturating_mul(10_000).min(i64::MAX as u64)as i64;
+        self.reader.Flush(VIDEO)?;
+        self.reader.SetCurrentPosition(&GUID::zeroed(),&pos)?;Ok(())
+    }}
+    pub fn next(&mut self)->Result<Option<Sample>> {unsafe{
+        // A finite bound protects malformed streams repeatedly reporting a tick.
+        for _ in 0..512 {
+            let mut flags=0;let mut pts=0;let mut sample=None;
+            self.reader.ReadSample(VIDEO,0,None,Some(&mut flags),Some(&mut pts),Some(&mut sample))?;
+            if flags&MF_SOURCE_READERF_ERROR.0 as u32!=0{bail!("视频解码器报告错误");}
+            if flags&(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32|MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED.0 as u32)!=0{self.update_format()?;}
+            if let Some(sample)=sample{return Ok(Some(Sample{pts_ms:pts.max(0)as u64/10_000,sample}));}
+            if flags&MF_SOURCE_READERF_ENDOFSTREAM.0 as u32!=0{return Ok(None);}
+        }
+        Err(anyhow!("视频流长时间未产生有效帧"))
+    }}
+    pub fn pixels(&self,sample:Sample)->Result<(u32,u32,Vec<u8>)>{unsafe{
+        let buffer=sample.sample.ConvertToContiguousBuffer()?;
+        let pixels=if let Ok(two_d)=buffer.cast::<IMF2DBuffer2>() {
+            let(mut first,mut base,mut stride,mut len)=(ptr::null_mut(),ptr::null_mut(),0,0);
+            two_d.Lock2DSize(MF2DBuffer_LockFlags_Read,&mut first,&mut stride,&mut base,&mut len)?;
+            let result=(||{
+                if first.is_null()||base.is_null()||len==0{return Err("空视频缓冲区".into());}
+                let offset=(first as usize).checked_sub(base as usize).ok_or("无效视频行地址")?;
+                if offset>=len as usize{return Err("视频行地址越界".into());}
+                copy_bgrx(self.width,self.height,std::slice::from_raw_parts(base,len as usize),offset,stride)
+            })();
+            let unlock=two_d.Unlock2D();unlock?;result.map_err(|e:String|anyhow!(e))?
+        }else{
+            let(mut base,mut len)=(ptr::null_mut(),0);
+            buffer.Lock(&mut base,None,Some(&mut len))?;
+            let result=(||{
+                if base.is_null()||len==0{return Err("空视频缓冲区".into());}
+                let offset=if self.stride<0{(self.stride.unsigned_abs()as usize).checked_mul(self.height.saturating_sub(1)as usize).ok_or("无效视频行地址")?}else{0};
+                copy_bgrx(self.width,self.height,std::slice::from_raw_parts(base,len as usize),offset,self.stride)
+            })();
+            let unlock=buffer.Unlock();unlock?;result.map_err(|e:String|anyhow!(e))?
+        };
+        Ok((self.width,self.height,pixels))
+    }}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Native Windows execution, separate from Linux/PE-link validation.
+    /// Fixture: 320×180, at least 3 s, 30 fps; first second red, rest blue.
+    #[test]
+    #[ignore="requires native Windows Media Foundation and a synthetic local MV fixture"]
+    fn reads_real_video_frames_and_seeks_without_audio_output(){
+        let path=std::env::var_os("LISTENFREE_TEST_MV_PATH").expect("set LISTENFREE_TEST_MV_PATH to the synthetic MP4");
+        let mut source=Source::open(Path::new(&path)).unwrap();
+        let first=source.next().unwrap().unwrap();
+        assert!(first.pts_ms<150);let(w,h,red)=source.pixels(first).unwrap();assert_eq!((w,h),(320,180));
+        let center=((h/2*w+w/2)*4)as usize;assert!(red[center+2]>180&&red[center]<70&&red[center+3]==255);
+        source.seek(1500).unwrap();
+        let frame=(0..120).find_map(|_|source.next().unwrap().filter(|s|s.pts_ms>=1450)).expect("seek must produce a subsequent video frame");
+        let(_,_,blue)=source.pixels(frame).unwrap();assert!(blue[center]>180&&blue[center+2]<70&&blue[center+3]==255);
+    }
+}
