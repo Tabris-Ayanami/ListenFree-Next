@@ -24,6 +24,7 @@
 
 ```powershell
 python rust/sourcehost/tests/windows_sandbox_smoke.py "$bundle/listenfree-sourcehost.exe"
+python scripts/test-windows-portable.py $bundle
 python scripts/test-listenfree-core.py "$bundle/listenfree-core.exe" 2
 python scripts/test-listenfree-core-autostart.py "$bundle/listenfree-core.exe"
 python scripts/test-windows-core-recovery.py $bundle
@@ -31,6 +32,10 @@ python scripts/test-windows-core-recovery.py $bundle
 ```
 
 恢复测试依赖 psutil，在临时目录使用静音 WAV，强制结束测试专属进程。更新时关闭目标程序，脚本校验便携标记、三份程序的 SHA-256 和现有快捷方式。默认更新到 `%LOCALAPPDATA%\Programs\ListenFree Next`，原配置留在原位。输出的 `Previous` 目录可能包含本机配置与私人数据，仅供本机回退。打包只用干净构建产物。
+
+传入第二个参数 `python scripts/test-windows-portable.py $bundle $oldBundle` 可从旧包建立隔离库，验证默认启动、24 个静音文件的扫描、异常退出、升级和曲目 ID 保留。首帧日志只用于判断渲染路径是否执行。光标不可用时无法验收真实交互。
+
+用 `python scripts/measure-windows-tree.py artifacts/next-idle.csv $uiPid --seconds 120` 采集进程树私有工作集、私有提交与 CPU 时间。独立启动的已有核心要在 UI PID 后追加核心 PID。已发现的子进程在 UI 退出后继续采集，进程集合变化的区间不计 CPU。相同条件下给 Qt 换用独立 CSV 和 PID，按场景分别记录。短于采样周期的进程仍需 ETW 核对，绘制耗时也不能代替显示帧间隔。
 
 ## 最小本机冒烟验收（#28）
 
