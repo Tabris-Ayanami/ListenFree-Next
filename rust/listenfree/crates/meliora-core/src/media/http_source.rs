@@ -1217,7 +1217,10 @@ mod tests {
                     Ok(v)=>v,Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{std::thread::sleep(Duration::from_millis(2));continue;},
                     Err(e)=>panic!("{e}"),
                 };
+                // Winsock accepted sockets inherit the nonblocking listener mode.
+                conn.set_nonblocking(false).unwrap();
                 conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                conn.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
                 let mut request=Vec::new();
                 while !request.ends_with(b"\r\n\r\n") && request.len()<8192 {
                     let mut b=[0];if conn.read_exact(&mut b).is_err(){break;} request.push(b[0]);
@@ -1385,6 +1388,9 @@ mod tests {
             data: &Arc<Vec<u8>>,
             requests: &Arc<Mutex<Vec<(String, usize)>>>,
         ) -> io::Result<()> {
+            // Only accept() is polled. A full request and a multi-MB body
+            // need blocking I/O with timeouts even when the client is local.
+            conn.set_nonblocking(false)?;
             conn.set_read_timeout(Some(Duration::from_secs(2)))?;
             conn.set_write_timeout(Some(Duration::from_secs(2)))?;
             let mut request = Vec::new();
