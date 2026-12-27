@@ -1165,7 +1165,7 @@ impl Render for ScanStatus {
         let status = self.scan_model.read(cx);
         let scan_icon = match status {
             ScanEvent::Cleaning
-            | ScanEvent::PlaylistsUpdated(_)
+            | ScanEvent::PlaylistsUpdated(_) | ScanEvent::MaintenanceChanged(_)
             | ScanEvent::ScanProgress { .. }
             | ScanEvent::WaitingForMissingFolderDecision { .. } => Some(FOLDER_SEARCH),
             ScanEvent::ScanCompleteWatching { .. } => Some(FOLDER_BOLT),
@@ -1219,7 +1219,7 @@ impl Render for ScanStatus {
                 | ScanEvent::ScanCompleteWatching { .. }
                 | ScanEvent::TargetedRescanComplete { .. }
                 | ScanEvent::Cleaning
-                | ScanEvent::PlaylistsUpdated(_) => SharedString::from(""),
+                | ScanEvent::PlaylistsUpdated(_) | ScanEvent::MaintenanceChanged(_) => SharedString::from(""),
                 ScanEvent::ScanProgress { current, total } => {
                     if *total == u64::MAX {
                         let quantized = current / 100 * 100;

@@ -1,14 +1,17 @@
 //! Original DuplicateService::analyzeFiles and AlertDialog from
-//! ListenFree-desktop@09e69cfe. Read-only exact-content analysis; this phase
-//! deliberately does not perform an index merge or recycle user files.
+//! ListenFree-desktop@09e69cfe. Analysis is read-only. An explicit original
+//! merge confirmation verifies every pair again, commits durable catalog/queue
+//! redirection, and only then attempts the selected Recycle Bin operation.
 use gpui::{App,AppContext,Context,Entity,Render,Window,IntoElement,InteractiveElement,
-    ParentElement,Styled,FontWeight,div,px,prelude::FluentBuilder};
+    ParentElement,Styled,FontWeight,StatefulInteractiveElement,div,px,prelude::FluentBuilder};
 use meliora_core::sync::RecoveredRwLock;
-use meliora_library::{Pool,scan::{ScanEvent,ScanInterface}};
+use meliora_library::{Pool,scan::{ScanEvent,ScanInterface,duplicates::{MergePair,MergeResult,verify_pair,merge_index}}};
+use meliora_core::duplicate_identity::LocalRedirect;
+use meliora_playback::{interface::PlaybackInterface,events::PlaybackCommand,core_control::CoreRequest};
 use meliora_settings::SettingsGlobal;
 use sha2::{Digest,Sha256};
 use std::{collections::{BTreeMap,HashMap,HashSet},fs::{self,File,OpenOptions},
-    io::{self,Read},path::{Path,PathBuf},sync::{Arc,atomic::{AtomicBool,Ordering}}};
+    io::{self,Read},path::{Path,PathBuf},sync::{Arc,atomic::{AtomicBool,Ordering}},time::Duration};
 use crate::ui::{components::{button::{button,ButtonStyle,ButtonIntent},modal::modal},library::track_editor::LyricsTextArea,models::Models,theme::Theme};
 use super::{listenfree_shell::is_dark_theme,listenfree_shell_layout::SettingsShellPalette};
 
@@ -175,12 +178,127 @@ impl Report{
         out
     }
 }
+fn merge_pair_for(group:&Group,duplicate:&Candidate)->Option<MergePair>{
+    use meliora_library::scan::duplicates::signature_string;
+    let signature=|c:&Candidate|signature_string(c.signature.size,c.signature.modified,c.signature.identity);
+    Some(MergePair{source_id:duplicate.track.id,source_path:camino::Utf8PathBuf::from_path_buf(duplicate.track.path.clone()).ok()?,
+        keeper_id:group.keeper.track.id,keeper_path:camino::Utf8PathBuf::from_path_buf(group.keeper.track.path.clone()).ok()?,
+        expected_hash:group.hash,source_signature:signature(duplicate),keeper_signature:signature(&group.keeper)})
+}
+enum Reconcile{
+    Local(tokio::sync::mpsc::UnboundedSender<PlaybackCommand>),
+    Remote(meliora_playback::core_ipc::CoreDuplicateReconcileRequest),
+}
+impl Reconcile{
+    async fn execute(self,redirects:Vec<LocalRedirect>)->bool{
+        match self{
+            Self::Remote(remote)=>{
+                let ids=redirects.iter().map(|r|r.source_id).collect();
+                meliora_core::RUNTIME.spawn_blocking(move||remote.with_source_ids(ids).execute().is_ok()).await.unwrap_or(false)
+            }
+            Self::Local(sender)=>{
+                meliora_core::RUNTIME.spawn_blocking(move||{
+                    let(request,rx)=CoreRequest::new(None,None,Some(PlaybackCommand::ReconcileLocalDuplicates(redirects)));
+                    sender.send(PlaybackCommand::CoreRequest(request)).is_ok()&&rx.recv_timeout(Duration::from_secs(10)).is_ok_and(|reply|reply.accepted)
+                }).await.unwrap_or(false)
+            }
+        }
+    }
+}
+#[derive(Default)]
+struct MergedReport{merged:usize,recycled:usize,playlists:Vec<i64>,errors:Vec<String>,cancelled:bool,reconciled:bool,recycle:bool}
+impl MergedReport{
+    fn text(&self,z:bool)->String{
+        use std::fmt::Write;
+        let mut s=if z{format!("已合并 {} 个索引。",self.merged)}else{format!("Merged {} index entries.",self.merged)};
+        if self.recycle{let _=writeln!(s," {}",if z{format!("已移入回收站 {} 个文件；其余文件保留。",self.recycled)}else{format!("Recycled {} files; remaining files retained.",self.recycled)});}
+        else{let _=writeln!(s," {}",l(z,"所有原文件保留。","All original files retained."));}
+        if self.merged>0&&!self.reconciled{let _=writeln!(s,"{}",l(z,"队列尚未确认更新；所有待回收文件均保留，重新启动后可恢复引用。","Queue reconciliation was not confirmed; files retained, references recover on restart."));}
+        if self.cancelled{let _=writeln!(s,"{}",l(z,"已取消，已完成的处理保留。","Cancelled; completed operations retained."));}
+        for err in self.errors.iter().take(100){let _=writeln!(s,"{err}");}
+        if self.errors.len()>100{let _=writeln!(s,"... {}",self.errors.len());}
+        s
+    }
+}
+async fn merge_report(pool:sqlx::SqlitePool,report:Report,recycle:bool,cancel:Arc<AtomicBool>,_permit:tokio::sync::OwnedMutexGuard<()>,reconcile:Reconcile)->MergedReport{
+    let mut result=MergedReport{recycle,..Default::default()};let mut completed:Vec<(MergePair,MergeResult)>=Vec::new();
+    'groups:for group in &report.groups{
+        for source in &group.duplicates{
+            if cancel.load(Ordering::Acquire){break 'groups;}
+            let Some(pair)=merge_pair_for(group,source)else{result.errors.push(format!("Invalid local path: {}",source.path.display()));continue;};
+            let path=pair.source_path.clone();let attempt=pair.clone();let flag=cancel.clone();
+            let verified=meliora_core::RUNTIME.spawn_blocking(move||verify_pair(attempt,&flag)).await;
+            let proof=match verified{
+                Ok(Ok(proof))=>proof,
+                _=>{result.errors.push(format!("File changed, unreadable or cancelled: {path}"));continue;}
+            };
+            match merge_index(&pool,proof,&cancel).await{
+                Ok(merged)=>{result.merged+=1;result.playlists.extend_from_slice(&merged.playlists);completed.push((pair,merged));}
+                Err(error)=>result.errors.push(format!("Index merge skipped: {path} ({error})")),
+            }
+        }
+    }
+    // Do not leave already committed catalog references behind even if the
+    // user cancels the remaining pairs. The core reads durable redirects
+    // itself on its authenticated bound profile.
+    if !completed.is_empty(){
+        let filter=meliora_core::duplicate_identity::RedirectFilter::from_ids(completed.iter().map(|(_,m)|m.redirect.source_id).collect());
+        if let Ok(current)=meliora_library::scan::duplicates::redirects_filtered(&pool,Some(filter)).await{
+            if current.len()==completed.len(){result.reconciled=reconcile.execute(current).await;}
+        }
+    }
+    if recycle&&result.reconciled{
+        for (pair,_)in completed{
+            if cancel.load(Ordering::Acquire){break;}
+            let path=pair.source_path.clone();let flag=cancel.clone();
+            let removed=meliora_core::RUNTIME.spawn_blocking(move||recycle_verified(pair,&flag)).await.unwrap_or(false);
+            if removed{result.recycled+=1;}else{result.errors.push(format!("Recycle not completed; file retained: {path}"));}
+        }
+    }
+    result.cancelled=cancel.load(Ordering::Acquire);
+    result.playlists.sort_unstable();result.playlists.dedup();result
+}
+#[cfg(windows)]
+fn recycle_verified(pair:MergePair,cancel:&AtomicBool)->bool{
+    if cancel.load(Ordering::Acquire){return false;}
+    let path=pair.source_path.as_std_path().to_owned();
+    // Both decoder and independent predecoder share this cross-process
+    // lease. Never bypass a busy file: retain its alias and report failure.
+    let Ok(_lease)=meliora_core::media::local_write_lease::try_writer(&path)else{return false;};
+    let Ok(proof)=verify_pair(pair.clone(),cancel)else{return false;};
+    drop(proof); // deny-delete proof handles must close before Shell operation
+    if cancel.load(Ordering::Acquire){return false;}
+    let expected=pair.source_signature;
+    if meliora_core::duplicate_identity::open_regular(&path).and_then(|f|meliora_core::duplicate_identity::file_signature(&f)).ok().as_ref()!=Some(&expected){return false;}
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{core::PCWSTR,Win32::{System::Com::{CoCreateInstance,CoInitializeEx,CoUninitialize,CLSCTX_INPROC_SERVER,COINIT_APARTMENTTHREADED},
+        UI::Shell::{FileOperation,IFileOperation,IShellItem,SHCreateItemFromParsingName,FOFX_RECYCLEONDELETE,FOF_ALLOWUNDO,FOF_NOERRORUI,FOF_SILENT}}};
+    // Existing download manager's Recycle Bin-only contract. Never call
+    // remove_file, permanent delete, or recycle a network/UNC path.
+    unsafe{
+        if CoInitializeEx(None,COINIT_APARTMENTTHREADED).is_err(){return false;}
+        let ok=(||->windows::core::Result<bool>{
+            let operation:IFileOperation=CoCreateInstance(&FileOperation,None,CLSCTX_INPROC_SERVER)?;
+            operation.SetOperationFlags(FOFX_RECYCLEONDELETE|FOF_ALLOWUNDO|FOF_NOERRORUI|FOF_SILENT)?;
+            let raw=path.to_string_lossy();let regular=raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+            if regular.starts_with("UNC\\")||regular.starts_with(r"\\")||regular.as_bytes().get(1)!=Some(&b':'){return Ok(false);}
+            let wide=std::ffi::OsStr::new(regular).encode_wide().chain(Some(0)).collect::<Vec<_>>();
+            let item:IShellItem=SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()),None)?;
+            operation.DeleteItem(&item,None)?;operation.PerformOperations()?;
+            Ok(!operation.GetAnyOperationsAborted()?.as_bool()&&!path.exists())
+        })().unwrap_or(false);
+        CoUninitialize();ok
+    }
+}
+#[cfg(not(windows))]
+fn recycle_verified(_pair:MergePair,_cancel:&AtomicBool)->bool{false}
+
 fn scanning(event:&ScanEvent)->bool{
     matches!(event,ScanEvent::Cleaning|ScanEvent::ScanProgress{..}|ScanEvent::WaitingForMissingFolderDecision{..})
 }
 
 pub(super) struct DuplicateAnalysis{
-    open:bool,busy:bool,cancel:Arc<AtomicBool>,report:Entity<LyricsTextArea>,groups:usize,focus_pending:bool,
+    open:bool,busy:bool,cancel:Arc<AtomicBool>,report:Entity<LyricsTextArea>,groups:usize,focus_pending:bool,analysis:Option<Report>,recycle:bool,merging:bool,
 }
 impl Drop for DuplicateAnalysis{fn drop(&mut self){self.cancel.store(true,Ordering::Release);}}
 impl DuplicateAnalysis{
@@ -213,7 +331,7 @@ impl DuplicateAnalysis{
                         let z=chinese(cx);
                         let text=if flag.load(Ordering::Acquire){if z{"分析已取消。"}else{"Analysis cancelled."}.to_owned()}
                             else{match result{
-                                Ok(report)=>{this.groups=report.groups.len();report.text(z)}
+                                Ok(report)=>{this.groups=report.groups.len();let text=report.text(z);this.analysis=Some(report);text}
                                 Err(Error::Cancelled)=>if z{"分析已取消。"}else{"Analysis cancelled."}.to_owned(),
                                 Err(Error::Database)=>if z{"无法读取资料库。"}else{"Could not read the music library."}.to_owned(),
                             }};
@@ -221,8 +339,44 @@ impl DuplicateAnalysis{
                     });
                 }).detach();
             }
-            Self{open:true,busy:!active,cancel,report,groups:0,focus_pending:true}
+            Self{open:true,busy:!active,cancel,report,groups:0,focus_pending:true,analysis:None,recycle:false,merging:false}
         })
+    }
+    fn begin_merge(&mut self,cx:&mut Context<Self>){
+        if self.busy||self.groups==0{return;}
+        let Some(analysis)=self.analysis.take()else{return;};
+        let z=chinese(cx);
+        let permit=cx.global::<ScanInterface>().try_begin_maintenance();
+        let Some(permit)=permit else{
+            self.analysis=Some(analysis);self.report.update(cx,|report,cx|report.set_value(l(z,"请先结束资料库扫描，再合并。","Finish the library scan before merging.").into(),cx));cx.notify();return;
+        };
+        let pool=cx.global::<Pool>().0.clone();
+        let playback=cx.global::<PlaybackInterface>();
+        let reconcile=match playback.remote_duplicate_reconcile_request(Vec::new()){
+            Ok(Some(remote))=>Reconcile::Remote(remote),
+            Ok(None)=>Reconcile::Local(playback.get_sender()),
+            Err(_)=>{self.analysis=Some(analysis);self.report.update(cx,|report,cx|report.set_value(l(z,"请先连接或重新启动独立播放核心，暂未合并。","Connect or restart the independent playback core; nothing merged.").into(),cx));cx.notify();return;}
+        };
+        self.cancel=Arc::new(AtomicBool::new(false));let cancel=self.cancel.clone();
+        let recycle=self.recycle&&cfg!(windows);
+        self.busy=true;self.merging=true;
+        self.report.update(cx,|report,cx|report.set_value(l(z,"正在验证并合并重复文件…","Verifying and merging duplicate files…").into(),cx));cx.notify();
+        cx.spawn(async move|owner,cx|{
+            let result=meliora_core::RUNTIME.spawn(merge_report(pool,analysis,recycle,cancel,permit,reconcile)).await;
+            if let Ok(result)=result{
+                // Publish even if the user closes the modal during the work.
+                if result.merged>0 {let _=cx.update(|cx|cx.global::<ScanInterface>().publish_index_merge(result.playlists.clone()));}
+                let _=owner.update(cx,|this,cx|{
+                    this.busy=false;this.merging=false;this.groups=0;
+                    let text=result.text(chinese(cx));this.report.update(cx,|report,cx|report.set_value(text,cx));cx.notify();
+                });
+            }else{
+                let _=owner.update(cx,|this,cx|{
+                    this.busy=false;this.merging=false;this.groups=0;
+                    this.report.update(cx,|report,cx|report.set_value("合并操作未完成；请重新检查资料库。 / Merge did not finish; check the library again.".into(),cx));cx.notify();
+                });
+            }
+        }).detach();
     }
     pub(super) fn is_open(&self)->bool{self.open}
     fn dismiss(&mut self,cx:&mut Context<Self>){self.cancel.store(true,Ordering::Release);self.open=false;cx.notify();}
@@ -236,20 +390,31 @@ impl Render for DuplicateAnalysis{
         self.report.update(cx,|report,_|report.set_style_colors(p.canvas_selected_rgba,Some(palette::IntoColor::into_color(gpui::rgb(p.canvas_text_rgb)))));
         if self.focus_pending{self.focus_pending=false;self.report.read(cx).focus_handle().focus(window,cx);}
         let weak=cx.weak_entity();
-        let report_height=(window.viewport_size().height.as_f32()-245.).clamp(80.,200.);
+        let options=!self.busy&&self.groups>0;
+        let report_height=(window.viewport_size().height.as_f32()-if options{332.}else{245.}).clamp(80.,200.);
         modal().on_exit(move|_,cx|{let _=weak.update(cx,|this,cx|this.dismiss(cx));})
             .child(div().id("duplicateAnalysisDialog").w(px(460.)).max_w_full().p(px(24.)).flex().flex_col().gap(px(12.))
                 .child(div().text_center().text_size(px(21.)).font_weight(FontWeight::SEMIBOLD).child(l(z,"重复歌曲分析","Duplicate track analysis")))
-                .child(div().text_center().text_size(px(12.)).child(if self.busy{l(z,"正在处理，请稍候…","Processing, please wait…")}else{l(z,"完整内容一致的文件才会列入结果。此次检查不会更改索引或磁盘文件。","Only byte-identical files are listed. This analysis does not modify the index or files.")}))
-                .when(!self.busy&&self.groups>0,|d|d.child(div().text_size(px(11.)).text_color(gpui::rgb(p.canvas_secondary_rgb))
-                    .child(l(z,"仅合并索引 / 移入回收站并合并：待完成歌单与队列原子重定向后接入。","Merge index / recycle and merge: pending atomic playlist and queue reference redirection."))))
+                .child(div().text_center().text_size(px(12.)).child(if self.busy{l(z,"正在处理，请稍候…","Processing, please wait…")}else{l(z,"完整内容一致的文件才会列入结果。删除操作将重复文件移入回收站。","Only byte-identical files are listed. Deletion moves duplicates to the Recycle Bin.")}))
+                .when(options,|d|d.child(div().flex().flex_col().gap(px(7.)).children([false,true].into_iter().map(|recycle|{
+                    let selected=self.recycle==recycle;let enabled=!recycle||cfg!(windows);let accent=gpui::rgb(0x339bd4);
+                    div().id(if recycle{"duplicate-recycle-option"}else{"duplicate-index-option"}).w_full().h(px(40.)).rounded(px(11.)).border_1()
+                        .border_color(if selected{accent}else{gpui::rgba(p.divider_rgba)})
+                        .bg(gpui::rgba(if selected{0x339bd42e}else{p.panel_rgba}))
+                        .flex().items_center().gap(px(10.)).px(px(10.)).text_size(px(12.))
+                        .text_color(gpui::rgb(if enabled{p.canvas_text_rgb}else{p.canvas_secondary_rgb}))
+                        .child(div().size(px(17.)).rounded_full().border(px(1.5)).border_color(if selected{accent}else{gpui::rgb(0xaab3b9)})
+                            .flex().items_center().justify_center().when(selected,|d|d.child(div().size(px(9.)).rounded_full().bg(accent))))
+                        .child(if recycle{l(z,"移入回收站并合并","Move to Recycle Bin and merge")}else{l(z,"仅合并索引，保留文件","Merge index only; keep files")})
+                        .when(enabled,|d|d.cursor_pointer().hover(|d|d.bg(gpui::rgba(p.canvas_hover_rgba))).on_click(cx.listener(move|this,_,_,cx|{this.recycle=recycle;cx.notify();})))
+                }))))
                 .child(div().w_full().h(px(report_height)).border_1().rounded(px(9.)).border_color(gpui::rgba(p.divider_rgba)).p(px(8.)).text_size(px(12.)).child(self.report.clone()))
                 .child(div().flex().justify_center().gap(px(10.))
                     .child(button().style(ButtonStyle::Regular).intent(ButtonIntent::Secondary).id("duplicate-cancel").child(l(z,"取消","Cancel"))
                         .on_click(cx.listener(|this,_,_,cx|this.dismiss(cx))))
                     .child(button().style(ButtonStyle::Regular).id("duplicate-complete")
-                        .child(if self.busy{if self.cancel.load(Ordering::Acquire){l(z,"正在取消…","Cancelling…")}else{l(z,"取消处理","Cancel processing")}}else{l(z,"完成","Done")})
-                        .on_click(cx.listener(|this,_,_,cx|{if this.busy{this.cancel.store(true,Ordering::Release);cx.notify();}else{this.dismiss(cx);}})))))
+                        .child(if self.busy{if self.cancel.load(Ordering::Acquire){l(z,"正在取消…","Cancelling…")}else{l(z,"取消处理","Cancel processing")}}else if options{l(z,"合并","Merge")}else{l(z,"完成","Done")})
+                        .on_click(cx.listener(|this,_,_,cx|{if this.busy{this.cancel.store(true,Ordering::Release);cx.notify();}else if this.groups>0{this.begin_merge(cx);}else{this.dismiss(cx);}})))))
             .into_any_element()
     }
 }

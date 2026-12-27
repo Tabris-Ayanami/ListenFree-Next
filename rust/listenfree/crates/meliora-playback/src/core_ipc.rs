@@ -77,6 +77,9 @@ pub enum Action {
     AdjustVolume { delta: f64 },
     Mode { mode: PlaybackMode },
     Local { control: LocalControl },
+    /// Reconcile only durable DB redirects in the bound library. Paths are
+    /// never supplied on the wire.
+    ReconcileDuplicates { source_ids: Vec<i64> },
     Spectrum { active: bool, after: Option<u64> },
     ConfigureTray { enabled: bool, style: meliora_settings::interface::TrayIconStyle },
     ClaimBackgroundHotkeys { lease:[u8;16], bindings:[String;5] },
@@ -181,6 +184,10 @@ pub struct Snapshot {
     /// Read-only GUI catalog capability, independently authenticated from online sources.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_profile: Option<[u8; 32]>,
+    /// Additive capability; older hosts must not be used for a confirmed
+    /// duplicate merge until restarted, because they cannot reconcile it.
+    #[serde(default)]
+    pub duplicate_reconcile_supported:bool,
     /// Ownership capabilities, not whether a native request is active.
     #[serde(default)]
     pub idle_power_owned: bool,
@@ -507,6 +514,22 @@ impl CoreClient {
     }
 }
 
+#[derive(Clone)]
+pub struct CoreDuplicateReconcileRequest {
+    pub(crate) profile:PathBuf,pub(crate) instance:[u8;16],pub(crate) source_ids:Vec<i64>,
+}
+impl CoreDuplicateReconcileRequest {
+    pub fn with_source_ids(mut self,ids:Vec<i64>)->Self{self.source_ids=ids;self}
+    pub fn execute(self)->Result<()>{
+        let mut client=CoreClient::connect(&self.profile)?;
+        ensure!(client.instance==self.instance,"playback core instance changed");
+        let response=client.request(&Request{action:Action::ReconcileDuplicates{source_ids:self.source_ids},
+            known_revision:None,expected_instance:Some(self.instance),expected_revision:None,expected_uid:None})?;
+        ensure!(response.accepted,"duplicate queue reconciliation was not accepted: {}",response.message.unwrap_or_default());
+        Ok(())
+    }
+}
+
 /// Authenticated, exact-instance tray preference; executed off the GPUI
 /// thread and never routed through the audio thread or queue revision gate.
 #[cfg(windows)]
@@ -577,6 +600,7 @@ struct Host {
     spectrum: SpectrumService,
     authorized_source_profile: Option<[u8; 32]>,
     catalog_profile: Option<[u8; 32]>,
+    catalog_binding:Option<CatalogBinding>,
     idle_power_owned: bool,
     history_owned: bool,
     system_media_owned: bool,
@@ -656,6 +680,7 @@ impl Host {
             spectrum_active: self.spectrum.active(),
             authorized_source_profile: self.authorized_source_profile,
             catalog_profile: self.catalog_profile,
+            duplicate_reconcile_supported:self.catalog_binding.is_some(),
             idle_power_owned: self.idle_power_owned,
             history_owned: self.history_owned,
             system_media_owned: self.system_media_owned,
@@ -763,7 +788,7 @@ impl Host {
                 | Action::Move { .. }
         ) || matches!(&request.action, Action::Local { control } if control.requires_revision());
         let seeks = matches!(&request.action, Action::Seek { .. });
-        let local_control = matches!(&request.action, Action::Local { .. });
+        let local_control = matches!(&request.action, Action::Local { .. }|Action::ReconcileDuplicates{..});
         let stale_explicit = request.expected_instance.is_some()
             && !same_instance
             && !matches!(&request.action, Action::Snapshot | Action::Wait { .. });
@@ -867,6 +892,14 @@ impl Host {
                 Some(PlaybackCommand::SetPositionBroadcastActive(
                     self.active_viewers.load(Ordering::Acquire) > 0,
                 ))
+            }
+            Action::ReconcileDuplicates{source_ids}=>{
+                ensure!(!source_ids.is_empty()&&source_ids.len()<=MAX_ENTRIES&&source_ids.iter().all(|id|*id>0),"invalid duplicate identity set");
+                let binding=self.catalog_binding.as_ref().context("duplicate reconciliation requires a bound GUI catalog")?;
+                let filter=meliora_core::duplicate_identity::RedirectFilter::from_ids(source_ids);
+                let redirects=meliora_core::RUNTIME.block_on(binding.duplicate_redirects(filter.clone()))?;
+                ensure!(redirects.len()==filter.ids.len(),"missing exact duplicate redirect or keeper unavailable");
+                Some(PlaybackCommand::ReconcileLocalDuplicates(redirects))
             }
             Action::Local { control } => {
                 ensure!(!matches!(&control, LocalControl::ToggleEndless) || self.catalog_profile.is_some(),
@@ -1166,8 +1199,23 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
     let _lock = endpoint::acquire_host_lock(&dir)?;
     let session_path = dir.join("playback-session.json");
     let last_path = dir.join("last-playback.json");
-    let session = load_session(&session_path, authorized_source_profile.is_some())?;
-    let last = last_playback(&last_path);
+    let mut session = load_session(&session_path, authorized_source_profile.is_some())?;
+    let mut last = last_playback(&last_path);
+    let former_path=session.queue_position.and_then(|index|session.queue.get(index)).map(|item|item.get_path().clone());
+    if let Some(binding)=&catalog{
+        let filter=crate::queue::duplicate_session_filter(&session);
+        if !filter.is_empty(){
+            match meliora_core::RUNTIME.block_on(binding.duplicate_redirects(filter)){
+                Ok(redirects)=>{crate::queue::redirect_session_duplicates(&mut session,&redirects);}
+                Err(err)=>tracing::warn!(%err,"could not reconcile duplicate session redirects"),
+            }
+        }
+    }
+    // Restore a saved offset only when the exact selected old occurrence
+    // mapped to the byte-identical keeper.
+    let resolved_path=session.queue_position.and_then(|index|session.queue.get(index)).map(|item|item.get_path().clone());
+    if last.track_path==former_path&&former_path!=resolved_path&&last.position_index==session.queue_position{last.track_path=resolved_path;}
+
     let initial_position = session.queue_position;
     let initial_path = initial_position
         .and_then(|index| session.queue.get(index))
@@ -1282,6 +1330,7 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
     #[cfg(windows)]
     let background_hotkey_settings=if tray_service.is_some(){catalog.as_ref().map(|binding|binding.settings_path())}else{None};
 
+    let catalog_binding=catalog.clone();
     let mut catalog_worker = CatalogWorker::new(catalog, sender.clone());
     std::thread::Builder::new()
         .name("lf-core-events".into())
@@ -1350,6 +1399,7 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
         spectrum,
         authorized_source_profile,
         catalog_profile,
+        catalog_binding,
         idle_power_owned: power_worker.is_some(),
         history_owned: history_writer.is_some(),
         #[cfg(windows)]

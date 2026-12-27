@@ -88,6 +88,68 @@ fn validated_bili_cover(raw:&str)->Option<String> {
     matches!(url.host_str(),Some("i0.hdslb.com"|"i1.hdslb.com"|"i2.hdslb.com"|"i3.hdslb.com")).then(||url.to_string())
 }
 
+/// Exact retired local ID plus matching stored path, or independently
+/// revalidated unindexed source path. Never rewrite an authorized stream or
+/// a newly indexed track which reused the old filename (not its old ID).
+pub(crate) struct DuplicateLookup<'a>{
+    by_id:std::collections::HashMap<i64,&'a meliora_core::duplicate_identity::LocalRedirect>,
+    by_path:std::collections::HashMap<&'a str,&'a meliora_core::duplicate_identity::LocalRedirect>,
+}
+impl<'a> DuplicateLookup<'a>{
+    pub(crate) fn new(redirects:&'a [meliora_core::duplicate_identity::LocalRedirect])->Self{
+        let mut by_id=std::collections::HashMap::with_capacity(redirects.len());
+        let mut by_path=std::collections::HashMap::with_capacity(redirects.len());
+        for r in redirects {
+            by_id.insert(r.source_id,r);
+            if r.raw_match{
+                by_path.insert(r.source_path.as_str(),r);
+                by_path.insert(r.source_canonical.as_str(),r);
+            }
+        }
+        Self{by_id,by_path}
+    }
+    fn target(&self,item:&QueueItemData)->Option<&'a meliora_core::duplicate_identity::LocalRedirect>{
+        #[cfg(feature="online_sources")]
+        if item.online_identity().is_some(){return None;}
+        let path=item.path.to_str()?;
+        if let Some(id)=item.db_id{
+            let r=*self.by_id.get(&id)?;
+            return (path==r.source_path.as_str()||path==r.source_canonical.as_str()).then_some(r);
+        }
+        self.by_path.get(path).copied()
+    }
+    pub(crate) fn redirect(&self,item:&mut QueueItemData)->bool{
+        let Some(r)=self.target(item)else{return false;};
+        item.path=PathBuf::from(&r.keeper_path);
+        item.db_id=Some(r.keeper_id);item.db_album_id=r.keeper_album_id;
+        // Local tag/cover display must be hydrated from the keeper's DB row.
+        // Preserve occurrence UID and known duration; byte equality guarantees
+        // media length, and UI order/history remain independent of file ID.
+        item.persisted_ui=None;
+        true
+    }
+    pub(crate) fn redirect_arc(&self,items:&mut Arc<Vec<QueueItemData>>)->usize{
+        if !items.iter().any(|item|self.target(item).is_some()){return 0;}
+        Arc::make_mut(items).iter_mut().map(|item|usize::from(self.redirect(item))).sum()
+    }
+}
+pub fn duplicate_session_filter(session:&crate::session_storage::PlaybackSessionData)->meliora_core::duplicate_identity::RedirectFilter{
+    let mut filter=meliora_core::duplicate_identity::RedirectFilter::default();
+    for item in session.queue.iter().chain(session.original_queue.iter()){
+        #[cfg(feature="online_sources")]
+        if item.online_identity().is_some(){continue;}
+        if let Some(id)=item.db_id{filter.ids.insert(id);}
+        else if let Some(path)=item.path.to_str(){filter.paths.insert(path.to_owned());}
+    }
+    filter
+}
+pub fn redirect_session_duplicates(session:&mut crate::session_storage::PlaybackSessionData,redirects:&[meliora_core::duplicate_identity::LocalRedirect])->usize{
+    let lookup=DuplicateLookup::new(redirects);
+    let count=lookup.redirect_arc(&mut session.queue);
+    lookup.redirect_arc(&mut session.original_queue);
+    count
+}
+
 impl serde::Serialize for QueueItemData {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where

@@ -51,7 +51,10 @@ async fn paths(pool: &SqlitePool) -> Result<Vec<Utf8PathBuf>> {
 }
 
 pub(super) async fn load(pool: &SqlitePool, record: &mut ScanRecord) -> Result<()> {
-    let rows = paths(pool).await?;
+    let mut rows = paths(pool).await?;
+    let (aliases, evict) = super::duplicates::alias_paths(pool).await?;
+    for path in evict { record.records.remove(&path); }
+    rows.extend(aliases);
     // Exact stored spellings are removed cheaply on every load. Restoration
     // also removes case aliases from the record before its explicit rescan.
     for path in &rows { record.records.remove(path); }

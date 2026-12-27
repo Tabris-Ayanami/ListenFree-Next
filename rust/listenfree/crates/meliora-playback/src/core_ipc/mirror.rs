@@ -283,6 +283,7 @@ mod tests {
             spectrum_active: false,
             authorized_source_profile: None,
             catalog_profile: None,
+            duplicate_reconcile_supported:false,
             idle_power_owned: false,
             history_owned: false,
             system_media_owned: false,

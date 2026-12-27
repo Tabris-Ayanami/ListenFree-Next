@@ -95,6 +95,12 @@ impl RemoteControl {
         anyhow::ensure!(self.tray_owned, "core tray unavailable");
         Ok(super::CoreTrayRequest { profile:self.profile.clone(), instance:snapshot.instance, enabled, style })
     }
+    pub(crate) fn duplicate_reconcile_request(&self,source_ids:Vec<i64>)->Result<super::CoreDuplicateReconcileRequest>{
+        let state=self.state.lock_recovered();
+        let snapshot=state.snapshot.as_ref().ok_or_else(||anyhow::anyhow!("core snapshot unavailable"))?;
+        anyhow::ensure!(snapshot.catalog_profile.is_some()&&snapshot.duplicate_reconcile_supported,"restart the independent core before merging duplicates");
+        Ok(super::CoreDuplicateReconcileRequest{profile:self.profile.clone(),instance:snapshot.instance,source_ids})
+    }
     pub(crate) fn shutdown_request(&self) -> Result<super::CoreShutdownRequest> {
         let state = self.state.lock_recovered();
         let snapshot = state.snapshot.as_ref()

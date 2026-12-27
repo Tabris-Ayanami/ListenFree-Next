@@ -1007,9 +1007,16 @@ pub fn run() -> anyhow::Result<()> {
         startup_step!("app data restored");
 
         let session_file = data_dir.join("playback_session.json");
-        let playback_session = meliora_core::RUNTIME
+        let mut playback_session = meliora_core::RUNTIME
             .block_on(preload_session)
             .expect("startup preload: playback session task failed");
+        if !using_remote && !playback_session.queue.is_empty(){
+            let filter=meliora_playback::queue::duplicate_session_filter(&playback_session);
+            match meliora_core::RUNTIME.block_on(meliora_library::scan::duplicates::redirects_filtered(&pool,Some(filter))){
+                Ok(redirects)=>{meliora_playback::queue::redirect_session_duplicates(&mut playback_session,&redirects);}
+                Err(err)=>tracing::warn!(%err,"could not reconcile duplicate session redirects"),
+            }
+        }
         startup_step!("session restored");
         let initial_position = playback_session
             .queue_position

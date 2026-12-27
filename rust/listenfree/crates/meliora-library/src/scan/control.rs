@@ -13,6 +13,9 @@ use meliora_settings::scan::{MissingFolderPolicy, ScanSettings};
 pub enum ScanEvent {
     Cleaning,
     PlaylistsUpdated(Vec<i64>),
+    /// A committed maintenance transaction outside the scanner. Consumed
+    /// by the UI bridge, never installed as a scan-progress state.
+    MaintenanceChanged(Vec<i64>),
     WaitingForMissingFolderDecision { paths: Vec<Utf8PathBuf> },
     ScanProgress { current: u64, total: u64 },
     ScanCompleteWatching { changed: bool },
@@ -93,11 +96,12 @@ impl ScanMode {
 pub struct ScanInterface {
     cmd_tx: Sender<ScanCommand>,
     maintenance: Arc<Mutex<()>>,
+    event_tx:UnboundedSender<ScanEvent>,
 }
 
 impl ScanInterface {
-    pub(super) fn new(cmd_tx: Sender<ScanCommand>, maintenance: Arc<Mutex<()>>) -> Self {
-        ScanInterface { cmd_tx, maintenance }
+    pub(super) fn new(cmd_tx: Sender<ScanCommand>, maintenance: Arc<Mutex<()>>,event_tx:UnboundedSender<ScanEvent>) -> Self {
+        ScanInterface { cmd_tx, maintenance,event_tx }
     }
 
     /// Nonblocking ownership of the scanner maintenance boundary. A worker
@@ -112,6 +116,10 @@ impl ScanInterface {
         if let Err(err) = self.cmd_tx.try_send(command) {
             error!("could not send {label}: {err}");
         }
+    }
+
+    pub fn publish_index_merge(&self,playlists:Vec<i64>){
+        let _=self.event_tx.send(ScanEvent::MaintenanceChanged(playlists));
     }
 
     pub fn scan(&self) {
@@ -182,22 +190,35 @@ impl ScanInterface {
         cx: &mut App,
     ) {
         cx.spawn(async move |cx| {
-            while let Some(event) = events_rx.recv().await {
-                if let ScanEvent::PlaylistsUpdated(playlist_ids) = event {
-                    if !playlist_ids.is_empty() {
-                        playlist_tracker.update(cx, |_, cx| {
-                            for playlist_id in playlist_ids {
-                                cx.emit(PlaylistEvent::PlaylistUpdated(playlist_id));
-                            }
+            let mut maintenance_dirty=false;
+            while let Some(mut event) = events_rx.recv().await {
+                if matches!(event,ScanEvent::PlaylistsUpdated(_)|ScanEvent::MaintenanceChanged(_)){
+                    let maintenance=matches!(event,ScanEvent::MaintenanceChanged(_));
+                    let playlist_ids=match event{ScanEvent::PlaylistsUpdated(ids)|ScanEvent::MaintenanceChanged(ids)=>ids,_=>unreachable!()};
+                    if !playlist_ids.is_empty(){
+                        playlist_tracker.update(cx,|_,cx|{for id in playlist_ids{cx.emit(PlaylistEvent::PlaylistUpdated(id));}});
+                    }
+                    if maintenance{
+                        // A scan may be queued while the maintenance permit
+                        // is held. Do not fake an idle state while it is
+                        // active; force a refresh on its real completion.
+                        scan_state.update(cx,|m,cx|match m{
+                            ScanEvent::ScanCompleteWatching{..}=>{*m=ScanEvent::ScanCompleteWatching{changed:true};cx.notify();}
+                            ScanEvent::ScanCompleteIdle{..}|ScanEvent::TargetedRescanComplete{..}=>{*m=ScanEvent::TargetedRescanComplete{changed:true};cx.notify();}
+                            _=>maintenance_dirty=true,
                         });
                     }
                     continue;
                 }
-
-                scan_state.update(cx, |m, cx| {
-                    *m = event;
-                    cx.notify()
-                });
+                if maintenance_dirty{
+                    match &mut event{
+                        ScanEvent::ScanCompleteWatching{changed}|ScanEvent::ScanCompleteIdle{changed}|ScanEvent::TargetedRescanComplete{changed}=>{
+                            *changed=true;maintenance_dirty=false;
+                        }
+                        _=>{}
+                    }
+                }
+                scan_state.update(cx, |m, cx| {*m=event;cx.notify();});
             }
         })
         .detach();

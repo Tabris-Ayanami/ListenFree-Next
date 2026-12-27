@@ -4449,6 +4449,7 @@ dependencies = [
  "same-file",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "smallvec",
  "sqlx",
  "sysinfo 0.39.6",

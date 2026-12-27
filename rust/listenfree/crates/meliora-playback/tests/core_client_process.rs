@@ -64,6 +64,8 @@ fn tray_configuration_requires_exact_core_instance_and_owned_shell() {
     let mut client=CoreClient::connect(&profile).unwrap();
     let initial=client.request(&Request::snapshot(None)).unwrap().snapshot.unwrap();
     assert!(!initial.tray_owned);
+    assert!(!initial.duplicate_reconcile_supported);
+    assert!(!client.request(&Request{action:Action::ReconcileDuplicates{source_ids:vec![11]},known_revision:None,expected_instance:Some(initial.instance),expected_revision:None,expected_uid:None}).unwrap().accepted);
     for (instance,revision) in [(None,None),(Some(initial.instance),Some(initial.queue_revision)),(Some(initial.instance),None)] {
         let answer=client.request(&Request { action: Action::ConfigureTray {enabled:false,style:TrayIconStyle::Dark},
             expected_instance:instance,expected_revision:revision,known_revision:None,expected_uid:None }).unwrap();
@@ -336,4 +338,83 @@ fn production_authorized_mode_never_falls_back_to_unsandboxed_linux() {
     assert!(!result.status.success());
     assert!(!profile.join("listenfree-core/endpoint-v1.json").exists());
     assert!(String::from_utf8_lossy(&result.stderr).contains("no unsandboxed fallback"));
+}
+
+#[tokio::test]
+async fn duplicate_merge_real_bound_core_reconciles_and_recovers_stale_session(){
+    use meliora_core::{paths::{PORTABLE_MARKER_FILE,PORTABLE_MARKER_CONTENT},duplicate_identity::{open_regular,file_signature}};
+    use meliora_library::scan::duplicates::{MergePair,verify_pair,merge_index};
+    use meliora_playback::session_storage::PlaybackSessionData;
+    use sha2::{Digest,Sha256};
+    use std::{fs,sync::atomic::AtomicBool};
+    let temp=TestDir::new("lf-real-duplicate-core");
+    // Isolated portable executable, GUI DB and independent core profile.
+    // This must never open the user's real default library.
+    let portable=temp.join("portable");fs::create_dir(&portable).unwrap();
+    let original=Path::new(env!("CARGO_BIN_EXE_listenfree-core"));
+    let executable=portable.join(original.file_name().unwrap());
+    if fs::hard_link(original,&executable).is_err(){fs::copy(original,&executable).unwrap();}
+    fs::write(portable.join(PORTABLE_MARKER_FILE),PORTABLE_MARKER_CONTENT).unwrap();
+    let root=portable.join("ListenFreeNextPreview-data");fs::create_dir(&root).unwrap();
+    fs::write(root.join(".listenfree-next-preview-profile"),b"ListenFree Next Preview profile v1\n").unwrap();
+    let data=root.join("data");fs::create_dir(&data).unwrap();
+    fs::write(data.join("settings.json"),serde_json::to_vec(&meliora_settings::Settings::default()).unwrap()).unwrap();
+    let profile=temp.join("core-session");fs::create_dir(&profile).unwrap();
+    let state=profile.join("listenfree-core");fs::create_dir(&state).unwrap();
+    #[cfg(unix)]{
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&state,fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let state_file=state.join("playback-session.json");
+    let a=data.join("old.wav");let b=data.join("keeper.wav");let c=data.join("new.wav");
+    tone(&a,237.);fs::copy(&a,&b).unwrap();tone(&c,391.);
+    let pool=meliora_library::db::create_pool(data.join("library.db")).await.unwrap();
+    for(id,path)in [(11,&a),(12,&b),(13,&c)]{
+        sqlx::query("INSERT INTO track(id,title,title_sortable,duration,location) VALUES(?,'synthetic','synthetic',8,?)")
+            .bind(id).bind(path.to_str().unwrap()).execute(&pool).await.unwrap();
+    }
+    let old_items=vec![QueueItemData::new(a.clone(),Some(11),None),QueueItemData::new(c.clone(),Some(13),None),QueueItemData::new(a.clone(),Some(11),None)];
+    let stale=PlaybackSessionData{queue:Arc::new(old_items.clone()),original_queue:Arc::new(old_items),..Default::default()};
+    let write_session=||{
+        fs::write(&state_file,serde_json::to_vec(&stale).unwrap()).unwrap();
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;fs::set_permissions(&state_file,fs::Permissions::from_mode(0o600)).unwrap();}
+    };
+    write_session();
+    let start=||{
+        let mut host=Host(Command::new(&executable).arg("serve-library").arg(&profile).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+        for _ in 0..200{
+            if let Ok(client)=CoreClient::connect(&profile){return(host,client);}
+            assert!(host.0.try_wait().unwrap().is_none(),"isolated core stopped before connection");
+            sleep(Duration::from_millis(25));
+        }
+        panic!("isolated bound core not ready")
+    };
+    let(mut host,mut client)=start();
+    let initial=client.request(&Request::snapshot(None)).unwrap().snapshot.unwrap();
+    assert!(initial.catalog_profile.is_some()&&initial.duplicate_reconcile_supported);let initial_queue=initial.queue.unwrap();
+    assert_eq!(initial_queue.len(),3);assert_eq!(initial_queue[0].db_id,Some(11));
+    let plan=MergePair{source_id:11,source_path:a.to_str().unwrap().into(),keeper_id:12,keeper_path:b.to_str().unwrap().into(),
+        expected_hash:Sha256::digest(fs::read(&a).unwrap()).into(),
+        source_signature:file_signature(&open_regular(&a).unwrap()).unwrap(),keeper_signature:file_signature(&open_regular(&b).unwrap()).unwrap()};
+    let cancel=AtomicBool::new(false);merge_index(&pool,verify_pair(plan,&cancel).unwrap(),&cancel).await.unwrap();
+    let request=|ids|Request{action:Action::ReconcileDuplicates{source_ids:ids},known_revision:None,expected_instance:Some(initial.instance),expected_revision:None,expected_uid:None};
+    assert!(!client.request(&request(vec![999])).unwrap().accepted);
+    let result=client.request(&request(vec![11])).unwrap();assert!(result.accepted);
+    let after=result.snapshot.unwrap();let queue=after.queue.unwrap();
+    assert!(after.queue_revision>initial.queue_revision);assert_eq!(queue.iter().map(|v|v.uid).collect::<Vec<_>>(),initial_queue.iter().map(|v|v.uid).collect::<Vec<_>>());
+    assert_eq!(queue.iter().map(|v|v.db_id).collect::<Vec<_>>(),vec![Some(12),Some(13),Some(12)]);
+    assert_eq!(queue[0].path,b);assert_eq!(queue[2].path,b);assert!(a.exists());
+    assert!(client.request(&Request{action:Action::Shutdown,known_revision:None,expected_instance:Some(initial.instance),expected_revision:None,expected_uid:None}).unwrap().accepted);
+    drop(client);
+    for _ in 0..200{if host.0.try_wait().unwrap().is_some(){break;}sleep(Duration::from_millis(20));}
+    assert!(host.0.try_wait().unwrap().is_some());drop(host);
+    // Simulate interruption between durable library commit and JSON queue
+    // persistence. A restart must follow the recorded old ID/path mapping.
+    write_session();
+    let(_new_host,mut new_client)=start();
+    let restored=new_client.request(&Request::snapshot(None)).unwrap().snapshot.unwrap();
+    let restored_queue=restored.queue.unwrap();
+    assert_eq!(restored_queue.iter().map(|v|v.db_id).collect::<Vec<_>>(),vec![Some(12),Some(13),Some(12)]);
+    assert_eq!(restored_queue[0].path,b);assert!(a.exists()&&b.exists());
+    assert!(new_client.request(&Request{action:Action::Shutdown,known_revision:None,expected_instance:Some(restored.instance),expected_revision:None,expected_uid:None}).unwrap().accepted);
 }

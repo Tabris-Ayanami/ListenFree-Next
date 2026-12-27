@@ -8,6 +8,7 @@ mod discover;
 mod disk;
 mod execution;
 mod exclusions;
+pub mod duplicates;
 mod fs_case;
 mod record;
 mod scanner;
@@ -47,7 +48,7 @@ pub fn start_scanner(
         settings,
         command_rx,
         cmd_tx.downgrade(),
-        event_tx,
+        event_tx.clone(),
         maintenance.clone(),
     ));
     meliora_core::RUNTIME.spawn(async move {
@@ -60,7 +61,7 @@ pub fn start_scanner(
         }
     });
 
-    (ScanInterface::new(cmd_tx, maintenance), events_rx)
+    (ScanInterface::new(cmd_tx, maintenance,event_tx), events_rx)
 }
 
 #[cfg(test)]

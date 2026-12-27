@@ -20,6 +20,9 @@ pub enum RepeatState {
 pub enum PlaybackCommand {
     /// Authorized local core transport command with authoritative revision checks.
     CoreRequest(crate::core_control::CoreRequest),
+    /// Only internal callers with the bound library redirect table may send
+    /// this command. The wire protocol supplies source IDs, not paths.
+    ReconcileLocalDuplicates(Vec<meliora_core::duplicate_identity::LocalRedirect>),
     #[cfg(feature = "online_sources")]
     SourceAuthorizationChanged,
     /// 请求播放线程开始播放。

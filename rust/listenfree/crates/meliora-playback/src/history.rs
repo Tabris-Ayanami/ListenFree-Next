@@ -96,19 +96,31 @@ pub async fn write_rows(pool: &SqlitePool, rows: &[ListenRow]) -> sqlx::Result<(
     // Reserve the SQLite writer before metadata reads so concurrent GUI
     // library writes cannot cause a deferred transaction upgrade race.
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let redirects:i64=sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='duplicate_redirect'").fetch_one(&mut *tx).await?;
     for row in rows {
+        // A buffered listen interval may complete after the UI's duplicate
+        // transaction. Only redirect pre-merge intervals; a later different
+        // file at the same name must keep its own listening history.
+        let redirected=if redirects!=0 {
+            if let Some(path)=row.track_key.strip_prefix("local:"){
+                sqlx::query_scalar::<_,String>("SELECT d.keeper_path FROM duplicate_redirect d JOIN track t ON t.id=d.keeper_id AND t.location=d.keeper_path
+                    WHERE (d.source_path=? OR d.source_canonical=?) AND d.merged_at>=? ORDER BY d.merged_at DESC,d.source_id DESC LIMIT 1")
+                    .bind(path).bind(path).bind(row.ts).fetch_optional(&mut *tx).await?.map(|path|format!("local:{path}"))
+            }else{None}
+        }else{None};
+        let track_key=redirected.as_deref().unwrap_or(&row.track_key);
         let owned;
         let meta = if let Some(meta) = &row.meta {
             Some(meta)
         } else {
-            owned = resolve_local_meta(&mut tx, &row.track_key).await?;
+            owned = resolve_local_meta(&mut tx, track_key).await?;
             owned.as_ref()
         };
         if let Some(meta) = meta
             && !meta.title.is_empty()
         {
             sqlx::query(include_str!("../../../queries/stats/upsert_meta.sql"))
-                .bind(&row.track_key)
+                .bind(track_key)
                 .bind(&meta.title)
                 .bind(&meta.artist)
                 .bind(&meta.album)
@@ -117,7 +129,7 @@ pub async fn write_rows(pool: &SqlitePool, rows: &[ListenRow]) -> sqlx::Result<(
         }
         sqlx::query(include_str!("../../../queries/stats/insert_event.sql"))
             .bind(row.ts)
-            .bind(&row.track_key)
+            .bind(track_key)
             .bind(row.seconds)
             .execute(&mut *tx)
             .await?;

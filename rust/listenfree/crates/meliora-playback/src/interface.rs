@@ -78,6 +78,11 @@ impl PlaybackInterface {
         self.remote.as_ref().map(|remote| remote.shutdown_request()).transpose()
     }
 
+    /// Capture a nonblocking exact-core request while still in the GUI.
+    /// This is used only after a committed duplicate-index transaction.
+    pub fn remote_duplicate_reconcile_request(&self,source_ids:Vec<i64>)->anyhow::Result<Option<crate::core_ipc::CoreDuplicateReconcileRequest>>{
+        self.remote.as_ref().map(|r|r.duplicate_reconcile_request(source_ids)).transpose()
+    }
     pub fn remote_tray_profile(&self) -> Option<std::path::PathBuf> {
         self.remote.as_ref().filter(|remote| remote.tray_owned()).map(|remote| remote.profile().to_owned())
     }

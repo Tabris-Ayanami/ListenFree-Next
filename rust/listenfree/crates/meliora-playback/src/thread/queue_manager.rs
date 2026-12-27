@@ -357,6 +357,29 @@ impl QueueManager {
         queue.iter().position(|item| item.song_identity().as_ref() == Some(&key))
     }
 
+    /// Preserve each queue occurrence, index, shuffle order and undo payload.
+    /// The expensive immutable snapshot traversal is outside the UI read
+    /// lock; only the final Arc exchange is synchronized with readers.
+    pub(crate) fn redirect_duplicates(&mut self,redirects:&[meliora_core::duplicate_identity::LocalRedirect])->usize{
+        let lookup=crate::queue::DuplicateLookup::new(redirects);
+        let mut current=self.queue.read_recovered().clone();
+        let count=lookup.redirect_arc(&mut current);
+        if count>0{*self.queue.write_recovered()=current;}
+        let original_count=lookup.redirect_arc(&mut self.original_queue);
+        for action in &mut self.undo_stack{
+            match action{
+                UndoAction::Replaced{old_queue,old_original_queue,..}=>{lookup.redirect_arc(old_queue);lookup.redirect_arc(old_original_queue);}
+                UndoAction::Unshuffled{shuffled_queue,..}=>{lookup.redirect_arc(shuffled_queue);}
+                UndoAction::Removed{queue_items,original_queue_items,..}=>{
+                    for(_,item)in queue_items.iter_mut().chain(original_queue_items.iter_mut()){lookup.redirect(item);}
+                }
+                _=>{}
+            }
+        }
+        if count>0||original_count>0{self.persist_session_state();}
+        count
+    }
+
     /// Cheap immutable COW snapshot for an authenticated core client.
     pub(super) fn core_queue_snapshot(&self)->Arc<Vec<QueueItemData>>{Arc::clone(&self.queue.read_recovered())}
 
@@ -2186,6 +2209,23 @@ mod tests {
                 .expect("valid queue item")
             })
             .collect()
+    }
+
+    #[test]
+    fn duplicate_merge_rewrites_undo_and_original_order_without_changing_uid(){
+        let dir=TestDir::new("lf-duplicate-undo");let items=playable_items(&dir,&[11,12,13]);
+        let source=items[0].get_path().clone();let keeper=items[1].get_path().clone();let uid=items[0].uid();
+        let mut q=manager_with_queue(items);q.set_position(1);
+        let _=q.dequeue(0);assert_eq!(q.len(),2);
+        let redirects=[meliora_core::duplicate_identity::LocalRedirect{
+            source_id:11,source_path:source.to_string_lossy().into_owned(),source_canonical:source.canonicalize().unwrap().to_string_lossy().into_owned(),
+            keeper_id:12,keeper_path:keeper.to_string_lossy().into_owned(),keeper_canonical:keeper.canonicalize().unwrap().to_string_lossy().into_owned(),keeper_album_id:Some(1),raw_match:true,
+        }];
+        q.redirect_duplicates(&redirects);
+        assert!(!matches!(q.undo_last_action(),UndoResult::None));
+        let snapshot=q.core_queue_snapshot();assert_eq!(snapshot.len(),3);
+        assert_eq!(snapshot[0].uid(),uid);assert_eq!(snapshot[0].get_db_id(),Some(12));assert_eq!(snapshot[0].get_path(),&keeper);
+        assert!(snapshot.iter().all(|item|item.get_db_id()!=Some(11)));
     }
 
     #[test]

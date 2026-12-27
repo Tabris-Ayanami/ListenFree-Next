@@ -596,6 +596,7 @@ impl PlaybackThread {
             }
             match command {
                 PlaybackCommand::CoreRequest(_) => unreachable!("nested remote command rejected"),
+                PlaybackCommand::ReconcileLocalDuplicates(redirects)=>self.reconcile_local_duplicates(&redirects),
                 #[cfg(feature = "online_sources")]
                 PlaybackCommand::SourceAuthorizationChanged => {
                     if self.check_source_authorization() { self.engine.invalidate_source_preparations(); }
@@ -657,6 +658,38 @@ impl PlaybackThread {
         }
         // drain 后容量仍在，归还给下一个周期继续复用。
         self.command_batch = batch;
+    }
+
+    fn reconcile_local_duplicates(&mut self,redirects:&[meliora_core::duplicate_identity::LocalRedirect]){
+        if redirects.is_empty(){return;}
+        let old_path=self.queue.current_path();let state=self.state();
+        let position=self.engine.position_ms().unwrap_or(if self.last_timestamp==u64::MAX{0}else{self.last_timestamp});
+        self.cancel_manual_mix();
+        let count=self.queue.redirect_duplicates(redirects);
+        let new_path=self.queue.current_path();
+        if count>0{
+            // No duplicate's speculative decoder should remain open when
+            // the confirmed recycle operation follows this acknowledgment.
+            self.engine.drop_prepared();
+            if state!=PlaybackState::Stopped&&old_path!=new_path{
+                // Original duplicate merge reopens the exact keeper and
+                // resumes the actual former position/state. The old decoder
+                // is released before we signal completion to the UI.
+                self.engine.stop();
+                if let Some(path)=new_path{
+                    self.open_or_log(&path);
+                    if self.state()==PlaybackState::Playing{
+                        if position>0&&position!=u64::MAX{
+                            let bounded=self.duration_ms.map_or(position,|duration|position.min(duration));
+                            self.seek(bounded as f64/1000.);
+                        }
+                        if state==PlaybackState::Paused{self.pause();}
+                    }
+                }
+            }
+            self.refresh_rg_auto_hint();
+            self.send_event(PlaybackEvent::QueueUpdated);
+        }
     }
 
     fn core_current_uid(&self)->Option<u64>{
@@ -3077,6 +3110,28 @@ mod tests {
         thread.previous();let deadline=thread.manual_mix.as_ref().unwrap().deadline;
         thread.service_manual_mix(deadline);assert!(thread.manual_mix.is_none());assert_eq!(thread.queue.current_position(),Some(0));
         thread.engine.stop();
+    }
+
+    #[test]
+    fn duplicate_merge_reopens_current_at_same_position_and_releases_old_decoder(){
+        let _guard=engine_lock();register_test_media_providers();configure_dummy_device(48_000,"S16",2);
+        let dir=TestDir::new("lf-duplicate-active-release");let a=dir.join("old.wav");let b=dir.join("keeper.wav");
+        write_wav_i16(&a,48_000,2,&vec![1000i16;48_000*8*2]);std::fs::copy(&a,&b).unwrap();
+        let item=QueueItemData::new(a.clone(),Some(11),Some(1));let uid=item.uid();
+        let (mut thread,_events)=thread_with_queue(vec![item,QueueItemData::new(a.clone(),Some(11),Some(1))]);
+        thread.engine.initialize().unwrap();thread.set_playback_mode(PlaybackMode::LoopAll);thread.play();
+        thread.seek(2.0);assert_eq!(thread.queue.current_position(),Some(0));
+        let prior=thread.engine.position_ms().unwrap_or(2000);
+        let redirects=vec![meliora_core::duplicate_identity::LocalRedirect{source_id:11,source_path:a.to_string_lossy().into_owned(),source_canonical:a.canonicalize().unwrap().to_string_lossy().into_owned(),keeper_id:12,keeper_path:b.to_string_lossy().into_owned(),keeper_canonical:b.canonicalize().unwrap().to_string_lossy().into_owned(),keeper_album_id:Some(2),raw_match:true}];
+        thread.reconcile_local_duplicates(&redirects);
+        assert_eq!(thread.queue.current_position(),Some(0));
+        let snapshot=thread.queue.core_queue_snapshot();assert_eq!(snapshot.len(),2);assert_eq!(snapshot[0].uid(),uid);assert!(snapshot.iter().all(|v|v.get_db_id()==Some(12)&&v.get_path()==&b));
+        assert_eq!(thread.engine.current_path(),Some(b.as_path()));assert_eq!(thread.state(),PlaybackState::Playing);
+        assert!(thread.engine.position_ms().unwrap_or(0).abs_diff(prior)<100);
+        // The exact old path's cross-process lease is now writable; no
+        // actual user deletion or recycling is performed by this test.
+        assert!(meliora_core::media::local_write_lease::try_writer(&a).is_ok());
+        assert!(a.is_file()&&b.is_file());thread.engine.stop();
     }
 
     #[test]

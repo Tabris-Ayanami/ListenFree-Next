@@ -110,6 +110,19 @@ impl CatalogBinding {
             .context("open read-only GUI catalog")?;
         Ok(Some(pool))
     }
+    /// Read-only resolution against the bound GUI profile. No client path or
+    /// unverified destination ever enters the core command stream.
+    pub(super) async fn duplicate_redirects(&self,filter:meliora_core::duplicate_identity::RedirectFilter)->Result<Vec<meliora_core::duplicate_identity::LocalRedirect>>{
+        use meliora_core::duplicate_identity::{LocalRedirect,RedirectRow,REDIRECT_QUERY};
+        if filter.is_empty(){return Ok(vec![]);}
+        let Some(pool)=self.open(Arc::new(tokio::sync::Semaphore::new(1))).await?else{return Ok(vec![]);};
+        let exists:i64=sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='duplicate_redirect'").fetch_one(&pool).await?;
+        if exists==0{return Ok(vec![]);} // a newer GUI may not yet migrate its library
+        let rows=sqlx::query_as::<_,RedirectRow>(REDIRECT_QUERY).fetch_all(&pool).await?;
+        let matched=rows.into_iter().filter(|row|filter.matches(row)).collect::<Vec<_>>();
+        Ok(tokio::task::spawn_blocking(move||matched.into_iter().filter_map(LocalRedirect::from_row).collect()).await?)
+    }
+
 }
 
 /// One independently cancellable request and at most one blocking file-stat
@@ -196,6 +209,34 @@ impl Drop for CatalogWorker {
 mod tests {
     use super::*;
     use meliora_test_support::TestDir;
+
+    #[tokio::test]
+    async fn duplicate_merge_bound_catalog_exposes_only_exact_selected_redirects(){
+        let dir=TestDir::new("lf-core-duplicate-bound");let binding=CatalogBinding::new(dir.path()).unwrap();
+        let filter=meliora_core::duplicate_identity::RedirectFilter::from_ids(vec![11]);
+        assert!(binding.duplicate_redirects(filter.clone()).await.unwrap().is_empty());
+        assert!(!dir.join("library.db").exists());
+        let writer=meliora_library::db::create_pool(dir.join("library.db")).await.unwrap();
+        let a=dir.join("old.wav");let b=dir.join("keeper.wav");
+        fs::write(&a,b"synthetic").unwrap();fs::copy(&a,&b).unwrap();
+        for(id,path)in [(11,&a),(12,&b)]{
+            sqlx::query("INSERT INTO track(id,title,title_sortable,duration,location) VALUES(?,'synthetic','synthetic',4,?)").bind(id).bind(path.to_string_lossy().as_ref()).execute(&writer).await.unwrap();
+        }
+        use meliora_library::scan::duplicates::{MergePair,verify_pair,merge_index};
+        use meliora_core::duplicate_identity::{file_signature,open_regular};
+        let pair=MergePair{source_id:11,source_path:a.to_str().unwrap().into(),keeper_id:12,keeper_path:b.to_str().unwrap().into(),expected_hash:Sha256::digest(b"synthetic").into(),
+            source_signature:file_signature(&open_regular(&a).unwrap()).unwrap(),keeper_signature:file_signature(&open_regular(&b).unwrap()).unwrap()};
+        let cancelled=AtomicBool::new(false);
+        merge_index(&writer,verify_pair(pair,&cancelled).unwrap(),&cancelled).await.unwrap();
+        let r=binding.duplicate_redirects(filter).await.unwrap();assert_eq!(r.len(),1);assert_eq!((r[0].source_id,r[0].keeper_id),(11,12));assert!(r[0].raw_match);
+        assert!(binding.duplicate_redirects(meliora_core::duplicate_identity::RedirectFilter::from_ids(vec![999])).await.unwrap().is_empty());
+        // A completed pre-merge history row can arrive from the other
+        // process after the catalog transaction. It must not resurrect the
+        // old local history key or drop a second of actual listening.
+        crate::history::write_rows(&writer,&[crate::history::ListenRow{ts:1,track_key:format!("local:{}",a.display()),seconds:7,meta:None}]).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT seconds FROM listen_event WHERE track_key=?").bind(format!("local:{}",b.display())).fetch_one(&writer).await.unwrap(),7);
+        assert!(a.exists()&&b.exists());
+    }
 
     #[tokio::test]
     async fn bound_catalog_is_live_read_only_and_missing_file_is_not_created() {

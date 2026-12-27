@@ -433,7 +433,7 @@ mod maintenance_tests {
     async fn read_only_maintenance_excludes_full_and_targeted_scan_writes() {
         let gate = Arc::new(Mutex::new(()));
         let (commands, _rx) = tokio::sync::mpsc::channel(2);
-        let interface = super::super::control::ScanInterface::new(commands, gate.clone());
+        let interface = super::super::control::ScanInterface::new(commands, gate.clone(),tokio::sync::mpsc::unbounded_channel().0);
         let (events, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
 
         let analysis = interface.try_begin_maintenance().unwrap();
