@@ -1,11 +1,11 @@
-use std::{path::PathBuf, time::Instant};
+use std::{path::PathBuf, sync::Arc, time::Instant};
 
 use camino::Utf8PathBuf;
 use rustc_hash::FxHashSet;
 use sqlx::SqlitePool;
 use tokio::{
     fs::try_exists,
-    sync::mpsc::{Receiver, UnboundedSender, WeakSender},
+    sync::{Mutex, OwnedMutexGuard, mpsc::{Receiver, UnboundedSender, WeakSender}},
     task::spawn_blocking,
 };
 use tracing::{info, warn};
@@ -31,10 +31,11 @@ pub(super) async fn run_scanner(
     command_rx: Receiver<ScanCommand>,
     cmd_tx: WeakSender<ScanCommand>,
     event_tx: UnboundedSender<ScanEvent>,
+    maintenance: Arc<Mutex<()>>,
 ) {
     Scanner::new(pool, scan_settings, command_rx, cmd_tx, event_tx)
         .await
-        .run()
+        .run(maintenance)
         .await;
 }
 
@@ -232,7 +233,7 @@ impl Scanner {
         }
     }
 
-    async fn run(mut self) {
+    async fn run(mut self, maintenance: Arc<Mutex<()>>) {
         loop {
             let Some((mode, mut scan_record)) = (NextScanContext {
                 scan_settings: &mut self.scan_settings,
@@ -250,6 +251,11 @@ impl Scanner {
                 return;
             };
 
+            // Publish pending scan intent before waiting so the duplicate
+            // analysis can cancel promptly. The actual exclusive permit
+            // covers preparation (stale row deletion) through finalization
+            // and all scan record/checkpoint updates, including targeted scans.
+            let _scan_permit = acquire_scan_permit(&maintenance, &self.event_tx).await;
             info!(
                 "Starting scan (mode: {:?}) with settings: {:?}",
                 mode, self.scan_settings
@@ -303,6 +309,55 @@ impl Scanner {
             };
             self.scan_record_slot = Some(scan_record);
         }
+    }
+}
+
+async fn acquire_scan_permit(
+    maintenance: &Arc<Mutex<()>>,
+    events: &UnboundedSender<ScanEvent>,
+) -> OwnedMutexGuard<()> {
+    match maintenance.clone().try_lock_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            // No mutation occurs before this await. In the UI Cleaning
+            // cancels a read-only duplicate analysis and blocks a new one.
+            let _ = events.send(ScanEvent::Cleaning);
+            maintenance.clone().lock_owned().await
+        }
+    }
+}
+
+#[cfg(test)]
+mod maintenance_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_only_maintenance_excludes_full_and_targeted_scan_writes() {
+        let gate = Arc::new(Mutex::new(()));
+        let (commands, _rx) = tokio::sync::mpsc::channel(2);
+        let interface = super::super::control::ScanInterface::new(commands, gate.clone());
+        let (events, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let analysis = interface.try_begin_maintenance().unwrap();
+        assert!(interface.try_begin_maintenance().is_none());
+        let scan_task = tokio::spawn({
+            let gate = gate.clone();
+            let events = events.clone();
+            async move { acquire_scan_permit(&gate, &events).await }
+        });
+        // Requesting a scan while analysis owns the lock announces intent,
+        // but neither scan nor another analysis can enter the maintenance zone.
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(2), events_rx.recv()).await.unwrap(), Some(ScanEvent::Cleaning));
+        assert!(!scan_task.is_finished());
+        drop(analysis);
+        let scan = tokio::time::timeout(std::time::Duration::from_secs(2), scan_task).await.unwrap().unwrap();
+        assert!(interface.try_begin_maintenance().is_none());
+        drop(scan);
+        assert!(interface.try_begin_maintenance().is_some());
+        // Uncontended scanner start must not post a redundant Cleaning event.
+        let scan = acquire_scan_permit(&gate, &events).await;
+        assert!(events_rx.try_recv().is_err());
+        drop(scan);
     }
 }
 

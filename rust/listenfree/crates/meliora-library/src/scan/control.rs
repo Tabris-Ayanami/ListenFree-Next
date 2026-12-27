@@ -1,5 +1,7 @@
 use camino::Utf8PathBuf;
 use gpui::{App, Entity, Global};
+use std::sync::Arc;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender};
 use tracing::error;
 
@@ -87,11 +89,19 @@ impl ScanMode {
 /// 而不是在发送时阻塞 UI 线程。
 pub struct ScanInterface {
     cmd_tx: Sender<ScanCommand>,
+    maintenance: Arc<Mutex<()>>,
 }
 
 impl ScanInterface {
-    pub(super) fn new(cmd_tx: Sender<ScanCommand>) -> Self {
-        ScanInterface { cmd_tx }
+    pub(super) fn new(cmd_tx: Sender<ScanCommand>, maintenance: Arc<Mutex<()>>) -> Self {
+        ScanInterface { cmd_tx, maintenance }
+    }
+
+    /// Nonblocking ownership of the scanner maintenance boundary. A worker
+    /// must retain this permit until its last DB/file read or write completes;
+    /// merely seeing an idle UI event does not establish exclusive access.
+    pub fn try_begin_maintenance(&self) -> Option<OwnedMutexGuard<()>> {
+        self.maintenance.clone().try_lock_owned().ok()
     }
 
     /// 发送一条命令；通道满或已关闭时只记日志而不报错。

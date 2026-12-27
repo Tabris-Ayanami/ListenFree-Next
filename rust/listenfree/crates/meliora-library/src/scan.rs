@@ -35,6 +35,7 @@ pub fn start_scanner(
 ) -> (ScanInterface, UnboundedReceiver<ScanEvent>) {
     let (cmd_tx, command_rx) = channel(COMMAND_CHANNEL_CAPACITY);
     let (event_tx, events_rx) = unbounded_channel();
+    let maintenance = std::sync::Arc::new(tokio::sync::Mutex::new(()));
 
     // 扫描器是库内容（曲目/专辑/歌手/封面）的唯一写入者，而它的 handle 过去是被丢弃的：
     // 它内部任何一处 panic 都会让 UI 卡在「正在扫描」上，且完全不提示发生了什么。盯着这个任务，
@@ -45,6 +46,7 @@ pub fn start_scanner(
         command_rx,
         cmd_tx.downgrade(),
         event_tx,
+        maintenance.clone(),
     ));
     meliora_core::RUNTIME.spawn(async move {
         if let Err(error) = handle.await {
@@ -56,7 +58,7 @@ pub fn start_scanner(
         }
     });
 
-    (ScanInterface::new(cmd_tx), events_rx)
+    (ScanInterface::new(cmd_tx, maintenance), events_rx)
 }
 
 #[cfg(test)]

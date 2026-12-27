@@ -4,7 +4,7 @@
 use gpui::{App,AppContext,Context,Entity,Render,Window,IntoElement,InteractiveElement,
     ParentElement,Styled,FontWeight,div,px,prelude::FluentBuilder};
 use meliora_core::sync::RecoveredRwLock;
-use meliora_library::{Pool,scan::ScanEvent};
+use meliora_library::{Pool,scan::{ScanEvent,ScanInterface}};
 use meliora_settings::SettingsGlobal;
 use sha2::{Digest,Sha256};
 use std::{collections::{BTreeMap,HashMap,HashSet},fs::{self,File,OpenOptions},
@@ -131,12 +131,17 @@ fn analyze(tracks:Vec<Track>,queue:Vec<PathBuf>,cancel:&AtomicBool)->Result<Repo
 }
 // Avoid shadowing the signature() helper with the candidate variable.
 fn self_signature(file:&File)->io::Result<Signature>{signature(file)}
-async fn load_and_analyze(pool:sqlx::SqlitePool,queue:Vec<PathBuf>,cancel:Arc<AtomicBool>)->Result<Report,Error>{
+async fn load_and_analyze(pool:sqlx::SqlitePool,queue:Vec<PathBuf>,cancel:Arc<AtomicBool>,maintenance:tokio::sync::OwnedMutexGuard<()>)->Result<Report,Error>{
     let rows=sqlx::query_as::<_,(i64,String,i64)>(
         "SELECT t.id, t.location, COALESCE(p.references_count,0) FROM track t LEFT JOIN (SELECT track_id,COUNT(*) AS references_count FROM playlist_item GROUP BY track_id) p ON p.track_id=t.id ORDER BY t.location"
     ).fetch_all(&pool).await.map_err(|_|Error::Database)?;
     let tracks=rows.into_iter().map(|(id,path,references)|Track{id,path:path.into(),references:references.max(0) as usize}).collect();
-    tokio::task::spawn_blocking(move||analyze(tracks,queue,&cancel)).await.map_err(|_|Error::Database)?
+    // Keep exclusive ownership in the blocking task itself, even if the
+    // dialog closes or the async wrapper is dropped before hashing finishes.
+    tokio::task::spawn_blocking(move||{
+        let _maintenance=maintenance;
+        analyze(tracks,queue,&cancel)
+    }).await.map_err(|_|Error::Database)?
 }
 impl Report{
     fn counts(&self)->(usize,u64,usize){
@@ -181,7 +186,8 @@ impl Drop for DuplicateAnalysis{fn drop(&mut self){self.cancel.store(true,Orderi
 impl DuplicateAnalysis{
     pub(super) fn new(cx:&mut App)->Entity<Self>{
         let z=chinese(cx);let scan=cx.global::<Models>().scan_state.clone();
-        let active=scanning(scan.read(cx));let pool=cx.global::<Pool>().0.clone();
+        let permit=if scanning(scan.read(cx)){None}else{cx.global::<ScanInterface>().try_begin_maintenance()};
+        let active=permit.is_none();let pool=cx.global::<Pool>().0.clone();
         let queue={
             let q=cx.global::<Models>().queue.read(cx);
             let data=q.data.read_recovered();
@@ -198,10 +204,10 @@ impl DuplicateAnalysis{
                     this.cancel.store(true,Ordering::Release);cx.notify();
                 }
             }).detach();
-            if !active{
+            if let Some(permit)=permit{
                 let flag=cancel.clone();
                 cx.spawn(async move|owner,cx|{
-                    let result=meliora_core::RUNTIME.spawn(load_and_analyze(pool,queue,flag.clone())).await.unwrap_or(Err(Error::Database));
+                    let result=meliora_core::RUNTIME.spawn(load_and_analyze(pool,queue,flag.clone(),permit)).await.unwrap_or(Err(Error::Database));
                     let _=owner.update(cx,|this,cx|{
                         this.busy=false;
                         let z=chinese(cx);
@@ -274,7 +280,9 @@ mod tests{
         sqlx::query("CREATE TABLE playlist_item(id INTEGER PRIMARY KEY, track_id INTEGER NOT NULL);").execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO track VALUES(1,?),(2,?)").bind(a.to_string_lossy().as_ref()).bind(b.to_string_lossy().as_ref()).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO playlist_item VALUES(1,2),(2,2),(3,1)").execute(&pool).await.unwrap();
-        let report=load_and_analyze(pool.clone(),vec![b.clone()],Arc::new(AtomicBool::new(false))).await.unwrap();
+        let gate=Arc::new(tokio::sync::Mutex::new(()));
+        let report=load_and_analyze(pool.clone(),vec![b.clone()],Arc::new(AtomicBool::new(false)),gate.clone().lock_owned().await).await.unwrap();
+        assert!(gate.try_lock().is_ok());
         assert_eq!(report.groups.len(),1);assert_eq!(report.counts().2,3);
         let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM playlist_item").fetch_one(&pool).await.unwrap();
         assert_eq!(count,3);assert!(a.exists()&&b.exists());
