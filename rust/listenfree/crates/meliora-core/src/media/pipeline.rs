@@ -305,6 +305,10 @@ impl ChannelConsumers {
         &self.staging
     }
 
+    /// Optional smart transition may blend a decoded packet before routing.
+    /// Used only on the existing single playback thread.
+    pub fn staging_mut(&mut self)->&mut[Vec<f64>]{&mut self.staging}
+
     /// 丢弃环形缓冲里全部已缓冲采样。仅当 producer 侧没有并发写入时才安全，
     /// 单播放线程的情形满足这一条。
     pub fn drain(&mut self) {

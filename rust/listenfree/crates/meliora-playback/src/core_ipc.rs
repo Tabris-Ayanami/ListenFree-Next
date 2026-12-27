@@ -168,6 +168,8 @@ pub struct Snapshot {
     pub volume: f64,
     pub mode: PlaybackMode,
     pub sample_rate: u32,
+    #[serde(default)]
+    pub mixing: bool,
     /// Active GUI subscription lease; goes false when the last viewer disconnects.
     #[serde(default)]
     pub position_broadcast_active: bool,
@@ -648,6 +650,7 @@ impl Host {
             duration_ms: reply.duration_ms,
             volume: reply.volume,
             mode: reply.mode,
+            mixing: reply.mixing,
             sample_rate,
             position_broadcast_active: self.active_viewers.load(Ordering::Acquire) > 0,
             spectrum_active: self.spectrum.active(),

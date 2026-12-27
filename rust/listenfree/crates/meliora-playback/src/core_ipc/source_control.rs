@@ -237,6 +237,7 @@ mod tests {
             volume: 0.5,
             mode: PlaybackMode::LoopAll,
             sample_rate: 0,
+            mixing: false,
             position_broadcast_active: false,
             spectrum_active: false,
             authorized_source_profile: None,

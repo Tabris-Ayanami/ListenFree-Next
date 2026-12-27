@@ -41,6 +41,7 @@ macro_rules! booleans {
             "playback", "playback.autoPlayOnLaunch", playback.auto_play_on_launch;
             "playback", "playback.restorePosition", playback.restore_position;
             "playback", "playback.skipOnError", playback.skip_on_error;
+            "playback", "playback.transition.smart", playback.smart_transition;
             "playback", "playback.clearShuffleHistory", playback.clear_shuffle_history;
             "playback", "playback.preventSystemSleep", playback.prevent_idle;
             "appearance", "lyrics.currentLineScaleEnabled", interface.lyrics_current_line_scale;

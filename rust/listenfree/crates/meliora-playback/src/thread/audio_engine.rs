@@ -162,6 +162,13 @@ pub struct AudioEngine {
     /// （例如解码环装不下大块 FLAC）逐包复现，不限频就是日志风暴。
     unknown_decode_logged: bool,
     needs_device_after_revocation: bool,
+    smart_enabled: bool,
+    smart_probe: super::smart_transition::TailProbe,
+    smart_probed_path: Option<PathBuf>,
+    smart_tail_end: Option<u64>,
+    smart_clock: super::smart_transition::SourceClock,
+    smart_plan: Option<super::smart_transition::MixPlan>,
+    smart_finished: bool,
 }
 
 /// 队列变更使预备失效后，同一首下一曲重新预备要推迟多久
@@ -186,6 +193,7 @@ struct PrepareOutcome {
     transport_path: PathBuf,
     access: meliora_core::media::http_source::MediaAccess,
     result: Result<(Box<dyn MediaStream>, Option<u64>, Option<meliora_core::media::local_write_lease::MediaLease>), String>,
+    head: Option<super::prepared_head::PreparedHead>,
 }
 
 /// 交给后台预备的重试钩子：打开下一曲的媒体失败时（过期的签名 URL），钩子从
@@ -239,6 +247,7 @@ impl AudioEngine {
             prepare_cancel: None,
             unknown_decode_logged: false,
             needs_device_after_revocation: false,
+            smart_enabled:false,smart_probe:Default::default(),smart_probed_path:None,smart_tail_end:None,smart_clock:Default::default(),smart_plan:None,smart_finished:false,
         }
     }
 
@@ -246,6 +255,7 @@ impl AudioEngine {
     pub fn configure_initial_output(&mut self, settings: &PlaybackSettings) {
         self.device.set_requested_output(Some(settings.output_device_id.clone()));
         self.pause_on_device_removal = settings.pause_on_device_removal;
+        self.smart_enabled=settings.smart_transition&&settings.replaygain.mode==meliora_settings::replaygain::ReplayGainMode::Off;
     }
 
     /// 初始化音频引擎的各提供者并创建初始设备流。
@@ -341,6 +351,9 @@ impl AudioEngine {
     /// 在预备提前窗口之内，而不是阻塞切换本身。`None`（本地文件、无法识别的流）
     /// 保持原有行为不变。该曲目已预备或正在预备时本调用被忽略。
     pub fn prepare_next(&mut self, path: &Path, on_open_error: Option<OnlineRefresh>) {
+        self.prepare_next_with_head(path,on_open_error,false);
+    }
+    pub(crate) fn prepare_next_with_head(&mut self,path:&Path,on_open_error:Option<OnlineRefresh>,prefill:bool){
         if self.prepare_blocked(path) {
             return;
         }
@@ -379,7 +392,7 @@ impl AudioEngine {
                 if marker && !access.can_resolve_queue_marker() {
                     let _ = tx.send(PrepareOutcome {
                         path: path.clone(), transport_path: path, access,
-                        result: Err("media access denied".to_owned()),
+                        result: Err("media access denied".to_owned()),head:None,
                     });
                     return;
                 }
@@ -389,7 +402,7 @@ impl AudioEngine {
                 } else {
                     MediaController::open_stream(&path, source_refresh, OpenPurpose::Prepare, access.clone())
                 };
-                let (path, result) = match initial {
+                let (path, mut result) = match initial {
                     Ok(stream) => (path, Ok(stream)),
                     Err(err) => {
                         if cancel.load(Ordering::Relaxed) {
@@ -416,12 +429,24 @@ impl AudioEngine {
                         }
                     }
                 };
+                let mut head=None;
+                // Opt-in local predecode only. Never increase authorization,
+                // duplicate a network request or alter ordinary gapless PCM.
+                if prefill && !marker && !meliora_core::media::is_http_path(&path) && !cancel.load(Ordering::Relaxed){
+                    if let Ok((stream,_,_))=&mut result{
+                        match super::prepared_head::PreparedHead::collect(stream.as_mut(),super::smart_transition::NATURAL_OVERLAP_MS,&cancel){
+                            Ok(value)=>head=value,
+                            Err(err)=>result=Err(err.to_string()),
+                        }
+                    }
+                }
                 if cancel.load(Ordering::Relaxed) { return; }
                 let _ = tx.send(PrepareOutcome {
                     path: if marker { requested } else { path.clone() },
                     transport_path: path,
                     result,
                     access,
+                    head,
                 });
             });
         if spawned.is_err() {
@@ -461,6 +486,8 @@ impl AudioEngine {
                             duration_ms,
                             access: outcome.access.clone(),
                             lease,
+                            head:outcome.head,
+                            consumed_head:0,
                         });
                         Some(PrepareReport {
                             requested,
@@ -499,6 +526,7 @@ impl AudioEngine {
     /// 丢弃所有预打开的媒体；在队列变化（下一曲可能已不是预备的那首）或播放
     /// 停止时调用。
     pub fn drop_prepared(&mut self) {
+        self.cancel_smart_plan();
         // 仍在途的预备必须停止为一个没人会读的结果继续付提供者刷新调用与第二次
         // 完整打开。
         if let Some(cancel) = &self.prepare_cancel {
@@ -546,6 +574,7 @@ impl AudioEngine {
             meliora_core::media::redact_media_path(&path.to_string_lossy())
         );
 
+        self.smart_probe.cancel();self.smart_probed_path=None;self.smart_tail_end=None;self.smart_clock.reset();self.smart_plan=None;self.smart_finished=false;
         self.drain = DrainState::Inactive;
         self.rebuild_attempts = 0;
         // 换曲 = next 身份失效：上一曲期间记下的预备失败冷却对新下一曲没有
@@ -792,6 +821,7 @@ impl AudioEngine {
 
     /// 停止播放并清空全部状态。
     pub fn stop(&mut self) {
+        self.smart_probe.cancel();self.smart_probed_path=None;self.smart_tail_end=None;self.smart_clock.reset();self.smart_plan=None;self.smart_finished=false;
         // 把重采样器的尾巴冲刷到设备，避免最后一曲被截断
         if self.drain == DrainState::Drained && self.state == EngineState::Playing {
             self.flush_tail_to_device();
@@ -810,6 +840,7 @@ impl AudioEngine {
     /// 保证「open 失败 ⇒ 无媒体」不变量：media 已挂上新曲的失败出口必须关掉，
     /// 否则设备恢复后播的是新曲音频、而线程未发 SongChanged——音画错位比静默更糟。
     fn fail_open(&mut self) {
+        self.smart_probe.cancel();self.smart_probed_path=None;self.smart_tail_end=None;self.smart_clock.reset();self.smart_plan=None;self.smart_finished=false;
         self.media.close();
         self.clear_pipeline();
         self.state = EngineState::Playing;
@@ -819,6 +850,7 @@ impl AudioEngine {
     pub fn seek(&mut self, time: f64) -> Result<(), SeekError> {
         let result = self.media.seek(time);
         if result.is_ok() {
+            self.smart_clock.reset();self.smart_plan=None;self.smart_finished=false;if let Some(p)=&mut self.prepared{p.consumed_head=0;}
             // 从 EOF 区域跳回来即恢复正常解码
             self.drain = DrainState::Inactive;
             self.rebuild_attempts = 0;
@@ -1055,6 +1087,7 @@ impl AudioEngine {
 
     /// 更新影响播放的设置。
     pub fn update_settings(&mut self, settings: &PlaybackSettings) {
+        let enabled=settings.smart_transition&&settings.replaygain.mode==meliora_settings::replaygain::ReplayGainMode::Off;if self.smart_enabled&&!enabled{self.cancel_smart_plan();self.smart_probe.cancel();self.smart_probed_path=None;self.smart_tail_end=None;self.smart_clock.reset();}if !self.smart_enabled&&enabled&&self.prepared.as_ref().is_some_and(|p|!reserved_marker(&p.path)&&!meliora_core::media::is_http_path(&p.path)){self.drop_prepared();self.dropped_prepare=None;}self.smart_enabled=enabled;
         self.eq.set_config(&settings.equalizer);
         self.pause_on_device_removal = settings.pause_on_device_removal;
         if self.device.set_requested_output(Some(settings.output_device_id.clone())) {
@@ -1428,8 +1461,37 @@ impl AudioEngine {
         }
     }
 
+    /// The playback thread owns queue identity/mode and grants a local same-
+    /// format natural plan only for the precise prepared successor.
+    pub(crate) fn smart_tick(&mut self,duration_ms:u64,next:Option<&Path>,allow:bool){
+        if !self.smart_enabled||!allow||self.state!=EngineState::Playing||duration_ms<=10000{return;}
+        let Some(path)=self.media.current_path().map(Path::to_owned)else{return;};if reserved_marker(&path)||meliora_core::media::is_http_path(&path){return;}
+        if self.smart_probed_path.as_ref()!=Some(&path){self.smart_probed_path=Some(path.clone());self.smart_tail_end=None;self.smart_probe.start(path.clone(),duration_ms);}
+        if let Some((source,end))=self.smart_probe.poll(){if source==path{self.smart_tail_end=end;}}
+        if self.smart_plan.is_some()||self.smart_finished{return;}
+        let Some(next)=next else{return;};if next==path{return;}
+        let Some(p)=self.prepared.as_ref().filter(|p|p.path==next)else{return;};let Some(head)=p.head.as_ref().filter(|h|h.eligible)else{return;};let Some((rate,next_frame))=self.smart_clock.next_frame()else{return;};
+        if rate!=head.rate||self.media.channels().ok().is_none_or(|s|s.to_layout()!=head.spec.to_layout()){return;}
+        self.smart_plan=super::smart_transition::MixPlan::natural(next.to_owned(),next_frame,rate,self.smart_tail_end.unwrap_or(duration_ms),head.frames);
+    }
+
+    pub(crate) fn cancel_smart_plan(&mut self){let mixed=self.smart_plan.take().is_some_and(|p|p.consumed>0);self.smart_finished=false;if let Some(p)=&mut self.prepared{p.consumed_head=0;}if mixed{if let Some(pos)=self.position_ms(){let _=self.seek(pos as f64/1000.);}}}
+    pub(crate) fn smart_mixing(&self)->bool{self.smart_plan.as_ref().is_some_and(|p|p.consumed>0)}
+    #[cfg(test)] pub(crate) fn smart_mix_frames(&self)->usize{self.smart_plan.as_ref().map_or(0,|p|p.consumed)}
+    #[cfg(test)] pub(crate) fn smart_plan_armed(&self)->bool{self.smart_plan.is_some()}
+    #[cfg(test)] pub(crate) fn smart_tail_end_for_test(&self)->Option<u64>{self.smart_tail_end}
+    #[cfg(test)] pub(crate) fn smart_consumed_head_for_test(&self)->usize{self.prepared.as_ref().map_or(0,|p|p.consumed_head)}
+    pub(crate) fn smart_manual(&mut self,next:&Path,duration:u64)->bool{
+        if !self.smart_enabled||self.state!=EngineState::Playing||self.smart_finished{return false;}
+        if self.smart_plan.as_ref().is_some_and(|p|p.next_path==next&&p.consumed>0){return true;}
+        let Some(p)=self.prepared.as_ref().filter(|p|p.path==next)else{return false;};let Some(head)=p.head.as_ref().filter(|h|h.eligible)else{return false;};let Some((rate,next_frame))=self.smart_clock.next_frame()else{return false;};
+        if rate!=head.rate||self.media.channels().ok().is_none_or(|s|s.to_layout()!=head.spec.to_layout()){return false;}
+        self.smart_plan=super::smart_transition::MixPlan::manual(next.to_owned(),next_frame,rate,duration,head.frames);self.smart_plan.is_some()
+    }
+
     /// 处理解码与重采样这两步。
     fn process_decode_resample(&mut self) -> Result<DecodeStepResult, EngineError> {
+        if self.smart_finished{return Ok(DecodeStepResult::Eof);}
         let p = self.pipeline.as_mut().ok_or(EngineError::NoPipeline)?;
 
         let decode_result = match self.media.decode_into(&mut p.decoder_output) {
@@ -1461,7 +1523,19 @@ impl AudioEngine {
                 info!("EOF from decode_into");
                 return Ok(DecodeStepResult::Eof);
             }
-            DecodeResult::Decoded { rate, .. } => {
+            DecodeResult::Decoded { rate, frames } => {
+                if self.smart_enabled {if let Some((first,last))=self.media.position_ms().ok().and_then(|pts|self.smart_clock.packet(rate,pts,frames)){
+                    if let (Some(plan),Some(prepared))=(&mut self.smart_plan,&mut self.prepared){
+                        if plan.rate==rate&&plan.next_path==prepared.path{if let Some((offset,head_offset,count))=plan.packet(first,last){
+                            if p.resampler_input.try_read_to_staging(frames)!=frames{return Err(EngineError::DecodeError("smart transition lost decoded packet".into()));}
+                            let staging=p.resampler_input.staging_mut();let mixed=prepared.head.as_ref().is_some_and(|h|head_offset==plan.consumed&&super::smart_transition::mix_packet(staging,&h.planes,offset,head_offset,count,plan.total));
+                            if mixed{plan.consumed+=count;prepared.consumed_head=plan.consumed;if plan.consumed==plan.total{let keep=offset+count;for ch in staging.iter_mut(){ch.truncate(keep);}self.smart_finished=true;}}
+                            else{self.smart_finished=false;prepared.consumed_head=0;}
+                            p.decoder_output.write_vecs_nonblocking(staging).map_err(|_|EngineError::DecodeError("smart transition packet route failed".into()))?;
+                            if !mixed{self.smart_plan=None;}
+                        }}else{prepared.consumed_head=0;self.smart_plan=None;}
+                    }
+                }}
                 if rate == p.target_rate {
                     if let Some(mut old) = self.resampler.take() {
                         info!("Source rate now matches device; dropping resampler");

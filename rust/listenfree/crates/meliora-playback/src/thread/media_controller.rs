@@ -41,6 +41,8 @@ pub struct PreparedMedia {
     pub(crate) duration_ms: Option<u64>,
     pub(crate) access: MediaAccess,
     pub(crate) lease: Option<MediaLease>,
+    pub(super) head: Option<super::prepared_head::PreparedHead>,
+    pub(super) consumed_head: usize,
 }
 
 /// 媒体流管理的控制器。
@@ -170,7 +172,7 @@ impl MediaController {
         self.close();
 
         let duration_ms = prepared.duration_ms;
-        self.media_stream = Some(prepared.stream);
+        self.media_stream = Some(match prepared.head {Some(head)=>super::prepared_head::PrefixedMedia::wrap(prepared.stream,head,prepared.consumed_head),None=>prepared.stream});
         self.lease=prepared.lease;
         // 预打开阶段刻意不带缓存副作用；流挂上时按最终路径补布防（缓存
         // 已存在则 audio_cache 自行短路）。

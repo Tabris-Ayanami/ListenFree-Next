@@ -177,6 +177,9 @@ pub struct PlaybackSettings {
     /// Original playback.skipOnError: retry the next queue entry, bounded to five failures.
     #[serde(default = "default_skip_on_error")]
     pub skip_on_error: bool,
+    /// Original playback.transition.smart, explicit opt-in (default off).
+    #[serde(default)]
+    pub smart_transition:bool,
 
     /// 启用后，当前曲目播放完毕即从队列移除。
     ///
@@ -244,6 +247,7 @@ impl Default for PlaybackSettings {
             clear_shuffle_history: default_clear_shuffle_history(),
             default_mode: None,
             skip_on_error: default_skip_on_error(),
+            smart_transition:false,
             consume: false,
             audio_cache_enabled: true,
             online_quality: OnlineQuality::default(),

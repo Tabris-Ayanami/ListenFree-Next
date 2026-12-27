@@ -61,6 +61,7 @@ use std::{
 
 use cntp_i18n::tr;
 use gpui::prelude::FluentBuilder;
+use palette::IntoColor;
 use gpui::{
     Anchor, AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, FocusHandle, Focusable,
     FontWeight, InteractiveElement, IntoElement, ListAlignment, ListState, MouseButton, ObjectFit,
@@ -328,6 +329,8 @@ struct ClassicProgressView {
     last_pos_ms: u64,
     last_duration_ms: u64,
     last_state: PlaybackState,
+    mixing: Entity<bool>,
+    mix_started: Option<Instant>,
     track_epoch: u64,
     time_labels: CachedTimeText<(SharedString, SharedString)>,
 }
@@ -404,6 +407,10 @@ impl ClassicProgressView {
             })
             .detach();
 
+            cx.observe(&info.mixing, |this: &mut Self, _, cx| {
+                this.mix_started = None;
+                if *this.visible.read(cx) { cx.notify(); }
+            }).detach();
             let track_model = info.current_track.clone();
             cx.observe(&track_model, |this: &mut Self, _, cx| {
                 this.track_epoch = this.track_epoch.wrapping_add(1);
@@ -423,6 +430,8 @@ impl ClassicProgressView {
                 last_pos_ms: initial_pos,
                 last_duration_ms: initial_dur,
                 last_state: initial_state,
+                mixing: info.mixing,
+                mix_started: None,
                 track_epoch: 0,
                 time_labels: CachedTimeText::unseeded(),
             }
@@ -453,6 +462,32 @@ impl Render for ClassicProgressView {
             },
         );
 
+        let mix = *self.mixing.read(cx) && !stopped && duration_ms > 0;
+        let shimmer = mix && *self.visible.read(cx) && state == PlaybackState::Playing
+            && !crate::ui::util::reduced_motion_enabled(cx);
+        let phase = if shimmer {
+            let started = *self.mix_started.get_or_insert_with(Instant::now);
+            window.request_animation_frame();
+            Some((started.elapsed().as_secs_f32()/2.4).fract())
+        } else { self.mix_started = None; None };
+        let mix_line = if mix {
+            let size=px(11.0*layout.control_scale);
+            let text: SharedString = "混音".into();
+            let mut font=window.text_style().font();
+            font.family=meliora_ui_core::ui_font::family(cx);
+            let run=gpui::TextRun{len:text.len(),font,color:gpui::rgb(0xb7b9be).into_color(),background_color:None,underline:None,strikethrough:None,letter_spacing:None};
+            Some(window.text_system().shape_line(text,size,&[run],None))
+        } else {None};
+        let mix_label = |width: f32, height: f32| {
+            let line=mix_line.clone().expect("mix label only requested while mixing");
+            canvas(|_,_,_|(),move|bounds,_,window,cx|{
+                let origin=point(bounds.origin.x+(bounds.size.width-line.width())/2.,bounds.origin.y);
+                if let Some(phase)=phase {
+                    let center=origin.x+line.width()*(-0.35+1.7*phase);
+                    window.with_glyph_shimmer(center,line.width()*0.32,|window|{let _=line.paint(origin,bounds.size.height,gpui::TextAlign::Left,None,window,cx);});
+                } else {let _=line.paint(origin,bounds.size.height,gpui::TextAlign::Left,None,window,cx);}
+            }).w(px(width)).h(px(height))
+        };
         let overflow=cx.global::<SettingsGlobal>().model.read(cx).interface.now_playing_player_style==NowPlayingPlayerStyle::Overflow;
         if overflow {
             let geo=overflow_layout::layout(vp.width.as_f32(),vp.height.as_f32(),layout.control_scale);
@@ -483,7 +518,8 @@ impl Render for ClassicProgressView {
                 })
                 .when(alpha>0.001,|d|d.child(div().absolute().left(px(geo.times.x)).top(px(geo.times.y))
                     .w(px(geo.times.w)).h(px(geo.times.h)).opacity(alpha).flex().items_center().justify_between()
-                    .text_size(px(12.*layout.control_scale)).text_color(gpui::rgb(0xf2eeee)).child(elapsed_text).child(remaining_text)));
+                    .text_size(px(12.*layout.control_scale)).text_color(gpui::rgb(0xf2eeee)).child(elapsed_text).child(remaining_text)))
+                .when(mix,|d|d.child(div().absolute().left(px(geo.times.x)).top(px(geo.times.y)).child(mix_label(geo.times.w,geo.times.h))));
         }
         div()
             .w_full()
@@ -519,6 +555,7 @@ impl Render for ClassicProgressView {
             .child(
                 div()
                     .mt(px(layout.time_top_gap))
+                    .relative()
                     .w_full()
                     .h(px(layout.time_height))
                     .flex()
@@ -527,7 +564,8 @@ impl Render for ClassicProgressView {
                     .text_size(px((12.0 * layout.control_scale).max(10.5)))
                     .text_color(Rgba::new(0.949, 0.933, 0.933, 1.0))
                     .child(elapsed_text)
-                    .child(remaining_text),
+                    .child(remaining_text)
+                    .when(mix,|d|d.child(div().absolute().left_0().right_0().top_0().flex().justify_center().child(mix_label(64.0*layout.control_scale,layout.time_height)))),
             )
     }
 }

@@ -579,6 +579,15 @@ fn main() {
                 tile,
                 transform: [1.125, 0., 0., 1.125, -0.875, -5.5],
             },
+            Mono {
+                order:0, pad:24, bounds:[6.,46.,20.,20.],clip,
+                color:[0.,0.,1.,1.],tile,transform:[1.,0.,0.,1.,0.,0.],
+            },
+            Mono {
+                order:0, pad:0x20000000 | (2048+4*8) | ((3*8)<<12),
+                bounds:[40.,52.,8.,8.],clip,
+                color:[0.,0.,0.45,1.],tile,transform:[1.,0.,0.,1.,0.,0.],
+            },
         ]),
         w::BufferUsages::STORAGE,
     );
@@ -653,6 +662,7 @@ fn main() {
             pass.set_bind_group(1, &mg1, &[]);
             pass.draw(0..4, 0..2);
             pass.draw(0..4, 3..4);
+            pass.draw(0..4, 5..7);
             if let (Some(pipe), Some((g0, g1))) = (&subpixel, &sg) {
                 pass.set_pipeline(pipe);
                 pass.set_bind_group(0, g0, &[]);
@@ -738,6 +748,10 @@ fn main() {
         }
         println!("Transformed mono and dual-source glyph coverage matched.");
     }
+    println!("full defocus outside {}, outer {}, center {}; shimmer edge {}, center {}",a(5,56,3),a(11,56,3),a(16,56,3),a(42,56,0),a(44,56,0));
+    assert_eq!(a(5,56,3),0);
+    assert!(a(16,56,3)>a(11,56,3) && a(11,56,3)>0);
+    assert!(a(44,56,0)>a(42,56,0) && a(44,56,3)>=250 && a(42,56,3)>=250);
     probe_glass_lighting(&device, &queue, &shader);
 }
 

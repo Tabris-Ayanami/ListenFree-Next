@@ -126,6 +126,7 @@ pub struct PlaybackInfo {
     pub prev_volume: Entity<f64>,
     /// 输出流的采样率，单位 Hz；首个流建立之前为 0。
     pub sample_rate: Entity<u32>,
+    pub mixing: Entity<bool>,
 }
 
 impl Global for PlaybackInfo {}
@@ -354,6 +355,7 @@ pub fn build_models(
     let prev_volume: Entity<f64> = cx.new(|_| storage_data.volume.max(MIN_REMEMBERED_VOLUME));
     let sample_rate: Entity<u32> = cx.new(|_| 0);
 
+    let mixing = cx.new(|_| false);
     cx.set_global(PlaybackInfo {
         position,
         duration,
@@ -365,6 +367,7 @@ pub fn build_models(
         volume,
         prev_volume,
         sample_rate,
+        mixing,
     });
 }
 

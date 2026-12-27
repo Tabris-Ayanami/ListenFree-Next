@@ -61,4 +61,5 @@ pub struct CoreReply {
     pub duration_ms: Option<u64>,
     pub volume: f64,
     pub mode: PlaybackMode,
+    pub mixing: bool,
 }

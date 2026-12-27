@@ -8,3 +8,5 @@ mod eof_drain;
 mod error_handling;
 pub(crate) mod harness;
 mod round_trip;
+
+mod smart_mix;

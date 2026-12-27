@@ -1,6 +1,8 @@
 pub(crate) mod audio_engine;
 mod device_controller;
 mod media_controller;
+mod smart_transition;
+mod prepared_head;
 mod queue_manager;
 
 use std::{
@@ -131,6 +133,7 @@ pub struct PlaybackThread {
     events_tx: UnboundedSender<PlaybackEvent>,
     /// 当前曲目最近一次的时间戳（毫秒），用于判断位置自上次更新后是否变化。
     last_timestamp: u64,
+    last_mixing: bool,
     /// 已经发给 UI 与元数据广播服务的最近时间戳。
     last_broadcast_timestamp: u64,
     /// 位置更新是否应当按满频率发出。
@@ -365,6 +368,7 @@ impl PlaybackThread {
                     commands_rx,
                     events_tx,
                     last_timestamp: u64::MAX,
+                    last_mixing: false,
                     last_broadcast_timestamp: u64::MAX,
                     position_broadcast_active: true,
                     core_history,
@@ -480,6 +484,11 @@ impl PlaybackThread {
         self.queue.flush_pending_session();
 
         self.process_metadata_update();
+        let mixing = self.engine.smart_mixing();
+        if mixing != self.last_mixing {
+            self.last_mixing = mixing;
+            self.send_event(PlaybackEvent::MixingChanged(mixing));
+        }
 
         // 没有播放时让线程挂起；放在会话冲刷之后，脏快照才不会被搁在挂起后面。
         // 旧的 10 ms 节奏只在 idle_wait 内、设备延后工作（暂停淡出截止）仍未完成时保留。
@@ -659,7 +668,7 @@ impl PlaybackThread {
             accepted,queue_revision:self.core_revision,queue,position,current_uid,current_path,playback_state,
             position_ms:if playback_state==PlaybackState::Stopped{0}else{self.engine.position_ms().unwrap_or(0)},
             duration_ms:if playback_state==PlaybackState::Stopped{None}else{self.duration_ms},
-            volume:self.core_volume,mode:self.current_mode(),
+            volume:self.core_volume,mode:self.current_mode(),mixing:self.engine.smart_mixing(),
         });
     }
 
@@ -1062,6 +1071,8 @@ impl PlaybackThread {
         let Some(duration) = self.duration_ms else {
             return;
         };
+        let smart_next=if self.playback_settings.smart_transition&&self.playback_settings.replaygain.mode==ReplayGainMode::Off&&self.current_mode()!=PlaybackMode::LoopOne{self.queue.smart_next_path(false)}else{None};
+        if let Some(next)=smart_next.as_deref(){self.engine.smart_tick(duration,Some(next),true);}
         let near_eof = duration.saturating_sub(self.last_timestamp) <= PREPARE_LEAD_MS;
         let stable_playback = self.last_timestamp >= STABLE_PREPARE_DELAY_MS;
         if !near_eof && !stable_playback {
@@ -1100,7 +1111,8 @@ impl PlaybackThread {
             return;
         }
         let on_open_error = if has_queued_next { self.build_prepare_refresh(&next_path) } else { None };
-        self.engine.prepare_next(&next_path, on_open_error);
+        let prefill=smart_next.as_deref()==Some(&next_path);
+        self.engine.prepare_next_with_head(&next_path,on_open_error,prefill);
     }
 
     fn process_metadata_update(&mut self) {
@@ -1190,6 +1202,9 @@ impl PlaybackThread {
     fn next(&mut self, user_initiated: bool, preserve_resampler: bool) {
         if user_initiated {
             self.set_stop_after_current(false);
+            if self.playback_settings.smart_transition&&self.playback_settings.replaygain.mode==ReplayGainMode::Off{
+                if let (Some(next),Some(duration))=(self.queue.smart_next_path(true),self.duration_ms){if self.engine.smart_manual(&next,duration){return;}}
+            }
         }
 
         if self.playback_settings.consume
@@ -2031,6 +2046,7 @@ impl PlaybackThread {
         }
 
         self.stop_after_current = stop_after_current;
+        if stop_after_current{self.engine.cancel_smart_plan();}
         self.send_event(PlaybackEvent::StopAfterCurrentChanged(stop_after_current));
     }
 
@@ -2077,6 +2093,7 @@ impl PlaybackThread {
     fn set_repeat(&mut self, state: RepeatState) {
         self.queue.set_repeat(state);
         self.engine.set_looping(state == RepeatState::RepeatingOne);
+        if state == RepeatState::RepeatingOne { self.engine.cancel_smart_plan(); }
         // 循环模式改写 next 身份（列表循环回绕、单曲循环指向当前曲）：旧 next
         // 上的预备失败冷却对新 next 没有意义。RepeatChanged 不触发 send_event
         // 的 QueueUpdated 分支，这里显式清。
@@ -2105,6 +2122,7 @@ impl PlaybackThread {
         if self.playback_settings.lx_streaming_quality != settings.lx_streaming_quality {
             self.engine.invalidate_source_preparations_for_quality();
         }
+        if settings.consume && !self.playback_settings.consume { self.engine.cancel_smart_plan(); }
         self.engine.update_settings(&settings);
         self.queue.update_settings(settings.clone());
         self.playback_settings = settings;
@@ -2315,6 +2333,7 @@ mod tests {
             commands_rx: unbounded_channel().1,
             events_tx: events_tx.clone(),
             last_timestamp: u64::MAX,
+            last_mixing: false,
             last_broadcast_timestamp: u64::MAX,
             position_broadcast_active: true,
             core_history: None,
@@ -2798,6 +2817,45 @@ mod tests {
             Some(0),
             "device backoff must not advance the queue"
         );
+        thread.engine.stop();
+    }
+
+    #[test]
+    fn smart_transition_advances_real_queue_and_publishes_mix_edges() {
+        let _guard = engine_lock();
+        register_test_media_providers();
+        configure_dummy_device(48_000, "S16", 2);
+        let dir=TestDir::new("listenfree-smart-queue");
+        let a=dir.join("a.wav");
+        let b=dir.join("b.wav");
+        let outgoing:Vec<i16>=(0..48_000*12).flat_map(|n|if n<48_000*6{[12000,0]}else{[0,0]}).collect();
+        let incoming:Vec<i16>=(0..48_000*16).flat_map(|_|[0,12000]).collect();
+        write_wav_i16(&a,48_000,2,&outgoing);
+        write_wav_i16(&b,48_000,2,&incoming);
+        let (mut thread,mut events)=thread_with_queue(vec![QueueItemData::new(a,Some(1),Some(1)),QueueItemData::new(b,Some(2),Some(2))]);
+        let settings=PlaybackSettings{smart_transition:true,..Default::default()};
+        thread.engine.configure_initial_output(&settings);
+        thread.engine.initialize().unwrap();
+        thread.settings_changed(settings);
+        thread.set_playback_mode(PlaybackMode::LoopAll);
+        thread.play();
+        assert_eq!(thread.queue.current_position(),Some(0));
+        thread.maybe_prepare_next();
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while Instant::now()<deadline {
+            if let Some(report)=thread.engine.poll_prepared(){assert!(report.succeeded);}
+            thread.maybe_prepare_next();
+            if thread.engine.smart_plan_armed() && thread.engine.smart_tail_end_for_test().is_some(){break;}
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(thread.engine.smart_plan_armed());
+        for _ in 0..100_000 {
+            thread.main_loop();
+            if thread.queue.current_position()==Some(1){break;}
+        }
+        assert_eq!(thread.queue.current_position(),Some(1));
+        let edges:Vec<_>=std::iter::from_fn(||events.try_recv().ok()).filter_map(|v|if let PlaybackEvent::MixingChanged(v)=v{Some(v)}else{None}).collect();
+        assert_eq!(edges,[true,false]);
         thread.engine.stop();
     }
 

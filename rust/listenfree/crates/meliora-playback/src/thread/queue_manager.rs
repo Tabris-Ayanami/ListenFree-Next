@@ -668,6 +668,17 @@ impl QueueManager {
             .map(|index| queue[index].get_path().clone())
     }
 
+    /// Conservative original continuous-album guard for smart transition.
+    /// Natural adjacency with an unknown album remains ordinary gapless;
+    /// the active decoder and prepared source must still match this path.
+    pub(crate) fn smart_next_path(&self,manual:bool)->Option<PathBuf>{
+        let queue=self.queue.read_recovered();let active=Self::cursor_index(queue.len(),self.queue_next)?;let next=self.peek_next_index(&queue)?;
+        if active==next{return None;}let a=queue.get(active)?;let b=queue.get(next)?;
+        if a.get_path()==b.get_path()||meliora_core::media::is_http_path(a.get_path())||meliora_core::media::is_http_path(b.get_path())||!a.get_path().is_absolute()||!b.get_path().is_absolute(){return None;}
+        if !manual&&!self.shuffle&&next==active+1 {let aa=a.get_db_album_id();let ba=b.get_db_album_id();if aa.is_none()||ba.is_none()||aa==ba{return None;}}
+        Some(b.get_path().clone())
+    }
+
     /// `peek_next_path` 会返回的那条目的在线提供方身份（若它带有）。这让无缝
     /// 预开能给出错钩子装上下一条（而非当前那条）的 URL 刷新。
     #[cfg(feature = "online_sources")]
@@ -2100,6 +2111,20 @@ mod tests {
                 .expect("valid queue item")
             })
             .collect()
+    }
+
+    #[test]
+    fn smart_transition_preserves_consecutive_album_order() {
+        let dir=TestDir::new("listenfree-smart-album");
+        let items=playable_items(&dir,&[11,12,21]);
+        let second=items[1].get_path().clone();
+        let third=items[2].get_path().clone();
+        let mut manager=manager_with_queue(items);
+        manager.set_position(0);
+        assert_eq!(manager.smart_next_path(false),None);
+        assert_eq!(manager.smart_next_path(true),Some(second));
+        manager.set_position(1);
+        assert_eq!(manager.smart_next_path(false),Some(third));
     }
 
     /// 回归：连同当前曲目之前的条目一起移除时，光标必须落到播放实际续播的那首上。

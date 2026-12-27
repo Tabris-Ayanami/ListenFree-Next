@@ -229,6 +229,9 @@ pub fn start_broadcast(interface: &mut PlaybackInterface, app: &mut App) {
                     PlaybackEvent::StopAfterCurrentChanged(v) => {
                         update_if_changed(&playback_info.stop_after_current, cx, v);
                     }
+                    PlaybackEvent::MixingChanged(mixing) => {
+                        update_if_changed(&playback_info.mixing, cx, mixing);
+                    }
                     PlaybackEvent::SampleRateChanged(rate) => {
                         update_if_changed(&playback_info.sample_rate, cx, rate);
                     }

@@ -136,6 +136,8 @@ pub enum PlaybackEvent {
     /// 循环播放状态已变更。
     RepeatChanged(RepeatState),
     PlaybackModeChanged(PlaybackMode),
+    /// True while the decoder is overlapping two tracks.
+    MixingChanged(bool),
     /// Terminal playback error, never a raw media path or signed URL.
     PlaybackFailed { consecutive: u8, device: bool },
     EndlessCandidateRequested { ticket: u64, current: Option<PathBuf> },

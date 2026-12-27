@@ -697,7 +697,7 @@ index 63fb973..41fc2ee 100644
                          BackgroundTag::LinearGradient => color
                              .colors
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index dfacb4f..935888a 100644
+index dfacb4f..42ac5b7 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
 @@ -1070,6 +1070,88 @@ enum InputModality {
@@ -789,17 +789,19 @@ index dfacb4f..935888a 100644
  /// Holds the state for a specific window.
  pub struct Window {
      pub(crate) handle: AnyWindowHandle,
-@@ -1094,6 +1176,9 @@ pub struct Window {
+@@ -1094,6 +1176,11 @@ pub struct Window {
      pub(crate) rendered_entity_stack: Vec<EntityId>,
      pub(crate) element_offset_stack: Vec<Point<Pixels>>,
      pub(crate) element_opacity: f32,
 +    glyph_alpha_sweep: Option<crate::scene::GlyphAlphaSweep>,
++    glyph_defocus: Option<f32>,
++    glyph_shimmer: Option<(f32,f32)>,
 +    glyph_halo: Option<crate::scene::GlyphHalo>,
 +    glyph_geometry: Option<TransformationMatrix>,
      pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
      pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
      pub(crate) image_cache_stack: Vec<AnyImageCache>,
-@@ -1103,6 +1188,8 @@ pub struct Window {
+@@ -1103,6 +1190,8 @@ pub struct Window {
      pub(crate) next_tooltip_id: TooltipId,
      pub(crate) tooltip_bounds: Option<TooltipBounds>,
      next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
@@ -808,7 +810,7 @@ index dfacb4f..935888a 100644
      pub(crate) dirty_views: FxHashSet<EntityId>,
      focus_listeners: SubscriberSet<(), AnyWindowFocusListener>,
      pub(crate) focus_lost_listeners: SubscriberSet<(), AnyObserver>,
-@@ -1442,6 +1529,8 @@ impl Window {
+@@ -1442,6 +1531,8 @@ impl Window {
          let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
          let needs_present = Rc::new(Cell::new(false));
          let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
@@ -817,7 +819,7 @@ index dfacb4f..935888a 100644
          let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
          let last_frame_time = Rc::new(Cell::new(None));
  
-@@ -1555,6 +1644,12 @@ impl Window {
+@@ -1555,6 +1646,12 @@ impl Window {
              let active = active.clone();
              let needs_present = needs_present.clone();
              let next_frame_callbacks = next_frame_callbacks.clone();
@@ -830,7 +832,7 @@ index dfacb4f..935888a 100644
              let input_rate_tracker = input_rate_tracker.clone();
              let mut deferred_force_render = false;
              move |request_frame_options| {
-@@ -1584,16 +1679,22 @@ impl Window {
+@@ -1584,16 +1681,22 @@ impl Window {
                  let force_render =
                      mem::take(&mut deferred_force_render) || request_frame_options.force_render;
  
@@ -857,7 +859,7 @@ index dfacb4f..935888a 100644
                  {
                      None
                  } else if !active.get() && !input_rate_tracker.borrow_mut().is_high_rate() {
-@@ -1623,13 +1724,66 @@ impl Window {
+@@ -1623,13 +1726,66 @@ impl Window {
                  }
                  last_frame_time.set(Some(now));
  
@@ -925,11 +927,13 @@ index dfacb4f..935888a 100644
                          })
                          .log_err();
                  }
-@@ -1844,10 +1998,15 @@ impl Window {
+@@ -1844,10 +2000,17 @@ impl Window {
              element_offset_stack: Vec::new(),
              content_mask_stack: Vec::new(),
              element_opacity: 1.0,
 +            glyph_alpha_sweep: None,
++            glyph_defocus: None,
++            glyph_shimmer: None,
 +            glyph_halo: None,
 +            glyph_geometry: None,
              requested_autoscroll: None,
@@ -941,7 +945,7 @@ index dfacb4f..935888a 100644
              next_hitbox_id: HitboxId(0),
              next_tooltip_id: TooltipId::default(),
              tooltip_bounds: None,
-@@ -2350,8 +2509,13 @@ impl Window {
+@@ -2350,8 +2513,13 @@ impl Window {
      /// method directly for decorative motion, check [`App::reduce_motion`]
      /// and skip the frame request when it is set.
      pub fn request_animation_frame(&self) {
@@ -957,7 +961,7 @@ index dfacb4f..935888a 100644
      }
  
      /// Runs all callbacks scheduled via [`Self::on_next_frame`], returning how many ran.
-@@ -2361,10 +2525,15 @@ impl Window {
+@@ -2361,10 +2529,15 @@ impl Window {
      #[cfg(any(test, feature = "test-support"))]
      pub fn simulate_next_frame(&mut self, cx: &mut App) -> usize {
          let callbacks = self.next_frame_callbacks.take();
@@ -975,7 +979,7 @@ index dfacb4f..935888a 100644
          count
      }
  
-@@ -4055,7 +4224,7 @@ impl Window {
+@@ -4055,7 +4228,7 @@ impl Window {
          let scale_factor = self.scale_factor();
          let filters: SmallVec<[ScaledFilter; 4]> = filters
              .iter()
@@ -984,7 +988,7 @@ index dfacb4f..935888a 100644
              .map(|filter| filter.scale(scale_factor))
              .collect();
          if filters.is_empty() {
-@@ -4076,6 +4245,7 @@ impl Window {
+@@ -4076,6 +4249,7 @@ impl Window {
              corner_radii: corner_radii.scale(scale_factor),
              filters,
              opacity: 1.0,
@@ -992,7 +996,7 @@ index dfacb4f..935888a 100644
              is_start: true,
          };
  
-@@ -4089,6 +4259,64 @@ impl Window {
+@@ -4089,6 +4263,64 @@ impl Window {
          result
      }
  
@@ -1057,7 +1061,7 @@ index dfacb4f..935888a 100644
      /// Paint one or more quads into the scene for the next frame at the current stacking context.
      /// Quads are colored rectangular regions with an optional background, border, and corner radius.
      /// see [`fill`], [`outline`], and [`quad`] to construct this type.
-@@ -4271,6 +4499,90 @@ impl Window {
+@@ -4271,6 +4503,105 @@ impl Window {
          });
      }
  
@@ -1083,6 +1087,21 @@ index dfacb4f..935888a 100644
 +        let result = f(self);
 +        self.glyph_alpha_sweep = previous;
 +        result
++    }
++
++    /// True blurred glyph body, including its interior (unlike the separate
++    /// exterior halo). The original atlas tile is sampled by the same bounded
++    /// GPU Gaussian kernel; no per-letter render target is allocated.
++    pub fn with_glyph_defocus<R>(&mut self,radius:Pixels,f:impl FnOnce(&mut Self)->R)->R{
++        self.invalidator.debug_assert_paint();
++        let r=radius.0*self.scale_factor();if !r.is_finite()||r<=0.0{return f(self);}
++        let old=self.glyph_defocus.replace(r.clamp(0.125,128.0));let result=f(self);self.glyph_defocus=old;result
++    }
++    /// Symmetric moving white highlight over native glyph ink, used by the
++    /// original 2.4s smart-transition status animation.
++    pub fn with_glyph_shimmer<R>(&mut self,center:Pixels,half_width:Pixels,f:impl FnOnce(&mut Self)->R)->R{
++        self.invalidator.debug_assert_paint();let scale=self.scale_factor();
++        let old=self.glyph_shimmer.replace((center.0*scale,(half_width.0*scale).max(0.125)));let result=f(self);self.glyph_shimmer=old;result
 +    }
 +
 +    /// Apply a uniform paint-time glyph transform without changing its
@@ -1148,17 +1167,18 @@ index dfacb4f..935888a 100644
      /// Paints a monochrome (non-emoji) glyph into the scene for the next frame at the current z-index.
      ///
      /// The y component of the origin is the baseline of the glyph.
-@@ -4304,7 +4616,8 @@ impl Window {
+@@ -4304,7 +4635,9 @@ impl Window {
              (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
          );
          let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
 -        let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
 +        let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size)
++            && self.glyph_defocus.is_none() && self.glyph_shimmer.is_none()
 +            && !self.glyph_geometry.is_some_and(|g| g.rotation_scale != [[1.0,0.0],[0.0,1.0]]);
          let dilation = self.text_system().glyph_dilation_for_color(color);
          let params = RenderGlyphParams {
              font_id,
-@@ -4326,31 +4639,40 @@ impl Window {
+@@ -4326,31 +4659,53 @@ impl Window {
                      Ok(Some((size, Cow::Owned(bytes))))
                  })?
                  .expect("Callback above only errors or returns Some");
@@ -1172,6 +1192,19 @@ index dfacb4f..935888a 100644
 +                let Some((packed, support)) = halo.pack(bounds.origin.x.0, bounds.size.width.0) else { return Ok(()); };
 +                bounds = bounds.dilate(ScaledPixels(support));
 +                (packed, halo.opacity)
++            } else if let Some(radius)=self.glyph_defocus {
++                // 00 with nonzero radius marks a full-body Gaussian, distinct
++                // from 01 exterior halo and 1x alpha sweep.
++                let packed=(radius*8.0).round().max(1.0) as u32;
++                let support=((packed as f32/8.0)*std::f32::consts::SQRT_2).ceil()+1.0;
++                bounds=bounds.dilate(ScaledPixels(support));(packed,1.0)
++            } else if let Some((center,width))=self.glyph_shimmer {
++                let left=bounds.origin.x.0;let relative=center-left;
++                if left+bounds.size.width.0<=center-width||left>=center+width{(0,1.0)}else{
++                    let h=(relative*8.0).round().clamp(-2048.0,2047.0)as i32;
++                    let w=(width*8.0).round().clamp(1.0,4095.0)as u32;
++                    (0x20000000|((h+2048)as u32)|(w<<12),1.0)
++                }
 +            } else {
 +                self.glyph_alpha_sweep.map_or((0, 1.0), |sweep| {
 +                    sweep.pack(bounds.origin.x.0, bounds.size.width.0)
@@ -1206,15 +1239,15 @@ index dfacb4f..935888a 100644
                  });
              }
          }
-@@ -4392,6 +4714,7 @@ impl Window {
+@@ -4392,6 +4747,7 @@ impl Window {
          font_size: Pixels,
      ) -> Result<()> {
          self.invalidator.debug_assert_paint();
-+        if self.glyph_halo.is_some() { return Ok(()); }
++        if self.glyph_halo.is_some() || self.glyph_defocus.is_some() { return Ok(()); }
  
          let scale_factor = self.scale_factor();
          let glyph_origin = origin.scale(scale_factor);
-@@ -4417,19 +4740,56 @@ impl Window {
+@@ -4417,19 +4773,56 @@ impl Window {
                  })?
                  .expect("Callback above only errors or returns Some");
  
@@ -1275,7 +1308,7 @@ index dfacb4f..935888a 100644
                  content_mask,
                  tile,
                  opacity,
-@@ -4519,8 +4879,47 @@ impl Window {
+@@ -4519,8 +4912,47 @@ impl Window {
          data: Arc<RenderImage>,
          frame_index: usize,
          grayscale: bool,
@@ -1323,7 +1356,7 @@ index dfacb4f..935888a 100644
  
          let visible_bounds = bounds.intersect(&image_bounds);
          if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
-@@ -4595,10 +4994,17 @@ impl Window {
+@@ -4595,10 +5027,17 @@ impl Window {
              .clamp_radii_for_quad_size(visible_bounds.size)
              .scale(self.scale_factor());
          let opacity = self.element_opacity();
@@ -1399,15 +1432,21 @@ index 7c5aef6..9905260 100644
                              {
                                  self.metal_blur_and_composite(
 diff --git a/crates/gpui_macos/src/shaders.metal b/crates/gpui_macos/src/shaders.metal
-index 155ceae..0cc7fea 100644
+index 155ceae..b093d32 100644
 --- a/crates/gpui_macos/src/shaders.metal
 +++ b/crates/gpui_macos/src/shaders.metal
-@@ -618,10 +618,49 @@ fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
+@@ -618,10 +618,57 @@ fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
    }
  }
  
++bool is_glyph_defocus(uint packed){return packed!=0u && (packed & 0xe0000000u)==0u;}
++bool is_glyph_shimmer(uint packed){return (packed & 0xe0000000u)==0x20000000u;}
++float4 glyph_shimmer_color(float4 color,uint packed,float x){
++    if(!is_glyph_shimmer(packed))return color;float center=(float(packed&4095u)-2048.0)/8.0,width=max(0.125,float((packed>>12u)&4095u)/8.0);
++    float h=(1.0-smoothstep(0.0,width,abs(x-center)))*0.9;return float4(mix(color.rgb,float3(1.0,1.0,1.0),h),color.a);
++}
 +float glyph_sweep_opacity(uint packed, float local_x) {
-+  if (packed == 0u) return 1.0;
++  if (packed == 0u || is_glyph_shimmer(packed)) return 1.0;
 +  const float step = 0.125 * float(1u << (((packed >> 29u) & 3u) * 2u));
 +  const float head = (float(packed & 2047u) - 1024.0) * step;
 +  const float edge = float((packed >> 11u) & 1023u) * step;
@@ -1417,8 +1456,9 @@ index 155ceae..0cc7fea 100644
 +
 +bool is_glyph_halo(uint packed) { return (packed & 0xc0000000u) == 0x40000000u; }
 +float glyph_halo_step(uint packed) { return 0.125 * float(1u << (((packed >> 28u) & 3u) * 2u)); }
-+float glyph_halo_radius(uint packed) { return float((packed >> 21u) & 127u) * glyph_halo_step(packed); }
++float glyph_halo_radius(uint packed) { if(is_glyph_defocus(packed))return float(packed&4095u)/8.0;return float((packed >> 21u) & 127u) * glyph_halo_step(packed); }
 +float glyph_halo_mask(uint packed, float x) {
++    if(is_glyph_defocus(packed))return 1.0;
 +  float step = glyph_halo_step(packed);
 +  float head = (float(packed & 2047u) - 1024.0) * step;
 +  float edge = float((packed >> 11u) & 1023u) * step;
@@ -1439,6 +1479,7 @@ index 155ceae..0cc7fea 100644
 +    halo += atlas.sample(sample_atlas, clamp(q, lo+0.5, hi-0.5)/atlas_size, level(0)).a * weights[k+2]*weights[y+2];
 +  }
 +  float ink = (any(p < lo) || any(p >= hi)) ? 0.0 : atlas.sample(sample_atlas, clamp(p,lo+0.5,hi-0.5)/atlas_size, level(0)).a;
++  if(is_glyph_defocus(packed))return halo/256.0;
 +  return halo * (mask / 256.0) * (1.0 - ink);
 +}
 +
@@ -1452,7 +1493,7 @@ index 155ceae..0cc7fea 100644
    float4 clip_distance;
  };
  
-@@ -629,6 +668,9 @@ struct MonochromeSpriteFragmentInput {
+@@ -629,6 +676,9 @@ struct MonochromeSpriteFragmentInput {
    float4 position [[position]];
    float2 tile_position;
    float4 color [[flat]];
@@ -1462,7 +1503,7 @@ index 155ceae..0cc7fea 100644
    float4 clip_distance;
  };
  
-@@ -646,12 +688,22 @@ vertex MonochromeSpriteVertexOutput monochrome_sprite_vertex(
+@@ -646,12 +696,22 @@ vertex MonochromeSpriteVertexOutput monochrome_sprite_vertex(
        to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation, viewport_size);
    float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds,
                                                   sprite.content_mask.bounds, sprite.transformation);
@@ -1470,7 +1511,7 @@ index 155ceae..0cc7fea 100644
 +  float2 tile_uv = unit_vertex;
 +  float2 tile_origin = float2(sprite.tile.bounds.origin.x, sprite.tile.bounds.origin.y);
 +  float2 tile_size = float2(sprite.tile.bounds.size.width, sprite.tile.bounds.size.height);
-+  if (is_glyph_halo(sprite.pad)) {
++  if (is_glyph_halo(sprite.pad)||is_glyph_defocus(sprite.pad)) {
 +    float support = ceil(glyph_halo_radius(sprite.pad)*1.41421356)+1.0;
 +    tile_uv = (unit_vertex*(tile_size+2.0*support)-support)/tile_size;
 +  }
@@ -1486,7 +1527,7 @@ index 155ceae..0cc7fea 100644
        {clip_distance.x, clip_distance.y, clip_distance.z, clip_distance.w}};
  }
  
-@@ -660,15 +712,23 @@ fragment float4 monochrome_sprite_fragment(
+@@ -660,15 +720,23 @@ fragment float4 monochrome_sprite_fragment(
      constant MonochromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
      texture2d<float> atlas_texture [[texture(SpriteInputIndex_AtlasTexture)]]) {
    if (any(input.clip_distance < float4(0.0))) {
@@ -1494,7 +1535,7 @@ index 155ceae..0cc7fea 100644
 +    return float4(0.0,0.0,0.0,0.0);
    }
  
-+  if (is_glyph_halo(input.sweep)) {
++  if (is_glyph_halo(input.sweep)||is_glyph_defocus(input.sweep)) {
 +    float4 color = input.color;
 +    color.a *= glyph_halo_coverage(input.tile_position, input.halo_rect, input.sweep, input.sweep_x, atlas_texture);
 +    return color;
@@ -1503,17 +1544,18 @@ index 155ceae..0cc7fea 100644
                                            min_filter::linear);
    float4 sample =
 -      atlas_texture.sample(atlas_texture_sampler, input.tile_position);
+-  float4 color = input.color;
+-  color.a *= sample.a;
 +      atlas_texture.sample(atlas_texture_sampler, clamp(input.tile_position,
 +        (input.halo_rect.xy + 0.5) / float2(atlas_texture.get_width(), atlas_texture.get_height()),
 +        (input.halo_rect.xy + max(input.halo_rect.zw, float2(1.0)) - 0.5) /
 +            float2(atlas_texture.get_width(), atlas_texture.get_height())));
-   float4 color = input.color;
--  color.a *= sample.a;
++  float4 color = glyph_shimmer_color(input.color,input.sweep,input.sweep_x);
 +  color.a *= sample.a * glyph_sweep_opacity(input.sweep, input.sweep_x);
    return color;
  }
  
-@@ -700,7 +760,14 @@ vertex PolychromeSpriteVertexOutput polychrome_sprite_vertex(
+@@ -700,7 +768,14 @@ vertex PolychromeSpriteVertexOutput polychrome_sprite_vertex(
        to_device_position(unit_vertex, sprite.bounds, viewport_size);
    float4 clip_distance = distance_from_clip_rect(unit_vertex, sprite.bounds,
                                                   sprite.content_mask.bounds);
@@ -1529,7 +1571,7 @@ index 155ceae..0cc7fea 100644
    return PolychromeSpriteVertexOutput{
        device_position,
        tile_position,
-@@ -715,10 +782,31 @@ fragment float4 polychrome_sprite_fragment(
+@@ -715,10 +790,31 @@ fragment float4 polychrome_sprite_fragment(
    PolychromeSprite sprite = sprites[input.sprite_id];
    constexpr sampler atlas_texture_sampler(mag_filter::linear,
                                            min_filter::linear);
@@ -1565,7 +1607,7 @@ index 155ceae..0cc7fea 100644
  
    float4 color = sample;
    if (sprite.grayscale) {
-@@ -727,7 +815,7 @@ fragment float4 polychrome_sprite_fragment(
+@@ -727,7 +823,7 @@ fragment float4 polychrome_sprite_fragment(
      color.g = grayscale;
      color.b = grayscale;
    }
@@ -1574,7 +1616,7 @@ index 155ceae..0cc7fea 100644
    return color;
  }
  
-@@ -1155,6 +1243,12 @@ GradientColor prepare_fill_color(uint tag, uint color_space, Hsla solid,
+@@ -1155,6 +1251,12 @@ GradientColor prepare_fill_color(uint tag, uint color_space, Hsla solid,
    GradientColor out;
    if (tag == 0 || tag == 2 || tag == 3) {
      out.solid = hsla_to_rgba(solid);
@@ -1587,7 +1629,7 @@ index 155ceae..0cc7fea 100644
    } else if (tag == 1) {
      out.color0 = hsla_to_rgba(color0);
      out.color1 = hsla_to_rgba(color1);
-@@ -1260,6 +1354,34 @@ float4 fill_color(Background background,
+@@ -1260,6 +1362,34 @@ float4 fill_color(Background background,
          color.a *= saturate(0.5 - distance);
          break;
      }
@@ -1622,7 +1664,7 @@ index 155ceae..0cc7fea 100644
      case 3: {
          // checkerboard
          float size = background.gradient_angle_or_pattern_height;
-@@ -1304,6 +1426,10 @@ struct BlurParams {
+@@ -1304,6 +1434,10 @@ struct BlurParams {
    // Spacing between taps in pixels (gaussian passes only); >1 lets `tap_count` taps span very
    // large radii without truncating the gaussian.
    float tap_step;
@@ -1633,7 +1675,7 @@ index 155ceae..0cc7fea 100644
  };
  
  struct BlurVertexOutput {
-@@ -1348,7 +1474,7 @@ fragment float4 blur_fragment(
+@@ -1348,7 +1482,7 @@ fragment float4 blur_fragment(
      constant BlurParams &params [[buffer(1)]]) {
    constexpr sampler s(mag_filter::linear, min_filter::linear);
    int taps = int(params.tap_count);
@@ -1642,7 +1684,7 @@ index 155ceae..0cc7fea 100644
    float weight_sum = 0.0;
    for (int i = -taps; i <= taps; i++) {
      float offset = float(i) * params.tap_step;
-@@ -1390,6 +1516,24 @@ fragment float4 blur_composite_fragment(
+@@ -1390,6 +1524,24 @@ fragment float4 blur_composite_fragment(
      constant BlurParams &params [[buffer(1)]],
      constant Size_DevicePixels *viewport_size [[buffer(2)]]) {
    constexpr sampler s(mag_filter::linear, min_filter::linear);
@@ -1668,7 +1710,7 @@ index 155ceae..0cc7fea 100644
    // wrote (anchored at the origin, independent of viewport parity): 2 * the half-res texture size
    // maps screen pixel p to half-res texel p/2 at every window size, so it doesn't wobble on resize.
 diff --git a/crates/gpui_wgpu/src/shaders.wgsl b/crates/gpui_wgpu/src/shaders.wgsl
-index 18e9a1f..74ab971 100644
+index 18e9a1f..e361a6b 100644
 --- a/crates/gpui_wgpu/src/shaders.wgsl
 +++ b/crates/gpui_wgpu/src/shaders.wgsl
 @@ -407,6 +407,10 @@ fn prepare_gradient_color(tag: u32, color_space: u32,
@@ -1722,12 +1764,20 @@ index 18e9a1f..74ab971 100644
          case 3u: {
              // checkerboard
              let size = background.gradient_angle_or_pattern_height;
-@@ -1225,11 +1262,83 @@ struct MonochromeSprite {
+@@ -1225,11 +1262,94 @@ struct MonochromeSprite {
  }
  @group(1) @binding(0) var<storage, read> b_mono_sprites: array<MonochromeSprite>;
  
++fn is_glyph_defocus(packed:u32)->bool {return packed!=0u && (packed & 0xe0000000u)==0u;}
++fn is_glyph_shimmer(packed:u32)->bool {return (packed & 0xe0000000u)==0x20000000u;}
++fn glyph_shimmer_color(color:vec4<f32>,packed:u32,x:f32)->vec4<f32>{
++    if !is_glyph_shimmer(packed){return color;}
++    let center=(f32(packed&4095u)-2048.0)/8.0;let width=max(0.125,f32((packed>>12u)&4095u)/8.0);
++    let h=(1.0-smoothstep(0.0,width,abs(x-center)))*0.9;
++    return vec4<f32>(mix(color.rgb,vec3<f32>(1.0),h),color.a);
++}
 +fn glyph_sweep_opacity(packed: u32, local_x: f32) -> f32 {
-+    if (packed == 0u) { return 1.0; }
++    if (packed == 0u || is_glyph_shimmer(packed)) { return 1.0; }
 +    let step = 0.125 * f32(1u << (((packed >> 29u) & 3u) * 2u));
 +    let head = (f32(packed & 2047u) - 1024.0) * step;
 +    let edge = f32((packed >> 11u) & 1023u) * step;
@@ -1742,9 +1792,11 @@ index 18e9a1f..74ab971 100644
 +    return 0.125 * f32(1u << (((packed >> 28u) & 3u) * 2u));
 +}
 +fn glyph_halo_radius(packed: u32) -> f32 {
++    if is_glyph_defocus(packed){return f32(packed&4095u)/8.0;}
 +    return f32((packed >> 21u) & 127u) * glyph_halo_step(packed);
 +}
 +fn glyph_halo_mask(packed: u32, x: f32) -> f32 {
++    if is_glyph_defocus(packed){return 1.0;}
 +    let step = glyph_halo_step(packed);
 +    let head = (f32(packed & 2047u) - 1024.0) * step;
 +    let edge = f32((packed >> 11u) & 1023u) * step;
@@ -1752,7 +1804,7 @@ index 18e9a1f..74ab971 100644
 +}
 +fn glyph_tile_uv(unit: vec2<f32>, tile: AtlasTile, packed: u32) -> vec2<f32> {
 +    var uv = unit;
-+    if is_glyph_halo(packed) {
++    if is_glyph_halo(packed) || is_glyph_defocus(packed) {
 +        let support = ceil(glyph_halo_radius(packed) * 1.41421356) + 1.0;
 +        let sz = vec2<f32>(tile.bounds.size);
 +        uv = (unit * (sz + 2.0 * support) - support) / sz;
@@ -1792,6 +1844,7 @@ index 18e9a1f..74ab971 100644
 +    }
 +    // The halo is outside the sharp ink, even when its foreground
 +    // is itself partially transparent.
++    if is_glyph_defocus(packed){return halo/256.0;}
 +    return halo * (mask / 256.0) * (vec4<f32>(1.0) - halo_sample(p, rect, atlas_size));
 +}
 +
@@ -1806,7 +1859,7 @@ index 18e9a1f..74ab971 100644
  }
  
  @vertex
-@@ -1240,15 +1349,22 @@ fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
+@@ -1240,30 +1360,38 @@ fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
      var out = MonoSpriteVarying();
      out.position = to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
  
@@ -1823,20 +1876,22 @@ index 18e9a1f..74ab971 100644
  @fragment
  fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
 -    let sample = textureSample(t_sprite, s_sprite, input.tile_position).r;
-+    if is_glyph_halo(input.sweep) {
+-    let alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, gamma_params.grayscale_enhanced_contrast, gamma_params.gamma_ratios);
++    if is_glyph_halo(input.sweep) || is_glyph_defocus(input.sweep) {
 +        if any(input.clip_distances < vec4<f32>(0.0)) { return vec4<f32>(0.0); }
 +        return blend_color(input.color, glyph_halo_coverage(input.tile_position, input.halo_rect, input.sweep, input.sweep_x).r);
 +    }
 +    let sample = textureSample(t_sprite, s_sprite, glyph_clamped_uv(input.tile_position, input.halo_rect)).r;
-     let alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, gamma_params.grayscale_enhanced_contrast, gamma_params.gamma_ratios);
++    let ink=glyph_shimmer_color(input.color,input.sweep,input.sweep_x);
++    let alpha_corrected = apply_contrast_and_gamma_correction(sample, ink.rgb, gamma_params.grayscale_enhanced_contrast, gamma_params.gamma_ratios);
  
      // Alpha clip after using the derivatives.
-@@ -1256,14 +1372,14 @@ fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
+     if (any(input.clip_distances < vec4<f32>(0.0))) {
          return vec4<f32>(0.0);
      }
  
 -    return blend_color(input.color, alpha_corrected);
-+    return blend_color(input.color, alpha_corrected * glyph_sweep_opacity(input.sweep, input.sweep_x));
++    return blend_color(ink, alpha_corrected * glyph_sweep_opacity(input.sweep, input.sweep_x));
  }
  
  // --- polychrome sprites --- //
@@ -1848,7 +1903,7 @@ index 18e9a1f..74ab971 100644
      grayscale: u32,
      opacity: f32,
      bounds: Bounds,
-@@ -1287,7 +1403,14 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
+@@ -1287,7 +1415,14 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
  
      var out = PolySpriteVarying();
      out.position = to_device_position(unit_vertex, sprite.bounds);
@@ -1864,7 +1919,7 @@ index 18e9a1f..74ab971 100644
      out.sprite_id = instance_id;
      out.clip_distances = distance_from_clip_rect(unit_vertex, sprite.bounds, sprite.content_mask);
      return out;
-@@ -1295,21 +1418,44 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
+@@ -1295,21 +1430,44 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
  
  @fragment
  fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
@@ -1913,7 +1968,7 @@ index 18e9a1f..74ab971 100644
  }
  
  // --- surfaces --- //
-@@ -1382,11 +1528,17 @@ struct BlurParams {
+@@ -1382,11 +1540,17 @@ struct BlurParams {
      // 1.0 = snapped 2:1 box downsample (anchor the half-res grid to a fixed 2px grid at the origin
      // so a stationary element blurs identically at every window size); 0.0 = 1:1 copy (scene blit).
      downsample: f32,
@@ -1931,7 +1986,7 @@ index 18e9a1f..74ab971 100644
  
  struct BlurVarying {
      @builtin(position) position: vec4<f32>,
-@@ -1407,6 +1559,7 @@ fn vs_blur_fullscreen(@builtin(vertex_index) vertex_id: u32) -> BlurVarying {
+@@ -1407,6 +1571,7 @@ fn vs_blur_fullscreen(@builtin(vertex_index) vertex_id: u32) -> BlurVarying {
  
  @fragment
  fn fs_blur_downsample(input: BlurVarying) -> @location(0) vec4<f32> {
@@ -1939,7 +1994,7 @@ index 18e9a1f..74ab971 100644
      if (blur_locals.downsample > 0.5) {
          // Snapped 2:1 box downsample. Half-res texel `px` samples source at full-res coordinate
          // 2*px + 1 (the boundary between source texels 2*px and 2*px+1), so one bilinear tap
-@@ -1454,13 +1607,32 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
+@@ -1454,13 +1619,32 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
          return vec4<f32>(0.0);
      }
  
@@ -1973,7 +2028,7 @@ index 18e9a1f..74ab971 100644
  
      let corner_radii = Corners(
          blur_locals.corner_radii.x,
-@@ -1473,6 +1645,58 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
+@@ -1473,6 +1657,58 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
      // isn't sharply truncated at the edge; its shape comes from the blurred group's own alpha.
      let distance = quad_sdf(input.position.xy, blur_locals.bounds, corner_radii);
      let coverage = select(1.0, saturate(0.5 - distance), blur_locals.clip_rounded > 0.5);
@@ -2033,7 +2088,7 @@ index 18e9a1f..74ab971 100644
      // The blurred sample is premultiplied (blurring against the transparent, rgb=0 surround scales
      // rgb with the fading alpha), so output premultiplied and let the pipeline blend premultiplied.
 diff --git a/crates/gpui_wgpu/src/shaders_subpixel.wgsl b/crates/gpui_wgpu/src/shaders_subpixel.wgsl
-index 8fd9364..455d96a 100644
+index 8fd9364..2316ff1 100644
 --- a/crates/gpui_wgpu/src/shaders_subpixel.wgsl
 +++ b/crates/gpui_wgpu/src/shaders_subpixel.wgsl
 @@ -16,6 +16,9 @@ struct SubpixelSpriteOutput {
@@ -2063,7 +2118,7 @@ index 8fd9364..455d96a 100644
  @fragment
  fn fs_subpixel_sprite(input: SubpixelSpriteOutput) -> SubpixelSpriteFragmentOutput {
 -    var sample = textureSample(t_sprite, s_sprite, input.tile_position).rgb;
-+    if is_glyph_halo(input.sweep) {
++    if is_glyph_halo(input.sweep) || is_glyph_defocus(input.sweep) {
 +        if any(input.clip_distances < vec4<f32>(0.0)) {
 +            return SubpixelSpriteFragmentOutput(vec4<f32>(0.0), vec4<f32>(0.0));
 +        }
@@ -2821,7 +2876,7 @@ index ba71c34..784cd8e 100644
      Ok(())
  }
 diff --git a/crates/gpui_windows/src/shaders.hlsl b/crates/gpui_windows/src/shaders.hlsl
-index 579ac8d..55d5812 100644
+index 579ac8d..1927699 100644
 --- a/crates/gpui_windows/src/shaders.hlsl
 +++ b/crates/gpui_windows/src/shaders.hlsl
 @@ -10,6 +10,7 @@ cbuffer GlobalParams: register(b0) {
@@ -2880,12 +2935,18 @@ index 579ac8d..55d5812 100644
          case 3: {
              // checkerboard
              float size = background.gradient_angle_or_pattern_height;
-@@ -1139,10 +1174,62 @@ struct MonochromeSprite {
+@@ -1139,10 +1174,70 @@ struct MonochromeSprite {
      TransformationMatrix transformation;
  };
  
++bool is_glyph_defocus(uint packed){return packed!=0u && (packed & 0xe0000000u)==0u;}
++bool is_glyph_shimmer(uint packed){return (packed & 0xe0000000u)==0x20000000u;}
++float4 glyph_shimmer_color(float4 color,uint packed,float x){
++    if(!is_glyph_shimmer(packed))return color;float center=(float(packed&4095u)-2048.0)/8.0,width=max(0.125,float((packed>>12u)&4095u)/8.0);
++    float h=(1.0-smoothstep(0.0,width,abs(x-center)))*0.9;return float4(lerp(color.rgb,float3(1.0,1.0,1.0),h),color.a);
++}
 +float glyph_sweep_opacity(uint packed, float local_x) {
-+    if (packed == 0u) return 1.0;
++    if (packed == 0u || is_glyph_shimmer(packed)) return 1.0;
 +    float step = 0.125 * float(1u << (((packed >> 29u) & 3u) * 2u));
 +    float head = (float(packed & 2047u) - 1024.0) * step;
 +    float edge = float((packed >> 11u) & 1023u) * step;
@@ -2895,15 +2956,16 @@ index 579ac8d..55d5812 100644
 +
 +bool is_glyph_halo(uint packed) { return (packed & 0xc0000000u) == 0x40000000u; }
 +float glyph_halo_step(uint packed) { return 0.125 * float(1u << (((packed >> 28u) & 3u) * 2u)); }
-+float glyph_halo_radius(uint packed) { return float((packed >> 21u) & 127u) * glyph_halo_step(packed); }
++float glyph_halo_radius(uint packed) { if(is_glyph_defocus(packed))return float(packed&4095u)/8.0;return float((packed >> 21u) & 127u) * glyph_halo_step(packed); }
 +float glyph_halo_mask(uint packed, float x) {
++    if(is_glyph_defocus(packed))return 1.0;
 +    float step = glyph_halo_step(packed);
 +    float head = (float(packed & 2047u) - 1024.0) * step;
 +    float edge = float((packed >> 11u) & 1023u) * step;
 +    return 1.0 - smoothstep(head - edge, head + edge, x);
 +}
 +float2 glyph_tile_uv(float2 unit_vertex, AtlasTile tile, uint packed) {
-+    if (is_glyph_halo(packed)) {
++    if (is_glyph_halo(packed)||is_glyph_defocus(packed)) {
 +        float support = ceil(glyph_halo_radius(packed) * 1.41421356) + 1.0;
 +        float2 sz = float2(tile.bounds.size);
 +        unit_vertex = (unit_vertex * (sz + 2.0 * support) - support) / sz;
@@ -2930,6 +2992,7 @@ index 579ac8d..55d5812 100644
 +            halo += halo_sample(p + offset, rect, atlas_size) * weights[k+2] * weights[y+2];
 +        }
 +    }
++    if(is_glyph_defocus(packed))return halo/256.0;
 +    return halo * (mask / 256.0) * (1.0 - halo_sample(p, rect, atlas_size));
 +}
 +
@@ -2943,7 +3006,7 @@ index 579ac8d..55d5812 100644
      float4 clip_distance: SV_ClipDistance;
  };
  
-@@ -1150,6 +1237,9 @@ struct MonochromeSpriteFragmentInput {
+@@ -1150,6 +1245,9 @@ struct MonochromeSpriteFragmentInput {
      float4 position: SV_Position;
      float2 tile_position: POSITION;
      nointerpolation float4 color: COLOR;
@@ -2953,7 +3016,7 @@ index 579ac8d..55d5812 100644
      float4 clip_distance: SV_ClipDistance;
  };
  
-@@ -1161,21 +1251,37 @@ MonochromeSpriteVertexOutput monochrome_sprite_vertex(uint vertex_id: SV_VertexI
+@@ -1161,21 +1259,38 @@ MonochromeSpriteVertexOutput monochrome_sprite_vertex(uint vertex_id: SV_VertexI
      float4 device_position =
          to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
      float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
@@ -2983,23 +3046,25 @@ index 579ac8d..55d5812 100644
 +
  float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Target {
 -    float sample = t_sprite.Sample(s_sprite, input.tile_position).r;
-+    if (is_glyph_halo(input.sweep)) {
+-    float alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, grayscale_enhanced_contrast, gamma_ratios);
+-    return float4(input.color.rgb, input.color.a * alpha_corrected);
++    if (is_glyph_halo(input.sweep)||is_glyph_defocus(input.sweep)) {
 +        float halo = glyph_halo_coverage(input.tile_position, input.halo_rect, input.sweep, input.sweep_x).r;
 +        return float4(input.color.rgb, input.color.a * halo);
 +    }
 +    float sample = t_sprite.Sample(s_sprite, glyph_clamped_uv(input.tile_position, input.halo_rect)).r;
-     float alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, grayscale_enhanced_contrast, gamma_ratios);
--    return float4(input.color.rgb, input.color.a * alpha_corrected);
-+    return float4(input.color.rgb, input.color.a * glyph_sweep_opacity(input.sweep, input.sweep_x) * alpha_corrected);
++    float4 ink=glyph_shimmer_color(input.color,input.sweep,input.sweep_x);
++    float alpha_corrected = apply_contrast_and_gamma_correction(sample, ink.rgb, grayscale_enhanced_contrast, gamma_ratios);
++    return float4(ink.rgb, ink.a * glyph_sweep_opacity(input.sweep, input.sweep_x) * alpha_corrected);
  }
  
  MonochromeSpriteVertexOutput subpixel_sprite_vertex(uint vertex_id: SV_VertexID, uint sprite_id: SV_InstanceID) {
-@@ -1183,7 +1289,15 @@ MonochromeSpriteVertexOutput subpixel_sprite_vertex(uint vertex_id: SV_VertexID,
+@@ -1183,7 +1298,15 @@ MonochromeSpriteVertexOutput subpixel_sprite_vertex(uint vertex_id: SV_VertexID,
  }
  
  SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentInput input) {
 -    float3 sample = t_sprite.Sample(s_sprite, input.tile_position).rgb;
-+    if (is_glyph_halo(input.sweep)) {
++    if (is_glyph_halo(input.sweep)||is_glyph_defocus(input.sweep)) {
 +        float3 coverage = glyph_halo_coverage(input.tile_position, input.halo_rect, input.sweep, input.sweep_x).rgb;
 +        float alpha = input.color.a * dot(coverage, float3(1.0/3.0,1.0/3.0,1.0/3.0));
 +        SubpixelSpriteFragmentOutput halo;
@@ -3011,7 +3076,7 @@ index 579ac8d..55d5812 100644
      if (is_bgr) {
          sample = sample.bgr;
      }
-@@ -1191,7 +1305,7 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
+@@ -1191,7 +1314,7 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
  
      SubpixelSpriteFragmentOutput output;
      output.foreground = float4(input.color.rgb, 1.0f);
@@ -3020,7 +3085,7 @@ index 579ac8d..55d5812 100644
      return output;
  }
  
-@@ -1203,7 +1317,7 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
+@@ -1203,7 +1326,7 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
  
  struct PolychromeSprite {
      uint order;
@@ -3029,7 +3094,7 @@ index 579ac8d..55d5812 100644
      uint grayscale;
      float opacity;
      Bounds bounds;
-@@ -1233,7 +1347,14 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
+@@ -1233,7 +1356,14 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
      float4 device_position = to_device_position(unit_vertex, sprite.bounds);
      float4 clip_distance = distance_from_clip_rect(unit_vertex, sprite.bounds,
                                                      sprite.content_mask);
@@ -3045,7 +3110,7 @@ index 579ac8d..55d5812 100644
  
      PolychromeSpriteVertexOutput output;
      output.position = device_position;
-@@ -1245,15 +1366,39 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
+@@ -1245,15 +1375,39 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
  
  float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
      PolychromeSprite sprite = poly_sprites[input.sprite_id];
@@ -3088,7 +3153,7 @@ index 579ac8d..55d5812 100644
      return color;
  }
  
-@@ -1281,6 +1426,11 @@ cbuffer BlurParams: register(b1) {
+@@ -1281,6 +1435,11 @@ cbuffer BlurParams: register(b1) {
      // Spacing between taps in pixels (gaussian passes only); >1 lets `blur_tap_count` taps span
      // very large radii without truncating the gaussian.
      float blur_tap_step;
@@ -3100,7 +3165,7 @@ index 579ac8d..55d5812 100644
  };
  
  struct BlurVertexOutput {
-@@ -1352,6 +1502,26 @@ BlurCompositeVertexOutput blur_composite_vertex(uint vertex_id: SV_VertexID) {
+@@ -1352,6 +1511,26 @@ BlurCompositeVertexOutput blur_composite_vertex(uint vertex_id: SV_VertexID) {
  }
  
  float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
@@ -3127,7 +3192,7 @@ index 579ac8d..55d5812 100644
      // Sample the half-res blur by screen position, on the SAME fixed 2:1 grid the snapped downsample
      // wrote (anchored at the origin, independent of viewport parity): 2 * the half-res texture size
      // maps screen pixel p to half-res texel p/2 at every window size, so it doesn't wobble on resize.
-@@ -1368,6 +1538,51 @@ float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
+@@ -1368,6 +1547,51 @@ float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
      // Backdrop clips to the rounded rect (the panel has a defined shape); content blur bleeds past
      // its bounds like CSS `filter: blur`, so its shape comes from the blurred group's own alpha.
      float coverage = blur_clip_rounded > 0.5 ? saturate(0.5 - distance) : 1.0;

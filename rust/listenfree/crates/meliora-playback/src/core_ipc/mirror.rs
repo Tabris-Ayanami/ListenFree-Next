@@ -209,6 +209,9 @@ impl LocalMirror {
         if old.is_none_or(|v| v.volume != current.volume) {
             events.push(PlaybackEvent::VolumeChanged(current.volume));
         }
+        if old.is_none_or(|v| v.mixing != current.mixing) {
+            events.push(PlaybackEvent::MixingChanged(current.mixing));
+        }
         if old.is_none_or(|v| v.sample_rate != current.sample_rate) {
             events.push(PlaybackEvent::SampleRateChanged(current.sample_rate));
         }
@@ -275,6 +278,7 @@ mod tests {
             volume: 0.8,
             mode: PlaybackMode::LoopAll,
             sample_rate: 48000,
+            mixing: false,
             position_broadcast_active: false,
             spectrum_active: false,
             authorized_source_profile: None,
@@ -303,6 +307,25 @@ mod tests {
             #[cfg(feature = "online_sources")]
             authorized: None,
         }
+    }
+    #[test]
+    fn smart_mix_state_crosses_snapshot_boundary_without_stale_animation() {
+        let queue = Arc::new(RwLock::new(Arc::new(Vec::new())));
+        let mut mirror = LocalMirror::new(queue);
+        let first = snapshot(1, 2, 5, Some(vec![entry(10,"local-a.wav")]));
+        let mut wire=serde_json::to_value(&first).unwrap();
+        wire.as_object_mut().unwrap().remove("mixing");
+        let old:Snapshot=serde_json::from_value(wire).unwrap();
+        assert!(!old.mixing);
+        assert!(mirror.ingest(old).unwrap().contains(&PlaybackEvent::MixingChanged(false)));
+        let mut mixed=snapshot(1,2,6,None);
+        mixed.mixing=true;
+        assert!(mirror.ingest(mixed.clone()).unwrap().contains(&PlaybackEvent::MixingChanged(true)));
+        assert!(!mirror.ingest(mixed).unwrap().iter().any(|event|matches!(event,PlaybackEvent::MixingChanged(_))));
+        assert!(mirror.ingest(snapshot(1,2,7,None)).unwrap().contains(&PlaybackEvent::MixingChanged(false)));
+        let mut reconnect=snapshot(2,1,1,Some(vec![entry(10,"local-a.wav")]));
+        reconnect.mixing=true;
+        assert!(mirror.ingest(reconnect).unwrap().contains(&PlaybackEvent::MixingChanged(true)));
     }
     #[test]
     fn interactive_relative_controls_do_not_resolve_against_a_stale_gui_snapshot() {
