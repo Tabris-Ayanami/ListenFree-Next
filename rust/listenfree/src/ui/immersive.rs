@@ -47,6 +47,8 @@ mod folia_view;
 mod orbit_layout;
 mod diorama_layout;
 mod sonnet_layout;
+mod tempera_profiles;
+mod tempera_scene;
 mod original_stage;
 #[cfg(feature="online_sources")]
 mod comments_panel;

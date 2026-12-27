@@ -10,15 +10,16 @@ use super::folia_layout::{self,Style,Line,Pose};
 use super::orbit_layout::{self,OrbitFrame};
 use super::diorama_layout::{self,Plane};
 use super::sonnet_layout::{self,Placement};
+use super::tempera_scene::{self,TemperaScene};
 use crate::ui::{components::managed_image::{ManagedImageKey,managed_image},lyrics::lrc::LrcLine};
-#[derive(Default)] pub(super) struct FoliaView{source:Option<Arc<Vec<LrcLine>>>,style:Option<Style>,font:Option<Font>,seed:String,viewport:(f32,f32),lines:Arc<Vec<Line>>,shapes:HashMap<usize,Arc<Vec<gpui::ShapedLine>>>,last:Option<Instant>,pos:f64,source_pos:u64,accent_image:Option<usize>,accent:Option<gpui::Rgba>,diorama_planes:Vec<Plane>,diorama_geometry:Option<(usize,usize,Arc<[gpui::DioramaParticle]>)>,sonnet_cache:Option<(usize,Vec<Placement>)>}
+#[derive(Default)] pub(super) struct FoliaView{source:Option<Arc<Vec<LrcLine>>>,style:Option<Style>,font:Option<Font>,seed:String,viewport:(f32,f32),lines:Arc<Vec<Line>>,shapes:HashMap<usize,Arc<Vec<gpui::ShapedLine>>>,last:Option<Instant>,pos:f64,source_pos:u64,accent_image:Option<usize>,accent:Option<gpui::Rgba>,diorama_planes:Vec<Plane>,diorama_geometry:Option<(usize,usize,Arc<[gpui::DioramaParticle]>)>,sonnet_cache:Option<(usize,Vec<Placement>)>,tempera_cache:Option<(usize,Arc<TemperaScene>)>}
 #[derive(Clone)] struct GlyphDraw{line:usize,pose:Pose,rect:Bounds<Pixels>,glyph:usize}
 impl FoliaView{
  pub fn reset(&mut self){*self=Self::default();}
  #[allow(clippy::too_many_arguments)]
  pub fn render(&mut self,style:Style,source:Option<Arc<Vec<LrcLine>>>,title:SharedString,artist:SharedString,art:Option<ManagedImageKey>,artwork_fallback:Option<Arc<gpui::RenderImage>>,epoch:u64,source_pos:u64,playing:bool,reduced:bool,timing:bool,translation:bool,energy:f32,seek:impl Fn(u64,&mut App)+'static,window:&mut Window,cx:&App)->AnyElement{
     let vp=window.viewport_size();let(w,h)=(vp.width.as_f32(),vp.height.as_f32());let mut font=window.text_style().font();font.family=meliora_ui_core::ui_font::family(cx);
-    let seed=format!("{title} / {artist}");let same=match(&self.source,&source){(Some(a),Some(b))=>Arc::ptr_eq(a,b),(None,None)=>true,_=>false};if !same||self.style!=Some(style)||self.viewport!=(w,h)||self.font.as_ref()!=Some(&font)||self.seed!=seed{self.lines=Arc::new(source.as_ref().map_or_else(Vec::new,|l|folia_layout::compile(l,style,w,h,font.clone(),&seed,window)));self.source=source;self.style=Some(style);self.font=Some(font);self.seed=seed.clone();self.viewport=(w,h);self.shapes.clear();self.diorama_geometry=None;self.sonnet_cache=None;self.diorama_planes=if style==Style::Diorama{diorama_layout::compile(self.lines.len(),&seed)}else{Vec::new()};}
+    let seed=format!("{title} / {artist}");let same=match(&self.source,&source){(Some(a),Some(b))=>Arc::ptr_eq(a,b),(None,None)=>true,_=>false};if !same||self.style!=Some(style)||self.viewport!=(w,h)||self.font.as_ref()!=Some(&font)||self.seed!=seed{self.lines=Arc::new(source.as_ref().map_or_else(Vec::new,|l|folia_layout::compile(l,style,w,h,font.clone(),&seed,window)));self.source=source;self.style=Some(style);self.font=Some(font);self.seed=seed.clone();self.viewport=(w,h);self.shapes.clear();self.diorama_geometry=None;self.sonnet_cache=None;self.tempera_cache=None;self.diorama_planes=if style==Style::Diorama{diorama_layout::compile(self.lines.len(),&seed)}else{Vec::new()};}
     let now=Instant::now();let dt=self.last.map_or(0.,|t|now.saturating_duration_since(t).as_secs_f64().min(0.25));self.last=Some(now);
     if source_pos!=self.source_pos||!playing||reduced||style==Style::Still{self.pos=source_pos as f64;}else{self.pos=(self.pos+dt*1000.).min(source_pos as f64+250.);}self.source_pos=source_pos;
     if playing&&!reduced&&style!=Style::Still{window.request_animation_frame();}
@@ -51,9 +52,17 @@ impl FoliaView{
             self.sonnet_cache=Some((active,sonnet_layout::placements(&self.lines[active],shot,&title,w,h)));
         }
     }
+    let tempera=(style==Style::Tempera).then(||{
+        if self.tempera_cache.as_ref().is_none_or(|(i,_)|*i!=active){
+            self.tempera_cache=Some((active,Arc::new(TemperaScene::new(&seed,active,w,h))));
+        }
+        let scene=self.tempera_cache.as_ref().unwrap().1.clone();
+        let start=self.lines[active].start;let end=self.lines.get(active+1).map_or(start+5000.,|line|line.start);
+        (scene,start,end)
+    });
     let (before,after)=style.window();let range=active.saturating_sub(before)..(active+after+1).min(self.lines.len());self.shapes.retain(|i,_|range.contains(i));let mut draws=Vec::new();
     let mut bubbles=Vec::new();let mut avatars=Vec::new();let mut rules=Vec::new();let mut visible_shapes=HashMap::new();
-    for i in range{if sonnet_shot.is_some()&&i!=active{continue;}let line=&self.lines[i];if line.text.trim().is_empty(){continue;}let shapes=self.shapes.entry(i).or_insert_with(||Arc::new(line.letters.iter().map(|g|{let mut font=line.font.clone();if style==Style::Tilt&&g.row%2==1{font.style=gpui::FontStyle::Italic;}folia_layout::shape(window,g.text.clone(),&font,line.font_size,0.)}).collect())).clone();visible_shapes.insert(i,shapes);
+    for i in range{if (sonnet_shot.is_some()||tempera.is_some())&&i!=active{continue;}let line=&self.lines[i];if line.text.trim().is_empty(){continue;}let shapes=self.shapes.entry(i).or_insert_with(||Arc::new(line.letters.iter().map(|g|{let mut font=line.font.clone();if style==Style::Tilt&&g.row%2==1{font.style=gpui::FontStyle::Italic;}folia_layout::shape(window,g.text.clone(),&font,line.font_size,0.)}).collect())).clone();visible_shapes.insert(i,shapes);
         if style==Style::Cappella{let(x,y,right)=folia_layout::bubble(&self.lines,i,active,self.pos,w,h,reduced);bubbles.push((Bounds::new(point(px(x),px(y)),size(px(line.w+32.),px(line.h+26.))),right));let ax=if right{x+16.+line.w+26.}else{x+16.-line.font_size*0.85-26.};let sz=line.font_size*0.85;let rise=if reduced{1.}else{1.-(1.-((self.pos-line.start)/500.).clamp(0.,1.)as f32).powi(3)};avatars.push((i,ax,y+13.-(1.-rise)*34.,sz));}
         let orbit_line=orbit.as_ref().map(|f|f.line(i,line));
         for (gi,g) in line.letters.iter().enumerate(){
@@ -64,6 +73,8 @@ impl FoliaView{
             let pose=if let Some((camera,_,_))=&diorama{
                 let Some(p)=diorama_layout::pose(line,g,self.diorama_planes[i],*camera,i==active,self.pos,timing,reduced,accent)else{continue;};
                 Pose{x:p.x,y:p.y,scale:p.scale,alpha:p.alpha,blur:p.blur,rotation:p.rotation,light:p.light,ghost:p.ghost,ghost_scale:p.ghost_scale,depth:p.depth,yaw:p.yaw,pitch:p.pitch,ghost_lift:p.lift,color:p.color.into_color()}
+            }else if let Some((scene,_,_))=&tempera{
+                tempera_scene::pose(line,g,scene.profile,i==active,self.pos,w,h,reduced,timing)
             }else if let Some(shot)=sonnet_shot{
                 sonnet_layout::pose(line,g,&self.sonnet_cache.as_ref().unwrap().1,shot,i==active,self.pos,w,h,reduced,timing)
             }else{orbit_line.as_ref().map_or_else(||folia_layout::pose(&self.lines,i,g,style,active,self.pos,w,h,&seed,reduced,timing),|frame|frame.pose(line,g))};
@@ -75,6 +86,7 @@ impl FoliaView{
     let clock_position=self.pos;
     let scene=canvas(|_,_,_|(),move|bounds,_,window,_|{
         if let Some((_,geometry,params))=&diorama{window.paint_diorama(bounds,geometry.clone(),*params);}
+        if let Some((scene,start,end))=&tempera{scene.paint(clock_position,*start,*end,w,h,reduced,window);}
         if let Some(shot)=sonnet_shot {paint_sonnet(w,h,shot,sonnet_progress,reduced,window);}
         if style==Style::Pendolo {paint_clock(w,h,clock_position,reduced,window);}
         if style==Style::Claddagh {paint_orbit_focus(w,h,energy,orbit_accent,reduced,window);}
