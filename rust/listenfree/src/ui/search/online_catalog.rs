@@ -137,6 +137,8 @@ fn search_provider_hint(query:&str)->Option<SearchPlatform>{
     match url.host_str()?{
         "music.163.com"=>Some(SearchPlatform::Wy),
         "kuwo.cn"|"www.kuwo.cn"|"m.kuwo.cn"=>Some(SearchPlatform::Kw),
+        "www.kugou.com"|"m.kugou.com"=>Some(SearchPlatform::Kg),
+        "music.migu.cn"|"www.migu.cn"=>Some(SearchPlatform::Mg),
         _=>None,
     }
 }
@@ -147,6 +149,9 @@ mod history_provider_tests {
     fn pasted_service_link_uses_exact_original_provider(){
         assert_eq!(search_provider_hint("https://music.163.com/#/playlist?id=123"),Some(SearchPlatform::Wy));
         assert_eq!(search_provider_hint("https://www.kuwo.cn/playlist_detail/42"),Some(SearchPlatform::Kw));
+        assert_eq!(search_provider_hint("https://music.migu.cn/playlist/42"),Some(SearchPlatform::Mg));
+        assert_eq!(search_provider_hint("https://www.kugou.com/playlist/42"),Some(SearchPlatform::Kg));
+        assert_eq!(search_provider_hint("https://music.migu.cn.evil.invalid/playlist/42"),None);
         assert_eq!(search_provider_hint("https://music.163.com.other.invalid/"),None);
         assert_eq!(search_provider_hint("https://user@music.163.com/"),None);
         assert_eq!(search_provider_hint("ordinary search"),None);

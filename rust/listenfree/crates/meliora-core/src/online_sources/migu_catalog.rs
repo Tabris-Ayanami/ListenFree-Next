@@ -99,6 +99,13 @@ async fn request(url: Url, search: Option<&str>) -> Result<Value, CatalogError> 
             .header("sign", signature);
     }
     let mut res = req.send().await.map_err(|e| {
+        #[cfg(test)]
+        eprintln!(
+            "Migu metadata transport: connect={} timeout={} request={}",
+            e.is_connect(),
+            e.is_timeout(),
+            e.is_request()
+        );
         tracing::debug!(error=?e.without_url(),"Migu metadata transport");
         CatalogError::Network
     })?;
@@ -110,6 +117,13 @@ async fn request(url: Url, search: Option<&str>) -> Result<Value, CatalogError> 
     }
     let mut data = Vec::new();
     while let Some(chunk) = res.chunk().await.map_err(|e| {
+        #[cfg(test)]
+        eprintln!(
+            "Migu metadata body: timeout={} body={} decode={}",
+            e.is_timeout(),
+            e.is_body(),
+            e.is_decode()
+        );
         tracing::debug!(error=?e.without_url(),"Migu metadata body");
         CatalogError::Network
     })? {
@@ -137,7 +151,7 @@ fn first_text(v: &Value, keys: &[&str]) -> String {
         .find(|s| !s.is_empty())
         .unwrap_or_default()
 }
-fn cover(raw: &Value) -> Option<String> {
+pub(super) fn cover(raw: &Value) -> Option<String> {
     let raw = raw.as_str()?;
     let url = if raw.starts_with("/data/oss/") {
         format!("https://d.musicapp.migu.cn{raw}")

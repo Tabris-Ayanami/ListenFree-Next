@@ -129,7 +129,7 @@ fn entry(
         id,
         title,
         subtitle: catalog::text(subtitle),
-        artwork: catalog::artwork(cover),
+        artwork: if provider == Provider::Migu { super::migu_catalog::cover(cover) } else { catalog::artwork(cover) },
         count: catalog::number(count),
     })
 }
@@ -382,6 +382,13 @@ pub fn share_id(provider: Provider, value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn original_migu_directory_connects_scoped_artwork_and_detail(){
+        let v=json!({"data":{"contents":[{"resType":"2021","resId":"123","txt":"Synthetic","img":"/data/oss/resource/cover.png"}]}});
+        let row=parse(Provider::Migu,&v).unwrap().pop().unwrap();
+        assert_eq!(row.artwork.as_deref(),Some("https://d.musicapp.migu.cn/data/oss/resource/cover.png"));
+        assert_eq!(row.detail().unwrap().provider,CatalogProvider::Migu);
+    }
     #[test]
     fn strict_share_identity() {
         assert_eq!(
