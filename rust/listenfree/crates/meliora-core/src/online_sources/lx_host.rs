@@ -850,7 +850,11 @@ mod tests {
                 while !stop.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((mut c, _)) => {
+                            // Winsock inherits the nonblocking listener mode. Do not
+                            // mistake a not-yet-arrived request for a redirect.
+                            c.set_nonblocking(false).unwrap();
                             c.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                            c.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
                             let mut head = Vec::new();
                             let mut tmp = [0; 512];
                             while !head.ends_with(b"\r\n\r\n") && head.len() < 8192 {
