@@ -1,13 +1,14 @@
 //! ListenFree metadata-only matching: fixed original WY/TX catalog endpoints,
 //! no audio URLs, lyrics, accounts, scripts or media authorization.
 use super::catalog_search::{self as catalog, CatalogError, CatalogCategory, CatalogProvider};
-use serde_json::{Value,json};
-use std::collections::{HashMap,HashSet};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
+use std::collections::HashMap;
 use unicode_normalization::UnicodeNormalization;
 use url::Url;
 
 const MAX_RESPONSE: usize=8*1024*1024;
-const PAGE: usize=30;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Provider { NetEase, Qq }
 impl Provider {pub const fn id(self)->&'static str {match self {Self::NetEase=>"wy",Self::Qq=>"tx"}}}
@@ -24,14 +25,9 @@ fn valid_query(q:&str)->bool {
     !q.trim().is_empty() && q.chars().count()<=200 && !q.chars().any(char::is_control)
         && !q.starts_with('/') && !q.starts_with('\\') && !(q.as_bytes().get(1)==Some(&b':') && q.as_bytes().get(2).is_some_and(|b|matches!(b,b'/'|b'\\')))
 }
-fn valid_mid(s:&str)->bool {!s.is_empty() && s.len()<=64 && s.bytes().all(|b|b.is_ascii_alphanumeric())}
-fn qq_cover(mid:&str)->Option<String> {
-    valid_mid(mid).then(||format!("https://y.gtimg.cn/music/photo_new/T002R500x500M000{mid}.jpg"))
-}
-async fn request(url:Url,body:Option<Value>,referer:&'static str)->Result<Value,CatalogError>{
-    let client=catalog::client()?;
-    let mut req=if let Some(body)=body {client.post(url).header("Content-Type","application/json").body(body.to_string())} else {client.get(url)};
-    req=req.header("User-Agent","ListenFree Next").header("Referer",referer);
+async fn request_netease_detail(url: Url) -> Result<Value, CatalogError> {
+    let req = catalog::client()?.get(url)
+        .header("User-Agent", "ListenFree Next").header("Referer", "https://music.163.com/");
     let mut res=req.send().await.map_err(|_|CatalogError::Network)?;
     if !res.status().is_success(){return Err(CatalogError::Http);}
     if res.content_length().is_some_and(|n|n>MAX_RESPONSE as u64){return Err(CatalogError::Limit);}
@@ -42,29 +38,11 @@ async fn request(url:Url,body:Option<Value>,referer:&'static str)->Result<Value,
     }
     serde_json::from_slice(&data).map_err(|_|CatalogError::UnsupportedResponse)
 }
-fn qq_response(value:&Value)->Result<Vec<Song>,CatalogError> {
-    if value.get("code").and_then(Value::as_i64).is_some_and(|v|v!=0) ||
-        value.pointer("/req/code").and_then(Value::as_i64).is_some_and(|v|v!=0) {return Err(CatalogError::Service);}
-    let data=value.pointer("/req/data").and_then(Value::as_object).ok_or(CatalogError::UnsupportedResponse)?;
-    let body=data.get("body");
-    let rows=body.and_then(|v|v.pointer("/song/list")).and_then(Value::as_array)
-        .or_else(||body.and_then(|v|v.get("item_song")).and_then(Value::as_array))
-        .or_else(||data.get("item_song").and_then(Value::as_array))
-        .or_else(||data.get("songlist").and_then(Value::as_array)).ok_or(CatalogError::UnsupportedResponse)?;
-    let mut seen=HashSet::new();
-    Ok(rows.iter().take(PAGE).filter_map(|row|{
-        let row=row.get("songInfo").unwrap_or(row);
-        let id=row.get("mid")?.as_str()?;
-        if !valid_mid(id)||!seen.insert(id.to_owned()){return None;}
-        let title=catalog::text(row.get("name").or_else(||row.get("title"))?);
-        if title.is_empty(){return None;}
-        let artist=row.get("singer").and_then(Value::as_array).into_iter().flatten().take(32)
-            .filter_map(|v|v.get("name")).map(catalog::text).filter(|s|!s.is_empty()).collect::<Vec<_>>().join("、");
-        let album=row.pointer("/album/name").map(catalog::text).unwrap_or_default();
-        let cover=row.pointer("/album/mid").and_then(Value::as_str).and_then(qq_cover);
-        let duration_ms=row.get("interval").and_then(Value::as_u64).and_then(|n|n.checked_mul(1000)).filter(|n|*n<=24*60*60*1000);
-        Some(Song{provider:Provider::Qq,id:id.to_owned(),title,artist,album,cover,duration_ms})
-    }).collect())
+fn metadata_rows(provider: Provider, page: catalog::CatalogPage) -> Vec<Song> {
+    page.rows.into_iter().map(|v| Song {
+        provider, id:v.id, title:v.title, artist:v.artist, album:v.album,
+        duration_ms:v.duration_ms, cover:v.artwork,
+    }).collect()
 }
 pub async fn search(provider:Provider,query:&str)->Result<Vec<Song>,CatalogError>{
     let query=query.trim();
@@ -75,18 +53,11 @@ pub async fn search(provider:Provider,query:&str)->Result<Vec<Song>,CatalogError
     if std::env::var("LISTENFREE_METADATA_SMOKE").as_deref()==Ok("1") && query=="LF diagnostic match" {
         return Ok(diagnostic_rows(provider));
     }
-    match provider{
-        Provider::NetEase=>Ok(catalog::search(CatalogProvider::Netease,CatalogCategory::Songs,query,1).await?.rows.into_iter().map(|v|Song{
-            provider,id:v.id,title:v.title,artist:v.artist,album:v.album,duration_ms:v.duration_ms,cover:v.artwork
-        }).collect()),
-        Provider::Qq=>{
-            let url=Url::parse("https://u.y.qq.com/cgi-bin/musicu.fcg").expect("static");
-            let body=json!({"comm":{"ct":"11","cv":"14090508","v":"14090508","tmeAppID":"qqmusic","phonetype":"EBG-AN10","os_ver":"12","QIMEI36":"0"},
-                "req":{"module":"music.search.SearchCgiService","method":"DoSearchForQQMusicMobile",
-                "param":{"query":query,"search_type":0,"page_num":1,"num_per_page":PAGE,"highlight":0,"nqc_flag":0,"multi_zhida":0,"cat":2,"grp":1,"sin":0,"sem":0}}});
-            qq_response(&request(url,Some(body),"https://y.qq.com/").await?)
-        }
-    }
+    let source = match provider {
+        Provider::NetEase => CatalogProvider::Netease,
+        Provider::Qq => CatalogProvider::Tencent,
+    };
+    Ok(metadata_rows(provider, catalog::search(source, CatalogCategory::Songs, query, 1).await?))
 }
 /// Only the exact candidate's published cover. The original NetEase metadata
 /// search may omit artwork, so the fixed public song-detail endpoint is used,
@@ -105,7 +76,7 @@ pub async fn preview_cover(song:&Song)->Result<Option<bytes::Bytes>,CatalogError
     else if song.provider==Provider::NetEase && song.id.len()<=64 && song.id.bytes().all(|b|b.is_ascii_digit()) {
         let mut url=Url::parse("https://music.163.com/api/song/detail/").expect("static");
         url.query_pairs_mut().append_pair("ids",&format!("[{}]",song.id)).append_pair("id",&song.id);
-        let data=request(url,None,"https://music.163.com/").await?;
+        let data=request_netease_detail(url).await?;
         data.get("songs").and_then(Value::as_array).into_iter().flatten().find(|v|
             v.get("id").and_then(catalog::id).as_deref()==Some(&song.id)
         ).and_then(|v|v.pointer("/album/picUrl").or_else(||v.pointer("/al/picUrl"))).and_then(catalog::artwork)
@@ -195,10 +166,11 @@ mod tests{
             {"mid":"Ab123","name":"Étude","singer":[{"name":"A"}],"album":{"name":"Book","mid":"AlbumX"},"interval":62},
             {"mid":"Ab123","name":"duplicate"},{"mid":"../bad","name":"bad"}
         ]}}}}});
-        let rows=qq_response(&data).unwrap();assert_eq!(rows.len(),1);
+        let page = super::super::qq_catalog::parse_search(&data["req"]["data"], CatalogCategory::Songs).unwrap();
+        let rows=metadata_rows(Provider::Qq, page);assert_eq!(rows.len(),1);
         assert_eq!(rows[0].key(),"tx:Ab123");assert_eq!(rows[0].duration_ms,Some(62000));
         assert_eq!(rows[0].cover.as_deref(),Some("https://y.gtimg.cn/music/photo_new/T002R500x500M000AlbumX.jpg"));
-        assert!(qq_response(&json!({"code":0,"req":{"data":"opaque"}})).is_err());
+        assert!(super::super::qq_catalog::parse_search(&json!("opaque"), CatalogCategory::Songs).is_err());
         assert!(!valid_query("C:\\private\\secret.flac"));
     }
     #[tokio::test]

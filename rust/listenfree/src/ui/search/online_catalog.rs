@@ -108,7 +108,8 @@ pub(crate) fn suggestion_provider(cx:&App)->Option<CatalogProvider>{
     match cx.try_global::<CatalogHost>().map(|h|h.0.read(cx).state.platform).unwrap_or_default(){
         SearchPlatform::Kw=>Some(CatalogProvider::Kuwo),
         SearchPlatform::Kg=>Some(CatalogProvider::Kugou),
-            SearchPlatform::Mg=>Some(CatalogProvider::Migu),
+        SearchPlatform::Mg=>Some(CatalogProvider::Migu),
+        SearchPlatform::Tx => Some(CatalogProvider::Tencent),
         SearchPlatform::Wy=>Some(CatalogProvider::Netease),
         _=>None,
     }
@@ -136,6 +137,7 @@ fn search_provider_hint(query:&str)->Option<SearchPlatform>{
         || url.port().is_some(){return None;}
     match url.host_str()?{
         "music.163.com"=>Some(SearchPlatform::Wy),
+        "y.qq.com" | "music.qq.com" => Some(SearchPlatform::Tx),
         "kuwo.cn"|"www.kuwo.cn"|"m.kuwo.cn"=>Some(SearchPlatform::Kw),
         "www.kugou.com"|"m.kugou.com"=>Some(SearchPlatform::Kg),
         "music.migu.cn"|"www.migu.cn"=>Some(SearchPlatform::Mg),
@@ -155,6 +157,8 @@ mod history_provider_tests {
         assert_eq!(search_provider_hint("https://music.163.com.other.invalid/"),None);
         assert_eq!(search_provider_hint("https://user@music.163.com/"),None);
         assert_eq!(search_provider_hint("ordinary search"),None);
+        assert_eq!(search_provider_hint("https://y.qq.com/n/ryqq/playlist/42"),Some(SearchPlatform::Tx));
+        assert_eq!(search_provider_hint("https://y.qq.com.evil.invalid/playlist/42"),None);
     }
 }
 
@@ -173,12 +177,12 @@ fn localized(zh: bool, a: &'static str, b: &'static str) -> &'static str {
 fn source_playback_available(provider:CatalogProvider,cx:&App)->bool {
     crate::ui::library::mixed_catalog::playback_available(provider,cx)
 }
-fn catalog_menu_capabilities(locale: SongContextLocale, provider: CatalogProvider,cx:&App) -> SongContextCapabilities {
+fn catalog_menu_capabilities(locale: SongContextLocale, provider: CatalogProvider, identity_ready: bool, cx:&App) -> SongContextCapabilities {
     let mut capabilities = SongContextCapabilities::online_metadata_only(locale);
     capabilities.favorite = ActionCapability::Enabled;
     capabilities.add_to_playlist = ActionCapability::Enabled;
-    if crate::ui::downloads::can_request(provider,cx){capabilities.download=ActionCapability::Enabled;}
-    if source_playback_available(provider,cx) {
+    if identity_ready && crate::ui::downloads::can_request(provider,cx){capabilities.download=ActionCapability::Enabled;}
+    if identity_ready && source_playback_available(provider,cx) {
         capabilities.play_now = ActionCapability::Enabled;
         capabilities.play_next = ActionCapability::Enabled;
         capabilities.add_to_queue = ActionCapability::Enabled;
@@ -587,7 +591,7 @@ impl OnlineCatalog {
                                                 generation,
                                                 locale,
                                                 theme: SongContextTheme { dark_mode: dark },
-                                                capabilities: catalog_menu_capabilities(locale, CatalogProvider::Netease,cx),
+                                                capabilities: catalog_menu_capabilities(locale, CatalogProvider::Netease, true, cx),
                                                 motion: MenuMotionConfig {
                                                     motion_enabled: !crate::ui::util::reduced_motion_enabled(cx),
                                                     reduced_motion: crate::ui::util::reduced_motion_enabled(cx),
@@ -1062,6 +1066,7 @@ impl OnlineCatalog {
             SearchPlatform::Kw => CatalogProvider::Kuwo,
             SearchPlatform::Kg=>CatalogProvider::Kugou,
             SearchPlatform::Mg=>CatalogProvider::Migu,
+            SearchPlatform::Tx => CatalogProvider::Tencent,
             SearchPlatform::Wy => CatalogProvider::Netease,
             SearchPlatform::Bili if self.state.bilibili_enabled => CatalogProvider::Bilibili,
             _ => {
@@ -1188,9 +1193,9 @@ impl OnlineCatalog {
             SearchPlatform::Kw => Some(CatalogProvider::Kuwo),
             SearchPlatform::Kg=>Some(CatalogProvider::Kugou),
             SearchPlatform::Mg=>Some(CatalogProvider::Migu),
+            SearchPlatform::Tx => Some(CatalogProvider::Tencent),
             SearchPlatform::Wy => Some(CatalogProvider::Netease),
             SearchPlatform::Bili => Some(CatalogProvider::Bilibili),
-            _ => None,
         };
         if selected == Some(provider) {
             if let Some(task) = self.pending.take() { task.abort(); }
@@ -1602,7 +1607,10 @@ impl OnlineCatalog {
             authorization.as_ref()?.queue_item(row)
         };
         let Some(data) = make(item) else {
-            let message=if item.provider==CatalogProvider::Bilibili {
+            let message=if item.provider == CatalogProvider::Tencent &&
+                !meliora_core::online_sources::lx_resolver::catalog_identity_available(item) {
+                localized(language(cx), "QQ 音乐未提供完整的曲目标识或音质信息。", "QQ Music did not return complete track or quality information.")
+            } else if item.provider==CatalogProvider::Bilibili {
                 localized(language(cx),"请在账号设置中开启 B 站音源并登录有效账号。","Enable Bilibili in account settings and sign in with a valid account.")
             } else {
                 localized(language(cx),"请先选择并连接已授权的对应音源。","Select and reconnect an authorized source first.")
@@ -1784,6 +1792,7 @@ impl OnlineCatalog {
             (CatalogProvider::Kuwo,crate::ui::downloads::can_request(CatalogProvider::Kuwo,cx)),
             (CatalogProvider::Kugou,crate::ui::downloads::can_request(CatalogProvider::Kugou,cx)),
             (CatalogProvider::Migu,crate::ui::downloads::can_request(CatalogProvider::Migu,cx)),
+            (CatalogProvider::Tencent,crate::ui::downloads::can_request(CatalogProvider::Tencent,cx)),
             (CatalogProvider::Netease,crate::ui::downloads::can_request(CatalogProvider::Netease,cx)),
             (CatalogProvider::Bilibili,crate::ui::downloads::can_request(CatalogProvider::Bilibili,cx))];
         let row_view = move |i: usize, row: &CatalogItem, fallback: Option<&str>| {
@@ -1795,8 +1804,10 @@ impl OnlineCatalog {
             let activate_weak = weak.clone();
             let next_id = track_id.clone();
             let next_weak = weak.clone();
-            let playback_ready = if provider==CatalogProvider::Bilibili {bili_ready} else {meliora_core::online_sources::lx_resolver::probe_supports(provider)&&meliora_core::online_sources::lx_resolver::catalog_identity_available(row)};
-            let downloadable=download_ready.iter().any(|(p,ready)|*p==provider&&*ready);
+            let identity_ready = provider == CatalogProvider::Bilibili ||
+                meliora_core::online_sources::lx_resolver::catalog_identity_available(row);
+            let playback_ready = if provider==CatalogProvider::Bilibili {bili_ready} else {identity_ready && meliora_core::online_sources::lx_resolver::probe_supports(provider)};
+            let downloadable=identity_ready && download_ready.iter().any(|(p,ready)|*p==provider&&*ready);
             let is_liked=liked.contains(&(provider.id().to_owned(),row.id.clone()));
 
             let target = SongContextTarget::new(
@@ -1845,7 +1856,7 @@ impl OnlineCatalog {
                                 generation,
                                 locale,
                                 theme: SongContextTheme { dark_mode: dark },
-                                capabilities: catalog_menu_capabilities(locale, provider,cx),
+                                capabilities: catalog_menu_capabilities(locale, provider, identity_ready, cx),
                                                 motion: MenuMotionConfig {
                                                     motion_enabled: !crate::ui::util::reduced_motion_enabled(cx),
                                                     reduced_motion: crate::ui::util::reduced_motion_enabled(cx),
@@ -2147,7 +2158,9 @@ impl OnlineCatalog {
         let cover = geo::qml_cover_size(self.width, self.height);
         let controls = geo::header_color_roles(self.state.canvas_dark);
         let disabled_hint: SharedString = localized(zh, "请先选择支持该平台的已授权音源，并完整加载歌单。", "Connect an authorized source and load the full collection first.").into();
-        let complete = detail.is_some_and(collection_complete);
+        let complete = detail.is_some_and(|detail| collection_complete(detail) &&
+            (detail.collection.provider != CatalogProvider::Tencent ||
+                detail.tracks.iter().all(meliora_core::online_sources::lx_resolver::catalog_identity_available)));
         let source_ready = source_playback_available(item.provider,cx);
         let can_play = complete && source_ready;
         let play_hint: SharedString = if item.provider == CatalogProvider::Bilibili {

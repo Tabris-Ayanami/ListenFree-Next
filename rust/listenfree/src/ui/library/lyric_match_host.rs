@@ -29,7 +29,10 @@ const SOURCES: [(&str, &str, &str); 7] = [
     ("lrclib", "LRCLIB", "LRCLIB"),
     ("amll", "AMLL TTML", "AMLL TTML"),
 ];
-const IMPLEMENTED: [CatalogProvider; 4] = [CatalogProvider::Netease, CatalogProvider::Kuwo, CatalogProvider::Kugou, CatalogProvider::Migu];
+const IMPLEMENTED: [CatalogProvider; 5] = [
+    CatalogProvider::Netease, CatalogProvider::Tencent, CatalogProvider::Kugou,
+    CatalogProvider::Kuwo, CatalogProvider::Migu,
+];
 const MAX_MATCHES_PER_PROVIDER: usize = 5;
 
 struct VerifiedRow {
@@ -474,7 +477,7 @@ fn start_search(
         let zh = h.zh();
         for state in &mut h.snapshot.sources {
             state.count = 0;
-            state.done = !matches!(state.id.as_str(), "kw" | "wy" | "kg" | "mg");
+            state.done = !IMPLEMENTED.iter().any(|p| p.id() == state.id.as_str());
             state.state = if state.done {
                 if zh { "待接入" } else { "Not implemented" }
             } else {
@@ -493,16 +496,11 @@ fn start_search(
     sync(d, h, cx);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let job = meliora_core::RUNTIME.spawn(async move {
-        let a = search_provider(
-            IMPLEMENTED[0],
-            query.clone(),
-            seed.clone(),
-            from_filename,
-            zh,
-            tx.clone(),
-        );
-        let b = search_provider(IMPLEMENTED[1], query, seed, from_filename, zh, tx);
-        tokio::join!(a, b);
+        // Only providers with a current, matching grant may issue requests.
+        // Keep provider completion in sync with every row marked as searching.
+        futures::future::join_all(IMPLEMENTED.into_iter().map(|provider| {
+            search_provider(provider, query.clone(), seed.clone(), from_filename, zh, tx.clone())
+        })).await;
     });
     h.borrow_mut().search_abort = Some(job.abort_handle());
     let state = h.clone();
@@ -1052,8 +1050,7 @@ pub(crate) fn open_current(focus: Option<gpui::FocusHandle>, cx: &mut App) {
     let Some(track) = cx.global::<PlaybackInfo>().current_track.read(cx).as_ref() else {
         return;
     };
-    let Some(selection) = selection_for_lyrics(CatalogProvider::Netease)
-        .or_else(|| selection_for_lyrics(CatalogProvider::Kuwo)).or_else(||selection_for_lyrics(CatalogProvider::Kugou)).or_else(||selection_for_lyrics(CatalogProvider::Migu))
+    let Some(selection) = IMPLEMENTED.into_iter().find_map(selection_for_lyrics)
     else {
         unavailable(cx);
         return;

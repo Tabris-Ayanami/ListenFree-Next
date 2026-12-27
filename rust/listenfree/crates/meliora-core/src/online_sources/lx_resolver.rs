@@ -37,6 +37,7 @@ pub enum LxCatalogPlatform {
     Kuwo,
     Kugou,
     Migu,
+    Tencent,
     Netease,
 }
 impl LxCatalogPlatform {
@@ -45,7 +46,17 @@ impl LxCatalogPlatform {
             Self::Kuwo => "kw",
             Self::Kugou => "kg",
             Self::Migu => "mg",
+            Self::Tencent => "tx",
             Self::Netease => "wy",
+        }
+    }
+    fn catalog_provider(self) -> CatalogProvider {
+        match self {
+            Self::Kuwo => CatalogProvider::Kuwo,
+            Self::Kugou => CatalogProvider::Kugou,
+            Self::Migu => CatalogProvider::Migu,
+            Self::Tencent => CatalogProvider::Tencent,
+            Self::Netease => CatalogProvider::Netease,
         }
     }
     fn from_catalog(provider: CatalogProvider) -> Option<Self> {
@@ -53,6 +64,7 @@ impl LxCatalogPlatform {
             CatalogProvider::Kuwo => Some(Self::Kuwo),
             CatalogProvider::Kugou=>Some(Self::Kugou),
             CatalogProvider::Migu=>Some(Self::Migu),
+            CatalogProvider::Tencent => Some(Self::Tencent),
             CatalogProvider::Netease => Some(Self::Netease),
             CatalogProvider::Bilibili => None,
         }
@@ -100,9 +112,16 @@ impl AuthorizedLxTrack {
             track_id: item.id.clone(),
             quality,
             album: bounded_text(&item.album),
-            album_id: item.album_id.as_ref().filter(|s| valid_id(s)).cloned(),
+            album_id: item.album_id.as_ref().filter(|s| valid_album_id(item.provider, s)).cloned(),
             source_fields:item.source_fields.clone(),
         })
+    }
+    /// Persisted queue and IPC payloads bypass from_catalog. Check the complete
+    /// provider-specific identity before accepting a deserialized occurrence.
+    pub fn valid_catalog_identity(&self) -> bool {
+        let provider = self.platform.catalog_provider();
+        valid_catalog_identity(provider, &self.track_id, self.source_fields.as_ref())
+            && self.album_id.as_deref().is_none_or(|id| valid_album_id(provider, id))
     }
     pub fn selection(&self) -> &SourceSelection {
         &self.selection
@@ -133,12 +152,7 @@ impl AuthorizedLxTrack {
 
     pub fn catalog_from_display(&self, display: &super::OnlineDisplay) -> CatalogItem {
         CatalogItem {source_fields:self.source_fields.clone(),
-            provider: match self.platform {
-                LxCatalogPlatform::Kuwo => CatalogProvider::Kuwo,
-                LxCatalogPlatform::Kugou=>CatalogProvider::Kugou,
-                LxCatalogPlatform::Migu=>CatalogProvider::Migu,
-                LxCatalogPlatform::Netease => CatalogProvider::Netease,
-            },
+            provider: self.platform.catalog_provider(),
             category: CatalogCategory::Songs,
             id: self.track_id.clone(),
             title: display.0.clone().unwrap_or_default(),
@@ -166,8 +180,8 @@ impl AuthorizedLxTrack {
     }
 
     /// Original platform_catalog.cpp sourceMusicInfo mapping. Display fields
-    /// are bounded and not authority: only source + exact numeric ID identify
-    /// the selected song. Unknown per-song qualities remain empty, never
+    /// are bounded and not authority: only the source and its typed identifiers
+    /// identify the selected song. Unknown per-song qualities remain empty, never
     /// fabricated; the resolver's initialized declarations are checked instead.
     pub fn music_event(&self, item: &CatalogItem) -> Result<Value, HostError> {
         if item.category != CatalogCategory::Songs
@@ -186,7 +200,7 @@ impl AuthorizedLxTrack {
         let album_id = item
             .album_id
             .as_deref()
-            .filter(|id| valid_id(id))
+            .filter(|id| valid_album_id(item.provider, id))
             .unwrap_or("");
         let duration = format!("{:02}:{:02}", duration_ms / 60_000, duration_ms / 1000 % 60);
         // Catalog artwork is a display-only verified provider reference.
@@ -207,6 +221,16 @@ impl AuthorizedLxTrack {
             info["_types"]=Value::Object(types.into_iter().map(|(q,h)|(q.to_owned(),json!({"hash":h}))).collect());
         }
         if let Some(CatalogSourceFields::Migu(fields))=&self.source_fields {event["info"]["musicInfo"]["copyrightId"]=json!(fields.copyright_id);}
+        if let Some(CatalogSourceFields::Qq(fields)) = &self.source_fields {
+            let music = &mut event["info"]["musicInfo"];
+            music["strMediaMid"] = json!(fields.media_mid);
+            music["songId"] = json!(fields.song_id);
+            music["albumMid"] = json!(album_id);
+            music["types"] = Value::Array(fields.qualities()
+                .map(|(kind, size)| json!({"type":kind,"size":size})).collect());
+            music["_types"] = Value::Object(fields.qualities()
+                .map(|(kind, size)| (kind.to_owned(), json!({"size":size}))).collect());
+        }
         Ok(event)
     }
 
@@ -318,11 +342,18 @@ impl AuthorizedLxTrack {
         Ok(ResolvedLxMedia { path, access })
     }
 }
+fn valid_album_id(provider: CatalogProvider, id: &str) -> bool {
+    if provider == CatalogProvider::Tencent { crate::catalog_fields::qq_mid(id) } else { valid_id(id) }
+}
 fn valid_catalog_identity(provider:CatalogProvider,id:&str,fields:Option<&CatalogSourceFields>)->bool{
-    if matches!(provider,CatalogProvider::Kugou|CatalogProvider::Migu){fields.is_some_and(|x|x.valid_for(provider.id(),id))}else{valid_id(id)&&fields.is_none()}
+    if matches!(provider,CatalogProvider::Kugou|CatalogProvider::Migu|CatalogProvider::Tencent){fields.is_some_and(|x|x.valid_for(provider.id(),id))}else{valid_id(id)&&fields.is_none()}
 }
 pub fn catalog_identity_available(item:&CatalogItem)->bool{item.category==CatalogCategory::Songs&&valid_catalog_identity(item.provider,&item.id,item.source_fields.as_ref())}
 pub fn catalog_quality_available(item:&CatalogItem,quality:&str)->bool{
+    if item.provider == CatalogProvider::Tencent {
+        return matches!(item.source_fields.as_ref(), Some(CatalogSourceFields::Qq(fields))
+            if fields.valid() && fields.song_mid == item.id && fields.qualities().any(|(q, _)| q == quality));
+    }
     if item.provider!=CatalogProvider::Kugou{return true;}
     matches!(item.source_fields.as_ref(),Some(CatalogSourceFields::Kugou(fields))if fields.valid()&&fields.catalog_id()==item.id&&fields.has_quality(quality))
 }
@@ -378,12 +409,7 @@ pub fn probe_supports_lyrics(key: &AuthorizedLxTrack) -> bool {
     )).unwrap_or(false)
 }
 fn probe_matches_play(key: &AuthorizedLxTrack) -> bool {
-    let provider = match key.platform() {
-        LxCatalogPlatform::Kuwo => CatalogProvider::Kuwo,
-        LxCatalogPlatform::Kugou=>CatalogProvider::Kugou,
-                LxCatalogPlatform::Migu=>CatalogProvider::Migu,
-        LxCatalogPlatform::Netease => CatalogProvider::Netease,
-    };
+    let provider = key.platform().catalog_provider();
     cfg!(windows) && PROBE.lock().ok().and_then(|p| p.as_ref().map(|p|
         &p.selection == key.selection() && supports(&p.declarations, provider)
     )).unwrap_or(false)
@@ -396,7 +422,7 @@ pub fn can_request_lyrics(key: &AuthorizedLxTrack) -> bool {
 pub fn lyric_match_probe_available() -> bool {
     cfg!(windows) && PROBE.lock().ok().and_then(|p|p.as_ref().map(|p|
         p.declarations.iter().any(|d|
-            matches!(d.platform.as_str(),"kw"|"wy"|"kg"|"mg") && d.actions.iter().any(|a|a=="lyric"))
+            matches!(d.platform.as_str(),"kw"|"wy"|"kg"|"mg"|"tx") && d.actions.iter().any(|a|a=="lyric"))
             || supports(&p.declarations,CatalogProvider::Netease)
     )).unwrap_or(false)
 }
@@ -561,6 +587,38 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+    #[test]
+    fn qq_authorized_identity_survives_queue_and_binds_the_source_payload() {
+        let (_root, selection) = selected();
+        let mut song = track(CatalogProvider::Tencent);
+        song.id = "SongMid".into();
+        song.album_id = Some("AlbumMid".into());
+        assert!(AuthorizedLxTrack::from_catalog(selection.clone(), &song, LxQuality::Lossless).is_err());
+        song.source_fields = Some(CatalogSourceFields::Qq(crate::catalog_fields::QqFields {
+            song_mid: song.id.clone(), song_id: 456, media_mid: "MediaMid".into(),
+            quality_sizes: [100, 0, 300, 0],
+        }));
+        let key = AuthorizedLxTrack::from_catalog(selection, &song, LxQuality::Lossless).unwrap();
+        let restored: AuthorizedLxTrack = serde_json::from_slice(&serde_json::to_vec(&key).unwrap()).unwrap();
+        assert_eq!(key.queue_marker(), restored.queue_marker());
+        let row = restored.catalog_from_display(&(Some(song.title.clone()), None, Some(95), None));
+        let event = restored.music_event(&row).unwrap();
+        let info = &event["info"]["musicInfo"];
+        assert_eq!(event["source"], "tx");
+        assert_eq!(info["songmid"], "SongMid");
+        assert_eq!(info["songId"], 456);
+        assert_eq!(info["strMediaMid"], "MediaMid");
+        assert_eq!(info["albumMid"], "AlbumMid");
+        assert_eq!(info["albumId"], "AlbumMid");
+        assert_eq!(info["_types"]["flac"]["size"], 300);
+        assert!(info["_types"].get("320k").is_none());
+        assert_eq!(restored.lyric_event(&row).unwrap()["action"], "lyric");
+        assert!(catalog_quality_available(&song, "flac"));
+        assert!(!catalog_quality_available(&song, "320k"));
+        song.id = "OtherSong".into();
+        assert!(!catalog_identity_available(&song));
+        assert!(restored.music_event(&song).is_err());
     }
     #[test]
     fn authorized_lyric_request_and_bounded_payload() {

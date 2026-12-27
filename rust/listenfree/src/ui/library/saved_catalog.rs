@@ -21,6 +21,7 @@ impl SavedKey {
         let id = item.id.as_str();
         let category_ok = matches!(item.category, CatalogCategory::Playlists | CatalogCategory::Albums);
         let valid = match item.provider {
+            CatalogProvider::Tencent if item.category == CatalogCategory::Albums => meliora_core::catalog_fields::qq_mid(id),
             CatalogProvider::Bilibili => item.category == CatalogCategory::Playlists
                 && id.len() == 12 && id.starts_with("BV")
                 && id.as_bytes()[2..].iter().all(u8::is_ascii_alphanumeric),
@@ -71,6 +72,7 @@ struct Stored {
 impl Stored {
     fn into_reference(self) -> Result<SavedReference> {
         let provider = match self.provider.as_str() {
+            "tx" => CatalogProvider::Tencent,
             "kw" => CatalogProvider::Kuwo, "kg"=>CatalogProvider::Kugou, "mg"=>CatalogProvider::Migu, "wy" => CatalogProvider::Netease, "bili" => CatalogProvider::Bilibili,
             _ => anyhow::bail!("invalid saved collection provider"),
         };
@@ -303,6 +305,18 @@ mod tests {
    mutate(&pool,Mutation::Remove(saved.key())).await.unwrap();
    assert!(load_rows(&pool).await.unwrap().is_empty());
    assert!(meliora_library::db::get_playlist(&pool,a).await.is_ok());
+ }
+ #[tokio::test]
+ async fn qq_album_and_playlist_stable_ids_survive_persistence(){
+   let (_dir,pool)=meliora_library::testing::create_test_pool("saved-qq").await;
+   let album=sample(CatalogProvider::Tencent,CatalogCategory::Albums,"AlbumMidX");
+   let playlist=sample(CatalogProvider::Tencent,CatalogCategory::Playlists,"123456");
+   mutate(&pool,Mutation::Save(album.clone())).await.unwrap();
+   mutate(&pool,Mutation::Save(playlist.clone())).await.unwrap();
+   let rows=load_rows(&pool).await.unwrap();assert_eq!(rows.len(),2);
+   assert_eq!(rows[0].key(),SavedKey::from_item(&album).unwrap());
+   assert_eq!(rows[1].key(),SavedKey::from_item(&playlist).unwrap());
+   assert!(SavedKey::from_item(&sample(CatalogProvider::Tencent,CatalogCategory::Playlists,"AlbumMidX")).is_none());
  }
  #[test]
  fn reference_identity_is_not_a_media_url_or_collection_song(){

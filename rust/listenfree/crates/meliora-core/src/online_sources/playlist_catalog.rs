@@ -42,7 +42,7 @@ impl Provider {
             Self::Kugou=>Some(CatalogProvider::Kugou),
             Self::Migu=>Some(CatalogProvider::Migu),
             Self::Netease => Some(CatalogProvider::Netease),
-            _ => None,
+            Self::Qq => Some(CatalogProvider::Tencent),
         }
     }
     pub fn supports_sort(self) -> bool {
@@ -334,7 +334,7 @@ pub fn share_id(provider: Provider, value: &str) -> Option<String> {
     let valid = match provider {
         Provider::Kuwo => matches!(host, "www.kuwo.cn" | "kuwo.cn" | "m.kuwo.cn"),
         Provider::Kugou => matches!(host, "www.kugou.com" | "m.kugou.com"),
-        Provider::Qq => matches!(host, "y.qq.com"),
+        Provider::Qq => matches!(host, "y.qq.com" | "music.qq.com"),
         Provider::Netease => matches!(host, "music.163.com"),
         Provider::Migu => matches!(host, "music.migu.cn" | "www.migu.cn"),
     };
@@ -391,6 +391,9 @@ mod tests {
     }
     #[test]
     fn strict_share_identity() {
+        assert_eq!(Provider::Qq.detail_provider(), Some(CatalogProvider::Tencent));
+        assert_eq!(share_id(Provider::Qq, "https://y.qq.com/n/ryqq/playlist/42").as_deref(), Some("42"));
+        assert!(share_id(Provider::Qq, "https://y.qq.com.evil.invalid/playlist/42").is_none());
         assert_eq!(
             share_id(Provider::Netease, "https://music.163.com/#/playlist?id=123").as_deref(),
             Some("123")

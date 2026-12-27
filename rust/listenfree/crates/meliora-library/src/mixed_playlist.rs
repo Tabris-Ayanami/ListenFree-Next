@@ -29,6 +29,7 @@ fn positive_id(id: &str) -> bool {
 fn valid_identity(provider: &str, id: &str) -> bool {
     match provider {
         "kw" | "wy" | "mg" => positive_id(id),
+        "tx" => meliora_core::catalog_fields::qq_mid(id),
         "kg"=>positive_id(id)||meliora_core::catalog_fields::kugou_hash(id),
         "bili" => id.split_once('_').is_some_and(|(bv, cid)| {
             bv.len() == 12
@@ -71,6 +72,7 @@ fn artwork_ref(value: &str) -> Option<String> {
         "p1.music.126.net" | "p2.music.126.net" if path.split('/').count() == 2 => {}
         "img1.kuwo.cn" | "img2.kuwo.cn" | "img3.kuwo.cn" | "img4.kuwo.cn"
             if path.starts_with("star/albumcover/") || path.starts_with("star/userpl2015/") => {}
+        "y.gtimg.cn" if meliora_core::catalog_fields::qq_cover_path(path) => {},
         "d.musicapp.migu.cn" if meliora_core::catalog_fields::migu_cover_path(path)=>{},
         host @ ("imge.kugou.com"|"c1.kgimg.com") if meliora_core::catalog_fields::kugou_cover_path(host,path)=>{},
         "i0.hdslb.com" | "i1.hdslb.com" | "i2.hdslb.com" | "i3.hdslb.com" => {
@@ -97,7 +99,9 @@ impl OnlineTrackRef {
         }
         self.artist = display(&self.artist);
         self.album = display(&self.album);
-        self.album_id = self.album_id.filter(|v| positive_id(v));
+        self.album_id = self.album_id.filter(|v| {
+            if self.provider == "tx" { meliora_core::catalog_fields::qq_mid(v) } else { positive_id(v) }
+        });
         self.duration_ms = self.duration_ms.filter(|v| *v >= 0);
         self.artwork = self.artwork.as_deref().and_then(artwork_ref);
         Ok(self)
@@ -608,6 +612,28 @@ mod tests {
         let mut invalid=row.clone();invalid.catalog_id="43".into();assert!(invalid.validated().is_err());let mut wrong=row;wrong.provider="wy".into();assert!(wrong.validated().is_err());
     }
     #[tokio::test]
+    async fn qq_typed_metadata_roundtrips_in_mixed_playlist() {
+        use meliora_core::catalog_fields::QqFields;
+        let (_dir, pool) = create_test_pool("qq-catalog-fields").await;
+        let mut row = track("SongMid", "Synthetic QQ");
+        row.provider = "tx".into();
+        row.album_id = Some("AlbumMid".into());
+        row.artwork = Some("https://y.gtimg.cn/music/photo_new/T002R500x500M000AlbumMid.jpg".into());
+        row.source_fields = Some(CatalogSourceFields::Qq(QqFields {
+            song_mid: row.catalog_id.clone(), song_id: 456, media_mid: "MediaMid".into(),
+            quality_sizes: [100, 0, 300, 0],
+        }));
+        let id = create_with_online(&pool, "Synthetic QQ", row.clone()).await.unwrap();
+        let rows = list(&pool, id, PlaylistTrackSortMethod::Custom).await.unwrap();
+        let MixedPlaylistRow::Catalog(stored) = &rows[0] else { panic!("expected QQ track") };
+        assert_eq!(stored.track, row);
+        let mut wrong_id = row.clone();
+        wrong_id.catalog_id = "DifferentMid".into();
+        assert!(wrong_id.validated().is_err());
+        row.provider = "kg".into();
+        assert!(row.validated().is_err());
+    }
+    #[tokio::test]
     async fn provider_schema_upgrade_preserves_existing_ids_and_highwater(){
         use sqlx::Connection;let mut conn=SqliteConnection::connect("sqlite::memory:").await.unwrap();
         for query in ["PRAGMA foreign_keys=ON","CREATE TABLE playlist(id INTEGER PRIMARY KEY)","INSERT INTO playlist VALUES(1)"]{sqlx::query(query).execute(&mut conn).await.unwrap();}
@@ -623,6 +649,15 @@ mod tests {
         let fields:Option<String>=sqlx::query_scalar("SELECT source_fields FROM online_playlist_item WHERE id=6").fetch_one(&mut conn).await.unwrap();assert_eq!(fields.as_deref(),Some("synthetic-preserved"));
         let mg=sqlx::query("INSERT INTO online_playlist_item(playlist_id,provider,catalog_id,title,position) VALUES(1,'mg','123','test',4)").execute(&mut conn).await.unwrap();assert_eq!(mg.last_insert_rowid(),7);
         let mg=sqlx::query("INSERT INTO saved_catalog_collection(provider,category,catalog_id,title,position) VALUES('mg','album','123','test',4)").execute(&mut conn).await.unwrap();assert_eq!(mg.last_insert_rowid(),7);
+        sqlx::query("UPDATE online_playlist_item SET source_fields='mg-preserved' WHERE id=7").execute(&mut conn).await.unwrap();
+        sqlx::query("UPDATE sqlite_sequence SET seq=20 WHERE name IN ('online_playlist_item','saved_catalog_collection')").execute(&mut conn).await.unwrap();
+        sqlx::raw_sql(include_str!("../../../migrations/20261227000004_qq_catalog.sql")).execute(&mut conn).await.unwrap();
+        let rows: Vec<(i64, i64, String)> = sqlx::query_as("SELECT id,position,source_fields FROM online_playlist_item WHERE id>=6 ORDER BY id").fetch_all(&mut conn).await.unwrap();
+        assert_eq!(rows, vec![(6,3,"synthetic-preserved".into()), (7,4,"mg-preserved".into())]);
+        let qq = sqlx::query("INSERT INTO online_playlist_item(playlist_id,provider,catalog_id,title,position) VALUES(1,'tx','SongMid','test',5)").execute(&mut conn).await.unwrap();
+        assert_eq!(qq.last_insert_rowid(),21);
+        let qq = sqlx::query("INSERT INTO saved_catalog_collection(provider,category,catalog_id,title,position) VALUES('tx','album','AlbumMid','test',5)").execute(&mut conn).await.unwrap();
+        assert_eq!(qq.last_insert_rowid(),21);
         sqlx::query("DELETE FROM playlist WHERE id=1").execute(&mut conn).await.unwrap();let n:i64=sqlx::query_scalar("SELECT COUNT(*) FROM online_playlist_item").fetch_one(&mut conn).await.unwrap();assert_eq!(n,0);assert!(sqlx::query("PRAGMA foreign_key_check").fetch_all(&mut conn).await.unwrap().is_empty());
     }
     #[tokio::test]

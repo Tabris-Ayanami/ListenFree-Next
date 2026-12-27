@@ -346,7 +346,15 @@ fn gate_declared_event_mode(initialized: &Value, mut event: Value, exact_quality
                 let name=v["type"].as_str()?;let hash=v["hash"].as_str()?;
                 crate::catalog_fields::kugou_hash(hash).then_some(name)
             }).collect::<HashSet<_>>())
-        }else{None};
+        } else if source == "tx" {
+            // The public QQ catalog supplies actual nonzero file sizes per quality.
+            let types = event.pointer("/info/musicInfo/types").and_then(Value::as_array)
+                .ok_or(HostError::Protocol)?;
+            Some(types.iter().filter_map(|v| {
+                let name = v["type"].as_str()?;
+                (v["size"].as_u64()? > 0).then_some(name)
+            }).collect::<HashSet<_>>())
+        } else { None };
         let supported=|q:&String|available.as_ref().is_none_or(|a|a.contains(q.as_str()));
         provider
             .qualities
@@ -1080,4 +1088,15 @@ async fn actual_kugou_child_receives_typed_hashes_and_valid_quality(){
     let script=r#"lx.on('request',e=>{if(e.source!=='kg'||e.action!=='musicUrl'||e.info.type!=='320k'||e.info.musicInfo.hash!=='0123456789abcdef0123456789abcdef'||e.info.musicInfo.albumAudioId!=='81'||e.info.musicInfo.types.length!==2)throw Error('wrong typed catalog request');return 'http://127.0.0.1:12345/synthetic.flac'});lx.send('inited',{sources:{kg:{type:'music',name:'Synthetic',actions:['musicUrl'],qualitys:['flac','320k','128k']}}});"#;
     let hash="0123456789abcdef0123456789abcdef";let event=json!({"source":"kg","action":"musicUrl","info":{"type":"flac","musicInfo":{"source":"kg","id":"42","hash":hash,"albumAudioId":"81","types":[{"type":"128k","hash":hash},{"type":"320k","hash":hash}]}}});
     let value=Session::run_session(std::path::Path::new(&exe),broker,script,Some(event),false).await.unwrap();assert_eq!(value.as_str(),Some("http://127.0.0.1:12345/synthetic.flac"));
+}
+
+#[cfg(test)]
+#[test]
+fn qq_declared_quality_is_intersected_with_positive_catalog_sizes() {
+    let init = json!({"sources":{"tx":{"type":"music","actions":["musicUrl"],"qualitys":["flac","320k","128k"]}}});
+    let event = json!({"source":"tx","action":"musicUrl","info":{"type":"flac","musicInfo":{
+        "source":"tx","songmid":"SongMid","strMediaMid":"MediaMid",
+        "types":[{"type":"flac","size":0},{"type":"320k","size":200}]}}});
+    assert_eq!(gate_declared_event(&init,event.clone()).unwrap()["info"]["type"],"320k");
+    assert!(gate_declared_event_mode(&init,event,true).is_err());
 }

@@ -3,6 +3,46 @@
 //! persisted independent-core queue identity, including builds without networking.
 use serde::{Deserialize,Serialize};
 
+pub fn qq_mid(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value.bytes().all(|b| b.is_ascii_alphanumeric())
+        && value.bytes().any(|b| b != b'0')
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QqFields {
+    pub song_mid: String,
+    pub song_id: u64,
+    pub media_mid: String,
+    // Original QQ catalog file.size fields, in bytes, never URLs.
+    // Fixed order: 128k, 320k, FLAC, FLAC 24 bit.
+    pub quality_sizes: [u64; 4],
+}
+impl QqFields {
+    pub fn valid(&self) -> bool {
+        qq_mid(&self.song_mid) && self.song_id > 0
+            && self.song_id < (1u64 << 53)
+            && qq_mid(&self.media_mid)
+            && self.quality_sizes.iter().any(|v| *v > 0)
+            && self.quality_sizes.iter().all(|v| *v <= 1 << 40)
+    }
+
+    pub fn qualities(&self) -> impl Iterator<Item = (&'static str, u64)> {
+        ["128k", "320k", "flac", "flac24bit"]
+            .into_iter()
+            .zip(self.quality_sizes)
+            .filter(|(_, size)| *size > 0)
+    }
+}
+
+pub fn qq_cover_path(path: &str) -> bool {
+    path.strip_prefix('/').unwrap_or(path).strip_prefix("music/photo_new/T002R500x500M000")
+        .and_then(|p| p.strip_suffix(".jpg"))
+        .is_some_and(qq_mid)
+}
+
 pub fn positive_numeric_id(id:&str)->bool{!id.is_empty()&&id.len()<=64&&id.bytes().all(|b|b.is_ascii_digit())&&id.bytes().any(|b|b!=b'0')}
 pub fn kugou_hash(value:&str)->bool{value.len()==32&&value.bytes().all(|b|b.is_ascii_hexdigit())&&value.bytes().any(|b|b!=b'0')}
 #[derive(Clone,Debug,PartialEq,Eq,Hash,Serialize,Deserialize)]
@@ -27,9 +67,9 @@ impl KugouFields{
 }
 #[derive(Clone,Debug,PartialEq,Eq,Hash,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-pub enum CatalogSourceFields{Kugou(KugouFields),Migu(MiguFields)}
+pub enum CatalogSourceFields{Kugou(KugouFields),Migu(MiguFields),Qq(QqFields)}
 impl CatalogSourceFields{
-    pub fn valid_for(&self,provider:&str,id:&str)->bool{match self{Self::Kugou(info)=>provider=="kg"&&info.valid()&&info.catalog_id()==id,Self::Migu(info)=>provider=="mg"&&info.valid()&&info.song_id==id}}
+    pub fn valid_for(&self,provider:&str,id:&str)->bool{match self{Self::Qq(info)=>provider=="tx"&&info.valid()&&info.song_mid==id,Self::Kugou(info)=>provider=="kg"&&info.valid()&&info.catalog_id()==id,Self::Migu(info)=>provider=="mg"&&info.valid()&&info.song_id==id}}
 }
 #[derive(Clone,Debug,PartialEq,Eq,Hash,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
