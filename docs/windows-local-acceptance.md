@@ -9,6 +9,7 @@
 3. 在仓库根运行 `./scripts/build-listenfree-windows.ps1 -Profile release -Jobs 2`（在 x64 Developer PowerShell 中，不改变系统执行策略）。首次联网构建不要加 `-Offline`；如需离线构建，先在联网时从仓库根预取两个独立锁文件的依赖：
 
    ```powershell
+   ./scripts/prepare-listenfree-gpui.ps1
    cargo +1.100.1-x86_64-pc-windows-msvc fetch --locked --target x86_64-pc-windows-msvc --manifest-path rust/sourcehost/Cargo.toml
    cargo +1.100.1-x86_64-pc-windows-msvc fetch --locked --target x86_64-pc-windows-msvc --manifest-path rust/listenfree/Cargo.toml
    ./scripts/build-listenfree-windows.ps1 -Profile release -Jobs 2 -Offline
