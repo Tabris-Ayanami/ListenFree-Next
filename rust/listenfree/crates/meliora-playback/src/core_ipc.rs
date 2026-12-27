@@ -157,6 +157,10 @@ pub struct DisplayMetadata {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub version: u32,
+    /// Used only to match a GUI-launched child after authentication. A
+    /// legacy host has no PID and cannot opt into automatic crash recovery.
+    #[serde(default)]
+    pub process_id: u32,
     pub instance: [u8; 16],
     pub cursor: u64,
     pub queue_revision: u64,
@@ -611,6 +615,7 @@ struct Host {
     #[cfg(windows)]
     tray_control: Option<crate::windows_tray_service::TrayEvents>,
     endpoint: Endpoint,
+    state_dir: PathBuf,
     address: SocketAddrV4,
 }
 impl Host {
@@ -662,6 +667,7 @@ impl Host {
         });
         Snapshot {
             version: ENDPOINT_VERSION,
+            process_id: std::process::id(),
             instance: self.endpoint.instance,
             cursor,
             queue_revision: reply.queue_revision,
@@ -923,6 +929,10 @@ impl Host {
             spectrum: None,
         };
         if shutdown && accepted {
+            // Retire the crash-recovery rendezvous before acknowledging
+            // Quit, even if a later history or session flush fails. The
+            // host still owns host.lock until teardown has completed.
+            self.endpoint.remove_own(&self.state_dir);
             self.running.store(false, Ordering::Release);
             self.sequence.1.notify_all();
         }
@@ -1419,6 +1429,7 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
         #[cfg(not(windows))]
         tray_owned: false,
         endpoint,
+        state_dir: dir.clone(),
         address,
     });
     if let Some(index) = initial_position {

@@ -42,6 +42,10 @@ struct Published {
     snapshot: Option<Snapshot>,
     generation: u64,
     hydrated: bool,
+    // Retain identity, never playback state, while disconnected. Quit can
+    // still confirm a dead host without sending commands to its successor.
+    last_instance: Option<[u8; 16]>,
+    quit_instance: Option<[u8; 16]>,
 }
 
 struct CapturedCommand {
@@ -78,7 +82,11 @@ impl RemoteControl {
     pub(crate) fn idle_power_owned(&self) -> bool { self.idle_power_owned }
     pub(crate) fn history_owned(&self) -> bool { self.history_owned }
     pub(crate) fn system_media_owned(&self) -> bool {self.system_media_owned}
-    pub(crate) fn tray_owned(&self) -> bool { self.tray_owned }
+    pub(crate) fn tray_owned(&self) -> bool {
+        // A cached tray capability cannot safely reopen a detached GUI
+        // while the core is down or its replacement is still authenticating.
+        self.tray_owned && self.state.lock_recovered().snapshot.is_some()
+    }
     #[cfg(windows)]
     pub(crate) fn background_hotkeys_supported(&self)->bool{self.background_hotkeys_supported}
     #[cfg(windows)]
@@ -102,11 +110,12 @@ impl RemoteControl {
         Ok(super::CoreDuplicateReconcileRequest{profile:self.profile.clone(),instance:snapshot.instance,source_ids})
     }
     pub(crate) fn shutdown_request(&self) -> Result<super::CoreShutdownRequest> {
-        let state = self.state.lock_recovered();
-        let snapshot = state.snapshot.as_ref()
-            .ok_or_else(|| anyhow::anyhow!("playback core snapshot unavailable"))?;
+        let mut state = self.state.lock_recovered();
+        let instance = state.last_instance
+            .ok_or_else(|| anyhow::anyhow!("playback core instance unavailable"))?;
+        state.quit_instance = Some(instance);
         Ok(super::CoreShutdownRequest::new(
-            self.profile.clone(), snapshot.instance, Some(snapshot.queue_revision),
+            self.profile.clone(), instance, state.snapshot.as_ref().map(|s| s.queue_revision),
         ))
     }
     /// Freeze the visible snapshot at command enqueue, not after a slow
@@ -150,6 +159,7 @@ fn publish(
         p.generation = p.generation.wrapping_add(1);
         p.hydrated = false;
     }
+    p.last_instance = Some(snapshot.instance);
     p.snapshot = Some(snapshot.clone());
     // A hydrated local result includes the original embedded lyrics and tags.
     // Subsequent three-field wire metadata must not overwrite it.
@@ -379,6 +389,8 @@ pub(crate) fn attach(profile: &Path, queue: Queue) -> Result<Attached> {
         let desired_active = desired_active.clone();
         thread::Builder::new().name("lf-core-ui-subscription".into()).spawn(move || {
             let mut lease = false;
+            let mut recovery = super::launch::Recovery::default();
+            let mut connected = Instant::now();
             while !stop.load(Ordering::Acquire) {
                 let desired = desired_active.load(Ordering::Acquire);
                 if desired != lease {
@@ -402,8 +414,22 @@ pub(crate) fn attach(profile: &Path, queue: Queue) -> Result<Attached> {
                         }
                         emit_toast(Toast::warning(tr!("LF_CORE_CONNECTION_LOST",
                             "The playback core connection was lost. Playback may continue independently.")));
+                        recovery.disconnected(connected.elapsed());
+                        let mut failures = 0u32;
+                        let previous = subscription.snapshot().instance;
                         while !stop.load(Ordering::Acquire) {
-                            thread::sleep(Duration::from_millis(500));
+                            thread::sleep(super::launch::Recovery::delay(failures));
+                            if stop.load(Ordering::Acquire) { return; }
+                            failures = failures.saturating_add(1);
+                            // Only reaper-confirmed child failures may launch.
+                            // Never replay a command, restore an old UI queue,
+                            // or autoplay. Reconnect always reads a full snapshot.
+                            if let Err(error) = recovery.restart(&profile, subscription.snapshot(), || {
+                                stop.load(Ordering::Acquire)
+                                    || state.lock_recovered().quit_instance == Some(previous)
+                            }) {
+                                tracing::warn!(%error, "playback core crash recovery failed");
+                            }
                             if let Ok(update) = subscription.reconnect(&profile) {
                                 lease = false;
                                 if subscription.snapshot().authorized_source_profile != expected_source_profile
@@ -414,6 +440,7 @@ pub(crate) fn attach(profile: &Path, queue: Queue) -> Result<Attached> {
                                     continue;
                                 }
                                 if !publish(update, subscription.snapshot(), &state, &events_tx, &meta_tx) { return; }
+                                connected = Instant::now();
                                 break;
                             }
                         }
