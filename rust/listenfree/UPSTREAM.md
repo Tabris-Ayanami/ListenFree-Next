@@ -55,3 +55,6 @@ does not establish a permissive license or redistribution clearance for
 derived lyric scene code: confirm the exact upstream attribution, source
 obligations and compatibility before any external distribution or remote
 public service. Meliora's original Apache-2.0 license remains intact.
+
+The original native Diorama camera/particle geometry also cites Folia
+[dc5a07e672b5febffa9219448c74d21987e8cc00](https://github.com/chthollyphile/folia-major/tree/dc5a07e672b5febffa9219448c74d21987e8cc00). Its LICENSE has the same verified AGPL-3.0 blob as the retained Folia notice above. The formal native Rust/GPUI scene ports the owner's pinned original camera and welded surfaces rather than bundling React/Three/Pixi. This is not external-distribution clearance.

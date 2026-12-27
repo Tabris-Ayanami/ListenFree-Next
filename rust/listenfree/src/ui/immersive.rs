@@ -45,6 +45,7 @@ mod fume_view;
 mod folia_layout;
 mod folia_view;
 mod orbit_layout;
+mod diorama_layout;
 mod original_stage;
 #[cfg(feature="online_sources")]
 mod comments_panel;
@@ -1903,7 +1904,7 @@ impl ImmersiveView {
             if let Some(spectrum) = &spectrum_data {
                 cx.observe(spectrum, |this, _, cx| {
                     let pref=&cx.global::<SettingsGlobal>().model.read(cx).interface.immersive;
-                    if this.active && (this.stage_mode == ImmersiveStageMode::KineticLyrics || (this.stage_mode==ImmersiveStageMode::Original && (matches!(pref.visualization.as_str(),"spectrum"|"ambient")||pref.lyric_style=="claddagh"))) {
+                    if this.active && (this.stage_mode == ImmersiveStageMode::KineticLyrics || (this.stage_mode==ImmersiveStageMode::Original && (matches!(pref.visualization.as_str(),"spectrum"|"ambient")||matches!(pref.lyric_style.as_str(),"claddagh"|"diorama")))) {
                         cx.notify();
                     }
                 })
@@ -2157,7 +2158,7 @@ impl ImmersiveView {
     /// 这里管的是分析器与数据产出本身。
     fn sync_spectrum_viewers(&mut self,cx:&App) {
         let pref=&cx.global::<SettingsGlobal>().model.read(cx).interface.immersive;
-        let want=self.active&&(self.stage_mode==ImmersiveStageMode::KineticLyrics||(self.stage_mode==ImmersiveStageMode::Original&&self.playing&&(matches!(pref.visualization.as_str(),"spectrum"|"ambient")||pref.lyric_style=="claddagh")));
+        let want=self.active&&(self.stage_mode==ImmersiveStageMode::KineticLyrics||(self.stage_mode==ImmersiveStageMode::Original&&self.playing&&(matches!(pref.visualization.as_str(),"spectrum"|"ambient")||matches!(pref.lyric_style.as_str(),"claddagh"|"diorama"))));
         if want == self.spectrum_viewers_registered {
             return;
         }

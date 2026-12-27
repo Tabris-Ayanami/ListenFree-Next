@@ -510,7 +510,8 @@ fn main() {
     let rotated_m = Mono{pad:0,bounds:[0.,0.,16.,6.],transform:[0.,-1.5,1.5,0.,24.,8.],color:[0.,0.,1.,1.],..m0};
     let angle=std::f32::consts::FRAC_PI_6;let(sn,cs)=angle.sin_cos();
     let arbitrary_m=Mono{pad:0,bounds:[0.,0.,16.,6.],transform:[cs,-sn,sn,cs,12.,42.],color:[0.,0.,1.,1.],..m0};
-    let rotated_m_buf=mkbuf(bytes(&[rotated_m,arbitrary_m]),w::BufferUsages::STORAGE);
+    let affine_m=Mono{pad:0,bounds:[0.,0.,8.,4.],transform:[1.,0.35,0.,0.7,4.,55.],color:[0.,0.,1.,1.],..m0};
+    let rotated_m_buf=mkbuf(bytes(&[rotated_m,arbitrary_m,affine_m]),w::BufferUsages::STORAGE);
     let (rm0,rm1)=groups(&device,&mono,&global,&gamma,&rotated_m_buf,&atlas_view,&sampler,true);
     let color_atlas=device.create_texture(&w::TextureDescriptor{label:None,size:w::Extent3d{width:2,height:3,depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:w::TextureDimension::D2,format:w::TextureFormat::Rgba8Unorm,usage:w::TextureUsages::TEXTURE_BINDING|w::TextureUsages::COPY_DST,view_formats:&[]});
     let colors=[255u8,0,0,255, 0,255,0,255,  0,0,255,255, 255,255,255,255, 255,255,0,255, 255,0,255,255];
@@ -518,9 +519,10 @@ fn main() {
     let rotated_p=Poly{rotation:std::f32::consts::FRAC_PI_2,bounds:[32.,8.,18.,12.],corners:[0.;4],tile:[0,0,0,0,0,0,2,3],..p0};
     let aw=12.*cs+18.*sn;let ah=12.*sn+18.*cs;
     let arbitrary_p=Poly{rotation:angle,bounds:[41.-aw/2.,44.-ah/2.,aw,ah],corners:[-3.,12.,18.,0.],..rotated_p};
-    let rotated_p_buf=mkbuf(bytes(&[rotated_p,arbitrary_p]),w::BufferUsages::STORAGE);let color_view=color_atlas.create_view(&Default::default());
+    let affine_p=Poly{rotation:(1./0.7)/18.,bounds:[43.-(12.+0.35*18.)/2.,57.-(0.7*18.)/2.,12.+0.35*18.,0.7*18.],corners:[-4.,1./12.,-0.5/12.,0.],..rotated_p};
+    let rotated_p_buf=mkbuf(bytes(&[rotated_p,arbitrary_p,affine_p]),w::BufferUsages::STORAGE);let color_view=color_atlas.create_view(&Default::default());
     let (rp0,rp1)=groups(&device,&poly,&global,&gamma,&rotated_p_buf,&color_view,&sampler,false);
-    let mut enc=device.create_command_encoder(&Default::default());{let mut pass=enc.begin_render_pass(&w::RenderPassDescriptor{label:None,color_attachments:&[Some(w::RenderPassColorAttachment{view:&view,resolve_target:None,depth_slice:None,ops:w::Operations{load:w::LoadOp::Clear(w::Color::TRANSPARENT),store:w::StoreOp::Store}})],..Default::default()});pass.set_pipeline(&mono);pass.set_bind_group(0,&rm0,&[]);pass.set_bind_group(1,&rm1,&[]);pass.draw(0..4,0..2);pass.set_pipeline(&poly);pass.set_bind_group(0,&rp0,&[]);pass.set_bind_group(1,&rp1,&[]);pass.draw(0..4,0..2);}
+    let mut enc=device.create_command_encoder(&Default::default());{let mut pass=enc.begin_render_pass(&w::RenderPassDescriptor{label:None,color_attachments:&[Some(w::RenderPassColorAttachment{view:&view,resolve_target:None,depth_slice:None,ops:w::Operations{load:w::LoadOp::Clear(w::Color::TRANSPARENT),store:w::StoreOp::Store}})],..Default::default()});pass.set_pipeline(&mono);pass.set_bind_group(0,&rm0,&[]);pass.set_bind_group(1,&rm1,&[]);pass.draw(0..4,0..3);pass.set_pipeline(&poly);pass.set_bind_group(0,&rp0,&[]);pass.set_bind_group(1,&rp1,&[]);pass.draw(0..4,0..3);}
     enc.copy_texture_to_buffer(w::TexelCopyTextureInfo{texture:&output,mip_level:0,origin:w::Origin3d::ZERO,aspect:w::TextureAspect::All},w::TexelCopyBufferInfo{buffer:&read,layout:w::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(WIDTH*4),rows_per_image:Some(HEIGHT)}},w::Extent3d{width:WIDTH,height:HEIGHT,depth_or_array_layers:1});queue.submit([enc.finish()]);let(tx,rx)=mpsc::channel();read.slice(..).map_async(w::MapMode::Read,move|r|tx.send(r).unwrap());device.poll(w::PollType::wait_indefinitely()).unwrap();rx.recv().unwrap().unwrap();let data=read.slice(..).get_mapped_range();
     let pixel=|x:u32,y:u32|{let i=((y*WIDTH+x)*4)as usize;[data[i],data[i+1],data[i+2],data[i+3]]};
     assert!(pixel(19,20)[3]>250);assert_eq!(pixel(14,20),[0;4]);assert_eq!(pixel(25,20),[0;4]);assert_eq!(pixel(19,33),[0;4]);
@@ -533,6 +535,12 @@ fn main() {
     assert!(red[0]>190&&red[1]<75&&red[2]<75&&green[1]>190&&green[0]<75&&green[2]<75);
     assert!(yellow[0]>190&&yellow[1]>190&&yellow[2]<75&&magenta[0]>190&&magenta[2]>190&&magenta[1]<75);
     assert_eq!(pixel(32,34)[3],0);
+    assert!(pixel(8,56)[3]>250);assert_eq!(pixel(4,58)[3],0);
+    let r=pixel(37,52);let g=pixel(43,52);let y=pixel(42,61);let m=pixel(48,61);
+    println!("Projected nonuniform emoji matrix: red {r:?}, green {g:?}, yellow {y:?}, magenta {m:?}");
+    assert!(r[0]>180&&r[1]<90&&r[2]<90&&g[1]>180&&g[0]<90&&g[2]<90);
+    assert!(y[0]>180&&y[1]>180&&y[2]<90&&m[0]>180&&m[2]>180&&m[1]<90);
+    assert_eq!(pixel(34,62)[3],0);
     drop(data);read.unmap();println!("Actual article quarter-turn and arbitrary-angle monochrome/color glyph atlas coverage verified.");
     // Exercise the production halo with real neighboring atlas pixels; a
     // defensively clipped sample may never pick up another glyph's coverage.
@@ -763,6 +771,7 @@ fn main() {
     assert!(a(16,56,3)>a(11,56,3) && a(11,56,3)>0);
     assert!(a(44,56,0)>a(42,56,0) && a(44,56,3)>=250 && a(42,56,3)>=250);
     probe_glass_lighting(&device, &queue, &shader);
+    probe_diorama_particles(&device,&queue,&shader);
 }
 
 // A regression of the actual production optical compositor. Change only the
@@ -1031,4 +1040,46 @@ fn probe_glass_lighting(
         left[0] > left[1] + 5 && right[1] > right[0] + 5,
         "light did not follow upper bevel direction"
     );
+}
+
+// Actual shader projection, focus clearance, time/energy and clip evidence
+// from the new production GPU particle entry points. Synthetic geometry.
+fn probe_diorama_particles(device:&w::Device,queue:&w::Queue,shader:&w::ShaderModule){
+    #[repr(C)] #[derive(Clone,Copy)] struct Particle{offset:[f32;4],anchor:[f32;4]}
+    #[repr(C)] #[derive(Clone,Copy)] struct Params{camera:[[f32;4];3],viewport:[f32;4],controls:[f32;4],accent:[f32;4],focus_rect:[f32;4],origin:[f32;4],clip:[f32;4]}
+    assert_eq!(std::mem::size_of::<Particle>(),32);assert_eq!(std::mem::size_of::<Params>(),144);
+    let buf=|data:&[u8],usage|device.create_buffer_init(&w::util::BufferInitDescriptor{label:None,contents:data,usage});
+    let global=buf(bytes(&[64f32,64.,0.,0.]),w::BufferUsages::UNIFORM);let gamma=buf(bytes(&[0u32;8]),w::BufferUsages::UNIFORM);
+    let uniform=|binding|w::BindGroupLayoutEntry{binding,visibility:w::ShaderStages::VERTEX_FRAGMENT,ty:w::BindingType::Buffer{ty:w::BufferBindingType::Uniform,has_dynamic_offset:false,min_binding_size:None},count:None};
+    let globals=device.create_bind_group_layout(&w::BindGroupLayoutDescriptor{label:None,entries:&[uniform(0),uniform(1)]});
+    let data=device.create_bind_group_layout(&w::BindGroupLayoutDescriptor{label:None,entries:&[w::BindGroupLayoutEntry{binding:0,visibility:w::ShaderStages::VERTEX_FRAGMENT,ty:w::BindingType::Buffer{ty:w::BufferBindingType::Storage{read_only:true},has_dynamic_offset:false,min_binding_size:None},count:None},uniform(1)]});
+    let layout=device.create_pipeline_layout(&w::PipelineLayoutDescriptor{label:None,bind_group_layouts:&[Some(&globals),Some(&data)],immediate_size:0});
+    let pipeline=device.create_render_pipeline(&w::RenderPipelineDescriptor{label:Some("actual GPU particle pipeline"),layout:Some(&layout),
+        vertex:w::VertexState{module:shader,entry_point:Some("vs_diorama_particle"),buffers:&[],compilation_options:Default::default()},
+        fragment:Some(w::FragmentState{module:shader,entry_point:Some("fs_diorama_particle"),targets:&[Some(w::ColorTargetState{format:w::TextureFormat::Rgba8Unorm,blend:None,write_mask:w::ColorWrites::ALL})],compilation_options:Default::default()}),
+        primitive:w::PrimitiveState{topology:w::PrimitiveTopology::TriangleStrip,..Default::default()},depth_stencil:None,multisample:Default::default(),multiview_mask:None,cache:None});
+    let global_binding=device.create_bind_group(&w::BindGroupDescriptor{label:None,layout:&globals,entries:&[w::BindGroupEntry{binding:0,resource:global.as_entire_binding()},w::BindGroupEntry{binding:1,resource:gamma.as_entire_binding()}]});
+    let storage=buf(bytes(&[Particle{offset:[0.08,0.,0.2,1.],anchor:[-0.08,0.,4.8,0.5]}]),w::BufferUsages::STORAGE);
+    let render=|params:Params|{
+        let uniform=buf(bytes(&[params]),w::BufferUsages::UNIFORM);
+        let binding=device.create_bind_group(&w::BindGroupDescriptor{label:None,layout:&data,entries:&[w::BindGroupEntry{binding:0,resource:storage.as_entire_binding()},w::BindGroupEntry{binding:1,resource:uniform.as_entire_binding()}]});
+        let target=device.create_texture(&w::TextureDescriptor{label:None,size:w::Extent3d{width:64,height:64,depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:w::TextureDimension::D2,format:w::TextureFormat::Rgba8Unorm,usage:w::TextureUsages::RENDER_ATTACHMENT|w::TextureUsages::COPY_SRC,view_formats:&[]});
+        let view=target.create_view(&Default::default());
+        let read=device.create_buffer(&w::BufferDescriptor{label:None,size:64*64*4,usage:w::BufferUsages::COPY_DST|w::BufferUsages::MAP_READ,mapped_at_creation:false});
+        let mut enc=device.create_command_encoder(&Default::default());
+        {let mut pass=enc.begin_render_pass(&w::RenderPassDescriptor{label:None,color_attachments:&[Some(w::RenderPassColorAttachment{view:&view,resolve_target:None,depth_slice:None,ops:w::Operations{load:w::LoadOp::Clear(w::Color::TRANSPARENT),store:w::StoreOp::Store}})],..Default::default()});
+         pass.set_pipeline(&pipeline);pass.set_bind_group(0,&global_binding,&[]);pass.set_bind_group(1,&binding,&[]);pass.draw(0..4,0..1);}
+        enc.copy_texture_to_buffer(w::TexelCopyTextureInfo{texture:&target,mip_level:0,origin:w::Origin3d::ZERO,aspect:w::TextureAspect::All},w::TexelCopyBufferInfo{buffer:&read,layout:w::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(256),rows_per_image:Some(64)}},w::Extent3d{width:64,height:64,depth_or_array_layers:1});
+        queue.submit([enc.finish()]);let(tx,rx)=mpsc::channel();read.slice(..).map_async(w::MapMode::Read,move|r|tx.send(r).unwrap());device.poll(w::PollType::wait_indefinitely()).unwrap();rx.recv().unwrap().unwrap();
+        let mapped=read.slice(..).get_mapped_range();let v=mapped.to_vec();drop(mapped);read.unmap();v
+    };
+    let base=Params{camera:[[1.,0.,0.,0.],[0.,1.,0.,0.],[0.,0.,1.,0.]],viewport:[64.,64.,768.,0.],controls:[0.,0.,5.,1.],accent:[1.,0.2,0.1,1.],focus_rect:[-10000.,-10000.,1.,1.],origin:[0.;4],clip:[0.,0.,64.,64.]};
+    let initial=render(base);let focused=render(Params{focus_rect:[32.,30.08,10.,10.],..base});
+    let clipped=render(Params{clip:[0.,0.,28.,64.],..base});
+    let moving=render(Params{viewport:[64.,64.,768.,3.],controls:[0.8,1.,5.,1.],..base});
+    let alpha=|img:&Vec<u8>,x:usize,y:usize|img[(y*64+x)*4+3];
+    let peak=|img:&Vec<u8>|img.chunks_exact(4).map(|p|p[3]).max().unwrap();
+    println!("Diorama actual GPU alpha: center {}, focus cleared {}, moving peak {}, clipped {}",alpha(&initial,32,30),alpha(&focused,32,30),peak(&moving),alpha(&clipped,32,30));
+    assert!(alpha(&initial,32,30)>140&&alpha(&focused,32,30)<alpha(&initial,32,30)/5);
+    assert_eq!(alpha(&clipped,32,30),0);assert!(moving!=initial&&peak(&moving)>50);
 }

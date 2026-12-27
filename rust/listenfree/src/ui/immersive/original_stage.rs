@@ -39,7 +39,7 @@ impl ImmersiveView {
         let (alpha,moving)=self.original_stage.alpha(Self::original_stage_ms(cx));let(header_alpha,header_moving)=self.original_stage.header_alpha(reduced);if moving||header_moving{window.request_animation_frame();}
         let title=self.track_name.clone().unwrap_or_else(||tr!("NO_TRACK").into());let artist=self.artist_name.clone().unwrap_or_default();
         let art=self.image_key.clone();let epoch=self.track_epoch;
-        let orbit_energy=if pref.lyric_style=="claddagh"&&playing{
+        let orbit_energy=if matches!(pref.lyric_style.as_str(),"claddagh"|"diorama")&&playing{
             self.spectrum_data.as_ref().map_or(0.,|entity|{
                 let data=entity.read(cx);if data.post.is_empty(){0.}else{
                     let sum=(0..32).map(|i|((data.post[i*(data.post.len()-1)/31]+60.)/60.).clamp(0.,1.)).sum::<f32>();

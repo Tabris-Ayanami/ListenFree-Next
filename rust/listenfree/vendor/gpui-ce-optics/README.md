@@ -208,3 +208,7 @@ whole-screen blur passes. The existing production WGSL probe exercises
 30-degree non-square RGBA and monochrome glyphs, full-body defocus and
 symmetric shimmer; Windows D3D11 and Metal visual/runtime acceptance is
 separate.
+
+## Native Diorama particle scene
+
+The 3D lyric stage uses one bounded shared DioramaBatch and 32-byte static particle records; each backend caches the geometry and updates only the small camera uniform between line-window changes. Closing the scene releases its cache. The original vertex camera projection, ripple, audio response, focus clearance and radial core/halo are translated into native WGPU, D3D11 and Metal shaders. General affine lyric planes reuse existing monochrome matrices; the disjoint -4 color-glyph marker encodes inverse UV gradients and clips the projected rectangle with pixel coverage. The existing software Vulkan probe checks non-square shear/color orientation, particle projection/time/energy, focus attenuation and clipping as well as prior optics. Physical Windows shader runtime and frame timing still require native acceptance.

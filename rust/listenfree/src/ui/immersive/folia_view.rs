@@ -8,24 +8,41 @@ use gpui::prelude::FluentBuilder;
 use palette::IntoColor;
 use super::folia_layout::{self,Style,Line,Pose};
 use super::orbit_layout::{self,OrbitFrame};
+use super::diorama_layout::{self,Plane};
 use crate::ui::{components::managed_image::{ManagedImageKey,managed_image},lyrics::lrc::LrcLine};
-#[derive(Default)] pub(super) struct FoliaView{source:Option<Arc<Vec<LrcLine>>>,style:Option<Style>,font:Option<Font>,seed:String,viewport:(f32,f32),lines:Arc<Vec<Line>>,shapes:HashMap<usize,Arc<Vec<gpui::ShapedLine>>>,last:Option<Instant>,pos:f64,source_pos:u64,accent_image:Option<usize>,accent:Option<gpui::Rgba>}
+#[derive(Default)] pub(super) struct FoliaView{source:Option<Arc<Vec<LrcLine>>>,style:Option<Style>,font:Option<Font>,seed:String,viewport:(f32,f32),lines:Arc<Vec<Line>>,shapes:HashMap<usize,Arc<Vec<gpui::ShapedLine>>>,last:Option<Instant>,pos:f64,source_pos:u64,accent_image:Option<usize>,accent:Option<gpui::Rgba>,diorama_planes:Vec<Plane>,diorama_geometry:Option<(usize,usize,Arc<[gpui::DioramaParticle]>)>}
 #[derive(Clone)] struct GlyphDraw{line:usize,pose:Pose,rect:Bounds<Pixels>,glyph:usize}
 impl FoliaView{
  pub fn reset(&mut self){*self=Self::default();}
  #[allow(clippy::too_many_arguments)]
  pub fn render(&mut self,style:Style,source:Option<Arc<Vec<LrcLine>>>,title:SharedString,artist:SharedString,art:Option<ManagedImageKey>,artwork_fallback:Option<Arc<gpui::RenderImage>>,epoch:u64,source_pos:u64,playing:bool,reduced:bool,timing:bool,translation:bool,energy:f32,seek:impl Fn(u64,&mut App)+'static,window:&mut Window,cx:&App)->AnyElement{
     let vp=window.viewport_size();let(w,h)=(vp.width.as_f32(),vp.height.as_f32());let mut font=window.text_style().font();font.family=meliora_ui_core::ui_font::family(cx);
-    let seed=format!("{title} / {artist}");let same=match(&self.source,&source){(Some(a),Some(b))=>Arc::ptr_eq(a,b),(None,None)=>true,_=>false};if !same||self.style!=Some(style)||self.viewport!=(w,h)||self.font.as_ref()!=Some(&font)||self.seed!=seed{self.lines=Arc::new(source.as_ref().map_or_else(Vec::new,|l|folia_layout::compile(l,style,w,h,font.clone(),&seed,window)));self.source=source;self.style=Some(style);self.font=Some(font);self.seed=seed.clone();self.viewport=(w,h);self.shapes.clear();}
+    let seed=format!("{title} / {artist}");let same=match(&self.source,&source){(Some(a),Some(b))=>Arc::ptr_eq(a,b),(None,None)=>true,_=>false};if !same||self.style!=Some(style)||self.viewport!=(w,h)||self.font.as_ref()!=Some(&font)||self.seed!=seed{self.lines=Arc::new(source.as_ref().map_or_else(Vec::new,|l|folia_layout::compile(l,style,w,h,font.clone(),&seed,window)));self.source=source;self.style=Some(style);self.font=Some(font);self.seed=seed.clone();self.viewport=(w,h);self.shapes.clear();self.diorama_geometry=None;self.diorama_planes=if style==Style::Diorama{diorama_layout::compile(self.lines.len(),&seed)}else{Vec::new()};}
     let now=Instant::now();let dt=self.last.map_or(0.,|t|now.saturating_duration_since(t).as_secs_f64().min(0.25));self.last=Some(now);
     if source_pos!=self.source_pos||!playing||reduced||style==Style::Still{self.pos=source_pos as f64;}else{self.pos=(self.pos+dt*1000.).min(source_pos as f64+250.);}self.source_pos=source_pos;
     if playing&&!reduced&&style!=Style::Still{window.request_animation_frame();}
     let Some(active)=folia_layout::current(&self.lines,self.pos)else{self.shapes.clear();return div().absolute().inset_0().flex().flex_col().justify_center().items_center().gap(px(16.)).child(div().max_w(px(w*0.8)).text_center().text_size(px(64f32.min(w*0.053))).font_weight(FontWeight::BOLD).text_color(gpui::rgb(0xf5f2ed)).child(title)).child(div().max_w(px(w*0.8)).text_center().text_size(px(18.)).text_color(gpui::rgba(0xffffffbf)).child(artist)).into_any_element();};
-    let orbit=if style==Style::Claddagh{
+    if matches!(style,Style::Claddagh|Style::Diorama){
         let id=artwork_fallback.as_ref().map(|image|image.id.0);
         if self.accent_image!=id||self.accent.is_none(){self.accent_image=id;self.accent=Some(artwork_fallback.as_ref().map_or_else(orbit_layout::neutral,|image|orbit_layout::artwork_accent(image)));}
-        Some(OrbitFrame::new(&self.lines,active,self.pos,w,h,energy,self.accent.unwrap_or_else(orbit_layout::neutral),reduced,timing))
-    }else{None};
+    }
+    let accent=self.accent.unwrap_or_else(orbit_layout::neutral);
+    let orbit=(style==Style::Claddagh).then(||OrbitFrame::new(&self.lines,active,self.pos,w,h,energy,accent,reduced,timing));
+    let diorama=(style==Style::Diorama).then(||{
+        let camera=diorama_layout::camera(&self.lines,&self.diorama_planes,&seed,active,self.pos,w,h,reduced,timing);
+        let first=active.saturating_sub(2);let last=(active+4).min(self.lines.len()-1);
+        if self.diorama_geometry.as_ref().is_none_or(|(a,b,_)|*a!=first||*b!=last){
+            let points=diorama_layout::particles(&self.lines,&self.diorama_planes,&seed,active);
+            let geometry:Arc<[gpui::DioramaParticle]>=points.into_iter().map(|p|gpui::DioramaParticle{
+                offset:[p.offset[0],p.offset[1],p.offset[2],p.phase],anchor:[p.anchor[0],p.anchor[1],p.anchor[2],p.color]
+            }).collect::<Vec<_>>().into();
+            self.diorama_geometry=Some((first,last,geometry));
+        }
+        let params=gpui::DioramaParams{camera:camera.rows(),viewport:[w,h,camera.focal,(self.pos/1000.)as f32],
+            controls:[energy,if reduced{0.}else{1.},camera.distance,1.],accent:[accent.red,accent.green,accent.blue,1.],
+            focus_rect:diorama_layout::focus_rect(&self.lines[active],self.diorama_planes[active],camera),origin:[0.;4],clip:[0.;4]};
+        (camera,self.diorama_geometry.as_ref().unwrap().2.clone(),params)
+    });
     let (before,after)=style.window();let range=active.saturating_sub(before)..(active+after+1).min(self.lines.len());self.shapes.retain(|i,_|range.contains(i));let mut draws=Vec::new();
     let mut bubbles=Vec::new();let mut avatars=Vec::new();let mut rules=Vec::new();let mut visible_shapes=HashMap::new();
     for i in range{let line=&self.lines[i];if line.text.trim().is_empty(){continue;}let shapes=self.shapes.entry(i).or_insert_with(||Arc::new(line.letters.iter().map(|g|{let mut font=line.font.clone();if style==Style::Tilt&&g.row%2==1{font.style=gpui::FontStyle::Italic;}folia_layout::shape(window,g.text.clone(),&font,line.font_size,0.)}).collect())).clone();visible_shapes.insert(i,shapes);
@@ -36,20 +53,25 @@ impl FoliaView{
                 let(x,y,width,alpha)=folia_layout::row_rule(line,g,i==active,self.pos,w,h,timing);
                 if alpha>0.001{rules.push((Bounds::new(point(px(x),px(y)),size(px(width),px(1.))),alpha));}
             }
-            let pose=orbit_line.as_ref().map_or_else(||folia_layout::pose(&self.lines,i,g,style,active,self.pos,w,h,&seed,reduced,timing),|frame|frame.pose(line,g));if pose.alpha<=0.001{continue;}let gw=g.w+2.;let gh=line.font_size*1.5;let rect=Bounds::new(point(px(pose.x+gw*(1.-pose.scale)/2.),px(pose.y+gh*(1.-pose.scale)/2.)),size(px(gw*pose.scale),px(gh*pose.scale)));if !rotated_bounds(rect,pose.rotation).dilate(px(pose.blur*2.)).intersects(&Bounds::new(point(px(0.),px(0.)),size(px(w),px(h)))){continue;}draws.push(GlyphDraw{line:i,pose,rect,glyph:gi});}
+            let pose=if let Some((camera,_,_))=&diorama{
+                let Some(p)=diorama_layout::pose(line,g,self.diorama_planes[i],*camera,i==active,self.pos,timing,reduced,accent)else{continue;};
+                Pose{x:p.x,y:p.y,scale:p.scale,alpha:p.alpha,blur:p.blur,rotation:p.rotation,light:p.light,ghost:p.ghost,ghost_scale:p.ghost_scale,depth:p.depth,yaw:p.yaw,pitch:p.pitch,ghost_lift:p.lift,color:p.color.into_color()}
+            }else{orbit_line.as_ref().map_or_else(||folia_layout::pose(&self.lines,i,g,style,active,self.pos,w,h,&seed,reduced,timing),|frame|frame.pose(line,g))};
+            if pose.alpha<=0.001{continue;}let gw=g.w+2.;let gh=line.font_size*1.5;let rect=Bounds::new(point(px(pose.x+gw*(1.-pose.scale)/2.),px(pose.y+gh*(1.-pose.scale)/2.)),size(px(gw*pose.scale),px(gh*pose.scale)));if !affine_bounds(rect,node_matrix(pose)).dilate(px(pose.blur*2.)).intersects(&Bounds::new(point(px(0.),px(0.)),size(px(w),px(h)))){continue;}draws.push(GlyphDraw{line:i,pose,rect,glyph:gi});}
     }
-    if orbit.is_some(){draws.sort_by(|a,b|a.pose.depth.total_cmp(&b.pose.depth));}
+    if orbit.is_some()||diorama.is_some(){draws.sort_by(|a,b|a.pose.depth.total_cmp(&b.pose.depth));}
     let orbit_accent=self.accent.unwrap_or_else(orbit_layout::neutral);
-    let lines=self.lines.clone();let taps:Vec<_>=draws.iter().filter(|g|g.pose.alpha>0.2).map(|g|(g.rect,g.pose.rotation,lines[g.line].start as u64)).collect();
+    let lines=self.lines.clone();let taps:Vec<_>=draws.iter().filter(|g|g.pose.alpha>0.2).map(|g|(g.rect,node_matrix(g.pose),lines[g.line].start as u64)).collect();
     let clock_position=self.pos;
-    let scene=canvas(|_,_,_|(),move|_,_,window,_|{
+    let scene=canvas(|_,_,_|(),move|bounds,_,window,_|{
+        if let Some((_,geometry,params))=&diorama{window.paint_diorama(bounds,geometry.clone(),*params);}
         if style==Style::Pendolo {paint_clock(w,h,clock_position,reduced,window);}
         if style==Style::Claddagh {paint_orbit_focus(w,h,energy,orbit_accent,reduced,window);}
         for (rect,right) in &bubbles {window.paint_quad(quad(*rect,Corners::all(px(16.)),gpui::rgba(if *right{0x557966f0}else{0x3a4556f0}),Edges::all(px(1.)),gpui::rgba(0xffffff20),gpui::BorderStyle::Solid));}
         for (rect,alpha) in &rules{window.paint_quad(quad(*rect,Corners::default(),gpui::rgba(0xbccddc00|(*alpha*255.).round()as u32),Edges::default(),gpui::rgba(0x00000000),gpui::BorderStyle::Solid));}
         for g in &draws{let l=&lines[g.line];let shape=&visible_shapes[&g.line][g.glyph];paint_letter(shape,l,g,style,reduced,window);}
     }).size_full();
-    let mut root=div().id("folia-actual-stage").absolute().inset_0().child(scene).on_click(move|event,_,cx|{if matches!(event,gpui::ClickEvent::Keyboard(_)){return;}let p=event.position();if let Some((_,_,time))=taps.iter().rev().find(|(r,a,_)|rotated_hit(*r,*a,p)){seek(*time,cx);}});
+    let mut root=div().id("folia-actual-stage").absolute().inset_0().child(scene).on_click(move|event,_,cx|{if matches!(event,gpui::ClickEvent::Keyboard(_)){return;}let p=event.position();if let Some((_,_,time))=taps.iter().rev().find(|(r,a,_)|affine_hit(*r,*a,p)){seek(*time,cx);}});
     for (i,x,y,s)in avatars{root=root.child(div().absolute().left(px(x)).top(px(y)).size(px(s)).rounded_full().overflow_hidden().relative().bg(gpui::rgb(0x8597a5)).flex().items_center().justify_center().when(artwork_fallback.is_none(),|d|d.child(crate::ui::components::icons::icon(crate::ui::components::icons::MUSIC).size(px((s*0.5).min(30.))).text_color(gpui::rgba(0xffffffe0)))).when_some(art.clone(),|d,key|d.child(div().absolute().inset_0().child(managed_image(("folia-avatar",epoch.wrapping_add(i as u64)),key).fallback_frame(artwork_fallback.clone()).size_full().object_fit(gpui::ObjectFit::Cover)))));}
     if translation{if let Some(text)=self.lines[active].translation.clone(){root=root.child(div().absolute().left(px(w*0.12)).w(px(w*0.76)).top(px(h*0.82)).text_center().text_size(px((h*0.026).clamp(14.,22.))).text_color(gpui::rgba(0xf0ece5bf)).child(text));}}
     root.into_any_element()
@@ -95,36 +117,44 @@ fn paint_orbit_focus(w:f32,h:f32,energy:f32,accent:gpui::Rgba,reduced:bool,windo
     let mut center=gpui::PathBuilder::stroke(width);center.move_to(coord(19./80.));center.line_to(coord(61./80.));
     if let Ok(path)=center.build(){window.paint_path(path,ink(0.28+0.5*power));}
 }
-fn rotated_bounds(rect:Bounds<Pixels>,degrees:f32)->Bounds<Pixels>{
-    let (sin,cos)=degrees.to_radians().sin_cos();
-    let w=rect.size.width*cos.abs()+rect.size.height*sin.abs();
-    let h=rect.size.width*sin.abs()+rect.size.height*cos.abs();
+fn node_matrix(p:Pose)->[[f32;2];2]{
+    let (sin,cos)=p.rotation.to_radians().sin_cos();
+    let (sy,cy)=p.yaw.to_radians().sin_cos();let cp=p.pitch.to_radians().cos();let sp=p.pitch.to_radians().sin();
+    [[cos*cy,cos*sy*sp-sin*cp],[sin*cy,sin*sy*sp+cos*cp]]
+}
+fn affine_bounds(rect:Bounds<Pixels>,m:[[f32;2];2])->Bounds<Pixels>{
+    let w=rect.size.width*m[0][0].abs()+rect.size.height*m[0][1].abs();
+    let h=rect.size.width*m[1][0].abs()+rect.size.height*m[1][1].abs();
     Bounds::new(point(rect.origin.x+(rect.size.width-w)/2.,rect.origin.y+(rect.size.height-h)/2.),size(w,h))
 }
-fn rotated_hit(rect:Bounds<Pixels>,degrees:f32,pos:gpui::Point<Pixels>)->bool{
-    let (sin,cos)=degrees.to_radians().sin_cos();
+fn affine_hit(rect:Bounds<Pixels>,m:[[f32;2];2],pos:gpui::Point<Pixels>)->bool{
+    let det=m[0][0]*m[1][1]-m[0][1]*m[1][0];if det.abs()<1e-8{return false;}
     let center=point(rect.origin.x+rect.size.width/2.,rect.origin.y+rect.size.height/2.);
     let x=pos.x-center.x;let y=pos.y-center.y;
-    (x*cos+y*sin).as_f32().abs()<=rect.size.width.as_f32()/2.&&(-x*sin+y*cos).as_f32().abs()<=rect.size.height.as_f32()/2.
+    ((x*m[1][1]-y*m[0][1])/det).as_f32().abs()<=rect.size.width.as_f32()/2.
+        &&((y*m[0][0]-x*m[1][0])/det).as_f32().abs()<=rect.size.height.as_f32()/2.
 }
 fn paint_letter(shape:&gpui::ShapedLine,line:&Line,draw:&GlyphDraw,style:Style,reduced:bool,window:&mut Window){
     let p=draw.pose;
+    let m=node_matrix(p);let det=m[0][0]*m[1][1]-m[0][1]*m[1][0];if det.abs()<1e-8{return;}
     let angle=p.rotation.to_radians();
-    let (sin,cos)=angle.sin_cos();
     let center=point(draw.rect.origin.x+draw.rect.size.width/2.,draw.rect.origin.y+draw.rect.size.height/2.);
     let raster=if p.scale>1.125{2.}else{1.};
     let baseline=(px(line.font_size*1.5)-shape.ascent-shape.descent)/2.+shape.ascent;
-    let paint=|window:&mut Window,scale_factor:f32,opacity:f32,blur:f32,halo:bool|{
+    let paint=|window:&mut Window,scale_factor:f32,opacity:f32,blur:f32,halo:bool,lift:f32|{
         let half_w=draw.rect.size.width*scale_factor/2.;
         let half_h=draw.rect.size.height*scale_factor/2.;
-        let origin=point(center.x-half_w*cos+half_h*sin,center.y-half_w*sin-half_h*cos);
-        window.with_article_glyph_rotation(origin,p.scale*scale_factor/raster,angle,opacity,|window|{
+        let shifted=center+point(px(m[0][1]*lift*p.scale),px(m[1][1]*lift*p.scale));
+        let origin=point(shifted.x-half_w*m[0][0]-half_h*m[0][1],shifted.y-half_w*m[1][0]-half_h*m[1][1]);
+        let z=p.scale*scale_factor/raster;
+        let geometry=[[m[0][0]*z,m[0][1]*z],[m[1][0]*z,m[1][1]*z]];
+        let draw_glyphs=|window:&mut Window|{
             for run in &shape.runs{for glyph in &run.glyphs{
                 let pos=point(glyph.position.x*raster,(baseline+glyph.position.y)*raster);
                 if glyph.is_emoji{
                     if halo{continue;}
                     if blur>0.05{
-                        let rect=rotated_bounds(draw.rect,p.rotation).dilate(px(blur*2.+2.));
+                        let rect=affine_bounds(draw.rect,m).dilate(px(blur*2.+2.));
                         window.with_filter_layer(rect,Corners::default(),&[gpui::Filter::Blur(px(blur))],|window|{let _=window.paint_emoji(pos,run.font_id,glyph.id,px(line.font_size*raster));});
                     }else{let _=window.paint_emoji(pos,run.font_id,glyph.id,px(line.font_size*raster));}
                 }else if halo {
@@ -136,18 +166,20 @@ fn paint_letter(shape:&gpui::ShapedLine,line:&Line,draw:&GlyphDraw,style:Style,r
                     window.with_glyph_defocus(px(blur*raster/(p.scale*scale_factor).max(0.01)),|window|{let _=window.paint_glyph(pos,run.font_id,glyph.id,px(line.font_size*raster),p.color);});
                 }else{let _=window.paint_glyph(pos,run.font_id,glyph.id,px(line.font_size*raster),p.color);}
             }}
-        });
+        };
+        if p.yaw==0.&&p.pitch==0.{window.with_article_glyph_rotation(origin,z,angle,opacity,draw_glyphs);}
+        else{window.with_article_glyph_affine(origin,geometry,opacity,draw_glyphs);}
     };
     if style==Style::Claddagh&&!reduced{
         let soft=(p.blur/2.).min(1.);
         let blur_alpha=soft.max(p.light*0.35);
-        if p.light>0.01{paint(window,1.,p.alpha,0.,true);}
-        if blur_alpha>0.001{paint(window,1.,p.alpha*blur_alpha,p.blur.max(3.36),false);}
-        if soft<0.999{paint(window,1.,p.alpha*(1.-soft),0.,false);}
+        if p.light>0.01{paint(window,1.,p.alpha,0.,true,0.);}
+        if blur_alpha>0.001{paint(window,1.,p.alpha*blur_alpha,p.blur.max(3.36),false,0.);}
+        if soft<0.999{paint(window,1.,p.alpha*(1.-soft),0.,false,0.);}
     }else{
-        if matches!(style,Style::Classic|Style::Cadenza)&&!reduced&&p.light>0.01{paint(window,1.,p.alpha,0.,true);}
-        paint(window,1.,p.alpha,p.blur,false);
-        if p.ghost>0.001{paint(window,p.ghost_scale,p.alpha*p.ghost,0.,false);}
+        if matches!(style,Style::Classic|Style::Cadenza)&&!reduced&&p.light>0.01{paint(window,1.,p.alpha,0.,true,0.);}
+        paint(window,1.,p.alpha,p.blur,false,0.);
+        if p.ghost>0.001{paint(window,p.ghost_scale,p.alpha*p.ghost,0.,false,p.ghost_lift);}
     }
 }
 
@@ -157,11 +189,12 @@ mod tests{
     #[test]
     fn rotated_hit_matches_the_actual_affine_node_instead_of_its_bounding_box(){
         let rect=Bounds::new(point(px(100.),px(100.)),size(px(100.),px(20.)));
-        assert!(rotated_hit(rect,45.,point(px(150.),px(110.))));
-        assert!(rotated_hit(rect,45.,point(px(180.),px(140.))));
-        let aabb=rotated_bounds(rect,45.);
+        let (sin,cos)=45f32.to_radians().sin_cos();let m=[[cos,-sin],[sin,cos]];
+        assert!(affine_hit(rect,m,point(px(150.),px(110.))));
+        assert!(affine_hit(rect,m,point(px(180.),px(140.))));
+        let aabb=affine_bounds(rect,m);
         let p=point(px(180.),px(80.));
         assert!(aabb.contains(&p));
-        assert!(!rotated_hit(rect,45.,p));
+        assert!(!affine_hit(rect,m,p));
     }
 }

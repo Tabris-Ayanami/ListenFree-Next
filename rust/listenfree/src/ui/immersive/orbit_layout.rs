@@ -70,7 +70,7 @@ impl OrbitLine{
         let color:Hsla=color_mix(gpui::rgb(0xfaf7f2),f.accent,tint,mix(0.55,0.92,tint)).into_color();
         let blur=if f.reduced{0.}else{8.*(1.-depth)*(1.-0.5*focus)};
         let light=if f.reduced{if timed{smooth(((f.time-g.start)/150.)as f32)}else{1.}}else{pulse*focus};
-        Pose{x:f.w/2.+x-g.w/2.,y:f.h*0.47+y-line.font_size*0.6,scale,alpha:sat(alpha),blur,rotation:angle,light,ghost:0.,ghost_scale:1.,depth,color}
+        Pose{x:f.w/2.+x-g.w/2.,y:f.h*0.47+y-line.font_size*0.6,scale,alpha:sat(alpha),blur,rotation:angle,light,ghost:0.,ghost_scale:1.,depth,yaw:0.,pitch:0.,ghost_lift:0.,color}
     }
 }
 

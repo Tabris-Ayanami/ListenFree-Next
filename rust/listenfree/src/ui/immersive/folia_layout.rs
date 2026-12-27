@@ -5,11 +5,11 @@ use gpui::{Font,FontWeight,SharedString,TextRun,Window,px};
 use palette::IntoColor;
 use unicode_segmentation::UnicodeSegmentation;
 use crate::ui::lyrics::lrc::LrcLine;
-#[derive(Clone,Copy,Debug,PartialEq,Eq)] pub(super) enum Style{Still,Monet,Cappella,Classic,Cadenza,Partita,Tilt,Pendolo,Claddagh}
-impl Style {pub fn parse(s:&str)->Option<Self>{match s{"still"=>Some(Self::Still),"monet"=>Some(Self::Monet),"cappella"=>Some(Self::Cappella),"classic"=>Some(Self::Classic),"cadenza"=>Some(Self::Cadenza),"partita"=>Some(Self::Partita),"tilt"=>Some(Self::Tilt),"pendolo"=>Some(Self::Pendolo),"claddagh"=>Some(Self::Claddagh),_=>None}}pub fn window(self)->(usize,usize){match self{Self::Still=>(1,1),Self::Monet|Self::Pendolo=>(4,4),Self::Cappella=>(5,0),_ => (1,1)}}}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)] pub(super) enum Style{Still,Monet,Cappella,Classic,Cadenza,Partita,Tilt,Pendolo,Claddagh,Diorama}
+impl Style {pub fn parse(s:&str)->Option<Self>{match s{"still"=>Some(Self::Still),"monet"=>Some(Self::Monet),"cappella"=>Some(Self::Cappella),"classic"=>Some(Self::Classic),"cadenza"=>Some(Self::Cadenza),"partita"=>Some(Self::Partita),"tilt"=>Some(Self::Tilt),"pendolo"=>Some(Self::Pendolo),"claddagh"=>Some(Self::Claddagh),"diorama"=>Some(Self::Diorama),_=>None}}pub fn window(self)->(usize,usize){match self{Self::Still=>(1,1),Self::Monet|Self::Pendolo=>(4,4),Self::Cappella=>(5,0),Self::Diorama=>(2,3),_ => (1,1)}}}
 #[derive(Clone)] pub(super) struct Letter{pub text:SharedString,pub x:f32,pub y:f32,pub w:f32,pub start:f64,pub end:f64,pub timed:bool,pub group:usize,pub row:usize,pub ordinal:usize,pub r:f32,pub r2:f32}
 #[derive(Clone)] pub(super) struct Line{pub text:SharedString,pub translation:Option<SharedString>,pub start:f64,pub end:f64,pub w:f32,pub h:f32,pub font:Font,pub font_size:f32,pub letters:Vec<Letter>}
-#[derive(Clone,Copy,Debug)] pub(super) struct Pose{pub x:f32,pub y:f32,pub scale:f32,pub alpha:f32,pub blur:f32,pub rotation:f32,pub light:f32,pub ghost:f32,pub ghost_scale:f32,pub depth:f32,pub color:gpui::Hsla}
+#[derive(Clone,Copy,Debug)] pub(super) struct Pose{pub x:f32,pub y:f32,pub scale:f32,pub alpha:f32,pub blur:f32,pub rotation:f32,pub light:f32,pub ghost:f32,pub ghost_scale:f32,pub depth:f32,pub yaw:f32,pub pitch:f32,pub ghost_lift:f32,pub color:gpui::Hsla}
 fn sat(x:f64)->f32{x.clamp(0.,1.)as f32} fn smooth(x:f64)->f32{let t=sat(x);t*t*(3.-2.*t)}fn out(x:f64)->f32{1.-(1.-sat(x)).powi(3)}
 fn hash(text:&str)->u32{text.encode_utf16().fold(2166136261u32,|h,c|(h^u32::from(c)).wrapping_mul(16777619))}
 fn random(seed:&str,n:usize)->f32{(hash(&format!("{seed}{n}"))%100000)as f32/100000.}
@@ -57,6 +57,7 @@ pub(super) fn phase(lines:&[Line],active:usize,pos:f64,reduced:bool,style:Style)
             color=gpui::rgb(if tilted{0xe3be9c}else{0xf4f2ed}).into_color();
             alpha*=if i==active{smooth((age-g.ordinal as f64*28.)/300.)}else{0.};
         }
+        Style::Diorama=>{alpha=0.;}
         Style::Claddagh => {return super::orbit_layout::OrbitFrame::new(lines,active,pos,w,h,0.,super::orbit_layout::neutral(),reduced,timing).line(i,l).pose(l,g);}
         Style::Pendolo => {
             let radius=w.min(h)*0.42;
@@ -70,7 +71,7 @@ pub(super) fn phase(lines:&[Line],active:usize,pos:f64,reduced:bool,style:Style)
     }
     if reduced{ghost=0.;blur=0.;light=if timed{smooth(word_age/150.)}else{1.};}
     if style==Style::Still{light=0.;}
-    Pose{x:w/2.+x,y:h*0.47+y,scale,alpha:alpha.clamp(0.,1.),blur,rotation,light,ghost,ghost_scale,depth:0.,color}
+    Pose{x:w/2.+x,y:h*0.47+y,scale,alpha:alpha.clamp(0.,1.),blur,rotation,light,ghost,ghost_scale,depth:0.,yaw:0.,pitch:0.,ghost_lift:0.,color}
 }
 /// Partita's one-device-independent-pixel rule under each native wrapped row.
 pub(super) fn row_rule(line:&Line,g:&Letter,is_current:bool,position:f64,width:f32,height:f32,timing_enabled:bool)->(f32,f32,f32,f32){
