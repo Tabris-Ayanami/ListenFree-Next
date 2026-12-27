@@ -1,11 +1,11 @@
 # Windows x64 本地播放器 · 独立构建与初次验收
 
-当前目标是完整本地播放器，不等待真实在线源、全量后续页面、液态玻璃深度优化或 165Hz 才交付首版。最终质量与性能目标不降低。本文件用于王璞在自己的 Windows 电脑上独立验收；Dot 不接入用户电脑。
+当前目标是完整本地播放器，不等待真实在线源、全量后续页面、液态玻璃深度优化或 165Hz 才交付首版。最终质量与性能目标不降低。Codex 在获准的 Windows 主机上操作隔离便携包，保留可复核证据。历史云端记录仅供对照。
 
 ## 构建（MSVC 首选）
 
 1. 在 Windows x64 安装 Git、Rustup、CMake、Visual Studio 2026 或兼容的 MSVC C++ 生成工具（含 x64 工具及 Windows SDK）。已有环境无需重装。在 x64 Developer PowerShell 执行 `rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal` 和 `rustup target add x86_64-pc-windows-msvc --toolchain 1.100.1-x86_64-pc-windows-msvc`。这些是用户自行执行的先决条件，不由 Dot 安装或改权限。
-2. 克隆私有仓库的 `dot/rust-gpui`（正式源码迁移合并后；候选期间可以单独 checkout #25 任务分支），不要修改旧 ListenFree 或 main。工作区 `rust/listenfree`，不需要重放 patch。不要复制旧 `.env`。
+2. 在 `ListenFree-Next-local` 的 `codex/local-next` 工作树操作，旧版 Qt 与 main 保持只读。使用 VS x64 Developer PowerShell，核实 `cl.exe`、`link.exe`、`cmake.exe` 与 Windows SDK `rc.exe` 的实际路径。工作区 `rust/listenfree`，无需重放旧产品补丁。不要复制旧 `.env`。
 3. 在仓库根运行 `./scripts/build-listenfree-windows.ps1 -Profile release -Jobs 2`（在 x64 Developer PowerShell 中，不改变系统执行策略）。首次联网构建不要加 `-Offline`；如需离线构建，先在联网时从仓库根预取两个独立锁文件的依赖：
 
    ```powershell

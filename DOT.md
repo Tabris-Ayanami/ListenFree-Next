@@ -1,4 +1,6 @@
-# 给 Dot 的执行任务
+# 历史存档 · Dot 任务（已暂停）
+
+下文仅作历史记录。当前执行规则见 [AGENTS.md](AGENTS.md) 和 [本地协作规范](docs/collaboration.md)。
 
 请接手 [ListenFree Next](https://github.com/Tabris-Ayanami/ListenFree-Next)，负责从验证到实现、复测和交付。现在可以开始开发。先读 [产品要求](docs/product.md)、[候选架构](docs/architecture.md) 和 [验收方法](docs/validation.md)。这些文件已包含前面的设计决定，无需取得原聊天记录。
 
