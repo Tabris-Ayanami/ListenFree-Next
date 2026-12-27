@@ -1227,6 +1227,20 @@ fn song_row_context_menu_cover_resolver_and_localization() {
     );
     assert!(!radio_menu.items[9].enabled); // non-local cannot delete from disk
 
+    // Narrow-height original Popup clips to the window, but its Flickable
+    // retains the full row extent (including the last destructive row).
+    for viewport_height in [246.0, 320.0, 700.0] {
+        let menu = compute_menu_layout(40.0, viewport_height - 4.0, 800.0,
+            viewport_height, true, false, false, MosaicLocale::EnUs);
+        let viewport = (menu.height - 2.0 * MENU_PADDING).max(0.0);
+        let max_scroll = (menu.content_height - viewport).max(0.0);
+        let last = menu.items.last().expect("original menu has ten actions");
+        assert_eq!(last.command, MosaicTrackCommand::DeleteFromDisk);
+        assert_eq!(last.item_y + last.row_height, menu.content_height);
+        assert!(last.item_y + last.row_height - max_scroll <= viewport);
+        assert!(menu.y + menu.height <= viewport_height - MENU_VIEWPORT_MARGIN);
+    }
+
     // Cover target resolver never routes network URLs.
     assert_eq!(resolve_cover_target(1, None, false), CoverTarget::None);
     assert_eq!(

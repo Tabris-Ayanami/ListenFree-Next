@@ -32,9 +32,9 @@
 //!   `.uncached()` when `albums.len() > 16` (matching QML `cache: false` on large
 //!   walls without thrashing `ManagedImage`'s 16-slot global LRU); smaller
 //!   libraries share decoded tiles across repeating modulo slots.
-//! - **Static overlay surfaces (NOT live Liquid Glass)**: the context menu uses
-//!   the exact QML surface/border/shadow colors without claiming live backdrop
-//!   refraction; Dot integrates shared glass backdrop layers in `AppShell`.
+//! - **Optical context menu**: the original QML GlassSurface geometry and
+//!   palette use the shared GPU backdrop material; only the menu extent is
+//!   sampled before rendering its sharp text and controls.
 //! - **Cursor & title clamp**: GPUI CE OpenHand/ClosedHand and 2-line clamp follow the original QML.
 //! - **Zero idle redraws**: `window.request_animation_frame()` is called only
 //!   while camera pan, expansion/collapse, or round-button scale animators run.
@@ -1375,6 +1375,7 @@ impl ListenFreeAlbumMosaic {
                 .relative()
                 .w_full()
                 .h(px(item.row_height))
+                .flex_shrink_0()
                 .when(item.separator_before, |this| {
                     this.child(
                         div()
@@ -1448,20 +1449,21 @@ impl ListenFreeAlbumMosaic {
                     cx.notify();
                 }),
             )
-            .on_scroll_wheel(|_, window, cx| {
-                window.prevent_default();
-                cx.stop_propagation();
-            })
+            // A modal scrim stops the wheel from panning the album wall. The
+            // inner scroll viewport still receives its normal scroll action.
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .id("mosaic-song-context-menu")
+                    .role(gpui::Role::Menu)
                     .absolute()
                     .left(px(m.x))
                     .top(px(m.y))
                     .w(px(m.width))
                     .h(px(m.height))
                     .rounded(px(layout::MENU_RADIUS))
-                    .bg(rgba(palette.menu_bg_rgba))
+                    .backdrop_filter(meliora_ui_core::glass::Material::Popover.filters())
+                    .bg(meliora_ui_core::glass::Material::Popover.tint(palette.menu_bg_rgba))
                     .border_1()
                     .border_color(rgba(palette.menu_border_rgba))
                     .shadow_lg()
@@ -1478,7 +1480,12 @@ impl ListenFreeAlbumMosaic {
                             cx.notify();
                         }
                     }))
-                    .child(list),
+                    // Original ContextMenu.qml places the content column in a
+                    // clipped Flickable inset 6px on each edge. Keep all rows
+                    // reachable when the window is shorter than the menu.
+                    .child(div().id("mosaic-context-menu-scroll")
+                        .size_full().overflow_y_scroll().overflow_x_hidden()
+                        .child(list)),
             )
             .into_any_element()
     }
