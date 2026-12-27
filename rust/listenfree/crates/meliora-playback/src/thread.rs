@@ -126,6 +126,19 @@ impl EndlessState {
     }
 }
 
+/// The original waits at most 2.5 seconds for a manually selected decoder
+/// while the current track stays audible. No cursor moves until commit.
+const MANUAL_MIX_WAIT:Duration=Duration::from_millis(2500);
+struct PendingManualMix {
+    previous:bool,
+    from_uid:u64,
+    target_uid:u64,
+    queue_revision:u64,
+    path:PathBuf,
+    deadline:Instant,
+    armed:bool,
+}
+
 pub struct PlaybackThread {
     /// 播放设置，线程启动时接收。
     playback_settings: PlaybackSettings,
@@ -134,6 +147,7 @@ pub struct PlaybackThread {
     /// 当前曲目最近一次的时间戳（毫秒），用于判断位置自上次更新后是否变化。
     last_timestamp: u64,
     last_mixing: bool,
+    manual_mix:Option<PendingManualMix>,
     /// 已经发给 UI 与元数据广播服务的最近时间戳。
     last_broadcast_timestamp: u64,
     /// 位置更新是否应当按满频率发出。
@@ -369,6 +383,7 @@ impl PlaybackThread {
                     events_tx,
                     last_timestamp: u64::MAX,
                     last_mixing: false,
+                    manual_mix:None,
                     last_broadcast_timestamp: u64::MAX,
                     position_broadcast_active: true,
                     core_history,
@@ -448,6 +463,7 @@ impl PlaybackThread {
         {
             self.handle_prepared_report(report);
         }
+        self.service_manual_mix(Instant::now());
 
         if self.engine.state() == EngineState::Playing {
             if self.play_audio() {
@@ -572,6 +588,12 @@ impl PlaybackThread {
             }
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             if matches!(&command, PlaybackCommand::Stop) { self.reset_error_sequence(); }
+            if self.manual_mix.is_some() && !matches!(&command,
+                PlaybackCommand::Next|PlaybackCommand::Previous|
+                PlaybackCommand::SetVolume(_)|PlaybackCommand::AdjustVolume(_)|
+                PlaybackCommand::SetPositionBroadcastActive(_)|PlaybackCommand::SetEqualizer(_)) {
+                self.cancel_manual_mix();
+            }
             match command {
                 PlaybackCommand::CoreRequest(_) => unreachable!("nested remote command rejected"),
                 #[cfg(feature = "online_sources")]
@@ -677,6 +699,7 @@ impl PlaybackThread {
         if !self.engine.has_restricted_media() { return true; }
         self.last_source_check = Instant::now();
         if self.engine.authorization_valid() { return true; }
+        self.manual_mix=None;
         self.engine.discard_revoked_media();
         self.fail_track(false, false);
         false
@@ -689,6 +712,7 @@ impl PlaybackThread {
 
     /// 暂停播放。
     pub fn pause(&mut self) {
+        self.cancel_manual_mix();
         if self.endless.waiting_next {
             self.invalidate_endless();
             if self.state() == PlaybackState::Stopped { self.stop(); return; }
@@ -952,6 +976,16 @@ impl PlaybackThread {
         })
     }
 
+    #[cfg(feature="online_sources")]
+    fn manual_prepare_refresh(&self,item:&QueueItemData)->Option<OnlineRefresh>{
+        let identity=item.online_identity()?.clone();
+        let display=item.persisted_display().unwrap_or((None,None,None,None));
+        let access=meliora_core::online_sources::media_access(&identity);
+        Some(OnlineRefresh{retry:self.build_refresh_hook(identity,display,access.clone()),access})
+    }
+    #[cfg(not(feature="online_sources"))]
+    fn manual_prepare_refresh(&self,_item:&QueueItemData)->Option<OnlineRefresh>{None}
+
     /// 本地文件从不需要 URL 刷新；预备的行为与该钩子存在之前完全一致。
     #[cfg(not(feature = "online_sources"))]
     fn build_prepare_refresh(&self, _next_path: &Path) -> Option<OnlineRefresh> {
@@ -963,6 +997,7 @@ impl PlaybackThread {
         path: &Path,
         preserve_resampler: bool,
     ) -> Result<(), PlaybackStartError> {
+        self.cancel_manual_mix();
         // 启动恢复出来的在线曲目先行刷新：队列里的 HTTP 直链是跨进程持久化的
         // 签名 URL，必然已过期，直接打开只会吃一轮 403 再走下面的重试——
         // 实测那一轮白等 ~575ms，刷新 ~490ms，起播从 ~1.4s 才能开始。先刷新
@@ -1065,6 +1100,7 @@ impl PlaybackThread {
     /// 队列变更会使已预备的流失效。若下一条目是 HTTP 路径，预备会带上 URL 刷新钩子，
     /// 过期的签名 URL 在这个提前窗口内由预备线程自行救回（刷新 + 重开），不阻塞切换。
     fn maybe_prepare_next(&mut self) {
+        if self.manual_mix.is_some(){return;}
         if self.should_stop_after_current() || self.playback_settings.consume {
             return;
         }
@@ -1202,13 +1238,68 @@ impl PlaybackThread {
         }
     }
 
+    fn cancel_manual_mix(&mut self){
+        if self.manual_mix.take().is_some(){self.engine.drop_prepared();}
+    }
+    fn begin_manual_mix(&mut self,previous:bool,now:Instant)->bool{
+        if !self.playback_settings.smart_transition||self.playback_settings.replaygain.mode!=ReplayGainMode::Off||self.state()!=PlaybackState::Playing||self.duration_ms.is_none(){
+            self.cancel_manual_mix();return false;
+        }
+        let Some((from,item))=self.queue.manual_mix_target(previous)else{self.cancel_manual_mix();return false;};
+        let path=item.get_path().clone();let target_uid=item.uid();
+        if self.manual_mix.as_ref().is_some_and(|m|m.previous==previous&&m.from_uid==from&&m.target_uid==target_uid&&m.path==path){return true;}
+        self.cancel_manual_mix();
+        // Keep a correctly pre-opened decoder (including the natural mix),
+        // but discard and rewind any different speculative target.
+        self.engine.drop_prepared_unless_next(Some(&path));
+        let armed=self.duration_ms.is_some_and(|duration|self.engine.smart_manual(&path,duration));
+        if !armed && self.engine.prepared_for_manual(&path){
+            return false; // already proved incompatible; normal navigation
+        }
+        if !armed && !self.engine.is_next_prepared(){
+            if self.engine.prepare_rejected(&path){return false;}
+            let refresh=self.manual_prepare_refresh(&item);
+            self.engine.prepare_next_with_head(&path,refresh,true);
+            if !self.engine.is_next_prepared(){return false;}
+        }
+        self.manual_mix=Some(PendingManualMix{previous,from_uid:from,target_uid,queue_revision:self.core_revision,path,deadline:now+MANUAL_MIX_WAIT,armed});
+        true
+    }
+    fn service_manual_mix(&mut self,now:Instant){
+        let Some(m)=self.manual_mix.as_ref()else{return;};
+        if self.state()!=PlaybackState::Playing||!self.playback_settings.smart_transition||self.playback_settings.replaygain.mode!=ReplayGainMode::Off
+            ||m.queue_revision!=self.core_revision||self.core_current_uid()!=Some(m.from_uid){
+            self.cancel_manual_mix();return;
+        }
+        if m.armed{
+            if !self.engine.manual_mix_plan_for(&m.path){self.cancel_manual_mix();}
+            return;
+        }
+        let path=m.path.clone();
+        if self.duration_ms.is_some_and(|duration|self.engine.smart_manual(&path,duration)){
+            self.manual_mix.as_mut().unwrap().armed=true;return;
+        }
+        if now>=m.deadline||self.engine.prepared_for_manual(&path)||!self.engine.is_next_prepared(){
+            self.finish_manual_mix(false);
+        }
+    }
+    fn finish_manual_mix(&mut self,mixed:bool)->bool{
+        let Some(m)=self.manual_mix.take()else{return false;};
+        let Some((index,path))=self.queue.commit_manual_mix(m.previous,m.from_uid,m.target_uid,&m.path)else{
+            self.engine.drop_prepared();return false;
+        };
+        // Retain the exact prepared decoder and any unconsumed PCM prefix.
+        self.engine.drop_prepared_unless_next(Some(&path));
+        self.open_or_log_resampled(&path,mixed&&m.armed);
+        self.send_event(PlaybackEvent::QueuePositionChanged(index));
+        true
+    }
+
     /// 跳到队列中的下一曲。
     fn next(&mut self, user_initiated: bool, preserve_resampler: bool) {
         if user_initiated {
             self.set_stop_after_current(false);
-            if self.playback_settings.smart_transition&&self.playback_settings.replaygain.mode==ReplayGainMode::Off{
-                if let (Some(next),Some(duration))=(self.queue.smart_next_path(true),self.duration_ms){if self.engine.smart_manual(&next,duration){return;}}
-            }
+            if self.begin_manual_mix(false,Instant::now()){return;}
         }
 
         if self.playback_settings.consume
@@ -1313,6 +1404,7 @@ impl PlaybackThread {
             return;
         }
 
+        if self.begin_manual_mix(true,Instant::now()){return;}
         match self.queue.previous() {
             QueueNavigationResult::Changed {
                 index,
@@ -1694,6 +1786,7 @@ impl PlaybackThread {
 
     /// 跳转到指定时间戳（单位：秒）。
     fn seek(&mut self, timestamp: f64) {
+        self.cancel_manual_mix();
         if self.endless.waiting_next {
             self.invalidate_endless();
             if self.state() == PlaybackState::Stopped { self.stop(); return; }
@@ -1738,6 +1831,7 @@ impl PlaybackThread {
 
     /// 跳转到队列中的指定下标。
     fn jump(&mut self, index: usize) {
+        self.cancel_manual_mix();
         match self.queue.jump(index) {
             JumpResult::Jumped { path } => {
                 self.set_stop_after_current(false);
@@ -1756,6 +1850,7 @@ impl PlaybackThread {
     /// 忽略随机播放，跳转到队列中的指定下标：播放的是原始队列里该下标上的条目，
     /// 而不是洗牌后的条目。返回是否打开了曲目。
     fn jump_unshuffled(&mut self, index: usize) -> bool {
+        self.cancel_manual_mix();
         match self.queue.jump_unshuffled(index) {
             JumpResult::Jumped { path } => {
                 self.set_stop_after_current(false);
@@ -1890,6 +1985,7 @@ impl PlaybackThread {
 
     /// 停止当前播放。
     fn stop(&mut self) {
+        self.cancel_manual_mix();
         self.error_skip_at = None;
         self.error_waiting_endless = false;
         self.invalidate_endless();
@@ -1974,6 +2070,7 @@ impl PlaybackThread {
     }
 
     fn set_playback_mode(&mut self, mode: PlaybackMode) {
+        self.cancel_manual_mix();
         let waiting_idle = self.endless.waiting_next && self.state() == PlaybackState::Stopped;
         self.invalidate_endless();
         if waiting_idle { self.stop(); }
@@ -2171,6 +2268,7 @@ impl PlaybackThread {
                 true
             }
             EngineCycleResult::Eof => {
+                if self.finish_manual_mix(true){return true;}
                 if self.should_stop_after_current() {
                     info!("EOF, stopping after current track");
                     self.consume_current_track();
@@ -2182,11 +2280,13 @@ impl PlaybackThread {
                 true
             }
             EngineCycleResult::FatalError(msg) => {
+                self.cancel_manual_mix();
                 error!("Fatal media error in audio engine: {}", msg);
                 self.fail_track(false, true);
                 true
             }
             EngineCycleResult::DeviceFatalError(msg) => {
+                self.cancel_manual_mix();
                 error!("Fatal output error in audio engine: {}", msg);
                 // Even during a previously active recovery window, the cause
                 // comes from the engine's typed result, not a timing heuristic.
@@ -2194,6 +2294,7 @@ impl PlaybackThread {
                 true
             }
             EngineCycleResult::SelectedOutputDisconnected => {
+                self.cancel_manual_mix();
                 self.pause();
                 true
             }
@@ -2225,6 +2326,28 @@ impl PlaybackThread {
     /// drop 在同一轮的 is_next_prepared 早退门之前落地，真下一首当轮即可重新
     /// 布防，无空窗。
     fn handle_prepared_report(&mut self, report: PrepareReport) {
+        if let Some(m)=self.manual_mix.as_ref(){
+            let current=self.queue.manual_mix_target(m.previous);
+            if current.as_ref().is_none_or(|(from,item)|*from!=m.from_uid||item.uid()!=m.target_uid||item.get_path()!=&m.path)||report.requested!=m.path{
+                self.cancel_manual_mix();return;
+            }
+            let item=&current.as_ref().unwrap().1;
+            #[cfg(feature="online_sources")]
+            {
+                let access=self.manual_prepare_refresh(item).map(|r|r.access).unwrap_or_default();
+                if access!=report.access{self.cancel_manual_mix();return;}
+                if report.path!=report.requested{
+                    if !self.queue.replace_manual_mix_path(m.previous,m.from_uid,m.target_uid,&report.requested,report.path.clone()){
+                        self.cancel_manual_mix();return;
+                    }
+                    self.manual_mix.as_mut().unwrap().path=report.path;
+                }
+            }
+            #[cfg(not(feature="online_sources"))]
+            {let _=item;if report.path!=report.requested{self.cancel_manual_mix();return;}}
+            return;
+        }
+
         // A queue edit can replace an item with the same URL but another
         // identity. Never write a completed refresh into that new authority.
         #[cfg(feature = "online_sources")]
@@ -2283,7 +2406,7 @@ impl PlaybackThread {
             }
         }
 
-        if matches!(event,PlaybackEvent::QueueUpdated){self.core_revision=self.core_revision.wrapping_add(1);}
+        if matches!(event,PlaybackEvent::QueueUpdated){self.cancel_manual_mix();self.core_revision=self.core_revision.wrapping_add(1);}
         if matches!(event, PlaybackEvent::QueueUpdated | PlaybackEvent::QueuePositionChanged(_) | PlaybackEvent::SongChanged(_)) {
             let canceled_wait = self.endless.waiting_next;
             self.invalidate_endless();
@@ -2338,6 +2461,7 @@ mod tests {
             events_tx: events_tx.clone(),
             last_timestamp: u64::MAX,
             last_mixing: false,
+            manual_mix:None,
             last_broadcast_timestamp: u64::MAX,
             position_broadcast_active: true,
             core_history: None,
@@ -2909,6 +3033,49 @@ mod tests {
             Some(0),
             "device backoff must not advance the queue"
         );
+        thread.engine.stop();
+    }
+
+    fn manual_fixture()->(TestDir,PlaybackThread,UnboundedReceiver<PlaybackEvent>){
+        register_test_media_providers();configure_dummy_device(48_000,"S16",2);
+        let dir=TestDir::new("listenfree-manual-wait-real");
+        let items=(0..3).map(|i|{let path=dir.join(&format!("manual{i}.wav"));let pcm=(0..48_000*16).flat_map(|_|if i==1{[12000i16,0]}else{[0,12000i16]}).collect::<Vec<_>>();
+            write_wav_i16(&path,48_000,2,&pcm);QueueItemData::new(path,Some(i as i64),Some(i as i64))}).collect();
+        let(mut thread,events)=thread_with_queue(items);
+        let settings=PlaybackSettings{smart_transition:true,prev_track_jump_first:false,..Default::default()};
+        thread.engine.configure_initial_output(&settings);thread.engine.initialize().unwrap();thread.settings_changed(settings);thread.set_playback_mode(PlaybackMode::LoopAll);
+        thread.jump(1);assert_eq!(thread.queue.current_position(),Some(1));assert!(thread.play_audio());
+        (dir,thread,events)
+    }
+    #[test]
+    fn manual_previous_wait_and_mix_commit_exact_previous_occurrence(){
+        let _guard=engine_lock();let(_dir,mut thread,mut events)=manual_fixture();let active=thread.queue.current_path().unwrap();
+        thread.previous();
+        assert_eq!(thread.queue.current_position(),Some(1));assert_eq!(thread.engine.current_path(),Some(active.as_path()));
+        assert!(thread.manual_mix.as_ref().is_some_and(|m|m.previous));
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while thread.manual_mix.as_ref().is_some_and(|m|!m.armed){
+            if let Some(report)=thread.engine.poll_prepared(){assert!(report.succeeded);thread.handle_prepared_report(report);}
+            thread.service_manual_mix(Instant::now());assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(thread.manual_mix.as_ref().is_some_and(|m|m.armed));assert_eq!(thread.queue.current_position(),Some(1));
+        let mut max_mix=0;for _ in 0..100_000{thread.main_loop();max_mix=max_mix.max(thread.engine.smart_mix_frames());if thread.queue.current_position()==Some(0){break;}}
+        assert_eq!(thread.queue.current_position(),Some(0));assert!(thread.manual_mix.is_none());
+        assert!(max_mix>48_000*3,"actual prior track PCM overlap must exceed 3 seconds");
+        assert!(thread.engine.position_ms().unwrap_or(0)>=3900);
+        let edges:Vec<_>=std::iter::from_fn(||events.try_recv().ok()).filter_map(|e|if let PlaybackEvent::MixingChanged(v)=e{Some(v)}else{None}).collect();assert_eq!(edges,[true,false]);
+        thread.engine.stop();
+    }
+    #[test]
+    fn manual_next_wait_is_bounded_and_seek_cancels(){
+        let _guard=engine_lock();let(_dir,mut thread,_events)=manual_fixture();
+        thread.next(true,false);let deadline=thread.manual_mix.as_ref().unwrap().deadline;
+        thread.service_manual_mix(deadline-Duration::from_millis(1));assert_eq!(thread.queue.current_position(),Some(1));
+        thread.seek(1.);assert!(thread.manual_mix.is_none());assert_eq!(thread.queue.current_position(),Some(1));
+        // A different direction clears the old in-flight decoder and does
+        // not consume next/previous history until its exact fallback commit.
+        thread.previous();let deadline=thread.manual_mix.as_ref().unwrap().deadline;
+        thread.service_manual_mix(deadline);assert!(thread.manual_mix.is_none());assert_eq!(thread.queue.current_position(),Some(0));
         thread.engine.stop();
     }
 

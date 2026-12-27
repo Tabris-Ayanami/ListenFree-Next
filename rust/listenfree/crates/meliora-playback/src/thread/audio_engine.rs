@@ -1541,6 +1541,16 @@ impl AudioEngine {
 
     #[cfg(test)] pub(crate) fn smart_tail_end_for_test(&self)->Option<u64>{self.smart_tail_end}
     #[cfg(test)] pub(crate) fn smart_consumed_head_for_test(&self)->usize{self.prepared.as_ref().map_or(0,|p|p.consumed_head)}
+    /// A manual request only waits for an in-flight preparation. Once its
+    /// exact decoder has returned, format/PCM compatibility can be decided
+    /// immediately instead of delaying a known ordinary switch.
+    pub(crate) fn prepared_for_manual(&self,path:&Path)->bool {
+        self.prepared.as_ref().is_some_and(|p|p.path==path)
+    }
+    pub(crate) fn manual_mix_plan_for(&self,path:&Path)->bool{
+        self.smart_plan.as_ref().is_some_and(|p|p.next_path==path)
+    }
+
     pub(crate) fn smart_manual(&mut self,next:&Path,duration:u64)->bool{
         if !self.smart_enabled||self.state!=EngineState::Playing||self.smart_finished{return false;}
         let duration=if self.media.current_path().is_some_and(meliora_core::media::is_http_path){

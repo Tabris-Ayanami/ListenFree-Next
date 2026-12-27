@@ -707,6 +707,45 @@ impl QueueManager {
         }
         let aa=a.get_db_album_id();let ba=b.get_db_album_id();aa.is_none()||ba.is_none()||aa==ba
     }
+    /// A manual next/previous is different from natural repeat-one.
+    /// Keep the two occurrence UIDs until the same-stream handoff commits.
+    /// An unpredictable shuffle-history boundary falls back to normal
+    /// navigation; do not consume/re-randomize history merely to speculate.
+    pub(crate) fn manual_mix_target(&self,previous:bool)->Option<(u64,QueueItemData)> {
+        let queue=self.queue.read_recovered();
+        let active=Self::cursor_index(queue.len(),self.queue_next)?;
+        let predictable_wrap=self.repeat_list_boundary()
+            && (!self.shuffle||!self.playback_settings.clear_shuffle_history);
+        let target=if previous{
+            self.previous_candidate(&queue,active)
+                .or_else(||predictable_wrap.then(||self.last_candidate(&queue)).flatten())
+        }else{
+            self.next_candidate(&queue,self.queue_next)
+                .or_else(||predictable_wrap.then(||self.first_candidate(&queue)).flatten())
+        }?;
+        let a=&queue[active];let b=&queue[target];
+        if active==target||a.get_path()==b.get_path()||!Self::smart_track_candidate(a)||!Self::smart_track_candidate(b){return None;}
+        Some((a.uid(),b.clone()))
+    }
+
+    /// Refresh only the exact pending occurrence, checking the source path
+    /// again before mutating the COW queue snapshot.
+    #[cfg(feature="online_sources")]
+    pub(crate) fn replace_manual_mix_path(&self,previous:bool,from:u64,to:u64,expected:&Path,fresh:PathBuf)->bool{
+        if !self.manual_mix_target(previous).is_some_and(|(uid,item)|uid==from&&item.uid()==to&&item.get_path().as_path()==expected){return false;}
+        let mut queue=self.queue.write_recovered();
+        let Some(index)=queue.iter().position(|v|v.uid()==to&&v.get_path().as_path()==expected)else{return false;};
+        Arc::make_mut(&mut queue)[index].replace_path(fresh);true
+    }
+
+    /// No path-only or index-only commit, even if another occurrence points
+    /// to the same media. This is called by the sole playback thread.
+    pub(crate) fn commit_manual_mix(&mut self,previous:bool,from:u64,to:u64,expected:&Path)->Option<(usize,PathBuf)> {
+        if !self.manual_mix_target(previous).is_some_and(|(uid,item)|uid==from&&item.uid()==to&&item.get_path().as_path()==expected){return None;}
+        let index=self.queue.read_recovered().iter().position(|v|v.uid()==to&&v.get_path().as_path()==expected)?;
+        match self.jump(index){JumpResult::Jumped{path}=>Some((index,path)),_=>None}
+    }
+
     pub(crate) fn smart_next_path(&self,manual:bool)->Option<PathBuf>{
         let queue=self.queue.read_recovered();let active=Self::cursor_index(queue.len(),self.queue_next)?;let next=self.peek_next_index(&queue)?;
         if active==next{return None;}let a=queue.get(active)?;let b=queue.get(next)?;
@@ -2147,6 +2186,18 @@ mod tests {
                 .expect("valid queue item")
             })
             .collect()
+    }
+
+    #[test]
+    fn manual_mix_target_does_not_advance_until_exact_occurrence_commit(){
+        let dir=TestDir::new("lf-manual-uid-guard");let items=playable_items(&dir,&[1,2,3]);
+        let first=items[0].uid();let current=items[1].uid();let third=items[2].uid();
+        let(mut q,_)=manager_with_queue_and_session_watch(items);q.set_position(1);
+        let(from,prior)=q.manual_mix_target(true).unwrap();assert_eq!((from,prior.uid()),(current,first));
+        let(_,next)=q.manual_mix_target(false).unwrap();assert_eq!(next.uid(),third);assert_eq!(q.current_position(),Some(1));
+        assert!(q.commit_manual_mix(true,from,third,prior.get_path()).is_none());assert_eq!(q.current_position(),Some(1));
+        assert_eq!(q.commit_manual_mix(true,from,first,prior.get_path()).unwrap().0,0);
+        assert_eq!(q.current_position(),Some(0));assert!(q.commit_manual_mix(true,from,first,prior.get_path()).is_none());
     }
 
     #[cfg(feature="online_sources")]
