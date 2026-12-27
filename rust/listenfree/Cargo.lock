@@ -4399,6 +4399,7 @@ dependencies = [
  "lofty",
  "md-5 0.11.0",
  "meliora-test-support",
+ "mimalloc",
  "num-bigint-dig",
  "qrcode",
  "quick-xml",

@@ -8,6 +8,11 @@
 
 #![allow(non_camel_case_types, non_snake_case)]
 
+// Link the native symbols where the FFI is declared. MSVC also resolves
+// these references in member tests that do not install the GUI allocator.
+#[cfg(windows)]
+extern crate mimalloc as _;
+
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void};
