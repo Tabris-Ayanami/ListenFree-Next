@@ -1304,3 +1304,42 @@ fn resize_keeps_expanded_detail_centered_without_changing_selection_identity() {
     assert!(state.set_viewport(1400.,900.).is_empty());
     assert_eq!(state.pan(),pan);
 }
+
+#[test]
+fn mosaic_context_menu_original_fade_and_noninteractive_exit() {
+    let menu = MosaicContextMenuState { track_id: 9, album_id: 3, generation: 1,
+        request_token: 7, row_index: 0, cursor_x: 20., cursor_y: 30., is_local: true, is_radio: false };
+    let mut presentation = MosaicMenuPresentation::default();
+    let cfg = MosaicConfig::default();
+    let (_, a, live) = presentation.sample(Some(&menu), 0., cfg).unwrap();
+    assert!(live && a == 0. && presentation.is_animating());
+    let (_, a, live) = presentation.sample(Some(&menu), 60., cfg).unwrap();
+    assert!(live && (a - 0.5).abs() < 1e-6);
+    let (_, a, live) = presentation.sample(None, 60., cfg).unwrap();
+    assert!(!live && (a - 0.5).abs() < 1e-6);
+    let (_, a, live) = presentation.sample(None, 110., cfg).unwrap();
+    assert!(!live && (a - 0.25).abs() < 1e-6);
+    let (_, a, live) = presentation.sample(Some(&menu), 110., cfg).unwrap();
+    assert!(live && (a - 0.25).abs() < 1e-6);
+    let (_, a, live) = presentation.sample(Some(&menu), 230., cfg).unwrap();
+    assert!(live && a == 1. && !presentation.is_animating());
+    assert!(!presentation.sample(None, 240., cfg).unwrap().2);
+    assert!(presentation.sample(None, 340., cfg).is_none());
+    assert!(!presentation.is_animating());
+
+    let bright = MosaicConfig { bright_motion_style: true, ..cfg };
+    presentation.sample(Some(&menu), 400., bright);
+    assert!((presentation.sample(Some(&menu), 443., bright).unwrap().1 - 0.5).abs() < 1e-6);
+    let reduced = MosaicConfig { reduced_motion: true, ..cfg };
+    assert_eq!(presentation.sample(Some(&menu), 445., reduced).unwrap().1, 1.);
+    assert!(presentation.sample(None, 446., reduced).is_none());
+    assert!(!presentation.is_animating());
+
+    presentation.sample(Some(&menu), 500., cfg);
+    presentation.sample(Some(&menu), 620., cfg);
+    presentation.sample(None, 620., cfg);
+    let next = MosaicContextMenuState { track_id: 11, cursor_x: 80., ..menu.clone() };
+    let (shown, a, live) = presentation.sample(Some(&next), 650., cfg).unwrap();
+    assert_eq!(shown.track_id, 11);
+    assert!(live && a == 0.);
+}

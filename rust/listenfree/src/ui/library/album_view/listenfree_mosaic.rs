@@ -37,7 +37,8 @@
 //!   sampled before rendering its sharp text and controls.
 //! - **Cursor & title clamp**: GPUI CE OpenHand/ClosedHand and 2-line clamp follow the original QML.
 //! - **Zero idle redraws**: `window.request_animation_frame()` is called only
-//!   while camera pan, expansion/collapse, or round-button scale animators run.
+//!   while camera pan, expansion/collapse, round-button scale or the original
+//!   menu enter/exit opacity animators run.
 //! - **Full-window overlay coordinate assumption**: mirrors `AppShell.qml:809`
 //!   (`anchors.fill: parent`) when clamping right-click `SongContextMenu` bounds.
 
@@ -51,7 +52,7 @@ use std::{path::Path, rc::Rc, time::Instant};
 use gpui::{
     AnyElement, App, AppContext, Context, StyledImage, ClickEvent, CursorStyle, ElementId, FocusHandle, Focusable, FontWeight, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, ParentElement, Render, ScrollWheelEvent, SharedString, StatefulInteractiveElement,
+    ObjectFit, ParentElement, Render, ScrollHandle, ScrollWheelEvent, SharedString, StatefulInteractiveElement,
     Styled, UniformListScrollHandle, Window, div, img, linear_color_stop, linear_gradient, point,
     prelude::FluentBuilder, px, rgb, rgba, uniform_list,
 };
@@ -63,6 +64,7 @@ use crate::ui::components::{
 };
 
 use self::layout::{CoverTarget, MosaicPalette, MosaicStrings};
+use self::model::MosaicMenuPresentation;
 pub use self::layout::{MosaicLocale, MosaicTrackCommand};
 pub use self::model::{
     EasingKind, MosaicAlbumItem, MosaicConfig, MosaicContextMenuState, MosaicDragState,
@@ -225,6 +227,8 @@ pub struct ListenFreeAlbumMosaic {
     origin_instant: Instant,
     play_all_btn: ButtonScaleState,
     close_btn: ButtonScaleState,
+    menu_presentation: MosaicMenuPresentation,
+    menu_scroll: ScrollHandle,
     on_event: Option<MosaicEventHandler>,
     destructive_commands_available: bool,
 }
@@ -249,6 +253,8 @@ impl ListenFreeAlbumMosaic {
             origin_instant: Instant::now(),
             play_all_btn: ButtonScaleState::default(),
             close_btn: ButtonScaleState::default(),
+            menu_presentation: MosaicMenuPresentation::default(),
+            menu_scroll: ScrollHandle::new(),
             on_event: None,
             destructive_commands_available: true,
         }
@@ -855,6 +861,7 @@ impl ListenFreeAlbumMosaic {
                             )
                         {
                             let _ = this.state.select_track_bound(binding);
+                            this.menu_scroll.set_offset(point(px(0.), px(0.)));
                             this.focus_handle.focus(window, cx);
                             cx.notify();
                         }
@@ -1327,6 +1334,8 @@ impl ListenFreeAlbumMosaic {
         viewport_w: f32,
         viewport_h: f32,
         palette: MosaicPalette,
+        opacity: f32,
+        interactive: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let cfg = self.state.config();
@@ -1403,7 +1412,7 @@ impl ListenFreeAlbumMosaic {
                         .px(px(layout::MENU_ITEM_HORIZONTAL_PADDING))
                         .flex()
                         .items_center()
-                        .when(enabled, |this| {
+                        .when(enabled && interactive, |this| {
                             this.cursor_pointer()
                                 .hover(move |s| s.bg(rgba(hover_rgba)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1428,11 +1437,24 @@ impl ListenFreeAlbumMosaic {
             list = list.child(row);
         }
 
+        let content = if interactive {
+            div().id("mosaic-context-menu-scroll").size_full()
+                .overflow_y_scroll().overflow_x_hidden().track_scroll(&self.menu_scroll)
+                .child(list)
+                .into_any_element()
+        } else {
+            // The visual exit retains its scroll offset, but does not install
+            // a scroll hitbox or invoke any old command listeners.
+            div().relative().size_full().overflow_hidden()
+                .child(list.absolute().top(self.menu_scroll.offset().y)
+                    .left_0().right_0().h(px(m.content_height)))
+                .into_any_element()
+        };
         div()
             .id("mosaic-context-menu-backdrop")
             .absolute()
             .inset_0()
-            .occlude()
+            .when(interactive, |d| d.occlude()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -1451,12 +1473,13 @@ impl ListenFreeAlbumMosaic {
             )
             // A modal scrim stops the wheel from panning the album wall. The
             // inner scroll viewport still receives its normal scroll action.
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation()))
             .child(
                 div()
                     .id("mosaic-song-context-menu")
-                    .role(gpui::Role::Menu)
+                    .when(interactive, |d| d.role(gpui::Role::Menu))
                     .absolute()
+                    .opacity(opacity.clamp(0., 1.))
                     .left(px(m.x))
                     .top(px(m.y))
                     .w(px(m.width))
@@ -1469,7 +1492,7 @@ impl ListenFreeAlbumMosaic {
                     .shadow_lg()
                     .overflow_hidden()
                     .p(px(layout::MENU_PADDING))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    .when(interactive, |d| d.on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
                     .on_mouse_down(MouseButton::Right, |_, _, cx| {
@@ -1479,13 +1502,11 @@ impl ListenFreeAlbumMosaic {
                         if this.state.close_context_menu() {
                             cx.notify();
                         }
-                    }))
+                    })))
                     // Original ContextMenu.qml places the content column in a
                     // clipped Flickable inset 6px on each edge. Keep all rows
                     // reachable when the window is shorter than the menu.
-                    .child(div().id("mosaic-context-menu-scroll")
-                        .size_full().overflow_y_scroll().overflow_x_hidden()
-                        .child(list)),
+                    .child(content),
             )
             .into_any_element()
     }
@@ -1553,8 +1574,10 @@ impl Render for ListenFreeAlbumMosaic {
             ))
         });
 
-        let context_menu_overlay = self.state.context_menu().cloned().map(|menu| {
-            self.render_context_menu(&menu, viewport_w as f32, viewport_h as f32, palette, cx)
+        let menu_sample = self.menu_presentation.sample(self.state.context_menu(), now_ms, cfg);
+        if self.menu_presentation.is_animating() { window.request_animation_frame(); }
+        let context_menu_overlay = menu_sample.map(|(menu, opacity, interactive)| {
+            self.render_context_menu(&menu, viewport_w as f32, viewport_h as f32, palette, opacity, interactive, cx)
         });
 
         let empty_visible = albums.is_empty();

@@ -184,6 +184,7 @@ pub enum MosaicEvent {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EasingKind {
+    Linear,
     OutCubic,
     RoundButtonBezier,
 }
@@ -276,6 +277,7 @@ impl ValueAnimator {
             return (self.value, true);
         }
         let eased = match self.easing {
+            EasingKind::Linear => t,
             EasingKind::OutCubic => layout::ease_out_cubic(t),
             EasingKind::RoundButtonBezier => layout::ease_round_button_scale(t),
         };
@@ -618,6 +620,49 @@ pub struct MosaicContextMenuState {
     pub cursor_y: f32,
     pub is_local: bool,
     pub is_radio: bool,
+}
+
+/// Original ContextMenu.qml popup opacity: 120ms enter, 100ms exit,
+/// both scaled by AppTheme.duration. A closing snapshot is visual only:
+/// the live model has already dropped its command authority.
+#[derive(Clone, Debug)]
+pub struct MosaicMenuPresentation {
+    menu: Option<MosaicContextMenuState>,
+    interactive: bool,
+    fade: ValueAnimator,
+}
+impl Default for MosaicMenuPresentation {
+    fn default() -> Self {
+        Self { menu: None, interactive: false, fade: ValueAnimator::new(0., EasingKind::Linear) }
+    }
+}
+impl MosaicMenuPresentation {
+    pub fn sample(&mut self, current: Option<&MosaicContextMenuState>, now_ms: f64, cfg: MosaicConfig) -> Option<(MosaicContextMenuState, f32, bool)> {
+        self.fade.advance(now_ms);
+        match current {
+            Some(menu) if self.menu.as_ref() != Some(menu) => {
+                self.menu = Some(menu.clone());
+                self.interactive = true;
+                self.fade.snap(0.);
+                self.fade.animate_to(1., now_ms, 120., cfg.motion_enabled, cfg.bright_motion_style, cfg.reduced_motion);
+            }
+            Some(_) if !self.interactive => {
+                self.interactive = true;
+                self.fade.animate_to(1., now_ms, 120., cfg.motion_enabled, cfg.bright_motion_style, cfg.reduced_motion);
+            }
+            None if self.interactive => {
+                self.interactive = false;
+                self.fade.animate_to(0., now_ms, 100., cfg.motion_enabled, cfg.bright_motion_style, cfg.reduced_motion);
+            }
+            _ => {}
+        }
+        if !cfg.motion_active() { self.fade.snap(if self.interactive {1.} else {0.}); }
+        if !self.interactive && !self.fade.is_animating() && self.fade.value() <= 0. {
+            self.menu = None;
+        }
+        self.menu.clone().map(|menu| (menu, self.fade.value() as f32, self.interactive))
+    }
+    pub fn is_animating(&self) -> bool { self.fade.is_animating() }
 }
 
 /// Complete device-independent controller for `ListenFreeAlbumMosaic`.
