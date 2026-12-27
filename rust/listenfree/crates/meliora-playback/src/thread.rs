@@ -2663,6 +2663,8 @@ mod tests {
         let _stop = StopServer(cancelled.clone());
         let requests = Arc::new(AtomicUsize::new(0));
         let worker_requests = requests.clone();
+        let expired_requests = Arc::new(AtomicUsize::new(0));
+        let worker_expired = expired_requests.clone();
         let worker = std::thread::spawn(move || {
             while !cancelled.load(Ordering::Relaxed) {
                 let (mut conn, _) = match listener.accept() {
@@ -2672,6 +2674,7 @@ mod tests {
                     }
                     Err(e) => panic!("diagnostic listener: {e}"),
                 };
+                conn.set_nonblocking(false).unwrap();
                 conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                 conn.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
                 let mut req = Vec::new();
@@ -2681,6 +2684,15 @@ mod tests {
                     req.push(b[0]);
                 }
                 let req = String::from_utf8_lossy(&req);
+                if req.starts_with("GET /expired.flac ") {
+                    let status = if worker_expired.fetch_add(1, Ordering::SeqCst) == 0 {
+                        "403 Forbidden"
+                    } else {
+                        "410 Gone"
+                    };
+                    let _ = write!(conn, "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                }
                 if !req.starts_with("GET /fresh.flac ") { continue; }
                 let offset = req.lines().find_map(|l| {
                     let l = l.to_ascii_lowercase();
@@ -2707,11 +2719,34 @@ mod tests {
         };
         assert!(!denied.succeeded);
         thread.engine.clear_prepare_failure_cooldown();
+        use super::media_controller::{MediaController, OpenPurpose};
+        let expired = PathBuf::from(format!("{origin}/expired.flac"));
         let url = PathBuf::from(format!("{origin}/fresh.flac"));
+        let access = MediaAccess::Fixture { origin };
+        // An explicit denial and a cancelled preparation cannot invoke the
+        // resolver. An unchanged transport cannot issue a second GET.
+        for cancelled in [false, true] {
+            assert!(MediaController::open_stream_with_transport(
+                &expired, Some(Arc::new(|| panic!("forbidden renewal"))),
+                OpenPurpose::Prepare, access.clone(), Some(&AtomicBool::new(cancelled)),
+            ).is_err());
+        }
+        let same = expired.clone();
+        assert!(MediaController::open_stream(
+            &expired, Some(Arc::new(move || Some(same.clone()))),
+            OpenPurpose::Playback, access.clone(),
+        ).is_err());
+        assert_eq!(expired_requests.load(Ordering::SeqCst), 3);
+
+        // The first signed transport is already gone before the initial GET.
+        // Preparation renews it once. Attach must consume the renewed stream.
         let resolves = Arc::new(AtomicUsize::new(0));
         let count = resolves.clone();
-        let retry = Arc::new(move || { count.fetch_add(1, Ordering::Relaxed); Some(url.clone()) });
-        let hook = OnlineRefresh { access: MediaAccess::Fixture { origin }, retry };
+        let retry = Arc::new(move || {
+            let n = count.fetch_add(1, Ordering::Relaxed);
+            Some(if n == 0 { expired.clone() } else { url.clone() })
+        });
+        let hook = OnlineRefresh { access, retry };
         thread.engine.prepare_next(&marker, Some(hook.clone()));
         let deadline = Instant::now() + Duration::from_secs(8);
         let report = loop {
@@ -2722,13 +2757,20 @@ mod tests {
         assert!(report.succeeded);
         assert_eq!(report.requested, marker);
         assert_eq!(report.path, marker);
-        assert_eq!(resolves.load(Ordering::Relaxed), 1);
+        assert_eq!(resolves.load(Ordering::Relaxed), 2);
         thread.engine.open(&marker, false, Some(hook.clone())).unwrap();
         assert_eq!(thread.engine.current_path(), Some(marker.as_path()));
-        assert_eq!(resolves.load(Ordering::Relaxed), 1, "prepared attach must not re-resolve");
+        assert_eq!(resolves.load(Ordering::Relaxed), 2, "prepared attach must not re-resolve");
         thread.engine.seek(1.0).unwrap();
         crate::tests::harness::run_to_eof(&mut thread.engine, 5000);
         assert!(requests.load(Ordering::Relaxed) > 0);
+
+        // The same exact one-shot renewal applies to a cold marker open.
+        thread.engine.stop();
+        resolves.store(0, Ordering::Relaxed);
+        thread.engine.open(&marker, false, Some(hook.clone())).unwrap();
+        assert_eq!(thread.engine.current_path(), Some(marker.as_path()));
+        assert_eq!(resolves.load(Ordering::Relaxed), 2);
         thread.engine.prepare_next(&marker, Some(hook.clone()));
         thread.engine.drop_prepared();
         assert!(thread.engine.poll_prepared().is_none());

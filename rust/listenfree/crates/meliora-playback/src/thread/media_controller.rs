@@ -20,6 +20,8 @@ use meliora_core::{
     },
 };
 
+type StreamParts = (Box<dyn MediaStream>, Option<u64>, Option<MediaLease>);
+
 pub struct CompleteMetadata {
     pub metadata: Box<Metadata>,
     pub album_art: Option<Arc<[u8]>>,
@@ -78,27 +80,56 @@ impl MediaController {
         refresh: Option<meliora_core::media::http_source::MediaUrlRefresh>,
         purpose: OpenPurpose,
         access: MediaAccess,
-    ) -> Result<(Box<dyn MediaStream>, Option<u64>, Option<MediaLease>), PlaybackStartError> {
+    ) -> Result<StreamParts, PlaybackStartError> {
+        Self::open_stream_with_transport(path, refresh, purpose, access, None)
+            .map(|(stream, _)| stream)
+    }
+
+    /// A refreshed Bili URL replaces the previous transport in its broker.
+    /// Give preparation the actual validated transport for attach, while
+    /// keeping queue identity and the visible path on the opaque marker.
+    pub(super) fn open_stream_with_transport(
+        path: &Path,
+        refresh: Option<meliora_core::media::http_source::MediaUrlRefresh>,
+        purpose: OpenPurpose,
+        access: MediaAccess,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(StreamParts, Option<PathBuf>), PlaybackStartError> {
         #[cfg(feature = "online_sources")]
         if !access.validate_path(path) {return Err(PlaybackStartError::MediaError("media access denied".into()));}
         let lease=meliora_core::media::local_write_lease::reader(path).map_err(|e|PlaybackStartError::MediaError(format!("Cannot coordinate local tag access: {e}")))?;
         // 远端 HTTP(S) 流绕过基于文件的提供者查找
         #[cfg(feature = "online_sources")]
-        let src = if meliora_core::media::is_http_path(path) {
-            meliora_core::media::http_source::open_http_media_with_access(
-                path,
-                refresh,
-                purpose == OpenPurpose::Playback,
-                access,
-            )
-            .map(Some)
+        let (src, renewed) = if meliora_core::media::is_http_path(path) {
+            use meliora_core::media::http_source::{ExpiredMediaLink, open_http_media_with_access};
+            let cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+            let first = open_http_media_with_access(
+                path, refresh.clone(), purpose == OpenPurpose::Playback, access.clone(),
+            );
+            if first.as_ref().is_err_and(|error| error.is::<ExpiredMediaLink>())
+                && !cancelled()
+                && access.can_resolve_queue_marker()
+                && access.validate_path(path)
+                && let Some(fresh) = refresh.and_then(|resolve| resolve())
+                && !cancelled()
+                && fresh.as_os_str() != path.as_os_str()
+                && access.can_resolve_queue_marker()
+                && access.validate_path(&fresh)
+            {
+                // Consume the one renewal allowance. No recursion, third GET
+                // or ambient cache fallback if the replacement also expires.
+                let second = open_http_media_with_access(&fresh, None, false, access);
+                (second.map(Some), Some(fresh))
+            } else {
+                (first.map(Some), None)
+            }
         } else {
-            try_open_media(path, MediaProviderFeatures::PROVIDES_DECODER)
+            (try_open_media(path, MediaProviderFeatures::PROVIDES_DECODER), None)
         };
         #[cfg(not(feature = "online_sources"))]
-        let _ = (refresh, purpose, access);
+        let _ = (refresh, purpose, access, cancel);
         #[cfg(not(feature = "online_sources"))]
-        let src = try_open_media(path, MediaProviderFeatures::PROVIDES_DECODER);
+        let (src, renewed) = (try_open_media(path, MediaProviderFeatures::PROVIDES_DECODER), None);
 
         let src =
             src.map_err(|e| PlaybackStartError::MediaError(format!("Unable to open media: {e}")))?;
@@ -118,7 +149,7 @@ impl MediaController {
             .map_err(|e| PlaybackStartError::MediaError(format!("Unable to get channels: {e}")))?;
 
         let duration_ms = media_stream.duration_ms().ok();
-        Ok((media_stream, duration_ms, lease))
+        Ok(((media_stream, duration_ms, lease), renewed))
     }
 
     /// 打开媒体文件并准备好播放。

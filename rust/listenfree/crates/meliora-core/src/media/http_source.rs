@@ -75,6 +75,16 @@ const FILL_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// 对该 provider 调用的阻塞由钩子自身限时。
 pub type MediaUrlRefresh = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 
+/// Only an actual HTTP 410 from an authorized media GET is a renewal hint.
+/// Origin/DNS denials, revoked grants, redirects, 401 and 403 never produce it.
+#[derive(Debug, thiserror::Error)]
+#[error("remote URL rejected (HTTP 410 Gone)")]
+pub struct ExpiredMediaLink;
+
+fn expired_link(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|cause| cause.is::<ExpiredMediaLink>())
+}
+
 /// Identity-bound transport authority, supplied by the trusted provider layer,
 /// never inferred from a script result URL. Restricted media cannot use the
 /// ambient client, shared disk cache or a local filesystem fallback.
@@ -204,9 +214,16 @@ impl MediaAccess {
             .send()
             .await
             .map_err(|e| io::Error::other(format!("HTTP request failed: {}", e.without_url())))?;
+        self.check_status(response.status())?;
+        Ok(response)
+    }
+
+    fn check_status(&self, status: StatusCode) -> io::Result<()> {
         if !self.is_authorized() { return Err(io::Error::new(io::ErrorKind::PermissionDenied,"media grant revoked")); }
-        let status = response.status();
         // error_for_status accepts redirects. Never decode or follow a 3xx.
+        if status == StatusCode::GONE && self.can_resolve_queue_marker() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, ExpiredMediaLink));
+        }
         if !status.is_success() {
             let kind = if status.is_client_error() || status.is_redirection() {
                 io::ErrorKind::PermissionDenied
@@ -218,7 +235,7 @@ impl MediaAccess {
                 format!("remote URL rejected (HTTP {status})"),
             ));
         }
-        Ok(response)
+        Ok(())
     }
 }
 
@@ -244,7 +261,13 @@ pub fn open_http_media_with_access(
     // the URL .m4a/.mp4. Select its EOF/seek compatibility path by authority.
     let ext=if matches!(&access,MediaAccess::Bilibili{..}){Some("m4s".to_owned())}else{url_extension(&url)};
     let source = HttpRangeSource::connect_with_access(url, refresh, access)
-        .map_err(|e| anyhow::anyhow!("restricted media open failed: {e}"))?;
+        .map_err(|e| {
+            if expired_link(&e) {
+                anyhow::Error::new(ExpiredMediaLink)
+            } else {
+                anyhow::anyhow!("restricted media open failed: {e}")
+            }
+        })?;
     let source = crate::media::prefetch::PrefetchSource::new(source);
     SymphoniaProvider
         .open_source(Box::new(source), ext.as_deref().map(OsStr::new))
@@ -745,14 +768,14 @@ impl HttpRangeSource {
     /// 打开资源，并用一次 `bytes=0-` 请求探测 range 支持。
     /// 响应体保留为初始流。
     fn connect(url: Url, refresh: Option<MediaUrlRefresh>) -> Result<Self, String> {
-        Self::connect_with_access(url, refresh, MediaAccess::Legacy)
+        Self::connect_with_access(url, refresh, MediaAccess::Legacy).map_err(|e| e.to_string())
     }
 
     fn connect_with_access(
         url: Url,
         refresh: Option<MediaUrlRefresh>,
         access: MediaAccess,
-    ) -> Result<Self, String> {
+    ) -> io::Result<Self> {
         let response = crate::RUNTIME
             .block_on(async {
                 tokio::time::timeout(
@@ -761,8 +784,8 @@ impl HttpRangeSource {
                 )
                 .await
             })
-            .map_err(|_| format!("request timed out after {STREAM_IO_TIMEOUT:?}"))?
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut,
+                format!("request timed out after {STREAM_IO_TIMEOUT:?}")))??;
 
         let range_supported = response.status() == StatusCode::PARTIAL_CONTENT;
         let total_len = if range_supported {
@@ -816,15 +839,17 @@ impl HttpRangeSource {
             Err(err) => err,
         };
 
-        // 开流时还有效的签名 URL 可能在曲中过期：重新请求会以客户端错误
-        // （403/404）被拒。一次刷新尝试从 provider 钩子换来新 URL；若 URL
-        // 仍被拒（或根本刷不出来）它就是死的，填充线程就此放弃，
-        // 而不是一路重试到 consumer 的卡停预算耗尽。
+        // Preserve legacy transport behavior. Restricted streams may renew
+        // only on an explicit Gone response, never on a grant or policy denial.
+        let legacy = matches!(self.access, MediaAccess::Legacy);
         if Self::client_rejected(&last_err)
             && !self.refresh_used
-            && let Some(hook) = self.refresh.clone()
+            && (legacy || (expired_link(&last_err) && self.access.can_resolve_queue_marker()))
+            && let Some(hook) = self.refresh.take()
             && let Some(fresh) = hook()
+            && (legacy || self.access.validate_path(&fresh))
             && let Ok(url) = Url::parse(fresh.to_string_lossy().as_ref())
+            && (legacy || url != self.url)
         {
             self.refresh_used = true;
             self.url = url;
@@ -1087,7 +1112,18 @@ mod tests {
         }
         assert!(approved.validate_path(Path::new("https://cdn.example.com/a?signature=synthetic")));
         assert!(!approved.allows_shared_cache());
+        let expired = |access: &MediaAccess, status| {
+            expired_link(&access.check_status(status).unwrap_err())
+        };
+        assert!(expired(&approved, StatusCode::GONE));
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN, StatusCode::NOT_FOUND,
+            StatusCode::FOUND, StatusCode::TOO_MANY_REQUESTS, StatusCode::SERVICE_UNAVAILABLE] {
+            assert!(!expired(&approved, status));
+        }
+        assert!(!expired(&MediaAccess::Legacy, StatusCode::GONE));
+        assert!(!expired(&MediaAccess::Denied, StatusCode::GONE));
         revoke_origins(&store, &record.digest).unwrap();
+        assert!(!expired(&approved, StatusCode::GONE));
         assert!(!approved.validate_path(Path::new("https://cdn.example.com/a")));
         std::fs::remove_dir_all(path).unwrap();
         assert!(
@@ -1136,6 +1172,7 @@ mod tests {
                         Err(e) => panic!("fixture accept failed: {e}"),
                     }
                 };
+                conn.set_nonblocking(false).unwrap();
                 conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                 let mut req = Vec::new();
                 while !req.ends_with(b"\r\n\r\n") {
@@ -1155,7 +1192,7 @@ mod tests {
                     }
                     _ => {
                         assert!(req.starts_with("GET /expired.flac "));
-                        conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        conn.write_all(b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                     }
                 }
             }
