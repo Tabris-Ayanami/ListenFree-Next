@@ -39,10 +39,11 @@ with tempfile.TemporaryDirectory(prefix="listenfree-sandbox-test-") as directory
             "sentinel": str(sentinel), "loopback": f"{host}:{port}"
         }).encode() + b"\n", capture_output=True, timeout=20)
         assert p.returncode == 0 and not p.stderr, "sandbox launch/probe failed; no fallback"
-        assert json.loads(p.stdout) == {
-            "file_denied": True, "loopback_denied": True,
-            "child_denied": True, "in_job": True
-        }
+        result = json.loads(p.stdout)
+        network = result.pop("network")
+        assert network in {"connect_denied", "winsock_denied", "winsock_unavailable_10107"}, network
+        assert result == {"file_denied": True, "child_denied": True, "in_job": True}
+        print(f"LPAC network probe: {network}", flush=True)
         listener.settimeout(0.25)
         try:
             conn, _ = listener.accept()

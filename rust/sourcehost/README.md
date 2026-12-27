@@ -109,13 +109,13 @@ tests/utils_smoke.py 使用独立 Node crypto/zlib 生成合成向量和临时�
 来自完整 locked Cargo metadata，未移除或更新旧锁内的版本。
 Windows GNU x64 SourceHost 完整链接 PE32+ AMD64，未执行 Windows，未测试 OS 沙箱。
 
-## Windows SourceHost 实际隔离启动入口（开发门槛，尚未实机验收）
+## Windows SourceHost 隔离启动与本机验证
 
 Windows 11 使用正式 Rust launcher：`--sandboxed`，由受信任父进程用管道启动；
 基于 [Microsoft AppContainer 启动指南](https://learn.microsoft.com/en-us/windows/win32/secauthz/implementing-an-appcontainer)
 和 [进程属性 API](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute)。
 每次随机创建独立 profile，采用零 capability 的 LPAC（ALL APPLICATION PACKAGES opt-out），
-显式白名单继承 stdin/stdout/NUL stderr，空环境；Job List 在 CreateProcessW 原子附加
+仅继承 stdin/stdout/NUL stderr，传给 CreateProcessW 的环境块只有常量 `LOCALAPPDATA=.`。Job List 在 CreateProcessW 原子附加
 进程数 1、进程内存 160 MiB、关闭即杀进程。进程 suspended 时核验实际 AppContainer/LPAC
 标记、零 capabilities、SID 与专用 Job，成功才 resume；worker 再核验 LPAC/job 后才输出
 hello isolation=windows-lpac-job。15 秒 wrapper watchdog；超时/失败均拒绝，不退回普通进程。
@@ -134,7 +134,17 @@ python tests/windows_sandbox_smoke.py target/x86_64-pc-windows-msvc/debug/listen
 通过条件包括：不在沙箱内直接进入 worker 被拒绝；父进程能读取合成文件/连接回环监听，
 LPAC native probe 不能；Job 禁止子进程、wrapper 被杀后 worker 输出管道迅速 EOF；
 真实 QuickJS 20 组合、父代理 HTTP、Promise、定时器、限制与取消保持通过。
-云端 Linux 仅已执行普通 QuickJS 黑盒回归与 --sandboxed 拒绝，Windows GNU x64
-完整交叉链接通过；Windows token、Job、文件/网络隔离和真实 IPC **仍待 Windows 实测**。
+本地 Windows 11 build 26300 上，空环境会使 CreateProcessW 返回 203。SDK 列出的
+`TokenIsLessPrivilegedAppContainer` 查询返回 87。保留 LPAC 创建策略，父进程在
+恢复线程前和 worker 在握手前都用 [AccessCheck](https://learn.microsoft.com/windows/win32/api/securitybaseapi/nf-securitybaseapi-accesscheck)
+核验实际令牌。两份内存描述符分别要求 All Application Packages 拒绝和
+All Restricted Application Packages 允许。任一权限结果不符、API 失败或其他令牌查询
+错误都会拒绝启动。类 46 可用时还要求其返回 1。运行 `cargo test --locked --release --target x86_64-pc-windows-msvc`
+可验证挂起的普通 AppContainer 会被拒绝，测试不会恢复其线程。
+
+本机探针中，父进程和包装进程可初始化 Winsock，LPAC 内 WSAStartup 返回
+10107，监听器未收到连接。此结果只证明 worker 未能初始化网络，尚未执行 connect。
+在能初始化 Winsock 的系统上，探针必须实际得到 WSAEACCES，超时或其他错误均失败。
+文件与子进程探针都要求权限拒绝。
 以上不是可启用第三方脚本的安全认证；每个 SHA-256 的明确网络 origin 同意、
 撤回、生产专用入口和处理异常 profile 的回收仍是必要门槛。真实脚本继续停用。
