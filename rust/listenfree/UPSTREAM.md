@@ -58,3 +58,5 @@ public service. Meliora's original Apache-2.0 license remains intact.
 
 The original native Diorama camera/particle geometry also cites Folia
 [dc5a07e672b5febffa9219448c74d21987e8cc00](https://github.com/chthollyphile/folia-major/tree/dc5a07e672b5febffa9219448c74d21987e8cc00). Its LICENSE has the same verified AGPL-3.0 blob as the retained Folia notice above. The formal native Rust/GPUI scene ports the owner's pinned original camera and welded surfaces rather than bundling React/Three/Pixi. This is not external-distribution clearance.
+
+The Sonnet native group planner is a direct Rust semantic port of the same pinned original Folia generated composition program (the seven Sonnet shot flows and poster-block layouts). The test fixture is synthetic numeric geometry evaluated against the original planner, not music or lyric content. No generated JavaScript runtime, upstream graphics engine or extra third-party assets are shipped. The existing Folia AGPL notice and source/redistribution caveat apply.
