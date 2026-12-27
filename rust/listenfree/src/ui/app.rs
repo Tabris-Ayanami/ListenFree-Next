@@ -1677,11 +1677,11 @@ fn parse_args_and_prepare(interface: &PlaybackInterface) -> bool {
     for arg in std::env::args_os().skip(1) {
         match arg.to_str() {
             Some("-h" | "--help") => {
-                println!("Usage: meliora [FILES]...  Queue the given audio files.");
+                println!("Usage: ListenFreeNext [FILES]...  Queue the given audio files.");
                 std::process::exit(0);
             }
             Some("-V" | "--version") => {
-                println!("meliora {}", env!("CARGO_PKG_VERSION"));
+                println!("ListenFree Next {}", crate::VERSION_STRING);
                 std::process::exit(0);
             }
             Some(s) if s.starts_with('-') && s != "-" => {

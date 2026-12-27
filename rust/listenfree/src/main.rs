@@ -1103,9 +1103,9 @@ fn enforce_single_instance() -> anyhow::Result<Option<std::time::Duration>> {
                     MessageBoxW(
                         None,
                         w!(
-                            "Meliora is already running.\nMeliora \u{5df2}\u{7ecf}\u{5728}\u{8fd0}\u{884c}\u{3002}"
+                            "ListenFree Next is already running.\nListenFree Next 已经在运行。"
                         ),
-                        w!("Meliora"),
+                        w!("ListenFree Next"),
                         MB_OK | MB_ICONINFORMATION,
                     );
                 }
@@ -1150,10 +1150,10 @@ fn show_fatal_error(message: &str) {
             core::{HSTRING, PCWSTR},
         };
         let text = HSTRING::from(format!(
-            "Meliora could not start.\n\n{message}\n\nLog: {}",
+            "ListenFree Next 启动失败 / Could not start\n\n{message}\n\n日志 / Log: {}",
             crate::logging::active_log_path().display()
         ));
-        let caption = HSTRING::from("Meliora");
+        let caption = HSTRING::from("ListenFree Next");
         MessageBoxW(
             None,
             PCWSTR(text.as_ptr()),
@@ -1162,7 +1162,7 @@ fn show_fatal_error(message: &str) {
         );
     }
     #[cfg(not(target_os = "windows"))]
-    eprintln!("Meliora could not start: {message}");
+    eprintln!("ListenFree Next could not start: {message}");
 }
 
 fn main_inner() -> anyhow::Result<()> {

@@ -543,7 +543,7 @@ fn render_utility_controls(
                         if !queue_items.is_empty(){cx.global::<PlaybackInterface>().queue_list(queue_items);}
                     })
                 })
-                .tooltip(build_tooltip(tr!("ADD_TO_QUEUE", "Add to queue")))
+                .tooltip(build_tooltip(tr!("ADD_TO_QUEUE")))
                 .child(icon(CIRCLE_PLUS).size(ICON_MD).my_auto()),
         )
         .when_some(sort_direction_button, |this, btn| this.child(btn))

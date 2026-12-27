@@ -185,13 +185,17 @@ impl TileMotion {
         }
     }
 }
+pub(super) fn album_count_label(count: i64) -> SharedString {
+    trn!("ARTIST_GRID_ALBUMS", "{{count}} album", "{{count}} albums", count = count).into()
+}
+
 fn artist_tile(row: &ArtistGridRow, navigation: &Entity<NavigationHistory>, theme: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
     let id = row.id;
     let navigation = navigation.clone();
     let name: SharedString = row.name.as_deref().filter(|name| !name.is_empty())
         .map(SharedString::from).unwrap_or_else(|| tr!("ARTIST_GRID_UNKNOWN", "Unknown Artist").into());
     let tracks = trn!("ARTIST_GRID_TRACKS", "{{count}} track", "{{count}} tracks", count = row.track_count);
-    let albums = trn!("ARTIST_GRID_ALBUMS", "{{count}} album", "{{count}} albums", count = row.album_count);
+    let albums = album_count_label(row.album_count);
     let subtitle = format!("{tracks} · {albums}");
     let key = row.cover_album_id.map(ManagedImageKey::Album)
         .or_else(|| row.cover_track_id.map(ManagedImageKey::Track));

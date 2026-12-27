@@ -183,14 +183,7 @@ where
         if T::fixed_grid_layout().is_some()
             && table_ref.read(cx).get_view_mode(cx) == TableViewMode::Grid
         {
-            let count_label = count.map(|n| {
-                trn!(
-                    "ARTIST_GRID_ALBUMS",
-                    "{{count}} album",
-                    "{{count}} albums",
-                    count = n as i64
-                )
-            });
+            let count_label = count.map(|n| super::artist_view::album_count_label(n as i64));
             return div()
                 .relative()
                 .w_full()
