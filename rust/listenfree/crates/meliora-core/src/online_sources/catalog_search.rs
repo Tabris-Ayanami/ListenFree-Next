@@ -673,7 +673,7 @@ fn item(provider: CatalogProvider, category: CatalogCategory, v: &Value) -> Opti
     (!r.title.is_empty()).then_some(r)
 }
 
-fn parse_json(provider: CatalogProvider, data: &[u8]) -> Result<Value, CatalogError> {
+pub(super) fn parse_json(provider: CatalogProvider, data: &[u8]) -> Result<Value, CatalogError> {
     if data.len() > MAX_RESPONSE {
         return Err(CatalogError::Limit);
     }
@@ -1520,4 +1520,17 @@ mod tests {
             .is_empty()
         );
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "public NetEase playlist metadata and comments only; no account or media"]
+async fn live_netease_public_comment_probe(){
+    let entries=super::playlist_catalog::list(super::playlist_catalog::Provider::Netease,true,"").await.unwrap();
+    let item=entries.iter().find_map(|entry|entry.detail()).expect("public playlist metadata");
+    let raw=request_metadata(CatalogProvider::Netease,detail_endpoint(&item).unwrap()).await.unwrap();
+    let detail=parse_detail(&item,&raw).unwrap();
+    let song=detail.tracks.first().expect("public declared song metadata");
+    let page=super::comments::fetch(CatalogProvider::Netease,&song.id,super::comments::Sort::Latest,0).await.unwrap();
+    eprintln!("Public NetEase comment response accepted: {} rows, pagination={}",page.comments.len(),page.has_more);
 }

@@ -419,6 +419,19 @@ fn main() {
             }
         }
     }
+    // The original lyric/comment door reaches the near-edge-on face swap.
+    // Verify the existing actual projective shader at the additional angles
+    // now accepted by the dedicated paint-only flip wrapper.
+    let coverage=|data:&[u8]|data.chunks_exact(4).filter(|p|p[3]>0).count();
+    let flat=coverage(&run(params(0.,false,[20.,20.,90.,90.],false),false,None));
+    for angle in [-86f32,86.] {
+        let narrow=run(params(angle,false,[20.,20.,90.,90.],false),false,None);
+        let count=coverage(&narrow);assert!(count>0&&count<flat/8,"near-edge projection {angle}: {count}/{flat}");
+        assert_eq!(pixel(&narrow,32,64),[0;4]);assert_eq!(pixel(&narrow,96,64),[0;4]);
+        let edge=run(params(angle.signum()*89.5,false,[20.,20.,90.,90.],false),false,None);
+        assert!(coverage(&edge)<=count,"edge-on projection did not narrow");
+    }
+    println!("Real projective shader near-edge lyric/comment door face swap passed.");
     let reflected = run(params(0., true, [32., 32., 64., 64.], true), false, None);
     let top = pixel(&reflected, 64, 35);
     let bottom = pixel(&reflected, 64, 90);

@@ -671,7 +671,7 @@ index 63fb973..8b690e7 100644
                          BackgroundTag::LinearGradient => color
                              .colors
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index dfacb4f..673b113 100644
+index dfacb4f..c75e356 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
 @@ -1070,6 +1070,88 @@ enum InputModality {
@@ -966,7 +966,7 @@ index dfacb4f..673b113 100644
              is_start: true,
          };
  
-@@ -4089,6 +4259,51 @@ impl Window {
+@@ -4089,6 +4259,64 @@ impl Window {
          result
      }
  
@@ -987,10 +987,23 @@ index dfacb4f..673b113 100644
 +        flip_y: bool,
 +        f: impl FnOnce(&mut Self) -> R,
 +    ) -> R {
++        self.with_projective_layer_limit(source,source_center,destination_center,clip,angle_degrees,camera_distance,flip_y,60.0,f)
++    }
++
++    /// A two-faced card swap needs an edge-on plane at 90 degrees, not the
++    /// conservative 60-degree bound used by ordinary carousel cards. Keep
++    /// the plane strictly invertible at ±89.5 and swap faces in product code.
++    pub fn with_flip_layer<R>(&mut self,source:Bounds<Pixels>,center:Point<Pixels>,clip:Bounds<Pixels>,
++        angle_degrees:f32,camera_distance:f32,f:impl FnOnce(&mut Self)->R)->R{
++        self.with_projective_layer_limit(source,center,center,clip,angle_degrees,camera_distance,false,89.5,f)
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn with_projective_layer_limit<R>(&mut self,source:Bounds<Pixels>,source_center:Point<Pixels>,destination_center:Point<Pixels>,clip:Bounds<Pixels>,angle_degrees:f32,camera_distance:f32,flip_y:bool,angle_limit:f32,f:impl FnOnce(&mut Self)->R)->R{
 +        self.invalidator.debug_assert_paint();
 +        let scale = self.scale_factor();
 +        let source = self.snap_bounds(source);
-+        let (sin_y, cos_y) = angle_degrees.clamp(-60.0, 60.0).to_radians().sin_cos();
++        let (sin_y, cos_y) = angle_degrees.clamp(-angle_limit, angle_limit).to_radians().sin_cos();
 +        let source_center = source_center.map(|p| ScaledPixels(p.0 * scale));
 +        let destination_center = destination_center.map(|p| ScaledPixels(p.0 * scale));
 +        // Keep the entire plane strictly in front of the camera.
@@ -1018,7 +1031,7 @@ index dfacb4f..673b113 100644
      /// Paint one or more quads into the scene for the next frame at the current stacking context.
      /// Quads are colored rectangular regions with an optional background, border, and corner radius.
      /// see [`fill`], [`outline`], and [`quad`] to construct this type.
-@@ -4271,6 +4486,72 @@ impl Window {
+@@ -4271,6 +4499,72 @@ impl Window {
          });
      }
  
@@ -1091,7 +1104,7 @@ index dfacb4f..673b113 100644
      /// Paints a monochrome (non-emoji) glyph into the scene for the next frame at the current z-index.
      ///
      /// The y component of the origin is the baseline of the glyph.
-@@ -4326,31 +4607,40 @@ impl Window {
+@@ -4326,31 +4620,40 @@ impl Window {
                      Ok(Some((size, Cow::Owned(bytes))))
                  })?
                  .expect("Callback above only errors or returns Some");
@@ -1139,7 +1152,7 @@ index dfacb4f..673b113 100644
                  });
              }
          }
-@@ -4392,6 +4682,7 @@ impl Window {
+@@ -4392,6 +4695,7 @@ impl Window {
          font_size: Pixels,
      ) -> Result<()> {
          self.invalidator.debug_assert_paint();
@@ -1147,7 +1160,7 @@ index dfacb4f..673b113 100644
  
          let scale_factor = self.scale_factor();
          let glyph_origin = origin.scale(scale_factor);
-@@ -4417,19 +4708,46 @@ impl Window {
+@@ -4417,19 +4721,46 @@ impl Window {
                  })?
                  .expect("Callback above only errors or returns Some");
  
@@ -1198,7 +1211,7 @@ index dfacb4f..673b113 100644
                  content_mask,
                  tile,
                  opacity,
-@@ -4519,8 +4837,47 @@ impl Window {
+@@ -4519,8 +4850,47 @@ impl Window {
          data: Arc<RenderImage>,
          frame_index: usize,
          grayscale: bool,
@@ -1246,7 +1259,7 @@ index dfacb4f..673b113 100644
  
          let visible_bounds = bounds.intersect(&image_bounds);
          if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
-@@ -4595,10 +4952,17 @@ impl Window {
+@@ -4595,10 +4965,17 @@ impl Window {
              .clamp_radii_for_quad_size(visible_bounds.size)
              .scale(self.scale_factor());
          let opacity = self.element_opacity();

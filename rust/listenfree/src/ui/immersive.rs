@@ -39,6 +39,9 @@ pub(crate) mod listenfree_layout;
 mod ambient_field;
 mod overflow_layout;
 mod favorite_popup;
+mod comment_flip;
+#[cfg(feature="online_sources")]
+mod comments_panel;
 mod lyric_context;
 use self::ambient_field::{AmbientField, Surface as AmbientSurface};
 use crate::ui::lyrics::row_stagger::{ROW_MIN_HEIGHT, ROW_VERTICAL_PAD, ROW_RADIUS, row_spacing, wrap_lyric_row};
@@ -1523,6 +1526,11 @@ pub struct ImmersiveView {
     /// 沉浸模式下的舞台展示形态：Classic（ListenFree 经典双栏）、PosterWall（瀑布流海报墙）、KineticLyrics（随意跳动巨幕歌词）。
     stage_mode: ImmersiveStageMode,
     classic_visible: Entity<bool>,
+    classic_lyrics_visible: Entity<bool>,
+    comments_open: bool,
+    comment_flip: comment_flip::FlipMotion,
+    #[cfg(feature="online_sources")]
+    comments_panel: Entity<comments_panel::CommentsPanel>,
     classic_progress: Entity<ClassicProgressView>,
     classic_lyrics: Entity<ClassicLyricsView>,
     player_style: NowPlayingPlayerStyle,
@@ -1661,7 +1669,10 @@ impl ImmersiveView {
         let overflow_controls=cx.new(|_|OverflowControls::default());
         let favorite_popup=favorite_popup::FavoritePopup::new(cx);
         let classic_progress = ClassicProgressView::new(cx, classic_visible.clone(),overflow_controls.clone());
-        let classic_lyrics = ClassicLyricsView::new(cx, classic_visible.clone(), lyrics.clone());
+        let classic_lyrics_visible=cx.new(|_|initial_active);
+        let classic_lyrics = ClassicLyricsView::new(cx, classic_lyrics_visible.clone(), lyrics.clone());
+        #[cfg(feature="online_sources")]
+        let comments_panel=comments_panel::CommentsPanel::new(cx);
 
         cx.new(|cx| {
             let info = cx.global::<PlaybackInfo>().clone();
@@ -1803,12 +1814,14 @@ impl ImmersiveView {
                 this.track_epoch = this.track_epoch.wrapping_add(1);
                 if this.active {
                     this.resolve_track_presentation(cx);
+                    this.sync_comment_target(cx);
                 }
             })
             .detach();
             cx.observe(&queue, |this, _, cx| {
                 if this.active {
                     this.resolve_track_presentation(cx);
+                    this.sync_comment_target(cx);
                 }
             })
             .detach();
@@ -1853,6 +1866,11 @@ impl ImmersiveView {
                 cover_in_transition: false,
                 stage_mode: ImmersiveStageMode::Classic,
                 classic_visible,
+                classic_lyrics_visible,
+                comments_open:false,
+                comment_flip:comment_flip::FlipMotion::default(),
+                #[cfg(feature="online_sources")]
+                comments_panel,
                 classic_progress,
                 classic_lyrics,
                 player_style,
@@ -1930,8 +1948,47 @@ impl ImmersiveView {
         if *self.classic_visible.read(cx) != want {
             self.classic_visible.write(cx, want);
         }
+        let lyrics=want&&!self.comment_flip.sample().back;
+        if *self.classic_lyrics_visible.read(cx)!=lyrics{self.classic_lyrics_visible.write(cx,lyrics);}
     }
 
+    #[cfg(feature="online_sources")]
+    fn comment_target(&self,cx:&App)->Option<comments_panel::Target>{
+        use meliora_core::online_sources::{catalog_search::CatalogProvider,metadata_catalog::Seed};
+        if *self.playback_state.read(cx)==PlaybackState::Stopped{return None;}
+        let current=self.current_track.read(cx).as_ref()?;
+        if let Some(item)=crate::ui::library::mixed_catalog::current_catalog(cx) {
+            return matches!(item.provider,CatalogProvider::Netease|CatalogProvider::Kuwo).then_some(comments_panel::Target::Online {provider:item.provider,id:item.id});
+        }
+        let path=current.get_path();if !path.is_absolute()||meliora_core::media::is_http_path(path){return None;}
+        let library=self.current_library_track.as_ref().filter(|t|t.location==*path);
+        let title=library.map(|t|t.title.0.to_string()).or_else(||self.track_name.as_ref().map(ToString::to_string)).unwrap_or_default();
+        let artist=library.and_then(|t|t.artist_names.as_ref().map(|a|a.0.to_string())).or_else(||self.artist_name.as_ref().map(ToString::to_string)).unwrap_or_default();
+        let duration_ms=library.and_then(|t|u64::try_from(t.duration).ok()).filter(|x|*x>0).and_then(|x|x.checked_mul(1000));
+        Some(comments_panel::Target::Local{identity:path.clone(),seed:Seed{title,artist,album:self.album_name.as_ref().map(ToString::to_string).unwrap_or_default(),duration_ms}})
+    }
+    fn comments_available(&self,cx:&App)->bool{
+        #[cfg(feature="online_sources")]{self.comments_open||self.comment_target(cx).is_some()}
+        #[cfg(not(feature="online_sources"))]{let _=cx;false}
+    }
+    fn sync_comment_target(&mut self,cx:&mut Context<Self>){
+        #[cfg(feature="online_sources")]
+        if self.comments_open{let target=self.comment_target(cx);self.comments_panel.update(cx,|panel,cx|panel.update_target(target,cx));}
+        #[cfg(not(feature="online_sources"))]let _=cx;
+    }
+    fn toggle_comments(&mut self,cx:&mut Context<Self>){
+        #[cfg(feature="online_sources")]{
+            if self.comments_open{self.comments_open=false;self.comments_panel.update(cx,|panel,cx|panel.pause(cx));}
+            else if let Some(target)=self.comment_target(cx){self.comments_open=true;self.comments_panel.update(cx,|panel,cx|panel.open(Some(target),cx));}
+            cx.notify();
+        }
+        #[cfg(not(feature="online_sources"))]let _=cx;
+    }
+    fn reset_comments(&mut self,cx:&mut Context<Self>){
+        self.comments_open=false;self.comment_flip.reset();
+        #[cfg(feature="online_sources")]self.comments_panel.update(cx,|panel,cx|panel.clear(cx));
+        #[cfg(not(feature="online_sources"))]let _=cx;
+    }
     pub(super) fn uses_overflow(&self)->bool {
         self.stage_mode==ImmersiveStageMode::Classic && self.player_style==NowPlayingPlayerStyle::Overflow
     }
@@ -1973,6 +2030,7 @@ impl ImmersiveView {
             return;
         }
         self.stage_mode = mode;
+        self.reset_comments(cx);
         self.favorite_popup.update(cx,|popup,cx|popup.reset(cx));
         self.overflow_hide_task=None;
         self.overflow_controls.update(cx,|s,cx|{s.reset();cx.notify();});
@@ -1987,7 +2045,7 @@ impl ImmersiveView {
     /// `Models::immersive` 在视图仍活着（住在 `MainWindow` 里）时被翻转为
     /// 开/关。
     pub(super) fn lyric_context_open(&self,cx:&App)->bool {
-        self.active && self.stage_mode==ImmersiveStageMode::Classic
+        self.active && self.stage_mode==ImmersiveStageMode::Classic && !self.comment_flip.sample().back
             && self.classic_lyrics.read(cx).lyric_menu.is_some_and(|(_,_,_,open)|open)
     }
 
@@ -2085,6 +2143,7 @@ impl ImmersiveView {
     }
 
     fn deactivate(&mut self, cx: &mut Context<Self>) {
+        self.reset_comments(cx);
         self.favorite_popup.update(cx,|popup,cx|popup.reset(cx));
         self.overflow_hide_task=None;
         self.overflow_controls.update(cx,|s,cx|{s.reset();cx.notify();});
@@ -2209,6 +2268,7 @@ impl ImmersiveView {
                     }
                     this.is_liked = is_liked;
                     if this.active {
+                        this.sync_comment_target(cx);
                         cx.notify();
                     }
                 }
@@ -2350,6 +2410,7 @@ impl ImmersiveView {
                     .is_some_and(|track| track.get_path() == &item_path);
                 if is_current && let Some(ui_data) = data.read(cx).clone() {
                     this.adopt_names(ui_data);
+                    this.sync_comment_target(cx);
                     cx.notify();
                 }
             }));
@@ -3676,17 +3737,19 @@ impl ImmersiveView {
             .child(transport_row)
             .child(volume_row).into_any_element(),None)};
 
-        let lyrics_region = div()
-            .id("classic-np-lyrics-region")
-            .absolute()
+        let flip=self.comment_flip.sample();
+        let front=|| div().size_full().when(overflow,|d|d.pt(px(18.)).pb(px(18.)))
+            .child(gpui::AnyView::from(self.classic_lyrics.clone()).cached(gpui::StyleRefinement::default().w_full().h_full())).into_any_element();
+        let child=if flip.back {
+            #[cfg(feature="online_sources")]{self.comments_panel.clone().into_any_element()}
+            #[cfg(not(feature="online_sources"))]{front()}
+        }else{front()};
+        let lyrics_region = div().id("classic-np-lyrics-region").absolute()
             .left(px(if overflow{geo.lyrics.x}else{layout.lyrics_x}))
-            .top(px(if overflow{geo.lyrics.y+18.}else{layout.lyrics_y}))
+            .top(px(if overflow{geo.lyrics.y}else{layout.lyrics_y}))
             .w(px(if overflow{geo.lyrics.w}else{layout.lyrics_width}))
-            .h(px(if overflow{(geo.lyrics.h-36.).max(0.)}else{layout.lyrics_height}))
-            .overflow_hidden()
-            .child(gpui::AnyView::from(self.classic_lyrics.clone()).cached(
-                gpui::StyleRefinement::default().w_full().h_full(),
-            ));
+            .h(px(if overflow{geo.lyrics.h}else{layout.lyrics_height}))
+            .overflow_hidden().child(comment_flip::face(child,flip));
 
         // NowPlayingPage.qml windowControls: two 32px header glyphs and
         // the same native Min/Max/Close cluster used by the regular shell.
@@ -3738,52 +3801,25 @@ impl ImmersiveView {
                     .text_color(Rgba::new(0.933, 0.933, 0.933, 0.88)),
             );
 
+        let can_comments=self.comments_available(cx);let comment_active=self.comments_open;
+        let zh=cx.global::<SettingsGlobal>().model.read(cx).interface.language.starts_with("zh");
+        let comment_button=div().id("np-comments-button").size(px(30.)).rounded_full().flex().items_center().justify_center()
+            .when(comment_active,|d|d.bg(gpui::rgb(0xf5f5f7)))
+            .when(can_comments,|d|d.cursor_pointer().hover(|d|if comment_active{d}else{d.bg(gpui::rgba(0xffffff18))})
+                .on_mouse_down(MouseButton::Left,|_,window,cx|{window.prevent_default();cx.stop_propagation();})
+                .on_click(cx.listener(|this,_,_,cx|this.toggle_comments(cx))))
+            .child(icon("!bundled:icons/listenfree-comments.svg").size(px(22.)).text_color(if comment_active{gpui::rgb(0x686868)}else if can_comments{gpui::rgba(0xeeeeeee0)}else{gpui::rgba(0xeeeeee40)}))
+            .tooltip(build_tooltip(if zh{if can_comments{"评论"}else{"此歌曲暂无可用评论接口"}}else if can_comments{"Comments"}else{"Comments unavailable"}));
+        let immersive_button=Self::classic_round_button("classic-np-immersive-btn",30.,true)
+            .child(icon("!bundled:icons/listenfree-immersive.svg").size(px(22.)).text_color(icon_soft))
+            .tooltip(build_tooltip(tr!("IMMERSIVE_BACK_TO_POSTER_WALL")))
+            .on_click(cx.listener(|this,_,_,cx|this.set_stage_mode(ImmersiveStageMode::PosterWall,cx)));
         let utility_column = if overflow {
             div().id("overflow-np-utility-row").absolute().left(px(geo.utilities.x)).top(px(geo.utilities.y))
                 .w(px(74.)).h(px(30.)).flex().gap(px(14.)).opacity(controls_alpha)
-                .child(Self::classic_round_button("overflow-np-comments",30.,false)
-                    .child(icon("!bundled:icons/listenfree-comments.svg").size(px(18.)).text_color(icon_disabled))
-                    .tooltip(build_tooltip(if cx.global::<SettingsGlobal>().model.read(cx).interface.language.starts_with("en") {"Comments (not yet connected)"}else{"评论（待接入）"})))
-                .child(Self::classic_round_button("overflow-np-immersive",30.,true)
-                    .child(icon("!bundled:icons/listenfree-immersive.svg").size(px(18.)).text_color(icon_soft))
-                    .tooltip(build_tooltip(tr!("IMMERSIVE_BACK_TO_POSTER_WALL")))
-                    .on_click(cx.listener(|this,_,_,cx|this.set_stage_mode(ImmersiveStageMode::PosterWall,cx))))
-                .into_any_element()
-        } else {div()
-            .id("classic-np-utility-row")
-            .absolute()
-            .right(px(12.0))
-            .bottom(px(18.0))
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .child(
-                Self::classic_round_button("classic-np-poster-wall-btn", 30.0, true)
-                    .child(
-                        icon(GRID)
-                            .size(px(18.0))
-                            .text_color(Rgba::new(0.933, 0.933, 0.933, 0.88)),
-                    )
-                    .tooltip(build_tooltip(tr!("IMMERSIVE_BACK_TO_POSTER_WALL")))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_stage_mode(ImmersiveStageMode::PosterWall, cx);
-                    })),
-            )
-            .child(
-                Self::classic_round_button("classic-np-kinetic-btn", 30.0, true)
-                    .child(
-                        icon(LYRICS)
-                            .size(px(18.0))
-                            .text_color(Rgba::new(0.933, 0.933, 0.933, 0.88)),
-                    )
-                    .tooltip(build_tooltip(tr!(
-                        "CLASSIC_KINETIC_STAGE",
-                        "Kinetic Lyrics"
-                    )))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_stage_mode(ImmersiveStageMode::KineticLyrics, cx);
-                    })),
-            ).into_any_element()};
+                .child(comment_button).child(immersive_button).into_any_element()
+        } else {div().id("classic-np-utility-row").absolute().right(px(12.)).bottom(px(18.))
+                .flex().flex_col().gap(px(14.)).child(comment_button).child(immersive_button).into_any_element()};
 
         let stage=div()
             .id(if overflow{"overflow-np-stage"}else{"classic-np-stage"})
@@ -3890,7 +3926,7 @@ impl ImmersiveView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.set_stage_mode(ImmersiveStageMode::KineticLyrics, cx);
                             }))
-                            .tooltip(build_tooltip(tr!("CLASSIC_KINETIC_STAGE")))
+                            .tooltip(build_tooltip(tr!("CLASSIC_KINETIC_STAGE", "Kinetic Lyrics")))
                             .child(icon(LYRICS).size(px(18.0)).text_color(text)),
                     )
                 },
@@ -3991,6 +4027,12 @@ impl Render for ImmersiveView {
         // The actual GPU field has its own entity, bounded visual clock,
         // and paced redraw requests. Audio and the lyric timestamps remain
         // authoritative; incoming audio samples no longer directly invalidate the whole page for ambience.
+        let flip_ms=if crate::ui::util::reduced_motion_enabled(cx){0}else{crate::ui::util::motion_duration_ms(cx,280)};
+        let flip=self.comment_flip.update(Instant::now(),self.comments_open,flip_ms);
+        if flip.moving {window.request_animation_frame();}
+        self.sync_classic_visible(cx);
+        #[cfg(feature="online_sources")]
+        if !self.comments_open&&!flip.back&&!flip.moving&&self.comments_panel.read(cx).retained(){self.comments_panel.update(cx,|panel,cx|panel.clear(cx));}
         let dynamic = self.background_style == NowPlayingBackgroundStyle::DynamicFlow;
         let overflow=self.uses_overflow();
         let viewport=window.viewport_size();
