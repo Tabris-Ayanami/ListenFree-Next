@@ -1111,7 +1111,11 @@ impl PlaybackThread {
             return;
         }
         let on_open_error = if has_queued_next { self.build_prepare_refresh(&next_path) } else { None };
-        let prefill=smart_next.as_deref()==Some(&next_path);
+        // Keep a bounded, exact incoming prefix ready for a manual skip as
+        // well as natural transitions. The natural album guard remains
+        // independent, and disabled smart playback does not acquire PCM.
+        let prefill=self.playback_settings.smart_transition&&self.playback_settings.replaygain.mode==ReplayGainMode::Off
+            &&self.queue.smart_next_path(true).as_deref()==Some(&next_path);
         self.engine.prepare_next_with_head(&next_path,on_open_error,prefill);
     }
 
@@ -2490,7 +2494,7 @@ mod tests {
         let (dir, items) = wav_dir_items("lf-opaque-marker", 1);
         let path = dir.join("diagnostic.wav");
         // Diagnostic, nonmusical alternating PCM. No external audio.
-        let pcm: Vec<i16> = (0..44100*2*2).map(|n| if n % 101 < 50 { 300 } else { -300 }).collect();
+        let pcm: Vec<i16> = (0..44100*16*2).map(|n| if n % 101 < 50 { 300 } else { -300 }).collect();
         write_wav_i16(&path, 44100, 2, &pcm);
         let bytes = std::fs::read(path).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2575,6 +2579,94 @@ mod tests {
         thread.engine.stop();
         thread.engine.open(&local, false, None).unwrap();
         assert_eq!(thread.engine.current_path(), Some(local.as_path()));
+        thread.engine.stop();
+
+        // The exact synthetic HTTP decoder is the incoming half of the real
+        // smart mixing engine: one authorized resolution, four seconds of
+        // PCM overlap, no duplicate prefix, no transport URL in the queue.
+        let current:Vec<i16>=(0..44_100*12).flat_map(|_|[12000,0]).collect();
+        write_wav_i16(&local,44_100,2,&current);
+        thread.engine.update_settings(&PlaybackSettings{smart_transition:true,..Default::default()});
+        thread.engine.open(&local,false,None).unwrap();
+        let before=resolves.load(Ordering::Relaxed);
+        // A preceding explicit cancellation deliberately retains the two
+        // second preparation cooldown. Just like the product loop, wait for
+        // the guard rather than making a one-shot request during cooldown.
+        let retry_deadline=Instant::now()+Duration::from_secs(4);
+        while thread.engine.prepare_rejected(&marker){
+            assert!(Instant::now()<retry_deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        thread.engine.prepare_next_with_head(&marker,Some(hook.clone()),true);
+        let deadline=Instant::now()+Duration::from_secs(10);
+        loop{
+            if let Some(report)=thread.engine.poll_prepared(){assert!(report.succeeded);break;}
+            assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(thread.engine.smart_manual(&marker,12000));
+        crate::tests::harness::run_to_eof(&mut thread.engine,100_000);
+        let mixed=thread.engine.smart_mix_frames();
+        println!("authorized HTTP fixture manual overlap: {mixed} decoded frames");
+        assert_eq!(mixed,44_100*4);
+        assert_eq!(thread.engine.smart_consumed_head_for_test(),44_100*4);
+        thread.engine.open(&marker,true,Some(hook.clone())).unwrap();
+        assert_eq!(thread.engine.current_path(),Some(marker.as_path()));
+        assert_eq!(resolves.load(Ordering::Relaxed),before+1);
+        assert!(thread.engine.position_ms().unwrap_or(0)>=3900);
+        thread.engine.stop();
+
+        // A revoked incoming authority is checked before another device
+        // consume, even while A is still a local file. This explicitly
+        // injected grant loss exercises the real pipeline teardown.
+        thread.engine.open(&local,false,None).unwrap();
+        thread.engine.clear_prepare_failure_cooldown();
+        thread.engine.prepare_next_with_head(&marker,Some(hook.clone()),true);
+        let deadline=Instant::now()+Duration::from_secs(10);
+        loop{
+            if let Some(report)=thread.engine.poll_prepared(){assert!(report.succeeded);break;}
+            assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(thread.engine.smart_manual(&marker,12000));
+        for _ in 0..1000{
+            let _=thread.engine.process_cycle();
+            if thread.engine.smart_mixing(){break;}
+        }
+        assert!(thread.engine.smart_mixing());
+        thread.engine.revoke_prepared_access_for_test();
+        let _=thread.engine.process_cycle();
+        assert!(!thread.engine.smart_mixing());
+        assert!(!thread.engine.is_next_prepared());
+        assert_eq!(thread.engine.current_path(),Some(local.as_path()));
+        thread.engine.stop();
+
+        // The remote decoder's actual 16-second duration now drives a
+        // natural six-second overlap into a local successor. No second
+        // remote tail decoder or provider resolution is started.
+        let before=resolves.load(Ordering::Relaxed);
+        thread.engine.open(&marker,false,Some(hook.clone())).unwrap();
+        assert_eq!(resolves.load(Ordering::Relaxed),before+1);
+        thread.engine.prepare_next_with_head(&local,None,true);
+        let deadline=Instant::now()+Duration::from_secs(10);
+        loop{
+            if let Some(report)=thread.engine.poll_prepared(){assert!(report.succeeded);break;}
+            assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut eof=false;
+        for _ in 0..100_000{
+            thread.engine.smart_tick(16000,Some(&local),true);
+            match thread.engine.process_cycle(){
+                EngineCycleResult::Eof=>{eof=true;break;}
+                EngineCycleResult::Continue|EngineCycleResult::NothingToDo|EngineCycleResult::DeviceBackoff=>{}
+                other=>panic!("unexpected HTTP blend state: {other:?}"),
+            }
+        }
+        assert!(eof);
+        let mixed=thread.engine.smart_mix_frames();
+        println!("authorized HTTP fixture natural overlap: {mixed} decoded frames");
+        assert_eq!(mixed,44_100*6);
+        assert_eq!(resolves.load(Ordering::Relaxed),before+1);
+        thread.engine.open(&local,true,None).unwrap();
+        assert!(thread.engine.position_ms().unwrap_or(0)>=5900);
         thread.engine.stop();
         drop(_stop);
         worker.join().unwrap();

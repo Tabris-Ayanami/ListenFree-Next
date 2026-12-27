@@ -211,6 +211,14 @@ impl MediaController {
     #[cfg(feature = "online_sources")]
     pub fn is_authorized(&self) -> bool { self.access.is_authorized() }
 
+    #[cfg(feature="online_sources")]
+    pub fn smart_decoder_duration(&self)->Option<u64>{
+        self.media_stream.as_ref()?.duration_ms().ok().filter(|d|*d>0)
+    }
+    #[cfg(feature="online_sources")]
+    pub fn smart_authorized_online(&self)->bool{
+        self.current_path.as_ref().is_some_and(|p|meliora_core::online_sources::is_reserved_queue_path(p))&&self.access.can_resolve_queue_marker()
+    }
     pub fn current_path(&self) -> Option<&Path> {
         self.current_path.as_deref()
     }

@@ -668,14 +668,50 @@ impl QueueManager {
             .map(|index| queue[index].get_path().clone())
     }
 
-    /// Conservative original continuous-album guard for smart transition.
-    /// Natural adjacency with an unknown album remains ordinary gapless;
-    /// the active decoder and prepared source must still match this path.
+    /// Only local files and exact authorized catalog identities can enter the
+    /// smart path. A provider's transient URL, legacy arbitrary HTTP item or
+    /// forged marker cannot acquire authority by being put in a queue.
+    fn smart_track_candidate(item:&QueueItemData)->bool{
+        #[cfg(feature="online_sources")]
+        {
+            use meliora_core::online_sources::OnlineIdentity;
+            match item.online_identity(){
+                // QueueItemData computes the exact marker on construction and
+                // deserialization, and refuses any later path replacement.
+                // No per-decode-packet SHA allocation is needed here.
+                Some(OnlineIdentity::AuthorizedLx(_)|OnlineIdentity::AuthorizedBili(_))=>return meliora_core::online_sources::is_reserved_queue_path(item.get_path()),
+                Some(_)=>return false,
+                None=>{}
+            }
+        }
+        let path=item.get_path();path.is_absolute()&&!meliora_core::media::is_http_path(path)
+    }
+    /// The legacy continuous-album policy preserves the native ordered album
+    /// boundary. Video parts of the same BV are continuous, too. Unknown
+    /// cross-provider album identity is deliberately ordinary gapless.
+    fn continuous_album(a:&QueueItemData,b:&QueueItemData)->bool{
+        #[cfg(feature="online_sources")]
+        {
+            use meliora_core::online_sources::OnlineIdentity;
+            match(a.online_identity(),b.online_identity()){
+                (Some(OnlineIdentity::AuthorizedLx(x)),Some(OnlineIdentity::AuthorizedLx(y)))=>{
+                    if x.album().trim().is_empty()||y.album().trim().is_empty(){return true;}
+                    let (Some(aa),Some(ba))=(a.smart_album_artist(),b.smart_album_artist())else{return true;};
+                    return x.album()==y.album()&&aa==ba;
+                }
+                (Some(OnlineIdentity::AuthorizedBili(x)),Some(OnlineIdentity::AuthorizedBili(y)))=>return x.key().bvid()==y.key().bvid(),
+                (Some(OnlineIdentity::AuthorizedBili(_)),_)|(_,Some(OnlineIdentity::AuthorizedBili(_)))=>return false,
+                (Some(_),_)|(_,Some(_))=>return true,
+                (None,None)=>{}
+            }
+        }
+        let aa=a.get_db_album_id();let ba=b.get_db_album_id();aa.is_none()||ba.is_none()||aa==ba
+    }
     pub(crate) fn smart_next_path(&self,manual:bool)->Option<PathBuf>{
         let queue=self.queue.read_recovered();let active=Self::cursor_index(queue.len(),self.queue_next)?;let next=self.peek_next_index(&queue)?;
         if active==next{return None;}let a=queue.get(active)?;let b=queue.get(next)?;
-        if a.get_path()==b.get_path()||meliora_core::media::is_http_path(a.get_path())||meliora_core::media::is_http_path(b.get_path())||!a.get_path().is_absolute()||!b.get_path().is_absolute(){return None;}
-        if !manual&&!self.shuffle&&next==active+1 {let aa=a.get_db_album_id();let ba=b.get_db_album_id();if aa.is_none()||ba.is_none()||aa==ba{return None;}}
+        if a.get_path()==b.get_path()||!Self::smart_track_candidate(a)||!Self::smart_track_candidate(b){return None;}
+        if !manual&&!self.shuffle&&next==active+1&&Self::continuous_album(a,b){return None;}
         Some(b.get_path().clone())
     }
 
@@ -2113,6 +2149,28 @@ mod tests {
             .collect()
     }
 
+    #[cfg(feature="online_sources")]
+    #[test]
+    fn authorized_smart_queue_respects_album_and_denies_legacy_http(){
+        use meliora_core::online_sources::{catalog_search::{CatalogItem,CatalogCategory,CatalogProvider},lx_resolver::{AuthorizedLxTrack,LxQuality}};
+        let row=|id:&str,album:&str|{
+            let selection=serde_json::from_value(serde_json::json!({"digest":"a".repeat(64),"activation":"b".repeat(32)})).unwrap();
+            let item=CatalogItem{provider:CatalogProvider::Netease,category:CatalogCategory::Songs,id:id.into(),title:"synthetic".into(),artist:"synthetic artist".into(),album:album.into(),album_id:None,duration_ms:Some(16000),count:None,artwork:None};
+            let identity=AuthorizedLxTrack::from_catalog(selection,&item,LxQuality::Lossless).unwrap();
+            QueueItemData::from_authorized_catalog(identity,&item).unwrap()
+        };
+        let a=row("101","album-one");let b=row("102","album-one");let c=row("103","album-two");
+        let next=b.get_path().clone();let other=c.get_path().clone();
+        let legacy=QueueItemData::new("https://example.invalid/unknown.wav".into(),None,None);
+        let mut manager=manager_with_queue(vec![a,b,c,legacy]);
+        manager.set_position(0);
+        assert_eq!(manager.smart_next_path(false),None);
+        assert_eq!(manager.smart_next_path(true),Some(next));
+        manager.set_position(1);
+        assert_eq!(manager.smart_next_path(false),Some(other));
+        manager.set_position(2);
+        assert_eq!(manager.smart_next_path(true),None);
+    }
     #[test]
     fn smart_transition_preserves_consecutive_album_order() {
         let dir=TestDir::new("listenfree-smart-album");

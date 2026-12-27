@@ -430,9 +430,15 @@ impl AudioEngine {
                     }
                 };
                 let mut head=None;
-                // Opt-in local predecode only. Never increase authorization,
-                // duplicate a network request or alter ordinary gapless PCM.
-                if prefill && !marker && !meliora_core::media::is_http_path(&path) && !cancel.load(Ordering::Relaxed){
+                // Predecode the already opened decoder, never open a second
+                // network connection or widen authority. Only the trusted
+                // opaque-key resolver may authorize a remote prefix.
+                let local=!marker&&!meliora_core::media::is_http_path(&path);
+                #[cfg(feature="online_sources")]
+                let approved=marker&&access.can_resolve_queue_marker()&&access.validate_path(&path);
+                #[cfg(not(feature="online_sources"))]
+                let approved=false;
+                if prefill && (local||approved) && !cancel.load(Ordering::Relaxed){
                     if let Ok((stream,_,_))=&mut result{
                         match super::prepared_head::PreparedHead::collect(stream.as_mut(),super::smart_transition::NATURAL_OVERLAP_MS,&cancel){
                             Ok(value)=>head=value,
@@ -931,6 +937,13 @@ impl AudioEngine {
     pub fn invalidate_source_preparations(&mut self) {
         let in_flight = self.prepare_request.as_deref().is_some_and(reserved_marker);
         let revoked = self.prepared.as_ref().is_some_and(|p| reserved_marker(&p.path) && !p.access.is_authorized());
+        if revoked&&self.smart_mixing(){
+            // The next song has already entered the output queue. Close the
+            // physical stream before dropping its decoded prefix, even if A
+            // itself is still authorized or seeking fails.
+            self.device.close_stream();
+            self.needs_device_after_revocation=true;
+        }
         if in_flight || revoked { self.drop_prepared(); self.clear_prepare_failure_cooldown(); }
     }
     #[cfg(feature = "online_sources")]
@@ -1119,6 +1132,8 @@ impl AudioEngine {
             return EngineCycleResult::NothingToDo;
         }
 
+        #[cfg(feature="online_sources")]
+        if let Some(result)=self.check_smart_overlap_authority(){return result;}
         if !self.device.has_stream() {
             // 初始化失败或一次重建失败后没有流：不重试就会永久静音，每首空转到
             // 跳过。退避复用 WriteTimeout 的阶梯，设备长期不可用时不至于每周期重试。
@@ -1254,8 +1269,23 @@ impl AudioEngine {
         EngineCycleResult::Continue
     }
 
+    #[cfg(feature="online_sources")]
+    fn check_smart_overlap_authority(&mut self)->Option<EngineCycleResult>{
+        self.smart_plan.as_ref()?;
+        if self.media.restricted()&&!self.media.is_authorized(){
+            self.discard_revoked_media();
+            return Some(EngineCycleResult::FatalError("media access revoked".into()));
+        }
+        if self.prepared.as_ref().is_some_and(|p|reserved_marker(&p.path)&&!p.access.is_authorized()){
+            self.invalidate_source_preparations();
+            return Some(EngineCycleResult::NothingToDo);
+        }
+        None
+    }
     /// 从管线取样本送往设备
     fn consume_to_device(&mut self) -> EngineCycleResult {
+        #[cfg(feature="online_sources")]
+        if let Some(result)=self.check_smart_overlap_authority(){return result;}
         let Some(pipeline) = &mut self.pipeline else {
             return EngineCycleResult::NothingToDo;
         };
@@ -1465,26 +1495,65 @@ impl AudioEngine {
     /// format natural plan only for the precise prepared successor.
     pub(crate) fn smart_tick(&mut self,duration_ms:u64,next:Option<&Path>,allow:bool){
         if !self.smart_enabled||!allow||self.state!=EngineState::Playing||duration_ms<=10000{return;}
-        let Some(path)=self.media.current_path().map(Path::to_owned)else{return;};if reserved_marker(&path)||meliora_core::media::is_http_path(&path){return;}
-        if self.smart_probed_path.as_ref()!=Some(&path){self.smart_probed_path=Some(path.clone());self.smart_tail_end=None;self.smart_probe.start(path.clone(),duration_ms);}
-        if let Some((source,end))=self.smart_probe.poll(){if source==path{self.smart_tail_end=end;}}
+        let Some(path)=self.media.current_path().map(Path::to_owned)else{return;};
+        let duration_ms=if meliora_core::media::is_http_path(&path){
+            #[cfg(feature="online_sources")]
+            {
+                if !self.media.smart_authorized_online(){return;}
+                // Remote tail is never fetched again. Use only decoder-known
+                // reliable duration (not the catalog estimate of a live or
+                // fragmented stream); otherwise retain normal gapless.
+                let Some(actual)=self.media.smart_decoder_duration().filter(|d|d.abs_diff(duration_ms)<=1000)else{return;};actual
+            }
+            #[cfg(not(feature="online_sources"))]
+            {return;}
+        }else{
+            if !path.is_absolute(){return;}
+            if self.smart_probed_path.as_ref()!=Some(&path){self.smart_probed_path=Some(path.clone());self.smart_tail_end=None;self.smart_probe.start(path.clone(),duration_ms);}
+            if let Some((source,end))=self.smart_probe.poll(){if source==path{self.smart_tail_end=end;}}
+            duration_ms
+        };
         if self.smart_plan.is_some()||self.smart_finished{return;}
         let Some(next)=next else{return;};if next==path{return;}
-        let Some(p)=self.prepared.as_ref().filter(|p|p.path==next)else{return;};let Some(head)=p.head.as_ref().filter(|h|h.eligible)else{return;};let Some((rate,next_frame))=self.smart_clock.next_frame()else{return;};
+        let Some(p)=self.prepared.as_ref().filter(|p|p.path==next)else{return;};
+        #[cfg(feature="online_sources")]
+        if !p.access.is_authorized(){return;}
+        let Some(head)=p.head.as_ref().filter(|h|h.eligible)else{return;};let Some((rate,next_frame))=self.smart_clock.next_frame()else{return;};
         if rate!=head.rate||self.media.channels().ok().is_none_or(|s|s.to_layout()!=head.spec.to_layout()){return;}
         self.smart_plan=super::smart_transition::MixPlan::natural(next.to_owned(),next_frame,rate,self.smart_tail_end.unwrap_or(duration_ms),head.frames);
     }
 
-    pub(crate) fn cancel_smart_plan(&mut self){let mixed=self.smart_plan.take().is_some_and(|p|p.consumed>0);self.smart_finished=false;if let Some(p)=&mut self.prepared{p.consumed_head=0;}if mixed{if let Some(pos)=self.position_ms(){let _=self.seek(pos as f64/1000.);}}}
+    pub(crate) fn cancel_smart_plan(&mut self){
+        let mixed=self.smart_plan.take().is_some_and(|p|p.consumed>0);self.smart_finished=false;
+        if let Some(p)=&mut self.prepared{p.consumed_head=0;}
+        if mixed&& !self.position_ms().is_some_and(|pos|self.seek(pos as f64/1000.).is_ok()){
+            // A failed rewind must not continue draining the obsolete mix.
+            self.device.close_stream();self.needs_device_after_revocation=true;self.fail_open();
+        }
+    }
     pub(crate) fn smart_mixing(&self)->bool{self.smart_plan.as_ref().is_some_and(|p|p.consumed>0)}
     #[cfg(test)] pub(crate) fn smart_mix_frames(&self)->usize{self.smart_plan.as_ref().map_or(0,|p|p.consumed)}
     #[cfg(test)] pub(crate) fn smart_plan_armed(&self)->bool{self.smart_plan.is_some()}
+    #[cfg(all(test,feature="listenfree_source_smoke"))]
+    pub(crate) fn revoke_prepared_access_for_test(&mut self){
+        if let Some(prepared)=&mut self.prepared{prepared.access=meliora_core::media::http_source::MediaAccess::Denied;}
+    }
+
     #[cfg(test)] pub(crate) fn smart_tail_end_for_test(&self)->Option<u64>{self.smart_tail_end}
     #[cfg(test)] pub(crate) fn smart_consumed_head_for_test(&self)->usize{self.prepared.as_ref().map_or(0,|p|p.consumed_head)}
     pub(crate) fn smart_manual(&mut self,next:&Path,duration:u64)->bool{
         if !self.smart_enabled||self.state!=EngineState::Playing||self.smart_finished{return false;}
+        let duration=if self.media.current_path().is_some_and(meliora_core::media::is_http_path){
+            #[cfg(feature="online_sources")]
+            {if !self.media.smart_authorized_online(){return false;}let Some(d)=self.media.smart_decoder_duration().filter(|d|d.abs_diff(duration)<=1000)else{return false;};d}
+            #[cfg(not(feature="online_sources"))]
+            {return false;}
+        }else{duration};
+        let Some(p)=self.prepared.as_ref().filter(|p|p.path==next)else{return false;};
+        #[cfg(feature="online_sources")]
+        if !p.access.is_authorized(){return false;}
         if self.smart_plan.as_ref().is_some_and(|p|p.next_path==next&&p.consumed>0){return true;}
-        let Some(p)=self.prepared.as_ref().filter(|p|p.path==next)else{return false;};let Some(head)=p.head.as_ref().filter(|h|h.eligible)else{return false;};let Some((rate,next_frame))=self.smart_clock.next_frame()else{return false;};
+        let Some(head)=p.head.as_ref().filter(|h|h.eligible)else{return false;};let Some((rate,next_frame))=self.smart_clock.next_frame()else{return false;};
         if rate!=head.rate||self.media.channels().ok().is_none_or(|s|s.to_layout()!=head.spec.to_layout()){return false;}
         self.smart_plan=super::smart_transition::MixPlan::manual(next.to_owned(),next_frame,rate,duration,head.frames);self.smart_plan.is_some()
     }

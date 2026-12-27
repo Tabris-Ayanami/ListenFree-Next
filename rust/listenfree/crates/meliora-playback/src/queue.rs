@@ -344,6 +344,11 @@ impl QueueItemData {
         self.online_identity.as_ref()
     }
 
+    /// Borrowed display artist for the original same-album transition guard.
+    #[cfg(feature = "online_sources")]
+    pub(crate) fn smart_album_artist(&self)->Option<&str>{
+        self.persisted_ui.as_ref()?.artist_name.as_deref().filter(|s|!s.trim().is_empty())
+    }
     /// 随条目持久化的展示元数据：(name, artist, duration, cover)。
     #[cfg(feature = "online_sources")]
     pub fn persisted_display(&self) -> Option<PersistedDisplay> {
