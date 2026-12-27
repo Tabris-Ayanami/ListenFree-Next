@@ -6,7 +6,7 @@ use raw_window_handle::{HasWindowHandle,RawWindowHandle};
 use std::{path::PathBuf,sync::atomic::{AtomicU64,Ordering}};
 static PICKER_GENERATION:AtomicU64=AtomicU64::new(1);
 static WORKER_GENERATION:AtomicU64=AtomicU64::new(1);
-use super::{video_clock::Clock,video_worker::{self,Status,Worker}};
+use crate::ui::{video_clock::Clock,video_worker::{self,Status,Worker}};
 
 #[derive(Default)]pub(super) struct VideoBackdrop{
     epoch:Option<u64>,path:Option<PathBuf>,offset:i64,worker:Option<Worker>,task:Option<Task<()>>,
@@ -37,7 +37,8 @@ impl VideoBackdrop{
     pub fn begin_picker(&mut self)->u64{self.picker=PICKER_GENERATION.fetch_add(1,Ordering::Relaxed);self.picker}
     pub fn select(&mut self,picker:u64,epoch:u64,path:PathBuf,cx:&mut App)->bool{
         if picker!=self.picker{return false;}
-        self.release(cx);self.epoch=Some(epoch);self.path=Some(path);self.offset=0;self.status=None;true
+        let ext=path.extension().and_then(|v|v.to_str()).unwrap_or_default().to_ascii_lowercase();let allowed=matches!(ext.as_str(),"mp4"|"mkv"|"webm"|"mov"|"avi"|"m4v");
+        self.release(cx);self.epoch=Some(epoch);self.path=Some(path);self.offset=0;self.status=if allowed{None}else{Some(Status::Failed("请选择 MP4、MKV、WebM、MOV、AVI 或 M4V 视频。".into()))};true
     }
     pub fn render(&mut self,epoch:u64,enabled:bool,pos:u64,playing:bool,window:&mut Window,cx:&mut Context<ImmersiveView>)->Option<Arc<gpui::RenderImage>>{
         if self.epoch!=Some(epoch){self.reset(cx);self.epoch=Some(epoch);}

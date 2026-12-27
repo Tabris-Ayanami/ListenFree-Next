@@ -226,7 +226,7 @@ fn values(s: &Settings) -> Values {
     if matches!(
         s.interface.background_mode,
         BackgroundMode::Color | BackgroundMode::AutoCover | BackgroundMode::Image
-    ) {
+    ) || (cfg!(windows)&&s.interface.background_mode==BackgroundMode::Video) {
         add(
             "background.type",
             json!(s.interface.background_mode.setting_value()),
@@ -414,7 +414,7 @@ fn set(s: &mut Settings, key: &str, v: &Value) -> Result<()> {
             s.interface.background_color_rgba = parse_color(v.as_str().ok_or("invalid color")?)?
         }
         "background.type" => {
-            s.interface.background_mode=match enum_text(v,&["Color","AutoCover","Image"])? {"Color"=>BackgroundMode::Color,"Image"=>BackgroundMode::Image,_=>BackgroundMode::AutoCover};
+            s.interface.background_mode=match enum_text(v,if cfg!(windows){&["Color","AutoCover","Image","Video"]}else{&["Color","AutoCover","Image"]})? {"Color"=>BackgroundMode::Color,"Image"=>BackgroundMode::Image,"Video"=>BackgroundMode::Video,_=>BackgroundMode::AutoCover};
         }
         "appearance.mode" => {
             s.interface.theme = Some(
@@ -613,7 +613,7 @@ fn inspect(bytes: &[u8]) -> Result<Pending> {
         if !selected(c, &ids) {
             return Err("setting outside declared categories");
         }
-        if k == "background.type" && matches!(v.as_str(), Some("Video" | "Wallpaper")) {
+        if k == "background.type" && (v.as_str()==Some("Wallpaper")||(!cfg!(windows)&&v.as_str()==Some("Video"))) {
             ignored += 1;
             continue;
         }
@@ -636,7 +636,7 @@ pub(super) fn reset(current: &Settings, ids: &[String]) -> Result<Settings> {
         ids,
     )?;
     // Absent is the original width-dependent default, not a fixed 32px.
-    if ids.iter().any(|id| id=="appearance") { next.interface.background_auto_blur_px=None; next.interface.background_image_path=None; }
+    if ids.iter().any(|id| id=="appearance") { next.interface.background_auto_blur_px=None; next.interface.background_image_path=None; next.interface.background_video_path=None; }
     Ok(next)
 }
 fn apply_values(current: &Settings, values: Values, ids: &[String]) -> Result<Settings> {
@@ -872,6 +872,14 @@ mod tests {
         if let Ok(p) = p { assert_eq!(p.ignored, 1); }
     }
     #[test]
+    fn local_video_path_is_not_in_portable_backup_and_reset_only_clears_path(){
+        let mut source=Settings::default();source.interface.background_mode=BackgroundMode::Video;source.interface.background_video_path=Some("/private/source-video.mp4".into());
+        let raw=export_bytes(&source,&ids(&["appearance"]),true).unwrap();let text=String::from_utf8_lossy(&raw);assert!(!text.contains("/private/"));assert!(!text.contains("background.video"));
+        let mut receiver=Settings::default();receiver.interface.background_video_path=Some("/private/receiver-video.mp4".into());
+        let imported=inspect(&raw).unwrap().apply(&receiver,&ids(&["appearance"])).unwrap();assert_eq!(imported.interface.background_video_path,receiver.interface.background_video_path);
+        assert_eq!(reset(&imported,&ids(&["appearance"])).unwrap().interface.background_video_path,None);
+    }
+    #[test]
     fn ignored_secrets_never_previewed_and_invalid_rejected() {
         let d = json!({"format":"ListenFree.Settings","version":1,"categories":["appearance","source"],"settings":{"background.color":"#112233","background.image":"/private/ABC","token":"SECRET","background.type":"Video"},"libraryFolders":["/private/XYZ"]});
         let p = inspect(&serde_json::to_vec(&d).unwrap()).unwrap();
@@ -879,9 +887,9 @@ mod tests {
         assert!(
             !preview.contains("SECRET")
                 && !preview.contains("/private/")
-                && !preview.contains("Video")
+                && (cfg!(windows)||!preview.contains("Video"))
         );
-        assert_eq!(p.ignored, 4);
+        assert_eq!(p.ignored, if cfg!(windows){3}else{4});
         for (key, v) in [
             ("background.color", json!("#invalid")),
             ("background.mask", json!(101)),

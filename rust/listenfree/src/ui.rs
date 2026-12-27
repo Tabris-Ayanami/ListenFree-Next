@@ -17,6 +17,17 @@ mod equalizer;
 mod global_actions;
 mod global_background;
 mod custom_background;
+mod background_media;
+#[cfg(any(windows,test))]
+mod video_clock;
+#[cfg(any(windows,test))]
+mod video_loop_clock;
+#[cfg(windows)]
+mod video_mf;
+#[cfg(windows)]
+mod video_worker;
+#[cfg(windows)]
+mod global_video;
 mod header;
 mod immersive;
 mod now_playing_morph;

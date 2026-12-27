@@ -69,6 +69,11 @@ fn projected_theme(base: &Theme, spec: Spec, artwork_rgb: Option<u32>) -> Option
             let fallback = if spec.theme_dark {0x171d23} else {0xf5f6f8};
             composite((artwork_rgb.unwrap_or(fallback) << 8) | 0xff, spec.mask, spec.theme_dark)
         },
+        BackgroundMode::Video if cfg!(windows) => {
+            if artwork_rgb.is_none()&&spec.mask==0{return None;}
+            let fallback=if spec.theme_dark{0x171d23}else{0xf5f6f8};
+            composite((artwork_rgb.unwrap_or(fallback)<<8)|0xff,spec.mask,spec.theme_dark)
+        },
         _ => return None,
     };
     Some(project(base, spec, pixel))

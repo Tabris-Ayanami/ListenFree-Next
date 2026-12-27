@@ -146,6 +146,10 @@ fn build_layer(source: Arc<RenderImage>, request: &Request) -> Option<Layer> {
 }
 
 pub(super) struct GlobalBackground {
+    #[cfg(windows)]pub(super) video:super::global_video::GlobalVideo,
+    #[cfg(windows)]video_sample_key:Option<(Option<PathBuf>,u64,u32,u32,u8,bool,bool)>,
+    #[cfg(windows)]video_samples:u8,
+    #[cfg(windows)]video_sample_after:Option<Instant>,
     viewport: Option<(u32, u32, f32)>,
     desired: Option<Request>,
     source: Option<(BackgroundSource, u64, Arc<RenderImage>)>,
@@ -181,6 +185,10 @@ impl GlobalBackground {
         cx.observe_global::<Theme>(|this, cx| this.refresh(cx))
             .detach();
         Self {
+            #[cfg(windows)]video:Default::default(),
+            #[cfg(windows)]video_sample_key:None,
+            #[cfg(windows)]video_samples:0,
+            #[cfg(windows)]video_sample_after:None,
             viewport: None,
             desired: None,
             source: None,
@@ -253,6 +261,15 @@ impl GlobalBackground {
                 s.background_image_path.clone(),
             )
         };
+        #[cfg(windows)]{
+            if mode==BackgroundMode::Video {
+                if self.desired.is_some()||self.current.is_some()||self.source.is_some(){self.clear(cx);}
+                let models=cx.global::<Models>();
+                let exposed=!*models.immersive.read(cx)&&!(album_layout==AlbumLayout::Mosaic&&models.switcher_model.read(cx).current()==ViewSwitchMessage::Albums);
+                if !exposed{self.video.suspend(cx);self.video_sample_key=None;}
+                cx.notify();return;
+            }else if self.video.clear(cx){self.video_sample_key=None;canvas_background::set_artwork_rgb(cx,None);}
+        }
         let key = match mode {
             BackgroundMode::Image => BackgroundSource::Image(image_path),
             BackgroundMode::AutoCover => match Self::current_key(cx) {
@@ -522,6 +539,27 @@ impl Render for GlobalBackground {
             };
         let mask = f32::from(s.background_mask.min(100)) / 100.0;
         let reduced = s.reduced_motion;
+        let video_mode=cfg!(windows)&&s.background_mode==BackgroundMode::Video;
+        let video_blur=s.background_blur_px.min(192);
+        #[cfg(windows)]let (video_frame,video_error)={
+            let path=s.background_video_path.clone();let mask_byte=s.background_mask.min(100);
+            let album_layout=s.album_layout;let theme=cx.global::<Theme>().background_primary;
+            let dark=0.2126*theme.red+0.7152*theme.green+0.0722*theme.blue<0.5;
+            let models=cx.global::<Models>();let exposed=!*models.immersive.read(cx)&&!(album_layout==AlbumLayout::Mosaic&&models.switcher_model.read(cx).current()==ViewSwitchMessage::Albums);
+            let frame=self.video.render(if video_mode{path.clone()}else{None},exposed,window,cx);
+            if video_mode&&exposed{
+                let sample_key=(path.clone(),super::global_video::revision(),viewport.0,viewport.1,mask_byte,dark,reduced);
+                if self.video_sample_key.as_ref()!=Some(&sample_key){self.video_sample_key=Some(sample_key);self.video_samples=if reduced{1}else{5};self.video_sample_after=None;}
+                if let Some(frame)=frame.as_ref().filter(|_|self.video_samples>0&&self.video_sample_after.is_none_or(|next|Instant::now()>=next)){
+                    let request=Request{key:BackgroundSource::Image(path),revision:0,width:viewport.0,height:viewport.1,blur:0,dark_base:dark};
+                    if let Some(rgb)=cover_sample(frame,&request){canvas_background::set_artwork_rgb(cx,Some(rgb));self.video_samples-=1;self.video_sample_after=Some(Instant::now()+Duration::from_millis(if reduced{50}else{120}));}
+                }
+                if frame.is_none(){self.video_sample_key=None;canvas_background::set_artwork_rgb(cx,None);}
+            }else{self.video_sample_key=None;}
+            (frame,self.video.error().map(str::to_owned))
+        };
+        #[cfg(not(windows))]let (video_frame,video_error):(Option<Arc<RenderImage>>,Option<String>)=(None,None);
+        let error_color=cx.global::<Theme>().text_secondary;
         let linear = if reduced {
             1.0
         } else {
@@ -545,6 +583,11 @@ impl Render for GlobalBackground {
             .absolute()
             .inset_0()
             .overflow_hidden()
+            .when(video_mode, |d|{
+                d.when_some(video_frame,|d,frame|d.child(div().absolute().inset_0().child(img(frame).size_full().object_fit(ObjectFit::Cover))).when(video_blur>0,|d|d.child(div().absolute().inset_0().backdrop_blur(px(video_blur as f32)))))
+                    .when(mask>0.,|d|d.child(div().absolute().inset_0().bg(Rgba::new(0.,0.,0.,mask))))
+                    .when_some(video_error,|d,error|d.child(div().absolute().inset_0().flex().items_center().justify_center().child(div().max_w(px(480.)).px(px(20.)).text_center().text_color(error_color).text_size(px(13.)).child(error))))
+            })
             .when(draw, |d| {
                 d.when_some(
                     self.previous.as_ref().map(|l| l.frame.clone()),

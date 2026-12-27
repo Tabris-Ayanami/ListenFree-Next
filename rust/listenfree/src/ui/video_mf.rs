@@ -25,7 +25,7 @@ pub(super) struct Sample { pub pts_ms:u64, sample:IMFSample }
 impl Source {
     pub fn open(path:&Path)->Result<Self> {
         let extension=path.extension().and_then(|v|v.to_str()).unwrap_or_default().to_ascii_lowercase();
-        if !path.is_absolute()||!matches!(extension.as_str(),"mp4"|"mkv"|"webm"|"mov"|"avi"|"m4v")||!path.is_file(){bail!("请选择可读取的本地视频文件");}
+        if !path.is_absolute()||!matches!(extension.as_str(),"mp4"|"mkv"|"webm"|"mov"|"avi"|"m4v"|"wmv")||!path.is_file(){bail!("请选择可读取的本地视频文件");}
         // SourceReader receives only a concrete selected file, never a URL or playlist.
         let wide:Vec<u16>=path.as_os_str().encode_wide().chain(Some(0)).collect();
         if wide[..wide.len()-1].contains(&0){bail!("无效文件名");}

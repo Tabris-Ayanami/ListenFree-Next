@@ -424,3 +424,10 @@ B 站已登录并开启来源、洛雪合法歌词源已明确授权并重新连
 - 当前版本仅本地 MV。网易云/B 站在线 MV 搜索、自动匹配、授权流解析仍待接通；没有伪造自动匹配结果。当前 Windows 实现使用 Source Reader RGB32 转换与 GPUI GPU 贴图，不宣称视频解码零拷贝或硬件加速。
 
 Optional reproducible native decoder smoke test (requires an already installed FFmpeg, no personal files): generate a 320×180, 30 fps synthetic red→blue video, e.g. `ffmpeg -f lavfi -i color=c=red:s=320x180:r=30:d=1 -f lavfi -i color=c=blue:s=320x180:r=30:d=2 -filter_complex '[0:v][1:v]concat=n=2:v=1:a=0[v]' -map '[v]' -c:v libx264 -pix_fmt yuv420p -an mv-fixture.mp4`. Set `$env:LISTENFREE_TEST_MV_PATH` to the absolute path and run `cargo test --locked --no-default-features --features online_sources reads_real_video_frames_and_seeks_without_audio_output -- --ignored --nocapture` from `rust/listenfree` on Windows. This checks actual red/blue decoded pixels, opaque alpha, dimensions and seek position. It does not replace the full visual and power tests above.
+
+### 全局背景：原版「本地视频」静音循环（Windows）
+
+- 设置 → 外观 → 背景类型 → 本地视频 → 选择视频。使用上面合成的红/蓝短片或自己的本地视频，确认原歌曲列表、侧栏、浮岛布局不变，视频独立于音乐静音循环（音乐播放、暂停、切歌、停止均不改变视频时间）。
+- 原有模糊度 0–192 px（默认 56）应在真实视频帧上连续生效；遮罩 0–100% 与页面文字对比度按原设置工作。0 px 应保留原始视频清晰画面。视频在背景与浮岛真实玻璃同屏时观察边缘折射和文字前景是否清晰。
+- 最小化、托盘隐藏、播放详情/沉浸式、专辑 Mosaic 独立背景进入后，核查全局视频解码和旧图集资源停止；返回时从已显示时间恢复。重新选择同一个文件也应重新打开。关闭并重新打开应用后仍使用本地设置路径；便携设置备份只包含受支持的模式/参数，不含本机视频路径；恢复外观默认不删除视频文件。
+- Windows 系统缺少对应编解码器或文件损坏时，界面显示实际错误且不影响音乐；不自动下载编解码器、执行 Wallpaper Engine 项目或联网。Wallpaper Engine 项目选择器仍在单独迁移。用任务管理器及真实 GPU 采样验证资源、帧时间和功耗；交叉构建不能替代 Windows 实机视频/光学验收。

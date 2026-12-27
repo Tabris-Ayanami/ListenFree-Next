@@ -50,12 +50,6 @@ mod sonnet_layout;
 mod tempera_profiles;
 mod tempera_scene;
 mod original_stage;
-#[cfg(any(windows,test))]
-mod video_clock;
-#[cfg(windows)]
-mod video_mf;
-#[cfg(windows)]
-mod video_worker;
 #[cfg(windows)]
 mod video_backdrop;
 #[cfg(feature="online_sources")]

@@ -252,6 +252,9 @@ pub struct InterfaceSettings {
     /// Original background.image; local-only, not included in portable settings backups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_image_path: Option<std::path::PathBuf>,
+    /// Original background.video; stays in the local settings profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_video_path: Option<std::path::PathBuf>,
     /// Original background.blur for non-AutoCover image/video/wallpaper.
     #[serde(default = "default_background_blur")]
     pub background_blur_px: u16,
@@ -446,6 +449,7 @@ impl Default for InterfaceSettings {
             background_color_rgba: default_background_color(),
             background_auto_blur_px: None,
             background_image_path: None,
+            background_video_path: None,
             background_blur_px: default_background_blur(),
             background_mask: 0,
             reduced_motion: false,
@@ -534,6 +538,7 @@ mod original_defaults {
         assert_eq!(default.background_mask,0);
         assert_eq!(default.background_blur_px,56);
         assert_eq!(default.background_image_path,None);
+        assert_eq!(default.background_video_path,None);
         let s:InterfaceSettings=serde_json::from_str(r#"{"background_mode":"Color","background_color_rgba":270545023,"background_mask":40}"#).unwrap();
         assert_eq!(s.background_mode,BackgroundMode::Color);
         let restored:InterfaceSettings=serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
