@@ -141,42 +141,47 @@ fn endpoint(
 /// never disables hostname/certificate validation or changes proxy settings.
 /// No private CA file, credentials, or certificate content is logged/stored.
 pub(super) fn client() -> Result<&'static zed_reqwest::Client, CatalogError> {
-    use std::sync::OnceLock;
-    static CLIENT: OnceLock<Result<zed_reqwest::Client, CatalogError>> = OnceLock::new();
-    CLIENT.get_or_init(||build_client(false)).as_ref().map_err(|e|*e)
+    static CLIENT: std::sync::OnceLock<Result<zed_reqwest::Client, CatalogError>> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| build_client(false)).as_ref().map_err(|e| *e)
 }
-pub(super) fn client_http1() -> Result<&'static zed_reqwest::Client,CatalogError>{
-    static CLIENT: std::sync::OnceLock<Result<zed_reqwest::Client,CatalogError>>=std::sync::OnceLock::new();
-    CLIENT.get_or_init(||build_client(true)).as_ref().map_err(|e|*e)
+
+/// Use an HTTP/1.1-only profile for Migu. Retain the trust and redirect policy;
+/// this does not change authentication, certificate validation or proxy settings.
+pub(super) fn client_http1() -> Result<&'static zed_reqwest::Client, CatalogError> {
+    static CLIENT: std::sync::OnceLock<Result<zed_reqwest::Client, CatalogError>> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| build_client(true)).as_ref().map_err(|e| *e)
 }
-fn build_client(http1:bool)->Result<zed_reqwest::Client,CatalogError>{
+
+fn build_client(http1: bool) -> Result<zed_reqwest::Client, CatalogError> {
     use std::io::Read;
-            let mut builder = zed_reqwest::Client::builder()
-                .https_only(true)
-                .redirect_policy(zed_reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(6))
-                .timeout(Duration::from_secs(15));
-            if http1 {builder=builder.http1_only();}
-            if let Some(path) = std::env::var_os("SSL_CERT_FILE").filter(|p| !p.is_empty()) {
-                const MAX_CA_BYTES: u64 = 1024 * 1024;
-                let file = std::fs::File::open(path).map_err(|_| CatalogError::Network)?;
-                let mut pem = Vec::new();
-                file.take(MAX_CA_BYTES + 1)
-                    .read_to_end(&mut pem)
-                    .map_err(|_| CatalogError::Network)?;
-                if pem.len() as u64 > MAX_CA_BYTES {
-                    return Err(CatalogError::Limit);
-                }
-                let certs = zed_reqwest::Certificate::from_pem_bundle(&pem)
-                    .map_err(|_| CatalogError::Network)?;
-                if certs.is_empty() {
-                    return Err(CatalogError::Network);
-                }
-                for cert in certs {
-                    builder = builder.add_root_certificate(cert);
-                }
-            }
-            builder.build().map_err(|_| CatalogError::Network)
+    let mut builder = zed_reqwest::Client::builder()
+        .https_only(true)
+        .redirect_policy(zed_reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(15));
+    if http1 {
+        builder = builder.http1_only();
+    }
+    if let Some(path) = std::env::var_os("SSL_CERT_FILE").filter(|p| !p.is_empty()) {
+        const MAX_CA_BYTES: u64 = 1024 * 1024;
+        let file = std::fs::File::open(path).map_err(|_| CatalogError::Network)?;
+        let mut pem = Vec::new();
+        file.take(MAX_CA_BYTES + 1)
+            .read_to_end(&mut pem)
+            .map_err(|_| CatalogError::Network)?;
+        if pem.len() as u64 > MAX_CA_BYTES {
+            return Err(CatalogError::Limit);
+        }
+        let certs = zed_reqwest::Certificate::from_pem_bundle(&pem)
+            .map_err(|_| CatalogError::Network)?;
+        if certs.is_empty() {
+            return Err(CatalogError::Network);
+        }
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    builder.build().map_err(|_| CatalogError::Network)
 }
 
 pub async fn search(
