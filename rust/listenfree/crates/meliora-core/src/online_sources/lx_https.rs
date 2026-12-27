@@ -257,25 +257,111 @@ async fn read_review_response(mut response:zed_reqwest::Response, js_path:bool)-
     check_review_body(bytes,js_path,javascript_mime)
 }
 
+/// Only normalize the already approved methods; never enable new verbs.
+fn approved_method(opts: &serde_json::Map<String, Value>) -> Result<Method> {
+    let Some(value) = opts.get("method") else { return Ok(Method::GET) };
+    let raw = value.as_str().ok_or(HostError::NetworkPolicy)?;
+    [Method::GET, Method::HEAD, Method::POST]
+        .into_iter()
+        .find(|method| raw.eq_ignore_ascii_case(method.as_str()))
+        .ok_or(HostError::NetworkPolicy)
+}
+
+fn decode_buffer(value: &Value) -> Result<Option<Vec<u8>>> {
+    let Some(marker) = value.get("__lf_base64") else { return Ok(None) };
+    if value.as_object().is_none_or(|m| m.len() != 1) {
+        return Err(HostError::Protocol);
+    }
+    let encoded = marker.as_str().ok_or(HostError::Protocol)?;
+    if encoded.len() > MAX_BODY * 4 / 3 + 4 {
+        return Err(HostError::Limit);
+    }
+    let bytes = STANDARD.decode(encoded).map_err(|_| HostError::Protocol)?;
+    if bytes.len() > MAX_BODY {
+        return Err(HostError::Limit);
+    }
+    Ok(Some(bytes))
+}
+
+fn append_bounded(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+    if bytes.len() > MAX_BODY.saturating_sub(out.len()) {
+        return Err(HostError::Limit);
+    }
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+/// Encode the original LX formData value contract without accepting file
+/// paths or caller-controlled boundaries. The entire wire body is bounded,
+/// including MIME framing. Binary values are only explicit in-memory Buffers.
+fn encode_multipart(value: &Value) -> Result<(Vec<u8>, String)> {
+    let fields = value.as_object().ok_or(HostError::Protocol)?;
+    if fields.len() > 64 {
+        return Err(HostError::Limit);
+    }
+    let mut parts = Vec::with_capacity(fields.len());
+    let mut value_bytes = 0usize;
+    for (name, value) in fields {
+        if name.is_empty() || name.len() > 256
+            || name.chars().any(|c| c.is_control() || matches!(c, '"' | '\\'))
+        {
+            return Err(HostError::Protocol);
+        }
+        let bytes = if let Some(bytes) = decode_buffer(value)? {
+            bytes
+        } else {
+            match value {
+                Value::String(s) => s.as_bytes().to_vec(),
+                Value::Bool(_) | Value::Number(_) => value.to_string().into_bytes(),
+                _ => serde_json::to_vec(&json!({"value":value})).map_err(|_| HostError::Protocol)?,
+            }
+        };
+        value_bytes = value_bytes.saturating_add(bytes.len());
+        if value_bytes > MAX_BODY {
+            return Err(HostError::Limit);
+        }
+        parts.push((name, bytes));
+    }
+    // The original Qt object iteration is key-ordered. Do not depend on
+    // serde_json preserve_order being enabled by an unrelated dependency.
+    parts.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    // Reject even an accidental delimiter collision before sending bytes.
+    let boundary = (0..4).find_map(|_| {
+        let candidate = format!("ListenFree-{:032x}", rand::random::<u128>());
+        (!parts.iter().any(|(name, bytes)| {
+            name.contains(&candidate)
+                || bytes.windows(candidate.len()).any(|w| w == candidate.as_bytes())
+        })).then_some(candidate)
+    }).ok_or(HostError::Limit)?;
+    let mut out = Vec::new();
+    for (name, bytes) in parts {
+        let head = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n");
+        append_bounded(&mut out, head.as_bytes())?;
+        append_bounded(&mut out, &bytes)?;
+        append_bounded(&mut out, b"\r\n")?;
+    }
+    append_bounded(&mut out, format!("--{boundary}--\r\n").as_bytes())?;
+    Ok((out, format!("multipart/form-data; boundary={boundary}")))
+}
+
 fn encode_body(
     opts: &serde_json::Map<String, Value>,
-) -> Result<(Option<Vec<u8>>, Option<&'static str>)> {
+) -> Result<(Option<Vec<u8>>, Option<String>)> {
     let body = opts.get("body").filter(|v| !v.is_null());
     let form = opts.get("form").filter(|v| !v.is_null());
-    if (body.is_some() && form.is_some()) || opts.get("formData").is_some_and(|v| !v.is_null()) {
+    let multipart = opts.get("formData").filter(|v| !v.is_null());
+    if [body, form, multipart].into_iter().flatten().count() > 1 {
         return Err(HostError::NetworkPolicy);
+    }
+    if let Some(value) = multipart {
+        let (data, mime) = encode_multipart(value)?;
+        return Ok((Some(data), Some(mime)));
     }
     let (data, mime) = if let Some(v) = body {
         if let Some(s) = v.as_str() {
             (s.as_bytes().to_vec(), None)
-        } else if let Some(b64) = v.get("__lf_base64").and_then(Value::as_str) {
-            if v.as_object().is_none_or(|m| m.len() != 1) || b64.len() > (MAX_BODY * 4 / 3 + 4) {
-                return Err(HostError::Limit);
-            }
-            (
-                STANDARD.decode(b64).map_err(|_| HostError::Protocol)?,
-                Some("application/octet-stream"),
-            )
+        } else if let Some(bytes) = decode_buffer(v)? {
+            (bytes, Some("application/octet-stream"))
         } else {
             (
                 serde_json::to_vec(v).map_err(|_| HostError::Protocol)?,
@@ -307,26 +393,19 @@ fn encode_body(
     if data.len() > MAX_BODY {
         return Err(HostError::Limit);
     }
-    Ok((Some(data), mime))
+    Ok((Some(data), mime.map(str::to_owned)))
 }
 
-#[async_trait::async_trait]
-impl SourceHostTransport for ApprovedHttpsBroker {
-    fn check_authorization(&self) -> Result<()> {
-        self.check_grant()
-    }
-    fn validate_result_url(&self, url: &str) -> Result<()> {
-        self.url(url).map(|_| ())
-    }
-    fn update_alert(&self, alert: crate::source_store::SourceUpdateAlert) {
-        if let Some(grant) = &self.grant && grant.record_update_alert(alert).is_err() {
-            // Never log source-authored text, URL, or authorization details.
-            tracing::debug!("source update notice could not be saved");
-        }
-    }
-    async fn request(&self, packet: Value) -> Result<Value> {
-        let u = self.url(packet["url"].as_str().ok_or(HostError::Protocol)?)?;
-        let opts = packet["options"].as_object().ok_or(HostError::Protocol)?;
+struct PreparedRequest {
+    method: Method,
+    body: Option<Vec<u8>>,
+    headers: HeaderMap,
+    timeout: Duration,
+}
+
+impl ApprovedHttpsBroker {
+    fn prepare_request(&self, opts: &serde_json::Map<String, Value>) -> Result<PreparedRequest> {
+        self.check_grant()?;
         if opts.keys().any(|k| {
             !matches!(
                 k.as_str(),
@@ -335,12 +414,7 @@ impl SourceHostTransport for ApprovedHttpsBroker {
         }) {
             return Err(HostError::Protocol);
         }
-        let method = match opts.get("method").map(Value::as_str) {
-            None | Some(Some("GET")) => Method::GET,
-            Some(Some("HEAD")) => Method::HEAD,
-            Some(Some("POST")) => Method::POST,
-            _ => return Err(HostError::NetworkPolicy),
-        };
+        let method = approved_method(opts)?;
         let (body, mime) = encode_body(opts)?;
         if body.is_some() && method != Method::POST {
             return Err(HostError::Protocol);
@@ -388,10 +462,40 @@ impl SourceHostTransport for ApprovedHttpsBroker {
             }
         }
         if let Some(mime) = mime {
-            if !headers.contains_key(CONTENT_TYPE) {
-                headers.insert(CONTENT_TYPE, HeaderValue::from_static(mime));
+            // The broker owns multipart framing. A common bare type is OK,
+            // but a conflicting or caller-supplied boundary is not.
+            let multipart = opts.get("formData").is_some_and(|v| !v.is_null());
+            if multipart && headers.get(CONTENT_TYPE).is_some_and(|v| {
+                !v.to_str().is_ok_and(|s| s.eq_ignore_ascii_case("multipart/form-data"))
+            }) {
+                return Err(HostError::NetworkPolicy);
+            }
+            if multipart || !headers.contains_key(CONTENT_TYPE) {
+                headers.insert(CONTENT_TYPE, HeaderValue::from_str(&mime).map_err(|_| HostError::Protocol)?);
             }
         }
+        Ok(PreparedRequest { method, body, headers, timeout })
+    }
+}
+
+#[async_trait::async_trait]
+impl SourceHostTransport for ApprovedHttpsBroker {
+    fn check_authorization(&self) -> Result<()> {
+        self.check_grant()
+    }
+    fn validate_result_url(&self, url: &str) -> Result<()> {
+        self.url(url).map(|_| ())
+    }
+    fn update_alert(&self, alert: crate::source_store::SourceUpdateAlert) {
+        if let Some(grant) = &self.grant && grant.record_update_alert(alert).is_err() {
+            // Never log source-authored text, URL, or authorization details.
+            tracing::debug!("source update notice could not be saved");
+        }
+    }
+    async fn request(&self, packet: Value) -> Result<Value> {
+        let u = self.url(packet["url"].as_str().ok_or(HostError::Protocol)?)?;
+        let opts = packet["options"].as_object().ok_or(HostError::Protocol)?;
+        let PreparedRequest { method, body, headers, timeout } = self.prepare_request(opts)?;
         // One total request deadline including DNS and all body chunks.
         tokio::time::timeout(timeout,async {
             let client=self.client(&u).await?;
@@ -690,7 +794,7 @@ mod tests {
     fn explicit_body_contract_is_bounded() {
         let j = json!({"form":{"a":"星 海","b":12}});
         let (body, mime) = encode_body(j.as_object().unwrap()).unwrap();
-        assert_eq!(mime, Some("application/x-www-form-urlencoded"));
+        assert_eq!(mime.as_deref(), Some("application/x-www-form-urlencoded"));
         assert_eq!(
             String::from_utf8(body.unwrap()).unwrap(),
             "a=%E6%98%9F+%E6%B5%B7&b=12"
@@ -702,9 +806,132 @@ mod tests {
         );
         let j = json!({"body":"x","form":{"a":"1"}});
         assert!(encode_body(j.as_object().unwrap()).is_err());
-        let j = json!({"formData":{"a":"b"}});
+        let j = json!({"formData":{"a":"b"},"body":"x"});
         assert!(encode_body(j.as_object().unwrap()).is_err());
         let j = json!({"body":"x".repeat(MAX_BODY+1)});
         assert_eq!(encode_body(j.as_object().unwrap()), Err(HostError::Limit));
     }
+
+    #[test]
+    fn existing_methods_normalize_without_expanding_permissions() {
+        let broker = ApprovedHttpsBroker::new(&["https://example.com".into()]).unwrap();
+        for (method, expected) in [
+            ("get", Method::GET), ("HeAd", Method::HEAD), ("post", Method::POST),
+        ] {
+            let opts = json!({"method":method});
+            assert_eq!(broker.prepare_request(opts.as_object().unwrap()).unwrap().method, expected);
+        }
+        for method in ["put", "DELETE", "PATCH", "CONNECT", " get", "GET\r\n", ""] {
+            assert!(broker.prepare_request(json!({"method":method}).as_object().unwrap()).is_err());
+        }
+        for method in ["get","head"] {
+            assert!(broker.prepare_request(json!({"method":method,"formData":{"a":1}}).as_object().unwrap()).is_err());
+        }
+    }
+
+    fn assert_multipart(prepared: &PreparedRequest) {
+        assert_eq!(prepared.method, Method::POST);
+        let mime = prepared.headers[CONTENT_TYPE].to_str().unwrap();
+        let boundary = mime.strip_prefix("multipart/form-data; boundary=").unwrap();
+        assert!(boundary.starts_with("ListenFree-"));
+        assert_eq!(boundary.len(), 43);
+        let mut expected = Vec::new();
+        for (name, value) in [
+            ("bytes", &[0, 255, 13, 10][..]),
+            ("flag", b"true"),
+            ("name", "星海".as_bytes()),
+            ("nested", br#"{"value":{"n":7}}"#),
+            ("none", br#"{"value":null}"#),
+            ("number", b"12"),
+        ] {
+            expected.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes());
+            expected.extend_from_slice(value);
+            expected.extend_from_slice(b"\r\n");
+        }
+        expected.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        assert_eq!(prepared.body.as_deref(), Some(expected.as_slice()));
+    }
+
+    #[test]
+    fn multipart_owns_wire_boundary_and_checks_limits() {
+        let broker = ApprovedHttpsBroker::new(&["https://example.com".into()]).unwrap();
+        let opts = json!({"method":"post","headers":{"Content-Type":"Multipart/Form-Data"},
+            "formData":{"name":"星海","bytes":{"__lf_base64":"AP8NCg=="},"flag":true,
+                "nested":{"n":7},"none":null,"number":12}});
+        let prepared = broker.prepare_request(opts.as_object().unwrap()).unwrap();
+        assert_multipart(&prepared);
+        for v in [
+            json!({"formData":[]}),
+            json!({"formData":{"":1}}),
+            json!({"formData":{"a\r\nb":1}}),
+            json!({"formData":{"a\"b":1}}),
+            json!({"formData":{"a\\b":1}}),
+            json!({"formData":{("x".repeat(257)):1}}),
+            json!({"formData":{"a":{"__lf_base64":"!!"}}}),
+            json!({"formData":{"a":{"__lf_base64":7}}}),
+            json!({"formData":{"a":{"__lf_base64":"AA==","extra":1}}}),
+            json!({"formData":{"a":"x".repeat(MAX_BODY)}}),
+            json!({"formData":{"a":1},"form":{"b":2}}),
+        ] {
+            assert!(encode_body(v.as_object().unwrap()).is_err());
+        }
+        let fields: serde_json::Map<String, Value> = (0..64).map(|n| (n.to_string(), json!(n))).collect();
+        assert!(encode_multipart(&Value::Object(fields.clone())).is_ok());
+        let mut too_many = fields;
+        too_many.insert("extra".into(),json!(1));
+        assert_eq!(encode_multipart(&Value::Object(too_many)), Err(HostError::Limit));
+        for headers in [
+            json!({"Content-Type":"multipart/form-data; boundary=script"}),
+            json!({"Content-Type":"application/json"}),
+            json!({"content-type":"multipart/form-data","Content-Type":"multipart/form-data"}),
+            json!({"Cookie":"diagnostic"}),
+            json!({"Authorization":"diagnostic"}),
+        ] {
+            let v = json!({"method":"post","headers":headers,"formData":{"a":1}});
+            assert!(broker.prepare_request(v.as_object().unwrap()).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn actual_sourcehost_child_marshals_multipart_buffer_to_production_encoder() {
+        use super::super::lx_host::Session;
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        // This observer runs only in tests. The child is real, but it can
+        // never access an external host; the production policy and encoder
+        // are exercised before the test returns its synthetic result.
+        struct Observer {
+            broker: ApprovedHttpsBroker,
+            requests: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl SourceHostTransport for Observer {
+            fn validate_result_url(&self, raw: &str) -> Result<()> {
+                self.broker.validate_result_url(raw)
+            }
+            async fn request(&self, packet: Value) -> Result<Value> {
+                self.broker.url(packet["url"].as_str().ok_or(HostError::Protocol)?)?;
+                let prepared = self.broker.prepare_request(packet["options"].as_object().ok_or(HostError::Protocol)?)?;
+                assert_multipart(&prepared);
+                self.requests.fetch_add(1, Ordering::Relaxed);
+                Ok(json!({"response":{"statusCode":200,"headers":{},"rawBase64":"e30="},
+                    "body":{"url":"https://example.com/synthetic"}}))
+            }
+        }
+        let observer = Arc::new(Observer {
+            broker: ApprovedHttpsBroker::new(&["https://example.com".into()]).unwrap(),
+            requests: AtomicUsize::new(0),
+        });
+        let exe = std::fs::canonicalize(std::env::var_os("LISTENFREE_TEST_SOURCEHOST")
+            .expect("build the pinned child first")).unwrap();
+        let script = r#"lx.on('request',()=>new Promise((resolve,reject)=>{
+            lx.request('https://example.com/fixture',{method:'post',headers:{'Content-Type':'Multipart/Form-Data'},
+                formData:{name:'星海',bytes:Buffer.from([0,255,13,10]),flag:true,nested:{n:7},none:null,number:12}},
+                (e,r,b)=>{if(e)reject(e);else if(r.statusCode!==200||!Buffer.isBuffer(r.raw))reject(Error('bad response'));else resolve(b.url)});
+        }));lx.send('inited',{sources:{kw:{name:'Synthetic',type:'music',actions:['musicUrl'],qualitys:['flac']}}});"#;
+        let event = json!({"source":"kw","action":"musicUrl","info":{"type":"flac","musicInfo":{"id":"synthetic"}}});
+        let result = Session::run_trusted_fixture(&exe, observer.clone(), script,event).await.unwrap();
+        assert_eq!(result,json!("https://example.com/synthetic"));
+        assert_eq!(observer.requests.load(Ordering::Relaxed),1);
+    }
+
 }
