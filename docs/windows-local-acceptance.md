@@ -18,6 +18,20 @@
    仅缓存播放器工作区不足以离线构建 SourceHost。低内存可 `-Jobs 1`；快速开发版 `-Profile dev`；需要单元测试加 `-RunTests`。
 4. 脚本在成功链接后才生成全新便携目录，其中包括 `ListenFreeNext.exe`、同目录的 `listenfree-sourcehost.exe` 与 `listenfree-core.exe`、精确 `ListenFreeNext.portable` 标记、`BUILD.txt`（记录三份 EXE 的 SHA-256）及许可声明；不自动运行、不自动扫音乐、不上传、不发布。便携目录应整体保留；包含核心 EXE 不代表普通 UI 启动已默认分离进程；显式验收模式现在会自动启动或复用同目录核心，见 [独立核心验收](rust-playback-core.md#real-gui-connection-local-acceptance-mode)。开发构建不得重新分发，依赖和 AAC 等许可核对仍需完成。可自行双击播放器 EXE。
 
+### 本地增量更新
+
+普通 PowerShell 下构建脚本会尝试用 vswhere 自动载入 x64 工具链，优先使用对应 SDK 的 rc 和 fxc。保留 `rust/listenfree/target`。下列命令中的 `$bundle` 指向新构建目录，不指向用户正在使用的便携目录。
+
+```powershell
+python rust/sourcehost/tests/windows_sandbox_smoke.py "$bundle/listenfree-sourcehost.exe"
+python scripts/test-listenfree-core.py "$bundle/listenfree-core.exe" 2
+python scripts/test-listenfree-core-autostart.py "$bundle/listenfree-core.exe"
+python scripts/test-windows-core-recovery.py $bundle
+./scripts/update-listenfree-portable.ps1 -Bundle $bundle -DesktopShortcut
+```
+
+恢复测试依赖 psutil，在临时目录使用静音 WAV，强制结束测试专属进程。更新时关闭目标程序，脚本校验便携标记、三份程序的 SHA-256 和现有快捷方式。默认更新到 `%LOCALAPPDATA%\Programs\ListenFree Next`，原配置留在原位。输出的 `Previous` 目录可能包含本机配置与私人数据，仅供本机回退。打包只用干净构建产物。
+
 ## 最小本机冒烟验收（#28）
 
 使用新便携目录与独立测试目录，不复制旧版配置、私人音乐或音源。仓库自带 [New-SmokeWave.ps1](../scripts/New-SmokeWave.ps1) 可生成三个低音量的诊断正弦波 WAV，不覆盖已存在文件：

@@ -1,4 +1,4 @@
-# Run from Windows x64 Developer PowerShell for Visual Studio 2026 (or a compatible MSVC toolchain).
+# Use the current x64 Developer PowerShell, or discover Visual Studio for this process only.
 # No installation, elevated rights, user music scanning, account access, automatic launch, or publication.
 [CmdletBinding()]
 param(
@@ -19,12 +19,32 @@ if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or -not [Enviro
 }
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $source = Join-Path $root 'rust/listenfree'
-if (-not (Test-Path -LiteralPath (Join-Path $source 'Cargo.toml') -PathType Leaf)) { throw 'Formal Rust workspace missing; check out dot/rust-gpui after source migration.' }
+if (-not (Test-Path -LiteralPath (Join-Path $source 'Cargo.toml') -PathType Leaf)) { throw 'Formal Rust workspace missing; expected rust/listenfree on codex/local-next.' }
 if (Test-Path -LiteralPath (Join-Path $source '.env')) { throw 'Refusing to build with a .env file in the source workspace.' }
+if (!$env:VSCMD_ARG_TGT_ARCH) {
+    $locator = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path -LiteralPath $locator -PathType Leaf) {
+        $vs = & $locator -latest -prerelease -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        if ($vs) {
+            Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+            Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64 -no_logo'
+        }
+    }
+}
 foreach ($program in @('git.exe','rustup.exe','cargo.exe','cl.exe','rc.exe','cmake.exe')) {
     if (-not (Get-Command $program -ErrorAction SilentlyContinue)) { throw "Missing $program. Use x64 Developer PowerShell with MSVC, Windows SDK, CMake, Git and Rustup installed." }
 }
 if ($env:VSCMD_ARG_TGT_ARCH -and $env:VSCMD_ARG_TGT_ARCH -ne 'x64') { throw 'Use an x64 developer shell, not x86/ARM64.' }
+if ($env:WindowsSdkVerBinPath) {
+    $sdk = Join-Path $env:WindowsSdkVerBinPath 'x64'
+    $rc = Join-Path $sdk 'rc.exe'
+    if ((Test-Path -LiteralPath $rc) -and (Get-Command rc.exe).Source -ne [IO.Path]::GetFullPath($rc)) {
+        $env:PATH = "$sdk;$env:PATH"
+    }
+    $fxc = Join-Path $sdk 'fxc.exe'
+    if (!$env:GPUI_FXC_PATH -and (Test-Path -LiteralPath $fxc)) { $env:GPUI_FXC_PATH = $fxc }
+}
+Write-Host "MSVC: $((Get-Command cl.exe).Source) | SDK: $((Get-Command rc.exe).Source)"
 & (Join-Path $PSScriptRoot 'prepare-listenfree-gpui.ps1') -Offline:$Offline
 $target = 'x86_64-pc-windows-msvc'
 $toolchain = '1.100.1-x86_64-pc-windows-msvc'
