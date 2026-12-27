@@ -50,11 +50,9 @@ use self::island_motion::{Curve, MotionValue};
 use self::round_button_motion::{RoundButton,RoundStyle};
 use super::now_playing_morph::{Frame as MorphFrame, Source as MorphSource};
 
-const VOLUME_CLOSE_GRACE: Duration = Duration::from_millis(140);
 const VOLUME_ECHO_GRACE: Duration = Duration::from_millis(600);
 const VOLUME_ECHO_EPSILON: f32 = 0.005;
-const VOLUME_WHEEL_SCALE: f64 = 0.01666666;
-const VOLUME_HITBOX_PAD_X: Pixels = px(7.0);
+const VOLUME_WHEEL_STEP: f64 = 0.04;
 /// Optical material parameters, in logical pixels. The GPU captures the current
 /// prior scene and composites refraction before drawing sharp buttons and text.
 pub(super) fn island_glass_filters() -> Vec<Filter> {
@@ -107,15 +105,26 @@ fn normalized_vertical_volume(y: f32, top_y: f32, height: f32) -> f32 {
     (1.0 - (y - top_y) / height).clamp(0.0, 1.0)
 }
 
-fn wheel_volume_delta(pixel_y: f32) -> f64 {
-    f64::from(pixel_y) * VOLUME_WHEEL_SCALE
+// FloatingPlayer.adjustVolume consumes one signed step per event. GPUI
+// reports lines for a wheel and pixels for a touchpad, with different scales.
+fn wheel_volume_delta(vertical: f32) -> f64 {
+    if !vertical.is_finite() || vertical == 0.0 {
+        return 0.0;
+    }
+    f64::from(vertical.signum()) * VOLUME_WHEEL_STEP
 }
 
-fn volume_scroll_delta(ev: &ScrollWheelEvent) -> f64 {
-    if ev.delta.precise() {
-        wheel_volume_delta(ev.delta.pixel_delta(px(1.0)).y.into())
-    } else {
-        ev.delta.pixel_delta(px(VOLUME_WHEEL_SCALE as f32)).y.into()
+fn scroll_volume(
+    controls: &WeakEntity<SecondaryControls>,
+    event: &ScrollWheelEvent,
+    cx: &mut App,
+) {
+    // The deferred capsule and the button can be under the same pointer.
+    cx.stop_propagation();
+    let delta = wheel_volume_delta(event.delta.pixel_delta(px(1.0)).y.into());
+    if delta != 0.0 {
+        let _ = controls.update(cx, |this, cx| this.cancel_volume_drag(cx));
+        cx.global::<PlaybackInterface>().adjust_volume(delta);
     }
 }
 
@@ -577,7 +586,7 @@ impl Render for Controls {
         let disc=self.disc_motion.sample(now,disc_enabled,playing);
         let (shape_t, shape_active) = self.surface_motion.update(now, target_collapsed, reduced, crate::ui::util::motion_duration_ms(cx,280), Curve::Island);
         let (cover_t, cover_active) = self.cover_motion.update(now, target_collapsed, reduced, crate::ui::util::motion_duration_ms(cx,280), Curve::CubicInOut);
-        let (content_t, content_active) = self.island_content_motion.update(now, target_collapsed, reduced, crate::ui::util::motion_duration_ms(cx,150), Curve::CubicOut);
+        let (content_t, content_active) = self.island_content_motion.update(now, target_collapsed, reduced, crate::ui::util::motion_duration_ms(cx,150), Curve::Linear);
         let viewport_width: f32 = window.viewport_size().width.into();
         let geom = compute_expanded_geometry(viewport_width, IslandExtrasPolicy::MelioraRetained);
         if shape_active || cover_active || content_active {
@@ -943,14 +952,26 @@ impl Render for Scrubber {
 
 #[derive(Clone)]
 struct VerticalVolumeDragState {
+    hovered: bool,
+    handle_width: round_button_motion::Tween,
     dragging: bool,
     drag_value: f32,
     released_at: Option<Instant>,
 }
 
 impl VerticalVolumeDragState {
+    fn handle_size(&mut self, now: Instant, ms: u64) -> (f32, f32, bool) {
+        // ProgressBar.qml's non-compact handle shares the RoundIconButton
+        // width easing. Height changes immediately on press and release.
+        let target = if self.dragging { 19.0 } else if self.hovered { 17.0 } else { 14.0 };
+        let width = self.handle_width.step(now, target, ms);
+        (width, if self.dragging { 9.0 } else { 7.0 }, self.handle_width.active())
+    }
+
     fn new() -> Self {
         Self {
+            hovered: false,
+            handle_width: round_button_motion::Tween::new(14.0),
             dragging: false,
             drag_value: 0.0,
             released_at: None,
@@ -964,7 +985,6 @@ enum VerticalVolumeEvent {
     DragMove(f32),
     DragEnd(f32),
     DragCancel,
-    DoubleClickReset,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -993,7 +1013,7 @@ enum VolumeTimerOutcome {
 /// 窗口内多次快移只更新 `pending_value` 并复用同一个尾沿定时（最多 1 个活动任务）；
 /// 尾沿到期时仅在拖动仍有效且代号匹配时提交最新值。松手（`finish_drag`）取消定时并在
 /// 仍有未提交值时补发一次，已由尾沿提交相同值时不重复回放。`cancel`（丢失按键状态、
-/// Escape、折叠、静音、滚轮、双击复位或销毁）丢弃 `pending_value` 并递增代号，避免旧值回放。
+/// Escape、折叠、静音、滚轮或销毁）丢弃 `pending_value` 并递增代号，避免旧值回放。
 struct VolumeCommitThrottle {
     interval: Duration,
     dragging: bool,
@@ -1212,13 +1232,9 @@ impl Element for VerticalVolumeSlider {
         window: &mut Window,
         _: &mut App,
     ) -> Self::PrepaintState {
-        let hitbox_bounds = bounds.extend(Edges {
-            left: VOLUME_HITBOX_PAD_X,
-            right: VOLUME_HITBOX_PAD_X,
-            top: px(4.0),
-            bottom: px(4.0),
-        });
-        window.insert_hitbox(hitbox_bounds, HitboxBehavior::Normal)
+        // ProgressBar.qml's MouseArea fills the 18 px slider, leaving
+        // the capsule margins available for hover without a volume jump.
+        window.insert_hitbox(bounds, HitboxBehavior::Normal)
     }
 
     fn paint(
@@ -1257,13 +1273,14 @@ impl Element for VerticalVolumeSlider {
 
         let theme = meliora_ui_core::canvas_background::glass_theme(cx);
 
+        let dark = theme.text.red > 0.5;
         if self.interactive { window.set_cursor_style(CursorStyle::PointingHand, hitbox); }
 
         // 轨道底色
         window.paint_quad(quad(
             track_bounds,
             track_radius,
-            theme.slider_background,
+            rgba(if dark { 0x59636aff } else { 0x6b747952 }),
             Edges::all(px(0.0)),
             rgb(0x000000),
             BorderStyle::Solid,
@@ -1279,29 +1296,36 @@ impl Element for VerticalVolumeSlider {
             window.paint_quad(quad(
                 fill_bounds,
                 track_radius.clamp_radii_for_quad_size(fill_bounds.size),
-                theme.slider_foreground,
+                rgb(if dark { 0xeef2f4 } else { 0x495158 }),
                 Edges::all(px(0.0)),
                 rgb(0x000000),
                 BorderStyle::Solid,
             ));
         }
 
-        // 圆形滑块圆点
-        let knob_size = px(12.0);
+        let ms = if crate::ui::util::reduced_motion_enabled(cx) {
+            0
+        } else {
+            crate::ui::util::motion_duration_ms(cx, 120)
+        };
+        let hovered = self.interactive && hitbox.is_hovered(window);
+        let (width, height, active) = drag_entity.update(cx, |state, _| {
+            state.hovered = hovered;
+            state.handle_size(Instant::now(), ms)
+        });
+        if active { window.request_animation_frame(); }
         let knob_center_y = bounds.origin.y + bounds.size.height * (1.0 - display_value);
-        let knob_y = (knob_center_y - knob_size / 2.0)
-            .max(bounds.origin.y - knob_size / 2.0)
-            .min(bounds.origin.y + bounds.size.height - knob_size / 2.0);
-        let knob_x = bounds.origin.x + (bounds.size.width - knob_size) / 2.0;
+        let knob_y = knob_center_y - px(height / 2.0);
+        let knob_x = bounds.origin.x + (bounds.size.width - px(width)) / 2.0;
         window.paint_quad(quad(
             Bounds {
                 origin: point(knob_x, knob_y),
-                size: size(knob_size, knob_size),
+                size: size(px(width), px(height)),
             },
-            Corners::all(knob_size / 2.0),
-            theme.text,
+            Corners::all(px(height / 2.0)),
+            rgb(if dark { 0xf4f7f8 } else { 0x596975 }),
             Edges::all(px(1.0)),
-            theme.elevated_border_color,
+            rgba(if dark { 0xffffff42 } else { 0x00000024 }),
             BorderStyle::Solid,
         ));
 
@@ -1322,16 +1346,8 @@ impl Element for VerticalVolumeSlider {
             window.prevent_default();
             cx.stop_propagation();
 
-            if ev.click_count == 2 {
-                drag_down.update(cx, |state, cx_state| {
-                    state.dragging = false;
-                    state.released_at = None;
-                    cx_state.notify();
-                });
-                (on_event_down.borrow_mut())(VerticalVolumeEvent::DoubleClickReset, cx);
-                return;
-            }
-
+            // A second press selects its own position, exactly as in
+            // ProgressBar.qml. Click count must never force full volume.
             let y: f32 = ev.position.y.into();
             let value = normalized_vertical_volume(y, top_y, height);
             drag_down.update(cx, |state, cx_state| {
@@ -1345,12 +1361,18 @@ impl Element for VerticalVolumeSlider {
 
         let on_event_move = self.on_event.clone();
         let drag_move = drag_entity.clone();
+        let hitbox_move = hitbox.clone();
 
-        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _: &mut Window, cx| {
+        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble {
                 return;
             }
+            let hovered = hitbox_move.is_hovered(window);
             let event = drag_move.update(cx, |state, cx_state| {
+                if state.hovered != hovered {
+                    state.hovered = hovered;
+                    cx_state.notify();
+                }
                 if !state.dragging {
                     return None;
                 }
@@ -1412,8 +1434,6 @@ pub struct SecondaryControls {
     volume_capsule_hovered: bool,
     volume_height_motion: MotionValue,
     volume_content_motion: MotionValue,
-    volume_dragging: bool,
-    volume_close_task: Option<Task<()>>,
     volume_throttle: VolumeCommitThrottle,
     volume_trailing_task: Option<Task<()>>,
     volume_drag_state: Entity<VerticalVolumeDragState>,
@@ -1447,12 +1467,16 @@ impl SecondaryControls {
             observe_notify(cx, &show_queue);
             observe_notify(cx, &show_lyrics);
             observe_notify(cx, &volume_drag_state);
-            cx.observe(&collapsed, |this: &mut Self, model, cx| {
-                if *model.read(cx) {
-                    this.dismiss_volume_capsule(cx);
-                }
-            })
-            .detach();
+            for hidden in [&collapsed, &immersive] {
+                cx.observe(hidden, |this: &mut Self, model, cx| {
+                    if *model.read(cx) {
+                        this.dismiss_volume_capsule(cx);
+                        this.volume_height_motion = MotionValue::new(false);
+                        this.volume_content_motion = MotionValue::new(false);
+                    }
+                })
+                .detach();
+            }
 
             let escape_observer = cx.observe_keystrokes(move |this, event, window, cx| {
                 let blocked_context = event.context_stack.iter().any(|ctx| {
@@ -1496,8 +1520,6 @@ impl SecondaryControls {
                 volume_capsule_hovered: false,
                 volume_height_motion: MotionValue::new(false),
                 volume_content_motion: MotionValue::new(false),
-                volume_dragging: false,
-                volume_close_task: None,
                 volume_throttle: VolumeCommitThrottle::new(SLIDER_CHANGE_INTERVAL),
                 volume_trailing_task: None,
                 volume_drag_state,
@@ -1506,25 +1528,22 @@ impl SecondaryControls {
         })
     }
 
-    fn volume_capsule_expanded(&self) -> bool {
-        self.volume_button_hovered || self.volume_capsule_hovered || self.volume_dragging
-    }
-
-    fn is_volume_capsule_visible(&self) -> bool {
-        self.volume_capsule_expanded() || self.volume_close_task.is_some()
-    }
-
-    fn cancel_volume_close(&mut self) {
-        drop(self.volume_close_task.take());
+    fn is_volume_capsule_visible(&self, cx: &App) -> bool {
+        // FloatingPlayer.qml: the two hit targets form one hover area.
+        // The observed slider owns the press even outside that area. Keeping
+        // a second drag flag here could leave the capsule open after a wheel.
+        self.volume_button_hovered || self.volume_capsule_hovered
+            || self.volume_drag_state.read(cx).dragging
     }
 
     fn cancel_volume_drag(&mut self, cx: &mut Context<Self>) {
         self.volume_throttle.cancel();
         drop(self.volume_trailing_task.take());
-        self.volume_drag_state.update(cx, |state, _| {
+        self.volume_drag_state.update(cx, |state, cx| {
             if state.dragging || state.released_at.is_some() {
                 state.dragging = false;
                 state.released_at = None;
+                cx.notify();
             }
         });
     }
@@ -1603,8 +1622,6 @@ impl SecondaryControls {
         let now = Instant::now();
         match event {
             VerticalVolumeEvent::DragStart(value) => {
-                self.volume_dragging = true;
-                self.cancel_volume_close();
                 let action = self.volume_throttle.begin_drag(value, now);
                 self.apply_volume_throttle_action(action, cx);
                 cx.notify();
@@ -1614,54 +1631,20 @@ impl SecondaryControls {
                 self.apply_volume_throttle_action(action, cx);
             }
             VerticalVolumeEvent::DragEnd(value) => {
-                self.volume_dragging = false;
                 let action = self.volume_throttle.finish_drag(value, now);
                 self.apply_volume_throttle_action(action, cx);
-                self.schedule_volume_close_if_idle(cx);
             }
             VerticalVolumeEvent::DragCancel => {
                 self.cancel_volume_drag(cx);
-                self.volume_dragging = false;
-                self.schedule_volume_close_if_idle(cx);
-            }
-            VerticalVolumeEvent::DoubleClickReset => {
-                self.cancel_volume_drag(cx);
-                self.volume_dragging = false;
-                cx.global::<PlaybackInterface>().set_volume(1.0);
-                self.schedule_volume_close_if_idle(cx);
             }
         }
-    }
-
-    fn schedule_volume_close_if_idle(&mut self, cx: &mut Context<Self>) {
-        if self.volume_dragging || self.volume_button_hovered || self.volume_capsule_hovered {
-            self.cancel_volume_close();
-            return;
-        }
-        drop(self.volume_close_task.take());
-        self.volume_close_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(VOLUME_CLOSE_GRACE).await;
-            let _ = this.update(cx, |this, cx| {
-                if !this.volume_dragging
-                    && !this.volume_button_hovered
-                    && !this.volume_capsule_hovered
-                {
-                    this.volume_close_task = None;
-                    cx.notify();
-                }
-            });
-        }));
     }
 
     fn dismiss_volume_capsule(&mut self, cx: &mut Context<Self>) -> bool {
-        let was_visible = self.is_volume_capsule_visible();
-        self.cancel_volume_close();
+        let was_visible = self.is_volume_capsule_visible(cx);
         self.cancel_volume_drag(cx);
-        if self.volume_button_hovered || self.volume_capsule_hovered || self.volume_dragging {
-            self.volume_button_hovered = false;
-            self.volume_capsule_hovered = false;
-            self.volume_dragging = false;
-        }
+        self.volume_button_hovered = false;
+        self.volume_capsule_hovered = false;
         if was_visible {
             cx.notify();
         }
@@ -1678,7 +1661,7 @@ impl SecondaryControls {
             .is_some_and(|modal| modal.active_in(window_id));
         if !can_dismiss_volume_capsule(
             self.owner_window_id == Some(window_id),
-            self.is_volume_capsule_visible(),
+            self.is_volume_capsule_visible(cx),
             *self.collapsed.read(cx),
             *self.immersive.read(cx),
             modal_active,
@@ -1704,9 +1687,10 @@ impl Render for SecondaryControls {
         let prev_volume = *self.info.prev_volume.read(cx);
         let (volume_target, _) = volume_toggle_target(volume, prev_volume);
         let volume_icon = listenfree_volume_icon(volume);
-        let volume_expanded = self.is_volume_capsule_visible();
+        let hidden = *self.collapsed.read(cx) || *self.immersive.read(cx);
+        let volume_expanded = !hidden && self.is_volume_capsule_visible(cx);
         let now = Instant::now();
-        let reduced = crate::ui::util::reduced_motion_enabled(cx);
+        let reduced = hidden || crate::ui::util::reduced_motion_enabled(cx);
         let (height_t, height_active) = self.volume_height_motion.update(now, volume_expanded, reduced, crate::ui::util::motion_duration_ms(cx,220), Curve::CubicOut);
         let (content_t, content_active) = self.volume_content_motion.update(now, volume_expanded, reduced, crate::ui::util::motion_duration_ms(cx,170), Curve::CubicOut);
         if height_active || content_active { window.request_animation_frame(); }
@@ -1798,21 +1782,11 @@ impl Render for SecondaryControls {
                 let _ = weak_for_button_hover.update(cx, |this, cx| {
                     if this.volume_button_hovered != hovered {
                         this.volume_button_hovered = hovered;
-                        if hovered {
-                            this.cancel_volume_close();
-                            cx.notify();
-                        } else {
-                            this.schedule_volume_close_if_idle(cx);
-                        }
+                        cx.notify();
                     }
                 });
             })
-            .on_scroll_wheel(move |ev, _, cx| {
-                let _ = weak_for_button_wheel.update(cx, |this, cx| this.cancel_volume_drag(cx));
-                let delta = volume_scroll_delta(ev);
-                cx.global::<PlaybackInterface>()
-                    .adjust_volume(delta.clamp(-1.0, 1.0));
-            })
+            .on_scroll_wheel(move |ev, _, cx| scroll_volume(&weak_for_button_wheel, ev, cx))
             .child(
                 island_round_button("volume-button",geom.button_size,geom.button_glyph_size,volume_icon,theme.text,true,theme)
                     .when(capsule_visible, |button| button.opacity(0.0))
@@ -1861,25 +1835,15 @@ impl Render for SecondaryControls {
                             let _ = weak_for_capsule_hover.update(cx, |this, cx| {
                                 if this.volume_capsule_hovered != hovered {
                                     this.volume_capsule_hovered = hovered;
-                                    if hovered {
-                                        this.cancel_volume_close();
-                                        cx.notify();
-                                    } else {
-                                        this.schedule_volume_close_if_idle(cx);
-                                    }
+                                    cx.notify();
                                 }
                             });
                         })
-                        .on_scroll_wheel(move |ev, _, cx| {
-                            let _ = weak_for_capsule_wheel
-                                .update(cx, |this, cx| this.cancel_volume_drag(cx));
-                            let delta = volume_scroll_delta(ev);
-                            cx.global::<PlaybackInterface>().adjust_volume(delta.clamp(-1.0, 1.0));
-                        })
+                        .on_scroll_wheel(move |ev, _, cx| scroll_volume(&weak_for_capsule_wheel, ev, cx))
                         .when(content_visible, |card| card.child(
                             div()
                                 .id("volume-capsule-value")
-                                .opacity(content_t)
+                                .opacity(if volume_expanded { 1.0 } else { 0.0 })
                                 .flex_shrink_0()
                                 .h(px(capsule.slider_y - capsule.value_y))
                                 .flex()
@@ -1905,7 +1869,7 @@ impl Render for SecondaryControls {
                                         id: "volume-vertical-slider".into(),
                                         style: StyleRefinement::default(),
                                         value: volume as f32,
-                                        interactive: volume_expanded && content_t > 0.5 && height_t >= 0.96,
+                                        interactive: content_t > 0.5,
                                         drag_state: self.volume_drag_state.clone(),
                                         on_event: Rc::new(RefCell::new(
                                             move |event: VerticalVolumeEvent, cx: &mut App| {
@@ -2301,9 +2265,33 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn wheel_volume_delta_matches_existing_scale() {
-        assert!((wheel_volume_delta(1.0) - VOLUME_WHEEL_SCALE).abs() < 1e-12);
-        assert!((wheel_volume_delta(-3.0) + 3.0 * VOLUME_WHEEL_SCALE).abs() < 1e-12);
+    fn volume_handle_tracks_hover_press_release_and_reduced_motion() {
+        let start = Instant::now();
+        let mut state = VerticalVolumeDragState::new();
+        assert_eq!(state.handle_size(start, 120), (14.0, 7.0, false));
+        state.hovered = true;
+        assert_eq!(state.handle_size(start, 120), (14.0, 7.0, true));
+        let hover = start + Duration::from_millis(120);
+        assert_eq!(state.handle_size(hover, 120), (17.0, 7.0, false));
+        state.dragging = true;
+        assert_eq!(state.handle_size(hover, 120), (17.0, 9.0, true));
+        state.hovered = false;
+        let drag = hover + Duration::from_millis(120);
+        assert_eq!(state.handle_size(drag, 120), (19.0, 9.0, false));
+        state.dragging = false;
+        assert_eq!(state.handle_size(drag, 120), (19.0, 7.0, true));
+        assert_eq!(state.handle_size(drag, 0), (14.0, 7.0, false));
+    }
+
+    #[::core::prelude::v1::test]
+    fn wheel_volume_delta_uses_one_qml_step_for_lines_and_pixels() {
+        for delta in [0.125, 1.0, 3.0, 120.0, 240.0] {
+            assert_eq!(wheel_volume_delta(delta), 0.04);
+            assert_eq!(wheel_volume_delta(-delta), -0.04);
+        }
+        for delta in [0.0, -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(wheel_volume_delta(delta), 0.0);
+        }
     }
 
     #[::core::prelude::v1::test]
