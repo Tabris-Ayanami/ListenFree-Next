@@ -37,6 +37,7 @@
 
 pub(crate) mod listenfree_layout;
 mod ambient_field;
+mod lyric_edge;
 mod overflow_layout;
 mod favorite_popup;
 mod comment_flip;
@@ -56,7 +57,7 @@ mod video_backdrop;
 mod comments_panel;
 mod lyric_context;
 use self::ambient_field::{AmbientField, Surface as AmbientSurface};
-use crate::ui::lyrics::row_stagger::{ROW_MIN_HEIGHT, ROW_VERTICAL_PAD, ROW_RADIUS, row_spacing, wrap_lyric_row};
+use crate::ui::lyrics::row_stagger::{ROW_MIN_HEIGHT, ROW_VERTICAL_PAD, ROW_RADIUS, row_spacing};
 use crate::ui::lyrics::{lyric_text_align, lyric_flow_align, lyric_anchor_ratio, presentation_motion::{LyricBlurMotion, LyricSpringFollow, scroll_params, virtual_lyric_count, virtual_lyric_index, lyric_index_from_virtual, lyric_edge_margin}};
 
 use std::{
@@ -1301,7 +1302,7 @@ impl Render for ClassicLyricsView {
                             }
                         })
                         .into_any_element();
-                    return wrap_lyric_row(idx, count, offset, row);
+                    return lyric_edge::wrap_row(idx, count, offset, row, &this.list_state, lyric_options.primary_size());
                 }
 
                 let emphasis = this.line_emphasis_for(idx);
@@ -1391,7 +1392,7 @@ impl Render for ClassicLyricsView {
                             })),
                     )
                     .into_any_element();
-                wrap_lyric_row(idx, count, offset, row)
+                lyric_edge::wrap_row(idx, count, offset, row, &this.list_state, lyric_options.primary_size())
             });
 
             div()
