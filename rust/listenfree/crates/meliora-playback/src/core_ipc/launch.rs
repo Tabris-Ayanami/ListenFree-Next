@@ -75,6 +75,36 @@ fn sibling(executable: &Path) -> Result<PathBuf> {
     Ok(core)
 }
 
+#[cfg(windows)]
+fn exclude_parent_stdio() -> Result<()> {
+    use std::{io, os::windows::io::AsRawHandle};
+    use windows::Win32::Foundation::{
+        GetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT, SetHandleInformation,
+    };
+    // Stdio::null supplies new standard handles but CreateProcess can still
+    // inherit the original handles as unrelated objects. A resident host must
+    // not keep the launcher's output pipes alive after 'ensure' exits.
+    for raw in [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ] {
+        let handle = HANDLE(raw);
+        let mut flags = 0;
+        // GUI processes can have absent or detached console handles.
+        if handle.is_invalid() || unsafe { GetHandleInformation(handle, &mut flags) }.is_err() {
+            continue;
+        }
+        if flags & HANDLE_FLAG_INHERIT.0 != 0 {
+            // Only change inheritance in this process. The handle remains open
+            // and usable, and Command duplicates explicitly requested stdio.
+            unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }
+                .context("could not isolate playback core stdio")?;
+        }
+    }
+    Ok(())
+}
+
 fn launch(core: &Path, profile: &Path, mode: CoreLaunchMode) -> Result<Child> {
     let mut command = Command::new(core);
     command
@@ -85,6 +115,7 @@ fn launch(core: &Path, profile: &Path, mode: CoreLaunchMode) -> Result<Child> {
         .stderr(Stdio::null());
     #[cfg(windows)]
     {
+        exclude_parent_stdio()?;
         crate::windows_tray_service::set_gui_launch_env(
             &mut command, &std::env::current_exe()?, mode != CoreLaunchMode::Local,
         );

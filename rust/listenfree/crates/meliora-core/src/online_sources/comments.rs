@@ -60,7 +60,7 @@ fn parse_row(provider:CatalogProvider,v:&Value)->Option<Comment>{
             (comment_id(&v["commentId"])?,plain(&user["nickname"],128,false),plain(&v["content"],4096,true),catalog::artwork(&user["avatarUrl"]),number(&v["likedCount"]).unwrap_or_default(),timestamp(&v["time"],false),replies)
         },
         CatalogProvider::Kuwo=>(comment_id(&v["id"])?,plain(&v["u_name"],128,false),plain(&v["msg"],4096,true),catalog::artwork(&v["u_pic"]),number(&v["like_num"]).unwrap_or_default(),timestamp(&v["time"],true),Vec::new()),
-        CatalogProvider::Bilibili|CatalogProvider::Kugou|CatalogProvider::Migu=>return None,
+        CatalogProvider::Bilibili|CatalogProvider::Kugou|CatalogProvider::Migu|CatalogProvider::Tencent=>return None,
     };
     if body.trim().is_empty(){return None;}
     Some(Comment{id,user,body,avatar,likes,timestamp_ms:time,replies})
