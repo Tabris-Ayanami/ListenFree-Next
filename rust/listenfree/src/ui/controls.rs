@@ -296,6 +296,78 @@ pub struct Controls {
     right_width: Entity<Pixels>,
 }
 
+fn island_frame(
+    geom: IslandExpandedGeometry,
+    shape_t: f32,
+    cover_t: f32,
+) -> IslandCollapsedGeometry {
+    let collapsed = compute_collapsed_geometry();
+    let lerp = |a: f32, b: f32, t: f32| a + (b-a)*t;
+    let rect = |a: IslandRect, b: IslandRect, t: f32| IslandRect::new(
+        lerp(a.x,b.x,t),lerp(a.y,b.y,t),lerp(a.width,b.width,t),lerp(a.height,b.height,t));
+    let expanded_play = IslandRect::new(
+        geom.transport.x +(geom.transport.width-geom.button_size)*0.5,
+        geom.transport.y, geom.button_size, geom.button_size);
+    let expanded_toggle = IslandRect::new(
+        geom.right_group.x+geom.right_group.width-geom.button_size,
+        geom.right_group.y,geom.button_size,geom.button_size);
+    IslandCollapsedGeometry {
+        edge_margin: geom.edge_margin,
+        width: lerp(geom.island_width, collapsed.width, shape_t),
+        height: lerp(geom.island_height, collapsed.height, shape_t),
+        corner_radius: lerp(geom.corner_radius, collapsed.corner_radius, shape_t),
+        cover: rect(geom.cover,collapsed.cover,cover_t),
+        cover_corner_radius: lerp(geom.cover_corner_radius,collapsed.cover_corner_radius,cover_t),
+        play_pause: rect(expanded_play,collapsed.play_pause,shape_t),
+        play_pause_glyph_size: lerp(geom.button_glyph_size,collapsed.play_pause_glyph_size,shape_t),
+        expand: rect(expanded_toggle,collapsed.expand,shape_t),
+        expand_glyph_size: lerp(geom.button_glyph_size,collapsed.expand_glyph_size,shape_t),
+    }
+}
+
+// AppShell.qml binds the shared surface and artwork to the moving island.
+// The normal island stops rendering once it fades out. Copy its two clocks
+// at handoff so a quick reverse or a later close still lands on the live dock.
+#[derive(Clone, Copy)]
+pub(super) struct DetailAnchor {
+    source: MorphSource,
+    shape: MotionValue,
+    cover: MotionValue,
+}
+
+impl DetailAnchor {
+    pub(super) fn sample(mut self, now: Instant, width: f32, height: f32) -> MorphSource {
+        if !self.shape.moving() && !self.cover.moving() {
+            return self.source.resized(width, height);
+        }
+
+        let mut source = self.source;
+        let geometry = |w| compute_expanded_geometry(w, IslandExtrasPolicy::MelioraRetained);
+        let before = island_frame(geometry(source.viewport.0), self.shape.current(), self.cover.current());
+        let after = island_frame(
+            geometry(width),
+            self.shape.advance(now, Curve::Island),
+            self.cover.advance(now, Curve::CubicInOut),
+        );
+
+        // Apply deltas to the measured frame, preserving the original border
+        // and bottom inset at fractional DPI. Width follows only the expanded
+        // share of the shell when the viewport changes during a collapse.
+        let dy = (height - source.viewport.1) - (after.height - before.height);
+        source.surface.y += dy;
+        source.surface.w += after.width - before.width;
+        source.surface.h += after.height - before.height;
+        source.surface.radius = after.corner_radius;
+        source.cover.x += after.cover.x - before.cover.x;
+        source.cover.y += dy + (after.cover.y - before.cover.y);
+        source.cover.w = after.cover.width;
+        source.cover.h = after.cover.height;
+        source.cover.radius = after.cover_corner_radius;
+        source.viewport = (width, height);
+        source
+    }
+}
+
 impl Controls {
     pub fn new(cx: &mut App, show_queue: Entity<bool>, show_lyrics: Entity<bool>) -> Entity<Self> {
         let models = cx.global::<Models>();
@@ -375,7 +447,18 @@ impl Controls {
         }
     }
 
-    pub(super) fn morph_source(&self, w: f32, h: f32, cx: &App) -> MorphSource {
+    pub(super) fn detail_anchor(&self, w: f32, h: f32, cx: &App) -> DetailAnchor {
+        // Preserve the viewport measured by the probe. A resize may already
+        // be pending on the first frame of the detail transition.
+        let (w, h) = self.last_morph_source.get().map_or((w, h), |source| source.viewport);
+        DetailAnchor {
+            source: self.morph_source(w, h, cx),
+            shape: self.surface_motion,
+            cover: self.cover_motion,
+        }
+    }
+
+    fn morph_source(&self, w: f32, h: f32, cx: &App) -> MorphSource {
         if let Some(mut source) = self.last_morph_source.get() {
             source.light_x = self.glass_light.value();
             source.light_started = Instant::now();
@@ -591,28 +674,7 @@ impl Render for Controls {
         let geom = compute_expanded_geometry(viewport_width, IslandExtrasPolicy::MelioraRetained);
         if shape_active || cover_active || content_active {
             window.request_animation_frame();
-            let collapsed = compute_collapsed_geometry();
-            let lerp = |a: f32, b: f32, t: f32| a + (b-a)*t;
-            let rect = |a: IslandRect, b: IslandRect, t: f32| IslandRect::new(
-                lerp(a.x,b.x,t),lerp(a.y,b.y,t),lerp(a.width,b.width,t),lerp(a.height,b.height,t));
-            let expanded_play = IslandRect::new(
-                geom.transport.x +(geom.transport.width-geom.button_size)*0.5,
-                geom.transport.y, geom.button_size, geom.button_size);
-            let expanded_toggle = IslandRect::new(
-                geom.right_group.x+geom.right_group.width-geom.button_size,
-                geom.right_group.y,geom.button_size,geom.button_size);
-            let pill = IslandCollapsedGeometry {
-                edge_margin: geom.edge_margin,
-                width: lerp(geom.island_width, collapsed.width, shape_t),
-                height: lerp(geom.island_height, collapsed.height, shape_t),
-                corner_radius: lerp(geom.corner_radius, collapsed.corner_radius, shape_t),
-                cover: rect(geom.cover,collapsed.cover,cover_t),
-                cover_corner_radius: lerp(geom.cover_corner_radius,collapsed.cover_corner_radius,cover_t),
-                play_pause: rect(expanded_play,collapsed.play_pause,shape_t),
-                play_pause_glyph_size: lerp(geom.button_glyph_size,collapsed.play_pause_glyph_size,shape_t),
-                expand: rect(expanded_toggle,collapsed.expand,shape_t),
-                expand_glyph_size: lerp(geom.button_glyph_size,collapsed.expand_glyph_size,shape_t),
-            };
+            let pill = island_frame(geom, shape_t, cover_t);
             let fade = (1.0-content_t).min((1.0 - shape_t * 3.5).clamp(0.0, 1.0));
             return self.render_collapsed_pill(pill, Some((geom,fade)), target_collapsed, (target_collapsed && cover_t>0.98).then(||disc.unwrap_or((0.0,false))), cx);
         }
@@ -2251,6 +2313,54 @@ mod tests {
         let neg_geom = compute_expanded_geometry(-100.0, IslandExtrasPolicy::None);
         assert_eq!(neg_geom.tier, IslandLayoutTier::FallbackCompact);
         assert_eq!(neg_geom.island_width, 0.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn shared_cover_follows_both_island_clocks_after_handoff() {
+        for collapsing in [false, true] {
+            let start = Instant::now();
+            let handoff = start + Duration::from_millis(109);
+            let mut shape = MotionValue::new(!collapsing);
+            let mut cover = MotionValue::new(!collapsing);
+            shape.update(start, collapsing, false, 280, Curve::Island);
+            cover.update(start, collapsing, false, 280, Curve::CubicInOut);
+            shape.advance(handoff, Curve::Island);
+            cover.advance(handoff, Curve::CubicInOut);
+            let frame = |w, h, s, c| {
+                let g = compute_expanded_geometry(w, IslandExtrasPolicy::MelioraRetained);
+                let pill = island_frame(g, s, c);
+                let x = pill.edge_margin + 0.25;
+                let y = h - pill.edge_margin - pill.height - 0.5;
+                MorphSource {
+                    surface: MorphFrame::new(x, y, pill.width, pill.height, pill.corner_radius),
+                    cover: MorphFrame::new(x + pill.cover.x, y + pill.cover.y,
+                        pill.cover.width, pill.cover.height, pill.cover_corner_radius),
+                    viewport: (w, h), expanded: !collapsing, edge_margin: pill.edge_margin,
+                    light_x: 0.25, light_started: start,
+                }
+            };
+            let source = frame(1040., 709., shape.current(), cover.current());
+            let anchor = DetailAnchor { source, shape, cover };
+            let first = anchor.sample(handoff, 1040., 709.);
+            assert_eq!(first.surface, source.surface);
+            assert_eq!(first.cover, source.cover);
+            for (ms, w, h) in [(150, 1040., 709.), (280, 1280., 800.), (920, 2560., 1600.)] {
+                let now = start + Duration::from_millis(ms);
+                let expected = frame(w, h, shape.advance(now, Curve::Island), cover.advance(now, Curve::CubicInOut));
+                let actual = anchor.sample(now, w, h);
+                // Reversing on this frame must reuse the same sampled origin.
+                let reverse = anchor.sample(now, w, h);
+                assert_eq!(reverse.cover, actual.cover);
+                assert_eq!(reverse.surface, actual.surface);
+                assert_eq!(actual.viewport, (w, h));
+                assert_eq!(actual.light_started, start);
+                for (a, b) in [(actual.surface, expected.surface), (actual.cover, expected.cover)] {
+                    assert!((a.x - b.x).abs() < 0.001 && (a.y - b.y).abs() < 0.001);
+                    assert!((a.w - b.w).abs() < 0.001 && (a.h - b.h).abs() < 0.001);
+                    assert_eq!(a.radius, b.radius);
+                }
+            }
+        }
     }
 
     #[::core::prelude::v1::test]

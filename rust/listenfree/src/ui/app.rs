@@ -52,7 +52,7 @@ use super::{
     global_actions::register_actions,
     header::Header,
     immersive::ImmersiveView,
-    now_playing_morph::{Frame as MorphFrame, Motion as DetailMotion, QueueMotion, Source as MorphSource},
+    now_playing_morph::{Frame as MorphFrame, Motion as DetailMotion, QueueMotion},
     library::{
         Library,
         album_view::mosaic_host::{AlbumMosaicHost, MosaicHostGlobal},
@@ -122,7 +122,7 @@ pub(crate) struct MainWindow {
     canvas_transition: meliora_ui_core::canvas_background::ColorTransition,
     artwork_background: Entity<super::global_background::GlobalBackground>,
     detail_motion: DetailMotion,
-    detail_source: Option<MorphSource>,
+    detail_source: Option<super::controls::DetailAnchor>,
     detail_queue_motion: QueueMotion,
 }
 
@@ -181,8 +181,8 @@ impl Render for MainWindow {
         // ownership and the source island resets its local animation.
         let morph_source=if morph.moving {
             window.request_animation_frame();
-            let source=*self.detail_source.get_or_insert_with(|| self.controls.read(cx).morph_source(vw,vh,cx));
-            Some(source.resized(vw,vh))
+            let source=*self.detail_source.get_or_insert_with(|| self.controls.read(cx).detail_anchor(vw,vh,cx));
+            Some(source.sample(morph_now,vw,vh))
         } else {
             if !immersive { self.detail_source=None; }
             None

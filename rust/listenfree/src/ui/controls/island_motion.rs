@@ -64,14 +64,11 @@ impl MotionValue {
         Self { value, target: value, travel: None }
     }
 
-    pub(super) fn update(&mut self, now: Instant, open: bool, reduced: bool, duration_ms: u64, curve: Curve) -> (f32, bool) {
-        let target = if open { 1.0 } else { 0.0 };
-        if reduced || duration_ms == 0 {
-            self.value = target;
-            self.target = target;
-            self.travel = None;
-            return (target, false);
-        }
+    pub(super) fn current(&self) -> f32 { self.value }
+
+    pub(super) fn moving(&self) -> bool { self.travel.is_some() }
+
+    pub(super) fn advance(&mut self, now: Instant, curve: Curve) -> f32 {
         if let Some(t) = self.travel {
             let linear = (now.saturating_duration_since(t.since).as_secs_f32() / t.duration.as_secs_f32()).clamp(0.0, 1.0);
             self.value = t.from + (self.target - t.from) * curve.map(linear);
@@ -80,6 +77,18 @@ impl MotionValue {
                 self.travel = None;
             }
         }
+        self.value
+    }
+
+    pub(super) fn update(&mut self, now: Instant, open: bool, reduced: bool, duration_ms: u64, curve: Curve) -> (f32, bool) {
+        let target = if open { 1.0 } else { 0.0 };
+        if reduced || duration_ms == 0 {
+            self.value = target;
+            self.target = target;
+            self.travel = None;
+            return (target, false);
+        }
+        self.advance(now, curve);
         if target != self.target {
             self.target = target;
             // FloatingPlayer.qml uses fixed-duration Behaviors even on reversal.
