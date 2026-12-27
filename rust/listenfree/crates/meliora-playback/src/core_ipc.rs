@@ -64,6 +64,7 @@ pub enum Action {
     Replace { paths: Vec<PathBuf>, index: usize },
     Play,
     Pause,
+    TogglePlayPause,
     Stop,
     Next,
     Previous,
@@ -73,6 +74,7 @@ pub enum Action {
     Move { from: usize, to: usize },
     Seek { position_ms: u64 },
     Volume { value: f64 },
+    AdjustVolume { delta: f64 },
     Mode { mode: PlaybackMode },
     Local { control: LocalControl },
     Spectrum { active: bool, after: Option<u64> },
@@ -742,6 +744,7 @@ impl Host {
             }
             Action::Play => Some(PlaybackCommand::Play),
             Action::Pause => Some(PlaybackCommand::Pause),
+            Action::TogglePlayPause => Some(PlaybackCommand::TogglePlayPause),
             Action::Stop => {
                 #[cfg(any(windows, target_os = "linux"))]
                 {
@@ -767,6 +770,10 @@ impl Host {
                     "invalid playback volume"
                 );
                 Some(PlaybackCommand::SetVolume(value))
+            }
+            Action::AdjustVolume { delta } => {
+                ensure!(delta.is_finite() && (-1.0..=1.0).contains(&delta), "invalid volume adjustment");
+                Some(PlaybackCommand::AdjustVolume(delta))
             }
             Action::Mode { mode } => {
                 ensure!(

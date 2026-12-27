@@ -187,7 +187,7 @@ and sends the CDN only the exact provider-returned HTTPS URI and video
 referrer, never the Cookie. No signed URI is persisted or sent over IPC.
 Disabling or signing out invalidates prepared/active media. Other provider
 identities and arbitrary HTTP URLs are not accepted by this core route. Endless
-uses only the same explicit local catalog, never an implicit network search. Protocol v2 rejects an older independently running v1
+uses only the same explicit local catalog, never an implicit network search. Protocol v3 rejects an older independently running v1 or v2
 core; shut the old instance down before testing the new portable bundle.
 Linux explicitly rejects `serve-authorized`; no unsandboxed source execution
 fallback is provided. Explicit Windows runtime verification of the LPAC and

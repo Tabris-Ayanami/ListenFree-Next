@@ -41,7 +41,7 @@ use gpui::{AnyWindowHandle, App, Entity, Window};
 
 use crate::ui::models::{CurrentTrack, Models, PlaybackInfo};
 use meliora_core::media::metadata::Metadata;
-use meliora_playback::{interface::PlaybackInterface, thread::PlaybackState};
+use meliora_playback::{interface::PlaybackInterface};
 use meliora_settings::SettingsGlobal;
 
 /// 平台壳（图标/菜单/tooltip）事件 → 应用侧命令。
@@ -455,13 +455,7 @@ fn handle_command(command: TrayCommand, cx: &mut App) {
         TrayCommand::ShowWindow => show_main_window(cx),
         TrayCommand::Quit => crate::ui::close_request::quit_player(cx),
         TrayCommand::OpenSettings => crate::ui::settings::open_settings_window(cx),
-        TrayCommand::PlayPause => {
-            let interface = cx.global::<PlaybackInterface>();
-            match cx.global::<PlaybackInfo>().playback_state.read(cx) {
-                PlaybackState::Playing => interface.pause(),
-                _ => interface.play(),
-            }
-        }
+        TrayCommand::PlayPause => cx.global::<PlaybackInterface>().toggle_play_pause(),
         TrayCommand::Next => cx.global::<PlaybackInterface>().next(),
         TrayCommand::Previous => cx.global::<PlaybackInterface>().previous(),
         #[cfg(windows)]

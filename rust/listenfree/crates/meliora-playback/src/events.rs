@@ -26,9 +26,7 @@ pub enum PlaybackCommand {
     Play,
     /// 请求播放线程暂停播放。
     Pause,
-    /// 正在播放就暂停、否则就开始播放。仅 macOS 远程控制与 Linux MPRIS
-    /// 控制器会构造它。
-    #[cfg(not(target_os = "windows"))]
+    /// Resolve the current state on the playback thread, not a UI snapshot.
     TogglePlayPause,
     /// 请求播放线程把指定文件排在当前文件之后播放。若无正在播放的文件，
     /// 该文件立即播放。
@@ -66,6 +64,9 @@ pub enum PlaybackCommand {
     Seek(f64),
     /// 请求播放线程把音量设为指定值。
     SetVolume(f64),
+    /// Relative to the playback thread's authoritative volume; sequential
+    /// shortcut presses cannot overwrite each other with stale UI values.
+    AdjustVolume(f64),
     /// 请求播放线程用指定队列替换当前队列。这会把正在播放的曲目设为队列第一项。
     ReplaceQueue(Vec<QueueItemData>),
     /// 请求播放线程停止播放。仅 Windows SMTC 与 Linux MPRIS 控制器会构造它。

@@ -9,7 +9,6 @@ use super::{Action, MAX_ENTRIES, Request, Snapshot, is_local_path};
 use crate::{
     events::{PlaybackCommand, RepeatState},
     queue::QueueItemData,
-    thread::PlaybackState,
 };
 use anyhow::{Result, bail, ensure};
 use meliora_core::source_store::SourceSelection;
@@ -297,14 +296,7 @@ impl Request {
             P::Pause => Action::Pause,
             #[cfg(any(windows, target_os = "linux"))]
             P::Stop => Action::Stop,
-            #[cfg(not(windows))]
-            P::TogglePlayPause => {
-                if snapshot.state == PlaybackState::Playing {
-                    Action::Pause
-                } else {
-                    Action::Play
-                }
-            }
+            P::TogglePlayPause => Action::TogglePlayPause,
             P::Next => Action::Next,
             P::Previous => Action::Previous,
             P::ClearQueue => Action::Clear,
@@ -322,6 +314,10 @@ impl Request {
                 }
             }
             P::SetVolume(value) => Action::Volume { value },
+            P::AdjustVolume(delta) => {
+                ensure!(delta.is_finite() && (-1.0..=1.0).contains(&delta), "invalid volume adjustment");
+                Action::AdjustVolume { delta }
+            },
             P::SetPlaybackMode(mode) => {
                 ensure!(
                     mode != PlaybackMode::Endless || snapshot.catalog_profile.is_some(),

@@ -3449,13 +3449,7 @@ impl ImmersiveView {
                         tip
                     }))
                     .on_click(|_, _, cx| {
-                        let state = *cx.global::<PlaybackInfo>().playback_state.read(cx);
-                        let interface = cx.global::<PlaybackInterface>();
-                        if state == PlaybackState::Playing {
-                            interface.pause();
-                        } else {
-                            interface.play();
-                        }
+                        cx.global::<PlaybackInterface>().toggle_play_pause();
                     }),
             )
             .child(
@@ -4512,17 +4506,7 @@ impl Render for ImmersiveView {
                                                             .text_color(theme.button_primary_text),
                                                     )
                                                     .on_click(|_, _, cx| {
-                                                        let state = *cx
-                                                            .global::<PlaybackInfo>()
-                                                            .playback_state
-                                                            .read(cx);
-                                                        let interface =
-                                                            cx.global::<PlaybackInterface>();
-                                                        if state == PlaybackState::Playing {
-                                                            interface.pause();
-                                                        } else {
-                                                            interface.play();
-                                                        }
+                                                        cx.global::<PlaybackInterface>().toggle_play_pause();
                                                     }),
                                             )
                                             .child(

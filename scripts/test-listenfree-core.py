@@ -88,9 +88,17 @@ def exercise(executable, profile, log, channels):
     try:
         launch()
         initial = request("snapshot")
+        assert initial["version"] >= 3, "relative controls require protocol v3 or newer"
         duplicate = subprocess.run([str(executable), "serve", str(profile)],
                                    capture_output=True, timeout=5)
         assert duplicate.returncode != 0, "second host unexpectedly started"
+        request("volume", value=.8)
+        for _ in range(6):
+            request("adjust_volume", delta=.05)
+        for _ in range(3):
+            request("adjust_volume", delta=-.05)
+        assert abs(request("snapshot")["volume"] - .85) < 1e-9
+        request("adjust_volume", accepted=False, delta=2.)
         request("volume", value=.1)
         request("replace", paths=paths, index=0,
                 expected_revision=initial["queue_revision"])
@@ -103,7 +111,11 @@ def exercise(executable, profile, log, channels):
                          s["state"] == "Playing")
         assert second["instance"] == first["instance"]
         print("PASS: automatic next track while all clients are disconnected")
-        request("pause")
+        request("toggle_play_pause")
+        wait_for(lambda s: s["state"] == "Paused")
+        request("toggle_play_pause")
+        wait_for(lambda s: s["state"] == "Playing")
+        request("toggle_play_pause")
         paused = wait_for(lambda s: s["state"] == "Paused")
         time.sleep(.3)
         still = request("snapshot")

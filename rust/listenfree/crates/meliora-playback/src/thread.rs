@@ -540,13 +540,14 @@ impl PlaybackThread {
                 command=>(command,None)
             };
             #[cfg(feature = "online_sources")]
-            if matches!(&command, PlaybackCommand::Play | PlaybackCommand::Seek(_))
+            if (matches!(&command, PlaybackCommand::Play | PlaybackCommand::Seek(_))
+                || (matches!(&command, PlaybackCommand::TogglePlayPause) && self.state() != PlaybackState::Playing))
                 && !self.check_source_authorization() {
                 if let Some(req)=core_reply{self.finish_core_request(req,false);}
                 continue;
             }
             if matches!(&command,
-                PlaybackCommand::Play | PlaybackCommand::Pause | PlaybackCommand::Next |
+                PlaybackCommand::Play | PlaybackCommand::Pause | PlaybackCommand::TogglePlayPause | PlaybackCommand::Next |
                 PlaybackCommand::Previous | PlaybackCommand::ClearQueue | PlaybackCommand::Jump(_) |
                 PlaybackCommand::RestoreSession { .. } | PlaybackCommand::ActivateTrack { .. } |
                 PlaybackCommand::ReplaceQueue(_) | PlaybackCommand::ReplaceQueueWithIndex(_, _) |
@@ -562,8 +563,6 @@ impl PlaybackThread {
             }
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             if matches!(&command, PlaybackCommand::Stop) { self.reset_error_sequence(); }
-            #[cfg(not(target_os = "windows"))]
-            if matches!(&command, PlaybackCommand::TogglePlayPause) { self.reset_error_sequence(); }
             match command {
                 PlaybackCommand::CoreRequest(_) => unreachable!("nested remote command rejected"),
                 #[cfg(feature = "online_sources")]
@@ -572,7 +571,6 @@ impl PlaybackThread {
                 }
                 PlaybackCommand::Play => self.play(),
                 PlaybackCommand::Pause => self.pause(),
-                #[cfg(not(target_os = "windows"))]
                 PlaybackCommand::TogglePlayPause => self.toggle_play_pause(),
                 PlaybackCommand::Queue(v) => self.queue_item(&v),
                 PlaybackCommand::ActivateTrack { item, replacement } =>
@@ -590,6 +588,12 @@ impl PlaybackThread {
                     self.restore_session(self.queue.current_position().unwrap_or(index), offset, autoplay),
                 PlaybackCommand::Seek(v) => self.seek(v),
                 PlaybackCommand::SetVolume(v) => self.set_volume(v),
+                PlaybackCommand::AdjustVolume(delta) => {
+                    if delta.is_finite() && (-1.0..=1.0).contains(&delta) {
+                        let next = (self.core_volume + delta).clamp(0.0, 1.0);
+                        if next != self.core_volume { self.set_volume(next); }
+                    }
+                },
                 PlaybackCommand::ReplaceQueue(v) => self.replace_queue(v),
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
                 PlaybackCommand::Stop => self.stop(),
@@ -638,6 +642,7 @@ impl PlaybackThread {
             PlaybackCommand::ReplaceQueueWithIndex(items,idx)=>*idx<items.len(),
             PlaybackCommand::Seek(pos)=>pos.is_finite() && *pos>=0.0 && self.state()!=PlaybackState::Stopped,
             PlaybackCommand::SetVolume(v)=>v.is_finite() && (0.0..=1.0).contains(v),
+            PlaybackCommand::AdjustVolume(v)=>v.is_finite() && (-1.0..=1.0).contains(v),
             _=>true
         }
     }
@@ -2081,12 +2086,10 @@ impl PlaybackThread {
     }
 
     /// 在播放/暂停之间切换。
-    #[cfg(not(target_os = "windows"))]
     fn toggle_play_pause(&mut self) {
         match self.state() {
             PlaybackState::Playing => self.pause(),
-            PlaybackState::Paused => self.play(),
-            _ => {}
+            PlaybackState::Paused | PlaybackState::Stopped => self.play(),
         }
     }
 
@@ -2355,6 +2358,56 @@ mod tests {
             })
             .collect();
         (dir, items)
+    }
+
+    #[test]
+    fn relative_volume_accumulates_in_command_order_and_rejects_invalid_input() {
+        use crate::core_control::CoreRequest;
+        let _lock = engine_lock();
+        let (mut thread, _events) = thread_with_queue(Vec::new());
+        let (tx, rx) = unbounded_channel();
+        thread.commands_rx = rx;
+        tx.send(PlaybackCommand::SetVolume(0.8)).unwrap();
+        for _ in 0..6 { tx.send(PlaybackCommand::AdjustVolume(0.05)).unwrap(); }
+        for _ in 0..3 { tx.send(PlaybackCommand::AdjustVolume(-0.05)).unwrap(); }
+        // Saturation applies at each actual key press, not once to the net sum.
+        tx.send(PlaybackCommand::AdjustVolume(f64::NAN)).unwrap();
+        let (bad, reply) = CoreRequest::new(None,None,Some(PlaybackCommand::AdjustVolume(2.)));
+        tx.send(PlaybackCommand::CoreRequest(bad)).unwrap();
+        thread.command_intake();
+        assert!((thread.core_volume - 0.85).abs() < 1e-9);
+        assert!(!reply.recv_timeout(Duration::from_secs(1)).unwrap().accepted);
+        tx.send(PlaybackCommand::AdjustVolume(-1.)).unwrap();
+        tx.send(PlaybackCommand::AdjustVolume(0.05)).unwrap();
+        let (snapshot,reply)=CoreRequest::new(None,None,None);
+        tx.send(PlaybackCommand::CoreRequest(snapshot)).unwrap();
+        thread.command_intake();
+        let snapshot=reply.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(snapshot.accepted);
+        assert!((snapshot.volume - 0.05).abs() < 1e-9);
+    }
+
+    #[test]
+    fn queued_play_pause_toggles_use_actual_playback_state() {
+        let _lock = engine_lock();
+        configure_dummy_device(44_100, "S16", 2);
+        register_test_media_providers();
+        let dir = TestDir::new("lf-relative-toggle");
+        let path = dir.join("diagnostic.wav");
+        write_wav_i16(&path, 44_100, 2, &vec![0_i16; 44_100 * 2 * 3]);
+        let (mut thread, _events)=thread_with_queue(vec![QueueItemData::new(path,None,None)]);
+        thread.engine.initialize().unwrap();
+        let (tx,rx)=unbounded_channel();
+        thread.commands_rx=rx;
+        for _ in 0..3 { tx.send(PlaybackCommand::TogglePlayPause).unwrap(); }
+        thread.command_intake();
+        assert_eq!(thread.state(),PlaybackState::Playing);
+        for _ in 0..2 { tx.send(PlaybackCommand::TogglePlayPause).unwrap(); }
+        thread.command_intake();
+        assert_eq!(thread.state(),PlaybackState::Playing);
+        tx.send(PlaybackCommand::TogglePlayPause).unwrap();
+        thread.command_intake();
+        assert_eq!(thread.state(),PlaybackState::Paused);
     }
 
     #[test]

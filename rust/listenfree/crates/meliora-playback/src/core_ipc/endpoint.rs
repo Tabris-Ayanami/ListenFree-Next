@@ -10,7 +10,8 @@ use std::{
 use zeroize::{Zeroize, Zeroizing};
 
 const MAX_DESCRIPTOR: usize = 16 * 1024;
-pub const ENDPOINT_VERSION: u32 = 2;
+// Relative controls require a matching GUI and independent core.
+pub const ENDPOINT_VERSION: u32 = 3;
 const ENDPOINT_NAME: &str = "endpoint-v1.json";
 
 #[derive(Serialize, Deserialize)]

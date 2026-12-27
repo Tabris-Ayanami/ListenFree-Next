@@ -148,6 +148,10 @@ impl PlaybackInterface {
         self.send(PlaybackCommand::Play);
     }
 
+    pub fn toggle_play_pause(&self) {
+        self.send(PlaybackCommand::TogglePlayPause);
+    }
+
     pub fn pause(&self) {
         self.send(PlaybackCommand::Pause);
     }
@@ -203,6 +207,12 @@ impl PlaybackInterface {
 
     pub fn set_volume(&self, volume: f64) {
         self.send(PlaybackCommand::SetVolume(volume));
+    }
+
+    pub fn adjust_volume(&self, delta: f64) {
+        if delta.is_finite() && (-1.0..=1.0).contains(&delta) {
+            self.send(PlaybackCommand::AdjustVolume(delta));
+        }
     }
 
     pub fn replace_queue(&self, items: Vec<QueueItemData>) {

@@ -55,7 +55,9 @@ impl TrayState {
         }
     }
     pub(crate) fn toggle_play(&self) -> PlaybackCommand {
-        if self.state == PlaybackState::Playing { PlaybackCommand::Pause } else { PlaybackCommand::Play }
+        // The last tray event can lag behind rapid clicks. The audio thread
+        // decides against its actual state at the time of each command.
+        PlaybackCommand::TogglePlayPause
     }
 }
 
@@ -149,13 +151,13 @@ mod tests {
         assert_eq!(state.tooltip("ListenFree Next"), "Diagnostic A — Fixture");
         assert!(!state.ingest(&meta()));
         assert!(!state.ingest(&PlaybackEvent::StateChanged(PlaybackState::Playing)));
-        assert!(matches!(state.toggle_play(), PlaybackCommand::Pause));
+        assert!(matches!(state.toggle_play(), PlaybackCommand::TogglePlayPause));
         assert!(state.ingest(&PlaybackEvent::SongChanged(PathBuf::from("next.wav"))));
         assert_eq!(state.tooltip("ListenFree Next"), "ListenFree Next");
         state.ingest(&meta());
         assert!(state.ingest(&PlaybackEvent::StateChanged(PlaybackState::Stopped)));
         assert!(!state.ingest(&meta()));
-        assert!(matches!(state.toggle_play(), PlaybackCommand::Play));
+        assert!(matches!(state.toggle_play(), PlaybackCommand::TogglePlayPause));
     }
     #[test]
     fn unload_preserves_original_interactive_services() {

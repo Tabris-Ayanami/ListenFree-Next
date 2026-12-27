@@ -15,7 +15,7 @@ use crate::ui::{
 #[cfg(debug_assertions)]
 use meliora_core::toasts::{Toast, emit_toast};
 use meliora_library::{db, scan::ScanInterface};
-use meliora_playback::{interface::PlaybackInterface, queue::QueueItemData, thread::PlaybackState};
+use meliora_playback::{interface::PlaybackInterface, queue::QueueItemData};
 
 use super::models::{Models, PlaybackInfo};
 
@@ -159,12 +159,7 @@ fn close_window(_: &CloseWindow, cx: &mut App) {
 }
 
 fn play_pause(_: &PlayPause, cx: &mut App) {
-    let state = cx.global::<PlaybackInfo>().playback_state.read(cx);
-    let interface = cx.global::<PlaybackInterface>();
-    match state {
-        PlaybackState::Playing => interface.pause(),
-        PlaybackState::Stopped | PlaybackState::Paused => interface.play(),
-    }
+    cx.global::<PlaybackInterface>().toggle_play_pause();
 }
 
 fn next(_: &Next, cx: &mut App) {

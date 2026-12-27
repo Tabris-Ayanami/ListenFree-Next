@@ -453,28 +453,22 @@ pub(crate) fn dispatch_global(slot: usize, generation: u64, cx: &mut App) {
             return;
         }
     }
-    use crate::ui::models::PlaybackInfo;
-    use meliora_playback::{interface::PlaybackInterface, thread::PlaybackState};
+    use meliora_playback::interface::PlaybackInterface;
     let action = ShortcutAction::GLOBAL_ACTIONS.get(slot).copied();
     let player = cx.global::<PlaybackInterface>();
     match action {
-        Some(ShortcutAction::GlobalPlayPause) => {
-            match cx.global::<PlaybackInfo>().playback_state.read(cx) {
-                PlaybackState::Playing => player.pause(),
-                _ => player.play(),
-            }
-        }
+        Some(ShortcutAction::GlobalPlayPause) => player.toggle_play_pause(),
         Some(ShortcutAction::GlobalPrevious) => player.previous(),
         Some(ShortcutAction::GlobalNext) => player.next(),
         Some(ShortcutAction::GlobalVolumeUp | ShortcutAction::GlobalVolumeDown) => {
-            let volume = *cx.global::<PlaybackInfo>().volume.read(cx);
-            // Original ShortcutService dispatch gains are 5%.
+            // Original ShortcutService dispatch gains are 5%. Resolve the
+            // relative gain on the same thread as the actual volume.
             let delta = if action == Some(ShortcutAction::GlobalVolumeUp) {
                 0.05
             } else {
                 -0.05
             };
-            player.set_volume((volume + delta).clamp(0., 1.));
+            player.adjust_volume(delta);
         }
         _ => {}
     }

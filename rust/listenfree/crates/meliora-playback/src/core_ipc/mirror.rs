@@ -304,6 +304,23 @@ mod tests {
         }
     }
     #[test]
+    fn interactive_relative_controls_do_not_resolve_against_a_stale_gui_snapshot() {
+        use crate::{core_ipc::{Action, Request}, events::PlaybackCommand};
+        let stale = snapshot(1, 2, 5, Some(vec![entry(10,"local-a.wav")]));
+        for _ in 0..3 {
+            let request = Request::from_local_command(PlaybackCommand::TogglePlayPause,&stale).unwrap();
+            assert!(matches!(request.action,Action::TogglePlayPause));
+            assert_eq!(request.expected_instance,Some(stale.instance));
+            assert!(request.expected_revision.is_none() && request.expected_uid.is_none());
+            let request = Request::from_local_command(PlaybackCommand::AdjustVolume(0.05),&stale).unwrap();
+            assert!(matches!(request.action,Action::AdjustVolume { delta } if delta==0.05));
+            assert!(request.expected_revision.is_none() && request.expected_uid.is_none());
+        }
+        assert!(Request::from_local_command(PlaybackCommand::AdjustVolume(f64::NAN),&stale).is_err());
+        assert!(Request::from_local_command(PlaybackCommand::AdjustVolume(1.1),&stale).is_err());
+    }
+
+    #[test]
     fn catalog_binding_cannot_change_on_reconnect_and_endless_requires_binding() {
         use crate::core_ipc::Request;
         use crate::events::PlaybackCommand;
