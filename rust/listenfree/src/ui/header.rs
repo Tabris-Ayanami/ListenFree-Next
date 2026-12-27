@@ -228,7 +228,7 @@ fn traffic_button(action: TrafficAction, reveal_glyph: bool, window: &Window) ->
 }
 
 #[cfg(not(target_os = "macos"))]
-fn traffic_cluster(window: &mut Window, cx: &mut App) -> impl IntoElement {
+pub(super) fn traffic_cluster(window: &mut Window, cx: &mut App) -> impl IntoElement {
     let traffic_hover = window.use_keyed_state("top-traffic-hover", cx, |_, _| false);
     let reveal_glyph = *traffic_hover.read(cx);
 

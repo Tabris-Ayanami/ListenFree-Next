@@ -37,6 +37,7 @@
 
 pub(crate) mod listenfree_layout;
 mod ambient_field;
+mod overflow_layout;
 mod lyric_context;
 use self::ambient_field::{AmbientField, Surface as AmbientSurface};
 use crate::ui::lyrics::row_stagger::{ROW_MIN_HEIGHT, ROW_VERTICAL_PAD, ROW_RADIUS, row_spacing, wrap_lyric_row};
@@ -82,7 +83,7 @@ use crate::ui::{
             PLAYLIST, PREV_TRACK, VOLUME, icon,
         },
         managed_image::{
-            ImageCacheMode, ManagedImageKey, RENDER_CACHE_PRESSURE_KEEP, backdrop_cache_contains,
+            CurrentArtwork,ImageCacheMode, ManagedImageKey, RENDER_CACHE_PRESSURE_KEEP, backdrop_cache_contains,
             backdrop_cache_shrink, backdrop_decode_allowed, managed_image, memory_pressure,
             render_cache_shrink,
         },
@@ -109,7 +110,8 @@ use crate::ui::{
 use meliora_core::sync::RecoveredRwLock;
 use meliora_library::types::Track;
 use meliora_playback::{interface::PlaybackInterface, thread::PlaybackState};
-use meliora_settings::{SettingsGlobal, interface::NowPlayingBackgroundStyle};
+use meliora_settings::{SettingsGlobal, interface::{NowPlayingBackgroundStyle,NowPlayingPlayerStyle}};
+use overflow_layout::{OverflowControls,OverflowLayout};
 
 /// 圆盘标签封面的解码尺寸——小图，走渲染缓存。
 const LABEL_THUMB_PX: u32 = 512;
@@ -308,6 +310,7 @@ fn poster_scroll_top(handle_offset_y: f32, content_height: f32, viewport_height:
 /// position tick 重建左侧封面、标题或按钮区域。
 struct ClassicProgressView {
     visible: Entity<bool>,
+    overflow_controls: Entity<OverflowControls>,
     position: Entity<u64>,
     duration: Entity<u64>,
     playback_state: Entity<PlaybackState>,
@@ -320,12 +323,19 @@ struct ClassicProgressView {
 }
 
 impl ClassicProgressView {
-    fn new(cx: &mut App, visible: Entity<bool>) -> Entity<Self> {
+    fn new(cx: &mut App, visible: Entity<bool>, overflow_controls:Entity<OverflowControls>) -> Entity<Self> {
         let info = cx.global::<PlaybackInfo>().clone();
+        let settings=cx.global::<SettingsGlobal>().model.clone();
         cx.new(|cx| {
             let initial_pos = *info.position.read(cx);
             let initial_dur = *info.duration.read(cx);
             let initial_state = *info.playback_state.read(cx);
+            cx.observe(&overflow_controls, |this:&mut Self,_,cx| {
+                if *this.visible.read(cx) {cx.notify();}
+            }).detach();
+            cx.observe(&settings, |this:&mut Self,_,cx| {
+                if *this.visible.read(cx) {cx.notify();}
+            }).detach();
 
             cx.observe(&visible, |this: &mut Self, flag, cx| {
                 if *flag.read(cx) {
@@ -395,6 +405,7 @@ impl ClassicProgressView {
 
             Self {
                 visible,
+                overflow_controls,
                 position: info.position,
                 duration: info.duration,
                 playback_state: info.playback_state,
@@ -432,6 +443,38 @@ impl Render for ClassicProgressView {
             },
         );
 
+        let overflow=cx.global::<SettingsGlobal>().model.read(cx).interface.now_playing_player_style==NowPlayingPlayerStyle::Overflow;
+        if overflow {
+            let geo=overflow_layout::layout(vp.width.as_f32(),vp.height.as_f32(),layout.control_scale);
+            let shown=self.overflow_controls.read(cx).open();
+            let reduced=crate::ui::util::reduced_motion_enabled(cx);
+            let (alpha,moving)=self.overflow_controls.read(cx).alpha(Instant::now(),reduced);
+            if moving {window.request_animation_frame();}
+            let ms=if reduced{0}else{crate::ui::util::motion_duration_ms(cx,120)};
+            let dark=cx.global::<Theme>().text.red>0.5;
+            return div().relative().w_full().h_full()
+                .child(if shown && duration_ms>0 {
+                    div().absolute().left_0().bottom_0().w_full().h(px(geo.progress.h))
+                        .on_scroll_wheel(move |e:&gpui::ScrollWheelEvent,_,cx| {
+                            let dy=e.delta.pixel_delta(px(1.0)).y.as_f32();
+                            if dy!=0. {let pos=*cx.global::<PlaybackInfo>().position.read(cx);
+                                seek_to_fraction((progress_fraction(pos,duration_ms) as f64+0.04*f64::from(dy.signum())).clamp(0.,1.),duration_ms,cx);
+                                cx.stop_propagation();}
+                        })
+                        .child(slider().id(("overflow-np-progress",track_epoch)).w_full().h_full()
+                            .rounded(px(2.)).original_progress(6.,true,true,dark,ms).commit_on_release()
+                            .bg(gpui::rgba(0xffffff57)).text_color(gpui::rgba(0xffffffea)).value(progress)
+                            .on_change(move|v,_,cx| {if progress_view.read_with(cx,|this,_|this.track_epoch==track_epoch).unwrap_or(false) {seek_to_fraction(v as f64,duration_ms,cx);}}))
+                        .into_any_element()
+                } else {
+                    let track_h=if shown{6.}else{2.};
+                    div().absolute().left_0().bottom_0().w_full().h(px(track_h)).bg(gpui::rgba(0xffffff57))
+                        .child(div().h_full().w(relative(progress)).bg(gpui::rgba(0xffffffea))).into_any_element()
+                })
+                .when(alpha>0.001,|d|d.child(div().absolute().left(px(geo.times.x)).top(px(geo.times.y))
+                    .w(px(geo.times.w)).h(px(geo.times.h)).opacity(alpha).flex().items_center().justify_between()
+                    .text_size(px(12.*layout.control_scale)).text_color(gpui::rgb(0xf2eeee)).child(elapsed_text).child(remaining_text)));
+        }
         div()
             .w_full()
             .flex()
@@ -1111,11 +1154,11 @@ impl Render for ClassicLyricsView {
         let reduced_motion = reduced_motion_enabled(cx);
         let lyric_display = cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.lyric_display_options();
         let viewport_width = self.list_state.viewport_bounds().size.width.as_f32();
-        let panel_width = if viewport_width > 0.0 {
-            viewport_width
-        } else {
-            compute_classic_layout(window.viewport_size().width.as_f32(), window.viewport_size().height.as_f32()).lyrics_width
-        };
+        let vp=window.viewport_size();let cl=compute_classic_layout(vp.width.as_f32(),vp.height.as_f32());
+        let overflow=cx.global::<SettingsGlobal>().model.read(cx).interface.now_playing_player_style==NowPlayingPlayerStyle::Overflow;
+        let lyric_bounds=overflow_layout::layout(vp.width.as_f32(),vp.height.as_f32(),cl.control_scale).lyrics;
+        let panel_width = if viewport_width > 0.0 {viewport_width}
+            else if overflow {lyric_bounds.w}else{cl.lyrics_width};
         let blur_frame_time = Instant::now();
         let running = self.word_clock_running(cx);
         self.karaoke_clock.configure(running, blur_frame_time);
@@ -1124,12 +1167,12 @@ impl Render for ClassicLyricsView {
             self.parsed.as_ref().map_or(0, |lines| lines.len()), self.current_line,
             panel_width, lyric_display.inactive_blur, reduced_motion, blur_frame_time,
         );
-        let viewport_signature = (window.viewport_size(), px(0.0));
+        let viewport_signature = (window.viewport_size(), px(if overflow{1.}else{0.}));
         let geometry_changed = self.lyric_viewport_signature != Some(viewport_signature);
         if geometry_changed {
             if self.lyric_edge <= px(0.0) {
                 let measured = self.list_state.viewport_bounds().size.height;
-                self.lyric_edge = lyric_edge_margin(if measured > px(0.0) { measured } else { px(compute_classic_layout(window.viewport_size().width.as_f32(), window.viewport_size().height.as_f32()).lyrics_height) });
+                self.lyric_edge = lyric_edge_margin(if measured > px(0.0) { measured } else { px(if overflow{(lyric_bounds.h-36.).max(0.)}else{cl.lyrics_height}) });
             }
             self.lyric_viewport_signature = Some(viewport_signature);
             self.scroll_follow.cancel();
@@ -1382,7 +1425,8 @@ impl Render for ClassicLyricsView {
 
         let layout = compute_classic_layout(window.viewport_size().width.as_f32(), window.viewport_size().height.as_f32());
         let menu = self.lyric_menu.and_then(|(x, y, started, open)| {
-            let (x, y, width, height) = lyric_context::placement(layout.lyrics_width, layout.lyrics_height, x, y);
+            let (lw,lh)=if overflow{(lyric_bounds.w,(lyric_bounds.h-36.).max(0.))}else{(layout.lyrics_width,layout.lyrics_height)};
+            let (x, y, width, height) = lyric_context::placement(lw,lh,x,y);
             let duration = |ms| crate::ui::util::motion_duration_ms(cx,ms).max(1) as f32;
             let age = started.elapsed().as_secs_f32() * 1000.;
             let alpha_t = if reduced_motion {1.} else {(age/duration(if open {170}else{120})).clamp(0.,1.)};
@@ -1480,6 +1524,9 @@ pub struct ImmersiveView {
     classic_visible: Entity<bool>,
     classic_progress: Entity<ClassicProgressView>,
     classic_lyrics: Entity<ClassicLyricsView>,
+    player_style: NowPlayingPlayerStyle,
+    overflow_controls: Entity<OverflowControls>,
+    overflow_hide_task: Option<Task<()>>,
     poster_wall_scroll: ScrollHandle,
     /// 右侧中控卡片是否折叠收起。
     /// 鼠标是否靠近/悬停在右侧中控区（实现靠边自动显现、移开自动消失）
@@ -1528,6 +1575,7 @@ pub struct ImmersiveView {
 
     // 曲目呈现，在切歌/队列位置变化时重新解析。
     image_key: Option<ManagedImageKey>,
+    artwork_snapshot: CurrentArtwork,
     image_element_key: u64,
     /// 当前渲染中的背景图键：解码完成时才晋升，与 `image_key`（封面/
     /// 取色的即时来源）解耦。晋升前旧背景一直绘制——没有黑底间隙。
@@ -1605,10 +1653,11 @@ impl Focusable for ImmersiveView {
 }
 
 impl ImmersiveView {
-    pub fn new(cx: &mut App, lyrics: Entity<Lyrics>) -> Entity<Self> {
+    pub fn new(cx: &mut App, lyrics: Entity<Lyrics>,artwork_snapshot:CurrentArtwork) -> Entity<Self> {
         let initial_active = *cx.global::<Models>().immersive.read(cx);
         let classic_visible = cx.new(|_| initial_active);
-        let classic_progress = ClassicProgressView::new(cx, classic_visible.clone());
+        let overflow_controls=cx.new(|_|OverflowControls::default());
+        let classic_progress = ClassicProgressView::new(cx, classic_visible.clone(),overflow_controls.clone());
         let classic_lyrics = ClassicLyricsView::new(cx, classic_visible.clone(), lyrics.clone());
 
         cx.new(|cx| {
@@ -1619,7 +1668,12 @@ impl ImmersiveView {
             let settings_model = cx.global::<SettingsGlobal>().model.clone();
             let mode_cached = settings_model.read(cx).playback.default_mode.unwrap_or_default();
             let lyrics_stage_options = settings_model.read(cx).interface.lyric_display_options();
-            let background_style = settings_model.read(cx).interface.now_playing_background;
+            let player_style=settings_model.read(cx).interface.now_playing_player_style;
+            let background_style = if player_style==NowPlayingPlayerStyle::Overflow {NowPlayingBackgroundStyle::BlurredArtwork}
+                else {settings_model.read(cx).interface.now_playing_background};
+            cx.observe(&overflow_controls, |this:&mut Self,_,cx| {
+                if this.active&&this.uses_overflow() {cx.notify();}
+            }).detach();
             let initial_playing = *info.playback_state.read(cx) == PlaybackState::Playing;
             let initial_position_ms = *info.position.read(cx);
             let ambient_field = cx.new(|cx| AmbientField::new(&info, cx));
@@ -1697,24 +1751,16 @@ impl ImmersiveView {
             cx.observe(&settings_model, |this: &mut ImmersiveView, model, cx| {
                 let next = model.read(cx).playback.default_mode.unwrap_or_default();
                 let next_lyrics = model.read(cx).interface.lyric_display_options();
-                let next_background = model.read(cx).interface.now_playing_background;
-                if next_background != this.background_style {
-                    this.background_style = next_background;
-                    this.backdrop_key = None;
-                    this.backdrop_task = None;
-                    if let Some(task) = this.prefetch_task.take() { task.abort(); }
-                    this.prefetched_art = None;
-                    this.backdrop_layers = [None, None];
-                    this.ambient_palettes = [None, None];
-                    this.backdrop_fade_started = None;
-                    if next_background != NowPlayingBackgroundStyle::BlurredArtwork {
-                        backdrop_cache_shrink(1);
-                    }
-                    if this.active {
-                        this.arm_backdrop(cx);
-                        cx.notify();
-                    }
+                let next_style=model.read(cx).interface.now_playing_player_style;
+                let preference=model.read(cx).interface.now_playing_background;
+                if next_style!=this.player_style {
+                    this.player_style=next_style;
+                    this.overflow_hide_task=None;
+                    this.overflow_controls.update(cx,|s,cx|{s.reset();cx.notify();});
+                    if this.active {cx.notify();}
                 }
+                let next_background=if this.uses_overflow(){NowPlayingBackgroundStyle::BlurredArtwork}else{preference};
+                this.set_background_style(next_background,cx);
                 if next_lyrics != this.lyrics_stage_options {
                     this.lyrics_stage_options = next_lyrics;
                     if this.active && this.stage_mode == ImmersiveStageMode::KineticLyrics { cx.notify(); }
@@ -1806,6 +1852,9 @@ impl ImmersiveView {
                 classic_visible,
                 classic_progress,
                 classic_lyrics,
+                player_style,
+                overflow_controls,
+                overflow_hide_task:None,
                 poster_wall_scroll: ScrollHandle::new(),
                 console_hovered: false,
                 media_info_open: false,
@@ -1834,6 +1883,7 @@ impl ImmersiveView {
                 lyrics,
                 synced_lyrics_generation: 0,
                 image_key: None,
+                artwork_snapshot,
                 image_element_key: 0,
                 track_name: None,
                 artist_name: None,
@@ -1878,11 +1928,51 @@ impl ImmersiveView {
         }
     }
 
+    pub(super) fn uses_overflow(&self)->bool {
+        self.stage_mode==ImmersiveStageMode::Classic && self.player_style==NowPlayingPlayerStyle::Overflow
+    }
+    fn set_background_style(&mut self,next:NowPlayingBackgroundStyle,cx:&mut Context<Self>){
+        if next==self.background_style{return;}
+        self.background_style=next;
+        self.backdrop_key=None;self.backdrop_task=None;
+        if let Some(task)=self.prefetch_task.take(){task.abort();}
+        self.prefetched_art=None;self.backdrop_layers=[None,None];self.ambient_palettes=[None,None];
+        self.backdrop_fade_started=None;
+        if next!=NowPlayingBackgroundStyle::BlurredArtwork{backdrop_cache_shrink(1);}
+        if self.active {self.arm_backdrop(cx);cx.notify();}
+    }
+    fn overflow_geometry(window:&Window)->OverflowLayout {
+        let v=window.viewport_size();let (w,h)=(v.width.as_f32(),v.height.as_f32());
+        overflow_layout::layout(w,h,compute_classic_layout(w,h).control_scale)
+    }
+    fn overflow_motion(cx:&App)->u64 {if crate::ui::util::reduced_motion_enabled(cx){0}else{crate::ui::util::motion_duration_ms(cx,180)}}
+    fn overflow_pointer(&mut self,pos:Option<(f32,f32)>,release:bool,window:&Window,cx:&mut Context<Self>){
+        if !self.active||!self.uses_overflow(){return;}
+        let geo=Self::overflow_geometry(window);let now=Instant::now();let ms=Self::overflow_motion(cx);
+        let change=self.overflow_controls.update(cx,|s,cx|{
+            let change=if release {s.release(geo,pos,now,ms)} else {s.pointer(geo,pos,now,ms)};
+            if change.repaint{cx.notify();}change
+        });
+        if let Some(token)=change.hide_token {
+            let weak=self.overflow_controls.downgrade();
+            self.overflow_hide_task=Some(cx.spawn(async move|_,cx|{
+                cx.background_executor().timer(overflow_layout::HIDE_DELAY).await;
+                let _=weak.update(cx,|state,cx|{
+                    let ms=Self::overflow_motion(cx);
+                    if state.hide(token,Instant::now(),ms){cx.notify();}
+                });
+            }));
+        } else if !self.overflow_controls.read(cx).has_pending_hide(){self.overflow_hide_task=None;}
+    }
     fn set_stage_mode(&mut self, mode: ImmersiveStageMode, cx: &mut Context<Self>) {
         if self.stage_mode == mode {
             return;
         }
         self.stage_mode = mode;
+        self.overflow_hide_task=None;
+        self.overflow_controls.update(cx,|s,cx|{s.reset();cx.notify();});
+        let preference=cx.global::<SettingsGlobal>().model.read(cx).interface.now_playing_background;
+        self.set_background_style(if self.uses_overflow(){NowPlayingBackgroundStyle::BlurredArtwork}else{preference},cx);
         self.media_info_open = false;
         self.sync_spectrum_viewers();
         self.sync_classic_visible(cx);
@@ -1923,6 +2013,8 @@ impl ImmersiveView {
     pub(super) fn morph_cover_target(&self,w:f32,h:f32)->Option<super::now_playing_morph::Frame> {
         if self.stage_mode!=ImmersiveStageMode::Classic {return None;}
         let l=compute_classic_layout(w,h);
+        if self.uses_overflow(){let r=overflow_layout::layout(w,h,l.control_scale).artwork;
+            return Some(super::now_playing_morph::Frame::new(r.x,r.y,r.w,r.h,0.));}
         Some(super::now_playing_morph::Frame::new(
             l.panel_x+(l.controls_width-l.cover_size)*0.5,l.panel_y,
             l.cover_size,l.cover_size,l.cover_corner_radius))
@@ -1988,6 +2080,8 @@ impl ImmersiveView {
     }
 
     fn deactivate(&mut self, cx: &mut Context<Self>) {
+        self.overflow_hide_task=None;
+        self.overflow_controls.update(cx,|s,cx|{s.reset();cx.notify();});
         self.ambient_field.update(cx, |field, cx| field.hide(cx));
         self.media_info_open = false;
         self.sync_spectrum_viewers();
@@ -3182,7 +3276,24 @@ impl ImmersiveView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let layout = compute_classic_layout(viewport_w, viewport_h);
+        let mut layout = compute_classic_layout(viewport_w, viewport_h);
+        let overflow=self.uses_overflow();
+        let geo=overflow_layout::layout(viewport_w,viewport_h,layout.control_scale);
+        let reduced=crate::ui::util::reduced_motion_enabled(cx);
+        let (controls_alpha,moving)=if overflow{self.overflow_controls.read(cx).alpha(Instant::now(),reduced)}else{(1.,false)};
+        if moving{window.request_animation_frame();}
+        let knob_ms=if reduced{0}else{crate::ui::util::motion_duration_ms(cx,120)};
+        let dark=cx.global::<Theme>().text.red>0.5;
+        if overflow {
+            // Existing Classic geometry remains unchanged. Overflow transport
+            // has the whole viewport, so use the original uncompressed scale.
+            layout.mode_button_size=40.*layout.control_scale;
+            layout.skip_button_size=48.*layout.control_scale;
+            layout.play_button_size=64.*layout.control_scale;
+            layout.transport_gap=10.*layout.control_scale;
+            layout.title_action_size=32.;
+            layout.volume_height=geo.volume.h;
+        }
         let state = *self.playback_state.read(cx);
         let has_current_track =
             state != PlaybackState::Stopped && self.current_track.read(cx).is_some();
@@ -3222,7 +3333,21 @@ impl ImmersiveView {
         let icon_disabled = Rgba::new(1.0, 1.0, 1.0, 0.28);
 
         let cover_placeholder_size = (layout.cover_size * 0.28).clamp(24.0, 84.0);
-        let artwork = div()
+        let artwork = if overflow {
+            let r=geo.artwork;
+            let bound=((r.w.max(r.h)*window.scale_factor()).ceil().max(1.) as u32).next_power_of_two().clamp(512,4096);
+            div().id("overflow-np-artwork").absolute().left(px(r.x)).top(px(r.y)).w(px(r.w)).h(px(r.h))
+                // Arm the sharp artwork during the shared-cover motion, but
+                // paint only the one visible moving cover until handoff.
+                .opacity(if self.cover_in_transition{0.}else{1.})
+                .overflow_hidden().flex().items_center().justify_center()
+                .child(icon(MUSIC).size(px(84.)).text_color(Rgba::new(1.,1.,1.,0.26)))
+                .when_some(image_key.clone(),|d,key|d.child(div().absolute().inset_0().overflow_hidden().child(
+                    managed_image(("overflow-np-art",image_gen),key.clone()).uncached().thumb_max(bound)
+                        .fallback_frame(self.artwork_snapshot.for_key(&key))
+                        .size_full().object_fit(ObjectFit::Cover).right_fade(1.)
+                ))).into_any_element()
+        } else { div()
             .id("classic-np-artwork")
             .relative()
             .size(px(layout.cover_size))
@@ -3258,7 +3383,7 @@ impl ImmersiveView {
                                 .object_fit(ObjectFit::Cover),
                         ),
                 )
-            });
+            }).into_any_element() };
 
         let favorite_button = Self::classic_round_button(
             "classic-np-favorite-button",
@@ -3266,7 +3391,7 @@ impl ImmersiveView {
             has_like_track,
         )
         .child(
-            icon(if is_liked_filled { HEART_FILLED } else { HEART })
+            icon(if overflow {"!bundled:icons/listenfree-star.svg"}else if is_liked_filled { HEART_FILLED } else { HEART })
                 .size(px((layout.title_action_size * 0.56).max(14.0)))
                 .text_color(if !has_like_track {
                     icon_disabled
@@ -3287,7 +3412,19 @@ impl ImmersiveView {
             };
             el.tooltip(build_tooltip(like_tip))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_current_like(cx);
+                    if this.uses_overflow() {
+                        // Reuse the actual shared playlist selection and creation
+                        // host; never substitute a fake favorite action.
+                        #[cfg(feature="online_sources")]
+                        if let Some(item)=crate::ui::library::mixed_catalog::current_catalog(cx) {
+                            if let Some(track)=crate::ui::library::mixed_catalog::from_catalog(&item){
+                                crate::ui::library::add_to_playlist::open_add_online_to_playlist(track,cx);return;
+                            }
+                        }
+                        if let Some(id)=this.current_library_track.as_ref().map(|t|t.id) {
+                            crate::ui::library::add_to_playlist::open_add_to_playlist(vec![id],cx);
+                        }
+                    } else {this.toggle_current_like(cx);}
                 }))
         });
 
@@ -3344,7 +3481,19 @@ impl ImmersiveView {
                 }),
             );
 
-        let title_area = div()
+        let title_area = if overflow {
+            let artist=self.artist_name.as_deref().unwrap_or("");
+            let heading=if artist.is_empty(){title_text.to_string()}else{format!("{}  ·  {}",title_text,artist)};
+            div().id("overflow-np-title-area").absolute().inset_0()
+                .child(div().absolute().left(px(geo.heading.x)).top(px(geo.heading.y))
+                    .w(px(geo.heading.w)).h(px(geo.heading.h)).text_size(px(12.))
+                    .text_color(gpui::rgb(0xe8e6e3)).text_center().text_ellipsis().overflow_hidden().child(heading))
+                .when(controls_alpha>0.001,|d|d.child(div().absolute().left(px(geo.favorite.x)).top(px(geo.favorite.y))
+                    .opacity(controls_alpha).child(favorite_button))
+                    .child(div().absolute().left(px(geo.media.x)).top(px(geo.media.y))
+                    .opacity(controls_alpha).child(media_info_button)))
+                .into_any_element()
+        } else {div()
             .id("classic-np-title-area")
             .mt(px(layout.title_top_gap))
             .w(px(layout.title_area_width))
@@ -3397,7 +3546,7 @@ impl ImmersiveView {
                     .gap(px(layout.title_action_gap))
                     .child(favorite_button)
                     .child(media_info_button),
-            );
+            ).into_any_element() };
 
         let mode_base = div().id("classic-np-mode-button").size(px(layout.mode_button_size)).rounded_full()
             .flex().items_center().justify_center().flex_shrink_0().cursor_pointer()
@@ -3409,8 +3558,9 @@ impl ImmersiveView {
         // ListenFree Classic 走带顺序：模式 → 上首 → 播放/暂停 → 下首 → 音效。
         let transport_row = div()
             .id("classic-np-transport")
-            .mt(px(layout.transport_top_gap))
-            .w(px(layout.controls_width))
+            .when(overflow,|d|d.absolute().left(px(geo.transport.x)).top(px(geo.transport.y)).opacity(controls_alpha))
+            .when(!overflow,|d|d.mt(px(layout.transport_top_gap)))
+            .w(px(if overflow{geo.transport.w}else{layout.controls_width}))
             .h(px(layout.play_button_size))
             .flex()
             .items_center()
@@ -3479,13 +3629,16 @@ impl ImmersiveView {
 
         let volume_row = div()
             .id("classic-np-volume-row")
-            .mt(px(layout.volume_top_gap))
-            .w(px(layout.controls_width))
+            .when(overflow,|d|d.absolute().left(px(geo.volume.x)).top(px(geo.volume.y)).opacity(controls_alpha))
+            .when(!overflow,|d|d.mt(px(layout.volume_top_gap)))
+            .w(px(if overflow{geo.volume.w}else{layout.controls_width}))
             .h(px(layout.volume_height))
             .flex()
             .items_center()
             .gap(px(layout.volume_gap))
-            .child(
+            .child(if overflow {
+                icon(classic_vol_icon).size(px(20.*layout.control_scale)).text_color(icon_soft).into_any_element()
+            }else{
                 Self::classic_round_button(
                     "classic-np-volume-mute",
                     layout.volume_icon_size + 6.0,
@@ -3506,20 +3659,26 @@ impl ImmersiveView {
                 }))
                 .on_click(move |_, _, cx| {
                     cx.global::<PlaybackInterface>().set_volume(volume_target);
-                }),
-            )
+                }).into_any_element()
+            })
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .h(px(16.0 * layout.control_scale))
+                    .h(px(if overflow{14.}else{16.}*layout.control_scale))
                     .flex()
                     .items_center()
+                    .when(overflow,|d|{let state=self.overflow_controls.clone();d.on_scroll_wheel(move|e:&gpui::ScrollWheelEvent,_,cx|{
+                        if !state.read(cx).open(){return;}
+                        let dy=e.delta.pixel_delta(px(1.)).y.as_f32();
+                        if dy!=0.{cx.global::<PlaybackInterface>().adjust_volume(0.04*f64::from(dy.signum()));cx.stop_propagation();}
+                    })})
                     .child(
                         slider()
                             .id("classic-np-volume-slider")
                             .w_full()
-                            .h(px(4.0))
+                            .h(px(if overflow{14.*layout.control_scale}else{4.}))
+                            .when(overflow,|s|s.original_progress(4.,false,false,dark,knob_ms))
                             .rounded_full()
                             .live_change()
                             .bg(Rgba::new(1.0, 1.0, 1.0, 0.29))
@@ -3541,7 +3700,13 @@ impl ImmersiveView {
                     .child(volume_text),
             );
 
-        let left_panel = div()
+        let (left_panel, overflow_artwork) = if overflow {
+            let progress_view=gpui::AnyView::from(self.classic_progress.clone()).cached(gpui::StyleRefinement::default().w_full().h_full());
+            (div().id("overflow-np-controls").absolute().inset_0().child(title_area)
+                .when(controls_alpha>0.001,|d|d.child(transport_row).child(volume_row))
+                .child(div().absolute().inset_0().child(progress_view)).into_any_element(),
+             Some(artwork))
+        } else {(div()
             .id("classic-np-left-panel")
             .absolute()
             .left(px(layout.panel_x))
@@ -3557,7 +3722,7 @@ impl ImmersiveView {
                     .justify_center()
                     .child(if self.cover_in_transition {
                         div().size(px(layout.cover_size)).into_any_element()
-                    } else { artwork.into_any_element() }),
+                    } else { artwork }),
             )
             .child(title_area)
             .child(
@@ -3571,44 +3736,48 @@ impl ImmersiveView {
                     )),
             )
             .child(transport_row)
-            .child(volume_row);
+            .child(volume_row).into_any_element(),None)};
 
         let lyrics_region = div()
             .id("classic-np-lyrics-region")
             .absolute()
-            .left(px(layout.lyrics_x))
-            .top(px(layout.lyrics_y))
-            .w(px(layout.lyrics_width))
-            .h(px(layout.lyrics_height))
+            .left(px(if overflow{geo.lyrics.x}else{layout.lyrics_x}))
+            .top(px(if overflow{geo.lyrics.y+18.}else{layout.lyrics_y}))
+            .w(px(if overflow{geo.lyrics.w}else{layout.lyrics_width}))
+            .h(px(if overflow{(geo.lyrics.h-36.).max(0.)}else{layout.lyrics_height}))
             .overflow_hidden()
             .child(gpui::AnyView::from(self.classic_lyrics.clone()).cached(
                 gpui::StyleRefinement::default().w_full().h_full(),
             ));
 
-        let top_controls = div()
-            .id("classic-np-top-controls")
-            .absolute()
-            .top(px(10.0))
-            .right(px(16.0))
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .child(
-                Self::classic_round_button("classic-np-close-button", 30.0, true)
-                    .child(
-                        icon(CHEVRON_DOWN)
-                            .size(px(20.0))
-                            .text_color(Rgba::new(0.914, 0.902, 0.906, 0.92)),
-                    )
-                    .tooltip(build_tooltip(tr!("IMMERSIVE_EXIT", "Exit Immersive Mode")))
-                    .on_click(|_, _, cx| set_immersive(false, cx)),
-            );
+        // NowPlayingPage.qml windowControls: two 32px header glyphs and
+        // the same native Min/Max/Close cluster used by the regular shell.
+        let header_glyph=|id,path|div().id(id).size(px(32.)).flex().items_center().justify_center()
+            .cursor_pointer().occlude().on_mouse_down(MouseButton::Left,|_,window,cx|{window.prevent_default();cx.stop_propagation();})
+            .child(icon(path).size(px(22.)).text_color(gpui::rgb(0xe9e6e7)));
+        let settings=cx.global::<SettingsGlobal>().model.clone();
+        let mut top_controls = div().id("classic-np-top-controls").absolute().top(px(13.)).right(px(17.))
+            .flex().items_center().gap(px(10.))
+            .child(header_glyph("classic-np-close-button",CHEVRON_DOWN)
+                .tooltip(build_tooltip(tr!("IMMERSIVE_EXIT", "Exit Immersive Mode")))
+                .on_click(|_,_,cx|set_immersive(false,cx)))
+            .child(header_glyph("classic-np-theme-button",if dark{"!bundled:icons/listenfree-moon.svg"}else{"!bundled:icons/listenfree-sun.svg"})
+                .tooltip(build_tooltip(tr!("INTERFACE_THEME")))
+                .on_click(move |_,_,cx|settings.update(cx,|s,cx|{
+                    s.interface.theme=Some(if dark{crate::ui::theme::LIGHT_THEME_ID}else{"dark"}.to_string());
+                    meliora_settings::save_settings(cx,s);cx.notify();
+                })));
+        #[cfg(not(target_os="macos"))]
+        {top_controls=top_controls.child(crate::ui::header::traffic_cluster(window,cx));}
+        let title_drag=div().id("np-title-drag").absolute().left_0().top_0().w(px((viewport_w-180.).max(0.))).h(px(44.))
+            .window_control_area(gpui::WindowControlArea::Drag)
+            .when(cfg!(not(target_os="windows")),|d|d.on_mouse_down(MouseButton::Left,|_,window,_|window.start_window_move()));
 
         let queue_button = div()
             .id("classic-np-queue-button")
             .absolute()
-            .left(px(32.0))
-            .bottom(px(20.0))
+            .when(overflow,|d|d.left(px(geo.utilities.x+88.)).top(px(geo.utilities.y)).opacity(controls_alpha))
+            .when(!overflow,|d|d.left(px(32.)).bottom(px(20.)))
             .size(px(30.0))
             .rounded_full()
             .flex()
@@ -3626,12 +3795,23 @@ impl ImmersiveView {
                 cx.global::<Models>().detail_show_queue.clone().write(cx,true);
             })
             .child(
-                icon(PLAYLIST)
+                icon(if overflow{"!bundled:icons/listenfree-queue.svg"}else{PLAYLIST})
                     .size(px(20.0))
                     .text_color(Rgba::new(0.933, 0.933, 0.933, 0.88)),
             );
 
-        let utility_column = div()
+        let utility_column = if overflow {
+            div().id("overflow-np-utility-row").absolute().left(px(geo.utilities.x)).top(px(geo.utilities.y))
+                .w(px(74.)).h(px(30.)).flex().gap(px(14.)).opacity(controls_alpha)
+                .child(Self::classic_round_button("overflow-np-comments",30.,false)
+                    .child(icon("!bundled:icons/listenfree-comments.svg").size(px(18.)).text_color(icon_disabled))
+                    .tooltip(build_tooltip(if cx.global::<SettingsGlobal>().model.read(cx).interface.language.starts_with("en") {"Comments (not yet connected)"}else{"评论（待接入）"})))
+                .child(Self::classic_round_button("overflow-np-immersive",30.,true)
+                    .child(icon("!bundled:icons/listenfree-immersive.svg").size(px(18.)).text_color(icon_soft))
+                    .tooltip(build_tooltip(tr!("IMMERSIVE_BACK_TO_POSTER_WALL")))
+                    .on_click(cx.listener(|this,_,_,cx|this.set_stage_mode(ImmersiveStageMode::PosterWall,cx))))
+                .into_any_element()
+        } else {div()
             .id("classic-np-utility-row")
             .absolute()
             .right(px(12.0))
@@ -3665,10 +3845,10 @@ impl ImmersiveView {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_stage_mode(ImmersiveStageMode::KineticLyrics, cx);
                     })),
-            );
+            ).into_any_element()};
 
-        div()
-            .id("classic-np-stage")
+        let stage=div()
+            .id(if overflow{"overflow-np-stage"}else{"classic-np-stage"})
             .absolute()
             .inset_0()
             .on_mouse_down(
@@ -3680,12 +3860,40 @@ impl ImmersiveView {
                     }
                 }),
             )
-            .child(left_panel)
-            .child(lyrics_region)
-            .child(top_controls)
-            .child(queue_button)
-            .child(utility_column)
-            .into_any_element()
+            .when(overflow,|root|root
+                .on_mouse_move(cx.listener(|this,e:&gpui::MouseMoveEvent,window,cx|{
+                    this.overflow_pointer(Some((e.position.x.as_f32(),e.position.y.as_f32())),e.pressed_button.is_none(),window,cx);
+                }))
+                .on_hover(cx.listener(|this,hovered:&bool,window,cx|{if !*hovered{this.overflow_pointer(None,false,window,cx);}}))
+                .capture_any_mouse_down(cx.listener(|this,e:&gpui::MouseDownEvent,window,cx|{
+                    if e.button==MouseButton::Left {
+                        let l=Self::overflow_geometry(window);let (x,y)=(e.position.x.as_f32(),e.position.y.as_f32());
+                        let state=this.overflow_controls.read(cx);
+                        if !state.open() && state.alpha(Instant::now(),false).0>0.001
+                            && [l.transport,l.volume,l.favorite,l.media,l.utilities].into_iter().any(|r|r.contains(x,y)) {
+                            // QML keeps fading controls visible but disables them
+                            // immediately on hide. The passive progress remains.
+                            cx.stop_propagation();return;
+                        }
+                        this.overflow_controls.update(cx,|s,_|s.grab(l,x,y));
+                        if !this.overflow_controls.read(cx).has_pending_hide(){this.overflow_hide_task=None;}
+                    }
+                }))
+                .capture_any_mouse_up(cx.listener(|this,e:&gpui::MouseUpEvent,window,cx|{
+                    if e.button==MouseButton::Left{this.overflow_pointer(Some((e.position.x.as_f32(),e.position.y.as_f32())),true,window,cx);}
+                }))
+                .on_mouse_up_out(MouseButton::Left,cx.listener(|this,_,window,cx|this.overflow_pointer(None,true,window,cx)))
+            )
+            .children(overflow_artwork)
+            .when(overflow,|root|root.child(div().absolute().left_0().right_0().top_0().h(px(viewport_h*0.16))
+                .bg(linear_gradient(0.,linear_color_stop(gpui::rgba(0x00000080),0.),linear_color_stop(gpui::rgba(0),1.))))
+                .child(div().absolute().left_0().right_0().bottom_0().h(px(viewport_h*0.38))
+                .bg(linear_gradient(0.,linear_color_stop(gpui::rgba(0),0.),linear_color_stop(gpui::rgba(0x000000b3),1.)))));
+        if overflow {
+            stage.child(lyrics_region).child(left_panel).child(title_drag).child(top_controls)
+                .when(controls_alpha>0.001,|d|d.child(queue_button).child(utility_column)).into_any_element()
+        }else{stage.child(left_panel).child(lyrics_region).child(title_drag).child(top_controls)
+                .child(queue_button).child(utility_column).into_any_element()}
     }
 
     fn render_stage_header_controls(&self, text: Rgba, cx: &mut Context<Self>) -> AnyElement {
@@ -3846,6 +4054,7 @@ impl Render for ImmersiveView {
         // and paced redraw requests. Audio and the lyric timestamps remain
         // authoritative; incoming audio samples no longer directly invalidate the whole page for ambience.
         let dynamic = self.background_style == NowPlayingBackgroundStyle::DynamicFlow;
+        let overflow=self.uses_overflow();
         let viewport=window.viewport_size();
         let halo_frame=if dynamic&&!self.cover_in_transition
             && self.ambient_palettes[self.backdrop_active].is_some() {
@@ -3877,7 +4086,7 @@ impl Render for ImmersiveView {
                 )).child(self.backdrop_layer(self.backdrop_active, fade_progress.clamp(0.0, 1.0)))
             })
             .when(self.background_style == NowPlayingBackgroundStyle::BlurredArtwork, |surface| {
-                surface.child(div().absolute().inset_0().backdrop_blur(px(22.0)))
+                surface.child(div().absolute().inset_0().backdrop_blur(px(if overflow{viewport.width.as_f32()*0.045}else{22.})))
             });
         // 整体暗度：Classic 模式强化左右平衡阅读暗幕，兼容纯白/纯黑/高饱和封面。
         let (v_top, v_bottom, r_left, r_right) = if self.background_style == NowPlayingBackgroundStyle::DynamicFlow {
@@ -4800,8 +5009,11 @@ impl Render for ImmersiveView {
             .overflow_hidden()
             .bg(Rgba::new(0.02, 0.02, 0.03, 1.0))
             .child(backdrop)
-            .child(vertical_shade)
-            .child(right_shade);
+            .when(!overflow,|d|d.child(vertical_shade).child(right_shade))
+            .when(overflow,|d|d.child(div().absolute().left_0().top_0().bottom_0().w(relative(0.5))
+                .bg(linear_gradient(90.,linear_color_stop(gpui::rgba(0x00000018),0.),linear_color_stop(gpui::rgba(0x00000050),1.))))
+                .child(div().absolute().right_0().top_0().bottom_0().w(relative(0.5))
+                .bg(linear_gradient(90.,linear_color_stop(gpui::rgba(0x00000050),0.),linear_color_stop(gpui::rgba(0x000000d9),1.)))));
 
         match self.stage_mode {
             ImmersiveStageMode::Classic => {

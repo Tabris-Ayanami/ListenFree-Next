@@ -589,16 +589,18 @@ impl InfoSection {
         }
     }
 
+    pub(super) fn artwork_snapshot(&self)->CurrentArtwork {self.current_artwork.clone()}
+
     /// One artwork element for the whole detail transition. Use the same
     /// render-cache size and image identity as the final detail artwork.
-    pub(super) fn render_morph_cover(&self,size:f32,radius:f32,cx:&App) -> AnyElement {
+    pub(super) fn render_morph_cover(&self,width:f32,height:f32,radius:f32,right_fade:f32,cx:&App) -> AnyElement {
         let theme=cx.global::<Theme>();
-        div().id("now-playing-shared-cover").size(px(size)).rounded(px(radius))
-            .bg(theme.album_art_background).overflow_hidden()
+        div().id("now-playing-shared-cover").w(px(width)).h(px(height)).rounded(px(radius))
+            .bg(theme.album_art_background.opacity(1.-right_fade)).overflow_hidden()
             .when_some(self.current_image_key(cx), |d,key| d.child(
                 managed_image(("now-playing-morph-art",self.image_element_key),key.clone())
                     .fallback_frame(self.current_artwork.for_key(&key))
-                    .thumb_max(512).size_full().object_fit(ObjectFit::Cover).rounded(px(radius))
+                    .thumb_max(512).size_full().object_fit(ObjectFit::Cover).rounded(px(radius)).right_fade(right_fade)
             )).into_any_element()
     }
 

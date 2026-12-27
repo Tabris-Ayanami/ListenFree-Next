@@ -113,6 +113,19 @@ impl NowPlayingBackgroundStyle {
     pub fn parse(value: &str) -> Self { match value { "BlurredArtwork" => Self::BlurredArtwork, "DynamicFlow" => Self::DynamicFlow, _ => Self::SolidMaterial } }
 }
 
+/// Original NowPlayingPage.qml player style, independent of the immersive
+/// full-screen stages and the retained classic-background preference.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NowPlayingPlayerStyle {
+    #[default]
+    Classic,
+    Overflow,
+}
+impl NowPlayingPlayerStyle {
+    pub const fn setting_value(self) -> &'static str { match self { Self::Classic => "Classic", Self::Overflow => "Overflow" } }
+    pub fn parse(value: &str) -> Self { if value == "Overflow" { Self::Overflow } else { Self::Classic } }
+}
+
 /// Five original background types; unsupported media types remain representable
 /// for portable profiles but are not exposed as active features until implemented.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -206,6 +219,8 @@ pub struct InterfaceSettings {
     pub album_layout: AlbumLayout,
     #[serde(default, deserialize_with = "crate::deserialize_lenient")]
     pub now_playing_background: NowPlayingBackgroundStyle,
+    #[serde(default, deserialize_with = "crate::deserialize_lenient")]
+    pub now_playing_player_style: NowPlayingPlayerStyle,
     #[serde(default, deserialize_with = "crate::deserialize_lenient")]
     pub background_mode: BackgroundMode,
     /// Original QColor, packed RRGGBBAA (preserves non-percent alpha bytes).
@@ -405,6 +420,7 @@ impl Default for InterfaceSettings {
             grid_min_item_width: default_grid_min_item_width(),
             album_layout: AlbumLayout::default(),
             now_playing_background: NowPlayingBackgroundStyle::default(),
+            now_playing_player_style: NowPlayingPlayerStyle::default(),
             background_mode: BackgroundMode::AutoCover,
             background_color_rgba: default_background_color(),
             background_auto_blur_px: None,
@@ -458,6 +474,15 @@ mod original_defaults {
         default.focus_search_on_launch=true;
         let again:InterfaceSettings=serde_json::from_str(&serde_json::to_string(&default).unwrap()).unwrap();
         assert!(again.focus_search_on_launch);
+    }
+    #[test]
+    fn original_now_playing_player_style_persists_with_classic_default() {
+        assert_eq!(InterfaceSettings::default().now_playing_player_style, NowPlayingPlayerStyle::Classic);
+        let mut setting=InterfaceSettings::default();
+        setting.now_playing_player_style=NowPlayingPlayerStyle::Overflow;
+        let restored:InterfaceSettings=serde_json::from_value(serde_json::to_value(&setting).unwrap()).unwrap();
+        assert_eq!(restored.now_playing_player_style,NowPlayingPlayerStyle::Overflow);
+        assert_eq!(NowPlayingPlayerStyle::parse("unknown"),NowPlayingPlayerStyle::Classic);
     }
     #[test]
     fn original_now_playing_background_values_and_defaults() {

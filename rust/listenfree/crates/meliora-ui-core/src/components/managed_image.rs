@@ -1307,9 +1307,14 @@ pub struct ManagedImage {
     capture_current: Option<CurrentArtwork>,
     fallback_frame: Option<Arc<RenderImage>>,
     disc_texture: Option<(f32,bool)>,
+    right_fade: f32,
 }
 
 impl ManagedImage {
+    /// GPU alpha mask of the cropped destination; no second image or cache entry.
+    pub fn right_fade(mut self, strength: f32) -> Self {
+        self.right_fade=if strength.is_finite(){strength.clamp(0.0,1.0)}else{0.0}; self
+    }
     pub fn capture_current(mut self, current: CurrentArtwork) -> Self {
         self.capture_current=Some(current); self
     }
@@ -1503,7 +1508,9 @@ impl Element for ManagedImage {
             let mut corners = Corners::default();
             corners.refine(&self.style.corner_radii);
             let corner_radii = corners.to_pixels(window.rem_size());
-            let painted=if let Some((angle,animate))=self.disc_texture {
+            let painted=if self.right_fade > 0.0 {
+                window.paint_image_with_right_fade(bounds,new_bounds,corner_radii,image,0,self.right_fade)
+            } else if let Some((angle,animate))=self.disc_texture {
                 let result=window.paint_image_with_uv_rotation(bounds,new_bounds,corner_radii,image,0,false,angle);
                 if animate && result.is_ok() { window.request_animation_frame(); }
                 result
@@ -1527,6 +1534,7 @@ pub fn managed_image(id: impl Into<ElementId>, key: ManagedImageKey) -> ManagedI
         capture_current: None,
         fallback_frame: None,
         disc_texture: None,
+        right_fade: 0.0,
     }
 }
 

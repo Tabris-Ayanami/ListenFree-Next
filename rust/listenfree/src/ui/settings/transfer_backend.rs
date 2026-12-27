@@ -100,6 +100,7 @@ fn category(key: &str) -> Option<&'static str> {
             Some("playback")
         }
         "appearance.albumLayout"
+        | "nowPlaying.playerStyle"
         | "nowPlaying.backgroundStyle"
         | "lyrics.chineseConversion"
         | "lyrics.alignment"
@@ -165,6 +166,7 @@ fn values(s: &Settings) -> Values {
     if valid_font_name(&s.interface.font_family) {
         add("ui.fontFamily", json!(&s.interface.font_family));
     }
+    add("nowPlaying.playerStyle", json!(s.interface.now_playing_player_style.setting_value()));
     add("nowPlaying.backgroundStyle", json!(s.interface.now_playing_background.setting_value()));
     add(
         "appearance.albumLayout",
@@ -324,6 +326,9 @@ fn set(s: &mut Settings, key: &str, v: &Value) -> Result<()> {
                 .filter(|v| valid_font_name(v))
                 .ok_or("invalid font family")?
                 .into()
+        }
+        "nowPlaying.playerStyle" => {
+            s.interface.now_playing_player_style=meliora_settings::interface::NowPlayingPlayerStyle::parse(enum_text(v,&["Classic","Overflow"])?);
         }
         "nowPlaying.backgroundStyle" => {
             s.interface.now_playing_background = meliora_settings::interface::NowPlayingBackgroundStyle::parse(enum_text(v, &["SolidMaterial", "BlurredArtwork","DynamicFlow"])?);
@@ -666,6 +671,7 @@ mod tests {
         s.interface.background_auto_blur_px=Some(77);
         s.interface.background_mode = BackgroundMode::Color;
         s.interface.now_playing_background = meliora_settings::interface::NowPlayingBackgroundStyle::DynamicFlow;
+        s.interface.now_playing_player_style = meliora_settings::interface::NowPlayingPlayerStyle::Overflow;
         s.interface.album_layout = AlbumLayout::Mosaic;
         s.interface.language = "en".into();
         s.scanning.paths.push("/private/test-music".into());
@@ -682,6 +688,8 @@ mod tests {
         assert_eq!(reset(&imported,&ids(&["appearance"])).unwrap().interface.background_auto_blur_px,None);
         assert_eq!(imported.interface.background_mode, BackgroundMode::Color);
         assert_eq!(imported.interface.now_playing_background, meliora_settings::interface::NowPlayingBackgroundStyle::DynamicFlow);
+        assert_eq!(imported.interface.now_playing_player_style,meliora_settings::interface::NowPlayingPlayerStyle::Overflow);
+        assert_eq!(reset(&imported,&ids(&["appearance"])).unwrap().interface.now_playing_player_style,meliora_settings::interface::NowPlayingPlayerStyle::Classic);
         assert_eq!(reset(&imported, &ids(&["appearance"])).unwrap().interface.now_playing_background,
             meliora_settings::interface::NowPlayingBackgroundStyle::SolidMaterial);
         assert_eq!(imported.interface.album_layout, AlbumLayout::Mosaic);

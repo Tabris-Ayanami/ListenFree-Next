@@ -2,6 +2,8 @@
 # GPU shader regression against the actual pinned WGPU module, no music,
 # account, audio device, desktop capture, or performance claim.
 # Run after building the formal Linux Rust app, in its compiler environment.
+# LISTENFREE_SHADER_VALIDATE_ONLY=1 parses/validates shaders without a GPU;
+# that mode deliberately does not claim pixel-output regression.
 set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 app="$root/rust/listenfree"

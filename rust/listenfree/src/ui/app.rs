@@ -218,6 +218,7 @@ impl Render for MainWindow {
                         .opacity(0.82+0.18*queue_phase)
                         .occlude().backdrop_filter(super::controls::island_glass_filters())
                         .bg(queue_tint).child(self.right_sidebar.detail_queue())))
+                .child(self.add_to_playlist.clone())
                 .when_some(self.track_editor.clone(), |this, editor| this.child(editor))
                 .when_some(self.metadata_match.clone(), |this, dialog| this.child(dialog))
                 .when_some(self.lyric_match.clone(), |this, dialog| this.child(dialog))
@@ -403,7 +404,8 @@ impl Render for MainWindow {
                             .on_click(move |_,_,cx| {
                                 if morph.target_open {super::immersive::set_immersive(false,cx)} else {super::immersive::open_now_playing(cx)}
                             })
-                            .child(self.controls.read(cx).morph_cover(cover,cx)))
+                            .child(self.controls.read(cx).morph_cover(cover,
+                                if self.immersive_view.read(cx).uses_overflow(){morph.cover*morph.cover*(3.-2.*morph.cover)}else{0.},cx)))
                     })
                     .child(self.toast_layer.clone())
             })
@@ -756,6 +758,7 @@ fn build_main_window(
             Controls::new(cx, show_queue.clone(), show_lyrics.clone())
         });
         cx.observe(&controls.read(cx).collapsed_state(), |_, _, cx| cx.notify()).detach();
+        let artwork_snapshot=controls.read(cx).artwork_snapshot(cx);
         let nav = cx.global::<Models>().switcher_model.clone();
         let mut over_content = route_draws_under_island(nav.read(cx).current());
         cx.observe(&nav, move |_, nav, cx| {
@@ -789,7 +792,7 @@ fn build_main_window(
             show_about,
             immersive,
             immersive_view: timed_build("immersive_view", &mut view_build_us, || {
-                ImmersiveView::new(cx, lyrics_model)
+                ImmersiveView::new(cx, lyrics_model,artwork_snapshot)
             }),
             about_focus,
             missing_folder_dialog: timed_build("missing_folder_dialog", &mut view_build_us, || {

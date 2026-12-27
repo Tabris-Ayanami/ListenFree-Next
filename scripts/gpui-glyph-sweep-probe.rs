@@ -180,9 +180,19 @@ fn groups(
 }
 fn main() {
     const WIDTH: u32 = 64;
-    const HEIGHT: u32 = 48;
+    const HEIGHT: u32 = 64;
     assert_eq!(std::mem::size_of::<Mono>(), 112);
     assert_eq!(std::mem::size_of::<Poly>(), 96);
+    let source = std::fs::read_to_string(std::env::args().nth(1).unwrap()).unwrap();
+    let extra = std::fs::read_to_string(std::env::args().nth(2).unwrap()).unwrap();
+    let combined = format!("enable dual_source_blending;\n{source}\n{extra}");
+    for text in [&source,&combined] {
+        let module=w::naga::front::wgsl::parse_str(text).unwrap_or_else(|e|panic!("{}",e.emit_to_string(text)));
+        w::naga::valid::Validator::new(w::naga::valid::ValidationFlags::all(),w::naga::valid::Capabilities::all())
+            .validate(&module).unwrap_or_else(|e|panic!("{}",e.emit_to_string(text)));
+    }
+    println!("Production WGSL modules parsed and validated by Naga (not GPU execution).");
+    if std::env::var_os("LISTENFREE_SHADER_VALIDATE_ONLY").is_some() {return;}
     let instance = w::Instance::new(w::InstanceDescriptor {
         backends: w::Backends::VULKAN,
         ..w::InstanceDescriptor::new_without_display_handle()
@@ -207,7 +217,6 @@ fn main() {
         ..Default::default()
     }))
     .unwrap();
-    let source = std::fs::read_to_string(std::env::args().nth(1).unwrap()).unwrap();
     let shader = device.create_shader_module(w::ShaderModuleDescriptor {
         label: Some("actual GPUI WGPU shader"),
         source: w::ShaderSource::Wgsl(source.clone().into()),
@@ -215,8 +224,6 @@ fn main() {
     let mono = pipeline(&device, &shader, "vs_mono_sprite", "fs_mono_sprite", false);
     let poly = pipeline(&device, &shader, "vs_poly_sprite", "fs_poly_sprite", false);
     let subpixel = dual.then(|| {
-        let extra = std::fs::read_to_string(std::env::args().nth(2).unwrap()).unwrap();
-        let combined = format!("enable dual_source_blending;\n{source}\n{extra}");
         let submodule = device.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("actual GPUI dual-source shader"),
             source: w::ShaderSource::Wgsl(combined.into()),
@@ -297,7 +304,9 @@ fn main() {
         corners: [0.; 4],
         ..p0
     };
-    let poly_instances = mkbuf(bytes(&[p0, p1]), w::BufferUsages::STORAGE);
+    let p2 = Poly { bounds: [0.,48.,64.,8.], corners: [-2.,1.,0.,0.], ..p0 };
+    let p3 = Poly { bounds: [0.,56.,64.,8.], corners: [-2.,0.5,0.,0.], ..p0 };
+    let poly_instances = mkbuf(bytes(&[p0, p1,p2,p3]), w::BufferUsages::STORAGE);
     let atlas = device.create_texture(&w::TextureDescriptor {
         label: None,
         size: w::Extent3d {
@@ -412,7 +421,7 @@ fn main() {
         pass.set_pipeline(&poly);
         pass.set_bind_group(0, &p_g0, &[]);
         pass.set_bind_group(1, &p_g1, &[]);
-        pass.draw(0..4, 0..2);
+        pass.draw(0..4, 0..4);
         if let (Some(pipe), Some((sg0, sg1))) = (&subpixel, &subgroups) {
             pass.set_pipeline(pipe);
             pass.set_bind_group(0, sg0, &[]);
@@ -463,6 +472,12 @@ fn main() {
     for y in [12, 36] {
         assert!(alpha(18, y) >= 253 && alpha(48, y) >= 253);
     }
+    // Original 0.6 → 0.8 → 1 cover mask and half-strength morph share
+    // the same atlas sprite. Verify actual render output, not only CPU math.
+    assert!(alpha(30,52)>=253 && (alpha(51,52)-167).abs()<7 && alpha(63,52)<9);
+    assert!(alpha(30,60)>=253 && (alpha(63,60)-130).abs()<7);
+    for x in 38..63 { assert!(alpha(x,52)>=alpha(x+1,52)); }
+    println!("Overflow artwork GPU alpha ramp, morph strength and ordinary sprites passed.");
     // Monochrome and color glyphs have the same continuous alpha samples.
     for x in 16..64 {
         assert!((alpha(x, 4) - alpha(x, 28)).abs() <= 2);
@@ -703,7 +718,7 @@ fn main() {
         }
         println!("Transformed mono and dual-source glyph coverage matched.");
     }
-    probe_glass_lighting(&device, &queue, &shader, &global);
+    probe_glass_lighting(&device, &queue, &shader);
 }
 
 // A regression of the actual production optical compositor. Change only the
@@ -712,10 +727,15 @@ fn probe_glass_lighting(
     device: &w::Device,
     queue: &w::Queue,
     shader: &w::ShaderModule,
-    global: &w::Buffer,
 ) {
     const W: u32 = 64;
     const H: u32 = 48;
+    // Independent viewport: the sprite test gained rows for the Overflow
+    // ramp, so its global buffer must not be reused for this 64x48 target.
+    let global=device.create_buffer_init(&w::util::BufferInitDescriptor {
+        label:Some("glass probe viewport"),contents:bytes(&[f32::to_bits(W as f32),f32::to_bits(H as f32),0u32,0]),
+        usage:w::BufferUsages::UNIFORM,
+    });
     let pipe = device.create_render_pipeline(&w::RenderPipelineDescriptor {
         label: Some("production glass light"),
         layout: None,
@@ -819,9 +839,10 @@ fn probe_glass_lighting(
     });
     let mut images = Vec::new();
     for light_x in [-0.78, 0.78] {
-        // The production BlurParams has 24 f32 / 96 bytes, including the
-        // existing four-float glass vector. No extra target or uniform block.
-        let params: [f32; 24] = [
+        // Current production BlurParams is 40 f32 / 160 bytes. The four
+        // projective vectors were added for album flow and must be zeroed
+        // for an ordinary glass composite (no projection).
+        let params: [f32; 40] = [
             4.,
             8.,
             56.,
@@ -846,6 +867,10 @@ fn probe_glass_lighting(
             20.,
             0.84,
             2. + light_x,
+            0.,0.,0.,0., // projection
+            0.,0.,0.,0., // projection centers
+            0.,0.,0.,0., // projection source
+            0.,0.,0.,0., // projection fade
         ];
         let uniform = device.create_buffer_init(&w::util::BufferInitDescriptor {
             label: None,

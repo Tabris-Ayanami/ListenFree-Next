@@ -419,8 +419,11 @@ impl Controls {
         if !*hovered && self.glass_light.leave(Instant::now()) { cx.notify(); }
     }
 
-    pub(super) fn morph_cover(&self, frame:MorphFrame,cx:&App)->AnyElement {
-        self.info_section.read(cx).render_morph_cover(frame.w,frame.radius,cx)
+    pub(super) fn artwork_snapshot(&self,cx:&App)->meliora_ui_core::components::managed_image::CurrentArtwork {
+        self.info_section.read(cx).artwork_snapshot()
+    }
+    pub(super) fn morph_cover(&self, frame:MorphFrame,right_fade:f32,cx:&App)->AnyElement {
+        self.info_section.read(cx).render_morph_cover(frame.w,frame.h,frame.radius,right_fade,cx)
     }
 
     fn render_collapsed_pill(

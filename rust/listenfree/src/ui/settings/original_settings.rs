@@ -266,7 +266,8 @@ fn select_value(key: &str, s: &Settings) -> Option<&'static str> {
         "lyrics.secondaryLineOrder" if s.interface.lyrics_show_translation && s.interface.lyrics_show_romanization =>
             Some(if s.interface.lyrics_romanization_first { "RomanizationFirst" } else { "TranslationFirst" }),
         "appearance.albumLayout" => Some(s.interface.album_layout.setting_value()),
-        "nowPlaying.backgroundStyle" => Some(s.interface.now_playing_background.setting_value()),
+        "nowPlaying.playerStyle" => Some(s.interface.now_playing_player_style.setting_value()),
+        "nowPlaying.backgroundStyle" if s.interface.now_playing_player_style==meliora_settings::interface::NowPlayingPlayerStyle::Classic => Some(s.interface.now_playing_background.setting_value()),
         "background.type" => Some(s.interface.background_mode.setting_value()),
         "appearance.mode" => Some(match s.interface.theme.as_deref() {
             None | Some("system") => "System",
@@ -354,9 +355,16 @@ fn select(key: &str, value: &str, cx: &mut App) {
             save(cx, |s| s.interface.album_layout = match value {"Mosaic"=>AlbumLayout::Mosaic,"Flow"=>AlbumLayout::Flow,_=>AlbumLayout::Grid});
             cx.refresh_windows();
         }
+        ("nowPlaying.playerStyle", "Classic" | "Overflow") => {
+            use meliora_settings::interface::NowPlayingPlayerStyle;
+            save(cx, |s| s.interface.now_playing_player_style = NowPlayingPlayerStyle::parse(value));
+            cx.refresh_windows();
+        }
         ("nowPlaying.backgroundStyle", "SolidMaterial" | "BlurredArtwork" | "DynamicFlow") => {
-            use meliora_settings::interface::NowPlayingBackgroundStyle;
-            save(cx, |s| s.interface.now_playing_background = NowPlayingBackgroundStyle::parse(value));
+            use meliora_settings::interface::{NowPlayingBackgroundStyle,NowPlayingPlayerStyle};
+            save(cx, |s| if s.interface.now_playing_player_style==NowPlayingPlayerStyle::Classic {
+                s.interface.now_playing_background = NowPlayingBackgroundStyle::parse(value);
+            });
             cx.refresh_windows();
         }
         ("background.type", "Color" | "AutoCover" | "Image") => {
@@ -1559,6 +1567,11 @@ impl OriginalSettings {
                 .child(label)
                 .on_click(cx.listener(move |this, _, window, cx| this.action(key, window, cx)))
                 .into_any_element();
+        }
+        if r.key == "nowPlaying.backgroundStyle" && s.interface.now_playing_player_style==meliora_settings::interface::NowPlayingPlayerStyle::Overflow {
+            return div().w(px(206.)).h(px(34.)).rounded(px(5.)).items_center().flex()
+                .px(px(10.)).border_1().border_color(rgba(p.divider_rgba)).opacity(0.55)
+                .child(L("模糊背景", "Blurred artwork").get(chinese)).into_any_element();
         }
         if r.key == "lyrics.secondaryLineOrder" {
             let label = if s.interface.lyrics_romanization_first { L("罗马音优先", "Romanization first") } else { L("翻译优先", "Translation first") };

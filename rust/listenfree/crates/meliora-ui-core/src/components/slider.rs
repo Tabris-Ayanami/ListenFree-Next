@@ -44,6 +44,22 @@ impl ChangePolicy {
     }
 }
 
+#[derive(Clone, Copy)]
+struct OriginalProgress { thickness: f32, bottom: bool, compact: bool, dark: bool, motion_ms: u64 }
+#[derive(Clone, Copy)]
+struct HandleWidth { from: f32, target: f32, started: Instant }
+impl HandleWidth {
+    fn value(self, now: Instant, duration: u64) -> (f32,bool) {
+        if duration==0 || self.from==self.target { return (self.target,false); }
+        let x=(now.saturating_duration_since(self.started).as_secs_f32()*1000./duration as f32).clamp(0.,1.);
+        let (mut lo,mut hi)=(0.,1.);
+        for _ in 0..18 {let t=(lo+hi)*0.5;let u=1.-t;
+            if 3.*u*u*t*0.23+3.*u*t*t*0.32+t*t*t<x {lo=t}else{hi=t}}
+        let t=(lo+hi)*0.5;let eased=1.-(1.-t)*(1.-t)*(1.-t);
+        if x>=1. {(self.target,false)} else {(self.from+(self.target-self.from)*eased,true)}
+    }
+}
+
 /// 每个滑条的拖动记账，作为 keyed element state 保存。
 #[derive(Clone)]
 struct SliderDragState {
@@ -55,6 +71,8 @@ struct SliderDragState {
     released_at: Option<Instant>,
     hover_ratio: Option<f32>,
     last_hover_emit: Instant,
+    original_hover: bool,
+    handle_width: Option<HandleWidth>,
 }
 
 impl SliderDragState {
@@ -66,6 +84,8 @@ impl SliderDragState {
             released_at: None,
             hover_ratio: None,
             last_hover_emit: Instant::now(),
+            original_hover:false,
+            handle_width:None,
         }
     }
 }
@@ -98,6 +118,7 @@ pub struct Slider {
     pub(self) change_interval: Option<Duration>,
     change_policy: ChangePolicy,
     pub(self) preview_formatter: Option<Rc<PreviewFormatter>>,
+    original_progress: Option<OriginalProgress>,
 }
 
 impl Slider {
@@ -164,6 +185,13 @@ impl Slider {
         self
     }
 
+    /// Original QML horizontal ProgressBar: a full interaction surface, thin
+    /// aligned track, and independently animated capsule handle. Other slider
+    /// users keep their established paint and interaction paths.
+    pub fn original_progress(mut self, thickness:f32, bottom:bool, compact:bool, dark:bool, motion_ms:u64) -> Self {
+        self.original_progress=Some(OriginalProgress {thickness,bottom,compact,dark,motion_ms}); self
+    }
+
     pub fn change_interval(mut self, interval: Duration) -> Self {
         self.change_interval = Some(interval);
         self
@@ -218,11 +246,11 @@ impl Element for Slider {
         window: &mut Window,
         _: &mut App,
     ) -> Self::PrepaintState {
-        let hitbox_bounds = bounds.extend(Edges {
+        let hitbox_bounds = if self.original_progress.is_some() {bounds} else {bounds.extend(Edges {
             top: HITBOX_VERTICAL_PAD,
             bottom: HITBOX_VERTICAL_PAD,
             ..Default::default()
-        });
+        })};
 
         window.insert_hitbox(hitbox_bounds, HitboxBehavior::Normal)
     }
@@ -241,6 +269,10 @@ impl Element for Slider {
         let default_background = theme.slider_background;
         let default_foreground = theme.slider_foreground;
 
+        let track_bounds = if let Some(original)=self.original_progress {
+            let h=px(original.thickness).min(bounds.size.height);
+            Bounds { origin:point(bounds.origin.x,if original.bottom {bounds.origin.y+bounds.size.height-h}else{bounds.origin.y+(bounds.size.height-h)/2.}), size:size(bounds.size.width,h) }
+        } else {bounds};
         let mut corners = Corners::default();
         corners.refine(&self.style.corner_radii);
         // 绘制前先钳位到轨道的半高/半宽：调用方用 `rounded_full` 做药丸形进度条，其相对半径
@@ -248,7 +280,7 @@ impl Element for Slider {
         // 也就是滑条完全看不见（沉浸页，2026-09-28）。
         let corner_radii = corners
             .to_pixels(window.rem_size())
-            .clamp_radii_for_quad_size(bounds.size);
+            .clamp_radii_for_quad_size(track_bounds.size);
 
         let mut borders = Edges::default();
         borders.refine(&self.style.border_widths);
@@ -262,8 +294,8 @@ impl Element for Slider {
         let prop_value = self.value;
 
         let paint_fill = move |value: f32, window: &mut Window| {
-            let mut inner_bounds = bounds;
-            inner_bounds.size.width = bounds.size.width * value;
+            let mut inner_bounds = track_bounds;
+            inner_bounds.size.width = track_bounds.size.width * value;
             window.paint_quad(quad(
                 inner_bounds,
                 corner_radii,
@@ -277,7 +309,7 @@ impl Element for Slider {
         window.set_cursor_style(CursorStyle::PointingHand, hitbox);
 
         window.paint_quad(quad(
-            bounds,
+            track_bounds,
             corner_radii,
             self.style
                 .background
@@ -317,6 +349,27 @@ impl Element for Slider {
             None => prop_value,
         };
         paint_fill(fill, window);
+        if let Some(original)=self.original_progress {
+            let hover=hitbox.is_hovered(window);
+            let drag=drag_entity.as_ref().is_some_and(|s|s.read(cx).dragging);
+            let target=if original.compact { if drag{12.}else if hover{11.}else{10.} }
+                else if drag{19.}else if hover{17.}else{14.};
+            let height=px(if drag{9.}else if original.compact{8.}else{7.});
+            let now=Instant::now();
+            let (width,active)=drag_entity.as_ref().map_or((target,false),|entity|entity.update(cx,|s,_|{
+                let mut motion=s.handle_width.unwrap_or(HandleWidth{from:target,target,started:now});
+                let (value,_)=motion.value(now,original.motion_ms);
+                if target!=motion.target {motion=HandleWidth{from:value,target,started:now};}
+                s.handle_width=Some(motion);
+                motion.value(now,original.motion_ms)
+            }));
+            if active {window.request_animation_frame();}
+            let width=px(width);
+            let y=(track_bounds.origin.y+(track_bounds.size.height-height)/2.).min(bounds.origin.y+bounds.size.height-height);
+            let knob=Bounds {origin:point(track_bounds.origin.x+track_bounds.size.width*fill-width/2.,y),size:size(width,height)};
+            window.paint_quad(quad(knob,Corners::all(height/2.),rgb(0xffffff),Edges::all(px(1.)),
+                rgba(if original.dark{0xffffff42}else{0x00000024}),BorderStyle::Solid));
+        }
 
         // 绘制悬停时间预知气泡与当前位置指示刻度针
         let preview_ratio = if let Some(state_rc) = drag_entity.as_ref() {
@@ -460,6 +513,7 @@ impl Element for Slider {
         let drag_state_move = drag_entity.clone();
         let func_move = func.clone();
         let has_preview = self.preview_formatter.is_some();
+        let has_original_progress = self.original_progress.is_some();
         let hitbox_move = hitbox.clone();
 
         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
@@ -520,6 +574,10 @@ impl Element for Slider {
                     }
                 }
 
+                if has_original_progress && state.original_hover!=is_hovered {
+                    state.original_hover=is_hovered;
+                    hover_changed=true;
+                }
                 if hover_changed {
                     cx_state.notify();
                 }
@@ -581,12 +639,24 @@ pub fn slider() -> Slider {
         change_interval: None,
         change_policy: ChangePolicy::default(),
         preview_formatter: None,
+        original_progress:None,
     }
 }
 
 #[cfg(test)]
 mod commit_policy_tests {
-    use super::ChangePolicy;
+    use super::{ChangePolicy,HandleWidth};
+    #[test]
+    fn original_progress_handle_has_exact_endpoints_and_no_idle_animation() {
+        let start=std::time::Instant::now();
+        let motion=HandleWidth{from:10.,target:12.,started:start};
+        let (mid,moving)=motion.value(start+std::time::Duration::from_millis(40),120);
+        assert!(mid>11.5&&mid<12.&&moving);
+        assert_eq!(motion.value(start+std::time::Duration::from_millis(120),120),(12.,false));
+        assert_eq!(motion.value(start,0),(12.,false));
+        let steady=HandleWidth{from:10.,target:10.,started:start};
+        assert_eq!(steady.value(start,120),(10.,false));
+    }
 
     #[test]
     fn seek_is_preview_only_until_release() {

@@ -21,3 +21,12 @@ They are used through the existing GPUI SVG tint path as QML `IconGlyph` did thr
 
 - Original playback-mode control (#66): byte-exact `infinity.svg` and `stop.svg` from the same owner's pinned ListenFree-desktop asset directory, copied to `listenfree-infinity.svg` / `listenfree-stop.svg`. They correspond to AppTheme.qml playbackModes and RoundIconButton.qml, used by the existing floating and classic Now Playing mode button. No third-party artwork or fonts added.
 - Online PlaylistPage (#109): byte-exact original owner `filter.svg` from the pinned ListenFree-desktop icon directory, stored as `listenfree-filter.svg`. SHA-256 `60082f333fbbbc9397c2e1b66e9aaa8bd781c152f53768b646159c7342c3f493`.
+
+- Original Overflow player: byte-exact owner icons `comments.svg`, `immersive.svg`, `star.svg` from ListenFree-desktop `09e69cfe03520709aa6b131adbda131516214371`, reused as the corresponding `listenfree-*.svg` controls. SHA-256:
+  - 711b938eac3b10c6f0c2a29af7da9c9817c43e3ebd76e8e0e77c79326f047a7b  listenfree-comments.svg
+  - 732a65ab464f1b9ac8782c1487faa89b20d48f532661953a42ec6c806f6ad0dd  listenfree-immersive.svg
+  - 76dd772d406ad7109076625522ef6e6643a420620354edc67361c983ed8882e3  listenfree-star.svg
+
+- Now Playing HeaderGlyph: byte-exact owner `moon.svg` / `sun.svg` from the same pinned icon directory; used in the original 32px theme control. SHA-256:
+  - 32af755c4b7be1095239f0e4a178e239d72c5740f9f09aea443814494ebbcd61  listenfree-moon.svg
+  - 382bc414334d94e68365c9d4467bf565853db2ee3e16ef3cf35bc696b5a3bf95  listenfree-sun.svg
