@@ -38,6 +38,7 @@
 pub(crate) mod listenfree_layout;
 mod ambient_field;
 mod lyric_edge;
+mod lyric_focus;
 mod overflow_layout;
 mod favorite_popup;
 mod comment_flip;
@@ -184,8 +185,7 @@ const BACKDROP_FADE: Duration = Duration::from_millis(400);
 /// 切歌后等待当前曲目稳定播放 3 秒才启动下一首大图解码：在用户快速连续切歌、
 /// 试听时彻底消灭无意义的大图重管线并发堆叠，避免瞬态占用叠加冲破 500MB 硬上限。
 const BACKDROP_PREFETCH_DELAY: Duration = Duration::from_secs(3);
-/// Classic 歌词滚动跟随与行强调动画参数（离散字号档位防图集泄漏）。
-const CLASSIC_LYRICS_EMPHASIS_DURATION: Duration = Duration::from_millis(180);
+/// Classic 歌词滚动跟随恢复时间。
 const CLASSIC_LYRICS_INTERACTION_TIMEOUT: Duration = Duration::from_millis(crate::ui::lyrics::original_presentation::RETURN_TO_FOCUS_DELAY_MS as u64);
 
 /// Classic Now Playing is a page inside AppShell, not an OS fullscreen
@@ -618,10 +618,7 @@ struct ClassicLyricsView {
     lyric_edge: Pixels,
     last_user_interaction_at: Option<Instant>,
     return_to_focus_task: Option<gpui::Task<()>>,
-    line_emphasis_start_values: Vec<f32>,
-    line_emphasis_target_values: Vec<f32>,
-    emphasis_scratch: Vec<f32>,
-    line_emphasis_started_at: Option<Instant>,
+    line_focus: lyric_focus::LyricFocus,
 }
 
 impl ClassicLyricsView {
@@ -739,10 +736,8 @@ impl ClassicLyricsView {
                     if let Some(prev) = prev_line {
                         this.list_state.remeasure_items(virtual_lyric_index(prev)..virtual_lyric_index(prev) + 1);
                     }
-                    let reduced_motion = reduced_motion_enabled(cx);
                     this.follow_seek |= pos_ms.abs_diff(prev_pos_ms) > 650;
                     this.follow_stagger = !this.follow_seek && prev_line.is_some() && new_line.is_some();
-                    if !this.has_recent_user_interaction() { this.start_line_emphasis_animation(new_line, reduced_motion); }
                     this.current_line = new_line;
                     this.follow_pending = new_line.is_some();
                     if new_line.is_none() {
@@ -767,9 +762,6 @@ impl ClassicLyricsView {
                         }
                     });
 
-                if seek && prev_line == new_line {
-                    this.start_line_emphasis_animation(new_line, reduced_motion_enabled(cx));
-                }
                 if seek || should_notify_classic_lyrics(
                     prev_line,
                     new_line,
@@ -810,10 +802,7 @@ impl ClassicLyricsView {
                 lyric_edge: px(0.0),
                 last_user_interaction_at: None,
                 return_to_focus_task: None,
-                line_emphasis_start_values: Vec::new(),
-                line_emphasis_target_values: Vec::new(),
-                emphasis_scratch: Vec::new(),
-                line_emphasis_started_at: None,
+                line_focus: lyric_focus::LyricFocus::default(),
             };
             if initial_visible {
                 this.sync_from_lyrics(cx);
@@ -837,9 +826,7 @@ impl ClassicLyricsView {
         self.follow_stagger = false;
         self.last_user_interaction_at = None;
         self.return_to_focus_task = None;
-        self.line_emphasis_started_at = None;
-        self.line_emphasis_start_values.clear();
-        self.line_emphasis_target_values.clear();
+        self.line_focus.reset(None);
         self.list_state.reset_with_uniform_height(0, px(64.0));
     }
 
@@ -856,9 +843,7 @@ impl ClassicLyricsView {
         self.follow_stagger = false;
         self.last_user_interaction_at = None;
         self.return_to_focus_task = None;
-        self.line_emphasis_started_at = None;
-        self.line_emphasis_start_values.clear();
-        self.line_emphasis_target_values.clear();
+        self.line_focus.reset(None);
         self.list_state.reset_with_uniform_height(0, px(64.0));
         self.plain_scroll.set_offset(point(px(0.0), px(0.0)));
     }
@@ -891,10 +876,6 @@ impl ClassicLyricsView {
         self.follow_stagger = false;
         self.last_user_interaction_at = None;
         self.return_to_focus_task = None;
-        self.line_emphasis_start_values.clear();
-        self.line_emphasis_target_values.clear();
-        self.line_emphasis_start_values.resize(line_count, 0.0);
-        self.line_emphasis_target_values.resize(line_count, 0.0);
         self.list_state
             .reset_with_uniform_height(virtual_lyric_count(line_count), px(90.0));
         self.plain_scroll.set_offset(point(px(0.0), px(0.0)));
@@ -906,11 +887,9 @@ impl ClassicLyricsView {
             let active = active_line_by(parsed, pos_ms, |line| line.time_ms);
             self.current_line = active;
             self.follow_pending = active.is_some();
-            let reduced_motion = reduced_motion_enabled(cx);
-            self.start_line_emphasis_animation(active, reduced_motion);
-        } else {
-            self.line_emphasis_started_at = None;
         }
+        // Fresh delegates start at their bound focus values, with no carry-over.
+        self.line_focus.reset(self.current_line);
     }
 
     fn schedule_follow_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -945,7 +924,7 @@ impl ClassicLyricsView {
         } else {
             changed |= self.advance_follow_animation(window, cx, reduced_motion);
         }
-        changed |= self.advance_line_emphasis_animation(reduced_motion);
+        changed |= self.line_focus.tick(now, reduced_motion);
         changed |= self.blur_motion.tick(Instant::now());
 
         if !reduced_motion && (self.needs_animation_frame() || self.word_frame_needed()) {
@@ -1063,88 +1042,6 @@ impl ClassicLyricsView {
         }
     }
 
-    fn start_line_emphasis_animation(&mut self, active_line: Option<usize>, reduced_motion: bool) {
-        let line_count = self.parsed.as_ref().map_or(0, |parsed| parsed.len());
-        if self.line_emphasis_target_values.len() != line_count {
-            self.line_emphasis_target_values.clear();
-            self.line_emphasis_target_values.resize(line_count, 0.0);
-        }
-
-        let mut scratch = std::mem::take(&mut self.emphasis_scratch);
-        scratch.clear();
-        scratch.resize(line_count, 0.0);
-        for (idx, slot) in scratch.iter_mut().enumerate() {
-            *slot = self.line_emphasis_for(idx);
-        }
-        std::mem::swap(&mut scratch, &mut self.line_emphasis_start_values);
-        self.emphasis_scratch = scratch;
-
-        self.line_emphasis_target_values.fill(0.0);
-        if let Some(active_line) = active_line
-            && active_line < self.line_emphasis_target_values.len()
-        {
-            self.line_emphasis_target_values[active_line] = 1.0;
-        }
-
-        let has_change = self.line_emphasis_has_change();
-        if reduced_motion {
-            self.line_emphasis_start_values
-                .clone_from(&self.line_emphasis_target_values);
-            self.line_emphasis_started_at = None;
-        } else {
-            self.line_emphasis_started_at = has_change.then(Instant::now);
-        }
-    }
-
-    fn advance_line_emphasis_animation(&mut self, reduced_motion: bool) -> bool {
-        if reduced_motion {
-            let changed =
-                self.line_emphasis_has_change() || self.line_emphasis_started_at.is_some();
-            self.line_emphasis_start_values
-                .clone_from(&self.line_emphasis_target_values);
-            self.line_emphasis_started_at = None;
-            return changed;
-        }
-        let Some(started_at) = self.line_emphasis_started_at else {
-            return false;
-        };
-        if started_at.elapsed() < CLASSIC_LYRICS_EMPHASIS_DURATION {
-            return true;
-        }
-        self.line_emphasis_start_values
-            .clone_from(&self.line_emphasis_target_values);
-        self.line_emphasis_started_at = None;
-        true
-    }
-
-    fn line_emphasis_has_change(&self) -> bool {
-        self.line_emphasis_start_values
-            .iter()
-            .zip(self.line_emphasis_target_values.iter())
-            .any(|(start, target)| (start - target).abs() > f32::EPSILON)
-    }
-
-    fn line_emphasis_for(&self, idx: usize) -> f32 {
-        let target = self
-            .line_emphasis_target_values
-            .get(idx)
-            .copied()
-            .unwrap_or(0.0);
-        let start = self
-            .line_emphasis_start_values
-            .get(idx)
-            .copied()
-            .unwrap_or(target);
-        let Some(started_at) = self.line_emphasis_started_at else {
-            return target;
-        };
-        let progress = (started_at.elapsed().as_secs_f32()
-            / CLASSIC_LYRICS_EMPHASIS_DURATION.as_secs_f32())
-        .clamp(0.0, 1.0);
-        let eased = ease_out_cubic(progress);
-        start + (target - start) * eased
-    }
-
     fn register_user_interaction(&mut self, continuous: bool, cx: &mut Context<Self>) {
         self.blur_motion.browse(self.current_line, continuous);
         let now = Instant::now();
@@ -1159,7 +1056,6 @@ impl ClassicLyricsView {
                 if this.last_user_interaction_at == Some(now) {
                     this.last_user_interaction_at = None;
                     this.blur_motion.clear_browsing();
-                    this.start_line_emphasis_animation(this.current_line, reduced_motion_enabled(cx));
                     // QML resumeFollow schedules a playback layout; distant rows
                     // still reveal immediately when measurements are absent.
                     this.follow_stagger = true;
@@ -1186,7 +1082,7 @@ impl ClassicLyricsView {
     }
 
     fn needs_animation_frame(&self) -> bool {
-        self.line_emphasis_started_at.is_some()
+        self.line_focus.active()
             || self.blur_motion.animating(Instant::now())
             || (self.follow_pending && !self.has_recent_user_interaction())
             || self.scroll_follow.is_active()
@@ -1225,6 +1121,11 @@ impl Render for ClassicLyricsView {
             self.parsed.as_ref().map_or(0, |lines| lines.len()), self.current_line,
             panel_width, lyric_display.inactive_blur, reduced_motion, blur_frame_time,
         );
+        // LyricsPanel.qml:110–134, 270–273. Browsing pins the visual
+        // focus. Seek and resume release it. Use the same focus and frame
+        // time as the blur pass, including reversals within one syllable.
+        let focused = self.blur_motion.focus(self.current_line);
+        self.line_focus.retarget(focused, reduced_motion || !*self.visible.read(cx), blur_frame_time);
         let viewport_signature = (window.viewport_size(), px(if overflow{1.}else{0.}));
         let geometry_changed = self.lyric_viewport_signature != Some(viewport_signature);
         if geometry_changed {
@@ -1287,7 +1188,6 @@ impl Render for ClassicLyricsView {
                                     view.follow_seek = true;
                                     view.follow_stagger = false;
                                     view.karaoke_clock.mark_seek();
-                                    view.start_line_emphasis_animation(view.current_line, reduced_motion_enabled(cx));
                                     view.return_to_focus_task = None;
                                     view.scroll_follow.cancel();
                                     view.follow_pending = view.current_line.is_some();
@@ -1305,26 +1205,30 @@ impl Render for ClassicLyricsView {
                     return lyric_edge::wrap_row(idx, count, offset, row, &this.list_state, lyric_options.primary_size());
                 }
 
-                let emphasis = this.line_emphasis_for(idx);
+                let focus = this.line_focus.sample(idx, blur_frame_time);
+                let emphasis = focus.amount;
                 let blur_radius = this.blur_motion.radius_at(idx, blur_frame_time);
-
-                let active_color = Rgba::new(1.0, 0.992, 0.992, 1.0);
-                let inactive_color = Rgba::new(1.0, 1.0, 1.0, 0.42);
-                let text_color = lerp_color(inactive_color, active_color, emphasis);
+                let timed = lyric_options.word_timing && !line.words.is_empty();
+                let karaoke = timed && lyric_options.karaoke;
+                // Keep the outgoing word sweep alive until its own 450 ms
+                // release finishes. At zero focus both glyph alphas are .2,
+                // so steady inactive rows need no per-word animation work.
+                let draw_words = timed && (Some(idx) == focused || emphasis > 0.0);
+                let primary_alpha = if karaoke && !draw_words { 0.2 } else { 1.0 };
+                let text_color = Rgba::new(1.0, 253.0 / 255.0, 253.0 / 255.0, primary_alpha);
                 let font_size = discrete_classic_lyric_font_size(
                     if playing { lyric_options.primary_inactive_size() } else { lyric_options.primary_size() },
                     lyric_options.primary_size(),
                     emphasis,
                 );
                 let line_height = (font_size * 1.28).round();
-                let translation_color = lerp_color(
-                    Rgba::new(1.0, 1.0, 1.0, 0.34),
-                    Rgba::new(1.0, 1.0, 1.0, 0.72),
-                    emphasis,
+                let translation_color = Rgba::new(
+                    240.0 / 255.0, 235.0 / 255.0, 237.0 / 255.0, focus.secondary_opacity(karaoke),
                 );
 
                 let row = div()
                     .id(("classic-lyric", idx))
+                    .opacity(focus.row_opacity(karaoke))
                     .w_full()
                     .px(px(18.0))
                     .py(px(ROW_VERTICAL_PAD))
@@ -1341,7 +1245,6 @@ impl Render for ClassicLyricsView {
                                     view.follow_seek = true;
                                     view.follow_stagger = false;
                                     view.karaoke_clock.mark_seek();
-                                    view.start_line_emphasis_animation(view.current_line, reduced_motion_enabled(cx));
                                     view.return_to_focus_task = None;
                                     view.scroll_follow.cancel();
                                     view.follow_pending = view.current_line.is_some();
@@ -1365,14 +1268,13 @@ impl Render for ClassicLyricsView {
                             .flex()
                             .flex_col()
                             .child(
-                                if Some(idx) == this.blur_motion.focus(this.current_line) && lyric_options.word_timing && !line.words.is_empty() {
-                                    // 仅当当前活动行自身携带真实逐字时间戳（如 KRC）时逐字扫色。
+                                if draw_words {
                                     lyric_flow_align(div(), lyric_options.alignment)
                                         .w_full()
                                         .flex()
                                         .flex_wrap()
                                         .children(crate::ui::lyrics::karaoke::word_elements(
-                                            &line.words, this.karaoke_clock.position(), active_color, emphasis,
+                                            &line.words, this.karaoke_clock.position(), text_color, emphasis,
                                             !reduced_motion, lyric_options.karaoke,
                                         ))
                                         .into_any_element()
