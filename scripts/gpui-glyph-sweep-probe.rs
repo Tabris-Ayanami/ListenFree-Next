@@ -508,22 +508,32 @@ fn main() {
     // glyph with differently colored ends. The shared UV transform must
     // rotate the atlas, not merely exchange the sprite's width and height.
     let rotated_m = Mono{pad:0,bounds:[0.,0.,16.,6.],transform:[0.,-1.5,1.5,0.,24.,8.],color:[0.,0.,1.,1.],..m0};
-    let rotated_m_buf=mkbuf(bytes(&[rotated_m]),w::BufferUsages::STORAGE);
+    let angle=std::f32::consts::FRAC_PI_6;let(sn,cs)=angle.sin_cos();
+    let arbitrary_m=Mono{pad:0,bounds:[0.,0.,16.,6.],transform:[cs,-sn,sn,cs,12.,42.],color:[0.,0.,1.,1.],..m0};
+    let rotated_m_buf=mkbuf(bytes(&[rotated_m,arbitrary_m]),w::BufferUsages::STORAGE);
     let (rm0,rm1)=groups(&device,&mono,&global,&gamma,&rotated_m_buf,&atlas_view,&sampler,true);
     let color_atlas=device.create_texture(&w::TextureDescriptor{label:None,size:w::Extent3d{width:2,height:3,depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:w::TextureDimension::D2,format:w::TextureFormat::Rgba8Unorm,usage:w::TextureUsages::TEXTURE_BINDING|w::TextureUsages::COPY_DST,view_formats:&[]});
     let colors=[255u8,0,0,255, 0,255,0,255,  0,0,255,255, 255,255,255,255, 255,255,0,255, 255,0,255,255];
     queue.write_texture(w::TexelCopyTextureInfo{texture:&color_atlas,mip_level:0,origin:w::Origin3d::ZERO,aspect:w::TextureAspect::All},&colors,w::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(8),rows_per_image:Some(3)},w::Extent3d{width:2,height:3,depth_or_array_layers:1});
     let rotated_p=Poly{rotation:std::f32::consts::FRAC_PI_2,bounds:[32.,8.,18.,12.],corners:[0.;4],tile:[0,0,0,0,0,0,2,3],..p0};
-    let rotated_p_buf=mkbuf(bytes(&[rotated_p]),w::BufferUsages::STORAGE);let color_view=color_atlas.create_view(&Default::default());
+    let aw=12.*cs+18.*sn;let ah=12.*sn+18.*cs;
+    let arbitrary_p=Poly{rotation:angle,bounds:[41.-aw/2.,44.-ah/2.,aw,ah],corners:[-3.,12.,18.,0.],..rotated_p};
+    let rotated_p_buf=mkbuf(bytes(&[rotated_p,arbitrary_p]),w::BufferUsages::STORAGE);let color_view=color_atlas.create_view(&Default::default());
     let (rp0,rp1)=groups(&device,&poly,&global,&gamma,&rotated_p_buf,&color_view,&sampler,false);
-    let mut enc=device.create_command_encoder(&Default::default());{let mut pass=enc.begin_render_pass(&w::RenderPassDescriptor{label:None,color_attachments:&[Some(w::RenderPassColorAttachment{view:&view,resolve_target:None,depth_slice:None,ops:w::Operations{load:w::LoadOp::Clear(w::Color::TRANSPARENT),store:w::StoreOp::Store}})],..Default::default()});pass.set_pipeline(&mono);pass.set_bind_group(0,&rm0,&[]);pass.set_bind_group(1,&rm1,&[]);pass.draw(0..4,0..1);pass.set_pipeline(&poly);pass.set_bind_group(0,&rp0,&[]);pass.set_bind_group(1,&rp1,&[]);pass.draw(0..4,0..1);}
+    let mut enc=device.create_command_encoder(&Default::default());{let mut pass=enc.begin_render_pass(&w::RenderPassDescriptor{label:None,color_attachments:&[Some(w::RenderPassColorAttachment{view:&view,resolve_target:None,depth_slice:None,ops:w::Operations{load:w::LoadOp::Clear(w::Color::TRANSPARENT),store:w::StoreOp::Store}})],..Default::default()});pass.set_pipeline(&mono);pass.set_bind_group(0,&rm0,&[]);pass.set_bind_group(1,&rm1,&[]);pass.draw(0..4,0..2);pass.set_pipeline(&poly);pass.set_bind_group(0,&rp0,&[]);pass.set_bind_group(1,&rp1,&[]);pass.draw(0..4,0..2);}
     enc.copy_texture_to_buffer(w::TexelCopyTextureInfo{texture:&output,mip_level:0,origin:w::Origin3d::ZERO,aspect:w::TextureAspect::All},w::TexelCopyBufferInfo{buffer:&read,layout:w::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(WIDTH*4),rows_per_image:Some(HEIGHT)}},w::Extent3d{width:WIDTH,height:HEIGHT,depth_or_array_layers:1});queue.submit([enc.finish()]);let(tx,rx)=mpsc::channel();read.slice(..).map_async(w::MapMode::Read,move|r|tx.send(r).unwrap());device.poll(w::PollType::wait_indefinitely()).unwrap();rx.recv().unwrap().unwrap();let data=read.slice(..).get_mapped_range();
     let pixel=|x:u32,y:u32|{let i=((y*WIDTH+x)*4)as usize;[data[i],data[i+1],data[i+2],data[i+3]]};
     assert!(pixel(19,20)[3]>250);assert_eq!(pixel(14,20),[0;4]);assert_eq!(pixel(25,20),[0;4]);assert_eq!(pixel(19,33),[0;4]);
     let left=pixel(35,10);let right=pixel(47,10);let lower_left=pixel(35,18);let lower_right=pixel(47,18);
     assert!(left[0]>210&&left[1]>210&&left[2]<70&&right[0]>210&&right[1]<70&&right[2]<70,"article color rotation top: {left:?} {right:?}");
     assert!(lower_left[0]>210&&lower_left[2]>210&&lower_left[1]<70&&lower_right[1]>210&&lower_right[0]<70&&lower_right[2]<70,"article color rotation bottom: {lower_left:?} {lower_right:?}");
-    drop(data);read.unmap();println!("Actual article quarter-turn: transformed monochrome coverage and rectangular color atlas orientation verified.");
+    assert!(pixel(17,48)[3]>250);assert_eq!(pixel(12,54),[0;4]);
+    let red=pixel(41,37);let green=pixel(46,40);let yellow=pixel(35,47);let magenta=pixel(40,50);
+    println!("Arbitrary 30deg non-square glyph: red {red:?}, green {green:?}, yellow {yellow:?}, magenta {magenta:?}, outside {:?}",pixel(32,34));
+    assert!(red[0]>190&&red[1]<75&&red[2]<75&&green[1]>190&&green[0]<75&&green[2]<75);
+    assert!(yellow[0]>190&&yellow[1]>190&&yellow[2]<75&&magenta[0]>190&&magenta[2]>190&&magenta[1]<75);
+    assert_eq!(pixel(32,34)[3],0);
+    drop(data);read.unmap();println!("Actual article quarter-turn and arbitrary-angle monochrome/color glyph atlas coverage verified.");
     // Exercise the production halo with real neighboring atlas pixels; a
     // defensively clipped sample may never pick up another glyph's coverage.
     let tile = [0, 0, 0, 0, 4, 4, 8, 8];

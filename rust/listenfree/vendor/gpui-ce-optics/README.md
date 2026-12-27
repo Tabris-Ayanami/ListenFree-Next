@@ -194,3 +194,17 @@ A dedicated `with_flip_layer` path permits a safe near-edge-on ±89.5° Y-axis p
 ## Original immersive article and atmospheric light
 
 `with_article_glyphs` applies the camera's affine scale and optional clockwise quarter-turn to native text atlas sprites; color glyph tiles use the corresponding inverse UV rotation, preserving rectangular emoji and ordinary text. The article shapes only visible runs and current/recent glyph marks, with two raster tiers to keep zoomed type sharp. The original atmosphere shader (`ListenFree-desktop` pinned `09e69cfe03520709aa6b131adbda131516214371`, `music_player_desktop/shaders/immersive-atmosphere.frag`) is translated into the existing D3D11/WGPU/Metal quad background ABI as two tags, with no extra offscreen texture: the 12-logical-pixel FFT-driven rim and paper fog. The GPU probe checks edge cutoffs at DPR 1/2 and moving fog; actual Windows visual and power acceptance remains separate.
+
+The native Folia poses extend the same glyph affine geometry to arbitrary
+angle, without a new atlas or instance layout. Monochrome sprites rotate
+their geometry; the color-glyph `-3` reserved corner marker carries the
+original physical width and height so the shader inverse-rotates a
+rectangular atlas tile within its enclosing viewport bounds and clips the
+four corners. The existing quarter-turn, `-1` sweep, `-2` artwork mask
+and regular images remain unchanged. The full-body glyph defocus uses
+a separate packed marker from the exterior-only halo; the mixing-status
+shimmer changes ink rather than coverage. These local GPU paths are not
+whole-screen blur passes. The existing production WGSL probe exercises
+30-degree non-square RGBA and monochrome glyphs, full-body defocus and
+symmetric shimmer; Windows D3D11 and Metal visual/runtime acceptance is
+separate.

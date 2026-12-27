@@ -472,7 +472,8 @@ impl Render for ClassicProgressView {
         } else { self.mix_started = None; None };
         let mix_line = if mix {
             let size=px(11.0*layout.control_scale);
-            let text: SharedString = "混音".into();
+            let language=&cx.global::<SettingsGlobal>().model.read(cx).interface.language;
+            let text: SharedString = if language.is_empty()||language.starts_with("zh"){"混音"}else{"Mixing"}.into();
             let mut font=window.text_style().font();
             font.family=meliora_ui_core::ui_font::family(cx);
             let run=gpui::TextRun{len:text.len(),font,color:gpui::rgb(0xb7b9be).into_color(),background_color:None,underline:None,strikethrough:None,letter_spacing:None};

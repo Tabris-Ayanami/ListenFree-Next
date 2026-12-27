@@ -1,6 +1,7 @@
 //! ListenFree QML FumeLayout / FumeLyrics article geometry and camera.
 //! Source: legacy ListenFree-desktop 09e69cf, src/qmlbridge/fume_layout.h,
 //! music_player_desktop/components/FumeLyrics.qml. No additional UI settings.
+//! Folia upstream chthollyphile/folia-major 71c5705e89ead474c73c4e0ee6b209b7be69dca0, AGPL-3.0; see retained notice and UPSTREAM.md.
 use palette::IntoColor;
 use unicode_segmentation::UnicodeSegmentation;
 use super::super::lyrics::lrc::LrcLine;

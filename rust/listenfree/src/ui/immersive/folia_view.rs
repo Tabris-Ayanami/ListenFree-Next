@@ -1,11 +1,12 @@
-//! Original still/Monet/Cappella lyric display over the real immersive stage.
+//! Original native Folia lyric display over the real immersive stage.
+//! Folia upstream chthollyphile/folia-major 71c5705e89ead474c73c4e0ee6b209b7be69dca0, AGPL-3.0; see retained notice and UPSTREAM.md.
 //! Only the original visible line window retains shaped glyphs; actual lyric
 //! taps use the same track-generation-guarded seek as the main progress bar.
 use std::{collections::HashMap,sync::Arc,time::Instant};
 use gpui::{App,AnyElement,Bounds,Corners,Edges,Font,FontWeight,InteractiveElement,IntoElement,ParentElement,Pixels,SharedString,StatefulInteractiveElement,Styled,Window,canvas,div,point,px,size,quad};
 use gpui::prelude::FluentBuilder;
 use palette::IntoColor;
-use super::folia_layout::{self,Style,Line,Pose,Letter};
+use super::folia_layout::{self,Style,Line,Pose};
 use crate::ui::{components::managed_image::{ManagedImageKey,managed_image},lyrics::lrc::LrcLine};
 #[derive(Default)] pub(super) struct FoliaView{source:Option<Arc<Vec<LrcLine>>>,style:Option<Style>,font:Option<Font>,seed:String,viewport:(f32,f32),lines:Arc<Vec<Line>>,shapes:HashMap<usize,Arc<Vec<gpui::ShapedLine>>>,last:Option<Instant>,pos:f64,source_pos:u64}
 #[derive(Clone)] struct GlyphDraw{line:usize,pose:Pose,rect:Bounds<Pixels>,glyph:usize}
@@ -20,22 +21,110 @@ impl FoliaView{
     if playing&&!reduced&&style!=Style::Still{window.request_animation_frame();}
     let Some(active)=folia_layout::current(&self.lines,self.pos)else{self.shapes.clear();return div().absolute().inset_0().flex().flex_col().justify_center().items_center().gap(px(16.)).child(div().max_w(px(w*0.8)).text_center().text_size(px(64f32.min(w*0.053))).font_weight(FontWeight::BOLD).text_color(gpui::rgb(0xf5f2ed)).child(title)).child(div().max_w(px(w*0.8)).text_center().text_size(px(18.)).text_color(gpui::rgba(0xffffffbf)).child(artist)).into_any_element();};
     let (before,after)=style.window();let range=active.saturating_sub(before)..(active+after+1).min(self.lines.len());self.shapes.retain(|i,_|range.contains(i));let mut draws=Vec::new();
-    let mut bubbles=Vec::new();let mut avatars=Vec::new();let mut visible_shapes=HashMap::new();
-    for i in range{let line=&self.lines[i];if line.text.trim().is_empty(){continue;}let shapes=self.shapes.entry(i).or_insert_with(||Arc::new(line.letters.iter().map(|g|folia_layout::shape(window,g.text.clone(),&line.font,line.font_size,0.)).collect())).clone();visible_shapes.insert(i,shapes);
+    let mut bubbles=Vec::new();let mut avatars=Vec::new();let mut rules=Vec::new();let mut visible_shapes=HashMap::new();
+    for i in range{let line=&self.lines[i];if line.text.trim().is_empty(){continue;}let shapes=self.shapes.entry(i).or_insert_with(||Arc::new(line.letters.iter().map(|g|{let mut font=line.font.clone();if style==Style::Tilt&&g.row%2==1{font.style=gpui::FontStyle::Italic;}folia_layout::shape(window,g.text.clone(),&font,line.font_size,0.)}).collect())).clone();visible_shapes.insert(i,shapes);
         if style==Style::Cappella{let(x,y,right)=folia_layout::bubble(&self.lines,i,active,self.pos,w,h,reduced);bubbles.push((Bounds::new(point(px(x),px(y)),size(px(line.w+32.),px(line.h+26.))),right));let ax=if right{x+16.+line.w+26.}else{x+16.-line.font_size*0.85-26.};let sz=line.font_size*0.85;let rise=if reduced{1.}else{1.-(1.-((self.pos-line.start)/500.).clamp(0.,1.)as f32).powi(3)};avatars.push((i,ax,y+13.-(1.-rise)*34.,sz));}
-        for (gi,g) in line.letters.iter().enumerate(){let pose=folia_layout::pose(&self.lines,i,g,style,active,self.pos,w,h,&seed,reduced,timing);if pose.alpha<=0.001{continue;}let gw=g.w+2.;let gh=line.font_size*1.5;let rect=Bounds::new(point(px(pose.x+gw*(1.-pose.scale)/2.),px(pose.y+gh*(1.-pose.scale)/2.)),size(px(gw*pose.scale),px(gh*pose.scale)));if !rect.intersects(&Bounds::new(point(px(0.),px(0.)),size(px(w),px(h)))){continue;}draws.push(GlyphDraw{line:i,pose,rect,glyph:gi});}
+        for (gi,g) in line.letters.iter().enumerate(){
+            if style==Style::Partita && (gi==0||line.letters[gi-1].row!=g.row){
+                let(x,y,width,alpha)=folia_layout::row_rule(line,g,i==active,self.pos,w,h,timing);
+                if alpha>0.001{rules.push((Bounds::new(point(px(x),px(y)),size(px(width),px(1.))),alpha));}
+            }
+            let pose=folia_layout::pose(&self.lines,i,g,style,active,self.pos,w,h,&seed,reduced,timing);if pose.alpha<=0.001{continue;}let gw=g.w+2.;let gh=line.font_size*1.5;let rect=Bounds::new(point(px(pose.x+gw*(1.-pose.scale)/2.),px(pose.y+gh*(1.-pose.scale)/2.)),size(px(gw*pose.scale),px(gh*pose.scale)));if !rotated_bounds(rect,pose.rotation).dilate(px(pose.blur*2.)).intersects(&Bounds::new(point(px(0.),px(0.)),size(px(w),px(h)))){continue;}draws.push(GlyphDraw{line:i,pose,rect,glyph:gi});}
     }
-    let lines=self.lines.clone();let taps:Vec<_>=draws.iter().filter(|g|g.pose.alpha>0.2).map(|g|(g.rect,lines[g.line].start as u64)).collect();
+    let lines=self.lines.clone();let taps:Vec<_>=draws.iter().filter(|g|g.pose.alpha>0.2).map(|g|(g.rect,g.pose.rotation,lines[g.line].start as u64)).collect();
+    let clock_position=self.pos;
     let scene=canvas(|_,_,_|(),move|_,_,window,_|{
+        if style==Style::Pendolo {paint_clock(w,h,clock_position,reduced,window);}
         for (rect,right) in &bubbles {window.paint_quad(quad(*rect,Corners::all(px(16.)),gpui::rgba(if *right{0x557966f0}else{0x3a4556f0}),Edges::all(px(1.)),gpui::rgba(0xffffff20),gpui::BorderStyle::Solid));}
-        for g in &draws{let l=&lines[g.line];let shape=&visible_shapes[&g.line][g.glyph];paint_letter(shape,l,&l.letters[g.glyph],g,window);}
+        for (rect,alpha) in &rules{window.paint_quad(quad(*rect,Corners::default(),gpui::rgba(0xbccddc00|(*alpha*255.).round()as u32),Edges::default(),gpui::rgba(0x00000000),gpui::BorderStyle::Solid));}
+        for g in &draws{let l=&lines[g.line];let shape=&visible_shapes[&g.line][g.glyph];paint_letter(shape,l,g,style,reduced,window);}
     }).size_full();
-    let mut root=div().id("folia-actual-stage").absolute().inset_0().child(scene).on_click(move|event,_,cx|{if matches!(event,gpui::ClickEvent::Keyboard(_)){return;}let p=event.position();if let Some((_,time))=taps.iter().rev().find(|(r,_)|r.contains(&p)){seek(*time,cx);}});
+    let mut root=div().id("folia-actual-stage").absolute().inset_0().child(scene).on_click(move|event,_,cx|{if matches!(event,gpui::ClickEvent::Keyboard(_)){return;}let p=event.position();if let Some((_,_,time))=taps.iter().rev().find(|(r,a,_)|rotated_hit(*r,*a,p)){seek(*time,cx);}});
     for (i,x,y,s)in avatars{root=root.child(div().absolute().left(px(x)).top(px(y)).size(px(s)).rounded_full().overflow_hidden().relative().bg(gpui::rgb(0x8597a5)).flex().items_center().justify_center().when(artwork_fallback.is_none(),|d|d.child(crate::ui::components::icons::icon(crate::ui::components::icons::MUSIC).size(px((s*0.5).min(30.))).text_color(gpui::rgba(0xffffffe0)))).when_some(art.clone(),|d,key|d.child(div().absolute().inset_0().child(managed_image(("folia-avatar",epoch.wrapping_add(i as u64)),key).fallback_frame(artwork_fallback.clone()).size_full().object_fit(gpui::ObjectFit::Cover)))));}
     if translation{if let Some(text)=self.lines[active].translation.clone(){root=root.child(div().absolute().left(px(w*0.12)).w(px(w*0.76)).top(px(h*0.82)).text_center().text_size(px((h*0.026).clamp(14.,22.))).text_color(gpui::rgba(0xf0ece5bf)).child(text));}}
     root.into_any_element()
  }
 }
-fn paint_letter(shape:&gpui::ShapedLine,line:&Line,_g:&Letter,draw:&GlyphDraw,window:&mut Window){let p=draw.pose;let target=draw.rect.origin;let raster=if p.scale>1.125{2.}else{1.};let baseline=(px(line.font_size*1.5)-shape.ascent-shape.descent)/2.+shape.ascent;
-    window.with_article_glyphs(target,p.scale/raster,false,p.alpha,|window|{for run in &shape.runs{for glyph in &run.glyphs{let pos=point(glyph.position.x*raster,(baseline+glyph.position.y)*raster);if glyph.is_emoji{if p.blur>0.05{let rect=draw.rect.dilate(px(p.blur*2.+2.));window.with_filter_layer(rect,Corners::default(),&[gpui::Filter::Blur(px(p.blur))],|window|{let _=window.paint_emoji(pos,run.font_id,glyph.id,px(line.font_size*raster));});}else{let _=window.paint_emoji(pos,run.font_id,glyph.id,px(line.font_size*raster));}}else if p.blur>0.05{window.with_glyph_defocus(px(p.blur*raster/p.scale.max(0.01)),|window|{let _=window.paint_glyph(pos,run.font_id,glyph.id,px(line.font_size*raster),p.color);});}else{let _=window.paint_glyph(pos,run.font_id,glyph.id,px(line.font_size*raster),p.color);}}}});
+/// Original Pendolo scale: 141 radial ticks, majors every fifth, one
+/// moving hand. Batch the two stroke weights instead of a draw per tick.
+fn paint_clock(w:f32,h:f32,position:f64,reduced:bool,window:&mut Window){
+    let radius=w.min(h)*0.36;
+    for major in [true,false] {
+        let mut ticks=gpui::PathBuilder::stroke(px(if major{1.2}else{0.6}));
+        for k in -70i32..=70 {
+            if (k%5==0)!=major{continue;}
+            let a=k as f32*std::f32::consts::PI/90.;let (sin,cos)=a.sin_cos();
+            let inner=radius*(if major{0.91}else{0.96});
+            ticks.move_to(point(px(cos*inner),px(h*0.47+sin*inner)));
+            ticks.line_to(point(px(cos*radius),px(h*0.47+sin*radius)));
+        }
+        if let Ok(path)=ticks.build(){window.paint_path(path,gpui::rgba(if major{0xd2e1e841}else{0xd2e1e81e}));}
+    }
+    let angle=if reduced{0.}else{(position/1000.*2.).sin()as f32*0.08};
+    let mut hand=gpui::PathBuilder::stroke(px(1.3));
+    hand.move_to(point(px(0.),px(h*0.47)));
+    hand.line_to(point(px(angle.cos()*radius*0.85),px(h*0.47+angle.sin()*radius*0.85)));
+    if let Ok(path)=hand.build(){window.paint_path(path,gpui::rgba(0xdde1e637));}
+}
+fn rotated_bounds(rect:Bounds<Pixels>,degrees:f32)->Bounds<Pixels>{
+    let (sin,cos)=degrees.to_radians().sin_cos();
+    let w=rect.size.width*cos.abs()+rect.size.height*sin.abs();
+    let h=rect.size.width*sin.abs()+rect.size.height*cos.abs();
+    Bounds::new(point(rect.origin.x+(rect.size.width-w)/2.,rect.origin.y+(rect.size.height-h)/2.),size(w,h))
+}
+fn rotated_hit(rect:Bounds<Pixels>,degrees:f32,pos:gpui::Point<Pixels>)->bool{
+    let (sin,cos)=degrees.to_radians().sin_cos();
+    let center=point(rect.origin.x+rect.size.width/2.,rect.origin.y+rect.size.height/2.);
+    let x=pos.x-center.x;let y=pos.y-center.y;
+    (x*cos+y*sin).as_f32().abs()<=rect.size.width.as_f32()/2.&&(-x*sin+y*cos).as_f32().abs()<=rect.size.height.as_f32()/2.
+}
+fn paint_letter(shape:&gpui::ShapedLine,line:&Line,draw:&GlyphDraw,style:Style,reduced:bool,window:&mut Window){
+    let p=draw.pose;
+    let angle=p.rotation.to_radians();
+    let (sin,cos)=angle.sin_cos();
+    let center=point(draw.rect.origin.x+draw.rect.size.width/2.,draw.rect.origin.y+draw.rect.size.height/2.);
+    let raster=if p.scale>1.125{2.}else{1.};
+    let baseline=(px(line.font_size*1.5)-shape.ascent-shape.descent)/2.+shape.ascent;
+    let paint=|window:&mut Window,scale_factor:f32,opacity:f32,blur:f32,halo:bool|{
+        let half_w=draw.rect.size.width*scale_factor/2.;
+        let half_h=draw.rect.size.height*scale_factor/2.;
+        let origin=point(center.x-half_w*cos+half_h*sin,center.y-half_w*sin-half_h*cos);
+        window.with_article_glyph_rotation(origin,p.scale*scale_factor/raster,angle,opacity,|window|{
+            for run in &shape.runs{for glyph in &run.glyphs{
+                let pos=point(glyph.position.x*raster,(baseline+glyph.position.y)*raster);
+                if glyph.is_emoji{
+                    if halo{continue;}
+                    if blur>0.05{
+                        let rect=rotated_bounds(draw.rect,p.rotation).dilate(px(blur*2.+2.));
+                        window.with_filter_layer(rect,Corners::default(),&[gpui::Filter::Blur(px(blur))],|window|{let _=window.paint_emoji(pos,run.font_id,glyph.id,px(line.font_size*raster));});
+                    }else{let _=window.paint_emoji(pos,run.font_id,glyph.id,px(line.font_size*raster));}
+                }else if halo {
+                    // The original light is an exterior glow; keep it
+                    // separate from full-body defocus so readable ink remains.
+                    let r=px(8.*raster/(p.scale*scale_factor).max(0.01));
+                    window.with_glyph_halo(r,px(0.),px(1.),p.light*0.65,true,|window|{let _=window.paint_glyph(pos,run.font_id,glyph.id,px(line.font_size*raster),p.color);});
+                }else if blur>0.05{
+                    window.with_glyph_defocus(px(blur*raster/(p.scale*scale_factor).max(0.01)),|window|{let _=window.paint_glyph(pos,run.font_id,glyph.id,px(line.font_size*raster),p.color);});
+                }else{let _=window.paint_glyph(pos,run.font_id,glyph.id,px(line.font_size*raster),p.color);}
+            }}
+        });
+    };
+    if matches!(style,Style::Classic|Style::Cadenza)&&!reduced&&p.light>0.01{paint(window,1.,p.alpha,0.,true);}
+    paint(window,1.,p.alpha,p.blur,false);
+    if p.ghost>0.001{paint(window,p.ghost_scale,p.alpha*p.ghost,0.,false);}
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn rotated_hit_matches_the_actual_affine_node_instead_of_its_bounding_box(){
+        let rect=Bounds::new(point(px(100.),px(100.)),size(px(100.),px(20.)));
+        assert!(rotated_hit(rect,45.,point(px(150.),px(110.))));
+        assert!(rotated_hit(rect,45.,point(px(180.),px(140.))));
+        let aabb=rotated_bounds(rect,45.);
+        let p=point(px(180.),px(80.));
+        assert!(aabb.contains(&p));
+        assert!(!rotated_hit(rect,45.,p));
+    }
 }

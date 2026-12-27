@@ -697,7 +697,7 @@ index 63fb973..41fc2ee 100644
                          BackgroundTag::LinearGradient => color
                              .colors
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index dfacb4f..42ac5b7 100644
+index dfacb4f..8ffe19e 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
 @@ -1070,6 +1070,88 @@ enum InputModality {
@@ -1061,7 +1061,7 @@ index dfacb4f..42ac5b7 100644
      /// Paint one or more quads into the scene for the next frame at the current stacking context.
      /// Quads are colored rectangular regions with an optional background, border, and corner radius.
      /// see [`fill`], [`outline`], and [`quad`] to construct this type.
-@@ -4271,6 +4503,105 @@ impl Window {
+@@ -4271,6 +4503,121 @@ impl Window {
          });
      }
  
@@ -1145,6 +1145,22 @@ index dfacb4f..42ac5b7 100644
 +        result
 +    }
 +
++    /// Local affine glyph rotation in radians, using the same native atlas
++    /// geometry for color emoji and ordinary glyphs (no offscreen surface).
++    pub fn with_article_glyph_rotation<R>(&mut self, origin:Point<Pixels>,scale:f32,
++        radians:f32,opacity:f32,f:impl FnOnce(&mut Self)->R)->R{
++        self.invalidator.debug_assert_paint();
++        let device=self.scale_factor();
++        let scale=if scale.is_finite(){scale.clamp(0.06,2.24)}else{1.0};
++        let (sin,cos)=if radians.is_finite(){radians.sin_cos()}else{(0.0,1.0)};
++        let rotation_scale=[[cos*scale,-sin*scale],[sin*scale,cos*scale]];
++        let geometry=TransformationMatrix{rotation_scale,translation:[origin.x.0*device,origin.y.0*device]};
++        let previous = self.glyph_geometry.replace(geometry);
++        let result = self.with_element_opacity(Some(opacity.clamp(0.0,1.0)),f);
++        self.glyph_geometry = previous;
++        result
++    }
++
 +    /// Paint only a local, revealed soft halo for the shaped monochrome glyphs
 +    /// inside this callback, using their existing atlas tile and render pass.
 +    /// The caller paints the sharp foreground separately. Color emoji remain
@@ -1167,7 +1183,7 @@ index dfacb4f..42ac5b7 100644
      /// Paints a monochrome (non-emoji) glyph into the scene for the next frame at the current z-index.
      ///
      /// The y component of the origin is the baseline of the glyph.
-@@ -4304,7 +4635,9 @@ impl Window {
+@@ -4304,7 +4651,9 @@ impl Window {
              (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
          );
          let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
@@ -1178,7 +1194,7 @@ index dfacb4f..42ac5b7 100644
          let dilation = self.text_system().glyph_dilation_for_color(color);
          let params = RenderGlyphParams {
              font_id,
-@@ -4326,31 +4659,53 @@ impl Window {
+@@ -4326,31 +4675,53 @@ impl Window {
                      Ok(Some((size, Cow::Owned(bytes))))
                  })?
                  .expect("Callback above only errors or returns Some");
@@ -1239,7 +1255,7 @@ index dfacb4f..42ac5b7 100644
                  });
              }
          }
-@@ -4392,6 +4747,7 @@ impl Window {
+@@ -4392,6 +4763,7 @@ impl Window {
          font_size: Pixels,
      ) -> Result<()> {
          self.invalidator.debug_assert_paint();
@@ -1247,7 +1263,7 @@ index dfacb4f..42ac5b7 100644
  
          let scale_factor = self.scale_factor();
          let glyph_origin = origin.scale(scale_factor);
-@@ -4417,19 +4773,56 @@ impl Window {
+@@ -4417,19 +4789,68 @@ impl Window {
                  })?
                  .expect("Callback above only errors or returns Some");
  
@@ -1278,14 +1294,26 @@ index dfacb4f..42ac5b7 100644
  
 +            let mut uv_rotation = 0.0;
 +            if let Some(geometry) = self.glyph_geometry {
-+                let scale = geometry.rotation_scale[0][0];
-+                // Article geometry has positive uniform scale and at most an
-+                // exact clockwise quarter-turn. Rotated atlas UVs retain color
-+                // emoji, including rectangular glyph tiles, without a new pass.
-+                if geometry.rotation_scale[0][1] != 0.0 {
-+                    bounds = geometry.enclose(bounds);
-+                    uv_rotation = std::f32::consts::FRAC_PI_2;
-+                    corner_radii = Corners::default();
++                let c=geometry.rotation_scale[0][0];
++                let sn=geometry.rotation_scale[1][0];
++                let scale=c.hypot(sn);
++                // The exact old quarter-turn path remains unchanged. For
++                // arbitrary affine rotation preserve the original physical
++                // rectangle in the reserved radii marker; shader inverse
++                // maps the enclosing rectangle, clipping its four corners.
++                if c==0.0 && sn>0.0 {
++                    bounds=geometry.enclose(bounds);
++                    uv_rotation=std::f32::consts::FRAC_PI_2;
++                    corner_radii=Corners::default();
++                } else if sn.abs()>1e-6 || c<0.0 {
++                    uv_rotation=sn.atan2(c);
++                    corner_radii=Corners {
++                        top_left:ScaledPixels(-3.0),
++                        top_right:ScaledPixels(bounds.size.width.0*scale),
++                        bottom_right:ScaledPixels(bounds.size.height.0*scale),
++                        bottom_left:ScaledPixels(0.0),
++                    };
++                    bounds=geometry.enclose(bounds);
 +                } else {
 +                    bounds.origin.x = ScaledPixels(bounds.origin.x.0 * scale + geometry.translation[0]);
 +                    bounds.origin.y = ScaledPixels(bounds.origin.y.0 * scale + geometry.translation[1]);
@@ -1308,7 +1336,7 @@ index dfacb4f..42ac5b7 100644
                  content_mask,
                  tile,
                  opacity,
-@@ -4519,8 +4912,47 @@ impl Window {
+@@ -4519,8 +4940,47 @@ impl Window {
          data: Arc<RenderImage>,
          frame_index: usize,
          grayscale: bool,
@@ -1356,7 +1384,7 @@ index dfacb4f..42ac5b7 100644
  
          let visible_bounds = bounds.intersect(&image_bounds);
          if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
-@@ -4595,10 +5027,17 @@ impl Window {
+@@ -4595,10 +5055,17 @@ impl Window {
              .clamp_radii_for_quad_size(visible_bounds.size)
              .scale(self.scale_factor());
          let opacity = self.element_opacity();
@@ -1432,7 +1460,7 @@ index 7c5aef6..9905260 100644
                              {
                                  self.metal_blur_and_composite(
 diff --git a/crates/gpui_macos/src/shaders.metal b/crates/gpui_macos/src/shaders.metal
-index 155ceae..b093d32 100644
+index 155ceae..0b04ac2 100644
 --- a/crates/gpui_macos/src/shaders.metal
 +++ b/crates/gpui_macos/src/shaders.metal
 @@ -618,10 +618,57 @@ fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
@@ -1555,7 +1583,7 @@ index 155ceae..b093d32 100644
    return color;
  }
  
-@@ -700,7 +768,14 @@ vertex PolychromeSpriteVertexOutput polychrome_sprite_vertex(
+@@ -700,7 +768,18 @@ vertex PolychromeSpriteVertexOutput polychrome_sprite_vertex(
        to_device_position(unit_vertex, sprite.bounds, viewport_size);
    float4 clip_distance = distance_from_clip_rect(unit_vertex, sprite.bounds,
                                                   sprite.content_mask.bounds);
@@ -1564,14 +1592,18 @@ index 155ceae..b093d32 100644
 +  if (sprite.uv_rotation != 0.0) {
 +    const float sn = sin(sprite.uv_rotation);
 +    const float cs = cos(sprite.uv_rotation);
-+    const float2 p = unit_vertex - 0.5;
-+    image_uv = float2(cs * p.x + sn * p.y, -sn * p.x + cs * p.y) + 0.5;
++    float2 p=unit_vertex-0.5,source_size=float2(1.0);
++    if(sprite.corner_radii.top_left < -2.5){
++        p*=float2(sprite.bounds.size.width,sprite.bounds.size.height);
++        source_size=max(float2(sprite.corner_radii.top_right,sprite.corner_radii.bottom_right),float2(0.001));
++    }
++    image_uv=float2(cs*p.x+sn*p.y,-sn*p.x+cs*p.y)/source_size+0.5;
 +  }
 +  float2 tile_position = to_tile_position(image_uv, sprite.tile, atlas_size);
    return PolychromeSpriteVertexOutput{
        device_position,
        tile_position,
-@@ -715,10 +790,31 @@ fragment float4 polychrome_sprite_fragment(
+@@ -715,10 +794,36 @@ fragment float4 polychrome_sprite_fragment(
    PolychromeSprite sprite = sprites[input.sprite_id];
    constexpr sampler atlas_texture_sampler(mag_filter::linear,
                                            min_filter::linear);
@@ -1588,7 +1620,12 @@ index 155ceae..b093d32 100644
 +  float4 sample = atlas_texture.sample(atlas_texture_sampler,
 +                                       clamp(input.tile_position, uv_min, uv_max));
 +  float coverage;
-+  if (sprite.corner_radii.top_left < -1.5) {
++  if (sprite.corner_radii.top_left < -2.5) {
++    const float2 source_size=float2(sprite.corner_radii.top_right,sprite.corner_radii.bottom_right);
++    const float2 uv=(input.tile_position*atlas_size-tile_origin)/tile_size;
++    const float2 margin=source_size*(0.5-abs(uv-0.5));
++    coverage=saturate(0.5+min(margin.x,margin.y));
++  } else if (sprite.corner_radii.top_left < -1.5) {
 +    const float x = saturate((input.position.x - sprite.bounds.origin.x) / max(sprite.bounds.size.width, 1.0));
 +    const float ramp = x <= 0.8 ? mix(1.0, 2.0/3.0, saturate((x-0.6)/0.2))
 +                                : mix(2.0/3.0, 0.0, saturate((x-0.8)/0.2));
@@ -1607,7 +1644,7 @@ index 155ceae..b093d32 100644
  
    float4 color = sample;
    if (sprite.grayscale) {
-@@ -727,7 +823,7 @@ fragment float4 polychrome_sprite_fragment(
+@@ -727,7 +832,7 @@ fragment float4 polychrome_sprite_fragment(
      color.g = grayscale;
      color.b = grayscale;
    }
@@ -1616,7 +1653,7 @@ index 155ceae..b093d32 100644
    return color;
  }
  
-@@ -1155,6 +1251,12 @@ GradientColor prepare_fill_color(uint tag, uint color_space, Hsla solid,
+@@ -1155,6 +1260,12 @@ GradientColor prepare_fill_color(uint tag, uint color_space, Hsla solid,
    GradientColor out;
    if (tag == 0 || tag == 2 || tag == 3) {
      out.solid = hsla_to_rgba(solid);
@@ -1629,7 +1666,7 @@ index 155ceae..b093d32 100644
    } else if (tag == 1) {
      out.color0 = hsla_to_rgba(color0);
      out.color1 = hsla_to_rgba(color1);
-@@ -1260,6 +1362,34 @@ float4 fill_color(Background background,
+@@ -1260,6 +1371,34 @@ float4 fill_color(Background background,
          color.a *= saturate(0.5 - distance);
          break;
      }
@@ -1664,7 +1701,7 @@ index 155ceae..b093d32 100644
      case 3: {
          // checkerboard
          float size = background.gradient_angle_or_pattern_height;
-@@ -1304,6 +1434,10 @@ struct BlurParams {
+@@ -1304,6 +1443,10 @@ struct BlurParams {
    // Spacing between taps in pixels (gaussian passes only); >1 lets `tap_count` taps span very
    // large radii without truncating the gaussian.
    float tap_step;
@@ -1675,7 +1712,7 @@ index 155ceae..b093d32 100644
  };
  
  struct BlurVertexOutput {
-@@ -1348,7 +1482,7 @@ fragment float4 blur_fragment(
+@@ -1348,7 +1491,7 @@ fragment float4 blur_fragment(
      constant BlurParams &params [[buffer(1)]]) {
    constexpr sampler s(mag_filter::linear, min_filter::linear);
    int taps = int(params.tap_count);
@@ -1684,7 +1721,7 @@ index 155ceae..b093d32 100644
    float weight_sum = 0.0;
    for (int i = -taps; i <= taps; i++) {
      float offset = float(i) * params.tap_step;
-@@ -1390,6 +1524,24 @@ fragment float4 blur_composite_fragment(
+@@ -1390,6 +1533,24 @@ fragment float4 blur_composite_fragment(
      constant BlurParams &params [[buffer(1)]],
      constant Size_DevicePixels *viewport_size [[buffer(2)]]) {
    constexpr sampler s(mag_filter::linear, min_filter::linear);
@@ -1710,7 +1747,7 @@ index 155ceae..b093d32 100644
    // wrote (anchored at the origin, independent of viewport parity): 2 * the half-res texture size
    // maps screen pixel p to half-res texel p/2 at every window size, so it doesn't wobble on resize.
 diff --git a/crates/gpui_wgpu/src/shaders.wgsl b/crates/gpui_wgpu/src/shaders.wgsl
-index 18e9a1f..e361a6b 100644
+index 18e9a1f..6110b14 100644
 --- a/crates/gpui_wgpu/src/shaders.wgsl
 +++ b/crates/gpui_wgpu/src/shaders.wgsl
 @@ -407,6 +407,10 @@ fn prepare_gradient_color(tag: u32, color_space: u32,
@@ -1903,7 +1940,7 @@ index 18e9a1f..e361a6b 100644
      grayscale: u32,
      opacity: f32,
      bounds: Bounds,
-@@ -1287,7 +1415,14 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
+@@ -1287,7 +1415,19 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
  
      var out = PolySpriteVarying();
      out.position = to_device_position(unit_vertex, sprite.bounds);
@@ -1912,14 +1949,19 @@ index 18e9a1f..e361a6b 100644
 +    if (sprite.uv_rotation != 0.0) {
 +        let sn = sin(sprite.uv_rotation);
 +        let cs = cos(sprite.uv_rotation);
-+        let p = unit_vertex - vec2<f32>(0.5);
-+        image_uv = vec2<f32>(cs * p.x + sn * p.y, -sn * p.x + cs * p.y) + vec2<f32>(0.5);
++        var p = unit_vertex - vec2<f32>(0.5);
++        var source_size=vec2<f32>(1.0);
++        if sprite.corner_radii.top_left < -2.5 {
++            p*=sprite.bounds.size;
++            source_size=max(vec2<f32>(sprite.corner_radii.top_right,sprite.corner_radii.bottom_right),vec2<f32>(0.001));
++        }
++        image_uv = vec2<f32>(cs * p.x + sn * p.y, -sn * p.x + cs * p.y)/source_size + vec2<f32>(0.5);
 +    }
 +    out.tile_position = to_tile_position(image_uv, sprite.tile);
      out.sprite_id = instance_id;
      out.clip_distances = distance_from_clip_rect(unit_vertex, sprite.bounds, sprite.content_mask);
      return out;
-@@ -1295,21 +1430,44 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
+@@ -1295,21 +1435,49 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
  
  @fragment
  fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
@@ -1942,7 +1984,12 @@ index 18e9a1f..e361a6b 100644
 -    let sprite = b_poly_sprites[input.sprite_id];
 -    let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
 +    var coverage: f32;
-+    if (sprite.corner_radii.top_left < -1.5) {
++    if (sprite.corner_radii.top_left < -2.5) {
++        let source_size=vec2<f32>(sprite.corner_radii.top_right,sprite.corner_radii.bottom_right);
++        let uv=(input.tile_position*atlas_size-tile_origin)/tile_size;
++        let margin=source_size*(vec2<f32>(0.5)-abs(uv-vec2<f32>(0.5)));
++        coverage=saturate(0.5+min(margin.x,margin.y));
++    } else if (sprite.corner_radii.top_left < -1.5) {
 +        let x = saturate((input.position.x - sprite.bounds.origin.x) / max(sprite.bounds.size.x, 1.0));
 +        let ramp = select(mix(2.0/3.0, 0.0, saturate((x-0.8)/0.2)),
 +            mix(1.0, 2.0/3.0, saturate((x-0.6)/0.2)), x <= 0.8);
@@ -1968,7 +2015,7 @@ index 18e9a1f..e361a6b 100644
  }
  
  // --- surfaces --- //
-@@ -1382,11 +1540,17 @@ struct BlurParams {
+@@ -1382,11 +1550,17 @@ struct BlurParams {
      // 1.0 = snapped 2:1 box downsample (anchor the half-res grid to a fixed 2px grid at the origin
      // so a stationary element blurs identically at every window size); 0.0 = 1:1 copy (scene blit).
      downsample: f32,
@@ -1986,7 +2033,7 @@ index 18e9a1f..e361a6b 100644
  
  struct BlurVarying {
      @builtin(position) position: vec4<f32>,
-@@ -1407,6 +1571,7 @@ fn vs_blur_fullscreen(@builtin(vertex_index) vertex_id: u32) -> BlurVarying {
+@@ -1407,6 +1581,7 @@ fn vs_blur_fullscreen(@builtin(vertex_index) vertex_id: u32) -> BlurVarying {
  
  @fragment
  fn fs_blur_downsample(input: BlurVarying) -> @location(0) vec4<f32> {
@@ -1994,7 +2041,7 @@ index 18e9a1f..e361a6b 100644
      if (blur_locals.downsample > 0.5) {
          // Snapped 2:1 box downsample. Half-res texel `px` samples source at full-res coordinate
          // 2*px + 1 (the boundary between source texels 2*px and 2*px+1), so one bilinear tap
-@@ -1454,13 +1619,32 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
+@@ -1454,13 +1629,32 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
          return vec4<f32>(0.0);
      }
  
@@ -2028,7 +2075,7 @@ index 18e9a1f..e361a6b 100644
  
      let corner_radii = Corners(
          blur_locals.corner_radii.x,
-@@ -1473,6 +1657,58 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
+@@ -1473,6 +1667,58 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
      // isn't sharply truncated at the edge; its shape comes from the blurred group's own alpha.
      let distance = quad_sdf(input.position.xy, blur_locals.bounds, corner_radii);
      let coverage = select(1.0, saturate(0.5 - distance), blur_locals.clip_rounded > 0.5);
@@ -2876,7 +2923,7 @@ index ba71c34..784cd8e 100644
      Ok(())
  }
 diff --git a/crates/gpui_windows/src/shaders.hlsl b/crates/gpui_windows/src/shaders.hlsl
-index 579ac8d..1927699 100644
+index 579ac8d..d3683eb 100644
 --- a/crates/gpui_windows/src/shaders.hlsl
 +++ b/crates/gpui_windows/src/shaders.hlsl
 @@ -10,6 +10,7 @@ cbuffer GlobalParams: register(b0) {
@@ -3094,7 +3141,7 @@ index 579ac8d..1927699 100644
      uint grayscale;
      float opacity;
      Bounds bounds;
-@@ -1233,7 +1356,14 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
+@@ -1233,7 +1356,18 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
      float4 device_position = to_device_position(unit_vertex, sprite.bounds);
      float4 clip_distance = distance_from_clip_rect(unit_vertex, sprite.bounds,
                                                      sprite.content_mask);
@@ -3103,14 +3150,18 @@ index 579ac8d..1927699 100644
 +    if (sprite.uv_rotation != 0.0) {
 +        float sn, cs;
 +        sincos(sprite.uv_rotation, sn, cs);
-+        float2 p = unit_vertex - 0.5;
-+        image_uv = float2(cs * p.x + sn * p.y, -sn * p.x + cs * p.y) + 0.5;
++        float2 p=unit_vertex-0.5, source_size=float2(1.0,1.0);
++        if(sprite.corner_radii.top_left < -2.5){
++            p*=sprite.bounds.size;
++            source_size=max(float2(sprite.corner_radii.top_right,sprite.corner_radii.bottom_right),float2(0.001,0.001));
++        }
++        image_uv=float2(cs*p.x+sn*p.y,-sn*p.x+cs*p.y)/source_size+0.5;
 +    }
 +    float2 tile_position = to_tile_position(image_uv, sprite.tile);
  
      PolychromeSpriteVertexOutput output;
      output.position = device_position;
-@@ -1245,15 +1375,39 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
+@@ -1245,15 +1379,44 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
  
  float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
      PolychromeSprite sprite = poly_sprites[input.sprite_id];
@@ -3127,7 +3178,12 @@ index 579ac8d..1927699 100644
 +    float2 uv_max = (tile_origin + tile_size - 0.5) / atlas_size;
 +    float4 sample = t_sprite.Sample(s_sprite, clamp(input.tile_position, uv_min, uv_max));
 +    float coverage;
-+    if (sprite.corner_radii.top_left < -1.5) {
++    if (sprite.corner_radii.top_left < -2.5) {
++        float2 source_size=float2(sprite.corner_radii.top_right,sprite.corner_radii.bottom_right);
++        float2 uv=(input.tile_position*atlas_size-tile_origin)/tile_size;
++        float2 margin=source_size*(0.5-abs(uv-0.5));
++        coverage=saturate(0.5+min(margin.x,margin.y));
++    } else if (sprite.corner_radii.top_left < -1.5) {
 +        float x = saturate((input.position.x - sprite.bounds.origin.x) / max(sprite.bounds.size.x, 1.0));
 +        float ramp = x <= 0.8 ? lerp(1.0, 2.0/3.0, saturate((x-0.6)/0.2))
 +                              : lerp(2.0/3.0, 0.0, saturate((x-0.8)/0.2));
@@ -3153,7 +3209,7 @@ index 579ac8d..1927699 100644
      return color;
  }
  
-@@ -1281,6 +1435,11 @@ cbuffer BlurParams: register(b1) {
+@@ -1281,6 +1444,11 @@ cbuffer BlurParams: register(b1) {
      // Spacing between taps in pixels (gaussian passes only); >1 lets `blur_tap_count` taps span
      // very large radii without truncating the gaussian.
      float blur_tap_step;
@@ -3165,7 +3221,7 @@ index 579ac8d..1927699 100644
  };
  
  struct BlurVertexOutput {
-@@ -1352,6 +1511,26 @@ BlurCompositeVertexOutput blur_composite_vertex(uint vertex_id: SV_VertexID) {
+@@ -1352,6 +1520,26 @@ BlurCompositeVertexOutput blur_composite_vertex(uint vertex_id: SV_VertexID) {
  }
  
  float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
@@ -3192,7 +3248,7 @@ index 579ac8d..1927699 100644
      // Sample the half-res blur by screen position, on the SAME fixed 2:1 grid the snapped downsample
      // wrote (anchored at the origin, independent of viewport parity): 2 * the half-res texture size
      // maps screen pixel p to half-res texel p/2 at every window size, so it doesn't wobble on resize.
-@@ -1368,6 +1547,51 @@ float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
+@@ -1368,6 +1556,51 @@ float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
      // Backdrop clips to the rounded rect (the panel has a defined shape); content blur bleeds past
      // its bounds like CSS `filter: blur`, so its shape comes from the blurred group's own alpha.
      float coverage = blur_clip_rounded > 0.5 ? saturate(0.5 - distance) : 1.0;

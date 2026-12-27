@@ -24,6 +24,7 @@ const NOTICES: &[(&str, &str)] = &[
     ("rust/listenfree/vendor/gpui-unofficial-shim/LICENSE-APACHE", include_str!("../../../vendor/gpui-unofficial-shim/LICENSE-APACHE")),
     ("rust/listenfree/vendor/gpui-ce/LICENSE.md", include_str!("../../../vendor/gpui-ce/LICENSE.md")),
     ("rust/listenfree/vendor/gpui-ce-optics/README.md", include_str!("../../../vendor/gpui-ce-optics/README.md")),
+    ("rust/listenfree/vendor/notices/folia/Folia-AGPL-3.0.txt", include_str!("../../../vendor/notices/folia/Folia-AGPL-3.0.txt")),
     ("rust/listenfree/vendor/notices/opencc-fmmseg-0.13.3/LICENSE", include_str!("../../../vendor/notices/opencc-fmmseg-0.13.3/LICENSE")),
     ("rust/listenfree/vendor/notices/opencc-fmmseg-0.13.3/THIRD_PARTY_NOTICES.md", include_str!("../../../vendor/notices/opencc-fmmseg-0.13.3/THIRD_PARTY_NOTICES.md")),
     ("rust/listenfree/vendor/notices/opencc-fmmseg-0.13.3/dicts/LICENSE", include_str!("../../../vendor/notices/opencc-fmmseg-0.13.3/dicts/LICENSE")),
@@ -120,5 +121,7 @@ mod tests {
         }
         assert!(text.contains("vendor/notices/opencc-fmmseg-0.13.3/dicts/LICENSE"));
         assert!(text.contains("docs/third-party/account-crypto/README.md"));
+        assert!(text.contains("vendor/notices/folia/Folia-AGPL-3.0.txt"));
+        assert!(text.contains("71c5705e89ead474c73c4e0ee6b209b7be69dca0"));
     }
 }

@@ -42,3 +42,16 @@ The original lyric Chinese display conversion uses locked
 including its decoder and hashing components, are retained under
 `vendor/notices/opencc-fmmseg-0.13.3/`. No lyrics are bundled by this
 feature; conversion takes place offline on display copies only.
+
+The original ListenFree immersive lyric modes adapt Folia (the legacy notice
+identifies AGPL-3.0; its generated composition program identifies Folia
+revision [71c5705e89ead474c73c4e0ee6b209b7be69dca0](https://github.com/chthollyphile/folia-major/tree/71c5705e89ead474c73c4e0ee6b209b7be69dca0), whose [original license](https://github.com/chthollyphile/folia-major/blob/71c5705e89ead474c73c4e0ee6b209b7be69dca0/LICENSE) is AGPL-3.0). The native Rust scene migrates the original
+`FoliaLyrics.qml` and `qmlbridge/folia_scene.cpp` behavior; no generated
+`FoliaComposition.js`, upstream framework or music/lyric assets are bundled.
+Retain the original third-party license in
+`vendor/notices/folia/Folia-AGPL-3.0.txt` (byte-identical upstream Git blob
+`be3f7b28e564e7dd05eaf59d64adba1a4065ac0e`). This private engineering migration
+does not establish a permissive license or redistribution clearance for
+derived lyric scene code: confirm the exact upstream attribution, source
+obligations and compatibility before any external distribution or remote
+public service. Meliora's original Apache-2.0 license remains intact.
