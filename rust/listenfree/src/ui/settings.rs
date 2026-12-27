@@ -16,6 +16,7 @@ mod original_rows;
 mod original_licenses;
 mod original_settings;
 mod original_slider;
+mod original_toggle;
 mod original_motion_panel;
 mod original_color_picker;
 mod original_transfer_dialog;

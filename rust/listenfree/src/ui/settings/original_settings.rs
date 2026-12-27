@@ -1466,39 +1466,9 @@ impl OriginalSettings {
             true
         });
         if let Some(value) = toggle_value {
-            let key = r.key;
-            if r.kind == Kind::Check {
-                return div().id(key).cursor_pointer()
-                    .child(crate::ui::components::checkbox::checkbox((key, 1usize), value))
-                    .on_click(move |_, _, cx| toggle(key, cx)).into_any_element();
-            }
-            return div()
-                .id(key)
-                .w(px(48.))
-                .h(px(26.))
-                .rounded(px(13.))
-                .flex()
-                .items_center()
-                .px(px(2.))
-                .when(value, |d| d.justify_end())
-                .bg(rgb(if value {
-                    0x34c759
-                } else if p.is_dark {
-                    0x59636c
-                } else {
-                    0xc7c9cc
-                }))
-                .child(
-                    div()
-                        .size(px(22.))
-                        .rounded_full()
-                        .bg(rgb(0xffffff))
-                        .border_1()
-                        .border_color(rgba(0x00000016)),
-                )
-                .cursor_pointer()
-                .on_click(move |_, _, cx| toggle(key, cx))
-                .into_any_element();
+            use super::original_toggle::{ToggleKind, toggle_control};
+            let kind = if r.kind == Kind::Check { ToggleKind::Check } else { ToggleKind::Switch };
+            return toggle_control(r.key, r.title.get(chinese), kind, value, p.is_dark, toggle, window, cx);
         }
         if let Some(value) = select_value {
             let key = r.key;
@@ -1631,7 +1601,7 @@ impl OriginalSettings {
                         .items_center()
                         .px(px(2.))
                         .when(if r.key == "window.showTaskbarProgress" { s.interface.show_taskbar_progress } else if r.key=="tray.enabled" {s.interface.tray_enabled} else { r.initial.0 == "开启" }, |d| d.justify_end())
-                        .opacity(0.55)
+                        .opacity(0.48)
                         .child(div().size(px(22.)).rounded_full().bg(rgb(0xffffff))),
                 )
                 .child(pending)
