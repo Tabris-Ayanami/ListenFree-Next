@@ -42,6 +42,8 @@ mod favorite_popup;
 mod comment_flip;
 mod fume_layout;
 mod fume_view;
+mod folia_layout;
+mod folia_view;
 mod original_stage;
 #[cfg(feature="online_sources")]
 mod comments_panel;

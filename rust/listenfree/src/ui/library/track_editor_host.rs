@@ -42,6 +42,40 @@ pub(crate) fn open_path(cx: &mut App, id: i64, path: std::path::PathBuf) {
     });
 }
 
+/// Current online track information is a real read-only snapshot, not a
+/// local-file tag write or a guessed media path. Never display a temporary
+/// signed playback URL or perform a second network request.
+#[cfg(feature="online_sources")]
+pub(crate) fn open_current_catalog_info(cx:&mut App) {
+    let Some(item)=super::mixed_catalog::current_catalog(cx) else{return;};
+    let id=(item.provider,item.id.clone());
+    let sample_rate=*cx.global::<PlaybackInfo>().sample_rate.read(cx);
+    let data=catalog_info_snapshot(item,sample_rate);
+    cx.defer(move|cx|{if !super::mixed_catalog::current_catalog(cx).is_some_and(|i|(i.provider,i.id)==id){return;}
+        let Some(window)=find_main_window(cx)else{return;};let _=window.update(cx,|main,_,cx|{
+            if main.track_editor.as_ref().is_some_and(|e|e.read(cx).session().is_open()){return;}
+            main.track_editor_generation=main.track_editor_generation.wrapping_add(1);
+            let generation=main.track_editor_generation;let weak=cx.entity().downgrade();
+            let editor=TrackEditorDialog::new(cx,EditorCapabilities::default(),move|command,_,_,cx|{if matches!(command,EditorCommand::Close){let weak=weak.clone();cx.defer(move|cx|{let _=weak.update(cx,|main,cx|{if main.track_editor_generation==generation{main.metadata_match=None;main.lyric_match=None;cx.notify();}});});restore_immersive_focus(cx);}});
+            editor.update(cx,|view,cx|view.open_track(data,EditorTab::Basic,cx));main.metadata_match=None;main.lyric_match=None;main.track_editor=Some(editor);cx.notify();
+        });
+    });
+}
+
+#[cfg(feature="online_sources")]
+fn catalog_info_snapshot(item:meliora_core::online_sources::catalog_search::CatalogItem,sample_rate:u32)->super::track_editor::model::TrackEditorData {
+    use super::track_editor::model::{TrackEditorData,TrackEditorFields,TrackFileProperties};
+    let duration=item.duration_ms.map(|ms|format!("{}:{:02}",ms/60000,(ms/1000)%60));
+    TrackEditorData{id:0,path:format!("{}:{}",item.provider.id(),item.id),fields:TrackEditorFields{title:item.title,artist:item.artist,album:item.album,..Default::default()},artwork:None,properties:TrackFileProperties{duration,sample_rate:(sample_rate>0).then_some(sample_rate),..Default::default()}}
+}
+#[cfg(all(test,feature="online_sources"))]
+#[test]
+fn synthetic_catalog_information_does_not_invent_local_tags_or_expose_url() {
+    use meliora_core::online_sources::catalog_search::{CatalogItem,CatalogCategory,CatalogProvider};
+    let item=CatalogItem{provider:CatalogProvider::Bilibili,category:CatalogCategory::Songs,id:"synthetic-part".into(),title:"Title".into(),artist:"Artist".into(),album:"Album".into(),album_id:None,duration_ms:Some(125000),count:None,artwork:Some("https://example.invalid/art?private-sentinel=1".into())};
+    let data=catalog_info_snapshot(item,48000);assert_eq!(data.path,"bili:synthetic-part");assert_eq!(data.fields.title,"Title");assert_eq!(data.properties.duration.as_deref(),Some("2:05"));assert_eq!(data.properties.sample_rate,Some(48000));assert_eq!(data.properties.file_size,None);assert_eq!(data.properties.format,None);assert!(data.artwork.is_none());
+}
+
 fn mount(main: &mut MainWindow, data: Snapshot, cx: &mut Context<MainWindow>) {
     let data = Arc::new(data);
     let captured = data.clone();
