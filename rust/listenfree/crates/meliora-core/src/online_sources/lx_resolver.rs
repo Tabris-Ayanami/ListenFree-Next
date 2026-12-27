@@ -36,6 +36,7 @@ impl LxQuality {
 pub enum LxCatalogPlatform {
     Kuwo,
     Kugou,
+    Migu,
     Netease,
 }
 impl LxCatalogPlatform {
@@ -43,6 +44,7 @@ impl LxCatalogPlatform {
         match self {
             Self::Kuwo => "kw",
             Self::Kugou => "kg",
+            Self::Migu => "mg",
             Self::Netease => "wy",
         }
     }
@@ -50,6 +52,7 @@ impl LxCatalogPlatform {
         match provider {
             CatalogProvider::Kuwo => Some(Self::Kuwo),
             CatalogProvider::Kugou=>Some(Self::Kugou),
+            CatalogProvider::Migu=>Some(Self::Migu),
             CatalogProvider::Netease => Some(Self::Netease),
             CatalogProvider::Bilibili => None,
         }
@@ -133,6 +136,7 @@ impl AuthorizedLxTrack {
             provider: match self.platform {
                 LxCatalogPlatform::Kuwo => CatalogProvider::Kuwo,
                 LxCatalogPlatform::Kugou=>CatalogProvider::Kugou,
+                LxCatalogPlatform::Migu=>CatalogProvider::Migu,
                 LxCatalogPlatform::Netease => CatalogProvider::Netease,
             },
             category: CatalogCategory::Songs,
@@ -202,6 +206,7 @@ impl AuthorizedLxTrack {
             let types=fields.qualities();info["types"]=json!(types.iter().map(|(q,h)|json!({"type":q,"hash":h})).collect::<Vec<_>>());
             info["_types"]=Value::Object(types.into_iter().map(|(q,h)|(q.to_owned(),json!({"hash":h}))).collect());
         }
+        if let Some(CatalogSourceFields::Migu(fields))=&self.source_fields {event["info"]["musicInfo"]["copyrightId"]=json!(fields.copyright_id);}
         Ok(event)
     }
 
@@ -314,7 +319,7 @@ impl AuthorizedLxTrack {
     }
 }
 fn valid_catalog_identity(provider:CatalogProvider,id:&str,fields:Option<&CatalogSourceFields>)->bool{
-    if provider==CatalogProvider::Kugou{fields.is_some_and(|x|x.valid_for("kg",id))}else{valid_id(id)&&fields.is_none()}
+    if matches!(provider,CatalogProvider::Kugou|CatalogProvider::Migu){fields.is_some_and(|x|x.valid_for(provider.id(),id))}else{valid_id(id)&&fields.is_none()}
 }
 pub fn catalog_identity_available(item:&CatalogItem)->bool{item.category==CatalogCategory::Songs&&valid_catalog_identity(item.provider,&item.id,item.source_fields.as_ref())}
 pub fn catalog_quality_available(item:&CatalogItem,quality:&str)->bool{
@@ -376,6 +381,7 @@ fn probe_matches_play(key: &AuthorizedLxTrack) -> bool {
     let provider = match key.platform() {
         LxCatalogPlatform::Kuwo => CatalogProvider::Kuwo,
         LxCatalogPlatform::Kugou=>CatalogProvider::Kugou,
+                LxCatalogPlatform::Migu=>CatalogProvider::Migu,
         LxCatalogPlatform::Netease => CatalogProvider::Netease,
     };
     cfg!(windows) && PROBE.lock().ok().and_then(|p| p.as_ref().map(|p|
@@ -390,7 +396,7 @@ pub fn can_request_lyrics(key: &AuthorizedLxTrack) -> bool {
 pub fn lyric_match_probe_available() -> bool {
     cfg!(windows) && PROBE.lock().ok().and_then(|p|p.as_ref().map(|p|
         p.declarations.iter().any(|d|
-            matches!(d.platform.as_str(),"kw"|"wy"|"kg") && d.actions.iter().any(|a|a=="lyric"))
+            matches!(d.platform.as_str(),"kw"|"wy"|"kg"|"mg") && d.actions.iter().any(|a|a=="lyric"))
             || supports(&p.declarations,CatalogProvider::Netease)
     )).unwrap_or(false)
 }
@@ -752,6 +758,29 @@ mod tests {
         assert!(catalog_quality_available(&item,"320k")&&!catalog_quality_available(&item,"flac"));
         let saved=serde_json::to_string(&key).unwrap();let restored:AuthorizedLxTrack=serde_json::from_str(&saved).unwrap();assert_eq!(restored,key);assert!(!saved.contains("http"));
         let mut altered=item.clone();altered.source_fields=None;assert!(key.music_event(&altered).is_err());assert!(AuthorizedLxTrack::from_catalog(token,&altered,LxQuality::High).is_err());
+    }
+    #[test]
+    fn migu_identity_copyright_id_is_exact_and_revalidated(){
+        use crate::catalog_fields::{CatalogSourceFields,MiguFields};
+        let(_root,token)=selected();let mut item=track(CatalogProvider::Migu);
+        assert!(AuthorizedLxTrack::from_catalog(token.clone(),&item,LxQuality::High).is_err());
+        item.source_fields=Some(CatalogSourceFields::Migu(MiguFields::new(item.id.clone(),"123456ABCD1".into()).unwrap()));
+        let key=AuthorizedLxTrack::from_catalog(token.clone(),&item,LxQuality::High).unwrap();
+        let e=key.music_event(&item).unwrap();assert_eq!(e["source"],"mg");assert_eq!(e["info"]["musicInfo"]["copyrightId"],"123456ABCD1");assert!(e["info"]["musicInfo"]["artwork"].as_str().unwrap().is_empty());
+        let saved=serde_json::to_string(&key).unwrap();assert_eq!(serde_json::from_str::<AuthorizedLxTrack>(&saved).unwrap(),key);
+        let mut altered=item.clone();altered.source_fields=Some(CatalogSourceFields::Migu(MiguFields::new(item.id.clone(),"123456ABCD2".into()).unwrap()));
+        assert!(key.music_event(&altered).is_err());
+    }
+    #[tokio::test]
+    async fn migu_typed_event_reaches_fixture_child(){
+        let Some(exe)=std::env::var_os("LISTENFREE_TEST_SOURCEHOST") else{return;};
+        let(_root,token)=selected();let mut item=track(CatalogProvider::Migu);
+        item.source_fields=Some(CatalogSourceFields::Migu(crate::catalog_fields::MiguFields::new(item.id.clone(),"123456ABCD1".into()).unwrap()));
+        let key=AuthorizedLxTrack::from_catalog(token,&item,LxQuality::Lossless).unwrap();
+        let broker=std::sync::Arc::new(super::super::lx_host::FixtureBroker::new("http://127.0.0.1:12345").unwrap());
+        let script=r#"lx.on('request',e=>{let m=e.info.musicInfo;if(e.source!=='mg'||e.info.type!=='320k'||m.copyrightId!=='123456ABCD1'||m.songmid!=='123')throw Error('contract mismatch');return 'http://127.0.0.1:12345/synthetic-not-fetched'});lx.send('inited',{sources:{mg:{name:'Synthetic',type:'music',actions:['musicUrl'],qualitys:['128k','320k']}}});"#;
+        let result=Session::run_trusted_fixture(Path::new(&exe),broker,script,key.music_event(&item).unwrap()).await.unwrap();
+        assert_eq!(result.as_str(),Some("http://127.0.0.1:12345/synthetic-not-fetched"));
     }
     #[cfg(not(windows))]
     #[tokio::test]

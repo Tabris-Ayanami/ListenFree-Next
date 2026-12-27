@@ -108,6 +108,7 @@ pub(crate) fn suggestion_provider(cx:&App)->Option<CatalogProvider>{
     match cx.try_global::<CatalogHost>().map(|h|h.0.read(cx).state.platform).unwrap_or_default(){
         SearchPlatform::Kw=>Some(CatalogProvider::Kuwo),
         SearchPlatform::Kg=>Some(CatalogProvider::Kugou),
+            SearchPlatform::Mg=>Some(CatalogProvider::Migu),
         SearchPlatform::Wy=>Some(CatalogProvider::Netease),
         _=>None,
     }
@@ -1055,6 +1056,7 @@ impl OnlineCatalog {
         let provider = match self.state.platform {
             SearchPlatform::Kw => CatalogProvider::Kuwo,
             SearchPlatform::Kg=>CatalogProvider::Kugou,
+            SearchPlatform::Mg=>CatalogProvider::Migu,
             SearchPlatform::Wy => CatalogProvider::Netease,
             SearchPlatform::Bili if self.state.bilibili_enabled => CatalogProvider::Bilibili,
             _ => {
@@ -1180,6 +1182,7 @@ impl OnlineCatalog {
         let selected = match self.state.platform {
             SearchPlatform::Kw => Some(CatalogProvider::Kuwo),
             SearchPlatform::Kg=>Some(CatalogProvider::Kugou),
+            SearchPlatform::Mg=>Some(CatalogProvider::Migu),
             SearchPlatform::Wy => Some(CatalogProvider::Netease),
             SearchPlatform::Bili => Some(CatalogProvider::Bilibili),
             _ => None,
@@ -1775,6 +1778,7 @@ impl OnlineCatalog {
         let download_ready=[
             (CatalogProvider::Kuwo,crate::ui::downloads::can_request(CatalogProvider::Kuwo,cx)),
             (CatalogProvider::Kugou,crate::ui::downloads::can_request(CatalogProvider::Kugou,cx)),
+            (CatalogProvider::Migu,crate::ui::downloads::can_request(CatalogProvider::Migu,cx)),
             (CatalogProvider::Netease,crate::ui::downloads::can_request(CatalogProvider::Netease,cx)),
             (CatalogProvider::Bilibili,crate::ui::downloads::can_request(CatalogProvider::Bilibili,cx))];
         let row_view = move |i: usize, row: &CatalogItem, fallback: Option<&str>| {

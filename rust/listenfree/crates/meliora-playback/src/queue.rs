@@ -79,6 +79,7 @@ fn validated_catalog_cover(track: &meliora_core::online_sources::lx_resolver::Au
         LxCatalogPlatform::Netease => matches!(url.host_str(), Some("p1.music.126.net" | "p2.music.126.net")),
         LxCatalogPlatform::Kuwo => matches!(url.host_str(), Some("img1.kuwo.cn" | "img2.kuwo.cn" | "img3.kuwo.cn" | "img4.kuwo.cn")),
         LxCatalogPlatform::Kugou=>matches!(url.host_str(),Some("imge.kugou.com"|"c1.kgimg.com")),
+        LxCatalogPlatform::Migu=>url.host_str()==Some("d.musicapp.migu.cn"),
     };
     allowed.then(|| url.to_string())
 }

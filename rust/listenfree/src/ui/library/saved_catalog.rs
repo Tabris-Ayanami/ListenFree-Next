@@ -71,7 +71,7 @@ struct Stored {
 impl Stored {
     fn into_reference(self) -> Result<SavedReference> {
         let provider = match self.provider.as_str() {
-            "kw" => CatalogProvider::Kuwo, "kg"=>CatalogProvider::Kugou, "wy" => CatalogProvider::Netease, "bili" => CatalogProvider::Bilibili,
+            "kw" => CatalogProvider::Kuwo, "kg"=>CatalogProvider::Kugou, "mg"=>CatalogProvider::Migu, "wy" => CatalogProvider::Netease, "bili" => CatalogProvider::Bilibili,
             _ => anyhow::bail!("invalid saved collection provider"),
         };
         let category = match self.category.as_str() {

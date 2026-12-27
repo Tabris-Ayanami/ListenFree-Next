@@ -124,6 +124,7 @@ pub mod lx_fixture;
 pub mod lx_host;
 pub mod catalog_search;
 mod kugou_catalog;
+mod migu_catalog;
 pub mod comments;
 pub mod metadata_catalog;
 pub mod account;

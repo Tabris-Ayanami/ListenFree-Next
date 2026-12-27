@@ -27,9 +27,23 @@ impl KugouFields{
 }
 #[derive(Clone,Debug,PartialEq,Eq,Hash,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-pub enum CatalogSourceFields{Kugou(KugouFields)}
+pub enum CatalogSourceFields{Kugou(KugouFields),Migu(MiguFields)}
 impl CatalogSourceFields{
-    pub fn valid_for(&self,provider:&str,id:&str)->bool{match self{Self::Kugou(info)=>provider=="kg"&&info.valid()&&info.catalog_id()==id}}
+    pub fn valid_for(&self,provider:&str,id:&str)->bool{match self{Self::Kugou(info)=>provider=="kg"&&info.valid()&&info.catalog_id()==id,Self::Migu(info)=>provider=="mg"&&info.valid()&&info.song_id==id}}
+}
+#[derive(Clone,Debug,PartialEq,Eq,Hash,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MiguFields { pub song_id:String, pub copyright_id:String }
+impl MiguFields {
+    pub fn new(song_id:String,copyright_id:String)->Option<Self>{let v=Self{song_id,copyright_id};v.valid().then_some(v)}
+    pub fn valid(&self)->bool {positive_numeric_id(&self.song_id)&&self.copyright_id.len()==11&&self.copyright_id.bytes().all(|b|b.is_ascii_alphanumeric())}
+}
+pub fn migu_cover_path(path:&str)->bool{
+    let path=path.strip_prefix('/').unwrap_or(path);
+    let Some(rest)=path.strip_prefix("data/oss/") else{return false;};
+    let Some((kind,file))=rest.split_once('/') else{return false;};
+    let allowed=kind=="resource"||kind.strip_prefix("service").is_some_and(|v|!v.is_empty()&&v.bytes().all(|b|b.is_ascii_digit()));
+    allowed&&!file.is_empty()&&file.split('/').all(|p|!p.is_empty()&&p!="."&&p!="..")&&file.bytes().all(|b|b.is_ascii_alphanumeric()||b"/_-.=".contains(&b))&&file.rsplit_once('.').is_some_and(|(_,e)|matches!(e.to_ascii_lowercase().as_str(),"jpg"|"jpeg"|"png"|"webp"))
 }
 /// Exact provider-owned public cover shape observed in Kugou metadata; callers
 /// separately require HTTPS, no userinfo/query/fragment and public DNS pinning.

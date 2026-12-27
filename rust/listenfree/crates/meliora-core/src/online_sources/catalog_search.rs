@@ -15,6 +15,7 @@ pub const PAGE_SIZE: u32 = 30;
 pub enum CatalogProvider {
     Kuwo,
     Kugou,
+    Migu,
     Netease,
     Bilibili,
 }
@@ -23,6 +24,7 @@ impl CatalogProvider {
         match self {
             Self::Kuwo => "kw",
             Self::Kugou => "kg",
+            Self::Migu => "mg",
             Self::Netease => "wy",
             Self::Bilibili => "bili",
         }
@@ -98,7 +100,7 @@ fn endpoint(
     let mut url = match provider {
         CatalogProvider::Kuwo => Url::parse("https://search.kuwo.cn/r.s"),
         CatalogProvider::Netease => Url::parse("https://music.163.com/api/search/get/web"),
-        CatalogProvider::Bilibili|CatalogProvider::Kugou => return Err(CatalogError::UnsupportedResponse),
+        CatalogProvider::Bilibili|CatalogProvider::Kugou|CatalogProvider::Migu => return Err(CatalogError::UnsupportedResponse),
     }
     .expect("static catalog endpoint");
     match provider {
@@ -129,7 +131,7 @@ fn endpoint(
                 .append_pair("limit", &PAGE_SIZE.to_string())
                 .append_pair("offset", &offset.to_string());
         }
-        CatalogProvider::Bilibili|CatalogProvider::Kugou => return Err(CatalogError::UnsupportedResponse),
+        CatalogProvider::Bilibili|CatalogProvider::Kugou|CatalogProvider::Migu => return Err(CatalogError::UnsupportedResponse),
     }
     Ok(url)
 }
@@ -139,15 +141,22 @@ fn endpoint(
 /// never disables hostname/certificate validation or changes proxy settings.
 /// No private CA file, credentials, or certificate content is logged/stored.
 pub(super) fn client() -> Result<&'static zed_reqwest::Client, CatalogError> {
-    use std::{io::Read, sync::OnceLock};
+    use std::sync::OnceLock;
     static CLIENT: OnceLock<Result<zed_reqwest::Client, CatalogError>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
+    CLIENT.get_or_init(||build_client(false)).as_ref().map_err(|e|*e)
+}
+pub(super) fn client_http1() -> Result<&'static zed_reqwest::Client,CatalogError>{
+    static CLIENT: std::sync::OnceLock<Result<zed_reqwest::Client,CatalogError>>=std::sync::OnceLock::new();
+    CLIENT.get_or_init(||build_client(true)).as_ref().map_err(|e|*e)
+}
+fn build_client(http1:bool)->Result<zed_reqwest::Client,CatalogError>{
+    use std::io::Read;
             let mut builder = zed_reqwest::Client::builder()
                 .https_only(true)
                 .redirect_policy(zed_reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(6))
                 .timeout(Duration::from_secs(15));
+            if http1 {builder=builder.http1_only();}
             if let Some(path) = std::env::var_os("SSL_CERT_FILE").filter(|p| !p.is_empty()) {
                 const MAX_CA_BYTES: u64 = 1024 * 1024;
                 let file = std::fs::File::open(path).map_err(|_| CatalogError::Network)?;
@@ -168,9 +177,6 @@ pub(super) fn client() -> Result<&'static zed_reqwest::Client, CatalogError> {
                 }
             }
             builder.build().map_err(|_| CatalogError::Network)
-        })
-        .as_ref()
-        .map_err(|e| *e)
 }
 
 pub async fn search(
@@ -183,6 +189,7 @@ pub async fn search(
         return super::bilibili_catalog::search(category, query, page).await;
     }
     if provider==CatalogProvider::Kugou{return super::kugou_catalog::search(category,query,page).await;}
+    if provider==CatalogProvider::Migu{return super::migu_catalog::search(category,query,page).await;}
     let url = endpoint(provider, category, query, page)?;
     if provider == CatalogProvider::Netease {
         let session = super::account::NeteaseCatalogSession::new()?;
@@ -209,6 +216,7 @@ pub async fn suggestions(provider:CatalogProvider,raw:&str)->Result<Vec<String>,
     if !valid_suggestion_query(raw){return Ok(Vec::new());}
     let q=raw.trim();
     if provider==CatalogProvider::Kugou{return super::kugou_catalog::suggestions(q).await;}
+    if provider==CatalogProvider::Migu{return super::migu_catalog::suggestions(q).await;}
     let body=match provider{
         CatalogProvider::Kuwo=>{
             let mut url=Url::parse("https://search.kuwo.cn/r.s").expect("fixed endpoint");
@@ -226,7 +234,7 @@ pub async fn suggestions(provider:CatalogProvider,raw:&str)->Result<Vec<String>,
             return if session.current(){result}else{Err(CatalogError::Account)};
         }
         // Original Bilibili route has no suggest endpoint.
-        CatalogProvider::Bilibili|CatalogProvider::Kugou=>return Ok(Vec::new()),
+        CatalogProvider::Bilibili|CatalogProvider::Kugou|CatalogProvider::Migu=>return Ok(Vec::new()),
     };
     parse_suggestions(provider,&body)
 }
@@ -235,7 +243,7 @@ fn parse_suggestions(provider:CatalogProvider,data:&[u8])->Result<Vec<String>,Ca
     let (list,key)=match provider{
         CatalogProvider::Kuwo=>(root.get("abslist"),"SONGNAME"),
         CatalogProvider::Netease=>(root.pointer("/result/songs"),"name"),
-        CatalogProvider::Bilibili|CatalogProvider::Kugou=>return Ok(Vec::new()),
+        CatalogProvider::Bilibili|CatalogProvider::Kugou|CatalogProvider::Migu=>return Ok(Vec::new()),
     };
     let Some(items)=list.and_then(Value::as_array) else{return Ok(Vec::new())};
     let mut seen=HashSet::new();
@@ -528,7 +536,7 @@ pub fn catalog_cover_url(raw: &str) -> Option<Url> {
         }
         host @ ("imge.kugou.com"|"c1.kgimg.com") => {if !crate::catalog_fields::kugou_cover_path(host,path){return None;}},
         "d.musicapp.migu.cn" => {
-            if !path.starts_with("/data/oss/service") {
+            if !crate::catalog_fields::migu_cover_path(path) {
                 return None;
             }
         }
@@ -562,6 +570,7 @@ pub(super) fn artwork(v: &Value) -> Option<String> {
                     | "qpic.y.qq.com"
                     | "imge.kugou.com"
                     | "c1.kgimg.com"
+                    | "d.musicapp.migu.cn"
             )
         )
         || url.port_or_known_default() != Some(80)
@@ -676,7 +685,7 @@ fn item(provider: CatalogProvider, category: CatalogCategory, v: &Value) -> Opti
             r.count = number(&v["trackCount"]);
             r.artwork = artwork(&v["coverImgUrl"]);
         }
-        (CatalogProvider::Bilibili|CatalogProvider::Kugou,_)=>return None,
+        (CatalogProvider::Bilibili|CatalogProvider::Kugou|CatalogProvider::Migu,_)=>return None,
     }
     (!r.title.is_empty()).then_some(r)
 }
@@ -752,6 +761,7 @@ pub async fn collection_detail(item: &CatalogItem) -> Result<CatalogDetail, Cata
         return super::bilibili_catalog::detail(item).await;
     }
     if item.provider==CatalogProvider::Kugou{return super::kugou_catalog::detail(item).await;}
+    if item.provider==CatalogProvider::Migu{return super::migu_catalog::detail(item).await;}
     if item.provider == CatalogProvider::Kuwo && item.category == CatalogCategory::Playlists {
         return kuwo_playlist_detail(item).await;
     }
@@ -1225,7 +1235,7 @@ fn parse_response(
                 },
             )
         }
-        CatalogProvider::Bilibili|CatalogProvider::Kugou=>return Err(CatalogError::UnsupportedResponse),
+        CatalogProvider::Bilibili|CatalogProvider::Kugou|CatalogProvider::Migu=>return Err(CatalogError::UnsupportedResponse),
     };
     let total = number(&parent[total_key]);
     let values = match parent.get(rows_key) {

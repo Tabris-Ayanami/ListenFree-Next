@@ -28,7 +28,7 @@ fn positive_id(id: &str) -> bool {
 
 fn valid_identity(provider: &str, id: &str) -> bool {
     match provider {
-        "kw" | "wy" => positive_id(id),
+        "kw" | "wy" | "mg" => positive_id(id),
         "kg"=>positive_id(id)||meliora_core::catalog_fields::kugou_hash(id),
         "bili" => id.split_once('_').is_some_and(|(bv, cid)| {
             bv.len() == 12
@@ -71,6 +71,7 @@ fn artwork_ref(value: &str) -> Option<String> {
         "p1.music.126.net" | "p2.music.126.net" if path.split('/').count() == 2 => {}
         "img1.kuwo.cn" | "img2.kuwo.cn" | "img3.kuwo.cn" | "img4.kuwo.cn"
             if path.starts_with("star/albumcover/") || path.starts_with("star/userpl2015/") => {}
+        "d.musicapp.migu.cn" if meliora_core::catalog_fields::migu_cover_path(path)=>{},
         host @ ("imge.kugou.com"|"c1.kgimg.com") if meliora_core::catalog_fields::kugou_cover_path(host,path)=>{},
         "i0.hdslb.com" | "i1.hdslb.com" | "i2.hdslb.com" | "i3.hdslb.com" => {
             let (hash, _) = path.strip_prefix("bfs/archive/")?.rsplit_once('.')?;
@@ -597,6 +598,16 @@ mod tests {
         let mut invalid=row.clone();invalid.catalog_id="43".into();assert!(invalid.validated().is_err());let mut wrong=row;wrong.provider="wy".into();assert!(wrong.validated().is_err());
     }
     #[tokio::test]
+    async fn migu_public_fields_roundtrip_in_actual_playlist_database(){
+        use meliora_core::catalog_fields::{CatalogSourceFields,MiguFields};
+        let(_dir,pool)=create_test_pool("mg-catalog-fields").await;let mut row=track("1234567890","Synthetic MG");row.provider="mg".into();
+        row.source_fields=Some(CatalogSourceFields::Migu(MiguFields::new(row.catalog_id.clone(),"123456ABCD1".into()).unwrap()));
+        row.artwork=Some("https://d.musicapp.migu.cn/data/oss/resource/cover.png".into());
+        let id=create_with_online(&pool,"Synthetic MG playlist",row.clone()).await.unwrap();let rows=list(&pool,id,PlaylistTrackSortMethod::Custom).await.unwrap();
+        let MixedPlaylistRow::Catalog(got)=&rows[0]else{panic!("expected catalog track")};assert_eq!(got.track,row);
+        let mut invalid=row.clone();invalid.catalog_id="43".into();assert!(invalid.validated().is_err());let mut wrong=row;wrong.provider="wy".into();assert!(wrong.validated().is_err());
+    }
+    #[tokio::test]
     async fn provider_schema_upgrade_preserves_existing_ids_and_highwater(){
         use sqlx::Connection;let mut conn=SqliteConnection::connect("sqlite::memory:").await.unwrap();
         for query in ["PRAGMA foreign_keys=ON","CREATE TABLE playlist(id INTEGER PRIMARY KEY)","INSERT INTO playlist VALUES(1)"]{sqlx::query(query).execute(&mut conn).await.unwrap();}
@@ -607,6 +618,11 @@ mod tests {
         let row:Vec<(i64,i64)>=sqlx::query_as("SELECT id,position FROM online_playlist_item ORDER BY id").fetch_all(&mut conn).await.unwrap();assert_eq!(row,vec![(1,1),(2,2)]);
         let a=sqlx::query("INSERT INTO online_playlist_item(playlist_id,provider,catalog_id,title,position) VALUES(1,'kg','42','test',3)").execute(&mut conn).await.unwrap();assert_eq!(a.last_insert_rowid(),6);
         let b=sqlx::query("INSERT INTO saved_catalog_collection(provider,category,catalog_id,title,position) VALUES('kg','album','42','test',3)").execute(&mut conn).await.unwrap();assert_eq!(b.last_insert_rowid(),6);
+        sqlx::query("UPDATE online_playlist_item SET source_fields='synthetic-preserved' WHERE id=6").execute(&mut conn).await.unwrap();
+        sqlx::raw_sql(include_str!("../../../migrations/20261227000003_migu_catalog.sql")).execute(&mut conn).await.unwrap();
+        let fields:Option<String>=sqlx::query_scalar("SELECT source_fields FROM online_playlist_item WHERE id=6").fetch_one(&mut conn).await.unwrap();assert_eq!(fields.as_deref(),Some("synthetic-preserved"));
+        let mg=sqlx::query("INSERT INTO online_playlist_item(playlist_id,provider,catalog_id,title,position) VALUES(1,'mg','123','test',4)").execute(&mut conn).await.unwrap();assert_eq!(mg.last_insert_rowid(),7);
+        let mg=sqlx::query("INSERT INTO saved_catalog_collection(provider,category,catalog_id,title,position) VALUES('mg','album','123','test',4)").execute(&mut conn).await.unwrap();assert_eq!(mg.last_insert_rowid(),7);
         sqlx::query("DELETE FROM playlist WHERE id=1").execute(&mut conn).await.unwrap();let n:i64=sqlx::query_scalar("SELECT COUNT(*) FROM online_playlist_item").fetch_one(&mut conn).await.unwrap();assert_eq!(n,0);assert!(sqlx::query("PRAGMA foreign_key_check").fetch_all(&mut conn).await.unwrap().is_empty());
     }
     #[tokio::test]

@@ -19,6 +19,7 @@ pub(crate) fn to_catalog(track: &OnlineTrackRef) -> Option<CatalogItem> {
     let provider = match track.provider.as_str() {
         "kw" => CatalogProvider::Kuwo,
         "kg"=>CatalogProvider::Kugou,
+        "mg"=>CatalogProvider::Migu,
         "wy" => CatalogProvider::Netease,
         "bili" => CatalogProvider::Bilibili,
         _ => return None,
@@ -86,6 +87,7 @@ pub(crate) fn playback_available_id(provider:&str,cx:&App)->bool {
     match provider {
         "kw"=>playback_available(CatalogProvider::Kuwo,cx),
         "kg"=>playback_available(CatalogProvider::Kugou,cx),
+        "mg"=>playback_available(CatalogProvider::Migu,cx),
         "wy"=>playback_available(CatalogProvider::Netease,cx),
         "bili"=>playback_available(CatalogProvider::Bilibili,cx),
         _=>false,

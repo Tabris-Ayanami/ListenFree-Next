@@ -34,7 +34,7 @@ fn endpoint(provider:CatalogProvider,id:&str,sort:Sort,offset:usize)->Result<Url
                 .append_pair("sid",id).append_pair("start",&offset.to_string()).append_pair("msgflag","1")
                 .append_pair("count","30").append_pair("newver","3").append_pair("uid","0");Ok(u)
         },
-        CatalogProvider::Bilibili|CatalogProvider::Kugou=>Err(CatalogError::InvalidQuery),
+        CatalogProvider::Bilibili|CatalogProvider::Kugou|CatalogProvider::Migu=>Err(CatalogError::InvalidQuery),
     }
 }
 fn plain(v:&Value,max:usize,multiline:bool)->String{
@@ -60,7 +60,7 @@ fn parse_row(provider:CatalogProvider,v:&Value)->Option<Comment>{
             (comment_id(&v["commentId"])?,plain(&user["nickname"],128,false),plain(&v["content"],4096,true),catalog::artwork(&user["avatarUrl"]),number(&v["likedCount"]).unwrap_or_default(),timestamp(&v["time"],false),replies)
         },
         CatalogProvider::Kuwo=>(comment_id(&v["id"])?,plain(&v["u_name"],128,false),plain(&v["msg"],4096,true),catalog::artwork(&v["u_pic"]),number(&v["like_num"]).unwrap_or_default(),timestamp(&v["time"],true),Vec::new()),
-        CatalogProvider::Bilibili|CatalogProvider::Kugou=>return None,
+        CatalogProvider::Bilibili|CatalogProvider::Kugou|CatalogProvider::Migu=>return None,
     };
     if body.trim().is_empty(){return None;}
     Some(Comment{id,user,body,avatar,likes,timestamp_ms:time,replies})

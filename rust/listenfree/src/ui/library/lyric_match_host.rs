@@ -29,7 +29,7 @@ const SOURCES: [(&str, &str, &str); 7] = [
     ("lrclib", "LRCLIB", "LRCLIB"),
     ("amll", "AMLL TTML", "AMLL TTML"),
 ];
-const IMPLEMENTED: [CatalogProvider; 3] = [CatalogProvider::Netease, CatalogProvider::Kuwo, CatalogProvider::Kugou];
+const IMPLEMENTED: [CatalogProvider; 4] = [CatalogProvider::Netease, CatalogProvider::Kuwo, CatalogProvider::Kugou, CatalogProvider::Migu];
 const MAX_MATCHES_PER_PROVIDER: usize = 5;
 
 struct VerifiedRow {
@@ -474,7 +474,7 @@ fn start_search(
         let zh = h.zh();
         for state in &mut h.snapshot.sources {
             state.count = 0;
-            state.done = !matches!(state.id.as_str(), "kw" | "wy" | "kg");
+            state.done = !matches!(state.id.as_str(), "kw" | "wy" | "kg" | "mg");
             state.state = if state.done {
                 if zh { "待接入" } else { "Not implemented" }
             } else {
@@ -1053,7 +1053,7 @@ pub(crate) fn open_current(focus: Option<gpui::FocusHandle>, cx: &mut App) {
         return;
     };
     let Some(selection) = selection_for_lyrics(CatalogProvider::Netease)
-        .or_else(|| selection_for_lyrics(CatalogProvider::Kuwo)).or_else(||selection_for_lyrics(CatalogProvider::Kugou))
+        .or_else(|| selection_for_lyrics(CatalogProvider::Kuwo)).or_else(||selection_for_lyrics(CatalogProvider::Kugou)).or_else(||selection_for_lyrics(CatalogProvider::Migu))
     else {
         unavailable(cx);
         return;

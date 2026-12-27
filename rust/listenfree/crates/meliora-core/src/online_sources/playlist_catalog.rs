@@ -40,6 +40,7 @@ impl Provider {
         match self {
             Self::Kuwo => Some(CatalogProvider::Kuwo),
             Self::Kugou=>Some(CatalogProvider::Kugou),
+            Self::Migu=>Some(CatalogProvider::Migu),
             Self::Netease => Some(CatalogProvider::Netease),
             _ => None,
         }
