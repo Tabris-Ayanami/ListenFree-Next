@@ -63,6 +63,8 @@ pub(crate) struct RemoteControl {
     history_owned: bool,
     system_media_owned: bool,
     tray_owned: bool,
+    #[cfg_attr(not(windows),allow(dead_code))]
+    background_hotkeys_supported:bool,
 }
 impl Drop for RemoteControl {
     fn drop(&mut self) {
@@ -77,6 +79,15 @@ impl RemoteControl {
     pub(crate) fn history_owned(&self) -> bool { self.history_owned }
     pub(crate) fn system_media_owned(&self) -> bool {self.system_media_owned}
     pub(crate) fn tray_owned(&self) -> bool { self.tray_owned }
+    #[cfg(windows)]
+    pub(crate) fn background_hotkeys_supported(&self)->bool{self.background_hotkeys_supported}
+    #[cfg(windows)]
+    pub(crate) fn background_hotkey_request(&self,action:super::CoreBackgroundHotkeyAction)->Result<super::CoreBackgroundHotkeyRequest>{
+        let state=self.state.lock_recovered();
+        let snapshot=state.snapshot.as_ref().ok_or_else(||anyhow::anyhow!("core snapshot unavailable"))?;
+        anyhow::ensure!(self.background_hotkeys_supported&&snapshot.background_hotkeys_supported,"core hotkey handoff unavailable");
+        Ok(super::CoreBackgroundHotkeyRequest{profile:self.profile.clone(),instance:snapshot.instance,action})
+    }
     #[cfg(windows)]
     pub(crate) fn tray_request(&self, enabled: bool, style: meliora_settings::interface::TrayIconStyle) -> Result<super::CoreTrayRequest> {
         let state=self.state.lock_recovered();
@@ -339,6 +350,7 @@ pub(crate) fn attach(profile: &Path, queue: Queue) -> Result<Attached> {
         history_owned: subscription.snapshot().history_owned,
         system_media_owned: subscription.snapshot().system_media_owned,
         tray_owned: subscription.snapshot().tray_owned,
+        background_hotkeys_supported:subscription.snapshot().background_hotkeys_supported,
     };
     let _ = publish(
         initial,

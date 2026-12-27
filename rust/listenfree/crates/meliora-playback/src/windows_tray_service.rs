@@ -2,13 +2,14 @@
 //! No GPUI window, renderer, PCM, or credentials are owned by this thread.
 //! Its activation relay only targets the exact core profile's GUI endpoint.
 use crate::{
+    background_hotkeys::{BackgroundHotkeys, HotkeyLease},
     core_ipc::{Action, CoreClient, Request},
     events::{PlaybackCommand, PlaybackEvent},
     tray_session_state::{TrayState, write_tray_tip},
 };
 use anyhow::{Context as _, Result, ensure};
 use sha2::{Digest, Sha256};
-use meliora_settings::interface::TrayIconStyle;
+use meliora_settings::{interface::TrayIconStyle, shortcuts::NativeShortcut};
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
@@ -28,6 +29,7 @@ use windows::{
             QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         }},
         UI::{
+            Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey},
             Shell::{ExtractIconExW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
                 NOTIFYICONDATAW, NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_MESSAGE, Shell_NotifyIconW},
             WindowsAndMessaging::{
@@ -38,7 +40,7 @@ use windows::{
                 PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT, RegisterClassW,
                 RegisterWindowMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetForegroundWindow,
                 TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_CANCELMODE,
-                WM_DESTROY, WM_LBUTTONUP, WM_MBUTTONUP, WM_NULL, WM_QUIT, WM_RBUTTONUP,
+                WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_MBUTTONUP, WM_NULL, WM_QUIT, WM_RBUTTONUP,
                 WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
             },
         },
@@ -241,7 +243,12 @@ impl Wake {
     fn notify(&self) { let _ = unsafe { SetEvent(self.handle()) }; }
 }
 impl Drop for Wake { fn drop(&mut self) { let _ = unsafe { CloseHandle(self.handle()) }; } }
-type Config = (bool, TrayIconStyle, mpsc::SyncSender<Result<()>>);
+enum Config {
+    Icon { enabled:bool, style:TrayIconStyle, reply:mpsc::SyncSender<Result<()>> },
+    Claim { token:HotkeyLease, keys:[Option<NativeShortcut>;5], deadline:Instant,
+        cancelled:Arc<AtomicBool>, reply:mpsc::SyncSender<Result<()>> },
+    Release { token:Option<HotkeyLease>, reply:mpsc::SyncSender<Result<()>> },
+}
 struct Shared {
     config: mpsc::SyncSender<Config>,
     enabled: AtomicBool,
@@ -258,13 +265,40 @@ impl TrayEvents {
     pub(crate) fn configure(&self, enabled: bool, style: TrayIconStyle) -> Result<()> {
         ensure!(!self.0.stop.load(Ordering::Acquire), "core tray stopped");
         let (tx, rx) = mpsc::sync_channel(1);
-        self.0.config.try_send((enabled, style, tx)).map_err(|_| anyhow::anyhow!("core tray request unavailable"))?;
-        self.0.wake.notify();
-        // A configuration request must not wait indefinitely for a nested
-        // notification-area popup menu.
-        let hwnd = self.0.hwnd.load(Ordering::Acquire);
-        if hwnd != 0 { let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), WM_CANCELMODE, WPARAM(0), LPARAM(0)) }; }
+        self.0.config.try_send(Config::Icon {enabled,style,reply:tx})
+            .map_err(|_| anyhow::anyhow!("core tray request unavailable"))?;
+        self.wake_config();
         rx.recv_timeout(Duration::from_secs(3)).context("notification area did not confirm the preference")?
+    }
+    fn wake_config(&self) {
+        self.0.wake.notify();
+        // Never wait indefinitely for a nested native popup menu.
+        let hwnd=self.0.hwnd.load(Ordering::Acquire);
+        if hwnd!=0 { let _=unsafe{PostMessageW(Some(HWND(hwnd as *mut _)),WM_CANCELMODE,WPARAM(0),LPARAM(0))}; }
+    }
+    pub(crate) fn claim_hotkeys(&self,token:HotkeyLease,keys:[Option<NativeShortcut>;5])->Result<()> {
+        ensure!(!self.0.stop.load(Ordering::Acquire),"core tray stopped");
+        let (tx,rx)=mpsc::sync_channel(1);
+        let cancelled=Arc::new(AtomicBool::new(false));
+        let deadline=Instant::now()+Duration::from_secs(3);
+        self.0.config.try_send(Config::Claim{token,keys,deadline,cancelled:cancelled.clone(),reply:tx})
+            .map_err(|_|anyhow::anyhow!("background hotkey request unavailable"))?;
+        self.wake_config();
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(result)=>result,
+            Err(error)=>{
+                cancelled.store(true,Ordering::Release);
+                Err(anyhow::anyhow!("background hotkey claim not confirmed: {error}"))
+            }
+        }
+    }
+    pub(crate) fn release_hotkeys(&self,token:Option<HotkeyLease>)->Result<()> {
+        ensure!(!self.0.stop.load(Ordering::Acquire),"core tray stopped");
+        let (tx,rx)=mpsc::sync_channel(1);
+        self.0.config.try_send(Config::Release{token,reply:tx})
+            .map_err(|_|anyhow::anyhow!("background hotkey release unavailable"))?;
+        self.wake_config();
+        rx.recv_timeout(Duration::from_secs(3)).context("background hotkey handback not confirmed")?
     }
 }
 pub(crate) struct CoreTrayService { shared: Arc<Shared>, done: mpsc::Receiver<()> }
@@ -308,6 +342,7 @@ impl Drop for CoreTrayService { fn drop(&mut self) { self.stop(); } }
 struct Context {
     shared: Arc<Shared>, sender: UnboundedSender<PlaybackCommand>, relay: GuiRelay, labels: TrayLabels,
     taskbar_created: u32, rebuild: Cell<bool>, menu_open: Cell<bool>,
+    hotkeys:RefCell<BackgroundHotkeys>,
 }
 thread_local! { static CONTEXT: RefCell<Option<Rc<Context>>> = const { RefCell::new(None) }; }
 struct ClearContext;
@@ -353,7 +388,7 @@ fn run(shared: Arc<Shared>, sender: UnboundedSender<PlaybackCommand>, relay: Gui
     let icon = NativeTrayIcon::load(&relay.executable, style)?;
     let context = Rc::new(Context { shared: shared.clone(), sender, relay, labels,
         taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
-        rebuild: Cell::new(false), menu_open: Cell::new(false) });
+        rebuild: Cell::new(false), menu_open: Cell::new(false),hotkeys:RefCell::new(BackgroundHotkeys::default()) });
     CONTEXT.with(|c| *c.borrow_mut() = Some(context.clone()));
     let _clear = ClearContext;
     let wnd_class = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinstance, lpszClassName: SHELL_CLASS,
@@ -391,9 +426,36 @@ fn run(shared: Arc<Shared>, sender: UnboundedSender<PlaybackCommand>, relay: Gui
         let tip = shared.state.lock().unwrap_or_else(|p| p.into_inner()).tooltip(&context.labels.name);
         let rebuild = context.rebuild.replace(false);
         let now = Instant::now();
-        while let Ok((enabled, requested_style, reply)) = configs.try_recv() {
+        while let Ok(config) = configs.try_recv() {
+            match config {
+            Config::Claim{token,keys,deadline,cancelled,reply}=>{
+                let result=(|| -> Result<()> {
+                    ensure!(registered && shared.active.load(Ordering::Acquire)
+                        && shared.enabled.load(Ordering::Acquire),"core tray reopen route unavailable");
+                    ensure!(Instant::now()<deadline&&!cancelled.load(Ordering::Acquire),
+                        "background hotkey claim expired");
+                    let mut registry=context.hotkeys.borrow_mut();
+                    registry.claim(token,keys,|id,key|register_hotkey(hwnd,id,key),|id|unregister_hotkey(hwnd,id))?;
+                    if Instant::now()>=deadline||cancelled.load(Ordering::Acquire) {
+                        registry.release(Some(token),|id|unregister_hotkey(hwnd,id))?;
+                        anyhow::bail!("background hotkey claim expired");
+                    }
+                    Ok(())
+                })();
+                if reply.send(result).is_err() {
+                    // A caller that did not receive the claim cannot rely on
+                    // it. Only roll back that exact lease, never a newer one.
+                    let _=context.hotkeys.borrow_mut().release(Some(token),|id|unregister_hotkey(hwnd,id));
+                }
+            }
+            Config::Release{token,reply}=>{
+                let result=context.hotkeys.borrow_mut().release(token,|id|unregister_hotkey(hwnd,id));
+                let _=reply.send(result);
+            }
+            Config::Icon{enabled,style:requested_style,reply}=>{
             let result = (|| -> Result<()> {
                 if !enabled {
+                    context.hotkeys.borrow_mut().release(None,|id|unregister_hotkey(hwnd,id))?;
                     shared.enabled.store(false, Ordering::Release);
                     let removed=notification(hwnd, shell.1.0, NIM_DELETE, "");
                     registered = false;
@@ -419,6 +481,8 @@ fn run(shared: Arc<Shared>, sender: UnboundedSender<PlaybackCommand>, relay: Gui
                 Ok(())
             })();
             let _ = reply.send(result);
+            }
+            }
         }
         if !shared.enabled.load(Ordering::Acquire) { continue; }
         if rebuild || (retry != 0 && now >= next_service) {
@@ -439,12 +503,32 @@ fn run(shared: Arc<Shared>, sender: UnboundedSender<PlaybackCommand>, relay: Gui
             }
         }
     }
+    let _=context.hotkeys.borrow_mut().release(None,|id|unregister_hotkey(hwnd,id));
+    Ok(())
+}
+
+fn register_hotkey(hwnd:HWND,id:i32,key:NativeShortcut)->Result<()> {
+    unsafe{RegisterHotKey(Some(hwnd),id,HOT_KEY_MODIFIERS(key.modifiers)|MOD_NOREPEAT,key.vk)}?;
+    Ok(())
+}
+fn unregister_hotkey(hwnd:HWND,id:i32)->Result<()> {
+    unsafe{UnregisterHotKey(Some(hwnd),id)}?;
     Ok(())
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let context = CONTEXT.with(|c| c.borrow().clone());
     if let Some(ctx) = context {
+        if message == WM_HOTKEY {
+            if ctx.shared.active.load(Ordering::Acquire) && !ctx.shared.stop.load(Ordering::Acquire) {
+                let raw=lparam.0 as u32;
+                let key=NativeShortcut{modifiers:raw&0x0f,vk:raw>>16};
+                if let Some(command)=ctx.hotkeys.try_borrow().ok().and_then(|state|state.command(wparam.0 as i32,key)) {
+                    let _=ctx.sender.send(command);
+                }
+            }
+            return LRESULT(0);
+        }
         if message == WM_TRAY_CALLBACK {
             if !ctx.shared.active.load(Ordering::Acquire) || !ctx.shared.enabled.load(Ordering::Acquire) || ctx.shared.stop.load(Ordering::Acquire) {
                 return LRESULT(0);

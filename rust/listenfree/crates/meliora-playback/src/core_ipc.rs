@@ -79,6 +79,8 @@ pub enum Action {
     Local { control: LocalControl },
     Spectrum { active: bool, after: Option<u64> },
     ConfigureTray { enabled: bool, style: meliora_settings::interface::TrayIconStyle },
+    ClaimBackgroundHotkeys { lease:[u8;16], bindings:[String;5] },
+    ReleaseBackgroundHotkeys { lease:Option<[u8;16]> },
     Shutdown,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -186,6 +188,9 @@ pub struct Snapshot {
     pub system_media_owned: bool,
     #[serde(default)]
     pub tray_owned: bool,
+    /// Additive v3 capability. Older hosts keep the GUI's hotkeys and hidden UI.
+    #[serde(default)]
+    pub background_hotkeys_supported: bool,
     pub metadata: Option<DisplayMetadata>,
     pub last_error: Option<String>,
     #[serde(default)]
@@ -521,6 +526,37 @@ impl CoreTrayRequest {
     }
 }
 
+/// Exact-instance handoff, independent of queue or position state.
+#[cfg(windows)]
+#[derive(Clone,Debug)]
+pub enum CoreBackgroundHotkeyAction {
+    Claim { lease:[u8;16],bindings:[String;5] },
+    Release { lease:Option<[u8;16]> },
+}
+#[cfg(windows)]
+#[derive(Clone)]
+pub struct CoreBackgroundHotkeyRequest {
+    pub(crate) profile: PathBuf,
+    pub(crate) instance:[u8;16],
+    pub(crate) action:CoreBackgroundHotkeyAction,
+}
+#[cfg(windows)]
+impl CoreBackgroundHotkeyRequest {
+    pub fn instance(&self)->[u8;16]{self.instance}
+    pub fn execute(self)->Result<()> {
+        let mut client=CoreClient::connect(&self.profile)?;
+        ensure!(client.instance==self.instance,"playback core instance changed");
+        let action=match self.action {
+            CoreBackgroundHotkeyAction::Claim{lease,bindings}=>Action::ClaimBackgroundHotkeys{lease,bindings},
+            CoreBackgroundHotkeyAction::Release{lease}=>Action::ReleaseBackgroundHotkeys{lease},
+        };
+        let reply=client.request(&Request{action,known_revision:None,expected_instance:Some(self.instance),
+            expected_revision:None,expected_uid:None})?;
+        ensure!(reply.accepted,"background hotkey handoff not accepted: {}",reply.message.unwrap_or_default());
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct EventState {
     cursor: u64,
@@ -543,6 +579,9 @@ struct Host {
     history_owned: bool,
     system_media_owned: bool,
     tray_owned: bool,
+    background_hotkeys_supported: bool,
+    #[cfg(windows)]
+    background_hotkey_settings: Option<PathBuf>,
     #[cfg(windows)]
     tray_control: Option<crate::windows_tray_service::TrayEvents>,
     endpoint: Endpoint,
@@ -618,6 +657,7 @@ impl Host {
             history_owned: self.history_owned,
             system_media_owned: self.system_media_owned,
             tray_owned: self.tray_owned,
+            background_hotkeys_supported:self.background_hotkeys_supported,
             metadata,
             last_error,
             failure,
@@ -661,6 +701,28 @@ impl Host {
             }
             #[cfg(not(windows))]
             { let _ = (enabled, style); bail!("native core tray only supported on Windows"); }
+        }
+        if matches!(&request.action,Action::ClaimBackgroundHotkeys{..}|Action::ReleaseBackgroundHotkeys{..}) {
+            ensure!(same_instance && self.running.load(Ordering::Acquire)
+                && request.expected_revision.is_none() && request.expected_uid.is_none(),
+                "invalid background hotkey request");
+            #[cfg(windows)]
+            {
+                let tray=self.tray_control.as_ref().context("core tray unavailable")?;
+                match &request.action {
+                    Action::ClaimBackgroundHotkeys{lease,bindings}=>{
+                        ensure!(self.background_hotkeys_supported,"core hotkey handoff unavailable");
+                        let path=self.background_hotkey_settings.as_ref().context("bound settings unavailable")?;
+                        let keys=read_approved_global_hotkeys(path,bindings)?;
+                        tray.claim_hotkeys(*lease,keys)?;
+                    }
+                    Action::ReleaseBackgroundHotkeys{lease}=>tray.release_hotkeys(*lease)?,
+                    _=>unreachable!(),
+                }
+                return Ok(Response{accepted:true,message:None,snapshot:None,spectrum:None});
+            }
+            #[cfg(not(windows))]
+            bail!("native background shortcuts only supported on Windows");
         }
         let known = if same_instance {
             request.known_revision
@@ -809,7 +871,9 @@ impl Host {
                 Some(control.resolve(self.authorized_source_profile.is_some())?)
             }
 
-            Action::Spectrum { .. } | Action::ConfigureTray { .. } => unreachable!("shell/spectrum handled before command gate"),
+            Action::Spectrum { .. } | Action::ConfigureTray { .. } |
+            Action::ClaimBackgroundHotkeys { .. } | Action::ReleaseBackgroundHotkeys { .. } =>
+                unreachable!("shell/spectrum handled before command gate"),
             Action::Shutdown => Some(PlaybackCommand::Pause),
         };
         let reply = self.reply(request.expected_revision, request.expected_uid, command)?;
@@ -929,6 +993,29 @@ fn state_file(path: &Path, max: u64) -> Result<Option<fs::File>> {
     }
     Ok(Some(options.open(path)?))
 }
+#[cfg(any(windows,test))]
+fn read_approved_global_hotkeys(path:&Path,expected:&[String;5])->Result<[Option<meliora_settings::shortcuts::NativeShortcut>;5]> {
+    use meliora_settings::shortcuts::{validated_global_group,native_windows_shortcut};
+    #[derive(Deserialize)]
+    struct Document { interface:Approval }
+    #[derive(Deserialize)]
+    struct Approval { global_shortcuts_enabled:bool,global_shortcuts:[String;5],tray_enabled:bool,desktop_lyrics:bool }
+    ensure!(expected.iter().all(|s|s.len()<=128),"invalid requested shortcuts");
+    const MAX:u64=2*1024*1024;
+    let file=state_file(path,MAX)?.context("shortcut approval settings missing")?;
+    let mut raw=Vec::new();file.take(MAX+1).read_to_end(&mut raw)?;
+    ensure!(raw.len() as u64<=MAX,"shortcut approval settings too large");
+    let approval:Document=serde_json::from_slice(&raw).context("shortcut approval settings invalid")?;
+    let approval=approval.interface;
+    ensure!(approval.global_shortcuts_enabled&&approval.tray_enabled&&!approval.desktop_lyrics,
+        "background shortcuts are not currently enabled for interface unload");
+    ensure!(approval.global_shortcuts.iter().all(|s|s.len()<=128),"invalid stored shortcuts");
+    let saved=validated_global_group(&approval.global_shortcuts).map_err(|_|anyhow::anyhow!("invalid stored shortcut group"))?;
+    let requested=validated_global_group(expected).map_err(|_|anyhow::anyhow!("invalid requested shortcut group"))?;
+    ensure!(saved==requested,"stored shortcut approval changed");
+    Ok(saved.map(|key|key.map(native_windows_shortcut)))
+}
+
 fn load_session(path: &Path, allow_authorized: bool) -> Result<PlaybackSessionData> {
     let Some(file) = state_file(path, FRAME_MAX as u64)? else {
         return Ok(PlaybackSessionData::default());
@@ -1189,6 +1276,9 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
     let sequence = Arc::new((Mutex::new(EventState::default()), Condvar::new()));
     let seq = sequence.clone();
     let catalog_profile = catalog.as_ref().map(|binding| binding.identity);
+    #[cfg(windows)]
+    let background_hotkey_settings=if tray_service.is_some(){catalog.as_ref().map(|binding|binding.settings_path())}else{None};
+
     let mut catalog_worker = CatalogWorker::new(catalog, sender.clone());
     std::thread::Builder::new()
         .name("lf-core-events".into())
@@ -1267,6 +1357,12 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
         tray_owned: tray_service.is_some(),
         #[cfg(windows)]
         tray_control: tray_service.as_ref().map(|service| service.events()),
+        #[cfg(windows)]
+        background_hotkeys_supported:background_hotkey_settings.is_some(),
+        #[cfg(windows)]
+        background_hotkey_settings,
+        #[cfg(not(windows))]
+        background_hotkeys_supported:false,
         #[cfg(not(windows))]
         tray_owned: false,
         endpoint,
@@ -1365,6 +1461,30 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
 mod tests {
     use super::*;
     use meliora_test_support::TestDir;
+    #[test]
+    fn background_hotkey_claim_requires_exact_enabled_bound_settings() {
+        use meliora_settings::shortcuts::ShortcutAction;
+        let dir=meliora_test_support::TestDir::new("lf-background-shortcut-approval");
+        let path=dir.join("settings.json");
+        let expected=ShortcutAction::GLOBAL_ACTIONS.map(|action|action.default_binding().to_string());
+        let mut doc=serde_json::json!({"interface":{"global_shortcuts_enabled":true,
+            "global_shortcuts":expected,"tray_enabled":true,"desktop_lyrics":false}});
+        let save=|doc:&serde_json::Value|fs::write(&path,serde_json::to_vec(doc).unwrap()).unwrap();
+        save(&doc);
+        assert!(read_approved_global_hotkeys(&path,&expected).is_ok());
+        let mut stale=expected.clone();
+        stale[0]="Ctrl+Alt+F6".into();
+        assert!(read_approved_global_hotkeys(&path,&stale).is_err());
+        doc["interface"]["desktop_lyrics"]=serde_json::json!(true);save(&doc);
+        assert!(read_approved_global_hotkeys(&path,&expected).is_err());
+        doc["interface"]["desktop_lyrics"]=serde_json::json!(false);
+        doc["interface"]["global_shortcuts_enabled"]=serde_json::json!(false);save(&doc);
+        assert!(read_approved_global_hotkeys(&path,&expected).is_err());
+        doc["interface"]["global_shortcuts_enabled"]=serde_json::json!(true);
+        doc["interface"]["global_shortcuts"][1]=serde_json::json!(expected[0]);save(&doc);
+        assert!(read_approved_global_hotkeys(&path,&expected).is_err());
+    }
+
     #[test]
     fn private_endpoint_roundtrip_and_single_host_lock() {
         let profile = TestDir::new("lf-core-ipc");

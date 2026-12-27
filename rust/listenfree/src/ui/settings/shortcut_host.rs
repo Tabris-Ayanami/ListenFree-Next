@@ -103,13 +103,25 @@ fn global_keys(snapshot: &ShortcutHostSnapshot) -> [Option<CanonicalShortcut>; 5
     })
 }
 #[cfg(windows)]
+pub(crate) fn restore_saved_global(cx: &mut App) -> bool {
+    let settings = cx.global::<SettingsGlobal>().model.clone();
+    let desired = configured(settings.read(cx));
+    let restored=match crate::tray::replace_global_hotkeys(desired.global_enabled,global_keys(&desired)) {
+        Ok(())=>true,
+        Err(e)=>{tracing::warn!("global shortcuts: {e}");false}
+    };
+    settings.update(cx,|_,cx|cx.notify());
+    cx.refresh_windows();
+    restored
+}
+#[cfg(windows)]
 pub(crate) fn register_saved_global(cx: &mut App) {
     let settings = cx.global::<SettingsGlobal>().model.clone();
     let desired = configured(settings.read(cx));
-    if let Err(e) =
-        crate::tray::replace_global_hotkeys(desired.global_enabled, global_keys(&desired))
-    {
-        tracing::warn!("global shortcuts: {e}");
+    // A newly opened GUI must first confirm release of the same core's
+    // background lease. No registration race or silent partial bindings.
+    if !crate::tray::begin_startup_hotkey_handback(cx) {
+        restore_saved_global(cx);
     }
     // External settings edits, imports and reset must update registration too.
     let mut previous = (desired.global_enabled, global_keys(&desired));
@@ -120,6 +132,7 @@ pub(crate) fn register_saved_global(cx: &mut App) {
             return;
         }
         previous = wanted;
+        if crate::tray::hotkey_handoff_busy() { return; }
         let actual = crate::tray::global_hotkeys_bindings();
         if wanted.0 == crate::tray::global_hotkeys_enabled() && (!wanted.0 || wanted.1 == actual) {
             return;

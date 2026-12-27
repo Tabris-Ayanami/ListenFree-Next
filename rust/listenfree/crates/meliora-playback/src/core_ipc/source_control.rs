@@ -245,6 +245,7 @@ mod tests {
             history_owned: false,
             system_media_owned: false,
             tray_owned: false,
+            background_hotkeys_supported:false,
             metadata: None,
             last_error: None,
             failure: None,

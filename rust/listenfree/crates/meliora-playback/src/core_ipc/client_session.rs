@@ -59,7 +59,8 @@ impl LocalClientSession {
         ensure!(response.snapshot.as_ref().unwrap().idle_power_owned == self.snapshot().idle_power_owned
             && response.snapshot.as_ref().unwrap().history_owned == self.snapshot().history_owned
             && response.snapshot.as_ref().unwrap().system_media_owned == self.snapshot().system_media_owned
-            && response.snapshot.as_ref().unwrap().tray_owned == self.snapshot().tray_owned,
+            && response.snapshot.as_ref().unwrap().tray_owned == self.snapshot().tray_owned
+            && response.snapshot.as_ref().unwrap().background_hotkeys_supported == self.snapshot().background_hotkeys_supported,
             "core background ownership changed; reopen the GUI to reconnect safely");
         let update = self.ingest(response)?;
         self.client = replacement;

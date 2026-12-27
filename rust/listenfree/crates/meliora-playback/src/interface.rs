@@ -87,6 +87,14 @@ impl PlaybackInterface {
         self.remote.as_ref().filter(|r| r.tray_owned()).map(|r|r.tray_request(enabled,style)).transpose()
     }
 
+    #[cfg(windows)]
+    pub fn remote_background_hotkeys_supported(&self)->bool {
+        self.remote.as_ref().is_some_and(|remote|remote.background_hotkeys_supported())
+    }
+    #[cfg(windows)]
+    pub fn remote_background_hotkey_request(&self,action:crate::core_ipc::CoreBackgroundHotkeyAction)->anyhow::Result<Option<crate::core_ipc::CoreBackgroundHotkeyRequest>> {
+        self.remote.as_ref().filter(|remote|remote.background_hotkeys_supported()).map(|remote|remote.background_hotkey_request(action)).transpose()
+    }
     pub fn remote_spectrum_profile(&self) -> Option<std::path::PathBuf> {
         self.remote.as_ref().map(|v|v.profile().to_owned())
     }

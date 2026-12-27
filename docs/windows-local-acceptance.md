@@ -282,8 +282,13 @@ tray use Play/Pause, Previous, Next, and observe title/artist tooltip updates;
 click the icon to reopen the GUI, close again, then use the native Settings
 menu entry. Confirm the same queue/item/time and authorized source profile,
 no second audio device, no second icon, and no new UI executable path.
-Enable global shortcuts or desktop lyrics and confirm hide retains these
-original services rather than unloading them. Close-to-tray disabled must
+Enable the original five global shortcuts with desktop lyrics disabled.
+Close to tray; verify the GUI exits only after successful handoff, and use all
+five shortcuts while the core plays. Reopen and confirm app-scope precedence,
+capture/edit, and no duplicate global action. Reopen immediately during a
+handoff and verify the GUI remains available. Registration conflicts or an
+unconfirmed handoff must retain the GUI; desktop lyrics still prevent unload.
+Close-to-tray disabled must
 instead respect the original exit confirmation and stop the whole player.
 Use tray **Quit** both with and without an attached GUI; verify the core's
 process/endpoint/icon/session disappear after normal persistence and next
@@ -363,7 +368,7 @@ B 站已登录并开启来源、洛雪合法歌词源已明确授权并重新连
 
 - 在独立便携配置中核对顶栏下载图标、右侧 450px 玻璃抽屉，搜索／在线歌单／混合歌单／播放详情的规格弹窗，以及原设置页 1–6 并发、命名、同名策略、标签及独立歌词选项。禁用下载必须停止接受新任务，但允许已排任务结束；取消、清空记录不得删除已完成文件。
 - 本机开发专用合成回环测试（包含真实 PCM 保存、MP3/FLAC 标签回读、断点关闭重开、拒绝错误范围和错误格式）：使用同一 MSVC 工具链，在 `rust/listenfree` 运行 `cargo +1.100.1-x86_64-pc-windows-msvc test --locked --features online_sources,listenfree_source_smoke -p meliora -p meliora-core --lib --bins download`。不要用 smoke feature 构建正常便携发布物。实际界面如需验证账号源，仅使用本人有权保存的自有或已授权音频；检查暂停、重启后重新连接并恢复、撤销授权后停止、同名跳过／重命名／覆盖、完成文件定位和对本次生成样本确认后移入回收站。原版「尝试其他音源」仍待独立授权接入，不应假成功。
-- 独立核心模式下播放音频并开始下载，隐藏界面：下载中不得杀掉在途任务；结束／暂停并持久化后，如无桌面歌词、全局快捷键、第二个窗口或其他既有阻塞，已隐藏界面可卸载。用托盘立即重新打开，核验没有被过期卸载请求关闭，队列、进度及音频仍连续。云端未实测 Windows WASAPI、GPU、内存或功耗。
+- 独立核心模式下播放音频并开始下载，隐藏界面：下载中不得杀掉在途任务；结束／暂停并持久化后，如无桌面歌词、第二个窗口或其他既有阻塞，且全局快捷键已关闭或确认完成后台交接，已隐藏界面可卸载。用托盘立即重新打开，核验没有被过期卸载请求关闭，队列、进度及音频仍连续。云端未实测 Windows WASAPI、GPU、内存或功耗。
 
 ### 重复歌曲只读检查
 

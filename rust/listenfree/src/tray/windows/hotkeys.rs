@@ -2,7 +2,8 @@
 //! message-only tray receiver. Reuse registered identities and stage new
 //! registrations before releasing old ones: a conflict never silently changes
 //! the working group. All calls run on the application's UI message thread.
-use crate::ui::settings::shortcut_capture::model::{CanonicalShortcut, OemKey, PhysicalKey};
+use meliora_settings::shortcuts::{CanonicalShortcut, NativeShortcut as NativeKey,
+    native_windows_shortcut as native};
 use std::sync::{
     Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -13,64 +14,6 @@ use windows::Win32::{
         HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
     },
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct NativeKey {
-    modifiers: u32,
-    vk: u32,
-}
-
-fn native(key: CanonicalShortcut) -> NativeKey {
-    let m = key.modifiers;
-    let vk = match key.key {
-        PhysicalKey::Letter(c) => c.to_ascii_uppercase() as u32,
-        PhysicalKey::Digit(d) => 0x30 + u32::from(d),
-        PhysicalKey::NumpadDigit(d) => 0x60 + u32::from(d),
-        PhysicalKey::Function(n) => 0x70 + u32::from(n) - 1,
-        PhysicalKey::Left => 0x25,
-        PhysicalKey::Up => 0x26,
-        PhysicalKey::Right => 0x27,
-        PhysicalKey::Down => 0x28,
-        PhysicalKey::Home => 0x24,
-        PhysicalKey::End => 0x23,
-        PhysicalKey::PageUp => 0x21,
-        PhysicalKey::PageDown => 0x22,
-        PhysicalKey::Insert => 0x2d,
-        PhysicalKey::Delete => 0x2e,
-        PhysicalKey::Space => 0x20,
-        PhysicalKey::Tab => 0x09,
-        PhysicalKey::Backspace => 0x08,
-        PhysicalKey::Enter => 0x0d,
-        PhysicalKey::Esc => 0x1b,
-        PhysicalKey::MediaPlayPause => 0xb3,
-        PhysicalKey::MediaNext => 0xb0,
-        PhysicalKey::MediaPrevious => 0xb1,
-        PhysicalKey::MediaStop => 0xb2,
-        PhysicalKey::VolumeUp => 0xaf,
-        PhysicalKey::VolumeDown => 0xae,
-        PhysicalKey::VolumeMute => 0xad,
-        PhysicalKey::Oem(oem) => match oem {
-            OemKey::Equal => 0xbb,
-            OemKey::Minus => 0xbd,
-            OemKey::LeftBracket => 0xdb,
-            OemKey::RightBracket => 0xdd,
-            OemKey::Backslash => 0xdc,
-            OemKey::Semicolon => 0xba,
-            OemKey::Apostrophe => 0xde,
-            OemKey::Comma => 0xbc,
-            OemKey::Period => 0xbe,
-            OemKey::Slash => 0xbf,
-            OemKey::Backquote => 0xc0,
-        },
-    };
-    NativeKey {
-        modifiers: (m.alt as u32)
-            | ((m.ctrl as u32) << 1)
-            | ((m.shift as u32) << 2)
-            | ((m.meta as u32) << 3),
-        vk,
-    }
-}
 
 #[derive(Clone, Copy)]
 struct Registered {

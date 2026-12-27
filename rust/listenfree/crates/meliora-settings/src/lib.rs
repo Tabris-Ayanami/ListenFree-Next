@@ -4,6 +4,7 @@ pub mod interface;
 pub mod playback;
 pub mod replaygain;
 pub mod scan;
+pub mod shortcuts;
 pub mod update;
 
 use std::{

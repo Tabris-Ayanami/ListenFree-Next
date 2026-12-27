@@ -41,7 +41,7 @@ impl LocalMirror {
             ensure!(last.authorized_source_profile == current.authorized_source_profile,
                 "core source profile changed");
             ensure!(last.catalog_profile == current.catalog_profile, "core library profile changed");
-            ensure!(last.idle_power_owned == current.idle_power_owned && last.history_owned == current.history_owned && last.system_media_owned == current.system_media_owned && last.tray_owned == current.tray_owned,
+            ensure!(last.idle_power_owned == current.idle_power_owned && last.history_owned == current.history_owned && last.system_media_owned == current.system_media_owned && last.tray_owned == current.tray_owned && last.background_hotkeys_supported == current.background_hotkeys_supported,
                 "core background ownership changed; reopen the GUI");
         }
         let same_host = self
@@ -283,6 +283,7 @@ mod tests {
             history_owned: false,
             system_media_owned: false,
             tray_owned: false,
+            background_hotkeys_supported:false,
             metadata: Some(DisplayMetadata {
                 title: Some("diagnostic".into()),
                 artist: None,
@@ -345,8 +346,9 @@ mod tests {
         wire.as_object_mut().unwrap().remove("idle_power_owned");
         wire.as_object_mut().unwrap().remove("history_owned");
         wire.as_object_mut().unwrap().remove("tray_owned");
+        wire.as_object_mut().unwrap().remove("background_hotkeys_supported");
         let legacy:Snapshot=serde_json::from_value(wire).unwrap();
-        assert!(!legacy.idle_power_owned && !legacy.history_owned && !legacy.tray_owned);
+        assert!(!legacy.idle_power_owned && !legacy.history_owned && !legacy.tray_owned && !legacy.background_hotkeys_supported);
         let queue=Arc::new(RwLock::new(Arc::new(Vec::new())));
         let mut mirror=LocalMirror::new(queue.clone());
         mirror.ingest(legacy).unwrap();

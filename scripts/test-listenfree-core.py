@@ -89,6 +89,11 @@ def exercise(executable, profile, log, channels):
         launch()
         initial = request("snapshot")
         assert initial["version"] >= 3, "relative controls require protocol v3 or newer"
+        assert not initial.get("background_hotkeys_supported", False)
+        # A standalone diagnostic core has no bound GUI settings or tray.
+        request("claim_background_hotkeys", accepted=False, lease=[1]*16,
+                bindings=["Ctrl+Alt+F5","Ctrl+Alt+Left","Ctrl+Alt+Right","Ctrl+Alt+Up","Ctrl+Alt+Down"])
+        request("release_background_hotkeys", accepted=False, lease=None)
         duplicate = subprocess.run([str(executable), "serve", str(profile)],
                                    capture_output=True, timeout=5)
         assert duplicate.returncode != 0, "second host unexpectedly started"

@@ -34,7 +34,11 @@ mod macos;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::{global_hotkeys_available, global_hotkeys_enabled, replace_global_hotkeys, global_hotkey_event_current, global_hotkey_error, global_hotkeys_bindings};
+pub(crate) use windows::{global_hotkeys_enabled, replace_global_hotkeys, global_hotkey_event_current, global_hotkey_error, global_hotkeys_bindings};
+#[cfg(windows)]
+pub(crate) fn global_hotkeys_available()->bool {
+    !hotkey_handoff_busy()&&windows::global_hotkeys_available()
+}
 
 use cntp_i18n::tr;
 use gpui::{AnyWindowHandle, App, Entity, Window};
@@ -367,40 +371,196 @@ pub(crate) fn reconsider_hidden_interface(cx:&mut App){
     {
         let Some(token)=cx.try_global::<HiddenIntent>().copied().and_then(HiddenIntent::token)else{return;};
         cx.spawn(async move|cx|{
-            cx.background_executor().timer(Duration::from_millis(50)).await;
-            cx.update(|cx|{
-                if !cx.try_global::<HiddenIntent>().is_some_and(|intent|intent.matches(token)){return;}
-                let Some(handle)=crate::ui::app::find_main_window(cx)else{return;};
-                let id=AnyWindowHandle::from(handle).window_id();
-                // Do not infer invisibility from a failed native handle lookup.
-                let visible=handle.update(cx,|_,window,_|platform_window_visible(window));
-                if visible.ok()==Some(false){let _=try_detach_to_core(cx,id);}
-            });
+            // ShowWindowAsync can still be pending at the first tick. Allow
+            // one bounded follow-up, never poll a visible or reopened GUI.
+            for delay in [50,100] {
+                cx.background_executor().timer(Duration::from_millis(delay)).await;
+                let retry=cx.update(|cx|{
+                    if !cx.try_global::<HiddenIntent>().is_some_and(|intent|intent.matches(token)){return false;}
+                    let Some(handle)=crate::ui::app::find_main_window(cx)else{return false;};
+                    let id=AnyWindowHandle::from(handle).window_id();
+                    // Do not infer invisibility from a failed native handle lookup.
+                    match handle.update(cx,|_,window,_|platform_window_visible(window)).ok() {
+                        Some(false)=>{let _=try_detach_to_core(cx,id);false}
+                        Some(true)=>true,
+                        None=>false,
+                    }
+                });
+                if !retry {break;}
+            }
         }).detach();
     }
     #[cfg(not(windows))]
     let _=cx;
 }
 
+#[cfg(windows)]
+static HOTKEY_HANDOFF_BUSY:AtomicBool=AtomicBool::new(false);
+
+#[cfg(windows)]
+pub(crate) fn hotkey_handoff_busy()->bool {
+    HOTKEY_HANDOFF_BUSY.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+fn handoff_chinese(cx:&App)->bool {
+    let language=&cx.global::<SettingsGlobal>().model.read(cx).interface.language;
+    language.is_empty()||language.starts_with("zh")
+}
+
+#[cfg(windows)]
+fn hotkey_handoff_finished(cx:&mut App,release_confirmed:bool)->bool {
+    let zh=handoff_chinese(cx);
+    if release_confirmed {
+        HOTKEY_HANDOFF_BUSY.store(false,Ordering::Release);
+        let restored=crate::ui::settings::shortcut_host::restore_saved_global(cx);
+        if !restored {
+            meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::error(
+                if zh {"全局快捷键恢复失败，界面已保留，请检查快捷键设置。"} else {
+                    "Global shortcuts could not be restored. The interface remains available."
+                }.into()));
+        }
+        restored
+    } else {
+        // Never register a second, possibly different set while the core
+        // might still own the previous lease. Keep the interface available
+        // and do not pretend global shortcut settings are usable.
+        meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::error(
+            if zh {"后台快捷键交接未确认，请退出播放器后重新打开。"} else {
+                "Background shortcut handback could not be confirmed. Quit and reopen the player."
+            }.into()));
+        cx.global::<SettingsGlobal>().model.clone().update(cx,|_,cx|cx.notify());
+        cx.refresh_windows();
+        false
+    }
+}
+
+#[cfg(windows)]
+async fn confirmed_hotkey_release(request:meliora_playback::core_ipc::CoreBackgroundHotkeyRequest)->bool {
+    // Release is idempotent and scoped to the same host instance/lease.
+    // A bounded retry can resolve a timeout without guessing ownership.
+    for _ in 0..2 {
+        let ticket=request.clone();
+        if matches!(meliora_core::RUNTIME.spawn_blocking(move||ticket.execute()).await,Ok(Ok(()))) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+pub(crate) fn begin_startup_hotkey_handback(cx:&mut App)->bool {
+    use meliora_playback::core_ipc::CoreBackgroundHotkeyAction;
+    let request=cx.global::<PlaybackInterface>().remote_background_hotkey_request(
+        CoreBackgroundHotkeyAction::Release{lease:None});
+    let request=match request {
+        Ok(None)=>return false, // in-process or older compatible core
+        Ok(Some(request))=>request,
+        Err(_)=>{
+            HOTKEY_HANDOFF_BUSY.store(true,Ordering::Release);
+            hotkey_handoff_finished(cx,false);return true;
+        }
+    };
+    if HOTKEY_HANDOFF_BUSY.swap(true,Ordering::AcqRel) { return true; }
+    cx.spawn(async move|cx|{
+        let confirmed=confirmed_hotkey_release(request).await;
+        cx.update(|cx|{
+            hotkey_handoff_finished(cx,confirmed);
+            if confirmed { reconsider_hidden_interface(cx); }
+        });
+    }).detach();
+    true
+}
+
+#[cfg(windows)]
+fn begin_background_hotkey_handoff(cx:&mut App,main_id:gpui::WindowId) {
+    use meliora_playback::core_ipc::CoreBackgroundHotkeyAction;
+    use meliora_settings::shortcuts::{CanonicalShortcut,validated_global_group};
+    let Some(hidden_token)=cx.try_global::<HiddenIntent>().copied().and_then(HiddenIntent::token)else{return};
+    if hotkey_handoff_busy(){return;}
+    // Only this actual, explicitly enabled GUI group can be transferred.
+    let setting=&cx.global::<SettingsGlobal>().model.read(cx).interface;
+    if !setting.global_shortcuts_enabled || setting.desktop_lyrics || !setting.tray_enabled {return;}
+    let Ok(keys)=validated_global_group(&setting.global_shortcuts)else{return};
+    if !global_hotkeys_enabled()||global_hotkeys_bindings()!=keys{return;}
+    let bindings=keys.map(|key|key.map(CanonicalShortcut::format_portable).unwrap_or_default());
+    if !cx.global::<PlaybackInterface>().remote_background_hotkeys_supported(){return;}
+    let lease=rand::random::<[u8;16]>();
+    if lease==[0;16]{return;}
+    let player=cx.global::<PlaybackInterface>();
+    let Ok(Some(claim))=player.remote_background_hotkey_request(
+        CoreBackgroundHotkeyAction::Claim {lease,bindings:bindings.clone()})else{return};
+    let Ok(Some(release))=player.remote_background_hotkey_request(
+        CoreBackgroundHotkeyAction::Release {lease:Some(lease)})else{return};
+    let expected_instance=claim.instance();
+    if release.instance()!=expected_instance{return;}
+    // The core re-reads the exact persisted opt-in and canonical bindings.
+    meliora_settings::flush_pending_settings();
+    if HOTKEY_HANDOFF_BUSY.swap(true,Ordering::AcqRel){return;}
+    if replace_global_hotkeys(false,[None;5]).is_err() {
+        hotkey_handoff_finished(cx,true);
+        return;
+    }
+    cx.spawn(async move|cx|{
+        let claimed=matches!(meliora_core::RUNTIME.spawn_blocking(move||claim.execute()).await,Ok(Ok(())));
+        let detach=cx.update(|cx|{
+            if !claimed || !cx.try_global::<HiddenIntent>().is_some_and(|intent|intent.matches(hidden_token)){return false;}
+            let Some(handle)=crate::ui::app::find_main_window(cx)else{return false};
+            if AnyWindowHandle::from(handle).window_id()!=main_id
+                || handle.update(cx,|_,window,_|platform_window_visible(window)).ok()!=Some(false){return false;}
+            let s=&cx.global::<SettingsGlobal>().model.read(cx).interface;
+            let still_current=s.global_shortcuts_enabled && validated_global_group(&s.global_shortcuts).ok()==Some(keys);
+            let player=cx.global::<PlaybackInterface>();
+            let same_instance=player.remote_background_hotkey_request(CoreBackgroundHotkeyAction::Release{lease:Some(lease)})
+                .ok().flatten().is_some_and(|ticket|ticket.instance()==expected_instance);
+            let core_owns=same_instance&&tray_available() && player.remote_tray_profile().is_some();
+            let secondary=cx.windows().iter().any(|window|window.window_id()!=main_id);
+            #[cfg(feature="online_sources")]
+            let secondary=secondary||crate::ui::downloads::busy(cx);
+            if still_current&&meliora_playback::can_unload_interface(core_owns&&s.tray_enabled,false,s.desktop_lyrics,
+                secondary,crate::ui::close_request::pending(cx)) {
+                cx.quit(); // successful lease belongs to the surviving core
+                true
+            }else{false}
+        });
+        if detach{return;}
+        let released=confirmed_hotkey_release(release).await;
+        cx.update(|cx|{
+            let restored=hotkey_handoff_finished(cx,released);
+            if restored && !claimed && cx.try_global::<HiddenIntent>().is_some_and(|intent|intent.matches(hidden_token)) {
+                meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(
+                    if handoff_chinese(cx) {"后台快捷键接管未成功，已恢复原快捷键并保留隐藏界面。"} else {
+                        "Background hotkey handoff was not accepted; shortcuts were restored and the interface remains hidden."
+                    }.into()));
+            }
+        });
+    }).detach();
+}
+
 /// Core tray is a genuine reopen entry point, so release all GUI/GPU
 /// resources when doing so cannot remove a still-active original UI feature.
-/// Global hotkeys and desktop lyrics temporarily retain the hidden GUI until
-/// those services are migrated as well. Do not close secondary windows.
+/// The core may take the exact user-enabled shortcut group after a confirmed
+/// hidden handoff. Desktop lyrics and secondary windows still retain UI.
 fn try_detach_to_core(cx: &mut App, main_id: gpui::WindowId) -> bool {
     #[cfg(windows)]
     {
         let core_owns = tray_available() && cx.global::<PlaybackInterface>().remote_tray_profile().is_some();
         let settings = cx.global::<SettingsGlobal>().model.read(cx);
-        let global_keys = settings.interface.global_shortcuts_enabled || global_hotkeys_enabled();
+        let global_keys = settings.interface.global_shortcuts_enabled || global_hotkeys_enabled() || hotkey_handoff_busy();
         let desktop_lyrics = settings.interface.desktop_lyrics;
         let secondary_window = cx.windows().iter().any(|window| window.window_id() != main_id);
         #[cfg(feature="online_sources")]
         let secondary_window=secondary_window||crate::ui::downloads::busy(cx); // preserve active user downloads on UI hide
-        if meliora_playback::can_unload_interface(core_owns && settings.interface.tray_enabled, global_keys, desktop_lyrics,
-            secondary_window, crate::ui::close_request::pending(cx))
-        {
-            cx.quit(); // normal UI exit, not explicit whole-player quit
-            return true;
+        let eligible=meliora_playback::can_unload_interface(core_owns&&settings.interface.tray_enabled,false,desktop_lyrics,
+            secondary_window,crate::ui::close_request::pending(cx));
+        if eligible {
+            if !global_keys {
+                cx.quit(); // normal UI exit, not explicit whole-player quit
+                return true;
+            }
+            // This starts only once the real hidden-window intent exists.
+            // If keys cannot be transferred the hidden GUI keeps them.
+            begin_background_hotkey_handoff(cx,main_id);
         }
     }
     #[cfg(not(windows))]
@@ -420,6 +580,8 @@ pub fn handle_close_request(window: &mut Window, cx: &mut App) -> bool {
         note_hidden_intent(cx,true);
         platform_hide_window(window);
         note_platform_window(window);
+        #[cfg(windows)]
+        reconsider_hidden_interface(cx);
         // 主窗口完全隐藏到托盘：UI 不可见，主动排空活动封面瓦片与大图背景，
         // 推进回收漏斗（封面 5s / 大图 1s 年龄门），为后台播放常驻省出 40~60MB 显存与堆提交。
         crate::ui::components::managed_image::render_cache_shrink(0);
@@ -537,6 +699,8 @@ fn hide_main_window(cx: &mut App) {
         #[cfg(windows)]
         note_hidden_intent(cx,true);
         let _ = handle.update(cx, |_, window, _| platform_hide_window(window));
+        #[cfg(windows)]
+        reconsider_hidden_interface(cx);
         crate::ui::components::managed_image::render_cache_shrink(0);
         crate::ui::components::managed_image::backdrop_cache_shrink(0);
     }

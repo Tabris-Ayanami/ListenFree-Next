@@ -110,9 +110,12 @@ the exact same verified sibling with the same authenticated profile/mode.
 The shell worker owns no render device and updates the original tooltip
 from authoritative track/metadata events. Explorer recovery uses the original
 bounded retry/30-second probe cadence plus the native TaskbarCreated broadcast.
-The original close-to-tray setting may fully unload the interface when there
-are no enabled global shortcuts, desktop lyrics or other UI windows. Those
-features retain the hidden GUI until they can be migrated without loss.
+The original close-to-tray setting may fully unload the interface. If global
+shortcuts are enabled, only a confirmed handoff of the exact saved five-key
+group to the core HWND permits unloading; a fresh GUI confirms handback
+before re-registering its local group. A conflict, stale settings, old host
+or failed handoff preserves the GUI path. Desktop lyrics and other UI
+windows still retain the hidden GUI.
 With the native tray, disabling close-to-tray retains original full-player
 exit semantics. Ordinary UI restart/crash still detaches. If native icon
 initialization fails or a legacy core is attached, the existing GUI tray
