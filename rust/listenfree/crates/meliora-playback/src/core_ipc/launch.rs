@@ -1,5 +1,7 @@
 //! Explicit independent-core startup and reconnect. No installation, startup
 //! registration, global services, PATH lookup or in-process audio fallback.
+mod recovery;
+pub(super) use recovery::Recovery;
 use super::{Action, CoreClient, Request, catalog_profile_identity, endpoint, source_profile_identity};
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -127,14 +129,21 @@ fn ready(profile: &Path, mode: CoreLaunchMode) -> Result<bool> {
     Ok(true)
 }
 
-fn reap(child: Option<Child>) {
+fn reap(child: Option<Child>, dir: &Path, mode: CoreLaunchMode, ready: bool) {
     if let Some(mut child) = child {
         // Only reap a child launched by this invocation. We never stop a
         // previously running host or kill a host on UI disconnect.
+        let watch = if ready {
+            recovery::ChildIdentity::capture(&mut child, dir, mode)
+        } else {
+            None
+        };
         let _ = thread::Builder::new()
             .name("lf-core-child-reaper".into())
             .spawn(move || {
-                let _ = child.wait();
+                if let (Some(identity), Ok(status)) = (watch, child.wait()) {
+                    identity.exited(status.success());
+                }
             });
     }
 }
@@ -172,13 +181,26 @@ pub fn ensure_core_running(profile: &Path, mode: CoreLaunchMode) -> Result<()> {
         return Ok(());
     }
 
+    let probe = endpoint::try_profile_lock(&dir, "host.lock")?;
+    start_under_launch_lock(profile, mode, &dir, deadline, probe)
+}
+
+/// Caller holds launch.lock until the child authenticates. Passing the
+/// already-held host lock keeps recovery checks adjacent to the spawn.
+fn start_under_launch_lock(
+    profile: &Path,
+    mode: CoreLaunchMode,
+    dir: &Path,
+    deadline: Instant,
+    probe: Option<std::fs::File>,
+) -> Result<()> {
     let mut child = None;
     let result = (|| -> Result<()> {
         // Never start a second process if the old host holds its lock but
         // isn't ready (including incompatible or failed authentication).
         // A concurrently starting manual host may win after releasing this
         // probe; the child itself still takes the exclusive host lock.
-        if let Some(probe) = endpoint::try_profile_lock(&dir, "host.lock")? {
+        if let Some(probe) = probe {
             let core = sibling(&std::env::current_exe()?)?;
             drop(probe);
             child = Some(launch(&core, profile, mode)?);
@@ -192,7 +214,7 @@ pub fn ensure_core_running(profile: &Path, mode: CoreLaunchMode) -> Result<()> {
             {
                 // If a manual host won the race, wait for its endpoint rather
                 // than assuming the losing child failure means no core exists.
-                if endpoint::try_profile_lock(&dir, "host.lock")?.is_some() {
+                if endpoint::try_profile_lock(dir, "host.lock")?.is_some() {
                     // Recheck readiness after observing the lock, in case the
                     // other launch just completed instead of failing.
                     if ready(profile, mode)? {
@@ -208,7 +230,7 @@ pub fn ensure_core_running(profile: &Path, mode: CoreLaunchMode) -> Result<()> {
             thread::sleep(Duration::from_millis(80));
         }
     })();
-    reap(child);
+    reap(child, dir, mode, result.is_ok());
     result
 }
 
@@ -229,6 +251,10 @@ impl CoreShutdownRequest {
 
     pub fn execute(self) -> Result<()> {
         let dir = endpoint::state_directory(&self.profile, false)?;
+        // Serialize with recovery. A launch between dropping the host probe
+        // and the child acquiring it must never be reported as a clean quit.
+        let _launcher = endpoint::try_profile_lock(&dir, "launch.lock")?
+            .context("playback core startup in progress; reconnect before exiting")?;
         // No live core is already the desired result. Do not restart it, and
         // do not delete endpoint files or terminate an arbitrary process.
         if endpoint::try_profile_lock(&dir, "host.lock")?.is_some() {
@@ -281,6 +307,15 @@ impl CoreShutdownRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_quit_does_not_confirm_an_incomplete_startup() {
+        let profile = meliora_test_support::TestDir::new("lf-quit-during-recovery");
+        let dir = endpoint::state_directory(profile.path(), true).unwrap();
+        let _launch = endpoint::try_profile_lock(&dir, "launch.lock").unwrap().unwrap();
+        let ticket = CoreShutdownRequest::new(profile.path().to_owned(), [1; 16], None);
+        assert!(ticket.execute().is_err());
+    }
+
     #[test]
     fn explicit_quit_does_not_send_to_replacement_host() {
         use meliora_test_support::TestDir;

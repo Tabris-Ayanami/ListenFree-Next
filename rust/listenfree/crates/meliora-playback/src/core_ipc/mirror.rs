@@ -49,6 +49,7 @@ impl LocalMirror {
             .as_ref()
             .is_some_and(|old| old.instance == current.instance);
         if let Some(old) = self.last.as_ref().filter(|_| same_host) {
+            ensure!(current.process_id == old.process_id, "core PID changed within one instance");
             ensure!(
                 current.cursor >= old.cursor && current.queue_revision >= old.queue_revision,
                 "stale core snapshot"
@@ -265,6 +266,7 @@ mod tests {
     ) -> Snapshot {
         Snapshot {
             version: super::super::endpoint::ENDPOINT_VERSION,
+            process_id: 0,
             instance: [instance; 16],
             cursor,
             queue_revision: revision,
@@ -309,6 +311,25 @@ mod tests {
             authorized: None,
         }
     }
+    #[test]
+    fn legacy_host_reconnect_does_not_inherit_process_ownership() {
+        let mut mirror = LocalMirror::new(Arc::new(RwLock::new(Arc::new(Vec::new()))));
+        let first = snapshot(1, 2, 5, Some(vec![entry(10, "local-a.wav")]));
+        let mut wire = serde_json::to_value(first).unwrap();
+        wire.as_object_mut().unwrap().remove("process_id");
+        let old: Snapshot = serde_json::from_value(wire).unwrap();
+        assert_eq!(old.process_id, 0);
+        mirror.ingest(old).unwrap();
+        let mut changed = snapshot(1, 2, 6, None);
+        changed.process_id = 123;
+        assert!(mirror.ingest(changed).is_err());
+        assert_eq!(mirror.snapshot().unwrap().process_id, 0);
+        let mut next = snapshot(2, 1, 1, Some(vec![entry(10, "local-a.wav")]));
+        next.process_id = 123;
+        mirror.ingest(next).unwrap();
+        assert_eq!(mirror.snapshot().unwrap().process_id, 123);
+    }
+
     #[test]
     fn smart_mix_state_crosses_snapshot_boundary_without_stale_animation() {
         let queue = Arc::new(RwLock::new(Arc::new(Vec::new())));

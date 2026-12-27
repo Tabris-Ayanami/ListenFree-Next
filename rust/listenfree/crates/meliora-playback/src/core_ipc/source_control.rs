@@ -251,6 +251,7 @@ mod tests {
         };
         let mut snapshot = Snapshot {
             version: super::super::endpoint::ENDPOINT_VERSION,
+            process_id: 0,
             instance: [1; 16],
             cursor: 1,
             queue_revision: 1,
