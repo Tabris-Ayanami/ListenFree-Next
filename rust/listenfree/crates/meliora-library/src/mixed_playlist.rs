@@ -2,6 +2,7 @@
 //! signed media URL, source selection, cookie, or playback authority is stored.
 use crate::db::{PlaylistTrackRow, PlaylistTrackSortMethod};
 use sqlx::{SqliteConnection, SqlitePool};
+use meliora_core::catalog_fields::CatalogSourceFields;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,6 +15,8 @@ pub struct OnlineTrackRef {
     pub album_id: Option<String>,
     pub duration_ms: Option<i64>,
     pub artwork: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub source_fields:Option<CatalogSourceFields>,
 }
 
 fn positive_id(id: &str) -> bool {
@@ -26,6 +29,7 @@ fn positive_id(id: &str) -> bool {
 fn valid_identity(provider: &str, id: &str) -> bool {
     match provider {
         "kw" | "wy" => positive_id(id),
+        "kg"=>positive_id(id)||meliora_core::catalog_fields::kugou_hash(id),
         "bili" => id.split_once('_').is_some_and(|(bv, cid)| {
             bv.len() == 12
                 && bv.starts_with("BV")
@@ -67,6 +71,7 @@ fn artwork_ref(value: &str) -> Option<String> {
         "p1.music.126.net" | "p2.music.126.net" if path.split('/').count() == 2 => {}
         "img1.kuwo.cn" | "img2.kuwo.cn" | "img3.kuwo.cn" | "img4.kuwo.cn"
             if path.starts_with("star/albumcover/") || path.starts_with("star/userpl2015/") => {}
+        host @ ("imge.kugou.com"|"c1.kgimg.com") if meliora_core::catalog_fields::kugou_cover_path(host,path)=>{},
         "i0.hdslb.com" | "i1.hdslb.com" | "i2.hdslb.com" | "i3.hdslb.com" => {
             let (hash, _) = path.strip_prefix("bfs/archive/")?.rsplit_once('.')?;
             if !(32..=64).contains(&hash.len()) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -84,6 +89,7 @@ impl OnlineTrackRef {
                 "invalid catalog song identity".into(),
             ));
         }
+        if self.source_fields.as_ref().is_some_and(|fields|!fields.valid_for(&self.provider,&self.catalog_id)){return Err(sqlx::Error::Protocol("invalid typed catalog fields".into()));}
         self.title = display(&self.title);
         if self.title.is_empty() {
             return Err(sqlx::Error::Protocol("empty catalog title".into()));
@@ -192,13 +198,14 @@ async fn append(
     playlist_id: i64,
     track: &OnlineTrackRef,
 ) -> sqlx::Result<bool> {
-    let result=sqlx::query("INSERT INTO online_playlist_item (playlist_id,provider,catalog_id,title,artist,album,album_id,duration_ms,artwork,position)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,MAX(
+    let source_fields=track.source_fields.as_ref().map(serde_json::to_string).transpose().map_err(|_|sqlx::Error::Protocol("invalid catalog fields".into()))?;
+    let result=sqlx::query("INSERT INTO online_playlist_item (playlist_id,provider,catalog_id,title,artist,album,album_id,duration_ms,artwork,source_fields,position)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,MAX(
         COALESCE((SELECT MAX(position) FROM playlist_item WHERE playlist_id=?1),0),
         COALESCE((SELECT MAX(position) FROM online_playlist_item WHERE playlist_id=?1),0))+1)
         ON CONFLICT(playlist_id,provider,catalog_id) DO NOTHING")
         .bind(playlist_id).bind(&track.provider).bind(&track.catalog_id).bind(&track.title).bind(&track.artist)
-        .bind(&track.album).bind(&track.album_id).bind(track.duration_ms).bind(&track.artwork).execute(conn).await?;
+        .bind(&track.album).bind(&track.album_id).bind(track.duration_ms).bind(&track.artwork).bind(source_fields).execute(conn).await?;
     Ok(result.rows_affected() == 1)
 }
 /// Add-only Now Playing favorite choice, bound to the same playlist snapshot
@@ -386,6 +393,7 @@ struct Raw {
     catalog_album_id: Option<String>,
     duration_ms: Option<i64>,
     artwork: Option<String>,
+    source_fields:Option<String>,
 }
 /// One combined sort, with the existing local sort keys and stable item IDs.
 pub async fn list(
@@ -419,12 +427,12 @@ pub async fn list(
     let sql=format!("SELECT * FROM (
        SELECT 0 AS kind,p.id,p.position,t.id AS track_id,t.album_id AS local_album_id,t.location,
           NULL AS provider,NULL AS catalog_id,NULL AS title,NULL AS artist,NULL AS album,NULL AS catalog_album_id,
-          NULL AS duration_ms,NULL AS artwork,t.title_sortable AS title_sort,al.artist_sort AS artist_sort,
+          NULL AS duration_ms,NULL AS artwork,NULL AS source_fields,t.title_sortable AS title_sort,al.artist_sort AS artist_sort,
           al.title_sortable AS album_sort,t.disc_number AS disc,t.track_number AS track_no,
           t.duration AS sort_duration,p.created_at
        FROM playlist_item p JOIN track t ON t.id=p.track_id LEFT JOIN album al ON al.id=t.album_id WHERE p.playlist_id=?1
        UNION ALL
-       SELECT 1 AS kind,p.id,p.position,NULL,NULL,NULL,p.provider,p.catalog_id,p.title,p.artist,p.album,p.album_id,p.duration_ms,p.artwork,
+       SELECT 1 AS kind,p.id,p.position,NULL,NULL,NULL,p.provider,p.catalog_id,p.title,p.artist,p.album,p.album_id,p.duration_ms,p.artwork,p.source_fields,
           p.title,p.artist,p.album,0,0,COALESCE(p.duration_ms/1000,0),p.created_at
        FROM online_playlist_item p WHERE p.playlist_id=?1
        ) ORDER BY {order}");
@@ -449,7 +457,10 @@ pub async fn list(
                     position: r.position,
                 })
             } else {
-                let track = OnlineTrackRef {
+                let source_fields=r.source_fields.as_deref().map(|raw|{
+                    if raw.len()>1024{return Err(err());}serde_json::from_str::<CatalogSourceFields>(raw).map_err(|_|err())
+                }).transpose()?;
+                let track = OnlineTrackRef {source_fields,
                     provider: r.provider.ok_or_else(err)?,
                     catalog_id: r.catalog_id.ok_or_else(err)?,
                     title: r.title.ok_or_else(err)?,
@@ -565,7 +576,7 @@ mod tests {
         testing::{create_test_pool, seed_library},
     };
     fn track(id: &str, title: &str) -> OnlineTrackRef {
-        OnlineTrackRef {
+        OnlineTrackRef {source_fields:None,
             provider: "kw".into(),
             catalog_id: id.into(),
             title: title.into(),
@@ -575,6 +586,28 @@ mod tests {
             duration_ms: Some(2000),
             artwork: None,
         }
+    }
+    #[tokio::test]
+    async fn kugou_public_fields_roundtrip_in_actual_playlist_database(){
+        use meliora_core::catalog_fields::{CatalogSourceFields,KugouFields};
+        let(_dir,pool)=create_test_pool("kg-catalog-fields").await;let mut row=track("42","Synthetic KG");row.provider="kg".into();
+        row.source_fields=Some(CatalogSourceFields::Kugou(KugouFields::new("0123456789abcdef0123456789abcdef".into(),Some("42".into()),Some("81".into()),None,None,None).unwrap()));
+        let id=create_with_online(&pool,"Synthetic KG playlist",row.clone()).await.unwrap();let rows=list(&pool,id,PlaylistTrackSortMethod::Custom).await.unwrap();
+        let MixedPlaylistRow::Catalog(got)=&rows[0] else{panic!("expected catalog track")};assert_eq!(got.track,row);
+        let mut invalid=row.clone();invalid.catalog_id="43".into();assert!(invalid.validated().is_err());let mut wrong=row;wrong.provider="wy".into();assert!(wrong.validated().is_err());
+    }
+    #[tokio::test]
+    async fn provider_schema_upgrade_preserves_existing_ids_and_highwater(){
+        use sqlx::Connection;let mut conn=SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        for query in ["PRAGMA foreign_keys=ON","CREATE TABLE playlist(id INTEGER PRIMARY KEY)","INSERT INTO playlist VALUES(1)"]{sqlx::query(query).execute(&mut conn).await.unwrap();}
+        for migration in [include_str!("../../../migrations/20261226000000_saved_catalog_collection.sql"),include_str!("../../../migrations/20261226000100_online_playlist_item.sql")]{sqlx::raw_sql(migration).execute(&mut conn).await.unwrap();}
+        for i in 1..=5i64{sqlx::query("INSERT INTO online_playlist_item(playlist_id,provider,catalog_id,title,position) VALUES(1,'wy',?,'test',?)").bind(i.to_string()).bind(i).execute(&mut conn).await.unwrap();sqlx::query("INSERT INTO saved_catalog_collection(provider,category,catalog_id,title,position) VALUES('kw','album',?,'test',?)").bind(i.to_string()).bind(i).execute(&mut conn).await.unwrap();}
+        sqlx::query("DELETE FROM online_playlist_item WHERE id>2").execute(&mut conn).await.unwrap();sqlx::query("DELETE FROM saved_catalog_collection").execute(&mut conn).await.unwrap();
+        sqlx::raw_sql(include_str!("../../../migrations/20261227000002_kugou_catalog.sql")).execute(&mut conn).await.unwrap();
+        let row:Vec<(i64,i64)>=sqlx::query_as("SELECT id,position FROM online_playlist_item ORDER BY id").fetch_all(&mut conn).await.unwrap();assert_eq!(row,vec![(1,1),(2,2)]);
+        let a=sqlx::query("INSERT INTO online_playlist_item(playlist_id,provider,catalog_id,title,position) VALUES(1,'kg','42','test',3)").execute(&mut conn).await.unwrap();assert_eq!(a.last_insert_rowid(),6);
+        let b=sqlx::query("INSERT INTO saved_catalog_collection(provider,category,catalog_id,title,position) VALUES('kg','album','42','test',3)").execute(&mut conn).await.unwrap();assert_eq!(b.last_insert_rowid(),6);
+        sqlx::query("DELETE FROM playlist WHERE id=1").execute(&mut conn).await.unwrap();let n:i64=sqlx::query_scalar("SELECT COUNT(*) FROM online_playlist_item").fetch_one(&mut conn).await.unwrap();assert_eq!(n,0);assert!(sqlx::query("PRAGMA foreign_key_check").fetch_all(&mut conn).await.unwrap().is_empty());
     }
     #[tokio::test]
     async fn now_playing_online_favorite_is_add_only_and_refuses_stale_playlist() {

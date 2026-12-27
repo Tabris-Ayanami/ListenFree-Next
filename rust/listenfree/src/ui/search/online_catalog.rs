@@ -107,6 +107,7 @@ pub(crate) fn suggestion_provider(cx:&App)->Option<CatalogProvider>{
     if !is_scope(cx){return None;}
     match cx.try_global::<CatalogHost>().map(|h|h.0.read(cx).state.platform).unwrap_or_default(){
         SearchPlatform::Kw=>Some(CatalogProvider::Kuwo),
+        SearchPlatform::Kg=>Some(CatalogProvider::Kugou),
         SearchPlatform::Wy=>Some(CatalogProvider::Netease),
         _=>None,
     }
@@ -1053,6 +1054,7 @@ impl OnlineCatalog {
         }
         let provider = match self.state.platform {
             SearchPlatform::Kw => CatalogProvider::Kuwo,
+            SearchPlatform::Kg=>CatalogProvider::Kugou,
             SearchPlatform::Wy => CatalogProvider::Netease,
             SearchPlatform::Bili if self.state.bilibili_enabled => CatalogProvider::Bilibili,
             _ => {
@@ -1177,6 +1179,7 @@ impl OnlineCatalog {
         }
         let selected = match self.state.platform {
             SearchPlatform::Kw => Some(CatalogProvider::Kuwo),
+            SearchPlatform::Kg=>Some(CatalogProvider::Kugou),
             SearchPlatform::Wy => Some(CatalogProvider::Netease),
             SearchPlatform::Bili => Some(CatalogProvider::Bilibili),
             _ => None,
@@ -1771,6 +1774,7 @@ impl OnlineCatalog {
         let bili_ready=source_playback_available(CatalogProvider::Bilibili,cx);
         let download_ready=[
             (CatalogProvider::Kuwo,crate::ui::downloads::can_request(CatalogProvider::Kuwo,cx)),
+            (CatalogProvider::Kugou,crate::ui::downloads::can_request(CatalogProvider::Kugou,cx)),
             (CatalogProvider::Netease,crate::ui::downloads::can_request(CatalogProvider::Netease,cx)),
             (CatalogProvider::Bilibili,crate::ui::downloads::can_request(CatalogProvider::Bilibili,cx))];
         let row_view = move |i: usize, row: &CatalogItem, fallback: Option<&str>| {
@@ -1782,7 +1786,7 @@ impl OnlineCatalog {
             let activate_weak = weak.clone();
             let next_id = track_id.clone();
             let next_weak = weak.clone();
-            let playback_ready = if provider==CatalogProvider::Bilibili {bili_ready} else {meliora_core::online_sources::lx_resolver::probe_supports(provider)};
+            let playback_ready = if provider==CatalogProvider::Bilibili {bili_ready} else {meliora_core::online_sources::lx_resolver::probe_supports(provider)&&meliora_core::online_sources::lx_resolver::catalog_identity_available(row)};
             let downloadable=download_ready.iter().any(|(p,ready)|*p==provider&&*ready);
             let is_liked=liked.contains(&(provider.id().to_owned(),row.id.clone()));
 
@@ -2358,7 +2362,7 @@ mod discover_play_tests {
     use super::{CatalogProvider, CatalogCategory, CatalogItem, CatalogHome, CatalogDetail,
         DiscoverTrackContext, DiscoverCollectionId, DiscoverCollectionKind, DiscoverProviderId, discover_rows};
     fn item(provider: CatalogProvider, category: CatalogCategory, id: &str) -> CatalogItem {
-        CatalogItem {
+        CatalogItem {source_fields:None,
             provider, category, id: id.into(), title: "Synthetic".into(),
             artist: String::new(), album: String::new(), album_id: None,
             duration_ms: None, count: None, artwork: None,
@@ -2427,11 +2431,11 @@ mod detail_filter_tests {
         OnlineCollectionKind,ViewSwitchMessage,online_detail_filter_index,online_detail_kind,is_online_search_route,collection_scroll_key};
     use gpui::UniformListScrollHandle;
     fn make(id:&str,title:&str,artist:&str,album:&str)->CatalogItem{
-        CatalogItem{provider:CatalogProvider::Kuwo,category:CatalogCategory::Songs,id:id.into(),title:title.into(),artist:artist.into(),album:album.into(),album_id:None,duration_ms:None,count:None,artwork:None}
+        CatalogItem{source_fields:None,provider:CatalogProvider::Kuwo,category:CatalogCategory::Songs,id:id.into(),title:title.into(),artist:artist.into(),album:album.into(),album_id:None,duration_ms:None,count:None,artwork:None}
     }
     #[test]
     fn persisted_online_detail_keys_ignore_display_and_distinguish_provider_kind_id(){
-        let mut item=CatalogItem {provider:CatalogProvider::Kuwo,category:CatalogCategory::Albums,
+        let mut item=CatalogItem {source_fields:None,provider:CatalogProvider::Kuwo,category:CatalogCategory::Albums,
             id:"12345".into(),title:"Private title".into(),artist:String::new(),album:String::new(),
             album_id:None,duration_ms:None,count:None,artwork:None};
         let original=collection_scroll_key(&item);

@@ -72,7 +72,7 @@ fn catalog_info_snapshot(item:meliora_core::online_sources::catalog_search::Cata
 #[test]
 fn synthetic_catalog_information_does_not_invent_local_tags_or_expose_url() {
     use meliora_core::online_sources::catalog_search::{CatalogItem,CatalogCategory,CatalogProvider};
-    let item=CatalogItem{provider:CatalogProvider::Bilibili,category:CatalogCategory::Songs,id:"synthetic-part".into(),title:"Title".into(),artist:"Artist".into(),album:"Album".into(),album_id:None,duration_ms:Some(125000),count:None,artwork:Some("https://example.invalid/art?private-sentinel=1".into())};
+    let item=CatalogItem{source_fields:None,provider:CatalogProvider::Bilibili,category:CatalogCategory::Songs,id:"synthetic-part".into(),title:"Title".into(),artist:"Artist".into(),album:"Album".into(),album_id:None,duration_ms:Some(125000),count:None,artwork:Some("https://example.invalid/art?private-sentinel=1".into())};
     let data=catalog_info_snapshot(item,48000);assert_eq!(data.path,"bili:synthetic-part");assert_eq!(data.fields.title,"Title");assert_eq!(data.properties.duration.as_deref(),Some("2:05"));assert_eq!(data.properties.sample_rate,Some(48000));assert_eq!(data.properties.file_size,None);assert_eq!(data.properties.format,None);assert!(data.artwork.is_none());
 }
 

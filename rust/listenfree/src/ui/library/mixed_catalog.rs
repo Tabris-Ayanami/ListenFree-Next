@@ -18,11 +18,12 @@ use std::collections::HashSet;
 pub(crate) fn to_catalog(track: &OnlineTrackRef) -> Option<CatalogItem> {
     let provider = match track.provider.as_str() {
         "kw" => CatalogProvider::Kuwo,
+        "kg"=>CatalogProvider::Kugou,
         "wy" => CatalogProvider::Netease,
         "bili" => CatalogProvider::Bilibili,
         _ => return None,
     };
-    Some(CatalogItem {
+    Some(CatalogItem {source_fields:track.source_fields.clone(),
         provider,
         category: CatalogCategory::Songs,
         id: track.catalog_id.clone(),
@@ -43,7 +44,7 @@ pub(crate) fn from_catalog(item: &CatalogItem) -> Option<OnlineTrackRef> {
     if item.category != CatalogCategory::Songs {
         return None;
     }
-    OnlineTrackRef {
+    OnlineTrackRef {source_fields:item.source_fields.clone(),
         provider: item.provider.id().into(),
         catalog_id: item.id.clone(),
         title: item.title.clone(),
@@ -84,6 +85,7 @@ pub(crate) fn playback_available(provider:CatalogProvider,cx:&App)->bool {
 pub(crate) fn playback_available_id(provider:&str,cx:&App)->bool {
     match provider {
         "kw"=>playback_available(CatalogProvider::Kuwo,cx),
+        "kg"=>playback_available(CatalogProvider::Kugou,cx),
         "wy"=>playback_available(CatalogProvider::Netease,cx),
         "bili"=>playback_available(CatalogProvider::Bilibili,cx),
         _=>false,

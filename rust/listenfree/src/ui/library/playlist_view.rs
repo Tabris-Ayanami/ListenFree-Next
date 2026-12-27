@@ -1781,7 +1781,7 @@ mod route_filter_tests {
         MixedPlaylistRow::Local{row:db::PlaylistTrackRow{playlist_item_id:entry,track_id:track,album_id:1,location:format!("fixture-{track}.flac").into()},position:0}
     }
     fn catalog(entry:i64)->MixedPlaylistRow{
-        MixedPlaylistRow::Catalog(OnlinePlaylistEntry{id:entry,position:2,track:OnlineTrackRef{provider:"kw".into(),catalog_id:"62".into(),
+        MixedPlaylistRow::Catalog(OnlinePlaylistEntry{id:entry,position:2,track:OnlineTrackRef{source_fields:None,provider:"kw".into(),catalog_id:"62".into(),
             title:"same".into(),artist:"Remote".into(),album:"Online".into(),album_id:None,duration_ms:None,artwork:None}})
     }
     #[test]

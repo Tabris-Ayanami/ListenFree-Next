@@ -2246,7 +2246,7 @@ mod tests {
         use meliora_core::online_sources::{catalog_search::{CatalogItem,CatalogCategory,CatalogProvider},lx_resolver::{AuthorizedLxTrack,LxQuality}};
         let row=|id:&str,album:&str|{
             let selection=serde_json::from_value(serde_json::json!({"digest":"a".repeat(64),"activation":"b".repeat(32)})).unwrap();
-            let item=CatalogItem{provider:CatalogProvider::Netease,category:CatalogCategory::Songs,id:id.into(),title:"synthetic".into(),artist:"synthetic artist".into(),album:album.into(),album_id:None,duration_ms:Some(16000),count:None,artwork:None};
+            let item=CatalogItem{source_fields:None,provider:CatalogProvider::Netease,category:CatalogCategory::Songs,id:id.into(),title:"synthetic".into(),artist:"synthetic artist".into(),album:album.into(),album_id:None,duration_ms:Some(16000),count:None,artwork:None};
             let identity=AuthorizedLxTrack::from_catalog(selection,&item,LxQuality::Lossless).unwrap();
             QueueItemData::from_authorized_catalog(identity,&item).unwrap()
         };

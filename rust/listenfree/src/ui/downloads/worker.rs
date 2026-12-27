@@ -258,7 +258,7 @@ mod tests{
             conn.write_all(&wav).await.unwrap();
         });
         use meliora_core::online_sources::catalog_search::{CatalogCategory,CatalogProvider};
-        let item=CatalogItem{provider:CatalogProvider::Kuwo,category:CatalogCategory::Songs,id:"123".into(),title:"Synthetic".into(),artist:"Fixture".into(),album:"Test".into(),album_id:None,duration_ms:None,count:None,artwork:None};
+        let item=CatalogItem{source_fields:None,provider:CatalogProvider::Kuwo,category:CatalogCategory::Songs,id:"123".into(),title:"Synthetic".into(),artist:"Fixture".into(),album:"Test".into(),album_id:None,duration_ms:None,count:None,artwork:None};
         let mut prefs=DownloadSettings::default();prefs.folder=Some(folder.clone());prefs.embed_lyrics=false;prefs.embed_artwork=false;prefs.embed_album=true;
         let identity=OnlineIdentity::ListenFreeSource{script_id:"fixture".into(),source:"kw".into(),track_id:"123".into(),quality:"128k".into()};
         let (events,mut rx)=mpsc::unbounded_channel();let (_cancel,watch)=watch::channel(false);

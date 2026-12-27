@@ -468,7 +468,7 @@ impl AuthorizedBiliTrack {
         BiliMediaBroker::capture(self).is_some()
     }
     pub fn catalog_from_display(&self, display: &super::OnlineDisplay) -> CatalogItem {
-        CatalogItem {
+        CatalogItem {source_fields:None,
             provider: CatalogProvider::Bilibili,
             category: CatalogCategory::Songs,
             id: self.key.catalog_id(),

@@ -34,7 +34,7 @@ fn endpoint(provider:CatalogProvider,id:&str,sort:Sort,offset:usize)->Result<Url
                 .append_pair("sid",id).append_pair("start",&offset.to_string()).append_pair("msgflag","1")
                 .append_pair("count","30").append_pair("newver","3").append_pair("uid","0");Ok(u)
         },
-        CatalogProvider::Bilibili=>Err(CatalogError::InvalidQuery),
+        CatalogProvider::Bilibili|CatalogProvider::Kugou=>Err(CatalogError::InvalidQuery),
     }
 }
 fn plain(v:&Value,max:usize,multiline:bool)->String{
@@ -60,7 +60,7 @@ fn parse_row(provider:CatalogProvider,v:&Value)->Option<Comment>{
             (comment_id(&v["commentId"])?,plain(&user["nickname"],128,false),plain(&v["content"],4096,true),catalog::artwork(&user["avatarUrl"]),number(&v["likedCount"]).unwrap_or_default(),timestamp(&v["time"],false),replies)
         },
         CatalogProvider::Kuwo=>(comment_id(&v["id"])?,plain(&v["u_name"],128,false),plain(&v["msg"],4096,true),catalog::artwork(&v["u_pic"]),number(&v["like_num"]).unwrap_or_default(),timestamp(&v["time"],true),Vec::new()),
-        CatalogProvider::Bilibili=>return None,
+        CatalogProvider::Bilibili|CatalogProvider::Kugou=>return None,
     };
     if body.trim().is_empty(){return None;}
     Some(Comment{id,user,body,avatar,likes,timestamp_ms:time,replies})
@@ -140,7 +140,7 @@ mod tests{
     }
     #[test]fn local_match_uses_exact_title_artist_and_15_second_gate(){
         let seed=Seed{title:"Synthetic Ｔitle!".into(),artist:"Synthetic Artist".into(),duration_ms:Some(60000),..Default::default()};
-        let item=|id:&str,title:&str,artist:&str,dur:u64|CatalogItem{provider:CatalogProvider::Netease,category:CatalogCategory::Songs,id:id.into(),title:title.into(),artist:artist.into(),album:String::new(),album_id:None,duration_ms:Some(dur),count:None,artwork:None};
+        let item=|id:&str,title:&str,artist:&str,dur:u64|CatalogItem{source_fields:None,provider:CatalogProvider::Netease,category:CatalogCategory::Songs,id:id.into(),title:title.into(),artist:artist.into(),album:String::new(),album_id:None,duration_ms:Some(dur),count:None,artwork:None};
         let rows=vec![item("1","Synthetic Title","Other artist",60000),item("2","Synthetic Title","Synthetic Artist feat. guest",60000),item("3","Synthetic Title","Synthetic Artist",61000),item("4","Synthetic Title Live","Synthetic Artist",60000),item("5","Synthetic Title","Synthetic Artist",90000)];
         assert_eq!(select_match(&seed,&rows),Some("3".into()));assert!(select_match(&seed,&[rows[0].clone(),rows[3].clone(),rows[4].clone()]).is_none());
         assert!(local_query(&Seed{title:"C:\\Private\\file.flac".into(),..seed.clone()}).is_err());

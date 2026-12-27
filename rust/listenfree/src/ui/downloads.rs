@@ -298,7 +298,7 @@ fn specs(tracks:&[OnlineTrackRef],cx:&App)->Vec<DownloadQuality>{
     }
     [DownloadQuality::Standard,DownloadQuality::Medium,DownloadQuality::High,DownloadQuality::Flac].into_iter()
         .filter(|q|tracks.iter().all(|t|mixed_catalog::to_catalog(t).is_some_and(|item|
-            lx_resolver::download_qualities(item.provider).contains(&q.lx_value().unwrap_or(""))))).collect()
+            lx_resolver::download_qualities(item.provider).contains(&q.lx_value().unwrap_or(""))&&lx_resolver::catalog_quality_available(&item,q.lx_value().unwrap_or(""))))).collect()
 }
 fn authority(track:&OnlineTrackRef,quality:DownloadQuality,cx:&App)->Option<OnlineIdentity>{
     let item=mixed_catalog::to_catalog(track)?;
@@ -307,7 +307,7 @@ fn authority(track:&OnlineTrackRef,quality:DownloadQuality,cx:&App)->Option<Onli
         let auth=meliora_core::online_sources::bilibili_playback::BiliAuthorization::for_play()?;
         return Some(OnlineIdentity::AuthorizedBili(auth.track(&item)?));
     }
-    if !lx_resolver::download_qualities(item.provider).contains(&quality.lx_value()?){return None;}
+    if !lx_resolver::download_qualities(item.provider).contains(&quality.lx_value()?)||!lx_resolver::catalog_quality_available(&item,quality.lx_value()?){return None;}
     let selection=lx_resolver::selection_for_play(item.provider)?;
     Some(OnlineIdentity::AuthorizedLx(AuthorizedLxTrack::from_catalog(selection,&item,LxQuality::Standard).ok()?))
 }
@@ -664,7 +664,7 @@ impl Render for DownloadHost{
 #[cfg(test)]
 mod tests{
     use super::*;
-    fn song()->OnlineTrackRef{OnlineTrackRef{provider:"kw".into(),catalog_id:"123".into(),title:"Synthetic".into(),artist:"Fixture".into(),album:"Test".into(),album_id:None,duration_ms:None,artwork:None}}
+    fn song()->OnlineTrackRef{OnlineTrackRef{source_fields:None,provider:"kw".into(),catalog_id:"123".into(),title:"Synthetic".into(),artist:"Fixture".into(),album:"Test".into(),album_id:None,duration_ms:None,artwork:None}}
     #[test]fn history_recovers_paused_identity_without_transient_transport(){
         let dir=meliora_test_support::TestDir::new("download-history");let p=dir.join("downloads.json");
         let record=Record{id:1,track:song(),quality:DownloadQuality::Flac,state:JobState::Downloading,received:120,total:Some(200),file:None,notice:None,resume:None};

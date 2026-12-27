@@ -57,7 +57,7 @@ fn normalize(item: &CatalogItem) -> Result<CatalogItem> {
     let title = clean_display(&item.title);
     ensure!(!title.is_empty(), "collection title is empty");
     let artwork = item.artwork.as_deref().and_then(catalog_cover_url).map(|url| url.to_string());
-    Ok(CatalogItem {
+    Ok(CatalogItem {source_fields:None,
         provider:item.provider, category:item.category, id:item.id.clone(),
         title, artist:clean_display(&item.artist), album:String::new(),
         album_id:None, duration_ms:None, count:item.count.filter(|n| *n <= i64::MAX as u64), artwork,
@@ -71,14 +71,14 @@ struct Stored {
 impl Stored {
     fn into_reference(self) -> Result<SavedReference> {
         let provider = match self.provider.as_str() {
-            "kw" => CatalogProvider::Kuwo, "wy" => CatalogProvider::Netease, "bili" => CatalogProvider::Bilibili,
+            "kw" => CatalogProvider::Kuwo, "kg"=>CatalogProvider::Kugou, "wy" => CatalogProvider::Netease, "bili" => CatalogProvider::Bilibili,
             _ => anyhow::bail!("invalid saved collection provider"),
         };
         let category = match self.category.as_str() {
             "playlist" => CatalogCategory::Playlists, "album" => CatalogCategory::Albums,
             _ => anyhow::bail!("invalid saved collection category"),
         };
-        let item=CatalogItem { provider, category, id:self.catalog_id, title:self.title, artist:self.artist,
+        let item=CatalogItem {source_fields:None, provider, category, id:self.catalog_id, title:self.title, artist:self.artist,
             album:String::new(), album_id:None, duration_ms:None,
             count:self.track_count.and_then(|n|u64::try_from(n).ok()), artwork:self.artwork };
         let item=normalize(&item)?;
@@ -279,7 +279,7 @@ impl SavedCatalog {
 mod tests {
  use super::*;
  fn sample(provider:CatalogProvider,category:CatalogCategory,id:&str)->CatalogItem{
-   CatalogItem{provider,category,id:id.into(),title:"Synthetic collection".into(),artist:"Diagnostic artist".into(),
+   CatalogItem{source_fields:None,provider,category,id:id.into(),title:"Synthetic collection".into(),artist:"Diagnostic artist".into(),
     album:String::new(),album_id:None,duration_ms:None,count:Some(3),artwork:Some("https://p1.music.126.net/synthetic.jpg".into())}
  }
  #[tokio::test]

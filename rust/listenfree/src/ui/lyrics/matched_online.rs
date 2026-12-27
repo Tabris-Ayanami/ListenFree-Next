@@ -91,7 +91,7 @@ mod tests {
         },
     };
     fn item(id: &str) -> CatalogItem {
-        CatalogItem {
+        CatalogItem {source_fields:None,
             provider: CatalogProvider::Netease,
             category: CatalogCategory::Songs,
             id: id.into(),

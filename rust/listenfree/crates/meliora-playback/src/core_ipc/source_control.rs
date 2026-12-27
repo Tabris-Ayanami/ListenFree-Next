@@ -167,7 +167,7 @@ mod tests {
         approve_origins(&store, &row.digest, &["https://example.com".into()]).unwrap();
         select_source(&store, &row.digest).unwrap();
         let selected = current_selection(&store).unwrap().unwrap();
-        let catalog = CatalogItem {
+        let catalog = CatalogItem {source_fields:None,
             provider: CatalogProvider::Netease,
             category: CatalogCategory::Songs,
             id: "123".into(),

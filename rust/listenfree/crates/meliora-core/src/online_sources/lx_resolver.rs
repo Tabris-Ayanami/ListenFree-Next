@@ -6,7 +6,7 @@ use super::{
     catalog_search::{CatalogCategory, CatalogItem, CatalogProvider},
     lx_host::{ApprovedResult, HostError, Session},
 };
-use crate::{media::http_source::MediaAccess, source_store::SourceSelection};
+use crate::{catalog_fields::CatalogSourceFields,media::http_source::MediaAccess, source_store::SourceSelection};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -35,18 +35,21 @@ impl LxQuality {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LxCatalogPlatform {
     Kuwo,
+    Kugou,
     Netease,
 }
 impl LxCatalogPlatform {
     pub const fn id(self) -> &'static str {
         match self {
             Self::Kuwo => "kw",
+            Self::Kugou => "kg",
             Self::Netease => "wy",
         }
     }
     fn from_catalog(provider: CatalogProvider) -> Option<Self> {
         match provider {
             CatalogProvider::Kuwo => Some(Self::Kuwo),
+            CatalogProvider::Kugou=>Some(Self::Kugou),
             CatalogProvider::Netease => Some(Self::Netease),
             CatalogProvider::Bilibili => None,
         }
@@ -67,6 +70,8 @@ pub struct AuthorizedLxTrack {
     album: String,
     #[serde(default)]
     album_id: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    source_fields:Option<CatalogSourceFields>,
 }
 impl std::fmt::Debug for AuthorizedLxTrack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -83,7 +88,7 @@ impl AuthorizedLxTrack {
         quality: LxQuality,
     ) -> Result<Self, HostError> {
         // No collection ID, arbitrary URL or file path can become a song.
-        if item.category != CatalogCategory::Songs || !valid_id(&item.id) {
+        if item.category != CatalogCategory::Songs || !valid_catalog_identity(item.provider,&item.id,item.source_fields.as_ref()) {
             return Err(HostError::Protocol);
         }
         Ok(Self {
@@ -93,6 +98,7 @@ impl AuthorizedLxTrack {
             quality,
             album: bounded_text(&item.album),
             album_id: item.album_id.as_ref().filter(|s| valid_id(s)).cloned(),
+            source_fields:item.source_fields.clone(),
         })
     }
     pub fn selection(&self) -> &SourceSelection {
@@ -123,9 +129,10 @@ impl AuthorizedLxTrack {
     }
 
     pub fn catalog_from_display(&self, display: &super::OnlineDisplay) -> CatalogItem {
-        CatalogItem {
+        CatalogItem {source_fields:self.source_fields.clone(),
             provider: match self.platform {
                 LxCatalogPlatform::Kuwo => CatalogProvider::Kuwo,
+                LxCatalogPlatform::Kugou=>CatalogProvider::Kugou,
                 LxCatalogPlatform::Netease => CatalogProvider::Netease,
             },
             category: CatalogCategory::Songs,
@@ -162,7 +169,8 @@ impl AuthorizedLxTrack {
         if item.category != CatalogCategory::Songs
             || Some(self.platform) != LxCatalogPlatform::from_catalog(item.provider)
             || self.track_id != item.id
-            || !valid_id(&self.track_id)
+            || self.source_fields!=item.source_fields
+            || !valid_catalog_identity(item.provider,&self.track_id,self.source_fields.as_ref())
         {
             return Err(HostError::Protocol);
         }
@@ -180,16 +188,21 @@ impl AuthorizedLxTrack {
         // Catalog artwork is a display-only verified provider reference.
         // Do not copy arbitrary URL strings, IDs or extra response fields
         // into the resolver request.
-        Ok(
-            json!({"source":source,"action":"musicUrl","info":{"type":self.quality.as_str(),"musicInfo":{
+        let mut event=json!({"source":source,"action":"musicUrl","info":{"type":self.quality.as_str(),"musicInfo":{
                 "source":source,"trackId":format!("{source}:{}",self.track_id),
                 "songmid":self.track_id,"rid":self.track_id,"id":self.track_id,
                 "title":name,"name":name,"artist":singer,"singer":singer,
                 "album":album,"albumName":album,"albumId":album_id,"durationMs":duration_ms,"duration":duration,"interval":duration,
                 "artwork":"","img":"",
                 "types":[],"typeUrl":{}
-            }}}),
-        )
+            }}});
+        if let Some(CatalogSourceFields::Kugou(fields))=&self.source_fields{
+            let info=&mut event["info"]["musicInfo"];
+            info["hash"]=json!(fields.hash);if let Some(id)=&fields.album_audio_id{info["albumAudioId"]=json!(id);}
+            let types=fields.qualities();info["types"]=json!(types.iter().map(|(q,h)|json!({"type":q,"hash":h})).collect::<Vec<_>>());
+            info["_types"]=Value::Object(types.into_iter().map(|(q,h)|(q.to_owned(),json!({"hash":h}))).collect());
+        }
+        Ok(event)
     }
 
     /// Same source identity and metadata as musicUrl; lyrics have their
@@ -276,7 +289,7 @@ impl AuthorizedLxTrack {
     pub async fn resolve_download(
         &self, store: &Path, item: &CatalogItem, quality: &str,
     ) -> Result<ResolvedLxMedia, HostError> {
-        if !matches!(quality, "128k" | "192k" | "320k" | "flac") {
+        if !matches!(quality, "128k" | "192k" | "320k" | "flac") || !catalog_quality_available(item,quality) {
             return Err(HostError::Rejected);
         }
         let mut event = self.music_event(item)?;
@@ -299,6 +312,14 @@ impl AuthorizedLxTrack {
         }
         Ok(ResolvedLxMedia { path, access })
     }
+}
+fn valid_catalog_identity(provider:CatalogProvider,id:&str,fields:Option<&CatalogSourceFields>)->bool{
+    if provider==CatalogProvider::Kugou{fields.is_some_and(|x|x.valid_for("kg",id))}else{valid_id(id)&&fields.is_none()}
+}
+pub fn catalog_identity_available(item:&CatalogItem)->bool{item.category==CatalogCategory::Songs&&valid_catalog_identity(item.provider,&item.id,item.source_fields.as_ref())}
+pub fn catalog_quality_available(item:&CatalogItem,quality:&str)->bool{
+    if item.provider!=CatalogProvider::Kugou{return true;}
+    matches!(item.source_fields.as_ref(),Some(CatalogSourceFields::Kugou(fields))if fields.valid()&&fields.catalog_id()==item.id&&fields.has_quality(quality))
 }
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -354,6 +375,7 @@ pub fn probe_supports_lyrics(key: &AuthorizedLxTrack) -> bool {
 fn probe_matches_play(key: &AuthorizedLxTrack) -> bool {
     let provider = match key.platform() {
         LxCatalogPlatform::Kuwo => CatalogProvider::Kuwo,
+        LxCatalogPlatform::Kugou=>CatalogProvider::Kugou,
         LxCatalogPlatform::Netease => CatalogProvider::Netease,
     };
     cfg!(windows) && PROBE.lock().ok().and_then(|p| p.as_ref().map(|p|
@@ -368,7 +390,7 @@ pub fn can_request_lyrics(key: &AuthorizedLxTrack) -> bool {
 pub fn lyric_match_probe_available() -> bool {
     cfg!(windows) && PROBE.lock().ok().and_then(|p|p.as_ref().map(|p|
         p.declarations.iter().any(|d|
-            matches!(d.platform.as_str(),"kw"|"wy") && d.actions.iter().any(|a|a=="lyric"))
+            matches!(d.platform.as_str(),"kw"|"wy"|"kg") && d.actions.iter().any(|a|a=="lyric"))
             || supports(&p.declarations,CatalogProvider::Netease)
     )).unwrap_or(false)
 }
@@ -676,7 +698,7 @@ mod tests {
         (root, token)
     }
     fn track(provider: CatalogProvider) -> CatalogItem {
-        CatalogItem {
+        CatalogItem {source_fields:None,
             provider,
             category: CatalogCategory::Songs,
             id: "123".into(),
@@ -719,6 +741,17 @@ mod tests {
         bad = a;
         bad.category = CatalogCategory::Albums;
         assert!(AuthorizedLxTrack::from_catalog(token, &bad, LxQuality::Standard).is_err());
+    }
+    #[test]
+    fn kugou_identity_keeps_exact_public_quality_hashes_and_rejects_changed_metadata(){
+        use crate::catalog_fields::{CatalogSourceFields,KugouFields};
+        let(_root,token)=selected();let mut item=track(CatalogProvider::Kugou);let hash="0123456789abcdef0123456789abcdef";
+        let fields=KugouFields::new(hash.into(),Some("123".into()),Some("81".into()),Some("fedcba9876543210fedcba9876543210".into()),None,None).unwrap();
+        item.source_fields=Some(CatalogSourceFields::Kugou(fields));let key=AuthorizedLxTrack::from_catalog(token.clone(),&item,LxQuality::Lossless).unwrap();let event=key.music_event(&item).unwrap();
+        assert_eq!(event["source"],"kg");assert_eq!(event["info"]["musicInfo"]["hash"],hash);assert_eq!(event["info"]["musicInfo"]["albumAudioId"],"81");assert_eq!(event["info"]["musicInfo"]["types"].as_array().unwrap().len(),2);
+        assert!(catalog_quality_available(&item,"320k")&&!catalog_quality_available(&item,"flac"));
+        let saved=serde_json::to_string(&key).unwrap();let restored:AuthorizedLxTrack=serde_json::from_str(&saved).unwrap();assert_eq!(restored,key);assert!(!saved.contains("http"));
+        let mut altered=item.clone();altered.source_fields=None;assert!(key.music_event(&altered).is_err());assert!(AuthorizedLxTrack::from_catalog(token,&altered,LxQuality::High).is_err());
     }
     #[cfg(not(windows))]
     #[tokio::test]

@@ -39,6 +39,7 @@ impl Provider {
     pub fn detail_provider(self) -> Option<CatalogProvider> {
         match self {
             Self::Kuwo => Some(CatalogProvider::Kuwo),
+            Self::Kugou=>Some(CatalogProvider::Kugou),
             Self::Netease => Some(CatalogProvider::Netease),
             _ => None,
         }
@@ -49,7 +50,7 @@ impl Provider {
 }
 impl Entry {
     pub fn detail(&self) -> Option<CatalogItem> {
-        Some(CatalogItem {
+        Some(CatalogItem {source_fields:None,
             provider: self.provider.detail_provider()?,
             category: CatalogCategory::Playlists,
             id: self.id.clone(),

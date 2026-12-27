@@ -1,0 +1,42 @@
+//! Provider-specific *public catalog* identity fields. No signed URLs, account
+//! tokens, source grants or arbitrary JSON. Shared by metadata, playlists and
+//! persisted independent-core queue identity, including builds without networking.
+use serde::{Deserialize,Serialize};
+
+pub fn positive_numeric_id(id:&str)->bool{!id.is_empty()&&id.len()<=64&&id.bytes().all(|b|b.is_ascii_digit())&&id.bytes().any(|b|b!=b'0')}
+pub fn kugou_hash(value:&str)->bool{value.len()==32&&value.bytes().all(|b|b.is_ascii_hexdigit())&&value.bytes().any(|b|b!=b'0')}
+#[derive(Clone,Debug,PartialEq,Eq,Hash,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KugouFields{
+    pub hash:String,
+    pub audio_id:Option<String>,
+    pub album_audio_id:Option<String>,
+    pub high_hash:Option<String>,
+    pub lossless_hash:Option<String>,
+    pub hires_hash:Option<String>,
+}
+impl KugouFields{
+    pub fn new(hash:String,audio_id:Option<String>,album_audio_id:Option<String>,high_hash:Option<String>,lossless_hash:Option<String>,hires_hash:Option<String>)->Option<Self>{
+        if !kugou_hash(&hash){return None;}
+        Some(Self{hash:hash.to_ascii_lowercase(),audio_id:audio_id.filter(|x|positive_numeric_id(x)),album_audio_id:album_audio_id.filter(|x|positive_numeric_id(x)),high_hash:high_hash.filter(|x|kugou_hash(x)).map(|x|x.to_ascii_lowercase()),lossless_hash:lossless_hash.filter(|x|kugou_hash(x)).map(|x|x.to_ascii_lowercase()),hires_hash:hires_hash.filter(|x|kugou_hash(x)).map(|x|x.to_ascii_lowercase())})
+    }
+    pub fn catalog_id(&self)->&str{self.audio_id.as_deref().unwrap_or(&self.hash)}
+    pub fn valid(&self)->bool{kugou_hash(&self.hash)&&self.audio_id.as_deref().is_none_or(positive_numeric_id)&&self.album_audio_id.as_deref().is_none_or(positive_numeric_id)&&[&self.high_hash,&self.lossless_hash,&self.hires_hash].into_iter().all(|h|h.as_deref().is_none_or(kugou_hash))}
+    pub fn qualities(&self)->Vec<(&'static str,&str)>{let mut out=vec![("128k",self.hash.as_str())];for(q,h)in [("320k",&self.high_hash),("flac",&self.lossless_hash),("flac24bit",&self.hires_hash)]{if let Some(hash)=h{out.push((q,hash.as_str()));}}out}
+    pub fn has_quality(&self,quality:&str)->bool{self.qualities().iter().any(|(q,_)|*q==quality)}
+}
+#[derive(Clone,Debug,PartialEq,Eq,Hash,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum CatalogSourceFields{Kugou(KugouFields)}
+impl CatalogSourceFields{
+    pub fn valid_for(&self,provider:&str,id:&str)->bool{match self{Self::Kugou(info)=>provider=="kg"&&info.valid()&&info.catalog_id()==id}}
+}
+/// Exact provider-owned public cover shape observed in Kugou metadata; callers
+/// separately require HTTPS, no userinfo/query/fragment and public DNS pinning.
+pub fn kugou_cover_path(host:&str,path:&str)->bool{
+    let path=path.strip_prefix('/').unwrap_or(path);if path.starts_with('/') {return false;}let mut parts=path.split('/');let Some(kind)=parts.next()else{return false;};let Some(size)=parts.next()else{return false;};let Some(date)=parts.next()else{return false;};let Some(name)=parts.next()else{return false;};
+    if parts.next().is_some()||(!matches!(host,"imge.kugou.com"|"c1.kgimg.com"))||(!matches!(kind,"stdmusic"|"custom"))||(host=="imge.kugou.com"&&kind!="stdmusic")||!matches!(size,"150"|"240"|"300"|"400")||date.len()!=8||!date.bytes().all(|b|b.is_ascii_digit()){return false;}
+    let Some((hash,ext))=name.rsplit_once('.')else{return false;};(32..=64).contains(&hash.len())&&hash.bytes().all(|b|b.is_ascii_hexdigit())&&matches!(ext.to_ascii_lowercase().as_str(),"jpg"|"jpeg"|"png"|"webp")
+}
+#[cfg(test)]mod tests{use super::*;#[test]fn exact_hash_identity_and_quality_availability(){let h="0123456789abcdef0123456789abcdef";let f=KugouFields::new(h.into(),Some("42".into()),Some("81".into()),Some(h.to_uppercase()),Some("00000000000000000000000000000000".into()),None).unwrap();assert!(f.valid());assert_eq!(f.catalog_id(),"42");assert!(f.has_quality("128k")&&f.has_quality("320k")&&!f.has_quality("flac"));assert!(CatalogSourceFields::Kugou(f.clone()).valid_for("kg","42"));assert!(!CatalogSourceFields::Kugou(f).valid_for("wy","42"));}
+#[test]fn cover_paths_are_not_arbitrary_cdn_urls(){let h="0123456789abcdef0123456789abcdef";assert!(kugou_cover_path("imge.kugou.com",&format!("/stdmusic/400/20260101/{h}.jpg")));assert!(kugou_cover_path("c1.kgimg.com",&format!("/custom/150/20260101/{h}.jpg")));assert!(!kugou_cover_path("imge.kugou.com","/download/song.mp3"));assert!(!kugou_cover_path("evil.kugou.com",&format!("/stdmusic/400/20260101/{h}.jpg")));}}

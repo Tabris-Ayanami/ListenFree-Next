@@ -1004,7 +1004,7 @@ impl Lyrics {
                 // Only explicit saved overrides for the authenticated video.
                 // Do not derive or request media, subtitles, or lyrics at load.
                 if !key.current(){return None;}
-                let selection=selection_for_lyrics(CatalogProvider::Netease).or_else(||selection_for_lyrics(CatalogProvider::Kuwo))?;
+                let selection=selection_for_lyrics(CatalogProvider::Netease).or_else(||selection_for_lyrics(CatalogProvider::Kuwo)).or_else(||selection_for_lyrics(CatalogProvider::Kugou))?;
                 let approved=meliora_core::source_store::ApprovedSource::capture_for_selection(
                     &meliora_core::source_store::profile_store(),&selection).ok()?;
                 let target=matched_online::MatchedTarget::Bili{track:key,lyric_source:selection};

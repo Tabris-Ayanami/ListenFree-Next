@@ -339,12 +339,21 @@ fn gate_declared_event_mode(initialized: &Value, mut event: Value, exact_quality
     }
     let kind = if action == "musicUrl" {
         let requested = event["info"]["type"].as_str().ok_or(HostError::Protocol)?;
+        // Real Kugou metadata contains exact per-song quality hashes. Do not
+        // dispatch a declared quality that the typed song metadata lacks.
+        let available=if source=="kg"&&event.pointer("/info/musicInfo/hash").and_then(Value::as_str).is_some_and(crate::catalog_fields::kugou_hash){
+            Some(event.pointer("/info/musicInfo/types").and_then(Value::as_array).ok_or(HostError::Protocol)?.iter().filter_map(|v|{
+                let name=v["type"].as_str()?;let hash=v["hash"].as_str()?;
+                crate::catalog_fields::kugou_hash(hash).then_some(name)
+            }).collect::<HashSet<_>>())
+        }else{None};
+        let supported=|q:&String|available.as_ref().is_none_or(|a|a.contains(q.as_str()));
         provider
             .qualities
-            .iter()
+            .iter().filter(|q|supported(q))
             .find(|q| q.as_str() == requested)
-            .or_else(|| (!exact_quality).then(|| provider.qualities.iter().find(|q| q.as_str() == "320k")).flatten())
-            .or_else(|| (!exact_quality).then(|| provider.qualities.first()).flatten())
+            .or_else(|| (!exact_quality).then(|| provider.qualities.iter().filter(|q|supported(q)).find(|q| q.as_str() == "320k")).flatten())
+            .or_else(|| (!exact_quality).then(|| provider.qualities.iter().find(|q|supported(q))).flatten())
             .ok_or(HostError::Rejected)?
             .clone()
     } else {
@@ -1054,4 +1063,21 @@ fn download_quality_requires_exact_initialized_declaration() {
     assert_eq!(gate_declared_event_mode(&init, event("192k"), true).unwrap()["info"]["type"], "192k");
     assert!(gate_declared_event_mode(&init, event("flac"), true).is_err());
     assert_eq!(gate_declared_event(&init,event("flac")).unwrap()["info"]["type"], "320k");
+}
+
+#[cfg(test)]
+#[test]
+fn kugou_declared_quality_is_intersected_with_real_track_hashes(){
+    let init=json!({"sources":{"kg":{"type":"music","actions":["musicUrl"],"qualitys":["flac","320k","128k"]}}});let hash="0123456789abcdef0123456789abcdef";
+    let event=json!({"source":"kg","action":"musicUrl","info":{"type":"flac","musicInfo":{"source":"kg","hash":hash,"types":[{"type":"128k","hash":hash},{"type":"320k","hash":hash}]}}});
+    assert_eq!(gate_declared_event(&init,event.clone()).unwrap()["info"]["type"],"320k");assert!(gate_declared_event_mode(&init,event,true).is_err());
+}
+#[cfg(all(test,not(windows)))]
+#[tokio::test]
+async fn actual_kugou_child_receives_typed_hashes_and_valid_quality(){
+    let Some(exe)=std::env::var_os("LISTENFREE_TEST_SOURCEHOST")else{return;};
+    let broker=std::sync::Arc::new(FixtureBroker::new("http://127.0.0.1:12345").unwrap());
+    let script=r#"lx.on('request',e=>{if(e.source!=='kg'||e.action!=='musicUrl'||e.info.type!=='320k'||e.info.musicInfo.hash!=='0123456789abcdef0123456789abcdef'||e.info.musicInfo.albumAudioId!=='81'||e.info.musicInfo.types.length!==2)throw Error('wrong typed catalog request');return 'http://127.0.0.1:12345/synthetic.flac'});lx.send('inited',{sources:{kg:{type:'music',name:'Synthetic',actions:['musicUrl'],qualitys:['flac','320k','128k']}}});"#;
+    let hash="0123456789abcdef0123456789abcdef";let event=json!({"source":"kg","action":"musicUrl","info":{"type":"flac","musicInfo":{"source":"kg","id":"42","hash":hash,"albumAudioId":"81","types":[{"type":"128k","hash":hash},{"type":"320k","hash":hash}]}}});
+    let value=Session::run_session(std::path::Path::new(&exe),broker,script,Some(event),false).await.unwrap();assert_eq!(value.as_str(),Some("http://127.0.0.1:12345/synthetic.flac"));
 }
