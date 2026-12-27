@@ -1397,6 +1397,7 @@ impl OriginalSettings {
             let requested = s.playback.output_device_id.as_str();
             let selected = if requested.is_empty() { "default" } else { requested };
             let mut picker = dropdown::<SharedString>(r.key)
+                .original_settings_select()
                 .w(px(206.))
                 .selected(SharedString::from(selected.to_owned()))
                 .option(SharedString::from("default"), L("系统默认", "System default").get(chinese));
@@ -1428,6 +1429,7 @@ impl OriginalSettings {
             use meliora_ui_core::ui_font::{UiFontCatalog, SYSTEM_DEFAULT};
             if let Some(catalog) = cx.try_global::<UiFontCatalog>() {
                 let mut picker = dropdown::<SharedString>(r.key)
+                    .original_settings_select()
                     .w(px(206.))
                     .selected(catalog.selected(&s.interface.font_family))
                     .option(SharedString::from(SYSTEM_DEFAULT), L("系统默认", "System default").get(chinese));
@@ -1500,7 +1502,7 @@ impl OriginalSettings {
         }
         if let Some(value) = select_value {
             let key = r.key;
-            let mut d = dropdown::<&'static str>(key).w(px(206.)).selected(value);
+            let mut d = dropdown::<&'static str>(key).original_settings_select().w(px(206.)).selected(value);
             for o in r.options {
                 d = if key == "background.type" {
                     match o.value {
