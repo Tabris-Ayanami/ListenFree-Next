@@ -39,7 +39,15 @@ impl ImmersiveView {
         let (alpha,moving)=self.original_stage.alpha(Self::original_stage_ms(cx));let(header_alpha,header_moving)=self.original_stage.header_alpha(reduced);if moving||header_moving{window.request_animation_frame();}
         let title=self.track_name.clone().unwrap_or_else(||tr!("NO_TRACK").into());let artist=self.artist_name.clone().unwrap_or_default();
         let art=self.image_key.clone();let epoch=self.track_epoch;
-        let article_fallback=art.as_ref().and_then(|key|self.artwork_snapshot.for_key(key));let article=if let Some(style)=folia_layout::Style::parse(&pref.lyric_style){self.original_stage.fume.reset();let weak=cx.entity().downgrade();self.original_stage.folia.render(style,self.parsed.clone(),title.clone(),artist.clone(),art.clone(),article_fallback,epoch,pos,playing,reduced,self.lyrics_stage_options.word_timing,self.lyrics_stage_options.translation,move|time,cx|{if duration>0&&weak.read_with(cx,|this,_|this.track_epoch==epoch).unwrap_or(false){seek_to_fraction(time as f64/duration as f64,duration,cx);}},window,cx)}else{self.original_stage.folia.reset();self.original_stage.fume.render(self.parsed.clone(),title.clone(),artist.clone(),pos,playing,reduced,self.lyrics_stage_options.word_timing,window,cx)};
+        let orbit_energy=if pref.lyric_style=="claddagh"&&playing{
+            self.spectrum_data.as_ref().map_or(0.,|entity|{
+                let data=entity.read(cx);if data.post.is_empty(){0.}else{
+                    let sum=(0..32).map(|i|((data.post[i*(data.post.len()-1)/31]+60.)/60.).clamp(0.,1.)).sum::<f32>();
+                    (sum/32.*2.5).min(1.)
+                }
+            })
+        }else{0.};
+        let article_fallback=art.as_ref().and_then(|key|self.artwork_snapshot.for_key(key));let article=if let Some(style)=folia_layout::Style::parse(&pref.lyric_style){self.original_stage.fume.reset();let weak=cx.entity().downgrade();self.original_stage.folia.render(style,self.parsed.clone(),title.clone(),artist.clone(),art.clone(),article_fallback,epoch,pos,playing,reduced,self.lyrics_stage_options.word_timing,self.lyrics_stage_options.translation,orbit_energy,move|time,cx|{if duration>0&&weak.read_with(cx,|this,_|this.track_epoch==epoch).unwrap_or(false){seek_to_fraction(time as f64/duration as f64,duration,cx);}},window,cx)}else{self.original_stage.folia.reset();self.original_stage.fume.render(self.parsed.clone(),title.clone(),artist.clone(),pos,playing,reduced,self.lyrics_stage_options.word_timing,window,cx)};
         let queue=button("immersive-original-queue","!bundled:icons/listenfree-queue.svg",34.,22.).tooltip(build_tooltip("播放列表")).on_click(|_,_,cx|cx.global::<Models>().detail_show_queue.clone().write(cx,true));
         let exit=button("immersive-original-back","!bundled:icons/listenfree-chevronLeft.svg",34.,22.).tooltip(build_tooltip("退出沉浸式")).on_click(cx.listener(|this,_,_,cx|{this.set_stage_mode(ImmersiveStageMode::Classic,cx);}));
         let eq=button("immersive-original-eq","!bundled:icons/listenfree-equalizer.svg",34.,22.).tooltip(build_tooltip("音效")).on_click(|_,window,cx|window.dispatch_action(Box::new(OpenEqualizer),cx));

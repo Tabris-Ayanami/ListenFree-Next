@@ -697,7 +697,7 @@ index 63fb973..41fc2ee 100644
                          BackgroundTag::LinearGradient => color
                              .colors
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index dfacb4f..8ffe19e 100644
+index dfacb4f..2952fb0 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
 @@ -1070,6 +1070,88 @@ enum InputModality {
@@ -1151,7 +1151,7 @@ index dfacb4f..8ffe19e 100644
 +        radians:f32,opacity:f32,f:impl FnOnce(&mut Self)->R)->R{
 +        self.invalidator.debug_assert_paint();
 +        let device=self.scale_factor();
-+        let scale=if scale.is_finite(){scale.clamp(0.06,2.24)}else{1.0};
++        let scale=if scale.is_finite(){scale.clamp(0.001,2.24)}else{1.0};
 +        let (sin,cos)=if radians.is_finite(){radians.sin_cos()}else{(0.0,1.0)};
 +        let rotation_scale=[[cos*scale,-sin*scale],[sin*scale,cos*scale]];
 +        let geometry=TransformationMatrix{rotation_scale,translation:[origin.x.0*device,origin.y.0*device]};

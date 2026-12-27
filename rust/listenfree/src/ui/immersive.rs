@@ -44,6 +44,7 @@ mod fume_layout;
 mod fume_view;
 mod folia_layout;
 mod folia_view;
+mod orbit_layout;
 mod original_stage;
 #[cfg(feature="online_sources")]
 mod comments_panel;
@@ -1901,7 +1902,8 @@ impl ImmersiveView {
                 };
             if let Some(spectrum) = &spectrum_data {
                 cx.observe(spectrum, |this, _, cx| {
-                    if this.active && (this.stage_mode == ImmersiveStageMode::KineticLyrics || (this.stage_mode==ImmersiveStageMode::Original && matches!(cx.global::<SettingsGlobal>().model.read(cx).interface.immersive.visualization.as_str(),"spectrum"|"ambient"))) {
+                    let pref=&cx.global::<SettingsGlobal>().model.read(cx).interface.immersive;
+                    if this.active && (this.stage_mode == ImmersiveStageMode::KineticLyrics || (this.stage_mode==ImmersiveStageMode::Original && (matches!(pref.visualization.as_str(),"spectrum"|"ambient")||pref.lyric_style=="claddagh"))) {
                         cx.notify();
                     }
                 })
@@ -2154,7 +2156,8 @@ impl ImmersiveView {
     /// 零）；频谱 observer 的 notify 本就按舞台门控（见 new 里的观察者），
     /// 这里管的是分析器与数据产出本身。
     fn sync_spectrum_viewers(&mut self,cx:&App) {
-        let want = self.active && (self.stage_mode == ImmersiveStageMode::KineticLyrics || (self.stage_mode==ImmersiveStageMode::Original && self.playing && matches!(cx.global::<SettingsGlobal>().model.read(cx).interface.immersive.visualization.as_str(),"spectrum"|"ambient")));
+        let pref=&cx.global::<SettingsGlobal>().model.read(cx).interface.immersive;
+        let want=self.active&&(self.stage_mode==ImmersiveStageMode::KineticLyrics||(self.stage_mode==ImmersiveStageMode::Original&&self.playing&&(matches!(pref.visualization.as_str(),"spectrum"|"ambient")||pref.lyric_style=="claddagh")));
         if want == self.spectrum_viewers_registered {
             return;
         }
