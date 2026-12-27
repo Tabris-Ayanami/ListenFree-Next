@@ -27,10 +27,11 @@ fn easing(x:f32)->f32 {
 }
 
 #[derive(Clone,Copy)]
-struct Tween { value:f32, target:f32, travel:Option<(Instant,f32,Duration)> }
+pub(super) struct Tween { value:f32, target:f32, travel:Option<(Instant,f32,Duration)> }
 impl Tween {
-    fn new(value:f32)->Self{Self{value,target:value,travel:None}}
-    fn step(&mut self,now:Instant,target:f32,ms:u64)->f32{
+    pub(super) fn new(value:f32)->Self{Self{value,target:value,travel:None}}
+    pub(super) fn active(&self) -> bool { self.travel.is_some() }
+    pub(super) fn step(&mut self,now:Instant,target:f32,ms:u64)->f32{
         if let Some((since,from,span))=self.travel{
             let t=(now.saturating_duration_since(since).as_secs_f32()/span.as_secs_f32()).clamp(0.,1.);
             self.value=from+(self.target-from)*easing(t);
@@ -61,7 +62,7 @@ impl Motion{
         let scale=self.scale.step(now,target,ms);
         let hover=self.hover.step(now,if self.hovered{1.}else{0.},ms);
         let press=self.press.step(now,if self.pressed{1.}else{0.},ms);
-        Frame{scale,hover,press,active:self.scale.travel.is_some()||self.hover.travel.is_some()||self.press.travel.is_some()}
+        Frame{scale,hover,press,active:self.scale.active()||self.hover.active()||self.press.active()}
     }
 }
 
