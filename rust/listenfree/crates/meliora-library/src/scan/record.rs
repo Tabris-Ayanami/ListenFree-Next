@@ -9,7 +9,7 @@ use std::{
 use async_compression::tokio::bufread::ZlibDecoder;
 use camino::Utf8PathBuf;
 use flate2::{Compression, write::ZlibEncoder};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncReadExt, BufReader},
@@ -26,6 +26,9 @@ pub struct ScanRecord {
     pub version: u16,
     pub records: FxHashMap<Utf8PathBuf, SystemTime>,
     pub directories: Vec<Utf8PathBuf>,
+    /// Read from SQLite before every scan, never persisted in the record.
+    #[serde(skip)]
+    pub excluded_paths: Arc<FxHashSet<Utf8PathBuf>>,
 }
 
 impl ScanRecord {
@@ -34,6 +37,7 @@ impl ScanRecord {
             version: SCAN_VERSION,
             records: FxHashMap::default(),
             directories: Vec::new(),
+            excluded_paths: Arc::default(),
         }
     }
 

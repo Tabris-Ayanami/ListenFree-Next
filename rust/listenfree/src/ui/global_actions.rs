@@ -201,12 +201,12 @@ fn about(_: &About, cx: &mut App) {
 
 fn force_scan(_: &ForceScan, cx: &mut App) {
     let scanner = cx.global::<ScanInterface>();
-    scanner.force_scan();
+    scanner.restore_excluded_and_scan(true);
 }
 
 fn scan(_: &Scan, cx: &mut App) {
     let scanner = cx.global::<ScanInterface>();
-    scanner.scan();
+    scanner.restore_excluded_and_scan(false);
 }
 
 #[cfg(debug_assertions)]

@@ -6,6 +6,7 @@ use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender};
 use tracing::error;
 
 use crate::playlist::{PlaylistEvent, PlaylistInfoTransfer};
+use super::exclusions::LibraryRemovalResult;
 use meliora_settings::scan::{MissingFolderPolicy, ScanSettings};
 
 #[derive(Debug, PartialEq, Clone)]
@@ -35,6 +36,8 @@ impl ScanEvent {
 #[derive(Debug, Clone)]
 pub(super) enum ScanCommand {
     Scan,
+    RestoreExcludedAndScan { force: bool },
+    RemoveFromLibrary { id: i64, path: Utf8PathBuf, result: UnboundedSender<LibraryRemovalResult> },
     /// 忽略扫描记录的全量重扫（schema 变更、SCAN_VERSION 变化）。
     ForceScan,
     /// 重扫指定路径；`respect_record=false`（record-blind）强制重读元数据，但
@@ -113,6 +116,21 @@ impl ScanInterface {
 
     pub fn scan(&self) {
         self.try_send(ScanCommand::Scan, "scan start command");
+    }
+
+    /// Only an explicit user rescan restores deliberately excluded paths.
+    /// Watcher, startup and folder-setting scans remain ordinary scans.
+    pub fn restore_excluded_and_scan(&self, force: bool) {
+        self.try_send(ScanCommand::RestoreExcludedAndScan { force }, "explicit library rescan");
+    }
+
+    /// Never queue a destructive filesystem operation: this removes only an
+    /// exact local catalog identity, with a result for the confirmed UI action.
+    pub fn remove_from_library(&self, id: i64, path: Utf8PathBuf) -> Result<UnboundedReceiver<LibraryRemovalResult>, LibraryRemovalResult> {
+        let (result, receiver) = tokio::sync::mpsc::unbounded_channel();
+        self.cmd_tx.try_send(ScanCommand::RemoveFromLibrary { id, path, result })
+            .map_err(|_| LibraryRemovalResult::Busy)?;
+        Ok(receiver)
     }
 
     pub fn force_scan(&self) {
@@ -227,6 +245,7 @@ pub(super) async fn resolve_missing_folder_action(
     scan_settings: &mut ScanSettings,
     missing_paths: Vec<Utf8PathBuf>,
     pending_start: &mut Option<bool>,
+    pending_restore: &mut bool,
     pending_rescan: &mut Option<PendingRescan>,
 ) -> MissingFolderPolicy {
     match scan_settings.missing_folder_policy {
@@ -254,6 +273,13 @@ pub(super) async fn resolve_missing_folder_action(
                     MissingFolderPolicy::Ask => {}
                     decided => break decided,
                 }
+            }
+            Some(ScanCommand::RemoveFromLibrary { result, .. }) => {
+                let _ = result.send(LibraryRemovalResult::Busy);
+            }
+            Some(ScanCommand::RestoreExcludedAndScan { force }) => {
+                *pending_restore = true;
+                if force { *pending_start = Some(true); } else { pending_start.get_or_insert(false); }
             }
             Some(ScanCommand::Stop) => break MissingFolderPolicy::KeepInLibrary,
             Some(ScanCommand::Scan) => {

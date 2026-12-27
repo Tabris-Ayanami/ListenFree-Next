@@ -173,6 +173,7 @@ pub(super) struct ScanExecutionContext<'a> {
     pub(super) cmd_tx: &'a WeakSender<ScanCommand>,
     pub(super) event_tx: &'a UnboundedSender<ScanEvent>,
     pub(super) pending_start: &'a mut Option<bool>,
+    pub(super) pending_restore: &'a mut bool,
     pub(super) pending_rescan: &'a mut Option<PendingRescan>,
     pub(super) watcher: &'a mut WatcherState,
     pub(super) mode: ScanMode,
@@ -285,6 +286,7 @@ impl<'a> ScanExecution<'a> {
                         scan_settings: self.context.scan_settings,
                         cmd_tx: self.context.cmd_tx,
                         pending_start: self.context.pending_start,
+                        pending_restore: self.context.pending_restore,
                         pending_rescan: self.context.pending_rescan,
                         watcher: self.context.watcher,
                     }

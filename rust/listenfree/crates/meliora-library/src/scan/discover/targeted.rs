@@ -268,6 +268,9 @@ async fn emit_rescan_path(
             folded_index,
         } = state;
         let records = scan_record.lock().await;
+        if !records.excluded_paths.is_empty() && records.excluded_paths.contains(&fold_path(path)) {
+            return None;
+        }
         classify(path, timestamp, &records.records, folded_index)
     };
 

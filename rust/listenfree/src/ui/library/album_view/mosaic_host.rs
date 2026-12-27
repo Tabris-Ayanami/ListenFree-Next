@@ -551,8 +551,9 @@ impl AlbumMosaicHost {
             MosaicTrackCommand::ShowInExplorer => {
                 crate::ui::util::reveal_path_for_file_manager(&track.location, cx)
             }
-            // These original menu entries remain visible but noninteractive until
-            // safe library removal / recycle-bin semantics are actually provided.
+            MosaicTrackCommand::RemoveFromLibrary => super::super::remove_local::confirm(cx, track),
+            // Disk deletion remains disabled until safe recycle-bin semantics
+            // are provided, including active independent playback.
             _ => {}
         }
     }

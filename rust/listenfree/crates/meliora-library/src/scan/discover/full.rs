@@ -57,9 +57,9 @@ pub async fn discover(
         .iter()
         .map(|p| canonicalize_or_keep(p))
         .collect();
-    let folded_index = {
+    let (folded_index, excluded) = {
         let sr = scan_record.lock().await;
-        build_folded_index(&sr.records)
+        (build_folded_index(&sr.records), sr.excluded_paths.clone())
     };
     let mut discovered_total: u64 = 0;
     let mut pending: FuturesUnordered<PendingDirectoryRead> = FuturesUnordered::new();
@@ -103,7 +103,7 @@ pub async fn discover(
                 continue;
             }
 
-            if !metadata.is_file() {
+            if !metadata.is_file() || (!excluded.is_empty() && excluded.contains(&fold_path(&path))) {
                 continue;
             }
 
@@ -335,6 +335,30 @@ mod tests {
             .collect();
         assert!(names.contains(&"track1.flac".to_string()));
         assert!(names.contains(&"track2.mp3".to_string()));
+    }
+
+    #[test]
+    fn exclusions_are_respected_by_full_and_record_blind_targeted_discovery() {
+        register_test_media_providers();
+        let dir = TestDir::new("excluded-discover");
+        let excluded = write_track(&dir, "excluded.flac");
+        let ordinary = write_track(&dir, "ordinary.flac");
+        let mut record = ScanRecord::new_current();
+        record.excluded_paths = Arc::new([fold_path(&excluded)].into_iter().collect());
+        let (count, rx, _) = run_discover(scan_settings(dir.utf8_path()), record.clone());
+        assert_eq!(count, 1);
+        assert_eq!(collect_paths(rx), vec![ordinary.clone()]);
+        // Even record-blind targeted rescans (including file watcher requests)
+        // cannot resurface a removed file until the explicit restore action.
+        let (count, rx, _) = run_rescan(vec![excluded.clone(), ordinary.clone()],
+            Arc::new(Mutex::new(record.clone())), false, false);
+        assert_eq!(count, 1);
+        assert_eq!(collect_paths(rx), vec![ordinary.clone()]);
+        record.excluded_paths = Arc::default();
+        let (count, rx, _) = run_discover(scan_settings(dir.utf8_path()), record);
+        assert_eq!(count, 2);
+        assert_eq!(collect_paths(rx).into_iter().collect::<FxHashSet<_>>(),
+            [excluded, ordinary].into_iter().collect());
     }
 
     #[test]

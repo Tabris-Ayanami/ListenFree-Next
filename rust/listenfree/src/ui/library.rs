@@ -258,6 +258,7 @@ pub(crate) mod track_editor;
 pub(crate) mod track_editor_io;
 pub(crate) mod pending_local_lyrics;
 pub(crate) mod track_editor_host;
+pub(crate) mod remove_local;
 pub mod track_item;
 mod track_view;
 mod update_playlist;

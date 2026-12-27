@@ -1361,7 +1361,7 @@ impl ListenFreeAlbumMosaic {
         for (idx, item) in m.items.iter().enumerate() {
             let cmd = item.command;
             let unavailable = !self.destructive_commands_available && matches!(cmd,
-                MosaicTrackCommand::RemoveFromLibrary | MosaicTrackCommand::DeleteFromDisk);
+                MosaicTrackCommand::DeleteFromDisk);
             let enabled = item.enabled && !unavailable;
             let label = if unavailable {
                 format!("{}{}", item.label, if cfg.locale == MosaicLocale::ZhCn { "（待接入）" } else { " (N/A)" })

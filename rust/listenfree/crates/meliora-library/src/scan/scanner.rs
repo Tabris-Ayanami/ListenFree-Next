@@ -18,6 +18,7 @@ use super::{
     },
     discover::{cleanup_stale_tracks, reconcile_rescan_paths},
     execution::{ScanExecution, ScanExecutionContext},
+    exclusions::{self, LibraryRemovalResult},
     fs_case::fold_path,
     record::{SCAN_VERSION, ScanRecord, load_scan_record},
     watch::WatcherState,
@@ -49,30 +50,37 @@ struct Scanner {
     checkpoint_path: PathBuf,
     scan_record_slot: Option<ScanRecord>,
     pending_start: Option<bool>,
+    pending_restore: bool,
     initial_scan_requested: bool,
     pending_rescan: Option<PendingRescan>,
     watcher: WatcherState,
 }
 
 struct NextScanContext<'a> {
+    pool: &'a SqlitePool,
+    event_tx: &'a UnboundedSender<ScanEvent>,
+    maintenance: &'a Arc<Mutex<()>>,
     scan_settings: &'a mut ScanSettings,
     command_rx: &'a mut Receiver<ScanCommand>,
     cmd_tx: &'a WeakSender<ScanCommand>,
     scan_record_slot: &'a mut Option<ScanRecord>,
     pending_start: &'a mut Option<bool>,
+    pending_restore: &'a mut bool,
     initial_scan_requested: &'a mut bool,
     pending_rescan: &'a mut Option<PendingRescan>,
     watcher: &'a mut WatcherState,
 }
 
 impl NextScanContext<'_> {
-    async fn select(self) -> Option<(ScanMode, ScanRecord)> {
+    async fn select(self) -> Option<(ScanMode, ScanRecord, bool)> {
         let Self {
+            pool, event_tx, maintenance,
             scan_settings,
             command_rx,
             cmd_tx,
             scan_record_slot,
             pending_start,
+            pending_restore,
             initial_scan_requested,
             pending_rescan,
             watcher,
@@ -83,7 +91,9 @@ impl NextScanContext<'_> {
             .expect("scan record should always be present between scan iterations");
 
         // 排队的全量扫描优先于定向重扫
+        let mut restore_requested = false;
         let mut mode = if let Some(force) = pending_start.take() {
+            restore_requested = std::mem::take(pending_restore);
             ScanMode::Full { is_force: force }
         } else if let Some(PendingRescan {
             paths,
@@ -116,6 +126,35 @@ impl NextScanContext<'_> {
                         watcher.rearm(scan_settings, cmd_tx).await;
                         watcher.set_retry(scan_settings.watch_for_changes);
                         break ScanMode::Full { is_force };
+                    }
+                    Some(ScanCommand::RemoveFromLibrary { id, path, result }) => {
+                        let Ok(_permit) = maintenance.clone().try_lock_owned() else {
+                            let _ = result.send(LibraryRemovalResult::Busy);
+                            continue;
+                        };
+                        match exclusions::remove(pool, id, &path).await {
+                            Ok(playlists) => {
+                                scan_record.records.remove(&path);
+                                // SQLite is authoritative; no full compressed-record
+                                // rewrite for each click. Every subsequent scan reloads
+                                // exclusions, including after a crash or restart.
+                                if !playlists.is_empty() {
+                                    let _ = event_tx.send(ScanEvent::PlaylistsUpdated(playlists));
+                                }
+                                let _ = event_tx.send(if scan_settings.watch_for_changes {
+                                    ScanEvent::ScanCompleteWatching { changed: true }
+                                } else { ScanEvent::TargetedRescanComplete { changed: true } });
+                                let _ = result.send(LibraryRemovalResult::Removed);
+                            }
+                            Err(_) => { let _ = result.send(LibraryRemovalResult::Failed); }
+                        }
+                    }
+                    Some(ScanCommand::RestoreExcludedAndScan { force }) => {
+                        restore_requested = true;
+                        *initial_scan_requested = true;
+                        watcher.rearm(scan_settings, cmd_tx).await;
+                        watcher.set_retry(scan_settings.watch_for_changes);
+                        break ScanMode::Full { is_force: force };
                     }
                     Some(ScanCommand::RescanPaths {
                         paths,
@@ -165,7 +204,7 @@ impl NextScanContext<'_> {
         }
         scan_record.version = SCAN_VERSION;
 
-        Some((mode, scan_record))
+        Some((mode, scan_record, restore_requested))
     }
 }
 
@@ -226,6 +265,7 @@ impl Scanner {
             checkpoint_path,
             scan_record_slot: Some(scan_record),
             pending_start: None,
+            pending_restore: false,
             initial_scan_requested: false,
             pending_rescan: None,
             // 在首次扫描时启动监视器——那次扫描已覆盖更早的变化
@@ -235,12 +275,16 @@ impl Scanner {
 
     async fn run(mut self, maintenance: Arc<Mutex<()>>) {
         loop {
-            let Some((mode, mut scan_record)) = (NextScanContext {
+            let Some((mode, mut scan_record, restore_requested)) = (NextScanContext {
+                pool: &self.pool,
+                event_tx: &self.event_tx,
+                maintenance: &maintenance,
                 scan_settings: &mut self.scan_settings,
                 command_rx: &mut self.command_rx,
                 cmd_tx: &self.cmd_tx,
                 scan_record_slot: &mut self.scan_record_slot,
                 pending_start: &mut self.pending_start,
+                pending_restore: &mut self.pending_restore,
                 initial_scan_requested: &mut self.initial_scan_requested,
                 pending_rescan: &mut self.pending_rescan,
                 watcher: &mut self.watcher,
@@ -256,6 +300,21 @@ impl Scanner {
             // covers preparation (stale row deletion) through finalization
             // and all scan record/checkpoint updates, including targeted scans.
             let _scan_permit = acquire_scan_permit(&maintenance, &self.event_tx).await;
+            if restore_requested && exclusions::restore(&self.pool, &self.scan_settings.paths, &mut scan_record).await.is_err() {
+                meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::error(
+                    "无法恢复资料库排除项。 / Could not restore excluded library paths.".into()));
+                let _ = self.event_tx.send(ScanEvent::ScanCompleteIdle { changed: false });
+                self.scan_record_slot = Some(scan_record);
+                continue;
+            }
+            // Do not index anything if the durable exclusion policy cannot be read.
+            if exclusions::load(&self.pool, &mut scan_record).await.is_err() {
+                meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::error(
+                    "无法读取资料库排除项，已停止扫描。 / Could not read library exclusions; scan stopped.".into()));
+                let _ = self.event_tx.send(ScanEvent::ScanCompleteIdle { changed: false });
+                self.scan_record_slot = Some(scan_record);
+                continue;
+            }
             info!(
                 "Starting scan (mode: {:?}) with settings: {:?}",
                 mode, self.scan_settings
@@ -270,6 +329,7 @@ impl Scanner {
                 cmd_tx: &self.cmd_tx,
                 event_tx: &self.event_tx,
                 pending_start: &mut self.pending_start,
+                pending_restore: &mut self.pending_restore,
                 pending_rescan: &mut self.pending_rescan,
                 watcher: &mut self.watcher,
             }
@@ -293,6 +353,7 @@ impl Scanner {
                 cmd_tx: &self.cmd_tx,
                 event_tx: &self.event_tx,
                 pending_start: &mut self.pending_start,
+                pending_restore: &mut self.pending_restore,
                 pending_rescan: &mut self.pending_rescan,
                 watcher: &mut self.watcher,
                 mode,
@@ -330,6 +391,43 @@ async fn acquire_scan_permit(
 #[cfg(test)]
 mod maintenance_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn active_scan_queues_explicit_restore_but_rejects_removal() {
+        let (commands, _receiver) = tokio::sync::mpsc::channel(2);
+        let weak = commands.downgrade();
+        let mut settings = ScanSettings::default();
+        let mut pending_start = None;
+        let mut pending_restore = false;
+        let mut pending_rescan = None;
+        let mut watcher = WatcherState::default();
+
+        let outcome = ActiveCommandContext {
+            scan_settings: &mut settings,
+            cmd_tx: &weak,
+            pending_start: &mut pending_start,
+            pending_restore: &mut pending_restore,
+            pending_rescan: &mut pending_rescan,
+            watcher: &mut watcher,
+        }.handle(Some(ScanCommand::RestoreExcludedAndScan { force: true })).await;
+        assert!(matches!(outcome,ActiveCommandOutcome::Continue));
+        assert_eq!(pending_start, Some(true));
+        assert!(pending_restore);
+
+        let (result, mut reply) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = ActiveCommandContext {
+            scan_settings: &mut settings,
+            cmd_tx: &weak,
+            pending_start: &mut pending_start,
+            pending_restore: &mut pending_restore,
+            pending_rescan: &mut pending_rescan,
+            watcher: &mut watcher,
+        }.handle(Some(ScanCommand::RemoveFromLibrary { id: 1, path: "synthetic".into(), result })).await;
+        assert!(matches!(outcome, ActiveCommandOutcome::Continue));
+        assert_eq!(reply.try_recv().unwrap(), LibraryRemovalResult::Busy);
+        assert_eq!(pending_start, Some(true));
+        assert!(pending_restore);
+    }
 
     #[tokio::test]
     async fn read_only_maintenance_excludes_full_and_targeted_scan_writes() {
@@ -385,6 +483,7 @@ struct ScanPreparationContext<'a> {
     cmd_tx: &'a WeakSender<ScanCommand>,
     event_tx: &'a UnboundedSender<ScanEvent>,
     pending_start: &'a mut Option<bool>,
+    pending_restore: &'a mut bool,
     pending_rescan: &'a mut Option<PendingRescan>,
     watcher: &'a mut WatcherState,
 }
@@ -399,6 +498,7 @@ pub(super) struct ActiveCommandContext<'a> {
     pub(super) scan_settings: &'a mut ScanSettings,
     pub(super) cmd_tx: &'a WeakSender<ScanCommand>,
     pub(super) pending_start: &'a mut Option<bool>,
+    pub(super) pending_restore: &'a mut bool,
     pub(super) pending_rescan: &'a mut Option<PendingRescan>,
     pub(super) watcher: &'a mut WatcherState,
 }
@@ -406,6 +506,15 @@ pub(super) struct ActiveCommandContext<'a> {
 impl ActiveCommandContext<'_> {
     pub(super) async fn handle(self, command: Option<ScanCommand>) -> ActiveCommandOutcome {
         match command {
+            Some(ScanCommand::RemoveFromLibrary { result, .. }) => {
+                let _ = result.send(LibraryRemovalResult::Busy);
+                ActiveCommandOutcome::Continue
+            }
+            Some(ScanCommand::RestoreExcludedAndScan { force }) => {
+                *self.pending_restore = true;
+                if force { *self.pending_start = Some(true); } else { self.pending_start.get_or_insert(false); }
+                ActiveCommandOutcome::Continue
+            }
             Some(ScanCommand::Stop) => ActiveCommandOutcome::Cancel,
             Some(ScanCommand::Scan) => {
                 self.pending_start.get_or_insert(false);
@@ -450,6 +559,7 @@ impl ScanPreparationContext<'_> {
             cmd_tx,
             event_tx,
             pending_start,
+            pending_restore,
             pending_rescan,
             watcher,
         } = self;
@@ -468,6 +578,7 @@ impl ScanPreparationContext<'_> {
                         scan_settings,
                         missing_paths.clone(),
                         pending_start,
+                        pending_restore,
                         pending_rescan,
                     )
                     .await;

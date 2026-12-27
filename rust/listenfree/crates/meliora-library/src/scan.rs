@@ -7,6 +7,7 @@ pub mod decode;
 mod discover;
 mod disk;
 mod execution;
+mod exclusions;
 mod fs_case;
 mod record;
 mod scanner;
@@ -21,6 +22,7 @@ use meliora_core::toasts::{Toast, emit_toast};
 use meliora_settings::scan::ScanSettings;
 
 pub use control::{MissingFolderDecision, ScanEvent, ScanInterface};
+pub use exclusions::LibraryRemovalResult;
 
 /// 扫描器命令队列的容量：超出容量的发送会被丢弃（由发送端记日志），
 /// 而不是阻塞 UI 线程。

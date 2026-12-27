@@ -59,6 +59,9 @@ impl RenderOnce for TrackContextMenu {
         let track_for_reveal = self.track.clone();
         let track_for_rescan = self.track.clone();
         let track_for_editor = self.track.clone();
+        let track_for_remove = self.track.clone();
+        let lang = &cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.language;
+        let remove_label = if lang.is_empty() || lang.starts_with("zh") { "从资料库移除" } else { "Remove from library" };
         let can_go_to_artist = self.context.show_go_to_artist
             && track
                 .artist_names
@@ -189,6 +192,15 @@ impl RenderOnce for TrackContextMenu {
                 )
                 .disabled(!is_available),
             )
+            .when(playlist_info.is_none(), |menu| {
+                let local = track_for_remove.location.is_absolute()
+                    && !meliora_core::media::is_http_path(&track_for_remove.location);
+                menu.item(menu_separator()).item(menu_item(
+                    "track_remove_from_library", None::<SharedString>,
+                    remove_label,
+                    move |_, _, cx| crate::ui::library::remove_local::confirm(cx, &track_for_remove),
+                ).disabled(!local))
+            })
             .when_some(playlist_info, |menu, info| {
                 let playlist_tracker = cx.global::<Models>().playlist_tracker.clone();
                 let pool = cx.global::<Pool>().0.clone();

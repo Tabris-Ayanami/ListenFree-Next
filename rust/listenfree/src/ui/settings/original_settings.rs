@@ -1243,7 +1243,7 @@ impl OriginalSettings {
                 if scanning(state) {
                     scanner.stop()
                 } else {
-                    scanner.force_scan()
+                    scanner.restore_excluded_and_scan(true)
                 }
             }
             "background.chooseImage" if self.settings.read(cx).interface.background_mode==BackgroundMode::Image => self.choose_background_image(cx),
