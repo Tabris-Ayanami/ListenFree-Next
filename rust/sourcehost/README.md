@@ -1,4 +1,8 @@
-# ListenFree Next · Rust SourceHost（第一段）
+# ListenFree Next · Rust SourceHost
+
+当前正式播放器已接入独立 SourceHost；仅在 Windows LPAC/Job 隔离成功、用户授权精确脚本 SHA-256 与 HTTPS origin 后才允许真实源调用。本文下方保留各阶段历史验证记录，早期“未接入/停用”描述不代表现行状态。实际 Windows 沙箱验收仍见 `docs/windows-local-acceptance.md`。
+
+回调语义：HTTP 或计时器回调抛异常前已经 settle 的 Promise 继续完成，微任务清空后才决定是否拒绝未完成请求；独立后台计时器/请求链不借用其他歌曲的活动 ID。初始化前未完成的回调异常、执行时限与 VM 资源失败仍为 fatal，取消仍退役整个上下文。`tests/smoke.py` 使用真实子进程验证这些边界。
 
 Issue #20 / #16。实际独立 JS 执行进程，后续宿主由 Meliora 的
 `OnlineSourceProvider` 与真实 HTTP 音频链路（PR #18）调用。本目录不是模拟播放器，

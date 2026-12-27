@@ -158,6 +158,53 @@ Promise.resolve().then(()=>send(EVENT_NAMES.inited, {sources:{
     c.close(expect=1)
     assert len(seen)==21
 
+    # The reference LX runtime drains all promise jobs before treating a
+    # callback exception as terminal. Direct and chained settlements win;
+    # genuinely unsettled failures still reject the exact active request.
+    script=r"""
+    const {request,on,send,EVENT_NAMES}=lx;
+    setTimeout(()=>{request(BASE+"/background",{},(err,r,b)=>{
+        // This continuation is still unowned, even when delivered while a
+        // different song is resolving. Throwing must not reject that song.
+        Promise.resolve().then(()=>setTimeout(()=>{throw Error('SECRET_SENTINEL')},5));
+    });},1);
+    on(EVENT_NAMES.request,({info})=>new Promise(resolve=>{
+      const mode=info.musicInfo.mode;
+      const settled=()=>{Promise.resolve(BASE+"/synthetic.flac").then(x=>x).then(resolve);throw Error('SECRET_SENTINEL')};
+      if(mode==="http") request(BASE+"/resolve",{},settled);
+      else if(mode==="unsettled") setTimeout(()=>{throw Error('SECRET_SENTINEL')},5);
+      else if(mode==="bounded") setTimeout(()=>{while(true){}},5);
+      else setTimeout(settled,5);
+    }));
+    send(EVENT_NAMES.inited,{sources:{kw:{name:"Synthetic",type:"music",actions:["musicUrl"],qualitys:["flac"]}}});
+    """.replace("BASE",json.dumps(base))
+    c=Child();init=c.command({"type":"load","script":script})
+    background=next(p for p in init if p["type"]=="timer_set")
+    assert any(p["type"]=="initialized" for p in init)
+    song=c.command({"type":"call","id":"timer-ok","event":event(mode="timer")})[0]
+    bgreq=c.command({"type":"timer_fire","id":background["id"]})[0]
+    assert bgreq["type"]=="http_request" and bgreq["url"]==base+"/background"
+    result=c.command({"type":"timer_fire","id":song["id"]})
+    assert result==[{"type":"result","id":"timer-ok","value":base+"/synthetic.flac"}],result
+    # Background HTTP must NOT have been cancelled by settling timer-ok.
+    req=c.command({"type":"call","id":"http-ok","event":event(mode="http")})[0]
+    bg=resolve_http(c,bgreq,base)
+    assert len(bg)==1 and bg[0]["type"]=="timer_set",bg
+    assert c.command({"type":"timer_fire","id":bg[0]["id"]})==[]
+    assert resolve_http(c,req,base)==[{"type":"result","id":"http-ok","value":base+"/synthetic.flac"}]
+    timer=c.command({"type":"call","id":"unsettled","event":event(mode="unsettled")})[0]
+    assert c.command({"type":"timer_fire","id":timer["id"]})==[{"type":"error","id":"unsettled","code":"script_rejected"}]
+    timer=c.command({"type":"call","id":"again","event":event(mode="timer")})[0]
+    assert c.command({"type":"timer_fire","id":timer["id"]})==[{"type":"result","id":"again","value":base+"/synthetic.flac"}]
+    timer=c.command({"type":"call","id":"bounded","event":event(mode="bounded")})[0]
+    start=time.monotonic();assert c.command({"type":"timer_fire","id":timer["id"]})==[{"type":"fatal","code":"script_execution_failed"}]
+    assert time.monotonic()-start<4;c.close(expect=1)
+
+    c=Child();out=c.command({"type":"load","script":"setTimeout(()=>{throw Error('SECRET_SENTINEL')},5);"})
+    assert len(out)==1 and out[0]["type"]=="timer_set"
+    assert c.command({"type":"timer_fire","id":out[0]["id"]})==[{"type":"fatal","code":"script_execution_failed"}]
+    c.close(expect=1)
+
 for script in ["lx.send(lx.EVENT_NAMES.inited,{sources:{}}); throw Error('SECRET_SENTINEL')", "while(true){}", "const x=[]; while(true) x.push(new Array(1000000).fill(1))", "throw Error('SECRET_SENTINEL')", "Promise.resolve().then(function again(){Promise.resolve().then(again)})"]:
     c=Child(); start=time.monotonic()
     output=c.command({"type":"load","script":script})
@@ -172,4 +219,4 @@ except BrokenPipeError:
     pass
 assert c.get()=={"type":"fatal","code":"frame_limit"}
 c.close(expect=1)
-print("Actual QuickJS child: loopback HTTP/20 source-quality combinations, status vs transport failure, Promise, timers, Buffer, URL, lyrics, invalid scheme, cancellation, stale response, execution/heap/job limits and redaction passed")
+print("Actual QuickJS child: loopback HTTP/20 source-quality combinations, status vs transport failure, Promise, timers, Buffer, URL, lyrics, invalid scheme, cancellation, stale response, settled-callback/background ownership, pre-init failure, execution/heap/job limits and redaction passed")

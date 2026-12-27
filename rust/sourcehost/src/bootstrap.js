@@ -11,6 +11,16 @@
     const requests = new Map();
     const timers = new Map();
     let sequence = 0, active = null, initialized = false, alertSent = false;
+    // The trusted parent drains the current JS turn before finalizing a
+    // callback exception. Background timer/request chains retain their own
+    // origin; they never borrow the song that happens to be resolving now.
+    let turnOwner = null, failedOwner = null, failedBeforeInit = false;
+    function noteCallbackFailure(owner) {
+        if (owner === null) {
+            if (!initialized) failedBeforeInit = true;
+        } else if (active === owner) failedOwner = owner;
+    }
+    const currentOwner = () => active === turnOwner ? turnOwner : null;
     const events = Object.freeze({request: "request", inited: "inited", updateAlert: "updateAlert"});
     const fail = (id, code) => emit(stringify({type:"error", id, code}));
     function send(packet) { emit(stringify(packet)); }
@@ -40,7 +50,7 @@
         if (typeof callback !== "function" || timers.size >= 64) throw new Error("timer limit");
         const id = "t" + (++sequence);
         const ms = Math.max(0, Math.min(60000, Math.trunc(Number(delay) || 0)));
-        timers.set(id, {owner:active, callback, args});
+        timers.set(id, {owner:currentOwner(), callback, args});
         send({type:"timer_set", id, delay_ms:ms});
         return id;
     };
@@ -111,7 +121,7 @@
                 typeof callback !== "function" || requests.size >= 64)
                 throw new Error("invalid request");
             const id = "h" + (++sequence);
-            requests.set(id, {owner:active, callback});
+            requests.set(id, {owner:currentOwner(), callback});
             try {
                 // Keep raw binary body explicit, as in the previous SourceHost.
                 const packet = stringify({type:"http_request", id, url, options:options || {}},
@@ -135,6 +145,7 @@
                 fail(id, "not_ready_or_busy"); return;
             }
             active = id;
+            turnOwner = id;
             let result;
             try { result = handlers.request(parse(eventJson)); }
             catch (_) { finish(id, null, false); return; }
@@ -144,6 +155,7 @@
             const item = requests.get(id);
             if (!item) return false;
             requests.delete(id);
+            turnOwner = item.owner;
             try {
                 if (error) item.callback(new Error("network error"), null, null);
                 else {
@@ -153,19 +165,30 @@
                     if (packet.response) packet.response.body = packet.body;
                     item.callback(null, packet.response || null, packet.body);
                 }
-            } catch (_) { if (item.owner !== null) finish(item.owner,null,false); }
+            } catch (_) { noteCallbackFailure(item.owner); }
             return true;
         },
         fireTimer(id) {
             const item = timers.get(id);
             if (!item) return false;
             timers.delete(id);
+            turnOwner = item.owner;
             try { item.callback(...item.args); }
-            catch (_) { if (item.owner !== null) finish(item.owner,null,false); }
+            catch (_) { noteCallbackFailure(item.owner); }
             return true;
+        },
+        endTurn() {
+            // A callback may settle the request and then throw. Its already
+            // scheduled promise continuations have run before this private
+            // hook; never replace a valid terminal result with that exception.
+            const owner=failedOwner, fatal=failedBeforeInit;
+            failedOwner=null; failedBeforeInit=false; turnOwner=null;
+            if (fatal && !initialized) throw new Error("initialization callback failed");
+            if (owner !== null && active === owner) finish(owner,null,false);
         },
         cancel(id) {
             if (active !== id) return false;
+            turnOwner=id;
             cancelOwned(id); active = null;
             fail(id,"cancelled"); return true;
         }

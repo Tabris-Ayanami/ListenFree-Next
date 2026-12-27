@@ -259,6 +259,13 @@ impl Host {
                 let func: Function = api.get(method)?;
                 func.call::<_, ()>(args)?;
                 ctx.drain_jobs().map_err(|_| Error::Exception)?;
+                // A callback exception is finalized only after settled
+                // continuations. Deadline or VM job failures remain fatal.
+                if Instant::now() >= self.deadline.get() {
+                    return Err(Error::Exception);
+                }
+                let end: Function = api.get("endTurn")?;
+                end.call::<_, ()>(())?;
                 Ok::<_, Error>(())
             })
             .map_err(|_| "script_execution_failed")
