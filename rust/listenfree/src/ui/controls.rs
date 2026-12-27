@@ -769,7 +769,7 @@ impl Render for PlaybackSection {
             .child(transport_button(
                 "header-prev-button",
                 LISTENFREE_PREVIOUS,
-                build_tooltip(tr!("PREVIOUS_TRACK", "Previous Track")),
+                build_tooltip(tr!("PREVIOUS_TRACK")),
                 TransportAction::Previous,
                 geom.button_size,
                 geom.button_glyph_size,
@@ -793,7 +793,7 @@ impl Render for PlaybackSection {
             .child(transport_button(
                 "header-next-button",
                 LISTENFREE_NEXT,
-                build_tooltip(tr!("NEXT_TRACK", "Next Track")),
+                build_tooltip(tr!("NEXT_TRACK")),
                 TransportAction::Next,
                 geom.button_size,
                 geom.button_glyph_size,
@@ -1902,7 +1902,7 @@ impl Render for SecondaryControls {
         // QML chevronDown +90° about (12,12) pre-rotated in the derived SVG.
         let collapse_button =
             island_round_button("floating-collapse-button",geom.button_size,geom.button_glyph_size,LISTENFREE_CHEVRON_LEFT,theme.text,true,theme)
-                .tooltip(build_tooltip(tr!("COLLAPSE_PLAYER", "Collapse Player")))
+                .tooltip(build_tooltip(tr!("COLLAPSE_PLAYER")))
                 .on_click(move |_, _, cx| {
                     collapsed.update(cx, |v, cx| {
                         *v = true;
