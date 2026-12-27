@@ -20,7 +20,7 @@ use std::{
 };
 use url::Url;
 use zed_reqwest::{
-    Client, Method,
+    Client, Method, StatusCode,
     header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
 };
 
@@ -396,6 +396,37 @@ fn encode_body(
     Ok((Some(data), mime.map(str::to_owned)))
 }
 
+/// Match the legacy LX callback envelope while keeping the existing response
+/// header allowlist. HTTP status errors are still ordinary responses; only
+/// malformed, denied, oversized or transport-failed requests are errors.
+/// HTTP/2 has no wire reason phrase, so expose the standard reason consistently.
+pub(super) fn response_packet(status: StatusCode, headers: &HeaderMap, raw: &[u8]) -> Value {
+    let mut exposed = serde_json::Map::new();
+    for key in ["content-type", "content-length", "retry-after"] {
+        if let Some(value) = headers.get(key).and_then(|v| v.to_str().ok()) {
+            exposed.insert(key.into(), json!(value));
+        }
+    }
+    let body = serde_json::from_slice::<Value>(raw)
+        .unwrap_or_else(|_| json!(String::from_utf8_lossy(raw)));
+    json!({"response": {
+        "statusCode": status.as_u16(),
+        "statusMessage": status.canonical_reason().unwrap_or_default(),
+        "headers": exposed,
+        "bytes": raw.len(),
+        "rawBase64": STANDARD.encode(raw),
+    }, "body": body})
+}
+
+/// The original source API treats a non-positive timeout as the default.
+/// The sandbox broker's existing hard upper/lower limits remain in force.
+fn request_timeout(value: Option<&Value>) -> Result<Duration> {
+    let Some(value) = value else { return Ok(MAX_REQUEST) };
+    if value.as_i64().is_some_and(|ms| ms <= 0) { return Ok(MAX_REQUEST); }
+    let ms = value.as_u64().ok_or(HostError::Protocol)?;
+    Ok(Duration::from_millis(ms.clamp(100, MAX_REQUEST.as_millis() as u64)))
+}
+
 struct PreparedRequest {
     method: Method,
     body: Option<Vec<u8>>,
@@ -419,12 +450,7 @@ impl ApprovedHttpsBroker {
         if body.is_some() && method != Method::POST {
             return Err(HostError::Protocol);
         }
-        let timeout = match opts.get("timeout") {
-            None => MAX_REQUEST,
-            Some(v) => {
-                Duration::from_millis(v.as_u64().ok_or(HostError::Protocol)?.clamp(100, 4000))
-            }
-        };
+        let timeout = request_timeout(opts.get("timeout"))?;
         let mut headers = HeaderMap::new();
         if let Some(v) = opts.get("headers") {
             let supplied = v.as_object().ok_or(HostError::Protocol)?;
@@ -504,20 +530,15 @@ impl SourceHostTransport for ApprovedHttpsBroker {
             self.check_grant()?;
             let mut resp=req.send().await.map_err(|_|HostError::Rejected)?;
             if resp.status().is_redirection(){return Err(HostError::NetworkPolicy);}
-            let status=resp.status().as_u16();
+            let status=resp.status();
             if resp.content_length().is_some_and(|n|n>MAX_REPLY as u64){return Err(HostError::Limit);}
-            let mut headers=serde_json::Map::new();
-            for key in ["content-type","content-length","retry-after"] {
-                if let Some(value)=resp.headers().get(key).and_then(|v|v.to_str().ok()){headers.insert(key.into(),json!(value));}
-            }
             let mut raw=Vec::new();
             while let Some(bytes)=resp.chunk().await.map_err(|_|HostError::Rejected)? {
                 if raw.len().saturating_add(bytes.len())>MAX_REPLY{return Err(HostError::Limit);}
                 raw.extend_from_slice(&bytes);
             }
             self.check_grant()?;
-            let body=serde_json::from_slice::<Value>(&raw).unwrap_or_else(|_|json!(String::from_utf8_lossy(&raw)));
-            Ok(json!({"response":{"statusCode":status,"headers":headers,"rawBase64":STANDARD.encode(raw)},"body":body}))
+            Ok(response_packet(status, resp.headers(), &raw))
         }).await.map_err(|_|HostError::Timeout)?
     }
 }
@@ -890,6 +911,97 @@ mod tests {
             let v = json!({"method":"post","headers":headers,"formData":{"a":1}});
             assert!(broker.prepare_request(v.as_object().unwrap()).is_err());
         }
+    }
+
+    #[test]
+    fn legacy_nonpositive_timeout_uses_default_without_relaxing_broker_budget() {
+        let broker = ApprovedHttpsBroker::new(&["https://example.com".into()]).unwrap();
+        for (input, expected) in [(json!(0), 4000), (json!(-1), 4000), (json!(1), 100),
+            (json!(750), 750), (json!(60000), 4000), (json!(u64::MAX), 4000)] {
+            let opts = json!({"timeout": input});
+            assert_eq!(broker.prepare_request(opts.as_object().unwrap()).unwrap().timeout,
+                Duration::from_millis(expected));
+        }
+        assert_eq!(request_timeout(None), Ok(MAX_REQUEST));
+        for invalid in [json!(null), json!("1000"), json!(1.5), json!(true)] {
+            assert_eq!(request_timeout(Some(&invalid)), Err(HostError::Protocol));
+        }
+    }
+
+    #[tokio::test]
+    async fn real_child_receives_legacy_http_error_scalar_binary_and_byte_count() {
+        use super::super::lx_host::Session;
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        struct Observer {
+            broker: ApprovedHttpsBroker,
+            requests: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl SourceHostTransport for Observer {
+            fn validate_result_url(&self, raw: &str) -> Result<()> {
+                self.broker.validate_result_url(raw)
+            }
+            async fn request(&self, packet: Value) -> Result<Value> {
+                let url = self.broker.url(packet["url"].as_str().ok_or(HostError::Protocol)?)?;
+                let prepared = self.broker.prepare_request(packet["options"].as_object().ok_or(HostError::Protocol)?)?;
+                assert_eq!(prepared.timeout, MAX_REQUEST);
+                let mut headers = HeaderMap::new();
+                headers.insert("content-type", HeaderValue::from_static("application/octet-stream"));
+                headers.insert("retry-after", HeaderValue::from_static("3"));
+                // Whitelisted contract fields do not authorize reading cookies or
+                // any arbitrary response header that a source server supplies.
+                headers.insert("set-cookie", HeaderValue::from_static("fixture=denied"));
+                headers.insert("x-contract", HeaderValue::from_static("fixture"));
+                let (status, raw): (u16, &[u8]) = match url.path() {
+                    "/404" => (404, br#"{"message":"busy"}"#),
+                    "/429" => (429, br#"{"message":"busy"}"#),
+                    "/500" => (500, br#"{"message":"busy"}"#),
+                    "/503" => (503, br#"{"message":"busy"}"#),
+                    "/scalar" => (200, b"42"),
+                    "/null" => (200, b"null"),
+                    "/binary" => (200, &[0,255,128,65]),
+                    "/empty" => (204, b""),
+                    _ => return Err(HostError::Protocol),
+                };
+                self.requests.fetch_add(1, Ordering::Relaxed);
+                Ok(response_packet(StatusCode::from_u16(status).unwrap(), &headers, raw))
+            }
+        }
+        let observer = Arc::new(Observer {
+            broker: ApprovedHttpsBroker::new(&["https://example.com".into()]).unwrap(),
+            requests: AtomicUsize::new(0),
+        });
+        let exe = std::fs::canonicalize(std::env::var_os("LISTENFREE_TEST_SOURCEHOST")
+            .expect("build the pinned child first")).unwrap();
+        let script = r#"const request = (path,timeout) => new Promise((resolve,reject) => {
+            lx.request('https://example.com/'+path,{timeout},(e,r,b)=>{
+                if(e) return reject(e);
+                if(!r.statusMessage || !Buffer.isBuffer(r.raw) || r.bytes !== r.raw.length ||
+                    r.body !== b || r.headers['retry-after'] !== '3' ||
+                    r.headers['set-cookie'] !== undefined || r.headers['x-contract'] !== undefined)
+                    return reject(Error('legacy response metadata'));
+                resolve([r,b]);
+            });
+        });
+        lx.on('request',async()=>{
+            for(const status of [404,429,500,503]) {
+                const [r,b]=await request(String(status),0);
+                if(r.statusCode!==status || b.message!=='busy') throw Error('HTTP status');
+            }
+            let [r,b]=await request('scalar',-1);
+            if(b!==42 || r.bytes!==2) throw Error('scalar');
+            [r,b]=await request('null',-1);
+            if(b!==null || r.bytes!==4) throw Error('null');
+            [r,b]=await request('binary',60000);
+            if(r.bytes!==4 || r.raw.toString('hex')!=='00ff8041') throw Error('binary');
+            [r,b]=await request('empty',60000);
+            if(r.statusCode!==204 || r.bytes!==0 || b!=='') throw Error('empty');
+            return 'https://example.com/synthetic';
+        });lx.send('inited',{sources:{kw:{name:'Synthetic',type:'music',actions:['musicUrl'],qualitys:['flac']}}});"#;
+        let event = json!({"source":"kw","action":"musicUrl","info":{"type":"flac","musicInfo":{"id":"synthetic"}}});
+        let result = Session::run_trusted_fixture(&exe, observer.clone(), script,event).await.unwrap();
+        assert_eq!(result,json!("https://example.com/synthetic"));
+        assert_eq!(observer.requests.load(Ordering::Relaxed),8);
     }
 
     #[tokio::test]

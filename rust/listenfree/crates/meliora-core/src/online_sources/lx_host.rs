@@ -9,8 +9,6 @@ use std::{
     time::Duration,
 };
 
-#[cfg(any(test, feature = "listenfree_source_smoke"))]
-use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -165,13 +163,7 @@ impl SourceHostTransport for FixtureBroker {
         {
             return Err(HostError::Limit);
         }
-        let status = response.status().as_u16();
-        let mut headers = serde_json::Map::new();
-        for key in ["content-type", "content-length"] {
-            if let Some(value) = response.headers().get(key).and_then(|v| v.to_str().ok()) {
-                headers.insert(key.into(), json!(value));
-            }
-        }
+        let status = response.status();
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| HostError::Rejected)? {
             if bytes.len().saturating_add(chunk.len()) > MAX_REPLY {
@@ -179,10 +171,7 @@ impl SourceHostTransport for FixtureBroker {
             }
             bytes.extend_from_slice(&chunk);
         }
-        let body = serde_json::from_slice::<Value>(&bytes)
-            .unwrap_or_else(|_| json!(String::from_utf8_lossy(&bytes)));
-        let result = json!({"response":{"statusCode":status,"headers":headers,"rawBase64":STANDARD.encode(&bytes)},"body":body});
-        Ok(result)
+        Ok(super::lx_https::response_packet(status, response.headers(), &bytes))
     }
 }
 
