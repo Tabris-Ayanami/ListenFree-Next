@@ -414,14 +414,16 @@ impl AudioEngine {
                                     if cancel.load(Ordering::Relaxed) {
                                         return;
                                     }
-                                    let result = MediaController::open_stream(
+                                    match MediaController::open_stream_with_transport(
                                         &fresh,
                                         Some(Arc::clone(&hook.retry)),
                                         OpenPurpose::Prepare,
                                         access.clone(),
-                                    )
-                                    .map_err(|e| e.to_string());
-                                    (fresh, result)
+                                        Some(&cancel),
+                                    ) {
+                                        Ok((stream, renewed)) => (renewed.unwrap_or(fresh), Ok(stream)),
+                                        Err(error) => (fresh, Err(error.to_string())),
+                                    }
                                 }
                                 None => (path, Err(err.to_string())),
                             },
