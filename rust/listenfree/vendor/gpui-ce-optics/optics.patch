@@ -3607,7 +3607,7 @@ index ba71c34..fa642a6 100644
                  ShaderModule::Underline => "underline",
                  ShaderModule::PathRasterization => "path_rasterization",
 diff --git a/crates/gpui_windows/src/shaders.hlsl b/crates/gpui_windows/src/shaders.hlsl
-index 579ac8d..3f136d1 100644
+index 579ac8d..45c1514 100644
 --- a/crates/gpui_windows/src/shaders.hlsl
 +++ b/crates/gpui_windows/src/shaders.hlsl
 @@ -10,6 +10,7 @@ cbuffer GlobalParams: register(b0) {
@@ -3660,8 +3660,8 @@ index 579ac8d..3f136d1 100644
 +    case 6: {
 +        float2 uv=(position-bounds.origin)/max(bounds.size,float2(1.0,1.0));float t=background.gradient_angle_or_pattern_height;
 +        float fog=pow(0.5+0.5*sin(uv.x*4.3+uv.y*2.0+t),4.0)*pow(0.5+0.5*cos(uv.y*5.0-uv.x+t*0.7),3.0);
-+        float line=1.0-smoothstep(0.0002,0.0009,abs(frac(uv.x*0.72+uv.y*0.41+t*0.015)-0.5));
-+        color=float4(0.85,0.89,0.96,(fog*0.075+line*0.035)*background.solid.a);break;
++        float lineMask=1.0-smoothstep(0.0002,0.0009,abs(frac(uv.x*0.72+uv.y*0.41+t*0.015)-0.5));
++        color=float4(0.85,0.89,0.96,(fog*0.075+lineMask*0.035)*background.solid.a);break;
 +    }
          case 3: {
              // checkerboard

@@ -12,4 +12,4 @@ ced216323f0110556ff5fced96d028e88582f2bb crates/gpui_macos/src/shaders.metal
 8eeef088b2c7ff46cf56ff121abb48d6739f5dbd crates/gpui_wgpu/src/wgpu_renderer.rs
 90d2338ece2559b1e62da3b8c4ab9748ab4b7f51 crates/gpui_windows/build.rs
 fa642a6903accb996e48404cde054b6ef947f383 crates/gpui_windows/src/directx_renderer.rs
-3f136d1bc577c8518da5e554096b5aaa92a17ffa crates/gpui_windows/src/shaders.hlsl
+45c15142c4c0012d77480186fb83180065430e92 crates/gpui_windows/src/shaders.hlsl
