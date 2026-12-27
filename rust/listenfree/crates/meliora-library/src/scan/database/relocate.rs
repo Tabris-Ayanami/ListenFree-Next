@@ -68,6 +68,10 @@ async fn merge_stale_track(
     let Some((stale_id,)) = stale else {
         return Ok(Vec::new());
     };
+    if stale_id == target_id {
+        // A degenerate rename cannot delete the surviving row.
+        return Ok(Vec::new());
+    }
 
     let updated_playlists: Vec<i64> = sqlx::query_scalar::<_, i64>(include_str!(
         "../../../../../queries/scan/list_playlist_ids_for_track.sql"
@@ -76,8 +80,27 @@ async fn merge_stale_track(
     .fetch_all(&mut *conn)
     .await?;
 
+    // Local and online playlist rows share one ordered position space. When
+    // both IDs appear, keep the earlier local membership and never move or
+    // delete the intervening catalog rows. The scanner owns the transaction.
+    sqlx::query(include_str!(
+        "../../../../../queries/scan/delete_later_duplicate_playlist_item.sql"
+    ))
+    .bind(target_id)
+    .bind(stale_id)
+    .execute(&mut *conn)
+    .await?;
+
     sqlx::query(include_str!(
         "../../../../../queries/scan/repoint_playlist_items.sql"
+    ))
+    .bind(target_id)
+    .bind(stale_id)
+    .execute(&mut *conn)
+    .await?;
+
+    sqlx::query(include_str!(
+        "../../../../../queries/scan/preserve_relocated_lyrics.sql"
     ))
     .bind(target_id)
     .bind(stale_id)

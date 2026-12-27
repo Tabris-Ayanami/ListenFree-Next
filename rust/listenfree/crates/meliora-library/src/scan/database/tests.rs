@@ -281,6 +281,40 @@ async fn relocate_track_merges_into_existing_row() {
 }
 
 #[tokio::test]
+async fn relocate_track_preserves_earliest_mixed_playlist_slot_and_missing_lyrics() {
+    let (dir, pool) = create_test_pool("db-relocate-mixed-order").await;
+    let old = dir.utf8_join("TRACK.FLAC");
+    let new = dir.utf8_join("Track.flac");
+    let mut conn = pool.acquire().await.unwrap();
+    let meta = track_metadata("Album", "Artist", "Track", 1);
+    insert_metadata(&mut conn, &meta, &old).await.unwrap();
+    insert_metadata(&mut conn, &meta, &new).await.unwrap();
+    let old_id: i64 = sqlx::query_scalar("SELECT id FROM track WHERE location=?").bind(old.as_str()).fetch_one(&mut *conn).await.unwrap();
+    let new_id: i64 = sqlx::query_scalar("SELECT id FROM track WHERE location=?").bind(new.as_str()).fetch_one(&mut *conn).await.unwrap();
+    sqlx::query("INSERT INTO lyrics(track_id,content) VALUES (?,?)").bind(old_id).bind("[00:00.00]Synthetic old-side lyrics").execute(&mut *conn).await.unwrap();
+    drop(conn);
+    let first = add_track_to_playlist(&pool, &old, "First").await;
+    let second = add_track_to_playlist(&pool, &new, "Second").await;
+    sqlx::query("UPDATE playlist_item SET position=10 WHERE playlist_id IN (?,?)").bind(first).bind(second).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO playlist_item(playlist_id,track_id,position) VALUES (?,?,30),(?,?,30)").bind(first).bind(new_id).bind(second).bind(old_id).execute(&pool).await.unwrap();
+    for pid in [first, second] {
+        sqlx::query("INSERT INTO online_playlist_item(playlist_id,provider,catalog_id,title,position) VALUES (?,'kw','123','Synthetic online reference',20)").bind(pid).execute(&pool).await.unwrap();
+    }
+    let mut tx=pool.begin().await.unwrap();
+    let mut changed=relocate_track(&mut tx, &mut ArtistMatcher::new(), &old, &new).await.unwrap();
+    tx.commit().await.unwrap();
+    changed.sort_unstable();
+    let mut expected=vec![first,second]; expected.sort_unstable();
+    assert_eq!(changed,expected);
+    for pid in [first,second] {
+        let rows:Vec<(i64,i64,Option<i64>)>=sqlx::query_as("SELECT position,0,track_id FROM playlist_item WHERE playlist_id=? UNION ALL SELECT position,1,NULL FROM online_playlist_item WHERE playlist_id=? ORDER BY 1,2").bind(pid).bind(pid).fetch_all(&pool).await.unwrap();
+        assert_eq!(rows,vec![(10,0,Some(new_id)),(20,1,None)]);
+    }
+    assert_eq!(sqlx::query_scalar::<_,String>("SELECT content FROM lyrics WHERE track_id=?").bind(new_id).fetch_one(&pool).await.unwrap(),"[00:00.00]Synthetic old-side lyrics");
+    assert_eq!(count_rows(&pool,"track").await,1);
+}
+
+#[tokio::test]
 async fn relocate_track_merges_standalone_track_row() {
     // 回归：standalone 曲目（无专辑 tag，track.album_id 存 NULL）的大小写合并
     // 此前在 merge_stale_track 的可空列解码处 ColumnDecode、Err 上抛令整次
