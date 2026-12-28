@@ -109,6 +109,7 @@ fn category(key: &str) -> Option<&'static str> {
         | "lyrics.currentLineAnchor"
         | "lyrics.secondaryLineOrder"
         | "lyrics.textSize"
+        | "lyrics.inactiveBlurStrength"
         | "background.color"
         | "background.mask"
         | "background.autoBlurPx"
@@ -203,6 +204,7 @@ fn values(s: &Settings) -> Values {
     add("lyrics.alignment", json!(l.alignment));
     add("lyrics.currentLineAnchor", json!(l.anchor));
     add("lyrics.textSize", json!(l.text_size_px));
+    add("lyrics.inactiveBlurStrength", json!(l.inactive_blur_strength));
     add(
         "lyrics.secondaryLineOrder",
         json!(if s.interface.lyrics_romanization_first {
@@ -407,6 +409,7 @@ fn set(s: &mut Settings, key: &str, v: &Value) -> Result<()> {
                 enum_text(v, &["TranslationFirst", "RomanizationFirst"])? == "RomanizationFirst"
         }
         "lyrics.textSize" => s.interface.lyrics_text_size = integer(v, 16, 48)?,
+        "lyrics.inactiveBlurStrength" => s.interface.lyrics_inactive_blur_strength = integer(v, 0, 200)?,
         "background.mask" => s.interface.background_mask = integer(v, 0, 100)? as u8,
         "background.autoBlurPx" => s.interface.background_auto_blur_px = Some(integer(v, 0, 192)? as u16),
         "background.blur" => s.interface.background_blur_px=integer(v,0,192)? as u16,
@@ -738,13 +741,16 @@ mod tests {
     fn original_lyric_blur_and_spring_portable_and_resettable() {
         let mut source = Settings::default();
         source.interface.lyrics_inactive_blur = false;
+        source.interface.lyrics_inactive_blur_strength = 157;
         source.interface.lyrics_spring_scrolling = false;
         let raw = export_bytes(&source, &ids(&["appearance"]), true).unwrap();
         let imported = inspect(&raw).unwrap().apply(&Settings::default(), &ids(&["appearance"])).unwrap();
         assert!(!imported.interface.lyrics_inactive_blur);
+        assert_eq!(imported.interface.lyrics_inactive_blur_strength, 157);
         assert!(!imported.interface.lyrics_spring_scrolling);
         let restored = reset(&imported, &ids(&["appearance"])).unwrap();
         assert!(restored.interface.lyrics_inactive_blur);
+        assert_eq!(restored.interface.lyrics_inactive_blur_strength, 100);
         assert!(restored.interface.lyrics_spring_scrolling);
         assert!(restored.interface.lyrics_current_line_scale);
     }
@@ -902,6 +908,9 @@ mod tests {
             ("background.color", json!("#invalid")),
             ("background.mask", json!(101)),
             ("lyrics.textSize", json!(16.5)),
+            ("lyrics.inactiveBlurStrength", json!(201)),
+            ("lyrics.inactiveBlurStrength", json!(-1)),
+            ("lyrics.inactiveBlurStrength", json!(50.5)),
             ("ui.language", json!("EnUs")),
         ] {
             let d = json!({"format":"ListenFree.Settings","version":1,"categories":["appearance"],"settings":{(key):v}});

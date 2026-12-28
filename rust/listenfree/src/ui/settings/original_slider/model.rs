@@ -1,5 +1,6 @@
 //! Pure data model, original QML defaults/ranges, value stepping, and pointer/wheel
-//! interaction state machine for the three original ListenFree settings sliders:
+//! interaction state machine for ListenFree settings sliders:
+//! - `lyrics.inactiveBlurStrength` (authorized extension, 100% preserves Qt radii)
 //! - `lyrics.textSize` (`SettingsPage.qml:875`, `settings_schema.h:297-302`)
 //! - `background.autoBlurPx` / `background.blur` (`SettingsPage.qml:855`, `settings_schema.h:45-56`)
 //! - `background.mask` (`SettingsPage.qml:856`, `settings_schema.h:66-71`)
@@ -19,6 +20,7 @@ use std::fmt;
 
 /// Exact setting keys from `SettingsPage.qml:116, 855-856, 875` and `settings_schema.h`.
 pub const KEY_LYRICS_TEXT_SIZE: &str = "lyrics.textSize";
+pub const KEY_LYRICS_BLUR_STRENGTH: &str = "lyrics.inactiveBlurStrength";
 pub const KEY_BACKGROUND_AUTO_BLUR_PX: &str = "background.autoBlurPx";
 pub const KEY_BACKGROUND_BLUR: &str = "background.blur";
 pub const KEY_BACKGROUND_MASK: &str = "background.mask";
@@ -60,17 +62,19 @@ fn normalize_zero(v: f64) -> f64 {
     if v == 0.0 { 0.0 } else { v }
 }
 
-/// The three original ListenFree settings sliders.
+/// Original sliders and the user-approved lyric blur control.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OriginalSliderKind {
     LyricTextSize,
+    LyricBlurStrength,
     BackgroundBlur,
     BackgroundMask,
 }
 
 impl OriginalSliderKind {
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 4] = [
         Self::LyricTextSize,
+        Self::LyricBlurStrength,
         Self::BackgroundBlur,
         Self::BackgroundMask,
     ];
@@ -80,6 +84,7 @@ impl OriginalSliderKind {
     pub const fn element_slug(self) -> &'static str {
         match self {
             Self::LyricTextSize => "lyrics-text-size",
+            Self::LyricBlurStrength => "lyrics-inactive-blur-strength",
             Self::BackgroundBlur => "background-blur",
             Self::BackgroundMask => "background-mask",
         }
@@ -245,6 +250,16 @@ impl SliderSpec {
     ) -> Self {
         match kind {
             OriginalSliderKind::LyricTextSize => Self::lyrics_text_size(),
+            OriginalSliderKind::LyricBlurStrength => Self {
+                kind,
+                key: KEY_LYRICS_BLUR_STRENGTH,
+                default_value: 100.0,
+                min: 0.0,
+                max: 200.0,
+                step: 1.0,
+                suffix: "%",
+                enabled: true,
+            },
             OriginalSliderKind::BackgroundBlur => {
                 Self::background_blur(background_type, window_width_px)
             }
@@ -758,6 +773,26 @@ fn pointer_to_value(local_x: f64, width: f64, spec: &SliderSpec) -> Option<f64> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blur_strength_slider_uses_qml_wheel_and_retains_disabled_value() {
+        let mut snap = OriginalSliderSnapshot::original_default(
+            OriginalSliderKind::LyricBlurStrength, BackgroundType::Color, None, false,
+        );
+        assert_eq!(snap.spec.format_value(snap.value), "100%");
+        assert_eq!(snap.spec.clamp_and_step(101.5), Some(102.0));
+        assert_eq!(snap.spec.clamp_and_step(-1.0), Some(0.0));
+        assert_eq!(snap.spec.clamp_and_step(201.0), Some(200.0));
+        let mut state = SliderInteractionState::new(&snap);
+        assert!(matches!(state.wheel(1.0, &snap.spec).value_changed,
+            Some(OriginalSliderIntent::ValueChanged { key: "lyrics.inactiveBlurStrength", value: 108.0, .. })
+        ));
+        snap.value = 108.0;
+        snap.host_enabled = false;
+        state.sync_snapshot(&snap);
+        assert!(state.wheel(-1.0, &snap.spec).is_empty());
+        assert_eq!(state.current_value(), 108.0);
+    }
 
     #[test]
     fn original_defaults_ranges_and_keys_match_qml_and_schema() {

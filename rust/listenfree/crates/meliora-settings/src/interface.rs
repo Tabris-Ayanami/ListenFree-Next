@@ -290,6 +290,9 @@ pub struct InterfaceSettings {
     pub lyrics_current_line_scale: bool,
     #[serde(default = "default_enabled")]
     pub lyrics_inactive_blur: bool,
+    /// Percent of the original LyricsPanel radius. Independent of the on/off switch.
+    #[serde(default = "default_lyric_blur_strength")]
+    pub lyrics_inactive_blur_strength: u32,
     #[serde(default = "default_enabled")]
     pub lyrics_spring_scrolling: bool,
     #[serde(default = "default_enabled")]
@@ -366,6 +369,7 @@ pub struct LyricDisplayOptions {
     pub anchor: &'static str,
     pub scale_enabled: bool,
     pub inactive_blur: bool,
+    pub inactive_blur_strength: u32,
     pub spring_scrolling: bool,
     pub translation: bool,
     pub romanization: bool,
@@ -375,9 +379,19 @@ pub struct LyricDisplayOptions {
     pub chinese_conversion: LyricChineseConversion,
 }
 fn default_lyric_text_size() -> u32 { 28 }
+fn default_lyric_blur_strength() -> u32 { 100 }
 fn default_lyric_center() -> String { "Center".to_owned() }
 
 impl LyricDisplayOptions {
+    /// Dragging a blur control only changes the filter, never text metrics or scroll targets.
+    pub fn same_except_blur(self, other: Self) -> bool {
+        Self {
+            inactive_blur: other.inactive_blur,
+            inactive_blur_strength: other.inactive_blur_strength,
+            ..self
+        } == other
+    }
+
     pub fn primary_size(self) -> f32 { self.text_size_px as f32 }
     // Original LyricsPanel.qml:662. Secondary text has a 12px floor.
     pub fn secondary_size(self) -> f32 { (self.primary_size() * 0.54).round().max(12.) }
@@ -412,6 +426,7 @@ impl InterfaceSettings {
             },
             scale_enabled: self.lyrics_current_line_scale,
             inactive_blur: self.lyrics_inactive_blur,
+            inactive_blur_strength: self.lyrics_inactive_blur_strength.min(200),
             spring_scrolling: self.lyrics_spring_scrolling,
             translation: self.lyrics_show_translation,
             romanization: self.lyrics_show_romanization,
@@ -469,6 +484,7 @@ impl Default for InterfaceSettings {
             lyrics_current_line_anchor: default_lyric_center(),
             lyrics_current_line_scale: true,
             lyrics_inactive_blur: true,
+            lyrics_inactive_blur_strength: default_lyric_blur_strength(),
             lyrics_spring_scrolling: true,
             lyrics_show_translation: true,
             lyrics_show_romanization: false,
@@ -615,6 +631,24 @@ mod original_defaults {
 #[cfg(test)]
 mod lyric_option_tests {
     use super::*;
+    #[test]
+    fn blur_strength_survives_legacy_settings_and_disable_enable() {
+        let mut options: InterfaceSettings = serde_json::from_str("{}").unwrap();
+        let original = options.lyric_display_options();
+        assert_eq!(original.inactive_blur_strength, 100);
+        options.lyrics_inactive_blur = false;
+        options.lyrics_inactive_blur_strength = 165;
+        let mut restored: InterfaceSettings = serde_json::from_str(&serde_json::to_string(&options).unwrap()).unwrap();
+        assert!(!restored.lyric_display_options().inactive_blur);
+        restored.lyrics_inactive_blur = true;
+        assert_eq!(restored.lyric_display_options().inactive_blur_strength, 165);
+        assert!(original.same_except_blur(restored.lyric_display_options()));
+        restored.lyrics_text_size = 32;
+        assert!(!original.same_except_blur(restored.lyric_display_options()));
+        restored.lyrics_inactive_blur_strength = u32::MAX;
+        assert_eq!(restored.lyric_display_options().inactive_blur_strength, 200);
+    }
+
     #[test]
     fn original_lyric_motion_defaults_on_and_round_trips() {
         let default: InterfaceSettings = serde_json::from_str("{}").unwrap();

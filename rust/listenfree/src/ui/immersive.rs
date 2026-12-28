@@ -630,6 +630,11 @@ impl ClassicLyricsView {
             cx.observe(&settings, move |this: &mut Self, model, cx| {
                 let next = model.read(cx).interface.lyric_display_options();
                 if next != shown_options {
+                    if next.same_except_blur(shown_options) {
+                        shown_options = next;
+                        if *this.visible.read(cx) { cx.notify(); }
+                        return;
+                    }
                     shown_options = next;
                     if let Some(lines) = &this.parsed {
                         this.list_state.remeasure_items(0..virtual_lyric_count(lines.len()));
@@ -1207,7 +1212,7 @@ impl Render for ClassicLyricsView {
 
                 let focus = this.line_focus.sample(idx, blur_frame_time);
                 let emphasis = focus.amount;
-                let blur_radius = this.blur_motion.radius_at(idx, blur_frame_time);
+                let blur_radius = this.blur_motion.scaled_radius_at(idx, blur_frame_time, lyric_options.inactive_blur_strength);
                 let timed = lyric_options.word_timing && !line.words.is_empty();
                 let karaoke = timed && lyric_options.karaoke;
                 // Keep the outgoing word sweep alive until its own 450 ms
