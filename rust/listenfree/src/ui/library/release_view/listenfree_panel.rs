@@ -618,12 +618,18 @@ pub(crate) fn render_album_meta_column(
 ) -> AnyElement {
     let probe=props.cover_probe.clone();
     let radius=props.cover_radius;
+    let route = crate::ui::library::ViewSwitchMessage::Release(props.album_id, None);
+    let hide_cover = props.hide_cover
+        || crate::ui::library::collection_morph::is_target_cover_hidden(route, cx);
     let cover = div().relative().flex_shrink_0().size(px(props.cover_size))
         .child(canvas(move |bounds,_,_| {
             let frame=super::super::collection_morph::Frame::from_bounds(bounds,radius);
             probe.set(frame.valid().then_some(frame));
-        },|_,(),_,_|{}).absolute().inset_0())
-        .when(!props.hide_cover,|d|d.child(render_album_cover(
+            bounds
+        },move |_,bounds,_,cx|{
+            crate::ui::library::collection_morph::report_target_cover_bounds(route, bounds, radius, cx);
+        }).absolute().inset_0())
+        .when(!hide_cover,|d|d.child(render_album_cover(
             props.album_id,props.cover_size,props.cover_radius,props.cover_glyph_size,window,props.cover_capture,props.cover_fallback)))
         .into_any_element();
     let play_button =

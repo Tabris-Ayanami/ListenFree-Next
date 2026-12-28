@@ -9,7 +9,7 @@ use tracing::{debug, info, warn};
 
 use crate::ui::{
     app::Pool,
-    settings::{SettingsSectionKind, open_settings_window, open_settings_window_with_section},
+    settings::open_settings_window,
     troubleshooting::{copy_troubleshooting_info, open_log},
 };
 #[cfg(debug_assertions)]
@@ -252,7 +252,11 @@ fn open_settings(_: &Settings, cx: &mut App) {
 }
 
 fn open_equalizer(_: &OpenEqualizer, cx: &mut App) {
-    open_settings_window_with_section(cx, SettingsSectionKind::Equalizer);
+    let show = cx.global::<Models>().show_audio_effects.clone();
+    show.update(cx, |open, cx| {
+        *open = !*open;
+        cx.notify();
+    });
 }
 
 fn issues(_: &Issues, cx: &mut App) {

@@ -11,10 +11,15 @@ use crate::ui::components::{
     managed_image::{CurrentArtwork, ManagedImageKey, managed_image},
 };
 use gpui::{
-    AnyElement, Bounds, Filter, InteractiveElement, IntoElement, ObjectFit, ParentElement, Pixels,
-    Styled, StyledImage, div, px, rgb, rgba,
+    AnyElement, App, Bounds, Filter, Global, InteractiveElement, IntoElement, ObjectFit,
+    ParentElement, Pixels, Styled, Window, div, px, rgb, rgba,
 };
-use std::time::{Duration, Instant};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
 
 const TRAVEL_MS: u64 = 360;
 const BRIGHT_TRAVEL_MS: u64 = 259; // AppTheme.duration(360), round(360 * .72).
@@ -496,4 +501,306 @@ mod tests {
         assert!(!a.within(200., 200.));
         assert!(!Frame::new(f32::NAN, 0., 30., 30., 10.).valid());
     }
+
+    #[::core::prelude::v1::test]
+    fn grid_cover_flight_interpolates_smoothly_and_honors_reduced_motion() {
+        let from = Frame::new(100., 220., 132., 132., 13.2);
+        let to = Frame::new(32., 40., 160., 160., 16.0);
+        let (f0, op0, done0) = sample_grid_cover_flight(from, to, 0.0, 500.0, false);
+        assert_eq!(f0, from);
+        assert_eq!(op0, 0.0);
+        assert!(!done0);
+
+        let (fmid, op_mid, done_mid) = sample_grid_cover_flight(from, to, 250.0, 500.0, false);
+        assert!(!done_mid);
+        assert!(fmid.x < from.x && fmid.x > to.x);
+        assert!(op_mid > 0.0 && op_mid < 1.0);
+
+        let (fend, op_end, done_end) = sample_grid_cover_flight(from, to, 500.0, 500.0, false);
+        assert_eq!(fend, to);
+        assert_eq!(op_end, 1.0);
+        assert!(done_end);
+
+        let (fsnap, op_snap, done_snap) = sample_grid_cover_flight(from, to, 1.0, 500.0, true);
+        assert_eq!(fsnap, to);
+        assert_eq!(op_snap, 1.0);
+        assert!(done_snap);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Grid -> Detail shared-element cover flight (`AppShell.qml:1428-1495`)
+// ---------------------------------------------------------------------------
+
+const GRID_FLIGHT_MS: f32 = 500.0;
+const GRID_ARM_WINDOW: Duration = Duration::from_millis(350);
+
+static GRID_FLIGHT_SERIAL: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
+struct PendingGridSource {
+    bounds: Bounds<Pixels>,
+    radius: f32,
+    artwork: ManagedImageKey,
+    armed_at: Instant,
+}
+
+#[derive(Clone)]
+struct ActiveGridFlight {
+    id: u64,
+    route: crate::ui::library::ViewSwitchMessage,
+    source_bounds: Bounds<Pixels>,
+    source_radius: f32,
+    artwork: ManagedImageKey,
+    target_probe: Rc<Cell<Option<(Bounds<Pixels>, f32)>>>,
+    started: Instant,
+    duration_ms: f32,
+}
+
+#[derive(Default)]
+struct GridCoverMorphGlobal {
+    clicked_bounds: Option<(Bounds<Pixels>, f32, Instant)>,
+    pending: Option<PendingGridSource>,
+    active: Option<ActiveGridFlight>,
+}
+impl Global for GridCoverMorphGlobal {}
+
+/// Records the window-space bounds of the cover card that was just clicked so
+/// decoupled hosts (like `OnlinePlaylistHost` -> `OnlineCatalog::open_detail`)
+/// can arm the shared-element flight once the catalog item's artwork URL is resolved.
+pub(crate) fn remember_clicked_cover_bounds(
+    source_bounds: Option<Bounds<Pixels>>,
+    source_radius: f32,
+    cx: &mut App,
+) {
+    let Some(bounds) = source_bounds else {
+        return;
+    };
+    if !Frame::from_bounds(bounds, source_radius).valid() {
+        return;
+    }
+    if !cx.has_global::<GridCoverMorphGlobal>() {
+        cx.set_global(GridCoverMorphGlobal::default());
+    }
+    cx.global_mut::<GridCoverMorphGlobal>().clicked_bounds =
+        Some((bounds, source_radius, Instant::now()));
+}
+
+/// Arms the grid cover morph using the most recently clicked card bounds (if
+/// recorded within `GRID_ARM_WINDOW`) and updates `Models::route_artwork` for
+/// the 500ms background crossfade.
+pub(crate) fn arm_grid_cover_morph_from_remembered(
+    artwork: Option<ManagedImageKey>,
+    cx: &mut App,
+) {
+    let remembered = cx
+        .try_global::<GridCoverMorphGlobal>()
+        .and_then(|g| g.clicked_bounds)
+        .filter(|(_, _, at)| at.elapsed() <= GRID_ARM_WINDOW);
+    if cx.has_global::<GridCoverMorphGlobal>() {
+        cx.global_mut::<GridCoverMorphGlobal>().clicked_bounds = None;
+    }
+    let (bounds, radius) = match remembered {
+        Some((b, r, _)) => (Some(b), r),
+        None => (None, 14.0),
+    };
+    arm_grid_cover_morph(bounds, radius, artwork, cx);
+}
+
+/// Pure helper sampling the 500ms `[0.4, 0.0, 0.2, 1.0]` shared-element flight
+/// and `AppShell.qml:1464` detail content fade `((p - 0.25) / 0.75).clamp(0, 1)`.
+pub(crate) fn sample_grid_cover_flight(
+    from: Frame,
+    to: Frame,
+    elapsed_ms: f32,
+    duration_ms: f32,
+    reduced: bool,
+) -> (Frame, f32, bool) {
+    if reduced || !duration_ms.is_finite() || duration_ms <= 0.0 || elapsed_ms >= duration_ms {
+        return (to, 1.0, true);
+    }
+    let linear = (elapsed_ms.max(0.0) / duration_ms).clamp(0.0, 1.0);
+    let eased = crate::ui::now_playing_morph::spline(linear, 0.4, 0.0, 0.2, 1.0);
+    let content_opacity = ((eased - 0.25) / 0.75).clamp(0.0, 1.0);
+    (from.mix(to, eased), content_opacity, linear >= 1.0)
+}
+
+/// Captures a clicked grid card's cover bounds and artwork immediately before
+/// route navigation, and pre-updates `Models::route_artwork` so the global
+/// background begins its 500ms crossfade on frame 0.
+pub(crate) fn arm_grid_cover_morph(
+    source_bounds: Option<Bounds<Pixels>>,
+    source_radius: f32,
+    artwork: Option<ManagedImageKey>,
+    cx: &mut App,
+) {
+    if let Some(key) = artwork.clone() {
+        let route_artwork = cx.global::<crate::ui::models::Models>().route_artwork.clone();
+        if route_artwork.read(cx).as_ref() != Some(&key) {
+            route_artwork.write(cx, Some(key));
+        }
+    }
+    let (Some(bounds), Some(artwork)) = (source_bounds, artwork) else {
+        return;
+    };
+    if !Frame::from_bounds(bounds, source_radius).valid() {
+        return;
+    }
+    if !cx.has_global::<GridCoverMorphGlobal>() {
+        cx.set_global(GridCoverMorphGlobal::default());
+    }
+    cx.global_mut::<GridCoverMorphGlobal>().pending = Some(PendingGridSource {
+        bounds,
+        radius: source_radius,
+        artwork,
+        armed_at: Instant::now(),
+    });
+}
+
+/// Promotes a freshly armed card source into an active shared-element flight
+/// when `Library` lands on a detail route (`Playlist`, `OnlineCollection`,
+/// or Grid `Release`).
+pub(crate) fn activate_grid_cover_morph(
+    destination: crate::ui::library::ViewSwitchMessage,
+    cx: &mut App,
+) -> bool {
+    if !cx.has_global::<GridCoverMorphGlobal>() {
+        return false;
+    }
+    let pending = cx.global_mut::<GridCoverMorphGlobal>().pending.take();
+    let Some(pending) = pending else {
+        cx.global_mut::<GridCoverMorphGlobal>().active = None;
+        return false;
+    };
+    if pending.armed_at.elapsed() > GRID_ARM_WINDOW {
+        cx.global_mut::<GridCoverMorphGlobal>().active = None;
+        return false;
+    }
+    let reduced = crate::ui::util::reduced_motion_enabled(cx);
+    if reduced {
+        cx.global_mut::<GridCoverMorphGlobal>().active = None;
+        return false;
+    }
+    let style = crate::ui::util::motion_style(cx);
+    let duration_ms = style.duration_ms(GRID_FLIGHT_MS as u64) as f32;
+    let id = GRID_FLIGHT_SERIAL.fetch_add(1, Ordering::Relaxed);
+    cx.global_mut::<GridCoverMorphGlobal>().active = Some(ActiveGridFlight {
+        id,
+        route: destination,
+        source_bounds: pending.bounds,
+        source_radius: pending.radius,
+        artwork: pending.artwork,
+        target_probe: Rc::new(Cell::new(None)),
+        started: Instant::now(),
+        duration_ms,
+    });
+    true
+}
+
+pub(crate) fn cancel_grid_cover_morph(cx: &mut App) {
+    if cx.has_global::<GridCoverMorphGlobal>() {
+        let g = cx.global_mut::<GridCoverMorphGlobal>();
+        g.clicked_bounds = None;
+        g.pending = None;
+        g.active = None;
+    }
+}
+
+/// Returns `true` while an active cover flight is flying into `route`'s header
+/// cover so the destination header hides its static copy (`opacity(0)`).
+pub(crate) fn is_target_cover_hidden(
+    route: crate::ui::library::ViewSwitchMessage,
+    cx: &App,
+) -> bool {
+    cx.try_global::<GridCoverMorphGlobal>()
+        .and_then(|g| g.active.as_ref())
+        .is_some_and(|flight| flight.route == route)
+}
+
+/// Reports the real measured window-space bounds of a detail page header cover.
+pub(crate) fn report_target_cover_bounds(
+    route: crate::ui::library::ViewSwitchMessage,
+    bounds: Bounds<Pixels>,
+    radius: f32,
+    cx: &App,
+) {
+    if let Some(flight) = cx
+        .try_global::<GridCoverMorphGlobal>()
+        .and_then(|g| g.active.as_ref())
+        .filter(|f| f.route == route)
+    {
+        if Frame::from_bounds(bounds, radius).valid() {
+            flight.target_probe.set(Some((bounds, radius)));
+        }
+    }
+}
+
+/// Samples and renders the active shared-element cover flight over `Library`.
+/// Returns `Some((detail_content_opacity, flying_cover_overlay))` while flying.
+pub(crate) fn render_grid_cover_morph(
+    current_route: crate::ui::library::ViewSwitchMessage,
+    library_bounds: Option<Bounds<Pixels>>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<(f32, AnyElement)> {
+    let flight = cx
+        .try_global::<GridCoverMorphGlobal>()
+        .and_then(|g| g.active.clone())?;
+    if flight.route != current_route {
+        cx.global_mut::<GridCoverMorphGlobal>().active = None;
+        return None;
+    }
+    let lib_bounds = library_bounds?;
+    let lib_frame = Frame::from_bounds(lib_bounds, 0.0);
+    if !lib_frame.valid() {
+        return None;
+    }
+    let from = Frame::from_bounds(flight.source_bounds, flight.source_radius).relative_to(lib_frame);
+    let to = if let Some((tb, tr)) = flight.target_probe.get() {
+        Frame::from_bounds(tb, tr).relative_to(lib_frame)
+    } else {
+        // Fallback matching `CollectionPage.qml` header cover (`x=32, y=40, 160×160, r=16`)
+        // until the first paint probe reports the exact measured rect.
+        Frame::new(32.0, 40.0, 160.0, 160.0, 16.0)
+    };
+    let reduced = crate::ui::util::reduced_motion_enabled(cx);
+    let elapsed_ms = flight.started.elapsed().as_secs_f32() * 1000.0;
+    let (cur, content_opacity, done) =
+        sample_grid_cover_flight(from, to, elapsed_ms, flight.duration_ms, reduced);
+    if done {
+        cx.global_mut::<GridCoverMorphGlobal>().active = None;
+        return None;
+    }
+    window.request_animation_frame();
+    let thumb_pixels = (cur.w.max(cur.h) * window.scale_factor()).round().clamp(128.0, 640.0) as u32;
+    let overlay = div()
+        .id(("grid-cover-morph-flight", flight.id))
+        .absolute()
+        .left(px(cur.x))
+        .top(px(cur.y))
+        .w(px(cur.w))
+        .h(px(cur.h))
+        .rounded(px(cur.radius))
+        .overflow_hidden()
+        .shadow_md()
+        .bg(rgb(0x8597a5))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            icon(LISTENFREE_MUSIC)
+                .size(px((cur.w * 0.25).clamp(20.0, 44.0)))
+                .text_color(rgba(0xffffffe0)),
+        )
+        .child(
+            div().absolute().inset_0().child(
+                managed_image(("grid-cover-morph-art", flight.id), flight.artwork)
+                    .size_full()
+                    .rounded(px(cur.radius))
+                    .thumb_max(thumb_pixels)
+                    .object_fit(ObjectFit::Cover),
+            ),
+        )
+        .into_any_element();
+    Some((content_opacity, overlay))
 }

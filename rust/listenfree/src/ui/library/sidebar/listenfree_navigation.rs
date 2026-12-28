@@ -20,17 +20,33 @@ pub(crate) const SIDEBAR_ITEM_HEIGHT: f32 = 42.0;
 pub(crate) const SIDEBAR_ITEM_RADIUS: f32 = 12.0;
 /// Vertical gap between navigation items (`AppShell.qml`: `spacing: 6`).
 pub(crate) const SIDEBAR_ITEM_GAP: f32 = 6.0;
+/// Collapsed inner slot width (`76 - 2 * 12 = 52`). Every left-edge anchor in
+/// the sidebar sits centered inside this 52px band so icons and queue covers
+/// remain at an invariant window X across the entire 216 <-> 76px tween while
+/// only the sidebar's right boundary sweeps over the labels.
+pub(crate) const SIDEBAR_COLLAPSED_INNER_WIDTH: f32 =
+    SIDEBAR_COLLAPSED_WIDTH - 2.0 * SIDEBAR_CONTENT_MARGIN;
 /// Primary navigation icon size (`AppShell.qml`: `IconGlyph { width: 20; height: 20 }`).
 pub(crate) const SIDEBAR_ICON_SIZE: f32 = 20.0;
-/// Expanded SidebarButton icon and label positions in the QML row.
-pub(crate) const SIDEBAR_ICON_LEFT: f32 = 14.0 - 4.0;
-pub(crate) const SIDEBAR_LABEL_LEFT: f32 = 47.0 - 4.0;
+/// Fixed nav icon left padding (`(52 - 20) / 2 = 16`, window X = 28, center = 38).
+pub(crate) const SIDEBAR_ICON_LEFT: f32 =
+    (SIDEBAR_COLLAPSED_INNER_WIDTH - SIDEBAR_ICON_SIZE) / 2.0;
+/// Label starts right at the collapsed inner right edge (`16 + 20 + 16 = 52`) so
+/// the sweeping right edge cleanly finishes clipping text right where it stops.
+pub(crate) const SIDEBAR_LABEL_LEFT: f32 = SIDEBAR_COLLAPSED_INNER_WIDTH;
 pub(crate) const SIDEBAR_LABEL_RIGHT: f32 = 8.0;
 pub(crate) const SIDEBAR_LABEL_GAP: f32 =
     SIDEBAR_LABEL_LEFT - SIDEBAR_ICON_LEFT - SIDEBAR_ICON_SIZE;
 pub(crate) const SIDEBAR_BRAND_ICON_SIZE: f32 = 22.0;
+/// Fixed brand icon left padding (`(52 - 22) / 2 = 15`, window X = 27, center = 38).
+pub(crate) const SIDEBAR_BRAND_ICON_LEFT: f32 =
+    (SIDEBAR_COLLAPSED_INNER_WIDTH - SIDEBAR_BRAND_ICON_SIZE) / 2.0;
 pub(crate) const SIDEBAR_BRAND_LABEL_GAP: f32 =
-    SIDEBAR_LABEL_LEFT - SIDEBAR_ICON_LEFT - SIDEBAR_BRAND_ICON_SIZE;
+    SIDEBAR_LABEL_LEFT - SIDEBAR_BRAND_ICON_LEFT - SIDEBAR_BRAND_ICON_SIZE;
+/// Queue cover thumbnail size (`40px`) and fixed left padding (`(52 - 40) / 2 = 6`).
+pub(crate) const SIDEBAR_QUEUE_COVER_SIZE: f32 = 40.0;
+pub(crate) const SIDEBAR_QUEUE_COVER_LEFT: f32 =
+    (SIDEBAR_COLLAPSED_INNER_WIDTH - SIDEBAR_QUEUE_COVER_SIZE) / 2.0;
 /// Section label row height (`AppShell.qml`: `SectionLabel { height: 18 }`).
 pub(crate) const SIDEBAR_SECTION_HEIGHT: f32 = 18.0;
 /// QML column starts at (58−32)/2, then brand 32 + gap 6 + spacer 12 + gap 6.
@@ -44,9 +60,10 @@ pub(crate) const SIDEBAR_COLLAPSED_PILL_WIDTH: f32 = 30.0;
 pub(crate) const SIDEBAR_COLLAPSED_PILL_HEIGHT: f32 = 2.0;
 /// Sidebar collapse/expand tween duration (`AppShell.qml`: `220ms`).
 pub(crate) const SIDEBAR_TWEEN_DURATION_MS: f32 = 220.0;
-/// Interpolated widths where expanded text labels fade in/out cleanly.
-const SIDEBAR_LABEL_FADE_START: f32 = 128.0;
-const SIDEBAR_LABEL_FADE_END: f32 = 184.0;
+/// Interpolated widths where expanded text labels finish fading near the
+/// collapsed stop after the sidebar's right boundary sweeps over them.
+const SIDEBAR_LABEL_FADE_START: f32 = 78.0;
+const SIDEBAR_LABEL_FADE_END: f32 = 112.0;
 /// Disabled navigation item opacity matching ListenFree / queue conventions.
 pub(crate) const SIDEBAR_DISABLED_OPACITY: f32 = 0.48;
 
@@ -199,7 +216,7 @@ pub(crate) fn compute_sidebar_visuals(current_width: f32, collapsed: bool) -> Si
     } else {
         SIDEBAR_EXPANDED_WIDTH
     };
-    let inner_width = (width - 2.0 * SIDEBAR_CONTENT_MARGIN).max(SIDEBAR_ITEM_HEIGHT);
+    let inner_width = (width - 2.0 * SIDEBAR_CONTENT_MARGIN).max(SIDEBAR_COLLAPSED_INNER_WIDTH);
     let raw_opacity = ((width - SIDEBAR_LABEL_FADE_START)
         / (SIDEBAR_LABEL_FADE_END - SIDEBAR_LABEL_FADE_START))
         .clamp(0.0, 1.0);
@@ -209,14 +226,10 @@ pub(crate) fn compute_sidebar_visuals(current_width: f32, collapsed: bool) -> Si
         raw_opacity
     };
     let show_labels = label_opacity > 0.01;
-    let show_collapsed_pill = !show_labels;
-    let item_width = if collapsed && width <= SIDEBAR_COLLAPSED_WIDTH + 1.0 {
-        SIDEBAR_ITEM_HEIGHT
-    } else if show_collapsed_pill {
-        SIDEBAR_ITEM_HEIGHT
-    } else {
-        inner_width
-    };
+    let show_collapsed_pill = width <= SIDEBAR_COLLAPSED_WIDTH + 10.0;
+    // Item width always tracks the continuous inner width (192 -> 52px) so the
+    // left edge never jumps and only the right boundary glides across labels.
+    let item_width = inner_width;
     SidebarVisuals {
         show_labels,
         label_opacity,
@@ -375,19 +388,25 @@ mod tests {
         assert!(!collapsed.show_labels);
         assert_eq!(collapsed.label_opacity, 0.0);
         assert!(collapsed.show_collapsed_pill);
-        assert_eq!(collapsed.item_width, 42.0);
-        // Verify exact center alignment inside 76px sidebar.
+        assert_eq!(collapsed.item_width, 52.0);
+        // Verify exact center alignment inside 76px sidebar with fixed left anchors.
         let inner_x = SIDEBAR_CONTENT_MARGIN;
         let inner_w = SIDEBAR_COLLAPSED_WIDTH - 2.0 * SIDEBAR_CONTENT_MARGIN;
-        let item_center =
-            inner_x + (inner_w - collapsed.item_width) / 2.0 + collapsed.item_width / 2.0;
-        assert_eq!(item_center, 38.0);
+        assert_eq!(inner_x + SIDEBAR_ICON_LEFT + SIDEBAR_ICON_SIZE / 2.0, 38.0);
+        assert_eq!(
+            inner_x + SIDEBAR_BRAND_ICON_LEFT + SIDEBAR_BRAND_ICON_SIZE / 2.0,
+            38.0
+        );
+        assert_eq!(
+            inner_x + SIDEBAR_QUEUE_COVER_LEFT + SIDEBAR_QUEUE_COVER_SIZE / 2.0,
+            38.0
+        );
         let pill_center = inner_x
             + (inner_w - SIDEBAR_COLLAPSED_PILL_WIDTH) / 2.0
             + SIDEBAR_COLLAPSED_PILL_WIDTH / 2.0;
         assert_eq!(pill_center, 38.0);
 
-        let mid = compute_sidebar_visuals(156.0, false);
+        let mid = compute_sidebar_visuals(95.0, false);
         assert!(mid.show_labels);
         assert!(mid.label_opacity > 0.45 && mid.label_opacity < 0.55);
         assert!(!mid.show_collapsed_pill);
@@ -416,16 +435,18 @@ mod tests {
             let section_top = first_top + 7.0 * SIDEBAR_ITEM_HEIGHT
                 + 8.0 * SIDEBAR_ITEM_GAP + SIDEBAR_LIST_SPACER_HEIGHT;
             assert_eq!(section_top, 419.0);
-            assert_eq!(SIDEBAR_CONTENT_MARGIN + SIDEBAR_ICON_LEFT, 22.0);
+            // Left anchor stays identical between expanded (216px) and collapsed (76px).
+            let icon_window_x = SIDEBAR_CONTENT_MARGIN + SIDEBAR_ICON_LEFT;
+            assert_eq!(icon_window_x, 28.0);
             let label_x = SIDEBAR_ICON_LEFT + SIDEBAR_ICON_SIZE + SIDEBAR_LABEL_GAP;
-            assert_eq!(label_x, 43.0);
-            assert_eq!(row.item_width - label_x - SIDEBAR_LABEL_RIGHT, 141.0);
-            assert_eq!(SIDEBAR_ICON_LEFT + SIDEBAR_BRAND_ICON_SIZE + SIDEBAR_BRAND_LABEL_GAP, 43.0);
+            assert_eq!(label_x, SIDEBAR_COLLAPSED_INNER_WIDTH);
+            assert_eq!(
+                SIDEBAR_BRAND_ICON_LEFT + SIDEBAR_BRAND_ICON_SIZE + SIDEBAR_BRAND_LABEL_GAP,
+                SIDEBAR_COLLAPSED_INNER_WIDTH
+            );
             let collapsed = compute_sidebar_visuals(SIDEBAR_COLLAPSED_WIDTH, true);
-            let row_x = ((SIDEBAR_COLLAPSED_WIDTH - 24.0 - collapsed.item_width) / 2.0).round();
-            let icon_x = (collapsed.item_width - SIDEBAR_ICON_SIZE) / 2.0;
-            assert_eq!(icon_x, 11.0);
-            assert_eq!(SIDEBAR_CONTENT_MARGIN + row_x + icon_x, 28.0);
+            assert_eq!(collapsed.item_width, SIDEBAR_COLLAPSED_INNER_WIDTH);
+            assert_eq!(SIDEBAR_CONTENT_MARGIN + SIDEBAR_ICON_LEFT, 28.0);
             assert!(window_width - sidebar >= 584.0);
         }
     }

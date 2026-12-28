@@ -804,13 +804,16 @@ mod tests {
     }
 
     #[test]
-    fn classic_settings_svg_matches_original_bytes() {
-        let svg = include_str!("../../../assets/icons/listenfree-settings.svg");
-        assert_eq!(svg.len(), 242);
-        assert_eq!(
-            svg,
-            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h16"/><path d="M8 3v6M16 9v6M10 15v6" stroke-width="3"/></svg>"#
-        );
-        assert!(!svg.contains("transform="));
+    fn settings_gear_and_audio_effects_equalizer_svgs_are_clean() {
+        let settings_svg = include_str!("../../../assets/icons/listenfree-settings.svg");
+        assert!(settings_svg.contains(r#"viewBox="0 0 24 24""#));
+        assert!(settings_svg.contains(r#"stroke-width="2""#));
+        assert!(settings_svg.contains(r#"<circle cx="12" cy="12" r="3"/>"#));
+        assert!(!settings_svg.contains("transform="));
+
+        let eq_svg = include_str!("../../../assets/icons/listenfree-equalizer.svg");
+        assert!(eq_svg.contains(r#"viewBox="0 0 24 24""#));
+        assert!(eq_svg.contains(r#"stroke-width="1.8""#));
+        assert!(!eq_svg.contains("transform="));
     }
 }

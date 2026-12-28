@@ -1,9 +1,12 @@
-# Promote a verified local Release without importing a test profile.
+# Promote a verified local Release into the single fixed F: portable folder
+# without importing a test profile, preserving ListenFreeNextPreview-data and
+# pruning superseded staging/backup copies once verification passes.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Bundle,
-    [string]$Destination = (Join-Path $env:LOCALAPPDATA 'Programs\ListenFree Next'),
-    [switch]$DesktopShortcut
+    [string]$Destination = (Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')).Path 'artifacts\ListenFree-Next'),
+    [switch]$DesktopShortcut,
+    [switch]$KeepBackup
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -61,8 +64,11 @@ $exe = Join-Path $target $programs[0]
 if ($DesktopShortcut) {
     $link = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'ListenFree Next.lnk'
     $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
-    if ((Test-Path -LiteralPath $link) -and ($shortcut.TargetPath -ne $exe -or $shortcut.Arguments)) {
-        throw 'The existing desktop shortcut has a different target or custom arguments.'
+    if (Test-Path -LiteralPath $link) {
+        $existingLeaf = if ($shortcut.TargetPath) { Split-Path -Leaf $shortcut.TargetPath } else { '' }
+        if ($shortcut.Arguments -or ($shortcut.TargetPath -ne $exe -and $existingLeaf -ine $programs[0])) {
+            throw 'The existing desktop shortcut has an unrelated target or custom arguments.'
+        }
     }
 }
 if (Test-Path -LiteralPath $target) {
@@ -124,4 +130,17 @@ if ($DesktopShortcut) {
     $shortcut.IconLocation = "$exe,0"
     $shortcut.Save()
 }
-[pscustomobject]@{ Executable=$exe; Previous=$backup }
+$previousOut = $backup
+if (-not $KeepBackup) {
+    if (Test-Path -LiteralPath $txn) {
+        Remove-Item -LiteralPath $txn -Recurse -Force
+    }
+    $previousOut = $null
+    $sourceLeaf = Split-Path -Leaf $source
+    $artifactsRoot = Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')).Path 'artifacts'
+    if ($source.StartsWith("$artifactsRoot\", [StringComparison]::OrdinalIgnoreCase) -and
+        $sourceLeaf -like 'windows-x64-local-*') {
+        Remove-Item -LiteralPath $source -Recurse -Force
+    }
+}
+[pscustomobject]@{ Executable=$exe; Previous=$previousOut }

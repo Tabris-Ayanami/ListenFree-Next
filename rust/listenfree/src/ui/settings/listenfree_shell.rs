@@ -142,7 +142,7 @@ pub(super) fn category_search_entries(_include_kugou: bool) -> Vec<CategorySearc
     use super::original_rows::GROUPS;
     // Same-row AND rule: QML matches each row's category, group, title,
     // detail, actions and option labels together, not unrelated row text.
-    GROUPS
+    let mut entries: Vec<CategorySearchEntry> = GROUPS
         .iter()
         .flat_map(|group| {
             group
@@ -183,7 +183,15 @@ pub(super) fn category_search_entries(_include_kugou: bool) -> Vec<CategorySearc
                     CategorySearchEntry::new(group.category, text)
                 })
         })
-        .collect()
+        .collect();
+    entries.push(CategorySearchEntry::new(
+        SettingsCategory::Stats,
+        format!(
+            "{} 听歌统计 收听统计 Listening Stats 播放时长 热力图 排行 heatmap top tracks artists albums",
+            category_label(SettingsCategory::Stats)
+        ),
+    ));
+    entries
 }
 
 pub(super) fn unavailable_card_copy(category: SettingsCategory) -> (SharedString, SharedString) {
@@ -373,16 +381,8 @@ pub(super) fn render_return_button(palette: SettingsShellPalette) -> impl IntoEl
         .justify_center()
         .gap(px(layout::RETURN_ICON_GAP))
         .cursor_pointer()
-        .on_click(|_, window, cx| {
-            if let Some(main_window) = crate::ui::app::find_main_window(cx) {
-                cx.activate(true);
-                cx.defer(move |cx| {
-                    let _ = main_window.update(cx, |_, main, _| {
-                        main.activate_window();
-                    });
-                });
-            }
-            window.remove_window();
+        .on_click(|_, _, cx| {
+            crate::ui::settings::close_settings(cx);
         })
         .child(
             icon(LISTENFREE_CHEVRON_LEFT)

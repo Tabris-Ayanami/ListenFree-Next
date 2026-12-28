@@ -143,6 +143,7 @@ const ORIGINAL_CATEGORIES: &[SettingsCategory] = &[
     SettingsCategory::Accounts,
     SettingsCategory::Shortcuts,
     SettingsCategory::Backup,
+    SettingsCategory::Stats,
     SettingsCategory::Other,
     SettingsCategory::About,
 ];
@@ -152,14 +153,16 @@ impl SettingsCategory {
         ORIGINAL_CATEGORIES
     }
 
-    /// True for the 11 original `SettingsPage.qml` categories (`0..=10`).
+    /// True for the primary categories shown directly in Settings.
     pub(crate) fn is_qml_primary(self) -> bool {
         !self.is_extra_section()
     }
 
-    /// True for preserved Meliora-specific sections shown below the divider.
+    /// True for extra Meliora-specific sections shown below the divider.
+    /// Equalizer lives in the dedicated Audio Effects panel, not Settings;
+    /// Listening Stats (`Stats`) is promoted into the main Settings list.
     pub(crate) fn is_extra_section(self) -> bool {
-        matches!(self, Self::Equalizer | Self::Stats | Self::Kugou)
+        matches!(self, Self::Equalizer | Self::Kugou)
     }
 
     /// True for QML categories that have no backing engine yet (rendered via
@@ -828,7 +831,7 @@ mod tests {
 
         let cats = SettingsCategory::visible_categories(false);
         assert_eq!(
-            &cats[..11],
+            cats,
             &[
                 SettingsCategory::General,
                 SettingsCategory::Library,
@@ -839,11 +842,12 @@ mod tests {
                 SettingsCategory::Accounts,
                 SettingsCategory::Shortcuts,
                 SettingsCategory::Backup,
+                SettingsCategory::Stats,
                 SettingsCategory::Other,
                 SettingsCategory::About,
             ]
         );
-        assert_eq!(cats.len(), 11);
+        assert_eq!(cats.len(), 12);
         let with_kugou = SettingsCategory::visible_categories(true);
         assert_eq!(with_kugou, cats);
 
@@ -988,11 +992,14 @@ mod tests {
         let entries = sample_entries(true);
 
         // Empty / whitespace filter keeps every category.
-        assert_eq!(matching_categories("   ", &entries).len(), 11);
+        assert_eq!(matching_categories("   ", &entries).len(), 12);
 
         // Multi-token case-insensitive AND match.
         let eq_matches = matching_categories("eq 频段", &entries);
         assert!(eq_matches.is_empty());
+
+        let stats_matches = matching_categories("统计 热力图", &entries);
+        assert_eq!(stats_matches, vec![SettingsCategory::Stats]);
 
         let source_matches = matching_categories("sha-256 洛雪", &entries);
         assert_eq!(source_matches, vec![SettingsCategory::Sources]);

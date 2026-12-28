@@ -37,9 +37,9 @@ mod queue_list;
 
 use listenfree_navigation::{
     PRIMARY_NAV_ORDER, PrimaryNavKey, SIDEBAR_COLLAPSED_PILL_HEIGHT, SIDEBAR_COLLAPSED_PILL_WIDTH,
-    SIDEBAR_CONTENT_MARGIN, SIDEBAR_DISABLED_OPACITY, SIDEBAR_ICON_LEFT, SIDEBAR_ICON_SIZE,
-    SIDEBAR_ITEM_GAP, SIDEBAR_ITEM_HEIGHT, SIDEBAR_ITEM_RADIUS, SIDEBAR_LABEL_GAP,
-    SIDEBAR_LABEL_RIGHT, SIDEBAR_LIST_SPACER_HEIGHT, SIDEBAR_SECTION_HEIGHT,
+    SIDEBAR_COLLAPSED_INNER_WIDTH, SIDEBAR_CONTENT_MARGIN, SIDEBAR_DISABLED_OPACITY,
+    SIDEBAR_ICON_LEFT, SIDEBAR_ICON_SIZE, SIDEBAR_ITEM_GAP, SIDEBAR_ITEM_HEIGHT,
+    SIDEBAR_ITEM_RADIUS, SIDEBAR_LABEL_GAP, SIDEBAR_LIST_SPACER_HEIGHT, SIDEBAR_SECTION_HEIGHT,
     compute_sidebar_target_width, compute_sidebar_visuals, compute_tween_duration_ms,
     interpolate_sidebar_width, primary_nav_enabled, resolve_initial_sidebar_width,
 };
@@ -55,38 +55,50 @@ pub(crate) fn collapse_sidebar_label() -> SharedString {
 }
 
 /// Auxiliary section header matching ListenFree `AppShell.qml` (`SectionLabel`):
-/// text when expanded, centered `30×2px` capsule when collapsed.
+/// fixed left-anchored text crossfades cleanly into a fixed `30×2px` capsule
+/// centered in the 52px collapsed inner band so neither shifts horizontally.
 fn section_label(
     label: impl Into<SharedString>,
-    show_collapsed_pill: bool,
+    _show_collapsed_pill: bool,
     label_opacity: f32,
     theme: &Theme,
 ) -> impl IntoElement {
     let label = label.into();
+    let pill_left = (SIDEBAR_COLLAPSED_INNER_WIDTH - SIDEBAR_COLLAPSED_PILL_WIDTH) / 2.0;
+    let pill_opacity = 0.82 * (1.0 - label_opacity);
     div()
+        .relative()
         .w_full()
         .h(px(SIDEBAR_SECTION_HEIGHT))
         .flex_shrink_0()
-        .flex()
-        .items_center()
-        .when(show_collapsed_pill, |this| {
-            this.justify_center().child(
+        .overflow_hidden()
+        .when(pill_opacity > 0.01, |this| {
+            this.child(
                 div()
+                    .absolute()
+                    .left(px(pill_left))
+                    .top(px((SIDEBAR_SECTION_HEIGHT - SIDEBAR_COLLAPSED_PILL_HEIGHT) / 2.0))
                     .w(px(SIDEBAR_COLLAPSED_PILL_WIDTH))
                     .h(px(SIDEBAR_COLLAPSED_PILL_HEIGHT))
                     .rounded_full()
                     .bg(theme.text_secondary)
-                    .opacity(0.82),
+                    .opacity(pill_opacity),
             )
         })
-        .when(!show_collapsed_pill, |this| {
-            this.pl(px(4.0)).overflow_hidden().child(
+        .when(label_opacity > 0.01, |this| {
+            this.child(
                 div()
+                    .absolute()
+                    .left(px(SIDEBAR_ICON_LEFT))
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
                     .text_size(px(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text_secondary)
                     .opacity(0.82 * label_opacity)
-                    .truncate()
+                    .whitespace_nowrap()
                     .child(label),
             )
         })
@@ -204,6 +216,9 @@ impl Sidebar {
             cx.observe(&animated_sidebar_width, |_, _, cx| cx.notify())
                 .detach();
 
+            let settings_open = cx.global::<Models>().settings_open.clone();
+            cx.observe(&settings_open, |_, _, cx| cx.notify()).detach();
+
             let current_w = f32::from(*sidebar_width.read(cx));
             let normalized_w =
                 resolve_initial_sidebar_width(current_w, f32::from(DEFAULT_SIDEBAR_WIDTH));
@@ -254,30 +269,31 @@ impl Sidebar {
             theme.text
         };
 
+        let hairline = px(1.0 / window.scale_factor().max(1.0));
         let mut item = div()
             .id(spec.id)
             .relative()
             .flex()
             .items_center()
             .flex_shrink_0()
+            .w_full()
             .h(px(SIDEBAR_ITEM_HEIGHT))
             .rounded(px(SIDEBAR_ITEM_RADIUS))
+            .pl(px(SIDEBAR_ICON_LEFT))
+            .gap(px(SIDEBAR_LABEL_GAP))
             .overflow_x_hidden()
-            // AppShell.qml SidebarButton: 42×42 collapsed; otherwise
-            // width = sidebarWidth−24, icon x = 14−4 = 10, text x = 47−4 = 43.
-            // Only selected collapsed buttons have a one-device-pixel border.
-            .when(show_collapsed_pill, |this| {
-                this.w(px(SIDEBAR_ITEM_HEIGHT)).justify_center()
-            })
-            .when(!show_collapsed_pill, |this| {
-                this.w_full().pl(px(SIDEBAR_ICON_LEFT)).pr(px(SIDEBAR_LABEL_RIGHT)).gap(px(SIDEBAR_LABEL_GAP))
-            })
             .when(spec.active && spec.enabled, |this| {
                 this.bg(theme.nav_button_active)
                     .cursor_pointer()
                     .when(show_collapsed_pill, |el| {
-                        el.border(px(1.0 / window.scale_factor().max(1.0)))
-                            .border_color(theme.nav_button_active_border)
+                        el.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded(px(SIDEBAR_ITEM_RADIUS))
+                                .border(hairline)
+                                .border_color(theme.nav_button_active_border),
+                        )
                     })
             })
             .when(!spec.active && spec.enabled, |this| {
@@ -294,27 +310,25 @@ impl Sidebar {
                     .flex_shrink_0()
                     .text_color(icon_color),
             )
-            .when(!show_collapsed_pill, |this| {
-                this.child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_size(px(14.0))
-                        .line_height(px(20.0))
-                        .font_weight(if spec.active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(text_color)
-                        .opacity(label_opacity)
-                        .child(spec.label.clone()),
-                )
-            });
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_size(px(14.0))
+                    .line_height(px(20.0))
+                    .font_weight(if spec.active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(text_color)
+                    .opacity(label_opacity)
+                    .child(spec.label.clone()),
+            );
 
         if let (true, Some(message)) = (spec.enabled, spec.message) {
             item = item.on_click(cx.listener(move |this, _, _, cx| {
+                crate::ui::settings::close_settings(cx);
                 this.nav_model.update(cx, |_, cx| cx.emit(message));
             }));
         }
@@ -329,8 +343,6 @@ impl Sidebar {
             div()
                 .relative()
                 .w_full()
-                .flex()
-                .justify_center()
                 .id((spec.id, 1u32))
                 .on_hover(move |hover, _, cx| {
                     if *hover_state.read(cx) != *hover {
@@ -619,16 +631,14 @@ impl Render for Sidebar {
             .pt(px(if cfg!(target_os = "macos") { 8.0 } else { listenfree_navigation::SIDEBAR_BODY_TOP_INSET }))
             .pb(px(8.0))
             .px(px(SIDEBAR_CONTENT_MARGIN))
-            .overflow_x_hidden()
-            .when(visuals.show_collapsed_pill, |this| this.items_center());
+            .overflow_x_hidden();
 
         let mut nav_group = div()
             .w_full()
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .gap(px(SIDEBAR_ITEM_GAP))
-            .when(visuals.show_collapsed_pill, |this| this.items_center());
+            .gap(px(SIDEBAR_ITEM_GAP));
 
         // On macOS the system traffic lights occupy the top bar left edge, so
         // keep the brand collapse toggle at the top of the sidebar itself.
@@ -646,15 +656,13 @@ impl Render for Sidebar {
                     .flex()
                     .items_center()
                     .flex_shrink_0()
+                    .w_full()
                     .h(px(SIDEBAR_ITEM_HEIGHT))
                     .rounded(px(SIDEBAR_ITEM_RADIUS))
+                    .pl(px(listenfree_navigation::SIDEBAR_BRAND_ICON_LEFT))
+                    .gap(px(listenfree_navigation::SIDEBAR_BRAND_LABEL_GAP))
+                    .overflow_x_hidden()
                     .cursor_pointer()
-                    .when(visuals.show_collapsed_pill, |this| {
-                        this.w(px(SIDEBAR_ITEM_HEIGHT)).justify_center()
-                    })
-                    .when(!visuals.show_collapsed_pill, |this| {
-                        this.w_full().pl(px(SIDEBAR_ICON_LEFT)).pr(px(SIDEBAR_LABEL_RIGHT)).gap(px(listenfree_navigation::SIDEBAR_BRAND_LABEL_GAP))
-                    })
                     .hover(|el| el.bg(theme.nav_button_hover))
                     .active(|el| el.bg(theme.nav_button_active))
                     .tooltip(build_tooltip(toggle_tip))
@@ -670,24 +678,27 @@ impl Render for Sidebar {
                             .flex_shrink_0()
                             .text_color(theme.text),
                     )
-                    .when(!visuals.show_collapsed_pill, |this| {
-                        this.child(
-                            div()
-                                .text_size(px(19.0))
-                                .italic()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.text)
-                                .opacity(visuals.label_opacity)
-                                .whitespace_nowrap()
-                                .child("FreeListen"),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(19.0))
+                            .italic()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
+                            .opacity(visuals.label_opacity)
+                            .whitespace_nowrap()
+                            .child("FreeListen"),
+                    ),
             );
         }
 
         // ListenFree primary navigation order: 发现 / 歌单 / 电台 / 歌曲 / 专辑 / 艺术家 / 我的收藏.
+        let settings_open = *cx.global::<Models>().settings_open.read(cx);
         for key in PRIMARY_NAV_ORDER {
-            let spec = Self::build_primary_spec(key, sidebar_view);
+            let mut spec = Self::build_primary_spec(key, sidebar_view);
+            if settings_open {
+                spec.active = false;
+            }
             nav_group = nav_group.child(Self::nav_entry(
                 window,
                 cx,

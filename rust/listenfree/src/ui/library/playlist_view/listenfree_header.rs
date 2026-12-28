@@ -82,10 +82,12 @@ fn is_dark_theme(theme: &Theme) -> bool {
 }
 
 fn render_cover(
+    playlist_id: i64,
     cover_source: Option<PlaylistCoverSource>,
     catalog_cover_source: Option<String>,
     metrics: &PlaylistHeaderLayout,
     window: &Window,
+    cx: &App,
 ) -> AnyElement {
     let side = metrics.cover_size;
     let radius = metrics.cover_radius;
@@ -93,6 +95,8 @@ fn render_cover(
     // Decode tier follows CollectionPage.qml:83 (`artworkTier: "Large"` -> 640*dpr)
     // and stays decoupled from resize wobble so ManagedImage keeps its cache key.
     let thumb_pixels = layout::large_artwork_pixels(window.scale_factor());
+    let route = crate::ui::library::ViewSwitchMessage::Playlist(playlist_id);
+    let hide_cover = crate::ui::library::collection_morph::is_target_cover_hidden(route, cx);
 
     let cover = div()
         .size(px(side))
@@ -100,6 +104,7 @@ fn render_cover(
         .bg(rgb(layout::PLACEHOLDER_SURFACE_RGB))
         .overflow_hidden()
         .relative()
+        .when(hide_cover, |d| d.opacity(0.0))
         .flex()
         .items_center()
         .justify_center()
@@ -128,7 +133,16 @@ fn render_cover(
                         .object_fit(ObjectFit::Cover),
                 ),
             )
-        });
+        })
+        .child(
+            gpui::canvas(|_, _, _| (), move |bounds, _, _, cx| {
+                crate::ui::library::collection_morph::report_target_cover_bounds(
+                    route, bounds, radius, cx,
+                );
+            })
+            .absolute()
+            .inset_0(),
+        );
     #[cfg(feature="online_sources")]
     let cover=cover.when_some(catalog_cover_source.as_deref().and_then(meliora_core::online_sources::catalog_search::catalog_cover_url),|this,url|{
         this.child(div().absolute().inset_0().child(crate::ui::search::online_catalog::render_catalog_cover(
@@ -524,7 +538,14 @@ pub(crate) fn render_listenfree_playlist_header(
     let colors = layout::header_color_roles(is_dark_theme(theme));
     let caps = layout::resolve_header_capabilities(props.is_system_playlist, props.track_count);
 
-    let cover = render_cover(props.cover_source, props.catalog_cover_source.clone(), &metrics, window);
+    let cover = render_cover(
+        props.playlist_id,
+        props.cover_source,
+        props.catalog_cover_source.clone(),
+        &metrics,
+        window,
+        cx,
+    );
     let title_block = render_title_block(props.title, props.subtitle, props.play_count, colors);
     let core_actions = render_core_actions(
         caps,

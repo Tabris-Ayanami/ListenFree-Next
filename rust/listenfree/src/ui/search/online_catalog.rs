@@ -809,6 +809,22 @@ impl OnlineCatalog {
         if let ViewSwitchMessage::OnlineCollection(id,_) = route {
             self.request_detail(id, cx);
             self.refresh_detail_filter(id,false,cx);
+            if let Some(entry) = self.details.get(&id) {
+                let artwork = entry
+                    .item
+                    .artwork
+                    .as_deref()
+                    .and_then(catalog_search::catalog_cover_url)
+                    .map(|url| {
+                        crate::ui::components::managed_image::ManagedImageKey::CatalogCover(
+                            url.to_string().into(),
+                        )
+                    });
+                let route_artwork = cx.global::<Models>().route_artwork.clone();
+                if *route_artwork.read(cx) != artwork {
+                    route_artwork.write(cx, artwork);
+                }
+            }
         }
         if route == ViewSwitchMessage::OnlineDiscover
             && self
@@ -940,6 +956,17 @@ impl OnlineCatalog {
             }
             id
         };
+        let cover_key = self
+            .details
+            .get(&id)
+            .and_then(|e| e.item.artwork.as_deref())
+            .and_then(catalog_search::catalog_cover_url)
+            .map(|url| {
+                crate::ui::components::managed_image::ManagedImageKey::CatalogCover(
+                    url.to_string().into(),
+                )
+            });
+        crate::ui::library::collection_morph::arm_grid_cover_morph_from_remembered(cover_key, cx);
         let nav = cx.global::<Models>().switcher_model.clone();
         nav.update(cx, |_, cx| cx.emit(ViewSwitchMessage::OnlineCollection(id,kind)));
         if self.last_navigation_route==Some(ViewSwitchMessage::OnlineCollection(id,kind)){
@@ -2255,6 +2282,9 @@ impl OnlineCatalog {
                 });
             })).child(icon("!bundled:icons/listenfree-download.svg").size(px(18.)).text_color(c.text));
 
+        let detail_route = cx.global::<Models>().switcher_model.read(cx).current();
+        let hide_detail_cover =
+            crate::ui::library::collection_morph::is_target_cover_hidden(detail_route, cx);
         div()
             .size_full()
             .relative()
@@ -2274,6 +2304,7 @@ impl OnlineCatalog {
                             .size(px(cover))
                             .rounded(px(16.))
                             .overflow_hidden()
+                            .when(hide_detail_cover, |d| d.opacity(0.0))
                             .bg(rgb(0x8597a5))
                             .flex()
                             .items_center()
@@ -2291,7 +2322,19 @@ impl OnlineCatalog {
                                     16.,
                                     640,
                                 )))
-                            }),
+                            })
+                            .child(
+                                canvas(|_, _, _| (), move |bounds, _, _, cx| {
+                                    crate::ui::library::collection_morph::report_target_cover_bounds(
+                                        detail_route,
+                                        bounds,
+                                        16.0,
+                                        cx,
+                                    );
+                                })
+                                .absolute()
+                                .inset_0(),
+                            ),
                     )
                     .child(
                         div()

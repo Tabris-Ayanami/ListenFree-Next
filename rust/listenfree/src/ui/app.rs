@@ -105,6 +105,10 @@ pub(crate) struct MainWindow {
     pub show_lyrics: Entity<bool>,
     pub show_about: Entity<bool>,
     pub immersive: Entity<bool>,
+    pub settings_open: Entity<bool>,
+    pub settings_page: Option<Entity<super::settings::SettingsPage>>,
+    pub show_audio_effects: Entity<bool>,
+    pub audio_effects_modal: Option<Entity<super::audio_effects_modal::AudioEffectsModal>>,
     pub immersive_view: Entity<ImmersiveView>,
     pub about_focus: FocusHandle,
     pub missing_folder_dialog: Entity<MissingFolderDialog>,
@@ -132,6 +136,19 @@ fn route_draws_under_island(route: super::library::ViewSwitchMessage) -> bool {
 }
 
 impl MainWindow{
+    pub(crate) fn open_settings_section(
+        &mut self,
+        section: super::settings::SettingsSectionKind,
+        cx: &mut Context<Self>,
+    ) {
+        let page = self
+            .settings_page
+            .get_or_insert_with(|| super::settings::SettingsPage::new(section, cx))
+            .clone();
+        page.update(cx, |page, cx| page.switch_section(section, cx));
+        cx.notify();
+    }
+
     pub(crate) fn focus_route_search(&self,window:&mut Window,cx:&mut App){
         if !*self.immersive.read(cx) {
             if let Some(focus)=self.header.read(cx).route_search_focus(cx){
@@ -171,11 +188,27 @@ impl Render for MainWindow {
 
         let show_about = *self.show_about.read(cx);
         let immersive = *self.immersive.read(cx);
+        let settings_open = *self.settings_open.read(cx);
+        let show_audio_effects = *self.show_audio_effects.read(cx);
+        if settings_open {
+            self.settings_page.get_or_insert_with(|| {
+                super::settings::SettingsPage::new(super::settings::SettingsSectionKind::Interface, cx)
+            });
+        } else {
+            self.settings_page = None;
+        }
+        if show_audio_effects {
+            self.audio_effects_modal
+                .get_or_insert_with(|| super::audio_effects_modal::AudioEffectsModal::new(cx));
+        } else {
+            self.audio_effects_modal = None;
+        }
         let vp=window.viewport_size();
         let (vw,vh)=(vp.width.as_f32(),vp.height.as_f32());
         let reduced=super::util::reduced_motion_enabled(cx) || super::immersive::explicit_fullscreen() || window.is_fullscreen();
         let morph_now=std::time::Instant::now();
         let morph=self.detail_motion.update_with_style(morph_now,immersive,reduced,super::util::motion_style(cx));
+        meliora_ui_core::canvas_background::set_detail_morph_active(morph.moving);
         let cover_target=self.immersive_view.read(cx).morph_cover_target(vw,vh);
         self.immersive_view.update(cx, |view,cx| view.set_morph_presentation(immersive||morph.moving,morph.moving&&cover_target.is_some(),cx));
         // Capture the old optical light before the moving shell takes
@@ -203,6 +236,7 @@ impl Render for MainWindow {
             let queue_width=vw.min(520.0);
             let queue_tint=meliora_ui_core::canvas_background::theme(cx).background_secondary.opacity(0.84);
             let esc_queue = detail_queue.clone();
+            let esc_effects = self.show_audio_effects.clone();
             // 沉浸模式取代整个库布局；toast 层保留，通知仍然可见。window_chrome
             // 跳过——全屏下系统装饰本来就没有。
             return div()
@@ -210,9 +244,14 @@ impl Render for MainWindow {
                 .font_family(meliora_ui_core::ui_font::family(cx))
                 .key_context("app")
                 .capture_key_down(move |ev: &gpui::KeyDownEvent, _, cx| {
-                    if ev.keystroke.key == "escape" && *esc_queue.read(cx) {
-                        esc_queue.write(cx, false);
-                        cx.stop_propagation();
+                    if ev.keystroke.key == "escape" {
+                        if *esc_effects.read(cx) {
+                            esc_effects.write(cx, false);
+                            cx.stop_propagation();
+                        } else if *esc_queue.read(cx) {
+                            esc_queue.write(cx, false);
+                            cx.stop_propagation();
+                        }
                     }
                 })
                 .capture_key_up(super::settings::shortcut_host::release)
@@ -238,6 +277,7 @@ impl Render for MainWindow {
                             .bg(queue_tint)
                             .child(self.right_sidebar.detail_queue()),
                     ))
+                .when_some(self.audio_effects_modal.clone(), |this, modal| this.child(modal))
                 .child(self.add_to_playlist.clone())
                 .when_some(self.track_editor.clone(), |this, editor| this.child(editor))
                 .when_some(self.metadata_match.clone(), |this, dialog| this.child(dialog))
@@ -268,14 +308,14 @@ impl Render for MainWindow {
         let main_queue_theme = meliora_ui_core::canvas_background::theme(cx);
         let main_queue_tint = main_queue_theme.background_secondary.opacity(0.86);
         let main_queue_border = main_queue_theme.border_color;
-        let mosaic = self.album_mosaic.read(cx).active();
+        let mosaic = !settings_open && self.album_mosaic.read(cx).active();
         // AppShell.qml contentLoader takes the entire page height. Every
         // migrated route owns its tail clearance, so real scrolling content
         // is captured through the floating island's optical GPU pass without
         // obscuring the last playable item. Modal/legacy hosts retain a dock.
-        let float_over_content = !mosaic && route_draws_under_island(
+        let float_over_content = !mosaic && (settings_open || route_draws_under_island(
             cx.global::<Models>().switcher_model.read(cx).current(),
-        );
+        ));
         let dock_height = self.controls.read(cx).dock_height(cx);
 
         let (canvas_color, animating) = self.canvas_transition.sample(cx,std::time::Instant::now());
@@ -293,7 +333,14 @@ impl Render for MainWindow {
                 let header=self.header.clone();
                 let show_queue = self.show_queue.clone();
                 let show_lyrics = self.show_lyrics.clone();
+                let settings_open_model = self.settings_open.clone();
+                let show_audio_effects_model = self.show_audio_effects.clone();
                 move |_: &super::library::EscapeBack, window, cx| {
+                    if *show_audio_effects_model.read(cx) {
+                        show_audio_effects_model.write(cx, false);
+                        cx.stop_propagation();
+                        return;
+                    }
                     #[cfg(feature="online_sources")]
                     if super::downloads::dismiss_top(cx) {cx.stop_propagation();return;}
                     if *show_queue.read(cx) {
@@ -309,6 +356,11 @@ impl Render for MainWindow {
                             *v = false;
                             cx.notify();
                         });
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if *settings_open_model.read(cx) {
+                        settings_open_model.write(cx, false);
                         cx.stop_propagation();
                         return;
                     }
@@ -381,7 +433,19 @@ impl Render for MainWindow {
                                     .max_h_full()
                                     .overflow_hidden()
                                     .when(mosaic, |el| el.child(div().flex_1().min_w(px(0.0)).h_full()))
-                                    .when(!mosaic, |el| el.child(
+                                    .when(!mosaic && settings_open, |el| {
+                                        el.when_some(self.settings_page.clone(), |el, page| {
+                                            el.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .h_full()
+                                                    .overflow_hidden()
+                                                    .child(page),
+                                            )
+                                        })
+                                    })
+                                    .when(!mosaic && !settings_open, |el| el.child(
                                         AnyView::from(self.library.clone()).cached(
                                             StyleRefinement::default()
                                                 .flex_1()
@@ -462,6 +526,7 @@ impl Render for MainWindow {
                     // 毫无收益。两种情况下实体都在树里，所以可见性与之前逐字节相同。
                     .child(self.missing_folder_dialog.clone())
                     .child(self.corrupt_settings_dialog.clone())
+                    .when_some(self.audio_effects_modal.clone(), |this, modal| this.child(modal))
                     .when_some(self.track_editor.clone(), |this, editor| this.child(editor))
                     .when_some(self.metadata_match.clone(),|this,dialog|this.child(dialog))
                     .when_some(self.lyric_match.clone(),|this,dialog|this.child(dialog))
@@ -775,7 +840,12 @@ fn build_main_window(
         let show_lyrics = cx.global::<Models>().show_lyrics.clone();
         let show_about = cx.global::<Models>().show_about.clone();
         let immersive = cx.global::<Models>().immersive.clone();
+        let settings_open = cx.global::<Models>().settings_open.clone();
+        let show_audio_effects = cx.global::<Models>().show_audio_effects.clone();
         let about_focus = cx.focus_handle();
+
+        cx.observe(&settings_open, |_, _, cx| cx.notify()).detach();
+        cx.observe(&show_audio_effects, |_, _, cx| cx.notify()).detach();
 
         cx.observe(&show_queue, |_, _, cx| {
             cx.notify();
@@ -883,6 +953,10 @@ fn build_main_window(
             show_lyrics,
             show_about,
             immersive,
+            settings_open,
+            settings_page: None,
+            show_audio_effects,
+            audio_effects_modal: None,
             immersive_view: timed_build("immersive_view", &mut view_build_us, || {
                 ImmersiveView::new(cx, lyrics_model,artwork_snapshot)
             }),

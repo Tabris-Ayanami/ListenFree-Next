@@ -1515,7 +1515,7 @@ impl Element for ManagedImage {
                 if animate && result.is_ok() { window.request_animation_frame(); }
                 result
             } else {
-                window.paint_image(new_bounds,new_bounds,corner_radii,image,0,false)
+                window.paint_image(bounds,new_bounds,corner_radii,image,0,false)
             };
             if let Err(e)=painted {error!("Failed to paint image: {:?}",e);}
 

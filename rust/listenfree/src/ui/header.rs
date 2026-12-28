@@ -10,10 +10,9 @@ use super::{
         sidebar::{
             collapse_sidebar_label, expand_sidebar_label,
             listenfree_navigation::{
-                HEADER_RIGHT_GAP, SIDEBAR_BRAND_ICON_SIZE, SIDEBAR_BRAND_LABEL_GAP,
-                SIDEBAR_CONTENT_MARGIN, SIDEBAR_ICON_LEFT, SIDEBAR_LABEL_RIGHT,
-                TOOLBAR_CONTROL_HEIGHT, TOOLBAR_HEIGHT, compute_header_search_metrics,
-                compute_sidebar_visuals,
+                HEADER_RIGHT_GAP, SIDEBAR_BRAND_ICON_LEFT, SIDEBAR_BRAND_ICON_SIZE,
+                SIDEBAR_BRAND_LABEL_GAP, SIDEBAR_CONTENT_MARGIN, TOOLBAR_CONTROL_HEIGHT,
+                TOOLBAR_HEIGHT, compute_header_search_metrics, compute_sidebar_visuals,
             },
         },
     },
@@ -90,7 +89,15 @@ fn nav_switch_button(
     if can_go {
         let vsm = vsm.clone();
         btn.on_click(move |_, _, cx| {
-            if message == ViewSwitchMessage::Back && crate::ui::library::album_view::mosaic_host::close_top(cx) { return; }
+            if message == ViewSwitchMessage::Back {
+                if *cx.global::<Models>().settings_open.read(cx) {
+                    crate::ui::settings::close_settings(cx);
+                    return;
+                }
+                if crate::ui::library::album_view::mosaic_host::close_top(cx) {
+                    return;
+                }
+            }
             vsm.update(cx, |_, cx| cx.emit(message));
         })
         .into_any_element()
@@ -110,8 +117,10 @@ impl RenderOnce for NavButtons {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = crate::ui::library::album_view::mosaic_host::chrome_theme(cx);
         let vsm = cx.global::<Models>().switcher_model.clone();
-        let can_go_back =
-            vsm.read(cx).can_go_back() || crate::ui::library::album_view::mosaic_host::can_close(cx);
+        let settings_open = *cx.global::<Models>().settings_open.read(cx);
+        let can_go_back = settings_open
+            || vsm.read(cx).can_go_back()
+            || crate::ui::library::album_view::mosaic_host::can_close(cx);
 
         div()
             .w(px(TOOLBAR_CONTROL_HEIGHT))
@@ -715,6 +724,8 @@ impl Header {
             let playback_info = cx.global::<PlaybackInfo>();
             let lyric_line = playback_info.current_lyric_line.clone();
             let playback_state = playback_info.playback_state.clone();
+            let settings_open = cx.global::<Models>().settings_open.clone();
+            cx.observe(&settings_open, |_, _, cx| cx.notify()).detach();
             cx.observe(&lyric_line, |_, _, cx| cx.notify()).detach();
             cx.observe(&playback_state, |_, _, cx| cx.notify()).detach();
 
@@ -813,6 +824,7 @@ impl Render for Header {
             search_metrics.search_width
         };
 
+        let settings_open = *cx.global::<Models>().settings_open.read(cx);
         let settings_button = header_round_button(
             "open-settings",
             LISTENFREE_SETTINGS,
@@ -820,8 +832,9 @@ impl Render for Header {
             true,
             &theme,
         )
+        .when(settings_open, |b| b.bg(theme.nav_button_active))
         .on_click(|_, _, cx| {
-            crate::ui::settings::open_settings_window(cx);
+            crate::ui::settings::toggle_settings(cx);
         });
 
         // AppShell.qml:1089: `kind: shell.darkMode ? "moon" : "sun"`
@@ -896,29 +909,23 @@ impl Render for Header {
                     .h_full()
                     .px(px(SIDEBAR_CONTENT_MARGIN))
                     .flex_shrink_0()
+                    .overflow_x_hidden()
                     .when(!transparent_top, |el| el.bg(theme.background_primary))
                     .flex()
                     .items_center()
-                    .when(visuals.show_collapsed_pill, |this| this.justify_center())
                     .child(
                         div()
                             .id("header-sidebar-toggle")
+                            .w_full()
                             .h(px(TOOLBAR_CONTROL_HEIGHT))
                             .rounded(px(10.0))
+                            .pl(px(SIDEBAR_BRAND_ICON_LEFT))
+                            .gap(px(SIDEBAR_BRAND_LABEL_GAP))
                             .flex()
                             .items_center()
                             .cursor_pointer()
                             .occlude()
                             .overflow_x_hidden()
-                            .when(visuals.show_collapsed_pill, |this| {
-                                this.w(px(42.0)).justify_center()
-                            })
-                            .when(!visuals.show_collapsed_pill, |this| {
-                                this.w_full()
-                                    .pl(px(SIDEBAR_ICON_LEFT))
-                                    .pr(px(SIDEBAR_LABEL_RIGHT))
-                                    .gap(px(SIDEBAR_BRAND_LABEL_GAP))
-                            })
                             .hover(|el| el.bg(theme.nav_button_hover))
                             .active(|el| el.bg(theme.nav_button_active))
                             .tooltip(build_tooltip(toggle_tip))
@@ -935,18 +942,17 @@ impl Render for Header {
                                     .flex_shrink_0()
                                     .text_color(theme.text),
                             )
-                            .when(!visuals.show_collapsed_pill, |this| {
-                                this.child(
-                                    div()
-                                        .text_color(theme.text)
-                                        .italic()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_size(px(19.0))
-                                        .opacity(visuals.label_opacity)
-                                        .whitespace_nowrap()
-                                        .child("FreeListen"),
-                                )
-                            }),
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(theme.text)
+                                    .italic()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(19.0))
+                                    .opacity(visuals.label_opacity)
+                                    .whitespace_nowrap()
+                                    .child("FreeListen"),
+                            ),
                     ),
             );
         }

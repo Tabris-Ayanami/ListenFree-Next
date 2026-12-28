@@ -65,7 +65,7 @@ use crate::ui::{
     components::{
         button::{ButtonIntent, ButtonSize, button},
         context::context,
-        icons::{CROSS, LISTENFREE_MUSIC, LISTENFREE_REPEAT, PENCIL, PLUS, icon},
+        icons::{CROSS, FILE_EXPORT, LISTENFREE_MUSIC, LISTENFREE_REPEAT, PENCIL, PLUS, icon},
         managed_image::{ManagedImageKey, managed_image},
         menu::{menu, menu_item, menu_separator},
         modal::modal,
@@ -84,7 +84,7 @@ use crate::ui::{
 use meliora_core::toasts::emit_toast;
 use meliora_library::{
     db,
-    playlist::announce_playlist_update,
+    playlist::{announce_playlist_update, export_playlist},
     types::{Playlist, PlaylistType},
 };
 
@@ -1127,6 +1127,9 @@ impl MyListsView {
         let thumb_pixels =
             grid_geo::artwork_pixels_for_tile(metrics.tile_size, window.scale_factor());
 
+        let cover_bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
+        let cover_probe = cover_bounds.clone();
+        let morph_artwork = artwork.clone();
         let image = div()
             .size(px(side))
             .rounded(px(radius))
@@ -1151,7 +1154,14 @@ impl MyListsView {
                             .object_fit(ObjectFit::Cover),
                     ),
                 )
-            });
+            })
+            .child(
+                canvas(|_, _, _| (), move |bounds, _, _, _| {
+                    cover_probe.set(Some(bounds));
+                })
+                .absolute()
+                .inset_0(),
+            );
 
         let hover = motion.clone();
         let down = motion.clone();
@@ -1210,6 +1220,12 @@ impl MyListsView {
                 });
             })
             .on_click(move |_, _, cx| {
+                super::collection_morph::arm_grid_cover_morph(
+                    cover_bounds.get(),
+                    radius,
+                    morph_artwork.clone(),
+                    cx,
+                );
                 on_activate(cx);
             })
             .child(
@@ -1306,6 +1322,7 @@ impl MyListsView {
         let weak_rename = view_weak.clone();
         let weak_delete = view_weak.clone();
         let playlist_for_rename = playlist.clone();
+        let playlist_name_for_export: String = playlist.name.0.to_string();
         let pending_confirm = pending_delete_playlist == Some(pl_id);
 
         let wrapped = context(("my-list-context", tile_key))
@@ -1326,6 +1343,7 @@ impl MyListsView {
                 let weak_rename = weak_rename.clone();
                 let weak_delete = weak_delete.clone();
                 let playlist_for_rename = playlist_for_rename.clone();
+                let export_name = playlist_name_for_export.clone();
 
                 div()
                     .child(
@@ -1343,6 +1361,14 @@ impl MyListsView {
                                     },
                                 ))
                             })
+                            .item(menu_item(
+                                ("my-list-export", tile_key),
+                                Some(FILE_EXPORT),
+                                tr!("EXPORT_PLAYLIST"),
+                                move |_, _, cx| {
+                                    let _ = export_playlist(cx, pl_id, &export_name);
+                                },
+                            ))
                             .when(caps.can_rename || caps.can_remove, |m| {
                                 m.item(menu_separator())
                             })

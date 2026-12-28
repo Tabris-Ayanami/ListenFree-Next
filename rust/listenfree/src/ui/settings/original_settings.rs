@@ -747,6 +747,9 @@ impl OriginalSettings {
         let chinese = zh(s);
         let categories = transfer::CATEGORIES
             .iter()
+            .filter(|(id, _, _)| {
+                operation != TransferOperation::Reset || *id != transfer::CATEGORY_PLAYLISTS
+            })
             .map(|(id, cn, en)| TransferCategory::new(*id, if chinese { *cn } else { *en }))
             .collect();
         if let Some(pending)=&mut self.transfer_pending {
@@ -1031,70 +1034,158 @@ impl OriginalSettings {
             TransferIntent::RequestExport(ids)
                 if self.transfer_snapshot.operation == TransferOperation::Export =>
             {
-                let settings=self.settings.read(cx);
-                let font_available=settings.interface.font_family=="SystemDefault"||cx.try_global::<meliora_ui_core::ui_font::UiFontCatalog>().is_some_and(|catalog|catalog.is_choice(&settings.interface.font_family));
-                let bytes = match transfer::export_bytes(settings, &ids, font_available) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        self.transfer_error(e, cx);
-                        return;
-                    }
-                };
+                let settings_snapshot = self.settings.read(cx).clone();
+                let font_available = settings_snapshot.interface.font_family == "SystemDefault"
+                    || cx
+                        .try_global::<meliora_ui_core::ui_font::UiFontCatalog>()
+                        .is_some_and(|catalog| {
+                            catalog.is_choice(&settings_snapshot.interface.font_family)
+                        });
+                let include_playlists = ids.iter().any(|id| id == transfer::CATEGORY_PLAYLISTS);
                 let start = directories::UserDirs::new()
                     .map(|d| d.document_dir().unwrap_or(d.home_dir()).to_path_buf());
                 let Some(start) = start else {
                     self.transfer_error("No document directory", cx);
                     return;
                 };
-                self.transfer_snapshot.busy = true;
-                let profile = cx.global::<SettingsGlobal>().path.clone();
-                let future = cx.prompt_for_new_path(&start, Some("ListenFree-settings.json"));
-                cx.spawn(async move |this, cx| {
-                    let result = match future.await {
-                        Ok(Ok(Some(path))) => meliora_core::RUNTIME
-                            .spawn_blocking(move || {
-                                transfer::export_file_checked(&path, &bytes, &profile)
-                            })
-                            .await
-                            .ok()
-                            .or(Some(Err("backup I/O failed"))),
-                        Ok(Ok(None)) => None,
-                        _ => {
-                            let _ = this.update(cx, |this, cx| {
-                                this.begin_manual_transfer(ManualTransfer::Export(bytes), cx)
-                            });
+                if !include_playlists {
+                    let bytes = match transfer::export_bytes_with_playlists(
+                        &settings_snapshot,
+                        &ids,
+                        font_available,
+                        None,
+                    ) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            self.transfer_error(e, cx);
                             return;
                         }
                     };
-                    let _ = this.update(cx, |this, cx| {
-                        this.transfer_snapshot.busy = false;
-                        match result {
-                            Some(Ok(())) => {
-                                this.transfer_snapshot.open = false;
-                                this.transfer_notice = L(
-                                    "已导出所选分类中已接入的设置。",
-                                    "Exported implemented settings in selected categories.",
-                                )
-                                .get(zh(this.settings.read(cx)))
-                                .into();
-                            }
-                            Some(Err(e)) => {
-                                this.transfer_error(e, cx);
+                    self.transfer_snapshot.busy = true;
+                    let profile = cx.global::<SettingsGlobal>().path.clone();
+                    let future = cx.prompt_for_new_path(&start, Some("ListenFree-settings.json"));
+                    cx.spawn(async move |this, cx| {
+                        let result = match future.await {
+                            Ok(Ok(Some(path))) => meliora_core::RUNTIME
+                                .spawn_blocking(move || {
+                                    transfer::export_file_checked(&path, &bytes, &profile)
+                                })
+                                .await
+                                .ok()
+                                .or(Some(Err("backup I/O failed"))),
+                            Ok(Ok(None)) => None,
+                            _ => {
+                                let _ = this.update(cx, |this, cx| {
+                                    this.begin_manual_transfer(ManualTransfer::Export(bytes), cx)
+                                });
                                 return;
                             }
-                            None => {
-                                if let Some(view) = &this.transfer_dialog {
-                                    view.update(cx, |v, cx| {
-                                        v.sync_snapshot(this.transfer_snapshot.clone(), cx);
-                                        v.clear_submit_guard(cx);
-                                    });
+                        };
+                        let _ = this.update(cx, |this, cx| {
+                            this.transfer_snapshot.busy = false;
+                            match result {
+                                Some(Ok(())) => {
+                                    this.transfer_snapshot.open = false;
+                                    this.transfer_notice = L(
+                                        "已导出所选分类中已接入的设置。",
+                                        "Exported implemented settings in selected categories.",
+                                    )
+                                    .get(zh(this.settings.read(cx)))
+                                    .into();
+                                }
+                                Some(Err(e)) => {
+                                    this.transfer_error(e, cx);
+                                    return;
+                                }
+                                None => {
+                                    if let Some(view) = &this.transfer_dialog {
+                                        view.update(cx, |v, cx| {
+                                            v.sync_snapshot(this.transfer_snapshot.clone(), cx);
+                                            v.clear_submit_guard(cx);
+                                        });
+                                    }
                                 }
                             }
-                        }
-                        cx.notify();
-                    });
-                })
-                .detach();
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                } else {
+                    self.transfer_snapshot.busy = true;
+                    let pool = cx.global::<Pool>().0.clone();
+                    let profile = cx.global::<SettingsGlobal>().path.clone();
+                    let future = cx.prompt_for_new_path(&start, Some("ListenFree-backup.json"));
+                    cx.spawn(async move |this, cx| {
+                        let playlists = match meliora_core::RUNTIME
+                            .spawn(async move { transfer::collect_playlists(&pool).await })
+                            .await
+                        {
+                            Ok(Ok(list)) => list,
+                            _ => {
+                                let _ = this.update(cx, |this, cx| {
+                                    this.transfer_error("cannot read playlists", cx);
+                                });
+                                return;
+                            }
+                        };
+                        let bytes = match transfer::export_bytes_with_playlists(
+                            &settings_snapshot,
+                            &ids,
+                            font_available,
+                            Some(&playlists),
+                        ) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                let _ = this.update(cx, |this, cx| this.transfer_error(e, cx));
+                                return;
+                            }
+                        };
+                        let result = match future.await {
+                            Ok(Ok(Some(path))) => meliora_core::RUNTIME
+                                .spawn_blocking(move || {
+                                    transfer::export_file_checked(&path, &bytes, &profile)
+                                })
+                                .await
+                                .ok()
+                                .or(Some(Err("backup I/O failed"))),
+                            Ok(Ok(None)) => None,
+                            _ => {
+                                let _ = this.update(cx, |this, cx| {
+                                    this.begin_manual_transfer(ManualTransfer::Export(bytes), cx)
+                                });
+                                return;
+                            }
+                        };
+                        let _ = this.update(cx, |this, cx| {
+                            this.transfer_snapshot.busy = false;
+                            match result {
+                                Some(Ok(())) => {
+                                    this.transfer_snapshot.open = false;
+                                    this.transfer_notice = L(
+                                        "已导出所选分类（包含歌单）。",
+                                        "Exported selected categories (including playlists).",
+                                    )
+                                    .get(zh(this.settings.read(cx)))
+                                    .into();
+                                }
+                                Some(Err(e)) => {
+                                    this.transfer_error(e, cx);
+                                    return;
+                                }
+                                None => {
+                                    if let Some(view) = &this.transfer_dialog {
+                                        view.update(cx, |v, cx| {
+                                            v.sync_snapshot(this.transfer_snapshot.clone(), cx);
+                                            v.clear_submit_guard(cx);
+                                        });
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
             }
             TransferIntent::RequestApplyImport(ids)
                 if self.transfer_snapshot.operation == TransferOperation::Import =>
@@ -1130,12 +1221,85 @@ impl OriginalSettings {
             return;
         }
         let current = self.settings.read(cx).clone();
-        let next = if importing {
-            self.transfer_pending
-                .as_ref()
-                .ok_or("no import preview")
-                .and_then(|p| p.apply(&current, &ids))
-        } else if self.transfer_snapshot.operation == TransferOperation::Reset {
+        if importing {
+            let Some(pending) = self.transfer_pending.as_ref() else {
+                self.transfer_error("no import preview", cx);
+                return;
+            };
+            let playlists_to_restore = pending.playlists_for(&ids);
+            let has_settings = pending.has_settings_for(&ids);
+            if !has_settings && playlists_to_restore.is_none() {
+                self.transfer_error("no implemented settings in selection", cx);
+                return;
+            }
+            if has_settings {
+                match pending.apply(&current, &ids) {
+                    Ok(next) => {
+                        if meliora_settings::replace_settings_confirmed(cx, next).is_err() {
+                            self.transfer_error(
+                                "Settings save failed; original settings retained",
+                                cx,
+                            );
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        self.transfer_error(e, cx);
+                        return;
+                    }
+                }
+            }
+            if let Some(entries) = playlists_to_restore {
+                self.transfer_snapshot.busy = true;
+                let pool = cx.global::<Pool>().0.clone();
+                let tracker = cx.global::<Models>().playlist_tracker.clone();
+                cx.spawn(async move |this, cx| {
+                    let result = meliora_core::RUNTIME
+                        .spawn(async move { transfer::restore_playlists(&pool, &entries).await })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.transfer_snapshot.busy = false;
+                        match result {
+                            Ok(Ok(touched)) => {
+                                this.transfer_snapshot.open = false;
+                                this.transfer_pending = None;
+                                this.transfer_notice = L(
+                                    "已导入所选设置与歌单。",
+                                    "Imported selected settings and playlists.",
+                                )
+                                .get(zh(this.settings.read(cx)))
+                                .into();
+                                if !touched.is_empty() {
+                                    for id in touched {
+                                        meliora_library::playlist::announce_playlist_update(
+                                            &tracker, cx, id,
+                                        );
+                                    }
+                                }
+                            }
+                            _ => {
+                                this.transfer_error("cannot restore playlists", cx);
+                                return;
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                return;
+            }
+            self.transfer_snapshot.open = false;
+            self.transfer_pending = None;
+            self.transfer_notice = L(
+                "已应用所选分类中已接入的设置；其他设置未改动。",
+                "Applied implemented settings in selected categories; other settings unchanged.",
+            )
+            .get(chinese)
+            .into();
+            self.modal_focus.focus(window, cx);
+            return;
+        }
+        let next = if self.transfer_snapshot.operation == TransferOperation::Reset {
             transfer::reset(&current, &ids)
         } else {
             return;

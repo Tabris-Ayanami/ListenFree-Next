@@ -39,8 +39,8 @@ pub const TEXT_TITLE_RESET_ZH: &str = "恢复默认设置";
 pub const TEXT_TITLE_RESET_EN: &str = "Reset settings";
 
 pub const TEXT_DEFAULT_MESSAGE_ZH: &str =
-    "选择设置分类。账号凭据、音乐文件、歌单和播放队列不在此操作范围内。";
-pub const TEXT_DEFAULT_MESSAGE_EN: &str = "Choose preference categories. Credentials, music files, playlists and the play queue are excluded.";
+    "选择分类。账号凭据、本地音乐文件和播放队列不在此操作范围内。";
+pub const TEXT_DEFAULT_MESSAGE_EN: &str = "Choose categories. Credentials, local music files and the play queue are excluded.";
 
 pub const TEXT_EMPTY_SELECTION_ERROR_ZH: &str = "请至少选择一个分类。";
 pub const TEXT_EMPTY_SELECTION_ERROR_EN: &str = "Select at least one category.";

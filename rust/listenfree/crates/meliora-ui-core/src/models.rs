@@ -109,6 +109,12 @@ pub struct Models {
     /// 全屏沉浸聆听视图（`ui::immersive`）：为 `true` 时主窗口渲染沉浸页而不是
     /// 库布局，并把窗口切到全屏。
     pub immersive: Entity<bool>,
+    /// 嵌入式设置页是否打开（对应原版 `AppShell.qml` `settingsOpen`，取代独立弹窗）。
+    pub settings_open: Entity<bool>,
+    /// 独立音效面板（Meliora PEQ + ReplayGain）是否打开，由播放详情页与快捷键呼出。
+    pub show_audio_effects: Entity<bool>,
+    /// 当前详情页（歌单/专辑/艺人）封面键，驱动 `GlobalBackground` 平滑过渡到详情封面。
+    pub route_artwork: Entity<Option<crate::components::managed_image::ManagedImageKey>>,
 }
 
 impl Global for Models {}
@@ -265,6 +271,10 @@ pub fn build_models(
 
     let window_information = cx.new(|_| None);
     let immersive: Entity<bool> = cx.new(|_| false);
+    let settings_open: Entity<bool> = cx.new(|_| false);
+    let show_audio_effects: Entity<bool> = cx.new(|_| false);
+    let route_artwork: Entity<Option<crate::components::managed_image::ManagedImageKey>> =
+        cx.new(|_| None);
 
     cx.set_global(Models {
         metadata,
@@ -298,6 +308,9 @@ pub fn build_models(
         controls_right_width,
         window_information,
         immersive,
+        settings_open,
+        show_audio_effects,
+        route_artwork,
     });
 
     // 启动视图 = 「我收藏」：解析为什么要离开 UI 线程，见助手自己的文档。

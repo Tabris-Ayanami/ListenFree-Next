@@ -173,6 +173,7 @@ impl GlobalBackground {
         let settings = cx.global::<SettingsGlobal>().model.clone();
         let nav = cx.global::<Models>().switcher_model.clone();
         let immersive = cx.global::<Models>().immersive.clone();
+        let route_artwork = cx.global::<Models>().route_artwork.clone();
         cx.observe(&current, |this, _, cx| this.refresh(cx))
             .detach();
         cx.observe(&playback_state, |this, _, cx| this.refresh(cx))
@@ -185,6 +186,8 @@ impl GlobalBackground {
         .detach();
         cx.observe(&nav, |this, _, cx| this.refresh(cx)).detach();
         cx.observe(&immersive, |this, _, cx| this.refresh(cx))
+            .detach();
+        cx.observe(&route_artwork, |this, _, cx| this.refresh(cx))
             .detach();
         cx.observe_global::<Theme>(|this, cx| this.refresh(cx))
             .detach();
@@ -210,6 +213,30 @@ impl GlobalBackground {
         }
     }
     fn current_key(cx: &App) -> Option<ManagedImageKey> {
+        let models = cx.global::<Models>();
+        let route = models.switcher_model.read(cx).current();
+        let on_detail_route = matches!(
+            route,
+            ViewSwitchMessage::Playlist(_)
+                | ViewSwitchMessage::Artist(_)
+                | ViewSwitchMessage::Release(_, _)
+        ) || {
+            #[cfg(feature = "online_sources")]
+            {
+                matches!(route, ViewSwitchMessage::OnlineCollection(_, _))
+            }
+            #[cfg(not(feature = "online_sources"))]
+            {
+                false
+            }
+        };
+        if on_detail_route
+            && !*models.settings_open.read(cx)
+            && let Some(detail_cover) = models.route_artwork.read(cx).clone()
+        {
+            return Some(detail_cover);
+        }
+
         let playback = cx.global::<PlaybackInfo>();
         if *playback.playback_state.read(cx) == meliora_playback::thread::PlaybackState::Stopped {
             return None;
@@ -568,7 +595,7 @@ impl Render for GlobalBackground {
             let path=if wallpaper_mode{match self.wallpaper_result.as_ref(){Some(Ok(super::background_media::Media::Video(path)))=>Some(path.clone()),_=>None}}else{s.background_video_path.clone()};let mask_byte=s.background_mask.min(100);
             let album_layout=s.album_layout;let theme=cx.global::<Theme>().background_primary;
             let dark=0.2126*theme.red+0.7152*theme.green+0.0722*theme.blue<0.5;
-            let models=cx.global::<Models>();let exposed=!*models.immersive.read(cx)&&!(album_layout==AlbumLayout::Mosaic&&models.switcher_model.read(cx).current()==ViewSwitchMessage::Albums);
+            let models=cx.global::<Models>();let exposed=(!*models.immersive.read(cx)||canvas_background::detail_morph_active())&&!(album_layout==AlbumLayout::Mosaic&&models.switcher_model.read(cx).current()==ViewSwitchMessage::Albums);
             let frame=self.video.render(if video_mode{path.clone()}else{None},exposed,window,cx);
             if video_mode&&exposed{
                 let sample_key=(path.clone(),super::global_video::revision(),viewport.0,viewport.1,mask_byte,dark,reduced);

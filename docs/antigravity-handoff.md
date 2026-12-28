@@ -80,11 +80,16 @@ Python 的无尽模式和历史测试在 Windows 需 psutil。离线缺依赖时
 
 | 交付物 | 当前路径 |
 | --- | --- |
-| 干净构建目录 | `artifacts/windows-x64-local-20261228-070327/` |
-| 本地便携包 | `artifacts/ListenFree-Next-win-x64-33e8aed64b4c.zip` |
-| 快捷方式 | Windows 桌面 `ListenFree Next.lnk` |
-| 桌面体验版入口 | `%LOCALAPPDATA%\Programs\ListenFree Next\ListenFreeNext.exe` |
-| 用户配置 | 安装目录内 `ListenFreeNextPreview-data`，原位保留，禁止打包提交 |
+| 唯一本地便携版目录（F 盘） | `artifacts/ListenFree-Next/`（含 `ListenFreeNext.exe`、`listenfree-core.exe`、`listenfree-sourcehost.exe`、`BUILD.txt`） |
+| 快捷方式 | Windows 桌面 `ListenFree Next.lnk` → 直接指向 `artifacts/ListenFree-Next/ListenFreeNext.exe` |
+| 用户配置 | `artifacts/ListenFree-Next/ListenFreeNextPreview-data/`（原位保留，禁止删除或提交至 GitHub） |
+
+### 本地更新与存储保留规则（2026-12-28 确立）
+
+1. **单一便携目录（不再复制 C 盘副本）**：所有验证通过的 Release 构建直接原子覆盖到 F 盘 `artifacts/ListenFree-Next/`，桌面 `ListenFree Next.lnk` 固定指向该目录。
+2. **源码与历史回退由 GitHub 托管**：每次验收通过即 `git push origin HEAD:refs/heads/dot/rust-gpui`，本地不再囤积历史 `artifacts/windows-x64-local-*`、测试快照、日志或 `.listenfree-next-*` 回退副本；`update-listenfree-portable.ps1` 在新版本 SHA-256 校验通过后自动清理临时 staging/previous 与本次 `windows-x64-local-*` 源目录（仅当明确传入 `-KeepBackup` 时保留）。
+3. **用户运行数据与源码严格分离**：`ListenFreeNextPreview-data/` 存有本地曲库 DB、歌单、设置、导入的洛雪 JS 音源与账号凭据，**不会上传到 GitHub**，每次更新必须原位保留。
+4. **Cargo 缓存裁剪**：只保留 `--target x86_64-pc-windows-msvc` 所需增量缓存；避免使用无 `--target` 的默认三元组编译，测试完成后定期清理过期的 `target/debug`、`target/release` 及旧哈希 `.pdb`。
 
 交接时已核对快捷方式，安装目录的主程序、音源宿主、核心和 `BUILD.txt` 均与干净构建逐一匹配。以后只在验证通过且目标未运行时更新。脚本若拒绝更新，保留构建目录并查明原因，不强行关闭程序。
 

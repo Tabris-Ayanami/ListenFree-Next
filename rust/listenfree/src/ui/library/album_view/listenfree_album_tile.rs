@@ -216,6 +216,9 @@ pub(crate) fn listenfree_album_tile(
     let glyph_size = layout::placeholder_glyph_size(layout::TILE_SIZE) * scale;
     let thumb_pixels = layout::artwork_pixels_for_tile(layout::TILE_SIZE, window.scale_factor());
 
+    let cover_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>> =
+        std::rc::Rc::new(std::cell::Cell::new(None));
+    let cover_probe = cover_bounds.clone();
     // Bare rounded backing (#8597a5) + music glyph (#e0ffffff) matching CoverArt.qml:74-75.
     let image = div()
         .size(px(side))
@@ -241,7 +244,14 @@ pub(crate) fn listenfree_album_tile(
                         .object_fit(ObjectFit::Cover),
                 ),
             )
-        });
+        })
+        .child(
+            gpui::canvas(|_, _, _| (), move |bounds, _, _, _| {
+                cover_probe.set(Some(bounds));
+            })
+            .absolute()
+            .inset_0(),
+        );
 
     let hover = motion.clone();
     let down = motion.clone();
@@ -303,6 +313,12 @@ pub(crate) fn listenfree_album_tile(
         .when_some(actions.on_activate, |this, on_activate| {
             this.on_click(move |_, _, cx| {
                 let on_activate = on_activate.clone();
+                crate::ui::library::collection_morph::arm_grid_cover_morph(
+                    cover_bounds.get(),
+                    radius,
+                    Some(ManagedImageKey::Album(album_id)),
+                    cx,
+                );
                 cx.defer(move |cx| on_activate(cx, album_id));
             })
         })

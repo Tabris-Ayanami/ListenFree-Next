@@ -4,6 +4,7 @@
 use crate::theme::Theme;
 use gpui::{App, AppContext, Context, Global, Rgba, Subscription, rgb, rgba};
 use meliora_settings::{SettingsGlobal, interface::BackgroundMode};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,9 +90,22 @@ pub fn set_artwork_rgb(cx: &mut App, artwork_rgb: Option<u32>) {
     cx.set_global(CanvasBackground { spec, projected, glass, artwork_rgb });
     cx.refresh_windows();
 }
+static DETAIL_MORPH_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Keeps the shell's transparent canvas palette active while the floating
+/// island morphs into or out of Now Playing so the header and sidebar never
+/// flash opaque white/primary background on transition frame 0.
+pub fn set_detail_morph_active(active: bool) {
+    DETAIL_MORPH_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+pub fn detail_morph_active() -> bool {
+    DETAIL_MORPH_ACTIVE.load(Ordering::Relaxed)
+}
+
 fn regular_canvas(cx: &App) -> bool {
     let Some(models) = cx.try_global::<crate::models::Models>() else { return true; };
-    if *models.immersive.read(cx) { return false; }
+    if *models.immersive.read(cx) && !DETAIL_MORPH_ACTIVE.load(Ordering::Relaxed) { return false; }
     let s = &cx.global::<SettingsGlobal>().model.read(cx).interface;
     !(s.album_layout == meliora_settings::interface::AlbumLayout::Mosaic
         && models.switcher_model.read(cx).current() == crate::navigation::ViewSwitchMessage::Albums)

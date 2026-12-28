@@ -757,6 +757,34 @@ impl PlaylistView {
                 if let Some((cover_source,catalog_cover)) = loaded.2 {
                     this.cover_source = cover_source;
                     this.catalog_cover_source = catalog_cover;
+                    if cx.global::<Models>().switcher_model.read(cx).current()
+                        == super::ViewSwitchMessage::Playlist(this.playlist_id)
+                    {
+                        let mut key = this.cover_source.map(|s| match s {
+                            PlaylistCoverSource::Album(id) => {
+                                crate::ui::components::managed_image::ManagedImageKey::Album(id)
+                            }
+                            PlaylistCoverSource::Track(id) => {
+                                crate::ui::components::managed_image::ManagedImageKey::Track(id)
+                            }
+                        });
+                        #[cfg(feature = "online_sources")]
+                        if key.is_none() {
+                            key = this
+                                .catalog_cover_source
+                                .as_deref()
+                                .and_then(meliora_core::online_sources::catalog_search::catalog_cover_url)
+                                .map(|url| {
+                                    crate::ui::components::managed_image::ManagedImageKey::CatalogCover(
+                                        url.to_string().into(),
+                                    )
+                                });
+                        }
+                        let route_artwork = cx.global::<Models>().route_artwork.clone();
+                        if *route_artwork.read(cx) != key {
+                            route_artwork.write(cx, key);
+                        }
+                    }
                 }
                 if let Some(labels) = loaded.3 {
                     this.album_labels = labels;

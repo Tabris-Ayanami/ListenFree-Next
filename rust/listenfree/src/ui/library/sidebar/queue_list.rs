@@ -21,15 +21,19 @@ use crate::ui::{
         icons::{LISTENFREE_CLOSE, LISTENFREE_MUSIC, icon},
         managed_image::{ManagedImageKey, managed_image},
     },
-    library::sidebar::listenfree_navigation::compute_sidebar_visuals,
+    library::sidebar::listenfree_navigation::{
+        SIDEBAR_CONTENT_MARGIN, SIDEBAR_EXPANDED_WIDTH, SIDEBAR_QUEUE_COVER_LEFT,
+        SIDEBAR_QUEUE_COVER_SIZE, compute_sidebar_visuals,
+    },
     models::Models,
     queue_metadata,
 };
 
 const ROW_HEIGHT: f32 = 52.0;
 const ROW_SPACING: f32 = 6.0;
-const COVER_SIZE: f32 = 40.0;
+const COVER_SIZE: f32 = SIDEBAR_QUEUE_COVER_SIZE;
 const COVER_RADIUS: f32 = 9.0;
+const COVER_TEXT_GAP: f32 = 10.0;
 /// Two empty 58px slots (`116px`) clear the 80px expanded floating island + 18px gap.
 const TRAILING_CLEARANCE_ROWS: usize = 2;
 
@@ -78,6 +82,7 @@ impl Render for SidebarQueueList {
         let theme = crate::ui::library::album_view::mosaic_host::chrome_theme(cx);
         let models = cx.global::<Models>();
         let animated_width = f32::from(*models.animated_sidebar_width.read(cx));
+        let expanded_width = f32::from(*models.sidebar_width.read(cx)).max(SIDEBAR_EXPANDED_WIDTH);
         let collapsed = *models.sidebar_collapsed.read(cx);
         let visuals = compute_sidebar_visuals(animated_width, collapsed);
         let (count, active_pos) = {
@@ -91,8 +96,17 @@ impl Render for SidebarQueueList {
         let total_rows = count + TRAILING_CLEARANCE_ROWS;
         let scale = window.scale_factor().max(1.0);
         let hairline = px(1.0 / scale);
-        let show_collapsed = visuals.show_collapsed_pill;
         let label_opacity = visuals.label_opacity;
+        let show_remove = !collapsed && animated_width > 140.0;
+        // Fixed expanded text width so the row's right boundary glides smoothly
+        // across the text during collapse without shifting the cover or reflowing.
+        let text_width = (expanded_width
+            - 2.0 * SIDEBAR_CONTENT_MARGIN
+            - SIDEBAR_QUEUE_COVER_LEFT
+            - COVER_SIZE
+            - COVER_TEXT_GAP
+            - 32.0)
+            .max(48.0);
 
         let list = uniform_list(
             "sidebar-queue-list",
@@ -184,17 +198,13 @@ impl Render for SidebarQueueList {
                             .h(px(ROW_HEIGHT))
                             .w_full()
                             .rounded(px(12.0))
+                            .pl(px(SIDEBAR_QUEUE_COVER_LEFT))
+                            .gap(px(COVER_TEXT_GAP))
                             .flex()
                             .items_center()
                             .overflow_hidden()
                             .cursor_pointer()
-                            .when(show_collapsed, |d| d.justify_center())
-                            .when(!show_collapsed, |d| d.pl(px(4.0)).pr(px(4.0)).gap(px(8.0)))
-                            .when(is_active, |d| {
-                                d.bg(theme.nav_button_active)
-                                    .border(hairline)
-                                    .border_color(theme.nav_button_active_border)
-                            })
+                            .when(is_active, |d| d.bg(theme.nav_button_active))
                             .when(!is_active, |d| {
                                 d.hover(|s| s.bg(theme.nav_button_hover))
                             })
@@ -205,42 +215,54 @@ impl Render for SidebarQueueList {
                                 cx.stop_propagation();
                                 cx.global::<PlaybackInterface>().remove_item(idx);
                             })
-                            .child(cover)
-                            .when(!show_collapsed, |d| {
+                            .when(is_active, |d| {
                                 d.child(
                                     div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(1.0))
-                                        .opacity(label_opacity)
-                                        .overflow_hidden()
-                                        .child(
+                                        .absolute()
+                                        .inset_0()
+                                        .rounded(px(12.0))
+                                        .border(hairline)
+                                        .border_color(theme.nav_button_active_border),
+                                )
+                            })
+                            .child(cover)
+                            .child(
+                                div()
+                                    .w(px(text_width))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .opacity(label_opacity)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_size(px(12.0))
+                                            .line_height(px(16.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text)
+                                            .child(title),
+                                    )
+                                    .when(!artist.is_empty(), |col| {
+                                        col.child(
                                             div()
                                                 .w_full()
                                                 .truncate()
-                                                .text_size(px(12.0))
-                                                .line_height(px(16.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.text)
-                                                .child(title),
+                                                .text_size(px(10.0))
+                                                .line_height(px(13.0))
+                                                .text_color(theme.text_secondary)
+                                                .child(artist),
                                         )
-                                        .when(!artist.is_empty(), |col| {
-                                            col.child(
-                                                div()
-                                                    .w_full()
-                                                    .truncate()
-                                                    .text_size(px(10.0))
-                                                    .line_height(px(13.0))
-                                                    .text_color(theme.text_secondary)
-                                                    .child(artist),
-                                            )
-                                        }),
-                                )
-                                .child(
+                                    }),
+                            )
+                            .when(show_remove, |d| {
+                                d.child(
                                     div()
                                         .id(("sidebar-queue-remove", idx))
+                                        .absolute()
+                                        .right(px(4.0))
                                         .size(px(26.0))
                                         .rounded_full()
                                         .flex_shrink_0()

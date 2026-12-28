@@ -3284,9 +3284,9 @@ impl ImmersiveView {
             .into_any_element()
     }
 
-    /// Original ListenFree `music_player_desktop/assets/icons/settings.svg`
-    /// (`09e69cfe`), kept local to avoid editing shared `icons.rs` while #41 lands.
-    const LISTENFREE_SETTINGS: &'static str = "!bundled:icons/listenfree-settings.svg";
+    /// Audio effects button uses the dedicated equalizer sliders icon (leaving
+    /// `listenfree-settings.svg` as the top-bar gear icon).
+    const LISTENFREE_SETTINGS: &'static str = "!bundled:icons/listenfree-equalizer.svg";
 
     fn classic_volume_icon(volume: f64) -> &'static str {
         match classic_volume_icon_level(volume) {

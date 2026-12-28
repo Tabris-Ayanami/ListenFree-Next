@@ -16,7 +16,9 @@ use std::{
 
 use super::shortcut_capture::model::{ShortcutAction, ShortcutGroup, find_conflict, validate_text};
 
-pub(super) const CATEGORIES: [(&str, &str, &str); 9] = [
+pub(super) const CATEGORY_PLAYLISTS: &str = "playlists";
+
+pub(super) const CATEGORIES: [(&str, &str, &str); 10] = [
     ("general", "基本", "General"),
     ("library", "资料库", "Library"),
     ("playback", "播放", "Playback"),
@@ -26,7 +28,138 @@ pub(super) const CATEGORIES: [(&str, &str, &str); 9] = [
     ("shortcuts", "快捷键", "Shortcuts"),
     ("backup", "备份与恢复", "Backup & Restore"),
     ("other", "其他", "Other"),
+    (CATEGORY_PLAYLISTS, "歌单", "Playlists"),
 ];
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub(super) enum PlaylistBackupTrack {
+    Local {
+        location: String,
+    },
+    Online {
+        track: meliora_library::mixed_playlist::OnlineTrackRef,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct PlaylistBackupEntry {
+    pub(super) name: String,
+    #[serde(default)]
+    pub(super) is_liked: bool,
+    pub(super) tracks: Vec<PlaylistBackupTrack>,
+}
+
+pub(super) async fn collect_playlists(pool: &sqlx::SqlitePool) -> Result<Vec<PlaylistBackupEntry>> {
+    use meliora_library::{
+        db::{self, PlaylistTrackSortMethod},
+        mixed_playlist::{self, MixedPlaylistRow},
+    };
+    let playlists = db::list_all_playlists(pool)
+        .await
+        .map_err(|_| "cannot read playlists")?;
+    let mut entries = Vec::with_capacity(playlists.len());
+    for pl in playlists.iter() {
+        let rows = mixed_playlist::list(pool, pl.id, PlaylistTrackSortMethod::Custom)
+            .await
+            .map_err(|_| "cannot read playlist tracks")?;
+        let mut tracks = Vec::with_capacity(rows.len());
+        for row in rows {
+            match row {
+                MixedPlaylistRow::Local { row, .. } => {
+                    tracks.push(PlaylistBackupTrack::Local {
+                        location: row.location,
+                    });
+                }
+                MixedPlaylistRow::Catalog(entry) => {
+                    tracks.push(PlaylistBackupTrack::Online { track: entry.track });
+                }
+            }
+        }
+        entries.push(PlaylistBackupEntry {
+            name: pl.name.0.to_string(),
+            is_liked: pl.is_liked_songs(),
+            tracks,
+        });
+    }
+    Ok(entries)
+}
+
+pub(super) async fn restore_playlists(
+    pool: &sqlx::SqlitePool,
+    entries: &[PlaylistBackupEntry],
+) -> Result<Vec<i64>> {
+    use meliora_library::{db, mixed_playlist};
+    let existing = db::list_all_playlists(pool)
+        .await
+        .map_err(|_| "cannot read playlists")?;
+    let liked_id = existing.iter().find(|p| p.is_liked_songs()).map(|p| p.id);
+    let mut user_by_name: std::collections::HashMap<String, i64> = existing
+        .iter()
+        .filter(|p| !p.is_liked_songs())
+        .map(|p| (p.name.0.trim().to_string(), p.id))
+        .collect();
+    let mut touched = Vec::new();
+    for entry in entries {
+        let name = entry.name.trim();
+        let target_id = if entry.is_liked {
+            let Some(id) = liked_id else { continue };
+            id
+        } else {
+            if name.is_empty() {
+                continue;
+            }
+            if let Some(&id) = user_by_name.get(name) {
+                id
+            } else {
+                let id = db::create_playlist(pool, name)
+                    .await
+                    .map_err(|_| "cannot create playlist")?;
+                user_by_name.insert(name.to_owned(), id);
+                id
+            }
+        };
+        let mut modified = false;
+        for track in &entry.tracks {
+            match track {
+                PlaylistBackupTrack::Online { track } => {
+                    if mixed_playlist::add(pool, target_id, track.clone())
+                        .await
+                        .unwrap_or(false)
+                    {
+                        modified = true;
+                    }
+                }
+                PlaylistBackupTrack::Local { location } => {
+                    if let Ok(Some(track_id)) = sqlx::query_scalar::<_, i64>(
+                        "SELECT id FROM track WHERE location = ?",
+                    )
+                    .bind(location)
+                    .fetch_optional(pool)
+                    .await
+                    {
+                        let exists: bool = sqlx::query_scalar(
+                            "SELECT EXISTS(SELECT 1 FROM playlist_item WHERE playlist_id = ? AND track_id = ?)",
+                        )
+                        .bind(target_id)
+                        .bind(track_id)
+                        .fetch_one(pool)
+                        .await
+                        .unwrap_or(false);
+                        if !exists && db::add_playlist_item(pool, target_id, track_id).await.is_ok()
+                        {
+                            modified = true;
+                        }
+                    }
+                }
+            }
+        }
+        if modified || !existing.iter().any(|p| p.id == target_id) {
+            touched.push(target_id);
+        }
+    }
+    Ok(touched)
+}
 const LIMIT: usize = 2 * 1024 * 1024;
 type Values = Map<String, Value>;
 type Result<T> = std::result::Result<T, &'static str>;
@@ -469,20 +602,41 @@ fn selected_values(mut values: Values, ids: &[String]) -> Values {
     values.retain(|key, _| category(key).is_some_and(|c| selected(c, ids)));
     values
 }
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn export_bytes(s: &Settings, ids: &[String], font_available: bool) -> Result<Vec<u8>> {
+    export_bytes_with_playlists(s, ids, font_available, None)
+}
+
+pub(super) fn export_bytes_with_playlists(
+    s: &Settings,
+    ids: &[String],
+    font_available: bool,
+    playlists: Option<&[PlaylistBackupEntry]>,
+) -> Result<Vec<u8>> {
     validate_ids(ids)?;
+    let include_playlists = selected(CATEGORY_PLAYLISTS, ids);
     let mut v = selected_values(values(s), ids);
     if !font_available {
         v.remove("ui.fontFamily");
     }
-    if v.is_empty() {
+    if v.is_empty() && !(include_playlists && playlists.is_some()) {
         return Err("no implemented settings in selection");
     }
-    serde_json::to_vec_pretty(
-        &json!({"format":"ListenFree.Settings","version":1,"appVersion":crate::VERSION_STRING,
-        "exportedAt":chrono::Utc::now().to_rfc3339(),"categories":ids,"settings":v}),
-    )
-    .map_err(|_| "cannot serialize backup")
+    let mut root = json!({
+        "format": "ListenFree.Settings",
+        "version": 1,
+        "appVersion": crate::VERSION_STRING,
+        "exportedAt": chrono::Utc::now().to_rfc3339(),
+        "categories": ids,
+        "settings": v
+    });
+    if include_playlists
+        && let Some(entries) = playlists
+        && let Some(obj) = root.as_object_mut()
+    {
+        obj.insert("playlists".to_owned(), json!(entries));
+    }
+    serde_json::to_vec_pretty(&root).map_err(|_| "cannot serialize backup")
 }
 /// No overwrite: even a malicious/accidentally selected existing file is never
 /// destroyed. Stage in the same directory, fsync, atomically publish with the
@@ -529,6 +683,7 @@ pub(super) fn export_file(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 pub(super) struct Pending {
     values: Values,
+    playlists: Vec<PlaylistBackupEntry>,
     ignored: usize,
 }
 impl Pending {
@@ -544,17 +699,49 @@ impl Pending {
         }
     }
 
+    pub(super) fn playlists_for(&self, ids: &[String]) -> Option<Vec<PlaylistBackupEntry>> {
+        if selected(CATEGORY_PLAYLISTS, ids) && !self.playlists.is_empty() {
+            Some(self.playlists.clone())
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn has_settings_for(&self, ids: &[String]) -> bool {
+        !selected_values(self.values.clone(), ids).is_empty()
+    }
+
     pub(super) fn preview(&self, chinese: bool) -> String {
         let mut out = if chinese {
+            if self.playlists.is_empty() {
+                format!(
+                    "可导入 {} 项设置；忽略 {} 项。确认后应用所选分类。\n",
+                    self.values.len(),
+                    self.ignored
+                )
+            } else {
+                let total_tracks: usize = self.playlists.iter().map(|p| p.tracks.len()).sum();
+                format!(
+                    "可导入 {} 项设置、{} 个歌单（共 {} 首）；忽略 {} 项。确认后应用所选分类。\n",
+                    self.values.len(),
+                    self.playlists.len(),
+                    total_tracks,
+                    self.ignored
+                )
+            }
+        } else if self.playlists.is_empty() {
             format!(
-                "可导入 {} 项设置；忽略 {} 项。确认后应用所选分类。\n",
+                "{} settings can be imported; {} ignored. Apply selected categories after confirmation.\n",
                 self.values.len(),
                 self.ignored
             )
         } else {
+            let total_tracks: usize = self.playlists.iter().map(|p| p.tracks.len()).sum();
             format!(
-                "{} settings can be imported; {} ignored. Apply selected categories after confirmation.\n",
+                "{} settings and {} playlists ({} tracks) can be imported; {} ignored. Apply selected categories after confirmation.\n",
                 self.values.len(),
+                self.playlists.len(),
+                total_tracks,
                 self.ignored
             )
         };
@@ -565,6 +752,14 @@ impl Pending {
                     .map(str::to_owned)
                     .unwrap_or_else(|| v.to_string())
             ))
+        }
+        for pl in &self.playlists {
+            out.push_str(&format!(
+                "[{}] {} ({})\n",
+                if chinese { "歌单" } else { "Playlist" },
+                pl.name,
+                pl.tracks.len()
+            ));
         }
         out
     }
@@ -627,10 +822,59 @@ fn inspect(bytes: &[u8]) -> Result<Pending> {
             .ok_or("unsupported setting")?;
         values.insert(k.clone(), normalized);
     }
-    if values.is_empty() {
+    let mut playlists = Vec::new();
+    if let Some(raw_playlists) = d.get("playlists") {
+        if !selected(CATEGORY_PLAYLISTS, &ids) {
+            ignored += 1;
+        } else {
+            let parsed: Vec<PlaylistBackupEntry> = serde_json::from_value(raw_playlists.clone())
+                .map_err(|_| "invalid playlists backup")?;
+            if parsed.len() > 256 {
+                return Err("too many playlists in backup");
+            }
+            for mut entry in parsed {
+                entry.name = entry
+                    .name
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(256)
+                    .collect();
+                let mut valid_tracks = Vec::with_capacity(entry.tracks.len().min(5000));
+                for track in entry.tracks.into_iter().take(5000) {
+                    match track {
+                        PlaylistBackupTrack::Local { location } => {
+                            if !location.trim().is_empty()
+                                && location.len() <= 2048
+                                && !location.chars().any(char::is_control)
+                            {
+                                valid_tracks.push(PlaylistBackupTrack::Local { location });
+                            } else {
+                                ignored += 1;
+                            }
+                        }
+                        PlaylistBackupTrack::Online { track } => {
+                            if let Ok(valid) = track.validated() {
+                                valid_tracks.push(PlaylistBackupTrack::Online { track: valid });
+                            } else {
+                                ignored += 1;
+                            }
+                        }
+                    }
+                }
+                entry.tracks = valid_tracks;
+                playlists.push(entry);
+            }
+        }
+    }
+    if values.is_empty() && playlists.is_empty() {
         return Err("no implemented settings in backup");
     }
-    Ok(Pending { values, ignored })
+    Ok(Pending {
+        values,
+        playlists,
+        ignored,
+    })
 }
 pub(super) fn reset(current: &Settings, ids: &[String]) -> Result<Settings> {
     let mut next=apply_values(
@@ -970,5 +1214,27 @@ mod tests {
         let raw=serde_json::to_vec(&json!({"format":"ListenFree.Settings","version":1,"categories":["shortcuts"],"settings":{"shortcuts.application.next":"Ctrl+Left"}})).unwrap();
         let p = inspect(&raw).unwrap();
         assert!(p.apply(&Settings::default(), &ids(&["shortcuts"])).is_err());
+    }
+    #[test]
+    fn playlists_category_round_trips_independently_and_with_settings() {
+        let entries = vec![PlaylistBackupEntry {
+            name: "My Mix".into(),
+            is_liked: false,
+            tracks: vec![PlaylistBackupTrack::Local {
+                location: "C:/Music/demo.flac".into(),
+            }],
+        }];
+        let raw = export_bytes_with_playlists(
+            &Settings::default(),
+            &ids(&[CATEGORY_PLAYLISTS]),
+            true,
+            Some(&entries),
+        )
+        .unwrap();
+        let pending = inspect(&raw).unwrap();
+        assert!(!pending.has_settings_for(&ids(&[CATEGORY_PLAYLISTS])));
+        let restored = pending.playlists_for(&ids(&[CATEGORY_PLAYLISTS])).unwrap();
+        assert_eq!(restored, entries);
+        assert!(pending.preview(true).contains("My Mix"));
     }
 }

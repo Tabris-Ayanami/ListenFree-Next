@@ -1,5 +1,5 @@
 mod metadata_artwork;
-mod collection_morph;
+pub(crate) mod collection_morph;
 #[cfg(feature = "online_sources")]
 mod metadata_match_host;
 #[cfg(feature = "online_sources")]
@@ -381,6 +381,7 @@ pub struct Library {
     view: LibraryView,
     flow_collection:Option<FlowCollection>,
     suppress_fade_for_current:bool,
+    library_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     left_view: Option<LibraryView>,
     right_view: Option<LibraryView>,
     section: LibrarySection,
@@ -892,6 +893,41 @@ impl Library {
                                 this.reclaim_focus=true;
                             }
                         }
+                        let is_detail_route = matches!(
+                            destination,
+                            ViewSwitchMessage::Playlist(_)
+                                | ViewSwitchMessage::Artist(_)
+                                | ViewSwitchMessage::Release(_, _)
+                        ) || {
+                            #[cfg(feature = "online_sources")]
+                            {
+                                matches!(destination, ViewSwitchMessage::OnlineCollection(_, _))
+                            }
+                            #[cfg(not(feature = "online_sources"))]
+                            {
+                                false
+                            }
+                        };
+                        if !is_detail_route {
+                            collection_morph::cancel_grid_cover_morph(cx);
+                            let route_artwork = cx.global::<Models>().route_artwork.clone();
+                            if route_artwork.read(cx).is_some() {
+                                route_artwork.write(cx, None);
+                            }
+                        } else if this.flow_collection.is_none() {
+                            if let ViewSwitchMessage::Release(album_id, _) = destination {
+                                let key = crate::ui::components::managed_image::ManagedImageKey::Album(album_id);
+                                let route_artwork = cx.global::<Models>().route_artwork.clone();
+                                if route_artwork.read(cx).as_ref() != Some(&key) {
+                                    route_artwork.write(cx, Some(key));
+                                }
+                            }
+                            if collection_morph::activate_grid_cover_morph(destination, cx) {
+                                this.suppress_fade_for_current = true;
+                            }
+                        } else {
+                            collection_morph::cancel_grid_cover_morph(cx);
+                        }
                     }
                     this.sync_visible_views(&m, cx);
                     if destination!=previous || *message==ViewSwitchMessage::Refresh {
@@ -1032,6 +1068,7 @@ impl Library {
                 view,
                 flow_collection:None,
                 suppress_fade_for_current:false,
+                library_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
                 left_view: None,
                 right_view: None,
                 section,
@@ -1215,8 +1252,29 @@ impl Render for Library {
             .map(library_view_key)
             .unwrap_or_else(|| library_view_key(self.left_view.as_ref().unwrap_or(&self.view)));
 
-        let content_base=div().flex_1().min_w(px(0.0)).h_full().child(content);
-        let content=if has_flow_content || self.suppress_fade_for_current || crate::ui::util::reduced_motion_enabled(cx){
+        let current_route = cx.global::<Models>().switcher_model.read(cx).current();
+        let grid_morph = if !has_flow_content && !two_column {
+            collection_morph::render_grid_cover_morph(
+                current_route,
+                self.library_bounds.get(),
+                window,
+                cx,
+            )
+        } else {
+            None
+        };
+        let (grid_content_opacity, grid_flight_overlay) = match grid_morph {
+            Some((op, overlay)) => (Some(op), Some(overlay)),
+            None => (None, None),
+        };
+
+        let content_base=div()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .when_some(grid_content_opacity, |d, op| d.opacity(op))
+            .child(content);
+        let content=if has_flow_content || grid_content_opacity.is_some() || self.suppress_fade_for_current || crate::ui::util::reduced_motion_enabled(cx){
             content_base.into_any_element()
         } else {
             content_base.with_animation(
@@ -1316,24 +1374,29 @@ impl Render for Library {
                 }
             })
             .child(content)
-            .child(canvas(|_,_,_|(),|bounds,_,window,_|{
-                window.on_mouse_event(move |event:&ScrollWheelEvent,phase,_,cx|{
-                    if phase==DispatchPhase::Capture && bounds.contains(&event.position) {
-                        super::scroll_checkpoint::schedule(cx);
-                    }
-                });
-                window.on_mouse_event(move |event:&MouseMoveEvent,phase,_,cx|{
-                    if phase==DispatchPhase::Capture && event.pressed_button==Some(MouseButton::Left)
-                        && bounds.contains(&event.position) {
-                        super::scroll_checkpoint::schedule(cx);
-                    }
-                });
-                window.on_mouse_event(move |event:&MouseUpEvent,phase,_,cx|{
-                    if phase==DispatchPhase::Capture && event.button==MouseButton::Left {
-                        super::scroll_checkpoint::schedule(cx);
-                    }
-                });
-            }).absolute().inset_0())
+            .when_some(grid_flight_overlay, |d, overlay| d.child(overlay))
+            .child({
+                let lib_bounds = self.library_bounds.clone();
+                canvas(|_,_,_|(),move |bounds,_,window,_|{
+                    lib_bounds.set(Some(bounds));
+                    window.on_mouse_event(move |event:&ScrollWheelEvent,phase,_,cx|{
+                        if phase==DispatchPhase::Capture && bounds.contains(&event.position) {
+                            super::scroll_checkpoint::schedule(cx);
+                        }
+                    });
+                    window.on_mouse_event(move |event:&MouseMoveEvent,phase,_,cx|{
+                        if phase==DispatchPhase::Capture && event.pressed_button==Some(MouseButton::Left)
+                            && bounds.contains(&event.position) {
+                            super::scroll_checkpoint::schedule(cx);
+                        }
+                    });
+                    window.on_mouse_event(move |event:&MouseUpEvent,phase,_,cx|{
+                        if phase==DispatchPhase::Capture && event.button==MouseButton::Left {
+                            super::scroll_checkpoint::schedule(cx);
+                        }
+                    });
+                }).absolute().inset_0()
+            })
             .child(self.update_playlist.clone())
     }
 }

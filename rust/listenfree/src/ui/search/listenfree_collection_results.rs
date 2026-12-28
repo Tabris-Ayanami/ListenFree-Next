@@ -326,6 +326,9 @@ fn render_collection_tile(
         )
     });
 
+    let cover_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>> =
+        std::rc::Rc::new(std::cell::Cell::new(None));
+    let cover_probe = cover_bounds.clone();
     // Bare rounded backing (#8597a5) + music glyph (#e0ffffff), no drop shadow
     // (`CoverArt.qml:62-63, 69-76`).
     let cover = div()
@@ -344,7 +347,14 @@ fn render_collection_tile(
         )
         .when_some(artwork_el, |this, el| {
             this.child(div().absolute().inset_0().child(el))
-        });
+        })
+        .child(
+            gpui::canvas(|_, _, _| (), move |bounds, _, _, _| {
+                cover_probe.set(Some(bounds));
+            })
+            .absolute()
+            .inset_0(),
+        );
 
     let title = model::sanitize_single_line_text(&item.title);
     let subtitle = model::sanitize_single_line_text(&item.subtitle);
@@ -392,6 +402,11 @@ fn render_collection_tile(
             });
         })
         .on_click(move |_, window, cx| {
+            crate::ui::library::collection_morph::remember_clicked_cover_bounds(
+                cover_bounds.get(),
+                sm.corner_radius,
+                cx,
+            );
             let Ok(Some((handler, event))) = ent_click.update(cx, |this, _| {
                 let event = this
                     .bridge

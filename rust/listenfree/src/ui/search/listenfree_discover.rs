@@ -1643,6 +1643,9 @@ fn render_collection_card(
     let key_for_art = element_key.clone();
     let item_id_for_art = item.id.clone();
 
+    let cover_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>> =
+        std::rc::Rc::new(std::cell::Cell::new(None));
+    let cover_probe = cover_bounds.clone();
     let art_id = format!("{element_key}-art");
     let art_slot = div()
         .id(ElementId::Name(SharedString::from(art_id)))
@@ -1686,21 +1689,29 @@ fn render_collection_card(
                 cx.notify();
             });
         })
-        .on_click(move |_, window, cx| {
-            if !enabled {
-                return;
+        .on_click({
+            let cover_bounds = cover_bounds.clone();
+            move |_, window, cx| {
+                if !enabled {
+                    return;
+                }
+                crate::ui::library::collection_morph::remember_clicked_cover_bounds(
+                    cover_bounds.get(),
+                    radius,
+                    cx,
+                );
+                let Ok(Some((handler, event))) = ent_click.update(cx, |this, _| {
+                    let ev = this.bridge.borrow().model.resolve_collection_activation(
+                        &id_click,
+                        origin,
+                        generation,
+                    )?;
+                    Some((this.on_event.clone()?, ev))
+                }) else {
+                    return;
+                };
+                handler(event, window, cx);
             }
-            let Ok(Some((handler, event))) = ent_click.update(cx, |this, _| {
-                let ev = this.bridge.borrow().model.resolve_collection_activation(
-                    &id_click,
-                    origin,
-                    generation,
-                )?;
-                Some((this.on_event.clone()?, ev))
-            }) else {
-                return;
-            };
-            handler(event, window, cx);
         })
         .child(
             div()
@@ -1731,6 +1742,13 @@ fn render_collection_card(
                         corner_radius: radius,
                         source_pixel_size: source_px,
                     }),
+                )
+                .child(
+                    gpui::canvas(|_, _, _| (), move |bounds, _, _, _| {
+                        cover_probe.set(Some(bounds));
+                    })
+                    .absolute()
+                    .inset_0(),
                 ),
         );
 

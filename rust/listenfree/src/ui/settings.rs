@@ -34,13 +34,11 @@ mod stats;
 
 use std::collections::HashMap;
 
-use cntp_i18n::tr;
 use gpui::{
     Action, App, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
     ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
-    WindowHandle, WindowKind, WindowOptions, div, linear_color_stop, linear_gradient, point,
-    prelude::FluentBuilder, px, rgb, rgba,
+    Window, div, linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px, rgb,
+    rgba,
 };
 
 use crate::ui::{
@@ -50,9 +48,8 @@ use crate::ui::{
         input::TextInput,
         label::{Label, label as base_label},
         scrollbar::{ScrollableHandle, floating_scrollbar},
-        window_chrome::window_chrome,
-        window_header::header,
     },
+    models::Models,
     settings::{
         about::AboutSettings,
         equalizer::EqualizerSettings,
@@ -73,89 +70,101 @@ use meliora_settings::{Settings, SettingsGlobal, save_settings};
 #[cfg(feature = "kugou")]
 use crate::ui::settings::kugou::KugouSettings;
 
+/// Opens the embedded Settings page inside `MainWindow` (never a separate popup window).
 pub fn open_settings_window(cx: &mut App) {
-    open_or_focus_settings_window(cx, None);
+    open_embedded_settings(cx, None);
 }
 
-fn find_settings_window(cx: &App) -> Option<WindowHandle<SettingsWindow>> {
-    cx.windows()
-        .into_iter()
-        .find_map(|window| window.downcast::<SettingsWindow>())
+/// Toggles the embedded Settings page from the top-bar gear button (`AppShell.qml:1100`).
+pub fn toggle_settings(cx: &mut App) {
+    let settings_open = cx.global::<Models>().settings_open.clone();
+    if *settings_open.read(cx) {
+        close_settings(cx);
+    } else {
+        open_embedded_settings(cx, None);
+    }
+}
+
+/// Closes the embedded Settings page and returns to the active library view.
+pub fn close_settings(cx: &mut App) {
+    let settings_open = cx.global::<Models>().settings_open.clone();
+    if *settings_open.read(cx) {
+        settings_open.update(cx, |open, cx| {
+            *open = false;
+            cx.notify();
+        });
+    }
 }
 
 #[cfg(windows)]
 pub(crate) fn is_settings_window(handle: gpui::AnyWindowHandle) -> bool {
-    handle.downcast::<SettingsWindow>().is_some()
+    handle.downcast::<crate::ui::app::MainWindow>().is_some()
 }
+
 #[cfg(windows)]
-pub(crate) fn capture_registered_hotkey(key: shortcut_capture::CanonicalShortcut,cx:&mut App)->bool{
-    let Some(handle)=find_settings_window(cx) else{return false};
-    handle.update(cx,|this,window,cx|{
-        if !window.is_window_active(){return false}
-        if let Some(SettingsSection::Shortcuts(view))=&this.active {
-            view.update(cx,|view,cx|view.handle_registered_key(key,window,cx))
-        }else{false}
-    }).unwrap_or(false)
+pub(crate) fn capture_registered_hotkey(
+    key: shortcut_capture::CanonicalShortcut,
+    cx: &mut App,
+) -> bool {
+    if !*cx.global::<Models>().settings_open.read(cx) {
+        return false;
+    }
+    let Some(handle) = crate::ui::app::find_main_window(cx) else {
+        return false;
+    };
+    handle
+        .update(cx, |main, window, cx| {
+            if !window.is_window_active() {
+                return false;
+            }
+            let Some(page) = main.settings_page.clone() else {
+                return false;
+            };
+            page.update(cx, |this, cx| {
+                if let Some(SettingsSection::Shortcuts(view)) = &this.active {
+                    view.update(cx, |view, cx| view.handle_registered_key(key, window, cx))
+                } else {
+                    false
+                }
+            })
+        })
+        .unwrap_or(false)
 }
 
 pub fn open_settings_window_with_section(cx: &mut App, section: SettingsSectionKind) {
-    open_or_focus_settings_window(cx, Some(section));
+    if section == SettingsSectionKind::Equalizer {
+        let show = cx.global::<Models>().show_audio_effects.clone();
+        show.update(cx, |open, cx| {
+            *open = true;
+            cx.notify();
+        });
+        return;
+    }
+    open_embedded_settings(cx, Some(section));
 }
 
-fn open_or_focus_settings_window(cx: &mut App, section: Option<SettingsSectionKind>) {
-    if let Some(window) = find_settings_window(cx) {
+fn open_embedded_settings(cx: &mut App, section: Option<SettingsSectionKind>) {
+    // Exit Now Playing / Immersive view so the embedded Settings page is visible.
+    if *cx.global::<Models>().immersive.read(cx) {
+        crate::ui::immersive::set_immersive(false, cx);
+    }
+    let settings_open = cx.global::<Models>().settings_open.clone();
+    if !*settings_open.read(cx) {
+        settings_open.update(cx, |open, cx| {
+            *open = true;
+            cx.notify();
+        });
+    }
+    if let Some(main_window) = crate::ui::app::find_main_window(cx) {
         cx.activate(true);
         cx.defer(move |cx| {
-            let _ = window.update(cx, |settings, window, cx| {
+            let _ = main_window.update(cx, |main, window, cx| {
                 if let Some(section) = section {
-                    settings.switch_section(section, cx);
+                    main.open_settings_section(section, cx);
                 }
                 window.activate_window();
             });
         });
-        return;
-    }
-
-    let section = section.unwrap_or(SettingsSectionKind::Interface);
-    let bounds = WindowBounds::Windowed(gpui::Bounds::centered(
-        None,
-        gpui::size(px(900.0), px(600.0)),
-        cx,
-    ));
-
-    let handle = cx
-        .open_window(
-            WindowOptions {
-                window_bounds: Some(bounds),
-                window_background: WindowBackgroundAppearance::Opaque,
-                window_decorations: Some(WindowDecorations::Client),
-                window_min_size: Some(gpui::size(px(640.0), px(420.0))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from(tr!("SETTINGS", "Settings"))),
-                    appears_transparent: true,
-                    traffic_light_position: Some(gpui::Point {
-                        x: px(12.0),
-                        y: px(11.0),
-                    }),
-                }),
-                kind: WindowKind::Normal,
-                ..Default::default()
-            },
-            move |window, cx| {
-                window.set_window_title(tr!("SETTINGS").to_string().as_str());
-                SettingsWindow::new(section, cx)
-            },
-        )
-        // 失败不向调用方上抛（全局动作 / 侧栏 / 托盘「设置…」都没有失败通道），
-        // 但至少留一行错误日志——口径同 desktop-lyrics 悬浮窗的开窗失败。
-        .map_err(|error| tracing::error!(?error, "settings: failed to open window"))
-        .ok();
-    // 登记 `[frame]` 探针的按窗口归因标签。均衡器与统计页都在这扇窗里，而它此前只能以
-    // `win-<id>` 出现（2026-10-17 真机实测：该窗 frames 186-214/30s、draw_p50 5235µs、
-    // p99 24.8ms，比主窗的 2.5-3.2ms 贵近一倍），帧成本无法与主窗分开判读。
-    // 同标签重开会覆盖，与 desktop-lyrics 同一套约定。
-    if let Some(handle) = handle {
-        crate::register_frame_window_label(handle.into(), "settings");
     }
 }
 
@@ -164,21 +173,14 @@ pub(super) fn close_orphaned_settings_windows(cx: &mut App) {
         return;
     }
 
-    let settings_windows = cx
+    for licenses in cx
         .windows()
         .into_iter()
-        .filter_map(|window| window.downcast::<SettingsWindow>())
-        .collect::<Vec<_>>();
-
-    for licenses in cx.windows().into_iter().filter_map(|window| window.downcast::<original_licenses::LicenseWindow>()).collect::<Vec<_>>() {
-        cx.update_window(*licenses, |_, window, _| window.remove_window()).ok();
-    }
-
-    for settings_window in settings_windows {
-        cx.update_window(*settings_window, |_, window, _| {
-            window.remove_window();
-        })
-        .ok();
+        .filter_map(|window| window.downcast::<original_licenses::LicenseWindow>())
+        .collect::<Vec<_>>()
+    {
+        cx.update_window(*licenses, |_, window, _| window.remove_window())
+            .ok();
     }
 }
 
@@ -250,6 +252,9 @@ impl SettingsSection {
     fn new(category: SettingsCategory, cx: &mut App) -> Self {
         if category == SettingsCategory::Shortcuts {
             return Self::Shortcuts(shortcut_host::new_section(cx));
+        }
+        if category == SettingsCategory::Stats {
+            return Self::Stats(StatsSettings::new(cx));
         }
         if category.is_qml_primary() {
             return Self::Original(original_settings::OriginalSettings::new(category, cx));
@@ -328,13 +333,13 @@ fn store_active_frame_index(category: Option<SettingsCategory>) {
     SETTINGS_ACTIVE_SECTION_INDEX.store(index, std::sync::atomic::Ordering::Relaxed);
 }
 
-struct SettingsWindow {
+pub(crate) struct SettingsPage {
     active_category: Option<SettingsCategory>,
     active: Option<SettingsSection>,
     /// 已创建过的真实分区实体（键 = [`SettingsCategory`]）。切走的分区不再
     /// 随渲染销毁：扫码轮询、未提交输入、防抖保存及统计页 30s 刷新循环必须
     /// 跨切换存活；基本/外观/其他各有独立 `InterfaceSettings` 实体以免冲突。
-    /// 均衡器与不可用占位页不入缓存，见 [`SettingsCategory::cacheable`]。
+    /// 不可缓存分区见 [`SettingsCategory::cacheable`]。
     cache: HashMap<SettingsCategory, SettingsSection>,
     /// Live filter state matching `SettingsPage.qml` `filterText`.
     filter_text: String,
@@ -345,12 +350,11 @@ struct SettingsWindow {
     pending_sidebar_reveal: Option<SettingsCategory>,
     sidebar_reveal_attempts: u8,
     first_render: bool,
-    title_locale: Option<String>,
     redraw: bool,
 }
 
-impl SettingsWindow {
-    fn new(initial_section: SettingsSectionKind, cx: &mut App) -> gpui::Entity<Self> {
+impl SettingsPage {
+    pub(crate) fn new(initial_section: SettingsSectionKind, cx: &mut App) -> gpui::Entity<Self> {
         let initial_category = SettingsCategory::from(initial_section);
         let focus_handle = cx.focus_handle();
         let active = SettingsSection::new(initial_category, cx);
@@ -386,7 +390,6 @@ impl SettingsWindow {
                 pending_sidebar_reveal: Some(initial_category),
                 sidebar_reveal_attempts: 0,
                 first_render: true,
-                title_locale: None,
                 redraw: false,
             }
         })
@@ -416,7 +419,7 @@ impl SettingsWindow {
         self.scroll_handle.scroll_to_top_of_item(0);
     }
 
-    fn switch_section(&mut self, section: SettingsSectionKind, cx: &mut Context<Self>) {
+    pub(crate) fn switch_section(&mut self, section: SettingsSectionKind, cx: &mut Context<Self>) {
         self.switch_category(SettingsCategory::from(section), cx);
     }
 
@@ -478,15 +481,8 @@ impl SettingsWindow {
     }
 }
 
-impl Render for SettingsWindow {
+impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        cx.global::<crate::ui::components::modal::ModalActive>()
-            .clear(window.window_handle().window_id());
-        let language = &cx.global::<SettingsGlobal>().model.read(cx).interface.language;
-        if self.title_locale.as_ref() != Some(language) {
-            self.title_locale = Some(language.clone());
-            window.set_window_title(tr!("SETTINGS").to_string().as_str());
-        }
         if self.first_render {
             self.first_render = false;
             self.focus_handle.focus(window, cx);
@@ -727,45 +723,37 @@ impl Render for SettingsWindow {
                     .right(px(2.0)),
             );
 
-        window_chrome(
-            div()
-                .id("settings-window")
-                .track_focus(&self.focus_handle)
-                .role(gpui::Role::Region)
-                .key_context("SettingsWindow")
-                .capture_key_up(shortcut_host::release)
-                .size_full()
-                .flex()
-                .flex_col()
-                .child(header())
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_shrink(1.0)
-                        .flex_grow(1.0)
-                        .min_h(px(0.0))
-                        .bg(rgb(palette.surface_rgb))
-                        .child(category_pane)
-                        .child(
-                            div()
-                                .relative()
-                                .flex()
-                                .flex_grow(1.0)
-                                .flex_shrink(1.0)
-                                .min_w(px(0.0))
-                                .min_h(px(0.0))
-                                .overflow_hidden()
-                                .child(body)
-                                .when(!fills_height, |this| {
-                                    this.child(
-                                        floating_scrollbar("settings-scrollbar", scroll_handle)
-                                            .right(px(4.0)),
-                                    )
-                                }),
-                        ),
-                ),
-        )
+        // Embedded directly inside MainWindow's content pane (AppShell.qml:1275):
+        // no separate OS window chrome or duplicate title bar; bottom padding
+        // clears the collapsed floating player island cleanly.
+        div()
+            .id("settings-window")
+            .track_focus(&self.focus_handle)
+            .role(gpui::Role::Region)
+            .key_context("SettingsWindow")
+            .capture_key_up(shortcut_host::release)
+            .size_full()
+            .flex()
+            .flex_row()
+            .bg(rgb(palette.surface_rgb))
+            .child(category_pane)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .overflow_hidden()
+                    .child(body)
+                    .when(!fills_height, |this| {
+                        this.child(
+                            floating_scrollbar("settings-scrollbar", scroll_handle)
+                                .right(px(4.0)),
+                        )
+                    }),
+            )
     }
 }
 

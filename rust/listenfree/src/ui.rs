@@ -1,6 +1,7 @@
 mod about;
 pub mod app;
 mod artist_picker;
+mod audio_effects_modal;
 pub use meliora_ui_core::assets;
 pub use meliora_ui_core::availability;
 pub use meliora_ui_core::caching;

@@ -595,9 +595,11 @@ impl InfoSection {
     /// render-cache size and image identity as the final detail artwork.
     pub(super) fn render_morph_cover(&self,width:f32,height:f32,radius:f32,right_fade:f32,cx:&App) -> AnyElement {
         let theme=cx.global::<Theme>();
+        let key=self.current_image_key(cx);
         div().id("now-playing-shared-cover").w(px(width)).h(px(height)).rounded(px(radius))
-            .bg(theme.album_art_background.opacity(1.-right_fade)).overflow_hidden()
-            .when_some(self.current_image_key(cx), |d,key| d.child(
+            .when(key.is_none(),|d|d.bg(theme.album_art_background.opacity(1.-right_fade)))
+            .overflow_hidden()
+            .when_some(key, |d,key| d.child(
                 managed_image(("now-playing-morph-art",self.image_element_key),key.clone())
                     .fallback_frame(self.current_artwork.for_key(&key))
                     .thumb_max(512).size_full().object_fit(ObjectFit::Cover).rounded(px(radius)).right_fade(right_fade)
@@ -618,16 +620,13 @@ impl InfoSection {
         let theme = cx.global::<Theme>();
         let state = self.playback_info.playback_state.read(cx);
 
+        let has_image = image_key.is_some();
         let cover = div()
             .id("album-art")
             .rounded(px(corner_radius))
-            .bg(theme.album_art_background)
+            .when(!has_image, |s| s.bg(theme.album_art_background))
             .shadow_sm()
-            .when(*state == PlaybackState::Playing, |s| {
-                s.shadow_md()
-                    .border_1()
-                    .border_color(Rgba::new(1.0, 1.0, 1.0, 0.14))
-            })
+            .when(*state == PlaybackState::Playing, |s| s.shadow_md())
             .w(px(cover_size))
             .h(px(cover_size))
             .flex_shrink_0()
@@ -677,8 +676,7 @@ impl InfoSection {
                 .child(
                     {
                         let art=managed_image(("album-art-thumb", image_element_key), key)
-                            .w(px(cover_size))
-                            .h(px(cover_size))
+                            .size_full()
                             .object_fit(ObjectFit::Cover)
                             .rounded(px(corner_radius))
                             .uncached();

@@ -136,15 +136,15 @@ impl Host {
                         Ok(())
                     };
                     // Match original plugin_runtime.cpp: LX marks a source ready once it
-                    // emits `inited`; a non-fatal exception raised afterward must not
-                    // discard an already initialized source (deadline timeouts remain fatal).
-                    let emitted_inited = output
-                        .borrow()
-                        .0
-                        .iter()
-                        .any(|p| p["type"].as_str() == Some("initialized"));
+                    // emits a valid `inited` payload; a non-fatal exception raised afterward
+                    // must not discard an already initialized source (deadline timeouts and
+                    // invalid/empty `inited` payloads remain fatal).
+                    let emitted_valid_inited = output.borrow().0.iter().any(|p| {
+                        p["type"].as_str() == Some("initialized")
+                            && sanitize_sources(&p["data"]["sources"]).is_some()
+                    });
                     if (eval_res.is_err() || drain_res.is_err())
-                        && (!emitted_inited || Instant::now() >= deadline.get())
+                        && (!emitted_valid_inited || Instant::now() >= deadline.get())
                     {
                         return Err(Error::Exception);
                     }
@@ -221,46 +221,8 @@ impl Host {
                     if self.initialized {
                         return Err("duplicate_initialization");
                     }
-                    let sources = packet["data"]["sources"]
-                        .as_object()
-                        .ok_or("invalid_sources")?;
-                    if sources.is_empty() || sources.len() > 32 {
-                        return Err("invalid_sources");
-                    }
-                    let mut filtered = serde_json::Map::new();
-                    for (key, v) in sources {
-                        if !matches!(key.as_str(), "kw" | "kg" | "tx" | "wy" | "mg" | "local") {
-                            continue;
-                        }
-                        let Some(obj) = v.as_object() else {
-                            continue;
-                        };
-                        if let Some(kind) = obj.get("type").filter(|v| !v.is_null())
-                            && kind.as_str() != Some("music")
-                        {
-                            continue;
-                        }
-                        let Some(actions) = obj.get("actions").and_then(Value::as_array) else {
-                            continue;
-                        };
-                        let has_music_url =
-                            actions.iter().any(|a| a.as_str() == Some("musicUrl"));
-                        let qualitys = match obj.get("qualitys").filter(|v| !v.is_null()) {
-                            Some(q) => match q.as_array() {
-                                Some(arr) => Value::Array(arr.clone()),
-                                None => continue,
-                            },
-                            None if key == "local" || !has_music_url => Value::Array(Vec::new()),
-                            None => continue,
-                        };
-                        let mut clean = obj.clone();
-                        clean.insert("type".to_owned(), Value::String("music".to_owned()));
-                        clean.insert("qualitys".to_owned(), qualitys);
-                        filtered.insert(key.clone(), Value::Object(clean));
-                    }
-                    if filtered.is_empty() {
-                        return Err("invalid_sources");
-                    }
+                    let filtered =
+                        sanitize_sources(&packet["data"]["sources"]).ok_or("invalid_sources")?;
                     packet["data"]["sources"] = Value::Object(filtered.clone());
                     self.sources = Value::Object(filtered);
                     self.initialized = true;
@@ -490,6 +452,48 @@ fn run(input: &mut impl BufRead, out: &mut impl Write, isolation: &str) -> io::R
         write_packet(out, &json!({"type":"idle"}))?;
     }
 }
+fn sanitize_sources(raw: &Value) -> Option<serde_json::Map<String, Value>> {
+    let sources = raw.as_object()?;
+    if sources.is_empty() || sources.len() > 32 {
+        return None;
+    }
+    let mut filtered = serde_json::Map::new();
+    for (key, v) in sources {
+        if !matches!(key.as_str(), "kw" | "kg" | "tx" | "wy" | "mg" | "local") {
+            continue;
+        }
+        let Some(obj) = v.as_object() else {
+            continue;
+        };
+        if let Some(kind) = obj.get("type").filter(|v| !v.is_null())
+            && kind.as_str() != Some("music")
+        {
+            continue;
+        }
+        let Some(actions) = obj.get("actions").and_then(Value::as_array) else {
+            continue;
+        };
+        let has_music_url = actions.iter().any(|a| a.as_str() == Some("musicUrl"));
+        let qualitys = match obj.get("qualitys").filter(|v| !v.is_null()) {
+            Some(q) => match q.as_array() {
+                Some(arr) => Value::Array(arr.clone()),
+                None => continue,
+            },
+            None if key == "local" || !has_music_url => Value::Array(Vec::new()),
+            None => continue,
+        };
+        let mut clean = obj.clone();
+        clean.insert("type".to_owned(), Value::String("music".to_owned()));
+        clean.insert("qualitys".to_owned(), qualitys);
+        filtered.insert(key.clone(), Value::Object(clean));
+    }
+    if filtered.is_empty() {
+        None
+    } else {
+        Some(filtered)
+    }
+}
+
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if !args.is_empty() {

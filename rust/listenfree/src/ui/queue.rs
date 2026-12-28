@@ -702,19 +702,6 @@ impl Render for QueueItem {
                 }
             }
 
-            if is_current && !item_state.is_being_dragged {
-                row = row.child(
-                    div()
-                        .absolute()
-                        .left(px(2.0))
-                        .top(px(17.0))
-                        .w(px(3.0))
-                        .h(px(25.0))
-                        .rounded_full()
-                        .bg(accent_color),
-                );
-            }
-
             // 前导序号 / 悬停独立播放按钮（SongRow.qml: songRowNumber / songRowPlay）。
             let number_slot = div()
                 .w(px(metrics.number_width))

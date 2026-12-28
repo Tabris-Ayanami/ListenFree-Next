@@ -2006,6 +2006,9 @@ fn render_artwork_tile(
     let subtitle = item.subtitle.clone();
     let pl_copy = *page_layout;
 
+    let cover_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>> =
+        std::rc::Rc::new(std::cell::Cell::new(None));
+    let cover_probe = cover_bounds.clone();
     div()
         .w_full()
         .h_full()
@@ -2057,6 +2060,11 @@ fn render_artwork_tile(
                 })
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
+                    crate::ui::library::collection_morph::remember_clicked_cover_bounds(
+                        cover_bounds.get(),
+                        cover_radius,
+                        cx,
+                    );
                     let Ok(Some((handler, event))) = ent_click.update(cx, |this, _| {
                         let raw_y: f32 =
                             (-this.scroll_handle.0.borrow().base_handle.offset().y).into();
@@ -2100,7 +2108,14 @@ fn render_artwork_tile(
                             visual_size: cover_size,
                             corner_radius: cover_radius,
                             source_pixel_size,
-                        })),
+                        }))
+                        .child(
+                            gpui::canvas(|_, _, _| (), move |bounds, _, _, _| {
+                                cover_probe.set(Some(bounds));
+                            })
+                            .absolute()
+                            .inset_0(),
+                        ),
                 )
                 // Title (`y: size + 7`, `13px`, `Medium`, centered ellipsis)
                 .child(

@@ -373,6 +373,7 @@ impl Controls {
         let models = cx.global::<Models>();
         let left_width = models.controls_left_width.clone();
         let right_width = models.controls_right_width.clone();
+        let settings_open = models.settings_open.clone();
         let info_section = InfoSection::new(cx);
         let playback_section = PlaybackSection::new(cx);
         let scrubber = Scrubber::new(cx);
@@ -389,6 +390,7 @@ impl Controls {
 
         cx.new(|cx| {
             observe_notify(cx, &collapsed);
+            observe_notify(cx, &settings_open);
             observe_notify(cx, &info_section);
             observe_notify(cx, &playback_info.playback_state);
             observe_notify(cx, &playback_info.stop_after_current);
@@ -419,7 +421,7 @@ impl Controls {
         window_id: WindowId,
         cx: &mut Context<Self>,
     ) -> bool {
-        if *self.collapsed.read(cx) {
+        if *self.collapsed.read(cx) || *cx.global::<Models>().settings_open.read(cx) {
             return false;
         }
         self.secondary_controls.update(cx, |secondary, cx| {
@@ -432,7 +434,7 @@ impl Controls {
     }
 
     pub(crate) fn dock_height(&self, cx: &App) -> Pixels {
-        px(if *self.collapsed.read(cx) {
+        px(if *self.collapsed.read(cx) || *cx.global::<Models>().settings_open.read(cx) {
             listenfree_island_geometry::HEIGHT_COLLAPSED
         } else {
             listenfree_island_geometry::HEIGHT_EXPANDED
@@ -464,7 +466,7 @@ impl Controls {
             source.light_started = Instant::now();
             return source.resized(w,h);
         }
-        let collapsed = *self.collapsed.read(cx);
+        let collapsed = *self.collapsed.read(cx) || *cx.global::<Models>().settings_open.read(cx);
         let wide = compute_expanded_geometry(w, IslandExtrasPolicy::None);
         let pill = compute_collapsed_geometry();
         let (edge,sw,sh,r,c,cr)=if collapsed {
@@ -561,10 +563,18 @@ impl Controls {
                 if target_collapsed{LISTENFREE_CHEVRON_RIGHT}else{LISTENFREE_CHEVRON_LEFT},theme.text,true,theme)
                 .tooltip(build_tooltip(if target_collapsed { tr!("EXPAND_PLAYER", "Expand Player") } else { tr!("COLLAPSE_PLAYER", "Collapse Player") }))
                 .on_click(move |_, _, cx| {
-                    collapsed.update(cx, |v, cx| {
-                        *v = !*v;
-                        cx.notify();
-                    });
+                    if *cx.global::<Models>().settings_open.read(cx) {
+                        crate::ui::settings::close_settings(cx);
+                        collapsed.update(cx, |v, cx| {
+                            *v = false;
+                            cx.notify();
+                        });
+                    } else {
+                        collapsed.update(cx, |v, cx| {
+                            *v = !*v;
+                            cx.notify();
+                        });
+                    }
                 });
 
         div()
@@ -657,7 +667,8 @@ impl Controls {
 impl Render for Controls {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render = crate::tally_render(crate::RenderedView::Controls);
-        let target_collapsed = *self.collapsed.read(cx);
+        let target_collapsed =
+            *self.collapsed.read(cx) || *cx.global::<Models>().settings_open.read(cx);
         let reduced = crate::ui::util::reduced_motion_enabled(cx);
         let now = Instant::now();
         if self.glass_light.sample(now, reduced || self.detail_in_transition) {
