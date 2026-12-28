@@ -3370,22 +3370,24 @@ impl ImmersiveView {
                 // paint only the one visible moving cover until handoff.
                 .opacity(if self.cover_in_transition{0.}else{1.})
                 .overflow_hidden().flex().items_center().justify_center()
-                .child(icon(MUSIC).size(px(84.)).text_color(Rgba::new(1.,1.,1.,0.26)))
+                .bg(gpui::rgb(0x8597a5))
+                .child(icon(MUSIC).size(px(84.)).text_color(gpui::rgba(0xffffffe0)))
                 .when_some(image_key.clone(),|d,key|d.child(div().absolute().inset_0().overflow_hidden().child(
                     managed_image(("overflow-np-art",image_gen),key.clone()).uncached().thumb_max(bound)
                         .fallback_frame(self.artwork_snapshot.for_key(&key))
                         .size_full().object_fit(ObjectFit::Cover).right_fade(1.)
                 ))).into_any_element()
-        } else { div()
+        } else {
+            let xlarge_bound = ((layout.cover_size * window.scale_factor()).ceil().max(512.0) as u32)
+                .next_power_of_two()
+                .clamp(512, 2048);
+            div()
             .id("classic-np-artwork")
             .relative()
             .size(px(layout.cover_size))
             .rounded(px(layout.cover_corner_radius))
             .overflow_hidden()
-            .bg(Rgba::new(0.11, 0.12, 0.15, 0.72))
-            .border_1()
-            .border_color(Rgba::new(1.0, 1.0, 1.0, 0.12))
-            .shadow_lg()
+            .bg(gpui::rgb(0x8597a5))
             .cursor_pointer()
             .flex()
             .items_center()
@@ -3394,21 +3396,21 @@ impl ImmersiveView {
             .child(
                 icon(MUSIC)
                     .size(px(cover_placeholder_size))
-                    .text_color(Rgba::new(1.0, 1.0, 1.0, 0.26)),
+                    .text_color(gpui::rgba(0xffffffe0)),
             )
             .when_some(image_key, |el, key| {
-                let inner_radius = (layout.cover_corner_radius - 1.0).max(0.0);
                 el.child(
                     div()
                         .absolute()
                         .inset_0()
-                        .rounded(px(inner_radius))
+                        .rounded(px(layout.cover_corner_radius))
                         .overflow_hidden()
                         .child(
-                            managed_image(("classic-np-art", image_gen), key)
-                                .thumb_max(512)
+                            managed_image(("classic-np-art", image_gen), key.clone())
+                                .fallback_frame(self.artwork_snapshot.for_key(&key))
+                                .thumb_max(xlarge_bound)
                                 .size_full()
-                                .rounded(px(inner_radius))
+                                .rounded(px(layout.cover_corner_radius))
                                 .object_fit(ObjectFit::Cover),
                         ),
                 )
@@ -3805,8 +3807,8 @@ impl ImmersiveView {
                 cx.global::<Models>().detail_show_queue.clone().write(cx,true);
             })
             .child(
-                icon(if overflow{"!bundled:icons/listenfree-queue.svg"}else{PLAYLIST})
-                    .size(px(20.0))
+                icon("!bundled:icons/listenfree-queue.svg")
+                    .size(px(22.0))
                     .text_color(Rgba::new(0.933, 0.933, 0.933, 0.88)),
             );
 
@@ -4028,7 +4030,7 @@ impl Render for ImmersiveView {
         let volume_pct = (volume * 100.0).round() as i64;
         if self.cached_volume_pct != volume_pct {
             self.cached_volume_pct = volume_pct;
-            self.cached_volume_text = SharedString::from(format!("{}%", volume_pct));
+            self.cached_volume_text = SharedString::from(format!("{volume_pct}"));
         }
         let volume_text = self.cached_volume_text.clone();
 
@@ -4083,13 +4085,13 @@ impl Render for ImmersiveView {
                 )).child(self.backdrop_layer(self.backdrop_active, fade_progress.clamp(0.0, 1.0)))
             })
             .when(self.background_style == NowPlayingBackgroundStyle::BlurredArtwork, |surface| {
-                surface.child(div().absolute().inset_0().backdrop_blur(px(if self.stage_mode==ImmersiveStageMode::Original{80.}else if overflow{viewport.width.as_f32()*0.045}else{22.})))
+                surface.child(div().absolute().inset_0().backdrop_blur(px(if self.stage_mode==ImmersiveStageMode::Original{80.}else if overflow{viewport.width.as_f32()*0.045}else{56.})))
             });
-        // 整体暗度：Classic 模式强化左右平衡阅读暗幕，兼容纯白/纯黑/高饱和封面。
+        // 整体暗度：Classic 模式对齐 ArtworkBackground.qml 柔和氛围遮罩，保持清晰对比但不压黑右半区。
         let (v_top, v_bottom, r_left, r_right) = if self.background_style == NowPlayingBackgroundStyle::DynamicFlow {
-            (0.14, 0.18, 0.08, 0.30)
+            (0.14, 0.18, 0.08, 0.24)
         } else if self.stage_mode == ImmersiveStageMode::Classic {
-            (0.62, 0.50, 0.30, 0.72)
+            (0.38, 0.42, 0.12, 0.34)
         } else {
             (0.65, 0.35, 0.35, 0.82)
         };
