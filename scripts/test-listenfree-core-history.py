@@ -5,9 +5,8 @@ Use an existing isolated audio endpoint (PulseAudio null sink or WASAPI).
 The binary is copied into a temporary verified portable directory. No private
 profile, song, token, source account or external network is accessed.
 """
-import array
+from contextlib import closing
 import json
-import math
 import pathlib
 import shutil
 import sqlite3
@@ -15,18 +14,8 @@ import subprocess
 import sys
 import tempfile
 import time
-import wave
 
-
-def tone(path, frequency):
-    rate = 48000
-    frames = array.array("h", (int(3500 * math.sin(2 * math.pi * frequency * n / rate))
-                               for n in range(12 * rate) for _ in range(2)))
-    if sys.byteorder != "little":
-        frames.byteswap()
-    with wave.open(str(path), "wb") as f:
-        f.setparams((2, 2, rate, 0, "NONE", "not compressed"))
-        f.writeframes(frames.tobytes())
+from core_test_support import stop_host, write_sample
 
 
 def exercise(executable, root):
@@ -47,13 +36,13 @@ def exercise(executable, root):
     endpoint = profile / "listenfree-core" / "endpoint-v1.json"
     migration = pathlib.Path(__file__).resolve().parents[1] / "rust/listenfree/migrations/20260908000000_listen_stats.sql"
     first, second = root / "first.wav", root / "second.wav"
-    tone(first, 233)
-    tone(second, 397)
+    write_sample(first, 233, seconds=12)
+    write_sample(second, 397, seconds=12)
     instance = None
 
     def cli(verb, ok=True):
         done = subprocess.run([str(core), verb, str(profile)],
-                              capture_output=True, text=True, timeout=25)
+                              capture_output=True, encoding="utf-8", timeout=25)
         assert (done.returncode == 0) == ok, done.stderr
 
     def request(op, accepted=True, expected_instance=None, **args):
@@ -66,7 +55,7 @@ def exercise(executable, root):
             guards["expected_instance"] = instance
         done = subprocess.run([str(core), "request", str(profile)],
                               input=json.dumps({"action": {"op": op, **args}, **guards}),
-                              capture_output=True, text=True, timeout=15, check=True)
+                              capture_output=True, encoding="utf-8", timeout=15, check=True)
         reply = json.loads(done.stdout)
         assert reply["accepted"] == accepted, reply.get("message")
         result = reply["snapshot"]
@@ -86,7 +75,7 @@ def exercise(executable, root):
     def shutdown():
         nonlocal instance
         if endpoint.exists():
-            request("shutdown")
+            stop_host(request, core)
         for _ in range(100):
             if not endpoint.exists():
                 instance = None
@@ -96,7 +85,7 @@ def exercise(executable, root):
 
 
     def history():
-        with sqlite3.connect(db) as con:
+        with closing(sqlite3.connect(db)) as con, con:
             return con.execute("SELECT track_key, seconds FROM listen_event ORDER BY id").fetchall()
 
     def wait_rows(minimum):
@@ -117,7 +106,7 @@ def exercise(executable, root):
     try:
         # Exact original listen-statistics migration; unrelated library rows
         # remain untouched and provide the real metadata join columns.
-        with sqlite3.connect(db) as con:
+        with closing(sqlite3.connect(db)) as con, con:
             con.execute("CREATE TABLE album (id INTEGER PRIMARY KEY, title TEXT)")
             con.execute("CREATE TABLE track (id INTEGER PRIMARY KEY, location TEXT NOT NULL, album_id INTEGER, duration INTEGER NOT NULL, title TEXT, artist_names TEXT)")
             con.executemany("INSERT INTO album VALUES (?,?)", [(201, "Diagnostic Album A"), (202, "Diagnostic Album B")])
@@ -125,7 +114,7 @@ def exercise(executable, root):
                 (101, str(first), 201, 12, "Diagnostic Song A", "Diagnostic Artist"),
                 (102, str(second), 202, 12, "Diagnostic Song B", "Diagnostic Artist"),
             ])
-            con.executescript(migration.read_text())
+            con.executescript(migration.read_text(encoding="utf-8"))
         # A standalone core must never write to sibling GUI history, even if
         # that exact portable profile exists on disk.
         cli("ensure")
@@ -175,7 +164,7 @@ def exercise(executable, root):
         assert totals(final_rows, first) == a2
         assert len(final_rows) == len(rows2) + 1
         assert set(key for key, _ in final_rows) == {"local:" + str(first), "local:" + str(second)}
-        with sqlite3.connect(db) as con:
+        with closing(sqlite3.connect(db)) as con, con:
             meta = con.execute("SELECT title, artist, album FROM listen_track_meta ORDER BY title").fetchall()
             assert meta == [("Diagnostic Song A", "Diagnostic Artist", "Diagnostic Album A"),
                             ("Diagnostic Song B", "Diagnostic Artist", "Diagnostic Album B")], meta

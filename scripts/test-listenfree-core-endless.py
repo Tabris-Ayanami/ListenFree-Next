@@ -5,10 +5,9 @@ Use an existing isolated audio endpoint (PulseAudio null sink or WASAPI).
 The binary is copied into a temporary verified portable directory. No private
 profile, song, token, source account or external network is accessed.
 """
-import array
+from contextlib import closing
 import hashlib
 import json
-import math
 import pathlib
 import shutil
 import sqlite3
@@ -16,18 +15,8 @@ import subprocess
 import sys
 import tempfile
 import time
-import wave
 
-
-def tone(path, frequency):
-    rate = 48000
-    frames = array.array("h", (int(3500 * math.sin(2 * math.pi * frequency * n / rate))
-                               for n in range(6 * rate) for _ in range(2)))
-    if sys.byteorder != "little":
-        frames.byteswap()
-    with wave.open(str(path), "wb") as f:
-        f.setparams((2, 2, rate, 0, "NONE", "not compressed"))
-        f.writeframes(frames.tobytes())
+from core_test_support import stop_host, write_sample
 
 
 def exercise(executable, root):
@@ -47,13 +36,13 @@ def exercise(executable, root):
     db = data / "library.db"
     endpoint = profile / "listenfree-core" / "endpoint-v1.json"
     first, second = root / "first.wav", root / "second.wav"
-    tone(first, 233)
-    tone(second, 397)
+    write_sample(first, 233, seconds=6)
+    write_sample(second, 397, seconds=6)
     instance = None
 
     def cli(verb, ok=True):
         done = subprocess.run([str(core), verb, str(profile)],
-                              capture_output=True, text=True, timeout=25)
+                              capture_output=True, encoding="utf-8", timeout=25)
         assert (done.returncode == 0) == ok, done.stderr
 
     def request(op, accepted=True, expected_instance=None, **args):
@@ -66,7 +55,7 @@ def exercise(executable, root):
             guards["expected_instance"] = instance
         done = subprocess.run([str(core), "request", str(profile)],
                               input=json.dumps({"action": {"op": op, **args}, **guards}),
-                              capture_output=True, text=True, timeout=15, check=True)
+                              capture_output=True, encoding="utf-8", timeout=15, check=True)
         reply = json.loads(done.stdout)
         assert reply["accepted"] == accepted, reply.get("message")
         result = reply["snapshot"]
@@ -86,7 +75,7 @@ def exercise(executable, root):
     def shutdown():
         nonlocal instance
         if endpoint.exists():
-            request("shutdown")
+            stop_host(request, core)
         for _ in range(100):
             if not endpoint.exists():
                 instance = None
@@ -109,7 +98,7 @@ def exercise(executable, root):
         assert not db.exists(), "read-only core must not create or migrate a missing catalog"
         # Simulate a GUI importing its library *after* the independent process
         # started. The real production SQL reads these columns from track.
-        with sqlite3.connect(db) as con:
+        with closing(sqlite3.connect(db)) as con, con:
             con.execute("CREATE TABLE track (id INTEGER PRIMARY KEY, location TEXT NOT NULL, album_id INTEGER, duration INTEGER NOT NULL)")
             con.executemany("INSERT INTO track VALUES (?,?,?,?)", [
                 (101, str(first), 201, 6),

@@ -6,26 +6,14 @@ or WASAPI on Windows. The playback clock and queue are checked; audible output
 and device-specific latency are separate acceptance criteria. No actual music,
 credentials, GUI profile, network media, or non-temporary files are used.
 """
-import array
 import json
-import math
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
-import wave
 
-
-def tone(path, frequency, channels):
-    rate = 48_000
-    frames = array.array("h", (int(6500 * math.sin(2 * math.pi * frequency * n / rate))
-                               for n in range(5 * rate) for _ in range(channels)))
-    if sys.byteorder != "little":
-        frames.byteswap()
-    with wave.open(str(path), "wb") as output:
-        output.setparams((channels, 2, rate, 0, "NONE", "not compressed"))
-        output.writeframes(frames.tobytes())
+from core_test_support import write_sample
 
 
 def exercise(executable, profile, log, channels):
@@ -83,7 +71,7 @@ def exercise(executable, profile, log, channels):
     paths = []
     for i, hz in enumerate((233, 397, 571)):
         target = profile / f"diagnostic-{i}.wav"
-        tone(target, hz, channels)
+        write_sample(target, hz, seconds=5, channels=channels, amplitude=6500)
         paths.append(str(target))
     try:
         launch()

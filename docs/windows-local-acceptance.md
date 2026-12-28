@@ -27,9 +27,13 @@ python rust/sourcehost/tests/windows_sandbox_smoke.py "$bundle/listenfree-source
 python scripts/test-windows-portable.py $bundle
 python scripts/test-listenfree-core.py "$bundle/listenfree-core.exe" 2
 python scripts/test-listenfree-core-autostart.py "$bundle/listenfree-core.exe"
+python scripts/test-listenfree-core-endless.py "$bundle/listenfree-core.exe"
+python scripts/test-listenfree-core-history.py "$bundle/listenfree-core.exe"
 python scripts/test-windows-core-recovery.py $bundle
 ./scripts/update-listenfree-portable.ps1 -Bundle $bundle -DesktopShortcut
 ```
+
+在后台验证独立核心时，可单独运行上述四个 `test-listenfree-core*` 脚本。Windows 下无尽模式和历史记录测试通过 psutil 等待测试进程完全退出。在测试进程内设置 `$env:LISTENFREE_TEST_SILENT='1'` 可用等时长静音 WAV 代替诊断音，仍走实际解码与输出设备。此模式只验播放状态、队列和历史，不验听感。
 
 恢复测试依赖 psutil，在临时目录使用静音 WAV，强制结束测试专属进程。更新时关闭目标程序，脚本校验便携标记、三份程序的 SHA-256 和现有快捷方式。默认更新到 `%LOCALAPPDATA%\Programs\ListenFree Next`，原配置留在原位。输出的 `Previous` 目录可能包含本机配置与私人数据，仅供本机回退。打包只用干净构建产物。
 
