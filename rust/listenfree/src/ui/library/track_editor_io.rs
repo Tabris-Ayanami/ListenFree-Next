@@ -350,11 +350,33 @@ pub(super) fn save_matched_lyrics(snapshot:&Snapshot,raw:String)->Result<bool> {
     draft.set_field(EditorField::Lyrics,raw);
     save_with_options(snapshot,&draft,None,true)
 }
-pub(crate) fn embedded_lyrics(path:&Path)->Result<String>{
+fn read_lyric_tags(path: &Path) -> Result<TaggedFile> {
     local_regular(path)?;
     let options = lofty::config::ParseOptions::new().read_cover_art(false).read_properties(false);
-    let tagged = lofty::probe::Probe::open(path)?.options(options).read()?;
-    Ok(fields(&tagged).lyrics)
+    Ok(lofty::probe::Probe::open(path)?.options(options).read()?)
+}
+
+pub(crate) fn embedded_lyrics(path: &Path) -> Result<String> {
+    Ok(fields(&read_lyric_tags(path)?).lyrics)
+}
+
+/// As in PortableSession::loadLyrics, select one complete document. The
+/// editor's display separator would splice the next USLT into the last row.
+pub(crate) fn playback_embedded_lyrics(path: &Path) -> Option<String> {
+    let tagged = read_lyric_tags(path).ok()?;
+    let primary = tagged.primary_tag_type();
+    let other_tags = tagged.tags().iter().filter(|tag| tag.tag_type() != primary);
+    for tag in tagged.primary_tag().into_iter().chain(other_tags) {
+        for key in item_keys(EditorField::Lyrics, tag.tag_type()) {
+            if let Some(text) = tag.get_strings(key).find(|value| {
+                value.len() <= meliora_core::media::text::LOCAL_LYRIC_LIMIT
+                    && !value.trim_start_matches('\u{feff}').trim().is_empty()
+            }) {
+                return Some(text.to_owned());
+            }
+        }
+    }
+    None
 }
 pub(super) fn already_matched(path:&Path,raw:&str)->Result<bool>{
     if embedded_lyrics(path)?!=raw{return Ok(false);}
@@ -522,6 +544,25 @@ mod tests {
     }
 
     #[test]
+    fn playback_does_not_join_separate_embedded_lyric_documents() {
+        use lofty::tag::{ItemValue, TagItem};
+        let dir = TestDir::new("local-multiple-lyrics");
+        let path = dir.join("multiple.flac");
+        fs::write(&path, fixture("fixture.flac")).unwrap();
+        let mut audio = lofty::read_from_path(&path).unwrap();
+        let tag = audio.primary_tag_mut().unwrap();
+        let first = "[00:01.00]<0,300>Sample";
+        let second = "[00:01.00]翻译";
+        tag.remove_key(ItemKey::Lyrics);
+        for text in [first, second] {
+            assert!(tag.push(TagItem::new(ItemKey::Lyrics, ItemValue::Text(text.into()))));
+        }
+        audio.save_to_path(&path, WriteOptions::default()).unwrap();
+        assert_eq!(embedded_lyrics(&path).unwrap(), format!("{first} / {second}"));
+        assert_eq!(playback_embedded_lyrics(&path).as_deref(), Some(first));
+    }
+
+    #[test]
     fn original_awlrc_bundle_saves_to_real_local_tags_and_existing_sidecar() {
         use base64::{Engine,engine::general_purpose::STANDARD};
         let dir=TestDir::new("listenfree-awlrc-tag");
@@ -548,6 +589,38 @@ mod tests {
             assert_eq!(parsed[0].words[0].time_ms,1002);
             assert_eq!(parsed[0].translation.as_deref(),Some("synthetic display"));
             assert_eq!(parsed[0].romanization.as_deref(),Some("he cheng"));
+        }
+    }
+
+    #[tokio::test]
+    async fn indexed_track_reads_live_embedded_words_even_with_a_missing_or_stale_scan() {
+        use crate::ui::lyrics::Lyrics;
+        use meliora_library::testing::{create_test_pool, insert_metadata, track_metadata};
+        let (dir, pool) = create_test_pool("indexed-embedded-lyrics").await;
+        let timed = "[00:01.000]<0,200>Test <200,125>A\n[00:01.000]测试甲";
+        for (i, cached) in [None, Some("[00:01.000]old translation"), Some("[1000,500]<0,500,0>old")].into_iter().enumerate() {
+            let name = if i == 1 { "fixture.mp3" } else { "fixture.flac" };
+            let path = dir.join(&format!("local.{i}.{name}"));
+            fs::write(&path, fixture(name)).unwrap();
+            let mut meta = track_metadata("Local", "Local", "Local", i as u64 + 1);
+            meta.lyrics = cached.map(str::to_owned);
+            let mut conn = pool.acquire().await.unwrap();
+            insert_metadata(&mut conn, &meta, camino::Utf8Path::from_path(&path).unwrap()).await.unwrap();
+            drop(conn);
+            let item = meliora_library::db::get_track_by_path(&pool, &path).await.unwrap().unwrap();
+            let snapshot = read_track(item.id, &path).unwrap();
+            save_matched_lyrics(&snapshot, timed.into()).unwrap();
+            fs::write(path.with_extension("krc"), "[1000,500]<0,500,0>old").unwrap();
+            let before = fs::read(&path).unwrap();
+            let (raw, parsed) = Lyrics::load_lyrics_off_thread(&pool, path.clone()).await;
+            assert_eq!(raw.as_deref(), Some(timed));
+            let rows = parsed.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].text.as_str(), "Test A");
+            assert_eq!(rows[0].translation.as_deref(), Some("测试甲"));
+            assert_eq!(rows[0].words[1].time_ms, 1200);
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(meliora_library::db::lyrics_for_track(&pool, item.id).await.unwrap().as_deref(), cached);
         }
     }
 

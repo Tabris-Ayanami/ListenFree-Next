@@ -19,6 +19,41 @@ fn resolve_lyrics_prefers_sidecar() {
 }
 
 #[test]
+fn priority_matches_playback_for_competing_sidecars_and_tags() {
+    let dir = TestDir::new("local-lyric-priority");
+    let track = dir.utf8_join("song.v2.flac");
+    let lrc = dir.join("song.v2.lrc");
+    let krc = dir.join("song.v2.krc");
+    let resolve = |tag: &str| resolve_lyrics(&track, SidecarLyrics::Present, Some(tag.into()));
+    fs::write(&krc, "[1000,100]<0,100,0>K").unwrap();
+    fs::write(&lrc, "[00:01.00]L").unwrap();
+    assert_eq!(resolve("embedded").as_deref(), Some("[00:01.00]L"));
+    fs::write(&lrc, "\u{feff}  \r\n").unwrap();
+    assert_eq!(resolve("embedded").as_deref(), Some("embedded"));
+    assert_eq!(resolve("  ").as_deref(), Some("[1000,100]<0,100,0>K"));
+    fs::remove_file(lrc).unwrap();
+    assert_eq!(resolve("").as_deref(), Some("[1000,100]<0,100,0>K"));
+    fs::write(krc, b"krc1\x00\xff").unwrap();
+    assert!(resolve("").is_none());
+}
+
+#[test]
+fn oversized_sidecar_is_not_indexed_or_truncated() {
+    let dir = TestDir::new("local-lyric-bounds");
+    let track = dir.utf8_join("single.mp3");
+    let lrc = fs::File::create(dir.join("single.lrc")).unwrap();
+    lrc.set_len(meliora_core::media::text::LOCAL_LYRIC_LIMIT as u64 + 1).unwrap();
+    drop(lrc);
+    let result = resolve_lyrics(&track, SidecarLyrics::Unknown, Some("existing".into()));
+    assert_eq!(result.as_deref(), Some("existing"));
+}
+
+#[test]
+fn sidecar_lookup_requires_a_track_name() {
+    assert_eq!(resolve_lyrics(Utf8Path::new("/"), SidecarLyrics::Unknown, None), None);
+}
+
+#[test]
 fn resolve_lyrics_falls_back_to_embedded() {
     let dir = TestDir::new("decode-lyrics-test");
     let track = dir.utf8_join("track.flac");

@@ -24,7 +24,7 @@ use meliora_core::sync::RecoveredMutex;
 
 #[cfg(test)]
 pub(crate) use directory::read_scan_directory;
-pub(crate) use directory::{DirectoryReadPolicy, is_lyrics_sidecar_name, sidecar_lyrics_path};
+pub(crate) use directory::{DirectoryReadPolicy, is_lyrics_sidecar_name};
 pub use full::{cleanup_stale_tracks, discover};
 pub use targeted::{reconcile_rescan_paths, rescan_discover};
 

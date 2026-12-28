@@ -1,4 +1,4 @@
-use crate::scan::discover::{SidecarLyrics, sidecar_lyrics_path};
+use crate::scan::discover::SidecarLyrics;
 use std::{io::Cursor, sync::Arc};
 
 use camino::Utf8Path;
@@ -233,22 +233,15 @@ fn resolve_lyrics(
     sidecar_lyrics: SidecarLyrics,
     embedded_lyrics: Option<String>,
 ) -> Option<String> {
-    let sidecar_lyrics = match sidecar_lyrics {
-        // 目录列举已证明 sidecar 不存在——跳过那次探测
-        SidecarLyrics::Absent => None,
-        SidecarLyrics::Unknown | SidecarLyrics::Present => sidecar_lyrics_path(path)
-            .and_then(|lrc_path| {
-                // 非 UTF-8 外部文本（GBK .lrc 在中文曲库常见）：先试 UTF-8、再按
-                // GBK 解、最后 lossy 兜底——整文件拒读的后果是歌词静默不入库且
-                // 每次重扫重复失败
-                std::fs::read(lrc_path)
-                    .ok()
-                    .map(|bytes| meliora_core::media::text::decode_sidecar_text(&bytes))
-            })
-            .filter(|content| !content.trim().is_empty()),
-    };
-
-    sidecar_lyrics.or(embedded_lyrics)
+    use meliora_core::media::text::{read_local_krc, read_local_lrc};
+    let embedded = embedded_lyrics.filter(|s| !s.trim().is_empty());
+    if matches!(sidecar_lyrics, SidecarLyrics::Absent) {
+        return embedded;
+    }
+    // PortableSession::loadLyrics gives the saved LRC first choice, then
+    // the tag. Only use the legacy KRC when neither is available.
+    let track = path.as_std_path();
+    read_local_lrc(track).or(embedded).or_else(|| read_local_krc(track))
 }
 
 enum SourceImage {

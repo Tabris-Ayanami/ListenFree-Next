@@ -522,65 +522,58 @@ impl Lyrics {
         self.parsed_generation
     }
 
-    /// 在主线程之外加载 `path` 的歌词（启动与切歌路径）：sidecar 走 tokio fs
-    /// 读，DB 直接走连接池，主线程上没有 `block_on`。与沉浸视图共用。
+    /// One blocking job per local cache miss. Prefer a saved LRC (including
+    /// explicit plain text) and use a matching tag only to recover word spans.
+    fn read_local_lyrics(path: &std::path::Path) -> Option<CachedLyric> {
+        use crate::ui::library::track_editor_io::playback_embedded_lyrics;
+        use meliora_core::media::text::read_local_lrc;
+        if let Some(raw) = read_local_lrc(path) {
+            let mut parsed = parse_lyrics(&raw);
+            if let Some(rows) = parsed.as_mut()
+                && rows.iter().any(|r| !r.text.is_empty() && r.words.is_empty())
+                && let Some(tag) = playback_embedded_lyrics(path)
+                && (tag.contains('<') || tag.contains("[awlrc:"))
+                && let Some(full) = parse_lyrics(&tag)
+            {
+                lrc::restore_matching_timing(rows, full);
+            }
+            return Some((Some(raw), parsed.map(Arc::new)));
+        }
+        let raw = playback_embedded_lyrics(path)?;
+        let parsed = parse_lyrics(&raw).map(Arc::new);
+        Some((Some(raw), parsed))
+    }
+
+    /// PortableSession::loadLyrics checks pending writes, the LRC and the
+    /// live audio tag. A scan may predate a tag edit or a sidecar removal.
     pub(crate) async fn load_lyrics_off_thread(
         pool: &sqlx::SqlitePool,
-        path: std::path::PathBuf,
-    ) -> (Option<String>, Option<Arc<Vec<LrcLine>>>) {
-        if let Some(raw)=crate::ui::library::pending_local_lyrics::visible_pending(pool,&path).await {
-            let parsed=parse_lyrics(&raw).map(Arc::new);
-            return (Some(raw),parsed);
+        path: PathBuf,
+    ) -> CachedLyric {
+        use meliora_core::media::text::{LOCAL_LYRIC_LIMIT, read_local_krc};
+        if let Some(raw) = crate::ui::library::pending_local_lyrics::visible_pending(pool, &path).await {
+            let parsed = parse_lyrics(&raw).map(Arc::new);
+            return (Some(raw), parsed);
         }
-        // The original ListenFree PortableSession::loadLyrics first reads
-        // an existing .lrc, then embedded tags. Retain Meliora's .krc
-        // compatibility as fallback, not as an override that would mask an
-        // explicitly saved matched lyric. No existing sidecar is deleted.
-        async fn read_lyric_file(path: &std::path::Path) -> Option<Vec<u8>> {
-            use tokio::io::AsyncReadExt;
-            const LIMIT: u64 = 8 * 1024 * 1024;
-            let file = tokio::fs::File::open(path).await.ok()?;
-            let mut bytes = Vec::new();
-            file.take(LIMIT + 1).read_to_end(&mut bytes).await.ok()?;
-            (bytes.len() <= LIMIT as usize).then_some(bytes)
+        let audio = path.clone();
+        if let Ok(Some(loaded)) = meliora_core::RUNTIME
+            .spawn_blocking(move || Self::read_local_lyrics(&audio)).await
+        {
+            return loaded;
         }
-        if let Some(bytes) = read_lyric_file(&path.with_extension("lrc")).await {
-            let raw = meliora_core::media::text::decode_sidecar_text(&bytes);
-            if !raw.trim().is_empty() {
-                let mut parsed = parse_lyrics(&raw);
-                if let Some(rows) = parsed.as_mut()
-                    && rows.iter().any(|r| !r.text.is_empty() && r.words.is_empty())
-                {
-                    // Scan metadata already prefers the LRC, so querying the
-                    // lyrics table would just read this same flattened file.
-                    // Read the original tag once on the blocking pool, never
-                    // on a render tick. A different local edit always wins.
-                    let audio = path.clone();
-                    let embedded = meliora_core::RUNTIME.spawn_blocking(move || {
-                        let tag = crate::ui::library::track_editor_io::embedded_lyrics(&audio).ok()?;
-                        if tag.len() > 8 * 1024 * 1024 || !(tag.contains('<') || tag.contains("[awlrc:")) { return None; }
-                        parse_lyrics(&tag)
-                    }).await.ok().flatten();
-                    if let Some(full) = embedded { lrc::restore_matching_timing(rows, full); }
-                }
-                return (Some(raw), parsed.map(Arc::new));
-            }
-        }
-        let content = match meliora_library::db::get_track_by_path(pool, &path)
-            .await.ok().flatten() {
-            Some(track) => meliora_library::db::lyrics_for_track(pool, track.id).await.ok().flatten(),
-            None => {
-                let p=path.clone();
-                meliora_core::RUNTIME.spawn_blocking(move||crate::ui::library::track_editor_io::embedded_lyrics(&p).ok())
-                    .await.ok().flatten().filter(|raw|!raw.trim().is_empty())
-            },
-        };
-        if let Some(content) = content.filter(|raw| !raw.trim().is_empty()) {
+
+        // Offline files and formats only understood by the scanner can
+        // still have usable indexed lyrics. Keep legacy plain KRC last.
+        if let Ok(Some(track)) = meliora_library::db::get_track_by_path(pool, &path).await
+            && let Ok(Some(content)) = meliora_library::db::lyrics_for_track(pool, track.id).await
+            && content.len() <= LOCAL_LYRIC_LIMIT && !content.trim().is_empty()
+            && !content.starts_with("krc1") && !content.contains('\0')
+        {
             let parsed = parse_lyrics(&content).map(Arc::new);
             return (Some(content), parsed);
         }
-        if let Some(bytes) = read_lyric_file(&path.with_extension("krc")).await
-            && let Ok(krc) = String::from_utf8(bytes)
+        if let Ok(Some(krc)) = meliora_core::RUNTIME
+            .spawn_blocking(move || read_local_krc(&path)).await
             && let Some(parsed) = krc::parse_krc(&krc)
         {
             return (Some(krc), Some(Arc::new(parsed)));

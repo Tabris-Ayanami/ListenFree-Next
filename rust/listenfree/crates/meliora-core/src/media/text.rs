@@ -28,6 +28,38 @@ pub fn decode_sidecar_text(bytes: &[u8]) -> String {
     }
 }
 
+/// Maximum local lyric payload accepted during both indexing and playback.
+pub const LOCAL_LYRIC_LIMIT: usize = 8 * 1024 * 1024;
+
+fn sidecar_bytes(track: &std::path::Path, extension: &str) -> Option<Vec<u8>> {
+    use std::io::Read;
+    track.file_stem()?;
+    let file = std::fs::File::open(track.with_extension(extension)).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > LOCAL_LYRIC_LIMIT as u64 {
+        return None;
+    }
+    let mut data = Vec::with_capacity(metadata.len() as usize + 1);
+    file.take(LOCAL_LYRIC_LIMIT as u64 + 1).read_to_end(&mut data).ok()?;
+    (data.len() <= LOCAL_LYRIC_LIMIT).then_some(data)
+}
+
+pub fn read_local_lrc(track: &std::path::Path) -> Option<String> {
+    let text = decode_sidecar_text(&sidecar_bytes(track, "lrc")?);
+    (!text.trim_start_matches('\u{feff}').trim().is_empty()).then_some(text)
+}
+
+/// Only plain UTF-8 KRC can be consumed by the local player. Never store
+/// binary sidecars as lossy GBK text in the lyrics index.
+pub fn read_local_krc(track: &std::path::Path) -> Option<String> {
+    let data = sidecar_bytes(track, "krc")?;
+    if data.starts_with(b"krc1") || data.contains(&0) {
+        return None;
+    }
+    let text = String::from_utf8(data).ok()?;
+    (!text.trim().is_empty()).then_some(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::decode_sidecar_text;

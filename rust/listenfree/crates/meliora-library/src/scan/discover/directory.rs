@@ -138,17 +138,6 @@ pub(crate) fn schedule_directory_read(
     );
 }
 
-/// 曲目同名 sidecar 歌词：`.krc`（酷狗逐字，优先）存在时用它，否则回退 `.lrc`。
-pub fn sidecar_lyrics_path(path: &Utf8Path) -> Option<Utf8PathBuf> {
-    let stem = path.file_stem()?;
-    let parent = path.parent()?;
-    let krc_candidate = parent.join(format!("{}.krc", stem));
-    if krc_candidate.exists() {
-        return Some(krc_candidate);
-    }
-    Some(parent.join(format!("{}.lrc", stem)))
-}
-
 /// sidecar 歌词扩展名判断。大小写口径必须与 [`normalized_file_name`] 一致：
 /// 大小写敏感的文件系统上只认小写扩展名，否则 `lyrics_timestamps` 的键对不上，
 /// sidecar 会被静默判为 Absent（Windows/macOS 走大小写不敏感分支）。
@@ -189,7 +178,7 @@ pub(crate) fn file_scan_timestamp(path: &Utf8Path) -> Option<SystemTime> {
     file_scan_timestamp_from_metadata(&metadata, sidecar_modified(path))
 }
 
-/// 两个候选都参与取最新：`.lrc` 被 `.krc` 优先规则遮蔽时，编辑它仍应触发重扫。
+/// 两个候选都参与取最新，编辑任一候选都应触发重扫。
 fn sidecar_modified(path: &Utf8Path) -> Option<SystemTime> {
     let stem = path.file_stem()?;
     let parent = path.parent()?;
