@@ -124,6 +124,7 @@ pub(crate) struct MainWindow {
     detail_motion: DetailMotion,
     detail_source: Option<super::controls::DetailAnchor>,
     detail_queue_motion: QueueMotion,
+    main_queue_motion: QueueMotion,
 }
 
 fn route_draws_under_island(route: super::library::ViewSwitchMessage) -> bool {
@@ -190,21 +191,30 @@ impl Render for MainWindow {
         self.controls.update(cx, |controls,cx| controls.set_detail_transition(morph.moving,cx));
         self.right_sidebar.set_detail_presentation(immersive&&!morph.moving,cx);
         if immersive && !morph.moving {
+            self.main_queue_motion = QueueMotion::new();
             if self.immersive_view.read(cx).lyric_context_open(cx) {
                 cx.global::<ModalActive>().mark(window.window_handle().window_id());
             }
             let detail_queue = cx.global::<Models>().detail_show_queue.clone();
             let detail_queue_open = *detail_queue.read(cx);
+            let detail_overflow = self.immersive_view.read(cx).uses_overflow();
             let (queue_phase,queue_moving)=self.detail_queue_motion.update_with_style(std::time::Instant::now(),detail_queue_open,super::util::reduced_motion_enabled(cx),super::util::motion_style(cx));
             if queue_moving {window.request_animation_frame();}
             let queue_width=vw.min(520.0);
-            let queue_tint=meliora_ui_core::canvas_background::theme(cx).background_secondary.opacity(0.80);
+            let queue_tint=meliora_ui_core::canvas_background::theme(cx).background_secondary.opacity(0.84);
+            let esc_queue = detail_queue.clone();
             // 沉浸模式取代整个库布局；toast 层保留，通知仍然可见。window_chrome
             // 跳过——全屏下系统装饰本来就没有。
             return div()
                 .image_cache(self.image_cache.clone())
                 .font_family(meliora_ui_core::ui_font::family(cx))
                 .key_context("app")
+                .capture_key_down(move |ev: &gpui::KeyDownEvent, _, cx| {
+                    if ev.keystroke.key == "escape" && *esc_queue.read(cx) {
+                        esc_queue.write(cx, false);
+                        cx.stop_propagation();
+                    }
+                })
                 .capture_key_up(super::settings::shortcut_host::release)
                 .size_full()
                 .relative()
@@ -214,10 +224,20 @@ impl Render for MainWindow {
                     .child(div().id("now-playing-queue-mask").absolute().inset_0().occlude()
                         .bg(rgba(0x00000048)).opacity(queue_phase)
                         .on_click(move |_,_,cx| detail_queue.write(cx,false)))
-                    .child(div().absolute().top_0().left(px(-queue_width*(1.0-queue_phase))).h_full().w(px(queue_width))
-                        .opacity(0.82+0.18*queue_phase)
-                        .occlude().backdrop_filter(super::controls::island_glass_filters())
-                        .bg(queue_tint).child(self.right_sidebar.detail_queue())))
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .when(detail_overflow, |d| d.right(px(-queue_width*(1.0-queue_phase))))
+                            .when(!detail_overflow, |d| d.left(px(-queue_width*(1.0-queue_phase))))
+                            .h_full()
+                            .w(px(queue_width))
+                            .opacity(0.82+0.18*queue_phase)
+                            .occlude()
+                            .backdrop_filter(super::controls::island_glass_filters())
+                            .bg(queue_tint)
+                            .child(self.right_sidebar.detail_queue()),
+                    ))
                 .child(self.add_to_playlist.clone())
                 .when_some(self.track_editor.clone(), |this, editor| this.child(editor))
                 .when_some(self.metadata_match.clone(), |this, dialog| this.child(dialog))
@@ -234,7 +254,20 @@ impl Render for MainWindow {
         self.detail_queue_motion=QueueMotion::new();
         let show_queue = *self.show_queue.read(cx);
         let show_lyrics = *self.show_lyrics.read(cx);
-        let show_sidebar = show_queue || show_lyrics;
+        let (main_queue_phase, main_queue_moving) = self.main_queue_motion.update_with_style(
+            std::time::Instant::now(),
+            show_queue,
+            super::util::reduced_motion_enabled(cx),
+            super::util::motion_style(cx),
+        );
+        if main_queue_moving {
+            window.request_animation_frame();
+        }
+        let main_queue_model = self.show_queue.clone();
+        let main_queue_width = vw.min(super::queue::listenfree_queue_layout::PANEL_REGULAR_WIDTH);
+        let main_queue_theme = meliora_ui_core::canvas_background::theme(cx);
+        let main_queue_tint = main_queue_theme.background_secondary.opacity(0.86);
+        let main_queue_border = main_queue_theme.border_color;
         let mosaic = self.album_mosaic.read(cx).active();
         // AppShell.qml contentLoader takes the entire page height. Every
         // migrated route owns its tail clearance, so real scrolling content
@@ -258,9 +291,27 @@ impl Render for MainWindow {
             .capture_action({
                 let controls = self.controls.clone();
                 let header=self.header.clone();
+                let show_queue = self.show_queue.clone();
+                let show_lyrics = self.show_lyrics.clone();
                 move |_: &super::library::EscapeBack, window, cx| {
                     #[cfg(feature="online_sources")]
                     if super::downloads::dismiss_top(cx) {cx.stop_propagation();return;}
+                    if *show_queue.read(cx) {
+                        show_queue.update(cx, |v, cx| {
+                            *v = false;
+                            cx.notify();
+                        });
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if *show_lyrics.read(cx) {
+                        show_lyrics.update(cx, |v, cx| {
+                            *v = false;
+                            cx.notify();
+                        });
+                        cx.stop_propagation();
+                        return;
+                    }
                     if header.read(cx).album_filter_is_focused(window,cx) || header.read(cx).online_filter_is_focused(window,cx) {
                         window.blur();cx.stop_propagation();return;
                     }
@@ -340,11 +391,11 @@ impl Render for MainWindow {
                                                 .max_h_full(),
                                         ),
                                     ))
-                                    .when(show_sidebar, |this| {
+                                    .when(show_lyrics, |this| {
                                         this.child(
                                             div().h_full().flex_shrink_0()
                                                 .when(float_over_content, |d| d.pb(dock_height))
-                                                .child(self.right_sidebar.render(cx, show_queue, show_lyrics)),
+                                                .child(self.right_sidebar.render(cx, false, show_lyrics)),
                                         )
                                     }),
                             ),
@@ -354,6 +405,46 @@ impl Render for MainWindow {
                             .child(self.controls.clone()))
                     })
                     .child(self.header.clone())
+                    .when((main_queue_phase > 0.001 || main_queue_moving) && !morph.moving, |root| {
+                        let close_queue = main_queue_model.clone();
+                        root
+                            .child(
+                                div()
+                                    .id("main-queue-scrim")
+                                    .absolute()
+                                    .top(px(58.0))
+                                    .left_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .occlude()
+                                    .bg(rgba(0x00000048))
+                                    .opacity(main_queue_phase)
+                                    .on_click(move |_, _, cx| {
+                                        close_queue.update(cx, |v, cx| {
+                                            *v = false;
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(58.0))
+                                    .bottom_0()
+                                    .right(px(-main_queue_width * (1.0 - main_queue_phase)))
+                                    .w(px(main_queue_width))
+                                    .rounded_tl(px(20.0))
+                                    .rounded_bl(px(20.0))
+                                    .overflow_hidden()
+                                    .border_1()
+                                    .border_color(main_queue_border)
+                                    .opacity(0.82 + 0.18 * main_queue_phase)
+                                    .occlude()
+                                    .backdrop_filter(super::controls::island_glass_filters())
+                                    .bg(main_queue_tint)
+                                    .child(self.right_sidebar.detail_queue()),
+                            )
+                    })
                     .child(self.search.clone())
                     .child(self.artist_picker.clone())
                     .child(self.palette.clone())
@@ -772,6 +863,7 @@ fn build_main_window(
             detail_motion: DetailMotion::new(*immersive.read(cx)),
             detail_source: None,
             detail_queue_motion: QueueMotion::new(),
+            main_queue_motion: QueueMotion::new(),
             album_mosaic,
             controls,
             sidebar: timed_build("sidebar", &mut view_build_us, || {

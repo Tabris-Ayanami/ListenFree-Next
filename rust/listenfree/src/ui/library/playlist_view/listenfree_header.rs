@@ -43,12 +43,10 @@ use meliora_playback::{
 
 use crate::ui::{
     components::{
-        button::{ButtonSize, button},
-        icons::{CIRCLE_PLUS, LISTENFREE_HEART, LISTENFREE_HEART_FILLED, LISTENFREE_MUSIC, icon},
+        icons::{LISTENFREE_HEART, LISTENFREE_HEART_FILLED, LISTENFREE_MUSIC, icon},
         managed_image::{ManagedImageKey, managed_image},
         tooltip::build_tooltip,
     },
-    design::ICON_MD,
     models::PlaybackInfo,
     theme::Theme,
     util::reduced_motion_enabled,
@@ -76,8 +74,6 @@ pub(crate) struct PlaylistHeaderProps {
     pub(crate) page_height: f32,
     pub(crate) queue_provider: TrackListingProvider,
     pub(crate) download_action: Option<Rc<dyn Fn(&mut App)>>,
-    pub(crate) sort_direction_button: Option<AnyElement>,
-    pub(crate) sort_dropdown: AnyElement,
 }
 
 fn is_dark_theme(theme: &Theme) -> bool {
@@ -518,39 +514,6 @@ fn render_core_actions(
         .into_any_element()
 }
 
-fn render_utility_controls(
-    can_add_to_queue: bool,
-    queue_provider: TrackListingProvider,
-    sort_direction_button: Option<AnyElement>,
-    sort_dropdown: AnyElement,
-    wrapped: bool,
-) -> AnyElement {
-    div()
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .gap(px(layout::UTILITY_ROW_GAP))
-        .when(wrapped, |this| this.flex_wrap().justify_end())
-        .child(
-            button()
-                .id("playlist-add-to-queue-button")
-                .size(ButtonSize::Large)
-                .flex_none()
-                .when(!can_add_to_queue, |this| this.opacity(0.5).cursor_default())
-                .when(can_add_to_queue, |this| {
-                    this.on_click(move |_, _, cx| {
-                        let queue_items = queue_provider(cx);
-                        if !queue_items.is_empty(){cx.global::<PlaybackInterface>().queue_list(queue_items);}
-                    })
-                })
-                .tooltip(build_tooltip(tr!("ADD_TO_QUEUE")))
-                .child(icon(CIRCLE_PLUS).size(ICON_MD).my_auto()),
-        )
-        .when_some(sort_direction_button, |this, btn| this.child(btn))
-        .child(sort_dropdown)
-        .into_any_element()
-}
-
 pub(crate) fn render_listenfree_playlist_header(
     props: PlaylistHeaderProps,
     theme: &Theme,
@@ -575,13 +538,6 @@ pub(crate) fn render_listenfree_playlist_header(
     );
 
     if metrics.stacked {
-        let utility_controls = render_utility_controls(
-            caps.can_add_to_queue,
-            props.queue_provider,
-            props.sort_direction_button,
-            props.sort_dropdown,
-            true,
-        );
         return div()
             .id("playlist-header")
             .w_full()
@@ -595,113 +551,43 @@ pub(crate) fn render_listenfree_playlist_header(
             .child(cover)
             .child(title_block)
             .child(core_actions)
-            .child(utility_controls)
             .into_any_element();
     }
 
-    if metrics.utility_inline {
-        let utility_controls = render_utility_controls(
-            caps.can_add_to_queue,
-            props.queue_provider,
-            props.sort_direction_button,
-            props.sort_dropdown,
-            false,
-        );
-        return div()
-            .id("playlist-header")
-            .relative()
-            .flex_shrink_0()
-            .mt(px(metrics.header_y))
-            .mx(px(metrics.header_x))
-            .h(px(metrics.header_height))
-            .child(
-                div()
-                    .absolute()
-                    .left(px(metrics.cover_x))
-                    .top(px(metrics.cover_y))
-                    .child(cover),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(metrics.meta_x))
-                    .top(px(layout::TITLE_BLOCK_Y))
-                    .w(px(metrics.meta_width))
-                    .child(title_block),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(metrics.meta_x))
-                    .right(px(0.0))
-                    .bottom(px(layout::ACTIONS_BOTTOM_MARGIN))
-                    .h(px(layout::UI_BUTTON_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(layout::UTILITY_MIN_GAP_FROM_CORE))
-                    .child(core_actions)
-                    .child(utility_controls),
-            )
-            .into_any_element();
-    }
-
-    let utility_controls = render_utility_controls(
-        caps.can_add_to_queue,
-        props.queue_provider,
-        props.sort_direction_button,
-        props.sort_dropdown,
-        true,
-    );
+    // CollectionPage.qml:79-99 renders ONLY the 4 core actions cleanly aligned
+    // to the bottom of the cover row (Play All, Shuffle, Download, Save).
     div()
-        .w_full()
+        .id("playlist-header")
+        .relative()
         .flex_shrink_0()
-        .flex()
-        .flex_col()
+        .mt(px(metrics.header_y))
+        .mx(px(metrics.header_x))
+        .h(px(metrics.header_height))
         .child(
             div()
-                .id("playlist-header")
-                .relative()
-                .flex_shrink_0()
-                .mt(px(metrics.header_y))
-                .mx(px(metrics.header_x))
-                .h(px(metrics.header_height))
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(metrics.cover_x))
-                        .top(px(metrics.cover_y))
-                        .child(cover),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(metrics.meta_x))
-                        .top(px(layout::TITLE_BLOCK_Y))
-                        .w(px(metrics.meta_width))
-                        .child(title_block),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(metrics.meta_x))
-                        .right(px(0.0))
-                        .bottom(px(layout::ACTIONS_BOTTOM_MARGIN))
-                        .h(px(layout::UI_BUTTON_HEIGHT))
-                        .flex()
-                        .items_center()
-                        .child(core_actions),
-                ),
+                .absolute()
+                .left(px(metrics.cover_x))
+                .top(px(metrics.cover_y))
+                .child(cover),
         )
         .child(
             div()
-                .id("playlist-utility-bar")
-                .w_full()
-                .px(px(metrics.header_x))
-                .pb(px(layout::UTILITY_ROW_PADDING_BOTTOM))
+                .absolute()
+                .left(px(metrics.meta_x))
+                .top(px(layout::TITLE_BLOCK_Y))
+                .w(px(metrics.meta_width))
+                .child(title_block),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(metrics.meta_x))
+                .right(px(0.0))
+                .bottom(px(layout::ACTIONS_BOTTOM_MARGIN))
+                .h(px(layout::UI_BUTTON_HEIGHT))
                 .flex()
-                .justify_end()
-                .child(utility_controls),
+                .items_center()
+                .child(core_actions),
         )
         .into_any_element()
 }

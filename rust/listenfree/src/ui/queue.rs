@@ -19,7 +19,6 @@ use crate::ui::{
         },
         managed_image::{ManagedImageKey, managed_image},
         menu::{menu, menu_item, menu_separator},
-        nav_button::nav_button,
         scrollbar::{ScrollableHandle, floating_scrollbar},
         tooltip::build_tooltip,
     },
@@ -1803,12 +1802,11 @@ impl Render for Queue {
             }
         }
 
-        let (count_text, duration_text, duration_tooltip) = self.resolve_summary_texts(queue_len);
+        let (count_text, _duration_text, _duration_tooltip) = self.resolve_summary_texts(queue_len);
         let title_label: SharedString = tr!("QUEUE_TITLE", "Queue").into();
         let clear_label: SharedString = tr!("CLEAR_QUEUE", "Clear").into();
         let locate_label: SharedString = tr!("QUEUE_LOCATE_CURRENT", "Locate current").into();
         let empty_label: SharedString = tr!("IMMERSIVE_QUEUE_EMPTY").into();
-        let close_tooltip: SharedString = tr!("CLOSE").into();
 
         let layout_mode = self.layout_mode_cache;
         let views_model = self.views_model.clone();
@@ -1851,13 +1849,6 @@ impl Render for Queue {
         let on_locate = cx.listener(|this: &mut Self, _: &ClickEvent, window, cx| {
             cx.stop_propagation();
             this.locate_current(window, cx);
-        });
-        let on_close = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
-            this.show_queue.update(cx, |v, cx| {
-                *v = false;
-                crate::log_mem_event("sidebar: queue hide");
-                cx.notify();
-            });
         });
 
         let width_probe = div().w_full().h(px(0.0)).flex_shrink_0().child(
@@ -1916,22 +1907,7 @@ impl Render for Queue {
                     .text_color(text_secondary)
                     .whitespace_nowrap()
                     .child(count_text),
-            )
-            .when_some(duration_text, |d, text| {
-                d.child(
-                    div()
-                        .id("queue-duration-summary")
-                        .ml(px(4.0))
-                        .min_w(px(0.0))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(listenfree_queue_layout::HEADER_COUNT_FONT_SIZE))
-                        .text_color(text_secondary)
-                        .when_some(duration_tooltip, |el, tip| el.tooltip(build_tooltip(tip)))
-                        .child(text),
-                )
-            });
+            );
 
         let pills_group = div()
             .flex()
@@ -1968,10 +1944,6 @@ impl Render for Queue {
                 on_locate,
             ));
 
-        let close_btn = nav_button("close", CROSS).canvas()
-            .on_click(on_close)
-            .tooltip(build_tooltip(close_tooltip));
-
         let header = if layout_mode.single_row_header {
             div()
                 .w_full()
@@ -1984,7 +1956,6 @@ impl Render for Queue {
                 .gap(px(8.0))
                 .child(title_group)
                 .child(pills_group)
-                .child(close_btn)
         } else {
             div()
                 .w_full()
@@ -2001,8 +1972,7 @@ impl Render for Queue {
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .child(title_group)
-                        .child(close_btn),
+                        .child(title_group),
                 )
                 .child(
                     div()

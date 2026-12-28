@@ -49,8 +49,9 @@ pub(crate) const LIST_PADDING_BOTTOM: f32 = 10.0;
 
 /// Width below which header/list switch to narrow insets and hide inline hover actions.
 pub(crate) const NARROW_PANEL_BREAKPOINT: f32 = 340.0;
-/// Width at or above which title/summary and pill buttons/close fit on one row.
-pub(crate) const SINGLE_ROW_HEADER_BREAKPOINT: f32 = 480.0;
+/// Width at or above which title/count and pill buttons fit on one row
+/// (`QueuePanel.qml` renders a single-row header at `390px`).
+pub(crate) const SINGLE_ROW_HEADER_BREAKPOINT: f32 = 350.0;
 /// Row width threshold matching ListenFree `SongRow.qml` (`compact: width < 620`).
 pub(crate) const COMPACT_ROW_BREAKPOINT: f32 = 620.0;
 
@@ -456,7 +457,7 @@ mod tests {
         assert!(default_w.compact_rows);
 
         assert!(!regular.narrow_panel);
-        assert!(!regular.single_row_header);
+        assert!(regular.single_row_header);
         assert!(regular.compact_rows);
         assert_eq!(regular.header_pad_x(), 20.0);
         assert_eq!(regular.divider_inset(), 20.0);

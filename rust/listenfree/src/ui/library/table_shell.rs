@@ -1,9 +1,9 @@
-use gpui::{prelude::FluentBuilder, *};
+use gpui::*;
 
 use crate::ui::{
     components::table::{
-        OnSelectHandler, Table, TableViewMode,
-        table_data::{Column, TableData, capped_table_width},
+        OnSelectHandler, Table,
+        table_data::{Column, TableData},
     },
     library::table_view_header::TableViewHeader,
     models::Models,
@@ -84,17 +84,12 @@ where
     T: TableData<C> + 'static,
     C: Column + 'static,
 {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let full_width = crate::ui::util::full_width_enabled(cx)
-            || (T::fixed_grid_layout().is_some()
-                && self.table.read(cx).get_view_mode(cx) == TableViewMode::Grid);
-
+    fn render(&mut self, _: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
             .w_full()
             .h_full()
-            .when(!full_width, capped_table_width)
             .child(self.header.clone())
             .child(self.table.clone())
     }

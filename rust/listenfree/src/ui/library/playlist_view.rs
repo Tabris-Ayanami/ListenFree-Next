@@ -7,7 +7,7 @@ use std::{
 
 use cntp_i18n::tr;
 use gpui::{
-    AnyElement, App, AppContext, Context, DragMoveEvent, Entity, FocusHandle, InteractiveElement,
+    App, AppContext, Context, DragMoveEvent, Entity, FocusHandle, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Render, ScrollStrategy, SharedString,
     StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, actions,
     canvas, div, prelude::FluentBuilder, px, uniform_list,
@@ -20,17 +20,12 @@ use crate::ui::{
     caching::meliora_cache,
     command_palette::{CommandCategory, CommandManager, CommandSpec},
     components::{
-        button::{ButtonSize, button},
         drag_drop::{
             AlbumDragData, DragDropListConfig, DragDropListManager, DropPosition, TrackDragData,
             check_drag_cancelled, handle_external_drag_move, handle_track_drag_move,
             request_edge_scroll,
         },
-        dropdown::dropdown,
-        icons::{SORT_ASCENDING, SORT_DESCENDING, icon},
         scrollbar::{ScrollableHandle, floating_scrollbar},
-        table::table_data::capped_table_width,
-        tooltip::build_tooltip,
     },
     library::collection_summary::format_collection_summary,
     
@@ -38,7 +33,6 @@ use crate::ui::{
     models::{
         LIKED_SONGS_PLAYLIST_ID, Models, PlaybackInfo, PlaylistEvent, is_track_available_snapshot,
     },
-    theme::Theme,
     util::{create_or_retrieve_view, prune_views, reduced_motion_enabled},
 };
 use meliora_core::sync::RecoveredMutex;
@@ -49,8 +43,6 @@ use meliora_library::{
     types::{DBString, Playlist, PlaylistType, Track},
 };
 use meliora_playback::queue::QueueItemData;
-
-use crate::ui::design::ICON_LG;
 
 #[allow(dead_code)]
 pub(crate) mod layout;
@@ -63,14 +55,14 @@ mod song_table_layout;
 use self::{
     layout::{
         FALLBACK_PAGE_HEIGHT, FALLBACK_PAGE_WIDTH, PlaylistCoverSource,
-        compute_playlist_header_layout, select_first_track_cover,
+        select_first_track_cover,
     },
     listenfree_header::{
         PlaylistHeaderProps, TrackListingProvider, render_listenfree_playlist_header,
     },
     song_table::{PlaylistSongRow, next_sort_method_for_column, render_song_table_header},
     song_table_layout::{
-        SongNavAction, SongTableColumn, SongTableLayout, TABLE_BOTTOM_MARGIN, TABLE_MAX_WIDTH,
+        SongNavAction, SongTableColumn, SongTableLayout, TABLE_BOTTOM_MARGIN,
         compute_song_table_layout, fallback_table_width, resolve_nav_action, table_inset_x,
     },
 };
@@ -373,11 +365,8 @@ impl PlaylistView {
             }
 
             let list_id: gpui::ElementId = format!("playlist-{}", playlist_id).into();
-            let initial_full_width = crate::ui::util::full_width_enabled(cx);
-            let initial_table_metrics = compute_song_table_layout(fallback_table_width(
-                FALLBACK_PAGE_WIDTH,
-                initial_full_width,
-            ));
+            let initial_table_metrics =
+                compute_song_table_layout(fallback_table_width(FALLBACK_PAGE_WIDTH, true));
             let config =
                 DragDropListConfig::new(list_id.clone(), px(initial_table_metrics.row_height));
             let drag_drop_manager = DragDropListManager::new(cx, config);
@@ -1123,12 +1112,9 @@ impl Render for PlaylistView {
         let cn=language.is_empty()||language.starts_with("zh");
         let no_match=if cn{"未找到相关歌曲"}else{"No matching songs"};
         let filter_error=if cn{"暂时无法筛选歌单，显示全部歌曲"}else{"Playlist filtering is unavailable; showing all songs"};
-        let full_width = crate::ui::util::full_width_enabled(cx);
-
         let (page_w, page_h) = self
             .measured_size
             .unwrap_or((FALLBACK_PAGE_WIDTH, FALLBACK_PAGE_HEIGHT));
-        let header_metrics = compute_playlist_header_layout(page_w, page_h);
         let fallback_cover = self.cover_source;
         let album_labels = self.album_labels.clone();
         let table_layout = self.table_layout.clone();
@@ -1137,11 +1123,7 @@ impl Render for PlaylistView {
         let selected_item_id = self.selected_item_id.clone();
         let list_focused = self.list_focused.clone();
         let table_focus_handle = self.focus_handle.clone();
-        let table_inset = table_inset_x(if full_width {
-            page_w
-        } else {
-            page_w.min(TABLE_MAX_WIDTH)
-        });
+        let table_inset = table_inset_x(page_w);
 
         let view_weak = cx.entity().downgrade();
         let pending_size = self.pending_measured_size.clone();
@@ -1180,45 +1162,6 @@ impl Render for PlaylistView {
             )
             .size_full(),
         );
-
-        let entity = cx.entity();
-        let mut sort_dropdown = dropdown("playlist-sort-dropdown")
-            .w(px(header_metrics.sort_dropdown_width))
-            .flex_shrink_0()
-            .selected(Self::base_sort(current_sort))
-            .on_change(move |method: &PlaylistTrackSortMethod, _, cx| {
-                entity.update(cx, |this, cx| {
-                    this.update_sort_method(*method, cx);
-                });
-            });
-        for method in BASE_SORT_METHODS {
-            sort_dropdown = sort_dropdown.option(method, sort_method_label(method));
-        }
-
-        let sort_direction_button: Option<AnyElement> = (!is_custom_sort).then(|| {
-            let is_desc = Self::is_descending(self.sort_method);
-            button()
-                .id("playlist-sort-direction-button")
-                .size(ButtonSize::Large)
-                .on_click(cx.listener(|this: &mut PlaylistView, _, _, cx| {
-                    this.toggle_sort_order(cx);
-                }))
-                .child(
-                    icon(if is_desc {
-                        SORT_DESCENDING
-                    } else {
-                        SORT_ASCENDING
-                    })
-                    .text_color(theme.text_secondary)
-                    .size(ICON_LG),
-                )
-                .tooltip(if is_desc {
-                    build_tooltip(tr!("SORT_ASCENDING", "Sort Ascending"))
-                } else {
-                    build_tooltip(tr!("SORT_DESCENDING", "Sort Descending"))
-                })
-                .into_any_element()
-        });
 
         let queue_provider: TrackListingProvider = {
             // CollectionPage.qml sends header play/shuffle the complete
@@ -1284,8 +1227,6 @@ impl Render for PlaylistView {
                 page_height: page_h,
                 queue_provider,
                 download_action,
-                sort_direction_button,
-                sort_dropdown: sort_dropdown.into_any_element(),
             },
             &theme,
             window,
@@ -1408,10 +1349,9 @@ impl Render for PlaylistView {
                             .flex()
                             .flex_col()
                             .w_full()
-                            .when(!full_width, capped_table_width)
                             .flex_1()
                             .min_h(px(0.0))
-                            .mt(px(header_metrics.list_top_gap))
+                            .mt(px(layout::LIST_TOP_GAP))
                             .px(px(table_inset))
                             .pb(px(TABLE_BOTTOM_MARGIN))
                             .child(
