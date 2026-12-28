@@ -274,7 +274,10 @@ fn parse_icecast(bytes: &[u8]) -> Result<Vec<Row>, CatalogError> {
             _ => {}
         }
     }
-    if !root || !closed {
+    // A bare <directory></directory> is an unavailable upstream feed.
+    // Do not cache it for 30 minutes or replace the last usable directory.
+    // A genuine zero-match user filter is handled separately in filtered().
+    if !root || !closed || result.is_empty() {
         return Err(CatalogError::UnsupportedResponse);
     }
     result.sort_by_cached_key(|r| r.title.to_lowercase());
@@ -636,6 +639,8 @@ mod tests {
         let s=br#"<directory><entry><server_name>A &amp; B</server_name><listen_url>https://example.test/stream</listen_url><genre>Talk</genre><bitrate>64</bitrate></entry><entry><server_name>dup</server_name><listen_url>https://example.test/stream</listen_url></entry><entry><server_name>bad</server_name><listen_url>file:///private</listen_url></entry></directory>"#;
         let rows = parse_icecast(s).unwrap();
         assert_eq!(rows.len(), 1);
+        assert!(parse_icecast(b"<directory></directory>").is_err());
+        assert_eq!(filtered(&rows, "missing", 1, vec![]).total, Some(0));
         assert_eq!(rows[0].title, "A & B");
         let cdata=parse_icecast(b"<directory><entry><server_name><![CDATA[A & B]]></server_name><listen_url>https://example.test/live</listen_url></entry></directory>").unwrap();
         assert_eq!(cdata[0].title, "A & B");
