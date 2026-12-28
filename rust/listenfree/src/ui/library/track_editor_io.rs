@@ -352,7 +352,9 @@ pub(super) fn save_matched_lyrics(snapshot:&Snapshot,raw:String)->Result<bool> {
 }
 pub(crate) fn embedded_lyrics(path:&Path)->Result<String>{
     local_regular(path)?;
-    Ok(fields(&lofty::read_from_path(path)?).lyrics)
+    let options = lofty::config::ParseOptions::new().read_cover_art(false).read_properties(false);
+    let tagged = lofty::probe::Probe::open(path)?.options(options).read()?;
+    Ok(fields(&tagged).lyrics)
 }
 pub(super) fn already_matched(path:&Path,raw:&str)->Result<bool>{
     if embedded_lyrics(path)?!=raw{return Ok(false);}
@@ -546,6 +548,37 @@ mod tests {
             assert_eq!(parsed[0].words[0].time_ms,1002);
             assert_eq!(parsed[0].translation.as_deref(),Some("synthetic display"));
             assert_eq!(parsed[0].romanization.as_deref(),Some("he cheng"));
+        }
+    }
+
+    #[tokio::test]
+    async fn player_reads_word_times_from_tags_behind_a_flattened_local_lrc() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use crate::ui::lyrics::Lyrics;
+        let (dir, pool) = meliora_library::testing::create_test_pool("local-lyric-recovery").await;
+        let timed = "[00:01.238]<0,220>サン<220,310>プル\n[00:03.001]<0,120>Sample <125,80>A";
+        let side = "[00:01.23]サンプル\n[00:01.23]样本\n[00:01.23]sanpuru\n[00:03.00]Sample A\n[00:03.00]样本甲";
+        for (index, name) in ["fixture.flac", "fixture.mp3"].into_iter().enumerate() {
+            let path = dir.join(format!("{index}-{name}"));
+            let lrc = path.with_extension("lrc");
+            fs::write(&path, fixture(name)).unwrap();
+            let snapshot = read_track(17, &path).unwrap();
+            let raw = format!("[awlrc:awlrc:{}]", STANDARD.encode(timed));
+            save_matched_lyrics(&snapshot, raw).unwrap();
+            fs::write(&lrc, side).unwrap();
+            let before = fs::read(&path).unwrap();
+            let (original, parsed) = Lyrics::load_lyrics_off_thread(&pool, path.clone()).await;
+            let rows = parsed.unwrap();
+            assert_eq!(original.as_deref(), Some(side));
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].text.as_str(), "サンプル");
+            assert_eq!(rows[0].words[1].time_ms, 1458);
+            assert_eq!(rows[0].romanization.as_deref(), Some("sanpuru"));
+            assert_eq!(rows[1].text.as_str(), "Sample A");
+            assert_eq!(rows[1].words[1].time_ms, 3126);
+            assert_eq!(rows[1].translation.as_deref(), Some("样本甲"));
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(fs::read_to_string(lrc).unwrap(), side);
         }
     }
 

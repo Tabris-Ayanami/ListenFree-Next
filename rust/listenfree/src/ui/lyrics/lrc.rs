@@ -25,6 +25,71 @@ pub struct LrcLine {
     pub words: Vec<LrcWord>,
 }
 
+/// All playback cursors use the last row at or before the clock. As in
+/// parseTimedLyrics (kuwo_lyrics.h), a timestamp has one focusable row.
+/// A flattened .lrc can put translations/readings after the entire song.
+pub(super) fn focus_rows(mut lines: Vec<LrcLine>) -> Vec<LrcLine> {
+    // Stable sort keeps the author's order for equally informative rows.
+    lines.sort_by_key(|row| (row.time_ms, row.text.trim().is_empty(), row.words.is_empty()));
+    lines.dedup_by(|extra, main| {
+        if main.time_ms != extra.time_ms {
+            return false;
+        }
+        let text = extra.text.trim();
+        if text.is_empty() || text == main.text.trim()
+            || Some(text) == main.translation.as_deref()
+            || Some(text) == main.romanization.as_deref()
+        {
+            return true;
+        }
+        // The application writes flattened LRC in original/translation/reading
+        // order. A Latin reading can also appear without a Chinese translation.
+        let kana = main.text.chars().any(|c| matches!(c, 'ぁ'..='ヿ' | 'ｦ'..='ﾟ'));
+        let latin = text.chars().any(|c| c.is_ascii_alphabetic())
+            && text.chars().all(|c| !c.is_alphabetic() || c <= 'ɏ');
+        if main.romanization.is_none() && latin && (kana || main.translation.is_some()) {
+            main.romanization = Some(extra.text.clone());
+        } else if main.translation.is_none() {
+            main.translation = Some(extra.text.clone());
+        }
+        true
+    });
+    lines
+}
+
+/// An enhanced LRC marker is an absolute media timestamp, not an LX
+/// offset. Only pairs of supplied boundaries yield a timed span.
+fn enhanced_lrc(body: &str) -> Option<(SharedString, Vec<LrcWord>)> {
+    let marker = |tag: &str| {
+        let (m, rest) = tag.split_once(':')?;
+        let (s, _) = rest.split_once('.').unwrap_or((rest, ""));
+        (m.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().ok()? < 60)
+            .then(|| parse_time_tag(tag))?
+    };
+    let mut rest = body;
+    let mut text = String::new();
+    let mut words = Vec::new();
+    while !rest.is_empty() {
+        let (tag, tail) = rest.strip_prefix('<')?.split_once('>')?;
+        let start = marker(tag)?;
+        if tail.is_empty() { break; }
+        let end = tail.find('<').unwrap_or(tail.len());
+        let word = &tail[..end];
+        rest = &tail[end..];
+        let duration_ms = if rest.is_empty() {
+            // A final word without an end marker has an onset, no known duration.
+            0
+        } else {
+            marker(rest[1..].split_once('>')?.0)?.checked_sub(start)?
+        };
+        if !word.is_empty() {
+            text.push_str(word);
+            words.push(LrcWord { time_ms: start, duration_ms, text: word.into() });
+        }
+    }
+    (!words.is_empty()).then(|| (text.into(), words))
+}
+
 /// 解析形如 `mm:ss.xx` / `mm:ss.xxx`，以及旧版 LRC 常见的无小数秒 `mm:ss`
 /// 的时间标签（无小数部分按 0ms 接受——曾因整行被拒导致整首降级纯文本）。
 /// 返回毫秒时间；格式非法时返回 `None`。
@@ -75,7 +140,17 @@ fn parse_lrc_line(line: &str) -> Option<Vec<LrcLine>> {
         return None;
     }
 
-    let text: SharedString = rest.trim().into();
+    let rest = rest.trim();
+    if timestamps.len() == 1 && rest.starts_with('<') {
+        if let Some((text, words)) = enhanced_lrc(rest) {
+            return Some(vec![LrcLine { time_ms: timestamps[0], text, words,
+                translation: None, romanization: None }]);
+        }
+        // A malformed sibling or multi-stamp line must not discard the
+        // valid LX timing in this line.
+        if let Some(lines) = parse_lxlyric(line) { return Some(lines); }
+    }
+    let text: SharedString = rest.into();
     Some(
         timestamps
             .into_iter()
@@ -102,18 +177,6 @@ pub fn parse_lrc(content: &str) -> Option<Vec<LrcLine>> {
 
     for line in content.lines() {
         let line = line.trim();
-        if line.is_empty() {
-            if let Some(last) = lines.last() {
-                lines.push(LrcLine {
-                    time_ms: last.time_ms,
-                    text: SharedString::default(),
-                    translation: None,
-                    romanization: None,
-                    words: Vec::new(),
-                });
-            }
-            continue;
-        }
         if let Some(parsed) = parse_lrc_line(line) {
             lines.extend(parsed);
         }
@@ -123,20 +186,7 @@ pub fn parse_lrc(content: &str) -> Option<Vec<LrcLine>> {
         return None;
     }
 
-    lines.sort_by_key(|l| l.time_ms);
-    // Embedded and sidecar LRC can repeat an identical row at the same time.
-    // Keep genuine later repetitions, distinct translations at the same
-    // timestamp, and explicit blank spacers. Dedup only exact nonempty rows.
-    let mut timestamp = None;
-    let mut seen = std::collections::HashSet::new();
-    lines.retain(|line| {
-        if timestamp != Some(line.time_ms) {
-            timestamp = Some(line.time_ms);
-            seen.clear();
-        }
-        line.text.is_empty() || seen.insert(line.text.clone())
-    });
-    Some(lines)
+    Some(focus_rows(lines))
 }
 
 /// LX source word timing, distinct from KRC's three-number tags.
@@ -216,8 +266,7 @@ pub fn parse_lxlyric(content: &str) -> Option<Vec<LrcLine>> {
     if !has_timing {
         return None;
     }
-    result.sort_by_key(|line| line.time_ms);
-    Some(result)
+    Some(focus_rows(result))
 }
 
 /// Source-provider boundary: malformed or omitted LX timing falls back to
@@ -241,7 +290,7 @@ pub(crate) fn parse_kuwo_timed(content: &str) -> Option<Vec<LrcLine>> {
     let half_up = |v: i128, d: u64| -> Option<u64> {
         u64::try_from((v.abs() + i128::from(d / 2)) / i128::from(d)).ok()
     };
-    let mut rows = std::collections::BTreeMap::<u64,LrcLine>::new();
+    let mut rows = Vec::new();
     let mut has_words = false;
     for raw in content.lines() {
         let mut body = raw.trim();
@@ -277,12 +326,6 @@ pub(crate) fn parse_kuwo_timed(content: &str) -> Option<Vec<LrcLine>> {
         }
         line_text.push_str(rest);
         for start in stamps {
-            if let Some(previous) = rows.get_mut(&start) {
-                if previous.text.as_str() != line_text.trim() {
-                    previous.translation = Some(line_text.trim().into());
-                }
-                continue;
-            }
             let mut words: Vec<LrcWord> = Vec::new();
             for &(offset,duration,text) in &pieces {
                 let time_ms = start.checked_add(offset)?;
@@ -294,11 +337,11 @@ pub(crate) fn parse_kuwo_timed(content: &str) -> Option<Vec<LrcLine>> {
                 words.push(LrcWord {time_ms,duration_ms:duration,text:text.into()});
             }
             has_words |= !words.is_empty();
-            rows.insert(start,LrcLine {time_ms:start,text:line_text.trim().into(),translation:None,romanization:None,words});
+            rows.push(LrcLine {time_ms:start,text:line_text.trim().into(),translation:None,romanization:None,words});
         }
     }
     // Do not misrepresent an empty or malformed encrypted file as karaoke.
-    has_words.then(||rows.into_values().collect())
+    has_words.then(||focus_rows(rows))
 }
 
 /// Attach independent subtitle tracks at their exact original timestamp.
@@ -311,6 +354,30 @@ fn attach_secondary(lines: &mut [LrcLine], source: Option<&str>, romanization: b
         if let Some(found) = aux.get(index).filter(|a| a.time_ms == line.time_ms && !a.text.is_empty()) {
             if romanization { line.romanization = Some(found.text.clone()); }
             else { line.translation = Some(found.text.clone()); }
+        }
+    }
+}
+
+/// Downloads write centisecond LRC beside millisecond AWLRC. Only enrich
+/// matching originals, never replace sidecar text or infer word durations.
+pub(super) fn restore_matching_timing(rows: &mut [LrcLine], embedded: Vec<LrcLine>) {
+    let mut tracks = embedded.into_iter().peekable();
+    for row in rows {
+        if row.text.is_empty() || !row.words.is_empty() { continue; }
+        while tracks.peek().is_some_and(|other| other.time_ms < row.time_ms) {
+            tracks.next();
+        }
+        let Some(other) = tracks.peek() else { break; };
+        if other.time_ms / 10 * 10 != row.time_ms && other.time_ms != row.time_ms { continue; }
+        if row.text.trim() != other.text.trim() || other.words.is_empty() { continue; }
+        let matched = tracks.next().unwrap();
+        row.words = matched.words;
+        // The embedded bundle explicitly labels these fields. Preserve
+        // an edited sidecar, including an intentionally removed translation.
+        if matched.romanization.is_some() && matched.romanization == row.translation
+            && row.romanization.is_none()
+        {
+            row.romanization = row.translation.take();
         }
     }
 }
@@ -351,7 +418,7 @@ pub(crate) fn parse_awlrc_bundle(content: &str) -> Option<Vec<LrcLine>> {
 
 /// Attach the provider's independent LRC streams only at the exact original
 /// timestamp. A missing translation/reading is not guessed or moved to a
-/// different line. Retain same-time primary rows in their original order.
+/// different line. Explicit tracks take priority over flattened auxiliary rows.
 #[cfg(feature = "online_sources")]
 pub(crate) fn parse_authorized_lyrics(
     lyrics: &meliora_core::online_sources::lx_resolver::LxLyrics,
@@ -692,14 +759,14 @@ mod tests {
     }
 
     #[test]
-    fn parse_lrc_duplicates_previous_timestamp_for_blank_lines() {
-        let parsed = parse_lrc("[00:01.00]Hello\n\n[00:02.00]World").unwrap();
+    fn untimed_blank_does_not_steal_focus_but_timed_pause_survives() {
+        let parsed = parse_lrc("[00:01.00]Hello\n\n[00:01.50]\n[00:02.00]World").unwrap();
 
         assert_eq!(
             line_tuples(parsed),
             vec![
                 (1_000, "Hello".to_string()),
-                (1_000, String::new()),
+                (1_500, String::new()),
                 (2_000, "World".to_string()),
             ]
         );
@@ -708,16 +775,55 @@ mod tests {
     #[test]
     fn exact_duplicate_rows_do_not_remove_later_repeats_or_same_time_translation() {
         let parsed = parse_lrc("[00:01]合成重复行\n[00:01]同一时刻译文\n[00:01]合成重复行\n[00:05]合成重复行\n[00:05][00:05]合成重复行\n\n[00:09]后续").unwrap();
+        assert_eq!(parsed[0].translation.as_deref(), Some("同一时刻译文"));
         assert_eq!(
             line_tuples(parsed),
             vec![
                 (1000, "合成重复行".into()),
-                (1000, "同一时刻译文".into()),
                 (5000, "合成重复行".into()),
-                (5000, String::new()),
                 (9000, "后续".into())
             ]
         );
+    }
+
+    #[test]
+    fn local_multilingual_rows_keep_original_focus_and_word_clock() {
+        let raw = "[00:01.00]测试编号\n[00:01.00]<0,210>テスト<230,350>番号\n\
+                   [00:02.50]<0,400>Sample <450,300>B\n[00:01.00]tesuto bangō\n\
+                   [00:02.50]样本乙\n[00:02.50]\n";
+        let rows = super::parse_source_lyrics(raw, Some(raw)).unwrap();
+        assert_eq!(rows.len(), 2);
+        for (time, expected, word_start) in [(1200,"テスト番号",1230), (2950,"Sample B",2950)] {
+            let row = &rows[rows.partition_point(|r| r.time_ms <= time) - 1];
+            assert_eq!(row.text.as_str(), expected);
+            assert_eq!(row.words[1].time_ms, word_start);
+        }
+        assert_eq!(rows[0].translation.as_deref(), Some("测试编号"));
+        assert_eq!(rows[0].romanization.as_deref(), Some("tesuto bangō"));
+        assert_eq!(rows[1].translation.as_deref(), Some("样本乙"));
+        assert_eq!(rows[1].romanization, None);
+    }
+
+    #[test]
+    fn enhanced_lrc_boundaries_survive_sibling_lines_and_blank_separators() {
+        let rows = parse_lrc("[00:02]<00:02.015>Sample <00:02.440>C<00:02.98>\n\n[00:02]样本丙\n[00:03]Sample D").unwrap();
+        assert_eq!(rows[0].text.as_str(), "Sample C");
+        assert_eq!(rows[0].words[0].duration_ms, 425);
+        assert_eq!(rows[0].words[1].time_ms, 2440);
+        assert_eq!(rows[0].words[1].duration_ms, 540);
+        assert_eq!(rows[0].translation.as_deref(), Some("样本丙"));
+        assert!(rows[1].words.is_empty());
+    }
+
+    #[test]
+    fn flattened_sidecar_recovers_only_identical_embedded_timing() {
+        let mut side = parse_lrc("[00:01.23]サンプル\n[00:01.23]样本\n[00:01.23]sanpuru\n[00:02]Edited\n[00:03]Later").unwrap();
+        let full = super::parse_lxlyric("[00:01.239]<0,120>サン<120,240>プル\n[00:02]<0,30>Other\n[00:03.010]<0,40>Later").unwrap();
+        super::restore_matching_timing(&mut side, full);
+        assert_eq!(side[0].words[1].time_ms, 1359);
+        assert_eq!(side[0].translation.as_deref(), Some("样本"));
+        assert_eq!(side[0].romanization.as_deref(), Some("sanpuru"));
+        assert!(side[1].words.is_empty() && side[2].words.is_empty());
     }
 
     #[test]

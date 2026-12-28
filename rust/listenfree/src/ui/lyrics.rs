@@ -542,8 +542,23 @@ impl Lyrics {
         if let Some(bytes) = read_lyric_file(&path.with_extension("lrc")).await {
             let raw = meliora_core::media::text::decode_sidecar_text(&bytes);
             if !raw.trim().is_empty() {
-                let parsed = parse_lyrics(&raw).map(Arc::new);
-                return (Some(raw), parsed);
+                let mut parsed = parse_lyrics(&raw);
+                if let Some(rows) = parsed.as_mut()
+                    && rows.iter().any(|r| !r.text.is_empty() && r.words.is_empty())
+                {
+                    // Scan metadata already prefers the LRC, so querying the
+                    // lyrics table would just read this same flattened file.
+                    // Read the original tag once on the blocking pool, never
+                    // on a render tick. A different local edit always wins.
+                    let audio = path.clone();
+                    let embedded = meliora_core::RUNTIME.spawn_blocking(move || {
+                        let tag = crate::ui::library::track_editor_io::embedded_lyrics(&audio).ok()?;
+                        if tag.len() > 8 * 1024 * 1024 || !(tag.contains('<') || tag.contains("[awlrc:")) { return None; }
+                        parse_lyrics(&tag)
+                    }).await.ok().flatten();
+                    if let Some(full) = embedded { lrc::restore_matching_timing(rows, full); }
+                }
+                return (Some(raw), parsed.map(Arc::new));
             }
         }
         let content = match meliora_library::db::get_track_by_path(pool, &path)

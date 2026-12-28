@@ -139,8 +139,7 @@ pub fn parse_krc(content: &str) -> Option<Vec<LrcLine>> {
         return None;
     }
 
-    lines.sort_by_key(|line| line.time_ms);
-    Some(lines)
+    Some(super::lrc::focus_rows(lines))
 }
 
 /// base64 解码并解析 `[language:]` 的 JSON；静默忽略坏块。
