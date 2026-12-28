@@ -408,9 +408,27 @@ pub(crate) fn parse_awlrc_bundle(content: &str) -> Option<Vec<LrcLine>> {
     let [words, plain, translation, romanization] = tracks;
     // Prefer actual timed words, then a valid independently supplied plain LRC,
     // then the original appended LRC. The format is backward compatible.
-    let mut lines = words.as_deref().and_then(|text| parse_kuwo_timed(text).or_else(|| parse_lxlyric(text)))
-        .or_else(|| plain.as_deref().and_then(parse_lrc))
-        .or_else(|| parse_lrc(tail))?;
+    let timed = words.as_deref().and_then(|text| parse_kuwo_timed(text).or_else(|| parse_lxlyric(text)));
+    let ordinary = plain.as_deref().and_then(parse_lrc);
+    let mut lines = match (timed, ordinary) {
+        (Some(mut timed), Some(ordinary)) => {
+            // The download writer omits untimed rows from the word track.
+            // Keep the full millisecond LRC timeline, not the rounded tail.
+            let mut i = 0;
+            let mut missing = Vec::new();
+            for row in ordinary {
+                while i < timed.len() && timed[i].time_ms < row.time_ms { i += 1; }
+                if i == timed.len() || timed[i].time_ms != row.time_ms { missing.push(row); }
+            }
+            if !missing.is_empty() {
+                timed.extend(missing);
+                timed.sort_unstable_by_key(|r| r.time_ms);
+            }
+            timed
+        }
+        (Some(rows), None) | (None, Some(rows)) => rows,
+        (None, None) => parse_lrc(tail)?,
+    };
     attach_secondary(&mut lines, translation.as_deref(), false);
     attach_secondary(&mut lines, romanization.as_deref(), true);
     Some(lines)
@@ -459,6 +477,20 @@ mod awlrc_bundle_tests {
         assert!(parsed[1].translation.is_none());
         assert_eq!(parsed[1].romanization.as_deref(),Some("di er hang"));
         assert_eq!(parsed[1].words[0].time_ms,3009);
+    }
+    #[test]
+    fn partial_word_track_keeps_the_ordinary_lines_and_their_translation() {
+        let doc = pack(&[
+            ("lrc", "[00:01.234]Sample A\n[00:03]Sample B"),
+            ("awlrc", "[00:01.234]<0,140>Sample <140,90>A"),
+            ("tlrc", "[00:03]样本乙"),
+        ], "[00:01.23]Sample A");
+        let rows = parse_awlrc_bundle(&doc).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].words[1].time_ms, 1374);
+        assert_eq!(rows[1].text.as_str(), "Sample B");
+        assert_eq!(rows[1].translation.as_deref(), Some("样本乙"));
+        assert!(rows[1].words.is_empty());
     }
     #[test]
     fn original_kuwo_octal_tuple_timing_and_translation() {
