@@ -444,8 +444,7 @@ impl Header {
     pub(crate) fn route_search_focus(&self,cx:&App)->Option<FocusHandle>{
         if let Some(focus)=self.library_focus_handle(cx){return Some(focus);}
         #[cfg(feature="online_sources")]
-        if crate::ui::search::online_catalog::is_scope(cx)||crate::ui::library::radio_host::is_scope(cx)
-            ||crate::ui::library::online_playlist_host::is_scope(cx){
+        if crate::ui::search::online_catalog::is_scope(cx)||crate::ui::library::radio_host::is_scope(cx){
             return Some(self.online_focus_handle(cx));
         }
         None
@@ -456,7 +455,7 @@ impl Header {
     }
     pub fn online_filter_is_focused(&self,window:&Window,cx:&App)->bool{
         #[cfg(feature="online_sources")]
-        { (crate::ui::search::online_catalog::is_scope(cx)||crate::ui::library::radio_host::is_scope(cx)||crate::ui::library::online_playlist_host::is_scope(cx))
+        { (crate::ui::search::online_catalog::is_scope(cx)||crate::ui::library::radio_host::is_scope(cx))
             && self.online_filter.read(cx).focus_handle(cx).is_focused(window) }
         #[cfg(not(feature="online_sources"))]
         {let _=(window,cx);false}
@@ -499,8 +498,13 @@ impl Header {
         }).unwrap_or_else(||self.online_filter.read(cx).content.to_string());
         self.suggestion_state.clear();
         if crate::ui::library::radio_host::is_scope(cx){crate::ui::library::radio_host::filter_text(&query,cx);}
-        else if crate::ui::library::online_playlist_host::is_scope(cx){crate::ui::library::online_playlist_host::filter_text(&query,cx);}
-        else{crate::ui::search::online_catalog::submit(&query,cx);}
+        else {
+            let query = query.trim();
+            if self.online_filter.read(cx).content.as_ref() != query {
+                self.online_filter.update(cx, |input,cx| input.set_value(cx,query.to_owned().into()));
+            }
+            crate::ui::search::online_catalog::submit(query,cx);
+        }
         window.blur();
         cx.notify();
     }
@@ -642,7 +646,6 @@ impl Header {
                 input.update(cx,|input,cx|input.set_placeholder_contrast(palette::IntoColor::into_color(rgb(0xaab4c2)),palette::IntoColor::into_color(rgb(0x646b73)),cx));
                 cx.subscribe(&input,move |this:&mut Header,_,text:&SharedString,cx| {
                     if crate::ui::library::radio_host::is_scope(cx) { crate::ui::library::radio_host::filter_text(text.as_ref(),cx); }
-                    else if crate::ui::library::online_playlist_host::is_scope(cx) {crate::ui::library::online_playlist_host::filter_text(text.as_ref(),cx);}
                     else{this.request_suggestions(text.as_ref(),cx);}
                 }).detach();
                 input
@@ -659,8 +662,11 @@ impl Header {
                     let query=crate::ui::library::radio_host::current_query(cx).unwrap_or_default();
                     if this.online_filter.read(cx).content.as_ref()!=query { this.online_filter.update(cx,|input,cx|input.set_value(cx,query.into())); }
                 } else if nav.read(cx).current()==ViewSwitchMessage::OnlinePlaylists {
-                    let query=crate::ui::library::online_playlist_host::current_query(cx).unwrap_or_default();
-                    if this.online_filter.read(cx).content.as_ref()!=query {this.online_filter.update(cx,|input,cx|input.set_value(cx,query.into()));}
+                    // AppShell.qml:173–186. Returning to the directory restores
+                    // the unfiltered page, never the submitted search text.
+                    if !this.online_filter.read(cx).content.is_empty() {
+                        this.online_filter.update(cx,|input,cx|input.set_value(cx,SharedString::default()));
+                    }
                 } else if nav.read(cx).current()==ViewSwitchMessage::OnlineSearch {
                     if let Some(query)=crate::ui::search::online_catalog::current_query(cx) {
                         if this.online_filter.read(cx).content.as_ref()!=query {
@@ -717,7 +723,7 @@ impl Render for Header {
         let _render = crate::tally_render(crate::RenderedView::Header);
         let mosaic=crate::ui::library::album_view::mosaic_host::mosaic_active(cx);
         #[cfg(feature = "online_sources")]
-        let online_active=crate::ui::search::online_catalog::is_scope(cx)||crate::ui::library::radio_host::is_scope(cx)||crate::ui::library::online_playlist_host::is_scope(cx);
+        let online_active=crate::ui::search::online_catalog::is_scope(cx)||crate::ui::library::radio_host::is_scope(cx);
         #[cfg(not(feature = "online_sources"))]
         let online_active=false;
         let library_active=library_filter_scope(cx).is_some();
@@ -958,7 +964,7 @@ impl Render for Header {
             .child(
                 {
                 #[cfg(feature = "online_sources")]
-                let online_scope=crate::ui::search::online_catalog::is_scope(cx)||crate::ui::library::radio_host::is_scope(cx)||crate::ui::library::online_playlist_host::is_scope(cx);
+                let online_scope=crate::ui::search::online_catalog::is_scope(cx)||crate::ui::library::radio_host::is_scope(cx);
                 #[cfg(not(feature = "online_sources"))]
                 let online_scope=false;
                 if online_scope {

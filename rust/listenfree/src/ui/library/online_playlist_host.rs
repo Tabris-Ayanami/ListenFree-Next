@@ -12,19 +12,16 @@ impl Global for GlobalPlaylists {}
 pub fn is_scope(cx: &App) -> bool {
     cx.global::<Models>().switcher_model.read(cx).current() == ViewSwitchMessage::OnlinePlaylists
 }
-pub fn current_query(cx: &App) -> Option<String> {
-    cx.try_global::<GlobalPlaylists>()
-        .map(|g| g.0.read(cx).state.filter_text.clone())
-}
-pub fn filter_text(text: &str, cx: &mut App) {
-    if is_scope(cx) {
-        host(cx).update(cx, |this, cx| {
-            let q: String = text.chars().filter(|c| !c.is_control()).take(160).collect();
-            if this.state.filter_text != q {
-                this.state.filter_text = q;
-                this.sync(cx)
-            }
-        })
+pub(crate) fn search_platform(cx: &App) -> crate::ui::search::listenfree_online_toolbar::SearchPlatform {
+    use crate::ui::search::listenfree_online_toolbar::SearchPlatform;
+    let platform = cx.try_global::<GlobalPlaylists>()
+        .map(|g| g.0.read(cx).state.platform).unwrap_or_default();
+    match platform {
+        OnlinePlaylistProvider::Kw => SearchPlatform::Kw,
+        OnlinePlaylistProvider::Kg => SearchPlatform::Kg,
+        OnlinePlaylistProvider::Tx => SearchPlatform::Tx,
+        OnlinePlaylistProvider::Wy => SearchPlatform::Wy,
+        OnlinePlaylistProvider::Mg => SearchPlatform::Mg,
     }
 }
 pub fn host(cx: &mut App) -> Entity<OnlinePlaylistHost> {

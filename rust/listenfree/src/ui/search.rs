@@ -44,7 +44,7 @@ impl SearchView {
                 }
 
                 #[cfg(feature = "online_sources")]
-                if online_catalog::is_scope(cx) || crate::ui::library::radio_host::is_scope(cx) || crate::ui::library::online_playlist_host::is_scope(cx) {
+                if online_catalog::is_scope(cx) || crate::ui::library::radio_host::is_scope(cx) {
                     cx.defer(|cx| {
                         if let Some(main)=super::app::find_main_window(cx) {
                             let _=main.update(cx,|main,window,cx| {

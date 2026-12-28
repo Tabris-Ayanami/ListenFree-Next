@@ -97,7 +97,7 @@ pub(crate) fn open_saved_collection(key: SavedKey, cx: &mut App) {
     });
 }
 fn is_online_search_route(route:ViewSwitchMessage)->bool{
-    matches!(route,ViewSwitchMessage::OnlineDiscover|ViewSwitchMessage::OnlineSearch)
+    matches!(route,ViewSwitchMessage::OnlineDiscover|ViewSwitchMessage::OnlineSearch|ViewSwitchMessage::OnlinePlaylists)
 }
 pub(crate) fn is_scope(cx: &App) -> bool {
     is_online_search_route(cx.global::<Models>().switcher_model.read(cx).current())
@@ -105,7 +105,12 @@ pub(crate) fn is_scope(cx: &App) -> bool {
 /// Cheap current provider snapshot, no lazy host creation or network request.
 pub(crate) fn suggestion_provider(cx:&App)->Option<CatalogProvider>{
     if !is_scope(cx){return None;}
-    match cx.try_global::<CatalogHost>().map(|h|h.0.read(cx).state.platform).unwrap_or_default(){
+    let platform = if crate::ui::library::online_playlist_host::is_scope(cx) {
+        crate::ui::library::online_playlist_host::search_platform(cx)
+    } else {
+        cx.try_global::<CatalogHost>().map(|h|h.0.read(cx).state.platform).unwrap_or_default()
+    };
+    match platform {
         SearchPlatform::Kw=>Some(CatalogProvider::Kuwo),
         SearchPlatform::Kg=>Some(CatalogProvider::Kugou),
         SearchPlatform::Mg=>Some(CatalogProvider::Migu),
@@ -118,17 +123,34 @@ pub(crate) fn current_query(cx: &App) -> Option<String> {
     cx.try_global::<CatalogHost>()
         .map(|host| host.0.read(cx).query.clone())
 }
+// AppShell.qml:419–449. A directory search is a single request on the
+// selected platform. Local playlist details remain private route filters.
+fn search_destination(route: ViewSwitchMessage, previous: Option<ViewSwitchMessage>,
+                      query: &str) -> Option<ViewSwitchMessage> {
+    use ViewSwitchMessage::{Back, OnlinePlaylists, OnlineSearch};
+    if !is_online_search_route(route) { return None; }
+    if query.trim().is_empty() {
+        return (route == OnlineSearch && previous == Some(OnlinePlaylists)).then_some(Back);
+    }
+    Some(OnlineSearch)
+}
+
 pub(crate) fn submit(query: &str, cx: &mut App) {
-    if !is_scope(cx) {
-        return;
-    }
-    let query = query.trim();
-    if query.is_empty() {
-        return;
-    }
-    host(cx).update(cx, |this, cx| this.submit(query, cx));
     let nav = cx.global::<Models>().switcher_model.clone();
-    nav.update(cx, |_, cx| cx.emit(ViewSwitchMessage::OnlineSearch));
+    let route = nav.read(cx).current();
+    let query = query.trim();
+    let Some(destination) = search_destination(route, nav.read(cx).previous(), query) else { return; };
+    let playlist = (route == ViewSwitchMessage::OnlinePlaylists)
+        .then(|| crate::ui::library::online_playlist_host::search_platform(cx));
+    host(cx).update(cx, |this, cx| {
+        if let Some(platform) = playlist {
+            this.state.platform = platform;
+            this.state.category = SearchCategory::Playlists;
+        }
+        // request() cancels the old generation and skips I/O for an empty query.
+        this.submit(query, cx);
+    });
+    nav.update(cx, |_, cx| cx.emit(destination));
 }
 
 fn search_provider_hint(query:&str)->Option<SearchPlatform>{
@@ -146,6 +168,24 @@ fn search_provider_hint(query:&str)->Option<SearchPlatform>{
 }
 #[cfg(test)]
 mod history_provider_tests {
+    use super::{search_destination,ViewSwitchMessage};
+    #[test]
+    fn playlist_directory_search_returns_without_uploading_local_filters() {
+        use ViewSwitchMessage::{OnlinePlaylists, OnlineSearch, OnlineDiscover, Back, Playlist, MyLists};
+        use meliora_ui_core::navigation::NavigationHistory;
+        let mut nav = NavigationHistory::new(OnlinePlaylists);
+        let submit = |nav: &NavigationHistory, text| search_destination(nav.current(), nav.previous(), text);
+        assert_eq!(submit(&nav, "  "), None);
+        assert!(nav.navigate(submit(&nav, "sample").unwrap()));
+        assert_eq!(nav.current(), OnlineSearch);
+        assert!(!nav.navigate(submit(&nav, "another").unwrap()));
+        assert_eq!(submit(&nav, " "), Some(Back));
+        assert_eq!(nav.go_back(), Some(OnlinePlaylists));
+        assert_eq!(search_destination(OnlineSearch, Some(OnlineDiscover), ""), None);
+        assert_eq!(search_destination(Playlist(12), None, "local"), None);
+        assert_eq!(search_destination(MyLists, None, "local"), None);
+    }
+
     use super::{search_provider_hint,SearchPlatform};
     #[test]
     fn pasted_service_link_uses_exact_original_provider(){
