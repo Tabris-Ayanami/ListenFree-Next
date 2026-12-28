@@ -559,7 +559,7 @@ mod tests {
         let timed = "[00:01.238]<0,220>サン<220,310>プル\n[00:03.001]<0,120>Sample <125,80>A";
         let side = "[00:01.23]サンプル\n[00:01.23]样本\n[00:01.23]sanpuru\n[00:03.00]Sample A\n[00:03.00]样本甲";
         for (index, name) in ["fixture.flac", "fixture.mp3"].into_iter().enumerate() {
-            let path = dir.join(format!("{index}-{name}"));
+            let path = dir.join(&format!("{index}-{name}"));
             let lrc = path.with_extension("lrc");
             fs::write(&path, fixture(name)).unwrap();
             let snapshot = read_track(17, &path).unwrap();
