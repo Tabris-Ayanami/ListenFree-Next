@@ -46,6 +46,8 @@ use gpui::{
 use crate::ui::{
     components::{
         button::{ButtonIntent, ButtonStyle, button},
+        icons::{SEARCH, icon},
+        input::TextInput,
         label::{Label, label as base_label},
         scrollbar::{ScrollableHandle, floating_scrollbar},
         window_chrome::window_chrome,
@@ -334,8 +336,9 @@ struct SettingsWindow {
     /// 跨切换存活；基本/外观/其他各有独立 `InterfaceSettings` 实体以免冲突。
     /// 均衡器与不可用占位页不入缓存，见 [`SettingsCategory::cacheable`]。
     cache: HashMap<SettingsCategory, SettingsSection>,
-    /// Reserved filter state matching `SettingsPage.qml` `filterText` for #36.
+    /// Live filter state matching `SettingsPage.qml` `filterText`.
     filter_text: String,
+    filter_input: Entity<TextInput>,
     sidebar_scroll_handle: ScrollHandle,
     scroll_handle: ScrollHandle,
     focus_handle: FocusHandle,
@@ -356,19 +359,36 @@ impl SettingsWindow {
             cache.insert(initial_category, active.clone());
         }
         store_active_frame_index(Some(initial_category));
-        cx.new(|_| Self {
-            active_category: Some(initial_category),
-            active: Some(active),
-            cache,
-            filter_text: String::new(),
-            sidebar_scroll_handle: ScrollHandle::new(),
-            scroll_handle: ScrollHandle::new(),
-            focus_handle,
-            pending_sidebar_reveal: Some(initial_category),
-            sidebar_reveal_attempts: 0,
-            first_render: true,
-            title_locale: None,
-            redraw: false,
+        cx.new(|cx| {
+            let filter_focus = cx.focus_handle();
+            let zh = cx
+                .global::<SettingsGlobal>()
+                .model
+                .read(cx)
+                .interface
+                .language
+                .starts_with("zh");
+            let placeholder: SharedString = if zh { "搜索设置" } else { "Search settings" }.into();
+            let filter_input = TextInput::new(cx, filter_focus, None, Some(placeholder), None);
+            cx.subscribe(&filter_input, |this: &mut Self, _, text: &SharedString, cx| {
+                this.set_filter_text(text.to_string(), cx);
+            })
+            .detach();
+            Self {
+                active_category: Some(initial_category),
+                active: Some(active),
+                cache,
+                filter_text: String::new(),
+                filter_input,
+                sidebar_scroll_handle: ScrollHandle::new(),
+                scroll_handle: ScrollHandle::new(),
+                focus_handle,
+                pending_sidebar_reveal: Some(initial_category),
+                sidebar_reveal_attempts: 0,
+                first_render: true,
+                title_locale: None,
+                redraw: false,
+            }
         })
     }
 
@@ -426,10 +446,8 @@ impl SettingsWindow {
         self.redraw = true;
     }
 
-    /// Reserved filter hook for #36 (`AppShell` search linkage).
     /// Applies `SettingsPage.qml` `matchingCategories` + `selectMatchingCategory`
     /// semantics and resets content scroll whenever the active category changes.
-    #[allow(dead_code)]
     pub(super) fn set_filter_text(
         &mut self,
         filter_text: impl Into<String>,
@@ -595,6 +613,8 @@ impl Render for SettingsWindow {
                 .into_any_element()
         };
 
+        let search_bg = rgba(if palette.is_dark { 0x35414b_cc } else { 0xffffff_d8 });
+        let search_border = rgba(if palette.is_dark { 0x59656e_aa } else { 0xd5d9dd_ff });
         let mut sidebar_items = div()
             .w_full()
             .px(px(shell_layout::CATEGORY_PANE_PAD_X))
@@ -603,7 +623,36 @@ impl Render for SettingsWindow {
             .flex()
             .flex_col()
             .gap(px(shell_layout::CATEGORY_ITEM_SPACING))
-            .child(shell::render_sidebar_title(palette));
+            .child(shell::render_sidebar_title(palette))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(30.0))
+                    .mb(px(6.0))
+                    .px(px(8.0))
+                    .rounded(px(9.0))
+                    .bg(search_bg)
+                    .border_1()
+                    .border_color(search_border)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_shrink_0()
+                    .child(
+                        icon(SEARCH)
+                            .size(px(13.0))
+                            .flex_shrink_0()
+                            .text_color(rgb(palette.canvas_secondary_rgb)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(12.0))
+                            .text_color(rgb(palette.canvas_text_rgb))
+                            .child(self.filter_input.clone()),
+                    ),
+            );
 
         for category in &primary_categories {
             let cat = *category;
@@ -664,8 +713,6 @@ impl Render for SettingsWindow {
                 linear_color_stop(rgb(palette.sidebar_start_rgb), 0.0),
                 linear_color_stop(rgb(palette.sidebar_end_rgb), 1.0),
             ))
-            .border_r_1()
-            .border_color(rgba(palette.sidebar_divider_rgba))
             .child(
                 div()
                     .id("settings-category-scroll")

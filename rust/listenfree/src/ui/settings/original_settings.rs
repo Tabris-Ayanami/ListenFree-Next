@@ -102,6 +102,44 @@ pub(super) struct OriginalSettings {
 fn zh(s: &Settings) -> bool {
     s.interface.language.is_empty() || s.interface.language.starts_with("zh")
 }
+
+/// Exact `SettingsRow.qml:163-205` pill action button (`min_w: 68, h: 30, r: 15`).
+pub(super) fn action_pill(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    is_dark: bool,
+    enabled: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let idle_bg = rgb(if is_dark { 0x3b4751 } else { 0xf8fafb });
+    let idle_border = rgb(if is_dark { 0x59656e } else { 0xd5dde2 });
+    let idle_text = rgb(if is_dark { 0xf2f5f7 } else { 0x25272a });
+    let accent = rgb(if is_dark { 0xb5bdc5 } else { 0x58636d });
+    let hover_text = rgb(if is_dark { 0x1b242c } else { 0xffffff });
+    div()
+        .id(id)
+        .role(gpui::Role::Button)
+        .min_w(px(68.0))
+        .h(px(30.0))
+        .px(px(13.0))
+        .rounded(px(15.0))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(idle_bg)
+        .border_1()
+        .border_color(idle_border)
+        .text_color(idle_text)
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
+        .when(enabled, |d| {
+            d.cursor_pointer()
+                .hover(move |s| s.bg(accent).border_color(accent).text_color(hover_text))
+        })
+        .when(!enabled, |d| d.opacity(0.48))
+        .child(label.into())
+}
 fn scanning(event: &ScanEvent) -> bool {
     matches!(
         event,
@@ -1555,11 +1593,24 @@ impl OriginalSettings {
                 .into_any_element();
         }
         if cfg!(windows)&&r.key=="background.chooseWallpaper"&&s.interface.background_mode==BackgroundMode::Wallpaper {
-            return div().id("wallpaper-picker-action-focus").track_focus(&self.wallpaper_button_focus).child(button().style(ButtonStyle::Regular).intent(ButtonIntent::Secondary).id(r.key).child(r.initial.get(chinese)).on_click(cx.listener(|this,_,window,cx|this.action("background.chooseWallpaper",window,cx)))).into_any_element();
+            return div()
+                .id("wallpaper-picker-action-focus")
+                .track_focus(&self.wallpaper_button_focus)
+                .child(
+                    action_pill(r.key, r.initial.get(chinese), p.is_dark, true)
+                        .on_click(cx.listener(|this,_,window,cx|this.action("background.chooseWallpaper",window,cx))),
+                )
+                .into_any_element();
         }
         if r.key=="background.chooseColor" && s.interface.background_mode==BackgroundMode::Color {
-            return div().id("color-picker-action-focus").track_focus(&self.color_button_focus).child(button().style(ButtonStyle::Regular).intent(ButtonIntent::Secondary).id(r.key)
-                .child(r.initial.get(chinese)).on_click(cx.listener(|this,_,window,cx|this.action("background.chooseColor",window,cx)))).into_any_element();
+            return div()
+                .id("color-picker-action-focus")
+                .track_focus(&self.color_button_focus)
+                .child(
+                    action_pill(r.key, r.initial.get(chinese), p.is_dark, true)
+                        .on_click(cx.listener(|this,_,window,cx|this.action("background.chooseColor",window,cx))),
+                )
+                .into_any_element();
         }
         let info = match r.key {
             "overview.tracks" => Some(self.count.map(|n| n.to_string()).unwrap_or_else(|| {
@@ -1593,8 +1644,9 @@ impl OriginalSettings {
         }
         #[cfg(feature="online_sources")]
         if r.key=="download.folder"{
-            return button().style(ButtonStyle::Regular).intent(ButtonIntent::Secondary).id(r.key).child(r.initial.get(chinese))
-                .on_click(cx.listener(|this,_,window,cx|this.action("download.folder",window,cx))).into_any_element();
+            return action_pill(r.key, r.initial.get(chinese), p.is_dark, true)
+                .on_click(cx.listener(|this,_,window,cx|this.action("download.folder",window,cx)))
+                .into_any_element();
         }
         if matches!(
             r.key,
@@ -1612,8 +1664,8 @@ impl OriginalSettings {
         ) || (cfg!(windows)&&r.key=="background.chooseVideo") {
             let key = r.key;
             if key=="playlist.clearSavedLists" && self.clear_collections_pending{
-                return div().rounded(px(6.)).px(px(10.)).py(px(8.)).opacity(0.55)
-                    .child(L("处理中","Working").get(chinese)).into_any_element();
+                return action_pill(key, L("处理中", "Working").get(chinese), p.is_dark, false)
+                    .into_any_element();
             }
             let label =
                 if key == "library.rescan" && scanning(cx.global::<Models>().scan_state.read(cx)) {
@@ -1621,11 +1673,7 @@ impl OriginalSettings {
                 } else {
                     r.initial.get(chinese)
                 };
-            return button()
-                .style(ButtonStyle::Regular)
-                .intent(ButtonIntent::Secondary)
-                .id(key)
-                .child(label)
+            return action_pill(key, label, p.is_dark, true)
                 .on_click(cx.listener(move |this, _, window, cx| this.action(key, window, cx)))
                 .into_any_element();
         }
@@ -1866,15 +1914,16 @@ impl Render for OriginalSettings {
                         if n > 0 {
                             card = card.child(div().h(px(1.)).bg(rgba(p.divider_rgba)));
                         }
-                        let btn = button()
-                            .style(ButtonStyle::Regular)
-                            .intent(ButtonIntent::Secondary)
-                            .id(("original-remove-root", idx as u64))
-                            .child(L("移除", "Remove").get(chinese))
-                            .on_click(move |_, _, cx| {
-                                save(cx, |s| s.scanning.paths.retain(|v| v != &location));
-                                cx.global::<ScanInterface>().scan();
-                            });
+                        let btn = action_pill(
+                            ("original-remove-root", idx as u64),
+                            L("移除", "Remove").get(chinese),
+                            p.is_dark,
+                            true,
+                        )
+                        .on_click(move |_, _, cx| {
+                            save(cx, |s| s.scanning.paths.retain(|v| v != &location));
+                            cx.global::<ScanInterface>().scan();
+                        });
                         card = card.child(self.row(
                             path.as_str().to_owned(),
                             r.detail.get(chinese),

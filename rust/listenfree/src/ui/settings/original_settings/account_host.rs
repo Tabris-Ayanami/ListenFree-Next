@@ -1,15 +1,15 @@
 //! SettingsPage.qml account rows and modal, backed by the protected core store.
 //! A section/window can be destroyed while validation is running. Abort and
 //! discard stale results; no credential save occurs off the live UI generation.
-use super::{OriginalSettings, zh};
-use crate::ui::{
-    components::button::{ButtonIntent, ButtonStyle, button},
-    settings::listenfree_account_cookie::{
+use super::{OriginalSettings, action_pill, zh};
+use crate::ui::settings::{
+    listenfree_account_cookie::{
         AccountCookieCapabilities, AccountCookieGeneration, AccountCookieLocale,
         AccountCookieMotionStyle, AccountCookieProvider, AccountCookieSnapshot,
         AccountCookieSubmission, AccountCookieTheme, AccountCookieUiEvent,
         ListenFreeAccountCookieDialog,
     },
+    listenfree_shell::is_dark_theme,
 };
 use gpui::{
     AnyElement, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
@@ -245,17 +245,14 @@ impl OriginalSettings {
             copy(chinese, "登录", "Log in")
         };
         let focus = host.buttons[index(provider)].clone();
-        let btn = button()
-            .style(ButtonStyle::Regular)
-            .intent(ButtonIntent::Secondary)
-            .id(provider.setting_key())
-            .child(label);
+        let is_dark = is_dark_theme(cx.global::<crate::ui::theme::Theme>());
+        let btn = action_pill(provider.setting_key(), label, is_dark, enabled);
         let btn = if enabled {
             btn.on_click(
                 cx.listener(move |this, _, window, cx| this.account_action(provider, window, cx)),
             )
         } else {
-            btn.opacity(0.55)
+            btn
         };
         Some(
             div()
