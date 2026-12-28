@@ -342,7 +342,7 @@ impl DetailAnchor {
         }
 
         let mut source = self.source;
-        let geometry = |w| compute_expanded_geometry(w, IslandExtrasPolicy::MelioraRetained);
+        let geometry = |w| compute_expanded_geometry(w, IslandExtrasPolicy::None);
         let before = island_frame(geometry(source.viewport.0), self.shape.current(), self.cover.current());
         let after = island_frame(
             geometry(width),
@@ -465,7 +465,7 @@ impl Controls {
             return source.resized(w,h);
         }
         let collapsed = *self.collapsed.read(cx);
-        let wide = compute_expanded_geometry(w, IslandExtrasPolicy::MelioraRetained);
+        let wide = compute_expanded_geometry(w, IslandExtrasPolicy::None);
         let pill = compute_collapsed_geometry();
         let (edge,sw,sh,r,c,cr)=if collapsed {
             (pill.edge_margin,pill.width,pill.height,pill.corner_radius,pill.cover,pill.cover_corner_radius)
@@ -596,7 +596,7 @@ impl Controls {
                     })
                     .when_some(transition, |surface, (wide, fade)| {
                         if fade <= 0.001 { return surface; }
-                        let info = self.info_section.read(cx).render_track_info_slot(wide.show_sample_rate_badge, cx);
+                        let info = self.info_section.read(cx).render_track_info_slot(false, cx);
                         let b = wide.button_size;
                         let gap = wide.transport_gap;
                         let center = pill.play_pause.x + pill.play_pause.width * 0.5;
@@ -671,7 +671,7 @@ impl Render for Controls {
         let (cover_t, cover_active) = self.cover_motion.update(now, target_collapsed, reduced, crate::ui::util::motion_duration_ms(cx,280), Curve::CubicInOut);
         let (content_t, content_active) = self.island_content_motion.update(now, target_collapsed, reduced, crate::ui::util::motion_duration_ms(cx,150), Curve::Linear);
         let viewport_width: f32 = window.viewport_size().width.into();
-        let geom = compute_expanded_geometry(viewport_width, IslandExtrasPolicy::MelioraRetained);
+        let geom = compute_expanded_geometry(viewport_width, IslandExtrasPolicy::None);
         if shape_active || cover_active || content_active {
             window.request_animation_frame();
             let pill = island_frame(geom, shape_t, cover_t);
@@ -694,7 +694,7 @@ impl Render for Controls {
         let track_info = self
             .info_section
             .read(cx)
-            .render_track_info_slot(geom.show_sample_rate_badge, cx);
+            .render_track_info_slot(false, cx);
 
         div()
             .w_full()
@@ -821,7 +821,7 @@ impl Render for PlaybackSection {
         let theme = meliora_ui_core::canvas_background::glass_theme(cx);
         let geom = compute_expanded_geometry(
             window.viewport_size().width.into(),
-            IslandExtrasPolicy::MelioraRetained,
+            IslandExtrasPolicy::None,
         );
 
         div()
@@ -936,7 +936,7 @@ impl Render for Scrubber {
 
         let geom = compute_expanded_geometry(
             window.viewport_size().width.into(),
-            IslandExtrasPolicy::MelioraRetained,
+            IslandExtrasPolicy::None,
         );
         let dark = theme.text.red > 0.5;
         let handle_ms = if crate::ui::util::reduced_motion_enabled(cx) {
@@ -1792,7 +1792,7 @@ impl Render for SecondaryControls {
         let theme = meliora_ui_core::canvas_background::glass_theme(cx);
         let geom = compute_expanded_geometry(
             window.viewport_size().width.into(),
-            IslandExtrasPolicy::MelioraRetained,
+            IslandExtrasPolicy::None,
         );
 
         let (has_track, is_liked_filled) = self.info_section.read(cx).favorite_state(cx);

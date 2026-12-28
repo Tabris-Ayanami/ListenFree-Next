@@ -265,14 +265,9 @@ impl Lyrics {
             }).detach();
             let initial_track = current_track.read(cx).clone();
 
-            // 启动时的歌词加载照搬下面的切歌路径：sidecar 文件读加上两次 DB
-            // 查询绝不能在主窗口构造期间跑在主线程上。视图以空状态启动，
-            // 结果经 notify 落地，并用同一个代际守卫让快速切歌丢弃迟到的
-            // 过期启动加载。可见性门控：面板与沉浸页初始都关闭时整段
-            // 加载白付——只置脏，打开时由可见性观察者补跑。
-            let startup_visible = *cx.global::<Models>().show_lyrics.read(cx)
-                || *cx.global::<Models>().immersive.read(cx)
-                || crate::ui::desktop_lyrics::is_open(cx);
+            // 顶栏 `topBarCurrentLyric` 在主窗存活期间始终可见，因此歌词在主窗
+            // 期间后台加载；仅在歌词面板/沉浸页/桌面歌词可见时触发面板重绘。
+            let startup_visible = true;
 
             cx.observe(&current_track, |this: &mut Lyrics, ct, cx| {
                 cx.defer(crate::ui::library::pending_local_lyrics::pump);
@@ -281,18 +276,11 @@ impl Lyrics {
                 // 在线歌词路径同样生效。
                 this.resolve_accent(cx);
 
-                // 可见性门控：面板与沉浸页都关闭时，每曲的在线请求（kugou
-                // 1-3 个）+ KRC 解密解析、本地 sidecar 读 +
-                // DB 查询全是白付——与取色门（resolve_accent 内）同一取舍，
-                // 省的是网络往返与解析 CPU。只置脏，打开面板 / 进入沉浸页
-                // 的可见性观察者补跑完整加载路径。
-                let visible = *cx.global::<Models>().show_lyrics.read(cx)
-                    || *cx.global::<Models>().immersive.read(cx)
-                    || crate::ui::desktop_lyrics::is_open(cx);
-                if !visible {
+                if track.is_none() {
                     this.load_generation = this.load_generation.wrapping_add(1);
-                    this.load_pending = true;
+                    this.load_pending = false;
                     this.reset_track_state();
+                    this.sync_top_bar_lyric(cx);
                     return;
                 }
                 this.load_pending = false;
@@ -383,6 +371,7 @@ impl Lyrics {
                         if !this.has_recent_user_interaction() { this.start_line_emphasis_animation(new_line, reduced_motion); }
                         this.last_active_line = new_line;
                         this.follow_pending = new_line.is_some();
+                        this.sync_top_bar_lyric(cx);
 
                         if new_line.is_none() {
                             this.scroll_follow.cancel();
@@ -627,6 +616,20 @@ impl Lyrics {
         });
     }
 
+    fn sync_top_bar_lyric(&self, cx: &mut Context<Self>) {
+        let next = self
+            .last_active_line
+            .and_then(|idx| self.parsed.as_ref()?.get(idx))
+            .map(|line| line.text.trim())
+            .filter(|text| !text.is_empty())
+            .map(|text| SharedString::from(text.to_owned()))
+            .unwrap_or_default();
+        let entity = cx.global::<PlaybackInfo>().current_lyric_line.clone();
+        if *entity.read(cx) != next {
+            entity.write(cx, next);
+        }
+    }
+
     /// 把一份加载完成的歌词（缓存命中或后台加载结果）应用为当前曲目的歌词
     /// 状态，并通知视图。
     fn apply_loaded_lyrics(
@@ -698,6 +701,7 @@ impl Lyrics {
             self.start_line_emphasis_animation(active, reduced_motion);
         }
         self.refresh_chinese_conversion(cx);
+        self.sync_top_bar_lyric(cx);
         cx.notify();
     }
 
@@ -723,6 +727,7 @@ impl Lyrics {
         self.lyric_viewport_signature = None;
         self.follow_pending = self.last_active_line.is_some();
         self.follow_stagger = false;
+        self.sync_top_bar_lyric(cx);
         cx.notify();
     }
 

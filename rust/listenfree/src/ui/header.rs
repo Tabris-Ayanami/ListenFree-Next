@@ -10,14 +10,14 @@ use super::{
         sidebar::{
             collapse_sidebar_label, expand_sidebar_label,
             listenfree_navigation::{
-                HEADER_PADDING_X, HEADER_RIGHT_GAP, SIDEBAR_BRAND_ICON_SIZE,
-                SIDEBAR_BRAND_LABEL_GAP, SIDEBAR_CONTENT_MARGIN, SIDEBAR_ICON_LEFT,
-                SIDEBAR_LABEL_RIGHT, TOOLBAR_CONTROL_HEIGHT, TOOLBAR_HEIGHT,
-                compute_header_search_metrics, compute_sidebar_visuals,
+                HEADER_RIGHT_GAP, SIDEBAR_BRAND_ICON_SIZE, SIDEBAR_BRAND_LABEL_GAP,
+                SIDEBAR_CONTENT_MARGIN, SIDEBAR_ICON_LEFT, SIDEBAR_LABEL_RIGHT,
+                TOOLBAR_CONTROL_HEIGHT, TOOLBAR_HEIGHT, compute_header_search_metrics,
+                compute_sidebar_visuals,
             },
         },
     },
-    models::Models,
+    models::{Models, PlaybackInfo},
     theme::{LIGHT_THEME_ID, Theme},
 };
 #[cfg(not(target_os = "macos"))]
@@ -27,7 +27,8 @@ use crate::ui::{
     components::input::{TextInput, EnrichedInputAction},
     components::{
         icons::{
-            ARROW_LEFT, ARROW_RIGHT, FOLDER_BOLT, FOLDER_SEARCH, MOON, SEARCH, SETTINGS, SUN, icon,
+            FOLDER_SEARCH, LISTENFREE_CHEVRON_LEFT, LISTENFREE_DOWNLOAD, LISTENFREE_MOON,
+            LISTENFREE_SETTINGS, LISTENFREE_SUN, SEARCH, icon,
         },
         tooltip::{build_complex_tooltip, build_tooltip},
     },
@@ -36,6 +37,7 @@ use crate::ui::{
 use cntp_i18n::tr;
 use gpui::{prelude::FluentBuilder, *};
 use meliora_library::scan::ScanEvent;
+use meliora_playback::thread::PlaybackState;
 use meliora_settings::{Settings, SettingsGlobal, save_settings};
 
 /// Stop left-press from bubbling to the draggable titlebar while preserving
@@ -97,6 +99,10 @@ fn nav_switch_button(
     }
 }
 
+/// Original `AppShell.qml:1058-1067` `globalBackButton`:
+/// single 32×32 chevron-left button at `x: 20` inside `topBar`, visible only
+/// when `can_go_back`, preserving a fixed slot so `searchField` remains anchored
+/// at `topBar.x + 60` (`20 + 32 + 8`).
 #[derive(IntoElement)]
 pub struct NavButtons {}
 
@@ -104,33 +110,27 @@ impl RenderOnce for NavButtons {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = crate::ui::library::album_view::mosaic_host::chrome_theme(cx);
         let vsm = cx.global::<Models>().switcher_model.clone();
-        let can_go_back = vsm.read(cx).can_go_back() || crate::ui::library::album_view::mosaic_host::can_close(cx);
-        let can_go_forward = vsm.read(cx).can_go_forward();
+        let can_go_back =
+            vsm.read(cx).can_go_back() || crate::ui::library::album_view::mosaic_host::can_close(cx);
 
         div()
+            .w(px(TOOLBAR_CONTROL_HEIGHT))
+            .h(px(TOOLBAR_CONTROL_HEIGHT))
+            .flex_shrink_0()
             .flex()
             .items_center()
-            .occlude()
-            .flex_shrink_0()
-            .gap(px(2.0))
-            .child(nav_switch_button(
-                "back",
-                ARROW_LEFT,
-                ViewSwitchMessage::Back,
-                tr!("ACTION_GO_BACK").into(),
-                can_go_back,
-                &vsm,
-                &theme,
-            ))
-            .child(nav_switch_button(
-                "forward",
-                ARROW_RIGHT,
-                ViewSwitchMessage::Forward,
-                tr!("ACTION_GO_FORWARD").into(),
-                can_go_forward,
-                &vsm,
-                &theme,
-            ))
+            .justify_center()
+            .when(can_go_back, |slot| {
+                slot.child(nav_switch_button(
+                    "back",
+                    LISTENFREE_CHEVRON_LEFT,
+                    ViewSwitchMessage::Back,
+                    tr!("ACTION_GO_BACK").into(),
+                    true,
+                    &vsm,
+                    &theme,
+                ))
+            })
     }
 }
 
@@ -712,6 +712,11 @@ impl Header {
             if let Some(host)=crate::ui::library::album_view::mosaic_host::host(cx) {
                 cx.observe(&host,|_,_,cx|cx.notify()).detach();
             }
+            let playback_info = cx.global::<PlaybackInfo>();
+            let lyric_line = playback_info.current_lyric_line.clone();
+            let playback_state = playback_info.playback_state.clone();
+            cx.observe(&lyric_line, |_, _, cx| cx.notify()).detach();
+            cx.observe(&playback_state, |_, _, cx| cx.notify()).detach();
 
             Self {
                 scan_status: ScanStatus::new(cx),
@@ -745,7 +750,11 @@ impl Render for Header {
         #[cfg(not(feature = "online_sources"))]
         let online_active=false;
         let library_active=library_filter_scope(cx).is_some();
-        if !library_active && !online_active {self.search_width_motion=(210.,210.,std::time::Instant::now());}
+        let my_lists_active = cx.global::<Models>().switcher_model.read(cx).current() == ViewSwitchMessage::MyLists;
+        let my_lists_focused = my_lists_active && self.local_filter.read(cx).focus_handle(cx).is_focused(window);
+        if !library_active && !online_active && !my_lists_active {
+            self.search_width_motion = (210., 210., std::time::Instant::now());
+        }
         #[cfg(feature="online_sources")]
         if !online_active {self.suggestion_state.spring.reset();}
         let album_focus=self.album_filter.read(cx).focus_handle(cx);
@@ -792,18 +801,21 @@ impl Render for Header {
         let search_metrics =
             compute_header_search_metrics(metrics_width, MACOS_TRAFFIC_LIGHT_SPACER, false);
 
-        let filter_width=if library_active {
+        let filter_width = if library_active || my_lists_active {
             super::library::sidebar::listenfree_navigation::compute_header_search_metrics_for_preferred(
                 metrics_width,
                 { #[cfg(target_os="macos")] {MACOS_TRAFFIC_LIGHT_SPACER} #[cfg(not(target_os="macos"))] {f32::from(sidebar_width)} },
                 !cfg!(target_os="macos"),
-                self.mosaic_search_width(mosaic_search_focused,window,cx)
-            ).search_width
-        } else {search_metrics.search_width};
+                self.mosaic_search_width(mosaic_search_focused || my_lists_focused, window, cx),
+            )
+            .search_width
+        } else {
+            search_metrics.search_width
+        };
 
         let settings_button = header_round_button(
             "open-settings",
-            SETTINGS,
+            LISTENFREE_SETTINGS,
             tr!("SETTINGS").into(),
             true,
             &theme,
@@ -812,11 +824,12 @@ impl Render for Header {
             crate::ui::settings::open_settings_window(cx);
         });
 
+        // AppShell.qml:1089: `kind: shell.darkMode ? "moon" : "sun"`
         let theme_button = {
             let settings = self.settings.clone();
             header_round_button(
                 "toggle-theme",
-                if is_light { MOON } else { SUN },
+                if is_light { LISTENFREE_SUN } else { LISTENFREE_MOON },
                 tr!("INTERFACE_THEME").into(),
                 true,
                 &theme,
@@ -831,12 +844,13 @@ impl Render for Header {
             })
         };
 
+        let transparent_top = mosaic || meliora_ui_core::canvas_background::active(cx);
         let mut bar = div()
             .id("titlebar")
             .w_full()
             .min_h(px(TOOLBAR_HEIGHT))
             .max_h(px(TOOLBAR_HEIGHT))
-            .when(!mosaic, |el| el.bg(theme.background_primary))
+            .when(!transparent_top, |el| el.bg(theme.background_primary))
             .when(mosaic, |el| el.occlude())
             .flex()
             .items_center()
@@ -865,7 +879,7 @@ impl Render for Header {
                     }),
             });
 
-        // Windows / Linux: sidebar-matched top-left brand collapse toggle.
+        // Windows / Linux: sidebar-matched top-left brand collapse toggle (`AppShell.qml:856-884`).
         #[cfg(not(target_os = "macos"))]
         {
             let visuals = compute_sidebar_visuals(f32::from(sidebar_width), collapsed);
@@ -882,9 +896,7 @@ impl Render for Header {
                     .h_full()
                     .px(px(SIDEBAR_CONTENT_MARGIN))
                     .flex_shrink_0()
-                    .bg(theme.background_primary)
-                    .border_r_1()
-                    .border_color(theme.border_color)
+                    .when(!transparent_top, |el| el.bg(theme.background_primary))
                     .flex()
                     .items_center()
                     .when(visuals.show_collapsed_pill, |this| this.justify_center())
@@ -927,11 +939,12 @@ impl Render for Header {
                                 this.child(
                                     div()
                                         .text_color(theme.text)
+                                        .italic()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_size(px(16.0))
+                                        .text_size(px(19.0))
                                         .opacity(visuals.label_opacity)
                                         .whitespace_nowrap()
-                                        .child("ListenFree"),
+                                        .child("FreeListen"),
                                 )
                             }),
                     ),
@@ -954,7 +967,7 @@ impl Render for Header {
                 #[cfg(feature="online_sources")]
                 {
                     let selected=super::downloads::drawer_open(cx);
-                    d.child(header_round_button("topDownloadButton","!bundled:icons/listenfree-download.svg",
+                    d.child(header_round_button("topDownloadButton",LISTENFREE_DOWNLOAD,
                         if self.settings.read(cx).interface.language.starts_with("zh"){"下载管理".into()}else{"Downloads".into()},true,&theme)
                         .when(selected,|b|b.bg(theme.nav_button_active))
                         .on_click(|_,_,cx|super::downloads::toggle_drawer(cx)))
@@ -970,14 +983,28 @@ impl Render for Header {
             right_cluster = right_cluster.child(traffic_cluster(window, cx));
         }
 
+        let playback_info = cx.global::<PlaybackInfo>();
+        let playback_state = *playback_info.playback_state.read(cx);
+        let top_bar_lyric = if !mosaic
+            && matches!(playback_state, PlaybackState::Playing | PlaybackState::Paused)
+        {
+            let text = playback_info.current_lyric_line.read(cx).clone();
+            (!text.is_empty()).then_some(text)
+        } else {
+            None
+        };
+
+        // AppShell.qml:1059 & 1127: back button at x=20 (32px) + 8px gap -> search at x=60;
+        // right cluster concentric right margin = 32 - 11 - 4 = 17px (`AppShell.qml:1085`).
         let top_content = div()
             .flex_1()
             .min_w(px(0.0))
             .h_full()
-            .px(px(HEADER_PADDING_X))
+            .pl(px(20.0))
+            .pr(px(17.0))
             .flex()
             .items_center()
-            .gap(px(HEADER_RIGHT_GAP))
+            .gap(px(8.0))
             .child(nav_buttons())
             .child(
                 {
@@ -1126,9 +1153,9 @@ impl Render for Header {
                         .gap(px(6.0))
                         .rounded(px(10.0))
                         .border_1()
-                        .border_color(if mosaic_search_focused { rgba(0x58ffffff) } else { theme.border_color })
-                        .bg(if mosaic_search_focused {rgba(0xffffffff)} else {theme.background_secondary})
-                        .when(mosaic && !mosaic_search_focused, |el| el.backdrop_blur(px(24.0)))
+                        .bg(if my_lists_focused {rgba(0xffffffff)} else {theme.background_secondary})
+                        .when(mosaic && !my_lists_focused, |el| el.backdrop_blur(px(24.0)))
+                        .border_color(if my_lists_focused { theme.border_color } else { rgba(0x00000000) })
                         .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
                         .child(
                             div()
@@ -1139,14 +1166,14 @@ impl Render for Header {
                                 .on_click(move |_, window, cx| {
                                     if mosaic {window.blur();} else {window.dispatch_action(Box::new(Search), cx);}
                                 })
-                                .child(icon(SEARCH).size(ICON_SM).text_color(if mosaic_search_focused {rgb(0x20262b).into()} else {theme.text_secondary})),
+                                .child(icon(SEARCH).size(ICON_SM).text_color(if my_lists_focused {rgb(0x20262b).into()} else {theme.text_secondary})),
                         )
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .text_xs()
-                                .text_color(if mosaic_search_focused {rgb(0x000000).into()} else {theme.text})
+                                .text_color(if my_lists_focused {rgb(0x000000).into()} else {theme.text})
                                 .child(if mosaic { self.album_filter.clone() } else { self.local_filter.clone() }),
                         )
                         .into_any_element()
@@ -1159,7 +1186,30 @@ impl Render for Header {
                     .into_any_element()
                 }},
             )
-            .child(div().flex_1().min_w(px(8.0)))
+            // AppShell.qml:1070-1082: topBarCurrentLyric centered in topBar.
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(8.0))
+                    .px(px(12.0))
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when_some(top_bar_lyric, |d, line| {
+                        d.child(
+                            div()
+                                .id("top-bar-current-lyric")
+                                .max_w_full()
+                                .truncate()
+                                .text_center()
+                                .text_size(px(13.0))
+                                .text_color(theme.text_secondary)
+                                .opacity(0.9)
+                                .child(line),
+                        )
+                    }),
+            )
             .child(right_cluster);
 
         bar.child(top_content)
@@ -1189,14 +1239,18 @@ impl Render for ScanStatus {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<Theme>();
         let status = self.scan_model.read(cx);
-        let scan_icon = match status {
+        // AppShell.qml top bar does not show a permanent idle folder icon; only
+        // display scan status when an actual library scan or warning is active.
+        let active_scan = matches!(
+            status,
             ScanEvent::Cleaning
-            | ScanEvent::PlaylistsUpdated(_) | ScanEvent::MaintenanceChanged(_)
-            | ScanEvent::ScanProgress { .. }
-            | ScanEvent::WaitingForMissingFolderDecision { .. } => Some(FOLDER_SEARCH),
-            ScanEvent::ScanCompleteWatching { .. } => Some(FOLDER_BOLT),
-            ScanEvent::ScanCompleteIdle { .. } | ScanEvent::TargetedRescanComplete { .. } => None,
-        };
+                | ScanEvent::ScanProgress { .. }
+                | ScanEvent::WaitingForMissingFolderDecision { .. }
+        );
+        if !active_scan {
+            return div().into_any_element();
+        }
+        let scan_icon = Some(FOLDER_SEARCH);
 
         div()
             .id("scan-status")
@@ -1268,6 +1322,7 @@ impl Render for ScanStatus {
                     tr!("SCANNING_MISSING_DIALOG_TITLE").into()
                 }
             })
+            .into_any_element()
     }
 }
 

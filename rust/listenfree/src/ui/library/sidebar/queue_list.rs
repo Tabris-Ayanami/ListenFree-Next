@@ -1,0 +1,302 @@
+//! Original `AppShell.qml:900-1033` left-sidebar live playback queue (`sidebarQueue`).
+//!
+//! Displays the active playback queue under the sidebar's `List` section:
+//! - Row height `52px`, corner radius `12px`, `6px` vertical spacing (`58px` stride)
+//! - `40×40px` cover art (`radius: 9px`), centered when collapsed, `left: 4px` when expanded
+//! - Title (`12px` SemiBold) + Artist (`10px` secondary) when expanded
+//! - Active track highlighted with `nav_button_active` + 1 device-px border
+//! - Left-click activates the track; right-click or hover `×` button removes it
+//! - Trailing clearance (`116px`) keeps the last track above the floating player island
+use gpui::{
+    App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ObjectFit, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    UniformListScrollHandle, Window, div, prelude::FluentBuilder, px, rgb, rgba, uniform_list,
+};
+use meliora_core::sync::RecoveredRwLock;
+use meliora_playback::interface::PlaybackInterface;
+use rustc_hash::FxHashMap;
+
+use crate::ui::{
+    components::{
+        icons::{LISTENFREE_CLOSE, LISTENFREE_MUSIC, icon},
+        managed_image::{ManagedImageKey, managed_image},
+    },
+    library::sidebar::listenfree_navigation::compute_sidebar_visuals,
+    models::Models,
+    queue_metadata,
+};
+
+const ROW_HEIGHT: f32 = 52.0;
+const ROW_SPACING: f32 = 6.0;
+const COVER_SIZE: f32 = 40.0;
+const COVER_RADIUS: f32 = 9.0;
+/// Two empty 58px slots (`116px`) clear the 80px expanded floating island + 18px gap.
+const TRAILING_CLEARANCE_ROWS: usize = 2;
+
+pub(super) struct SidebarQueueList {
+    scroll: UniformListScrollHandle,
+    observed_uids: FxHashMap<u64, Subscription>,
+}
+
+impl SidebarQueueList {
+    pub(super) fn new(cx: &mut App) -> Entity<Self> {
+        cx.new(|cx| {
+            let models = cx.global::<Models>();
+            let queue = models.queue.clone();
+            let animated_width = models.animated_sidebar_width.clone();
+            let collapsed = models.sidebar_collapsed.clone();
+            cx.observe(&queue, |this: &mut Self, _, cx| {
+                this.prune_subscriptions(cx);
+                cx.notify();
+            })
+            .detach();
+            cx.observe(&animated_width, |_, _, cx| cx.notify()).detach();
+            cx.observe(&collapsed, |_, _, cx| cx.notify()).detach();
+            Self {
+                scroll: UniformListScrollHandle::new(),
+                observed_uids: FxHashMap::default(),
+            }
+        })
+    }
+
+    fn prune_subscriptions(&mut self, cx: &App) {
+        let queue = cx.global::<Models>().queue.read(cx);
+        let rows = queue.data.read_recovered();
+        if rows.is_empty() {
+            self.observed_uids.clear();
+            return;
+        }
+        if self.observed_uids.len() > rows.len().saturating_mul(2).max(64) {
+            let live: rustc_hash::FxHashSet<u64> = rows.iter().map(|i| i.uid()).collect();
+            self.observed_uids.retain(|uid, _| live.contains(uid));
+        }
+    }
+}
+
+impl Render for SidebarQueueList {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = crate::ui::library::album_view::mosaic_host::chrome_theme(cx);
+        let models = cx.global::<Models>();
+        let animated_width = f32::from(*models.animated_sidebar_width.read(cx));
+        let collapsed = *models.sidebar_collapsed.read(cx);
+        let visuals = compute_sidebar_visuals(animated_width, collapsed);
+        let (count, active_pos) = {
+            let queue = models.queue.read(cx);
+            (queue.data.read_recovered().len(), queue.position)
+        };
+        if count == 0 {
+            return div().flex_1().min_h(px(0.0)).w_full().into_any_element();
+        }
+
+        let total_rows = count + TRAILING_CLEARANCE_ROWS;
+        let scale = window.scale_factor().max(1.0);
+        let hairline = px(1.0 / scale);
+        let show_collapsed = visuals.show_collapsed_pill;
+        let label_opacity = visuals.label_opacity;
+
+        let list = uniform_list(
+            "sidebar-queue-list",
+            total_rows,
+            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                let items: Vec<_> = {
+                    let queue = cx.global::<Models>().queue.read(cx);
+                    let rows = queue.data.read_recovered();
+                    range
+                        .clone()
+                        .map(|idx| rows.get(idx).cloned())
+                        .collect()
+                };
+
+                range
+                    .zip(items)
+                    .map(|(idx, maybe_item)| {
+                        let Some(item) = maybe_item else {
+                            return div()
+                                .h(px(ROW_HEIGHT + ROW_SPACING))
+                                .w_full()
+                                .into_any_element();
+                        };
+
+                        let uid = item.uid();
+                        let ui_entity = queue_metadata::queue_ui_data(cx, &item);
+                        if !this.observed_uids.contains_key(&uid) {
+                            let sub = cx.observe(&ui_entity, |_, _, cx| cx.notify());
+                            this.observed_uids.insert(uid, sub);
+                        }
+                        let ui_data = ui_entity.read(cx).clone();
+                        let (title, artist, image_key) = match ui_data.as_ref() {
+                            Some(data) => {
+                                let title = data
+                                    .name
+                                    .clone()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| fallback_title(&item));
+                                let artist = data
+                                    .artist_name
+                                    .clone()
+                                    .unwrap_or_default();
+                                let key = ManagedImageKey::queue_cover(data, false)
+                                    .unwrap_or_else(|| ManagedImageKey::track_file(item.get_path()));
+                                (title, artist, key)
+                            }
+                            None => (
+                                fallback_title(&item),
+                                SharedString::default(),
+                                ManagedImageKey::track_file(item.get_path()),
+                            ),
+                        };
+
+                        let is_active = idx == active_pos;
+                        let hover_group = SharedString::from(format!("sq-row-{idx}"));
+
+                        let cover = div()
+                            .relative()
+                            .size(px(COVER_SIZE))
+                            .rounded(px(COVER_RADIUS))
+                            .overflow_hidden()
+                            .flex_shrink_0()
+                            .bg(rgb(0x8597a5))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                icon(LISTENFREE_MUSIC)
+                                    .size(px(18.0))
+                                    .text_color(rgba(0xffffffe0)),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .child(
+                                        managed_image(("sidebar-queue-cover", uid), image_key)
+                                            .size(px(COVER_SIZE))
+                                            .rounded(px(COVER_RADIUS))
+                                            .thumb_max(96)
+                                            .object_fit(ObjectFit::Cover),
+                                    ),
+                            );
+
+                        let row = div()
+                            .id(("sidebar-queue-row", idx))
+                            .group(hover_group.clone())
+                            .relative()
+                            .h(px(ROW_HEIGHT))
+                            .w_full()
+                            .rounded(px(12.0))
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .cursor_pointer()
+                            .when(show_collapsed, |d| d.justify_center())
+                            .when(!show_collapsed, |d| d.pl(px(4.0)).pr(px(4.0)).gap(px(8.0)))
+                            .when(is_active, |d| {
+                                d.bg(theme.nav_button_active)
+                                    .border(hairline)
+                                    .border_color(theme.nav_button_active_border)
+                            })
+                            .when(!is_active, |d| {
+                                d.hover(|s| s.bg(theme.nav_button_hover))
+                            })
+                            .on_click(move |_, _, cx| {
+                                cx.global::<PlaybackInterface>().jump(idx);
+                            })
+                            .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                                cx.stop_propagation();
+                                cx.global::<PlaybackInterface>().remove_item(idx);
+                            })
+                            .child(cover)
+                            .when(!show_collapsed, |d| {
+                                d.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.0))
+                                        .opacity(label_opacity)
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .truncate()
+                                                .text_size(px(12.0))
+                                                .line_height(px(16.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text)
+                                                .child(title),
+                                        )
+                                        .when(!artist.is_empty(), |col| {
+                                            col.child(
+                                                div()
+                                                    .w_full()
+                                                    .truncate()
+                                                    .text_size(px(10.0))
+                                                    .line_height(px(13.0))
+                                                    .text_color(theme.text_secondary)
+                                                    .child(artist),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id(("sidebar-queue-remove", idx))
+                                        .size(px(26.0))
+                                        .rounded_full()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .opacity(0.0)
+                                        .group_hover(hover_group, |s| s.opacity(1.0))
+                                        .hover(|s| s.bg(theme.nav_button_hover))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            cx.global::<PlaybackInterface>().remove_item(idx);
+                                        })
+                                        .child(
+                                            icon(LISTENFREE_CLOSE)
+                                                .size(px(13.0))
+                                                .text_color(theme.text_secondary),
+                                        ),
+                                )
+                            });
+
+                        div()
+                            .h(px(ROW_HEIGHT + ROW_SPACING))
+                            .w_full()
+                            .pb(px(ROW_SPACING))
+                            .child(row)
+                            .into_any_element()
+                    })
+                    .collect()
+            }),
+        )
+        .track_scroll(&self.scroll)
+        .size_full();
+
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_hidden()
+            .child(list)
+            .into_any_element()
+    }
+}
+
+fn fallback_title(item: &meliora_playback::queue::QueueItemData) -> SharedString {
+    if let Some((Some(name), _, _, _)) = item.persisted_display() {
+        if !name.trim().is_empty() {
+            return SharedString::from(name);
+        }
+    }
+    item.get_path()
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| SharedString::from(s.to_owned()))
+        .unwrap_or_else(|| SharedString::from("Unknown Track"))
+}

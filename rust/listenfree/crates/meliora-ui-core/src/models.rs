@@ -127,6 +127,8 @@ pub struct PlaybackInfo {
     /// 输出流的采样率，单位 Hz；首个流建立之前为 0。
     pub sample_rate: Entity<u32>,
     pub mixing: Entity<bool>,
+    /// 当前活跃歌词行文本，供顶栏 `topBarCurrentLyric`（`AppShell.qml:1070`）低频订阅。
+    pub current_lyric_line: Entity<SharedString>,
 }
 
 impl Global for PlaybackInfo {}
@@ -356,6 +358,7 @@ pub fn build_models(
     let sample_rate: Entity<u32> = cx.new(|_| 0);
 
     let mixing = cx.new(|_| false);
+    let current_lyric_line = cx.new(|_| SharedString::default());
     cx.set_global(PlaybackInfo {
         position,
         duration,
@@ -368,6 +371,7 @@ pub fn build_models(
         prev_volume,
         sample_rate,
         mixing,
+        current_lyric_line,
     });
 }
 

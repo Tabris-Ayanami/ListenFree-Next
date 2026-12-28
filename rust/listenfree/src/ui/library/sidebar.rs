@@ -10,7 +10,7 @@ use std::time::Instant;
 
 #[cfg(feature = "kugou")]
 use crate::ui::components::icons::KUGOU;
-use crate::ui::components::icons::{FOLDER, icon};
+use crate::ui::components::icons::icon;
 use crate::ui::components::icons::{
     LISTENFREE_NAV_ALBUMS, LISTENFREE_NAV_ARTISTS, LISTENFREE_NAV_DISCOVER,
     LISTENFREE_NAV_FAVORITES, LISTENFREE_NAV_PLAYLISTS, LISTENFREE_NAV_RADIO,
@@ -24,11 +24,8 @@ use crate::ui::design::ICON_SM;
 use crate::ui::storage::DEFAULT_SIDEBAR_WIDTH;
 use crate::ui::util::{reduced_motion_enabled, two_column_enabled};
 use crate::ui::{
-    components::{
-        resizable::{ResizeEdge, resizable},
-        sidebar::sidebar,
-    },
-    library::{NavigationHistory, ViewSwitchMessage, sidebar::playlists::PlaylistList},
+    components::sidebar::sidebar,
+    library::{NavigationHistory, ViewSwitchMessage, sidebar::queue_list::SidebarQueueList},
     models::Models,
     theme::Theme,
 };
@@ -36,16 +33,15 @@ use crate::ui::{
 use meliora_core::kugou::shared_client;
 
 pub(crate) mod listenfree_navigation;
-mod playlists;
+mod queue_list;
 
 use listenfree_navigation::{
     PRIMARY_NAV_ORDER, PrimaryNavKey, SIDEBAR_COLLAPSED_PILL_HEIGHT, SIDEBAR_COLLAPSED_PILL_WIDTH,
-    SIDEBAR_CONTENT_MARGIN, SIDEBAR_DISABLED_OPACITY, SIDEBAR_EXPANDED_WIDTH, SIDEBAR_ICON_SIZE,
-    SIDEBAR_ITEM_GAP, SIDEBAR_ITEM_HEIGHT, SIDEBAR_ITEM_RADIUS, SIDEBAR_MAX_WIDTH,
-    SIDEBAR_ICON_LEFT, SIDEBAR_LABEL_GAP, SIDEBAR_LABEL_RIGHT, SIDEBAR_LIST_SPACER_HEIGHT,
-    SIDEBAR_MIN_WIDTH, SIDEBAR_SECTION_HEIGHT, compute_sidebar_target_width,
-    compute_sidebar_visuals, compute_tween_duration_ms, interpolate_sidebar_width,
-    primary_nav_enabled, resolve_initial_sidebar_width,
+    SIDEBAR_CONTENT_MARGIN, SIDEBAR_DISABLED_OPACITY, SIDEBAR_ICON_LEFT, SIDEBAR_ICON_SIZE,
+    SIDEBAR_ITEM_GAP, SIDEBAR_ITEM_HEIGHT, SIDEBAR_ITEM_RADIUS, SIDEBAR_LABEL_GAP,
+    SIDEBAR_LABEL_RIGHT, SIDEBAR_LIST_SPACER_HEIGHT, SIDEBAR_SECTION_HEIGHT,
+    compute_sidebar_target_width, compute_sidebar_visuals, compute_tween_duration_ms,
+    interpolate_sidebar_width, primary_nav_enabled, resolve_initial_sidebar_width,
 };
 
 /// Single definition point for `EXPAND_SIDEBAR`, shared by `header.rs` and macOS `sidebar.rs`.
@@ -184,7 +180,7 @@ struct NavEntrySpec {
 }
 
 pub struct Sidebar {
-    playlists: Entity<PlaylistList>,
+    queue_list: Entity<SidebarQueueList>,
     nav_model: Entity<NavigationHistory>,
     last_collapsed: bool,
     width_tween: Option<WidthTween>,
@@ -226,11 +222,10 @@ impl Sidebar {
             )
             .detach();
 
-            let playlists = PlaylistList::new(cx, nav_model.clone());
-            cx.observe(&playlists, |_, _, cx| cx.notify()).detach();
+            let queue_list = SidebarQueueList::new(cx);
 
             Self {
-                playlists,
+                queue_list,
                 nav_model,
                 last_collapsed: initial_collapsed,
                 width_tween: None,
@@ -678,12 +673,13 @@ impl Render for Sidebar {
                     .when(!visuals.show_collapsed_pill, |this| {
                         this.child(
                             div()
-                                .text_size(px(16.0))
+                                .text_size(px(19.0))
+                                .italic()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text)
                                 .opacity(visuals.label_opacity)
                                 .whitespace_nowrap()
-                                .child("ListenFree"),
+                                .child("FreeListen"),
                         )
                     }),
             );
@@ -702,7 +698,8 @@ impl Render for Sidebar {
             ));
         }
 
-        // Auxiliary section: Files + real SQLite playlists / New Playlist.
+        // Original AppShell.qml:899-1033: List section hosts the live playback queue
+        // (`sidebarQueue`), while user playlists live in 我的收藏 (`MyListsPage`).
         nav_group = nav_group
             .child(div().h(px(SIDEBAR_LIST_SPACER_HEIGHT)).flex_shrink_0())
             .child(section_label(
@@ -710,27 +707,12 @@ impl Render for Sidebar {
                 visuals.show_collapsed_pill,
                 visuals.label_opacity,
                 &theme,
-            ))
-            .child(Self::nav_entry(
-                window,
-                cx,
-                visuals.show_collapsed_pill,
-                visuals.label_opacity,
-                &theme,
-                NavEntrySpec {
-                    id: "files",
-                    icon_path: FOLDER,
-                    label: tr!("FILES", "Files").into(),
-                    tooltip: None,
-                    message: Some(ViewSwitchMessage::Files),
-                    active: matches!(sidebar_view, ViewSwitchMessage::Files),
-                    enabled: true,
-                },
             ));
 
         sidebar_content = sidebar_content
+            .gap(px(SIDEBAR_ITEM_GAP))
             .child(nav_group)
-            .child(self.playlists.clone());
+            .child(self.queue_list.clone());
 
         // Preserve KuGou account entry when built with `--features kugou`.
         #[cfg(feature = "kugou")]
@@ -773,44 +755,41 @@ impl Render for Sidebar {
             sidebar_content = sidebar_content.child(account_row);
         }
 
-        // One uninterrupted surface beneath both brand/header and the actual
-        // navigation body. It is laid out by this SAME animated sidebar, not
-        // a sibling observing the width a frame later. Extend only the paint
-        // layer upward by the existing toolbar height; no layout or hitbox
-        // changes and no MainWindow-level animation invalidation.
+        // One uninterrupted frosted surface beneath both brand/header and the
+        // navigation + live queue body (`AppShell.qml:835-845`: `sidebarWidth`
+        // 216px expanded / 76px collapsed, no hard 1px solid divider line).
         use meliora_ui_core::{canvas_background as canvas, glass::Material};
         let optical = canvas::artwork_panel_glass(cx);
+        let mosaic = crate::ui::library::album_view::mosaic_host::mosaic_active(cx);
+        let dark_shell = {
+            let bg = cx.global::<Theme>().background_primary;
+            0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
+        };
         let tint = if optical {
             Material::Panel.tint_color(canvas::glass_theme(cx).background_secondary)
         } else {
-            canvas::sidebar_tint(cx).unwrap_or(gpui::rgba(0x00000000))
+            canvas::sidebar_tint(cx).unwrap_or_else(|| {
+                if dark_shell {
+                    gpui::rgba(0x141c241f)
+                } else {
+                    gpui::rgba(0xffffff24)
+                }
+            })
         };
         let sidebar_content = div().relative().w(animated_width).h_full()
-            .when(canvas::active(cx), |el| el.child(
+            .when(canvas::active(cx) || !mosaic, |el| el.child(
                 div().absolute().top(px(-listenfree_navigation::TOOLBAR_HEIGHT))
                     .left_0().right_0().bottom_0()
                     .when(optical, |d| d.backdrop_filter(Material::Panel.filters()))
                     .bg(tint)
             ))
             .child(sidebar_content);
-        if collapsed || self.width_tween.is_some() {
-            div()
-                .w(animated_width)
-                .h_full()
-                .flex_shrink_0()
-                .when(!crate::ui::library::album_view::mosaic_host::mosaic_active(cx), |el|el.bg(theme.background_primary))
-                .border_r_1()
-                .border_color(theme.border_color)
-                .child(sidebar_content)
-                .into_any_element()
-        } else {
-            resizable("main-sidebar-resizable", sidebar_width, ResizeEdge::Right)
-                .min_size(px(SIDEBAR_MIN_WIDTH))
-                .max_size(px(SIDEBAR_MAX_WIDTH))
-                .default_size(px(SIDEBAR_EXPANDED_WIDTH))
-                .h_full()
-                .child(sidebar_content)
-                .into_any_element()
-        }
+        div()
+            .w(animated_width)
+            .h_full()
+            .flex_shrink_0()
+            .when(!mosaic && !canvas::active(cx), |el| el.bg(theme.background_primary))
+            .child(sidebar_content)
+            .into_any_element()
     }
 }
