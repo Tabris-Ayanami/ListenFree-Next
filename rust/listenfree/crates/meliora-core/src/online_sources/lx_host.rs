@@ -29,7 +29,7 @@ const MAX_FRAME: usize = 2 * 1024 * 1024;
 const MAX_REPLY: usize = 512 * 1024;
 const MAX_EVENTS: usize = 512;
 const MAX_PENDING: usize = 16;
-const TOTAL_TIMEOUT: Duration = Duration::from_secs(12);
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
 static HOST_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -753,7 +753,7 @@ mod tests {
             .unwrap();
         let origins = vec!["https://example.com".to_owned()];
         approve_origins(&store, &record.digest, &origins).unwrap();
-        let approved = ApprovedSource::capture(&store, &record.digest).unwrap();
+        let approved = ApprovedSource::capture_with_origins(&store, &record.digest).unwrap();
         let broker = Arc::new(ApprovedHttpsBroker::from_grant(approved.grant().clone()).unwrap());
         let event = json!({"action":"musicUrl","source":"kw","info":{"type":"flac","musicInfo":{"id":"synthetic"}}});
         let result =

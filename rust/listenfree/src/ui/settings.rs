@@ -25,7 +25,7 @@ mod playback;
 mod source_review;
 pub(crate) mod shortcut_capture;
 pub(crate) mod shortcut_host;
-mod sources;
+pub(crate) mod sources;
 pub(crate) mod source_update_dialog;
 mod listenfree_source_manager;
 #[allow(dead_code, unused_imports)] // Shared controlled modal; secure host enables inputs only on Windows.

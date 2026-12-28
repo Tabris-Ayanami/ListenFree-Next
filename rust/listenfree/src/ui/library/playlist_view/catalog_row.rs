@@ -93,9 +93,9 @@ fn notify_unavailable(cx: &App) {
         .starts_with("zh");
     meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(
         (if zh {
-            "当前在线曲目尚未获得播放授权，请连接对应音源。"
+            "当前在线曲目暂不可播放，请先在设置 → 音源中导入并启用对应音源。"
         } else {
-            "Playback for this online track is not authorized. Connect a corresponding source."
+            "This online track cannot be played yet. Import and select a matching source in Settings -> Sources."
         })
         .into(),
     ));

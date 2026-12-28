@@ -1270,6 +1270,11 @@ pub fn run() -> anyhow::Result<()> {
         #[cfg(feature = "kugou")]
         crate::ui::kugou::claim_daily_vip_async();
 
+        // 启动后在后台自动初始化已选中的自定义音源（Windows LPAC 沙箱），
+        // 不阻塞首帧渲染；还原原版重启即可直接播放在线曲目的体验。
+        #[cfg(all(windows, feature = "online_sources"))]
+        super::settings::sources::auto_connect_saved_source(cx);
+
         // 自动更新：发布更新器状态、清理上一次更新重启留下的残余，并在启动
         // 高峰平息后检查一次 GitHub Releases。没有新版本时是空操作；
         // 下载/安装管线住在 updater.rs。

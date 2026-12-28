@@ -1875,24 +1875,24 @@ pub(crate) fn mixed_queue_notice_text(
     if playable_count == 0 {
         Some(if zh {
             format!(
-                "歌单中没有可播放的曲目（已跳过 {skipped_online} 首尚未获得播放授权的在线曲目），未更改队列。"
+                "歌单中没有可播放的曲目（已跳过 {skipped_online} 首暂不可播放的在线曲目），未更改队列。"
             )
         } else if skipped_online == 1 {
-            "No playable tracks in playlist (1 unauthorized online track skipped); queue unchanged."
+            "No playable tracks in playlist (1 unavailable online track skipped); queue unchanged."
                 .to_owned()
         } else {
             format!(
-                "No playable tracks in playlist ({skipped_online} unauthorized online tracks skipped); queue unchanged."
+                "No playable tracks in playlist ({skipped_online} unavailable online tracks skipped); queue unchanged."
             )
         })
     } else {
         Some(if zh {
-            format!("已跳过 {skipped_online} 首尚未获得播放授权的在线曲目。")
+            format!("已跳过 {skipped_online} 首暂不可播放的在线曲目。")
         } else if skipped_online == 1 {
-            "Skipped 1 online track without current playback authorization.".to_owned()
+            "Skipped 1 unavailable online track.".to_owned()
         } else {
             format!(
-                "Skipped {skipped_online} online tracks without current playback authorization."
+                "Skipped {skipped_online} unavailable online tracks."
             )
         })
     }
@@ -2245,7 +2245,7 @@ mod route_filter_tests {
     fn mixed_playlist_authorization_revocation_skips_revoked_online_and_keeps_local_playable() {
         use meliora_core::{
             online_sources::lx_resolver::{AuthorizedLxTrack, LxQuality},
-            source_store::{PendingSource, approve_origins, current_selection, revoke_origins, select_source},
+            source_store::{PendingSource, current_selection, remove, select_source},
         };
         let dir = meliora_test_support::TestDir::new("lf-mixed-playlist-revocation");
         let first_wav = dir.join("a.wav");
@@ -2257,7 +2257,6 @@ mod route_filter_tests {
         let store = dir.join("store");
         std::fs::write(&script, "/* @name Synthetic */\n").unwrap();
         let record = PendingSource::inspect(&script).unwrap().import(&store).unwrap();
-        approve_origins(&store, &record.digest, &["https://cdn.example.com".to_owned()]).unwrap();
         select_source(&store, &record.digest).unwrap();
 
         let rows = vec![
@@ -2273,7 +2272,7 @@ mod route_filter_tests {
             QueueItemData::from_authorized_catalog(authorized, &catalog).ok()
         };
 
-        // Before revocation: all 3 tracks enter the replacement queue in exact order.
+        // Before removing the source: all 3 tracks enter the replacement queue in exact order.
         let before = plan_mixed_activation_with(&rows, 3, true, resolve_from_store).unwrap();
         assert_eq!(before.skipped_online, 0);
         let before_items = before.replacement.unwrap();
@@ -2282,9 +2281,9 @@ mod route_filter_tests {
         assert!(meliora_core::online_sources::is_reserved_queue_path(before_items[1].get_path()));
         assert_eq!(before_items[2].get_path(), last_wav.as_path());
 
-        // Revoke origin authorization: selecting the online row now fails closed,
-        // while selecting either local WAV still succeeds and skips the revoked entry.
-        revoke_origins(&store, &record.digest).unwrap();
+        // Remove the active source: selecting the online row now fails closed,
+        // while selecting either local WAV still succeeds and skips the unavailable entry.
+        remove(&store, &record.digest).unwrap();
         assert!(plan_mixed_activation_with(&rows, -2, true, resolve_from_store).is_none());
         let after = plan_mixed_activation_with(&rows, 3, true, resolve_from_store).unwrap();
         assert_eq!(after.item.get_path(), last_wav.as_path());

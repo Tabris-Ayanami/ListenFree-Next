@@ -202,20 +202,69 @@ impl MediaAccess {
         range: Option<String>,
         validator: Option<&str>,
     ) -> io::Result<zed_reqwest::Response> {
-        let client = self.client(url).await?;
-        let mut req = client.get(url.clone());
-        if !matches!(self, Self::Legacy) { req = req.header("Accept-Encoding", "identity"); }
-        if let Self::Bilibili { broker } = self { req=req.header("Referer",broker.referer()).header("User-Agent","ListenFree Next"); }
-        if let Some(range) = range {
-            req = req.header(RANGE, range);
+        let mut current = url.clone();
+        let allow_public_redirects =
+            matches!(self, Self::Approved { broker, .. } if !broker.is_origin_restricted());
+        for hop in 0..=5usize {
+            let client = self.client(&current).await?;
+            let mut req = client.get(current.clone());
+            if !matches!(self, Self::Legacy) {
+                req = req.header("Accept-Encoding", "identity");
+            }
+            if let Self::Bilibili { broker } = self {
+                req = req
+                    .header("Referer", broker.referer())
+                    .header("User-Agent", "ListenFree Next");
+            }
+            if let Some(range) = range.as_deref() {
+                req = req.header(RANGE, range);
+            }
+            if let Some(validator) = validator {
+                req = req.header("If-Range", validator);
+            }
+            let response = req
+                .send()
+                .await
+                .map_err(|e| io::Error::other(format!("HTTP request failed: {}", e.without_url())))?;
+            if allow_public_redirects
+                && hop < 5
+                && matches!(
+                    response.status(),
+                    StatusCode::MOVED_PERMANENTLY
+                        | StatusCode::FOUND
+                        | StatusCode::SEE_OTHER
+                        | StatusCode::TEMPORARY_REDIRECT
+                        | StatusCode::PERMANENT_REDIRECT
+                )
+            {
+                if !self.is_authorized() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "media grant revoked",
+                    ));
+                }
+                let Some(location) = response
+                    .headers()
+                    .get(zed_reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "redirect missing location",
+                    ));
+                };
+                current = current.join(location).map_err(|_| {
+                    io::Error::new(io::ErrorKind::PermissionDenied, "invalid redirect URL")
+                })?;
+                continue;
+            }
+            self.check_status(response.status())?;
+            return Ok(response);
         }
-        if let Some(validator)=validator { req=req.header("If-Range",validator); }
-        let response = req
-            .send()
-            .await
-            .map_err(|e| io::Error::other(format!("HTTP request failed: {}", e.without_url())))?;
-        self.check_status(response.status())?;
-        Ok(response)
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "too many redirects",
+        ))
     }
 
     fn check_status(&self, status: StatusCode) -> io::Result<()> {
@@ -1081,7 +1130,7 @@ mod tests {
             &["https://cdn.example.com".to_owned()],
         )
         .unwrap();
-        let grant = ApprovedSource::capture(&store, &record.digest).unwrap();
+        let grant = ApprovedSource::capture_with_origins(&store, &record.digest).unwrap();
         let broker = Arc::new(
             crate::online_sources::lx_https::ApprovedHttpsBroker::from_grant(grant.grant().clone())
                 .unwrap(),

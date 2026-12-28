@@ -8,83 +8,61 @@
 //! independently pin/validate its own connection before real use.
 use super::lx_host::{HostError, Result, SourceHostTransport};
 use crate::{
-    source_origin_policy::{MAX_ORIGINS, canonical_approved_origins, checked_https},
+    source_origin_policy::{
+        MAX_ORIGINS, canonical_approved_origins, checked_https, checked_public_url, public_address,
+    },
     source_store::SourceGrant,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::SocketAddr,
     time::Duration,
 };
 use url::Url;
 use zed_reqwest::{
     Client, Method, StatusCode,
-    header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
+    header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, LOCATION},
 };
 
 const MAX_BODY: usize = 256 * 1024;
+const PUBLIC_MAX_BODY: usize = 1024 * 1024;
 const MAX_REPLY: usize = 512 * 1024;
+const PUBLIC_MAX_REPLY: usize = 2 * 1024 * 1024;
 const MAX_DNS_ANSWERS: usize = 16;
 const MAX_REQUEST: Duration = Duration::from_secs(4);
+const PUBLIC_DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+const PUBLIC_MAX_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_PUBLIC_REDIRECTS: usize = 5;
 
-/// Conservative public unicast gate. Reject private/special-use ranges rather
-/// than allowing unrecognized IP classes to silently bypass origin approval.
-fn public_ipv4(addr: Ipv4Addr) -> bool {
-    let [a, b, c, _] = addr.octets();
-    !addr.is_private()
-        && !addr.is_loopback()
-        && !addr.is_link_local()
-        && !addr.is_documentation()
-        && !addr.is_multicast()
-        && !addr.is_broadcast()
-        && !addr.is_unspecified()
-        && a != 0
-        && a < 224
-        && !(a == 100 && (64..=127).contains(&b))
-        && !(a == 192 && b == 0 && c == 0)
-        && !(a == 192 && b == 88 && c == 99)
-        && !(a == 198 && (b == 18 || b == 19))
-}
-fn public_ipv6(addr: Ipv6Addr) -> bool {
-    // Global unicast 2000::/3, excluding special-purpose/documentation and
-    // transition ranges. IPv4-mapped, ULA, NAT64 and link-local excluded by
-    // prefix. Do not permit an address simply because it isn't is_loopback.
-    let [a, b, _, _, _, _, _, _] = addr.segments();
-    (a & 0xe000) == 0x2000
-        && !(a == 0x2001 && (b < 0x0200 || b == 0x0db8))
-        && a != 0x2002
-        && a != 0x3fff
-}
-fn public_address(addr: IpAddr) -> bool {
-    match addr {
-        IpAddr::V4(v) => public_ipv4(v),
-        IpAddr::V6(v) => public_ipv6(v),
-    }
-}
-
-fn validate_dns_answers(answers: &[SocketAddr]) -> Result<()> {
+fn validate_dns_answers_for_port(answers: &[SocketAddr], expected_port: u16) -> Result<()> {
     if answers.is_empty()
         || answers.len() > MAX_DNS_ANSWERS
         || answers
             .iter()
-            .any(|a| !public_address(a.ip()) || a.port() != 443)
+            .any(|a| !public_address(a.ip()) || a.port() != expected_port)
     {
         return Err(HostError::NetworkPolicy);
     }
     Ok(())
 }
 
+#[cfg(test)]
+fn validate_dns_answers(answers: &[SocketAddr]) -> Result<()> {
+    validate_dns_answers_for_port(answers, 443)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct ApprovedHttpsBroker {
-    hosts: HashSet<String>,
+    /// `None` in standard Option 1 mode: allows any public HTTP/HTTPS host
+    /// with DNS-pinned public IP enforcement (private/loopback SSRF blocked).
+    /// `Some(hosts)` enforces an explicit exact-origin HTTPS:443 allowlist.
+    hosts: Option<HashSet<String>>,
     grant: Option<SourceGrant>,
 }
 impl ApprovedHttpsBroker {
-    /// The list contains origins, not request paths or a wildcard. The caller
-    /// must already have approval for those origins; there is no implicit
-    /// approval via the script itself or a returned URL.
+    /// Explicit narrow origin allowlist mode (retained for strict-origin tests).
     pub(crate) fn new(approved_origins: &[String]) -> Result<Self> {
         if approved_origins.is_empty() || approved_origins.len() > MAX_ORIGINS {
             return Err(HostError::Limit);
@@ -96,17 +74,31 @@ impl ApprovedHttpsBroker {
             .map(|raw| checked_https(raw).and_then(|u| u.host_str().map(str::to_owned)))
             .collect::<Option<HashSet<_>>>()
             .ok_or(HostError::NetworkPolicy)?;
-        Ok(Self { hosts, grant: None })
+        Ok(Self {
+            hosts: Some(hosts),
+            grant: None,
+        })
     }
-    /// Production use must bind the broker to exact, independently verified
-    /// user consent. The lexical constructor is retained for developer tests.
+    /// Production use binds the broker to the active source selection grant.
+    /// When the grant has no explicit origin list (standard original UX),
+    /// any public HTTP/HTTPS destination is allowed while private/loopback
+    /// addresses remain blocked via DNS-pinned public IP validation.
     pub fn from_grant(grant: SourceGrant) -> Result<Self> {
         if !grant.is_current() {
             return Err(HostError::NetworkPolicy);
         }
-        let mut broker = Self::new(grant.origins())?;
+        let mut broker = match grant.origins() {
+            Some(origins) => Self::new(origins)?,
+            None => Self {
+                hosts: None,
+                grant: None,
+            },
+        };
         broker.grant = Some(grant);
         Ok(broker)
+    }
+    pub(crate) fn is_origin_restricted(&self) -> bool {
+        self.hosts.is_some()
     }
     pub(crate) fn is_current(&self) -> bool {
         self.grant.as_ref().is_some_and(|grant| grant.is_current())
@@ -119,17 +111,24 @@ impl ApprovedHttpsBroker {
     }
     fn url(&self, raw: &str) -> Result<Url> {
         self.check_grant()?;
-        let u = checked_https(raw).ok_or(HostError::NetworkPolicy)?;
-        if !self
-            .hosts
-            .contains(u.host_str().ok_or(HostError::NetworkPolicy)?)
-        {
-            return Err(HostError::NetworkPolicy);
+        match &self.hosts {
+            Some(hosts) => {
+                let u = checked_https(raw).ok_or(HostError::NetworkPolicy)?;
+                if !hosts.contains(u.host_str().ok_or(HostError::NetworkPolicy)?) {
+                    return Err(HostError::NetworkPolicy);
+                }
+                Ok(u)
+            }
+            None => checked_public_url(raw).ok_or(HostError::NetworkPolicy),
         }
-        Ok(u)
     }
     async fn client(&self, u: &Url) -> Result<Client> {
-        self.pinned_client(u, Some(MAX_REQUEST)).await
+        let timeout = if self.hosts.is_some() {
+            Some(MAX_REQUEST)
+        } else {
+            Some(PUBLIC_MAX_TIMEOUT)
+        };
+        self.pinned_client(u, timeout).await
     }
 
     /// For streaming, bound DNS/connect and each read separately; no overall
@@ -159,35 +158,62 @@ impl ApprovedHttpsBroker {
     }
 
     async fn pinned_client(&self, u: &Url, total_timeout: Option<Duration>) -> Result<Client> {
-        let client = pinned_public_https(u, total_timeout).await?;
+        let client = if self.hosts.is_some() {
+            pinned_public_https(u, total_timeout).await?
+        } else {
+            pinned_public_http(u, total_timeout).await?
+        };
         self.check_grant()?;
         Ok(client)
     }
 }
 
-/// Shared bounded public-DNS HTTPS primitive. Callers separately validate exact authority.
+/// Shared bounded public-DNS HTTP/HTTPS primitive. Blocks private/loopback/CGNAT
+/// IP targets even if a domain resolves to them or an IP literal is supplied.
+pub(crate) async fn pinned_public_http(u: &Url, total_timeout: Option<Duration>) -> Result<Client> {
+    if !matches!(u.scheme(), "http" | "https")
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.fragment().is_some()
+    {
+        return Err(HostError::NetworkPolicy);
+    }
+    let port = u
+        .port_or_known_default()
+        .filter(|&p| p != 0)
+        .ok_or(HostError::NetworkPolicy)?;
+    let host = u.host_str().ok_or(HostError::NetworkPolicy)?;
+    let answers = tokio::time::timeout(MAX_REQUEST, tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| HostError::Timeout)?
+        .map_err(|_| HostError::NetworkPolicy)?;
+    let answers: Vec<SocketAddr> = answers.take(MAX_DNS_ANSWERS + 1).collect();
+    validate_dns_answers_for_port(&answers, port)?;
+    let mut builder = Client::builder()
+        .no_proxy()
+        .redirect_policy(zed_reqwest::redirect::Policy::none())
+        .https_only(u.scheme() == "https")
+        .connect_timeout(MAX_REQUEST);
+    if matches!(u.host(), Some(url::Host::Domain(_))) {
+        builder = builder.resolve_to_addrs(host, &answers);
+    }
+    if let Some(timeout) = total_timeout {
+        builder = builder.timeout(timeout);
+    }
+    builder.build().map_err(|_| HostError::NetworkPolicy)
+}
+
+/// Shared bounded public-DNS HTTPS:443 primitive. Callers separately validate exact authority.
 pub(crate) async fn pinned_public_https(u: &Url, total_timeout: Option<Duration>) -> Result<Client> {
-    if u.scheme() != "https" || u.port_or_known_default() != Some(443) || !u.username().is_empty() || u.password().is_some() || u.fragment().is_some() { return Err(HostError::NetworkPolicy); }
-        let host = u.host_str().ok_or(HostError::NetworkPolicy)?;
-        // Resolve once, validate each answer, then pin that exact validated
-        // set to the HTTP client. No second DNS or proxy resolution.
-        let answers = tokio::time::timeout(MAX_REQUEST, tokio::net::lookup_host((host, 443)))
-            .await
-            .map_err(|_| HostError::Timeout)?
-            .map_err(|_| HostError::NetworkPolicy)?;
-        let answers: Vec<SocketAddr> = answers.take(MAX_DNS_ANSWERS + 1).collect();
-        validate_dns_answers(&answers)?;
-        let builder = Client::builder()
-            .no_proxy()
-            .redirect_policy(zed_reqwest::redirect::Policy::none())
-            .https_only(true)
-            .resolve_to_addrs(host, &answers)
-            .connect_timeout(MAX_REQUEST);
-        let builder = match total_timeout {
-            Some(timeout) => builder.timeout(timeout),
-            None => builder,
-        };
-        builder.build().map_err(|_| HostError::NetworkPolicy)
+    if u.scheme() != "https"
+        || u.port_or_known_default() != Some(443)
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.fragment().is_some()
+    {
+        return Err(HostError::NetworkPolicy);
+    }
+    pinned_public_http(u, total_timeout).await
 }
 
 /// Canonical origin for the explicit one-shot import; no DNS or HTTP here.
@@ -217,24 +243,42 @@ fn check_review_body(raw: Vec<u8>, js_path: bool, javascript_mime: bool) -> Resu
         _=>HostError::Rejected,
     })
 }
-/// Called only by the manager's explicit import action. Not a SourceHost
-/// broker, grant or media permission. No redirects, proxy, account cookie,
-/// Authorization header, URL/token logging, or execution.
+/// Called only by the source manager's explicit online import action.
+/// Follows up to 5 DNS-pinned public-HTTPS redirects (no private/loopback
+/// targets, no HTTP downgrade, no account cookies, bounded to 1 MiB).
 pub async fn download_source_for_review(raw: &str) -> Result<crate::source_store::PendingSource> {
-    let u=checked_https(raw).ok_or(HostError::NetworkPolicy)?;
-    let js_path=u.path().to_ascii_lowercase().ends_with(".js");
-    tokio::time::timeout(Duration::from_secs(10),async move {
-        let host=u.host_str().ok_or(HostError::NetworkPolicy)?;
-        let answers=tokio::net::lookup_host((host,443)).await.map_err(|_|HostError::NetworkPolicy)?;
-        let answers:Vec<SocketAddr>=answers.take(MAX_DNS_ANSWERS+1).collect();
-        validate_dns_answers(&answers)?;
-        let client=Client::builder().no_proxy()
-            .redirect_policy(zed_reqwest::redirect::Policy::none())
-            .https_only(true).resolve_to_addrs(host,&answers)
-            .connect_timeout(MAX_REQUEST).build().map_err(|_|HostError::NetworkPolicy)?;
-        let response=client.get(u).send().await.map_err(|_|HostError::Rejected)?;
-        read_review_response(response,js_path).await
-    }).await.map_err(|_|HostError::Timeout)?
+    let mut current = checked_https(raw).ok_or(HostError::NetworkPolicy)?;
+    tokio::time::timeout(PUBLIC_MAX_TIMEOUT, async move {
+        for hop in 0..=MAX_PUBLIC_REDIRECTS {
+            let js_path = {
+                let p = current.path().to_ascii_lowercase();
+                p.ends_with(".js") || p.ends_with(".mjs")
+            };
+            let client = pinned_public_https(&current, Some(PUBLIC_MAX_TIMEOUT)).await?;
+            let response = client
+                .get(current.clone())
+                .send()
+                .await
+                .map_err(|_| HostError::Rejected)?;
+            if response.status().is_redirection() {
+                if hop == MAX_PUBLIC_REDIRECTS {
+                    return Err(HostError::NetworkPolicy);
+                }
+                let loc = response
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or(HostError::NetworkPolicy)?;
+                let joined = current.join(loc).map_err(|_| HostError::NetworkPolicy)?;
+                current = checked_https(joined.as_str()).ok_or(HostError::NetworkPolicy)?;
+                continue;
+            }
+            return read_review_response(response, js_path).await;
+        }
+        Err(HostError::NetworkPolicy)
+    })
+    .await
+    .map_err(|_| HostError::Timeout)?
 }
 
 async fn read_review_response(mut response:zed_reqwest::Response, js_path:bool)->Result<crate::source_store::PendingSource> {
@@ -258,33 +302,49 @@ async fn read_review_response(mut response:zed_reqwest::Response, js_path:bool)-
 }
 
 /// Only normalize the already approved methods; never enable new verbs.
-fn approved_method(opts: &serde_json::Map<String, Value>) -> Result<Method> {
+fn approved_method(opts: &serde_json::Map<String, Value>, restricted: bool) -> Result<Method> {
     let Some(value) = opts.get("method") else { return Ok(Method::GET) };
     let raw = value.as_str().ok_or(HostError::NetworkPolicy)?;
-    [Method::GET, Method::HEAD, Method::POST]
-        .into_iter()
+    let strict_methods = [Method::GET, Method::HEAD, Method::POST];
+    let public_methods = [
+        Method::GET,
+        Method::HEAD,
+        Method::POST,
+        Method::PUT,
+        Method::DELETE,
+        Method::OPTIONS,
+        Method::PATCH,
+    ];
+    let allowed: &[Method] = if restricted {
+        &strict_methods
+    } else {
+        &public_methods
+    };
+    allowed
+        .iter()
         .find(|method| raw.eq_ignore_ascii_case(method.as_str()))
+        .cloned()
         .ok_or(HostError::NetworkPolicy)
 }
 
-fn decode_buffer(value: &Value) -> Result<Option<Vec<u8>>> {
+fn decode_buffer_bounded(value: &Value, max_body: usize) -> Result<Option<Vec<u8>>> {
     let Some(marker) = value.get("__lf_base64") else { return Ok(None) };
     if value.as_object().is_none_or(|m| m.len() != 1) {
         return Err(HostError::Protocol);
     }
     let encoded = marker.as_str().ok_or(HostError::Protocol)?;
-    if encoded.len() > MAX_BODY * 4 / 3 + 4 {
+    if encoded.len() > max_body * 4 / 3 + 4 {
         return Err(HostError::Limit);
     }
     let bytes = STANDARD.decode(encoded).map_err(|_| HostError::Protocol)?;
-    if bytes.len() > MAX_BODY {
+    if bytes.len() > max_body {
         return Err(HostError::Limit);
     }
     Ok(Some(bytes))
 }
 
-fn append_bounded(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
-    if bytes.len() > MAX_BODY.saturating_sub(out.len()) {
+fn append_bounded_limit(out: &mut Vec<u8>, bytes: &[u8], max_body: usize) -> Result<()> {
+    if bytes.len() > max_body.saturating_sub(out.len()) {
         return Err(HostError::Limit);
     }
     out.extend_from_slice(bytes);
@@ -294,7 +354,7 @@ fn append_bounded(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
 /// Encode the original LX formData value contract without accepting file
 /// paths or caller-controlled boundaries. The entire wire body is bounded,
 /// including MIME framing. Binary values are only explicit in-memory Buffers.
-fn encode_multipart(value: &Value) -> Result<(Vec<u8>, String)> {
+fn encode_multipart_bounded(value: &Value, max_body: usize) -> Result<(Vec<u8>, String)> {
     let fields = value.as_object().ok_or(HostError::Protocol)?;
     if fields.len() > 64 {
         return Err(HostError::Limit);
@@ -307,7 +367,7 @@ fn encode_multipart(value: &Value) -> Result<(Vec<u8>, String)> {
         {
             return Err(HostError::Protocol);
         }
-        let bytes = if let Some(bytes) = decode_buffer(value)? {
+        let bytes = if let Some(bytes) = decode_buffer_bounded(value, max_body)? {
             bytes
         } else {
             match value {
@@ -317,7 +377,7 @@ fn encode_multipart(value: &Value) -> Result<(Vec<u8>, String)> {
             }
         };
         value_bytes = value_bytes.saturating_add(bytes.len());
-        if value_bytes > MAX_BODY {
+        if value_bytes > max_body {
             return Err(HostError::Limit);
         }
         parts.push((name, bytes));
@@ -336,16 +396,22 @@ fn encode_multipart(value: &Value) -> Result<(Vec<u8>, String)> {
     let mut out = Vec::new();
     for (name, bytes) in parts {
         let head = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n");
-        append_bounded(&mut out, head.as_bytes())?;
-        append_bounded(&mut out, &bytes)?;
-        append_bounded(&mut out, b"\r\n")?;
+        append_bounded_limit(&mut out, head.as_bytes(), max_body)?;
+        append_bounded_limit(&mut out, &bytes, max_body)?;
+        append_bounded_limit(&mut out, b"\r\n", max_body)?;
     }
-    append_bounded(&mut out, format!("--{boundary}--\r\n").as_bytes())?;
+    append_bounded_limit(&mut out, format!("--{boundary}--\r\n").as_bytes(), max_body)?;
     Ok((out, format!("multipart/form-data; boundary={boundary}")))
 }
 
-fn encode_body(
+#[cfg(test)]
+fn encode_multipart(value: &Value) -> Result<(Vec<u8>, String)> {
+    encode_multipart_bounded(value, MAX_BODY)
+}
+
+fn encode_body_bounded(
     opts: &serde_json::Map<String, Value>,
+    max_body: usize,
 ) -> Result<(Option<Vec<u8>>, Option<String>)> {
     let body = opts.get("body").filter(|v| !v.is_null());
     let form = opts.get("form").filter(|v| !v.is_null());
@@ -354,13 +420,13 @@ fn encode_body(
         return Err(HostError::NetworkPolicy);
     }
     if let Some(value) = multipart {
-        let (data, mime) = encode_multipart(value)?;
+        let (data, mime) = encode_multipart_bounded(value, max_body)?;
         return Ok((Some(data), Some(mime)));
     }
     let (data, mime) = if let Some(v) = body {
         if let Some(s) = v.as_str() {
             (s.as_bytes().to_vec(), None)
-        } else if let Some(bytes) = decode_buffer(v)? {
+        } else if let Some(bytes) = decode_buffer_bounded(v, max_body)? {
             (bytes, Some("application/octet-stream"))
         } else {
             (
@@ -390,10 +456,17 @@ fn encode_body(
     } else {
         return Ok((None, None));
     };
-    if data.len() > MAX_BODY {
+    if data.len() > max_body {
         return Err(HostError::Limit);
     }
     Ok((Some(data), mime.map(str::to_owned)))
+}
+
+#[cfg(test)]
+fn encode_body(
+    opts: &serde_json::Map<String, Value>,
+) -> Result<(Option<Vec<u8>>, Option<String>)> {
+    encode_body_bounded(opts, MAX_BODY)
 }
 
 /// Match the legacy LX callback envelope while keeping the existing response
@@ -420,11 +493,43 @@ pub(super) fn response_packet(status: StatusCode, headers: &HeaderMap, raw: &[u8
 
 /// The original source API treats a non-positive timeout as the default.
 /// The sandbox broker's existing hard upper/lower limits remain in force.
-fn request_timeout(value: Option<&Value>) -> Result<Duration> {
-    let Some(value) = value else { return Ok(MAX_REQUEST) };
-    if value.as_i64().is_some_and(|ms| ms <= 0) { return Ok(MAX_REQUEST); }
+fn request_timeout_bounded(
+    value: Option<&Value>,
+    default_timeout: Duration,
+    max_timeout: Duration,
+) -> Result<Duration> {
+    let Some(value) = value else { return Ok(default_timeout) };
+    if value.as_i64().is_some_and(|ms| ms <= 0) {
+        return Ok(default_timeout);
+    }
     let ms = value.as_u64().ok_or(HostError::Protocol)?;
-    Ok(Duration::from_millis(ms.clamp(100, MAX_REQUEST.as_millis() as u64)))
+    Ok(Duration::from_millis(
+        ms.clamp(100, max_timeout.as_millis() as u64),
+    ))
+}
+
+#[cfg(test)]
+fn request_timeout(value: Option<&Value>) -> Result<Duration> {
+    request_timeout_bounded(value, MAX_REQUEST, MAX_REQUEST)
+}
+
+fn is_forbidden_public_header(name: &str) -> bool {
+    matches!(
+        name,
+        "host"
+            | "connection"
+            | "keep-alive"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "x-forwarded-for"
+            | "x-forwarded-host"
+            | "x-forwarded-proto"
+            | "forwarded"
+    )
 }
 
 struct PreparedRequest {
@@ -437,53 +542,92 @@ struct PreparedRequest {
 impl ApprovedHttpsBroker {
     fn prepare_request(&self, opts: &serde_json::Map<String, Value>) -> Result<PreparedRequest> {
         self.check_grant()?;
-        if opts.keys().any(|k| {
-            !matches!(
-                k.as_str(),
-                "method" | "headers" | "body" | "form" | "formData" | "timeout"
+        let restricted = self.hosts.is_some();
+        if restricted
+            && opts.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "method" | "headers" | "body" | "form" | "formData" | "timeout"
+                )
+            })
+        {
+            return Err(HostError::Protocol);
+        }
+        let method = approved_method(opts, restricted)?;
+        let max_body = if restricted { MAX_BODY } else { PUBLIC_MAX_BODY };
+        let (body, mime) = encode_body_bounded(opts, max_body)?;
+        if body.is_some()
+            && !matches!(
+                method,
+                Method::POST | Method::PUT | Method::PATCH
             )
-        }) {
+        {
             return Err(HostError::Protocol);
         }
-        let method = approved_method(opts)?;
-        let (body, mime) = encode_body(opts)?;
-        if body.is_some() && method != Method::POST {
-            return Err(HostError::Protocol);
-        }
-        let timeout = request_timeout(opts.get("timeout"))?;
+        let timeout = if restricted {
+            request_timeout_bounded(opts.get("timeout"), MAX_REQUEST, MAX_REQUEST)?
+        } else {
+            request_timeout_bounded(
+                opts.get("timeout"),
+                PUBLIC_DEFAULT_TIMEOUT,
+                PUBLIC_MAX_TIMEOUT,
+            )?
+        };
         let mut headers = HeaderMap::new();
-        if let Some(v) = opts.get("headers") {
+        if let Some(v) = opts.get("headers").filter(|v| !v.is_null()) {
             let supplied = v.as_object().ok_or(HostError::Protocol)?;
-            if supplied.len() > 24 {
+            let max_headers = if restricted { 24 } else { 64 };
+            if supplied.len() > max_headers {
                 return Err(HostError::Limit);
             }
+            let mut total_header_bytes = 0usize;
             for (k, v) in supplied {
+                let Some(value_str) = v.as_str() else {
+                    if restricted {
+                        return Err(HostError::Limit);
+                    }
+                    continue;
+                };
                 let name =
                     HeaderName::from_bytes(k.as_bytes()).map_err(|_| HostError::NetworkPolicy)?;
-                // Credentials, proxy/forwarding and Host are denied until a
-                // dedicated explicit account authorization mechanism exists.
-                if !matches!(
-                    name.as_str(),
-                    "accept"
-                        | "accept-language"
-                        | "content-type"
-                        | "user-agent"
-                        | "origin"
-                        | "referer"
-                ) || headers.contains_key(&name)
-                {
+                if headers.contains_key(&name) {
                     return Err(HostError::NetworkPolicy);
                 }
-                let value = v
-                    .as_str()
-                    .filter(|v| v.len() <= 4096)
-                    .ok_or(HostError::Limit)?;
-                if matches!(name.as_str(), "origin" | "referer") {
-                    self.url(value)?;
+                if restricted {
+                    if !matches!(
+                        name.as_str(),
+                        "accept"
+                            | "accept-language"
+                            | "content-type"
+                            | "user-agent"
+                            | "origin"
+                            | "referer"
+                    ) {
+                        return Err(HostError::NetworkPolicy);
+                    }
+                    if value_str.len() > 4096 {
+                        return Err(HostError::Limit);
+                    }
+                    if matches!(name.as_str(), "origin" | "referer") {
+                        self.url(value_str)?;
+                    }
+                } else {
+                    if is_forbidden_public_header(name.as_str()) {
+                        return Err(HostError::NetworkPolicy);
+                    }
+                    if value_str.len() > 8192 {
+                        return Err(HostError::Limit);
+                    }
+                    total_header_bytes = total_header_bytes
+                        .saturating_add(k.len())
+                        .saturating_add(value_str.len());
+                    if total_header_bytes > 32 * 1024 {
+                        return Err(HostError::Limit);
+                    }
                 }
                 headers.insert(
                     name,
-                    HeaderValue::from_str(value).map_err(|_| HostError::NetworkPolicy)?,
+                    HeaderValue::from_str(value_str).map_err(|_| HostError::NetworkPolicy)?,
                 );
             }
         }
@@ -519,27 +663,80 @@ impl SourceHostTransport for ApprovedHttpsBroker {
         }
     }
     async fn request(&self, packet: Value) -> Result<Value> {
-        let u = self.url(packet["url"].as_str().ok_or(HostError::Protocol)?)?;
+        let initial_url = self.url(packet["url"].as_str().ok_or(HostError::Protocol)?)?;
         let opts = packet["options"].as_object().ok_or(HostError::Protocol)?;
-        let PreparedRequest { method, body, headers, timeout } = self.prepare_request(opts)?;
-        // One total request deadline including DNS and all body chunks.
-        tokio::time::timeout(timeout,async {
-            let client=self.client(&u).await?;
-            let mut req=client.request(method,u).headers(headers);
-            if let Some(body)=body {req=req.body(body);}
-            self.check_grant()?;
-            let mut resp=req.send().await.map_err(|_|HostError::Rejected)?;
-            if resp.status().is_redirection(){return Err(HostError::NetworkPolicy);}
-            let status=resp.status();
-            if resp.content_length().is_some_and(|n|n>MAX_REPLY as u64){return Err(HostError::Limit);}
-            let mut raw=Vec::new();
-            while let Some(bytes)=resp.chunk().await.map_err(|_|HostError::Rejected)? {
-                if raw.len().saturating_add(bytes.len())>MAX_REPLY{return Err(HostError::Limit);}
-                raw.extend_from_slice(&bytes);
+        let PreparedRequest {
+            mut method,
+            mut body,
+            mut headers,
+            timeout,
+        } = self.prepare_request(opts)?;
+        let max_reply = if self.hosts.is_some() {
+            MAX_REPLY
+        } else {
+            PUBLIC_MAX_REPLY
+        };
+        let max_hops = if self.hosts.is_some() {
+            0
+        } else {
+            MAX_PUBLIC_REDIRECTS
+        };
+        // One total request deadline including DNS, safe public redirects, and body chunks.
+        tokio::time::timeout(timeout, async {
+            let mut current = initial_url;
+            for hop in 0..=max_hops {
+                let client = self.client(&current).await?;
+                let mut req = client.request(method.clone(), current.clone()).headers(headers.clone());
+                if let Some(body_bytes) = body.clone() {
+                    req = req.body(body_bytes);
+                }
+                self.check_grant()?;
+                let mut resp = req.send().await.map_err(|_| HostError::Rejected)?;
+                if resp.status().is_redirection() {
+                    if hop == max_hops {
+                        return Err(HostError::NetworkPolicy);
+                    }
+                    let loc = resp
+                        .headers()
+                        .get(LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .ok_or(HostError::NetworkPolicy)?;
+                    let joined = current.join(loc).map_err(|_| HostError::NetworkPolicy)?;
+                    let next = self.url(joined.as_str())?;
+                    if next.host_str() != current.host_str() || next.port_or_known_default() != current.port_or_known_default() {
+                        headers.remove("authorization");
+                        headers.remove("cookie");
+                    }
+                    let status = resp.status();
+                    if status == StatusCode::SEE_OTHER
+                        || (matches!(status, StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND)
+                            && method == Method::POST)
+                    {
+                        method = Method::GET;
+                        body = None;
+                        headers.remove(CONTENT_TYPE);
+                    }
+                    current = next;
+                    continue;
+                }
+                let status = resp.status();
+                if resp.content_length().is_some_and(|n| n > max_reply as u64) {
+                    return Err(HostError::Limit);
+                }
+                let mut raw = Vec::new();
+                while let Some(bytes) = resp.chunk().await.map_err(|_| HostError::Rejected)? {
+                    if raw.len().saturating_add(bytes.len()) > max_reply {
+                        return Err(HostError::Limit);
+                    }
+                    raw.extend_from_slice(&bytes);
+                }
+                self.check_grant()?;
+                return Ok(response_packet(status, resp.headers(), &raw));
             }
-            self.check_grant()?;
-            Ok(response_packet(status, resp.headers(), &raw))
-        }).await.map_err(|_|HostError::Timeout)?
+            Err(HostError::NetworkPolicy)
+        })
+        .await
+        .map_err(|_| HostError::Timeout)?
     }
 }
 
@@ -634,7 +831,7 @@ mod tests {
             .unwrap();
         let origins = vec!["https://example.com".to_owned()];
         approve_origins(&store, &record.digest, &origins).unwrap();
-        let grant = ApprovedSource::capture(&store, &record.digest).unwrap();
+        let grant = ApprovedSource::capture_with_origins(&store, &record.digest).unwrap();
         let broker = ApprovedHttpsBroker::from_grant(grant.grant().clone()).unwrap();
         let url = "https://example.com/fixture.flac";
         assert!(broker.validate_media_url(url).is_ok());
@@ -785,6 +982,73 @@ mod tests {
         }
         assert!(public_address("1.1.1.1".parse().unwrap()));
         assert!(public_address("2606:4700:4700::1111".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn public_source_broker_allows_public_http_https_and_blocks_private_ssrf() {
+        use crate::source_store::{ApprovedSource, PendingSource, current_selection, select_source};
+        let root = std::env::temp_dir().join(format!(
+            "lf-public-broker-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let store = root.join("store");
+        let file = root.join("source.js");
+        std::fs::write(&file, "/* @name Public LX Source */\n").unwrap();
+        let record = PendingSource::inspect(&file).unwrap().import(&store).unwrap();
+        // Direct select without manual origin allowlist.
+        select_source(&store, &record.digest).unwrap();
+        let selection = current_selection(&store).unwrap().unwrap();
+        let approved = ApprovedSource::capture_for_selection(&store, &selection).unwrap();
+        let broker = ApprovedHttpsBroker::from_grant(approved.grant().clone()).unwrap();
+        assert!(!broker.is_origin_restricted());
+        // Public HTTP/HTTPS APIs and CDN URLs (including custom ports) are allowed.
+        for ok_url in [
+            "https://api.example.com/v1/url",
+            "http://dl.stream.qqmusic.qq.com/C400.m4a",
+            "https://cdn.example.net:8443/track.flac",
+            "https://1.1.1.1/audio.mp3",
+        ] {
+            assert!(broker.validate_media_url(ok_url).is_ok(), "{ok_url}");
+        }
+        // Private/loopback/local SSRF destinations are always blocked.
+        for bad_url in [
+            "http://127.0.0.1/secret",
+            "https://localhost/secret",
+            "http://192.168.1.1/admin",
+            "http://10.0.0.5:8080/internal",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://service.local/api",
+            "https://api.internal/v1",
+            "http://[::1]/local",
+            "file:///C:/Windows/win.ini",
+        ] {
+            assert!(broker.validate_media_url(bad_url).is_err(), "{bad_url}");
+        }
+        // Custom script headers (like X-Request-Key) are allowed; host/proxy override headers are blocked.
+        let ok_opts = json!({
+            "method": "POST",
+            "headers": {
+                "X-Request-Key": "fixture-key",
+                "User-Agent": "ListenFree-Test/1.0",
+                "Referer": "https://y.qq.com/"
+            },
+            "timeout": 12000,
+            "follow_max": 5,
+            "body": {"id": "123"}
+        });
+        let prepared = broker.prepare_request(ok_opts.as_object().unwrap()).unwrap();
+        assert_eq!(prepared.method, Method::POST);
+        assert_eq!(prepared.timeout, Duration::from_secs(12));
+        assert!(prepared.headers.contains_key("x-request-key"));
+        assert!(broker
+            .prepare_request(json!({"headers":{"Host":"127.0.0.1"}}).as_object().unwrap())
+            .is_err());
+        assert!(broker
+            .prepare_request(json!({"headers":{"X-Forwarded-For":"127.0.0.1"}}).as_object().unwrap())
+            .is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test]
     async fn denied_requests_fail_before_any_network() {

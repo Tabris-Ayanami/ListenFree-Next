@@ -651,8 +651,11 @@ mod tests {
         assert_eq!(url.host_str(), Some("music.163.com"));
         assert_eq!(url.path(), "/api/song/lyric");
         assert_eq!(url.query_pairs().find(|(k,_)| k=="id").unwrap().1, item.id);
-        // only example.com is approved in selected(); native route cannot
-        // bypass the approved source origin list or touch the network.
+        // Active source allows public Netease lyric route and fails closed
+        // as soon as the source selection changes or is cleared.
+        assert!(key.lyric_broker(&root.0.join("store")).is_ok());
+        crate::source_store::clear_selection_if(&root.0.join("store"), key.selection().digest())
+            .unwrap();
         assert!(key.lyric_broker(&root.0.join("store")).is_err());
         let response = json!({"code":200,
             "lrc":{"lyric":"[00:01.000]AB"},
@@ -876,8 +879,14 @@ mod tests {
         let (path, access) = media.into_transport();
         assert!(access.validate_path(&path));
         assert!(!access.allows_shared_cache());
+        // Public CDN hosts are allowed, while private/loopback SSRF targets are rejected.
+        let public_cdn = ApprovedResult {
+            value: json!("https://cdn.example.org/synthetic-not-fetched"),
+            broker: broker.clone(),
+        };
+        assert!(key.finish(public_cdn).is_ok());
         let denied = ApprovedResult {
-            value: json!("https://example.org/synthetic-not-fetched"),
+            value: json!("http://127.0.0.1/synthetic-not-fetched"),
             broker,
         };
         assert!(matches!(key.finish(denied), Err(HostError::NetworkPolicy)));

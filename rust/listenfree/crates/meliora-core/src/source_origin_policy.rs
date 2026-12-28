@@ -1,8 +1,60 @@
-//! Shared lexical HTTPS policy for explicit user consent and real transport.
-//! Approval is exact origin, never wildcard, URL path, credentials or subdomain.
+//! Shared lexical HTTP/HTTPS and public-address policy for LX source transport.
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use url::{Host, Url};
 const MAX_URL: usize = 8192;
 pub const MAX_ORIGINS: usize = 32;
+
+/// Conservative public unicast gate. Reject private/loopback/link-local/CGNAT
+/// and special-use ranges to block SSRF into local or intranet services.
+pub(crate) fn public_ipv4(addr: Ipv4Addr) -> bool {
+    let [a, b, c, _] = addr.octets();
+    !addr.is_private()
+        && !addr.is_loopback()
+        && !addr.is_link_local()
+        && !addr.is_documentation()
+        && !addr.is_multicast()
+        && !addr.is_broadcast()
+        && !addr.is_unspecified()
+        && a != 0
+        && a < 224
+        && !(a == 100 && (64..=127).contains(&b))
+        && !(a == 192 && b == 0 && c == 0)
+        && !(a == 192 && b == 88 && c == 99)
+        && !(a == 198 && (b == 18 || b == 19))
+}
+
+pub(crate) fn public_ipv6(addr: Ipv6Addr) -> bool {
+    let [a, b, _, _, _, _, _, _] = addr.segments();
+    (a & 0xe000) == 0x2000
+        && !(a == 0x2001 && (b < 0x0200 || b == 0x0db8))
+        && a != 0x2002
+        && a != 0x3fff
+}
+
+pub(crate) fn public_address(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(v) => public_ipv4(v),
+        IpAddr::V6(v) => public_ipv6(v),
+    }
+}
+
+fn valid_public_domain(domain: &str) -> bool {
+    domain.contains('.')
+        && !domain.ends_with('.')
+        && !domain.ends_with(".local")
+        && !domain.ends_with(".localhost")
+        && !domain.ends_with(".internal")
+        && !domain.ends_with(".home.arpa")
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
 
 pub(crate) fn checked_https(raw: &str) -> Option<Url> {
     if raw.is_empty()
@@ -22,25 +74,50 @@ pub(crate) fn checked_https(raw: &str) -> Option<Url> {
         return None;
     }
     let domain = u.host_str()?;
-    // Reject local search suffixes, single labels, trailing dots and
-    // non-canonical/ambiguous URL hosts. IDNA is normalized by Url.
-    if !domain.contains('.')
-        || domain.ends_with('.')
-        || domain.ends_with(".local")
-        || domain.ends_with(".localhost")
-        || domain.ends_with(".internal")
-        || domain.ends_with(".home.arpa")
-        || domain.split('.').any(|label| {
-            label.is_empty()
-                || label.len() > 63
-                || label.starts_with('-')
-                || label.ends_with('-')
-                || !label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
+    if !valid_public_domain(domain) {
+        return None;
+    }
+    Some(u)
+}
+
+/// Public HTTP/HTTPS URL gate for standard LX custom sources and media streams.
+/// Allows public domains and public IP literals on standard or explicit ports,
+/// while rejecting localhost, private/special-use IP literals, local DNS
+/// suffixes, credentials, fragments, and control/whitespace characters.
+pub(crate) fn checked_public_url(raw: &str) -> Option<Url> {
+    if raw.is_empty()
+        || raw.len() > MAX_URL
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return None;
+    }
+    let u = Url::parse(raw).ok()?;
+    if !matches!(u.scheme(), "http" | "https")
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.fragment().is_some()
+    {
+        return None;
+    }
+    if u.port_or_known_default().is_none_or(|p| p == 0) {
+        return None;
+    }
+    match u.host()? {
+        Host::Domain(domain) => {
+            if !valid_public_domain(domain) {
+                return None;
+            }
+        }
+        Host::Ipv4(ip) => {
+            if !public_ipv4(ip) {
+                return None;
+            }
+        }
+        Host::Ipv6(ip) => {
+            if !public_ipv6(ip) {
+                return None;
+            }
+        }
     }
     Some(u)
 }
