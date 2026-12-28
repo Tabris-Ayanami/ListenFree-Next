@@ -146,7 +146,7 @@ pub struct Lyrics {
     /// `apply_loaded_lyrics` 里重置。纯文本回退分支仍用 `scroll_handle`。
     list_state: ListState,
     follow_pending: bool,
-    lyric_viewport_signature: Option<(gpui::Size<gpui::Pixels>, gpui::Pixels)>,
+    lyric_viewport_signature: Option<(gpui::Size<gpui::Pixels>, gpui::Pixels, u32)>,
     follow_frame_scheduled: bool,
     scroll_follow: LyricSpringFollow,
     blur_motion: LyricBlurMotion,
@@ -1301,9 +1301,11 @@ impl Render for Lyrics {
         self.karaoke_clock.advance(blur_frame_time);
         self.blur_motion.update(
             self.parsed.as_ref().map_or(0, |lines| lines.len()), self.last_active_line,
-            panel_width, lyric_display.inactive_blur, reduced_motion, blur_frame_time,
+            panel_width, lyric_display.inactive_blur && lyric_display.inactive_blur_strength > 0,
+            reduced_motion, blur_frame_time,
         );
-        let viewport_signature = (window.viewport_size(), *cx.global::<Models>().queue_width.read(cx));
+        let dpi_key = (window.scale_factor() * 100.0).round() as u32;
+        let viewport_signature = (window.viewport_size(), *cx.global::<Models>().queue_width.read(cx), dpi_key);
         let geometry_changed = self.lyric_viewport_signature != Some(viewport_signature);
         if geometry_changed {
             if self.lyric_edge <= px(0.0) {
@@ -1370,7 +1372,7 @@ impl Render for Lyrics {
                 let Some(line) = this.parsed.as_ref().and_then(|parsed| parsed.get(idx)) else {
                     return div().into_any_element();
                 };
-                let lyric_options = cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.lyric_display_options();
+                let lyric_options = lyric_display;
                 let time_ms = line.time_ms;
                 let seek_view = this_entity.downgrade();
                 let count = this.parsed.as_ref().map_or(0, |lines| lines.len());

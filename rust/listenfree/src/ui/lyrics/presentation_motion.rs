@@ -345,6 +345,13 @@ mod tests {
         assert!((motion.scaled_radius_at(4, mid, 200) - 0.5).abs() < 0.001);
         motion.update(10, Some(4), 1100.0, false, false, mid);
         assert_eq!(motion.scaled_radius_at(2, mid, 200), 0.0);
+        assert!(!motion.animating(mid));
+        // Zero strength with switch enabled must not run a 400ms no-op blur animation.
+        let mut zero_strength = LyricBlurMotion::default();
+        zero_strength.update(10, Some(3), 1100.0, false, false, t);
+        zero_strength.update(10, Some(4), 1100.0, false, false, mid);
+        assert!(!zero_strength.animating(mid));
+        assert_eq!(zero_strength.scaled_radius_at(2, mid, 0), 0.0);
     }
     #[test]
     fn blur_real_radius_incoming_outgoing_and_interrupted() {

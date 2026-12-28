@@ -416,17 +416,35 @@ impl Drop for SuggestionState{
 }
 
 impl Header {
-    /// AppShell.qml searchField.width uses 210/244 logical px, 320 ms OutCubic.
+    /// AppShell.qml searchField.width uses 210/244 logical px, 320 ms OutCubic
+    /// scaled by the global AppTheme motion rhythm.
     fn mosaic_search_width(&mut self, focused:bool, window:&mut Window,cx:&App)->f32 {
         let wanted=if focused {244.} else {210.};
-        let reduced=cx.global::<SettingsGlobal>().model.read(cx).interface.reduced_motion;
-        if reduced {self.search_width_motion=(wanted,wanted,std::time::Instant::now());return wanted;}
+        let duration_ms=if crate::ui::util::reduced_motion_enabled(cx) {
+            0
+        } else {
+            crate::ui::util::motion_duration_ms(cx, 320)
+        };
+        if duration_ms==0 {
+            self.search_width_motion=(wanted,wanted,std::time::Instant::now());
+            return wanted;
+        }
         let now=std::time::Instant::now();
         let (from,target,started)=self.search_width_motion;
-        let t=(now.duration_since(started).as_secs_f32()/0.320).clamp(0.,1.);
-        let current=from+(target-from)*(1.-(1.-t).powi(3));
-        if target!=wanted {self.search_width_motion=(current,wanted,now);window.request_animation_frame();}
-        else if t<1. && from!=target {window.request_animation_frame();}
+        let t=if from==target {
+            1.0
+        } else {
+            (now.saturating_duration_since(started).as_secs_f32()*1000.0/duration_ms as f32).clamp(0.,1.)
+        };
+        let current=if t>=1. {target} else {from+(target-from)*(1.-(1.-t).powi(3))};
+        if target!=wanted {
+            self.search_width_motion=(current,wanted,now);
+            window.request_animation_frame();
+        } else if t<1. {
+            window.request_animation_frame();
+        } else if from!=target {
+            self.search_width_motion=(target,target,now);
+        }
         current
     }
 
@@ -979,8 +997,9 @@ impl Render for Header {
                         let now=std::time::Instant::now();
                         let reduced=crate::ui::util::reduced_motion_enabled(cx);
                         let (extra_height,moving)=self.suggestion_state.spring.sample(now,target_height,reduced);
+                        let fade_ms=crate::ui::util::motion_duration_ms(cx,140).max(1) as f32;
                         let row_alpha=if reduced{1.}else{self.suggestion_state.fade_started.map_or(1.,|since|
-                            (now.saturating_duration_since(since).as_secs_f32()/0.140).clamp(0.,1.))};
+                            (now.saturating_duration_since(since).as_secs_f32()*1000./fade_ms).clamp(0.,1.))};
                         if moving || (expanded && row_alpha<1.) {window.request_animation_frame();}
                         let panel_visible=extra_height>0.25;
                         let popup_weak=cx.weak_entity();
@@ -1048,8 +1067,9 @@ impl Render for Header {
                     let now=std::time::Instant::now();
                     let reduced=crate::ui::util::reduced_motion_enabled(cx);
                     let (extra_height,moving)=self.local_suggestion_spring.sample(now,target_height,reduced);
+                    let fade_ms=crate::ui::util::motion_duration_ms(cx,140).max(1) as f32;
                     let row_alpha=if reduced{1.}else{self.local_suggestion_fade.map_or(1.,|since|
-                        (now.saturating_duration_since(since).as_secs_f32()/0.140).clamp(0.,1.))};
+                        (now.saturating_duration_since(since).as_secs_f32()*1000./fade_ms).clamp(0.,1.))};
                     if moving || (expanded && row_alpha<1.){window.request_animation_frame();}
                     let panel_visible=extra_height>0.25;
                     let weak=cx.weak_entity();

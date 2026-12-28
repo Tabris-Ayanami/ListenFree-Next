@@ -938,8 +938,15 @@ impl Render for Scrubber {
             window.viewport_size().width.into(),
             IslandExtrasPolicy::MelioraRetained,
         );
+        let dark = theme.text.red > 0.5;
+        let handle_ms = if crate::ui::util::reduced_motion_enabled(cx) {
+            0
+        } else {
+            crate::ui::util::motion_duration_ms(cx, 120)
+        };
         let track_epoch = self.track_epoch;
         let scrubber = cx.entity().downgrade();
+        let scrubber_wheel = scrubber.clone();
 
         div()
             .w_full()
@@ -970,13 +977,44 @@ impl Render for Scrubber {
                     .h(px(geom.active_progress_bar.height))
                     .flex()
                     .items_center()
+                    .on_scroll_wheel(move |ev: &ScrollWheelEvent, _, cx| {
+                        if duration_ms == 0 {
+                            return;
+                        }
+                        let dy = ev.delta.pixel_delta(px(1.0)).y.as_f32();
+                        if dy != 0.0
+                            && scrubber_wheel
+                                .read_with(cx, |this, _| this.track_epoch == track_epoch)
+                                .unwrap_or(false)
+                        {
+                            let pos = *cx.global::<PlaybackInfo>().position.read(cx);
+                            let frac = (pos as f64 / duration_ms as f64
+                                + 0.04 * f64::from(dy.signum()))
+                            .clamp(0.0, 1.0);
+                            seek_to_fraction(frac, duration_ms, cx);
+                            cx.stop_propagation();
+                        }
+                    })
                     .child(
                         slider()
                             .w_full()
-                            .h(px(geom.progress_track_thickness))
+                            .h_full()
                             .rounded(px(geom.progress_track_radius))
                             .id(("scrubber-back", self.track_epoch))
-                            .bg(theme.slider_background).text_color(theme.slider_foreground)
+                            .original_progress(
+                                geom.progress_track_thickness,
+                                false,
+                                true,
+                                dark,
+                                handle_ms,
+                            )
+                            .original_handle_color(if dark {
+                                rgb(0xf5f7f8)
+                            } else {
+                                theme.slider_foreground
+                            })
+                            .bg(rgba(if dark { 0xffffff4b } else { 0x6b74793e }))
+                            .text_color(theme.slider_foreground)
                             .time_preview(duration_ms)
                             .commit_on_release()
                             .value(if duration_ms > 0 {
@@ -1009,6 +1047,31 @@ impl Render for Scrubber {
                     .text_color(theme.text_secondary)
                     .child(remaining_text),
             )
+    }
+}
+
+fn resolve_display_volume(
+    prop_value: f32,
+    state: &VerticalVolumeDragState,
+    now: Instant,
+) -> f32 {
+    let prop = if prop_value.is_finite() {
+        prop_value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let echo_pending = state.released_at.is_some_and(|at| {
+        now.saturating_duration_since(at) < VOLUME_ECHO_GRACE
+            && (prop - state.drag_value).abs() > VOLUME_ECHO_EPSILON
+    });
+    if state.dragging || echo_pending {
+        if state.drag_value.is_finite() {
+            state.drag_value.clamp(0.0, 1.0)
+        } else {
+            prop
+        }
+    } else {
+        prop
     }
 }
 
@@ -1319,19 +1382,8 @@ impl Element for VerticalVolumeSlider {
         let prop_value = self.value.clamp(0.0, 1.0);
 
         let drag_entity = self.drag_state.clone();
-        let display_value = {
-            let state = drag_entity.read(cx);
-            let echo_pending = state.released_at.is_some_and(|at| {
-                at.elapsed() < VOLUME_ECHO_GRACE
-                    && (prop_value - state.drag_value).abs() > VOLUME_ECHO_EPSILON
-            });
-            if state.dragging || echo_pending {
-                state.drag_value
-            } else {
-                prop_value
-            }
-        }
-        .clamp(0.0, 1.0);
+        let now = Instant::now();
+        let display_value = resolve_display_volume(prop_value, drag_entity.read(cx), now);
 
         let theme = meliora_ui_core::canvas_background::glass_theme(cx);
 
@@ -1748,10 +1800,12 @@ impl Render for SecondaryControls {
         let volume = *self.info.volume.read(cx);
         let prev_volume = *self.info.prev_volume.read(cx);
         let (volume_target, _) = volume_toggle_target(volume, prev_volume);
-        let volume_icon = listenfree_volume_icon(volume);
+        let now = Instant::now();
+        let display_volume =
+            resolve_display_volume(volume as f32, self.volume_drag_state.read(cx), now);
+        let volume_icon = listenfree_volume_icon(display_volume as f64);
         let hidden = *self.collapsed.read(cx) || *self.immersive.read(cx);
         let volume_expanded = !hidden && self.is_volume_capsule_visible(cx);
-        let now = Instant::now();
         let reduced = hidden || crate::ui::util::reduced_motion_enabled(cx);
         let (height_t, height_active) = self.volume_height_motion.update(now, volume_expanded, reduced, crate::ui::util::motion_duration_ms(cx,220), Curve::CubicOut);
         let (content_t, content_active) = self.volume_content_motion.update(now, volume_expanded, reduced, crate::ui::util::motion_duration_ms(cx,170), Curve::CubicOut);
@@ -1813,7 +1867,7 @@ impl Render for SecondaryControls {
             });
 
         // 4. 音量按钮 + 悬停向上展开竖向胶囊（拖动中移出热区仍保持展开）
-        let volume_pct = (volume * 100.0).round() as i32;
+        let volume_pct = (display_volume * 100.0).round() as i32;
         let weak_for_slider = cx.entity().downgrade();
         let weak_for_capsule_hover = cx.entity().downgrade();
         let weak_for_button_hover = cx.entity().downgrade();
@@ -1905,7 +1959,7 @@ impl Render for SecondaryControls {
                         .when(content_visible, |card| card.child(
                             div()
                                 .id("volume-capsule-value")
-                                .opacity(if volume_expanded { 1.0 } else { 0.0 })
+                                .opacity(content_t)
                                 .flex_shrink_0()
                                 .h(px(capsule.slider_y - capsule.value_y))
                                 .flex()
@@ -2748,5 +2802,36 @@ mod tests {
         assert!(left.contains(r#"d="m15 5-7 7 7 7""#));
         assert!(right.contains(r#"d="m9 5 7 7-7 7""#));
         assert_ne!(LISTENFREE_CHEVRON_LEFT, LISTENFREE_CHEVRON_RIGHT);
+    }
+
+    #[::core::prelude::v1::test]
+    fn display_volume_tracks_drag_and_echo_grace_smoothly() {
+        let t0 = Instant::now();
+        let mut drag = VerticalVolumeDragState::new();
+        assert_eq!(resolve_display_volume(0.65, &drag, t0), 0.65);
+
+        // During drag, UI text/icon immediately track drag_value instead of throttled backend prop.
+        drag.dragging = true;
+        drag.drag_value = 0.22;
+        assert_eq!(resolve_display_volume(0.65, &drag, t0), 0.22);
+
+        // Immediately after release, keep drag_value while backend echo is still catching up.
+        drag.dragging = false;
+        drag.released_at = Some(t0);
+        assert_eq!(
+            resolve_display_volume(0.65, &drag, t0 + Duration::from_millis(120)),
+            0.22
+        );
+        // Once backend catches up within epsilon, display tracks backend prop.
+        assert_eq!(
+            resolve_display_volume(0.222, &drag, t0 + Duration::from_millis(150)),
+            0.222
+        );
+        // After echo grace expires, display falls back to authoritative backend prop.
+        assert_eq!(
+            resolve_display_volume(0.65, &drag, t0 + VOLUME_ECHO_GRACE + Duration::from_millis(1)),
+            0.65
+        );
+        assert_eq!(resolve_display_volume(f32::NAN, &VerticalVolumeDragState::new(), t0), 0.0);
     }
 }

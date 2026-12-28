@@ -45,18 +45,44 @@ impl ChangePolicy {
 }
 
 #[derive(Clone, Copy)]
-struct OriginalProgress { thickness: f32, bottom: bool, compact: bool, dark: bool, motion_ms: u64, show_handle:bool }
+struct OriginalProgress {
+    thickness: f32,
+    bottom: bool,
+    compact: bool,
+    dark: bool,
+    motion_ms: u64,
+    show_handle: bool,
+    handle_color: Option<Rgba>,
+}
 #[derive(Clone, Copy)]
 struct HandleWidth { from: f32, target: f32, started: Instant }
 impl HandleWidth {
-    fn value(self, now: Instant, duration: u64) -> (f32,bool) {
-        if duration==0 || self.from==self.target { return (self.target,false); }
-        let x=(now.saturating_duration_since(self.started).as_secs_f32()*1000./duration as f32).clamp(0.,1.);
-        let (mut lo,mut hi)=(0.,1.);
-        for _ in 0..18 {let t=(lo+hi)*0.5;let u=1.-t;
-            if 3.*u*u*t*0.23+3.*u*t*t*0.32+t*t*t<x {lo=t}else{hi=t}}
-        let t=(lo+hi)*0.5;let eased=1.-(1.-t)*(1.-t)*(1.-t);
-        if x>=1. {(self.target,false)} else {(self.from+(self.target-self.from)*eased,true)}
+    fn value(self, now: Instant, duration: u64) -> (f32, bool) {
+        if duration == 0 || self.from == self.target {
+            return (self.target, false);
+        }
+        let x = (now.saturating_duration_since(self.started).as_secs_f32() * 1000.0
+            / duration as f32)
+            .clamp(0.0, 1.0);
+        if x <= 0.0 {
+            return (self.from, true);
+        }
+        if x >= 1.0 {
+            return (self.target, false);
+        }
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..18 {
+            let t = (lo + hi) * 0.5;
+            let u = 1.0 - t;
+            if 3.0 * u * u * t * 0.23 + 3.0 * u * t * t * 0.32 + t * t * t < x {
+                lo = t;
+            } else {
+                hi = t;
+            }
+        }
+        let t = (lo + hi) * 0.5;
+        let eased = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+        (self.from + (self.target - self.from) * eased, true)
     }
 }
 
@@ -188,8 +214,26 @@ impl Slider {
     /// Original QML horizontal ProgressBar: a full interaction surface, thin
     /// aligned track, and independently animated capsule handle. Other slider
     /// users keep their established paint and interaction paths.
-    pub fn original_progress(mut self, thickness:f32, bottom:bool, compact:bool, dark:bool, motion_ms:u64) -> Self {
-        self.original_progress=Some(OriginalProgress {thickness,bottom,compact,dark,motion_ms,show_handle:true}); self
+    pub fn original_progress(mut self, thickness: f32, bottom: bool, compact: bool, dark: bool, motion_ms: u64) -> Self {
+        self.original_progress = Some(OriginalProgress {
+            thickness,
+            bottom,
+            compact,
+            dark,
+            motion_ms,
+            show_handle: true,
+            handle_color: None,
+        });
+        self
+    }
+
+    /// Override the capsule handle fill color (e.g. `FloatingPlayer.qml` uses
+    /// `#f5f7f8` in dark mode and the accent color in light mode).
+    pub fn original_handle_color(mut self, color: Rgba) -> Self {
+        if let Some(p) = &mut self.original_progress {
+            p.handle_color = Some(color);
+        }
+        self
     }
 
     /// Original immersive progress strip has no capsule handle.
@@ -361,18 +405,31 @@ impl Element for Slider {
                 else if drag{19.}else if hover{17.}else{14.};
             let height=px(if drag{9.}else if original.compact{8.}else{7.});
             let now=Instant::now();
-            let (width,active)=drag_entity.as_ref().map_or((target,false),|entity|entity.update(cx,|s,_|{
-                let mut motion=s.handle_width.unwrap_or(HandleWidth{from:target,target,started:now});
-                let (value,_)=motion.value(now,original.motion_ms);
-                if target!=motion.target {motion=HandleWidth{from:value,target,started:now};}
-                s.handle_width=Some(motion);
-                motion.value(now,original.motion_ms)
-            }));
+            let (width, active) = drag_entity.as_ref().map_or((target, false), |entity| {
+                entity.update(cx, |s, _| {
+                    let mut motion = s
+                        .handle_width
+                        .unwrap_or(HandleWidth { from: target, target, started: now });
+                    let (value, _) = motion.value(now, original.motion_ms);
+                    if target != motion.target {
+                        motion = HandleWidth { from: value, target, started: now };
+                    }
+                    let (width, active) = motion.value(now, original.motion_ms);
+                    // Snap settled `from == target` so steady-state frames hit the O(1) fast path.
+                    s.handle_width = Some(if active {
+                        motion
+                    } else {
+                        HandleWidth { from: target, target, started: now }
+                    });
+                    (width, active)
+                })
+            });
             if active {window.request_animation_frame();}
             let width=px(width);
             let y=(track_bounds.origin.y+(track_bounds.size.height-height)/2.).min(bounds.origin.y+bounds.size.height-height);
             let knob=Bounds {origin:point(track_bounds.origin.x+track_bounds.size.width*fill-width/2.,y),size:size(width,height)};
-            window.paint_quad(quad(knob,Corners::all(height/2.),rgb(0xffffff),Edges::all(px(1.)),
+            let handle_fill = original.handle_color.unwrap_or_else(|| rgb(0xffffff));
+            window.paint_quad(quad(knob,Corners::all(height/2.),handle_fill,Edges::all(px(1.)),
                 rgba(if original.dark{0xffffff42}else{0x00000024}),BorderStyle::Solid));
         }
 
@@ -410,11 +467,11 @@ impl Element for Slider {
             let bubble_pad_h = px(8.0);
             let bubble_w = shaped.width + bubble_pad_h * 2.0;
             let bubble_h = px(21.0);
-            let cursor_x = bounds.origin.x + bounds.size.width * ratio;
+            let cursor_x = track_bounds.origin.x + track_bounds.size.width * ratio;
             let bubble_x = (cursor_x - bubble_w / 2.0)
-                .max(bounds.origin.x)
-                .min(bounds.origin.x + bounds.size.width - bubble_w);
-            let bubble_y = bounds.origin.y - bubble_h - px(6.0);
+                .max(track_bounds.origin.x)
+                .min(track_bounds.origin.x + track_bounds.size.width - bubble_w);
+            let bubble_y = track_bounds.origin.y - bubble_h - px(8.0);
 
             // 绘制微透暗色磨砂圆角胶囊
             window.paint_quad(quad(
@@ -436,12 +493,12 @@ impl Element for Slider {
             // 绘制轨道上的高亮指示刻度针
             let tick_w = px(1.5);
             let tick_x = (cursor_x - tick_w / 2.0)
-                .max(bounds.origin.x)
-                .min(bounds.origin.x + bounds.size.width - tick_w);
+                .max(track_bounds.origin.x)
+                .min(track_bounds.origin.x + track_bounds.size.width - tick_w);
             window.paint_quad(quad(
                 Bounds {
-                    origin: point(tick_x, bounds.origin.y - px(2.0)),
-                    size: size(tick_w, bounds.size.height + px(4.0)),
+                    origin: point(tick_x, track_bounds.origin.y - px(2.0)),
+                    size: size(tick_w, track_bounds.size.height + px(4.0)),
                 },
                 Corners::all(px(0.75)),
                 Rgba::new(1.0, 0.90, 0.50, 0.85),
@@ -658,9 +715,15 @@ mod commit_policy_tests {
         let (mid,moving)=motion.value(start+std::time::Duration::from_millis(40),120);
         assert!(mid>11.5&&mid<12.&&moving);
         assert_eq!(motion.value(start+std::time::Duration::from_millis(120),120),(12.,false));
+        assert_eq!(motion.value(start+std::time::Duration::from_secs(5),120),(12.,false));
         assert_eq!(motion.value(start,0),(12.,false));
         let steady=HandleWidth{from:10.,target:10.,started:start};
         assert_eq!(steady.value(start,120),(10.,false));
+        // Mid-flight retarget reverses continuously from the sampled on-screen width.
+        let reversed = HandleWidth { from: mid, target: 10., started: start + std::time::Duration::from_millis(40) };
+        let (rev_start, rev_moving) = reversed.value(start + std::time::Duration::from_millis(40), 120);
+        assert!((rev_start - mid).abs() < 1e-5 && rev_moving);
+        assert_eq!(reversed.value(start + std::time::Duration::from_millis(160), 120), (10., false));
     }
 
     #[test]

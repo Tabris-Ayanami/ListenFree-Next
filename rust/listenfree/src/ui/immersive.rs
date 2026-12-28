@@ -531,6 +531,12 @@ impl Render for ClassicProgressView {
                     .text_size(px(12.*layout.control_scale)).text_color(gpui::rgb(0xf2eeee)).child(elapsed_text).child(remaining_text)))
                 .when(mix,|d|d.child(div().absolute().left(px(geo.times.x)).top(px(geo.times.y)).child(mix_label(geo.times.w,geo.times.h))));
         }
+        let classic_ms = if crate::ui::util::reduced_motion_enabled(cx) {
+            0
+        } else {
+            crate::ui::util::motion_duration_ms(cx, 120)
+        };
+        let wheel_view = progress_view.clone();
         div()
             .w_full()
             .flex()
@@ -541,16 +547,38 @@ impl Render for ClassicProgressView {
                     .h(px(layout.progress_height))
                     .flex()
                     .items_center()
+                    .on_scroll_wheel(move |e: &gpui::ScrollWheelEvent, _, cx| {
+                        if stopped || duration_ms == 0 {
+                            return;
+                        }
+                        let dy = e.delta.pixel_delta(px(1.0)).y.as_f32();
+                        if dy != 0.0
+                            && wheel_view
+                                .read_with(cx, |this, _| this.track_epoch == track_epoch)
+                                .unwrap_or(false)
+                        {
+                            let pos = *cx.global::<PlaybackInfo>().position.read(cx);
+                            seek_to_fraction(
+                                (progress_fraction(pos, duration_ms) as f64
+                                    + 0.04 * f64::from(dy.signum()))
+                                .clamp(0.0, 1.0),
+                                duration_ms,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }
+                    })
                     .child(
                         slider()
                             .id(("classic-np-progress", track_epoch))
                             .w_full()
-                            .h(px(4.0))
-                            .rounded_full()
+                            .h_full()
+                            .rounded(px(2.0))
+                            .original_progress(4.0, false, true, true, classic_ms)
                             .time_preview(duration_ms)
                             .commit_on_release()
-                            .bg(Rgba::new(1.0, 1.0, 1.0, 0.34))
-                            .text_color(Rgba::new(1.0, 1.0, 1.0, 0.92))
+                            .bg(gpui::rgba(0xffffff57))
+                            .text_color(gpui::rgba(0xffffffea))
                             .value(progress)
                             .on_change(move |v, _, cx| {
                                 if progress_view
@@ -609,7 +637,7 @@ struct ClassicLyricsView {
     lyric_menu_focus: FocusHandle,
     lyric_menu_return_focus: Option<FocusHandle>,
     follow_pending: bool,
-    lyric_viewport_signature: Option<(gpui::Size<gpui::Pixels>, gpui::Pixels)>,
+    lyric_viewport_signature: Option<(gpui::Size<gpui::Pixels>, gpui::Pixels, u32)>,
     follow_frame_scheduled: bool,
     scroll_follow: LyricSpringFollow,
     blur_motion: LyricBlurMotion,
@@ -1124,14 +1152,16 @@ impl Render for ClassicLyricsView {
         self.karaoke_clock.advance(blur_frame_time);
         self.blur_motion.update(
             self.parsed.as_ref().map_or(0, |lines| lines.len()), self.current_line,
-            panel_width, lyric_display.inactive_blur, reduced_motion, blur_frame_time,
+            panel_width, lyric_display.inactive_blur && lyric_display.inactive_blur_strength > 0,
+            reduced_motion, blur_frame_time,
         );
         // LyricsPanel.qml:110–134, 270–273. Browsing pins the visual
         // focus. Seek and resume release it. Use the same focus and frame
         // time as the blur pass, including reversals within one syllable.
         let focused = self.blur_motion.focus(self.current_line);
         self.line_focus.retarget(focused, reduced_motion || !*self.visible.read(cx), blur_frame_time);
-        let viewport_signature = (window.viewport_size(), px(if overflow{1.}else{0.}));
+        let dpi_key = (window.scale_factor() * 100.0).round() as u32;
+        let viewport_signature = (window.viewport_size(), px(if overflow{1.}else{0.}), dpi_key);
         let geometry_changed = self.lyric_viewport_signature != Some(viewport_signature);
         if geometry_changed {
             if self.lyric_edge <= px(0.0) {
@@ -1174,7 +1204,7 @@ impl Render for ClassicLyricsView {
                 let Some(line) = this.parsed.as_ref().and_then(|parsed| parsed.get(idx)) else {
                     return div().into_any_element();
                 };
-                let lyric_options = cx.global::<SettingsGlobal>().model.read(cx).interface.lyric_display_options();
+                let lyric_options = lyric_display;
                 let time_ms = line.time_ms;
                 let seek_view = this_entity.downgrade();
                 let count = this.parsed.as_ref().map_or(0, |lines| lines.len());
@@ -3634,21 +3664,30 @@ impl ImmersiveView {
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .h(px(if overflow{14.}else{16.}*layout.control_scale))
+                    .h(px(14.0 * layout.control_scale))
                     .flex()
                     .items_center()
-                    .when(overflow,|d|{let state=self.overflow_controls.clone();d.on_scroll_wheel(move|e:&gpui::ScrollWheelEvent,_,cx|{
-                        if !state.read(cx).open(){return;}
-                        let dy=e.delta.pixel_delta(px(1.)).y.as_f32();
-                        if dy!=0.{cx.global::<PlaybackInterface>().adjust_volume(0.04*f64::from(dy.signum()));cx.stop_propagation();}
-                    })})
+                    .on_scroll_wheel({
+                        let state = self.overflow_controls.clone();
+                        move |e: &gpui::ScrollWheelEvent, _, cx| {
+                            if overflow && !state.read(cx).open() {
+                                return;
+                            }
+                            let dy = e.delta.pixel_delta(px(1.0)).y.as_f32();
+                            if dy != 0.0 {
+                                cx.global::<PlaybackInterface>()
+                                    .adjust_volume(0.04 * f64::from(dy.signum()));
+                                cx.stop_propagation();
+                            }
+                        }
+                    })
                     .child(
                         slider()
                             .id("classic-np-volume-slider")
                             .w_full()
-                            .h(px(if overflow{14.*layout.control_scale}else{4.}))
-                            .when(overflow,|s|s.original_progress(4.,false,false,dark,knob_ms))
-                            .rounded_full()
+                            .h_full()
+                            .original_progress(4.0, false, false, if overflow { dark } else { true }, knob_ms)
+                            .rounded(px(2.0))
                             .live_change()
                             .bg(Rgba::new(1.0, 1.0, 1.0, 0.29))
                             .text_color(Rgba::new(1.0, 1.0, 1.0, 0.85))
