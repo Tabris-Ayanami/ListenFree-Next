@@ -263,6 +263,8 @@ pub struct PlaylistView {
     collection_summary: SharedString,
     // Full sorted playlist is the header's play/shuffle/download/export source.
     all_playlist_rows: Arc<Vec<MixedPlaylistRow>>,
+    #[cfg(feature = "online_sources")]
+    download_providers: Vec<meliora_core::online_sources::catalog_search::CatalogProvider>,
     // Only this visible snapshot feeds row playback, keyboard, menus and drag indices.
     playlist_track_ids: Arc<Vec<MixedPlaylistRow>>,
     route_query: String,
@@ -447,6 +449,8 @@ impl PlaylistView {
                 playlist: placeholder,
                 collection_summary,
                 all_playlist_rows: Arc::new(Vec::new()),
+                #[cfg(feature = "online_sources")]
+                download_providers: Vec::new(),
                 playlist_track_ids: Arc::new(Vec::new()),
                 route_query: String::new(),
                 route_index: None,
@@ -722,6 +726,11 @@ impl PlaylistView {
                     });
                     let filter_fields=mixed_playlist::filter_fields(&pool,playlist_id).await
                         .inspect_err(|err|tracing::warn!(error=%err,"playlist filter metadata query failed")).ok();
+                    #[cfg(feature = "online_sources")]
+                    let tracks = tracks.map(|rows| {
+                        let providers = download_providers(&rows);
+                        (rows, providers)
+                    });
                     (playlist, tracks, cover, labels, filter_fields)
                 })
                 .await
@@ -744,6 +753,12 @@ impl PlaylistView {
                 // metadata query cannot silently turn an existing filter into
                 // an empty playlist or pair identities from distinct snapshots.
                 if let Some(tracks)=loaded.1 {
+                    #[cfg(feature = "online_sources")]
+                    let tracks = {
+                        let (rows, providers) = tracks;
+                        this.download_providers = providers;
+                        rows
+                    };
                     // Keep ordinary playlist access available even if the
                     // supplemental metadata index cannot be read.
                     this.route_index=loaded.4.and_then(|fields|playlist_filter_index(&tracks,fields));
@@ -1228,16 +1243,20 @@ impl Render for PlaylistView {
         let download_action:Option<Rc<dyn Fn(&mut App)>>={
             #[cfg(feature="online_sources")]
             {
-                let online=self.all_playlist_rows.iter().filter_map(|row|match row{
-                    MixedPlaylistRow::Catalog(r)=>crate::ui::library::mixed_catalog::to_catalog(&r.track),
-                    _=>None,
-                }).collect::<Vec<_>>();
-                let can=online.iter().any(|item|crate::ui::downloads::can_request(item.provider,cx));
-                can.then(||Rc::new(move|cx:&mut App|{
-                    if matches!(cx.global::<Models>().switcher_model.read(cx).current(),crate::ui::library::ViewSwitchMessage::Playlist(id) if id==playlist_id){
-                        crate::ui::downloads::choose(online.clone(),cx);
-                    }
-                }) as Rc<dyn Fn(&mut App)>)
+                // CollectionPage.qml:98 uses the complete sorted collection.
+                // The live grant is checked per provider, never per song.
+                let can = self.download_providers.iter()
+                    .any(|&provider| crate::ui::downloads::can_request(provider, cx));
+                can.then(|| {
+                    let rows = self.all_playlist_rows.clone();
+                    Rc::new(move |cx: &mut App| {
+                        if cx.global::<Models>().switcher_model.read(cx).current()
+                            == super::ViewSwitchMessage::Playlist(playlist_id)
+                        {
+                            crate::ui::downloads::choose(download_items(&rows), cx);
+                        }
+                    }) as Rc<dyn Fn(&mut App)>
+                })
             }
             #[cfg(not(feature="online_sources"))]
             {None}
@@ -1720,6 +1739,30 @@ impl Render for PlaylistView {
     }
 }
 
+/// Computed once with the sorted playlist on the database worker. This
+/// snapshot contains no authorization, links, or track metadata.
+#[cfg(feature = "online_sources")]
+fn download_providers(rows: &[MixedPlaylistRow]) -> Vec<meliora_core::online_sources::catalog_search::CatalogProvider> {
+    let mut providers = Vec::new();
+    for row in rows {
+        if let MixedPlaylistRow::Catalog(entry) = row
+            && let Some(provider) = super::mixed_catalog::provider_from_id(&entry.track.provider)
+            && !providers.contains(&provider)
+        {
+            providers.push(provider);
+        }
+    }
+    providers
+}
+
+#[cfg(feature = "online_sources")]
+fn download_items(rows: &[MixedPlaylistRow]) -> Vec<meliora_core::online_sources::catalog_search::CatalogItem> {
+    rows.iter().filter_map(|row| match row {
+        MixedPlaylistRow::Catalog(entry) => super::mixed_catalog::to_catalog(&entry.track),
+        MixedPlaylistRow::Local { .. } => None,
+    }).collect()
+}
+
 pub(crate) fn mixed_item(row:&MixedPlaylistRow,cx:&App)->Option<QueueItemData>{
     match row {
         MixedPlaylistRow::Local{row,..}=>Some(QueueItemData::new(row.location.clone().into(),Some(row.track_id),(row.album_id>0).then_some(row.album_id))),
@@ -1784,6 +1827,48 @@ mod route_filter_tests {
         MixedPlaylistRow::Catalog(OnlinePlaylistEntry{id:entry,position:2,track:OnlineTrackRef{source_fields:None,provider:"kw".into(),catalog_id:"62".into(),
             title:"same".into(),artist:"Remote".into(),album:"Online".into(),album_id:None,duration_ms:None,artwork:None}})
     }
+    #[cfg(feature = "online_sources")]
+    #[test]
+    fn download_provider_index_does_not_collapse_order_or_repeat_tracks() {
+        use meliora_core::online_sources::catalog_search::CatalogProvider;
+        let mut second = catalog(2);
+        if let MixedPlaylistRow::Catalog(row) = &mut second {
+            row.track.provider = "wy".into();
+        }
+        let rows = vec![local(1, 1), catalog(1), second, catalog(3)];
+        let providers = download_providers(&rows);
+        assert_eq!(providers, [CatalogProvider::Kuwo, CatalogProvider::Netease]);
+        let items = download_items(&rows);
+        assert_eq!(items.len(), 3);
+        assert_eq!([items[0].provider, items[1].provider, items[2].provider],
+                   [providers[0], providers[1], providers[0]]);
+        assert!(download_providers(&[local(2, 1)]).is_empty());
+    }
+
+    #[cfg(feature = "online_sources")]
+    #[test]
+    #[ignore = "timing report for the playlist download header, no media or provider access"]
+    fn report_playlist_download_header_cost() {
+        use std::{hint::black_box, time::Instant};
+        let rows = Arc::new((1..=10_000).map(catalog).collect::<Vec<_>>());
+        let started = Instant::now();
+        let providers = download_providers(&rows);
+        let setup = started.elapsed();
+        assert_eq!(providers.len(), 1);
+        let started = Instant::now();
+        for _ in 0..50 {
+            let items = download_items(black_box(&rows));
+            black_box(items.iter().any(|i| black_box(i.provider.id()) == "wy"));
+        }
+        let eager = started.elapsed();
+        let started = Instant::now();
+        for _ in 0..50 {
+            black_box(black_box(&providers).iter().any(|i| black_box(i.id()) == "wy"));
+        }
+        let indexed = started.elapsed();
+        eprintln!("10k entries, no authorized provider, metadata preparation only: build index {setup:?}, 50 eager {eager:?}, 50 indexed {indexed:?}");
+    }
+
     #[test]
     fn mixed_filter_preserves_entry_identity_order_and_shared_full_snapshot(){
         let rows=Arc::new(vec![local(10,1),catalog(10),local(11,2),local(12,1)]);

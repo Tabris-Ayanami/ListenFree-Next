@@ -15,8 +15,8 @@ use meliora_playback::queue::QueueItemData;
 use meliora_settings::SettingsGlobal;
 use std::collections::HashSet;
 
-pub(crate) fn to_catalog(track: &OnlineTrackRef) -> Option<CatalogItem> {
-    let provider = match track.provider.as_str() {
+pub(super) fn provider_from_id(id: &str) -> Option<CatalogProvider> {
+    Some(match id {
         "kw" => CatalogProvider::Kuwo,
         "kg"=>CatalogProvider::Kugou,
         "mg"=>CatalogProvider::Migu,
@@ -24,7 +24,11 @@ pub(crate) fn to_catalog(track: &OnlineTrackRef) -> Option<CatalogItem> {
         "wy" => CatalogProvider::Netease,
         "bili" => CatalogProvider::Bilibili,
         _ => return None,
-    };
+    })
+}
+
+pub(crate) fn to_catalog(track: &OnlineTrackRef) -> Option<CatalogItem> {
+    let provider = provider_from_id(&track.provider)?;
     Some(CatalogItem {source_fields:track.source_fields.clone(),
         provider,
         category: CatalogCategory::Songs,
@@ -85,15 +89,7 @@ pub(crate) fn playback_available(provider:CatalogProvider,cx:&App)->bool {
     lx_resolver::probe_supports(provider)
 }
 pub(crate) fn playback_available_id(provider:&str,cx:&App)->bool {
-    match provider {
-        "kw"=>playback_available(CatalogProvider::Kuwo,cx),
-        "kg"=>playback_available(CatalogProvider::Kugou,cx),
-        "mg"=>playback_available(CatalogProvider::Migu,cx),
-        "tx" => playback_available(CatalogProvider::Tencent,cx),
-        "wy"=>playback_available(CatalogProvider::Netease,cx),
-        "bili"=>playback_available(CatalogProvider::Bilibili,cx),
-        _=>false,
-    }
+    provider_from_id(provider).is_some_and(|p| playback_available(p, cx))
 }
 pub(crate) fn is_current_catalog_key(provider:&str,id:&str,cx:&App)->bool {
     use meliora_core::{sync::RecoveredRwLock,online_sources::OnlineIdentity};
