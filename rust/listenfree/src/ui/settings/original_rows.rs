@@ -758,6 +758,18 @@ pub(super) const GROUPS: &[Group] = &[
                 conditional: "",
             },
             RowSpec {
+                key: "lyrics.inactiveBlurStrength",
+                title: L("歌词模糊强度", "Lyric blur strength"),
+                detail: L(
+                    "只影响非当前歌词，100% 为原版强度。",
+                    "Applies to inactive lines. 100% matches the original blur.",
+                ),
+                kind: Kind::Slider,
+                options: &[],
+                initial: L("100%", "100%"),
+                conditional: "",
+            },
+            RowSpec {
                 key: "lyrics.springScrollingEnabled",
                 title: L("弹性滚动", "Spring scrolling"),
                 detail: L(
@@ -1755,7 +1767,13 @@ mod tests {
                 assert!(!row.title.0.is_empty());
             }
         }
-        assert_eq!(keys.len(), 106);
+        assert_eq!(keys.len(), 107);
+        assert!(GROUPS.iter().any(|group| group.rows.windows(3).any(|rows|
+            rows[0].key == "lyrics.inactiveBlurEnabled"
+                && rows[1].key == "lyrics.inactiveBlurStrength"
+                && rows[1].kind == Kind::Slider
+                && rows[2].key == "lyrics.springScrollingEnabled"
+        )));
         for key in [
             "ui.fontFamily",
             "library.analyzeDuplicates",

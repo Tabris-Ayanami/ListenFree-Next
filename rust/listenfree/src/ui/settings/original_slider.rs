@@ -1,4 +1,5 @@
-//! Reusable GPUI control for the three original ListenFree settings sliders:
+//! Reusable GPUI control for the original sliders and the approved lyric blur extension:
+//! - `lyrics.inactiveBlurStrength` (`0–200%`, default `100`, step `1`)
 //! - `lyrics.textSize` (`16–48 px`, default `28`, step `1`)
 //! - `background.autoBlurPx` / `background.blur` (`0–192 px`, step `1`;
 //!   `AutoCover` default `round(window_width * 0.03)` else `56`; disabled on `Color`)

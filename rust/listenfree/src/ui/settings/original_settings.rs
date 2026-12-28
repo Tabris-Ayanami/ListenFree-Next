@@ -1337,6 +1337,10 @@ impl OriginalSettings {
         snapshot.bright_motion_style = s.interface.motion_style.is_bright();
         if kind == OriginalSliderKind::LyricTextSize {
             snapshot.value = f64::from(s.interface.lyric_display_options().text_size_px);
+        } else if kind == OriginalSliderKind::LyricBlurStrength {
+            let display = s.interface.lyric_display_options();
+            snapshot.value = f64::from(display.inactive_blur_strength);
+            snapshot.host_enabled = display.inactive_blur;
         } else if kind == OriginalSliderKind::BackgroundMask {
             snapshot.value = f64::from(s.interface.background_mask.min(100));
             snapshot.host_enabled = matches!(background, BackgroundType::Color | BackgroundType::AutoCover | BackgroundType::Image)||(cfg!(windows)&&matches!(background,BackgroundType::Video|BackgroundType::Wallpaper));
@@ -1355,10 +1359,10 @@ impl OriginalSettings {
             let owner = cx.entity().downgrade();
             cx.new(|cx| {
                 let mut slider = OriginalSlider::new(snapshot.clone(), cx);
-                if matches!(kind, OriginalSliderKind::LyricTextSize|OriginalSliderKind::BackgroundMask|OriginalSliderKind::BackgroundBlur) {
+                {
                     let slider_weak = cx.entity().downgrade();
                     slider.set_on_intent(std::rc::Rc::new(move |intent, _, cx| {
-                        if matches!(intent, OriginalSliderIntent::InteractionEnded { key: "lyrics.textSize"|"background.mask"|"background.autoBlurPx"|"background.blur", .. }) {
+                        if matches!(intent, OriginalSliderIntent::InteractionEnded { .. }) {
                             let _ = owner.update(cx, |this, cx| {
                                 let snapshot = this.settings.read(cx).clone();
                                 save_settings(cx, &snapshot);
@@ -1367,9 +1371,11 @@ impl OriginalSettings {
                             return;
                         }
                         let OriginalSliderIntent::ValueChanged { key, value, .. } = intent else { return };
-                        if !value.is_finite() || !match (kind,key) { (OriginalSliderKind::LyricTextSize,"lyrics.textSize") => (16.0..=48.0).contains(&value), (OriginalSliderKind::BackgroundMask,"background.mask") => (0.0..=100.0).contains(&value), (OriginalSliderKind::BackgroundBlur,"background.autoBlurPx"|"background.blur") => (0.0..=192.0).contains(&value), _=>false } { return; }
+                        let Ok((spec, dragging)) = slider_weak.read_with(cx, |slider, _|
+                            (slider.snapshot().spec, slider.is_dragging())
+                        ) else { return };
+                        if spec.kind != kind || key != spec.key || !(spec.min..=spec.max).contains(&value) { return; }
                         let value = value.round() as u32;
-                        let dragging = slider_weak.read_with(cx, |slider, _| slider.is_dragging()).unwrap_or(false);
                         let applied = owner.update(cx, |this, cx| {
                             let mode = this.settings.read(cx).interface.background_mode;
                             if kind==OriginalSliderKind::BackgroundMask && !(matches!(mode,BackgroundMode::Color|BackgroundMode::AutoCover|BackgroundMode::Image)||(cfg!(windows)&&matches!(mode,BackgroundMode::Video|BackgroundMode::Wallpaper))) {return false;}
@@ -1377,9 +1383,14 @@ impl OriginalSettings {
                             let changed = this.settings.update(cx, |s, cx| {
                                 match kind {
                                     OriginalSliderKind::LyricTextSize => {if s.interface.lyrics_text_size==value{return false;} s.interface.lyrics_text_size=value;},
+                                    OriginalSliderKind::LyricBlurStrength => {
+                                        if !s.interface.lyrics_inactive_blur || s.interface.lyrics_inactive_blur_strength == value {
+                                            return false;
+                                        }
+                                        s.interface.lyrics_inactive_blur_strength = value;
+                                    }
                                     OriginalSliderKind::BackgroundMask => {if u32::from(s.interface.background_mask)==value{return false;} s.interface.background_mask=value as u8;},
                                     OriginalSliderKind::BackgroundBlur => {if matches!(mode,BackgroundMode::Image|BackgroundMode::Video|BackgroundMode::Wallpaper) {if s.interface.background_blur_px==value as u16{return false;}s.interface.background_blur_px=value as u16;}else{if s.interface.background_auto_blur_px==Some(value as u16){return false;}s.interface.background_auto_blur_px=Some(value as u16);}},
-                                    _=>return false,
                                 }
                                 cx.notify();
                                 true
@@ -1412,7 +1423,7 @@ impl OriginalSettings {
         if slider.read(cx).snapshot() != &snapshot {
             slider.update(cx, |slider, cx| { let _ = slider.sync_snapshot(snapshot, cx); });
         }
-        if is_live {
+        if is_live || kind == OriginalSliderKind::LyricBlurStrength {
             slider.into_any_element()
         } else {
             div().w_full().flex().flex_col().items_end().child(slider)
@@ -1430,6 +1441,7 @@ impl OriginalSettings {
     ) -> AnyElement {
         if let Some(kind) = match r.key {
             "lyrics.textSize" => Some(OriginalSliderKind::LyricTextSize),
+            "lyrics.inactiveBlurStrength" => Some(OriginalSliderKind::LyricBlurStrength),
             "background.autoBlurPx" => Some(OriginalSliderKind::BackgroundBlur),
             "background.mask" => Some(OriginalSliderKind::BackgroundMask),
             _ => None,

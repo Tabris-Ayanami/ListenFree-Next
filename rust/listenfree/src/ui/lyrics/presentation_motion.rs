@@ -130,7 +130,14 @@ impl LyricBlurMotion {
         true
     }
 
-    pub(crate) fn radius_at(&self, row: usize, now: Instant) -> f32 {
+    /// Apply the live percentage after sampling the original QML curve. No
+    /// retarget or per-track pass is needed for a single slider movement.
+    pub(crate) fn scaled_radius_at(&self, row: usize, now: Instant, strength: u32) -> f32 {
+        if strength == 0 { return 0.0; }
+        self.radius_at(row, now) * (strength.min(200) as f32 / 100.0)
+    }
+
+    fn radius_at(&self, row: usize, now: Instant) -> f32 {
         let Some(target) = self.target else {
             return 0.0;
         };
@@ -322,6 +329,22 @@ mod tests {
             );
             assert_eq!(last, Some(max - row / 2.0));
         }
+    }
+    #[test]
+    fn blur_strength_scales_the_live_curve_without_restarting_or_blurring_focus() {
+        let mut motion = LyricBlurMotion::default();
+        let t = Instant::now();
+        motion.update(10, Some(3), 1100.0, true, false, t);
+        assert_eq!(motion.scaled_radius_at(3, t, 200), 0.0);
+        assert_eq!(motion.scaled_radius_at(2, t, 100), 3.0);
+        assert_eq!(motion.scaled_radius_at(9, t, 200), 10.0);
+        assert_eq!(motion.scaled_radius_at(9, t, 0), 0.0);
+        motion.update(10, Some(4), 1100.0, true, false, t);
+        let mid = t + Duration::from_millis(90);
+        assert!((motion.scaled_radius_at(4, mid, 50) - 0.125).abs() < 0.001);
+        assert!((motion.scaled_radius_at(4, mid, 200) - 0.5).abs() < 0.001);
+        motion.update(10, Some(4), 1100.0, false, false, mid);
+        assert_eq!(motion.scaled_radius_at(2, mid, 200), 0.0);
     }
     #[test]
     fn blur_real_radius_incoming_outgoing_and_interrupted() {

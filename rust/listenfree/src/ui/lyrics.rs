@@ -247,6 +247,11 @@ impl Lyrics {
             cx.observe(&settings, move |this: &mut Lyrics, model, cx| {
                 let next = model.read(cx).interface.lyric_display_options();
                 if next != shown_options {
+                    if next.same_except_blur(shown_options) {
+                        shown_options = next;
+                        cx.notify();
+                        return;
+                    }
                     let conversion_changed = shown_options.chinese_conversion != next.chinese_conversion;
                     shown_options = next;
                     if conversion_changed { this.refresh_chinese_conversion(cx); }
@@ -1406,7 +1411,7 @@ impl Render for Lyrics {
                 } else {
                     let emphasis = this.line_emphasis_for(idx);
                     let is_active = Some(idx) == this.blur_motion.focus(this.last_active_line);
-                    let blur_radius = this.blur_motion.radius_at(idx, blur_frame_time);
+                    let blur_radius = this.blur_motion.scaled_radius_at(idx, blur_frame_time, lyric_options.inactive_blur_strength);
                     let highlight = this.accent.unwrap_or(normal);
                     let text_color = lerp_color(muted, highlight, emphasis);
                     // 几何（字号、行高、内边距）必须走离散网格：字形图集瓦片以
