@@ -377,17 +377,86 @@ struct Probe {
     declarations: Vec<super::lx_host::DeclaredSource>,
 }
 static PROBE: std::sync::Mutex<Option<Probe>> = std::sync::Mutex::new(None);
+static LAST_PROBE_ERROR: std::sync::Mutex<Option<(String, HostError)>> =
+    std::sync::Mutex::new(None);
 
 pub fn forget_probe() {
-    if let Ok(mut probe) = PROBE.lock() { *probe = None; }
+    if let Ok(mut probe) = PROBE.lock() {
+        *probe = None;
+    }
+    if let Ok(mut err) = LAST_PROBE_ERROR.lock() {
+        *err = None;
+    }
 }
-pub fn remember_probe(selection: SourceSelection, declarations: Vec<super::lx_host::DeclaredSource>) -> bool {
-    if !cfg!(windows) { return false; }
+pub fn remember_probe(
+    selection: SourceSelection,
+    declarations: Vec<super::lx_host::DeclaredSource>,
+) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
     if crate::source_store::current_selection(&crate::source_store::profile_store())
-        .ok().flatten().as_ref() != Some(&selection) { return false; }
-    let Ok(mut probe) = PROBE.lock() else { return false; };
-    *probe = Some(Probe { selection, declarations });
+        .ok()
+        .flatten()
+        .as_ref()
+        != Some(&selection)
+    {
+        return false;
+    }
+    let Ok(mut probe) = PROBE.lock() else {
+        return false;
+    };
+    *probe = Some(Probe {
+        selection,
+        declarations,
+    });
+    if let Ok(mut err) = LAST_PROBE_ERROR.lock() {
+        *err = None;
+    }
     true
+}
+/// Record only the bounded `HostError` variant for the attempted digest so
+/// Settings can explain why startup or manual connect failed without exposing
+/// any script text, URLs, or credentials.
+pub fn record_probe_error(digest: String, error: HostError) {
+    if !cfg!(windows) {
+        return;
+    }
+    if let Ok(mut probe) = PROBE.lock()
+        && probe
+            .as_ref()
+            .is_some_and(|p| p.selection.digest() == digest)
+    {
+        *probe = None;
+    }
+    if let Ok(mut last) = LAST_PROBE_ERROR.lock() {
+        *last = Some((digest, error));
+    }
+}
+pub fn probe_platforms_for_digest(digest: &str) -> Option<Vec<String>> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let guard = PROBE.lock().ok()?;
+    let probe = guard.as_ref()?;
+    if probe.selection.digest() != digest {
+        return None;
+    }
+    Some(
+        probe
+            .declarations
+            .iter()
+            .map(|source| source.platform.clone())
+            .collect(),
+    )
+}
+pub fn probe_error_for_digest(digest: &str) -> Option<HostError> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let guard = LAST_PROBE_ERROR.lock().ok()?;
+    let (failed_digest, error) = guard.as_ref()?;
+    (failed_digest == digest).then_some(*error)
 }
 fn supports(declarations: &[super::lx_host::DeclaredSource], provider: CatalogProvider) -> bool {
     LxCatalogPlatform::from_catalog(provider).is_some() && declarations.iter().any(|source| source.platform == provider.id()

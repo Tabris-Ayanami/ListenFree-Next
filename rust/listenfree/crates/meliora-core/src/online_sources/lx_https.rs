@@ -17,13 +17,14 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    net::SocketAddr,
+    io::Read,
+    net::{IpAddr, SocketAddr},
     time::Duration,
 };
 use url::Url;
 use zed_reqwest::{
     Client, Method, StatusCode,
-    header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, LOCATION},
+    header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, LOCATION, USER_AGENT},
 };
 
 const MAX_BODY: usize = 256 * 1024;
@@ -36,6 +37,10 @@ const PUBLIC_DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const PUBLIC_MAX_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_PUBLIC_REDIRECTS: usize = 5;
 
+fn is_tun_fake_ipv4(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v) if v.octets()[0] == 198 && matches!(v.octets()[1], 18 | 19))
+}
+
 fn validate_dns_answers_for_port(answers: &[SocketAddr], expected_port: u16) -> Result<()> {
     if answers.is_empty()
         || answers.len() > MAX_DNS_ANSWERS
@@ -46,6 +51,65 @@ fn validate_dns_answers_for_port(answers: &[SocketAddr], expected_port: u16) -> 
         return Err(HostError::NetworkPolicy);
     }
     Ok(())
+}
+
+/// Public-mode DNS validation: blocks all loopback, RFC1918 private, link-local,
+/// CGNAT, metadata, multicast, and unspecified ranges, while permitting TUN
+/// Fake-IP (`198.18.0.0/15`) ONLY when resolving a validated public domain name
+/// (never for literal IP URLs).
+fn validate_dns_answers_for_public(
+    answers: &[SocketAddr],
+    expected_port: u16,
+    is_domain: bool,
+) -> Result<()> {
+    if answers.is_empty()
+        || answers.len() > MAX_DNS_ANSWERS
+        || answers.iter().any(|a| {
+            a.port() != expected_port
+                || !(public_address(a.ip()) || (is_domain && is_tun_fake_ipv4(a.ip())))
+        })
+    {
+        return Err(HostError::NetworkPolicy);
+    }
+    Ok(())
+}
+
+fn has_configured_proxy_env() -> bool {
+    [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+}
+
+fn apply_env_root_certs(
+    mut builder: zed_reqwest::ClientBuilder,
+) -> Result<zed_reqwest::ClientBuilder> {
+    if let Some(path) = std::env::var_os("SSL_CERT_FILE").filter(|p| !p.is_empty()) {
+        const MAX_CA_BYTES: u64 = 1024 * 1024;
+        let file = std::fs::File::open(path).map_err(|_| HostError::NetworkPolicy)?;
+        let mut pem = Vec::new();
+        file.take(MAX_CA_BYTES + 1)
+            .read_to_end(&mut pem)
+            .map_err(|_| HostError::NetworkPolicy)?;
+        if pem.len() as u64 > MAX_CA_BYTES {
+            return Err(HostError::Limit);
+        }
+        let certs =
+            zed_reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| HostError::NetworkPolicy)?;
+        if certs.is_empty() {
+            return Err(HostError::NetworkPolicy);
+        }
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    Ok(builder)
 }
 
 #[cfg(test)]
@@ -170,6 +234,9 @@ impl ApprovedHttpsBroker {
 
 /// Shared bounded public-DNS HTTP/HTTPS primitive. Blocks private/loopback/CGNAT
 /// IP targets even if a domain resolves to them or an IP literal is supplied.
+/// In standard public mode, honors explicit proxy env vars (after validating
+/// the destination is a public domain/IP) and TUN Fake-IP (`198.18.0.0/15`)
+/// for validated public domain names.
 pub(crate) async fn pinned_public_http(u: &Url, total_timeout: Option<Duration>) -> Result<Client> {
     if !matches!(u.scheme(), "http" | "https")
         || !u.username().is_empty()
@@ -183,27 +250,33 @@ pub(crate) async fn pinned_public_http(u: &Url, total_timeout: Option<Duration>)
         .filter(|&p| p != 0)
         .ok_or(HostError::NetworkPolicy)?;
     let host = u.host_str().ok_or(HostError::NetworkPolicy)?;
-    let answers = tokio::time::timeout(MAX_REQUEST, tokio::net::lookup_host((host, port)))
-        .await
-        .map_err(|_| HostError::Timeout)?
-        .map_err(|_| HostError::NetworkPolicy)?;
-    let answers: Vec<SocketAddr> = answers.take(MAX_DNS_ANSWERS + 1).collect();
-    validate_dns_answers_for_port(&answers, port)?;
+    let is_domain = matches!(u.host(), Some(url::Host::Domain(_)));
     let mut builder = Client::builder()
-        .no_proxy()
         .redirect_policy(zed_reqwest::redirect::Policy::none())
         .https_only(u.scheme() == "https")
-        .connect_timeout(MAX_REQUEST);
-    if matches!(u.host(), Some(url::Host::Domain(_))) {
-        builder = builder.resolve_to_addrs(host, &answers);
+        .connect_timeout(PUBLIC_DEFAULT_TIMEOUT);
+    if !has_configured_proxy_env() {
+        let answers =
+            tokio::time::timeout(PUBLIC_DEFAULT_TIMEOUT, tokio::net::lookup_host((host, port)))
+                .await
+                .map_err(|_| HostError::Timeout)?
+                .map_err(|_| HostError::NetworkPolicy)?;
+        let answers: Vec<SocketAddr> = answers.take(MAX_DNS_ANSWERS + 1).collect();
+        validate_dns_answers_for_public(&answers, port, is_domain)?;
+        builder = builder.no_proxy();
+        if is_domain {
+            builder = builder.resolve_to_addrs(host, &answers);
+        }
     }
+    builder = apply_env_root_certs(builder)?;
     if let Some(timeout) = total_timeout {
         builder = builder.timeout(timeout);
     }
     builder.build().map_err(|_| HostError::NetworkPolicy)
 }
 
-/// Shared bounded public-DNS HTTPS:443 primitive. Callers separately validate exact authority.
+/// Shared strict bounded public-DNS HTTPS:443 primitive. Callers separately
+/// validate exact authority; never uses proxy or TUN Fake-IP exceptions.
 pub(crate) async fn pinned_public_https(u: &Url, total_timeout: Option<Duration>) -> Result<Client> {
     if u.scheme() != "https"
         || u.port_or_known_default() != Some(443)
@@ -213,7 +286,25 @@ pub(crate) async fn pinned_public_https(u: &Url, total_timeout: Option<Duration>
     {
         return Err(HostError::NetworkPolicy);
     }
-    pinned_public_http(u, total_timeout).await
+    let host = u.host_str().ok_or(HostError::NetworkPolicy)?;
+    let answers = tokio::time::timeout(MAX_REQUEST, tokio::net::lookup_host((host, 443)))
+        .await
+        .map_err(|_| HostError::Timeout)?
+        .map_err(|_| HostError::NetworkPolicy)?;
+    let answers: Vec<SocketAddr> = answers.take(MAX_DNS_ANSWERS + 1).collect();
+    validate_dns_answers_for_port(&answers, 443)?;
+    let mut builder = Client::builder()
+        .no_proxy()
+        .redirect_policy(zed_reqwest::redirect::Policy::none())
+        .https_only(true)
+        .connect_timeout(MAX_REQUEST);
+    if matches!(u.host(), Some(url::Host::Domain(_))) {
+        builder = builder.resolve_to_addrs(host, &answers);
+    }
+    if let Some(timeout) = total_timeout {
+        builder = builder.timeout(timeout);
+    }
+    builder.build().map_err(|_| HostError::NetworkPolicy)
 }
 
 /// Canonical origin for the explicit one-shot import; no DNS or HTTP here.
@@ -254,7 +345,7 @@ pub async fn download_source_for_review(raw: &str) -> Result<crate::source_store
                 let p = current.path().to_ascii_lowercase();
                 p.ends_with(".js") || p.ends_with(".mjs")
             };
-            let client = pinned_public_https(&current, Some(PUBLIC_MAX_TIMEOUT)).await?;
+            let client = pinned_public_http(&current, Some(PUBLIC_MAX_TIMEOUT)).await?;
             let response = client
                 .get(current.clone())
                 .send()
@@ -304,6 +395,9 @@ async fn read_review_response(mut response:zed_reqwest::Response, js_path:bool)-
 /// Only normalize the already approved methods; never enable new verbs.
 fn approved_method(opts: &serde_json::Map<String, Value>, restricted: bool) -> Result<Method> {
     let Some(value) = opts.get("method") else { return Ok(Method::GET) };
+    if !restricted && value.is_null() {
+        return Ok(Method::GET);
+    }
     let raw = value.as_str().ok_or(HostError::NetworkPolicy)?;
     let strict_methods = [Method::GET, Method::HEAD, Method::POST];
     let public_methods = [
@@ -470,15 +564,50 @@ fn encode_body(
 }
 
 /// Match the legacy LX callback envelope while keeping the existing response
-/// header allowlist. HTTP status errors are still ordinary responses; only
-/// malformed, denied, oversized or transport-failed requests are errors.
-/// HTTP/2 has no wire reason phrase, so expose the standard reason consistently.
+/// header allowlist for restricted-origin mode. HTTP status errors are still
+/// ordinary responses; only malformed, denied, oversized or transport-failed
+/// requests are errors.
 pub(super) fn response_packet(status: StatusCode, headers: &HeaderMap, raw: &[u8]) -> Value {
     let mut exposed = serde_json::Map::new();
     for key in ["content-type", "content-length", "retry-after"] {
         if let Some(value) = headers.get(key).and_then(|v| v.to_str().ok()) {
             exposed.insert(key.into(), json!(value));
         }
+    }
+    let body = serde_json::from_slice::<Value>(raw)
+        .unwrap_or_else(|_| json!(String::from_utf8_lossy(raw)));
+    json!({"response": {
+        "statusCode": status.as_u16(),
+        "statusMessage": status.canonical_reason().unwrap_or_default(),
+        "headers": exposed,
+        "bytes": raw.len(),
+        "rawBase64": STANDARD.encode(raw),
+    }, "body": body})
+}
+
+/// Standard public-mode LX response envelope matching original
+/// `plugin_runtime.cpp`: exposes all safe UTF-8 response headers (lowercased,
+/// bounded to 64 headers / 32 KiB total) so real LX scripts that inspect
+/// `set-cookie`, `etag`, or custom API response headers work cleanly.
+pub(super) fn response_packet_public(status: StatusCode, headers: &HeaderMap, raw: &[u8]) -> Value {
+    let mut exposed = serde_json::Map::new();
+    let mut total_bytes = 0usize;
+    for (name, value) in headers {
+        if exposed.len() >= 64 {
+            break;
+        }
+        let Ok(val) = value.to_str() else {
+            continue;
+        };
+        if val.chars().any(char::is_control) {
+            continue;
+        }
+        let key = name.as_str();
+        total_bytes = total_bytes.saturating_add(key.len()).saturating_add(val.len());
+        if total_bytes > 32 * 1024 {
+            break;
+        }
+        exposed.insert(key.to_owned(), json!(val));
     }
     let body = serde_json::from_slice::<Value>(raw)
         .unwrap_or_else(|_| json!(String::from_utf8_lossy(raw)));
@@ -506,6 +635,34 @@ fn request_timeout_bounded(
     Ok(Duration::from_millis(
         ms.clamp(100, max_timeout.as_millis() as u64),
     ))
+}
+
+/// Public-mode timeout parser matching Qt `options.value("timeout").toInt()`:
+/// treats null, non-positive values, or non-numeric placeholders as default,
+/// and accepts positive integer/float/numeric-string millisecond values.
+fn request_timeout_public(value: Option<&Value>) -> Duration {
+    let Some(value) = value else {
+        return PUBLIC_DEFAULT_TIMEOUT;
+    };
+    let ms = if let Some(n) = value.as_i64() {
+        (n > 0).then_some(n as u64)
+    } else if let Some(n) = value.as_u64() {
+        (n > 0).then_some(n)
+    } else if let Some(f) = value.as_f64() {
+        (f.is_finite() && f > 0.0).then_some(f.min(u64::MAX as f64) as u64)
+    } else if let Some(s) = value.as_str() {
+        s.trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .map(|f| f.min(u64::MAX as f64) as u64)
+    } else {
+        None
+    };
+    match ms {
+        Some(ms) => Duration::from_millis(ms.clamp(100, PUBLIC_MAX_TIMEOUT.as_millis() as u64)),
+        None => PUBLIC_DEFAULT_TIMEOUT,
+    }
 }
 
 #[cfg(test)]
@@ -555,7 +712,14 @@ impl ApprovedHttpsBroker {
         }
         let method = approved_method(opts, restricted)?;
         let max_body = if restricted { MAX_BODY } else { PUBLIC_MAX_BODY };
-        let (body, mime) = encode_body_bounded(opts, max_body)?;
+        let (mut body, mut mime) = encode_body_bounded(opts, max_body)?;
+        if !restricted
+            && matches!(method, Method::GET | Method::HEAD)
+            && body.as_ref().is_some_and(Vec::is_empty)
+        {
+            body = None;
+            mime = None;
+        }
         if body.is_some()
             && !matches!(
                 method,
@@ -567,11 +731,7 @@ impl ApprovedHttpsBroker {
         let timeout = if restricted {
             request_timeout_bounded(opts.get("timeout"), MAX_REQUEST, MAX_REQUEST)?
         } else {
-            request_timeout_bounded(
-                opts.get("timeout"),
-                PUBLIC_DEFAULT_TIMEOUT,
-                PUBLIC_MAX_TIMEOUT,
-            )?
+            request_timeout_public(opts.get("timeout"))
         };
         let mut headers = HeaderMap::new();
         if let Some(v) = opts.get("headers").filter(|v| !v.is_null()) {
@@ -582,18 +742,26 @@ impl ApprovedHttpsBroker {
             }
             let mut total_header_bytes = 0usize;
             for (k, v) in supplied {
-                let Some(value_str) = v.as_str() else {
-                    if restricted {
-                        return Err(HostError::Limit);
-                    }
+                let owned_value: String;
+                let value_str = if let Some(s) = v.as_str() {
+                    s
+                } else if restricted {
+                    return Err(HostError::Limit);
+                } else if v.is_number() || v.is_boolean() {
+                    owned_value = v.to_string();
+                    &owned_value
+                } else {
                     continue;
                 };
-                let name =
-                    HeaderName::from_bytes(k.as_bytes()).map_err(|_| HostError::NetworkPolicy)?;
-                if headers.contains_key(&name) {
-                    return Err(HostError::NetworkPolicy);
-                }
+                let name = match HeaderName::from_bytes(k.as_bytes()) {
+                    Ok(name) => name,
+                    Err(_) if !restricted => continue,
+                    Err(_) => return Err(HostError::NetworkPolicy),
+                };
                 if restricted {
+                    if headers.contains_key(&name) {
+                        return Err(HostError::NetworkPolicy);
+                    }
                     if !matches!(
                         name.as_str(),
                         "accept"
@@ -612,8 +780,12 @@ impl ApprovedHttpsBroker {
                         self.url(value_str)?;
                     }
                 } else {
-                    if is_forbidden_public_header(name.as_str()) {
-                        return Err(HostError::NetworkPolicy);
+                    // Strip forbidden hop-by-hop/host/proxy/content-length headers
+                    // instead of rejecting real LX scripts that include them.
+                    if is_forbidden_public_header(name.as_str())
+                        || name.as_str() == "content-length"
+                    {
+                        continue;
                     }
                     if value_str.len() > 8192 {
                         return Err(HostError::Limit);
@@ -625,11 +797,16 @@ impl ApprovedHttpsBroker {
                         return Err(HostError::Limit);
                     }
                 }
-                headers.insert(
-                    name,
-                    HeaderValue::from_str(value_str).map_err(|_| HostError::NetworkPolicy)?,
-                );
+                let header_value = match HeaderValue::from_str(value_str) {
+                    Ok(hv) => hv,
+                    Err(_) if !restricted => continue,
+                    Err(_) => return Err(HostError::NetworkPolicy),
+                };
+                headers.insert(name, header_value);
             }
+        }
+        if !restricted && !headers.contains_key(USER_AGENT) {
+            headers.insert(USER_AGENT, HeaderValue::from_static("Mozilla/5.0"));
         }
         if let Some(mime) = mime {
             // The broker owns multipart framing. A common bare type is OK,
@@ -731,7 +908,11 @@ impl SourceHostTransport for ApprovedHttpsBroker {
                     raw.extend_from_slice(&bytes);
                 }
                 self.check_grant()?;
-                return Ok(response_packet(status, resp.headers(), &raw));
+                return Ok(if self.hosts.is_some() {
+                    response_packet(status, resp.headers(), &raw)
+                } else {
+                    response_packet_public(status, resp.headers(), &raw)
+                });
             }
             Err(HostError::NetworkPolicy)
         })
@@ -1026,15 +1207,22 @@ mod tests {
         ] {
             assert!(broker.validate_media_url(bad_url).is_err(), "{bad_url}");
         }
-        // Custom script headers (like X-Request-Key) are allowed; host/proxy override headers are blocked.
+        // Custom script headers (like X-Request-Key) are allowed; forbidden
+        // hop-by-hop/host/proxy headers are stripped instead of failing real LX scripts.
         let ok_opts = json!({
             "method": "POST",
             "headers": {
                 "X-Request-Key": "fixture-key",
+                "X-Numeric-Ver": 2,
                 "User-Agent": "ListenFree-Test/1.0",
-                "Referer": "https://y.qq.com/"
+                "user-agent": "ListenFree-Test/2.0",
+                "Referer": "https://y.qq.com/",
+                "Host": "127.0.0.1",
+                "Connection": "keep-alive",
+                "Content-Length": 999,
+                "X-Forwarded-For": "127.0.0.1"
             },
-            "timeout": 12000,
+            "timeout": 12000.0,
             "follow_max": 5,
             "body": {"id": "123"}
         });
@@ -1042,12 +1230,42 @@ mod tests {
         assert_eq!(prepared.method, Method::POST);
         assert_eq!(prepared.timeout, Duration::from_secs(12));
         assert!(prepared.headers.contains_key("x-request-key"));
-        assert!(broker
-            .prepare_request(json!({"headers":{"Host":"127.0.0.1"}}).as_object().unwrap())
-            .is_err());
-        assert!(broker
-            .prepare_request(json!({"headers":{"X-Forwarded-For":"127.0.0.1"}}).as_object().unwrap())
-            .is_err());
+        assert_eq!(prepared.headers.get("x-numeric-ver").unwrap(), "2");
+        assert!(!prepared.headers.contains_key("host"));
+        assert!(!prepared.headers.contains_key("connection"));
+        assert!(!prepared.headers.contains_key("content-length"));
+        assert!(!prepared.headers.contains_key("x-forwarded-for"));
+
+        // Default User-Agent, null method/timeout, and empty GET body work smoothly.
+        let get_opts = json!({"method": null, "timeout": null, "body": ""});
+        let get_prepared = broker.prepare_request(get_opts.as_object().unwrap()).unwrap();
+        assert_eq!(get_prepared.method, Method::GET);
+        assert!(get_prepared.body.is_none());
+        assert_eq!(get_prepared.timeout, PUBLIC_DEFAULT_TIMEOUT);
+        assert!(get_prepared.headers.contains_key(USER_AGENT));
+
+        // TUN Fake-IP (198.18.0.0/15) is permitted ONLY for domain DNS resolution,
+        // never for IP literal URLs, while loopback/private/metadata stay blocked.
+        let fake_ip: SocketAddr = "198.18.0.5:443".parse().unwrap();
+        assert!(validate_dns_answers_for_public(&[fake_ip], 443, true).is_ok());
+        assert!(validate_dns_answers_for_public(&[fake_ip], 443, false).is_err());
+        assert!(broker.validate_media_url("http://198.18.1.1/track.mp3").is_err());
+        for blocked in ["127.0.0.1:443", "10.0.0.1:443", "192.168.1.1:443", "169.254.169.254:443", "[::1]:443"] {
+            let addr: SocketAddr = blocked.parse().unwrap();
+            assert!(validate_dns_answers_for_public(&[addr], 443, true).is_err(), "{blocked}");
+        }
+
+        // Public response packet exposes custom/set-cookie headers; strict packet hides them.
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert("content-type", HeaderValue::from_static("application/json"));
+        resp_headers.insert("set-cookie", HeaderValue::from_static("sid=abc"));
+        resp_headers.insert("x-custom-token", HeaderValue::from_static("tok-1"));
+        let pub_pkt = response_packet_public(StatusCode::OK, &resp_headers, b"{}");
+        assert_eq!(pub_pkt["response"]["headers"]["set-cookie"], "sid=abc");
+        assert_eq!(pub_pkt["response"]["headers"]["x-custom-token"], "tok-1");
+        let strict_pkt = response_packet(StatusCode::OK, &resp_headers, b"{}");
+        assert!(strict_pkt["response"]["headers"].get("set-cookie").is_none());
+        assert!(strict_pkt["response"]["headers"].get("x-custom-token").is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test]

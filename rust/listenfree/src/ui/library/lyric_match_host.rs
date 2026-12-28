@@ -512,7 +512,7 @@ fn start_search(
                     if h.epoch!=epoch||!h.snapshot.open||!h.current(cx){return;}
                     match update {
                         SearchUpdate::Unavailable(p)=>{
-                            let status=h.msg("未授权或未重新连接","Not authorized or reconnected");
+                            let status=h.msg("当前音源未连接或不支持","Source not connected or unsupported");
                             h.set_source(p.id(),0,status,String::new());
                         }
                         SearchUpdate::Failed(p)=>{

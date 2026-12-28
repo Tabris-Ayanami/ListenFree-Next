@@ -258,6 +258,10 @@ impl SourceManagerGeneration {
 pub enum SourceAuthorizationState {
     #[default]
     Unapproved,
+    /// Standard Option 1 LX source: selectable and connectable directly
+    /// without a manual per-origin allowlist (LPAC sandbox + SSRF protection
+    /// remain enforced transparently).
+    Standard,
     Approved { origin_count: usize },
     NeedsReapproval,
     InvalidGrant,
@@ -265,7 +269,8 @@ pub enum SourceAuthorizationState {
 
 impl SourceAuthorizationState {
     pub const fn is_approved(self) -> bool {
-        matches!(self, Self::Approved { origin_count } if origin_count > 0)
+        matches!(self, Self::Standard)
+            || matches!(self, Self::Approved { origin_count } if origin_count > 0)
     }
 
     pub const fn has_revocable_grant(self) -> bool {
@@ -351,6 +356,7 @@ impl SourceManagerEntry {
         }
         match self.authorization {
             SourceAuthorizationState::Unapproved => parts.push(copy.auth_unapproved),
+            SourceAuthorizationState::Standard => {}
             SourceAuthorizationState::NeedsReapproval => parts.push(copy.auth_needs_reapproval),
             SourceAuthorizationState::InvalidGrant => parts.push(copy.auth_invalid),
             SourceAuthorizationState::Approved { origin_count } if origin_count == 0 => {

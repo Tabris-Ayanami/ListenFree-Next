@@ -69,6 +69,55 @@ fn notify_source_changed(cx: &mut App) {
     cx.refresh_windows();
 }
 
+#[cfg(feature = "online_sources")]
+fn host_error_message(error: meliora_core::online_sources::lx_host::HostError, zh: bool) -> &'static str {
+    use meliora_core::online_sources::lx_host::HostError;
+    match error {
+        HostError::Launch => {
+            if zh {
+                "音源宿主启动失败，请确认 listenfree-sourcehost.exe 完整且未被拦截"
+            } else {
+                "Could not start SourceHost; verify listenfree-sourcehost.exe is intact"
+            }
+        }
+        HostError::Timeout => {
+            if zh {
+                "音源初始化超时，请检查网络连接或稍后重试"
+            } else {
+                "Source initialization timed out; check network and retry"
+            }
+        }
+        HostError::Protocol => {
+            if zh {
+                "音源脚本未声明可用音乐平台或格式不兼容"
+            } else {
+                "Source script did not declare a supported platform or format is incompatible"
+            }
+        }
+        HostError::Limit => {
+            if zh {
+                "音源脚本超出大小或资源限制"
+            } else {
+                "Source script exceeded size or runtime resource limits"
+            }
+        }
+        HostError::NetworkPolicy => {
+            if zh {
+                "音源网络请求被安全策略拦截（仅允许公网地址，不支持局域网/回环地址）"
+            } else {
+                "Source network request blocked by safety policy (public destinations only)"
+            }
+        }
+        HostError::Rejected => {
+            if zh {
+                "音源脚本初始化执行失败或主动拒绝，请检查脚本兼容性"
+            } else {
+                "Source script failed during initialization; check script compatibility"
+            }
+        }
+    }
+}
+
 /// Automatically initializes the previously selected source in the background
 /// on Windows GUI startup so online tracks work immediately after restart
 /// without opening Settings -> Sources.
@@ -79,24 +128,35 @@ pub(crate) fn auto_connect_saved_source(cx: &mut App) {
     }
     let path = store();
     cx.spawn(async move |cx| {
-        let connected = meliora_core::RUNTIME
+        let ran = meliora_core::RUNTIME
             .spawn(async move {
                 let selection = meliora_core::source_store::current_selection(&path)
                     .ok()
                     .flatten()?;
-                let sources = meliora_core::online_sources::lx_host::Session::probe_approved(
+                let digest = selection.digest().to_owned();
+                match meliora_core::online_sources::lx_host::Session::probe_approved(
                     &path, &selection,
                 )
                 .await
-                .ok()?;
-                meliora_core::online_sources::lx_resolver::remember_probe(selection, sources)
-                    .then_some(())
+                {
+                    Ok(sources) => {
+                        meliora_core::online_sources::lx_resolver::remember_probe(
+                            selection, sources,
+                        );
+                    }
+                    Err(error) => {
+                        meliora_core::online_sources::lx_resolver::record_probe_error(
+                            digest, error,
+                        );
+                    }
+                }
+                Some(())
             })
             .await
             .ok()
             .flatten()
             .is_some();
-        if connected {
+        if ran {
             cx.update(|cx| {
                 crate::ui::search::online_catalog::refresh_source_capabilities(cx);
                 crate::ui::lyrics::source_capability_changed(cx);
@@ -165,7 +225,7 @@ impl SourceSettings {
         self.error_message = None;
         self.manage_focus.focus(window, cx);
         if !self.busy {
-            self.refresh(cx);
+            self.refresh_and_connect(cx);
         }
         cx.notify();
     }
@@ -236,6 +296,31 @@ impl SourceSettings {
             .read(cx);
         let zh = settings.interface.language.is_empty() || settings.interface.language.starts_with("zh");
         let host_available = self.host_available;
+        let active_connected_platforms: Option<Vec<String>> = {
+            #[cfg(feature = "online_sources")]
+            {
+                self.selected.as_deref().and_then(|digest| {
+                    meliora_core::online_sources::lx_resolver::probe_platforms_for_digest(digest)
+                })
+            }
+            #[cfg(not(feature = "online_sources"))]
+            {
+                None
+            }
+        };
+        let active_probe_error: Option<SharedString> = {
+            #[cfg(feature = "online_sources")]
+            {
+                self.selected.as_deref().and_then(|digest| {
+                    meliora_core::online_sources::lx_resolver::probe_error_for_digest(digest)
+                        .map(|err| SharedString::from(host_error_message(err, zh)))
+                })
+            }
+            #[cfg(not(feature = "online_sources"))]
+            {
+                None
+            }
+        };
         let entries = self
             .sources
             .iter()
@@ -243,7 +328,17 @@ impl SourceSettings {
                 let id = SourceDigestId::parse(&r.digest)?;
                 let active = self.selected.as_deref() == Some(id.as_str());
                 let status = if active && cfg!(windows) {
-                    if zh { "已启用" } else { "Enabled" }
+                    if self.busy {
+                        if zh { "连接中…" } else { "Connecting…" }
+                    } else if active_connected_platforms.is_some() {
+                        if zh { "已启用 · 已连接" } else { "Enabled · Connected" }
+                    } else if self.error_message.is_some() || active_probe_error.is_some() {
+                        if zh { "已启用 · 连接失败" } else { "Enabled · Failed" }
+                    } else if zh {
+                        "已启用"
+                    } else {
+                        "Enabled"
+                    }
                 } else if active {
                     if zh {
                         "已选择 · 仅支持 Windows 执行"
@@ -263,10 +358,34 @@ impl SourceSettings {
                     update_prompt: r.update_prompt,
                     removable: true,
                     selectable: !self.selection_invalid,
-                    authorization: SourceAuthorizationState::Approved { origin_count: 0 },
+                    authorization: SourceAuthorizationState::Standard,
                 })
             })
             .collect();
+        let status_message = self
+            .status_message
+            .as_ref()
+            .map(|s| s.to_string())
+            .or_else(|| {
+                active_connected_platforms.as_ref().map(|platforms| {
+                    format!(
+                        "{}: {}",
+                        if zh {
+                            "已连接 · 支持平台"
+                        } else {
+                            "Connected · platforms"
+                        },
+                        platforms.join(", ")
+                    )
+                })
+            })
+            .unwrap_or_default();
+        let error_message = self
+            .error_message
+            .as_ref()
+            .or(active_probe_error.as_ref())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
         SourceManagerSnapshot {
             open: self.opened,
             generation: self.generation,
@@ -286,16 +405,8 @@ impl SourceSettings {
                 review_authorization: false,
                 revoke_authorization: false,
             },
-            status_message: self
-                .status_message
-                .as_ref()
-                .map(|s| s.to_string())
-                .unwrap_or_default(),
-            error_message: self
-                .error_message
-                .as_ref()
-                .map(|s| s.to_string())
-                .unwrap_or_default(),
+            status_message,
+            error_message,
             locale: SourceManagerLocale::from_is_chinese(zh),
             theme: SourceManagerTheme::from_dark_mode(super::listenfree_shell::is_dark_theme(
                 cx.global::<Theme>(),
@@ -387,6 +498,14 @@ impl SourceSettings {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_inner(false, cx);
+    }
+
+    fn refresh_and_connect(&mut self, cx: &mut Context<Self>) {
+        self.refresh_inner(true, cx);
+    }
+
+    fn refresh_inner(&mut self, auto_connect_if_unprobed: bool, cx: &mut Context<Self>) {
         self.busy = true;
         self.error_message = None;
         let path = store();
@@ -402,6 +521,22 @@ impl SourceSettings {
                         view.sources = sources;
                         view.selected = selected;
                         view.selection_invalid = invalid;
+                        #[cfg(feature = "online_sources")]
+                        if auto_connect_if_unprobed
+                            && view.host_available
+                            && !view.selection_invalid
+                            && let Some(digest) = view.selected.as_deref()
+                            && meliora_core::online_sources::lx_resolver::probe_platforms_for_digest(
+                                digest,
+                            )
+                            .is_none()
+                            && meliora_core::online_sources::lx_resolver::probe_error_for_digest(
+                                digest,
+                            )
+                            .is_none()
+                        {
+                            view.reconnect(cx);
+                        }
                     }
                     _ => {
                         view.error_message = Some(
@@ -608,32 +743,34 @@ impl SourceSettings {
         cx.notify();
         let path = store();
         cx.spawn(async move |this, cx| {
+            let expected_for_err = expected.clone();
             let result = meliora_core::RUNTIME
                 .spawn(async move {
                     let selection = meliora_core::source_store::current_selection(&path)
-                        .ok()
-                        .flatten()?;
+                        .map_err(|_| meliora_core::online_sources::lx_host::HostError::Protocol)?
+                        .ok_or(meliora_core::online_sources::lx_host::HostError::Rejected)?;
                     if selection.digest() != expected {
-                        return None;
+                        return Err(meliora_core::online_sources::lx_host::HostError::Rejected);
                     }
                     let sources = meliora_core::online_sources::lx_host::Session::probe_approved(
                         &path, &selection,
                     )
-                    .await
-                    .ok()?;
-                    meliora_core::online_sources::lx_resolver::remember_probe(
+                    .await?;
+                    if meliora_core::online_sources::lx_resolver::remember_probe(
                         selection,
                         sources.clone(),
-                    )
-                    .then_some(sources)
+                    ) {
+                        Ok(sources)
+                    } else {
+                        Err(meliora_core::online_sources::lx_host::HostError::Rejected)
+                    }
                 })
                 .await
-                .ok()
-                .flatten();
+                .unwrap_or(Err(meliora_core::online_sources::lx_host::HostError::Launch));
             let _ = this.update(cx, |v, cx| {
                 v.busy = false;
                 match result {
-                    Some(sources) => {
+                    Ok(sources) => {
                         v.error_message = None;
                         v.status_message = Some(SharedString::from(format!(
                             "{}: {}",
@@ -649,13 +786,13 @@ impl SourceSettings {
                                 .join(", ")
                         )));
                     }
-                    None => {
+                    Err(error) => {
+                        meliora_core::online_sources::lx_resolver::record_probe_error(
+                            expected_for_err,
+                            error,
+                        );
                         v.status_message = None;
-                        v.error_message = Some(SharedString::from(if zh {
-                            "音源连接失败，请检查脚本格式或网络后重试。"
-                        } else {
-                            "Could not connect source. Check the script or network and try again."
-                        }));
+                        v.error_message = Some(SharedString::from(host_error_message(error, zh)));
                     }
                 }
                 crate::ui::search::online_catalog::refresh_source_capabilities(cx);

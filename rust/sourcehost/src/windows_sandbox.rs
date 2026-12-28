@@ -361,7 +361,7 @@ pub fn launch(probe: bool, exact_nonce: Option<&OsStr>) -> Result<()> {
         | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
         | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
     limits.BasicLimitInformation.ActiveProcessLimit = 1;
-    limits.ProcessMemoryLimit = 160 * 1024 * 1024;
+    limits.ProcessMemoryLimit = 256 * 1024 * 1024;
     if unsafe {
         SetInformationJobObject(
             job.0,
@@ -436,7 +436,7 @@ pub fn launch(probe: bool, exact_nonce: Option<&OsStr>) -> Result<()> {
         drop(output);
         drop(error);
         drop(sink);
-        if unsafe { WaitForSingleObject(process.0, 15_000) } != WAIT_OBJECT_0 {
+        if unsafe { WaitForSingleObject(process.0, 25_000) } != WAIT_OBJECT_0 {
             return Err(());
         }
         let mut status = 1;

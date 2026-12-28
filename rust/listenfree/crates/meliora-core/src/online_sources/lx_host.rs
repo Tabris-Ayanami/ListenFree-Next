@@ -242,28 +242,47 @@ pub struct DeclaredSource {
 }
 fn parse_declarations(value: &Value) -> Result<Vec<DeclaredSource>> {
     let rows = value["sources"].as_object().ok_or(HostError::Protocol)?;
-    if rows.is_empty() || rows.len() > 6 {
+    if rows.is_empty() || rows.len() > 32 {
         return Err(HostError::Protocol);
     }
     let mut out = Vec::new();
     for (key, v) in rows {
-        if !matches!(key.as_str(), "kw" | "kg" | "tx" | "wy" | "mg" | "local")
-            || v["type"].as_str() != Some("music")
-        {
-            return Err(HostError::Protocol);
+        if !matches!(key.as_str(), "kw" | "kg" | "tx" | "wy" | "mg" | "local") {
+            continue;
         }
-        let actions = v["actions"].as_array().ok_or(HostError::Protocol)?;
-        let qualities = v["qualitys"].as_array().ok_or(HostError::Protocol)?;
-        if actions.len() > 32 || qualities.len() > 32 {
+        let Some(obj) = v.as_object() else {
+            continue;
+        };
+        if let Some(kind) = obj.get("type").filter(|v| !v.is_null())
+            && kind.as_str() != Some("music")
+        {
+            continue;
+        }
+        let Some(actions_raw) = obj.get("actions").and_then(Value::as_array) else {
+            continue;
+        };
+        if actions_raw.len() > 32 {
             return Err(HostError::Limit);
         }
-        let mut actions: Vec<_> = actions
+        let mut actions: Vec<_> = actions_raw
             .iter()
             .filter_map(Value::as_str)
             .filter(|s| matches!(*s, "musicUrl" | "pic" | "lyric"))
             .map(str::to_owned)
             .collect();
-        let mut qualities: Vec<_> = qualities
+        let has_music_url = actions.iter().any(|a| a == "musicUrl");
+        let qualities_raw = match obj.get("qualitys").filter(|v| !v.is_null()) {
+            Some(q) => match q.as_array() {
+                Some(arr) => arr.as_slice(),
+                None => continue,
+            },
+            None if key == "local" || !has_music_url => &[],
+            None => continue,
+        };
+        if qualities_raw.len() > 32 {
+            return Err(HostError::Limit);
+        }
+        let mut qualities: Vec<_> = qualities_raw
             .iter()
             .filter_map(Value::as_str)
             .filter(|s| matches!(*s, "128k" | "192k" | "320k" | "flac" | "flac24bit"))
@@ -281,6 +300,9 @@ fn parse_declarations(value: &Value) -> Result<Vec<DeclaredSource>> {
             actions,
             qualities,
         });
+    }
+    if out.is_empty() {
+        return Err(HostError::Protocol);
     }
     Ok(out)
 }
@@ -663,7 +685,13 @@ impl Session {
                     }
                 }
                 Some("http_request" | "timer_set") => {
-                    if terminal.is_some() || self.live.len() >= MAX_PENDING {
+                    // Many real LX sources fire a background update-check request or
+                    // timer in the same turn right after `lx.send('inited', ...)`.
+                    // Never execute post-terminal requests, and do not fail init for them.
+                    if terminal.is_some() {
+                        continue;
+                    }
+                    if self.live.len() >= MAX_PENDING {
                         return Err(HostError::Limit);
                     }
                     let id = packet["id"]
@@ -967,6 +995,58 @@ fn declaration_allowlist_discards_untrusted_metadata() {
         )
         .is_err()
     );
+    // Real LX scripts often include auxiliary/extra platform keys and `local` without `qualitys`.
+    let real_world = json!({"sources":{
+        "kw":{"type":"music","name":"Kuwo","actions":["musicUrl"],"qualitys":["flac","320k"]},
+        "local":{"type":"music","name":"Local","actions":["musicUrl","lyric"]},
+        "extra_platform":{"type":"music","name":"Other","actions":["musicUrl"],"qualitys":["128k"]}
+    }});
+    let parsed = parse_declarations(&real_world).unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert!(parsed.iter().any(|d| d.platform == "kw" && d.qualities == vec!["flac", "320k"]));
+    assert!(parsed.iter().any(|d| d.platform == "local" && d.qualities.is_empty()));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn real_child_tolerates_post_init_update_check_extra_platforms_late_error_and_gz() {
+    use std::sync::Arc;
+    let exe = std::fs::canonicalize(
+        std::env::var_os("LISTENFREE_TEST_SOURCEHOST").expect("build the pinned child first"),
+    )
+    .unwrap();
+    let broker = Arc::new(FixtureBroker::new("http://127.0.0.1:34119/").unwrap());
+    // 1. Extra platform key + `local` without `qualitys` + post-inited http_request/timer + late throw.
+    let script = r#"/*
+ * @name RealWorldCompat
+ * @version 1.0
+ */
+lx.on('request', () => Promise.resolve('http://127.0.0.1:34119/track.flac'));
+lx.send('inited', {
+    status: true,
+    sources: {
+        kw: { type: 'music', actions: ['musicUrl'], qualitys: ['flac'] },
+        local: { type: 'music', actions: ['musicUrl', 'lyric'] },
+        bd: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] }
+    }
+});
+// Background check-update & timer after inited, plus a non-fatal late exception:
+lx.request('http://127.0.0.1:34119/check-update', () => {});
+setTimeout(() => {}, 5000);
+throw new Error('late non-fatal error after inited');"#;
+    let init = Session::run_session(&exe, broker.clone(), script, None, false)
+        .await
+        .unwrap();
+    let declared = parse_declarations(&init).unwrap();
+    assert!(declared.iter().any(|d| d.platform == "kw"));
+    assert!(declared.iter().any(|d| d.platform == "local"));
+    assert!(!declared.iter().any(|d| d.platform == "bd"));
+
+    let event = json!({"source":"kw","action":"musicUrl","info":{"type":"flac","musicInfo":{"id":"1","source":"kw"}}});
+    let resolved = Session::run_session(&exe, broker, script, Some(event), false)
+        .await
+        .unwrap();
+    assert_eq!(resolved, json!("http://127.0.0.1:34119/track.flac"));
 }
 #[cfg(all(test, not(windows)))]
 #[tokio::test]

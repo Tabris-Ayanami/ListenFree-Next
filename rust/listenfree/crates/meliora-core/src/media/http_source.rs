@@ -211,6 +211,9 @@ impl MediaAccess {
             if !matches!(self, Self::Legacy) {
                 req = req.header("Accept-Encoding", "identity");
             }
+            if matches!(self, Self::Approved { broker, .. } if !broker.is_origin_restricted()) {
+                req = req.header("User-Agent", "Mozilla/5.0");
+            }
             if let Self::Bilibili { broker } = self {
                 req = req
                     .header("Referer", broker.referer())

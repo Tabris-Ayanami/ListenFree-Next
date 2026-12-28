@@ -670,3 +670,66 @@ fn motion_180ms_reversal_zero_idle_and_reduced_motion() {
         SourceManagerPalette::for_theme(false).checkbox_bg_rgba(true)
     );
 }
+
+#[test]
+fn standard_option1_sources_are_selectable_reconnectable_and_never_show_unapproved() {
+    let mut snap = base_snapshot();
+    snap.capabilities.review_authorization = false;
+    snap.capabilities.revoke_authorization = false;
+    snap.entries = vec![
+        SourceManagerEntry {
+            id: id(DIGEST_A),
+            name: "Standard Alpha".to_owned(),
+            version: "2.0.0".to_owned(),
+            status: "已启用 · 已连接".to_owned(),
+            update_prompt: true,
+            removable: true,
+            selectable: true,
+            authorization: SourceAuthorizationState::Standard,
+        },
+        SourceManagerEntry {
+            id: id(DIGEST_B),
+            name: "Standard Beta".to_owned(),
+            version: "1.5.0".to_owned(),
+            status: "未启用".to_owned(),
+            update_prompt: true,
+            removable: true,
+            selectable: true,
+            authorization: SourceAuthorizationState::Standard,
+        },
+    ];
+    snap.active_id = Some(id(DIGEST_A));
+    let mut model = SourceManagerModel::new(snap);
+    let g = SourceManagerGeneration(1);
+
+    assert!(SourceAuthorizationState::Standard.is_approved());
+    assert!(!SourceAuthorizationState::Standard.has_revocable_grant());
+    assert_eq!(
+        model.snapshot().entries[0].meta_line(SourceManagerLocale::ZhCn),
+        "2.0.0  ·  已启用 · 已连接"
+    );
+    assert_eq!(
+        model.snapshot().entries[1].meta_line(SourceManagerLocale::ZhCn),
+        "1.5.0  ·  未启用"
+    );
+    assert!(!model.snapshot().entries[0].meta_line(SourceManagerLocale::ZhCn).contains("未授权"));
+    assert!(!model.snapshot().entries[1].meta_line(SourceManagerLocale::ZhCn).contains("未授权"));
+    assert!(model.is_row_selectable(1));
+    assert!(model.is_reconnect_enabled());
+    assert_eq!(model.row_auth_action(0), None);
+    assert_eq!(model.row_auth_action(1), None);
+    assert_eq!(
+        model.request_select(&id(DIGEST_B), g),
+        Some(SourceManagerEvent::SelectSource {
+            id: id(DIGEST_B),
+            generation: g,
+        })
+    );
+    assert_eq!(
+        model.request_reconnect(g),
+        Some(SourceManagerEvent::RequestReconnect {
+            expected_active: Some(id(DIGEST_A)),
+            generation: g,
+        })
+    );
+}

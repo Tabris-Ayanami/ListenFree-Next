@@ -42,6 +42,7 @@
     }
     root.window = root;
     root.self = root;
+    root.global = root;
     root.console = Object.freeze(Object.fromEntries(
         ["log","info","warn","error","debug","trace","time","timeLog","timeEnd",
          "clear","assert","count","countReset","dir","dirxml","table","group",
@@ -97,7 +98,7 @@
         },
         send(name, data) {
             if (name === events.inited) {
-                if (initialized || !data || typeof data.sources !== "object" || !data.sources)
+                if (initialized || !data || data.status === false || typeof data.sources !== "object" || !data.sources)
                     return reject(new Error("invalid initialization"));
                 initialized = true;
                 send({type:"initialized", data:{sources:data.sources}});
@@ -117,6 +118,10 @@
             return resolve(true);
         },
         request(url, options, callback) {
+            if (typeof options === "function" && callback === undefined) {
+                callback = options;
+                options = {};
+            }
             if (typeof url !== "string" || !/^https?:\/\//i.test(url) ||
                 typeof callback !== "function" || requests.size >= 64)
                 throw new Error("invalid request");

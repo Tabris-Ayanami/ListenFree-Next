@@ -17,9 +17,9 @@ const MAX_FRAME: usize = 2 * 1024 * 1024;
 const MAX_SCRIPT: usize = 1024 * 1024;
 const MAX_OUTPUT: usize = 1024 * 1024;
 const MAX_PACKETS: usize = 128;
-const JS_TIME: Duration = Duration::from_millis(500);
-const JS_MEMORY: usize = 32 * 1024 * 1024;
-const JS_STACK: usize = 512 * 1024;
+const JS_TIME: Duration = Duration::from_millis(2000);
+const JS_MEMORY: usize = 96 * 1024 * 1024;
+const JS_STACK: usize = 1024 * 1024;
 const BOOTSTRAP: &str = include_str!("bootstrap.js");
 const BROWSER: &str = include_str!("../assets/browser.js");
 
@@ -65,8 +65,13 @@ impl Host {
         })
     }
 
-    fn load(&mut self, script: &str) -> HostResult<()> {
-        if self.loaded || script.is_empty() || script.len() > MAX_SCRIPT {
+    fn load(&mut self, raw_script: &str) -> HostResult<()> {
+        if self.loaded || raw_script.is_empty() || raw_script.len() > MAX_SCRIPT {
+            return Err("invalid_or_duplicate_script");
+        }
+        let decoded_owned = decode_plugin_source(raw_script)?;
+        let script = decoded_owned.as_deref().unwrap_or(raw_script);
+        if script.is_empty() || script.len() > MAX_SCRIPT {
             return Err("invalid_or_duplicate_script");
         }
         self.loaded = true;
@@ -99,9 +104,11 @@ impl Host {
                                 })
                         },
                     );
+                    let emit_output = output.clone();
+                    let emit_deadline = deadline.clone();
                     let emit = Func::from(move |packet: String| -> rquickjs::Result<()> {
-                        let mut out = output.borrow_mut();
-                        if Instant::now() >= deadline.get()
+                        let mut out = emit_output.borrow_mut();
+                        if Instant::now() >= emit_deadline.get()
                             || packet.len() > MAX_OUTPUT
                             || out.0.len() >= MAX_PACKETS
                             || out.1.saturating_add(packet.len()) > MAX_OUTPUT
@@ -122,8 +129,25 @@ impl Host {
                     let api: Object = factory.call((emit, info.to_string(), util))?;
                     // Save privately before executing the guest; no global native emitter.
                     let persistent = Persistent::save(&ctx, api);
-                    ctx.eval::<(), _>(script)?;
-                    ctx.drain_jobs().map_err(|_| Error::Exception)?;
+                    let eval_res = ctx.eval::<(), _>(script);
+                    let drain_res = if eval_res.is_ok() {
+                        ctx.drain_jobs().map_err(|_| Error::Exception)
+                    } else {
+                        Ok(())
+                    };
+                    // Match original plugin_runtime.cpp: LX marks a source ready once it
+                    // emits `inited`; a non-fatal exception raised afterward must not
+                    // discard an already initialized source (deadline timeouts remain fatal).
+                    let emitted_inited = output
+                        .borrow()
+                        .0
+                        .iter()
+                        .any(|p| p["type"].as_str() == Some("initialized"));
+                    if (eval_res.is_err() || drain_res.is_err())
+                        && (!emitted_inited || Instant::now() >= deadline.get())
+                    {
+                        return Err(Error::Exception);
+                    }
                     Ok::<_, Error>(persistent)
                 })
                 .map_err(|_| "script_execution_failed")?,
@@ -200,18 +224,45 @@ impl Host {
                     let sources = packet["data"]["sources"]
                         .as_object()
                         .ok_or("invalid_sources")?;
-                    if sources.is_empty()
-                        || sources.len() > 6
-                        || sources.iter().any(|(key, v)| {
-                            !matches!(key.as_str(), "kw" | "kg" | "tx" | "wy" | "mg" | "local")
-                                || v["type"].as_str() != Some("music")
-                                || !v["actions"].is_array()
-                                || !v["qualitys"].is_array()
-                        })
-                    {
+                    if sources.is_empty() || sources.len() > 32 {
                         return Err("invalid_sources");
                     }
-                    self.sources = Value::Object(sources.clone());
+                    let mut filtered = serde_json::Map::new();
+                    for (key, v) in sources {
+                        if !matches!(key.as_str(), "kw" | "kg" | "tx" | "wy" | "mg" | "local") {
+                            continue;
+                        }
+                        let Some(obj) = v.as_object() else {
+                            continue;
+                        };
+                        if let Some(kind) = obj.get("type").filter(|v| !v.is_null())
+                            && kind.as_str() != Some("music")
+                        {
+                            continue;
+                        }
+                        let Some(actions) = obj.get("actions").and_then(Value::as_array) else {
+                            continue;
+                        };
+                        let has_music_url =
+                            actions.iter().any(|a| a.as_str() == Some("musicUrl"));
+                        let qualitys = match obj.get("qualitys").filter(|v| !v.is_null()) {
+                            Some(q) => match q.as_array() {
+                                Some(arr) => Value::Array(arr.clone()),
+                                None => continue,
+                            },
+                            None if key == "local" || !has_music_url => Value::Array(Vec::new()),
+                            None => continue,
+                        };
+                        let mut clean = obj.clone();
+                        clean.insert("type".to_owned(), Value::String("music".to_owned()));
+                        clean.insert("qualitys".to_owned(), qualitys);
+                        filtered.insert(key.clone(), Value::Object(clean));
+                    }
+                    if filtered.is_empty() {
+                        return Err("invalid_sources");
+                    }
+                    packet["data"]["sources"] = Value::Object(filtered.clone());
+                    self.sources = Value::Object(filtered);
                     self.initialized = true;
                 }
                 Some("result" | "error") => {
@@ -296,14 +347,84 @@ fn request_id(command: &Value) -> HostResult<&str> {
     Ok(id)
 }
 
+fn decode_base64_bounded(encoded: &str, max_bytes: usize) -> HostResult<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = encoded
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.is_empty() || clean.len() % 4 != 0 || (clean.len() / 4) * 3 > max_bytes + 3 {
+        return Err("invalid_compressed_script");
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for (idx, chunk) in clean.chunks_exact(4).enumerate() {
+        let is_last = (idx + 1) * 4 == clean.len();
+        let a = val(chunk[0]).ok_or("invalid_compressed_script")?;
+        let b = val(chunk[1]).ok_or("invalid_compressed_script")?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err("invalid_compressed_script");
+            }
+            break;
+        }
+        let c = val(chunk[2]).ok_or("invalid_compressed_script")?;
+        out.push((b << 4) | (c >> 2));
+        if chunk[3] == b'=' {
+            if !is_last {
+                return Err("invalid_compressed_script");
+            }
+            break;
+        }
+        let d = val(chunk[3]).ok_or("invalid_compressed_script")?;
+        out.push((c << 6) | d);
+        if out.len() > max_bytes {
+            return Err("invalid_compressed_script");
+        }
+    }
+    Ok(out)
+}
+
+/// Match original ListenFree `decodePluginSource`: decode `gz_<base64-zlib>`
+/// compressed LX scripts into a strictly bounded 1 MiB buffer.
+fn decode_plugin_source(raw: &str) -> HostResult<Option<String>> {
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    let Some(rest) = trimmed.strip_prefix("gz_") else {
+        return Ok(None);
+    };
+    let compressed = decode_base64_bounded(rest, MAX_SCRIPT)?;
+    let mut out = vec![0u8; MAX_SCRIPT + 1];
+    let mut decoder = flate2::Decompress::new(true);
+    let status = decoder
+        .decompress(&compressed, &mut out, flate2::FlushDecompress::Finish)
+        .map_err(|_| "invalid_compressed_script")?;
+    let written = decoder.total_out() as usize;
+    if status != flate2::Status::StreamEnd || written == 0 || written > MAX_SCRIPT {
+        return Err("invalid_compressed_script");
+    }
+    out.truncate(written);
+    let decoded = String::from_utf8(out).map_err(|_| "invalid_compressed_script")?;
+    Ok(Some(decoded))
+}
+
 fn script_info(script: &str) -> Value {
-    let mut info = json!({"name":"","description":"","version":"","author":"","homepage":"","rawScript":script});
-    if let Some(header) = script
+    let text = script.trim_start_matches('\u{feff}');
+    let mut info = json!({"name":"","description":"","version":"","author":"","homepage":"","rawScript":text});
+    if let Some(header) = text
         .trim_start()
-        .strip_prefix("/**")
+        .strip_prefix("/*")
         .and_then(|s| s.split_once("*/").map(|(h, _)| h))
     {
-        for line in header.lines().take(32) {
+        for line in header.lines().take(64) {
             let line = line.trim().trim_start_matches('*').trim();
             if let Some((key, value)) = line
                 .strip_prefix('@')
@@ -408,5 +529,45 @@ fn main() {
     .is_err()
     {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_gz_zlib_base64_scripts_and_parses_single_star_bom_header() {
+        let script = "\u{feff}/*\n * @name Synthetic GZ\n * @version 2.1.0\n */\nlx.send('inited',{sources:{kw:{type:'music',actions:['musicUrl'],qualitys:['flac']}}});";
+        let mut enc =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(script.as_bytes()).unwrap();
+        let compressed = enc.finish().unwrap();
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b64 = String::from("gz_");
+        for chunk in compressed.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            b64.push(TABLE[(b0 >> 2) as usize] as char);
+            b64.push(TABLE[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
+            b64.push(if chunk.len() > 1 {
+                TABLE[(((b1 & 15) << 2) | (b2 >> 6)) as usize] as char
+            } else {
+                '='
+            });
+            b64.push(if chunk.len() > 2 {
+                TABLE[(b2 & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        let decoded = decode_plugin_source(&b64).unwrap().unwrap();
+        assert_eq!(decoded, script);
+        let info = script_info(&decoded);
+        assert_eq!(info["name"], "Synthetic GZ");
+        assert_eq!(info["version"], "2.1.0");
+        assert!(decode_plugin_source("gz_!!!not-base64!!!").is_err());
     }
 }
