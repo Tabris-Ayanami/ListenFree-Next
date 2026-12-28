@@ -20,7 +20,7 @@ rustup target add x86_64-pc-windows-msvc --toolchain 1.100.1-x86_64-pc-windows-m
 2. **P1**：独立后台播放、下一首预解析、无缝切歌、快速恢复及极限性能。
 3. **P2**：功能与视觉完整后做 Qt 同条件性能对照，再集中实测瓶颈优化。用户已本地编译成功，约 70MB 内存差为初步观察，不是同条件结论。
 
-Codex 本地开发和实机验收，Dot、Antigravity 暂停；[长期开发计划](docs/development-plan.md) 与 [协作规范](docs/collaboration.md) 为最新指令。普通模块直接在开发主线提交，重要架构验证后合并；无额外付费、无权限变更、无正式发行。
+Antigravity 接手本地开发，先读[交接文档](docs/antigravity-handoff.md)、[长期开发计划](docs/development-plan.md)和[协作规范](docs/collaboration.md)。普通模块直接在开发主线提交，重要架构验证后合并；无额外付费、无权限变更、无正式发行。
 
 旧补丁重放 `scripts/prepare-meliora-preview.sh` 只供历史复现，新的产品代码直接修改 Rust 工作区，且保留此前的 PR 与验收证据。此前 C++ 代码仍可查看但不是新播放器入口。
 

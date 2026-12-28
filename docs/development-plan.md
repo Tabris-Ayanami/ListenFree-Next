@@ -2,7 +2,7 @@
 
 ## 技术路线与交付
 
-Rust + GPUI + Meliora 不变。Codex 在 Windows 主机开发、打包和实测。用户首次本地编译运行成功，并初步观察较 Qt 版约少 70MB 内存；功能/画质/资源不同，**不作最终性能结论**，没有同条件 CPU/GPU/功耗/165Hz 证据。
+Rust + GPUI + Meliora 不变。在本机 Windows 上开发、打包和实测，当前进度与验收安排见[交接文档](antigravity-handoff.md)。用户首次本地编译运行成功，并初步观察较 Qt 版约少 70MB 内存；功能/画质/资源不同，**不作最终性能结论**，没有同条件 CPU/GPU/功耗/165Hz 证据。
 
 ### P0 · 先交付 Windows x64 便携体验版
 
