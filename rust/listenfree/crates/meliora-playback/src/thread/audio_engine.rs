@@ -345,6 +345,16 @@ impl AudioEngine {
         self.failed_prepare = Some((PathBuf::new(), std::time::Instant::now()));
     }
 
+    #[cfg(test)]
+    pub fn force_prepare_failure_cooldown_for(&mut self, path: PathBuf) {
+        self.failed_prepare = Some((path, std::time::Instant::now()));
+    }
+
+    #[cfg(test)]
+    pub fn force_dropped_prepare_for(&mut self, path: PathBuf) {
+        self.dropped_prepare = Some((path, std::time::Instant::now()));
+    }
+
     /// 在后台线程预打开 `path` 的媒体流，让曲终时的换曲不必等待连接+探测（在线源）。
     /// `on_open_error` 给预备装上一枚一次性的 URL 刷新重试：打开失败时（过期的签名
     /// URL），钩子取一个新路径并对它再跑一次打开——全程在预备线程上，因此自救发生
@@ -629,6 +639,9 @@ impl AudioEngine {
         let marker = reserved_marker(path);
         #[cfg(feature = "online_sources")]
         if marker && !access.can_resolve_queue_marker() {
+            if self.prepared.as_ref().is_some_and(|p| p.path == path) {
+                self.drop_prepared();
+            }
             self.fail_open();
             return Err(PlaybackStartError::MediaError("media access denied".into()));
         }
@@ -930,9 +943,18 @@ impl AudioEngine {
     #[cfg(feature = "online_sources")]
     pub fn invalidate_source_preparations_for_quality(&mut self) {
         if self.prepare_request.as_deref().is_some_and(reserved_marker)
-            || self.prepared.as_ref().is_some_and(|p| reserved_marker(&p.path)) {
+            || self.prepared.as_ref().is_some_and(|p| reserved_marker(&p.path))
+        {
             self.drop_prepared();
-            self.clear_prepare_failure_cooldown();
+        }
+        // Quality change invalidates both prior failed-prepare cooldown (e.g. lossless
+        // unavailable, user switches to 320k) and drop cooldown so the next track can
+        // pre-resolve immediately at the requested quality without blocking local tracks.
+        if self.dropped_prepare.as_ref().is_some_and(|(p, _)| reserved_marker(p)) {
+            self.dropped_prepare = None;
+        }
+        if self.failed_prepare.as_ref().is_some_and(|(p, _)| reserved_marker(p)) {
+            self.failed_prepare = None;
         }
     }
     #[cfg(feature = "online_sources")]
@@ -946,7 +968,17 @@ impl AudioEngine {
             self.device.close_stream();
             self.needs_device_after_revocation=true;
         }
-        if in_flight || revoked { self.drop_prepared(); self.clear_prepare_failure_cooldown(); }
+        if in_flight || revoked {
+            self.drop_prepared();
+        }
+        // Re-authorization or source switch also lifts any prior denied-prepare
+        // cooldown on reserved online markers while leaving local files untouched.
+        if self.dropped_prepare.as_ref().is_some_and(|(p, _)| reserved_marker(p)) {
+            self.dropped_prepare = None;
+        }
+        if self.failed_prepare.as_ref().is_some_and(|(p, _)| reserved_marker(p)) {
+            self.failed_prepare = None;
+        }
     }
     #[cfg(feature = "online_sources")]
     pub fn authorization_valid(&self) -> bool { self.media.is_authorized() }

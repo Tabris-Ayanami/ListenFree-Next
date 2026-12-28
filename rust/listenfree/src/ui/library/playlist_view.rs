@@ -1763,38 +1763,233 @@ fn download_items(rows: &[MixedPlaylistRow]) -> Vec<meliora_core::online_sources
     }).collect()
 }
 
-pub(crate) fn mixed_item(row:&MixedPlaylistRow,cx:&App)->Option<QueueItemData>{
+#[derive(Debug, Default)]
+pub(crate) struct MixedQueueSelection {
+    pub(crate) items: Vec<QueueItemData>,
+    pub(crate) skipped_online: usize,
+    pub(crate) skipped_local: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct MixedActivationPlan {
+    pub(crate) item: QueueItemData,
+    pub(crate) replacement: Option<Vec<QueueItemData>>,
+    pub(crate) skipped_online: usize,
+}
+
+pub(crate) fn mixed_item_with_catalog<F>(
+    row: &MixedPlaylistRow,
+    resolve_catalog: F,
+) -> Option<QueueItemData>
+where
+    F: FnOnce(&meliora_library::mixed_playlist::OnlinePlaylistEntry) -> Option<QueueItemData>,
+{
     match row {
-        MixedPlaylistRow::Local{row,..}=>Some(QueueItemData::new(row.location.clone().into(),Some(row.track_id),(row.album_id>0).then_some(row.album_id))),
-        MixedPlaylistRow::Catalog(_row)=>{
-            #[cfg(feature="online_sources")]{return crate::ui::library::mixed_catalog::queue_item(row,cx);}
-            #[cfg(not(feature="online_sources"))]{let _=cx;None}
+        MixedPlaylistRow::Local { row, .. } => {
+            if row.location.is_empty() {
+                return None;
+            }
+            Some(QueueItemData::new(
+                row.location.clone().into(),
+                Some(row.track_id),
+                (row.album_id > 0).then_some(row.album_id),
+            ))
         }
+        MixedPlaylistRow::Catalog(entry) => resolve_catalog(entry),
     }
 }
-pub(crate) fn mixed_queue(rows:&[MixedPlaylistRow],cx:&App)->Option<Vec<QueueItemData>>{
-    #[cfg(feature="online_sources")]
-    let items:Option<Vec<_>>={
-        use crate::ui::library::mixed_catalog::{self,CatalogPlaybackAuthority};
-        let mut authority=std::collections::HashMap::new();
-        rows.iter().map(|row|match row {
-            MixedPlaylistRow::Local{..}=>mixed_item(row,cx),
-            MixedPlaylistRow::Catalog(row)=>{
-                let catalog=mixed_catalog::to_catalog(&row.track)?;
-                authority.entry(catalog.provider)
-                    .or_insert_with(||CatalogPlaybackAuthority::for_play(catalog.provider,cx))
-                    .as_ref()?.queue_item(&catalog)
-            }
-        }).collect()
+
+pub(crate) fn collect_mixed_queue_with<F>(
+    rows: &[MixedPlaylistRow],
+    mut resolve_catalog: F,
+) -> MixedQueueSelection
+where
+    F: FnMut(&meliora_library::mixed_playlist::OnlinePlaylistEntry) -> Option<QueueItemData>,
+{
+    let mut selection = MixedQueueSelection {
+        items: Vec::with_capacity(rows.len()),
+        skipped_online: 0,
+        skipped_local: 0,
     };
-    #[cfg(not(feature="online_sources"))]
-    let items:Option<Vec<_>>=rows.iter().map(|r|mixed_item(r,cx)).collect();
-    if items.is_none() {
-        let zh=cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.language.starts_with("zh");
-        meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(
-            (if zh{"歌单含尚未获得播放授权的在线曲目，未更改队列。"}else{"Playlist contains online tracks without current playback authorization; queue unchanged."}).into()));
+    for row in rows {
+        match row {
+            MixedPlaylistRow::Local { .. } => {
+                if let Some(item) = mixed_item_with_catalog(row, |_| None) {
+                    selection.items.push(item);
+                } else {
+                    selection.skipped_local += 1;
+                }
+            }
+            MixedPlaylistRow::Catalog(entry) => {
+                if let Some(item) = resolve_catalog(entry) {
+                    selection.items.push(item);
+                } else {
+                    selection.skipped_online += 1;
+                }
+            }
+        }
     }
-    items
+    selection
+}
+
+pub(crate) fn plan_mixed_activation_with<F>(
+    rows: &[MixedPlaylistRow],
+    selection_key: i64,
+    replace_queue: bool,
+    mut resolve_catalog: F,
+) -> Option<MixedActivationPlan>
+where
+    F: FnMut(&meliora_library::mixed_playlist::OnlinePlaylistEntry) -> Option<QueueItemData>,
+{
+    let selected_row = rows.iter().find(|row| row.selection_key() == selection_key)?;
+    // Authorize/validate only the selected track first. Unauthorized online
+    // entries fail closed immediately without touching the queue or scanning
+    // other rows.
+    let item = mixed_item_with_catalog(selected_row, &mut resolve_catalog)?;
+    if !replace_queue {
+        return Some(MixedActivationPlan {
+            item,
+            replacement: None,
+            skipped_online: 0,
+        });
+    }
+    let selection = collect_mixed_queue_with(rows, resolve_catalog);
+    if selection.items.is_empty() {
+        return None;
+    }
+    Some(MixedActivationPlan {
+        item,
+        replacement: Some(selection.items),
+        skipped_online: selection.skipped_online,
+    })
+}
+
+pub(crate) fn mixed_queue_notice_text(
+    zh: bool,
+    playable_count: usize,
+    skipped_online: usize,
+) -> Option<String> {
+    if skipped_online == 0 {
+        return None;
+    }
+    if playable_count == 0 {
+        Some(if zh {
+            format!(
+                "歌单中没有可播放的曲目（已跳过 {skipped_online} 首尚未获得播放授权的在线曲目），未更改队列。"
+            )
+        } else if skipped_online == 1 {
+            "No playable tracks in playlist (1 unauthorized online track skipped); queue unchanged."
+                .to_owned()
+        } else {
+            format!(
+                "No playable tracks in playlist ({skipped_online} unauthorized online tracks skipped); queue unchanged."
+            )
+        })
+    } else {
+        Some(if zh {
+            format!("已跳过 {skipped_online} 首尚未获得播放授权的在线曲目。")
+        } else if skipped_online == 1 {
+            "Skipped 1 online track without current playback authorization.".to_owned()
+        } else {
+            format!(
+                "Skipped {skipped_online} online tracks without current playback authorization."
+            )
+        })
+    }
+}
+
+fn emit_mixed_queue_notice(cx: &App, playable_count: usize, skipped_online: usize) {
+    let zh = cx
+        .global::<meliora_settings::SettingsGlobal>()
+        .model
+        .read(cx)
+        .interface
+        .language
+        .starts_with("zh");
+    if let Some(message) = mixed_queue_notice_text(zh, playable_count, skipped_online) {
+        meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(message.into()));
+    }
+}
+
+pub(crate) fn mixed_item(row: &MixedPlaylistRow, cx: &App) -> Option<QueueItemData> {
+    mixed_item_with_catalog(row, |_entry| {
+        #[cfg(feature = "online_sources")]
+        {
+            crate::ui::library::mixed_catalog::queue_item(row, cx)
+        }
+        #[cfg(not(feature = "online_sources"))]
+        {
+            let _ = cx;
+            None
+        }
+    })
+}
+
+pub(crate) fn mixed_queue(rows: &[MixedPlaylistRow], cx: &App) -> Option<Vec<QueueItemData>> {
+    #[cfg(feature = "online_sources")]
+    let selection = {
+        use crate::ui::library::mixed_catalog::{self, CatalogPlaybackAuthority};
+        let mut authority = std::collections::HashMap::new();
+        collect_mixed_queue_with(rows, |entry| {
+            let catalog = mixed_catalog::to_catalog(&entry.track)?;
+            authority
+                .entry(catalog.provider)
+                .or_insert_with(|| CatalogPlaybackAuthority::for_play(catalog.provider, cx))
+                .as_ref()?
+                .queue_item(&catalog)
+        })
+    };
+    #[cfg(not(feature = "online_sources"))]
+    let selection = {
+        let _ = cx;
+        collect_mixed_queue_with(rows, |_| None)
+    };
+    emit_mixed_queue_notice(cx, selection.items.len(), selection.skipped_online);
+    if selection.items.is_empty() {
+        None
+    } else {
+        Some(selection.items)
+    }
+}
+
+pub(crate) fn activate_mixed_playlist_row(
+    cx: &mut App,
+    rows: &[MixedPlaylistRow],
+    selection_key: i64,
+    replace_allowed: bool,
+    known_duration: Option<i64>,
+) -> bool {
+    let replace_queue =
+        replace_allowed && crate::ui::library::context_menus::replace_on_track_activation(cx);
+    #[cfg(feature = "online_sources")]
+    let plan = {
+        use crate::ui::library::mixed_catalog::{self, CatalogPlaybackAuthority};
+        let mut authority = std::collections::HashMap::new();
+        plan_mixed_activation_with(rows, selection_key, replace_queue, |entry| {
+            let catalog = mixed_catalog::to_catalog(&entry.track)?;
+            authority
+                .entry(catalog.provider)
+                .or_insert_with(|| CatalogPlaybackAuthority::for_play(catalog.provider, cx))
+                .as_ref()?
+                .queue_item(&catalog)
+        })
+    };
+    #[cfg(not(feature = "online_sources"))]
+    let plan = plan_mixed_activation_with(rows, selection_key, replace_queue, |_| None);
+    let Some(plan) = plan else {
+        return false;
+    };
+    if let Some(duration) = known_duration {
+        plan.item.set_known_duration(Some(duration));
+    }
+    emit_mixed_queue_notice(
+        cx,
+        plan.replacement.as_ref().map_or(1, Vec::len),
+        plan.skipped_online,
+    );
+    cx.global::<meliora_playback::interface::PlaybackInterface>()
+        .activate_track(plan.item, plan.replacement);
+    true
 }
 fn entry_position(row:&MixedPlaylistRow,cx:&App)->Option<i64>{
     match row{
@@ -1890,5 +2085,214 @@ mod route_filter_tests {
         assert_eq!(playlist_drop_anchor(&visible,0,12,2,DropPosition::After),None);
         assert_eq!(playlist_drop_anchor(&visible,0,10,1,DropPosition::Before),None);
         assert_eq!(playlist_drop_anchor(&visible,0,10,3,DropPosition::After),None);
+    }
+
+    fn write_minimal_wav(path: &std::path::Path) {
+        let mut bytes = Vec::with_capacity(44 + 64);
+        let data_len = 64u32;
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&44_100u32.to_le_bytes());
+        bytes.extend_from_slice(&(44_100u32 * 4).to_le_bytes());
+        bytes.extend_from_slice(&4u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        bytes.resize(44 + data_len as usize, 0);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn local_wav(entry: i64, track: i64, path: &std::path::Path, position: i64) -> MixedPlaylistRow {
+        MixedPlaylistRow::Local {
+            row: db::PlaylistTrackRow {
+                playlist_item_id: entry,
+                track_id: track,
+                album_id: 1,
+                location: path.to_string_lossy().into_owned(),
+            },
+            position,
+        }
+    }
+
+    fn online_row(entry: i64, provider: &str, catalog_id: &str, title: &str, position: i64) -> MixedPlaylistRow {
+        MixedPlaylistRow::Catalog(OnlinePlaylistEntry {
+            id: entry,
+            position,
+            track: OnlineTrackRef {
+                source_fields: None,
+                provider: provider.into(),
+                catalog_id: catalog_id.into(),
+                title: title.into(),
+                artist: "Remote Artist".into(),
+                album: "Remote Album".into(),
+                album_id: None,
+                duration_ms: Some(180_000),
+                artwork: None,
+            },
+        })
+    }
+
+    #[test]
+    fn mixed_playlist_plays_first_or_last_local_wav_around_unauthorized_online_and_duplicate_titles() {
+        let dir = meliora_test_support::TestDir::new("lf-mixed-playlist-local-activation");
+        let first_wav = dir.join("first-same-title.wav");
+        let last_wav = dir.join("last-same-title.wav");
+        write_minimal_wav(&first_wav);
+        write_minimal_wav(&last_wav);
+
+        // Two distinct local WAVs and an unauthorized online entry all share the same title.
+        let rows = Arc::new(vec![
+            local_wav(101, 1, &first_wav, 0),
+            online_row(201, "kw", "99999", "Same Title", 1),
+            local_wav(102, 2, &last_wav, 2),
+        ]);
+        let resolve_calls = Cell::new(0usize);
+        let mut unauthorized_resolver = |_: &OnlinePlaylistEntry| {
+            resolve_calls.set(resolve_calls.get() + 1);
+            None
+        };
+
+        // Replace-queue mode: selecting FIRST local WAV succeeds, preserves local order/identity,
+        // skips the unauthorized online track, and reports skipped_online == 1 (never silent success).
+        let first_plan = plan_mixed_activation_with(&rows, 101, true, &mut unauthorized_resolver)
+            .expect("first local WAV must remain playable alongside unauthorized online row");
+        assert_eq!(first_plan.item.get_path(), first_wav.as_path());
+        assert_eq!(first_plan.item.get_db_id(), Some(1));
+        assert_eq!(first_plan.skipped_online, 1);
+        let first_replacement = first_plan.replacement.expect("replace-queue mode must provide batch");
+        assert_eq!(
+            first_replacement.iter().map(|q| q.get_path().to_path_buf()).collect::<Vec<_>>(),
+            vec![first_wav.clone(), last_wav.clone()]
+        );
+        assert_eq!(
+            first_replacement.iter().map(|q| q.get_db_id()).collect::<Vec<_>>(),
+            vec![Some(1), Some(2)]
+        );
+        assert!(mixed_queue_notice_text(true, first_replacement.len(), first_plan.skipped_online).is_some());
+        assert!(mixed_queue_notice_text(false, first_replacement.len(), first_plan.skipped_online).is_some());
+
+        // Replace-queue mode: selecting LAST local WAV selects the distinct second WAV by entry key.
+        let last_plan = plan_mixed_activation_with(&rows, 102, true, &mut unauthorized_resolver)
+            .expect("last local WAV must remain playable alongside unauthorized online row");
+        assert_eq!(last_plan.item.get_path(), last_wav.as_path());
+        assert_eq!(last_plan.item.get_db_id(), Some(2));
+        assert_eq!(last_plan.skipped_online, 1);
+        let last_replacement = last_plan.replacement.expect("replace-queue mode must provide batch");
+        assert_eq!(
+            last_replacement.iter().map(|q| q.get_path().to_path_buf()).collect::<Vec<_>>(),
+            vec![first_wav.clone(), last_wav.clone()]
+        );
+
+        // Append-to-queue mode: selecting local WAV does not scan or trigger skipped-online warnings.
+        let calls_before_append = resolve_calls.get();
+        let append_plan = plan_mixed_activation_with(&rows, 102, false, &mut unauthorized_resolver)
+            .expect("append mode must play selected local WAV");
+        assert_eq!(resolve_calls.get(), calls_before_append);
+        assert_eq!(append_plan.item.get_path(), last_wav.as_path());
+        assert!(append_plan.replacement.is_none());
+        assert_eq!(append_plan.skipped_online, 0);
+
+        // Selecting the unauthorized online row itself fails closed without modifying any queue.
+        let denied_plan = plan_mixed_activation_with(&rows, -201, true, &mut unauthorized_resolver);
+        assert!(denied_plan.is_none());
+
+        // Filtered context excludes the unauthorized online row: queue replacement uses ONLY
+        // visible filtered tracks, with zero skipped-online notice; header full snapshot remains intact.
+        let fields = vec![
+            (101, "Same Title".into(), "Local Alpha".into(), "Local Album".into()),
+            (-201, "Same Title".into(), "Remote Artist".into(), "Remote Album".into()),
+            (102, "Same Title".into(), "Local Beta".into(), "Local Album".into()),
+        ];
+        let index = playlist_filter_index(&rows, fields).unwrap();
+        let (filtered, _) = playlist_visible_rows(&rows, &index, "Local");
+        assert_eq!(filtered.len(), 2);
+        let filtered_plan = plan_mixed_activation_with(&filtered, 102, true, &mut unauthorized_resolver)
+            .expect("filtered local playback must succeed");
+        assert_eq!(filtered_plan.item.get_path(), last_wav.as_path());
+        assert_eq!(filtered_plan.skipped_online, 0);
+        assert!(mixed_queue_notice_text(true, 2, filtered_plan.skipped_online).is_none());
+        assert_eq!(
+            filtered_plan
+                .replacement
+                .unwrap()
+                .iter()
+                .map(|q| q.get_path().to_path_buf())
+                .collect::<Vec<_>>(),
+            vec![first_wav.clone(), last_wav.clone()]
+        );
+        // Header full-playlist batch still sees all 3 rows and truthfully reports the 1 skipped online row.
+        let header_batch = collect_mixed_queue_with(&rows, &mut unauthorized_resolver);
+        assert_eq!(header_batch.items.len(), 2);
+        assert_eq!(header_batch.skipped_online, 1);
+
+        // All-unauthorized playlist produces 0 playable items and a clear queue-unchanged notice.
+        let only_online = vec![online_row(201, "kw", "99999", "Same Title", 0)];
+        let empty_batch = collect_mixed_queue_with(&only_online, &mut unauthorized_resolver);
+        assert!(empty_batch.items.is_empty());
+        assert_eq!(empty_batch.skipped_online, 1);
+        let notice_zh = mixed_queue_notice_text(true, empty_batch.items.len(), empty_batch.skipped_online).unwrap();
+        assert!(notice_zh.contains("未更改队列"));
+        let notice_en = mixed_queue_notice_text(false, empty_batch.items.len(), empty_batch.skipped_online).unwrap();
+        assert!(notice_en.contains("queue unchanged"));
+    }
+
+    #[cfg(feature = "online_sources")]
+    #[test]
+    fn mixed_playlist_authorization_revocation_skips_revoked_online_and_keeps_local_playable() {
+        use meliora_core::{
+            online_sources::lx_resolver::{AuthorizedLxTrack, LxQuality},
+            source_store::{PendingSource, approve_origins, current_selection, revoke_origins, select_source},
+        };
+        let dir = meliora_test_support::TestDir::new("lf-mixed-playlist-revocation");
+        let first_wav = dir.join("a.wav");
+        let last_wav = dir.join("b.wav");
+        write_minimal_wav(&first_wav);
+        write_minimal_wav(&last_wav);
+
+        let script = dir.join("synthetic.js");
+        let store = dir.join("store");
+        std::fs::write(&script, "/* @name Synthetic */\n").unwrap();
+        let record = PendingSource::inspect(&script).unwrap().import(&store).unwrap();
+        approve_origins(&store, &record.digest, &["https://cdn.example.com".to_owned()]).unwrap();
+        select_source(&store, &record.digest).unwrap();
+
+        let rows = vec![
+            local_wav(1, 11, &first_wav, 0),
+            online_row(2, "kw", "424242", "Online Song", 1),
+            local_wav(3, 12, &last_wav, 2),
+        ];
+
+        let resolve_from_store = |entry: &OnlinePlaylistEntry| -> Option<QueueItemData> {
+            let selection = current_selection(&store).ok()??;
+            let catalog = crate::ui::library::mixed_catalog::to_catalog(&entry.track)?;
+            let authorized = AuthorizedLxTrack::from_catalog(selection, &catalog, LxQuality::Standard).ok()?;
+            QueueItemData::from_authorized_catalog(authorized, &catalog).ok()
+        };
+
+        // Before revocation: all 3 tracks enter the replacement queue in exact order.
+        let before = plan_mixed_activation_with(&rows, 3, true, resolve_from_store).unwrap();
+        assert_eq!(before.skipped_online, 0);
+        let before_items = before.replacement.unwrap();
+        assert_eq!(before_items.len(), 3);
+        assert_eq!(before_items[0].get_path(), first_wav.as_path());
+        assert!(meliora_core::online_sources::is_reserved_queue_path(before_items[1].get_path()));
+        assert_eq!(before_items[2].get_path(), last_wav.as_path());
+
+        // Revoke origin authorization: selecting the online row now fails closed,
+        // while selecting either local WAV still succeeds and skips the revoked entry.
+        revoke_origins(&store, &record.digest).unwrap();
+        assert!(plan_mixed_activation_with(&rows, -2, true, resolve_from_store).is_none());
+        let after = plan_mixed_activation_with(&rows, 3, true, resolve_from_store).unwrap();
+        assert_eq!(after.item.get_path(), last_wav.as_path());
+        assert_eq!(after.skipped_online, 1);
+        let after_items = after.replacement.unwrap();
+        assert_eq!(
+            after_items.iter().map(|q| q.get_path().to_path_buf()).collect::<Vec<_>>(),
+            vec![first_wav, last_wav]
+        );
     }
 }

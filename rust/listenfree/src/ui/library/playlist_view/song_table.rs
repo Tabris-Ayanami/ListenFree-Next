@@ -47,7 +47,6 @@ use meliora_library::{
     mixed_playlist::MixedPlaylistRow,
     types::Track,
 };
-use meliora_playback::{interface::PlaybackInterface, queue::QueueItemData};
 
 use crate::ui::{
     availability::{is_online_path, is_track_available},
@@ -177,18 +176,13 @@ pub(crate) fn play_from_playlist_item(
     if !is_track_available(track) {
         return;
     }
-    let Some(index) = rows
+    if !rows
         .iter()
-        .position(|row| row.local().is_some_and(|r|r.playlist_item_id == playlist_item_id && r.track_id == track.id))
-    else {
+        .any(|row| row.local().is_some_and(|r| r.playlist_item_id == playlist_item_id && r.track_id == track.id))
+    {
         return;
-    };
-    let Some(item)=super::mixed_item(&rows[index],cx) else{return;};
-    let replacement=if crate::ui::library::context_menus::replace_on_track_activation(cx){
-        let Some(items)=super::mixed_queue(rows,cx) else{return;};
-        Some(items)
-    }else{None};
-    cx.global::<PlaybackInterface>().activate_track(item, replacement);
+    }
+    super::activate_mixed_playlist_row(cx, rows, playlist_item_id, true, Some(track.duration));
 }
 
 fn row_cover_layer(

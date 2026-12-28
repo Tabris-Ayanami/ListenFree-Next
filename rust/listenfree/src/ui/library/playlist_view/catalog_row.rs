@@ -1,6 +1,6 @@
 //! Original SongRow layout for catalog entries, using the same responsive
 //! geometry as local rows. Unlike local rows it never fabricates a Track/path.
-use super::{PlaylistView, mixed_item, mixed_queue, song_table_layout::SongTableLayout};
+use super::{PlaylistView, activate_mixed_playlist_row, mixed_item, song_table_layout::SongTableLayout};
 use crate::ui::components::drag_drop::{
     DragDropItemState, DragDropListManager, DragPreview, DropIndicator, TrackDragData,
 };
@@ -18,7 +18,6 @@ use gpui::{
     Window, div, prelude::FluentBuilder, px, rgba,
 };
 use meliora_library::mixed_playlist::{self, MixedPlaylistRow, OnlinePlaylistEntry};
-use meliora_playback::interface::PlaybackInterface;
 use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub(crate) struct CatalogPlaylistDrag {
@@ -101,25 +100,13 @@ fn notify_unavailable(cx: &App) {
         .into(),
     ));
 }
-pub(super) fn activate(cx: &mut App, rows: &[MixedPlaylistRow], key: i64, activate: bool) {
-    let Some(row) = rows.iter().find(|r| r.selection_key() == key) else {
+pub(super) fn activate(cx: &mut App, rows: &[MixedPlaylistRow], key: i64, replace_allowed: bool) {
+    if !rows.iter().any(|r| r.selection_key() == key) {
         return;
-    };
-    let Some(item) = mixed_item(row, cx) else {
+    }
+    if !activate_mixed_playlist_row(cx, rows, key, replace_allowed, None) {
         notify_unavailable(cx);
-        return;
-    };
-    let replacement =
-        if activate && crate::ui::library::context_menus::replace_on_track_activation(cx) {
-            let Some(items) = mixed_queue(rows, cx) else {
-                return;
-            };
-            Some(items)
-        } else {
-            None
-        };
-    cx.global::<PlaybackInterface>()
-        .activate_track(item, replacement);
+    }
 }
 fn remove(cx: &mut App, playlist_id: i64, id: i64) {
     let pool = cx.global::<Pool>().0.clone();
@@ -177,17 +164,15 @@ pub(super) fn command(
         SongContextCommand::AddToPlaylist => {
             crate::ui::library::add_to_playlist::open_add_online_to_playlist(row.track.clone(), cx)
         }
-        SongContextCommand::PlayNow
-        | SongContextCommand::PlayNext
-        | SongContextCommand::AddToQueue => {
+        SongContextCommand::PlayNow => {
+            activate(cx, rows, key, true);
+        }
+        SongContextCommand::PlayNext | SongContextCommand::AddToQueue => {
             let Some(item) = mixed_item(&MixedPlaylistRow::Catalog(row.clone()), cx) else {
                 notify_unavailable(cx);
                 return;
             };
             match command {
-                SongContextCommand::PlayNow => {
-                    crate::ui::library::context_menus::play_now(cx, item)
-                }
                 SongContextCommand::PlayNext => {
                     crate::ui::library::context_menus::play_next(cx, item)
                 }

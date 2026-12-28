@@ -588,8 +588,10 @@ impl Render for PlaylistList {
                                             Some(PLAY),
                                             tr!("PLAY"),
                                             move |_, _, cx| {
-                                                let Some(tracks) = find_playlist_tracks(cx, pl_id) else {
-                                                    // 查询失败保留现状（旧队列不动/不插入），见 find_playlist_tracks
+                                                let Some(tracks) = find_playlist_tracks(cx, pl_id)
+                                                    .filter(|t| !t.is_empty())
+                                                else {
+                                                    // 查询失败或无可播曲目时保留现状（旧队列不动），见 find_playlist_tracks
                                                     return;
                                                 };
                                                 let interface = cx.global::<PlaybackInterface>();
@@ -601,8 +603,10 @@ impl Render for PlaylistList {
                                             None::<&'static str>,
                                             tr!("PLAY_NEXT"),
                                             move |_, _, cx| {
-                                                let Some(tracks) = find_playlist_tracks(cx, pl_id) else {
-                                                    // 查询失败保留现状（旧队列不动/不插入），见 find_playlist_tracks
+                                                let Some(tracks) = find_playlist_tracks(cx, pl_id)
+                                                    .filter(|t| !t.is_empty())
+                                                else {
+                                                    // 查询失败或无可播曲目时保留现状（旧队列不动），见 find_playlist_tracks
                                                     return;
                                                 };
                                                 // 停止态 queue.position=0 是哨兵，裸 +1 会
@@ -618,8 +622,10 @@ impl Render for PlaylistList {
                                             Some(SHUFFLE),
                                             tr!("SHUFFLE"),
                                             move |_, _, cx| {
-                                                let Some(tracks) = find_playlist_tracks(cx, pl_id) else {
-                                                    // 查询失败保留现状（旧队列不动/不插入），见 find_playlist_tracks
+                                                let Some(tracks) = find_playlist_tracks(cx, pl_id)
+                                                    .filter(|t| !t.is_empty())
+                                                else {
+                                                    // 查询失败或无可播曲目时保留现状（旧队列不动），见 find_playlist_tracks
                                                     return;
                                                 };
                                                 let interface = cx.global::<PlaybackInterface>();
@@ -638,8 +644,10 @@ impl Render for PlaylistList {
                                             Some(PLUS),
                                             tr!("ADD_TO_QUEUE"),
                                             move |_, _, cx| {
-                                                let Some(tracks) = find_playlist_tracks(cx, pl_id) else {
-                                                    // 查询失败保留现状（旧队列不动/不插入），见 find_playlist_tracks
+                                                let Some(tracks) = find_playlist_tracks(cx, pl_id)
+                                                    .filter(|t| !t.is_empty())
+                                                else {
+                                                    // 查询失败或无可播曲目时保留现状（旧队列不动），见 find_playlist_tracks
                                                     return;
                                                 };
                                                 let interface = cx.global::<PlaybackInterface>();

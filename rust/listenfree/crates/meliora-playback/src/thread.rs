@@ -1903,6 +1903,40 @@ impl PlaybackThread {
         }
     }
 
+    #[cfg(feature = "online_sources")]
+    fn item_authorized_for_playback(item: &QueueItemData) -> bool {
+        let path = item.get_path();
+        let reserved = meliora_core::media::is_http_path(path)
+            && meliora_core::online_sources::is_reserved_queue_path(path);
+        if let Some(identity) = item.online_identity() {
+            let access = meliora_core::online_sources::media_access(identity);
+            return if reserved {
+                access.can_resolve_queue_marker()
+            } else {
+                access.is_authorized()
+            };
+        }
+        !reserved
+    }
+
+    #[cfg(feature = "online_sources")]
+    fn filter_authorized_replacement(items: Vec<QueueItemData>) -> Vec<QueueItemData> {
+        use meliora_core::online_sources::OnlineIdentity;
+        let mut lx_cache = std::collections::HashMap::<
+            meliora_core::source_store::SourceSelection,
+            bool,
+        >::new();
+        items
+            .into_iter()
+            .filter(|item| match item.online_identity() {
+                Some(OnlineIdentity::AuthorizedLx(track)) => *lx_cache
+                    .entry(track.selection().clone())
+                    .or_insert_with(|| Self::item_authorized_for_playback(item)),
+                _ => Self::item_authorized_for_playback(item),
+            })
+            .collect()
+    }
+
     /// Original AppShell.playTrack / PortableSession::openTrack. Lookup,
     /// append and actual navigation happen inside a single playback command.
     fn activate_track(&mut self, item: QueueItemData, replacement: Option<Vec<QueueItemData>>) {
@@ -1910,7 +1944,14 @@ impl PlaybackThread {
             warn!("Activation refused: selected song has no playable path");
             return;
         }
+        #[cfg(feature = "online_sources")]
+        if !Self::item_authorized_for_playback(&item) {
+            warn!("Activation refused: selected online track is not currently authorized");
+            return;
+        }
         if let Some(items) = replacement {
+            #[cfg(feature = "online_sources")]
+            let items = Self::filter_authorized_replacement(items);
             if let Some((mut items, selected_index)) = crate::queue::deduplicate_for_selection(items, &item) {
                 // Retain the first matching location in the list, but use the
                 // clicked song's concrete playable path/metadata. Never fall
@@ -3700,5 +3741,156 @@ mod tests {
         backfill_stream_display(&mut meta, None);
         assert_eq!(meta.name, None);
         assert_eq!(meta.artist, None);
+    }
+
+    #[cfg(feature = "online_sources")]
+    fn revoked_lx_queue_item(track_id: &str, title: &str) -> QueueItemData {
+        use meliora_core::online_sources::{
+            catalog_search::{CatalogCategory, CatalogItem, CatalogProvider},
+            lx_resolver::{AuthorizedLxTrack, LxQuality},
+        };
+        let selection: meliora_core::source_store::SourceSelection = serde_json::from_str(
+            r#"{"digest":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","activation":"0123456789abcdef0123456789abcdef"}"#,
+        )
+        .unwrap();
+        let catalog = CatalogItem {
+            provider: CatalogProvider::Kuwo,
+            category: CatalogCategory::Songs,
+            id: track_id.to_owned(),
+            title: title.to_owned(),
+            artist: "Remote Artist".to_owned(),
+            album: "Remote Album".to_owned(),
+            album_id: None,
+            duration_ms: Some(180_000),
+            count: None,
+            artwork: None,
+            source_fields: None,
+        };
+        let track = AuthorizedLxTrack::from_catalog(selection, &catalog, LxQuality::Standard).unwrap();
+        QueueItemData::from_authorized_catalog(track, &catalog).unwrap()
+    }
+
+    #[cfg(feature = "online_sources")]
+    #[test]
+    fn activate_track_preserves_queue_on_revoked_online_and_filters_revoked_from_mixed_replacement() {
+        let _lock = engine_lock();
+        configure_dummy_device(44_100, "S16", 2);
+        register_test_media_providers();
+        let dir = TestDir::new("lf-mixed-activate-thread");
+        let existing_path = dir.join("existing.wav");
+        let first_path = dir.join("first.wav");
+        let last_path = dir.join("last.wav");
+        for path in [&existing_path, &first_path, &last_path] {
+            write_wav_i16(path, 44_100, 2, &vec![100_i16; 44_100 * 2]);
+        }
+        let existing = QueueItemData::new(existing_path.clone(), Some(1), None);
+        let first = QueueItemData::new(first_path.clone(), Some(2), None);
+        let last = QueueItemData::new(last_path.clone(), Some(3), None);
+        let revoked = revoked_lx_queue_item("88888", "Same Title");
+
+        let (mut thread, mut events) = thread_with_queue(vec![existing.clone()]);
+        thread.engine.initialize().unwrap();
+        thread.set_playback_mode(PlaybackMode::LoopAll);
+        thread.play();
+        assert_eq!(thread.state(), PlaybackState::Playing);
+        assert_eq!(thread.queue.current_path().as_deref(), Some(existing_path.as_path()));
+        while events.try_recv().is_ok() {}
+
+        // Attempting to activate a revoked online item with a mixed replacement list
+        // must fail closed before mutating or clearing the existing playing queue.
+        thread.activate_track(
+            revoked.clone(),
+            Some(vec![first.clone(), revoked.clone(), last.clone()]),
+        );
+        assert_eq!(thread.state(), PlaybackState::Playing);
+        assert_eq!(thread.queue.len(), 1);
+        assert_eq!(thread.queue.current_path().as_deref(), Some(existing_path.as_path()));
+        assert!(events.try_recv().is_err(), "refused activation must not emit queue/song changes");
+
+        // Activating the LAST local WAV with a mixed replacement list containing a revoked
+        // online entry must filter out the revoked entry, preserve local order, and play LAST.
+        thread.activate_track(
+            last.clone(),
+            Some(vec![first.clone(), revoked.clone(), last.clone()]),
+        );
+        assert_eq!(thread.state(), PlaybackState::Playing);
+        assert_eq!(thread.queue.len(), 2);
+        assert_eq!(thread.queue.current_position(), Some(1));
+        assert_eq!(thread.queue.current_path().as_deref(), Some(last_path.as_path()));
+        let snapshot = thread.queue.core_queue_snapshot();
+        assert_eq!(
+            snapshot.iter().map(|q| q.get_path().to_path_buf()).collect::<Vec<_>>(),
+            vec![first_path.clone(), last_path.clone()]
+        );
+
+        // Activating the FIRST local WAV plays FIRST at index 0 with the same filtered order.
+        thread.activate_track(
+            first.clone(),
+            Some(vec![first.clone(), revoked, last.clone()]),
+        );
+        assert_eq!(thread.queue.len(), 2);
+        assert_eq!(thread.queue.current_position(), Some(0));
+        assert_eq!(thread.queue.current_path().as_deref(), Some(first_path.as_path()));
+        thread.engine.stop();
+    }
+
+    #[cfg(feature = "online_sources")]
+    #[test]
+    fn quality_switch_and_auth_change_clear_online_prepare_cooldowns_without_dropping_local() {
+        let _lock = engine_lock();
+        configure_dummy_device(44_100, "S16", 2);
+        register_test_media_providers();
+        let (_dir, items) = wav_dir_items("lf-quality-prepare-cooldown", 2);
+        let local_next = items[1].get_path().clone();
+        let online_marker = revoked_lx_queue_item("77777", "Online Next").get_path().clone();
+
+        let (mut thread, _events) = thread_with_queue(items);
+        thread.engine.initialize().unwrap();
+
+        // Prepare a local next track and confirm quality switch keeps it prepared.
+        thread.engine.prepare_next(&local_next, None);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while thread.engine.poll_prepared().is_none() {
+            assert!(Instant::now() < deadline, "local prepare timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(thread.engine.is_next_prepared());
+
+        let mut next_settings = thread.playback_settings.clone();
+        next_settings.lx_streaming_quality =
+            meliora_settings::playback::LxStreamingQuality::Standard;
+        thread.settings_changed(next_settings.clone());
+        assert!(
+            thread.engine.is_next_prepared(),
+            "quality switch must not discard a prepared local file"
+        );
+
+        // Failed prepare and dropped prepare on a reserved online marker must clear
+        // immediately on quality switch so the next track can retry at the new quality.
+        thread.engine.force_prepare_failure_cooldown_for(online_marker.clone());
+        thread.engine.force_dropped_prepare_for(online_marker.clone());
+        assert!(thread.engine.prepare_failure_cooldown_active());
+        assert!(thread.engine.prepare_rejected(&online_marker));
+
+        next_settings.lx_streaming_quality =
+            meliora_settings::playback::LxStreamingQuality::Lossless;
+        thread.settings_changed(next_settings);
+        assert!(
+            !thread.engine.prepare_failure_cooldown_active(),
+            "quality switch must clear online failed-prepare cooldown"
+        );
+        assert!(
+            !thread.engine.prepare_rejected(&online_marker),
+            "quality switch must clear online drop cooldown"
+        );
+
+        // SourceAuthorizationChanged must also clear denied/failed prepare cooldown
+        // on reserved online markers so re-authorization unblocks pre-resolution immediately.
+        thread.engine.force_prepare_failure_cooldown_for(online_marker.clone());
+        thread.engine.force_dropped_prepare_for(online_marker.clone());
+        thread.engine.invalidate_source_preparations();
+        assert!(!thread.engine.prepare_failure_cooldown_active());
+        assert!(!thread.engine.prepare_rejected(&online_marker));
+        thread.engine.stop();
     }
 }
