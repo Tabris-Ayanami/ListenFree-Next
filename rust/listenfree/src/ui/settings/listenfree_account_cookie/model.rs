@@ -156,12 +156,13 @@ impl AccountCookieCopy {
     }
 }
 
-/// Exact Chinese strings from `SettingsPage.qml:1289-1361` and `en_US.json:565`.
+/// Exact Chinese strings from `SettingsPage.qml:1289-1361` and `en_US.json:565`,
+/// updated to clarify automatic extraction from full browser cookies / DevTools / JSON.
 pub const COPY_ZH: AccountCookieCopy = AccountCookieCopy {
     title: "请输入 Cookie",
     netease_prefix: "登录网易云音乐。",
     bilibili_prefix: "登录哔哩哔哩。",
-    message_body: "粘贴已登录网页请求头中的完整 Cookie，也支持带 Cookie: 前缀。验证成功后会安全保存。",
+    message_body: "可直接粘贴浏览器完整 Cookie、开发者工具复制内容、JSON 或单独登录字段，会自动提取并安全保存。",
     placeholder: "粘贴 Cookie",
     paste: "粘贴",
     paste_unavailable: "当前不可粘贴",
@@ -169,19 +170,17 @@ pub const COPY_ZH: AccountCookieCopy = AccountCookieCopy {
     save_unavailable: "安全凭据服务暂不可用",
     cancel: "取消",
     notice_enter_cookie: "请输入 Cookie",
-    notice_invalid_or_too_long: "Cookie 格式无效或过长，请粘贴请求头中的完整 Cookie。",
+    notice_invalid_or_too_long: "未识别到有效 Cookie，请完整复制后重新粘贴。",
     notice_unavailable: "安全凭据服务暂不可用",
     notice_busy: "正在验证账号，请稍候。",
 };
 
 /// English copy using upstream `en_US.json` / `en_US.tsv` strings where present.
-/// Note: upstream omits translations for `message_body` and `paste`; concise
-/// direct translations are supplied below.
 pub const COPY_EN: AccountCookieCopy = AccountCookieCopy {
     title: "Enter Cookie",
     netease_prefix: "Log in to NetEase Cloud Music.",
     bilibili_prefix: "Log in to Bilibili.",
-    message_body: " Paste the complete Cookie header from a signed-in session; a Cookie: prefix is also supported. Saved securely after verification.",
+    message_body: " Paste full browser Cookie headers, DevTools rows, JSON, cURL, or individual login fields — required fields are extracted and saved securely.",
     placeholder: "Paste Cookie",
     paste: "Paste",
     paste_unavailable: "Paste is unavailable",
@@ -189,7 +188,7 @@ pub const COPY_EN: AccountCookieCopy = AccountCookieCopy {
     save_unavailable: "Secure credential service unavailable",
     cancel: "Cancel",
     notice_enter_cookie: "Enter Cookie",
-    notice_invalid_or_too_long: "Invalid or oversized Cookie. Paste the complete Cookie request header.",
+    notice_invalid_or_too_long: "No valid Cookie detected. Copy the full Cookie and paste again.",
     notice_unavailable: "Secure credential service unavailable",
     notice_busy: "Account verification is in progress.",
 };
@@ -981,9 +980,176 @@ pub const fn mask_byte_offset(local_chars: usize) -> usize {
     local_chars * PASSWORD_MASK_CHAR.len_utf8()
 }
 
-const COOKIE_ATTRIBUTES: [&str; 7] = [
-    "path", "domain", "expires", "max-age", "samesite", "secure", "httponly",
+const COOKIE_ATTRIBUTES: [&str; 10] = [
+    "path",
+    "domain",
+    "expires",
+    "max-age",
+    "samesite",
+    "secure",
+    "httponly",
+    "priority",
+    "partitioned",
+    "sameparty",
 ];
+
+const NETEASE_PASTE_KEYS: [&str; 7] = [
+    "MUSIC_U", "__csrf", "NMTID", "MUSIC_A", "os", "appver", "channel",
+];
+const BILIBILI_PASTE_KEYS: [&str; 9] = [
+    "SESSDATA",
+    "bili_jct",
+    "DedeUserID",
+    "DedeUserID__ckMd5",
+    "buvid3",
+    "buvid4",
+    "b_nut",
+    "sid",
+    "LIVE_BUVID",
+];
+
+/// Pre-extracts clean, deduplicated provider cookies from raw clipboard pastes
+/// (full browser `Cookie:` headers with duplicates/attributes, Chrome/Edge
+/// DevTools tab-separated tables, Netscape `cookies.txt`, Cookie-Editor JSON,
+/// `Set-Cookie:` lines, or `Copy as cURL`), so users never have to hunt for
+/// `MUSIC_U=` manually. Returns `None` if no recognized provider cookie is
+/// present (caller falls back to normal sanitization).
+pub fn extract_paste_cookie_for_provider(
+    provider: Option<AccountCookieProvider>,
+    raw: &str,
+) -> Option<String> {
+    let provider = provider?;
+    if raw.len() > 128 * 1024 {
+        return None;
+    }
+    let known: &[&str] = match provider {
+        AccountCookieProvider::Netease => &NETEASE_PASTE_KEYS,
+        AccountCookieProvider::Bilibili => &BILIBILI_PASTE_KEYS,
+    };
+    let mut pairs: Vec<(&'static str, String)> = Vec::new();
+    let mut record = |raw_name: &str, raw_val: &str| {
+        let name = raw_name.trim().trim_matches(|c| c == '"' || c == '\'');
+        let mut val = raw_val
+            .trim()
+            .trim_end_matches([',', ';', '\\'])
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .trim();
+        if let Some(semi) = val.find(';') {
+            val = val[..semi].trim();
+        }
+        if val.is_empty() || val.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return;
+        }
+        let Some(&canonical) = known
+            .iter()
+            .find(|&&k| k == name || k.eq_ignore_ascii_case(name))
+        else {
+            return;
+        };
+        if let Some(slot) = pairs.iter_mut().find(|(k, _)| *k == canonical) {
+            zeroize_string(&mut slot.1);
+            slot.1 = val.to_owned();
+        } else {
+            pairs.push((canonical, val.to_owned()));
+        }
+    };
+
+    // Lightweight JSON key/value extraction without external crate dependency
+    // (keeps model.rs standalone-testable). Handles Cookie-Editor JSON arrays
+    // (`"name":"MUSIC_U",...,"value":"..."`) and flat objects (`"MUSIC_U":"..."`).
+    let trimmed = raw.trim();
+    if (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        || (trimmed.starts_with('{') && trimmed.ends_with('}'))
+    {
+        for block in trimmed.split('}') {
+            // Check `"name": "..."` + `"value": "..."` inside each object.
+            let mut obj_name: Option<&str> = None;
+            let mut obj_val: Option<&str> = None;
+            for part in block.split(',') {
+                let part = part.trim().trim_start_matches(['[', '{', ' ']);
+                if let Some((k, v)) = part.split_once(':') {
+                    let k = k.trim().trim_matches('"');
+                    let v = v.trim().trim_matches(|c| c == '"' || c == ']' || c == ' ');
+                    if k == "name" {
+                        obj_name = Some(v);
+                    } else if k == "value" {
+                        obj_val = Some(v);
+                    } else {
+                        record(k, v);
+                    }
+                }
+            }
+            if let (Some(n), Some(v)) = (obj_name, obj_val) {
+                record(n, v);
+            }
+        }
+    }
+
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.contains('\t') {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() >= 7 {
+                record(cols[5], cols[6]);
+            }
+            if cols.len() >= 2 {
+                record(cols[0], cols[1]);
+            }
+            continue;
+        }
+        let mut work = line;
+        for prefix in ["set-cookie:", "cookie:"] {
+            if work
+                .as_bytes()
+                .get(..prefix.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(prefix.as_bytes()))
+            {
+                work = work[prefix.len()..].trim();
+                break;
+            }
+        }
+        let work = work.trim_matches(|c| c == '"' || c == '\'' || c == '\\');
+        for segment in work.split(';') {
+            let mut seg = segment.trim().trim_matches(|c| c == '"' || c == '\'');
+            if let Some(idx) = seg.to_ascii_lowercase().rfind("cookie:") {
+                seg = seg[idx + 7..].trim();
+            } else if let Some(idx) = seg.rfind("-b ") {
+                seg = seg[idx + 3..].trim().trim_matches(|c| c == '"' || c == '\'');
+            }
+            if let Some((name, val)) = seg.split_once('=') {
+                record(name, val);
+            }
+        }
+    }
+
+    let required = known[0];
+    if !pairs.iter().any(|(k, _)| *k == required) {
+        for (_, mut v) in pairs {
+            zeroize_string(&mut v);
+        }
+        return None;
+    }
+
+    let mut out = String::new();
+    for (name, mut val) in pairs {
+        if !out.is_empty() {
+            out.push_str("; ");
+        }
+        out.push_str(name);
+        out.push('=');
+        out.push_str(&val);
+        zeroize_string(&mut val);
+    }
+    if out.len() > MAX_COOKIE_BYTES {
+        zeroize_string(&mut out);
+        return None;
+    }
+    Some(out)
+}
 
 fn is_cookie_name_char(b: u8) -> bool {
     b.is_ascii_alphanumeric()

@@ -629,7 +629,7 @@ impl Render for Sidebar {
             .max_h_full()
             .bg(sidebar_color)
             .pt(px(if cfg!(target_os = "macos") { 8.0 } else { listenfree_navigation::SIDEBAR_BODY_TOP_INSET }))
-            .pb(px(8.0))
+            .pb(px(0.0))
             .px(px(SIDEBAR_CONTENT_MARGIN))
             .overflow_x_hidden();
 
@@ -695,6 +695,8 @@ impl Render for Sidebar {
         // ListenFree primary navigation order: 发现 / 歌单 / 电台 / 歌曲 / 专辑 / 艺术家 / 我的收藏.
         let settings_open = *cx.global::<Models>().settings_open.read(cx);
         let mosaic = crate::ui::library::album_view::mosaic_host::mosaic_active(cx);
+        let artist_bg = crate::ui::library::artist_detail_view::artist_backdrop_active(cx);
+        #[cfg(feature = "kugou")]
         let float_over_content =
             !mosaic && (settings_open || current_view.draws_under_playback_island());
         for key in PRIMARY_NAV_ORDER {
@@ -734,9 +736,6 @@ impl Render for Sidebar {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .when(float_over_content && !cfg!(feature = "kugou"), |d| {
-                        d.pb(px(108.0))
-                    })
                     .child(self.queue_list.clone()),
             );
 
@@ -796,7 +795,9 @@ impl Render for Sidebar {
             let bg = cx.global::<Theme>().background_primary;
             0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
         };
-        let tint = if optical {
+        let tint = if artist_bg {
+            gpui::rgba(0x10182038)
+        } else if optical {
             Material::Panel.tint_color(canvas::glass_theme(cx).background_secondary)
         } else {
             canvas::sidebar_tint(cx).unwrap_or_else(|| {
@@ -808,10 +809,10 @@ impl Render for Sidebar {
             })
         };
         let sidebar_content = div().relative().w(animated_width).h_full()
-            .when(canvas::active(cx) || !mosaic, |el| el.child(
+            .when(artist_bg || canvas::active(cx) || !mosaic, |el| el.child(
                 div().absolute().top(px(-listenfree_navigation::TOOLBAR_HEIGHT))
                     .left_0().right_0().bottom_0()
-                    .when(optical, |d| d.backdrop_filter(Material::Panel.filters()))
+                    .when(artist_bg || optical, |d| d.backdrop_filter(Material::Panel.filters()))
                     .bg(tint)
             ))
             .child(sidebar_content);
@@ -819,7 +820,7 @@ impl Render for Sidebar {
             .w(animated_width)
             .h_full()
             .flex_shrink_0()
-            .when(!mosaic && !canvas::active(cx), |el| el.bg(theme.background_primary))
+            .when(!mosaic && !artist_bg && !canvas::active(cx), |el| el.bg(theme.background_primary))
             .child(sidebar_content)
             .into_any_element()
     }

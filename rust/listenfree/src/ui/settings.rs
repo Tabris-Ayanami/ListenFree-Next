@@ -667,23 +667,14 @@ impl Render for SettingsPage {
             )
             .child(shell::render_return_button(palette));
 
-        use meliora_ui_core::{canvas_background as canvas, glass::Material};
-        let optical = canvas::artwork_panel_glass(cx);
-        let category_tint = if optical {
-            Material::Panel.tint_color(canvas::glass_theme(cx).background_secondary)
+        // Keep the Settings category rail completely transparent over the single
+        // continuous full-window background (no separate dark/blurred rectangular
+        // slab under the header) so Header + Categories + Cards read as one unified
+        // canvas, with only a whisper-soft inset vertical hairline divider.
+        let category_hairline = if palette.is_dark {
+            rgba(0xffffff1a)
         } else {
-            canvas::sidebar_tint(cx).unwrap_or_else(|| {
-                if palette.is_dark {
-                    rgba(0x141c2438)
-                } else {
-                    rgba(0xffffff38)
-                }
-            })
-        };
-        let category_border = if palette.is_dark {
-            rgba(0xffffff22)
-        } else {
-            rgba(0x1c263016)
+            rgba(0x1c263014)
         };
         let category_pane = div()
             .relative()
@@ -691,10 +682,6 @@ impl Render for SettingsPage {
             .h_full()
             .flex_shrink_0()
             .overflow_hidden()
-            .backdrop_filter(Material::Panel.filters())
-            .bg(category_tint)
-            .border_r_1()
-            .border_color(category_border)
             .child(
                 div()
                     .id("settings-category-scroll")
@@ -703,6 +690,15 @@ impl Render for SettingsPage {
                     .overflow_x_hidden()
                     .track_scroll(&sidebar_scroll_handle)
                     .child(sidebar_items),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(16.0))
+                    .bottom(px(24.0))
+                    .right_0()
+                    .w(px(1.0))
+                    .bg(category_hairline),
             )
             .child(
                 floating_scrollbar("settings-sidebar-scrollbar", sidebar_scroll_handle)

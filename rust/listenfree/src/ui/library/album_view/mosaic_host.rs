@@ -33,7 +33,7 @@ pub(crate) fn dark_theme(cx: &App) -> bool {
 /// Do not change the global theme or tint unrelated dialogs.
 pub(crate) fn chrome_theme(cx: &App) -> Theme {
     let mut t = meliora_ui_core::canvas_background::theme(cx).clone();
-    if mosaic_active(cx) {
+    if mosaic_active(cx) || crate::ui::library::artist_detail_view::artist_backdrop_active(cx) {
         t.background_primary = rgba(0x00000000); // one full-height tint over wall, below all chrome
         t.background_secondary = rgba(0x20262b38); // original idle search capsule tint (0.22 strength)
         t.text = rgb(0xf9fbff).into();
@@ -42,6 +42,7 @@ pub(crate) fn chrome_theme(cx: &App) -> Theme {
         t.border_color = rgba(0xffffff22);
         t.nav_button_hover = rgba(0xffffff10);
         t.nav_button_active = rgba(0xffffff26);
+        t.nav_button_active_border = rgba(0xffffff1f);
         t.nav_button_pressed = rgba(0xffffff38);
     }
     t

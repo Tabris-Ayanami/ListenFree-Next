@@ -11,16 +11,216 @@
 //! - Otherwise: falls back to the neutral, deliberately blurred local track/album
 //!   cover field (exact QML fallback).
 use super::hero_layout::ArtistHeroArtworkSource;
-use gpui::{prelude::FluentBuilder, *};
+use gpui::*;
 use image::{DynamicImage, Frame, RgbaImage, imageops::FilterType};
 use meliora_ui_core::components::managed_image::{
     ImageCacheMode, ManagedImageKey, local_artwork_revision, queue_orphan_tile_drop,
 };
 use smallvec::smallvec;
 use std::{
+    cell::Cell,
     sync::{Arc, atomic::{AtomicU64, Ordering}},
     time::Duration,
 };
+
+pub(crate) struct ArtistWindowBackdrop {
+    artist_id: Option<i64>,
+    frame: Option<Arc<RenderImage>>,
+    window_size: (f32, f32),
+}
+
+impl ArtistWindowBackdrop {
+    fn new() -> Self {
+        Self {
+            artist_id: None,
+            frame: None,
+            window_size: (0.0, 0.0),
+        }
+    }
+}
+
+pub(crate) struct ArtistWindowBackdropGlobal(pub(crate) Entity<ArtistWindowBackdrop>);
+impl Global for ArtistWindowBackdropGlobal {}
+
+thread_local! {
+    /// Exact full-window background bounds painted earlier in the current frame
+    /// by `render_full_window_background`, so `render_mask` strips inside
+    /// `ArtistDetailView` align with zero seam across windowed chrome insets,
+    /// sidebar collapse animations, and split layouts.
+    static LAST_PAINTED_BACKDROP_BOUNDS: Cell<Option<Bounds<Pixels>>> = const { Cell::new(None) };
+}
+
+pub(crate) fn init_global(cx: &mut App) {
+    if !cx.has_global::<ArtistWindowBackdropGlobal>() {
+        let entity = cx.new(|_| ArtistWindowBackdrop::new());
+        cx.set_global(ArtistWindowBackdropGlobal(entity));
+    }
+}
+
+pub(crate) fn is_active(cx: &App) -> bool {
+    let Some(models) = cx.try_global::<crate::ui::models::Models>() else {
+        return false;
+    };
+    if *models.settings_open.read(cx) {
+        return false;
+    }
+    if crate::ui::library::album_view::mosaic_host::mosaic_active(cx) {
+        return false;
+    }
+    matches!(
+        models.switcher_model.read(cx).current(),
+        crate::ui::library::ViewSwitchMessage::Artist(_)
+    )
+}
+
+pub(super) fn matches_artist(artist_id: i64, cx: &App) -> bool {
+    cx.try_global::<ArtistWindowBackdropGlobal>()
+        .is_some_and(|global| global.0.read(cx).artist_id == Some(artist_id))
+}
+
+pub(crate) fn publish(
+    artist_id: i64,
+    frame: Option<Arc<RenderImage>>,
+    win_w: f32,
+    win_h: f32,
+    cx: &mut App,
+) {
+    init_global(cx);
+    let entity = cx.global::<ArtistWindowBackdropGlobal>().0.clone();
+    let clean_w = if win_w.is_finite() && win_w > 0.0 {
+        win_w
+    } else {
+        0.0
+    };
+    let clean_h = if win_h.is_finite() && win_h > 0.0 {
+        win_h
+    } else {
+        0.0
+    };
+    let next_w = clean_w.round() as u32;
+    let next_h = clean_h.round() as u32;
+    let next_frame_id = frame.as_ref().map(|f| f.id);
+
+    entity.update(cx, |state, cx| {
+        let prev_w = state.window_size.0.round() as u32;
+        let prev_h = state.window_size.1.round() as u32;
+        let prev_frame_id = state.frame.as_ref().map(|f| f.id);
+        if state.artist_id == Some(artist_id)
+            && prev_frame_id == next_frame_id
+            && prev_w == next_w
+            && prev_h == next_h
+        {
+            return;
+        }
+        state.artist_id = Some(artist_id);
+        state.frame = frame;
+        state.window_size = (clean_w, clean_h);
+        cx.notify();
+    });
+}
+
+pub(crate) fn observe<V: 'static>(
+    cx: &mut Context<V>,
+    on_change: impl Fn(&mut V, &mut Context<V>) + 'static,
+) -> Option<Subscription> {
+    let entity = cx.try_global::<ArtistWindowBackdropGlobal>()?.0.clone();
+    Some(cx.observe(&entity, move |this, _, cx| on_change(this, cx)))
+}
+
+fn compute_cover_rect(iw: f32, ih: f32, win_w: f32, win_h: f32) -> Option<(f32, f32, f32, f32)> {
+    if !iw.is_finite()
+        || !ih.is_finite()
+        || !win_w.is_finite()
+        || !win_h.is_finite()
+        || iw <= 0.0
+        || ih <= 0.0
+        || win_w <= 0.0
+        || win_h <= 0.0
+    {
+        return None;
+    }
+    let scale = (win_w / iw).max(win_h / ih);
+    let w = iw * scale;
+    let h = ih * scale;
+    Some(((win_w - w) * 0.5, (win_h - h) * 0.5, w, h))
+}
+
+fn compute_offset_cover_bounds(
+    strip_origin_x: f32,
+    strip_origin_y: f32,
+    top: f32,
+    offset_x: f32,
+    offset_y: f32,
+    win_w: f32,
+    win_h: f32,
+    iw: f32,
+    ih: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    let (cx_off, cy_off, w, h) = compute_cover_rect(iw, ih, win_w, win_h)?;
+    Some((
+        strip_origin_x - offset_x + cx_off,
+        strip_origin_y - (offset_y + top) + cy_off,
+        w,
+        h,
+    ))
+}
+
+pub(crate) fn render_full_window_background(cx: &App) -> AnyElement {
+    let current_artist_id = cx
+        .try_global::<crate::ui::models::Models>()
+        .and_then(|models| match models.switcher_model.read(cx).current() {
+            crate::ui::library::ViewSwitchMessage::Artist(id) => Some(id),
+            _ => None,
+        });
+    let frame = cx
+        .try_global::<ArtistWindowBackdropGlobal>()
+        .and_then(|global| {
+            let state = global.0.read(cx);
+            if current_artist_id.is_some() && state.artist_id == current_artist_id {
+                state.frame.clone()
+            } else {
+                None
+            }
+        });
+
+    div()
+        .absolute()
+        .inset_0()
+        .bg(rgb(BASE_RGB))
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    LAST_PAINTED_BACKDROP_BOUNDS.with(|cell| cell.set(Some(bounds)));
+                    let Some(frame) = frame.as_ref() else {
+                        return;
+                    };
+                    let win_w = f32::from(bounds.size.width);
+                    let win_h = f32::from(bounds.size.height);
+                    let dims = frame.size(0);
+                    let (iw, ih) = (dims.width.0 as f32, dims.height.0 as f32);
+                    let Some((cx_off, cy_off, w, h)) = compute_cover_rect(iw, ih, win_w, win_h)
+                    else {
+                        return;
+                    };
+                    let full = Bounds::new(
+                        point(bounds.origin.x + px(cx_off), bounds.origin.y + px(cy_off)),
+                        size(px(w), px(h)),
+                    );
+                    let _ = window.paint_image(
+                        bounds,
+                        full,
+                        Corners::default(),
+                        frame.clone(),
+                        0,
+                        false,
+                    );
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
 
 pub(crate) const BASE_RGB:u32=super::hero_layout::HERO_BACKDROP_BASE_RGB;
 const FIELD_WIDTH:u32=512;
@@ -373,27 +573,85 @@ fn prepare_frame(image:&RenderImage,width:u32,height:u32)->Option<Arc<RenderImag
     }
     Some(Arc::new(RenderImage::new(smallvec![Frame::new(field)])))
 }
-/// One common texture, same cover geometry for the initial field and every
-/// band. Drawing a strip with opacity is algebraically equal to reducing the
-/// list layer's alpha above an opaque background; no second color approximation.
-fn band(frame:Option<Arc<RenderImage>>,page_height:f32,top:f32,height:f32,alpha:f32)->AnyElement{
-    let d=div().absolute().left_0().right_0().top(px(top)).h(px(height)).opacity(alpha);
-    if let Some(frame)=frame{
-        d.child(canvas(|_,_,_|(),move|bounds,_,window,_|{
-            let page_w=f32::from(bounds.size.width);
-            let dims=frame.size(0);
-            let (iw,ih)=(dims.width.0 as f32,dims.height.0 as f32);
-            if iw<=0.||ih<=0.||page_w<=0.||page_height<=0.{return;}
-            let scale=(page_w/iw).max(page_height/ih);
-            let (w,h)=(iw*scale,ih*scale);
-            let full=Bounds::new(point(bounds.origin.x+px((page_w-w)*0.5),
-                bounds.origin.y-px(top)+px((page_height-h)*0.5)),size(px(w),px(h)));
-            let _=window.paint_image(bounds,full,Corners::default(),frame.clone(),0,false);
-        }).size_full()).into_any_element()
-    }else{d.bg(rgb(BASE_RGB)).into_any_element()}
-}
-pub(super) fn render_background(frame:Option<Arc<RenderImage>>,page_height:f32)->AnyElement{
-    band(frame,page_height,0.0,page_height,1.0)
+/// One common texture, same full-window cover geometry for the window backdrop
+/// and every mask strip. Drawing a strip with opacity is algebraically equal to
+/// reducing the list layer's alpha above an opaque background; no second color
+/// approximation and zero seam across Header/Sidebar/Content.
+#[allow(clippy::too_many_arguments)]
+fn band(
+    frame: Option<Arc<RenderImage>>,
+    win_w: f32,
+    win_h: f32,
+    offset_x: f32,
+    offset_y: f32,
+    top: f32,
+    height: f32,
+    alpha: f32,
+) -> AnyElement {
+    let d = div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .top(px(top))
+        .h(px(height))
+        .opacity(alpha);
+    if let Some(frame) = frame {
+        d.child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let dims = frame.size(0);
+                    let (iw, ih) = (dims.width.0 as f32, dims.height.0 as f32);
+                    let painted_bg = LAST_PAINTED_BACKDROP_BOUNDS.with(|cell| cell.get());
+                    let full = if let Some(bg) = painted_bg.filter(|bg| {
+                        bg.size.width > px(0.0)
+                            && bg.size.height > px(0.0)
+                            && bounds.origin.x >= bg.origin.x - px(1.0)
+                            && bounds.origin.y >= bg.origin.y - px(1.0)
+                    }) {
+                        let bg_w = f32::from(bg.size.width);
+                        let bg_h = f32::from(bg.size.height);
+                        let Some((cx_off, cy_off, w, h)) =
+                            compute_cover_rect(iw, ih, bg_w, bg_h)
+                        else {
+                            return;
+                        };
+                        Bounds::new(
+                            point(bg.origin.x + px(cx_off), bg.origin.y + px(cy_off)),
+                            size(px(w), px(h)),
+                        )
+                    } else {
+                        let Some((x, y, w, h)) = compute_offset_cover_bounds(
+                            f32::from(bounds.origin.x),
+                            f32::from(bounds.origin.y),
+                            top,
+                            offset_x,
+                            offset_y,
+                            win_w,
+                            win_h,
+                            iw,
+                            ih,
+                        ) else {
+                            return;
+                        };
+                        Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+                    };
+                    let _ = window.paint_image(
+                        bounds,
+                        full,
+                        Corners::default(),
+                        frame.clone(),
+                        0,
+                        false,
+                    );
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+    } else {
+        d.bg(rgb(BASE_RGB)).into_any_element()
+    }
 }
 fn fade_alpha(y:f32,hero_height:f32)->f32{
     // artist-list-mask.frag: smoothstep(hero-28, hero+7, y).
@@ -421,9 +679,26 @@ fn mask_bands(hero:f32,page:f32,scale:f32)->Vec<MaskBand>{
     }
     bands
 }
-pub(super) fn render_mask(frame:Option<Arc<RenderImage>>,hero:f32,page:f32,scale:f32)->AnyElement{
-    div().absolute().inset_0().children(mask_bands(hero,page,scale).into_iter()
-        .map(|b|band(frame.clone(),page,b.top,b.height,b.alpha))).into_any_element()
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_mask(
+    frame: Option<Arc<RenderImage>>,
+    hero: f32,
+    page: f32,
+    win_w: f32,
+    win_h: f32,
+    offset_x: f32,
+    offset_y: f32,
+    scale: f32,
+) -> AnyElement {
+    div()
+        .absolute()
+        .inset_0()
+        .children(
+            mask_bands(hero, page, scale)
+                .into_iter()
+                .map(|b| band(frame.clone(), win_w, win_h, offset_x, offset_y, b.top, b.height, b.alpha)),
+        )
+        .into_any_element()
 }
 #[cfg(test)]
 mod tests{
@@ -494,5 +769,40 @@ mod tests{
         let lower_left = px_at(40, 180);
         assert!(lower_left[0] < hero_left[0]);
         assert_eq!(lower_left[3], 255);
+    }
+
+    #[test]
+    fn offset_mask_cover_bounds_align_with_full_window_backdrop() {
+        let win_origin_x = 11.0_f32;
+        let win_origin_y = 11.0_f32;
+        let (win_w, win_h) = (1280.0_f32, 760.0_f32);
+        let (offset_x, offset_y) = (216.0_f32, 58.0_f32);
+
+        for (iw, ih) in [(1024.0_f32, 608.0_f32), (800.0_f32, 1200.0_f32), (1600.0_f32, 500.0_f32)] {
+            let (base_x, base_y, base_w, base_h) =
+                super::compute_cover_rect(iw, ih, win_w, win_h).unwrap();
+            let expected = (win_origin_x + base_x, win_origin_y + base_y, base_w, base_h);
+
+            for top in [0.0_f32, 94.0_f32, 112.5_f32, 128.0_f32] {
+                let actual = super::compute_offset_cover_bounds(
+                    win_origin_x + offset_x,
+                    win_origin_y + offset_y + top,
+                    top,
+                    offset_x,
+                    offset_y,
+                    win_w,
+                    win_h,
+                    iw,
+                    ih,
+                )
+                .unwrap();
+                assert!((actual.0 - expected.0).abs() < 1e-4);
+                assert!((actual.1 - expected.1).abs() < 1e-4);
+                assert!((actual.2 - expected.2).abs() < 1e-4);
+                assert!((actual.3 - expected.3).abs() < 1e-4);
+            }
+        }
+        assert!(super::compute_cover_rect(0.0, 100.0, win_w, win_h).is_none());
+        assert!(super::compute_cover_rect(100.0, 100.0, 0.0, win_h).is_none());
     }
 }

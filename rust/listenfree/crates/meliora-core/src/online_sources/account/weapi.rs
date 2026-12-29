@@ -32,15 +32,11 @@ fn encrypt(data: &[u8], key: &[u8; 16]) -> Result<Zeroizing<Vec<u8>>, AccountErr
     Ok(out)
 }
 
-fn body_with_key(csrf: &str, mut key: Zeroizing<[u8; 16]>) -> Result<String, AccountError> {
-    let payload = Zeroizing::new(
-        serde_json::to_vec(&AccountPayload {
-            csrf_token: csrf,
-            e_r: false,
-        })
-        .map_err(|_| AccountError::Protocol)?,
-    );
-    let first = encrypt(&payload, SERVICE_KEY)?;
+fn body_from_payload_with_key(
+    payload: &[u8],
+    mut key: Zeroizing<[u8; 16]>,
+) -> Result<String, AccountError> {
+    let first = encrypt(payload, SERVICE_KEY)?;
     let first_b64 = Zeroizing::new(STANDARD.encode(&*first));
     let second = encrypt(first_b64.as_bytes(), &key)?;
     key.reverse();
@@ -56,14 +52,34 @@ fn body_with_key(csrf: &str, mut key: Zeroizing<[u8; 16]>) -> Result<String, Acc
         .finish())
 }
 
-pub(super) fn account_body(csrf: &str) -> Result<String, AccountError> {
+fn body_with_key(csrf: &str, key: Zeroizing<[u8; 16]>) -> Result<String, AccountError> {
+    let payload = Zeroizing::new(
+        serde_json::to_vec(&AccountPayload {
+            csrf_token: csrf,
+            e_r: false,
+        })
+        .map_err(|_| AccountError::Protocol)?,
+    );
+    body_from_payload_with_key(&payload, key)
+}
+
+fn random_session_key() -> Zeroizing<[u8; 16]> {
     let alphabet = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let mut key = Zeroizing::new([0; 16]);
     // rand 0.9's ThreadRng uses a CSPRNG seeded from the OS.
     for b in key.iter_mut() {
         *b = alphabet[rand::random_range(0..alphabet.len())];
     }
-    body_with_key(csrf, key)
+    key
+}
+
+pub(super) fn account_body(csrf: &str) -> Result<String, AccountError> {
+    body_with_key(csrf, random_session_key())
+}
+
+pub(super) fn json_body(payload: &serde_json::Value) -> Result<String, AccountError> {
+    let raw = Zeroizing::new(serde_json::to_vec(payload).map_err(|_| AccountError::Protocol)?);
+    body_from_payload_with_key(&raw, random_session_key())
 }
 
 #[cfg(test)]

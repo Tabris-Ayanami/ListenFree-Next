@@ -124,7 +124,7 @@ pub(crate) struct MainWindow {
     pub track_editor_generation: u64,
     pub lyric_direct_generation: u64,
     canvas_transition: meliora_ui_core::canvas_background::ColorTransition,
-    artwork_background: Entity<super::global_background::GlobalBackground>,
+    pub(crate) artwork_background: Entity<super::global_background::GlobalBackground>,
     detail_motion: DetailMotion,
     detail_source: Option<super::controls::DetailAnchor>,
     detail_queue_motion: QueueMotion,
@@ -317,6 +317,7 @@ impl Render for MainWindow {
         let main_queue_tint = main_queue_theme.background_secondary.opacity(0.86);
         let main_queue_border = main_queue_theme.border_color;
         let mosaic = !settings_open && self.album_mosaic.read(cx).active();
+        let artist_bg = !mosaic && super::library::artist_detail_view::artist_backdrop_active(cx);
         // AppShell.qml contentLoader takes the entire page height. Every
         // migrated route owns its tail clearance, so real scrolling content
         // is captured through the floating island's optical GPU pass without
@@ -327,7 +328,7 @@ impl Render for MainWindow {
         let dock_height = self.controls.read(cx).dock_height(cx);
 
         let (canvas_color, animating) = self.canvas_transition.sample(cx,std::time::Instant::now());
-        if animating && !mosaic { window.request_animation_frame(); }
+        if animating && !mosaic && !artist_bg { window.request_animation_frame(); }
 
         let esc_effects = self.show_audio_effects.clone();
         div()
@@ -417,7 +418,10 @@ impl Render for MainWindow {
                     .max_w_full()
                     .max_h_full()
                     .relative()
-                    .when(!mosaic, |el| el.child(self.artwork_background.clone()))
+                    .when(!mosaic && !artist_bg, |el| el.child(self.artwork_background.clone()))
+                    .when(artist_bg, |el| {
+                        el.child(super::library::artist_detail_view::render_artist_window_background(cx))
+                    })
                     .when(mosaic, |el| el.child(div().absolute().inset_0().child(self.album_mosaic.clone())))
                     .when(!float_over_content, |root| root.child(
                         // ListenFree 浮岛 dock：跨越左侧栏与内容区，底部独立悬浮且不遮挡侧栏底部按钮。
@@ -936,6 +940,15 @@ fn build_main_window(
             false
         });
 
+        super::immersive::dynamic_cover::init_hub(cx);
+        super::library::artist_detail_view::init_artist_window_backdrop(cx);
+        if let Some(sub) =
+            super::library::artist_detail_view::observe_artist_window_backdrop(cx, |_, cx| {
+                cx.notify()
+            })
+        {
+            sub.detach();
+        }
         let album_mosaic = AlbumMosaicHost::new(cx);
         cx.set_global(MosaicHostGlobal(album_mosaic.downgrade()));
         cx.observe(&album_mosaic, |_, _, cx| cx.notify()).detach();
@@ -946,9 +959,15 @@ fn build_main_window(
         let artwork_snapshot=controls.read(cx).artwork_snapshot(cx);
         let nav = cx.global::<Models>().switcher_model.clone();
         let mut over_content = route_draws_under_island(nav.read(cx).current());
+        let mut artist_was_active = super::library::artist_detail_view::artist_backdrop_active(cx);
         cx.observe(&nav, move |_, nav, cx| {
             let now = route_draws_under_island(nav.read(cx).current());
-            if over_content != now { over_content = now; cx.notify(); }
+            let artist_now = super::library::artist_detail_view::artist_backdrop_active(cx);
+            if over_content != now || artist_was_active != artist_now {
+                over_content = now;
+                artist_was_active = artist_now;
+                cx.notify();
+            }
         }).detach();
         MainWindow {
             initial_search_focus:InitialSearchFocus::default(),

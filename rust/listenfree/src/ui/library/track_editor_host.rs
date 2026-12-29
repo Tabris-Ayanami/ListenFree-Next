@@ -176,13 +176,26 @@ fn save(
         let _ = weak.update(cx, |editor, cx| {
             match result {
                 Ok(Ok((changed, metadata))) => {
-                    if changed&&changed_artwork {
+                    if changed && changed_artwork {
                         crate::ui::components::managed_image::invalidate_local_artwork();
                         cx.refresh_windows();
-                        let target=path.clone();
-                        cx.defer(move|cx|{
-                            let matches=cx.global::<PlaybackInfo>().current_track.read(cx).as_ref().is_some_and(|t|t.get_path()==std::path::Path::new(&target));
-                            if matches {if let Some(window)=find_main_window(cx){let _=window.update(cx,|main,_,cx|main.immersive_view.update(cx,|v,cx|v.refresh_edited_artwork(cx)));}}
+                        let target = path.clone();
+                        cx.defer(move |cx| {
+                            let matches = cx
+                                .global::<PlaybackInfo>()
+                                .current_track
+                                .read(cx)
+                                .as_ref()
+                                .is_some_and(|t| t.get_path() == std::path::Path::new(&target));
+                            if matches
+                                && let Some(window) = find_main_window(cx)
+                            {
+                                let _ = window.update(cx, |main, _, cx| {
+                                    main.immersive_view
+                                        .update(cx, |v, cx| v.refresh_edited_artwork(cx));
+                                });
+                            }
+                            crate::ui::global_background::refresh_active(cx);
                         });
                     }
                     if let Some(metadata) = metadata {

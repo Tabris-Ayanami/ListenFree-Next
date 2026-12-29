@@ -1296,6 +1296,24 @@ pub(super) const GROUPS: &[Group] = &[
                 conditional: "",
             },
             RowSpec {
+                key: "shortcuts.application.volumeUp",
+                title: L("提高音量", "Volume up"),
+                detail: L("默认 Ctrl+Up，可清空。", "Default: Ctrl+Up. Can be cleared."),
+                kind: Kind::Shortcut,
+                options: &[],
+                initial: L("Ctrl+Up", "Ctrl+Up"),
+                conditional: "",
+            },
+            RowSpec {
+                key: "shortcuts.application.volumeDown",
+                title: L("降低音量", "Volume down"),
+                detail: L("默认 Ctrl+Down，可清空。", "Default: Ctrl+Down. Can be cleared."),
+                kind: Kind::Shortcut,
+                options: &[],
+                initial: L("Ctrl+Down", "Ctrl+Down"),
+                conditional: "",
+            },
+            RowSpec {
                 key: "shortcuts.resetDefaults",
                 title: L("恢复默认快捷键", "Reset shortcuts"),
                 detail: L(
@@ -1754,8 +1772,10 @@ mod tests {
                 assert!(!row.title.0.is_empty());
             }
         }
-        assert_eq!(keys.len(), 106);
+        assert_eq!(keys.len(), 108);
         assert!(!keys.contains("window.askBeforeClosing"));
+        assert!(keys.contains("shortcuts.application.volumeUp"));
+        assert!(keys.contains("shortcuts.application.volumeDown"));
         assert!(GROUPS.iter().any(|group| group.rows.windows(3).any(|rows|
             rows[0].key == "lyrics.inactiveBlurEnabled"
                 && rows[1].key == "lyrics.inactiveBlurStrength"

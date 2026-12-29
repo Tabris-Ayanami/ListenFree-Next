@@ -38,14 +38,29 @@ pub(crate) static BLUR_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::co
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum BackgroundSource {
     Artwork(ManagedImageKey),
+    DynamicCover(PathBuf, u64),
     Image(Option<PathBuf>),
 }
 impl BackgroundSource {
     fn revision(&self) -> u64 {
         match self {
             Self::Artwork(_) => local_artwork_revision(),
+            Self::DynamicCover(_, rev) => *rev,
             Self::Image(_) => super::custom_background::image_revision(),
         }
+    }
+}
+
+struct GlobalBackgroundHandle(WeakEntity<GlobalBackground>);
+impl Global for GlobalBackgroundHandle {}
+
+/// Refreshes the active `GlobalBackground` entity (e.g. immediately after an artwork edit).
+pub(crate) fn refresh_active(cx: &mut App) {
+    let handle = cx
+        .try_global::<GlobalBackgroundHandle>()
+        .map(|g| g.0.clone());
+    if let Some(handle) = handle {
+        let _ = handle.update(cx, |bg, cx| bg.force_refresh(cx));
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,11 +178,13 @@ pub(super) struct GlobalBackground {
     grain: Option<Arc<RenderImage>>,
     fade: Option<Instant>,
     palette_pending: bool,
+    paused_by_artist: bool,
     task: Option<Task<()>>,
     serial: Arc<AtomicU64>,
 }
 impl GlobalBackground {
     pub(super) fn new(cx: &mut Context<Self>) -> Self {
+        cx.set_global(GlobalBackgroundHandle(cx.weak_entity()));
         let current = cx.global::<PlaybackInfo>().current_track.clone();
         let playback_state = cx.global::<PlaybackInfo>().playback_state.clone();
         let queue = cx.global::<Models>().queue.clone();
@@ -195,6 +212,19 @@ impl GlobalBackground {
             .detach();
         cx.observe_global::<Theme>(|this, cx| this.refresh(cx))
             .detach();
+        if let Some(hub) = super::immersive::dynamic_cover::hub(cx) {
+            cx.observe(&hub, |this, _, cx| this.refresh(cx)).detach();
+        } else {
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(hub) = super::immersive::dynamic_cover::hub(cx) {
+                        cx.observe(&hub, |this, _, cx| this.refresh(cx)).detach();
+                        this.refresh(cx);
+                    }
+                });
+            });
+        }
         Self {
             #[cfg(windows)]video:Default::default(),
             #[cfg(windows)]video_sample_key:None,
@@ -213,11 +243,20 @@ impl GlobalBackground {
             grain: None,
             fade: None,
             palette_pending: false,
+            paused_by_artist: false,
             task: None,
             serial: Arc::new(AtomicU64::new(0)),
         }
     }
-    fn current_key(cx: &App) -> Option<ManagedImageKey> {
+
+    pub(crate) fn force_refresh(&mut self, cx: &mut Context<Self>) {
+        self.desired = None;
+        self.source = None;
+        self.refresh(cx);
+        cx.notify();
+    }
+
+    fn current_auto_cover(cx: &App) -> Option<(BackgroundSource, Option<Arc<RenderImage>>)> {
         let models = cx.global::<Models>();
         let route = models.switcher_model.read(cx).current();
         let on_detail_route = matches!(
@@ -239,13 +278,24 @@ impl GlobalBackground {
             && !*models.settings_open.read(cx)
             && let Some(detail_cover) = models.route_artwork.read(cx).clone()
         {
-            return Some(detail_cover);
+            return Some((BackgroundSource::Artwork(detail_cover), None));
         }
 
         let playback = cx.global::<PlaybackInfo>();
         if *playback.playback_state.read(cx) == meliora_playback::thread::PlaybackState::Stopped {
             return None;
         }
+        let settings = &cx.global::<SettingsGlobal>().model.read(cx).interface;
+        if settings.dynamic_artwork_enabled
+            && !super::util::reduced_motion_enabled(cx)
+            && let Some(ready) = super::immersive::dynamic_cover::ready_for_current(cx)
+        {
+            return Some((
+                BackgroundSource::DynamicCover(ready.mp4_path, ready.revision),
+                Some(ready.poster_frame),
+            ));
+        }
+
         let track = playback.current_track.read(cx).as_ref()?;
         let path = track.get_path();
         if meliora_core::media::is_http_path(path) {
@@ -257,18 +307,29 @@ impl GlobalBackground {
                     .get(queue.position)
                     .filter(|item| item.get_path() == path)?;
                 if let Some(url) = item.catalog_cover() {
-                    return Some(ManagedImageKey::CatalogCover(url.to_owned().into()));
+                    return Some((
+                        BackgroundSource::Artwork(ManagedImageKey::CatalogCover(
+                            url.to_owned().into(),
+                        )),
+                        None,
+                    ));
                 }
                 if let Some((_, _, _, Some(url))) = item
                     .persisted_restore()
                     .filter(|_| item.online_identity().is_some())
                 {
-                    return Some(ManagedImageKey::HttpCoverLarge(url.into()));
+                    return Some((
+                        BackgroundSource::Artwork(ManagedImageKey::HttpCoverLarge(url.into())),
+                        None,
+                    ));
                 }
             }
             return None;
         }
-        Some(ManagedImageKey::track_file(path))
+        Some((
+            BackgroundSource::Artwork(ManagedImageKey::track_file(path)),
+            None,
+        ))
     }
     fn retire(layer: Option<Layer>) {
         if let Some(layer) = layer {
@@ -312,6 +373,7 @@ impl GlobalBackground {
                 s.background_image_path.clone(),
             )
         };
+        let artist_covering = crate::ui::library::artist_detail_view::artist_backdrop_active(cx);
         #[cfg(windows)]{
             let project=cx.global::<SettingsGlobal>().model.read(cx).interface.background_wallpaper_path.clone();
             self.sync_wallpaper(mode==BackgroundMode::Wallpaper,project,cx);
@@ -322,7 +384,7 @@ impl GlobalBackground {
                 let immersive=*models.immersive.read(cx);
                 let morphing=canvas_background::detail_morph_active();
                 let mosaic_covering=!*models.settings_open.read(cx)&&album_layout==AlbumLayout::Mosaic&&models.switcher_model.read(cx).current()==ViewSwitchMessage::Albums;
-                let exposed=(!immersive||morphing)&&!mosaic_covering;
+                let exposed=(!immersive||morphing)&&!mosaic_covering&&!artist_covering;
                 if !exposed{
                     self.morph_suspend_task=None;
                     self.video.suspend(cx);
@@ -362,11 +424,11 @@ impl GlobalBackground {
                 cx.notify();return;
             }else if self.video.clear(cx){self.morph_suspend_task=None;self.video_sample_key=None;canvas_background::set_artwork_rgb(cx,None);}
         }
-        let key = match mode {
-            BackgroundMode::Image => BackgroundSource::Image(image_path),
-            #[cfg(windows)]BackgroundMode::Wallpaper=>match self.wallpaper_result.as_ref(){Some(Ok(super::background_media::Media::Image(path)))=>BackgroundSource::Image(Some(path.clone())),_=>return},
-            BackgroundMode::AutoCover => match Self::current_key(cx) {
-                Some(key) => BackgroundSource::Artwork(key),
+        let (key, preloaded_source) = match mode {
+            BackgroundMode::Image => (BackgroundSource::Image(image_path), None),
+            #[cfg(windows)]BackgroundMode::Wallpaper=>match self.wallpaper_result.as_ref(){Some(Ok(super::background_media::Media::Image(path)))=>(BackgroundSource::Image(Some(path.clone())),None),_=>return},
+            BackgroundMode::AutoCover => match Self::current_auto_cover(cx) {
+                Some((key, preloaded)) => (key, preloaded),
                 None => {
                     if self.desired.is_some() || self.current.is_some() {
                         self.clear(cx);
@@ -390,8 +452,9 @@ impl GlobalBackground {
         let needs_grain = default_image && self.grain.is_none();
         let models = cx.global::<Models>();
         // Keep the already displayed frame during the library/detail transition,
-        // but don't decode new background work invisible behind the detail/mosaic.
+        // but don't decode new background work invisible behind the detail/mosaic/artist backdrop.
         if *models.immersive.read(cx)
+            || artist_covering
             || (!*models.settings_open.read(cx)
                 && album_layout == AlbumLayout::Mosaic
                 && models.switcher_model.read(cx).current() == ViewSwitchMessage::Albums)
@@ -433,11 +496,12 @@ impl GlobalBackground {
         self.serial.fetch_add(1, Ordering::AcqRel);
         let generation = self.serial.clone();
         let serial = generation.load(Ordering::Acquire);
-        let source = self
-            .source
-            .as_ref()
-            .filter(|(k, r, _)| *k == key && *r == revision)
-            .map(|(_, _, image)| image.clone());
+        let source = preloaded_source.or_else(|| {
+            self.source
+                .as_ref()
+                .filter(|(k, r, _)| *k == key && *r == revision)
+                .map(|(_, _, image)| image.clone())
+        });
         // Do not retain a high-resolution source from an unrelated song.
         if source.is_none() {
             self.source = None;
@@ -461,6 +525,7 @@ impl GlobalBackground {
                                 .await
                                 .ok()
                                 .flatten()?,
+                            BackgroundSource::DynamicCover(_, _) => return None,
                             BackgroundSource::Image(path) => {
                                 let path = path.clone();
                                 meliora_core::RUNTIME
@@ -611,19 +676,27 @@ impl Render for GlobalBackground {
             (f32::from(size.height) * scale).round().clamp(1.0, 4096.0) as u32,
             scale.max(0.1),
         );
+        let artist_covering = crate::ui::library::artist_detail_view::artist_backdrop_active(cx);
+        let current_rev_stale = self
+            .current
+            .as_ref()
+            .is_some_and(|l| l.stamp.1 != l.stamp.0.revision());
         if self.viewport != Some(viewport)
+            || self.paused_by_artist != artist_covering
             || self
                 .desired
                 .as_ref()
                 .is_some_and(|r| r.revision != r.key.revision())
+            || (!artist_covering && current_rev_stale)
         {
             self.viewport = Some(viewport);
+            self.paused_by_artist = artist_covering;
             self.refresh(cx);
         }
         let s = &cx.global::<SettingsGlobal>().model.read(cx).interface;
         #[cfg(windows)]let wallpaper_static=s.background_mode==BackgroundMode::Wallpaper&&matches!(self.wallpaper_result.as_ref(),Some(Ok(super::background_media::Media::Image(_))));
         #[cfg(not(windows))]let wallpaper_static=false;
-        let draw = matches!(s.background_mode,BackgroundMode::AutoCover | BackgroundMode::Image)||wallpaper_static;
+        let draw = !artist_covering && (matches!(s.background_mode,BackgroundMode::AutoCover | BackgroundMode::Image)||wallpaper_static);
         let grain =
             if s.background_mode == BackgroundMode::Image && s.background_image_path.is_none() {
                 self.grain.clone()
@@ -639,7 +712,7 @@ impl Render for GlobalBackground {
             let path=if wallpaper_mode{match self.wallpaper_result.as_ref(){Some(Ok(super::background_media::Media::Video(path)))=>Some(path.clone()),_=>None}}else{s.background_video_path.clone()};let mask_byte=s.background_mask.min(100);
             let album_layout=s.album_layout;let theme=cx.global::<Theme>().background_primary;
             let dark=0.2126*theme.red+0.7152*theme.green+0.0722*theme.blue<0.5;
-            let models=cx.global::<Models>();let exposed=(!*models.immersive.read(cx)||canvas_background::detail_morph_active())&&!(!*models.settings_open.read(cx)&&album_layout==AlbumLayout::Mosaic&&models.switcher_model.read(cx).current()==ViewSwitchMessage::Albums);
+            let models=cx.global::<Models>();let exposed=(!*models.immersive.read(cx)||canvas_background::detail_morph_active())&&!artist_covering&&!(!*models.settings_open.read(cx)&&album_layout==AlbumLayout::Mosaic&&models.switcher_model.read(cx).current()==ViewSwitchMessage::Albums);
             let frame=self.video.render(if video_mode{path.clone()}else{None},exposed,window,cx);
             if video_mode&&exposed{
                 let sample_key=(path.clone(),super::global_video::revision(),viewport.0,viewport.1,mask_byte,dark,reduced);

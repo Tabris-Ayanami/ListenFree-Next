@@ -28,7 +28,7 @@ use gpui::{InteractiveElement, prelude::FluentBuilder, *};
 use meliora_core::sync::RecoveredRwLock;
 use meliora_library::types::Track;
 use meliora_playback::{queue::QueueItemUIData, thread::PlaybackState};
-use std::{path::PathBuf, rc::Rc};
+use std::{cell::Cell, path::PathBuf, rc::Rc};
 
 use super::observe_notify;
 
@@ -85,6 +85,8 @@ pub struct InfoSection {
     queue_item_data: Option<Entity<Option<QueueItemUIData>>>,
     queue_artwork_path: Option<PathBuf>,
     queue_item_subscription: Option<Subscription>,
+    island_cover_radius: Rc<Cell<f32>>,
+    island_dynamic_cover: Entity<crate::ui::immersive::dynamic_cover::IslandDynamicCoverView>,
 }
 
 impl HasLikedState for InfoSection {
@@ -103,8 +105,30 @@ impl InfoSection {
             let playback_info = cx.global::<PlaybackInfo>().clone();
             let current_track_model = playback_info.current_track.clone();
             let queue_model = cx.global::<Models>().queue.clone();
+            let immersive_model = cx.global::<Models>().immersive.clone();
+            let island_cover_radius = Rc::new(Cell::new(10.0f32));
+            let island_dynamic_cover =
+                crate::ui::immersive::dynamic_cover::IslandDynamicCoverView::new(
+                    island_cover_radius.clone(),
+                    cx,
+                );
 
             observe_notify(cx, &playback_info.playback_state);
+            observe_notify(cx, &immersive_model);
+
+            if let Some(hub) = crate::ui::immersive::dynamic_cover::hub(cx) {
+                observe_notify(cx, &hub);
+            } else {
+                let weak = cx.weak_entity();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |_, cx| {
+                        if let Some(hub) = crate::ui::immersive::dynamic_cover::hub(cx) {
+                            observe_notify(cx, &hub);
+                            cx.notify();
+                        }
+                    });
+                });
+            }
 
             cx.observe(&metadata_model, |this: &mut Self, m, cx| {
                 this.update_track_metadata(m.read(cx));
@@ -172,6 +196,8 @@ impl InfoSection {
                 queue_item_data: None,
                 queue_artwork_path: None,
                 queue_item_subscription: None,
+                island_cover_radius,
+                island_dynamic_cover,
             };
             info_section.current_artwork
                 .set_track(info_section.current_track_path.as_deref());
@@ -383,16 +409,19 @@ impl InfoSection {
     /// 曲目的那套喜欢状态。
     fn like_button(&self, cx: &Context<Self>, is_liked_filled: bool, track_id: Option<i64>) -> Div {
         let theme = cx.global::<Theme>();
+        let dark = theme.text.red > 0.5;
 
         div().pb(px(6.0)).h_full().flex().ml_auto().child(
             div()
                 .id("info-like")
                 .my_auto()
-                .rounded_sm()
+                .rounded_full()
+                .border_1()
+                .border_color(rgba(0x00_00_00_00))
                 .p(px(4.0))
                 .cursor_pointer()
-                .hover(|this| this.bg(theme.button_secondary_hover))
-                .active(|this| this.bg(theme.button_secondary_active))
+                .hover(move |s| meliora_ui_core::glass::droplet_hover(s, dark))
+                .active(move |s| meliora_ui_core::glass::droplet_active(s, dark))
                 .child(
                     icon(if is_liked_filled { STAR_FILLED } else { STAR })
                         .size(ICON_SM)
@@ -597,6 +626,49 @@ impl InfoSection {
     /// One artwork element for the whole detail transition. Use the same
     /// render-cache size and image identity as the final detail artwork.
     pub(super) fn render_morph_cover(&self,width:f32,height:f32,radius:f32,right_fade:f32,cx:&App) -> AnyElement {
+        if let Some(ready) = crate::ui::immersive::dynamic_cover::ready_for_current(cx)
+            && self.current_track_path.as_deref() == Some(ready.track_path.as_ref())
+        {
+            let frame = ready.poster_frame;
+            return div()
+                .id("now-playing-shared-cover")
+                .w(px(width))
+                .h(px(height))
+                .rounded(px(radius))
+                .overflow_hidden()
+                .child(if right_fade > 0.001 {
+                    let corners = Corners {
+                        top_left: px(radius),
+                        top_right: px(radius),
+                        bottom_right: px(radius),
+                        bottom_left: px(radius),
+                    };
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            let image_bounds =
+                                ObjectFit::Cover.get_bounds(bounds, frame.size(0));
+                            let _ = window.paint_image_with_right_fade(
+                                bounds,
+                                image_bounds,
+                                corners,
+                                frame.clone(),
+                                0,
+                                right_fade,
+                            );
+                        },
+                    )
+                    .size_full()
+                    .into_any_element()
+                } else {
+                    img(frame)
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .rounded(px(radius))
+                        .into_any_element()
+                })
+                .into_any_element();
+        }
         let theme=cx.global::<Theme>();
         let key=self.current_image_key(cx);
         div().id("now-playing-shared-cover").w(px(width)).h(px(height)).rounded(px(radius))
@@ -619,16 +691,22 @@ impl InfoSection {
         disc:Option<(f32,bool)>,
         cx: &App,
     ) -> AnyElement {
+        if floating_island {
+            self.island_cover_radius.set(corner_radius);
+        }
         let image_key = self.current_image_key(cx);
         let image_element_key = self.image_element_key;
         let theme = cx.global::<Theme>();
         let state = self.playback_info.playback_state.read(cx);
+        let has_dynamic = floating_island
+            && crate::ui::immersive::dynamic_cover::ready_for_current(cx).is_some();
 
         let has_image = image_key.is_some();
         let cover = div()
             .id("album-art")
+            .relative()
             .rounded(px(corner_radius))
-            .when(!has_image, |s| s.bg(theme.album_art_background))
+            .when(!has_image && !has_dynamic, |s| s.bg(theme.album_art_background))
             .shadow_sm()
             .when(*state == PlaybackState::Playing, |s| s.shadow_md())
             .w(px(cover_size))
@@ -704,6 +782,16 @@ impl InfoSection {
                             art.uncached().thumb()
                         }
                     },
+                )
+            })
+            .when(floating_island && has_dynamic, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(corner_radius))
+                        .overflow_hidden()
+                        .child(self.island_dynamic_cover.clone()),
                 )
             });
 

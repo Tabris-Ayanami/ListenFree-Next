@@ -15,10 +15,12 @@
 //! dropped on frame replacement, track switch, transition, setting toggle, or window hide.
 
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    rc::Rc,
+    sync::{Arc, LazyLock, Mutex},
 };
 
 #[cfg(any(test, all(windows, any(feature = "online", feature = "online_sources"))))]
@@ -27,21 +29,32 @@ use std::time::SystemTime;
 #[cfg(all(windows, any(feature = "online", feature = "online_sources")))]
 use std::time::Duration;
 
-#[cfg(windows)]
-use std::sync::{LazyLock, Mutex};
-
-use gpui::{App, Context, RenderImage, Window};
+use gpui::{
+    App, AppContext, Context, Entity, Global, IntoElement, ObjectFit, ParentElement, Render,
+    RenderImage, Styled, StyledImage, Window, div, img, px,
+};
+use meliora_core::sync::RecoveredMutex;
+use meliora_playback::thread::PlaybackState;
+use meliora_settings::SettingsGlobal;
+use meliora_ui_core::components::managed_image::queue_orphan_tile_drop;
 
 #[cfg(windows)]
 use futures::StreamExt;
 #[cfg(windows)]
-use gpui::Task;
+use gpui::{Subscription, Task};
+#[cfg(windows)]
+use meliora_core::sync::RecoveredRwLock;
 #[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 #[cfg(windows)]
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(windows)]
 use std::time::Instant;
+
+use crate::ui::{
+    models::{Models, PlaybackInfo},
+    util::reduced_motion_enabled,
+};
 
 #[cfg(windows)]
 use crate::ui::{
@@ -67,11 +80,18 @@ const MAX_HLS_SEGMENTS: usize = 24;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 #[cfg(all(windows, any(feature = "online", feature = "online_sources")))]
 const TOTAL_FETCH_TIMEOUT: Duration = Duration::from_secs(25);
+#[cfg(all(windows, any(feature = "online", feature = "online_sources")))]
+const CANDIDATE_RACE_BATCH: usize = 3;
 #[cfg(windows)]
 const NEGATIVE_CACHE_CAP: usize = 512;
 
 #[cfg(windows)]
 static WORKER_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(windows)]
+static DYNAMIC_COVER_REVISION: AtomicU64 = AtomicU64::new(1);
+
+static DETECTED_STOREFRONT: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
 
 #[cfg(windows)]
 static NEGATIVE_CACHE: LazyLock<Mutex<HashSet<String>>> =
@@ -82,7 +102,7 @@ static DYNAMIC_COVER_HTTP: LazyLock<zed_reqwest::Client> = LazyLock::new(|| {
     zed_reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(6))
         .timeout(REQUEST_TIMEOUT)
-        .pool_max_idle_per_host(2)
+        .pool_max_idle_per_host(4)
         .pool_idle_timeout(Duration::from_secs(30))
         .user_agent(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
@@ -289,12 +309,13 @@ pub(crate) fn parse_m3u8_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> 
 }
 
 /// Selects the best Windows-Media-Foundation-friendly variant playlist from an HLS master playlist.
-/// Prefers H.264 (`avc1`) over HEVC (`hvc1`/`hev1`) and square resolution near 720×720.
+/// Prefers H.264 (`avc1`) over HEVC (`hvc1`/`hev1`) and crisp square `512..=800` variants first
+/// (fast ~1.5–4 MB download) before falling back to larger `1080+` or smaller variants.
 #[allow(dead_code)]
 pub(crate) fn select_hls_variant_url(master_m3u8: &str, base_url: &str) -> Option<String> {
     let base = url::Url::parse(base_url).ok()?;
     let lines: Vec<&str> = master_m3u8.lines().map(str::trim).collect();
-    let mut best: Option<((u8, u8, i32, u64), String)> = None;
+    let mut best: Option<((u8, u8, u8, i32, u64), String)> = None;
     let mut saw_stream_inf = false;
 
     let mut i = 0usize;
@@ -327,15 +348,26 @@ pub(crate) fn select_hls_variant_url(master_m3u8: &str, base_url: &str) -> Optio
                         })
                         .unwrap_or((720, 720));
                     let non_square_penalty: u8 = u8::from(w != h);
-                    let size_distance = if w > 1280 {
-                        (w as i32 - 720) + 1000
+                    let size_tier: u8 = if (512..=800).contains(&w) {
+                        0
+                    } else if w > 800 && w <= 1280 {
+                        1
+                    } else if w < 512 {
+                        2
                     } else {
-                        (w as i32 - 720).abs()
+                        3
                     };
+                    let size_distance = (w as i32 - 720).abs();
                     let bandwidth = parse_m3u8_attr(attrs, "BANDWIDTH")
                         .and_then(|b| b.parse::<u64>().ok())
                         .unwrap_or(0);
-                    let score = (codec_rank, non_square_penalty, size_distance, bandwidth);
+                    let score = (
+                        codec_rank,
+                        non_square_penalty,
+                        size_tier,
+                        size_distance,
+                        bandwidth,
+                    );
                     if best.as_ref().is_none_or(|(best_score, _)| score < *best_score) {
                         best = Some((score, resolved.into()));
                     }
@@ -527,9 +559,47 @@ pub(crate) fn plan_hls_fetches(segments: &HlsSegments) -> Vec<HlsFetchOp> {
     ops
 }
 
+#[allow(dead_code)]
+fn detected_storefront() -> Option<String> {
+    DETECTED_STOREFRONT.lock_recovered().clone()
+}
+
+fn record_detected_storefront(storefront: &str) {
+    if (2..=5).contains(&storefront.len())
+        && storefront
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b == b'-')
+    {
+        *DETECTED_STOREFRONT.lock_recovered() = Some(storefront.to_owned());
+    }
+}
+
+/// Rewrites `https://music.apple.com/us/album/...` upfront to the process-cached
+/// geo-storefront (e.g. `cn`) so subsequent album fetches avoid a wasted redirect round-trip.
+#[allow(dead_code)]
+pub(crate) fn apply_storefront_to_url(url_str: &str, storefront: &str) -> String {
+    if storefront.is_empty() || storefront.eq_ignore_ascii_case("us") {
+        return url_str.to_owned();
+    }
+    let Ok(mut parsed) = url::Url::parse(url_str) else {
+        return url_str.to_owned();
+    };
+    if parsed.scheme() != "https" || parsed.host_str() != Some("music.apple.com") {
+        return url_str.to_owned();
+    }
+    let path = parsed.path().to_owned();
+    if path.len() >= "/us/album/".len() && path[.."/us/album/".len()].eq_ignore_ascii_case("/us/album/") {
+        let rest = &path["/us/".len()..];
+        parsed.set_path(&format!("/{storefront}/{rest}"));
+        return parsed.into();
+    }
+    url_str.to_owned()
+}
+
 /// Detects Apple Music geo-storefront 302 redirects (e.g. `music.apple.com/us/album/<slug>/<id>`
-/// redirecting to `music.apple.com/cn` and dropping `/album/<id>`), and builds the rewritten
-/// storefront album URL `https://music.apple.com/<storefront>/album/<id>`.
+/// redirecting to `music.apple.com/cn` and dropping `/album/<id>`), caches the detected storefront
+/// process-wide, and builds the rewritten storefront album URL
+/// `https://music.apple.com/<storefront>/album/<id>`.
 #[allow(dead_code)]
 pub(crate) fn rewrite_storefront_redirect(
     requested_url: &str,
@@ -570,6 +640,7 @@ pub(crate) fn rewrite_storefront_redirect(
     if requested_url.starts_with(&rewritten) {
         return None;
     }
+    record_detected_storefront(&storefront);
     Some(rewritten)
 }
 
@@ -998,20 +1069,48 @@ async fn fetch_bytes_capped(
         .map(|(buf, _)| buf)
 }
 
+/// Deduplicates ranked album-match candidates followed by song-fallback candidates,
+/// preserving album-match priority first and deduplicating by `collection_id` and `view_url`.
+#[allow(dead_code)]
+pub(crate) fn dedup_candidates(
+    album_candidates: Vec<AlbumCandidate>,
+    song_candidates: Vec<AlbumCandidate>,
+) -> Vec<AlbumCandidate> {
+    let mut seen_ids: HashSet<u64> = HashSet::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    let mut out: Vec<AlbumCandidate> =
+        Vec::with_capacity(album_candidates.len() + song_candidates.len());
+    for cand in album_candidates.into_iter().chain(song_candidates) {
+        if let Some(id) = cand.collection_id
+            && !seen_ids.insert(id)
+        {
+            continue;
+        }
+        if !seen_urls.insert(cand.view_url.clone()) {
+            continue;
+        }
+        out.push(cand);
+    }
+    out
+}
+
 #[cfg(all(windows, any(feature = "online", feature = "online_sources")))]
 async fn fetch_album_motion_mp4(
     client: &zed_reqwest::Client,
     candidate: &AlbumCandidate,
 ) -> Result<Vec<u8>, FetchError> {
+    let initial_url = detected_storefront()
+        .map(|sf| apply_storefront_to_url(&candidate.view_url, &sf))
+        .unwrap_or_else(|| candidate.view_url.clone());
     let (mut html_bytes, final_url) =
-        fetch_bytes_capped_ex(client, &candidate.view_url, MAX_HTML_BYTES, None).await?;
+        fetch_bytes_capped_ex(client, &initial_url, MAX_HTML_BYTES, None).await?;
     if let Some(retry_url) = rewrite_storefront_redirect(
-        &candidate.view_url,
+        &initial_url,
         final_url.as_str(),
         candidate.collection_id,
     ) {
         tracing::debug!(
-            requested = %candidate.view_url,
+            requested = %initial_url,
             redirected = %final_url,
             retry = %retry_url,
             "dynamic_cover: geo-storefront redirect dropped /album/, retrying storefront album URL"
@@ -1097,101 +1196,112 @@ async fn fetch_online_motion_mp4(
     title: &str,
 ) -> Result<Vec<u8>, FetchError> {
     let client = &*DYNAMIC_COVER_HTTP;
-    let mut tried_ids: HashSet<u64> = HashSet::new();
     let mut saw_transient = false;
 
-    // Stage 1: strong album match when album tag is present.
-    if !album.trim().is_empty() {
-        let album_term = format!("{} {}", artist.trim(), album.trim());
-        let album_term = album_term.trim();
-        if !album_term.is_empty() {
-            match search_itunes(client, album_term, "album", "8").await {
-                Ok(results) => {
-                    let candidates = rank_album_candidates(&results, artist, album);
-                    tracing::debug!(
-                        artist,
-                        album,
-                        candidates = candidates.len(),
-                        "dynamic_cover: album search ranked candidates"
-                    );
-                    for cand in candidates {
-                        if let Some(id) = cand.collection_id {
-                            tried_ids.insert(id);
-                        }
-                        match fetch_album_motion_mp4(client, &cand).await {
-                            Ok(bytes) => return Ok(bytes),
-                            Err(FetchError::Transient(reason)) => {
-                                saw_transient = true;
-                                tracing::debug!(
-                                    url = %cand.view_url,
-                                    reason,
-                                    "dynamic_cover: transient failure fetching album candidate"
-                                );
-                            }
-                            Err(FetchError::NotFound(reason)) => {
-                                tracing::debug!(
-                                    url = %cand.view_url,
-                                    reason,
-                                    "dynamic_cover: album candidate has no motion cover"
-                                );
-                            }
-                        }
-                    }
-                }
-                Err(FetchError::Transient(reason)) => {
-                    saw_transient = true;
-                    tracing::debug!(artist, album, reason, "dynamic_cover: album search transient error");
-                }
-                Err(FetchError::NotFound(_)) => {}
-            }
-        }
-    }
+    let album_term = (!album.trim().is_empty())
+        .then(|| format!("{} {}", artist.trim(), album.trim()).trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let song_term = (!title.trim().is_empty())
+        .then(|| format!("{} {}", artist.trim(), title.trim()).trim().to_owned())
+        .filter(|s| !s.is_empty());
 
-    // Stage 2: song fallback (handles missing, generic/compilation albums such as "Pop (Explicit)",
-    // or matched album pages without motionDetailSquare).
-    let song_term = format!("{} {}", artist.trim(), title.trim());
-    let song_term = song_term.trim();
-    if !title.trim().is_empty() && !song_term.is_empty() {
-        match search_itunes(client, song_term, "song", "15").await {
-            Ok(results) => {
-                let candidates = rank_song_fallback_candidates(&results, artist, title);
-                tracing::debug!(
-                    artist,
-                    title,
-                    candidates = candidates.len(),
-                    "dynamic_cover: song fallback ranked distinct album candidates"
-                );
-                for cand in candidates {
-                    if let Some(id) = cand.collection_id
-                        && !tried_ids.insert(id)
-                    {
-                        continue;
-                    }
-                    match fetch_album_motion_mp4(client, &cand).await {
-                        Ok(bytes) => return Ok(bytes),
-                        Err(FetchError::Transient(reason)) => {
-                            saw_transient = true;
-                            tracing::debug!(
-                                url = %cand.view_url,
-                                reason,
-                                "dynamic_cover: transient failure fetching song-fallback candidate"
-                            );
-                        }
-                        Err(FetchError::NotFound(reason)) => {
-                            tracing::debug!(
-                                url = %cand.view_url,
-                                reason,
-                                "dynamic_cover: song-fallback candidate has no motion cover"
-                            );
-                        }
-                    }
+    // Run entity=album and entity=song iTunes Search calls in parallel when both are eligible.
+    let album_fut = async {
+        match album_term.as_deref() {
+            Some(term) => Some(search_itunes(client, term, "album", "8").await),
+            None => None,
+        }
+    };
+    let song_fut = async {
+        match song_term.as_deref() {
+            Some(term) => Some(search_itunes(client, term, "song", "15").await),
+            None => None,
+        }
+    };
+    let (album_search, song_search) = tokio::join!(album_fut, song_fut);
+
+    let album_candidates = match album_search {
+        Some(Ok(results)) => {
+            let candidates = rank_album_candidates(&results, artist, album);
+            tracing::debug!(
+                artist,
+                album,
+                candidates = candidates.len(),
+                "dynamic_cover: album search ranked candidates"
+            );
+            candidates
+        }
+        Some(Err(FetchError::Transient(reason))) => {
+            saw_transient = true;
+            tracing::debug!(
+                artist,
+                album,
+                reason,
+                "dynamic_cover: album search transient error"
+            );
+            Vec::new()
+        }
+        _ => Vec::new(),
+    };
+
+    let song_candidates = match song_search {
+        Some(Ok(results)) => {
+            let candidates = rank_song_fallback_candidates(&results, artist, title);
+            tracing::debug!(
+                artist,
+                title,
+                candidates = candidates.len(),
+                "dynamic_cover: song fallback ranked distinct album candidates"
+            );
+            candidates
+        }
+        Some(Err(FetchError::Transient(reason))) => {
+            saw_transient = true;
+            tracing::debug!(
+                artist,
+                title,
+                reason,
+                "dynamic_cover: song search transient error"
+            );
+            Vec::new()
+        }
+        _ => Vec::new(),
+    };
+
+    let candidates = dedup_candidates(album_candidates, song_candidates);
+    for batch in candidates.chunks(CANDIDATE_RACE_BATCH) {
+        let mut set = tokio::task::JoinSet::new();
+        for cand in batch.iter().cloned() {
+            let client = client.clone();
+            set.spawn(async move {
+                let url = cand.view_url.clone();
+                let res = fetch_album_motion_mp4(&client, &cand).await;
+                (url, res)
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok((_url, Ok(bytes))) => {
+                    set.abort_all();
+                    return Ok(bytes);
                 }
+                Ok((url, Err(FetchError::Transient(reason)))) => {
+                    saw_transient = true;
+                    tracing::debug!(
+                        url = %url,
+                        reason,
+                        "dynamic_cover: transient failure fetching candidate"
+                    );
+                }
+                Ok((url, Err(FetchError::NotFound(reason)))) => {
+                    tracing::debug!(
+                        url = %url,
+                        reason,
+                        "dynamic_cover: candidate has no motion cover"
+                    );
+                }
+                Err(_) => {}
             }
-            Err(FetchError::Transient(reason)) => {
-                saw_transient = true;
-                tracing::debug!(artist, title, reason, "dynamic_cover: song search transient error");
-            }
-            Err(FetchError::NotFound(_)) => {}
         }
     }
 
@@ -1204,13 +1314,11 @@ async fn fetch_online_motion_mp4(
 
 #[cfg(windows)]
 fn negative_cache_contains(key: &str) -> bool {
-    use meliora_core::sync::RecoveredMutex;
     NEGATIVE_CACHE.lock_recovered().contains(key)
 }
 
 #[cfg(windows)]
 fn negative_cache_insert(key: String) {
-    use meliora_core::sync::RecoveredMutex;
     let mut cache = NEGATIVE_CACHE.lock_recovered();
     if cache.len() >= NEGATIVE_CACHE_CAP {
         cache.clear();
@@ -1348,6 +1456,434 @@ async fn resolve_dynamic_cover_path(
     }
 }
 
+/// Published dynamic cover state shared across Now Playing, GlobalBackground,
+/// and the Floating Island cover slot.
+#[derive(Clone)]
+pub(crate) struct DynamicCoverReady {
+    pub(crate) track_path: Arc<Path>,
+    pub(crate) mp4_path: PathBuf,
+    pub(crate) poster_frame: Arc<RenderImage>,
+    pub(crate) revision: u64,
+}
+
+struct DynamicCoverHubGlobal(Entity<DynamicCoverHub>);
+impl Global for DynamicCoverHubGlobal {}
+
+/// Initializes the process-wide `DynamicCoverHub` global entity (no-op if already set).
+pub(crate) fn init_hub(cx: &mut App) {
+    if cx.try_global::<DynamicCoverHubGlobal>().is_some() {
+        return;
+    }
+    let entity = DynamicCoverHub::new(cx);
+    cx.set_global(DynamicCoverHubGlobal(entity));
+}
+
+pub(crate) fn hub(cx: &App) -> Option<Entity<DynamicCoverHub>> {
+    cx.try_global::<DynamicCoverHubGlobal>().map(|g| g.0.clone())
+}
+
+pub(crate) fn ready_for_path(path: &Path, cx: &App) -> Option<DynamicCoverReady> {
+    if !cx
+        .global::<SettingsGlobal>()
+        .model
+        .read(cx)
+        .interface
+        .dynamic_artwork_enabled
+        || reduced_motion_enabled(cx)
+    {
+        return None;
+    }
+    hub(cx)?.read(cx).ready_for_path(path)
+}
+
+pub(crate) fn ready_for_current(cx: &App) -> Option<DynamicCoverReady> {
+    let playback = cx.global::<PlaybackInfo>();
+    if *playback.playback_state.read(cx) == PlaybackState::Stopped {
+        return None;
+    }
+    let path = playback.current_track.read(cx).as_ref()?.get_path().clone();
+    ready_for_path(path.as_path(), cx)
+}
+
+#[cfg(windows)]
+fn extract_poster_frame(mp4_path: &Path) -> Option<Arc<RenderImage>> {
+    let mut source = crate::ui::video_mf::Source::open(mp4_path).ok()?;
+    let sample = source.next().ok()??;
+    let (w, h, bytes) = source.pixels(sample).ok()?;
+    let pixels = image::RgbaImage::from_raw(w, h, bytes)?;
+    Some(Arc::new(RenderImage::new(smallvec::smallvec![
+        image::Frame::new(pixels)
+    ])))
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HubQuery {
+    track_path: Arc<Path>,
+    title: String,
+    artist: String,
+    album: String,
+}
+
+/// Process-wide dynamic cover coordinator: resolves sidecar/online motion artwork
+/// for the active track, decodes its first BGRA poster frame off-thread via Media Foundation,
+/// and publishes `DynamicCoverReady` so Main Page, Floating Island, and Now Playing stay synced.
+pub(crate) struct DynamicCoverHub {
+    ready: Option<DynamicCoverReady>,
+    #[cfg(windows)]
+    current_path: Option<Arc<Path>>,
+    #[cfg(windows)]
+    metadata_for_current_track: bool,
+    #[cfg(windows)]
+    active_query: Option<HubQuery>,
+    #[cfg(windows)]
+    resolve_done: bool,
+    #[cfg(windows)]
+    resolve_task: Option<Task<()>>,
+    #[cfg(windows)]
+    resolve_generation: u64,
+    #[cfg(windows)]
+    queue_item_subscription: Option<Subscription>,
+    #[cfg(windows)]
+    queue_item_path: Option<PathBuf>,
+}
+
+impl Drop for DynamicCoverHub {
+    fn drop(&mut self) {
+        if let Some(old) = self.ready.take() {
+            queue_orphan_tile_drop(old.poster_frame);
+        }
+    }
+}
+
+impl DynamicCoverHub {
+    fn new(cx: &mut App) -> Entity<Self> {
+        cx.new(|cx| {
+            #[cfg(windows)]
+            {
+                let playback = cx.global::<PlaybackInfo>().clone();
+                let (metadata_entity, queue_entity) = {
+                    let models = cx.global::<Models>();
+                    (models.metadata.clone(), models.queue.clone())
+                };
+                let settings = cx.global::<SettingsGlobal>().model.clone();
+
+                cx.observe(&playback.current_track, |this: &mut Self, _, cx| {
+                    this.on_track_changed(cx);
+                })
+                .detach();
+                cx.observe(&playback.playback_state, |this: &mut Self, _, cx| {
+                    this.sync(cx);
+                })
+                .detach();
+                cx.observe(&metadata_entity, |this: &mut Self, _, cx| {
+                    this.metadata_for_current_track = true;
+                    this.sync(cx);
+                })
+                .detach();
+                cx.observe(&queue_entity, |this: &mut Self, _, cx| {
+                    this.sync(cx);
+                })
+                .detach();
+                cx.observe(&settings, |this: &mut Self, _, cx| {
+                    this.sync(cx);
+                })
+                .detach();
+
+                let initial_path = playback
+                    .current_track
+                    .read(cx)
+                    .as_ref()
+                    .map(|t| Arc::<Path>::from(t.get_path().as_path()));
+                let initial_meta = metadata_entity.read(cx);
+                let has_initial_meta = initial_meta.name.is_some()
+                    || initial_meta.artist.is_some()
+                    || initial_meta.album.is_some();
+
+                let mut this = Self {
+                    ready: None,
+                    current_path: initial_path,
+                    metadata_for_current_track: has_initial_meta,
+                    active_query: None,
+                    resolve_done: false,
+                    resolve_task: None,
+                    resolve_generation: 0,
+                    queue_item_subscription: None,
+                    queue_item_path: None,
+                };
+                this.sync(cx);
+                this
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = cx;
+                Self { ready: None }
+            }
+        })
+    }
+
+    fn ready_for_path(&self, path: &Path) -> Option<DynamicCoverReady> {
+        self.ready
+            .as_ref()
+            .filter(|r| r.track_path.as_ref() == path)
+            .cloned()
+    }
+
+    #[cfg(windows)]
+    fn clear_resolution_state(&mut self, cx: &mut Context<Self>) {
+        self.resolve_task = None;
+        self.resolve_generation = self.resolve_generation.wrapping_add(1);
+        self.active_query = None;
+        self.resolve_done = false;
+        self.queue_item_subscription = None;
+        self.queue_item_path = None;
+        if let Some(old) = self.ready.take() {
+            queue_orphan_tile_drop(old.poster_frame);
+            cx.notify();
+        }
+    }
+
+    #[cfg(windows)]
+    fn on_track_changed(&mut self, cx: &mut Context<Self>) {
+        let next_path = cx
+            .global::<PlaybackInfo>()
+            .current_track
+            .read(cx)
+            .as_ref()
+            .map(|t| Arc::<Path>::from(t.get_path().as_path()));
+        if next_path == self.current_path {
+            self.sync(cx);
+            return;
+        }
+        self.current_path = next_path;
+        self.metadata_for_current_track = false;
+        self.clear_resolution_state(cx);
+        self.sync(cx);
+    }
+
+    #[cfg(windows)]
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        let playback = cx.global::<PlaybackInfo>();
+        let stopped = *playback.playback_state.read(cx) == PlaybackState::Stopped;
+        let enabled = cx
+            .global::<SettingsGlobal>()
+            .model
+            .read(cx)
+            .interface
+            .dynamic_artwork_enabled
+            && !reduced_motion_enabled(cx);
+        let live_path = playback
+            .current_track
+            .read(cx)
+            .as_ref()
+            .map(|t| Arc::<Path>::from(t.get_path().as_path()));
+
+        if stopped || !enabled {
+            self.clear_resolution_state(cx);
+            return;
+        }
+        let Some(track_path) = live_path else {
+            self.current_path = None;
+            self.metadata_for_current_track = false;
+            self.clear_resolution_state(cx);
+            return;
+        };
+        if self.current_path.as_ref() != Some(&track_path) {
+            self.current_path = Some(track_path.clone());
+            self.metadata_for_current_track = false;
+            self.clear_resolution_state(cx);
+        }
+        // Already resolved and decoded for the active track.
+        if self
+            .ready
+            .as_ref()
+            .is_some_and(|r| r.track_path == track_path)
+        {
+            return;
+        }
+
+        let queue_slot = {
+            let queue = cx.global::<Models>().queue.read(cx);
+            queue
+                .data
+                .read_recovered()
+                .get(queue.position)
+                .filter(|item| item.get_path().as_path() == track_path.as_ref())
+                .cloned()
+        };
+        let mut ui_data = None;
+        if let Some(item) = queue_slot {
+            let data_entity = crate::ui::queue_metadata::queue_ui_data(cx, &item);
+            ui_data = data_entity.read(cx).clone();
+            if self.queue_item_path.as_deref() != Some(track_path.as_ref()) {
+                self.queue_item_path = Some(track_path.to_path_buf());
+                let expected = track_path.clone();
+                self.queue_item_subscription = Some(cx.observe(&data_entity, move |this, _, cx| {
+                    if this.current_path.as_ref() == Some(&expected) {
+                        this.sync(cx);
+                    }
+                }));
+            }
+        } else if self.queue_item_path.is_some() {
+            self.queue_item_path = None;
+            self.queue_item_subscription = None;
+        }
+
+        #[cfg(feature = "online_sources")]
+        let catalog = crate::ui::library::mixed_catalog::current_catalog(cx);
+
+        let (meta_title, meta_artist, meta_album) = if self.metadata_for_current_track {
+            let meta = cx.global::<Models>().metadata.read(cx);
+            (
+                meta.name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                meta.artist
+                    .as_deref()
+                    .or(meta.album_artist.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                meta.album
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            )
+        } else {
+            (None, None, None)
+        };
+
+        let ui_title = ui_data
+            .as_ref()
+            .and_then(|d| d.name.as_ref())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let ui_artist = ui_data
+            .as_ref()
+            .and_then(|d| d.artist_name.as_ref())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        #[cfg(feature = "online_sources")]
+        let title = meta_title
+            .or(ui_title)
+            .or_else(|| {
+                catalog
+                    .as_ref()
+                    .map(|c| c.title.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        #[cfg(not(feature = "online_sources"))]
+        let title = meta_title.or(ui_title).unwrap_or_default();
+
+        #[cfg(feature = "online_sources")]
+        let artist = meta_artist
+            .or(ui_artist)
+            .or_else(|| {
+                catalog
+                    .as_ref()
+                    .map(|c| c.artist.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        #[cfg(not(feature = "online_sources"))]
+        let artist = meta_artist.or(ui_artist).unwrap_or_default();
+
+        #[cfg(feature = "online_sources")]
+        let album = meta_album
+            .or_else(|| {
+                catalog
+                    .as_ref()
+                    .map(|c| c.album.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        #[cfg(not(feature = "online_sources"))]
+        let album = meta_album.unwrap_or_default();
+
+        if meliora_core::media::is_http_path(&track_path)
+            && title.is_empty()
+            && artist.is_empty()
+            && album.is_empty()
+        {
+            return;
+        }
+
+        let next_query = HubQuery {
+            track_path: track_path.clone(),
+            title,
+            artist,
+            album,
+        };
+        if self.active_query.as_ref() == Some(&next_query)
+            && (self.resolve_done || self.resolve_task.is_some())
+        {
+            return;
+        }
+
+        self.active_query = Some(next_query.clone());
+        self.resolve_done = false;
+        self.resolve_generation = self.resolve_generation.wrapping_add(1);
+        let generation = self.resolve_generation;
+        self.resolve_task = Some(cx.spawn(async move |weak, cx| {
+            let q = next_query;
+            let job = meliora_core::RUNTIME.spawn(async move {
+                let mp4_path = resolve_dynamic_cover_path(
+                    Some(q.track_path.to_path_buf()),
+                    q.artist,
+                    q.album,
+                    q.title,
+                )
+                .await?;
+                let poster_path = mp4_path.clone();
+                let poster_frame = meliora_core::RUNTIME
+                    .spawn_blocking(move || extract_poster_frame(&poster_path))
+                    .await
+                    .ok()
+                    .flatten()?;
+                Some((q.track_path, mp4_path, poster_frame))
+            });
+            struct AbortOnDrop(tokio::task::AbortHandle);
+            impl Drop for AbortOnDrop {
+                fn drop(&mut self) {
+                    self.0.abort();
+                }
+            }
+            let _abort = AbortOnDrop(job.abort_handle());
+            let resolved = job.await.ok().flatten();
+            let _ = weak.update(cx, |this, cx| {
+                if this.resolve_generation != generation {
+                    return;
+                }
+                this.resolve_task = None;
+                this.resolve_done = true;
+                if let Some((track_path, mp4_path, poster_frame)) = resolved {
+                    let revision = DYNAMIC_COVER_REVISION.fetch_add(1, Ordering::Relaxed);
+                    let next = DynamicCoverReady {
+                        track_path,
+                        mp4_path,
+                        poster_frame,
+                        revision,
+                    };
+                    if let Some(old) = this.ready.replace(next) {
+                        queue_orphan_tile_drop(old.poster_frame);
+                    }
+                    cx.notify();
+                }
+            });
+        }));
+    }
+}
+
 #[cfg(windows)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TrackQuery {
@@ -1479,6 +2015,22 @@ impl DynamicCoverController {
             self.query = Some(next_query.clone());
         }
 
+        // Check DynamicCoverHub BEFORE starting any resolve_task so already-resolved
+        // motion artwork starts Worker::start_loop on Frame 0 with zero redundant lookup.
+        let hub_ready = next_query
+            .path
+            .as_deref()
+            .and_then(|p| ready_for_path(p, cx));
+        let hub_poster = hub_ready.as_ref().map(|r| r.poster_frame.clone());
+        if self.resolved_path.is_none()
+            && let Some(ready) = hub_ready
+        {
+            self.resolve_task = None;
+            self.resolve_generation = self.resolve_generation.wrapping_add(1);
+            self.resolve_done = true;
+            self.resolved_path = Some(ready.mp4_path);
+        }
+
         if !self.resolve_done && self.resolve_task.is_none() {
             let generation = self.resolve_generation;
             let q = next_query;
@@ -1557,7 +2109,9 @@ impl DynamicCoverController {
             }
         }
 
-        self.frame.clone()
+        self.frame
+            .clone()
+            .or_else(|| (!self.failed).then_some(hub_poster).flatten())
     }
 }
 
@@ -1582,6 +2136,299 @@ impl DynamicCoverController {
         _cx: &mut Context<ImmersiveView>,
     ) -> Option<Arc<RenderImage>> {
         None
+    }
+}
+
+/// Lightweight looping video decoder for the Floating Island `#album-art` cover slot.
+/// Suspends immediately when Now Playing opens, playback pauses/stops, window hides,
+/// or track changes so at most one dynamic cover decoder runs at a time.
+#[cfg(windows)]
+#[derive(Default)]
+pub(crate) struct IslandDynamicCoverPlayer {
+    mp4_path: Option<PathBuf>,
+    worker: Option<Worker>,
+    wake_task: Option<Task<()>>,
+    worker_generation: u64,
+    frame: Option<Arc<RenderImage>>,
+    resume_ms: u64,
+    failed: bool,
+}
+
+#[cfg(windows)]
+impl Drop for IslandDynamicCoverPlayer {
+    fn drop(&mut self) {
+        if let Some(old) = self.frame.take() {
+            queue_orphan_tile_drop(old);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl IslandDynamicCoverPlayer {
+    pub fn suspend(&mut self, cx: &mut App) {
+        self.worker_generation = 0;
+        self.wake_task = None;
+        if let Some(worker) = self.worker.take() {
+            self.resume_ms = worker.position_ms();
+        }
+        if let Some(old) = self.frame.take() {
+            cx.defer(move |cx| cx.drop_image(old, None));
+        }
+    }
+
+    pub fn suspend_with_window(&mut self, window: &mut Window, _cx: &mut App) {
+        self.worker_generation = 0;
+        self.wake_task = None;
+        if let Some(worker) = self.worker.take() {
+            self.resume_ms = worker.position_ms();
+        }
+        if let Some(old) = self.frame.take() {
+            let _ = window.drop_image(old);
+        }
+    }
+
+    pub fn reset_track(&mut self, cx: &mut App) {
+        self.suspend(cx);
+        self.mp4_path = None;
+        self.resume_ms = 0;
+        self.failed = false;
+    }
+
+    fn retire_if_terminal(&mut self, generation: u64, cx: &mut App) {
+        if generation != self.worker_generation {
+            return;
+        }
+        if let Some(status) = self.worker.as_ref().and_then(Worker::terminal_status) {
+            if let Some(worker) = self.worker.take() {
+                self.resume_ms = worker.position_ms();
+            }
+            self.wake_task = None;
+            if matches!(status, Status::Failed(_)) {
+                self.failed = true;
+            }
+            if let Some(old) = self.frame.take() {
+                cx.defer(move |cx| cx.drop_image(old, None));
+            }
+        }
+    }
+
+    pub fn render(
+        &mut self,
+        mp4_path: &Path,
+        window: &mut Window,
+        cx: &mut Context<IslandDynamicCoverView>,
+    ) -> Option<Arc<RenderImage>> {
+        let hwnd = HasWindowHandle::window_handle(window)
+            .ok()
+            .and_then(|h| match h.as_raw() {
+                RawWindowHandle::Win32(w) => Some(w.hwnd.get() as usize),
+                _ => None,
+            });
+        let Some(hwnd) = hwnd.filter(|&h| video_worker::visible(h)) else {
+            self.suspend_with_window(window, cx);
+            return None;
+        };
+
+        if self.mp4_path.as_deref() != Some(mp4_path) {
+            self.suspend_with_window(window, cx);
+            self.mp4_path = Some(mp4_path.to_path_buf());
+            self.resume_ms = 0;
+            self.failed = false;
+        }
+
+        if let Some(worker) = &self.worker {
+            let (status, frame) = worker.take();
+            self.resume_ms = worker.position_ms();
+            if matches!(status, Status::Failed(_) | Status::Suspended) {
+                self.worker = None;
+                self.wake_task = None;
+                if matches!(status, Status::Failed(_)) {
+                    self.failed = true;
+                }
+                if let Some(old) = self.frame.take() {
+                    let _ = window.drop_image(old);
+                }
+            }
+            if let Some(frame) = frame
+                && let Some(old) = self.frame.replace(frame)
+            {
+                let _ = window.drop_image(old);
+            }
+        }
+
+        if self.worker.is_none() && !self.failed {
+            match Worker::start_loop(
+                mp4_path.to_path_buf(),
+                Clock::new(self.resume_ms, true, 0, Instant::now()),
+                hwnd,
+            ) {
+                Ok((worker, mut rx)) => {
+                    self.worker = Some(worker);
+                    self.worker_generation = WORKER_GENERATION.fetch_add(1, Ordering::Relaxed);
+                    let generation = self.worker_generation;
+                    self.wake_task = Some(cx.spawn(async move |weak, cx| {
+                        while rx.next().await.is_some() {
+                            if weak
+                                .update(cx, |this, cx| {
+                                    this.player.retire_if_terminal(generation, cx);
+                                    cx.notify();
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }));
+                }
+                Err(_) => {
+                    self.failed = true;
+                }
+            }
+        }
+
+        self.frame.clone()
+    }
+}
+
+#[cfg(not(windows))]
+#[derive(Default)]
+pub(crate) struct IslandDynamicCoverPlayer;
+
+#[cfg(not(windows))]
+impl IslandDynamicCoverPlayer {
+    pub fn suspend(&mut self, _cx: &mut App) {}
+    pub fn suspend_with_window(&mut self, _window: &mut Window, _cx: &mut App) {}
+    pub fn reset_track(&mut self, _cx: &mut App) {}
+    pub fn render(
+        &mut self,
+        _mp4_path: &Path,
+        _window: &mut Window,
+        _cx: &mut Context<IslandDynamicCoverView>,
+    ) -> Option<Arc<RenderImage>> {
+        None
+    }
+}
+
+/// Self-contained GPUI child view mounted inside Floating Island `#album-art`
+/// so `InfoSection::render_cover_slot` stays immutable while live video playback
+/// gets full `&mut self, window, cx` access and instant suspension on immersive entry.
+pub(crate) struct IslandDynamicCoverView {
+    player: IslandDynamicCoverPlayer,
+    corner_radius: Rc<Cell<f32>>,
+}
+
+impl IslandDynamicCoverView {
+    pub(crate) fn new(corner_radius: Rc<Cell<f32>>, cx: &mut App) -> Entity<Self> {
+        cx.new(|cx| {
+            let immersive = cx.global::<Models>().immersive.clone();
+            let playback = cx.global::<PlaybackInfo>().clone();
+            let settings = cx.global::<SettingsGlobal>().model.clone();
+
+            cx.observe(&immersive, |this: &mut Self, flag, cx| {
+                if *flag.read(cx) {
+                    this.player.suspend(cx);
+                }
+                cx.notify();
+            })
+            .detach();
+            cx.observe(&playback.playback_state, |this: &mut Self, state, cx| {
+                if *state.read(cx) != PlaybackState::Playing {
+                    this.player.suspend(cx);
+                }
+                cx.notify();
+            })
+            .detach();
+            cx.observe(&playback.current_track, |this: &mut Self, _, cx| {
+                this.player.reset_track(cx);
+                cx.notify();
+            })
+            .detach();
+            cx.observe(&settings, |this: &mut Self, model, cx| {
+                let s = &model.read(cx).interface;
+                if !s.dynamic_artwork_enabled || s.reduced_motion {
+                    this.player.suspend(cx);
+                }
+                cx.notify();
+            })
+            .detach();
+
+            if let Some(hub_entity) = hub(cx) {
+                cx.observe(&hub_entity, |this: &mut Self, _, cx| {
+                    if ready_for_current(cx).is_none() {
+                        this.player.reset_track(cx);
+                    }
+                    cx.notify();
+                })
+                .detach();
+            } else {
+                let weak = cx.weak_entity();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |_this, cx| {
+                        if let Some(hub_entity) = hub(cx) {
+                            cx.observe(&hub_entity, |this: &mut Self, _, cx| {
+                                if ready_for_current(cx).is_none() {
+                                    this.player.reset_track(cx);
+                                }
+                                cx.notify();
+                            })
+                            .detach();
+                            cx.notify();
+                        }
+                    });
+                });
+            }
+
+            Self {
+                player: IslandDynamicCoverPlayer::default(),
+                corner_radius,
+            }
+        })
+    }
+}
+
+impl Render for IslandDynamicCoverView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let radius = self.corner_radius.get();
+        let immersive = *cx.global::<Models>().immersive.read(cx);
+        let morphing = meliora_ui_core::canvas_background::detail_morph_active();
+        let playing = *cx.global::<PlaybackInfo>().playback_state.read(cx) == PlaybackState::Playing;
+        let reduced = reduced_motion_enabled(cx);
+        let enabled = cx
+            .global::<SettingsGlobal>()
+            .model
+            .read(cx)
+            .interface
+            .dynamic_artwork_enabled;
+
+        let ready = if !immersive && enabled && !reduced {
+            ready_for_current(cx)
+        } else {
+            None
+        };
+        let Some(ready) = ready else {
+            self.player.suspend_with_window(window, cx);
+            return div().size_full();
+        };
+
+        let frame = if playing && !morphing {
+            self.player
+                .render(&ready.mp4_path, window, cx)
+                .unwrap_or_else(|| ready.poster_frame.clone())
+        } else {
+            self.player.suspend_with_window(window, cx);
+            ready.poster_frame.clone()
+        };
+
+        div()
+            .size_full()
+            .rounded(px(radius))
+            .overflow_hidden()
+            .child(
+                img(frame)
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .rounded(px(radius)),
+            )
     }
 }
 
@@ -1867,5 +2714,93 @@ track.m4s
         assert_eq!(extract_motion_video_url(untrusted), None);
         let insecure = r#"{"motionDetailSquare":{"video":"http://mvod.itunes.apple.com/cover.mp4"}}"#;
         assert_eq!(extract_motion_video_url(insecure), None);
+    }
+
+    #[test]
+    fn apply_storefront_to_url_rewrites_us_album_urls_upfront() {
+        assert_eq!(
+            apply_storefront_to_url(
+                "https://music.apple.com/us/album/divide-deluxe/1193701079?uo=4",
+                "cn"
+            ),
+            "https://music.apple.com/cn/album/divide-deluxe/1193701079?uo=4"
+        );
+        // Does not alter non-us storefronts or untrusted hosts.
+        assert_eq!(
+            apply_storefront_to_url("https://music.apple.com/jp/album/foo/123", "cn"),
+            "https://music.apple.com/jp/album/foo/123"
+        );
+        assert_eq!(
+            apply_storefront_to_url("https://evil.example.com/us/album/foo/123", "cn"),
+            "https://evil.example.com/us/album/foo/123"
+        );
+        assert_eq!(
+            apply_storefront_to_url("https://music.apple.com/us/album/foo/123", "us"),
+            "https://music.apple.com/us/album/foo/123"
+        );
+    }
+
+    #[test]
+    fn select_hls_variant_prefers_512_to_800_avc1_before_1080_and_smaller() {
+        let base = "https://mvod.itunes.apple.com/itunes-assets/v4/aa/bb/cc/master.m3u8";
+        let m3u8_with_sweet_spot = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1080x1080,CODECS=\"avc1.640028\"
+avc_1080.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1400000,RESOLUTION=540x540,CODECS=\"avc1.64001f\"
+avc_540.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=384x384,CODECS=\"avc1.64001e\"
+avc_384.m3u8
+";
+        assert_eq!(
+            select_hls_variant_url(m3u8_with_sweet_spot, base).as_deref(),
+            Some("https://mvod.itunes.apple.com/itunes-assets/v4/aa/bb/cc/avc_540.m3u8")
+        );
+
+        // Without 512..=800, falls back to 1080 before 384.
+        let m3u8_fallback = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1080x1080,CODECS=\"avc1.640028\"
+avc_1080.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=384x384,CODECS=\"avc1.64001e\"
+avc_384.m3u8
+";
+        assert_eq!(
+            select_hls_variant_url(m3u8_fallback, base).as_deref(),
+            Some("https://mvod.itunes.apple.com/itunes-assets/v4/aa/bb/cc/avc_1080.m3u8")
+        );
+    }
+
+    #[test]
+    fn dedup_candidates_preserves_album_priority_and_removes_duplicates() {
+        let album = vec![
+            AlbumCandidate {
+                collection_id: Some(100),
+                view_url: "https://music.apple.com/us/album/a/100".into(),
+            },
+            AlbumCandidate {
+                collection_id: Some(200),
+                view_url: "https://music.apple.com/us/album/b/200".into(),
+            },
+        ];
+        let song = vec![
+            AlbumCandidate {
+                collection_id: Some(200),
+                view_url: "https://music.apple.com/us/album/b-alt/200".into(),
+            },
+            AlbumCandidate {
+                collection_id: Some(300),
+                view_url: "https://music.apple.com/us/album/c/300".into(),
+            },
+            AlbumCandidate {
+                collection_id: None,
+                view_url: "https://music.apple.com/us/album/a/100".into(),
+            },
+        ];
+        let deduped = dedup_candidates(album, song);
+        assert_eq!(deduped.len(), 3);
+        assert_eq!(deduped[0].collection_id, Some(100));
+        assert_eq!(deduped[1].collection_id, Some(200));
+        assert_eq!(deduped[2].collection_id, Some(300));
     }
 }

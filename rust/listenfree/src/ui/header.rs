@@ -46,6 +46,15 @@ fn swallow_titlebar_drag(_: &MouseDownEvent, _: &mut Window, cx: &mut App) {
     cx.stop_propagation();
 }
 
+fn chrome_is_dark(theme: &Theme) -> bool {
+    let bg = theme.background_primary;
+    if bg.alpha == 0.0 {
+        0.2126 * theme.text.red + 0.7152 * theme.text.green + 0.0722 * theme.text.blue > 0.5
+    } else {
+        0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
+    }
+}
+
 /// ListenFree `RoundIconButton` / `TopGlyph` circular 32×32 top-bar icon button.
 fn header_round_button(
     id: &'static str,
@@ -54,10 +63,13 @@ fn header_round_button(
     enabled: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
+    let dark = chrome_is_dark(theme);
     div()
         .id(id)
         .size(px(TOOLBAR_CONTROL_HEIGHT))
         .rounded_full()
+        .border_1()
+        .border_color(rgba(0x00_00_00_00))
         .flex()
         .items_center()
         .justify_center()
@@ -67,8 +79,8 @@ fn header_round_button(
         .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
         .when(enabled, |this| {
             this.cursor_pointer()
-                .hover(|el| el.bg(theme.nav_button_hover))
-                .active(|el| el.bg(theme.nav_button_active))
+                .hover(move |el| meliora_ui_core::glass::droplet_hover(el, dark))
+                .active(move |el| meliora_ui_core::glass::droplet_active(el, dark))
         })
         .when(!enabled, |this| this.opacity(0.35).cursor_default())
         .child(icon(icon_path).size(ICON_MD).text_color(theme.text))
@@ -386,8 +398,6 @@ pub struct Header {
     online_focus_observers: Option<(Subscription, Subscription)>,
     #[cfg(feature="online_sources")]
     suggestion_state: SuggestionState,
-    #[cfg(feature="online_sources")]
-    online_field_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
 
     local_suggestion_scope:Option<ViewSwitchMessage>,
     local_suggestion_query:String,
@@ -395,61 +405,157 @@ pub struct Header {
     local_suggestion_index:Option<usize>,
     local_suggestion_fade:Option<std::time::Instant>,
     local_suggestion_spring:SearchCapsuleSpring,
-    local_field_bounds:std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     album_focus_observers: Option<(Subscription,Subscription)>,
     search_width_motion: (f32,f32,std::time::Instant),
 }
 
-/// Original AppShell.qml SpringAnimation: spring 3.2, damping .78,
-/// default mass 1, epsilon .1. A fixed 16ms mathematical recurrence makes
-/// the response independent of actual screen cadence; excess hidden time
-/// snaps rather than replaying a burst of missed animation frames.
-#[derive(Default)]
+/// Smooth, strictly monotonic time-based OutCubic ease-out tween for the
+/// unified search capsule (160ms scaled by `motion_duration_ms`, zero
+/// overshoot, smooth mid-flight reversal from the current height).
 struct SearchCapsuleSpring {
-    height:f64,
-    velocity:f64,
-    last:Option<std::time::Instant>,
-    remainder:f64,
+    current: f32,
+    from: f32,
+    target: f32,
+    started: Option<std::time::Instant>,
+    duration_ms: f32,
+}
+impl Default for SearchCapsuleSpring {
+    fn default() -> Self {
+        Self {
+            current: 0.0,
+            from: 0.0,
+            target: 0.0,
+            started: None,
+            duration_ms: 160.0,
+        }
+    }
 }
 impl SearchCapsuleSpring {
-    fn reset(&mut self){*self=Self::default();}
-    fn sample(&mut self,now:std::time::Instant,target:f32,reduced:bool)->(f32,bool){
-        let goal=f64::from(target);
-        if reduced {self.height=goal;self.velocity=0.;self.last=None;self.remainder=0.;return(target,false);}
-        if (goal-self.height).abs()<0.1 && self.velocity.abs()<0.1{
-            self.height=goal;self.velocity=0.;self.last=None;self.remainder=0.;return(target,false);
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+    fn is_open(&self) -> bool {
+        self.current > 0.25
+    }
+    fn set_duration_ms(&mut self, duration_ms: u64) {
+        self.duration_ms = duration_ms as f32;
+    }
+    fn advance(&mut self, now: std::time::Instant) -> bool {
+        let Some(start) = self.started else {
+            return false;
+        };
+        if self.duration_ms <= 0.0 {
+            self.current = self.target;
+            self.from = self.target;
+            self.started = None;
+            return false;
         }
-        if let Some(last)=self.last{
-            let delta=now.saturating_duration_since(last).as_secs_f64();
-            if delta>0.5{
-                self.height=goal;self.velocity=0.;self.last=None;self.remainder=0.;return(target,false);
-            }
-            self.remainder+=delta;
-            while self.remainder>=0.016{
-                // Spring force plus damped retained velocity, then integrate
-                // the position using the original fixed step.
-                self.velocity=0.22*self.velocity+3.2*(goal-self.height);
-                self.height+=0.016*self.velocity;
-                self.remainder-=0.016;
-            }
+        let elapsed_ms = now.saturating_duration_since(start).as_secs_f32() * 1000.0;
+        let t = (elapsed_ms / self.duration_ms).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        self.current = (self.from + (self.target - self.from) * eased).max(0.0);
+        if t >= 1.0 || (self.target - self.current).abs() < 0.05 {
+            self.current = self.target;
+            self.from = self.target;
+            self.started = None;
+            false
+        } else {
+            true
         }
-        self.last=Some(now);
-        (self.height.max(0.) as f32,true)
+    }
+    fn sample(&mut self, now: std::time::Instant, target: f32, reduced: bool) -> (f32, bool) {
+        let goal = if target.is_finite() {
+            target.max(0.0)
+        } else {
+            0.0
+        };
+        if reduced || self.duration_ms <= 0.0 {
+            self.current = goal;
+            self.from = goal;
+            self.target = goal;
+            self.started = None;
+            return (goal, false);
+        }
+        if (self.target - goal).abs() > 0.05 {
+            let _ = self.advance(now);
+            if (self.current - goal).abs() < 0.05 {
+                self.current = goal;
+                self.from = goal;
+                self.target = goal;
+                self.started = None;
+                return (goal, false);
+            }
+            self.from = self.current;
+            self.target = goal;
+            self.started = Some(now);
+            return (self.current, true);
+        }
+        if self.started.is_some() {
+            let moving = self.advance(now);
+            return (self.current, moving);
+        }
+        if (self.current - goal).abs() < 0.05 {
+            self.current = goal;
+            self.from = goal;
+            self.target = goal;
+            return (goal, false);
+        }
+        self.from = self.current;
+        self.target = goal;
+        self.started = Some(now);
+        (self.current, true)
     }
 }
 #[cfg(test)]
-mod search_capsule_tests{
+mod search_capsule_tests {
     use super::SearchCapsuleSpring;
-    use std::time::{Duration,Instant};
+    use std::time::{Duration, Instant};
+
     #[test]
-    fn settles_and_reverses_without_frame_rate_dependence(){
-        let now=Instant::now();let mut spring=SearchCapsuleSpring::default();
-        assert_eq!(spring.sample(now,296.,false),(0.,true));
-        let (h,_)=spring.sample(now+Duration::from_millis(160),296.,false);
-        assert!(h>0.&&h<296.);
-        let (reversal,_)=spring.sample(now+Duration::from_millis(160),0.,false);
-        assert_eq!(reversal,h);
-        assert_eq!(spring.sample(now+Duration::from_millis(176),0.,true),(0.,false));
+    fn eases_monotonically_reverses_mid_flight_and_snaps_when_reduced() {
+        let t0 = Instant::now();
+        let mut spring = SearchCapsuleSpring::default();
+
+        // Idle target 0 does not animate.
+        assert_eq!(spring.sample(t0, 0.0, false), (0.0, false));
+
+        // Expand from 0 -> 296 over 160ms OutCubic: strictly monotonic, zero overshoot.
+        assert_eq!(spring.sample(t0, 296.0, false), (0.0, true));
+        let mut prev = 0.0;
+        for ms in [16, 32, 48, 64, 80, 112, 144] {
+            let (h, moving) = spring.sample(t0 + Duration::from_millis(ms), 296.0, false);
+            assert!(moving, "expected moving at {ms}ms");
+            assert!(h > prev && h < 296.0, "expected {prev} < {h} < 296 at {ms}ms");
+            prev = h;
+        }
+        assert_eq!(
+            spring.sample(t0 + Duration::from_millis(160), 296.0, false),
+            (296.0, false)
+        );
+
+        // Clean mid-flight reversal from current height with zero jump.
+        let mut rev = SearchCapsuleSpring::default();
+        assert_eq!(rev.sample(t0, 296.0, false), (0.0, true));
+        let mid_t = t0 + Duration::from_millis(80);
+        let (mid_h, moving) = rev.sample(mid_t, 296.0, false);
+        assert!(moving && mid_h > 200.0 && mid_h < 296.0);
+        assert_eq!(rev.sample(mid_t, 0.0, false), (mid_h, true));
+        let mut dec_prev = mid_h;
+        for ms in [20, 60, 100, 140] {
+            let (h, moving) = rev.sample(mid_t + Duration::from_millis(ms), 0.0, false);
+            assert!(moving);
+            assert!(h < dec_prev && h > 0.0, "expected 0 < {h} < {dec_prev} at +{ms}ms");
+            dec_prev = h;
+        }
+        assert_eq!(
+            rev.sample(mid_t + Duration::from_millis(160), 0.0, false),
+            (0.0, false)
+        );
+
+        // Instant snap when reduced motion is enabled.
+        let mut snap = SearchCapsuleSpring::default();
+        assert_eq!(snap.sample(t0, 296.0, true), (296.0, false));
+        assert_eq!(snap.sample(t0 + Duration::from_millis(16), 0.0, true), (0.0, false));
     }
 }
 
@@ -859,11 +965,8 @@ impl Header {
                 online_focus_observers: None,
                 #[cfg(feature="online_sources")]
                 suggestion_state:SuggestionState::default(),
-                #[cfg(feature="online_sources")]
-                online_field_bounds:std::rc::Rc::new(std::cell::Cell::new(None)),
                 local_suggestion_scope:None,local_suggestion_query:String::new(),local_suggestion_rows:Vec::new(),
                 local_suggestion_index:None,local_suggestion_fade:None,local_suggestion_spring:SearchCapsuleSpring::default(),
-                local_field_bounds:std::rc::Rc::new(std::cell::Cell::new(None)),
                 album_focus_observers: None,
                 search_width_motion: (210.,210.,std::time::Instant::now()),
             }
@@ -926,8 +1029,15 @@ impl Render for Header {
         };
         #[cfg(not(feature = "online_sources"))]
         let online_focused=false;
-        let online_width=if online_active{self.mosaic_search_width(online_focused,window,cx)}else{210.};
+        #[cfg(feature = "online_sources")]
+        let online_keep_wide = online_focused
+            || self.suggestion_state.visible(cx)
+            || self.suggestion_state.spring.is_open();
+        #[cfg(not(feature = "online_sources"))]
+        let online_keep_wide = false;
+        let online_width=if online_active{self.mosaic_search_width(online_keep_wide,window,cx)}else{210.};
         let theme=crate::ui::library::album_view::mosaic_host::chrome_theme(cx);
+        let chrome_dark = chrome_is_dark(&theme);
         let decorations = window.window_decorations();
         let bg = cx.global::<Theme>().background_primary;
         let is_light = 0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue >= 0.5;
@@ -947,13 +1057,17 @@ impl Render for Header {
         let search_metrics =
             compute_header_search_metrics(metrics_width, MACOS_TRAFFIC_LIGHT_SPACER, false);
 
+        let local_keep_wide = mosaic_search_focused
+            || (library_active
+                && ((mosaic_search_focused && self.local_suggestions_visible(cx))
+                    || self.local_suggestion_spring.is_open()));
         let filter_width = if settings_open || library_active || my_lists_active {
             super::library::sidebar::listenfree_navigation::compute_header_search_metrics_for_preferred(
                 metrics_width,
                 { #[cfg(target_os="macos")] {MACOS_TRAFFIC_LIGHT_SPACER} #[cfg(not(target_os="macos"))] {f32::from(sidebar_width)} },
                 !cfg!(target_os="macos"),
                 self.mosaic_search_width(
-                    settings_filter_focused || mosaic_search_focused || my_lists_focused,
+                    settings_filter_focused || local_keep_wide || my_lists_focused,
                     window,
                     cx,
                 ),
@@ -970,7 +1084,10 @@ impl Render for Header {
             true,
             &theme,
         )
-        .when(settings_open, |b| b.bg(theme.nav_button_active))
+        .when(settings_open, |b| {
+            b.bg(theme.nav_button_active)
+                .border_color(meliora_ui_core::glass::rim_border(chrome_dark))
+        })
         .on_click(|_, _, cx| {
             crate::ui::settings::toggle_settings(cx);
         });
@@ -995,7 +1112,8 @@ impl Render for Header {
             })
         };
 
-        let transparent_top = mosaic || meliora_ui_core::canvas_background::active(cx);
+        let artist_bg = crate::ui::library::artist_detail_view::artist_backdrop_active(cx);
+        let transparent_top = mosaic || artist_bg || meliora_ui_core::canvas_background::active(cx);
         let mut bar = div()
             .id("titlebar")
             .w_full()
@@ -1057,15 +1175,17 @@ impl Render for Header {
                             .w_full()
                             .h(px(SIDEBAR_ITEM_HEIGHT))
                             .rounded(px(SIDEBAR_ITEM_RADIUS))
-                            .pl(px(SIDEBAR_BRAND_ICON_LEFT))
+                            .border_1()
+                            .border_color(rgba(0x00_00_00_00))
+                            .pl(px((SIDEBAR_BRAND_ICON_LEFT - 1.0).max(0.0)))
                             .gap(px(SIDEBAR_BRAND_LABEL_GAP))
                             .flex()
                             .items_center()
                             .cursor_pointer()
                             .occlude()
                             .overflow_x_hidden()
-                            .hover(|el| el.bg(theme.nav_button_hover))
-                            .active(|el| el.bg(theme.nav_button_active))
+                            .hover(move |el| meliora_ui_core::glass::droplet_hover(el, chrome_dark))
+                            .active(move |el| meliora_ui_core::glass::droplet_active(el, chrome_dark))
                             .tooltip(build_tooltip(toggle_tip))
                             .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
                             .on_click(move |_, _, cx| {
@@ -1113,7 +1233,7 @@ impl Render for Header {
                     let selected=super::downloads::drawer_open(cx);
                     d.child(header_round_button("topDownloadButton",LISTENFREE_DOWNLOAD,
                         if self.settings.read(cx).interface.language.starts_with("zh"){"下载管理".into()}else{"Downloads".into()},true,&theme)
-                        .when(selected,|b|b.bg(theme.nav_button_active))
+                        .when(selected,|b|b.bg(theme.nav_button_active).border_color(meliora_ui_core::glass::rim_border(chrome_dark)))
                         .on_click(|_,_,cx|super::downloads::toggle_drawer(cx)))
                 }
                 #[cfg(not(feature="online_sources"))]
@@ -1154,24 +1274,27 @@ impl Render for Header {
                 {
                 use meliora_ui_core::glass::{self, Material};
                 let dark = !is_light;
-                let idle_dark = if theme.background_primary.alpha == 0.0 {
-                    0.2126 * theme.text.red + 0.7152 * theme.text.green + 0.0722 * theme.text.blue
-                        > 0.5
-                } else {
-                    dark
-                };
-                let (base_text, base_secondary, field_focused_bg, field_focused_border) = {
+                let idle_dark = chrome_dark;
+                let (base_text, base_secondary, field_focused_bg) = {
                     let base_theme = cx.global::<Theme>();
                     (
                         base_theme.text,
                         base_theme.text_secondary,
                         Material::Popover.tint_color(base_theme.elevated_background),
-                        base_theme.button_primary_border,
                     )
                 };
                 let field_idle_bg = glass::pill_tint(idle_dark, false);
                 let field_idle_border = glass::rim_border(idle_dark);
-                let popover_border = glass::rim_border(dark);
+                let field_focused_border = if dark {
+                    rgba(0xffffff_64)
+                } else {
+                    rgba(0xffffff_d8)
+                };
+                let divider_color = if dark {
+                    rgba(0xffffff_20)
+                } else {
+                    rgba(0x1c2630_18)
+                };
                 let suggestion_hover_bg = if dark { rgba(0xffffff_1f) } else { rgba(0x000000_0f) };
                 let suggestion_selected_bg = if dark { rgba(0xffffff_2e) } else { rgba(0x000000_18) };
                 #[cfg(feature = "online_sources")]
@@ -1189,11 +1312,11 @@ impl Render for Header {
                         .min_w(px(0.0))
                         .flex_shrink(1.0)
                         .h(px(TOOLBAR_CONTROL_HEIGHT))
-                        .px(px(8.0))
+                        .px(px(9.0))
                         .gap(px(6.0))
-                        .rounded(px(10.0))
+                        .rounded(px(14.0))
                         .backdrop_filter(Material::GlassPill.filters())
-                        .shadow(vec![glass::pill_shadow(dark)])
+                        .shadow(vec![glass::pill_shadow(if focused { dark } else { idle_dark })])
                         .border_1()
                         .bg(if focused { field_focused_bg } else { field_idle_bg })
                         .border_color(if focused { field_focused_border } else { field_idle_border })
@@ -1229,138 +1352,369 @@ impl Render for Header {
                 } else if online_scope {
                     #[cfg(feature = "online_sources")]
                     {
-                        let expanded=online_focused && self.suggestion_state.visible(cx);
-                        let rows=if expanded{self.suggestion_state.rows.clone()}else{Vec::new()};
-                        let selected=self.suggestion_state.selected;
-                        let field_bounds=self.online_field_bounds.clone();
-                        let probe_bounds=field_bounds.clone();
-                        let target_height=if expanded{8.+rows.len() as f32*36.}else{0.};
-                        let now=std::time::Instant::now();
-                        let reduced=crate::ui::util::reduced_motion_enabled(cx);
-                        let (extra_height,moving)=self.suggestion_state.spring.sample(now,target_height,reduced);
-                        let fade_ms=crate::ui::util::motion_duration_ms(cx,140).max(1) as f32;
-                        let row_alpha=if reduced{1.}else{self.suggestion_state.fade_started.map_or(1.,|since|
-                            (now.saturating_duration_since(since).as_secs_f32()*1000./fade_ms).clamp(0.,1.))};
-                        if moving || (expanded && row_alpha<1.) {window.request_animation_frame();}
-                        let panel_visible=extra_height>0.25;
-                        let popup_weak=cx.weak_entity();
-                        let popup_origin=self.online_field_bounds.get().map(|b|point(b.origin.x,b.origin.y+px(TOOLBAR_CONTROL_HEIGHT-1.)));
-                        let popup=panel_visible.then(||{
-                            let mut panel=div().id("listenfree-online-search-suggestions").role(gpui::Role::ListBox).occlude()
-                                .w(px(online_width)).h(px(extra_height)).overflow_hidden()
-                                .backdrop_filter(Material::Popover.filters())
-                                .bg(field_focused_bg).rounded_bl(px(12.)).rounded_br(px(12.))
-                                .border_b_1().border_l_1().border_r_1().border_color(popover_border)
-                                .shadow(vec![glass::contact_shadow(dark)])
-                                .px(px(6.)).pt(px(4.)).pb(px(4.)).flex().flex_col()
-                                .on_scroll_wheel(|_,_,cx|cx.stop_propagation());
-                            for (index,name) in rows.into_iter().enumerate(){
-                                let weak=popup_weak.clone();
-                                let value=name.clone();
-                                panel=panel.child(div().id(("listenfree-search-suggestion",index)).role(gpui::Role::ListBoxOption)
-                                    .w_full().h(px(36.)).flex_shrink_0().opacity(row_alpha).rounded(px(9.)).px(px(9.)).flex().items_center()
-                                    .text_size(px(12.)).text_color(base_text).cursor_pointer()
-                                    .hover(move |s|s.bg(suggestion_hover_bg))
-                                    .when(selected==Some(index),move |d|d.bg(suggestion_selected_bg))
-                                    .on_mouse_down(MouseButton::Left,swallow_titlebar_drag)
-                                    .on_click(move|_,window,cx|{
-                                        cx.stop_propagation();
-                                        let _=weak.update(cx,|this,cx|{
-                                            if this.suggestion_state.visible(cx) &&
-                                                this.suggestion_state.rows.get(index)==Some(&value){
-                                                this.submit_online(Some(value.clone()),window,cx);
-                                            }
-                                        });
-                                    })
-                                    .child(div().truncate().w_full().child(name)));
-                            }
-                            let anchor=anchored().anchor(Anchor::TopLeft);
-                            let anchor=if let Some(origin)=popup_origin{anchor.position(origin)}else{
-                                anchor.position_mode(AnchoredPositionMode::Local).position(point(px(0.),px(TOOLBAR_CONTROL_HEIGHT-1.)))
-                            };
-                            anchor.child(deferred(panel))
-                        });
-                        div().id("listenfree-online-search-field").relative().occlude().flex().items_center().w(px(online_width)).min_w(px(0.)).flex_shrink(1.)
-                            .h(px(TOOLBAR_CONTROL_HEIGHT)).rounded(px(10.))
+                        let expanded = online_focused && self.suggestion_state.visible(cx);
+                        let rows = if expanded {
+                            self.suggestion_state.rows.clone()
+                        } else {
+                            Vec::new()
+                        };
+                        let selected = self.suggestion_state.selected;
+                        let target_height = if expanded {
+                            8. + rows.len() as f32 * 36.
+                        } else {
+                            0.
+                        };
+                        let now = std::time::Instant::now();
+                        let reduced = crate::ui::util::reduced_motion_enabled(cx);
+                        let spring_ms = crate::ui::util::motion_duration_ms(cx, 160);
+                        self.suggestion_state.spring.set_duration_ms(spring_ms);
+                        let (extra_height, moving) =
+                            self.suggestion_state.spring.sample(now, target_height, reduced);
+                        let fade_ms = crate::ui::util::motion_duration_ms(cx, 140).max(1) as f32;
+                        let row_alpha = if reduced {
+                            1.
+                        } else {
+                            self.suggestion_state.fade_started.map_or(1., |since| {
+                                (now.saturating_duration_since(since).as_secs_f32() * 1000. / fade_ms)
+                                    .clamp(0., 1.)
+                            })
+                        };
+                        if moving || (expanded && row_alpha < 1.) {
+                            window.request_animation_frame();
+                        }
+                        let panel_visible = extra_height > 0.25;
+                        let active_surface = online_focused || panel_visible;
+                        let popup_weak = cx.weak_entity();
+                        let mut unified_capsule = div()
+                            .id("listenfree-online-search-field")
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .occlude()
+                            .rounded(px(14.0))
                             .backdrop_filter(Material::GlassPill.filters())
-                            .shadow(vec![glass::pill_shadow(dark)])
-                            .bg(if online_focused{field_focused_bg}else{field_idle_bg})
-                            .border_1().border_color(if online_focused{field_focused_border}else{field_idle_border})
-                            .when(panel_visible,|d|d.rounded_bl(px(0.)).rounded_br(px(0.)))
-                            .on_mouse_down(MouseButton::Left,swallow_titlebar_drag)
-                            .when(online_focused,|d|d.on_mouse_down_out(move|ev,window,_|{
-                                if let Some(mut bounds)=field_bounds.get(){bounds.size.height+=px(extra_height);if !bounds.contains(&ev.position){window.blur();}}
-                            }))
-                            .child(canvas(|_,_,_|(),move|bounds,_,_,_|probe_bounds.set(Some(bounds))).absolute().inset_0())
-                            .child(div().w_full().h_full().flex().items_center().px(px(8.)).gap(px(6.))
-                                .child(div().id("listenfree-online-search-submit").cursor_pointer().on_click(cx.listener(|this,_,window,cx|{
-                                    this.submit_online(None,window,cx);
-                                })).child(icon(SEARCH).size(ICON_SM).text_color(if online_focused{base_secondary}else{theme.text_secondary})))
-                                .child(div().flex_1().min_w(px(0.)).text_xs().text_color(if online_focused{base_text}else{theme.text}).child(self.online_filter.clone())))
-                            .when_some(popup,|d,p|d.child(p))
+                            .shadow(vec![if panel_visible {
+                                glass::contact_shadow(dark)
+                            } else {
+                                glass::pill_shadow(idle_dark)
+                            }])
+                            .bg(if active_surface {
+                                field_focused_bg
+                            } else {
+                                field_idle_bg
+                            })
+                            .border_1()
+                            .border_color(if active_surface {
+                                field_focused_border
+                            } else {
+                                field_idle_border
+                            })
+                            .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
+                            .when(online_focused, |d| {
+                                d.on_mouse_down_out(|_, window, _| {
+                                    window.blur();
+                                })
+                            })
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(TOOLBAR_CONTROL_HEIGHT - 2.0))
+                                    .flex_shrink_0()
+                                    .px(px(9.))
+                                    .gap(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .id("listenfree-online-search-submit")
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.submit_online(None, window, cx);
+                                            }))
+                                            .child(icon(SEARCH).size(ICON_SM).text_color(
+                                                if active_surface {
+                                                    base_secondary
+                                                } else {
+                                                    theme.text_secondary
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .text_xs()
+                                            .text_color(if active_surface {
+                                                base_text
+                                            } else {
+                                                theme.text
+                                            })
+                                            .child(self.online_filter.clone()),
+                                    ),
+                            );
+                        if panel_visible {
+                            let mut list = div()
+                                .id("listenfree-online-search-suggestions")
+                                .role(gpui::Role::ListBox)
+                                .w_full()
+                                .h(px(extra_height))
+                                .overflow_hidden()
+                                .px(px(5.))
+                                .py(px(4.))
+                                .flex()
+                                .flex_col()
+                                .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+                            for (index, name) in rows.into_iter().enumerate() {
+                                let weak = popup_weak.clone();
+                                let value = name.clone();
+                                list = list.child(
+                                    div()
+                                        .id(("listenfree-search-suggestion", index))
+                                        .role(gpui::Role::ListBoxOption)
+                                        .w_full()
+                                        .h(px(36.))
+                                        .flex_shrink_0()
+                                        .opacity(row_alpha)
+                                        .rounded(px(9.))
+                                        .px(px(9.))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(12.))
+                                        .text_color(base_text)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(suggestion_hover_bg))
+                                        .when(selected == Some(index), move |d| {
+                                            d.bg(suggestion_selected_bg)
+                                        })
+                                        .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            let _ = weak.update(cx, |this, cx| {
+                                                if this.suggestion_state.visible(cx)
+                                                    && this.suggestion_state.rows.get(index)
+                                                        == Some(&value)
+                                                {
+                                                    this.submit_online(
+                                                        Some(value.clone()),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            });
+                                        })
+                                        .child(div().truncate().w_full().child(name)),
+                                );
+                            }
+                            unified_capsule = unified_capsule
+                                .child(
+                                    div()
+                                        .mx(px(10.))
+                                        .h(px(1.))
+                                        .flex_shrink_0()
+                                        .bg(divider_color),
+                                )
+                                .child(list);
+                        }
+                        div()
+                            .relative()
+                            .w(px(online_width))
+                            .min_w(px(0.))
+                            .flex_shrink(1.)
+                            .h(px(TOOLBAR_CONTROL_HEIGHT))
+                            .child(if panel_visible {
+                                deferred(unified_capsule).into_any_element()
+                            } else {
+                                unified_capsule.into_any_element()
+                            })
                             .into_any_element()
                     }
                     #[cfg(not(feature = "online_sources"))]
                     { div().into_any_element() }
                 } else if library_active {
-                    let focused=mosaic_search_focused;
-                    let expanded=focused && self.local_suggestions_visible(cx);
-                    let rows=if expanded{self.local_suggestion_rows.clone()}else{Vec::new()};
-                    let selected=self.local_suggestion_index;
-                    let field_bounds=self.local_field_bounds.clone();
-                    let probe_bounds=field_bounds.clone();
-                    let target_height=if expanded{8.+rows.len() as f32*36.}else{0.};
-                    let now=std::time::Instant::now();
-                    let reduced=crate::ui::util::reduced_motion_enabled(cx);
-                    let (extra_height,moving)=self.local_suggestion_spring.sample(now,target_height,reduced);
-                    let fade_ms=crate::ui::util::motion_duration_ms(cx,140).max(1) as f32;
-                    let row_alpha=if reduced{1.}else{self.local_suggestion_fade.map_or(1.,|since|
-                        (now.saturating_duration_since(since).as_secs_f32()*1000./fade_ms).clamp(0.,1.))};
-                    if moving || (expanded && row_alpha<1.){window.request_animation_frame();}
-                    let panel_visible=extra_height>0.25;
-                    let weak=cx.weak_entity();
-                    let origin=self.local_field_bounds.get().map(|b|point(b.origin.x,b.origin.y+px(TOOLBAR_CONTROL_HEIGHT-1.)));
-                    let popup=panel_visible.then(||{
-                        let mut panel=div().id("listenfree-library-search-suggestions").role(gpui::Role::ListBox).occlude()
-                            .w(px(filter_width)).h(px(extra_height)).overflow_hidden()
-                            .backdrop_filter(Material::Popover.filters())
-                            .bg(field_focused_bg)
-                            .rounded_bl(px(12.)).rounded_br(px(12.)).border_b_1().border_l_1().border_r_1().border_color(popover_border)
-                            .shadow(vec![glass::contact_shadow(dark)])
-                            .px(px(6.)).pt(px(4.)).pb(px(4.)).flex().flex_col().on_scroll_wheel(|_,_,cx|cx.stop_propagation());
-                        for (index,name) in rows.into_iter().enumerate(){
-                            let weak=weak.clone();let value=name.clone();
-                            panel=panel.child(div().id(("listenfree-library-suggestion",index)).role(gpui::Role::ListBoxOption)
-                                .w_full().h(px(36.)).flex_shrink_0().opacity(row_alpha).rounded(px(9.)).px(px(9.)).flex().items_center()
-                                .text_size(px(12.)).text_color(base_text).cursor_pointer().hover(move |s|s.bg(suggestion_hover_bg))
-                                .when(selected==Some(index),move |d|d.bg(suggestion_selected_bg)).on_mouse_down(MouseButton::Left,swallow_titlebar_drag)
-                                .on_click(move|_,window,cx|{cx.stop_propagation();let _=weak.update(cx,|this,cx|{
-                                    if this.local_suggestions_visible(cx)&&this.local_suggestion_rows.get(index)==Some(&value){
-                                        this.submit_library_filter(Some(value.clone()),window,cx);
-                                    }
-                                });}).child(div().truncate().w_full().child(name)));
-                        }
-                        let anchor=anchored().anchor(Anchor::TopLeft);
-                        let anchor=if let Some(origin)=origin{anchor.position(origin)}else{anchor.position_mode(AnchoredPositionMode::Local).position(point(px(0.),px(TOOLBAR_CONTROL_HEIGHT-1.)))};
-                        anchor.child(deferred(panel))
-                    });
-                    div().id("listenfree-library-search-field").relative().occlude().flex().items_center().w(px(filter_width)).min_w(px(0.)).flex_shrink(1.)
-                        .h(px(TOOLBAR_CONTROL_HEIGHT)).rounded(px(10.))
+                    let focused = mosaic_search_focused;
+                    let expanded = focused && self.local_suggestions_visible(cx);
+                    let rows = if expanded {
+                        self.local_suggestion_rows.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    let selected = self.local_suggestion_index;
+                    let target_height = if expanded {
+                        8. + rows.len() as f32 * 36.
+                    } else {
+                        0.
+                    };
+                    let now = std::time::Instant::now();
+                    let reduced = crate::ui::util::reduced_motion_enabled(cx);
+                    let spring_ms = crate::ui::util::motion_duration_ms(cx, 160);
+                    self.local_suggestion_spring.set_duration_ms(spring_ms);
+                    let (extra_height, moving) =
+                        self.local_suggestion_spring.sample(now, target_height, reduced);
+                    let fade_ms = crate::ui::util::motion_duration_ms(cx, 140).max(1) as f32;
+                    let row_alpha = if reduced {
+                        1.
+                    } else {
+                        self.local_suggestion_fade.map_or(1., |since| {
+                            (now.saturating_duration_since(since).as_secs_f32() * 1000. / fade_ms)
+                                .clamp(0., 1.)
+                        })
+                    };
+                    if moving || (expanded && row_alpha < 1.) {
+                        window.request_animation_frame();
+                    }
+                    let panel_visible = extra_height > 0.25;
+                    let active_surface = focused || panel_visible;
+                    let weak = cx.weak_entity();
+                    let mut unified_capsule = div()
+                        .id("listenfree-library-search-field")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .occlude()
+                        .rounded(px(14.0))
                         .backdrop_filter(Material::GlassPill.filters())
-                        .shadow(vec![glass::pill_shadow(dark)])
-                        .bg(if focused{field_focused_bg}else{field_idle_bg})
-                        .border_1().border_color(if focused{field_focused_border}else{field_idle_border})
-                        .when(panel_visible,|d|d.rounded_bl(px(0.)).rounded_br(px(0.)))
-                        .on_mouse_down(MouseButton::Left,swallow_titlebar_drag)
-                        .when(focused,|d|d.on_mouse_down_out(move|ev,window,_|{
-                            if let Some(mut bounds)=field_bounds.get(){bounds.size.height+=px(extra_height);if !bounds.contains(&ev.position){window.blur();}}
-                        }))
-                        .child(canvas(|_,_,_|(),move|bounds,_,_,_|probe_bounds.set(Some(bounds))).absolute().inset_0())
-                        .child(div().w_full().h_full().flex().items_center().px(px(8.)).gap(px(6.))
-                            .child(div().id("listenfree-library-search-submit").cursor_pointer().on_click(cx.listener(|this,_,window,cx|this.submit_library_filter(None,window,cx)))
-                                .child(icon(SEARCH).size(ICON_SM).text_color(if focused{base_secondary}else{theme.text_secondary})))
-                            .child(div().flex_1().min_w(px(0.)).text_xs().text_color(if focused{base_text}else{theme.text}).child(self.album_filter.clone())))
-                        .when_some(popup,|d,p|d.child(p)).into_any_element()
+                        .shadow(vec![if panel_visible {
+                            glass::contact_shadow(dark)
+                        } else {
+                            glass::pill_shadow(idle_dark)
+                        }])
+                        .bg(if active_surface {
+                            field_focused_bg
+                        } else {
+                            field_idle_bg
+                        })
+                        .border_1()
+                        .border_color(if active_surface {
+                            field_focused_border
+                        } else {
+                            field_idle_border
+                        })
+                        .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
+                        .when(focused, |d| {
+                            d.on_mouse_down_out(|_, window, _| {
+                                window.blur();
+                            })
+                        })
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(TOOLBAR_CONTROL_HEIGHT - 2.0))
+                                .flex_shrink_0()
+                                .px(px(9.))
+                                .gap(px(6.))
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .id("listenfree-library-search-submit")
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.submit_library_filter(None, window, cx)
+                                        }))
+                                        .child(icon(SEARCH).size(ICON_SM).text_color(
+                                            if active_surface {
+                                                base_secondary
+                                            } else {
+                                                theme.text_secondary
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_xs()
+                                        .text_color(if active_surface {
+                                            base_text
+                                        } else {
+                                            theme.text
+                                        })
+                                        .child(self.album_filter.clone()),
+                                ),
+                        );
+                    if panel_visible {
+                        let mut list = div()
+                            .id("listenfree-library-search-suggestions")
+                            .role(gpui::Role::ListBox)
+                            .w_full()
+                            .h(px(extra_height))
+                            .overflow_hidden()
+                            .px(px(5.))
+                            .py(px(4.))
+                            .flex()
+                            .flex_col()
+                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+                        for (index, name) in rows.into_iter().enumerate() {
+                            let weak = weak.clone();
+                            let value = name.clone();
+                            list = list.child(
+                                div()
+                                    .id(("listenfree-library-suggestion", index))
+                                    .role(gpui::Role::ListBoxOption)
+                                    .w_full()
+                                    .h(px(36.))
+                                    .flex_shrink_0()
+                                    .opacity(row_alpha)
+                                    .rounded(px(9.))
+                                    .px(px(9.))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.))
+                                    .text_color(base_text)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(suggestion_hover_bg))
+                                    .when(selected == Some(index), move |d| {
+                                        d.bg(suggestion_selected_bg)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        let _ = weak.update(cx, |this, cx| {
+                                            if this.local_suggestions_visible(cx)
+                                                && this.local_suggestion_rows.get(index)
+                                                    == Some(&value)
+                                            {
+                                                this.submit_library_filter(
+                                                    Some(value.clone()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        });
+                                    })
+                                    .child(div().truncate().w_full().child(name)),
+                            );
+                        }
+                        unified_capsule = unified_capsule
+                            .child(
+                                div()
+                                    .mx(px(10.))
+                                    .h(px(1.))
+                                    .flex_shrink_0()
+                                    .bg(divider_color),
+                            )
+                            .child(list);
+                    }
+                    div()
+                        .relative()
+                        .w(px(filter_width))
+                        .min_w(px(0.))
+                        .flex_shrink(1.)
+                        .h(px(TOOLBAR_CONTROL_HEIGHT))
+                        .child(if panel_visible {
+                            deferred(unified_capsule).into_any_element()
+                        } else {
+                            unified_capsule.into_any_element()
+                        })
+                        .into_any_element()
                 } else if cx.global::<Models>().switcher_model.read(cx).current()
                     == ViewSwitchMessage::MyLists
                 {
@@ -1373,11 +1727,15 @@ impl Render for Header {
                         .min_w(px(0.0))
                         .flex_shrink(1.0)
                         .h(px(TOOLBAR_CONTROL_HEIGHT))
-                        .px(px(8.0))
+                        .px(px(9.0))
                         .gap(px(6.0))
-                        .rounded(px(10.0))
+                        .rounded(px(14.0))
                         .backdrop_filter(Material::GlassPill.filters())
-                        .shadow(vec![glass::pill_shadow(dark)])
+                        .shadow(vec![glass::pill_shadow(if my_lists_focused {
+                            dark
+                        } else {
+                            idle_dark
+                        })])
                         .border_1()
                         .bg(if my_lists_focused { field_focused_bg } else { field_idle_bg })
                         .border_color(if my_lists_focused { field_focused_border } else { field_idle_border })
@@ -1585,9 +1943,9 @@ fn search_bar_sized(cx: &App, width: f32, show_shortcut_hint: bool) -> impl Into
     let border = glass::rim_border(dark);
     let hover = glass::pill_hover_tint(dark, false);
     let hover_border = if dark {
-        rgba(0xffffff_5c)
+        rgba(0xffffff_64)
     } else {
-        rgba(0xffffff_c4)
+        rgba(0xffffff_d8)
     };
     let hint_bg = if dark {
         rgba(0xffffff_18)
@@ -1606,7 +1964,7 @@ fn search_bar_sized(cx: &App, width: f32, show_shortcut_hint: bool) -> impl Into
         .min_w(px(0.0))
         .h(px(TOOLBAR_CONTROL_HEIGHT))
         .px(px(12.0))
-        .rounded(px(10.0))
+        .rounded(px(14.0))
         .backdrop_filter(Material::GlassPill.filters())
         .shadow(vec![glass::pill_shadow(dark)])
         .border_1()

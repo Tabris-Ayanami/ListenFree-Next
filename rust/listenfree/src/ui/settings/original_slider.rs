@@ -458,9 +458,9 @@ impl Render for OriginalSlider {
         }
 
         // Apple Liquid Glass droplet:
-        // Rest: 20×11 px; Hover: 23×12.5 px; Press/Drag: 30×16.5 px magnifying lens.
-        let handle_width = 20.0 + 3.0 * hover_t + 7.0 * press_t;
-        let handle_height = 11.0 + 1.5 * hover_t + 4.0 * press_t;
+        // Rest: 14×8 px; Hover: 16×9.2 px; Press/Drag: 21×12 px magnifying lens.
+        let handle_width = 14.0 + 2.0 * hover_t + 5.0 * press_t;
+        let handle_height = 8.0 + 1.2 * hover_t + 2.8 * press_t;
 
         let track = OriginalSliderTrack {
             id: ElementId::from((self.id.clone(), SharedString::from("track"))),

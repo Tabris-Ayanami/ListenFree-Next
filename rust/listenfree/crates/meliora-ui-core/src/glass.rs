@@ -5,8 +5,8 @@
 //! rounded surface, then applies rounded-SDF Snell refraction, chromatic
 //! dispersion, Schlick Fresnel specular highlights, and directional reflection.
 use gpui::{
-    BorderStyle, Bounds, BoxShadow, Corners, Edges, Filter, Pixels, Rgba, Window, hsla, point, px,
-    quad, rgb, rgba, size,
+    BorderStyle, Bounds, BoxShadow, Corners, Edges, Filter, Pixels, Rgba, StyleRefinement, Styled,
+    Window, hsla, point, px, quad, rgb, rgba, size,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -153,6 +153,73 @@ pub fn pill_hover_tint(dark: bool, active: bool) -> Rgba {
     }
 }
 
+/// Tactile raised Liquid Glass droplet hover style for circular/compact icon
+/// controls. Pair with `.border_1().border_color(rgba(0x00_00_00_00))` at rest
+/// so hovering lifts a crisp refractive dome off the surface without shifting
+/// inner glyph geometry by 1px.
+pub fn droplet_hover(style: StyleRefinement, dark: bool) -> StyleRefinement {
+    let tint = if dark {
+        rgba(0xffffff_22)
+    } else {
+        rgba(0xffffff_78)
+    };
+    let rim = if dark {
+        rgba(0xffffff_5c)
+    } else {
+        rgba(0xffffff_cc)
+    };
+    let shadow = BoxShadow {
+        color: hsla(0.0, 0.0, 0.0, if dark { 0.28 } else { 0.14 }),
+        offset: point(px(0.0), px(3.0)),
+        blur_radius: px(8.5),
+        spread_radius: px(-1.0),
+        inset: false,
+    };
+    style
+        .backdrop_filter(vec![Filter::LiquidGlass {
+            blur: px(2.4),
+            edge: px(8.0),
+            thickness: px(15.0),
+            reflection: 0.92,
+            light_x: Filter::DEFAULT_GLASS_LIGHT_X,
+        }])
+        .bg(tint)
+        .border_color(rim)
+        .shadow(vec![shadow])
+}
+
+/// Pressed Liquid Glass droplet settle for circular/compact icon controls.
+pub fn droplet_active(style: StyleRefinement, dark: bool) -> StyleRefinement {
+    let tint = if dark {
+        rgba(0xffffff_32)
+    } else {
+        rgba(0xffffff_96)
+    };
+    let rim = if dark {
+        rgba(0xffffff_6e)
+    } else {
+        rgba(0xffffff_dc)
+    };
+    let shadow = BoxShadow {
+        color: hsla(0.0, 0.0, 0.0, if dark { 0.20 } else { 0.10 }),
+        offset: point(px(0.0), px(1.0)),
+        blur_radius: px(4.0),
+        spread_radius: px(-1.0),
+        inset: false,
+    };
+    style
+        .backdrop_filter(vec![Filter::LiquidGlass {
+            blur: px(1.8),
+            edge: px(7.0),
+            thickness: px(12.0),
+            reflection: 0.88,
+            light_x: Filter::DEFAULT_GLASS_LIGHT_X,
+        }])
+        .bg(tint)
+        .border_color(rim)
+        .shadow(vec![shadow])
+}
+
 /// Optical Liquid Glass filter parameters for magnifying slider/toggle thumbs.
 /// At rest the thumb is a frosted-clear glass lens; as `press_t` approaches 1.0
 /// blur tightens and refraction/reflection surge so the underlying track bends
@@ -231,10 +298,10 @@ pub fn paint_liquid_glass_thumb(
     // Upper-edge specular meniscus glint for authentic tactile lens depth.
     let w: f32 = bounds.size.width.into();
     let ht: f32 = bounds.size.height.into();
-    if w >= 10.0 && ht >= 6.0 {
-        let inset_x = (w * 0.20).clamp(2.0, 5.5);
-        let glint_w = (w - inset_x * 2.0).max(4.0);
-        let glint_h = (1.2 + 0.4 * p).min(ht * 0.22);
+    if w >= 8.0 && ht >= 5.0 {
+        let inset_x = (w * 0.20).clamp(1.6, 5.0);
+        let glint_w = (w - inset_x * 2.0).max(3.5);
+        let glint_h = (1.1 + 0.4 * p).min(ht * 0.24);
         let glint_bounds = Bounds {
             origin: point(bounds.origin.x + px(inset_x), bounds.origin.y + px(1.2)),
             size: size(px(glint_w), px(glint_h)),
@@ -289,5 +356,15 @@ mod tests {
         assert!(f32::from(rest_blur) > 0.0 && f32::from(press_blur) > 0.0);
         assert!(f32::from(press_thick) > f32::from(rest_thick));
         assert!(press_refl > rest_refl);
+    }
+
+    #[test]
+    fn droplet_hover_and_active_apply_liquid_glass_and_shadow() {
+        let hover = droplet_hover(StyleRefinement::default(), true);
+        assert!(hover.backdrop_filter.is_some());
+        assert!(hover.box_shadow.is_some());
+        let active = droplet_active(StyleRefinement::default(), false);
+        assert!(active.backdrop_filter.is_some());
+        assert!(active.box_shadow.is_some());
     }
 }

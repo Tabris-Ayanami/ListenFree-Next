@@ -312,12 +312,15 @@ pub struct InterfaceSettings {
     pub lyrics_chinese_conversion: LyricChineseConversion,
     #[serde(default = "default_enabled")]
     pub application_shortcuts_enabled: bool,
-    #[serde(default = "default_application_shortcuts")]
-    pub application_shortcuts: [String; 5],
+    #[serde(
+        default = "default_application_shortcuts",
+        deserialize_with = "deserialize_application_shortcuts"
+    )]
+    pub application_shortcuts: [String; crate::shortcuts::ShortcutAction::APP_COUNT],
     #[serde(default)]
     pub global_shortcuts_enabled: bool,
     #[serde(default = "default_global_shortcuts")]
-    pub global_shortcuts: [String; 5],
+    pub global_shortcuts: [String; crate::shortcuts::ShortcutAction::GLOBAL_COUNT],
     #[serde(default)]
     pub focus_search_on_launch: bool,
     #[serde(default = "default_remember_scroll_position")]
@@ -364,12 +367,35 @@ fn default_backup_device_path_handling() -> String {
 
 fn default_enabled() -> bool { true }
 
-pub fn default_global_shortcuts() -> [String; 5] {
+pub fn default_global_shortcuts() -> [String; crate::shortcuts::ShortcutAction::GLOBAL_COUNT] {
     ["Ctrl+Alt+F5", "Ctrl+Alt+Left", "Ctrl+Alt+Right", "Ctrl+Alt+Up", "Ctrl+Alt+Down"].map(str::to_owned)
 }
 
-pub fn default_application_shortcuts() -> [String; 5] {
-    ["Ctrl+F5", "Ctrl+Left", "Ctrl+Right", "F1", "Esc"].map(str::to_owned)
+pub fn default_application_shortcuts() -> [String; crate::shortcuts::ShortcutAction::APP_COUNT] {
+    [
+        "Ctrl+F5",
+        "Ctrl+Left",
+        "Ctrl+Right",
+        "F1",
+        "Esc",
+        "Ctrl+Up",
+        "Ctrl+Down",
+    ]
+    .map(str::to_owned)
+}
+
+fn deserialize_application_shortcuts<'de, D>(
+    deserializer: D,
+) -> Result<[String; crate::shortcuts::ShortcutAction::APP_COUNT], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let values = Vec::<String>::deserialize(deserializer)?;
+    let mut out = default_application_shortcuts();
+    for (slot, val) in out.iter_mut().zip(values) {
+        *slot = val;
+    }
+    Ok(out)
 }
 
 fn default_remember_scroll_position() -> bool {
@@ -548,6 +574,15 @@ mod original_defaults {
         let restored:InterfaceSettings=serde_json::from_value(serde_json::to_value(&setting).unwrap()).unwrap();
         assert_eq!(restored.now_playing_player_style,NowPlayingPlayerStyle::Overflow);
         assert_eq!(NowPlayingPlayerStyle::parse("unknown"),NowPlayingPlayerStyle::Classic);
+    }
+    #[test]
+    fn legacy_five_slot_application_shortcuts_upgrade_with_volume_defaults() {
+        let json = r#"{"application_shortcuts":["F8","Ctrl+Left","Ctrl+Right","F2","Esc"]}"#;
+        let parsed: InterfaceSettings = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.application_shortcuts[0], "F8");
+        assert_eq!(parsed.application_shortcuts[3], "F2");
+        assert_eq!(parsed.application_shortcuts[5], "Ctrl+Up");
+        assert_eq!(parsed.application_shortcuts[6], "Ctrl+Down");
     }
     #[test]
     fn original_now_playing_background_values_and_defaults() {

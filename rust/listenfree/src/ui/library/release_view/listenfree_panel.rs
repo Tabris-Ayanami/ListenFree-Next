@@ -37,15 +37,16 @@ use std::{cell::Cell, rc::Rc, sync::Arc, time::Instant};
 
 use cntp_i18n::tr;
 use gpui::{
-    AnyElement, App, AppContext, ClickEvent, Context, Entity, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, Lerp, MouseButton, ObjectFit, ParentElement, Render, Rgba,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage, TextAlign, Window, div, img,
-    canvas, prelude::FluentBuilder, px, relative, rgb, rgba,
+    AnyElement, App, AppContext, BoxShadow, ClickEvent, Context, Entity, Filter, FocusHandle,
+    FontWeight, InteractiveElement, IntoElement, Lerp, MouseButton, ObjectFit, ParentElement,
+    Render, Rgba, SharedString, StatefulInteractiveElement, Styled, StyledImage, TextAlign, Window,
+    canvas, div, hsla, img, point, prelude::FluentBuilder, px, relative, rgb, rgba,
 };
 use meliora_library::types::{Album, DBString, Track};
 use meliora_playback::interface::replace_queue;
-use meliora_ui_core::selection::{
-    TrackSelectionState, is_primary_modifier, should_activate_double_click,
+use meliora_ui_core::{
+    glass::{self, Material},
+    selection::{TrackSelectionState, is_primary_modifier, should_activate_double_click},
 };
 
 use crate::ui::{
@@ -373,15 +374,22 @@ fn render_play_ui_button(
         UiButtonMotion::new(rgba(layout::ACTION_SURFACE_RGBA))
     });
     let reduced = reduced_motion_enabled(cx);
-    let (background, scale, animating) = motion.update(cx, |s, _| {
+    let (background, hovered, pressed, scale, animating) = motion.update(cx, |s, _| {
         s.retarget(enabled, reduced);
         let animating = s.advance(Instant::now(), reduced);
-        (s.color, s.scale, animating)
+        (s.color, s.hovered, s.pressed, s.scale, animating)
     });
     if animating {
         window.request_animation_frame();
     }
 
+    let play_border = if pressed {
+        rgba(0xff_ff_ff_6e)
+    } else if hovered {
+        rgba(0xff_ff_ff_5c)
+    } else {
+        rgba(layout::ACTION_BORDER_RGBA)
+    };
     let inset = (1.0 - scale) * 0.5;
     let hover = motion.clone();
     let down = motion.clone();
@@ -463,8 +471,12 @@ fn render_play_ui_button(
                 .top(px(layout::UI_BUTTON_HEIGHT * inset))
                 .bottom(px(layout::UI_BUTTON_HEIGHT * inset))
                 .rounded(px(layout::UI_BUTTON_RADIUS * scale))
+                .backdrop_filter(Material::GlassControl.filters())
+                .when(hovered || pressed, |d| {
+                    d.shadow(vec![glass::pill_shadow(true)])
+                })
                 .border_1()
-                .border_color(rgba(layout::ACTION_BORDER_RGBA))
+                .border_color(play_border)
                 .bg(background)
                 .flex()
                 .items_center()
@@ -511,12 +523,55 @@ fn render_album_like_round_button(
     } else {
         layout::ROUND_DARK_SURFACE_RGBA
     };
-    let overlay_rgba = if pressed {
-        Some(layout::ACTION_PRESSED_RGBA)
+    let (like_filters, like_bg, like_border, like_shadow) = if pressed {
+        (
+            vec![Filter::LiquidGlass {
+                blur: px(1.8),
+                edge: px(7.0),
+                thickness: px(12.0),
+                reflection: 0.88,
+                light_x: Filter::DEFAULT_GLASS_LIGHT_X,
+            }],
+            rgba(if all_liked { 0xff_ff_ff_4c } else { 0xff_ff_ff_32 }),
+            rgba(0xff_ff_ff_74),
+            BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, 0.20),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(4.0),
+                spread_radius: px(-1.0),
+                inset: false,
+            },
+        )
     } else if hovered {
-        Some(layout::ACTION_HOVER_RGBA)
+        (
+            vec![Filter::LiquidGlass {
+                blur: px(2.4),
+                edge: px(8.0),
+                thickness: px(15.0),
+                reflection: 0.92,
+                light_x: Filter::DEFAULT_GLASS_LIGHT_X,
+            }],
+            rgba(if all_liked { 0xff_ff_ff_42 } else { 0xff_ff_ff_22 }),
+            rgba(0xff_ff_ff_66),
+            BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, 0.28),
+                offset: point(px(0.0), px(3.0)),
+                blur_radius: px(8.5),
+                spread_radius: px(-1.0),
+                inset: false,
+            },
+        )
     } else {
-        None
+        (
+            Material::GlassPill.filters(),
+            rgba(surface_rgba),
+            if all_liked {
+                rgba(0xff_ff_ff_5c)
+            } else {
+                rgba(layout::ROUND_DARK_BORDER_RGBA)
+            },
+            glass::pill_shadow(true),
+        )
     };
     let hover = motion.clone();
     let down = motion.clone();
@@ -592,17 +647,14 @@ fn render_album_like_round_button(
                 .top(px(inset))
                 .size(px(visual_d))
                 .rounded_full()
-                .bg(rgba(surface_rgba))
-                .when(!all_liked, |this| {
-                    this.border_1()
-                        .border_color(rgba(layout::ROUND_DARK_BORDER_RGBA))
-                })
+                .backdrop_filter(like_filters)
+                .bg(like_bg)
+                .border_1()
+                .border_color(like_border)
+                .shadow(vec![like_shadow])
                 .flex()
                 .items_center()
                 .justify_center()
-                .when_some(overlay_rgba, |this, ov| {
-                    this.child(div().absolute().inset_0().rounded_full().bg(rgba(ov)))
-                })
                 .child(
                     icon(if all_liked {
                         LISTENFREE_HEART_FILLED
@@ -752,12 +804,14 @@ pub(crate) fn render_close_button(
         .top(px(m.close_y))
         .size(px(m.close_diameter))
         .rounded_full()
+        .border_1()
+        .border_color(rgba(0x00_00_00_00))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .hover(|style| style.bg(rgba(layout::ACTION_HOVER_RGBA)))
-        .active(|style| style.bg(rgba(layout::ACTION_PRESSED_RGBA)))
+        .hover(|style| glass::droplet_hover(style, true))
+        .active(|style| glass::droplet_active(style, true))
         .tooltip(build_tooltip(tr!("CLOSE_RELEASE_DETAIL")))
         .on_click(move |_, window, cx| {
             selection.update(cx, |sel, cx| {
@@ -792,12 +846,19 @@ pub(crate) fn render_album_menu_trigger(
                 .id("release-menu-button")
                 .size(px(m.menu_diameter))
                 .rounded_full()
+                .border_1()
+                .border_color(if menu_open {
+                    rgba(0xff_ff_ff_5c)
+                } else {
+                    rgba(0x00_00_00_00)
+                })
+                .when(menu_open, |d| d.bg(rgba(0xff_ff_ff_26)))
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .hover(|style| style.bg(rgba(layout::ACTION_HOVER_RGBA)))
-                .active(|style| style.bg(rgba(layout::ACTION_PRESSED_RGBA)))
+                .hover(|style| glass::droplet_hover(style, true))
+                .active(|style| glass::droplet_active(style, true))
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     cx.stop_propagation();
                     on_toggle(cx);
@@ -1071,8 +1132,10 @@ fn row_action_button(
                     .id("action-glyph")
                     .size(px(layout::ACTION_BUTTON_SIZE))
                     .rounded(px(layout::ACTION_BUTTON_RADIUS))
-                    .hover(|s| s.bg(rgba(layout::ACTION_HOVER_RGBA)))
-                    .active(|s| s.bg(rgba(layout::ACTION_PRESSED_RGBA)))
+                    .border_1()
+                    .border_color(rgba(0x00_00_00_00))
+                    .hover(|s| glass::droplet_hover(s, true))
+                    .active(|s| glass::droplet_active(s, true))
                     .flex()
                     .items_center()
                     .justify_center()

@@ -40,6 +40,7 @@ use meliora_playback::{
     interface::{PlaybackInterface, replace_queue},
     queue::QueueItemData,
 };
+use meliora_ui_core::glass::{self, Material};
 
 use crate::ui::{
     components::{
@@ -324,14 +325,22 @@ pub(crate) fn render_ui_button(
     });
     let reduced = reduced_motion_enabled(cx);
     let style = crate::ui::util::motion_style(cx);
-    let (background, scale, animating) = motion.update(cx, |s, _| {
+    let (background, hovered, pressed, scale, animating) = motion.update(cx, |s, _| {
         s.retarget(colors, enabled, reduced, style);
         let animating = s.advance(Instant::now(), reduced);
-        (s.color, s.scale, animating)
+        (s.color, s.hovered, s.pressed, s.scale, animating)
     });
     if animating {
         window.request_animation_frame();
     }
+    let dark = colors.canvas_text_rgb == layout::CANVAS_TEXT_DARK_RGB;
+    let border_color = if pressed {
+        if dark { rgba(0xff_ff_ff_6e) } else { rgba(0xff_ff_ff_dc) }
+    } else if hovered {
+        if dark { rgba(0xff_ff_ff_5c) } else { rgba(0xff_ff_ff_cc) }
+    } else {
+        rgba(colors.action_border_rgba)
+    };
     let inset = (1.0 - scale) * 0.5;
     let hover = motion.clone();
     let down = motion.clone();
@@ -405,8 +414,12 @@ pub(crate) fn render_ui_button(
                 .top(px(layout::UI_BUTTON_HEIGHT * inset))
                 .bottom(px(layout::UI_BUTTON_HEIGHT * inset))
                 .rounded(px(layout::UI_BUTTON_RADIUS * scale))
+                .backdrop_filter(Material::GlassControl.filters())
+                .when(hovered || pressed, |d| {
+                    d.shadow(vec![glass::pill_shadow(dark)])
+                })
                 .border_1()
-                .border_color(rgba(colors.action_border_rgba))
+                .border_color(border_color)
                 .bg(background)
                 .flex()
                 .items_center()
@@ -428,6 +441,8 @@ fn render_disabled_round_icon_button(
         .id(id)
         .size(px(layout::ROUND_BUTTON_DIAMETER))
         .rounded_full()
+        .border_1()
+        .border_color(rgba(0x00_00_00_00))
         .flex()
         .flex_shrink_0()
         .items_center()
@@ -445,9 +460,11 @@ fn render_disabled_round_icon_button(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_core_actions(
     caps: layout::PlaylistHeaderCapabilities,
     colors: PlaylistHeaderColors,
+    dark: bool,
     queue_provider: &TrackListingProvider,
     download_action: Option<Rc<dyn Fn(&mut App)>>,
     stacked: bool,
@@ -476,16 +493,52 @@ fn render_core_actions(
         .into()
     };
 
-    let download_button=if let Some(action)=download_action{
-        let zh=cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.language.starts_with("zh");
-        div().id("playlist-download-button").size(px(layout::ROUND_BUTTON_DIAMETER)).rounded_full().flex().flex_shrink_0().items_center().justify_center()
-            .cursor_pointer().hover(|d|d.bg(rgba(colors.action_hover_rgba))).active(|d|d.bg(rgba(colors.action_pressed_rgba)))
-            .tooltip(build_tooltip(if zh{"下载歌单"}else{"Download playlist"}))
-            .on_click(move|_,_,cx|action(cx))
-            .child(icon(LISTENFREE_DOWNLOAD).size(px(layout::round_button_glyph_size(layout::ROUND_BUTTON_DIAMETER))).text_color(rgb(colors.canvas_text_rgb))).into_any_element()
-    }else{
-        render_disabled_round_icon_button("playlist-download-button",LISTENFREE_DOWNLOAD,
-            tr!("PLAYLIST_HEADER_DOWNLOAD_UNAVAILABLE","No authorized online tracks available to download").into(),colors)
+    let download_button = if let Some(action) = download_action {
+        let zh = cx
+            .global::<meliora_settings::SettingsGlobal>()
+            .model
+            .read(cx)
+            .interface
+            .language
+            .starts_with("zh");
+        div()
+            .id("playlist-download-button")
+            .size(px(layout::ROUND_BUTTON_DIAMETER))
+            .rounded_full()
+            .border_1()
+            .border_color(rgba(0x00_00_00_00))
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |d| glass::droplet_hover(d, dark))
+            .active(move |d| glass::droplet_active(d, dark))
+            .tooltip(build_tooltip(if zh {
+                "下载歌单"
+            } else {
+                "Download playlist"
+            }))
+            .on_click(move |_, _, cx| action(cx))
+            .child(
+                icon(LISTENFREE_DOWNLOAD)
+                    .size(px(layout::round_button_glyph_size(
+                        layout::ROUND_BUTTON_DIAMETER,
+                    )))
+                    .text_color(rgb(colors.canvas_text_rgb)),
+            )
+            .into_any_element()
+    } else {
+        render_disabled_round_icon_button(
+            "playlist-download-button",
+            LISTENFREE_DOWNLOAD,
+            tr!(
+                "PLAYLIST_HEADER_DOWNLOAD_UNAVAILABLE",
+                "No authorized online tracks available to download"
+            )
+            .into(),
+            colors,
+        )
     };
     div()
         .flex()
@@ -541,7 +594,8 @@ pub(crate) fn render_listenfree_playlist_header(
     cx: &mut App,
 ) -> AnyElement {
     let metrics = layout::compute_playlist_header_layout(props.page_width, props.page_height);
-    let colors = layout::header_color_roles(is_dark_theme(theme));
+    let dark = is_dark_theme(theme);
+    let colors = layout::header_color_roles(dark);
     let caps = layout::resolve_header_capabilities(props.is_system_playlist, props.track_count);
 
     let cover = render_cover(
@@ -556,6 +610,7 @@ pub(crate) fn render_listenfree_playlist_header(
     let core_actions = render_core_actions(
         caps,
         colors,
+        dark,
         &props.queue_provider,
         props.download_action,
         metrics.stacked,

@@ -8,7 +8,7 @@ use gpui::{prelude::FluentBuilder,*};
 use std::time::{Duration,Instant};
 
 const DURATION_MS:u64=120;
-const HOVER_SCALE:f32=1.025;
+const HOVER_SCALE:f32=1.06;
 const PRESS_SCALE:f32=0.96;
 
 fn axis(t:f32,a:f32,b:f32)->f32 {
@@ -117,17 +117,40 @@ impl RenderOnce for RoundButton{
         let ms=if reduced_motion_enabled(cx){0}else{motion_duration_ms(cx,DURATION_MS)};
         let frame=state.update(cx,|s,_|s.sample(now,self.enabled,ms));
         if frame.active{window.request_animation_frame();}
+        let dark = self.style.overlay.red > 0.5;
         let diameter=self.diameter*frame.scale;
         let inset=(self.diameter-diameter)*0.5;
+        let lift = frame.hover * (1.0 - frame.press * 0.55);
         let alpha=self.style.hover_alpha*frame.hover*(1.-frame.press)+self.style.press_alpha*frame.press;
         let overlay=Rgba{alpha,..self.style.overlay};
-        let shadow_alpha=self.style.shadow_alpha+(0.1-self.style.shadow_alpha)*frame.press;
-        let shadow_offset=4.-3.*frame.press;
+        let base_shadow = if self.style.raised { self.style.shadow_alpha } else { 0.0 };
+        let lift_shadow = if dark { 0.28 } else { 0.16 } * lift;
+        let shadow_alpha=(base_shadow + lift_shadow * 0.45)+(0.10-base_shadow)*frame.press;
+        let shadow_offset=(if self.style.raised { 4.0 } else { 0.0 } + 1.8 * lift) - 3.0 * frame.press;
+        let show_droplet_lens = frame.hover > 0.02 || frame.press > 0.02;
+        let rim_color = if show_droplet_lens {
+            if dark {
+                Rgba::new(1.0, 1.0, 1.0, (0.22 + 0.34 * lift + 0.14 * frame.press).min(0.68))
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, (0.65 + 0.28 * lift).min(0.95))
+            }
+        } else {
+            self.style.edge
+        };
         let circle=div().absolute().left(px(inset)).top(px(inset)).size(px(diameter))
             .rounded_full().bg(self.style.surface).flex().items_center().justify_center()
-            .when(self.style.raised,|d|d.border_1().border_color(self.style.edge).shadow(vec![
-                BoxShadow::new(px(0.),px(shadow_offset*frame.scale),hsla(0.,0.,0.,shadow_alpha))
-                    .blur_radius(px(9.6*frame.scale)).spread_radius(px(-1.)),
+            .when(show_droplet_lens, |d| {
+                d.backdrop_filter(vec![Filter::LiquidGlass {
+                    blur: px(2.0 + 0.6 * lift),
+                    edge: px(7.0 + 1.5 * lift),
+                    thickness: px(11.0 + 4.5 * lift),
+                    reflection: (0.82 + 0.12 * lift).min(0.96),
+                    light_x: Filter::DEFAULT_GLASS_LIGHT_X,
+                }])
+            })
+            .when(self.style.raised || show_droplet_lens,|d|d.border_1().border_color(rim_color).shadow(vec![
+                BoxShadow::new(px(0.),px(shadow_offset.max(0.5)*frame.scale),hsla(0.,0.,0.,shadow_alpha.clamp(0.0, 0.45)))
+                    .blur_radius(px((8.5 + 2.5 * lift)*frame.scale)).spread_radius(px(-1.)),
             ]))
             .when(alpha>0.001,|d|d.child(div().absolute().inset_0().rounded_full().bg(overlay)))
             .child(icon(self.path).size(px(self.glyph_size*frame.scale)).text_color(self.color));

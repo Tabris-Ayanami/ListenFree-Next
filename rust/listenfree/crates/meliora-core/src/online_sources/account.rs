@@ -15,6 +15,29 @@ pub(crate) fn synthetic_bili_grant(root:&Path,credential:&Path)->BiliGrant { Bil
 
 
 const MAX_COOKIE: usize = 16 * 1024;
+const MAX_USER_PASTE: usize = 128 * 1024;
+const QR_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+const NETEASE_KNOWN_COOKIES: &[&str] = &[
+    "MUSIC_U",
+    "__csrf",
+    "NMTID",
+    "MUSIC_A",
+    "os",
+    "appver",
+    "channel",
+];
+const BILIBILI_KNOWN_COOKIES: &[&str] = &[
+    "SESSDATA",
+    "bili_jct",
+    "DedeUserID",
+    "DedeUserID__ckMd5",
+    "buvid3",
+    "buvid4",
+    "b_nut",
+    "sid",
+    "LIVE_BUVID",
+];
 #[cfg(windows)]
 const MAX_ENCRYPTED: usize = 64 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +130,143 @@ impl CookieSecret {
             canonical.extend_from_slice(name.as_bytes());
             canonical.push(b'=');
             canonical.extend_from_slice(value.as_bytes());
+        }
+        Self::from_canonical(provider, std::mem::take(&mut *canonical))
+    }
+
+    /// Forgiving parser for user-pasted browser cookies: accepts full browser
+    /// `Cookie:` headers (even with duplicate non-auth keys or extra attributes
+    /// like `Priority=High` / `Partitioned`), Chrome/Edge DevTools `Cookies`
+    /// tab-separated table rows, Netscape `cookies.txt`, Cookie-Editor JSON
+    /// arrays/objects, `Set-Cookie:` blocks, `Copy as cURL` / HTTP request
+    /// headers, or plain `MUSIC_U=...` / `SESSDATA=...`.
+    ///
+    /// Extracts ONLY clean, deduplicated provider-relevant cookie pairs and
+    /// validates the result through [`Self::from_canonical`], preventing header
+    /// smuggling and stripping unrelated tracking cookies.
+    pub fn from_user_paste(provider: Provider, raw: &str) -> Result<Self, AccountError> {
+        if raw.len() > MAX_USER_PASTE {
+            return Err(AccountError::Invalid);
+        }
+        let known = match provider {
+            Provider::Netease => NETEASE_KNOWN_COOKIES,
+            Provider::Bilibili => BILIBILI_KNOWN_COOKIES,
+        };
+        let mut extracted: Vec<(&'static str, Zeroizing<String>)> = Vec::new();
+        let mut record = |raw_name: &str, raw_val: &str| {
+            let name = raw_name.trim().trim_matches(|c| c == '"' || c == '\'');
+            let mut val = raw_val
+                .trim()
+                .trim_end_matches([',', ';', '\\'])
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .trim();
+            if let Some(semi) = val.find(';') {
+                val = val[..semi].trim();
+            }
+            if val.is_empty() || val.as_bytes().iter().any(|b| *b < 0x20 || *b == 0x7f) {
+                return;
+            }
+            let Some(&canonical_name) = known.iter().find(|&&k| k == name || k.eq_ignore_ascii_case(name)) else {
+                return;
+            };
+            if let Some(slot) = extracted.iter_mut().find(|(k, _)| *k == canonical_name) {
+                slot.1 = Zeroizing::new(val.to_owned());
+            } else {
+                extracted.push((canonical_name, Zeroizing::new(val.to_owned())));
+            }
+        };
+
+        let trimmed = raw.trim();
+        // 1. Cookie-Editor / EditThisCookie JSON array or flat JSON object.
+        if (trimmed.starts_with('[') && trimmed.ends_with(']'))
+            || (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        {
+            if let Ok(json) = serde_json::from_str::<Value>(trimmed) {
+                match &json {
+                    Value::Array(items) => {
+                        for item in items {
+                            if let (Some(n), Some(v)) = (
+                                item.get("name").and_then(Value::as_str),
+                                item.get("value").and_then(Value::as_str),
+                            ) {
+                                record(n, v);
+                            }
+                        }
+                    }
+                    Value::Object(map) => {
+                        for (k, v) in map {
+                            if let Some(vs) = v.as_str() {
+                                record(k, vs);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 2. Line-by-line scan for DevTools tab-separated table rows, Netscape
+        //    cookies.txt, `Set-Cookie:`, `Cookie:`, cURL `-H`/`-b`, and regular
+        //    semicolon-separated `name=value` cookie strings.
+        for line in raw.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.contains('\t') {
+                let cols: Vec<&str> = line.split('\t').collect();
+                if cols.len() >= 7 {
+                    // Netscape cookies.txt: domain \t flag \t path \t secure \t exp \t name \t value
+                    record(cols[5], cols[6]);
+                }
+                if cols.len() >= 2 {
+                    // Chrome/Edge DevTools Application -> Cookies table: name \t value \t domain ...
+                    record(cols[0], cols[1]);
+                }
+                continue;
+            }
+            let mut work = line;
+            for prefix in ["set-cookie:", "cookie:"] {
+                if work
+                    .as_bytes()
+                    .get(..prefix.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(prefix.as_bytes()))
+                {
+                    work = work[prefix.len()..].trim();
+                    break;
+                }
+            }
+            // Also handle `curl ... -H 'cookie: MUSIC_U=...'` / `-b 'MUSIC_U=...'`.
+            let work = work.trim_matches(|c| c == '"' || c == '\'' || c == '\\');
+            for segment in work.split(';') {
+                let mut seg = segment.trim().trim_matches(|c| c == '"' || c == '\'');
+                // Strip leading cURL / header fragments like `-H 'cookie: MUSIC_U=...`
+                if let Some(idx) = seg.to_ascii_lowercase().rfind("cookie:") {
+                    seg = seg[idx + 7..].trim();
+                } else if let Some(idx) = seg.rfind("-b ") {
+                    seg = seg[idx + 3..].trim().trim_matches(|c| c == '"' || c == '\'');
+                }
+                if let Some((name, val)) = seg.split_once('=') {
+                    record(name, val);
+                }
+            }
+        }
+
+        if extracted.is_empty() {
+            // Fall back to strict parser so error classification (Invalid vs Missing)
+            // stays truthful when the user typed non-provider cookies or garbage.
+            return Self::from_input(provider, raw);
+        }
+
+        let mut canonical = Zeroizing::new(Vec::new());
+        for (name, val) in &extracted {
+            if !canonical.is_empty() {
+                canonical.extend_from_slice(b"; ");
+            }
+            canonical.extend_from_slice(name.as_bytes());
+            canonical.push(b'=');
+            canonical.extend_from_slice(val.as_bytes());
         }
         Self::from_canonical(provider, std::mem::take(&mut *canonical))
     }
@@ -291,6 +451,238 @@ pub async fn validate(
     let value = serde_json::from_slice(&body).map_err(|_| AccountError::Unverified)?;
     let profile = parse_profile(provider, &value)?;
     Ok(VerifiedAccount { profile, secret })
+}
+
+/// Active QR login session returned by [`qr_create`].
+#[derive(Clone, Debug)]
+pub struct QrSession {
+    pub provider: Provider,
+    pub key: String,
+    pub qr_url: String,
+}
+
+/// Polling state returned by [`qr_poll`].
+pub enum QrPollState {
+    Waiting,
+    Scanned,
+    Expired,
+    Confirmed(VerifiedAccount),
+}
+
+async fn read_json_response(
+    mut response: zed_reqwest::Response,
+) -> Result<(Value, Vec<Zeroizing<String>>), AccountError> {
+    let set_cookies: Vec<Zeroizing<String>> = response
+        .headers()
+        .get_all(zed_reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(|s| Zeroizing::new(s.to_owned()))
+        .collect();
+    if !response.status().is_success() {
+        return Err(AccountError::Network);
+    }
+    const LIMIT: usize = 2 * 1024 * 1024;
+    if response.content_length().is_some_and(|n| n > LIMIT as u64) {
+        return Err(AccountError::Protocol);
+    }
+    let mut body = Zeroizing::new(Vec::new());
+    while let Some(chunk) = response.chunk().await.map_err(|_| AccountError::Network)? {
+        if chunk.len() > LIMIT.saturating_sub(body.len()) {
+            return Err(AccountError::Protocol);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let value = serde_json::from_slice(&body).map_err(|_| AccountError::Protocol)?;
+    Ok((value, set_cookies))
+}
+
+fn secret_from_set_cookies(
+    provider: Provider,
+    set_cookies: &[Zeroizing<String>],
+    fallback_url: Option<&str>,
+) -> Result<CookieSecret, AccountError> {
+    let mut combined = Zeroizing::new(String::new());
+    for sc in set_cookies {
+        let pair = sc.split(';').next().unwrap_or("").trim();
+        if !pair.is_empty() && pair.contains('=') {
+            if !combined.is_empty() {
+                combined.push_str("; ");
+            }
+            combined.push_str(pair);
+        }
+    }
+    if let Some(raw_url) = fallback_url
+        && let Ok(parsed) = url::Url::parse(raw_url)
+    {
+        for (k, v) in parsed.query_pairs() {
+            if matches!(
+                k.as_ref(),
+                "SESSDATA" | "bili_jct" | "DedeUserID" | "DedeUserID__ckMd5" | "MUSIC_U" | "__csrf"
+            ) && !v.is_empty()
+            {
+                if !combined.is_empty() {
+                    combined.push_str("; ");
+                }
+                combined.push_str(k.as_ref());
+                combined.push('=');
+                combined.push_str(v.as_ref());
+            }
+        }
+    }
+    CookieSecret::from_user_paste(provider, &combined)
+}
+
+/// Starts an official QR-code sign-in session for NetEase Cloud Music or Bilibili.
+pub async fn qr_create(provider: Provider) -> Result<QrSession, AccountError> {
+    if !cfg!(windows) {
+        return Err(AccountError::Platform);
+    }
+    let client = secure_client()?;
+    match provider {
+        Provider::Netease => {
+            let body = weapi::json_body(&serde_json::json!({
+                "type": 1,
+                "csrf_token": ""
+            }))?;
+            let resp = client
+                .post("https://music.163.com/weapi/login/qrcode/unikey")
+                .header("Referer", "https://music.163.com/")
+                .header("Origin", "https://music.163.com")
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .header("Accept", "application/json, text/plain, */*")
+                .header("User-Agent", QR_USER_AGENT)
+                .body(body)
+                .send()
+                .await
+                .map_err(|_| AccountError::Network)?;
+            let (value, _) = read_json_response(resp).await?;
+            let key = value
+                .get("unikey")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+                .ok_or(AccountError::Protocol)?
+                .to_owned();
+            let qr_url = format!("https://music.163.com/login?codekey={key}");
+            Ok(QrSession {
+                provider,
+                key,
+                qr_url,
+            })
+        }
+        Provider::Bilibili => {
+            let resp = client
+                .get("https://passport.bilibili.com/x/passport-login/web/qrcode/generate")
+                .header("Referer", "https://www.bilibili.com/")
+                .header("Origin", "https://www.bilibili.com")
+                .header("Accept", "application/json, text/plain, */*")
+                .header("User-Agent", QR_USER_AGENT)
+                .send()
+                .await
+                .map_err(|_| AccountError::Network)?;
+            let (value, _) = read_json_response(resp).await?;
+            if value.get("code").and_then(Value::as_i64) != Some(0) {
+                return Err(AccountError::Protocol);
+            }
+            let key = value
+                .pointer("/data/qrcode_key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+                .ok_or(AccountError::Protocol)?
+                .to_owned();
+            let qr_url = value
+                .pointer("/data/url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| s.starts_with("https://"))
+                .ok_or(AccountError::Protocol)?
+                .to_owned();
+            Ok(QrSession {
+                provider,
+                key,
+                qr_url,
+            })
+        }
+    }
+}
+
+/// Polls an active QR-code sign-in session. When confirmed, extracts the issued
+/// session cookies and runs [`validate`] before returning [`QrPollState::Confirmed`].
+pub async fn qr_poll(provider: Provider, key: &str) -> Result<QrPollState, AccountError> {
+    if !cfg!(windows) {
+        return Err(AccountError::Platform);
+    }
+    let client = secure_client()?;
+    match provider {
+        Provider::Netease => {
+            let body = weapi::json_body(&serde_json::json!({
+                "key": key,
+                "type": 1,
+                "csrf_token": ""
+            }))?;
+            let resp = client
+                .post("https://music.163.com/weapi/login/qrcode/client/login")
+                .header("Referer", "https://music.163.com/")
+                .header("Origin", "https://music.163.com")
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .header("Accept", "application/json, text/plain, */*")
+                .header("User-Agent", QR_USER_AGENT)
+                .body(body)
+                .send()
+                .await
+                .map_err(|_| AccountError::Network)?;
+            let (value, set_cookies) = read_json_response(resp).await?;
+            match value.get("code").and_then(Value::as_i64) {
+                Some(800) => Ok(QrPollState::Expired),
+                Some(801) => Ok(QrPollState::Waiting),
+                Some(802) => Ok(QrPollState::Scanned),
+                Some(803) => {
+                    let body_cookie = value.get("cookie").and_then(Value::as_str);
+                    let secret = secret_from_set_cookies(Provider::Netease, &set_cookies, None)
+                        .or_else(|err| {
+                            body_cookie
+                                .ok_or(err)
+                                .and_then(|raw| CookieSecret::from_user_paste(Provider::Netease, raw))
+                        })?;
+                    let verified = validate(Provider::Netease, secret).await?;
+                    Ok(QrPollState::Confirmed(verified))
+                }
+                _ => Err(AccountError::Unverified),
+            }
+        }
+        Provider::Bilibili => {
+            let url = url::Url::parse_with_params(
+                "https://passport.bilibili.com/x/passport-login/web/qrcode/poll",
+                &[("qrcode_key", key)],
+            )
+            .map_err(|_| AccountError::Protocol)?;
+            let resp = client
+                .get(url)
+                .header("Referer", "https://www.bilibili.com/")
+                .header("Origin", "https://www.bilibili.com")
+                .header("Accept", "application/json, text/plain, */*")
+                .header("User-Agent", QR_USER_AGENT)
+                .send()
+                .await
+                .map_err(|_| AccountError::Network)?;
+            let (value, set_cookies) = read_json_response(resp).await?;
+            match value.pointer("/data/code").and_then(Value::as_i64) {
+                Some(86038) => Ok(QrPollState::Expired),
+                Some(86101) => Ok(QrPollState::Waiting),
+                Some(86090) => Ok(QrPollState::Scanned),
+                Some(0) => {
+                    let fallback_url = value.pointer("/data/url").and_then(Value::as_str);
+                    let secret =
+                        secret_from_set_cookies(Provider::Bilibili, &set_cookies, fallback_url)?;
+                    let verified = validate(Provider::Bilibili, secret).await?;
+                    Ok(QrPollState::Confirmed(verified))
+                }
+                _ => Err(AccountError::Unverified),
+            }
+        }
+    }
 }
 // Process-wide per-provider revocation. Every local read/write is serialized;
 // a session subscribes while holding the same lock, so a credential replaced
@@ -1126,6 +1518,51 @@ mod tests {
         );
         assert_eq!(
             CookieSecret::from_input(Provider::Netease, "Domain=.music.163.com; SESSDATA=x")
+                .unwrap_err(),
+            AccountError::Missing
+        );
+    }
+
+    #[test]
+    fn user_paste_extracts_clean_cookies_from_full_browser_dumps() {
+        // 1. Messy full browser Cookie header with duplicate NMTID, Priority=High, and tracking noise.
+        let messy = "Cookie: _iuqxldmzr_=32; NMTID=old1; WEVNSM=1.0.0; WEVNSM=1.0.0; Priority=High; Partitioned; MUSIC_U=abc123token; __csrf=csrf999; NMTID=new2; sDeviceId=ignored";
+        let secret = CookieSecret::from_user_paste(Provider::Netease, messy).unwrap();
+        assert_eq!(secret.field(b"MUSIC_U"), Some(b"abc123token".as_slice()));
+        assert_eq!(secret.field(b"__csrf"), Some(b"csrf999".as_slice()));
+        assert_eq!(secret.field(b"NMTID"), Some(b"new2".as_slice()));
+        assert!(secret.field(b"sDeviceId").is_none());
+
+        // 2. Chrome DevTools Application -> Cookies tab-separated table copy.
+        let table = "NMTID\tval1\t.music.163.com\t/\t2027\nMUSIC_U\ttable_token\t.music.163.com\t/\t2027\n__csrf\tcs1\t.music.163.com\t/\t2027";
+        let secret = CookieSecret::from_user_paste(Provider::Netease, table).unwrap();
+        assert_eq!(secret.field(b"MUSIC_U"), Some(b"table_token".as_slice()));
+        assert_eq!(secret.field(b"__csrf"), Some(b"cs1".as_slice()));
+
+        // 3. Cookie-Editor JSON array export.
+        let json = r#"[{"name":"_ga","value":"x"},{"name":"MUSIC_U","value":"json_tok"},{"name":"__csrf","value":"jc"}]"#;
+        let secret = CookieSecret::from_user_paste(Provider::Netease, json).unwrap();
+        assert_eq!(secret.field(b"MUSIC_U"), Some(b"json_tok".as_slice()));
+        assert_eq!(secret.field(b"__csrf"), Some(b"jc".as_slice()));
+
+        // 4. Copy as cURL snippet.
+        let curl = "curl 'https://music.163.com/api/test' \\\n  -H 'accept: */*' \\\n  -H 'cookie: MUSIC_U=curl_tok; __csrf=cc1' \\\n  -H 'user-agent: Mozilla/5.0'";
+        let secret = CookieSecret::from_user_paste(Provider::Netease, curl).unwrap();
+        assert_eq!(secret.field(b"MUSIC_U"), Some(b"curl_tok".as_slice()));
+        assert_eq!(secret.field(b"__csrf"), Some(b"cc1".as_slice()));
+
+        // 5. Set-Cookie extraction (QR login response).
+        let set_cookies = vec![
+            Zeroizing::new("MUSIC_U=qr_tok; Max-Age=1296000; Path=/; HttpOnly".to_owned()),
+            Zeroizing::new("__csrf=qr_csrf; Max-Age=1296000; Path=/".to_owned()),
+        ];
+        let secret = secret_from_set_cookies(Provider::Netease, &set_cookies, None).unwrap();
+        assert_eq!(secret.field(b"MUSIC_U"), Some(b"qr_tok".as_slice()));
+        assert_eq!(secret.field(b"__csrf"), Some(b"qr_csrf".as_slice()));
+
+        // 6. Missing MUSIC_U still returns Missing cleanly.
+        assert_eq!(
+            CookieSecret::from_user_paste(Provider::Netease, "NMTID=only_nmtid; __csrf=abc")
                 .unwrap_err(),
             AccountError::Missing
         );

@@ -1199,7 +1199,7 @@ struct VerticalVolumeDragState {
 
 impl VerticalVolumeDragState {
     /// Apple Liquid Glass magnifying droplet dimensions & optical motion factors:
-    /// rest `18×10` -> hover `20×11.5` -> press `25×15`, 0 idle frames when settled.
+    /// rest `13×7` -> hover `15×8.2` -> press `19.5×11`, 0 idle frames when settled.
     fn handle_motion(&mut self, now: Instant, ms: u64) -> (f32, f32, f32, f32, bool) {
         let target_hover = if self.hovered || self.dragging {
             1.0
@@ -1209,8 +1209,8 @@ impl VerticalVolumeDragState {
         let target_press = if self.dragging { 1.0 } else { 0.0 };
         let hover_t = self.hover_tween.step(now, target_hover, ms);
         let press_t = self.press_tween.step(now, target_press, ms);
-        let width = 18.0 + 2.0 * hover_t + 5.0 * press_t;
-        let height = 10.0 + 1.5 * hover_t + 3.5 * press_t;
+        let width = 13.0 + 2.0 * hover_t + 4.5 * press_t;
+        let height = 7.0 + 1.2 * hover_t + 2.8 * press_t;
         let active = self.hover_tween.active() || self.press_tween.active();
         (width, height, hover_t, press_t, active)
     }
@@ -2558,22 +2558,22 @@ mod tests {
     fn volume_handle_tracks_hover_press_release_and_reduced_motion() {
         let start = Instant::now();
         let mut state = VerticalVolumeDragState::new();
-        assert_eq!(state.handle_motion(start, 150), (18.0, 10.0, 0.0, 0.0, false));
+        assert_eq!(state.handle_motion(start, 150), (13.0, 7.0, 0.0, 0.0, false));
         state.hovered = true;
         let (w0, h0, _, _, active0) = state.handle_motion(start, 150);
-        assert_eq!((w0, h0, active0), (18.0, 10.0, true));
+        assert_eq!((w0, h0, active0), (13.0, 7.0, true));
         let hover = start + Duration::from_millis(150);
-        assert_eq!(state.handle_motion(hover, 150), (20.0, 11.5, 1.0, 0.0, false));
+        assert_eq!(state.handle_motion(hover, 150), (15.0, 8.2, 1.0, 0.0, false));
         state.dragging = true;
         let (w1, h1, _, _, active1) = state.handle_motion(hover, 150);
-        assert_eq!((w1, h1, active1), (20.0, 11.5, true));
+        assert_eq!((w1, h1, active1), (15.0, 8.2, true));
         state.hovered = false;
         let drag = hover + Duration::from_millis(150);
-        assert_eq!(state.handle_motion(drag, 150), (25.0, 15.0, 1.0, 1.0, false));
+        assert_eq!(state.handle_motion(drag, 150), (19.5, 11.0, 1.0, 1.0, false));
         state.dragging = false;
         let (w2, h2, _, _, active2) = state.handle_motion(drag, 150);
-        assert_eq!((w2, h2, active2), (25.0, 15.0, true));
-        assert_eq!(state.handle_motion(drag, 0), (18.0, 10.0, 0.0, 0.0, false));
+        assert_eq!((w2, h2, active2), (19.5, 11.0, true));
+        assert_eq!(state.handle_motion(drag, 0), (13.0, 7.0, 0.0, 0.0, false));
     }
 
     #[::core::prelude::v1::test]

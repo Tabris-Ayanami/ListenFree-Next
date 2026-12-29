@@ -38,9 +38,9 @@ use std::{rc::Rc, sync::Arc, time::Instant};
 
 use cntp_i18n::tr;
 use gpui::{
-    AnyElement, App, FontWeight, InteractiveElement, IntoElement, MouseButton, ObjectFit,
-    ParentElement, RenderImage, ScrollHandle, ScrollWheelEvent, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Window, div, img, point,
+    AnyElement, App, BoxShadow, Filter, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ObjectFit, ParentElement, RenderImage, ScrollHandle, ScrollWheelEvent, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, Window, div, hsla, img, point,
     prelude::FluentBuilder, px, rgb, rgba,
 };
 use meliora_ui_core::glass::{self, Material};
@@ -251,10 +251,10 @@ fn render_play_button(
             PlayButtonMotion::new()
         });
     let reduced = reduced_motion_enabled(cx);
-    let (scale, animating) = motion.update(cx, |s, _| {
+    let (scale, hovered, pressed, animating) = motion.update(cx, |s, _| {
         s.retarget(enabled, reduced);
         let animating = s.advance(Instant::now(), reduced);
-        (s.scale, animating)
+        (s.scale, s.hovered, s.pressed, animating)
     });
     if animating {
         window.request_animation_frame();
@@ -262,6 +262,39 @@ fn render_play_button(
 
     let visual_diameter = m.play_diameter * scale;
     let visual_inset = (m.play_diameter - visual_diameter) * 0.5;
+    let play_shadow = if pressed {
+        BoxShadow {
+            color: hsla(0.0, 0.0, 0.0, 0.24),
+            offset: point(px(0.0), px(1.5)),
+            blur_radius: px(5.0),
+            spread_radius: px(-1.0),
+            inset: false,
+        }
+    } else if hovered {
+        BoxShadow {
+            color: hsla(0.0, 0.0, 0.0, 0.34),
+            offset: point(px(0.0), px(4.0)),
+            blur_radius: px(12.0),
+            spread_radius: px(-1.0),
+            inset: false,
+        }
+    } else {
+        glass::pill_shadow(true)
+    };
+    let play_surface = if pressed {
+        rgba(0xff_ff_ff_ee)
+    } else if hovered {
+        rgba(0xf6_fa_f8_e2)
+    } else {
+        rgba((hero_layout::PLAY_SURFACE_RGB << 8) | 0xff)
+    };
+    let play_border = if pressed {
+        rgba(0xff_ff_ff_f2)
+    } else if hovered {
+        rgba(0xff_ff_ff_e8)
+    } else {
+        rgba(0xff_ff_ff_66)
+    };
     let hover = motion.clone();
     let down = motion.clone();
     let up = motion.clone();
@@ -339,7 +372,19 @@ fn render_play_button(
                 .top(px(visual_inset))
                 .size(px(visual_diameter))
                 .rounded_full()
-                .bg(rgb(hero_layout::PLAY_SURFACE_RGB))
+                .when(hovered || pressed, |d| {
+                    d.backdrop_filter(vec![Filter::LiquidGlass {
+                        blur: px(if pressed { 1.8 } else { 2.4 }),
+                        edge: px(if pressed { 7.5 } else { 9.0 }),
+                        thickness: px(if pressed { 13.0 } else { 16.0 }),
+                        reflection: if pressed { 0.90 } else { 0.95 },
+                        light_x: Filter::DEFAULT_GLASS_LIGHT_X,
+                    }])
+                })
+                .bg(play_surface)
+                .border_1()
+                .border_color(play_border)
+                .shadow(vec![play_shadow])
                 .flex()
                 .items_center()
                 .justify_center()
@@ -396,35 +441,103 @@ fn render_favorite_button(artist_id:i64,m:&ArtistHeroLayout,
             });})
             .on_click(move|_,_,cx|{host.update(cx,|host,cx|host.toggle(key,tracks.iter().map(|t|t.id).collect(),cx));}))
         .when(!enabled,|d|d.opacity(hero_layout::ROUND_BUTTON_DISABLED_OPACITY).cursor_default())
-        .child(div().absolute().left(px(inset)).top(px(inset)).size(px(visual)).rounded_full()
-            .backdrop_filter(Material::GlassPill.filters())
-            .shadow(vec![glass::pill_shadow(true)])
-            .bg(rgba(if saved{0xffffff3c}else{0x1c242e48}))
-            .border_1().border_color(if saved{rgba(0xffffff66)}else{glass::rim_border(true)})
-            .flex().items_center().justify_center()
-            .when(pressed||hovered,|d|d.child(div().absolute().inset_0().rounded_full().bg(rgba(if pressed{0xffffff38}else{0xffffff24}))))
-            .child(icon(if saved{LISTENFREE_HEART_FILLED}else{LISTENFREE_HEART})
-                .size(px(m.favorite_glyph_size*scale)).text_color(rgb(hero_layout::FAVORITE_GLYPH_RGB))))
+        .child({
+            let (fav_filters, fav_bg, fav_border, fav_shadow) = if pressed {
+                (
+                    vec![Filter::LiquidGlass {
+                        blur: px(1.8),
+                        edge: px(7.0),
+                        thickness: px(12.0),
+                        reflection: 0.88,
+                        light_x: Filter::DEFAULT_GLASS_LIGHT_X,
+                    }],
+                    rgba(if saved { 0xff_ff_ff_4c } else { 0xff_ff_ff_32 }),
+                    rgba(0xff_ff_ff_7a),
+                    BoxShadow {
+                        color: hsla(0.0, 0.0, 0.0, 0.20),
+                        offset: point(px(0.0), px(1.0)),
+                        blur_radius: px(4.0),
+                        spread_radius: px(-1.0),
+                        inset: false,
+                    },
+                )
+            } else if hovered {
+                (
+                    vec![Filter::LiquidGlass {
+                        blur: px(2.4),
+                        edge: px(8.0),
+                        thickness: px(15.0),
+                        reflection: 0.92,
+                        light_x: Filter::DEFAULT_GLASS_LIGHT_X,
+                    }],
+                    rgba(if saved { 0xff_ff_ff_44 } else { 0xff_ff_ff_22 }),
+                    rgba(0xff_ff_ff_68),
+                    BoxShadow {
+                        color: hsla(0.0, 0.0, 0.0, 0.28),
+                        offset: point(px(0.0), px(3.0)),
+                        blur_radius: px(8.5),
+                        spread_radius: px(-1.0),
+                        inset: false,
+                    },
+                )
+            } else {
+                (
+                    Material::GlassPill.filters(),
+                    rgba(if saved { 0xff_ff_ff_3c } else { 0x1c_24_2e_48 }),
+                    if saved {
+                        rgba(0xff_ff_ff_66)
+                    } else {
+                        glass::rim_border(true)
+                    },
+                    glass::pill_shadow(true),
+                )
+            };
+            div()
+                .absolute()
+                .left(px(inset))
+                .top(px(inset))
+                .size(px(visual))
+                .rounded_full()
+                .backdrop_filter(fav_filters)
+                .shadow(vec![fav_shadow])
+                .bg(fav_bg)
+                .border_1()
+                .border_color(fav_border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    icon(if saved {
+                        LISTENFREE_HEART_FILLED
+                    } else {
+                        LISTENFREE_HEART
+                    })
+                    .size(px(m.favorite_glyph_size * scale))
+                    .text_color(rgb(hero_layout::FAVORITE_GLYPH_RGB)),
+                )
+        })
         .into_any_element()
 }
 
 /// Preserved light-on-dark close button for `two_column` split mode over the
 /// `#253a35` hero surface (keeps exact `artist_detail_close` element ID and
 /// `EscapeBack` action without losing contrast in Meliora's light theme).
-fn render_two_column_close_button(theme: &Theme) -> AnyElement {
+fn render_two_column_close_button(_theme: &Theme) -> AnyElement {
     div()
         .id("artist_detail_close")
         .absolute()
         .top(px(12.0))
         .right(px(18.0))
         .size(px(28.0))
-        .rounded(px(theme.radius_sm))
+        .rounded_full()
+        .border_1()
+        .border_color(rgba(0x00_00_00_00))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .hover(|style| style.bg(rgba(0xFF_FF_FF_24)))
-        .active(|style| style.bg(rgba(0xFF_FF_FF_38)))
+        .hover(|style| glass::droplet_hover(style, true))
+        .active(|style| glass::droplet_active(style, true))
         .tooltip(build_tooltip(tr!("CLOSE_RELEASE_DETAIL")))
         .on_click(|_, window, cx| {
             window.dispatch_action(Box::new(EscapeBack), cx);

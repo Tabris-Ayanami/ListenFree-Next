@@ -31,8 +31,8 @@ pub struct ShortcutHostSnapshot {
     pub group_reset_pending: [bool; 2],
     /// Committed real bindings indexed by `ShortcutAction::index()`.
     /// Empty string means unbound (`"未设置"` / `"Not set"`).
-    pub bindings: [String; 10],
-    pub row_status: [ShortcutBindingStatus; 10],
+    pub bindings: [String; ShortcutAction::TOTAL_COUNT],
+    pub row_status: [ShortcutBindingStatus; ShortcutAction::TOTAL_COUNT],
     pub host_error: Option<String>,
     pub host_conflict_key: Option<ShortcutAction>,
 }
@@ -581,9 +581,9 @@ mod tests {
 
     #[test]
     fn exact_original_keys_groups_and_defaults() {
-        assert_eq!(ShortcutAction::ALL.len(), 10);
-        assert_eq!(ShortcutGroup::Application.actions().len(), 5);
-        assert_eq!(ShortcutGroup::Global.actions().len(), 5);
+        assert_eq!(ShortcutAction::ALL.len(), ShortcutAction::TOTAL_COUNT);
+        assert_eq!(ShortcutGroup::Application.actions().len(), ShortcutAction::APP_COUNT);
+        assert_eq!(ShortcutGroup::Global.actions().len(), ShortcutAction::GLOBAL_COUNT);
 
         assert_eq!(
             ShortcutGroup::Application.enabled_key(),
@@ -611,6 +611,8 @@ mod tests {
             ("shortcuts.application.next", "Ctrl+Right"),
             ("shortcuts.application.focusSearch", "F1"),
             ("shortcuts.application.back", "Esc"),
+            ("shortcuts.application.volumeUp", "Ctrl+Up"),
+            ("shortcuts.application.volumeDown", "Ctrl+Down"),
             ("shortcuts.global.playPause", "Ctrl+Alt+F5"),
             ("shortcuts.global.previous", "Ctrl+Alt+Left"),
             ("shortcuts.global.next", "Ctrl+Alt+Right"),

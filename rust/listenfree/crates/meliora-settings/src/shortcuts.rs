@@ -154,8 +154,8 @@ impl ShortcutGroup {
     }
 }
 
-/// Exact 5 application + 5 global shortcut actions from
-/// `SettingsPage.qml:1114-1118, 1139-1143` and `shortcut_service.cpp:16-22`.
+/// 7 application + 5 global shortcut actions (original 5+5 plus in-app volume
+/// up/down so keyboard volume control works cleanly inside the app as well).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ShortcutAction {
     AppPlayPause = 0,
@@ -163,20 +163,28 @@ pub enum ShortcutAction {
     AppNext = 2,
     AppFocusSearch = 3,
     AppBack = 4,
-    GlobalPlayPause = 5,
-    GlobalPrevious = 6,
-    GlobalNext = 7,
-    GlobalVolumeUp = 8,
-    GlobalVolumeDown = 9,
+    AppVolumeUp = 5,
+    AppVolumeDown = 6,
+    GlobalPlayPause = 7,
+    GlobalPrevious = 8,
+    GlobalNext = 9,
+    GlobalVolumeUp = 10,
+    GlobalVolumeDown = 11,
 }
 
 impl ShortcutAction {
-    pub const ALL: [Self; 10] = [
+    pub const APP_COUNT: usize = 7;
+    pub const GLOBAL_COUNT: usize = 5;
+    pub const TOTAL_COUNT: usize = Self::APP_COUNT + Self::GLOBAL_COUNT;
+
+    pub const ALL: [Self; Self::TOTAL_COUNT] = [
         Self::AppPlayPause,
         Self::AppPrevious,
         Self::AppNext,
         Self::AppFocusSearch,
         Self::AppBack,
+        Self::AppVolumeUp,
+        Self::AppVolumeDown,
         Self::GlobalPlayPause,
         Self::GlobalPrevious,
         Self::GlobalNext,
@@ -184,15 +192,17 @@ impl ShortcutAction {
         Self::GlobalVolumeDown,
     ];
 
-    pub const APP_ACTIONS: [Self; 5] = [
+    pub const APP_ACTIONS: [Self; Self::APP_COUNT] = [
         Self::AppPlayPause,
         Self::AppPrevious,
         Self::AppNext,
         Self::AppFocusSearch,
         Self::AppBack,
+        Self::AppVolumeUp,
+        Self::AppVolumeDown,
     ];
 
-    pub const GLOBAL_ACTIONS: [Self; 5] = [
+    pub const GLOBAL_ACTIONS: [Self; Self::GLOBAL_COUNT] = [
         Self::GlobalPlayPause,
         Self::GlobalPrevious,
         Self::GlobalNext,
@@ -215,6 +225,8 @@ impl ShortcutAction {
             Self::AppNext => "shortcuts.application.next",
             Self::AppFocusSearch => "shortcuts.application.focusSearch",
             Self::AppBack => "shortcuts.application.back",
+            Self::AppVolumeUp => "shortcuts.application.volumeUp",
+            Self::AppVolumeDown => "shortcuts.application.volumeDown",
             Self::GlobalPlayPause => "shortcuts.global.playPause",
             Self::GlobalPrevious => "shortcuts.global.previous",
             Self::GlobalNext => "shortcuts.global.next",
@@ -229,7 +241,9 @@ impl ShortcutAction {
             | Self::AppPrevious
             | Self::AppNext
             | Self::AppFocusSearch
-            | Self::AppBack => ShortcutGroup::Application,
+            | Self::AppBack
+            | Self::AppVolumeUp
+            | Self::AppVolumeDown => ShortcutGroup::Application,
             Self::GlobalPlayPause
             | Self::GlobalPrevious
             | Self::GlobalNext
@@ -245,8 +259,8 @@ impl ShortcutAction {
             Self::AppNext | Self::GlobalNext => "next",
             Self::AppFocusSearch => "focusSearch",
             Self::AppBack => "back",
-            Self::GlobalVolumeUp => "volumeUp",
-            Self::GlobalVolumeDown => "volumeDown",
+            Self::AppVolumeUp | Self::GlobalVolumeUp => "volumeUp",
+            Self::AppVolumeDown | Self::GlobalVolumeDown => "volumeDown",
         }
     }
 
@@ -263,10 +277,10 @@ impl ShortcutAction {
             (Self::AppFocusSearch, false) => "Focus search",
             (Self::AppBack, true) => "返回",
             (Self::AppBack, false) => "Back",
-            (Self::GlobalVolumeUp, true) => "提高音量",
-            (Self::GlobalVolumeUp, false) => "Volume up",
-            (Self::GlobalVolumeDown, true) => "降低音量",
-            (Self::GlobalVolumeDown, false) => "Volume down",
+            (Self::AppVolumeUp | Self::GlobalVolumeUp, true) => "提高音量",
+            (Self::AppVolumeUp | Self::GlobalVolumeUp, false) => "Volume up",
+            (Self::AppVolumeDown | Self::GlobalVolumeDown, true) => "降低音量",
+            (Self::AppVolumeDown | Self::GlobalVolumeDown, false) => "Volume down",
         }
     }
 
@@ -282,6 +296,10 @@ impl ShortcutAction {
             ) => "Click to record a shortcut, or clear the binding.",
             (Self::AppBack, true) => "关闭弹窗、退出沉浸式，或将正在播放缩回迷你播放器。",
             (Self::AppBack, false) => "Close dialogs, exit immersive mode or shrink Now Playing.",
+            (Self::AppVolumeUp, true) => "默认 Ctrl+Up，可清空。",
+            (Self::AppVolumeUp, false) => "Default: Ctrl+Up. Can be cleared.",
+            (Self::AppVolumeDown, true) => "默认 Ctrl+Down，可清空。",
+            (Self::AppVolumeDown, false) => "Default: Ctrl+Down. Can be cleared.",
             (Self::GlobalPlayPause, true) => "默认 Ctrl+Alt+F5，可清空。",
             (Self::GlobalPlayPause, false) => "Default: Ctrl+Alt+F5. Can be cleared.",
             (Self::GlobalPrevious, true) => "默认 Ctrl+Alt+Left，可清空。",
@@ -295,7 +313,8 @@ impl ShortcutAction {
         }
     }
 
-    /// Exact defaults from `shortcut_service.cpp:16-22` and `settings_schema.h:392-439`.
+    /// Exact defaults from `shortcut_service.cpp:16-22`, `settings_schema.h:392-439`,
+    /// plus `Ctrl+Up` / `Ctrl+Down` for in-app volume adjustment.
     pub const fn default_binding(self) -> &'static str {
         match self {
             Self::AppPlayPause => "Ctrl+F5",
@@ -303,6 +322,8 @@ impl ShortcutAction {
             Self::AppNext => "Ctrl+Right",
             Self::AppFocusSearch => "F1",
             Self::AppBack => "Esc",
+            Self::AppVolumeUp => "Ctrl+Up",
+            Self::AppVolumeDown => "Ctrl+Down",
             Self::GlobalPlayPause => "Ctrl+Alt+F5",
             Self::GlobalPrevious => "Ctrl+Alt+Left",
             Self::GlobalNext => "Ctrl+Alt+Right",
@@ -899,7 +920,7 @@ pub fn validate_text(
 pub fn find_conflict(
     action: ShortcutAction,
     candidate: CanonicalShortcut,
-    bindings: &[String; 10],
+    bindings: &[String; ShortcutAction::TOTAL_COUNT],
 ) -> Option<ShortcutAction> {
     let target_id = candidate.identity();
     let group = action.group();

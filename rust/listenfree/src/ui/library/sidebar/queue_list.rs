@@ -35,8 +35,10 @@ const ROW_SPACING: f32 = 6.0;
 const COVER_SIZE: f32 = SIDEBAR_QUEUE_COVER_SIZE;
 const COVER_RADIUS: f32 = 8.0;
 const COVER_TEXT_GAP: f32 = 10.0;
-/// Two empty 50px slots (`100px`) clear the 80px expanded floating island + 18px gap.
-const TRAILING_CLEARANCE_ROWS: usize = 2;
+/// Three empty 50px slots (`150px`) let songs extend flush to the window bottom
+/// behind the floating Liquid Glass island while scrolling to the end lifts the
+/// final track cleanly above the expanded island.
+const TRAILING_CLEARANCE_ROWS: usize = 3;
 
 pub(super) struct SidebarQueueList {
     scroll: UniformListScrollHandle,
@@ -50,6 +52,8 @@ impl SidebarQueueList {
             let queue = models.queue.clone();
             let animated_width = models.animated_sidebar_width.clone();
             let collapsed = models.sidebar_collapsed.clone();
+            let nav = models.switcher_model.clone();
+            let settings_open = models.settings_open.clone();
             cx.observe(&queue, |this: &mut Self, _, cx| {
                 this.prune_subscriptions(cx);
                 cx.notify();
@@ -57,6 +61,8 @@ impl SidebarQueueList {
             .detach();
             cx.observe(&animated_width, |_, _, cx| cx.notify()).detach();
             cx.observe(&collapsed, |_, _, cx| cx.notify()).detach();
+            cx.observe(&nav, |_, _, cx| cx.notify()).detach();
+            cx.observe(&settings_open, |_, _, cx| cx.notify()).detach();
             Self {
                 scroll: UniformListScrollHandle::new(),
                 observed_uids: FxHashMap::default(),
@@ -99,6 +105,15 @@ impl Render for SidebarQueueList {
         let hairline = px(1.0 / scale);
         let label_opacity = visuals.label_opacity;
         let show_remove = !collapsed && animated_width > 140.0;
+        let dark_chrome = {
+            let bg = theme.background_primary;
+            if bg.alpha == 0.0 {
+                0.2126 * theme.text.red + 0.7152 * theme.text.green + 0.0722 * theme.text.blue
+                    > 0.5
+            } else {
+                0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
+            }
+        };
         // Fixed expanded text width so the row's right boundary glides smoothly
         // across the text during collapse without shifting the cover or reflowing.
         let text_width = (expanded_width
@@ -272,13 +287,20 @@ impl Render for SidebarQueueList {
                                         .right(px(4.0))
                                         .size(px(26.0))
                                         .rounded_full()
+                                        .border_1()
+                                        .border_color(rgba(0x00_00_00_00))
                                         .flex_shrink_0()
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .opacity(0.0)
                                         .group_hover(hover_group, |s| s.opacity(1.0))
-                                        .hover(|s| s.bg(theme.nav_button_hover))
+                                        .hover(move |s| {
+                                            meliora_ui_core::glass::droplet_hover(s, dark_chrome)
+                                        })
+                                        .active(move |s| {
+                                            meliora_ui_core::glass::droplet_active(s, dark_chrome)
+                                        })
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation();
                                         })

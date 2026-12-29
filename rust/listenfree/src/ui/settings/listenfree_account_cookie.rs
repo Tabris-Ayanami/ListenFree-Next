@@ -161,6 +161,7 @@ struct MaskedLineCache {
 /// Dedicated masked password input view backed by [`ControlledInputState`].
 pub struct AccountCookiePasswordInput {
     focus_handle: FocusHandle,
+    provider: Option<AccountCookieProvider>,
     was_focused: bool,
     state: ControlledInputState,
     placeholder: SharedString,
@@ -185,6 +186,7 @@ impl AccountCookiePasswordInput {
     fn new(
         cx: &mut App,
         focus_handle: FocusHandle,
+        provider: Option<AccountCookieProvider>,
         placeholder: SharedString,
         palette: AccountCookiePalette,
         bound_session_id: u64,
@@ -197,6 +199,7 @@ impl AccountCookiePasswordInput {
         let state = ControlledInputState::for_session(bound_session_id, explicit_paste_allowed);
         cx.new(|_| Self {
             focus_handle,
+            provider,
             was_focused: false,
             state,
             placeholder,
@@ -300,13 +303,17 @@ impl AccountCookiePasswordInput {
             cx.notify();
             return;
         };
-        let Some(res) = self.state.try_replace_from_paste(&text, replace_all) else {
-            zeroize_string(&mut text);
+        let mut smart_extracted = model::extract_paste_cookie_for_provider(self.provider, &text);
+        let paste_slice: &str = smart_extracted.as_deref().unwrap_or(text.as_str());
+        let res = self.state.try_replace_from_paste(paste_slice, replace_all);
+        // Wipe all temporary secret copies owned by this component.
+        if let Some(ref mut extracted) = smart_extracted {
+            zeroize_string(extracted);
+        }
+        zeroize_string(&mut text);
+        let Some(res) = res else {
             return;
         };
-        // Wipe this component's owned temporary copy returned by GPUI.
-        // GPUI/OS clipboard memory is outside this component's ownership.
-        zeroize_string(&mut text);
         match res {
             Ok(_) => {
                 self.last_layout = None;
@@ -1404,6 +1411,7 @@ impl ListenFreeAccountCookieDialog {
         AccountCookiePasswordInput::new(
             cx,
             focus_handle,
+            self.model.provider(),
             placeholder,
             palette,
             bound_session,

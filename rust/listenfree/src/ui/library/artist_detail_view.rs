@@ -28,6 +28,11 @@ mod hero_layout;
 mod listenfree_album_sections;
 mod listenfree_hero;
 
+pub(crate) use artist_backdrop::init_global as init_artist_window_backdrop;
+pub(crate) use artist_backdrop::is_active as artist_backdrop_active;
+pub(crate) use artist_backdrop::observe as observe_artist_window_backdrop;
+pub(crate) use artist_backdrop::render_full_window_background as render_artist_window_background;
+
 use album_sections::{GridNavAction, SectionKey, SongCellMetrics, TrackGroupInput};
 use listenfree_album_sections::{ArtistAlbumGroup, ArtistTrackCell};
 
@@ -143,6 +148,9 @@ pub struct ArtistDetailView {
     pending_scroll_sync: Rc<Cell<bool>>,
     /// Async library loading can clamp a restored offset before real rows exist.
     pending_scroll_restore: Option<f32>,
+    /// Tracks the last `(frame_id, rounded_win_w, rounded_win_h)` published to
+    /// `ArtistWindowBackdrop` so `cx.defer` is only queued on real changes.
+    last_published_backdrop: Option<(Option<ImageId>, u32, u32)>,
 }
 
 impl ArtistDetailView {
@@ -174,6 +182,9 @@ impl ArtistDetailView {
             cx.observe(&visual,|_,_,cx|cx.notify()).detach();
             let favorite_host=super::local_favorites::host(cx);
             cx.observe(&favorite_host,|_,_,cx|cx.notify()).detach();
+            let animated_sidebar_width =
+                cx.global::<crate::ui::models::Models>().animated_sidebar_width.clone();
+            cx.observe(&animated_sidebar_width, |_, _, cx| cx.notify()).detach();
             let mut this = Self {
                 artist_id,backdrop,visual,favorite_host,
                 artist_name: None,
@@ -202,10 +213,17 @@ impl ArtistDetailView {
                 last_scroll_offset: Rc::new(Cell::new(0.0)),
                 pending_scroll_sync: Rc::new(Cell::new(false)),
                 pending_scroll_restore: initial_scroll_offset.filter(|y| y.is_finite() && *y < 0.0),
+                last_published_backdrop: None,
             };
             this.reload(cx);
 
             cx.observe(&nav_model,|this:&mut Self,nav,cx|{
+                if nav.read(cx).current()==super::ViewSwitchMessage::Artist(this.artist_id)
+                    && !artist_backdrop::matches_artist(this.artist_id, cx)
+                {
+                    this.last_published_backdrop = None;
+                    cx.notify();
+                }
                 if !this.loaded||nav.read(cx).current()!=super::ViewSwitchMessage::Artist(this.artist_id){return;}
                 let scope=super::ViewSwitchMessage::Artist(this.artist_id);
                 let query=nav.read(cx).route_filter(scope).to_owned();
@@ -668,7 +686,7 @@ impl Render for ArtistDetailView {
         );
         let has_available_artist_tracks = self.all_tracks_available.iter().any(|&a| a);
 
-        let (page_w, page_h, hero_metrics, sections_layout) = self.current_sections_layout(cx);
+        let (_page_w, page_h, hero_metrics, sections_layout) = self.current_sections_layout(cx);
         let scroll_offset =
             hero_layout::scroll_offset_from_handle_y(scroll_handle.offset().y.into());
         self.last_scroll_offset.set(scroll_offset);
@@ -690,13 +708,40 @@ impl Render for ArtistDetailView {
         });
         let editorial_portrait = self.visual.read(cx).portrait();
         let signature_image = self.visual.read(cx).signature();
-        let hero_fraction = (hero_metrics.expanded_height / page_h.max(1.0)).clamp(0.22, 0.78);
+        let viewport = window.viewport_size();
+        let win_w = f32::from(viewport.width).max(1.0);
+        let win_h = f32::from(viewport.height).max(1.0);
+        let sidebar_w =
+            f32::from(*cx.global::<crate::ui::models::Models>().animated_sidebar_width.read(cx));
+        let toolbar_h = super::sidebar::listenfree_navigation::TOOLBAR_HEIGHT;
+        let full_hero_fraction =
+            ((toolbar_h + hero_metrics.expanded_height) / win_h).clamp(0.24, 0.78);
         if self.measured_size.is_some() {
             self.backdrop.update(cx, |backdrop, cx| {
-                backdrop.refresh(editorial_portrait, cover_source, hero_fraction, page_w, page_h, cx)
+                backdrop.refresh(
+                    editorial_portrait,
+                    cover_source,
+                    full_hero_fraction,
+                    win_w,
+                    win_h,
+                    cx,
+                )
             });
         }
-        let artwork_field=self.backdrop.read(cx).image();
+        let artwork_field = self.backdrop.read(cx).image();
+        let publish_key = (
+            artwork_field.as_ref().map(|f| f.id),
+            win_w.round() as u32,
+            win_h.round() as u32,
+        );
+        if self.last_published_backdrop != Some(publish_key) {
+            self.last_published_backdrop = Some(publish_key);
+            let artist_id = self.artist_id;
+            let frame = artwork_field.clone();
+            cx.defer(move |cx| {
+                artist_backdrop::publish(artist_id, frame, win_w, win_h, cx);
+            });
+        }
         let needs_mask=scroll_offset>hero_metrics.expanded_height-hero_metrics.hero_height+0.5;
         let scale=window.scale_factor();
         let has_all_tracks = !self.all_tracks.is_empty();
@@ -947,9 +992,9 @@ impl Render for ArtistDetailView {
             cx,
         );
 
-        // Full-width ArtistBackdrop.qml:72 (#253a35) base so `#22ffffff` album
-        // surfaces and `lightText: true` TrackCells retain exact QML contrast
-        // across both light and dark Meliora themes.
+        // Full-window ArtistWindowBackdrop is painted behind Header, Sidebar,
+        // and Content by MainWindow; keep ArtistDetailView's root transparent
+        // so the unified portrait & ambient field shine seamlessly edge-to-edge.
         div()
             .flex()
             .flex_col()
@@ -958,8 +1003,6 @@ impl Render for ArtistDetailView {
             .min_h(px(0.0))
             .relative()
             .overflow_hidden()
-            .bg(rgb(artist_backdrop::BASE_RGB))
-            .child(artist_backdrop::render_background(artwork_field.clone(),page_h))
             .child(
                 div()
                     .flex()
@@ -1013,7 +1056,18 @@ impl Render for ArtistDetailView {
                             ),
                     )
                     .when_some(restore_scroll_probe, |this, probe| this.child(probe))
-                    .when(needs_mask,|d|d.child(artist_backdrop::render_mask(artwork_field,hero_metrics.hero_height,page_h,scale)))
+                    .when(needs_mask, |d| {
+                        d.child(artist_backdrop::render_mask(
+                            artwork_field,
+                            hero_metrics.hero_height,
+                            page_h,
+                            win_w,
+                            win_h,
+                            sidebar_w,
+                            toolbar_h,
+                            scale,
+                        ))
+                    })
                     .child(sticky_hero)
                     .when(self.loaded&&!self.route_query.is_empty()&&self.deduped_tracks.is_empty(),|d|{
                         let lang=&cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.language;

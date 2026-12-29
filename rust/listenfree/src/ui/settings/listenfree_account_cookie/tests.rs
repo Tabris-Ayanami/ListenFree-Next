@@ -259,6 +259,17 @@ fn provider_copy_and_keys_match_original_qml() {
     assert_eq!(en.title, "Enter Cookie");
     assert!(en.message_for(AccountCookieProvider::Netease).starts_with("Log in to NetEase Cloud Music."));
     assert!(en.message_for(AccountCookieProvider::Bilibili).starts_with("Log in to Bilibili."));
+
+    let messy = "Cookie: _iuqxldmzr_=32; NMTID=a; Priority=High; MUSIC_U=tok123; __csrf=cs456; NMTID=b";
+    let extracted = super::model::extract_paste_cookie_for_provider(
+        Some(AccountCookieProvider::Netease),
+        messy,
+    )
+    .unwrap();
+    assert!(extracted.contains("MUSIC_U=tok123"));
+    assert!(extracted.contains("__csrf=cs456"));
+    assert!(extracted.contains("NMTID=b"));
+    assert!(!extracted.contains("Priority"));
 }
 
 #[test]

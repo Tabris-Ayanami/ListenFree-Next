@@ -36,10 +36,10 @@ fn configured(s: &Settings) -> ShortcutHostSnapshot {
     }
     for action in ShortcutAction::ALL {
         let i = action.index();
-        let binding = if i < 5 {
+        let binding = if i < ShortcutAction::APP_COUNT {
             &s.interface.application_shortcuts[i]
         } else {
-            &s.interface.global_shortcuts[i - 5]
+            &s.interface.global_shortcuts[i - ShortcutAction::APP_COUNT]
         };
         if let Ok(Some(key)) = model::validate_text(binding, action.group())
             && model::find_conflict(action, key, &snap.bindings).is_none()
@@ -66,7 +66,7 @@ fn snapshot(s: &Settings) -> ShortcutHostSnapshot {
         if snap.global_enabled {
             let actual = crate::tray::global_hotkeys_bindings();
             for (i, binding) in actual.into_iter().enumerate() {
-                snap.bindings[i + 5] = binding
+                snap.bindings[i + ShortcutAction::APP_COUNT] = binding
                     .map(CanonicalShortcut::format_portable)
                     .unwrap_or_default();
             }
@@ -95,11 +95,14 @@ fn snapshot(s: &Settings) -> ShortcutHostSnapshot {
 }
 
 #[cfg(windows)]
-fn global_keys(snapshot: &ShortcutHostSnapshot) -> [Option<CanonicalShortcut>; 5] {
+fn global_keys(snapshot: &ShortcutHostSnapshot) -> [Option<CanonicalShortcut>; ShortcutAction::GLOBAL_COUNT] {
     std::array::from_fn(|i| {
-        model::validate_text(&snapshot.bindings[5 + i], ShortcutGroup::Global)
-            .ok()
-            .flatten()
+        model::validate_text(
+            &snapshot.bindings[ShortcutAction::APP_COUNT + i],
+            ShortcutGroup::Global,
+        )
+        .ok()
+        .flatten()
     })
 }
 #[cfg(windows)]
@@ -222,7 +225,7 @@ fn apply_intent(intent: ShortcutIntent, cx: &mut App) {
                 }
                 s.interface.global_shortcuts_enabled = updated.global_enabled;
                 s.interface.global_shortcuts =
-                    std::array::from_fn(|i| updated.bindings[5 + i].clone());
+                    std::array::from_fn(|i| updated.bindings[ShortcutAction::APP_COUNT + i].clone());
             }
             #[cfg(not(windows))]
             return;
@@ -286,7 +289,7 @@ fn key_from_gpui(
         false,
     ))
 }
-fn app_bindings(s: &Settings) -> (bool, [Option<CanonicalShortcut>; 5]) {
+fn app_bindings(s: &Settings) -> (bool, [Option<CanonicalShortcut>; ShortcutAction::APP_COUNT]) {
     let snap = configured(s);
     (
         snap.application_enabled,
@@ -375,7 +378,11 @@ pub(crate) fn install(cx: &mut App) {
         }
         window.prevent_default();
         let first = cx.global::<PressLatch>().0.borrow_mut().insert(key.key);
-        if first {
+        let allow_repeat = matches!(
+            action,
+            ShortcutAction::AppVolumeUp | ShortcutAction::AppVolumeDown
+        );
+        if first || allow_repeat {
             dispatch(action, window, cx, modal, contains("SettingsWindow"));
         }
 
@@ -399,6 +406,14 @@ fn dispatch(
             window.dispatch_action(Box::new(global_actions::Previous), cx)
         }
         ShortcutAction::AppNext => window.dispatch_action(Box::new(global_actions::Next), cx),
+        ShortcutAction::AppVolumeUp => {
+            cx.global::<meliora_playback::interface::PlaybackInterface>()
+                .adjust_volume(0.05);
+        }
+        ShortcutAction::AppVolumeDown => {
+            cx.global::<meliora_playback::interface::PlaybackInterface>()
+                .adjust_volume(-0.05);
+        }
         ShortcutAction::AppFocusSearch => {
             if settings_window {
                 cx.defer(|cx| {

@@ -475,12 +475,13 @@ impl Element for Slider {
                 window.request_animation_frame();
             }
 
-            // Apple Liquid Glass droplet capsule: sleek at rest, subtly lifts on hover,
-            // smoothly enlarges & clarifies into a magnifying liquid lens when held/dragged.
+            // Apple Liquid Glass droplet capsule: petite at rest (comparable to
+            // classic ListenFree handle), subtly lifts on hover, and magnifies
+            // into a clear refractive droplet (~17.5×10.5 / ~21×12) when held.
             let (base_w, hover_dw, press_dw, base_h, hover_dh, press_dh) = if compact {
-                (16.0_f32, 2.5_f32, 6.5_f32, 9.0_f32, 1.2_f32, 4.5_f32)
+                (11.0_f32, 2.0_f32, 4.5_f32, 6.5_f32, 1.0_f32, 3.0_f32)
             } else {
-                (20.0_f32, 3.0_f32, 8.0_f32, 11.0_f32, 1.5_f32, 5.5_f32)
+                (14.0_f32, 2.0_f32, 5.0_f32, 8.0_f32, 1.2_f32, 2.8_f32)
             };
             let w = base_w + hover_dw * hover_t + press_dw * press_t;
             let h = base_h + hover_dh * hover_t + press_dh * press_t;

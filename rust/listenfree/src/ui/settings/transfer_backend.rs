@@ -508,10 +508,10 @@ fn values(s: &Settings) -> Values {
     );
     for action in ShortcutAction::ALL {
         let i = action.index();
-        let binding = if i < 5 {
+        let binding = if i < ShortcutAction::APP_COUNT {
             &s.interface.application_shortcuts[i]
         } else {
-            &s.interface.global_shortcuts[i - 5]
+            &s.interface.global_shortcuts[i - ShortcutAction::APP_COUNT]
         };
         if let Ok(parsed) = validate_text(binding, action.group()) {
             add(
@@ -708,7 +708,7 @@ fn set(s: &mut Settings, key: &str, v: &Value) -> Result<()> {
             if action.group() == ShortcutGroup::Application {
                 s.interface.application_shortcuts[action.index()] = binding
             } else {
-                s.interface.global_shortcuts[action.index() - 5] = binding
+                s.interface.global_shortcuts[action.index() - ShortcutAction::APP_COUNT] = binding
             }
         }
     }
@@ -1114,11 +1114,11 @@ fn apply_values(current: &Settings, values: Values, ids: &[String]) -> Result<Se
         set(&mut next, &k, &v)?
     }
     if shortcut_changed {
-        let all: [String; 10] = std::array::from_fn(|i| {
-            if i < 5 {
+        let all: [String; ShortcutAction::TOTAL_COUNT] = std::array::from_fn(|i| {
+            if i < ShortcutAction::APP_COUNT {
                 next.interface.application_shortcuts[i].clone()
             } else {
-                next.interface.global_shortcuts[i - 5].clone()
+                next.interface.global_shortcuts[i - ShortcutAction::APP_COUNT].clone()
             }
         });
         for action in ShortcutAction::ALL {
