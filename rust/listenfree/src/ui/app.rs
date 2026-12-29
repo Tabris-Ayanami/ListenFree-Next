@@ -241,8 +241,9 @@ impl Render for MainWindow {
             let detail_overflow = self.immersive_view.read(cx).uses_overflow();
             let (queue_phase,queue_moving)=self.detail_queue_motion.update_with_style(std::time::Instant::now(),detail_queue_open,super::util::reduced_motion_enabled(cx),super::util::motion_style(cx));
             if queue_moving {window.request_animation_frame();}
-            let queue_width=vw.min(520.0);
-            let queue_tint=meliora_ui_core::canvas_background::theme(cx).background_secondary.opacity(0.84);
+            let queue_inset = 14.0f32;
+            let queue_width = (vw - queue_inset * 2.0).clamp(280.0, 440.0);
+            let queue_slide = queue_inset - (queue_width + queue_inset + 16.0) * (1.0 - queue_phase);
             let esc_queue = detail_queue.clone();
             let esc_effects = self.show_audio_effects.clone();
             // 沉浸模式取代整个库布局；toast 层保留，通知仍然可见。window_chrome
@@ -269,20 +270,26 @@ impl Render for MainWindow {
                 .child(self.immersive_view.clone())
                 .when(queue_phase>0.001 || queue_moving,|root|root
                     .child(div().id("now-playing-queue-mask").absolute().inset_0().occlude()
-                        .bg(rgba(0x00000048)).opacity(queue_phase)
+                        .bg(rgba(0x00000054)).opacity(queue_phase)
                         .on_click(move |_,_,cx| detail_queue.write(cx,false)))
                     .child(
                         div()
+                            .id("now-playing-queue-sheet")
                             .absolute()
-                            .top_0()
-                            .when(detail_overflow, |d| d.right(px(-queue_width*(1.0-queue_phase))))
-                            .when(!detail_overflow, |d| d.left(px(-queue_width*(1.0-queue_phase))))
-                            .h_full()
+                            .top(px(queue_inset))
+                            .bottom(px(queue_inset))
+                            .when(detail_overflow, |d| d.right(px(queue_slide)))
+                            .when(!detail_overflow, |d| d.left(px(queue_slide)))
                             .w(px(queue_width))
-                            .opacity(0.82+0.18*queue_phase)
+                            .rounded(px(24.0))
+                            .overflow_hidden()
+                            .opacity(0.84 + 0.16 * queue_phase)
                             .occlude()
-                            .backdrop_filter(super::controls::island_glass_filters())
-                            .bg(queue_tint)
+                            .backdrop_filter(meliora_ui_core::glass::Material::Sheet.filters())
+                            .bg(meliora_ui_core::glass::Material::Sheet.tint(0x141b25ff))
+                            .border_1()
+                            .border_color(meliora_ui_core::glass::rim_border(true))
+                            .shadow(vec![meliora_ui_core::glass::contact_shadow(true)])
                             .child(self.right_sidebar.detail_queue()),
                     ))
                 .when_some(self.audio_effects_modal.clone(), |this, modal| this.child(modal))
@@ -963,6 +970,9 @@ fn build_main_window(
         cx.observe(&nav, move |_, nav, cx| {
             let now = route_draws_under_island(nav.read(cx).current());
             let artist_now = super::library::artist_detail_view::artist_backdrop_active(cx);
+            if artist_was_active && !artist_now {
+                super::library::artist_detail_view::clear_artist_window_backdrop(cx);
+            }
             if over_content != now || artist_was_active != artist_now {
                 over_content = now;
                 artist_was_active = artist_now;

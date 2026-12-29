@@ -46,7 +46,7 @@ impl RightSidebar {
     pub(super) fn set_detail_presentation(&self,detail:bool,cx:&mut App) {
         let models=cx.global::<Models>();
         let visible=if detail {models.detail_show_queue.clone()} else {models.show_queue.clone()};
-        self.queue.update(cx,|queue,cx|queue.set_visibility_model(visible,cx));
+        self.queue.update(cx,|queue,cx|queue.set_visibility_model(visible,detail,cx));
     }
 
     pub(super) fn detail_queue(&self)->Entity<Queue> { self.queue.clone() }

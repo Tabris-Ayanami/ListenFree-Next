@@ -76,6 +76,41 @@ fn playing_bar_heights(elapsed_secs: f32) -> [f32; 3] {
     [wave(6.2, 0.0), wave(7.6, 2.1), wave(5.4, 4.2)]
 }
 
+/// Dedicated dark Apple Liquid Glass theme used by `Queue` and `QueueItem`
+/// when rendered inside Now Playing / Immersive Mode, so the queue drawer
+/// never flashes light-mode white surfaces over the dark immersive canvas.
+fn immersive_glass_queue_theme(base: &Theme) -> Theme {
+    let mut theme = base.clone();
+    theme.background_primary = rgba(0x12_18_22_ff);
+    theme.background_secondary = rgba(0x16_1d_28_d8);
+    theme.background_tertiary = rgba(0xff_ff_ff_16);
+    theme.border_color = rgba(0xff_ff_ff_1f);
+    theme.text = rgb(0xf4_f7_fc);
+    theme.text_secondary = rgba(0xd4_df_ee_b8);
+    theme.text_disabled = rgba(0xb4_c2_d6_5c);
+    theme.text_link = rgb(0x98_c4_ff);
+    theme.button_primary = rgba(0x7c_b2_ff_cc);
+    theme.button_primary_hover = rgba(0x94_c2_ff_e0);
+    theme.button_primary_active = rgba(0x6a_a2_f5_f0);
+    theme.button_primary_text = rgb(0x0b_12_20);
+    theme.queue_item_current = rgba(0xff_ff_ff_1e);
+    theme.queue_item_hover = rgba(0xff_ff_ff_12);
+    theme.queue_item_active = rgba(0xff_ff_ff_22);
+    theme.queue_item_selected = rgba(0x88_bc_ff_2e);
+    theme.nav_button_hover = rgba(0xff_ff_ff_1c);
+    theme.nav_button_active = rgba(0xff_ff_ff_2a);
+    theme.album_art_background = rgba(0xff_ff_ff_18);
+    theme
+}
+
+fn queue_effective_theme(immersive_overlay: bool, cx: &App) -> Theme {
+    if immersive_overlay {
+        immersive_glass_queue_theme(cx.global::<Theme>())
+    } else {
+        meliora_ui_core::canvas_background::theme(cx).clone()
+    }
+}
+
 /// 队列共享的选中状态。
 pub struct QueueSelection {
     selected: FxHashSet<usize>,
@@ -428,7 +463,8 @@ impl Render for QueueItem {
         let data_entity = queue_metadata::queue_ui_data(cx, &self.item);
         let ui_data = data_entity.read(cx);
         let metrics = listenfree_queue_layout::compute_row_metrics(self.last_layout_mode);
-        let theme = meliora_ui_core::canvas_background::theme(cx);
+        let immersive_overlay = *cx.global::<Models>().immersive.read(cx);
+        let theme = queue_effective_theme(immersive_overlay, cx);
         let is_available = self.is_available;
         let is_selected = self.selection.read(cx).contains(self.idx);
         let is_hovered = self.is_hovered;
@@ -541,7 +577,13 @@ impl Render for QueueItem {
             let primary_color = theme.text;
             let secondary_color = theme.text_secondary;
             let placeholder_color = theme.text_disabled;
-            let accent_color = if meliora_ui_core::canvas_background::active(cx) {theme.text_link} else {theme.button_primary};
+            let accent_color = if immersive_overlay {
+                theme.text_link
+            } else if meliora_ui_core::canvas_background::active(cx) {
+                theme.text_link
+            } else {
+                theme.button_primary
+            };
             let accent_text = theme.button_primary_text;
             let liked_color = theme.liked_song;
             let cover_bg = theme.album_art_background;
@@ -1578,6 +1620,7 @@ pub struct Queue {
     /// 都稳定，不像旧的「每条目实体 id」键，且无需触碰任何实体就能取到。
     views_model: Entity<FxHashMap<u64, Entity<QueueItem>>>,
     show_queue: Entity<bool>,
+    immersive_presentation: bool,
     scroll_handle: UniformListScrollHandle,
     drag_drop_manager: Entity<DragDropListManager>,
     selection: Entity<QueueSelection>,
@@ -1624,10 +1667,24 @@ pub struct Queue {
 impl Queue {
     /// Move the existing virtualized queue to the visible presentation instead
     /// of creating a second observer/list/selection for the same playback core.
-    pub(super) fn set_visibility_model(&mut self, model:Entity<bool>,cx:&mut Context<Self>) {
-        if self.show_queue != model {
-            self.show_queue=model;
+    pub(super) fn set_visibility_model(
+        &mut self,
+        model: Entity<bool>,
+        immersive_presentation: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.show_queue != model || self.immersive_presentation != immersive_presentation {
+            let presentation_changed = self.immersive_presentation != immersive_presentation;
+            self.show_queue = model;
+            self.immersive_presentation = immersive_presentation;
             self.scroll_follow.cancel();
+            if presentation_changed {
+                let items: Vec<Entity<QueueItem>> =
+                    self.views_model.read(cx).values().cloned().collect();
+                for item in items {
+                    item.update(cx, |_, cx| cx.notify());
+                }
+            }
             cx.notify();
         }
     }
@@ -1721,6 +1778,7 @@ impl Queue {
             Self {
                 views_model,
                 show_queue,
+                immersive_presentation: false,
                 scroll_handle: UniformListScrollHandle::new(),
                 drag_drop_manager,
                 selection,
@@ -1933,7 +1991,8 @@ impl Render for Queue {
         );
 
         // 在上面最后一次使用 `&mut cx` 之后才借用主题；下面的逐元素样式只读 Copy 字段。
-        let theme = meliora_ui_core::canvas_background::theme(cx);
+        let immersive_overlay = self.immersive_presentation;
+        let theme = queue_effective_theme(immersive_overlay, cx);
         let text_secondary = theme.text_secondary;
         let header_pad_x = layout_mode.header_pad_x();
         let divider_inset = layout_mode.divider_inset();
@@ -1975,7 +2034,7 @@ impl Render for Queue {
                 clear_label,
                 false,
                 clear_enabled,
-                theme,
+                &theme,
                 |_, _, cx| {
                     cx.stop_propagation();
                     let is_empty = cx
@@ -1995,9 +2054,44 @@ impl Render for Queue {
                 locate_label,
                 true,
                 locate_enabled,
-                theme,
+                &theme,
                 on_locate,
-            ));
+            ))
+            .when(immersive_overlay, |row| {
+                use meliora_ui_core::glass;
+                let close_model = self.show_queue.clone();
+                row.child(
+                    div()
+                        .id("immersive-queue-close")
+                        .size(px(listenfree_queue_layout::HEADER_PILL_HEIGHT))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_1()
+                        .border_color(glass::rim_border(true))
+                        .bg(glass::pill_tint(true, false))
+                        .shadow(vec![glass::pill_shadow(true)])
+                        .cursor_pointer()
+                        .hover(|s| glass::droplet_hover(s, true))
+                        .active(|s| glass::droplet_active(s, true))
+                        .tooltip(build_tooltip(tr!("CLOSE")))
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            close_model.write(cx, false);
+                        })
+                        .child(
+                            icon("!bundled:icons/listenfree-close.svg")
+                                .size(px(14.0))
+                                .text_color(rgb(0xf4_f7_fc)),
+                        ),
+                )
+            });
 
         let header = if layout_mode.single_row_header {
             div()

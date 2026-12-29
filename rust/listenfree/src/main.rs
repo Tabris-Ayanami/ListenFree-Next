@@ -310,11 +310,17 @@ pub(crate) fn spawn_replacement() -> bool {
         .get()
         .filter(|exe| !exe.as_os_str().is_empty())
         .and_then(|exe| {
-            std::process::Command::new(exe)
+            let mut command = std::process::Command::new(exe);
+            command
                 .args(std::env::args_os().skip(1))
-                .env(RESTART_HANDOFF_ENV, "1")
-                .spawn()
-                .ok()
+                .env(RESTART_HANDOFF_ENV, "1");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
+            command.spawn().ok()
         })
         .is_some()
 }
@@ -555,8 +561,14 @@ fn log_frame_aggregate(collector: &mut gpui::profiler::FrameTimingCollector) {
 /// 启动瞬态造成循环重启；两个值都可用环境变量覆盖以便测试。三个常量提为模块
 /// 级是为让测试断言真实值而非硬编码副本（R30 深审：cap=270 端到端是人工活测，
 /// 决策逻辑零自动化覆盖）。
-const MEMORY_HARD_CAP_MB: u64 = 500;
-const HARD_CAP_CONSECUTIVE_SAMPLES: u32 = 2;
+// Calibrated for Liquid Glass (D3D11 backdrop blur/refraction) + Media
+// Foundation dynamic cover/MV decoding + artist editorial portraits: normal
+// non-heap D3D11/driver commit sits around 450-850 MB while heap commit stays
+// ~140-230 MB. Keep the hard cap at 1600 MB across 4 consecutive 30 s samples
+// (2 sustained minutes) so real leaks are still caught without spurious
+// mid-session restarts.
+const MEMORY_HARD_CAP_MB: u64 = 1600;
+const HARD_CAP_CONSECUTIVE_SAMPLES: u32 = 4;
 const HARD_CAP_MIN_UPTIME: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// 读环境变量覆盖（非法/缺失回落默认值；`0` 合法——MIN_UPTIME=0 关闭存活守卫）。
@@ -615,7 +627,7 @@ fn spawn_memory_probe() {
     /// 21.9-26.7% 采样、非单调、tiles_leaked 全库为 0）——判读异常看连续超线
     /// 长度（streak）、purge 实回收（reclaimed_mb）、tiles_leaked 与单调爬坡，
     /// 单点越线不是信号（2026-11-15 修订，取代「越线即棘轮/新泄漏」旧判据）。
-    const MEMORY_SOFT_CAP_MB: u64 = 420;
+    const MEMORY_SOFT_CAP_MB: u64 = 900;
     /// 压力旗标清除前相对软顶的滞回余量：shed 之后缓存会按需回填，只有降到
     /// cap − 30 MB 才清除，旗标才不会在边界反复抖动。
     const PRESSURE_CLEAR_MARGIN_MB: u64 = 30;
@@ -815,6 +827,7 @@ fn spawn_memory_probe() {
                         crate::ui::components::managed_image::RENDER_CACHE_PRESSURE_KEEP,
                     );
                     crate::ui::components::managed_image::backdrop_cache_shrink(1);
+                    crate::ui::library::artist_detail_view::clear_artist_visual_cache();
                 }
                 if rising {
                     let (funnel_pending_mb, _, _) =
@@ -901,6 +914,7 @@ fn spawn_memory_probe() {
             // （collect 只回收空闲页，活内存收不动，真泄漏照常重启）。代价 =
             // 重启路径上一次整堆扫描（毫秒级）。
             let hard_cap_restart = if hard_cap_restart {
+                crate::ui::library::artist_detail_view::clear_artist_visual_cache();
                 let reclaimed = meliora_core::RUNTIME
                     .spawn_blocking(move || mimalloc_force_collect_reclaim_mb(private))
                     .await
@@ -926,7 +940,8 @@ fn spawn_memory_probe() {
                 tracing::error!(
                     private_mb = private,
                     hard_cap_mb = hard_cap_mb,
-                    "memory hard cap breached for two consecutive samples; \
+                    consecutive_samples = HARD_CAP_CONSECUTIVE_SAMPLES,
+                    "memory hard cap breached across consecutive samples; \
                      restarting to bound private commit"
                 );
                 if spawn_replacement() {
@@ -1261,14 +1276,16 @@ mod tests {
     /// 阀门核心语义：单次越线不重启（突发峰值自回落），连续
     /// [`HARD_CAP_CONSECUTIVE_SAMPLES`] 次越线且存活过守卫窗才重启。
     #[test]
-    fn hard_cap_valve_requires_two_consecutive_breaches() {
+    fn hard_cap_valve_requires_consecutive_breaches() {
         let mut valve = HardCapValve::default();
-        assert!(!valve.feed(
-            MEMORY_HARD_CAP_MB + 30,
-            MEMORY_HARD_CAP_MB,
-            400,
-            HARD_CAP_MIN_UPTIME.as_secs()
-        ));
+        for _ in 0..(HARD_CAP_CONSECUTIVE_SAMPLES - 1) {
+            assert!(!valve.feed(
+                MEMORY_HARD_CAP_MB + 30,
+                MEMORY_HARD_CAP_MB,
+                400,
+                HARD_CAP_MIN_UPTIME.as_secs()
+            ));
+        }
         assert!(valve.feed(
             MEMORY_HARD_CAP_MB + 30,
             MEMORY_HARD_CAP_MB,
@@ -1281,31 +1298,37 @@ mod tests {
     #[test]
     fn hard_cap_valve_resets_on_in_band_sample() {
         let mut valve = HardCapValve::default();
-        assert!(!valve.feed(
-            MEMORY_HARD_CAP_MB + 30,
-            MEMORY_HARD_CAP_MB,
-            400,
-            HARD_CAP_MIN_UPTIME.as_secs()
-        ));
+        for _ in 0..(HARD_CAP_CONSECUTIVE_SAMPLES - 1) {
+            assert!(!valve.feed(
+                MEMORY_HARD_CAP_MB + 30,
+                MEMORY_HARD_CAP_MB,
+                400,
+                HARD_CAP_MIN_UPTIME.as_secs()
+            ));
+        }
         assert!(!valve.feed(
             MEMORY_HARD_CAP_MB - 30,
             MEMORY_HARD_CAP_MB,
             400,
             HARD_CAP_MIN_UPTIME.as_secs()
         ));
-        assert!(!valve.feed(
-            MEMORY_HARD_CAP_MB + 30,
-            MEMORY_HARD_CAP_MB,
-            400,
-            HARD_CAP_MIN_UPTIME.as_secs()
-        ));
+        for _ in 0..(HARD_CAP_CONSECUTIVE_SAMPLES - 1) {
+            assert!(!valve.feed(
+                MEMORY_HARD_CAP_MB + 30,
+                MEMORY_HARD_CAP_MB,
+                400,
+                HARD_CAP_MIN_UPTIME.as_secs()
+            ));
+        }
     }
 
     /// 上界语义：恰好等于上限也算越线（>=）。
     #[test]
     fn hard_cap_valve_boundary_is_inclusive() {
         let mut valve = HardCapValve::default();
-        assert!(!valve.feed(MEMORY_HARD_CAP_MB, MEMORY_HARD_CAP_MB, 400, 300));
+        for _ in 0..(HARD_CAP_CONSECUTIVE_SAMPLES - 1) {
+            assert!(!valve.feed(MEMORY_HARD_CAP_MB, MEMORY_HARD_CAP_MB, 400, 300));
+        }
         assert!(valve.feed(MEMORY_HARD_CAP_MB, MEMORY_HARD_CAP_MB, 400, 300));
     }
 
@@ -1314,12 +1337,14 @@ mod tests {
     #[test]
     fn hard_cap_valve_min_uptime_guard_and_zero_disable() {
         let mut valve = HardCapValve::default();
-        assert!(!valve.feed(
-            MEMORY_HARD_CAP_MB + 30,
-            MEMORY_HARD_CAP_MB,
-            100,
-            HARD_CAP_MIN_UPTIME.as_secs()
-        ));
+        for _ in 0..HARD_CAP_CONSECUTIVE_SAMPLES {
+            assert!(!valve.feed(
+                MEMORY_HARD_CAP_MB + 30,
+                MEMORY_HARD_CAP_MB,
+                100,
+                HARD_CAP_MIN_UPTIME.as_secs()
+            ));
+        }
         assert!(valve.feed(
             MEMORY_HARD_CAP_MB + 30,
             MEMORY_HARD_CAP_MB,
@@ -1328,11 +1353,13 @@ mod tests {
         ));
 
         let mut valve = HardCapValve::default();
-        assert!(!valve.feed(MEMORY_HARD_CAP_MB + 30, MEMORY_HARD_CAP_MB, 0, 0));
+        for _ in 0..(HARD_CAP_CONSECUTIVE_SAMPLES - 1) {
+            assert!(!valve.feed(MEMORY_HARD_CAP_MB + 30, MEMORY_HARD_CAP_MB, 0, 0));
+        }
         assert!(valve.feed(MEMORY_HARD_CAP_MB + 30, MEMORY_HARD_CAP_MB, 0, 0));
         // 上界语义钉住真实常量
-        assert_eq!(HARD_CAP_CONSECUTIVE_SAMPLES, 2);
-        assert_eq!(MEMORY_HARD_CAP_MB, 500);
+        assert_eq!(HARD_CAP_CONSECUTIVE_SAMPLES, 4);
+        assert_eq!(MEMORY_HARD_CAP_MB, 1600);
     }
 
     /// collect 救回后的 reset：清零阀门重新监控——重置后需要重新累计满连续
@@ -1340,12 +1367,14 @@ mod tests {
     #[test]
     fn hard_cap_valve_reset_restarts_monitoring() {
         let mut valve = HardCapValve::default();
-        assert!(!valve.feed(
-            MEMORY_HARD_CAP_MB + 30,
-            MEMORY_HARD_CAP_MB,
-            400,
-            HARD_CAP_MIN_UPTIME.as_secs()
-        ));
+        for _ in 0..(HARD_CAP_CONSECUTIVE_SAMPLES - 1) {
+            assert!(!valve.feed(
+                MEMORY_HARD_CAP_MB + 30,
+                MEMORY_HARD_CAP_MB,
+                400,
+                HARD_CAP_MIN_UPTIME.as_secs()
+            ));
+        }
         assert!(valve.feed(
             MEMORY_HARD_CAP_MB + 30,
             MEMORY_HARD_CAP_MB,
@@ -1353,12 +1382,14 @@ mod tests {
             HARD_CAP_MIN_UPTIME.as_secs()
         ));
         valve.reset();
-        assert!(!valve.feed(
-            MEMORY_HARD_CAP_MB + 30,
-            MEMORY_HARD_CAP_MB,
-            400,
-            HARD_CAP_MIN_UPTIME.as_secs()
-        ));
+        for _ in 0..(HARD_CAP_CONSECUTIVE_SAMPLES - 1) {
+            assert!(!valve.feed(
+                MEMORY_HARD_CAP_MB + 30,
+                MEMORY_HARD_CAP_MB,
+                400,
+                HARD_CAP_MIN_UPTIME.as_secs()
+            ));
+        }
         assert!(valve.feed(
             MEMORY_HARD_CAP_MB + 30,
             MEMORY_HARD_CAP_MB,

@@ -52,7 +52,6 @@ use meliora_playback::{
 
 use crate::ui::{
     components::{
-        button::{ButtonSize, button},
         icons::{
             CIRCLE_PLUS, CROSS, LISTENFREE_HEART, LISTENFREE_HEART_FILLED, LISTENFREE_MUSIC, LISTENFREE_PAUSE,
             LISTENFREE_PLAY, SHUFFLE, icon,
@@ -550,8 +549,64 @@ fn render_two_column_close_button(_theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
+/// Circular Liquid Glass utility button matching `#artist-favorite-button`
+/// (same diameter, frosted dark glass pill, specular rim, and tactile droplet
+/// lens hover/press feedback).
+fn render_artist_glass_circle_button(
+    id: &'static str,
+    icon_path: &'static str,
+    tooltip: impl Into<SharedString>,
+    enabled: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let diameter = hero_layout::FAVORITE_BUTTON_DIAMETER;
+    let glyph_size = crate::ui::library::playlist_view::layout::round_button_glyph_size(diameter);
+    div()
+        .id(id)
+        .size(px(diameter))
+        .rounded_full()
+        .flex_shrink_0()
+        .backdrop_filter(Material::GlassPill.filters())
+        .shadow(vec![glass::pill_shadow(true)])
+        .bg(rgba(0x1c_24_2e_48))
+        .border_1()
+        .border_color(glass::rim_border(true))
+        .flex()
+        .items_center()
+        .justify_center()
+        .tooltip(build_tooltip(tooltip))
+        .when(enabled, |this| {
+            this.cursor_pointer()
+                .hover(|style| {
+                    glass::droplet_hover(style, true)
+                        .bg(rgba(0xff_ff_ff_22))
+                        .border_color(rgba(0xff_ff_ff_68))
+                })
+                .active(|style| {
+                    glass::droplet_active(style, true)
+                        .bg(rgba(0xff_ff_ff_32))
+                        .border_color(rgba(0xff_ff_ff_7a))
+                })
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(on_click)
+        })
+        .when(!enabled, |this| {
+            this.opacity(hero_layout::ROUND_BUTTON_DISABLED_OPACITY)
+                .cursor_default()
+        })
+        .child(
+            icon(icon_path)
+                .size(px(glyph_size))
+                .text_color(rgb(hero_layout::FAVORITE_GLYPH_RGB)),
+        )
+        .into_any_element()
+}
+
 /// Preserves existing Meliora `all_tracks` Add-to-queue and Shuffle controls in
-/// the scrolling body so `artistStickyHeader` retains exact 3-slot QML layout.
+/// the scrolling body styled identically to `#artist-favorite-button`.
 pub(crate) fn render_all_tracks_utility_buttons(
     has_available_tracks: bool,
     queue_provider: TrackListingProvider,
@@ -563,45 +618,31 @@ pub(crate) fn render_all_tracks_utility_buttons(
         .flex()
         .flex_shrink_0()
         .items_center()
-        .gap(px(8.0))
-        .child(
-            button()
-                .id("artist-all-queue-button")
-                .size(ButtonSize::Large)
-                .flex_none()
-                .when(!has_available_tracks, |this| {
-                    this.opacity(0.5).cursor_default()
-                })
-                .when(has_available_tracks, |this| {
-                    this.on_click(move |_, _, cx| {
-                        let queue_items = add_provider(cx);
-                        cx.global::<PlaybackInterface>().queue_list(queue_items);
-                    })
-                })
-                .tooltip(build_tooltip(tr!("ADD_TO_QUEUE")))
-                .child(icon(CIRCLE_PLUS).size(ICON_MD).my_auto()),
-        )
-        .child(
-            button()
-                .id("artist-all-shuffle-button")
-                .size(ButtonSize::Large)
-                .flex_none()
-                .when(!has_available_tracks, |this| {
-                    this.opacity(0.5).cursor_default()
-                })
-                .when(has_available_tracks, |this| {
-                    this.on_click(move |_, _, cx| {
-                        if cx.has_global::<PlaybackInfo>()
-                            && !(*cx.global::<PlaybackInfo>().shuffling.read(cx))
-                        {
-                            cx.global::<PlaybackInterface>().toggle_shuffle();
-                        }
-                        replace_queue(shuffle_provider(cx), cx);
-                    })
-                })
-                .tooltip(build_tooltip(tr!("SHUFFLE")))
-                .child(icon(SHUFFLE).size(ICON_MD).my_auto()),
-        )
+        .gap(px(hero_layout::RIGHT_ACTIONS_GAP))
+        .child(render_artist_glass_circle_button(
+            "artist-all-queue-button",
+            CIRCLE_PLUS,
+            tr!("ADD_TO_QUEUE"),
+            has_available_tracks,
+            move |_, _, cx| {
+                let queue_items = add_provider(cx);
+                cx.global::<PlaybackInterface>().queue_list(queue_items);
+            },
+        ))
+        .child(render_artist_glass_circle_button(
+            "artist-all-shuffle-button",
+            SHUFFLE,
+            tr!("SHUFFLE"),
+            has_available_tracks,
+            move |_, _, cx| {
+                if cx.has_global::<PlaybackInfo>()
+                    && !(*cx.global::<PlaybackInfo>().shuffling.read(cx))
+                {
+                    cx.global::<PlaybackInterface>().toggle_shuffle();
+                }
+                replace_queue(shuffle_provider(cx), cx);
+            },
+        ))
         .into_any_element()
 }
 

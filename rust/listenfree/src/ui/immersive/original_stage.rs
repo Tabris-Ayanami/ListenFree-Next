@@ -346,7 +346,10 @@ impl ImmersiveView {
                             .immersive
                             .delay() as u64,
                     );
-                    if this.original_stage.drag || this.original_stage.popup.is_some() {
+                    if this.original_stage.drag
+                        || this.original_stage.popup.is_some()
+                        || *cx.global::<Models>().detail_show_queue.read(cx)
+                    {
                         this.original_stage.last_touch = Instant::now();
                         return false;
                     }
@@ -368,6 +371,12 @@ impl ImmersiveView {
     }
 
     pub(super) fn original_stage_popup(&mut self, popup: Option<Popup>, cx: &mut Context<Self>) {
+        if popup.is_some() {
+            cx.global::<Models>()
+                .detail_show_queue
+                .clone()
+                .write(cx, false);
+        }
         self.original_stage.popup = popup;
         self.original_stage.tab = 0;
         #[cfg(all(windows, feature = "online_sources"))]
@@ -622,19 +631,28 @@ impl ImmersiveView {
                 cx,
             )
         };
+        let queue_open = *cx.global::<Models>().detail_show_queue.read(cx);
         let queue = button(
             "immersive-original-queue",
             "!bundled:icons/listenfree-queue.svg",
             34.,
             22.,
         )
+        .when(queue_open, |d| {
+            d.bg(glass::pill_tint(true, true))
+                .border_color(glass::rim_border(true))
+                .shadow(vec![glass::pill_shadow(true)])
+        })
         .tooltip(build_tooltip("播放列表"))
-        .on_click(|_, _, cx| {
-            cx.global::<Models>()
-                .detail_show_queue
-                .clone()
-                .write(cx, true)
-        });
+        .on_click(cx.listener(|this, _, _, cx| {
+            let model = cx.global::<Models>().detail_show_queue.clone();
+            let next = !*model.read(cx);
+            if next {
+                this.original_stage.popup = None;
+            }
+            model.write(cx, next);
+            this.original_stage_touch(cx);
+        }));
         let exit = button(
             "immersive-original-back",
             "!bundled:icons/listenfree-chevronLeft.svg",

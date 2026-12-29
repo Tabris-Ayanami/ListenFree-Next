@@ -545,6 +545,13 @@ impl Session {
             .map_err(|_| HostError::Timeout)?
             .map_err(|_| HostError::Launch)?;
         let mut command = Command::new(exe);
+        // Suppress console window flash when launching the console-subsystem
+        // listenfree-sourcehost.exe helper from the GUI app on Windows.
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
         // Windows developer fixture goes through the real fail-closed wrapper.
         // Linux still runs only the trusted fixture; no real script is enabled.
         #[cfg(windows)]

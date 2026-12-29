@@ -28,10 +28,12 @@ mod hero_layout;
 mod listenfree_album_sections;
 mod listenfree_hero;
 
+pub(crate) use artist_backdrop::clear as clear_artist_window_backdrop;
 pub(crate) use artist_backdrop::init_global as init_artist_window_backdrop;
 pub(crate) use artist_backdrop::is_active as artist_backdrop_active;
 pub(crate) use artist_backdrop::observe as observe_artist_window_backdrop;
 pub(crate) use artist_backdrop::render_full_window_background as render_artist_window_background;
+pub(crate) use artist_visual::clear_memory_cache as clear_artist_visual_cache;
 
 use album_sections::{GridNavAction, SectionKey, SongCellMetrics, TrackGroupInput};
 use listenfree_album_sections::{ArtistAlbumGroup, ArtistTrackCell};

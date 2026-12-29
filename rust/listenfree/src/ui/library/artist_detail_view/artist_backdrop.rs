@@ -39,6 +39,14 @@ impl ArtistWindowBackdrop {
     }
 }
 
+impl Drop for ArtistWindowBackdrop {
+    fn drop(&mut self) {
+        if let Some(old) = self.frame.take() {
+            queue_orphan_tile_drop(old);
+        }
+    }
+}
+
 pub(crate) struct ArtistWindowBackdropGlobal(pub(crate) Entity<ArtistWindowBackdrop>);
 impl Global for ArtistWindowBackdropGlobal {}
 
@@ -113,9 +121,38 @@ pub(crate) fn publish(
             return;
         }
         state.artist_id = Some(artist_id);
-        state.frame = frame;
+        let replaced = std::mem::replace(&mut state.frame, frame);
+        if let Some(old) = replaced {
+            let still_same = state
+                .frame
+                .as_ref()
+                .is_some_and(|new| Arc::ptr_eq(&old, new));
+            if !still_same {
+                queue_orphan_tile_drop(old);
+            }
+        }
         state.window_size = (clean_w, clean_h);
         cx.notify();
+    });
+}
+
+pub(crate) fn clear(cx: &mut App) {
+    let Some(entity) = cx
+        .try_global::<ArtistWindowBackdropGlobal>()
+        .map(|g| g.0.clone())
+    else {
+        return;
+    };
+    entity.update(cx, |state, cx| {
+        let had_anything = state.artist_id.is_some() || state.frame.is_some();
+        state.artist_id = None;
+        if let Some(old) = state.frame.take() {
+            queue_orphan_tile_drop(old);
+        }
+        state.window_size = (0.0, 0.0);
+        if had_anything {
+            cx.notify();
+        }
     });
 }
 

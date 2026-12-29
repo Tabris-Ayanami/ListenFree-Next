@@ -36,8 +36,9 @@ pub(crate) const MAX_PORTRAIT_ASPECT: f32 = 2.35;
 /// Disk cache bounds (`<data_dir>/cache/artist_visuals/`).
 const MAX_DISK_CACHE_ARTISTS: usize = 120;
 const MAX_DISK_CACHE_BYTES: u64 = 150 * 1024 * 1024;
-/// In-memory fast cache bound (prevents unbounded GPU tile retention).
-const MAX_MEMORY_CACHE_ENTRIES: usize = 16;
+/// In-memory fast cache bound (prevents unbounded GPU tile retention; disk
+/// cache still serves revisits instantaneously).
+const MAX_MEMORY_CACHE_ENTRIES: usize = 4;
 
 /// Negative cache TTLs.
 const DISK_NEGATIVE_TTL_SECS: u64 = 6 * 3600;
@@ -46,7 +47,7 @@ const MEMORY_TRANSIENT_ERR_TTL: Duration = Duration::from_secs(90);
 
 /// Decoded dimension guards & caps.
 const MIN_PORTRAIT_SIDE_PX: u32 = 120;
-const MAX_PORTRAIT_DECODE_DIM: u32 = 1920;
+const MAX_PORTRAIT_DECODE_DIM: u32 = 1280;
 const MIN_SIGNATURE_WIDTH_PX: u32 = 32;
 const MIN_SIGNATURE_HEIGHT_PX: u32 = 12;
 const MAX_SIGNATURE_DECODE_WIDTH: u32 = 960;
@@ -1240,16 +1241,28 @@ struct CachedArtistVisual {
 
 impl CachedArtistVisual {
     fn retire_tiles(self) {
-        if let Some(img) = self.portrait
-            && Arc::strong_count(&img) == 1
-        {
+        // Always route through the orphan-tile drain funnel even if another
+        // view still holds a clone; the funnel waits until the tile is unreferenced
+        // and guarantees the D3D11 atlas slot is eventually reclaimed.
+        if let Some(img) = self.portrait {
             queue_orphan_tile_drop(img);
         }
-        if let Some(sig) = self.signature
-            && Arc::strong_count(&sig) == 1
-        {
+        if let Some(sig) = self.signature {
             queue_orphan_tile_drop(sig);
         }
+    }
+}
+
+/// Drops all cached artist portraits/signatures from RAM and schedules their
+/// GPU atlas tiles for deferred reclamation (invoked under memory pressure).
+pub(crate) fn clear_memory_cache() {
+    let drained: Vec<CachedArtistVisual> = {
+        let mut cache = MEMORY_CACHE.lock_recovered();
+        cache.usage.clear();
+        cache.entries.drain().map(|(_, v)| v).collect()
+    };
+    for entry in drained {
+        entry.retire_tiles();
     }
 }
 
