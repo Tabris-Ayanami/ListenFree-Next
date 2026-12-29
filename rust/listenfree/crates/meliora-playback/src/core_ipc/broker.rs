@@ -23,6 +23,7 @@ use meliora_core::{
     toasts::{Toast, emit_toast},
 };
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
@@ -46,6 +47,10 @@ struct Published {
     // still confirm a dead host without sending commands to its successor.
     last_instance: Option<[u8; 16]>,
     quit_instance: Option<[u8; 16]>,
+    // Cached settings/EQ so edits made right before or during disconnect are
+    // restored immediately after reconnect.
+    last_settings: Option<meliora_settings::playback::PlaybackSettings>,
+    last_equalizer: Option<meliora_settings::equalizer::EqualizerSettings>,
 }
 
 struct CapturedCommand {
@@ -101,7 +106,14 @@ impl RemoteControl {
         let state=self.state.lock_recovered();
         let snapshot=state.snapshot.as_ref().ok_or_else(|| anyhow::anyhow!("playback core snapshot unavailable"))?;
         anyhow::ensure!(self.tray_owned, "core tray unavailable");
-        Ok(super::CoreTrayRequest { profile:self.profile.clone(), instance:snapshot.instance, enabled, style })
+        Ok(super::CoreTrayRequest {
+            profile: self.profile.clone(),
+            instance: snapshot.instance,
+            enabled,
+            style,
+            labels: None,
+            labels_only: false,
+        })
     }
     pub(crate) fn duplicate_reconcile_request(&self,source_ids:Vec<i64>)->Result<super::CoreDuplicateReconcileRequest>{
         let state=self.state.lock_recovered();
@@ -122,11 +134,38 @@ impl RemoteControl {
     /// network request or another queue mutation. Never silently retry edits.
     pub(crate) fn submit(&self, command: PlaybackCommand) -> bool {
         if let PlaybackCommand::SetPositionBroadcastActive(active) = &command {
-            self.desired_active.store(*active, Ordering::Release);
+            let previous = self.desired_active.swap(*active, Ordering::AcqRel);
+            if previous != *active {
+                // Wake the command/subscription threads promptly so focus or
+                // desktop-lyrics changes take effect immediately instead of
+                // waiting up to 1000ms on subscription.wait(1000).
+                if let Some(snapshot) = self.state.lock_recovered().snapshot.clone() {
+                    let _ = self.tx.send(CapturedCommand { command, snapshot });
+                }
+            }
             return true;
         }
-        let snapshot = self.state.lock_recovered().snapshot.clone();
-        snapshot.is_some_and(|snapshot| self.tx.send(CapturedCommand { command, snapshot }).is_ok())
+        let snapshot = {
+            let mut p = self.state.lock_recovered();
+            match &command {
+                PlaybackCommand::SettingsChanged(settings) => {
+                    p.last_settings = Some(settings.clone());
+                    p.last_equalizer = None;
+                }
+                PlaybackCommand::SetEqualizer(eq) => {
+                    p.last_equalizer = Some(eq.clone());
+                }
+                _ => {}
+            }
+            p.snapshot.clone()
+        };
+        let Some(snapshot) = snapshot else {
+            return false;
+        };
+        if super::local_control::is_noop_for_snapshot(&command, &snapshot) {
+            return true;
+        }
+        self.tx.send(CapturedCommand { command, snapshot }).is_ok()
     }
 }
 pub(crate) struct Attached {
@@ -246,42 +285,138 @@ fn command_problem(last: &mut Option<Instant>) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoalesceKind {
+    Equalizer,
+    Volume,
+    Seek,
+    PositionBroadcast,
+}
+
+fn coalesce_kind(command: &PlaybackCommand) -> Option<CoalesceKind> {
+    match command {
+        PlaybackCommand::SetEqualizer(_) => Some(CoalesceKind::Equalizer),
+        PlaybackCommand::SetVolume(_) => Some(CoalesceKind::Volume),
+        PlaybackCommand::Seek(_) => Some(CoalesceKind::Seek),
+        PlaybackCommand::SetPositionBroadcastActive(_) => Some(CoalesceKind::PositionBroadcast),
+        _ => None,
+    }
+}
+
+/// Pop the next command, coalescing consecutive queued high-frequency slider
+/// updates (`SetEqualizer`, `SetVolume`, `Seek` for the same track) so 60Hz
+/// drags never back up dozens of synchronous TCP round-trips.
+fn pop_coalesced(queue: &mut VecDeque<CapturedCommand>) -> Option<CapturedCommand> {
+    let mut current = queue.pop_front()?;
+    let Some(kind) = coalesce_kind(&current.command) else {
+        return Some(current);
+    };
+    while let Some(next) = queue.front() {
+        let same_kind = coalesce_kind(&next.command) == Some(kind);
+        let same_instance = next.snapshot.instance == current.snapshot.instance;
+        let same_seek_target = kind != CoalesceKind::Seek
+            || next.snapshot.current_uid == current.snapshot.current_uid;
+        if same_kind && same_instance && same_seek_target {
+            current = queue.pop_front().expect("checked front");
+        } else {
+            break;
+        }
+    }
+    Some(current)
+}
+
+fn capture_raw_command(
+    command: PlaybackCommand,
+    state: &Arc<Mutex<Published>>,
+    desired_active: &Arc<AtomicBool>,
+    last_problem: &mut Option<Instant>,
+) -> Option<CapturedCommand> {
+    if let PlaybackCommand::SetPositionBroadcastActive(active) = &command {
+        desired_active.store(*active, Ordering::Release);
+    }
+    let snapshot = {
+        let mut p = state.lock_recovered();
+        match &command {
+            PlaybackCommand::SettingsChanged(settings) => {
+                p.last_settings = Some(settings.clone());
+                p.last_equalizer = None;
+            }
+            PlaybackCommand::SetEqualizer(eq) => {
+                p.last_equalizer = Some(eq.clone());
+            }
+            _ => {}
+        }
+        p.snapshot.clone()
+    };
+    let Some(snapshot) = snapshot else {
+        if !matches!(command, PlaybackCommand::SetPositionBroadcastActive(_)) {
+            command_problem(last_problem);
+        }
+        return None;
+    };
+    if super::local_control::is_noop_for_snapshot(&command, &snapshot) {
+        return None;
+    }
+    Some(CapturedCommand { command, snapshot })
+}
+
 fn command_loop(
     profile: PathBuf,
     mut client: Option<CoreClient>,
     mut captured: UnboundedReceiver<CapturedCommand>,
     mut raw: UnboundedReceiver<PlaybackCommand>,
     state: Arc<Mutex<Published>>,
+    desired_active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) {
     let mut last_problem = None;
     let mut last_request = Instant::now();
+    let mut pending: VecDeque<CapturedCommand> = VecDeque::new();
     while !stop.load(Ordering::Acquire) {
-        enum Input {
-            Captured(Option<CapturedCommand>),
-            Raw(Option<PlaybackCommand>),
-        }
-        if captured.is_closed() && captured.is_empty() && raw.is_closed() && raw.is_empty() {
-            break;
-        }
-        let input = meliora_core::RUNTIME.block_on(async {
-            tokio::select! {
-                v = captured.recv(), if !captured.is_closed() || !captured.is_empty() => Input::Captured(v),
-                v = raw.recv(), if !raw.is_closed() || !raw.is_empty() => Input::Raw(v),
-                else => Input::Captured(None),
+        if pending.is_empty() {
+            enum Input {
+                Captured(Option<CapturedCommand>),
+                Raw(Option<PlaybackCommand>),
             }
-        });
-        let job = match input {
-            Input::Captured(Some(job)) => job,
-            Input::Raw(Some(command)) => {
-                let Some(snapshot) = state.lock_recovered().snapshot.clone() else {
-                    command_problem(&mut last_problem);
-                    continue;
-                };
-                CapturedCommand { command, snapshot }
+            if captured.is_closed() && captured.is_empty() && raw.is_closed() && raw.is_empty() {
+                break;
             }
-            _ => continue,
+            let input = meliora_core::RUNTIME.block_on(async {
+                tokio::select! {
+                    v = captured.recv(), if !captured.is_closed() || !captured.is_empty() => Input::Captured(v),
+                    v = raw.recv(), if !raw.is_closed() || !raw.is_empty() => Input::Raw(v),
+                    else => Input::Captured(None),
+                }
+            });
+            match input {
+                Input::Captured(Some(job)) => pending.push_back(job),
+                Input::Raw(Some(command)) => {
+                    if let Some(job) =
+                        capture_raw_command(command, &state, &desired_active, &mut last_problem)
+                    {
+                        pending.push_back(job);
+                    }
+                }
+                _ => continue,
+            }
+        }
+        while let Ok(job) = captured.try_recv() {
+            pending.push_back(job);
+        }
+        while let Ok(command) = raw.try_recv() {
+            if let Some(job) =
+                capture_raw_command(command, &state, &desired_active, &mut last_problem)
+            {
+                pending.push_back(job);
+            }
+        }
+        let Some(job) = pop_coalesced(&mut pending) else {
+            continue;
         };
+        if super::local_control::is_noop_for_snapshot(&job.command, &job.snapshot) {
+            continue;
+        }
+        let silent_hint = matches!(job.command, PlaybackCommand::SetPositionBroadcastActive(_));
         // Preserve the enqueue-time revision/UID instead of relabeling a
         // stale indexed edit with the newest server revision.
         if state
@@ -290,14 +425,18 @@ fn command_loop(
             .as_ref()
             .is_none_or(|s| s.instance != job.snapshot.instance)
         {
-            command_problem(&mut last_problem);
+            if !silent_hint {
+                command_problem(&mut last_problem);
+            }
             continue;
         }
         let Ok(request) = Request::from_local_command(job.command, &job.snapshot) else {
-            command_problem(&mut last_problem);
+            if !silent_hint {
+                command_problem(&mut last_problem);
+            }
             continue;
         };
-        // Server expires an idle authenticated command connection after 20s.
+        // Server expires an idle authenticated command connection after 24s.
         // Reconnect *before* sending any mutation after idle or a host change,
         // never by replaying a possibly committed command.
         if last_request.elapsed() >= Duration::from_secs(15)
@@ -311,18 +450,26 @@ fn command_loop(
             client = CoreClient::connect(&profile).ok();
         }
         let Some(active) = &mut client else {
-            command_problem(&mut last_problem);
+            if !silent_hint {
+                command_problem(&mut last_problem);
+            }
             continue;
         };
         last_request = Instant::now();
         match active.request(&request) {
             Ok(response) if response.accepted => {}
-            Ok(_) => command_problem(&mut last_problem),
+            Ok(_) => {
+                if !silent_hint {
+                    command_problem(&mut last_problem);
+                }
+            }
             Err(_) => {
                 client = None;
                 // The command may have been committed before the connection
                 // broke. Do not replay it on a new connection.
-                command_problem(&mut last_problem);
+                if !silent_hint {
+                    command_problem(&mut last_problem);
+                }
             }
         }
     }
@@ -440,6 +587,26 @@ pub(crate) fn attach(profile: &Path, queue: Queue) -> Result<Attached> {
                                     continue;
                                 }
                                 if !publish(update, subscription.snapshot(), &state, &events_tx, &meta_tx) { return; }
+                                // Re-push cached PlaybackSettings / EqualizerSettings so edits
+                                // made right before or during disconnect are not lost.
+                                let (cached_settings, cached_eq) = {
+                                    let p = state.lock_recovered();
+                                    (p.last_settings.clone(), p.last_equalizer.clone())
+                                };
+                                if let Some(settings) = cached_settings
+                                    && let Ok(upd) = subscription.execute(PlaybackCommand::SettingsChanged(settings))
+                                    && upd.accepted
+                                    && !publish(upd, subscription.snapshot(), &state, &events_tx, &meta_tx)
+                                {
+                                    return;
+                                }
+                                if let Some(eq) = cached_eq
+                                    && let Ok(upd) = subscription.execute(PlaybackCommand::SetEqualizer(eq))
+                                    && upd.accepted
+                                    && !publish(upd, subscription.snapshot(), &state, &events_tx, &meta_tx)
+                                {
+                                    return;
+                                }
                                 connected = Instant::now();
                                 break;
                             }
@@ -453,6 +620,7 @@ pub(crate) fn attach(profile: &Path, queue: Queue) -> Result<Attached> {
         let state = state.clone();
         let stop = stop.clone();
         let profile = profile.to_owned();
+        let desired_active = desired_active.clone();
         thread::Builder::new()
             .name("lf-core-ui-commands".into())
             .spawn(move || {
@@ -462,6 +630,7 @@ pub(crate) fn attach(profile: &Path, queue: Queue) -> Result<Attached> {
                     captured_rx,
                     raw_rx,
                     state,
+                    desired_active,
                     stop,
                 )
             })?;
@@ -471,4 +640,107 @@ pub(crate) fn attach(profile: &Path, queue: Queue) -> Result<Attached> {
         commands: raw_tx,
         events: events_rx,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meliora_settings::{
+        equalizer::{EqBandKind, EqBandSettings, EqualizerSettings},
+        playback::PlaybackMode,
+    };
+
+    fn test_snapshot(instance: u8, current_uid: Option<u64>, authorized: bool) -> Snapshot {
+        Snapshot {
+            version: super::super::endpoint::ENDPOINT_VERSION,
+            process_id: 42,
+            instance: [instance; 16],
+            cursor: 1,
+            queue_revision: 1,
+            queue: None,
+            queue_position: Some(0),
+            current_uid,
+            current_path: Some(std::env::temp_dir().join("track.wav")),
+            state: PlaybackState::Playing,
+            position_ms: 0,
+            duration_ms: Some(10_000),
+            volume: 0.5,
+            mode: PlaybackMode::LoopAll,
+            sample_rate: 48_000,
+            mixing: false,
+            position_broadcast_active: true,
+            spectrum_active: false,
+            authorized_source_profile: authorized.then_some([9; 32]),
+            catalog_profile: Some([1; 32]),
+            duplicate_reconcile_supported: true,
+            idle_power_owned: false,
+            history_owned: false,
+            system_media_owned: false,
+            tray_owned: false,
+            background_hotkeys_supported: false,
+            metadata: None,
+            last_error: None,
+            failure: None,
+        }
+    }
+
+    #[test]
+    fn command_coalescing_collapses_slider_bursts_and_preserves_barriers() {
+        let snap_a = test_snapshot(1, Some(10), false);
+        let snap_b = test_snapshot(1, Some(11), false);
+        let eq = |gain| EqualizerSettings {
+            enabled: true,
+            volume_compensation: false,
+            bands: vec![EqBandSettings {
+                kind: EqBandKind::Bell,
+                frequency: 1000.0,
+                gain_db: gain,
+                q: 1.0,
+                enabled: true,
+            }],
+        };
+        let mut queue = VecDeque::from(vec![
+            CapturedCommand { command: PlaybackCommand::SetVolume(0.1), snapshot: snap_a.clone() },
+            CapturedCommand { command: PlaybackCommand::SetVolume(0.3), snapshot: snap_a.clone() },
+            CapturedCommand { command: PlaybackCommand::SetVolume(0.7), snapshot: snap_a.clone() },
+            CapturedCommand { command: PlaybackCommand::Pause, snapshot: snap_a.clone() },
+            CapturedCommand { command: PlaybackCommand::SetEqualizer(eq(1.0)), snapshot: snap_a.clone() },
+            CapturedCommand { command: PlaybackCommand::SetEqualizer(eq(3.5)), snapshot: snap_a.clone() },
+            CapturedCommand { command: PlaybackCommand::Seek(1.0), snapshot: snap_a.clone() },
+            CapturedCommand { command: PlaybackCommand::Seek(4.5), snapshot: snap_a.clone() },
+            CapturedCommand { command: PlaybackCommand::Seek(2.0), snapshot: snap_b.clone() },
+            CapturedCommand { command: PlaybackCommand::Next, snapshot: snap_b.clone() },
+            CapturedCommand { command: PlaybackCommand::Next, snapshot: snap_b.clone() },
+        ]);
+
+        assert_eq!(pop_coalesced(&mut queue).unwrap().command, PlaybackCommand::SetVolume(0.7));
+        assert_eq!(pop_coalesced(&mut queue).unwrap().command, PlaybackCommand::Pause);
+        assert_eq!(pop_coalesced(&mut queue).unwrap().command, PlaybackCommand::SetEqualizer(eq(3.5)));
+        assert_eq!(pop_coalesced(&mut queue).unwrap().command, PlaybackCommand::Seek(4.5));
+        assert_eq!(pop_coalesced(&mut queue).unwrap().command, PlaybackCommand::Seek(2.0));
+        assert_eq!(pop_coalesced(&mut queue).unwrap().command, PlaybackCommand::Next);
+        assert_eq!(pop_coalesced(&mut queue).unwrap().command, PlaybackCommand::Next);
+        assert!(pop_coalesced(&mut queue).is_none());
+    }
+
+    #[cfg(feature = "online_sources")]
+    #[test]
+    fn source_authorization_changed_is_clean_noop_in_library_mode() {
+        let library_snap = test_snapshot(1, Some(10), false);
+        let auth_snap = test_snapshot(1, Some(10), true);
+        assert!(super::super::local_control::is_noop_for_snapshot(
+            &PlaybackCommand::SourceAuthorizationChanged,
+            &library_snap
+        ));
+        assert!(!super::super::local_control::is_noop_for_snapshot(
+            &PlaybackCommand::SourceAuthorizationChanged,
+            &auth_snap
+        ));
+        let noop_req = Request::from_local_command(
+            PlaybackCommand::SourceAuthorizationChanged,
+            &library_snap,
+        )
+        .unwrap();
+        assert!(matches!(noop_req.action, super::super::Action::Snapshot));
+    }
 }

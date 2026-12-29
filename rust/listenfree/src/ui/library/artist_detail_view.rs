@@ -18,6 +18,7 @@ use meliora_library::{
     types::{Album, DBString, Track},
 };
 use meliora_playback::thread::PlaybackState;
+use meliora_ui_core::selection::{TrackSelectionState, is_primary_modifier};
 
 mod album_sections;
 mod artist_backdrop;
@@ -116,11 +117,12 @@ pub struct ArtistDetailView {
     route_suggestions:Vec<String>,
     route_index:meliora_ui_core::route_filter::RouteFilterIndex,
     deduped_tracks: Arc<Vec<Track>>,
+    visual_tracks: Arc<Vec<Track>>,
     deduped_tracks_available: Arc<Vec<bool>>,
     album_groups: Vec<ArtistAlbumGroup>,
     track_cell_views: Entity<FxHashMap<usize, Entity<ArtistTrackCell>>>,
     cell_layout: Entity<SongCellMetrics>,
-    selected_track_id: Entity<Option<i64>>,
+    selection: Entity<TrackSelectionState<i64>>,
     list_focused: Entity<bool>,
     focus_handle: FocusHandle,
     focus_subscriptions: Vec<Subscription>,
@@ -160,7 +162,7 @@ impl ArtistDetailView {
 
             let track_cell_views = cx.new(|_| FxHashMap::default());
             let cell_layout = cx.new(|_| initial_cell_metrics());
-            let selected_track_id = cx.new(|_| None);
+            let selection = cx.new(|_| TrackSelectionState::new());
             let list_focused = cx.new(|_| false);
             let focus_handle = cx.focus_handle();
 
@@ -178,11 +180,12 @@ impl ArtistDetailView {
                 route_suggestions:Vec::new(),
                 route_index:Default::default(),
                 deduped_tracks: Arc::new(Vec::new()),
+                visual_tracks: Arc::new(Vec::new()),
                 deduped_tracks_available: Arc::new(Vec::new()),
                 album_groups: Vec::new(),
                 track_cell_views,
                 cell_layout,
-                selected_track_id,
+                selection,
                 list_focused,
                 focus_handle,
                 focus_subscriptions: Vec::new(),
@@ -405,12 +408,24 @@ impl ArtistDetailView {
         if self.deduped_tracks!=tracks||self.deduped_tracks_available!=available||!same_album_group_structure(&self.album_groups,&groups){
             self.track_cell_views.update(cx,|views,_|views.clear());
         }
+        let mut visual_tracks = Vec::with_capacity(tracks.len());
+        for group in &groups {
+            for &deduped_idx in &group.deduped_indices {
+                if let Some(track) = tracks.get(deduped_idx) {
+                    visual_tracks.push(track.clone());
+                }
+            }
+        }
+        let ordered_ids: Vec<i64> = visual_tracks.iter().map(|t| t.id).collect();
         self.deduped_tracks=tracks;
+        self.visual_tracks = Arc::new(visual_tracks);
         self.deduped_tracks_available=available;
         self.album_groups=groups;
-        if (*self.selected_track_id.read(cx)).is_some_and(|id|!self.deduped_tracks.iter().any(|t|t.id==id)){
-            self.selected_track_id.update(cx,|v,cx|{*v=None;cx.notify();});
-        }
+        self.selection.update(cx, |sel, cx| {
+            if sel.retain_visible(&ordered_ids) {
+                cx.notify();
+            }
+        });
         self.route_suggestions=suggestions;
         self.publish_route_metadata(cx);
         cx.notify();
@@ -475,15 +490,47 @@ impl ArtistDetailView {
                 visual_order.push((section_index, local_index, deduped_idx));
             }
         }
-        let current_visual_pos = (*self.selected_track_id.read(cx)).and_then(|sel_id| {
-            visual_order
-                .iter()
-                .position(|&(_, _, deduped_idx)| self.deduped_tracks[deduped_idx].id == sel_id)
-        });
+        let ordered_ids: Vec<i64> = visual_order
+            .iter()
+            .map(|&(_, _, deduped_idx)| self.deduped_tracks[deduped_idx].id)
+            .collect();
+
+        let mods = ev.keystroke.modifiers;
+        let ctrl = is_primary_modifier(mods.control, mods.platform);
+        let shift = mods.shift;
+        let alt = mods.alt;
+
+        if ctrl && !shift && !alt && ev.keystroke.key.eq_ignore_ascii_case("a") {
+            self.selection.update(cx, |sel, cx| {
+                if sel.select_all(&ordered_ids) {
+                    cx.notify();
+                }
+            });
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+
+        if ev.keystroke.key == "escape" && !mods.modified() {
+            let cleared = self.selection.update(cx, |sel, cx| {
+                let c = sel.clear();
+                if c {
+                    cx.notify();
+                }
+                c
+            });
+            if cleared {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        let current_visual_pos = self.selection.read(cx).focus_index(&ordered_ids);
 
         let Some(action) = album_sections::resolve_grid_nav_action(
             &ev.keystroke.key,
-            ev.keystroke.modifiers.modified(),
+            ctrl || alt,
             current_visual_pos,
             &sections_layout,
             page_h,
@@ -498,12 +545,9 @@ impl ArtistDetailView {
 
         match action {
             GridNavAction::MoveTo(next_pos) => {
-                if let Some(&(section_index, local_index, deduped_idx)) = visual_order.get(next_pos)
-                {
-                    let next_id = Some(self.deduped_tracks[deduped_idx].id);
-                    self.selected_track_id.update(cx, |slot, cx| {
-                        if *slot != next_id {
-                            *slot = next_id;
+                if let Some(&(section_index, local_index, _)) = visual_order.get(next_pos) {
+                    self.selection.update(cx, |sel, cx| {
+                        if sel.navigate(next_pos, shift, &ordered_ids) {
                             cx.notify();
                         }
                     });
@@ -534,7 +578,8 @@ impl ArtistDetailView {
                 }
             }
             GridNavAction::ActivateSelected => {
-                if let Some(pos) = current_visual_pos
+                if !shift
+                    && let Some(pos) = current_visual_pos
                     && let Some(&(_, _, deduped_idx)) = visual_order.get(pos)
                     && self
                         .deduped_tracks_available
@@ -653,8 +698,11 @@ impl Render for ArtistDetailView {
             }
         }
 
-        let focus_key = (*self.selected_track_id.read(cx))
-            .and_then(|sel_id| self.deduped_tracks.iter().position(|t| t.id == sel_id));
+        let focus_key = self
+            .selection
+            .read(cx)
+            .focus()
+            .and_then(|sel_id| self.deduped_tracks.iter().position(|t| t.id == *sel_id));
         let cached_keys: Vec<usize> = self.track_cell_views.read(cx).keys().copied().collect();
         let keys_to_prune = album_sections::select_cell_cache_keys_to_prune(
             &cached_keys,
@@ -732,7 +780,8 @@ impl Render for ArtistDetailView {
                             local_index,
                             group.title.as_ref(),
                             self.deduped_tracks.clone(),
-                            self.selected_track_id.clone(),
+                            self.visual_tracks.clone(),
+                            self.selection.clone(),
                             self.list_focused.clone(),
                             self.focus_handle.clone(),
                             self.cell_layout.clone(),
@@ -902,6 +951,18 @@ impl Render for ArtistDetailView {
                             .id("artist-detail-view")
                             .track_focus(&self.focus_handle)
                             .on_key_down(cx.listener(Self::handle_key_down))
+                            .on_action(cx.listener(|this, _: &super::EscapeBack, _, cx| {
+                                let cleared = this.selection.update(cx, |sel, cx| {
+                                    let c = sel.clear();
+                                    if c {
+                                        cx.notify();
+                                    }
+                                    c
+                                });
+                                if cleared {
+                                    cx.stop_propagation();
+                                }
+                            }))
                             .overflow_y_scroll()
                             .track_scroll(&scroll_handle)
                             .w_full()

@@ -66,11 +66,12 @@ pub type FlowPerspectiveCardRenderer = Rc<
 pub type FlowReflectionRenderer =
     Rc<dyn Fn(&FlowReflectionRenderPayload, &mut Window, &mut App) -> Option<AnyElement> + 'static>;
 
-fn render_placeholder(cover_size: f32, palette: FlowPalette) -> impl IntoElement {
+fn render_placeholder(cover_size: f32, palette: FlowPalette, corner_radius: f32) -> impl IntoElement {
     let glyph_size = layout::COVER_PLACEHOLDER_MAX_GLYPH.min((cover_size * 0.5).max(0.0));
     div()
         .absolute()
         .inset_0()
+        .when(corner_radius > 0.0, |d| d.rounded(px(corner_radius)))
         .bg(rgb(palette.placeholder_bg_rgb))
         .flex()
         .items_center()
@@ -86,12 +87,14 @@ fn render_cover_layer(
     element_id: ElementId,
     target: &CoverTarget,
     thumb_px: u32,
+    corner_radius: f32,
 ) -> Option<AnyElement> {
     match target {
         CoverTarget::None => None,
         CoverTarget::LibraryAlbum(album_id) => Some(
             managed_image(element_id, ManagedImageKey::Album(*album_id))
                 .size_full()
+                .when(corner_radius > 0.0, |d| d.rounded(px(corner_radius)))
                 .thumb_max(thumb_px)
                 .object_fit(gpui::ObjectFit::Cover)
                 .into_any_element(),
@@ -99,6 +102,7 @@ fn render_cover_layer(
         CoverTarget::LocalFile(path) => Some(
             managed_image(element_id, ManagedImageKey::track_file(Path::new(path)))
                 .size_full()
+                .when(corner_radius > 0.0, |d| d.rounded(px(corner_radius)))
                 .thumb_max(thumb_px)
                 .object_fit(gpui::ObjectFit::Cover)
                 .into_any_element(),
@@ -106,6 +110,7 @@ fn render_cover_layer(
         CoverTarget::AssetUri(uri) => Some(
             img(SharedString::from(uri.clone()))
                 .size_full()
+                .when(corner_radius > 0.0, |d| d.rounded(px(corner_radius)))
                 .object_fit(gpui::ObjectFit::Cover)
                 .into_any_element(),
         ),
@@ -113,14 +118,18 @@ fn render_cover_layer(
 }
 
 /// Contiguous two-band vertical gradient reproducing a 3-stop linear gradient.
+/// Applies explicit per-corner radii to the top and bottom bands so GPUI's
+/// rectangular `overflow_hidden` clip never leaves sharp corner overhangs.
 fn three_stop_vertical_gradient(
     mid_stop: f32,
     stop_0_rgba: u32,
     stop_mid_rgba: u32,
     stop_1_rgba: u32,
+    corner_radius: f32,
 ) -> impl IntoElement {
     let top_pct = mid_stop.clamp(0.0, 1.0) * 100.0;
     let bottom_pct = 100.0 - top_pct;
+    let radius = corner_radius.max(0.0);
     div()
         .absolute()
         .inset_0()
@@ -131,6 +140,9 @@ fn three_stop_vertical_gradient(
                 .w_full()
                 .flex_basis(px(0.0))
                 .flex_grow(top_pct)
+                .when(radius > 0.0, |d| {
+                    d.rounded_tl(px(radius)).rounded_tr(px(radius))
+                })
                 .bg(linear_gradient(
                     180.0,
                     linear_color_stop(rgba(stop_0_rgba), 0.0),
@@ -142,6 +154,9 @@ fn three_stop_vertical_gradient(
                 .w_full()
                 .flex_basis(px(0.0))
                 .flex_grow(bottom_pct)
+                .when(radius > 0.0, |d| {
+                    d.rounded_bl(px(radius)).rounded_br(px(radius))
+                })
                 .bg(linear_gradient(
                     180.0,
                     linear_color_stop(rgba(stop_mid_rgba), 0.0),
@@ -456,11 +471,12 @@ impl ListenFreeAlbumFlow {
             if let CoverTarget::LibraryAlbum(id)=&payload.cover_target {
                 let key=ManagedImageKey::Album(*id);
                 Some(managed_image(cover_id,key.clone()).size_full()
+                    .rounded(px(payload.artwork_corner_radius))
                     .thumb_max(payload.cover_pixel_size).object_fit(gpui::ObjectFit::Cover)
                     .capture_current(self.collection_artwork.clone())
                     .fallback_frame(self.collection_artwork.for_key(&key)).into_any_element())
-            }else{render_cover_layer(cover_id,&payload.cover_target,payload.cover_pixel_size)}
-        }else{render_cover_layer(cover_id,&payload.cover_target,payload.cover_pixel_size)};
+            }else{render_cover_layer(cover_id,&payload.cover_target,payload.cover_pixel_size,payload.artwork_corner_radius)}
+        }else{render_cover_layer(cover_id,&payload.cover_target,payload.cover_pixel_size,payload.artwork_corner_radius)};
 
         let text_scale = metrics.layout_scale.min(layout::CARD_TEXT_SCALE_MAX);
         let effective_scale = payload.effective_scale;
@@ -503,21 +519,29 @@ impl ListenFreeAlbumFlow {
                     .bg(rgba(shadow_rgba)),
             ))
             // Non-frosted GlassSurface gradient + 1 physical-px highlight border for projected cards.
-            .when(!optical,|d|d.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded(px(payload.card_corner_radius))
-                    .overflow_hidden()
-                    .border(px(border_w))
-                    .border_color(rgba(edge_rgba))
-                    .child(three_stop_vertical_gradient(
-                        layout::GLASS_GRADIENT_MID_STOP,
-                        tint_top,
-                        tint_rgba,
-                        tint_bottom,
-                    )),
-            ))
+            .when(!optical, |d| {
+                let inner_radius = (payload.card_corner_radius - border_w).max(0.0);
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(payload.card_corner_radius))
+                        .border(px(border_w))
+                        .border_color(rgba(edge_rgba))
+                        .child(
+                            div()
+                                .relative()
+                                .size_full()
+                                .child(three_stop_vertical_gradient(
+                                    layout::GLASS_GRADIENT_MID_STOP,
+                                    tint_top,
+                                    tint_rgba,
+                                    tint_bottom,
+                                    inner_radius,
+                                )),
+                        ),
+                )
+            })
             // Title (`LibraryPage.qml:332-344`).
             .child(
                 div()
@@ -559,7 +583,11 @@ impl ListenFreeAlbumFlow {
                     .h(px(cover_rect.height))
                     .rounded(px(payload.artwork_corner_radius))
                     .overflow_hidden()
-                    .child(render_placeholder(cover_rect.width, palette))
+                    .child(render_placeholder(
+                        cover_rect.width,
+                        palette,
+                        payload.artwork_corner_radius,
+                    ))
                     .when_some(cover_el, |this, el| {
                         this.child(div().absolute().inset_0().child(el))
                     }),
@@ -599,7 +627,7 @@ impl ListenFreeAlbumFlow {
         let y=((metrics.flow_height-r.height)*0.5).max(0.0);
         let source=RectF32::new(x,y,r.width,r.height);
         let id=ElementId::Name(SharedString::from(format!("flow-reflect:{}:{}",payload.binding.album_index,payload.binding.album_id)));
-        let cover=render_cover_layer(id,&payload.cover_target,payload.cover_pixel_size)?;
+        let cover=render_cover_layer(id,&payload.cover_target,payload.cover_pixel_size,0.0)?;
         let child=div().absolute().left(px(x)).top(px(y)).w(px(r.width)).h(px(r.height))
             .overflow_hidden().opacity(payload.effective_opacity).child(cover).into_any_element();
         // Compose only the reflected artwork; native shader applies the three
@@ -703,7 +731,7 @@ impl Render for ListenFreeAlbumFlow {
                 // The QML loader keeps distance-three covers ready. Lay out an
                 // invisible zero-sized image only; no draw or isolation pass.
                 let id=ElementId::Name(SharedString::from(format!("flow-art:{}:{}",card.binding.album_index,card.binding.album_id)));
-                if let Some(cover)=render_cover_layer(id,&card.cover_target,card.cover_pixel_size){
+                if let Some(cover)=render_cover_layer(id,&card.cover_target,card.cover_pixel_size,0.0){
                     visual_elements.push(div().absolute().size(px(0.)).child(cover).into_any_element());
                 }
                 continue;
@@ -954,7 +982,7 @@ impl Render for ListenFreeAlbumFlow {
                                         )
                                         // 3-stop vertical fade mask (`LibraryPage.qml:439-447`).
                                         .child(three_stop_vertical_gradient(
-                                            stops[1].0, stops[0].1, stops[1].1, stops[2].1,
+                                            stops[1].0, stops[0].1, stops[1].1, stops[2].1, 0.0,
                                         ))
                                 }),
                         ) } })

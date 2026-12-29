@@ -37,15 +37,12 @@ use std::collections::HashMap;
 use gpui::{
     Action, App, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
     ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Window, div, linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px, rgb,
-    rgba,
+    Window, div, point, prelude::FluentBuilder, px, rgba,
 };
 
 use crate::ui::{
     components::{
         button::{ButtonIntent, ButtonStyle, button},
-        icons::{SEARCH, icon},
-        input::TextInput,
         label::{Label, label as base_label},
         scrollbar::{ScrollableHandle, floating_scrollbar},
     },
@@ -63,7 +60,6 @@ use crate::ui::{
         sources::SourceSettings,
         stats::StatsSettings,
     },
-    theme::Theme,
 };
 use meliora_settings::{Settings, SettingsGlobal, save_settings};
 
@@ -89,6 +85,13 @@ pub fn toggle_settings(cx: &mut App) {
 pub fn close_settings(cx: &mut App) {
     let settings_open = cx.global::<Models>().settings_open.clone();
     if *settings_open.read(cx) {
+        let settings_filter = cx.global::<Models>().settings_filter.clone();
+        if !settings_filter.read(cx).is_empty() {
+            settings_filter.update(cx, |f, cx| {
+                f.clear();
+                cx.notify();
+            });
+        }
         settings_open.update(cx, |open, cx| {
             *open = false;
             cx.notify();
@@ -341,9 +344,9 @@ pub(crate) struct SettingsPage {
     /// 跨切换存活；基本/外观/其他各有独立 `InterfaceSettings` 实体以免冲突。
     /// 不可缓存分区见 [`SettingsCategory::cacheable`]。
     cache: HashMap<SettingsCategory, SettingsSection>,
-    /// Live filter state matching `SettingsPage.qml` `filterText`.
+    /// Live filter state matching `SettingsPage.qml` `filterText`, driven by
+    /// the unified top-bar search box (`Models::settings_filter`).
     filter_text: String,
-    filter_input: Entity<TextInput>,
     sidebar_scroll_handle: ScrollHandle,
     scroll_handle: ScrollHandle,
     focus_handle: FocusHandle,
@@ -364,26 +367,19 @@ impl SettingsPage {
         }
         store_active_frame_index(Some(initial_category));
         cx.new(|cx| {
-            let filter_focus = cx.focus_handle();
-            let zh = cx
-                .global::<SettingsGlobal>()
-                .model
-                .read(cx)
-                .interface
-                .language
-                .starts_with("zh");
-            let placeholder: SharedString = if zh { "搜索设置" } else { "Search settings" }.into();
-            let filter_input = TextInput::new(cx, filter_focus, None, Some(placeholder), None);
-            cx.subscribe(&filter_input, |this: &mut Self, _, text: &SharedString, cx| {
-                this.set_filter_text(text.to_string(), cx);
+            meliora_ui_core::canvas_background::observe_palette(cx, |_, cx| cx.notify()).detach();
+            let settings_filter = cx.global::<Models>().settings_filter.clone();
+            let initial_filter = settings_filter.read(cx).clone();
+            cx.observe(&settings_filter, |this: &mut Self, filter, cx| {
+                let text = filter.read(cx).clone();
+                this.set_filter_text(text, cx);
             })
             .detach();
-            Self {
+            let mut this = Self {
                 active_category: Some(initial_category),
                 active: Some(active),
                 cache,
                 filter_text: String::new(),
-                filter_input,
                 sidebar_scroll_handle: ScrollHandle::new(),
                 scroll_handle: ScrollHandle::new(),
                 focus_handle,
@@ -391,7 +387,11 @@ impl SettingsPage {
                 sidebar_reveal_attempts: 0,
                 first_render: true,
                 redraw: false,
+            };
+            if !initial_filter.is_empty() {
+                this.set_filter_text(initial_filter, cx);
             }
+            this
         })
     }
 
@@ -502,8 +502,8 @@ impl Render for SettingsPage {
             window.request_animation_frame();
         }
 
-        let theme = cx.global::<Theme>();
-        let palette = SettingsShellPalette::for_theme(shell::is_dark_theme(theme));
+        let dark_canvas = meliora_ui_core::canvas_background::is_dark_canvas(cx);
+        let palette = SettingsShellPalette::for_theme(dark_canvas);
         let scroll_handle = self.scroll_handle.clone();
         let sidebar_scroll_handle = self.sidebar_scroll_handle.clone();
         let matching_owned: Vec<SettingsCategory>;
@@ -579,7 +579,7 @@ impl Render for SettingsPage {
                 .pl(px(shell_layout::BODY_PAD_X))
                 .pr(px(pad_right))
                 .pt(px(shell_layout::BODY_PAD_TOP))
-                .pb(px(shell_layout::BODY_BOTTOM_PAD))
+                .pb(px(shell_layout::BODY_BOTTOM_PAD.max(112.0)))
                 .flex()
                 .flex_col()
                 .gap(px(shell_layout::BODY_SPACING));
@@ -609,46 +609,15 @@ impl Render for SettingsPage {
                 .into_any_element()
         };
 
-        let search_bg = rgba(if palette.is_dark { 0x35414b_cc } else { 0xffffff_d8 });
-        let search_border = rgba(if palette.is_dark { 0x59656e_aa } else { 0xd5d9dd_ff });
         let mut sidebar_items = div()
             .w_full()
             .px(px(shell_layout::CATEGORY_PANE_PAD_X))
             .pt(px(shell_layout::CATEGORY_PANE_PAD_TOP))
-            .pb(px(shell_layout::CATEGORY_PANE_PAD_BOTTOM))
+            .pb(px(shell_layout::CATEGORY_PANE_PAD_BOTTOM.max(112.0)))
             .flex()
             .flex_col()
             .gap(px(shell_layout::CATEGORY_ITEM_SPACING))
-            .child(shell::render_sidebar_title(palette))
-            .child(
-                div()
-                    .w_full()
-                    .h(px(30.0))
-                    .mb(px(6.0))
-                    .px(px(8.0))
-                    .rounded(px(9.0))
-                    .bg(search_bg)
-                    .border_1()
-                    .border_color(search_border)
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .flex_shrink_0()
-                    .child(
-                        icon(SEARCH)
-                            .size(px(13.0))
-                            .flex_shrink_0()
-                            .text_color(rgb(palette.canvas_secondary_rgb)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .text_size(px(12.0))
-                            .text_color(rgb(palette.canvas_text_rgb))
-                            .child(self.filter_input.clone()),
-                    ),
-            );
+            .child(shell::render_sidebar_title(palette));
 
         for category in &primary_categories {
             let cat = *category;
@@ -698,17 +667,30 @@ impl Render for SettingsPage {
             )
             .child(shell::render_return_button(palette));
 
+        use meliora_ui_core::{canvas_background as canvas, glass::Material};
+        let optical = canvas::artwork_panel_glass(cx);
+        let category_tint = if optical {
+            Material::Panel.tint_color(canvas::glass_theme(cx).background_secondary)
+        } else {
+            canvas::sidebar_tint(cx).unwrap_or_else(|| {
+                if palette.is_dark {
+                    rgba(0x141c241f)
+                } else {
+                    rgba(0xffffff24)
+                }
+            })
+        };
+        let category_border = canvas::theme(cx).border_color;
         let category_pane = div()
             .relative()
             .w(px(shell_layout::CATEGORY_PANE_WIDTH))
             .h_full()
             .flex_shrink_0()
             .overflow_hidden()
-            .bg(linear_gradient(
-                180.0,
-                linear_color_stop(rgb(palette.sidebar_start_rgb), 0.0),
-                linear_color_stop(rgb(palette.sidebar_end_rgb), 1.0),
-            ))
+            .when(optical, |d| d.backdrop_filter(Material::Panel.filters()))
+            .bg(category_tint)
+            .border_r_1()
+            .border_color(category_border)
             .child(
                 div()
                     .id("settings-category-scroll")
@@ -724,8 +706,8 @@ impl Render for SettingsPage {
             );
 
         // Embedded directly inside MainWindow's content pane (AppShell.qml:1275):
-        // no separate OS window chrome or duplicate title bar; bottom padding
-        // clears the collapsed floating player island cleanly.
+        // transparent root lets GlobalBackground / canvas_color shine through
+        // consistently with all library pages; bottom padding clears the island.
         div()
             .id("settings-window")
             .track_focus(&self.focus_handle)
@@ -735,7 +717,6 @@ impl Render for SettingsPage {
             .size_full()
             .flex()
             .flex_row()
-            .bg(rgb(palette.surface_rgb))
             .child(category_pane)
             .child(
                 div()

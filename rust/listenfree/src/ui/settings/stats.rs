@@ -154,22 +154,34 @@ fn compute_streak(daily: &BTreeMap<NaiveDate, i64>, today: NaiveDate) -> i64 {
     streak
 }
 
-/// 热力图的色阶。两套主题各有独立调色板，由卡片底色的亮度选定：
-/// - 浅色：中性冷灰网格（在卡片色上只加一丝文字色——background_tertiary 被 371×
-///   平铺时会发黄），配一个低锚点的强调色阶梯，在奶油底色上保持清利；
-/// - 深色：在近黑卡片上做一次灰蓝中性抬升，阶梯更强，好让低档位仍能读出与背景的差别。
-fn heat_color_scale(theme: &Theme) -> (Rgba, [Rgba; 4]) {
-    let s = theme.background_secondary;
-    let luma = 0.2126 * s.red + 0.7152 * s.green + 0.0722 * s.blue;
-    let (empty, fractions) = if luma > 0.5 {
+fn effective_theme(cx: &App) -> (Theme, bool, Rgba, Rgba, bool) {
+    use super::listenfree_shell_layout::SettingsShellPalette;
+    use meliora_ui_core::canvas_background as canvas;
+    let projected = canvas::active(cx);
+    let dark = canvas::is_dark_canvas(cx);
+    let theme = canvas::theme(cx).clone();
+    let (card_bg, card_border) = if projected {
+        let pal = SettingsShellPalette::for_theme(dark);
+        (gpui::rgba(pal.panel_rgba), gpui::rgba(pal.card_border_rgba))
+    } else {
+        (theme.elevated_background, theme.elevated_border_color)
+    };
+    (theme, dark, card_bg, card_border, projected)
+}
+
+/// 热力图的色阶。两套主题各有独立调色板，由画布明暗选定：
+/// - 浅色：中性冷灰网格，配一个低锚点的强调色阶梯，在浅色卡片上保持清利；
+/// - 深色：在深色半透明卡片上做一次灰蓝中性抬升，阶梯更强，好让低档位仍能读出与背景的差别。
+fn heat_color_scale(theme: &Theme, dark: bool, card_bg: Rgba) -> (Rgba, [Rgba; 4]) {
+    let (empty, fractions) = if !dark {
         (
-            lerp_rgba(theme.background_secondary, theme.text, 0.05),
-            [0.18f32, 0.40, 0.64, 1.0],
+            lerp_rgba(card_bg, theme.text, 0.08),
+            [0.20f32, 0.42, 0.66, 1.0],
         )
     } else {
-        // 深色：中性抬升略强一些，好让网格在近黑卡片上读得出来（参考风格的灰蓝方块）。
+        // 深色：中性抬升略强一些，好让网格在深色卡片上读得出来。
         (
-            lerp_rgba(theme.background_secondary, theme.text, 0.09),
+            lerp_rgba(card_bg, theme.text, 0.12),
             [0.25f32, 0.50, 0.75, 1.0],
         )
     };
@@ -268,34 +280,41 @@ pub struct StatsSettings {
 
 impl StatsSettings {
     pub fn new(cx: &mut App) -> Entity<Self> {
-        let entity = cx.new(|cx| Self {
-            loaded: false,
-            has_data: false,
-            daily: BTreeMap::new(),
-            max_day_secs: 0,
-            hours_chart: cx.new(|_| HoursChart {
-                hours: [0; 24],
-                hours_max: 0,
-                hours_labels: std::array::from_fn(|_| None),
-                hours_ids: std::array::from_fn(|h| SharedString::from(format!("hb-{h}"))),
-                hours_points: HoursChart::normalized_points(&[0; 24], 0),
-                hover_hour: None,
-            }),
-            heat_weeks: Vec::new(),
-            heat_window_start: Local::now().date_naive(),
-            heat_year: Local::now().year(),
-            month_items: Vec::new(),
-            heat_window_label: "".into(),
-            heat_year_offset: 0,
-            total_label: "".into(),
-            today_label: "".into(),
-            week_label: "".into(),
-            streak_label: "".into(),
-            top_tab: TopTab::Tracks,
-            top_range: TopRange::Week,
-            top_items: Vec::new(),
-            top_generation: 0,
-            applied_fingerprint: None,
+        let entity = cx.new(|cx| {
+            meliora_ui_core::canvas_background::observe_palette(cx, |_, cx| cx.notify()).detach();
+            Self {
+                loaded: false,
+                has_data: false,
+                daily: BTreeMap::new(),
+                max_day_secs: 0,
+                hours_chart: cx.new(|cx| {
+                    meliora_ui_core::canvas_background::observe_palette(cx, |_, cx| cx.notify())
+                        .detach();
+                    HoursChart {
+                        hours: [0; 24],
+                        hours_max: 0,
+                        hours_labels: std::array::from_fn(|_| None),
+                        hours_ids: std::array::from_fn(|h| SharedString::from(format!("hb-{h}"))),
+                        hours_points: HoursChart::normalized_points(&[0; 24], 0),
+                        hover_hour: None,
+                    }
+                }),
+                heat_weeks: Vec::new(),
+                heat_window_start: Local::now().date_naive(),
+                heat_year: Local::now().year(),
+                month_items: Vec::new(),
+                heat_window_label: "".into(),
+                heat_year_offset: 0,
+                total_label: "".into(),
+                today_label: "".into(),
+                week_label: "".into(),
+                streak_label: "".into(),
+                top_tab: TopTab::Tracks,
+                top_range: TopRange::Week,
+                top_items: Vec::new(),
+                top_generation: 0,
+                applied_fingerprint: None,
+            }
         });
         entity.update(cx, |this, cx| {
             this.load_base(cx, true);
@@ -586,7 +605,7 @@ impl StatsSettings {
         self.load_top(cx);
     }
 
-    fn render_overview(&self, theme: &Theme) -> impl IntoElement {
+    fn render_overview(&self, theme: &Theme, card_bg: Rgba, card_border: Rgba) -> impl IntoElement {
         let cards = [
             (
                 SharedString::from(tr!("STATS_OVERVIEW_TOTAL", "Total")),
@@ -617,9 +636,9 @@ impl StatsSettings {
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .bg(theme.elevated_background)
+                    .bg(card_bg)
                     .border_1()
-                    .border_color(theme.elevated_border_color)
+                    .border_color(card_border)
                     .rounded(px(theme.radius_lg))
                     .shadow_md()
                     .hover(|s| s.border_color(theme.button_primary))
@@ -642,11 +661,18 @@ impl StatsSettings {
             }))
     }
 
-    fn render_heatmap(&mut self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_heatmap(
+        &mut self,
+        theme: &Theme,
+        dark: bool,
+        card_bg: Rgba,
+        card_border: Rgba,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let window_label = self.heat_window_label.clone();
         // 主题派生的颜色每帧解析：缓存它们会让浅色调色板在实时切换主题后漏进深色
         // 主题。
-        let (empty, levels) = heat_color_scale(theme);
+        let (empty, levels) = heat_color_scale(theme, dark, card_bg);
 
         // 标签用绝对定位放到该月首个周列的上方（flex spacer 量不到文字宽度，会逐月
         // 把一个标签挪位）。x 偏移 = 星期标签列 + 它的外边距。
@@ -788,6 +814,12 @@ impl StatsSettings {
             .flex_col()
             .gap(px(8.0))
             .w_full()
+            .rounded(px(14.0))
+            .bg(card_bg)
+            .border_1()
+            .border_color(card_border)
+            .p(px(14.0))
+            .overflow_hidden()
             .child(
                 div()
                     .flex()
@@ -809,11 +841,11 @@ impl StatsSettings {
                     )
                     .child(
                         // ‹ 往更早的年份翻（+1），› 往今天方向回退。
-                        self.pager_button("stats-heat-prev", "<", theme)
+                        self.pager_button("stats-heat-prev", "<", theme, card_bg, card_border)
                             .on_click(cx.listener(|this, _, _, cx| this.shift_heat(1, cx))),
                     )
                     .child(
-                        self.pager_button("stats-heat-next", ">", theme)
+                        self.pager_button("stats-heat-next", ">", theme, card_bg, card_border)
                             .on_click(cx.listener(|this, _, _, cx| this.shift_heat(-1, cx))),
                     ),
             )
@@ -829,8 +861,15 @@ impl StatsSettings {
             .child(legend)
     }
 
-    fn pager_button(&self, id: &'static str, glyph: &'static str, theme: &Theme) -> Stateful<Div> {
-        let hover_bg = theme.menu_item_hover;
+    fn pager_button(
+        &self,
+        id: &'static str,
+        glyph: &'static str,
+        theme: &Theme,
+        card_bg: Rgba,
+        card_border: Rgba,
+    ) -> Stateful<Div> {
+        let hover_bg = theme.nav_button_hover;
         let idle_text = theme.text_secondary;
         let hover_text = theme.text;
         div()
@@ -838,33 +877,56 @@ impl StatsSettings {
             .px(px(6.0))
             .py(px(1.0))
             .rounded(px(theme.radius_sm))
-            .bg(theme.background_secondary)
+            .bg(card_bg)
             .border_1()
-            .border_color(theme.border_color)
+            .border_color(card_border)
             .text_size(px(11.0))
             .text_color(idle_text)
             .hover(move |s| s.bg(hover_bg).text_color(hover_text))
             .child(glyph)
     }
 
-    fn render_top(&mut self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_top(
+        &mut self,
+        theme: &Theme,
+        card_bg: Rgba,
+        card_border: Rgba,
+        projected: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let tab_row = div().flex().flex_row().gap(px(4.0)).children(
             [TopTab::Tracks, TopTab::Artists, TopTab::Albums].map(|tab| {
-                self.pill(tab.id(), tab.label(), self.top_tab == tab, theme)
-                    .on_click(cx.listener(move |this, _, _, cx| this.switch_tab(tab, cx)))
+                self.pill(
+                    tab.id(),
+                    tab.label(),
+                    self.top_tab == tab,
+                    theme,
+                    card_bg,
+                    card_border,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.switch_tab(tab, cx)))
             }),
         );
         let range_row = div().flex().flex_row().gap(px(4.0)).children(
             [TopRange::Week, TopRange::Month, TopRange::All].map(|range| {
-                self.pill(range.id(), range.label(), self.top_range == range, theme)
-                    .on_click(cx.listener(move |this, _, _, cx| this.switch_range(range, cx)))
+                self.pill(
+                    range.id(),
+                    range.label(),
+                    self.top_range == range,
+                    theme,
+                    card_bg,
+                    card_border,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.switch_range(range, cx)))
             }),
         );
 
         let mut rows = div().flex().flex_col().w_full();
-        // 与小时柱同一款保证对比度的着色：menu_item_hover 在浅色模式下对本页底色
-        // 完全不可见。
-        let row_hover = lerp_rgba(theme.background_secondary, theme.text, 0.045);
+        let row_hover = if projected {
+            theme.nav_button_hover
+        } else {
+            lerp_rgba(card_bg, theme.text, 0.045)
+        };
         for (i, item) in self.top_items.iter().enumerate() {
             // 有状态的行：hover 样式只在带 id 的元素上才会重绘（元素状态驱动
             // enter/leave 的 notify）。
@@ -947,6 +1009,11 @@ impl StatsSettings {
             .flex_col()
             .gap(px(8.0))
             .w_full()
+            .rounded(px(14.0))
+            .bg(card_bg)
+            .border_1()
+            .border_color(card_border)
+            .p(px(14.0))
             .child(
                 div()
                     .text_size(px(12.0))
@@ -964,6 +1031,8 @@ impl StatsSettings {
         label: SharedString,
         active: bool,
         theme: &Theme,
+        card_bg: Rgba,
+        card_border: Rgba,
     ) -> Stateful<Div> {
         let (bg, fg, border, fw) = if active {
             (
@@ -974,9 +1043,9 @@ impl StatsSettings {
             )
         } else {
             (
-                theme.elevated_background,
+                card_bg,
                 theme.text_secondary,
-                theme.elevated_border_color,
+                card_border,
                 FontWeight::MEDIUM,
             )
         };
@@ -1001,12 +1070,14 @@ impl Render for HoursChart {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 主题派生的颜色每帧解析：缓存它们会让浅色调色板在实时切换主题后漏进深色
         // 主题。
-        let theme = cx.global::<Theme>();
+        let (theme, _dark, card_bg, card_border, _projected) = effective_theme(cx);
         let points = self.hours_points;
 
-        let area_color = lerp_rgba(theme.background_secondary, theme.button_primary, 0.14);
+        let mut area_color = theme.button_primary;
+        area_color.alpha = 0.18;
         let line_color = theme.button_primary;
-        let guide_color = lerp_rgba(line_color, theme.background_secondary, 0.6);
+        let mut guide_color = line_color;
+        guide_color.alpha = 0.45;
 
         // 交互覆盖层：24 个透明列驱动十字线（写入 `hover_hour`；canvas 在数据点上
         // 画参考线 + 标记）。不做列填充：高亮一列看起来是柱状图的 hover，用在折线图
@@ -1131,6 +1202,11 @@ impl Render for HoursChart {
             .flex_col()
             .gap(px(8.0))
             .w_full()
+            .rounded(px(14.0))
+            .bg(card_bg)
+            .border_1()
+            .border_color(card_border)
+            .p(px(14.0))
             .child(
                 div()
                     .text_size(px(12.0))
@@ -1152,13 +1228,14 @@ impl Render for HoursChart {
 impl Render for StatsSettings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render = crate::tally_render(crate::RenderedView::Stats);
-        let theme = cx.global::<Theme>().clone();
+        let (theme, dark, card_bg, card_border, projected) = effective_theme(cx);
 
         if self.loaded && !self.has_data {
             return div()
                 .flex()
                 .flex_col()
                 .gap(px(14.0))
+                .text_color(theme.text)
                 .child(section_header(tr!("STATS_SECTION")))
                 .child(
                     div().w_full().flex().justify_center().pt(px(40.0)).child(
@@ -1174,13 +1251,14 @@ impl Render for StatsSettings {
             .flex()
             .flex_col()
             .gap(px(14.0))
+            .text_color(theme.text)
             .child(section_header(tr!("STATS_SECTION")));
         if self.loaded {
             section = section
-                .child(self.render_overview(&theme))
-                .child(self.render_heatmap(&theme, cx))
+                .child(self.render_overview(&theme, card_bg, card_border))
+                .child(self.render_heatmap(&theme, dark, card_bg, card_border, cx))
                 .child(self.hours_chart.clone())
-                .child(self.render_top(&theme, cx));
+                .child(self.render_top(&theme, card_bg, card_border, projected, cx));
         }
         section
     }

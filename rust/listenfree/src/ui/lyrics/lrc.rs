@@ -57,37 +57,73 @@ pub(super) fn focus_rows(mut lines: Vec<LrcLine>) -> Vec<LrcLine> {
     lines
 }
 
+fn parse_enhanced_marker(tag: &str) -> Option<u64> {
+    let (m, rest) = tag.split_once(':')?;
+    let (s, _) = rest.split_once('.').unwrap_or((rest, ""));
+    if m.is_empty() || !m.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if s.parse::<u64>().ok()? >= 60 {
+        return None;
+    }
+    parse_time_tag(tag)
+}
+
+fn parse_enhanced_tag(s: &str) -> Option<(u64, usize)> {
+    let after_lt = s.strip_prefix('<')?;
+    let close = after_lt.find('>')?;
+    let time_ms = parse_enhanced_marker(&after_lt[..close])?;
+    Some((time_ms, close + 2))
+}
+
+fn find_next_enhanced_tag(s: &str) -> Option<usize> {
+    let mut offset = 0;
+    while let Some(rel) = s[offset..].find('<') {
+        let pos = offset + rel;
+        if parse_enhanced_tag(&s[pos..]).is_some() {
+            return Some(pos);
+        }
+        offset = pos + 1;
+    }
+    None
+}
+
 /// An enhanced LRC marker is an absolute media timestamp, not an LX
-/// offset. Only pairs of supplied boundaries yield a timed span.
-fn enhanced_lrc(body: &str) -> Option<(SharedString, Vec<LrcWord>)> {
-    let marker = |tag: &str| {
-        let (m, rest) = tag.split_once(':')?;
-        let (s, _) = rest.split_once('.').unwrap_or((rest, ""));
-        (m.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().ok()? < 60)
-            .then(|| parse_time_tag(tag))?
-    };
+/// offset. Returns `(text, words, open_final)` where `open_final` is true
+/// when the final word on the line had no trailing end marker.
+fn enhanced_lrc(body: &str) -> Option<(SharedString, Vec<LrcWord>, bool)> {
     let mut rest = body;
     let mut text = String::new();
     let mut words = Vec::new();
+    let mut open_final = false;
     while !rest.is_empty() {
-        let (tag, tail) = rest.strip_prefix('<')?.split_once('>')?;
-        let start = marker(tag)?;
-        if tail.is_empty() { break; }
-        let end = tail.find('<').unwrap_or(tail.len());
+        let (start, consumed) = parse_enhanced_tag(rest)?;
+        let tail = &rest[consumed..];
+        if tail.is_empty() {
+            break;
+        }
+        let end = find_next_enhanced_tag(tail).unwrap_or(tail.len());
         let word = &tail[..end];
         rest = &tail[end..];
-        let duration_ms = if rest.is_empty() {
-            // A final word without an end marker has an onset, no known duration.
-            0
+        let (duration_ms, is_open) = if rest.is_empty() {
+            // Final word without an end marker: `parse_lrc` derives a bounded
+            // positive duration against the next line so it sweeps smoothly.
+            (0, true)
         } else {
-            marker(rest[1..].split_once('>')?.0)?.checked_sub(start)?
+            let (next_start, _) = parse_enhanced_tag(rest)?;
+            (next_start.saturating_sub(start), false)
         };
         if !word.is_empty() {
             text.push_str(word);
-            words.push(LrcWord { time_ms: start, duration_ms, text: word.into() });
+            words.push(LrcWord {
+                time_ms: start,
+                duration_ms,
+                text: word.into(),
+            });
+            open_final = is_open;
         }
     }
-    (!words.is_empty()).then(|| (text.into(), words))
+    (!words.is_empty()).then(|| (text.into(), words, open_final))
 }
 
 /// 解析形如 `mm:ss.xx` / `mm:ss.xxx`，以及旧版 LRC 常见的无小数秒 `mm:ss`
@@ -118,8 +154,8 @@ fn parse_time_tag(tag: &str) -> Option<u64> {
 }
 
 /// 尝试解析 LRC 文件的一行。行上有多个时间标签时返回带对应数量条目的
-/// `Some(vec)`；这行没有有效时间标签时返回 `None`。
-fn parse_lrc_line(line: &str) -> Option<Vec<LrcLine>> {
+/// `Some((vec, open_final))`；这行没有有效时间标签时返回 `None`。
+fn parse_lrc_line_inner(line: &str) -> Option<(Vec<LrcLine>, bool)> {
     let mut timestamps: Vec<u64> = Vec::new();
     let mut rest = line;
 
@@ -140,18 +176,28 @@ fn parse_lrc_line(line: &str) -> Option<Vec<LrcLine>> {
         return None;
     }
 
-    let rest = rest.trim();
-    if timestamps.len() == 1 && rest.starts_with('<') {
-        if let Some((text, words)) = enhanced_lrc(rest) {
-            return Some(vec![LrcLine { time_ms: timestamps[0], text, words,
-                translation: None, romanization: None }]);
+    let rest_start = rest.trim_start();
+    if timestamps.len() == 1 && rest_start.starts_with('<') {
+        if let Some((text, words, open_final)) = enhanced_lrc(rest_start) {
+            return Some((
+                vec![LrcLine {
+                    time_ms: timestamps[0],
+                    text,
+                    words,
+                    translation: None,
+                    romanization: None,
+                }],
+                open_final,
+            ));
         }
         // A malformed sibling or multi-stamp line must not discard the
         // valid LX timing in this line.
-        if let Some(lines) = parse_lxlyric(line) { return Some(lines); }
+        if let Some(lines) = parse_lxlyric(line) {
+            return Some((lines, false));
+        }
     }
-    let text: SharedString = rest.into();
-    Some(
+    let text: SharedString = rest.trim().into();
+    Some((
         timestamps
             .into_iter()
             .map(|time_ms| LrcLine {
@@ -162,7 +208,13 @@ fn parse_lrc_line(line: &str) -> Option<Vec<LrcLine>> {
                 words: Vec::new(),
             })
             .collect(),
-    )
+        false,
+    ))
+}
+
+#[cfg(test)]
+fn parse_lrc_line(line: &str) -> Option<Vec<LrcLine>> {
+    parse_lrc_line_inner(line).map(|(lines, _)| lines)
 }
 
 /// 尝试把 `content` 当作 LRC 文件解析。
@@ -174,10 +226,14 @@ pub fn parse_lrc(content: &str) -> Option<Vec<LrcLine>> {
     // starts_with('[') 失败被当元数据丢掉。
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut lines: Vec<LrcLine> = Vec::new();
+    let mut open_final_times: Vec<u64> = Vec::new();
 
-    for line in content.lines() {
-        let line = line.trim();
-        if let Some(parsed) = parse_lrc_line(line) {
+    for raw_line in content.lines() {
+        let line = raw_line.trim_end_matches(['\r', '\n']).trim_start();
+        if let Some((parsed, open_final)) = parse_lrc_line_inner(line) {
+            if open_final && let Some(first) = parsed.first() {
+                open_final_times.push(first.time_ms);
+            }
             lines.extend(parsed);
         }
     }
@@ -186,82 +242,155 @@ pub fn parse_lrc(content: &str) -> Option<Vec<LrcLine>> {
         return None;
     }
 
-    Some(focus_rows(lines))
+    let mut lines = focus_rows(lines);
+    if !open_final_times.is_empty() {
+        for i in 0..lines.len() {
+            if !open_final_times.contains(&lines[i].time_ms) {
+                continue;
+            }
+            let next_start = lines.get(i + 1).map(|next| next.time_ms);
+            if let Some(last) = lines[i].words.last_mut()
+                && last.duration_ms == 0
+            {
+                last.duration_ms = match next_start.and_then(|next| next.checked_sub(last.time_ms))
+                {
+                    Some(delta) if delta > 0 => delta.clamp(300, 3000),
+                    _ => (last.text.chars().count().max(1) as u64 * 300).clamp(300, 3000),
+                };
+            }
+        }
+    }
+    Some(lines)
+}
+
+/// Parses a leading `<offset,duration>` LX word tag (two ASCII non-negative
+/// integers separated by `,`). Returns `(offset_ms, duration_ms, bytes_consumed)`.
+fn parse_lx_word_tag(s: &str) -> Option<(u64, u64, usize)> {
+    let after_lt = s.strip_prefix('<')?;
+    let close = after_lt.find('>')?;
+    let inside = &after_lt[..close];
+    let (offset_str, dur_str) = inside.split_once(',')?;
+    if offset_str.is_empty()
+        || dur_str.is_empty()
+        || !offset_str.bytes().all(|b| b.is_ascii_digit())
+        || !dur_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let offset = offset_str.parse::<u64>().ok()?;
+    let duration = dur_str.parse::<u64>().ok()?;
+    Some((offset, duration, close + 2))
+}
+
+/// Finds the byte offset of the next valid `<digits,digits>` tag in `s`,
+/// leaving literal `<` characters (e.g. `<3` or `a < b`) untouched.
+fn find_next_lx_word_tag(s: &str) -> Option<usize> {
+    let mut offset = 0;
+    while let Some(rel) = s[offset..].find('<') {
+        let pos = offset + rel;
+        if parse_lx_word_tag(&s[pos..]).is_some() {
+            return Some(pos);
+        }
+        offset = pos + 1;
+    }
+    None
+}
+
+fn strip_lx_word_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = find_next_lx_word_tag(rest) {
+        out.push_str(&rest[..pos]);
+        let (_, _, consumed) = parse_lx_word_tag(&rest[pos..]).expect("validated tag");
+        rest = &rest[pos + consumed..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_lx_word_line(time_ms: u64, rest: &str) -> Option<(String, Vec<LrcWord>)> {
+    let mut rest = rest.trim_start();
+    if parse_lx_word_tag(rest).is_none() {
+        return None;
+    }
+    let mut text = String::new();
+    let mut words = Vec::new();
+    let mut previous_offset = 0u64;
+    while !rest.is_empty() {
+        let (raw_offset, duration_ms, consumed) = parse_lx_word_tag(rest)?;
+        let tail = &rest[consumed..];
+        let end = find_next_lx_word_tag(tail).unwrap_or(tail.len());
+        let word = &tail[..end];
+        rest = &tail[end..];
+        if word.is_empty() {
+            // Skip empty placeholder tokens (common in NetEase YRC exports)
+            // instead of aborting word-level timing for the whole song.
+            continue;
+        }
+        let offset = raw_offset.max(previous_offset);
+        let start = time_ms.checked_add(offset)?;
+        start.checked_add(duration_ms)?;
+        text.push_str(word);
+        words.push(LrcWord {
+            time_ms: start,
+            duration_ms,
+            text: word.into(),
+        });
+        previous_offset = offset;
+    }
+    (!words.is_empty()).then_some((text, words))
 }
 
 /// LX source word timing, distinct from KRC's three-number tags.
 /// Each two-number tag is relative to the timestamp of its own line.
-/// Reject a damaged timed document (the caller can prefer the separate plain
-/// lyric supplied by the source). Do not invent time for untimed lines.
+/// Resilient to real-world provider quirks (trailing whitespace syllables,
+/// empty placeholder tags, slight offset jitter, literal `<` in lyrics, and
+/// individual malformed lines) as long as at least one line carries valid word timing.
 pub fn parse_lxlyric(content: &str) -> Option<Vec<LrcLine>> {
     if content.len() > 1024 * 1024 {
         return None;
     }
     let mut result = Vec::new();
     let mut has_timing = false;
-    for line in content.trim_start_matches('\u{feff}').lines() {
-        let line = line.trim();
-        let Some((tag, mut rest)) = line.strip_prefix('[').and_then(|s| s.split_once(']')) else {
+    for raw_line in content.trim_start_matches('\u{feff}').lines() {
+        // Only strip line terminators and leading whitespace before `[mm:ss]`;
+        // trailing spaces can belong to the final `<offset,dur> ` syllable.
+        let line = raw_line.trim_end_matches(['\r', '\n']).trim_start();
+        let Some((tag, rest)) = line.strip_prefix('[').and_then(|s| s.split_once(']')) else {
             continue;
         };
         let Some(time_ms) = parse_time_tag(tag) else {
             continue; // LRC metadata, not a timed line.
         };
-        // Multiple ordinary LRC timestamps are not LX timing syntax.
         if rest.starts_with('[') {
-            return None;
+            // Multi-stamp ordinary LRC line: preserve as plain lines without
+            // aborting word timing on the rest of the song.
+            if let Some((plain_lines, _)) = parse_lrc_line_inner(line) {
+                for mut plain in plain_lines {
+                    plain.words.clear();
+                    result.push(plain);
+                }
+            }
+            continue;
         }
-        if !rest.starts_with('<') {
+        if let Some((text, words)) = parse_lx_word_line(time_ms, rest) {
+            has_timing = true;
             result.push(LrcLine {
                 time_ms,
-                text: rest.trim().into(),
+                text: text.into(),
+                translation: None,
+                romanization: None,
+                words,
+            });
+        } else {
+            result.push(LrcLine {
+                time_ms,
+                text: strip_lx_word_tags(rest).trim().into(),
                 translation: None,
                 romanization: None,
                 words: Vec::new(),
             });
-            continue;
         }
-        let mut text = String::new();
-        let mut words = Vec::new();
-        let mut previous_offset = 0;
-        while !rest.is_empty() {
-            let (timing, tail) = rest.strip_prefix('<')?.split_once('>')?;
-            let (offset, duration) = timing.split_once(',')?;
-            let parse = |s: &str| -> Option<u64> {
-                if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                s.parse().ok()
-            };
-            let offset = parse(offset)?;
-            let duration_ms = parse(duration)?;
-            if offset < previous_offset {
-                return None;
-            }
-            let start = time_ms.checked_add(offset)?;
-            start.checked_add(duration_ms)?;
-            let end = tail.find('<').unwrap_or(tail.len());
-            let word = &tail[..end];
-            if word.is_empty() {
-                return None;
-            }
-            text.push_str(word);
-            words.push(LrcWord {
-                time_ms: start,
-                duration_ms,
-                text: word.into(),
-            });
-            previous_offset = offset;
-            rest = &tail[end..];
-        }
-        has_timing = true;
-        result.push(LrcLine {
-            time_ms,
-            text: text.into(),
-            translation: None,
-            romanization: None,
-            words,
-        });
     }
     if !has_timing {
         return None;
@@ -269,11 +398,268 @@ pub fn parse_lxlyric(content: &str) -> Option<Vec<LrcLine>> {
     Some(focus_rows(result))
 }
 
+/// Parses a `[start_ms,dur_ms]` millisecond line header used by raw YRC and QRC.
+fn parse_ms_line_header(line: &str) -> Option<(u64, u64, &str)> {
+    let rest = line.strip_prefix('[')?;
+    let close = rest.find(']')?;
+    let inside = &rest[..close];
+    let (start_str, dur_str) = inside.split_once(',')?;
+    let start: i64 = start_str.trim().parse().ok()?;
+    let dur: i64 = dur_str.trim().parse().ok()?;
+    Some((start.max(0) as u64, dur.max(0) as u64, &rest[close + 1..]))
+}
+
+/// Parses a leading `(wstart,wdur,third)` NetEase YRC word tag (three signed
+/// integers). Returns `(start_ms, duration_ms, bytes_consumed)`.
+fn parse_yrc_word_tag(s: &str) -> Option<(u64, u64, usize)> {
+    let after_lp = s.strip_prefix('(')?;
+    let close = after_lp.find(')')?;
+    let inside = &after_lp[..close];
+    let mut parts = inside.split(',');
+    let start: i64 = parts.next()?.trim().parse().ok()?;
+    let dur: i64 = parts.next()?.trim().parse().ok()?;
+    let _third: i64 = parts.next()?.trim().parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((start.max(0) as u64, dur.max(0) as u64, close + 2))
+}
+
+fn find_next_yrc_word_tag(s: &str) -> Option<usize> {
+    let mut offset = 0;
+    while let Some(rel) = s[offset..].find('(') {
+        let pos = offset + rel;
+        if parse_yrc_word_tag(&s[pos..]).is_some() {
+            return Some(pos);
+        }
+        offset = pos + 1;
+    }
+    None
+}
+
+/// Parses raw NetEase YRC word-timed lyrics:
+/// `[line_start,line_dur](wstart,wdur,third)word...`
+pub fn parse_yrc(content: &str) -> Option<Vec<LrcLine>> {
+    if content.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let mut lines = Vec::new();
+    let mut has_words = false;
+    for raw_line in content.trim_start_matches('\u{feff}').lines() {
+        let line = raw_line.trim_end_matches(['\r', '\n']).trim_start();
+        let Some((line_start, _line_dur, body)) = parse_ms_line_header(line) else {
+            continue;
+        };
+        let trimmed_start = body.trim_start();
+        if parse_yrc_word_tag(trimmed_start).is_none() {
+            lines.push(LrcLine {
+                time_ms: line_start,
+                text: body.trim().into(),
+                translation: None,
+                romanization: None,
+                words: Vec::new(),
+            });
+            continue;
+        }
+        let mut rest = trimmed_start;
+        let mut text = String::new();
+        let mut words = Vec::new();
+        let mut prev_start = 0u64;
+        while !rest.is_empty() {
+            let Some((raw_start, duration_ms, consumed)) = parse_yrc_word_tag(rest) else {
+                break;
+            };
+            let tail = &rest[consumed..];
+            let end = find_next_yrc_word_tag(tail).unwrap_or(tail.len());
+            let word = &tail[..end];
+            rest = &tail[end..];
+            if word.is_empty() {
+                continue;
+            }
+            let start = raw_start.max(prev_start);
+            text.push_str(word);
+            words.push(LrcWord {
+                time_ms: start,
+                duration_ms,
+                text: word.into(),
+            });
+            prev_start = start;
+        }
+        if !words.is_empty() {
+            has_words = true;
+            lines.push(LrcLine {
+                time_ms: line_start,
+                text: text.into(),
+                translation: None,
+                romanization: None,
+                words,
+            });
+        } else {
+            lines.push(LrcLine {
+                time_ms: line_start,
+                text: String::new().into(),
+                translation: None,
+                romanization: None,
+                words: Vec::new(),
+            });
+        }
+    }
+    has_words.then(|| focus_rows(lines))
+}
+
+fn unescape_xml_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';').filter(|&i| i <= 16) else {
+            out.push('&');
+            rest = after;
+            continue;
+        };
+        let entity = &after[..semi];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some(' '),
+            _ => entity.strip_prefix('#').and_then(|num| {
+                let code = if let Some(hex) =
+                    num.strip_prefix('x').or_else(|| num.strip_prefix('X'))
+                {
+                    u32::from_str_radix(hex, 16).ok()?
+                } else {
+                    num.parse::<u32>().ok()?
+                };
+                char::from_u32(code)
+            }),
+        };
+        if let Some(ch) = decoded {
+            out.push(ch);
+            rest = &after[semi + 1..];
+        } else {
+            out.push('&');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_qrc_xml_lyric_content(content: &str) -> Option<String> {
+    let (_, after) = content.split_once("LyricContent=\"")?;
+    let (raw, _) = after.split_once('"')?;
+    Some(unescape_xml_entities(raw))
+}
+
+/// Parses a leading `(wstart,wdur)` or `(wstart,wdur,third)` QRC word tag
+/// following its syllable text.
+fn parse_qrc_word_tag(s: &str) -> Option<(u64, u64, usize)> {
+    let after_lp = s.strip_prefix('(')?;
+    let close = after_lp.find(')')?;
+    let inside = &after_lp[..close];
+    let mut parts = inside.split(',');
+    let start: i64 = parts.next()?.trim().parse().ok()?;
+    let dur: i64 = parts.next()?.trim().parse().ok()?;
+    if let Some(third) = parts.next() {
+        let _: i64 = third.trim().parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+    }
+    Some((start.max(0) as u64, dur.max(0) as u64, close + 2))
+}
+
+fn find_next_qrc_word_tag(s: &str) -> Option<(usize, u64, u64, usize)> {
+    let mut offset = 0;
+    while let Some(rel) = s[offset..].find('(') {
+        let pos = offset + rel;
+        if let Some((start, dur, consumed)) = parse_qrc_word_tag(&s[pos..]) {
+            return Some((pos, start, dur, consumed));
+        }
+        offset = pos + 1;
+    }
+    None
+}
+
+/// Parses raw QQ Music QRC word-timed lyrics (plain or XML-wrapped):
+/// `[line_start,line_dur]word(wstart,wdur)...`
+pub fn parse_qrc(content: &str) -> Option<Vec<LrcLine>> {
+    if content.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let owned;
+    let source = if let Some(unwrapped) = extract_qrc_xml_lyric_content(content) {
+        owned = unwrapped;
+        owned.as_str()
+    } else {
+        content
+    };
+    let mut lines = Vec::new();
+    let mut has_words = false;
+    for raw_line in source.trim_start_matches('\u{feff}').lines() {
+        let line = raw_line.trim_end_matches(['\r', '\n']).trim_start();
+        let Some((line_start, _line_dur, body)) = parse_ms_line_header(line) else {
+            continue;
+        };
+        // A line starting immediately with a 3-tuple `(a,b,c)` belongs to YRC, not QRC.
+        if parse_yrc_word_tag(body.trim_start()).is_some() {
+            return None;
+        }
+        let mut rest = body;
+        let mut text = String::new();
+        let mut words = Vec::new();
+        let mut prev_start = 0u64;
+        while let Some((pos, raw_start, duration_ms, consumed)) = find_next_qrc_word_tag(rest) {
+            let word = &rest[..pos];
+            rest = &rest[pos + consumed..];
+            if word.is_empty() {
+                continue;
+            }
+            let start = raw_start.max(prev_start);
+            text.push_str(word);
+            words.push(LrcWord {
+                time_ms: start,
+                duration_ms,
+                text: word.into(),
+            });
+            prev_start = start;
+        }
+        if !words.is_empty() {
+            if !rest.is_empty() {
+                text.push_str(rest);
+            }
+            has_words = true;
+            lines.push(LrcLine {
+                time_ms: line_start,
+                text: text.into(),
+                translation: None,
+                romanization: None,
+                words,
+            });
+        } else {
+            lines.push(LrcLine {
+                time_ms: line_start,
+                text: body.trim().into(),
+                translation: None,
+                romanization: None,
+                words: Vec::new(),
+            });
+        }
+    }
+    has_words.then(|| focus_rows(lines))
+}
+
 /// Source-provider boundary: malformed or omitted LX timing falls back to
 /// separate ordinary LRC. Translation and romanization are separate future
 /// provider mappings, never timing substitutes.
 pub fn parse_source_lyrics(lyric: &str, lxlyric: Option<&str>) -> Option<Vec<LrcLine>> {
-    lxlyric.and_then(parse_lxlyric).or_else(|| parse_lrc(lyric))
+    lxlyric
+        .and_then(|text| parse_lxlyric(text).or_else(|| parse_yrc(text)).or_else(|| parse_qrc(text)))
+        .or_else(|| parse_lrc(lyric))
 }
 
 /// Decode timing tuples already present in an owner's legacy Kuwo lyric
@@ -408,7 +794,12 @@ pub(crate) fn parse_awlrc_bundle(content: &str) -> Option<Vec<LrcLine>> {
     let [words, plain, translation, romanization] = tracks;
     // Prefer actual timed words, then a valid independently supplied plain LRC,
     // then the original appended LRC. The format is backward compatible.
-    let timed = words.as_deref().and_then(|text| parse_kuwo_timed(text).or_else(|| parse_lxlyric(text)));
+    let timed = words.as_deref().and_then(|text| {
+        parse_kuwo_timed(text)
+            .or_else(|| parse_lxlyric(text))
+            .or_else(|| parse_yrc(text))
+            .or_else(|| parse_qrc(text))
+    });
     let ordinary = plain.as_deref().and_then(parse_lrc);
     let mut lines = match (timed, ordinary) {
         (Some(mut timed), Some(ordinary)) => {
@@ -441,11 +832,23 @@ pub(crate) fn parse_awlrc_bundle(content: &str) -> Option<Vec<LrcLine>> {
 pub(crate) fn parse_authorized_lyrics(
     lyrics: &meliora_core::online_sources::lx_resolver::LxLyrics,
 ) -> Option<Vec<LrcLine>> {
-    let mut lines = lyrics.word_timing.as_deref()
-        .and_then(|text|parse_kuwo_timed(text).or_else(||parse_lxlyric(text)))
-        .or_else(||parse_awlrc_bundle(&lyrics.lyric))
-        .or_else(||parse_kuwo_timed(&lyrics.lyric))
-        .or_else(||parse_lrc(&lyrics.lyric))?;
+    let mut lines = lyrics
+        .word_timing
+        .as_deref()
+        .and_then(|text| {
+            parse_kuwo_timed(text)
+                .or_else(|| parse_lxlyric(text))
+                .or_else(|| parse_yrc(text))
+                .or_else(|| parse_qrc(text))
+                .or_else(|| super::krc::parse_krc(text))
+        })
+        .or_else(|| parse_awlrc_bundle(&lyrics.lyric))
+        .or_else(|| parse_kuwo_timed(&lyrics.lyric))
+        .or_else(|| parse_lxlyric(&lyrics.lyric))
+        .or_else(|| parse_yrc(&lyrics.lyric))
+        .or_else(|| parse_qrc(&lyrics.lyric))
+        .or_else(|| parse_lrc(&lyrics.lyric))
+        .or_else(|| super::krc::parse_krc(&lyrics.lyric))?;
     attach_secondary(&mut lines, lyrics.translation.as_deref(), false);
     attach_secondary(&mut lines, lyrics.romanization.as_deref(), true);
     Some(lines)
@@ -715,10 +1118,8 @@ mod tests {
     fn lx_invalid_or_absent_word_timing_falls_back_to_source_plain() {
         for invalid in [
             "[00:01.0]<1,2,0>旧",
-            "[00:01.0]<2,3>晚<1,3>早",
             "[00:01.0]<18446744073709551615,3>溢",
             "[00:01.0]<1,>坏",
-            "[00:01.0]<1,2><4,5>坏",
             "[00:01.0]普通",
         ] {
             assert!(super::parse_lxlyric(invalid).is_none(), "{invalid}");
@@ -731,6 +1132,115 @@ mod tests {
                 .words
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn lx_tolerates_trailing_spaces_empty_tokens_jitter_literal_angles_and_partial_damage() {
+        let doc = concat!(
+            "[00:01.000]<0,100>Hello <100,80>world<180,40> \n",
+            "[00:02.000]<0,0><50,120>Skip<170,0>\n",
+            "[00:03.000]<200,100>Late<150,90>Jitter\n",
+            "[00:04.000]<0,150>I <3 <150,200>a < b<350,100>!\n",
+            "[00:05.000]<18446744073709551615,3>OverflowLine\n",
+            "[00:06.000]<0,250>StillTimed",
+        );
+        let lines = super::parse_lxlyric(doc).unwrap();
+        assert_eq!(lines.len(), 6);
+
+        // Trailing space syllable preserved instead of aborting the song.
+        assert_eq!(lines[0].words.len(), 3);
+        assert_eq!(lines[0].words[2].text.as_ref(), " ");
+        assert_eq!(lines[0].words[2].time_ms, 1180);
+
+        // Empty placeholder tokens skipped.
+        assert_eq!(lines[1].text.as_ref(), "Skip");
+        assert_eq!(lines[1].words.len(), 1);
+        assert_eq!(lines[1].words[0].time_ms, 2050);
+
+        // Regressing offset clamped monotonically to previous offset.
+        assert_eq!(lines[2].words.len(), 2);
+        assert_eq!(lines[2].words[0].time_ms, 3200);
+        assert_eq!(lines[2].words[1].time_ms, 3200);
+        assert_eq!(lines[2].words[1].duration_ms, 90);
+
+        // Literal `<` (`<3`, `a < b`) does not corrupt tag scanning.
+        assert_eq!(lines[3].text.as_ref(), "I <3 a < b!");
+        assert_eq!(lines[3].words.len(), 3);
+        assert_eq!(lines[3].words[0].text.as_ref(), "I <3 ");
+        assert_eq!(lines[3].words[1].text.as_ref(), "a < b");
+        assert_eq!(lines[3].words[2].text.as_ref(), "!");
+
+        // Malformed line degrades to plain text on that line only.
+        assert_eq!(lines[4].text.as_ref(), "OverflowLine");
+        assert!(lines[4].words.is_empty());
+
+        // Subsequent valid lines keep full word timing.
+        assert_eq!(lines[5].words.len(), 1);
+        assert_eq!(lines[5].words[0].time_ms, 6000);
+    }
+
+    #[test]
+    fn parse_yrc_handles_signed_tuples_trailing_spaces_empty_tokens_and_parens() {
+        let raw = "\u{feff}{\"t\":0,\"c\":[{\"tx\":\"作词: 测试\"}]}\n\
+[1000,2000](1000,0,0)(1000,300,0)你(1300,400,-1)好 (note) (1700,50,0) \n\
+[3000,1500](3000,500,0)星(2980,400,-1)河\n";
+        let lines = super::parse_yrc(raw).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].time_ms, 1000);
+        assert_eq!(lines[0].words.len(), 3);
+        assert_eq!(lines[0].words[0].text.as_ref(), "你");
+        assert_eq!(lines[0].words[1].text.as_ref(), "好 (note) ");
+        assert_eq!(lines[0].words[1].duration_ms, 400);
+        assert_eq!(lines[0].words[2].text.as_ref(), " ");
+        assert_eq!(lines[1].words[0].time_ms, 3000);
+        assert_eq!(lines[1].words[1].time_ms, 3000);
+        assert_eq!(lines[1].words[1].text.as_ref(), "河");
+        // Non-YRC formats return None from parse_yrc.
+        assert!(super::parse_yrc("[1000,2000]你(1000,500)好(1500,500)").is_none());
+        assert!(super::parse_yrc("[1000,2000]<0,500,0>你<500,500,0>好").is_none());
+    }
+
+    #[test]
+    fn parse_qrc_handles_raw_and_xml_wrapped_word_timings() {
+        let raw = "[ti:Test]\n[1000,2000]Hello (live)(1000,600) world(1600,400)\n[3000,1200]星(3000,500)河(3500,700)";
+        let lines = super::parse_qrc(raw).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text.as_ref(), "Hello (live) world");
+        assert_eq!(lines[0].words.len(), 2);
+        assert_eq!(lines[0].words[0].time_ms, 1000);
+        assert_eq!(lines[0].words[0].duration_ms, 600);
+        assert_eq!(lines[0].words[1].time_ms, 1600);
+        assert_eq!(lines[0].words[1].duration_ms, 400);
+        assert_eq!(lines[1].text.as_ref(), "星河");
+        assert_eq!(lines[1].words[1].duration_ms, 700);
+
+        let xml = r#"<?xml version="1.0"?><QrcInfos><LyricInfo><Lyric_1 LyricType="1" LyricContent="[1000,1500]I&apos;m (1000,500)here(1500,600)&#10;[3000,1000]end(3000,800)"/></LyricInfo></QrcInfos>"#;
+        let xml_lines = super::parse_qrc(xml).unwrap();
+        assert_eq!(xml_lines.len(), 2);
+        assert_eq!(xml_lines[0].text.as_ref(), "I'm here");
+        assert_eq!(xml_lines[0].words[0].text.as_ref(), "I'm ");
+        assert_eq!(xml_lines[1].words[0].duration_ms, 800);
+
+        // YRC / KRC must not be misclassified as QRC.
+        assert!(super::parse_qrc("[1000,2000](1000,500,0)你(1500,500,0)好").is_none());
+        assert!(super::parse_qrc("[1000,2000]<0,500,0>你<500,500,0>好").is_none());
+    }
+
+    #[test]
+    fn enhanced_lrc_without_trailing_end_tag_gives_final_word_smooth_positive_duration() {
+        let raw = "\
+[00:01.00]<00:01.00>Hello <00:01.40>world
+[00:02.50]<00:02.50>Next <00:02.90>line
+[00:15.00]<00:15.00>Far";
+        let rows = parse_lrc(raw).unwrap();
+        assert_eq!(rows.len(), 3);
+        // Line 0 final word bounded to next line start (2500 - 1400 = 1100ms).
+        assert_eq!(rows[0].words[0].duration_ms, 400);
+        assert_eq!(rows[0].words[1].duration_ms, 1100);
+        // Line 1 final word clamped to 3000ms (15000 - 2900 > 3000).
+        assert_eq!(rows[1].words[1].duration_ms, 3000);
+        // Final line of song still receives a positive duration in 300..=3000ms.
+        assert!((300..=3000).contains(&rows[2].words[0].duration_ms));
     }
 
     fn line_tuples(lines: Vec<super::LrcLine>) -> Vec<(u64, String)> {

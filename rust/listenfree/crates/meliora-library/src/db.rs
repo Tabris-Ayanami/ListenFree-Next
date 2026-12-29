@@ -807,6 +807,46 @@ pub async fn clear_saved_collections(pool:&SqlitePool)->sqlx::Result<Vec<i64>>{
     Ok(removed)
 }
 
+/// Clears all locally indexed library metadata (`track`, `album`, `artist`,
+/// `artwork`, and their join/auxiliary tables) inside a single transaction.
+/// Preserves `playlist` containers (including Liked Songs), online playlist
+/// items, saved catalog collections, listening stats, `track_identity_floor`,
+/// configured `scanning.paths`, and all user files on disk.
+pub async fn clear_library_index(pool: &SqlitePool) -> sqlx::Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM saved_local_collection")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM playlist_item")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM lyrics").execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM track_artist")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM album_artist")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM album_path")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM track").execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM album").execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM artist").execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM artwork").execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM library_exclusion")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM duplicate_redirect")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM pending_embedded_lyrics")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 pub async fn rename_playlist(pool: &SqlitePool, playlist_id: i64, name: &str) -> sqlx::Result<()> {
     let query = include_str!("../../../queries/playlist/rename_playlist.sql");
 

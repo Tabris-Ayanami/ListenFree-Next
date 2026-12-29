@@ -9,7 +9,10 @@ use super::{
 use crate::{catalog_fields::CatalogSourceFields,media::http_source::MediaAccess, source_store::SourceSelection};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 /// Only the original SettingsPage playback.quality choices. A source's
 /// actual declaration decides fallback before the JS request is dispatched.
@@ -256,29 +259,69 @@ impl AuthorizedLxTrack {
             return self.finish_lyrics(result);
         }
         // Standard online LX scripts usually expose only musicUrl. Preserve
-        // ListenFree's native WY lyric API, but require the same explicit
-        // selection AND approval for music.163.com; no ambient HTTP fallback.
-        if self.platform != LxCatalogPlatform::Netease || !probe_matches_play(self) {
+        // built-in public lyric fetchers for supported platforms, while still
+        // requiring the exact active source selection grant and DNS-pinned
+        // public HTTPS validation; no ambient HTTP fallback.
+        if !has_builtin_lyric_fallback(self.platform) || !probe_matches_play(self) {
             return Err(HostError::Rejected);
         }
-        let broker = self.lyric_broker(store)?;
-        let url = self.netease_lyric_url()?;
-        use super::lx_host::SourceHostTransport;
-        let packet = json!({"url":url.as_str(),"options":{"method":"GET","headers":{
-            "Referer":"https://music.163.com/",
-            "Accept":"application/json"
-        }}});
-        let reply = broker.request(packet).await?;
-        if reply["response"]["statusCode"] != 200 || !broker.is_current() {
-            return Err(HostError::Rejected);
+        let broker = self.active_lyric_broker(store)?;
+        let lyrics = match self.platform {
+            LxCatalogPlatform::Netease => {
+                let url = self.netease_lyric_url()?;
+                let body =
+                    fetch_public_lyric_json(&url, "https://music.163.com/", &broker).await?;
+                LxLyrics::from_netease(&body)?
+            }
+            LxCatalogPlatform::Tencent => {
+                let url = self.qq_lyric_url()?;
+                let body = fetch_public_lyric_json(&url, "https://y.qq.com/", &broker).await?;
+                LxLyrics::from_qq(&body)?
+            }
+            LxCatalogPlatform::Kugou => {
+                let search_url = self.kugou_lyric_search_url(item)?;
+                let search_body =
+                    fetch_public_lyric_json(&search_url, "https://www.kugou.com/", &broker).await?;
+                let (id, accesskey) = kugou_pick_candidate(&search_body)?;
+                let dl_url = kugou_lyric_download_url(&id, &accesskey)?;
+                let dl_body =
+                    fetch_public_lyric_json(&dl_url, "https://www.kugou.com/", &broker).await?;
+                LxLyrics::from_kugou_download(&dl_body)?
+            }
+            LxCatalogPlatform::Kuwo => {
+                let url = self.kuwo_lyric_url()?;
+                let body = fetch_public_lyric_json(&url, "https://m.kuwo.cn/", &broker).await?;
+                LxLyrics::from_kuwo(&body)?
+            }
+            LxCatalogPlatform::Migu => {
+                let url = self.migu_lyric_url()?;
+                let body =
+                    fetch_public_lyric_json(&url, "https://music.migu.cn/", &broker).await?;
+                LxLyrics::from_migu(&body)?
+            }
+        };
+        if !broker.is_current() {
+            return Err(HostError::NetworkPolicy);
         }
-        let lyrics = LxLyrics::from_netease(&reply["body"])?;
         Ok(ResolvedLxLyrics { lyrics, broker })
     }
-    fn lyric_broker(&self, store: &Path) -> Result<std::sync::Arc<super::lx_https::ApprovedHttpsBroker>, HostError> {
-        let approved = crate::source_store::ApprovedSource::capture_for_selection(store, &self.selection)
-            .map_err(|_| HostError::NetworkPolicy)?;
-        let broker = std::sync::Arc::new(super::lx_https::ApprovedHttpsBroker::from_grant(approved.grant().clone())?);
+    fn active_lyric_broker(
+        &self,
+        store: &Path,
+    ) -> Result<std::sync::Arc<super::lx_https::ApprovedHttpsBroker>, HostError> {
+        let approved =
+            crate::source_store::ApprovedSource::capture_for_selection(store, &self.selection)
+                .map_err(|_| HostError::NetworkPolicy)?;
+        Ok(std::sync::Arc::new(
+            super::lx_https::ApprovedHttpsBroker::from_grant(approved.grant().clone())?,
+        ))
+    }
+    #[cfg(test)]
+    fn lyric_broker(
+        &self,
+        store: &Path,
+    ) -> Result<std::sync::Arc<super::lx_https::ApprovedHttpsBroker>, HostError> {
+        let broker = self.active_lyric_broker(store)?;
         // No network operation until exact origin authorization was checked.
         broker.validate_media_url(self.netease_lyric_url()?.as_str())?;
         Ok(broker)
@@ -287,9 +330,83 @@ impl AuthorizedLxTrack {
         if self.platform != LxCatalogPlatform::Netease || !valid_id(&self.track_id) {
             return Err(HostError::Protocol);
         }
-        let mut url = url::Url::parse("https://music.163.com/api/song/lyric").expect("fixed HTTPS URL");
-        url.query_pairs_mut().append_pair("id",&self.track_id).append_pair("lv","-1")
-            .append_pair("tv","-1").append_pair("rv","-1").append_pair("yv","-1");
+        let mut url =
+            url::Url::parse("https://music.163.com/api/song/lyric").expect("fixed HTTPS URL");
+        url.query_pairs_mut()
+            .append_pair("os", "pc")
+            .append_pair("id", &self.track_id)
+            .append_pair("lv", "-1")
+            .append_pair("tv", "-1")
+            .append_pair("rv", "-1")
+            .append_pair("yv", "-1")
+            .append_pair("ytv", "-1")
+            .append_pair("yrv", "-1");
+        Ok(url)
+    }
+    fn qq_lyric_url(&self) -> Result<url::Url, HostError> {
+        if self.platform != LxCatalogPlatform::Tencent
+            || !crate::catalog_fields::qq_mid(&self.track_id)
+        {
+            return Err(HostError::Protocol);
+        }
+        let mut url = url::Url::parse("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg")
+            .expect("fixed HTTPS URL");
+        url.query_pairs_mut()
+            .append_pair("songmid", &self.track_id)
+            .append_pair("format", "json")
+            .append_pair("nobase64", "1")
+            .append_pair("g_tk", "5381");
+        Ok(url)
+    }
+    fn kugou_lyric_search_url(&self, item: &CatalogItem) -> Result<url::Url, HostError> {
+        let Some(CatalogSourceFields::Kugou(fields)) = &self.source_fields else {
+            return Err(HostError::Protocol);
+        };
+        if self.platform != LxCatalogPlatform::Kugou
+            || !crate::catalog_fields::kugou_hash(&fields.hash)
+        {
+            return Err(HostError::Protocol);
+        }
+        let mut url =
+            url::Url::parse("https://krcs.kugou.com/search").expect("fixed HTTPS URL");
+        url.query_pairs_mut()
+            .append_pair("ver", "1")
+            .append_pair("man", "yes")
+            .append_pair("client", "mobi")
+            .append_pair("hash", &fields.hash);
+        if let Some(dur) = item.duration_ms.filter(|&d| d > 0) {
+            url.query_pairs_mut()
+                .append_pair("duration", &dur.to_string());
+        }
+        let keyword = format!("{} - {}", bounded_text(&item.artist), bounded_text(&item.title));
+        let keyword = keyword.trim().trim_matches('-').trim();
+        if !keyword.is_empty() {
+            url.query_pairs_mut().append_pair("keyword", keyword);
+        }
+        Ok(url)
+    }
+    fn kuwo_lyric_url(&self) -> Result<url::Url, HostError> {
+        if self.platform != LxCatalogPlatform::Kuwo || !valid_id(&self.track_id) {
+            return Err(HostError::Protocol);
+        }
+        let mut url = url::Url::parse("https://m.kuwo.cn/newh5/singles/songinfoandlrc")
+            .expect("fixed HTTPS URL");
+        url.query_pairs_mut()
+            .append_pair("musicId", &self.track_id)
+            .append_pair("httpsStatus", "1");
+        Ok(url)
+    }
+    fn migu_lyric_url(&self) -> Result<url::Url, HostError> {
+        let Some(CatalogSourceFields::Migu(fields)) = &self.source_fields else {
+            return Err(HostError::Protocol);
+        };
+        if self.platform != LxCatalogPlatform::Migu || !fields.valid() {
+            return Err(HostError::Protocol);
+        }
+        let mut url = url::Url::parse("https://music.migu.cn/v3/api/music/audioPlayer/getLyric")
+            .expect("fixed HTTPS URL");
+        url.query_pairs_mut()
+            .append_pair("copyrightId", &fields.copyright_id);
         Ok(url)
     }
     fn finish_lyrics(&self, result: ApprovedResult) -> Result<ResolvedLxLyrics, HostError> {
@@ -483,34 +600,71 @@ fn probe_matches_play(key: &AuthorizedLxTrack) -> bool {
         &p.selection == key.selection() && supports(&p.declarations, provider)
     )).unwrap_or(false)
 }
+const fn has_builtin_lyric_fallback(platform: LxCatalogPlatform) -> bool {
+    matches!(
+        platform,
+        LxCatalogPlatform::Netease
+            | LxCatalogPlatform::Tencent
+            | LxCatalogPlatform::Kugou
+            | LxCatalogPlatform::Kuwo
+            | LxCatalogPlatform::Migu
+    )
+}
 pub fn can_request_lyrics(key: &AuthorizedLxTrack) -> bool {
-    probe_supports_lyrics(key) || (key.platform() == LxCatalogPlatform::Netease && probe_matches_play(key))
+    probe_supports_lyrics(key)
+        || (has_builtin_lyric_fallback(key.platform()) && probe_matches_play(key))
 }
 /// Display-only availability for the original cross-provider match dialog.
 /// Never authorizes a network request; click must capture exact selection.
 pub fn lyric_match_probe_available() -> bool {
-    cfg!(windows) && PROBE.lock().ok().and_then(|p|p.as_ref().map(|p|
-        p.declarations.iter().any(|d|
-            matches!(d.platform.as_str(),"kw"|"wy"|"kg"|"mg"|"tx") && d.actions.iter().any(|a|a=="lyric"))
-            || supports(&p.declarations,CatalogProvider::Netease)
-    )).unwrap_or(false)
+    cfg!(windows)
+        && PROBE
+            .lock()
+            .ok()
+            .and_then(|p| {
+                p.as_ref().map(|p| {
+                    p.declarations.iter().any(|d| {
+                        matches!(d.platform.as_str(), "kw" | "wy" | "kg" | "mg" | "tx")
+                            && d.actions.iter().any(|a| a == "lyric")
+                    }) || [
+                        CatalogProvider::Netease,
+                        CatalogProvider::Tencent,
+                        CatalogProvider::Kugou,
+                        CatalogProvider::Kuwo,
+                        CatalogProvider::Migu,
+                    ]
+                    .into_iter()
+                    .any(|provider| supports(&p.declarations, provider))
+                })
+            })
+            .unwrap_or(false)
 }
 /// Capture only a freshly verified selected session that may resolve lyrics.
 /// This is read-only and does not perform a media or lyric request.
 pub fn selection_for_lyrics(provider: CatalogProvider) -> Option<SourceSelection> {
-    if !cfg!(windows) || LxCatalogPlatform::from_catalog(provider).is_none() { return None; }
+    let platform = LxCatalogPlatform::from_catalog(provider)?;
+    if !cfg!(windows) {
+        return None;
+    }
     let selection = {
         let guard = PROBE.lock().ok()?;
         let probe = guard.as_ref()?;
-        let declared = probe.declarations.iter().any(|source|
-            source.platform == provider.id() && source.actions.iter().any(|action| action == "lyric"));
-        if !declared && !(provider == CatalogProvider::Netease && supports(&probe.declarations, provider)) {
+        let declared = probe.declarations.iter().any(|source| {
+            source.platform == provider.id() && source.actions.iter().any(|action| action == "lyric")
+        });
+        let fallback =
+            has_builtin_lyric_fallback(platform) && supports(&probe.declarations, provider);
+        if !declared && !fallback {
             return None;
         }
         probe.selection.clone()
     };
     (crate::source_store::current_selection(&crate::source_store::profile_store())
-        .ok().flatten().as_ref() == Some(&selection)).then_some(selection)
+        .ok()
+        .flatten()
+        .as_ref()
+        == Some(&selection))
+    .then_some(selection)
 }
 
 /// Click-time revalidation. Every actual resolve and transport open still
@@ -566,60 +720,645 @@ impl LxLyrics {
     }
     /// Original matchedLyricBundle contract (legacy lyric_matching.h 41–46).
     /// Keep only typed lyric strings, prefer matching word-timed auxiliaries
-    /// when authentic YRC exists, otherwise use the ordinary LRC variants.
+    /// when authentic YRC exists, otherwise prefer ordinary LRC variants and
+    /// fall back to `ytlrc`/`yromalrc` when `tlyric`/`romalrc` are absent.
     fn from_netease(value: &Value) -> Result<Self, HostError> {
-        if value["code"] != 200 { return Err(HostError::Rejected); }
-        let track = |key: &str| value[key]["lyric"].as_str().map(str::trim).filter(|s| !s.is_empty());
-        let raw = track("yrc").unwrap_or("");
-        if raw.len() > 256 * 1024 { return Err(HostError::Limit); }
-        let words = netease_words_to_lx(raw);
+        if value["code"] != 200 {
+            return Err(HostError::Rejected);
+        }
+        let track = |key: &str| {
+            value[key]["lyric"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let raw_yrc = value["yrc"]["lyric"]
+            .as_str()
+            .map(|s| s.trim_matches(['\r', '\n']))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("");
+        if raw_yrc.len() > 256 * 1024 {
+            return Err(HostError::Limit);
+        }
+        let words = netease_words_to_lx(raw_yrc);
         let has_words = words.is_some();
         let aux = |timed: &str, ordinary: &str| {
-            if has_words { track(timed).or_else(|| track(ordinary)) }
-            else { track(ordinary) }
+            if has_words {
+                track(timed).or_else(|| track(ordinary))
+            } else {
+                track(ordinary).or_else(|| track(timed))
+            }
         };
         Self::from_value(&json!({
             "lyric": track("lrc").unwrap_or(""),
             "lxlyric": words,
-            "tlyric": aux("ytlrc","tlyric"),
-            "rlyric": aux("yromalrc","romalrc")
+            "tlyric": aux("ytlrc", "tlyric"),
+            "rlyric": aux("yromalrc", "romalrc")
         }))
     }
 
+    fn from_qq(value: &Value) -> Result<Self, HostError> {
+        if value
+            .get("code")
+            .and_then(Value::as_i64)
+            .is_some_and(|c| c != 0)
+            || value
+                .get("retcode")
+                .and_then(Value::as_i64)
+                .is_some_and(|c| c != 0)
+        {
+            return Err(HostError::Rejected);
+        }
+        let lyric = value["lyric"]
+            .as_str()
+            .and_then(decode_qq_lyric_field)
+            .ok_or(HostError::Rejected)?;
+        let trans = value["trans"]
+            .as_str()
+            .and_then(decode_qq_lyric_field)
+            .and_then(|s| strip_qq_placeholder_trans(&s));
+        Self::from_value(&json!({
+            "lyric": lyric,
+            "tlyric": trans,
+        }))
+    }
+
+    fn from_kugou_download(value: &Value) -> Result<Self, HostError> {
+        let encoded = value["content"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(HostError::Rejected)?;
+        if encoded.len() > 700 * 1024 {
+            return Err(HostError::Limit);
+        }
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let bytes = STANDARD.decode(encoded).map_err(|_| HostError::Rejected)?;
+        if let Some(plain) = crate::media::text::decrypt_krc_bytes(&bytes) {
+            return krc_to_lx_lyrics(&plain);
+        }
+        if !bytes.contains(&0)
+            && let Ok(text) = std::str::from_utf8(&bytes)
+        {
+            let clean = text.trim_start_matches('\u{feff}');
+            if !clean.trim().is_empty() {
+                return Self::from_value(&json!({ "lyric": clean }));
+            }
+        }
+        Err(HostError::Rejected)
+    }
+
+    fn from_kuwo(value: &Value) -> Result<Self, HostError> {
+        use std::fmt::Write;
+        if value
+            .get("status")
+            .and_then(Value::as_i64)
+            .is_some_and(|s| s != 200)
+        {
+            return Err(HostError::Rejected);
+        }
+        let list = value
+            .pointer("/data/lrclist")
+            .and_then(Value::as_array)
+            .ok_or(HostError::Rejected)?;
+        if list.is_empty() {
+            return Err(HostError::Rejected);
+        }
+        if list.len() > 4096 {
+            return Err(HostError::Limit);
+        }
+        let mut out = String::new();
+        for entry in list {
+            let secs = entry["time"].as_f64().or_else(|| {
+                entry["time"]
+                    .as_str()
+                    .and_then(|s| s.trim().parse::<f64>().ok())
+            });
+            let Some(secs) = secs.filter(|s| s.is_finite() && *s >= 0.0 && *s < 86_400.0) else {
+                continue;
+            };
+            let ms = (secs * 1000.0).round() as u64;
+            let raw_text = entry["lineLyric"].as_str().unwrap_or("");
+            let decoded = decode_html_entities(raw_text);
+            let single_line = decoded.replace(['\r', '\n'], " ");
+            let _ = writeln!(
+                &mut out,
+                "[{:02}:{:02}.{:03}]{}",
+                ms / 60_000,
+                ms / 1000 % 60,
+                ms % 1000,
+                single_line.trim()
+            );
+            if out.len() > 256 * 1024 {
+                return Err(HostError::Limit);
+            }
+        }
+        if out.is_empty() {
+            return Err(HostError::Rejected);
+        }
+        Self::from_value(&json!({ "lyric": out }))
+    }
+
+    fn from_migu(value: &Value) -> Result<Self, HostError> {
+        if let Some(code) = value.get("returnCode").and_then(Value::as_str)
+            && code != "000000"
+        {
+            return Err(HostError::Rejected);
+        }
+        let lyric = value["lyric"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(HostError::Rejected)?;
+        let translated = value["translatedLyric"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        Self::from_value(&json!({
+            "lyric": lyric,
+            "tlyric": translated,
+        }))
+    }
 }
+
+const MAX_LYRIC_HTTP_BYTES: usize = 1024 * 1024;
+const LYRIC_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bounded, DNS-pinned public HTTPS GET for built-in provider lyric fallbacks.
+/// Enforces active source grant + broker origin/SSRF policy before and after
+/// the network request and never logs URLs, headers, or response bodies.
+async fn fetch_public_lyric_json(
+    url: &url::Url,
+    referer: &str,
+    broker: &super::lx_https::ApprovedHttpsBroker,
+) -> Result<Value, HostError> {
+    broker.validate_media_url(url.as_str())?;
+    tokio::time::timeout(LYRIC_HTTP_TIMEOUT, async {
+        let client = super::lx_https::pinned_public_http(url, Some(LYRIC_HTTP_TIMEOUT)).await?;
+        if !broker.is_current() {
+            return Err(HostError::NetworkPolicy);
+        }
+        let mut response = client
+            .get(url.clone())
+            .header("Referer", referer)
+            .header("Accept", "application/json")
+            .header("User-Agent", "Mozilla/5.0")
+            .send()
+            .await
+            .map_err(|_| HostError::Rejected)?;
+        if !response.status().is_success() {
+            return Err(HostError::Rejected);
+        }
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_LYRIC_HTTP_BYTES as u64)
+        {
+            return Err(HostError::Limit);
+        }
+        let mut raw = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| HostError::Rejected)? {
+            if raw.len().saturating_add(chunk.len()) > MAX_LYRIC_HTTP_BYTES {
+                return Err(HostError::Limit);
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        if !broker.is_current() {
+            return Err(HostError::NetworkPolicy);
+        }
+        let trimmed = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+        let text = std::str::from_utf8(trimmed)
+            .map_err(|_| HostError::Rejected)?
+            .trim();
+        if let Ok(value) = serde_json::from_str::<Value>(text) {
+            return Ok(value);
+        }
+        // Defensive unwrap if a QQ endpoint returns JSONP callback wrapping.
+        if let Some(inner) = text
+            .strip_prefix("MusicJsonCallback(")
+            .and_then(|s| s.strip_suffix(");").or_else(|| s.strip_suffix(')')))
+        {
+            return serde_json::from_str::<Value>(inner.trim()).map_err(|_| HostError::Rejected);
+        }
+        Err(HostError::Rejected)
+    })
+    .await
+    .map_err(|_| HostError::Timeout)?
+}
+
+fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';').filter(|&i| i <= 16) else {
+            out.push('&');
+            rest = after;
+            continue;
+        };
+        let entity = &after[..semi];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some(' '),
+            _ => entity.strip_prefix('#').and_then(|num| {
+                let code = if let Some(hex) =
+                    num.strip_prefix('x').or_else(|| num.strip_prefix('X'))
+                {
+                    u32::from_str_radix(hex, 16).ok()?
+                } else {
+                    num.parse::<u32>().ok()?
+                };
+                char::from_u32(code)
+            }),
+        };
+        if let Some(ch) = decoded {
+            out.push(ch);
+            rest = &after[semi + 1..];
+        } else {
+            out.push('&');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_qq_lyric_field(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 * 1024 {
+        return None;
+    }
+    let decoded_base64;
+    let source = if !trimmed.contains('[') && !trimmed.contains('\n') {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        if let Ok(bytes) = STANDARD.decode(trimmed)
+            && let Ok(text) = String::from_utf8(bytes)
+            && text.contains('[')
+        {
+            decoded_base64 = text;
+            decoded_base64.as_str()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    let text = decode_html_entities(source);
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn strip_qq_placeholder_trans(trans: &str) -> Option<String> {
+    let mut out = String::with_capacity(trans.len());
+    for line in trans.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((_, body)) = trimmed.strip_prefix('[').and_then(|s| s.split_once(']'))
+            && body.trim() == "//"
+        {
+            continue;
+        }
+        out.push_str(trimmed);
+        out.push('\n');
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn kugou_pick_candidate(search_body: &Value) -> Result<(String, String), HostError> {
+    let candidates = search_body["candidates"]
+        .as_array()
+        .ok_or(HostError::Rejected)?;
+    let mut best: Option<((bool, i64), String, String)> = None;
+    for candidate in candidates.iter().take(32) {
+        let id = candidate["id"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| candidate["id"].as_u64().map(|n| n.to_string()));
+        let accesskey = candidate["accesskey"].as_str().map(str::to_owned);
+        let (Some(id), Some(accesskey)) = (id, accesskey) else {
+            continue;
+        };
+        if id.is_empty()
+            || id.len() > 64
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric())
+            || accesskey.is_empty()
+            || accesskey.len() > 128
+            || !accesskey.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        let is_krc = candidate["krctype"].as_i64() == Some(2);
+        let score = candidate["score"].as_i64().unwrap_or(0);
+        let rank = (is_krc, score);
+        if best.as_ref().is_none_or(|(best_rank, _, _)| rank > *best_rank) {
+            best = Some((rank, id, accesskey));
+        }
+    }
+    best.map(|(_, id, accesskey)| (id, accesskey))
+        .ok_or(HostError::Rejected)
+}
+
+fn kugou_lyric_download_url(id: &str, accesskey: &str) -> Result<url::Url, HostError> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric())
+        || accesskey.is_empty()
+        || accesskey.len() > 128
+        || !accesskey.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err(HostError::Protocol);
+    }
+    let mut url = url::Url::parse("https://lyrics.kugou.com/download").expect("fixed HTTPS URL");
+    url.query_pairs_mut()
+        .append_pair("ver", "1")
+        .append_pair("client", "pc")
+        .append_pair("id", id)
+        .append_pair("accesskey", accesskey)
+        .append_pair("fmt", "krc")
+        .append_pair("charset", "utf8");
+    Ok(url)
+}
+
+fn parse_krc_word_tag(s: &str) -> Option<(u64, u64, usize)> {
+    let after_lt = s.strip_prefix('<')?;
+    let close = after_lt.find('>')?;
+    let inside = &after_lt[..close];
+    let mut parts = inside.split(',');
+    let offset: i64 = parts.next()?.trim().parse().ok()?;
+    let dur: i64 = parts.next()?.trim().parse().ok()?;
+    let _third: i64 = parts.next()?.trim().parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((offset.max(0) as u64, dur.max(0) as u64, close + 2))
+}
+
+fn find_next_krc_word_tag(s: &str) -> Option<usize> {
+    let mut offset = 0;
+    while let Some(rel) = s[offset..].find('<') {
+        let pos = offset + rel;
+        if parse_krc_word_tag(&s[pos..]).is_some() {
+            return Some(pos);
+        }
+        offset = pos + 1;
+    }
+    None
+}
+
+fn decode_krc_language(encoded: &str) -> (Option<Vec<String>>, Option<Vec<String>>) {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    #[derive(Deserialize)]
+    struct KrcLang {
+        content: Vec<KrcLangSection>,
+    }
+    #[derive(Deserialize)]
+    struct KrcLangSection {
+        #[serde(rename = "type")]
+        kind: i32,
+        #[serde(rename = "lyricContent")]
+        lyric_content: Vec<Vec<String>>,
+    }
+    let Ok(bytes) = STANDARD.decode(encoded.trim()) else {
+        return (None, None);
+    };
+    let Ok(parsed) = serde_json::from_slice::<KrcLang>(&bytes) else {
+        return (None, None);
+    };
+    let (mut translations, mut romanizations) = (None, None);
+    for section in parsed.content {
+        let joined: Vec<String> = section
+            .lyric_content
+            .into_iter()
+            .map(|parts| parts.concat())
+            .collect();
+        match section.kind {
+            1 => translations = Some(joined),
+            0 => romanizations = Some(joined),
+            _ => {}
+        }
+    }
+    (translations, romanizations)
+}
+
+/// Converts decrypted KuGou KRC plaintext (`[start,dur]<offset,dur,0>word` +
+/// optional `[language:...]` block) into bounded `LxLyrics` (`lxlyric`, `lyric`,
+/// `tlyric`, `rlyric`).
+fn krc_to_lx_lyrics(plain: &str) -> Result<LxLyrics, HostError> {
+    use std::fmt::Write;
+    let plain = plain.strip_prefix('\u{feff}').unwrap_or(plain);
+    if plain.lines().count() > 4096 {
+        return Err(HostError::Limit);
+    }
+    let (mut translations, mut romanizations) = (None, None);
+    for raw_line in plain.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(encoded) = trimmed
+            .strip_prefix("[language:")
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            let (t, r) = decode_krc_language(encoded);
+            if t.is_some() {
+                translations = t;
+            }
+            if r.is_some() {
+                romanizations = r;
+            }
+        }
+    }
+
+    let mut lyric = String::new();
+    let mut lxlyric = String::new();
+    let mut tlyric = String::new();
+    let mut rlyric = String::new();
+    let mut line_index = 0usize;
+    let mut has_words = false;
+
+    for raw_line in plain.lines() {
+        let line = raw_line.trim_end_matches(['\r', '\n']).trim_start();
+        let Some((head, body)) = line.strip_prefix('[').and_then(|s| s.split_once(']')) else {
+            continue;
+        };
+        let Some((start_str, dur_str)) = head.split_once(',') else {
+            continue;
+        };
+        let (Ok(start_i64), Ok(_dur_i64)) = (
+            start_str.trim().parse::<i64>(),
+            dur_str.trim().parse::<i64>(),
+        ) else {
+            continue;
+        };
+        let start = start_i64.max(0) as u64;
+        let stamp = format!(
+            "[{:02}:{:02}.{:03}]",
+            start / 60_000,
+            start / 1000 % 60,
+            start % 1000
+        );
+
+        let mut plain_line = String::with_capacity(body.len());
+        let mut lx_line = String::with_capacity(body.len());
+        let mut line_has_words = false;
+        let mut prev_offset = 0u64;
+        let mut rest = body;
+        while let Some(pos) = find_next_krc_word_tag(rest) {
+            let prefix = &rest[..pos];
+            if !prefix.is_empty() {
+                plain_line.push_str(prefix);
+                let _ = write!(&mut lx_line, "<{prev_offset},0>{prefix}");
+            }
+            let (raw_offset, dur, consumed) =
+                parse_krc_word_tag(&rest[pos..]).expect("validated KRC tag");
+            let tail = &rest[pos + consumed..];
+            let end = find_next_krc_word_tag(tail).unwrap_or(tail.len());
+            let word = &tail[..end];
+            rest = &tail[end..];
+            if word.is_empty() {
+                continue;
+            }
+            let offset = raw_offset.max(prev_offset);
+            plain_line.push_str(word);
+            let _ = write!(&mut lx_line, "<{offset},{dur}>{word}");
+            prev_offset = offset;
+            line_has_words = true;
+        }
+        if !rest.is_empty() {
+            plain_line.push_str(rest);
+        }
+        has_words |= line_has_words;
+
+        lyric.push_str(&stamp);
+        lyric.push_str(plain_line.trim());
+        lyric.push('\n');
+
+        lxlyric.push_str(&stamp);
+        if line_has_words {
+            lxlyric.push_str(&lx_line);
+        } else {
+            lxlyric.push_str(plain_line.trim());
+        }
+        lxlyric.push('\n');
+
+        if let Some(trans) = translations
+            .as_ref()
+            .and_then(|list| list.get(line_index))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            tlyric.push_str(&stamp);
+            tlyric.push_str(trans);
+            tlyric.push('\n');
+        }
+        if let Some(roma) = romanizations
+            .as_ref()
+            .and_then(|list| list.get(line_index))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            rlyric.push_str(&stamp);
+            rlyric.push_str(roma);
+            rlyric.push('\n');
+        }
+        line_index += 1;
+        if lyric.len() + lxlyric.len() + tlyric.len() + rlyric.len() > 256 * 1024 {
+            return Err(HostError::Limit);
+        }
+    }
+
+    if line_index == 0 {
+        return Err(HostError::Rejected);
+    }
+    LxLyrics::from_value(&json!({
+        "lyric": lyric,
+        "lxlyric": has_words.then_some(lxlyric),
+        "tlyric": (!tlyric.is_empty()).then_some(tlyric),
+        "rlyric": (!rlyric.is_empty()).then_some(rlyric),
+    }))
+}
+
 // Exact absolute-to-line-relative adapter, following original
-// neteaseWordLyrics. No inferred timings if the provider omits word tuples.
+// neteaseWordLyrics. Accepts signed YRC tuples (such as `-1` in the 3rd field
+// or negative offsets) safely without leaking raw tuple text.
 fn netease_words_to_lx(raw: &str) -> Option<String> {
     use std::fmt::Write;
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let mut out = String::new();
     let mut timed = false;
-    if raw.lines().count() > 4096 { return None; }
-    for line in raw.lines() {
-        let Some((head, body)) = line.strip_prefix('[').and_then(|s| s.split_once(']')) else { continue };
-        let Some((start, duration)) = head.split_once(',') else { continue };
-        let (Ok(start), Ok(_duration)) = (start.parse::<u64>(), duration.parse::<u64>()) else { continue };
-        write!(&mut out,"[{:02}:{:02}.{:03}]",start/60000,start/1000%60,start%1000).ok()?;
+    if raw.lines().count() > 4096 {
+        return None;
+    }
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let Some((head, body)) = line
+            .trim_start()
+            .strip_prefix('[')
+            .and_then(|s| s.split_once(']'))
+        else {
+            continue;
+        };
+        let Some((start_str, duration_str)) = head.split_once(',') else {
+            continue;
+        };
+        let (Ok(start_i64), Ok(_duration_i64)) = (
+            start_str.trim().parse::<i64>(),
+            duration_str.trim().parse::<i64>(),
+        ) else {
+            continue;
+        };
+        let start = start_i64.max(0) as u64;
+        write!(
+            &mut out,
+            "[{:02}:{:02}.{:03}]",
+            start / 60000,
+            start / 1000 % 60,
+            start % 1000
+        )
+        .ok()?;
         let mut rest = body;
         while let Some((before, after)) = rest.split_once('(') {
             out.push_str(before);
             let Some((tag, tail)) = after.split_once(')') else {
-                out.push('('); out.push_str(after); rest = ""; break;
+                out.push('(');
+                out.push_str(after);
+                rest = "";
+                break;
             };
             let mut parts = tag.split(',');
-            let parsed = (parts.next().and_then(|x|x.parse::<u64>().ok()),
-                parts.next().and_then(|x|x.parse::<u64>().ok()),
-                parts.next().and_then(|x|x.parse::<u64>().ok()),parts.next());
-            if let (Some(absolute),Some(length),Some(_),None) = parsed {
-                write!(&mut out,"<{},{}>", absolute.saturating_sub(start), length).ok()?;
+            let parsed = (
+                parts.next().and_then(|x| x.trim().parse::<i64>().ok()),
+                parts.next().and_then(|x| x.trim().parse::<i64>().ok()),
+                parts.next().and_then(|x| x.trim().parse::<i64>().ok()),
+                parts.next(),
+            );
+            if let (Some(absolute), Some(length), Some(_), None) = parsed {
+                let rel = absolute.saturating_sub(start_i64).max(0) as u64;
+                let dur = length.max(0) as u64;
+                write!(&mut out, "<{rel},{dur}>").ok()?;
                 timed = true;
+                rest = tail;
+            } else if tag.contains('(') {
+                // An unclosed literal `(` precedes a real tuple later on the line.
+                out.push('(');
+                rest = after;
             } else {
-                out.push('('); out.push_str(tag); out.push(')');
+                out.push('(');
+                out.push_str(tag);
+                out.push(')');
+                rest = tail;
             }
-            rest = tail;
-            if out.len() > 256 * 1024 { return None; }
+            if out.len() > 256 * 1024 {
+                return None;
+            }
         }
-        out.push_str(rest); out.push('\n');
-        if out.len() > 256 * 1024 { return None; }
+        out.push_str(rest);
+        out.push('\n');
+        if out.len() > 256 * 1024 {
+            return None;
+        }
     }
     timed.then_some(out)
 }
@@ -719,7 +1458,10 @@ mod tests {
         let url = key.netease_lyric_url().unwrap();
         assert_eq!(url.host_str(), Some("music.163.com"));
         assert_eq!(url.path(), "/api/song/lyric");
+        assert_eq!(url.query_pairs().find(|(k,_)| k=="os").unwrap().1, "pc");
         assert_eq!(url.query_pairs().find(|(k,_)| k=="id").unwrap().1, item.id);
+        assert_eq!(url.query_pairs().find(|(k,_)| k=="ytv").unwrap().1, "-1");
+        assert_eq!(url.query_pairs().find(|(k,_)| k=="yrv").unwrap().1, "-1");
         // Active source allows public Netease lyric route and fails closed
         // as soon as the source selection changes or is cleared.
         assert!(key.lyric_broker(&root.0.join("store")).is_ok());
@@ -742,7 +1484,176 @@ mod tests {
         let result = LxLyrics::from_netease(&invalid).unwrap();
         assert!(result.word_timing.is_none());
         assert_eq!(result.translation.as_deref(),Some("[00:01.000]ordinary"));
+        // Falls back to ytlrc/yromalrc when ordinary tlyric/romalrc are absent.
+        let aux_fallback = LxLyrics::from_netease(&json!({
+            "code": 200,
+            "lrc": {"lyric": "[00:01.000]A"},
+            "ytlrc": {"lyric": "[00:01.000]yt-only"},
+            "yromalrc": {"lyric": "[00:01.000]yr-only"}
+        }))
+        .unwrap();
+        assert_eq!(aux_fallback.translation.as_deref(), Some("[00:01.000]yt-only"));
+        assert_eq!(aux_fallback.romanization.as_deref(), Some("[00:01.000]yr-only"));
         assert!(LxLyrics::from_netease(&json!({"code":403})).is_err());
+    }
+
+    #[test]
+    fn netease_yrc_handles_negative_tuples_trailing_spaces_and_literal_parens() {
+        let raw = "\u{feff}{\"t\":0,\"c\":[{\"tx\":\"作词: X\"}]}\n\
+[1000,600](1000,120,-1)Hello (note) (980,-5,-1)a (b(1200,80,-1)world(1280,40,0) \n";
+        let lx = netease_words_to_lx(raw).unwrap();
+        assert_eq!(
+            lx,
+            "[00:01.000]<0,120>Hello (note) <0,0>a (b<200,80>world<280,40> \n"
+        );
+    }
+
+    #[test]
+    fn builtin_qq_kugou_kuwo_migu_lyric_urls_and_parsers() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let (_root, selection) = selected();
+
+        // QQ (tx)
+        let mut qq_item = track(CatalogProvider::Tencent);
+        qq_item.id = "0039MnYb0qxYhV".into();
+        qq_item.source_fields = Some(CatalogSourceFields::Qq(crate::catalog_fields::QqFields {
+            song_mid: qq_item.id.clone(),
+            song_id: 97773,
+            media_mid: "0039MnYb0qxYhV".into(),
+            quality_sizes: [100, 200, 300, 0],
+        }));
+        let qq_key = AuthorizedLxTrack::from_catalog(selection.clone(), &qq_item, LxQuality::Lossless).unwrap();
+        let qq_url = qq_key.qq_lyric_url().unwrap();
+        assert_eq!(qq_url.host_str(), Some("c.y.qq.com"));
+        assert_eq!(qq_url.query_pairs().find(|(k, _)| k == "songmid").unwrap().1, "0039MnYb0qxYhV");
+        let qq_parsed = LxLyrics::from_qq(&json!({
+            "retcode": 0,
+            "code": 0,
+            "lyric": "[00:01.00]I&apos;m &amp; you&#10;[00:02.00]Don&#x27;t go",
+            "trans": "[00:01.00]//&#10;[00:02.00]别走"
+        }))
+        .unwrap();
+        assert_eq!(qq_parsed.lyric, "[00:01.00]I'm & you\n[00:02.00]Don't go");
+        assert_eq!(qq_parsed.translation.as_deref(), Some("[00:02.00]别走\n"));
+        // Base64 fallback if QQ omits nobase64 handling
+        let qq_b64 = LxLyrics::from_qq(&json!({
+            "code": 0,
+            "lyric": STANDARD.encode("[00:01.00]Base64 &amp; OK")
+        }))
+        .unwrap();
+        assert_eq!(qq_b64.lyric, "[00:01.00]Base64 & OK");
+        assert!(LxLyrics::from_qq(&json!({"code": -1901, "lyric": ""})).is_err());
+
+        // KuGou (kg): search URL, candidate selection, download URL, krc1 decrypt + word timing + [language:]
+        let mut kg_item = track(CatalogProvider::Kugou);
+        let hash = "0123456789abcdef0123456789abcdef";
+        kg_item.source_fields = Some(CatalogSourceFields::Kugou(
+            crate::catalog_fields::KugouFields::new(
+                hash.into(),
+                Some("123".into()),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+        ));
+        let kg_key = AuthorizedLxTrack::from_catalog(selection.clone(), &kg_item, LxQuality::Lossless).unwrap();
+        let kg_search = kg_key.kugou_lyric_search_url(&kg_item).unwrap();
+        assert_eq!(kg_search.host_str(), Some("krcs.kugou.com"));
+        assert_eq!(kg_search.query_pairs().find(|(k, _)| k == "hash").unwrap().1, hash);
+        let (cand_id, cand_key) = kugou_pick_candidate(&json!({
+            "candidates": [
+                {"id": "111", "accesskey": "AAA111", "score": 50, "krctype": 1},
+                {"id": "222", "accesskey": "BBB222", "score": 60, "krctype": 2}
+            ]
+        }))
+        .unwrap();
+        assert_eq!((cand_id.as_str(), cand_key.as_str()), ("222", "BBB222"));
+        let kg_dl = kugou_lyric_download_url(&cand_id, &cand_key).unwrap();
+        assert_eq!(kg_dl.host_str(), Some("lyrics.kugou.com"));
+        assert_eq!(kg_dl.query_pairs().find(|(k, _)| k == "fmt").unwrap().1, "krc");
+
+        // Build a real encrypted krc1 payload (zlib stored block + KuGou XOR key)
+        let lang_json = r#"{"content":[{"type":1,"lyricContent":[["你好世界"]]},{"type":0,"lyricContent":[["ni ","hao "]]}]}"#;
+        let krc_plain = format!(
+            "[language:{}]\n[1000,2000]<0,500,0>Hello <500,1500,0>world\n",
+            STANDARD.encode(lang_json)
+        );
+        let krc_bytes = krc_plain.as_bytes();
+        let mut zlib = vec![0x78u8, 0x01u8, 0x01u8];
+        let len = krc_bytes.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(krc_bytes);
+        let (mut s1, mut s2) = (1u32, 0u32);
+        for &b in krc_bytes {
+            s1 = (s1 + u32::from(b)) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+        let key: [u8; 16] = [
+            64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105,
+        ];
+        let mut krc1 = b"krc1".to_vec();
+        for (i, b) in zlib.into_iter().enumerate() {
+            krc1.push(b ^ key[i % key.len()]);
+        }
+        let kg_parsed = LxLyrics::from_kugou_download(&json!({
+            "status": 200,
+            "fmt": "krc",
+            "content": STANDARD.encode(krc1)
+        }))
+        .unwrap();
+        assert_eq!(kg_parsed.lyric, "[00:01.000]Hello world\n");
+        assert_eq!(
+            kg_parsed.word_timing.as_deref(),
+            Some("[00:01.000]<0,500>Hello <500,1500>world\n")
+        );
+        assert_eq!(kg_parsed.translation.as_deref(), Some("[00:01.000]你好世界\n"));
+        assert_eq!(kg_parsed.romanization.as_deref(), Some("[00:01.000]ni hao\n"));
+
+        // KuWo (kw)
+        let kw_item = track(CatalogProvider::Kuwo);
+        let kw_key = AuthorizedLxTrack::from_catalog(selection.clone(), &kw_item, LxQuality::Lossless).unwrap();
+        let kw_url = kw_key.kuwo_lyric_url().unwrap();
+        assert_eq!(kw_url.host_str(), Some("m.kuwo.cn"));
+        assert_eq!(kw_url.query_pairs().find(|(k, _)| k == "musicId").unwrap().1, "123");
+        let kw_parsed = LxLyrics::from_kuwo(&json!({
+            "status": 200,
+            "data": {
+                "lrclist": [
+                    {"time": "1.25", "lineLyric": "First &amp; line"},
+                    {"time": 65.5, "lineLyric": "Second line"}
+                ]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            kw_parsed.lyric,
+            "[00:01.250]First & line\n[01:05.500]Second line\n"
+        );
+        assert!(LxLyrics::from_kuwo(&json!({"status": 200, "data": {"lrclist": []}})).is_err());
+
+        // Migu (mg)
+        let mut mg_item = track(CatalogProvider::Migu);
+        mg_item.source_fields = Some(CatalogSourceFields::Migu(
+            crate::catalog_fields::MiguFields::new(mg_item.id.clone(), "60054701923".into())
+                .unwrap(),
+        ));
+        let mg_key = AuthorizedLxTrack::from_catalog(selection, &mg_item, LxQuality::Lossless).unwrap();
+        let mg_url = mg_key.migu_lyric_url().unwrap();
+        assert_eq!(mg_url.host_str(), Some("music.migu.cn"));
+        assert_eq!(mg_url.query_pairs().find(|(k, _)| k == "copyrightId").unwrap().1, "60054701923");
+        let mg_parsed = LxLyrics::from_migu(&json!({
+            "returnCode": "000000",
+            "lyric": "[00:01.00]Migu line",
+            "translatedLyric": "[00:01.00]咪咕翻译"
+        }))
+        .unwrap();
+        assert_eq!(mg_parsed.lyric, "[00:01.00]Migu line");
+        assert_eq!(mg_parsed.translation.as_deref(), Some("[00:01.00]咪咕翻译"));
+        assert!(LxLyrics::from_migu(&json!({"returnCode": "999999", "lyric": "[00:01.00]x"})).is_err());
     }
     #[tokio::test]
     async fn trusted_child_lyric_result_cannot_survive_source_generation_change() {

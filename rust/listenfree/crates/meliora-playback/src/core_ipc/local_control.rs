@@ -285,6 +285,20 @@ impl LocalControl {
     }
 }
 
+/// True when a GUI command is an intentional no-op for the connected core's
+/// capability profile (for instance, online source authorization notifications
+/// when attached to a non-authorized Library core).
+pub(crate) fn is_noop_for_snapshot(command: &PlaybackCommand, snapshot: &Snapshot) -> bool {
+    #[cfg(feature = "online_sources")]
+    if matches!(command, PlaybackCommand::SourceAuthorizationChanged)
+        && snapshot.authorized_source_profile.is_none()
+    {
+        return true;
+    }
+    let _ = (command, snapshot);
+    false
+}
+
 impl Request {
     /// Convert an existing PlaybackInterface command into the local core wire
     /// contract. Every command is scoped to a concrete authenticated lifetime;
@@ -407,12 +421,15 @@ impl Request {
             },
             #[cfg(feature = "online_sources")]
             P::SourceAuthorizationChanged => {
-                ensure!(
-                    snapshot.authorized_source_profile.is_some(),
-                    "core has no bound source profile"
-                );
-                Action::Local {
-                    control: LocalControl::SourceAuthorizationChanged,
+                if snapshot.authorized_source_profile.is_none() {
+                    // Non-authorized Library/Local cores have no online source
+                    // host to notify; treat as a clean no-op rather than
+                    // triggering a spurious LF_CORE_COMMAND_UNAVAILABLE toast.
+                    Action::Snapshot
+                } else {
+                    Action::Local {
+                        control: LocalControl::SourceAuthorizationChanged,
+                    }
                 }
             }
             _ => bail!("command requires core-owned session/catalog/source integration"),

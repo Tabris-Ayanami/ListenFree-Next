@@ -201,20 +201,15 @@ fn traffic_button(action: TrafficAction, reveal_glyph: bool, window: &Window) ->
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .occlude()
         .window_control_area(control_area)
         .tooltip(build_tooltip(tooltip_text))
         .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
         .on_click(move |_, window, cx| match action {
             TrafficAction::Minimize => {
-                if !cfg!(target_os = "windows") {
-                    window.minimize_window();
-                }
+                window.minimize_window();
             }
             TrafficAction::Maximize => {
-                if !cfg!(target_os = "windows") {
-                    window.zoom_window();
-                }
+                window.zoom_window();
             }
             TrafficAction::Close => {
                 meliora_ui_core::request_tray_close(window, cx);
@@ -279,9 +274,74 @@ fn library_filter_scope(cx:&App)->Option<ViewSwitchMessage>{
         _=>None,
     }
 }
+fn is_chinese(cx: &App) -> bool {
+    let language = &cx.global::<SettingsGlobal>().model.read(cx).interface.language;
+    language.is_empty() || language.starts_with("zh")
+}
+
+fn settings_filter_placeholder(cx: &App) -> SharedString {
+    if is_chinese(cx) {
+        "在设置中搜索".into()
+    } else {
+        "Search in Settings".into()
+    }
+}
+
+fn my_lists_filter_placeholder(cx: &App) -> SharedString {
+    if is_chinese(cx) {
+        "在我的收藏中搜索".into()
+    } else {
+        "Search in My Favorites".into()
+    }
+}
+
+#[cfg(feature = "online_sources")]
+fn online_filter_placeholder(cx: &App) -> SharedString {
+    let cn = is_chinese(cx);
+    match cx.global::<Models>().switcher_model.read(cx).current() {
+        ViewSwitchMessage::OnlineDiscover => {
+            if cn { "在发现中搜索".into() } else { "Search in Discover".into() }
+        }
+        ViewSwitchMessage::OnlinePlaylists => {
+            if cn { "在歌单中搜索".into() } else { "Search in Playlists".into() }
+        }
+        ViewSwitchMessage::Radio => {
+            if cn { "在电台中搜索".into() } else { "Search in Radio".into() }
+        }
+        ViewSwitchMessage::OnlineSearch => {
+            if cn { "在在线音乐中搜索".into() } else { "Search in Online Music".into() }
+        }
+        _ => {
+            if cn { "在发现中搜索".into() } else { "Search in Discover".into() }
+        }
+    }
+}
+
+fn fallback_search_placeholder(cx: &App) -> SharedString {
+    let cn = is_chinese(cx);
+    if *cx.global::<Models>().settings_open.read(cx) {
+        return settings_filter_placeholder(cx);
+    }
+    match cx.global::<Models>().switcher_model.read(cx).current() {
+        ViewSwitchMessage::Files => {
+            if cn { "在文件中搜索".into() } else { "Search in Files".into() }
+        }
+        #[cfg(feature = "kugou")]
+        ViewSwitchMessage::KugouRanks => {
+            if cn { "在发现中搜索".into() } else { "Search in Discover".into() }
+        }
+        #[cfg(feature = "kugou")]
+        ViewSwitchMessage::KugouPlaylists => {
+            if cn { "在歌单中搜索".into() } else { "Search in Playlists".into() }
+        }
+        _ => {
+            if cn { "在音乐库中搜索".into() } else { "Search in Library".into() }
+        }
+    }
+}
+
 fn album_filter_placeholder(cx:&App)->SharedString {
-    let language=&cx.global::<SettingsGlobal>().model.read(cx).interface.language;
-    let cn=language.is_empty()||language.starts_with("zh");
+    let cn = is_chinese(cx);
     match (library_filter_scope(cx),cn) {
         (Some(route @ (ViewSwitchMessage::Release(..)|ViewSwitchMessage::Artist(..)|ViewSwitchMessage::Playlist(..))),_)=>{
             let nav=cx.global::<Models>().switcher_model.read(cx);
@@ -314,7 +374,10 @@ fn album_filter_placeholder(cx:&App)->SharedString {
 pub struct Header {
     scan_status: Entity<ScanStatus>,
     settings: Entity<Settings>,
+    settings_filter: Entity<TextInput>,
+    settings_focus_observers: Option<(Subscription, Subscription)>,
     local_filter: Entity<TextInput>,
+    local_focus_observers: Option<(Subscription, Subscription)>,
     album_filter: Entity<TextInput>,
     #[cfg(feature = "online_sources")]
     online_filter: Entity<TextInput>,
@@ -458,7 +521,8 @@ impl Header {
     }
 
     pub fn album_filter_is_focused(&self, window:&Window, cx:&App)->bool {
-        (library_filter_scope(cx).is_some() && self.album_filter.read(cx).focus_handle(cx).is_focused(window))
+        (*cx.global::<Models>().settings_open.read(cx) && self.settings_filter.read(cx).focus_handle(cx).is_focused(window))
+            || (library_filter_scope(cx).is_some() && self.album_filter.read(cx).focus_handle(cx).is_focused(window))
             || (cx.global::<Models>().switcher_model.read(cx).current()==ViewSwitchMessage::MyLists && self.local_filter.read(cx).focus_handle(cx).is_focused(window))
     }
     pub(crate) fn library_focus_handle(&self,cx:&App)->Option<FocusHandle>{
@@ -466,9 +530,12 @@ impl Header {
         if cx.global::<Models>().switcher_model.read(cx).current()==ViewSwitchMessage::MyLists{return Some(self.local_filter.read(cx).focus_handle(cx));}
         None
     }
-    /// Original current-route search field, including online collection
-    /// detail filters now hosted by the same local input.
+    /// Original current-route search field, including Settings and online collection
+    /// detail filters hosted by the unified top-bar search input.
     pub(crate) fn route_search_focus(&self,cx:&App)->Option<FocusHandle>{
+        if *cx.global::<Models>().settings_open.read(cx) {
+            return Some(self.settings_filter.read(cx).focus_handle(cx));
+        }
         if let Some(focus)=self.library_focus_handle(cx){return Some(focus);}
         #[cfg(feature="online_sources")]
         if crate::ui::search::online_catalog::is_scope(cx)||crate::ui::library::radio_host::is_scope(cx){
@@ -587,14 +654,63 @@ impl Header {
 
             // Observe navigation history so Back/Forward disabled states stay fresh.
             let nav_model = cx.global::<Models>().switcher_model.clone();
+            let settings_focus = cx.focus_handle();
+            let settings_placeholder = settings_filter_placeholder(cx);
+            let settings_filter = TextInput::new(
+                cx,
+                settings_focus,
+                None,
+                Some(settings_placeholder),
+                None,
+            );
+            settings_filter.update(cx, |input, cx| {
+                input.set_placeholder_contrast(
+                    palette::IntoColor::into_color(rgb(0xd4dce5)),
+                    palette::IntoColor::into_color(rgb(0x646b73)),
+                    cx,
+                );
+            });
+            let settings_filter_model = cx.global::<Models>().settings_filter.clone();
+            let settings_filter_for_sub = settings_filter_model.clone();
+            cx.subscribe(
+                &settings_filter,
+                move |_: &mut Header, _, text: &SharedString, cx| {
+                    let value = text.to_string();
+                    if *settings_filter_for_sub.read(cx) != value {
+                        settings_filter_for_sub.update(cx, |f, cx| {
+                            *f = value;
+                            cx.notify();
+                        });
+                    }
+                },
+            )
+            .detach();
+            cx.observe(&settings_filter_model, |this: &mut Header, filter, cx| {
+                let value = filter.read(cx).clone();
+                if this.settings_filter.read(cx).content.as_ref() != value.as_str() {
+                    this.settings_filter
+                        .update(cx, |input, cx| input.set_value(cx, value.into()));
+                }
+                cx.notify();
+            })
+            .detach();
+
             let filter_focus = cx.focus_handle();
+            let local_placeholder = my_lists_filter_placeholder(cx);
             let local_filter = TextInput::new(
                 cx,
                 filter_focus,
                 None,
-                Some(tr!("MY_LISTS_FILTER_PLACEHOLDER", "Filter favorites").into()),
+                Some(local_placeholder),
                 None,
             );
+            local_filter.update(cx, |input, cx| {
+                input.set_placeholder_contrast(
+                    palette::IntoColor::into_color(rgb(0xd4dce5)),
+                    palette::IntoColor::into_color(rgb(0x646b73)),
+                    cx,
+                );
+            });
             let nav_for_filter = nav_model.clone();
             cx.subscribe(
                 &local_filter,
@@ -663,7 +779,7 @@ impl Header {
             let online_filter = {
                 let weak=cx.weak_entity();
                 let focus=cx.focus_handle();
-                let placeholder=if cx.global::<SettingsGlobal>().model.read(cx).interface.language.starts_with("zh") {"在线搜索".into()}else{"Search online".into()};
+                let placeholder=online_filter_placeholder(cx);
                 let input=TextInput::new(cx,focus,None,Some(placeholder),
                     Some(Box::new(move |action,window,cx| {
                         let weak=weak.clone();
@@ -680,10 +796,7 @@ impl Header {
             #[cfg(feature = "online_sources")]
             cx.observe(&nav_model,|this:&mut Header,nav,cx| {
                 this.suggestion_state.clear();
-                let cn=cx.global::<SettingsGlobal>().model.read(cx).interface.language.starts_with("zh");
-                let placeholder:SharedString=if nav.read(cx).current()==ViewSwitchMessage::Radio {
-                    if cn {"在电台中搜索".into()} else {"Search in Radio".into()}
-                } else if nav.read(cx).current()==ViewSwitchMessage::OnlinePlaylists {if cn {"在歌单中搜索".into()} else {"Search in Playlists".into()}} else if cn {"在线搜索".into()} else {"Search online".into()};
+                let placeholder = online_filter_placeholder(cx);
                 this.online_filter.update(cx,|input,cx|input.set_placeholder(cx,placeholder));
                 if nav.read(cx).current()==ViewSwitchMessage::Radio {
                     let query=crate::ui::library::radio_host::current_query(cx).unwrap_or_default();
@@ -708,12 +821,13 @@ impl Header {
             cx.observe(&settings, |this:&mut Header, _, cx| {
                 let placeholder=album_filter_placeholder(cx);
                 this.album_filter.update(cx,|input,cx| input.set_placeholder(cx,placeholder));
+                let my_lists_placeholder = my_lists_filter_placeholder(cx);
+                this.local_filter.update(cx, |input, cx| input.set_placeholder(cx, my_lists_placeholder));
+                let settings_placeholder = settings_filter_placeholder(cx);
+                this.settings_filter.update(cx, |input, cx| input.set_placeholder(cx, settings_placeholder));
                 #[cfg(feature="online_sources")]
                 {
-                    let cn=cx.global::<SettingsGlobal>().model.read(cx).interface.language.starts_with("zh");
-                    let placeholder:SharedString=if crate::ui::library::radio_host::is_scope(cx) {
-                        if cn {"在电台中搜索".into()} else {"Search in Radio".into()}
-                    }else if crate::ui::library::online_playlist_host::is_scope(cx) {if cn {"在歌单中搜索".into()}else{"Search in Playlists".into()}}else if cn {"在线搜索".into()}else{"Search online".into()};
+                    let placeholder = online_filter_placeholder(cx);
                     this.online_filter.update(cx,|input,cx|input.set_placeholder(cx,placeholder));
                 }
                 cx.notify();
@@ -725,14 +839,34 @@ impl Header {
             let lyric_line = playback_info.current_lyric_line.clone();
             let playback_state = playback_info.playback_state.clone();
             let settings_open = cx.global::<Models>().settings_open.clone();
-            cx.observe(&settings_open, |_, _, cx| cx.notify()).detach();
+            cx.observe(&settings_open, |this: &mut Header, open, cx| {
+                if !*open.read(cx) {
+                    let filter = cx.global::<Models>().settings_filter.clone();
+                    if !filter.read(cx).is_empty() {
+                        filter.update(cx, |f, cx| {
+                            f.clear();
+                            cx.notify();
+                        });
+                    }
+                    if !this.settings_filter.read(cx).content.is_empty() {
+                        this.settings_filter.update(cx, |input, cx| {
+                            input.set_value(cx, SharedString::default());
+                        });
+                    }
+                }
+                cx.notify();
+            })
+            .detach();
             cx.observe(&lyric_line, |_, _, cx| cx.notify()).detach();
             cx.observe(&playback_state, |_, _, cx| cx.notify()).detach();
 
             Self {
                 scan_status: ScanStatus::new(cx),
                 settings,
+                settings_filter,
+                settings_focus_observers: None,
                 local_filter,
+                local_focus_observers: None,
                 album_filter,
                 #[cfg(feature = "online_sources")]
                 online_filter,
@@ -755,15 +889,31 @@ impl Header {
 impl Render for Header {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render = crate::tally_render(crate::RenderedView::Header);
+        let settings_open = *cx.global::<Models>().settings_open.read(cx);
         let mosaic=crate::ui::library::album_view::mosaic_host::mosaic_active(cx);
         #[cfg(feature = "online_sources")]
-        let online_active=crate::ui::search::online_catalog::is_scope(cx)||crate::ui::library::radio_host::is_scope(cx);
+        let online_active=!settings_open && (crate::ui::search::online_catalog::is_scope(cx)||crate::ui::library::radio_host::is_scope(cx));
         #[cfg(not(feature = "online_sources"))]
         let online_active=false;
-        let library_active=library_filter_scope(cx).is_some();
-        let my_lists_active = cx.global::<Models>().switcher_model.read(cx).current() == ViewSwitchMessage::MyLists;
-        let my_lists_focused = my_lists_active && self.local_filter.read(cx).focus_handle(cx).is_focused(window);
-        if !library_active && !online_active && !my_lists_active {
+        let library_active=!settings_open && library_filter_scope(cx).is_some();
+        let my_lists_active = !settings_open && cx.global::<Models>().switcher_model.read(cx).current() == ViewSwitchMessage::MyLists;
+        let settings_focus = self.settings_filter.read(cx).focus_handle(cx);
+        if self.settings_focus_observers.is_none() {
+            self.settings_focus_observers = Some((
+                cx.on_focus_in(&settings_focus, window, |_, _, cx| cx.notify()),
+                cx.on_blur(&settings_focus, window, |_, _, cx| cx.notify()),
+            ));
+        }
+        let settings_filter_focused = settings_open && settings_focus.is_focused(window);
+        let local_focus = self.local_filter.read(cx).focus_handle(cx);
+        if self.local_focus_observers.is_none() {
+            self.local_focus_observers = Some((
+                cx.on_focus_in(&local_focus, window, |_, _, cx| cx.notify()),
+                cx.on_blur(&local_focus, window, |_, _, cx| cx.notify()),
+            ));
+        }
+        let my_lists_focused = my_lists_active && local_focus.is_focused(window);
+        if !settings_open && !library_active && !online_active && !my_lists_active {
             self.search_width_motion = (210., 210., std::time::Instant::now());
         }
         #[cfg(feature="online_sources")]
@@ -812,19 +962,22 @@ impl Render for Header {
         let search_metrics =
             compute_header_search_metrics(metrics_width, MACOS_TRAFFIC_LIGHT_SPACER, false);
 
-        let filter_width = if library_active || my_lists_active {
+        let filter_width = if settings_open || library_active || my_lists_active {
             super::library::sidebar::listenfree_navigation::compute_header_search_metrics_for_preferred(
                 metrics_width,
                 { #[cfg(target_os="macos")] {MACOS_TRAFFIC_LIGHT_SPACER} #[cfg(not(target_os="macos"))] {f32::from(sidebar_width)} },
                 !cfg!(target_os="macos"),
-                self.mosaic_search_width(mosaic_search_focused || my_lists_focused, window, cx),
+                self.mosaic_search_width(
+                    settings_filter_focused || mosaic_search_focused || my_lists_focused,
+                    window,
+                    cx,
+                ),
             )
             .search_width
         } else {
             search_metrics.search_width
         };
 
-        let settings_open = *cx.global::<Models>().settings_open.read(cx);
         let settings_button = header_round_button(
             "open-settings",
             LISTENFREE_SETTINGS,
@@ -1018,7 +1171,61 @@ impl Render for Header {
                 let online_scope=crate::ui::search::online_catalog::is_scope(cx)||crate::ui::library::radio_host::is_scope(cx);
                 #[cfg(not(feature = "online_sources"))]
                 let online_scope=false;
-                if online_scope {
+                if settings_open {
+                    let focused = settings_filter_focused;
+                    div()
+                        .id("settings-route-filter")
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .w(px(filter_width))
+                        .min_w(px(0.0))
+                        .flex_shrink(1.0)
+                        .h(px(TOOLBAR_CONTROL_HEIGHT))
+                        .px(px(8.0))
+                        .gap(px(6.0))
+                        .rounded(px(10.0))
+                        .border_1()
+                        .bg(if focused {
+                            rgba(0xffffffff)
+                        } else {
+                            theme.background_secondary
+                        })
+                        .border_color(if focused {
+                            theme.border_color
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
+                        .when(focused, |d| {
+                            d.on_mouse_down_out(|_, window, _| {
+                                window.blur();
+                            })
+                        })
+                        .child(
+                            icon(SEARCH)
+                                .size(ICON_SM)
+                                .flex_shrink_0()
+                                .text_color(if focused {
+                                    rgb(0x20262b).into()
+                                } else {
+                                    theme.text_secondary
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_xs()
+                                .text_color(if focused {
+                                    rgb(0x000000).into()
+                                } else {
+                                    theme.text
+                                })
+                                .child(self.settings_filter.clone()),
+                        )
+                        .into_any_element()
+                } else if online_scope {
                     #[cfg(feature = "online_sources")]
                     {
                         let expanded=online_focused && self.suggestion_state.visible(cx);
@@ -1163,12 +1370,20 @@ impl Render for Header {
                         .when(mosaic && !my_lists_focused, |el| el.backdrop_blur(px(24.0)))
                         .border_color(if my_lists_focused { theme.border_color } else { rgba(0x00000000) })
                         .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
+                        .when(my_lists_focused, |d| {
+                            d.on_mouse_down_out(|_, window, _| {
+                                window.blur();
+                            })
+                        })
                         .child(
                             div()
                                 .id("my-lists-global-search")
                                 .cursor_pointer()
                                 .flex_shrink_0()
-                                .tooltip(build_tooltip(tr!("SEARCH_PLACEHOLDER")))
+                                .tooltip(build_tooltip(tr!(
+                                    "SEARCH_PLACEHOLDER",
+                                    "Search songs, artists or lyrics"
+                                )))
                                 .on_click(move |_, window, cx| {
                                     if mosaic {window.blur();} else {window.dispatch_action(Box::new(Search), cx);}
                                 })
@@ -1390,7 +1605,7 @@ fn search_bar_sized(cx: &App, width: f32, show_shortcut_hint: bool) -> impl Into
                         .truncate()
                         .text_xs()
                         .text_color(theme.text_secondary)
-                        .child(tr!("SEARCH_PLACEHOLDER", "Search songs, artists or lyrics")),
+                        .child(fallback_search_placeholder(cx)),
                 ),
         )
         .when_some(hint, |this,hint| {

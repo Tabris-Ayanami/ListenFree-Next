@@ -52,6 +52,7 @@ mod sonnet_layout;
 mod tempera_profiles;
 mod tempera_scene;
 mod original_stage;
+mod dynamic_cover;
 #[cfg(windows)]
 mod video_backdrop;
 #[cfg(feature="online_sources")]
@@ -193,8 +194,13 @@ const CLASSIC_LYRICS_INTERACTION_TIMEOUT: Duration = Duration::from_millis(crate
 static EXPLICIT_FULLSCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn open_now_playing(cx: &mut App) {
-    let flag=cx.global::<Models>().immersive.clone();
-    if !*flag.read(cx) { flag.write(cx,true); }
+    let flag = cx.global::<Models>().immersive.clone();
+    if !*flag.read(cx) {
+        if !reduced_motion_enabled(cx) && !explicit_fullscreen() {
+            meliora_ui_core::canvas_background::set_detail_morph_active(true);
+        }
+        flag.write(cx, true);
+    }
 }
 
 pub(super) fn explicit_fullscreen() -> bool {
@@ -204,13 +210,16 @@ pub(super) fn explicit_fullscreen() -> bool {
 pub fn set_immersive(entering: bool, cx: &mut App) {
     let immersive = cx.global::<Models>().immersive.clone();
     if *immersive.read(cx) == entering { return; }
-    if !entering { cx.global::<Models>().detail_show_queue.clone().write(cx,false); }
+    if !entering && !reduced_motion_enabled(cx) && !explicit_fullscreen() {
+        meliora_ui_core::canvas_background::set_detail_morph_active(true);
+    }
+    if !entering { cx.global::<Models>().detail_show_queue.clone().write(cx, false); }
     immersive.write(cx, entering);
     if entering {
-        EXPLICIT_FULLSCREEN.store(true,std::sync::atomic::Ordering::Relaxed);
-        cx.defer(|cx| crate::ui::app::set_main_window_fullscreen(true,cx));
-    } else if EXPLICIT_FULLSCREEN.swap(false,std::sync::atomic::Ordering::Relaxed) {
-        cx.defer(|cx| crate::ui::app::set_main_window_fullscreen(false,cx));
+        EXPLICIT_FULLSCREEN.store(true, std::sync::atomic::Ordering::Relaxed);
+        cx.defer(|cx| crate::ui::app::set_main_window_fullscreen(true, cx));
+    } else if EXPLICIT_FULLSCREEN.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        cx.defer(|cx| crate::ui::app::set_main_window_fullscreen(false, cx));
     }
 }
 
@@ -920,6 +929,19 @@ impl ClassicLyricsView {
             let active = active_line_by(parsed, pos_ms, |line| line.time_ms);
             self.current_line = active;
             self.follow_pending = active.is_some();
+            if let Some(active_idx) = active {
+                self.follow_seek = true;
+                let rows_above = if self.lyric_edge > px(0.0) {
+                    (self.lyric_edge.as_f32() / 90.0).round() as usize
+                } else {
+                    2
+                };
+                let target_item = virtual_lyric_index(active_idx).saturating_sub(rows_above);
+                self.list_state.scroll_to(gpui::ListOffset {
+                    item_ix: target_item,
+                    offset_in_item: px(0.0),
+                });
+            }
         }
         // Fresh delegates start at their bound focus values, with no carry-over.
         self.line_focus.reset(self.current_line);
@@ -1517,6 +1539,8 @@ pub struct ImmersiveView {
     /// 沉浸模式下的舞台展示形态：Classic（ListenFree 经典双栏）、PosterWall（瀑布流海报墙）、KineticLyrics（随意跳动巨幕歌词）。
     stage_mode: ImmersiveStageMode,
     original_stage: original_stage::OriginalStage,
+    dynamic_cover: dynamic_cover::DynamicCoverController,
+    dynamic_artwork_enabled: bool,
     classic_visible: Entity<bool>,
     classic_lyrics_visible: Entity<bool>,
     comments_open: bool,
@@ -1675,6 +1699,7 @@ impl ImmersiveView {
             let mode_cached = settings_model.read(cx).playback.default_mode.unwrap_or_default();
             let lyrics_stage_options = settings_model.read(cx).interface.lyric_display_options();
             let player_style=settings_model.read(cx).interface.now_playing_player_style;
+            let dynamic_artwork_enabled = settings_model.read(cx).interface.dynamic_artwork_enabled;
             let background_style = if player_style==NowPlayingPlayerStyle::Overflow {NowPlayingBackgroundStyle::BlurredArtwork}
                 else {settings_model.read(cx).interface.now_playing_background};
             cx.observe(&overflow_controls, |this:&mut Self,_,cx| {
@@ -1758,7 +1783,17 @@ impl ImmersiveView {
                 let next = model.read(cx).playback.default_mode.unwrap_or_default();
                 let next_lyrics = model.read(cx).interface.lyric_display_options();
                 let next_style=model.read(cx).interface.now_playing_player_style;
+                let next_dynamic_art = model.read(cx).interface.dynamic_artwork_enabled;
                 let preference=model.read(cx).interface.now_playing_background;
+                if next_dynamic_art != this.dynamic_artwork_enabled {
+                    this.dynamic_artwork_enabled = next_dynamic_art;
+                    if !next_dynamic_art {
+                        this.dynamic_cover.suspend(cx);
+                    }
+                    if this.active && this.stage_mode == ImmersiveStageMode::Classic {
+                        cx.notify();
+                    }
+                }
                 if next_style!=this.player_style {
                     this.player_style=next_style;
                     this.overflow_hide_task=None;
@@ -1862,6 +1897,8 @@ impl ImmersiveView {
                 cover_in_transition: false,
                 stage_mode: ImmersiveStageMode::Classic,
                 original_stage: Default::default(),
+                dynamic_cover: Default::default(),
+                dynamic_artwork_enabled,
                 classic_visible,
                 classic_lyrics_visible,
                 comments_open:false,
@@ -2027,6 +2064,9 @@ impl ImmersiveView {
             return;
         }
         self.stage_mode = mode;
+        if mode != ImmersiveStageMode::Classic {
+            self.dynamic_cover.suspend(cx);
+        }
         self.original_stage.reset(cx);
         self.reset_comments(cx);
         self.favorite_popup.update(cx,|popup,cx|popup.reset(cx));
@@ -2042,9 +2082,58 @@ impl ImmersiveView {
 
     /// `Models::immersive` 在视图仍活着（住在 `MainWindow` 里）时被翻转为
     /// 开/关。
-    pub(super) fn lyric_context_open(&self,cx:&App)->bool {
-        self.active && self.stage_mode==ImmersiveStageMode::Classic && !self.comment_flip.sample().back
-            && self.classic_lyrics.read(cx).lyric_menu.is_some_and(|(_,_,_,open)|open)
+    pub(super) fn lyric_context_open(&self, cx: &App) -> bool {
+        if !self.active {
+            return false;
+        }
+        if self.stage_mode == ImmersiveStageMode::Original
+            && self.original_stage.popup.is_some()
+        {
+            return true;
+        }
+        self.stage_mode == ImmersiveStageMode::Classic
+            && !self.comment_flip.sample().back
+            && self
+                .classic_lyrics
+                .read(cx)
+                .lyric_menu
+                .is_some_and(|(_, _, _, open)| open)
+    }
+
+    /// Handles Escape / `AppBack` inside `OriginalStage`: closes an open popup first,
+    /// otherwise steps cleanly back to Classic Now Playing without exiting Now Playing.
+    pub(crate) fn handle_original_stage_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.active || self.stage_mode != ImmersiveStageMode::Original {
+            return false;
+        }
+        if self.original_stage.popup.is_some() {
+            self.original_stage_popup(None, cx);
+        } else {
+            self.set_stage_mode(ImmersiveStageMode::Classic, cx);
+        }
+        true
+    }
+
+    fn compute_backdrop_target(vw: f32, vh: f32, dpr: f32) -> (u32, u32) {
+        let (mut tw, mut th) = (
+            (vw * dpr).round().max(1.0),
+            (vh * dpr).round().max(1.0),
+        );
+        let long = tw.max(th);
+        if long > 2560.0 {
+            let k = 2560.0 / long;
+            tw = (tw * k).round().max(1.0);
+            th = (th * k).round().max(1.0);
+        }
+        (tw as u32, th as u32)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn prewarm_for_morph(&mut self, vw: f32, vh: f32, dpr: f32, cx: &mut Context<Self>) {
+        self.backdrop_target = Some(Self::compute_backdrop_target(vw, vh, dpr));
+        if self.active {
+            self.arm_backdrop(cx);
+        }
     }
 
     pub(crate) fn restore_focus_after_editor(&mut self, cx: &mut Context<Self>) {
@@ -2065,6 +2154,9 @@ impl ImmersiveView {
 
     pub(super) fn set_morph_presentation(&mut self, visible:bool, hide_cover:bool, cx:&mut Context<Self>) {
         self.set_active(visible,cx);
+        if !visible || hide_cover {
+            self.dynamic_cover.suspend(cx);
+        }
         if self.cover_in_transition != hide_cover {
             self.cover_in_transition=hide_cover;
             cx.notify();
@@ -2131,6 +2223,23 @@ impl ImmersiveView {
             let metadata = cx.global::<Models>().metadata.read(cx).clone();
             let _ = self.update_track_metadata(&metadata);
         }
+        // Validate preserved backdrop from previous close: keep immediately if
+        // the track is unchanged and still cached, otherwise clear before arming.
+        if self.backdrop_key != self.image_key {
+            self.backdrop_key = None;
+            self.backdrop_layers = [None, None];
+            self.ambient_palettes = [None, None];
+            self.backdrop_fade_started = None;
+        } else if self.background_style == NowPlayingBackgroundStyle::BlurredArtwork {
+            let still_cached = self.backdrop_layers[self.backdrop_active]
+                .as_ref()
+                .is_some_and(|(k, _, (w, h))| backdrop_cache_contains(k, *w, *h));
+            if !still_cached {
+                self.backdrop_key = None;
+                self.backdrop_layers = [None, None];
+                self.backdrop_fade_started = None;
+            }
+        }
         // 重进沉浸页：resolve 可能因签名守卫早退（同一首歌），这里兜底
         // 重新布防背景 settle（退出时已失显/中止）。
         self.arm_backdrop(cx);
@@ -2142,6 +2251,7 @@ impl ImmersiveView {
     }
 
     fn deactivate(&mut self, cx: &mut Context<Self>) {
+        self.dynamic_cover.reset(cx);
         if self.stage_mode==ImmersiveStageMode::Original {self.stage_mode=ImmersiveStageMode::Classic;self.original_stage.reset(cx);let pref=cx.global::<SettingsGlobal>().model.read(cx).interface.now_playing_background;self.set_background_style(if self.uses_overflow(){NowPlayingBackgroundStyle::BlurredArtwork}else{pref},cx);}
         self.reset_comments(cx);
         self.favorite_popup.update(cx,|popup,cx|popup.reset(cx));
@@ -2151,25 +2261,15 @@ impl ImmersiveView {
         self.media_info_open = false;
         self.sync_spectrum_viewers(cx);
         self.sync_classic_visible(cx);
-        // 退出沉浸页：取消解码任务并立即失显。已显示背景随元素 unmount
-        // 推进回收漏斗，短年龄门（大图 1s，2026-11-04 决议）后像素与瓦片
-        // 放行；背景缓存
-        // 收缩到仅当前歌曲一套（重进沉浸页秒开），预取图与上一首经漏斗
-        // 归还——普通模式下不为看不见的背景驻留 ~16MB（"退出界面即归
-        // 还"纪律的执行点）。预取记忆一并清除：收缩后记忆指向的条目可
-        // 能已被逐出，残留会让下次激活误信缓存命中而漏掉重预取。
-        // 未 detach 的 Task 置空即取消。
+        // 退出沉浸页：取消解码任务，保留当前槽的轻量键记录以便同曲重进时
+        // Frame 0 直接同步命中 BACKDROP_CACHE（keep=1 留存当前曲一套像素）。
+        // 淡出槽与在途预取立即释放。
         self.backdrop_task = None;
-        // 在途预取一并取消：否则预取完成后 backdrop_cache_insert 会把下
-        // 一首的大图写回刚被 shrink(1) 收缩的缓存（异步完成时序晚于本函数
-        // 的同步收缩），"退出界面即归还"落空；重进 activate 补预取时还会
-        // 与之同键双解码。
         if let Some(task) = self.prefetch_task.take() {
             task.abort();
         }
-        self.backdrop_key = None;
-        self.backdrop_layers = [None, None];
-        self.ambient_palettes = [None, None];
+        self.backdrop_layers[1 - self.backdrop_active] = None;
+        self.ambient_palettes[1 - self.backdrop_active] = None;
         self.backdrop_pending_arm = false;
         self.backdrop_fade_started = None;
         self.prefetched_art = None;
@@ -2344,6 +2444,7 @@ impl ImmersiveView {
         }
         let track_path = signature.1.clone();
         self.resolved_signature = Some(signature);
+        self.artwork_snapshot.set_track(track_path.as_deref());
 
         self.image_element_key += 1;
         self.track_name = None;
@@ -2604,6 +2705,52 @@ impl ImmersiveView {
         let pool = cx.global::<Pool>().0.clone();
         let armed_key = key.clone();
         let ambient = self.background_style == NowPlayingBackgroundStyle::DynamicFlow;
+
+        // Synchronous Frame-0 promotion when the exact backdrop is already in
+        // BACKDROP_CACHE (or when DynamicFlow can sample the live cover snapshot).
+        if !ambient && backdrop_cache_contains(&key, target_w, target_h) {
+            let had_visible = self.backdrop_layers[self.backdrop_active].is_some();
+            let incoming = 1 - self.backdrop_active;
+            self.backdrop_active = incoming;
+            if reduced_motion_enabled(cx) || !had_visible {
+                self.backdrop_layers[1 - incoming] = None;
+                self.ambient_palettes[1 - incoming] = None;
+                self.backdrop_fade_started = None;
+            } else {
+                self.backdrop_fade_started = Some(Instant::now());
+            }
+            self.backdrop_gen += 1;
+            self.backdrop_layers[incoming] = Some((key.clone(), self.backdrop_gen, (target_w, target_h)));
+            self.ambient_palettes[incoming] = None;
+            self.backdrop_key = Some(key);
+            cx.notify();
+            return;
+        }
+        if ambient {
+            let current_track_path = self.current_track.read(cx).as_ref().map(|t| t.get_path().clone());
+            if let Some(frame) = self
+                .artwork_snapshot
+                .for_current_track(&key, current_track_path.as_deref())
+                && let Some(palette) = ambient_cover_palette(&frame)
+            {
+                let had_visible = self.ambient_palettes[self.backdrop_active].is_some();
+                let incoming = 1 - self.backdrop_active;
+                self.backdrop_active = incoming;
+                if reduced_motion_enabled(cx) || !had_visible {
+                    self.backdrop_layers[1 - incoming] = None;
+                    self.ambient_palettes[1 - incoming] = None;
+                    self.backdrop_fade_started = None;
+                } else {
+                    self.backdrop_fade_started = Some(Instant::now());
+                }
+                self.backdrop_gen += 1;
+                self.backdrop_layers[incoming] = None;
+                self.ambient_palettes[incoming] = Some(palette);
+                self.backdrop_key = Some(key);
+                cx.notify();
+                return;
+            }
+        }
         self.backdrop_task = Some((
             armed_key,
             track_epoch,
@@ -2685,13 +2832,18 @@ impl ImmersiveView {
                             return;
                         }
                         let reduced_motion = reduced_motion_enabled(cx);
+                        let had_visible_backdrop = if ambient {
+                            this.ambient_palettes[this.backdrop_active].is_some()
+                        } else {
+                            this.backdrop_layers[this.backdrop_active].is_some()
+                        };
                         // 新图进入空闲槽（槽位翻转），旧图原地留作淡出层——
                         // 元素 id 与祖先路径全程不变，keyed state 不重建、不
-                        // 重解码。被覆盖的槽若有残留（上一次过渡被打断的图），
-                        // 其元素就地卸载进回收漏斗。reduced_motion 硬切。
+                        // 重解码。首次入场（从空背景到首张图）直接吸附，不做黑底渐显；
+                        // 仅曲目间切换才走 400ms crossfade。
                         let incoming = 1 - this.backdrop_active;
                         this.backdrop_active = incoming;
-                        if reduced_motion {
+                        if reduced_motion || !had_visible_backdrop {
                             this.backdrop_layers[1 - incoming] = None;
                             this.ambient_palettes[1 - incoming] = None;
                             this.backdrop_fade_started = None;
@@ -3306,6 +3458,7 @@ impl ImmersiveView {
         sample_rate: u32,
         duration_ms: u64,
         playing: bool,
+        dynamic_cover_frame: Option<Arc<gpui::RenderImage>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -3361,6 +3514,11 @@ impl ImmersiveView {
         let icon_soft = Rgba::new(0.94, 0.93, 0.94, 0.90);
         let icon_disabled = Rgba::new(1.0, 1.0, 1.0, 0.28);
 
+        let current_track_path = self
+            .current_track
+            .read(cx)
+            .as_ref()
+            .map(|t| t.get_path().clone());
         let cover_placeholder_size = (layout.cover_size * 0.28).clamp(24.0, 84.0);
         let artwork = if overflow {
             let r=geo.artwork;
@@ -3374,9 +3532,36 @@ impl ImmersiveView {
                 .child(icon(MUSIC).size(px(84.)).text_color(gpui::rgba(0xffffffe0)))
                 .when_some(image_key.clone(),|d,key|d.child(div().absolute().inset_0().overflow_hidden().child(
                     managed_image(("overflow-np-art",image_gen),key.clone()).uncached().thumb_max(bound)
-                        .fallback_frame(self.artwork_snapshot.for_key(&key))
+                        .fallback_frame(self.artwork_snapshot.for_current_track(&key, current_track_path.as_deref()))
+                        .capture_current(self.artwork_snapshot.clone())
                         .size_full().object_fit(ObjectFit::Cover).right_fade(1.)
-                ))).into_any_element()
+                )))
+                .when_some(
+                    dynamic_cover_frame.filter(|_| !self.cover_in_transition),
+                    |d, frame| {
+                        d.child(
+                            div().absolute().inset_0().overflow_hidden().child(
+                                canvas(
+                                    |_, _, _| (),
+                                    move |bounds, _, window, _| {
+                                        let image_bounds =
+                                            ObjectFit::Cover.get_bounds(bounds, frame.size(0));
+                                        let _ = window.paint_image_with_right_fade(
+                                            bounds,
+                                            image_bounds,
+                                            gpui::Corners::default(),
+                                            frame.clone(),
+                                            0,
+                                            1.0,
+                                        );
+                                    },
+                                )
+                                .size_full(),
+                            ),
+                        )
+                    },
+                )
+                .into_any_element()
         } else {
             let xlarge_bound = ((layout.cover_size * window.scale_factor()).ceil().max(512.0) as u32)
                 .next_power_of_two()
@@ -3387,12 +3572,17 @@ impl ImmersiveView {
             .size(px(layout.cover_size))
             .rounded(px(layout.cover_corner_radius))
             .overflow_hidden()
+            // Keep Classic artwork mounted during morph (like Overflow) so
+            // classic-np-art decodes during the 720ms flight and never flashes on Frame K.
+            .opacity(if self.cover_in_transition { 0.0 } else { 1.0 })
             .bg(gpui::rgb(0x8597a5))
-            .cursor_pointer()
             .flex()
             .items_center()
             .justify_center()
-            .on_click(|_, _, cx| set_immersive(false, cx))
+            .when(!self.cover_in_transition, |el| {
+                el.cursor_pointer()
+                    .on_click(|_, _, cx| set_immersive(false, cx))
+            })
             .child(
                 icon(MUSIC)
                     .size(px(cover_placeholder_size))
@@ -3407,14 +3597,34 @@ impl ImmersiveView {
                         .overflow_hidden()
                         .child(
                             managed_image(("classic-np-art", image_gen), key.clone())
-                                .fallback_frame(self.artwork_snapshot.for_key(&key))
+                                .fallback_frame(self.artwork_snapshot.for_current_track(&key, current_track_path.as_deref()))
+                                .capture_current(self.artwork_snapshot.clone())
                                 .thumb_max(xlarge_bound)
                                 .size_full()
                                 .rounded(px(layout.cover_corner_radius))
                                 .object_fit(ObjectFit::Cover),
                         ),
                 )
-            }).into_any_element() };
+            })
+            .when_some(
+                dynamic_cover_frame.filter(|_| !self.cover_in_transition),
+                |el, frame| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(layout.cover_corner_radius))
+                            .overflow_hidden()
+                            .child(
+                                gpui::img(frame)
+                                    .size_full()
+                                    .rounded(px(layout.cover_corner_radius))
+                                    .object_fit(ObjectFit::Cover),
+                            ),
+                    )
+                },
+            )
+            .into_any_element() };
 
         let favorite_anchor=if overflow{(geo.favorite.x,geo.favorite.y+geo.favorite.h)}else{
             (layout.panel_x+layout.title_area_width-2.*layout.title_action_size-layout.title_action_gap,
@@ -3730,9 +3940,7 @@ impl ImmersiveView {
                     .w(px(layout.controls_width))
                     .flex()
                     .justify_center()
-                    .child(if self.cover_in_transition {
-                        div().size(px(layout.cover_size)).into_any_element()
-                    } else { artwork }),
+                    .child(artwork),
             )
             .child(title_area)
             .child(
@@ -3983,17 +4191,11 @@ impl Render for ImmersiveView {
         {
             let dpr = window.scale_factor();
             let vp = window.viewport_size();
-            let (mut tw, mut th) = (
-                (vp.width.as_f32() * dpr).round().max(1.0),
-                (vp.height.as_f32() * dpr).round().max(1.0),
-            );
-            let long = tw.max(th);
-            if long > 2560.0 {
-                let k = 2560.0 / long;
-                tw = (tw * k).round().max(1.0);
-                th = (th * k).round().max(1.0);
-            }
-            self.backdrop_target = Some((tw as u32, th as u32));
+            self.backdrop_target = Some(Self::compute_backdrop_target(
+                vp.width.as_f32(),
+                vp.height.as_f32(),
+                dpr,
+            ));
             if self.backdrop_pending_arm {
                 self.arm_backdrop(cx);
             }
@@ -4073,20 +4275,50 @@ impl Render for ImmersiveView {
         let text_secondary = theme.text_secondary;
         let image_gen = self.image_element_key;
 
+        let has_backdrop_image = self.backdrop_layers[self.backdrop_active].is_some()
+            || self.backdrop_layers[1 - self.backdrop_active].is_some();
+        let blurred_mode = self.background_style == NowPlayingBackgroundStyle::BlurredArtwork;
+        let blur_radius = if self.stage_mode == ImmersiveStageMode::Original {
+            80.0
+        } else if overflow {
+            viewport.width.as_f32() * 0.045
+        } else {
+            56.0
+        };
         let backdrop = div()
             .absolute()
             .inset_0()
             .overflow_hidden()
             .when(dynamic, |surface| surface.child(self.ambient_field.clone()))
             .when(!dynamic, |surface| {
-                surface.child(self.backdrop_layer(
-                    1 - self.backdrop_active,
-                    (1.0 - fade_progress).clamp(0.0, 1.0),
-                )).child(self.backdrop_layer(self.backdrop_active, fade_progress.clamp(0.0, 1.0)))
+                // Keep wrapper element ancestry identical across transition frames so
+                // backdrop_layer keyed states never reset. During morph, apply element
+                // blur to the artwork itself instead of backdrop_blur so GPUI never
+                // captures and smears the bright Library UI behind opacity(detail_alpha).
+                surface.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .when(
+                            blurred_mode && has_backdrop_image && self.cover_in_transition,
+                            |el| el.bg(Rgba::new(0.02, 0.02, 0.03, 1.0)).blur(px(blur_radius)),
+                        )
+                        .child(self.backdrop_layer(
+                            1 - self.backdrop_active,
+                            (1.0 - fade_progress).clamp(0.0, 1.0),
+                        ))
+                        .child(self.backdrop_layer(
+                            self.backdrop_active,
+                            fade_progress.clamp(0.0, 1.0),
+                        )),
+                )
             })
-            .when(self.background_style == NowPlayingBackgroundStyle::BlurredArtwork, |surface| {
-                surface.child(div().absolute().inset_0().backdrop_blur(px(if self.stage_mode==ImmersiveStageMode::Original{80.}else if overflow{viewport.width.as_f32()*0.045}else{56.})))
-            });
+            .when(
+                blurred_mode && has_backdrop_image && !self.cover_in_transition,
+                |surface| {
+                    surface.child(div().absolute().inset_0().backdrop_blur(px(blur_radius)))
+                },
+            );
         // 整体暗度：Classic 模式对齐 ArtworkBackground.qml 柔和氛围遮罩，保持清晰对比但不压黑右半区。
         let (v_top, v_bottom, r_left, r_right) = if self.background_style == NowPlayingBackgroundStyle::DynamicFlow {
             (0.14, 0.18, 0.08, 0.24)
@@ -4998,11 +5230,63 @@ impl Render for ImmersiveView {
             None
         };
 
+        let dynamic_cover_allowed = cfg!(windows)
+            && self.active
+            && self.stage_mode == ImmersiveStageMode::Classic
+            && !self.cover_in_transition
+            && !reduced_motion
+            && self.dynamic_artwork_enabled
+            && *self.playback_state.read(cx) != PlaybackState::Stopped;
+        let dynamic_cover_frame = if dynamic_cover_allowed {
+            let track_path = self
+                .current_track
+                .read(cx)
+                .as_ref()
+                .map(|t| t.get_path().clone());
+            let title = self.track_name.clone().unwrap_or_default();
+            let artist = self.artist_name.clone().unwrap_or_default();
+            let album = self.album_name.clone().unwrap_or_default();
+            self.dynamic_cover.render(
+                self.track_epoch,
+                track_path,
+                title.as_ref(),
+                artist.as_ref(),
+                album.as_ref(),
+                window,
+                cx,
+            )
+        } else {
+            self.dynamic_cover.suspend_with_window(window, cx);
+            None
+        };
+
         let mut root = div()
             .id("immersive-view")
             .key_context("Immersive")
             .track_focus(&self.focus_handle)
             .role(gpui::Role::Region)
+            .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
+                let mods = &e.keystroke.modifiers;
+                if e.keystroke.key == "escape"
+                    && !mods.control
+                    && !mods.alt
+                    && !mods.shift
+                    && !mods.platform
+                    && this.handle_original_stage_escape(cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(
+                |this, _: &crate::ui::components::modal::CloseModal, _, cx| {
+                    if this.stage_mode == ImmersiveStageMode::Original
+                        && this.original_stage.popup.is_some()
+                    {
+                        this.original_stage_popup(None, cx);
+                        cx.stop_propagation();
+                    }
+                },
+            ))
             .relative()
             .size_full()
             .overflow_hidden()
@@ -5028,6 +5312,7 @@ impl Render for ImmersiveView {
                     sample_rate,
                     duration_ms,
                     playing,
+                    dynamic_cover_frame,
                     window,
                     cx,
                 );

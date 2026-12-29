@@ -512,21 +512,26 @@ impl Lyrics {
     }
 
     /// One blocking job per local cache miss. Prefer a saved LRC (including
-    /// explicit plain text) and use a matching tag only to recover word spans.
+    /// explicit plain text), then sibling word-timed YRC/QRC sidecars, and use
+    /// a matching tag only to recover word spans or as embedded fallback.
     fn read_local_lyrics(path: &std::path::Path) -> Option<CachedLyric> {
         use crate::ui::library::track_editor_io::playback_embedded_lyrics;
-        use meliora_core::media::text::read_local_lrc;
+        use meliora_core::media::text::{read_local_lrc, read_local_qrc, read_local_yrc};
         if let Some(raw) = read_local_lrc(path) {
             let mut parsed = parse_lyrics(&raw);
             if let Some(rows) = parsed.as_mut()
                 && rows.iter().any(|r| !r.text.is_empty() && r.words.is_empty())
                 && let Some(tag) = playback_embedded_lyrics(path)
-                && (tag.contains('<') || tag.contains("[awlrc:"))
+                && (tag.contains('<') || tag.contains('(') || tag.contains("[awlrc:"))
                 && let Some(full) = parse_lyrics(&tag)
             {
                 lrc::restore_matching_timing(rows, full);
             }
             return Some((Some(raw), parsed.map(Arc::new)));
+        }
+        if let Some(raw) = read_local_yrc(path).or_else(|| read_local_qrc(path)) {
+            let parsed = parse_lyrics(&raw).map(Arc::new);
+            return Some((Some(raw), parsed));
         }
         let raw = playback_embedded_lyrics(path)?;
         let parsed = parse_lyrics(&raw).map(Arc::new);
@@ -1892,13 +1897,17 @@ enum FollowTarget {
     Target(Pixels),
 }
 
-/// 统一歌词解析：先按 LRC，再按 KRC 明文；无时间行返回 `None`。
+/// 统一歌词解析：优先保留真实逐字时间（AWLRC / Kuwo / LX / YRC / QRC），
+/// 再回退普通 LRC 与 KRC 明文；无时间行返回 `None`。
 /// 不伪造缺失的逐字时间：普通 LRC 保持 `words` 为空并按整行呈现，只有真实
-/// 携带字级时间标签的歌词（如 KRC）才保留 `words`。
+/// 携带字级时间标签的歌词（如 YRC/QRC/KRC/LX/增强 LRC）才保留 `words`。
 pub(crate) fn parse_lyrics(content: &str) -> Option<Vec<LrcLine>> {
     lrc::parse_awlrc_bundle(content)
         .or_else(|| lrc::parse_kuwo_timed(content))
-        .or_else(|| lrc::parse_source_lyrics(content, Some(content)))
+        .or_else(|| lrc::parse_lxlyric(content))
+        .or_else(|| lrc::parse_yrc(content))
+        .or_else(|| lrc::parse_qrc(content))
+        .or_else(|| lrc::parse_lrc(content))
         .or_else(|| krc::parse_krc(content))
 }
 
@@ -2049,4 +2058,57 @@ async fn original_local_lyric_priority_keeps_matched_text_and_krc_fallback() {
     let (_,lines)=Lyrics::load_lyrics_off_thread(&pool,other).await;
     assert_eq!(lines.unwrap()[0].text.as_str(),"fallback");
     assert!(krc.exists()); // Never remove the owner's old sidecar.
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn local_yrc_qrc_and_encrypted_krc1_sidecars_load_word_timings() {
+    use flate2::{Compression, write::ZlibEncoder};
+    use meliora_library::testing::create_test_pool;
+    use std::io::Write;
+    let (dir, pool) = create_test_pool("listenfree-local-word-sidecars").await;
+
+    let yrc_track = dir.join("song_yrc.flac");
+    std::fs::write(
+        yrc_track.with_extension("yrc"),
+        "[1000,1500](1000,400,0)你(1400,500,-1)好",
+    )
+    .unwrap();
+    let (_, yrc_lines) = Lyrics::load_lyrics_off_thread(&pool, yrc_track).await;
+    let yrc_lines = yrc_lines.unwrap();
+    assert_eq!(yrc_lines[0].text.as_str(), "你好");
+    assert_eq!(yrc_lines[0].words.len(), 2);
+    assert_eq!(yrc_lines[0].words[1].time_ms, 1400);
+
+    let qrc_track = dir.join("song_qrc.flac");
+    std::fs::write(
+        qrc_track.with_extension("qrc"),
+        "[2000,1800]星(2000,600)河(2600,700)",
+    )
+    .unwrap();
+    let (_, qrc_lines) = Lyrics::load_lyrics_off_thread(&pool, qrc_track).await;
+    let qrc_lines = qrc_lines.unwrap();
+    assert_eq!(qrc_lines[0].text.as_str(), "星河");
+    assert_eq!(qrc_lines[0].words.len(), 2);
+    assert_eq!(qrc_lines[0].words[1].duration_ms, 700);
+
+    let krc_track = dir.join("song_krc1.flac");
+    let krc_plain = "[3000,1600]<0,500,0>天<500,600,0>空\n";
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(krc_plain.as_bytes()).unwrap();
+    let compressed = enc.finish().unwrap();
+    let key: [u8; 16] = [
+        64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105,
+    ];
+    let mut krc1 = b"krc1".to_vec();
+    for (i, b) in compressed.into_iter().enumerate() {
+        krc1.push(b ^ key[i % key.len()]);
+    }
+    std::fs::write(krc_track.with_extension("krc"), krc1).unwrap();
+    let (_, krc_lines) = Lyrics::load_lyrics_off_thread(&pool, krc_track).await;
+    let krc_lines = krc_lines.unwrap();
+    assert_eq!(krc_lines[0].text.as_str(), "天空");
+    assert_eq!(krc_lines[0].words.len(), 2);
+    assert_eq!(krc_lines[0].words[1].time_ms, 3500);
+    assert_eq!(krc_lines[0].words[1].duration_ms, 600);
 }

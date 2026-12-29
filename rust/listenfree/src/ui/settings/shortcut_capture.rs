@@ -62,7 +62,6 @@ use gpui::{
 
 use crate::ui::{
     components::{icons::icon, tooltip::build_tooltip},
-    theme::Theme,
     util::reduced_motion_enabled,
 };
 
@@ -79,11 +78,6 @@ const LISTENFREE_CLOSE_ICON: &str = "!bundled:icons/listenfree-close.svg";
 
 /// Callback invoked when the user emits an explicit shortcut intent to Dot.
 pub type ShortcutIntentHandler = Box<dyn Fn(ShortcutIntent, &mut Window, &mut App) + 'static>;
-
-fn is_dark_theme(theme: &Theme) -> bool {
-    let bg = theme.background_primary;
-    0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
-}
 
 /// Converts a GPUI `KeyDownEvent` into the device-independent model event.
 /// NOTE: `ev.keystroke.modifiers.platform` maps to Windows/Meta (`MOD_WIN`) on
@@ -350,6 +344,7 @@ pub struct ShortcutSettingsSection {
 
 impl ShortcutSettingsSection {
     pub fn new(snapshot: ShortcutHostSnapshot, chinese: bool, cx: &mut Context<Self>) -> Self {
+        meliora_ui_core::canvas_background::observe_palette(cx, |_, cx| cx.notify()).detach();
         let app_on = snapshot.application_enabled;
         let global_on = snapshot.global_enabled;
         Self {
@@ -1333,7 +1328,8 @@ impl Render for ShortcutSettingsSection {
             window.request_animation_frame();
         }
 
-        let palette = ShortcutPalette::for_theme(is_dark_theme(cx.global::<Theme>()));
+        let palette =
+            ShortcutPalette::for_theme(meliora_ui_core::canvas_background::is_dark_canvas(cx));
         let chinese = self.session.is_chinese();
         let viewport = window.viewport_size();
         let viewport_w = f32::from(viewport.width);

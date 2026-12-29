@@ -160,6 +160,117 @@ pub(super) async fn restore_playlists(
     }
     Ok(touched)
 }
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct DevicePathsBackup {
+    #[serde(
+        rename = "scanningPaths",
+        alias = "libraryFolders",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub(super) scanning_paths: Vec<String>,
+    #[serde(
+        rename = "downloadDirectory",
+        alias = "downloadFolder",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) download_directory: Option<String>,
+}
+
+impl DevicePathsBackup {
+    pub(super) fn is_empty(&self) -> bool {
+        self.scanning_paths.is_empty() && self.download_directory.is_none()
+    }
+
+    pub(super) fn has_for(&self, ids: &[String]) -> bool {
+        (selected("library", ids) && !self.scanning_paths.is_empty())
+            || (selected("download", ids) && self.download_directory.is_some())
+    }
+}
+
+fn valid_device_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let path = Path::new(trimmed);
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+pub(super) fn resolve_device_paths(
+    backup: &DevicePathsBackup,
+    ids: &[String],
+    create_missing: bool,
+) -> (Vec<camino::Utf8PathBuf>, Option<std::path::PathBuf>) {
+    if !create_missing {
+        return (Vec::new(), None);
+    }
+    let mut scanning_paths = Vec::new();
+    if selected("library", ids) {
+        for raw in &backup.scanning_paths {
+            if !valid_device_path(raw) {
+                continue;
+            }
+            let p = Path::new(raw);
+            let ready = if p.is_dir() {
+                true
+            } else if !p.exists() {
+                fs::create_dir_all(p).is_ok()
+            } else {
+                false
+            };
+            if ready {
+                let resolved = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+                if let Ok(utf8) = camino::Utf8PathBuf::try_from(resolved)
+                    && !scanning_paths.contains(&utf8)
+                {
+                    scanning_paths.push(utf8);
+                }
+            }
+        }
+    }
+    let mut download_dir = None;
+    if selected("download", ids)
+        && let Some(raw) = backup.download_directory.as_deref()
+        && valid_device_path(raw)
+    {
+        let p = Path::new(raw);
+        let ready = if p.is_dir() {
+            true
+        } else if !p.exists() {
+            fs::create_dir_all(p).is_ok()
+        } else {
+            false
+        };
+        if ready {
+            download_dir = Some(p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
+        }
+    }
+    (scanning_paths, download_dir)
+}
+
+pub(super) fn apply_resolved_device_paths(
+    settings: &mut Settings,
+    scanning_paths: Vec<camino::Utf8PathBuf>,
+    download_directory: Option<std::path::PathBuf>,
+) -> bool {
+    let mut library_changed = false;
+    for path in scanning_paths {
+        if !settings.scanning.paths.contains(&path) {
+            settings.scanning.paths.push(path);
+            library_changed = true;
+        }
+    }
+    if let Some(dir) = download_directory {
+        settings.download.folder = Some(dir);
+    }
+    library_changed
+}
+
 const LIMIT: usize = 2 * 1024 * 1024;
 type Values = Map<String, Value>;
 type Result<T> = std::result::Result<T, &'static str>;
@@ -177,6 +288,7 @@ macro_rules! booleans {
             "playback", "playback.transition.smart", playback.smart_transition;
             "playback", "playback.clearShuffleHistory", playback.clear_shuffle_history;
             "playback", "playback.preventSystemSleep", playback.prevent_idle;
+            "appearance", "appearance.dynamicArtworkEnabled", interface.dynamic_artwork_enabled;
             "appearance", "lyrics.currentLineScaleEnabled", interface.lyrics_current_line_scale;
             "appearance", "lyrics.inactiveBlurEnabled", interface.lyrics_inactive_blur;
             "appearance", "lyrics.springScrollingEnabled", interface.lyrics_spring_scrolling;
@@ -195,6 +307,8 @@ macro_rules! booleans {
             "download", "download.embedContent.Lyrics", download.embed_lyrics;
             "download", "download.embedContent.Artist", download.embed_artist;
             "download", "download.embedContent.Album", download.embed_album;
+            "download", "download.tryAlternateSource", download.try_alternate_source;
+            "backup", "settingsBackup.includeDevicePaths", interface.backup_include_device_paths;
             "other", "search.focusOnLaunch", interface.focus_search_on_launch;
             "other", "list.rememberScrollPosition", interface.remember_scroll_position;
             "other", "window.askBeforeClosing", interface.ask_before_closing;
@@ -248,6 +362,7 @@ fn category(key: &str) -> Option<&'static str> {
         | "background.autoBlurPx"
         | "background.blur"
         | "background.type" => Some("appearance"),
+        "settingsBackup.devicePathHandling" => Some("backup"),
         "appearance.mode" | "window.closeAction" | "tray.iconStyle" => Some("other"),
         _ => None,
     }
@@ -384,6 +499,14 @@ fn values(s: &Settings) -> Values {
         }),
     );
     add("tray.iconStyle",json!(s.interface.tray_icon_style.setting_value()));
+    add(
+        "settingsBackup.devicePathHandling",
+        json!(if s.interface.backup_device_path_handling == "Create" {
+            "Create"
+        } else {
+            "Ignore"
+        }),
+    );
     for action in ShortcutAction::ALL {
         let i = action.index();
         let binding = if i < 5 {
@@ -570,6 +693,9 @@ fn set(s: &mut Settings, key: &str, v: &Value) -> Result<()> {
             s.interface.close_to_tray =
                 enum_text(v, &["Quit", "MinimizeToTray"])? == "MinimizeToTray"
         }
+        "settingsBackup.devicePathHandling" => {
+            s.interface.backup_device_path_handling = enum_text(v, &["Ignore", "Create"])?.into()
+        }
         _ => {
             let action = ShortcutAction::from_key(key).ok_or("unsupported setting")?;
             let text = v
@@ -619,7 +745,33 @@ pub(super) fn export_bytes_with_playlists(
     if !font_available {
         v.remove("ui.fontFamily");
     }
-    if v.is_empty() && !(include_playlists && playlists.is_some()) {
+    let device_paths = if s.interface.backup_include_device_paths {
+        let scanning_paths = if selected("library", ids) {
+            s.scanning
+                .paths
+                .iter()
+                .map(|p| p.as_str().to_owned())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let download_directory = if selected("download", ids) {
+            s.download
+                .folder
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+        let dp = DevicePathsBackup {
+            scanning_paths,
+            download_directory,
+        };
+        (!dp.is_empty()).then_some(dp)
+    } else {
+        None
+    };
+    if v.is_empty() && !(include_playlists && playlists.is_some()) && device_paths.is_none() {
         return Err("no implemented settings in selection");
     }
     let mut root = json!({
@@ -630,11 +782,15 @@ pub(super) fn export_bytes_with_playlists(
         "categories": ids,
         "settings": v
     });
-    if include_playlists
-        && let Some(entries) = playlists
-        && let Some(obj) = root.as_object_mut()
-    {
-        obj.insert("playlists".to_owned(), json!(entries));
+    if let Some(obj) = root.as_object_mut() {
+        if include_playlists
+            && let Some(entries) = playlists
+        {
+            obj.insert("playlists".to_owned(), json!(entries));
+        }
+        if let Some(dp) = device_paths {
+            obj.insert("devicePaths".to_owned(), json!(dp));
+        }
     }
     serde_json::to_vec_pretty(&root).map_err(|_| "cannot serialize backup")
 }
@@ -684,6 +840,7 @@ pub(super) fn export_file(path: &Path, bytes: &[u8]) -> Result<()> {
 pub(super) struct Pending {
     values: Values,
     playlists: Vec<PlaylistBackupEntry>,
+    device_paths: DevicePathsBackup,
     ignored: usize,
 }
 impl Pending {
@@ -705,6 +862,24 @@ impl Pending {
         } else {
             None
         }
+    }
+
+    pub(super) fn device_paths_for(&self, ids: &[String]) -> Option<DevicePathsBackup> {
+        if !self.device_paths.has_for(ids) {
+            return None;
+        }
+        Some(DevicePathsBackup {
+            scanning_paths: if selected("library", ids) {
+                self.device_paths.scanning_paths.clone()
+            } else {
+                Vec::new()
+            },
+            download_directory: if selected("download", ids) {
+                self.device_paths.download_directory.clone()
+            } else {
+                None
+            },
+        })
     }
 
     pub(super) fn has_settings_for(&self, ids: &[String]) -> bool {
@@ -752,6 +927,23 @@ impl Pending {
                     .map(str::to_owned)
                     .unwrap_or_else(|| v.to_string())
             ))
+        }
+        if !self.device_paths.is_empty() {
+            if !self.device_paths.scanning_paths.is_empty() {
+                out.push_str(&format!(
+                    "[{}] {} ({})\n",
+                    if chinese { "本机路径" } else { "Device paths" },
+                    if chinese { "音乐目录" } else { "Music folders" },
+                    self.device_paths.scanning_paths.len()
+                ));
+            }
+            if self.device_paths.download_directory.is_some() {
+                out.push_str(&format!(
+                    "[{}] {}\n",
+                    if chinese { "本机路径" } else { "Device paths" },
+                    if chinese { "下载目录" } else { "Download folder" }
+                ));
+            }
         }
         for pl in &self.playlists {
             out.push_str(&format!(
@@ -867,12 +1059,38 @@ fn inspect(bytes: &[u8]) -> Result<Pending> {
             }
         }
     }
-    if values.is_empty() && playlists.is_empty() {
+    let mut device_paths = DevicePathsBackup::default();
+    if let Some(raw_dp) = d.get("devicePaths") {
+        if let Ok(parsed) = serde_json::from_value::<DevicePathsBackup>(raw_dp.clone()) {
+            if selected("library", &ids) {
+                for raw in parsed.scanning_paths.into_iter().take(128) {
+                    if valid_device_path(&raw) {
+                        device_paths.scanning_paths.push(raw);
+                    } else {
+                        ignored += 1;
+                    }
+                }
+            } else {
+                ignored += parsed.scanning_paths.len();
+            }
+            if let Some(raw_dl) = parsed.download_directory {
+                if selected("download", &ids) && valid_device_path(&raw_dl) {
+                    device_paths.download_directory = Some(raw_dl);
+                } else {
+                    ignored += 1;
+                }
+            }
+        } else {
+            ignored += 1;
+        }
+    }
+    if values.is_empty() && playlists.is_empty() && device_paths.is_empty() {
         return Err("no implemented settings in backup");
     }
     Ok(Pending {
         values,
         playlists,
+        device_paths,
         ignored,
     })
 }
@@ -1236,5 +1454,69 @@ mod tests {
         let restored = pending.playlists_for(&ids(&[CATEGORY_PLAYLISTS])).unwrap();
         assert_eq!(restored, entries);
         assert!(pending.preview(true).contains("My Mix"));
+    }
+    #[test]
+    fn dynamic_artwork_and_alternate_source_round_trip() {
+        let mut s = Settings::default();
+        assert!(s.interface.dynamic_artwork_enabled);
+        assert!(s.download.try_alternate_source);
+        s.interface.dynamic_artwork_enabled = false;
+        s.download.try_alternate_source = false;
+        let raw = export_bytes(&s, &ids(&["appearance", "download"]), true).unwrap();
+        let imported = inspect(&raw)
+            .unwrap()
+            .apply(&Settings::default(), &ids(&["appearance", "download"]))
+            .unwrap();
+        assert!(!imported.interface.dynamic_artwork_enabled);
+        assert!(!imported.download.try_alternate_source);
+        let restored = reset(&imported, &ids(&["appearance", "download"])).unwrap();
+        assert!(restored.interface.dynamic_artwork_enabled);
+        assert!(restored.download.try_alternate_source);
+    }
+    #[test]
+    fn device_paths_export_and_import_respects_ignore_vs_create() {
+        let root = std::env::temp_dir().join(format!(
+            "listenfree-device-paths-test-{:032x}",
+            rand::random::<u128>()
+        ));
+        let music_dir = root.join("music");
+        let dl_dir = root.join("downloads");
+        let mut source = Settings::default();
+        source.interface.backup_include_device_paths = true;
+        source.interface.backup_device_path_handling = "Create".into();
+        source
+            .scanning
+            .paths
+            .push(camino::Utf8PathBuf::try_from(music_dir.clone()).unwrap());
+        source.download.folder = Some(dl_dir.clone());
+        let raw = export_bytes(&source, &ids(&["library", "download", "backup"]), true).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("devicePaths"));
+        let pending = inspect(&raw).unwrap();
+        assert!(pending.device_paths_for(&ids(&["library", "download"])).is_some());
+
+        // "Ignore" mode must not create directories or modify local paths.
+        let (ignored_scan, ignored_dl) = resolve_device_paths(
+            pending.device_paths_for(&ids(&["library", "download"])).as_ref().unwrap(),
+            &ids(&["library", "download"]),
+            false,
+        );
+        assert!(ignored_scan.is_empty() && ignored_dl.is_none());
+        assert!(!music_dir.exists() && !dl_dir.exists());
+
+        // "Create" mode creates missing folders and applies valid local paths.
+        let (created_scan, created_dl) = resolve_device_paths(
+            pending.device_paths_for(&ids(&["library", "download"])).as_ref().unwrap(),
+            &ids(&["library", "download"]),
+            true,
+        );
+        assert_eq!(created_scan.len(), 1);
+        assert!(created_dl.is_some());
+        assert!(music_dir.is_dir() && dl_dir.is_dir());
+        let mut receiver = Settings::default();
+        assert!(apply_resolved_device_paths(&mut receiver, created_scan, created_dl));
+        assert_eq!(receiver.scanning.paths.len(), 1);
+        assert!(receiver.download.folder.is_some());
+        let _ = fs::remove_dir_all(&root);
     }
 }

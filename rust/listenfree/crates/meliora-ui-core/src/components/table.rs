@@ -24,6 +24,7 @@ use crate::{
         uniform_grid::uniform_grid,
     },
     models::Models,
+    selection::{TrackSelectionState, is_primary_modifier},
     theme::Theme,
     util::{create_or_retrieve_view, prune_views},
 };
@@ -141,7 +142,7 @@ where
     /// 预先算好一次，而不是每帧用 `format!` 生成元素 id。
     horizontal_scroll_id: SharedString,
     focus_handle: FocusHandle,
-    selected_id: Entity<Option<i64>>,
+    selection: Entity<TrackSelectionState<T::Identifier>>,
     list_focused: Entity<bool>,
     /// Wrapped in Rc<RefCell<...>> so Table keeps `#[derive(Clone)]`.
     focus_subscriptions: Rc<RefCell<Vec<Subscription>>>,
@@ -198,10 +199,12 @@ where
     }
 
     fn publish_rows(&mut self,items:Arc<Vec<T::Identifier>>,suggestions:Vec<String>,cx:&mut Context<Self>){
-        if T::song_row_layout(false).is_some()
-            && let Some(sel)=*self.selected_id.read(cx)
-            && !items.iter().any(|id|T::selection_key(id)==Some(sel)){
-            self.selected_id.update(cx,|slot,cx|{*slot=None;cx.notify();});
+        if T::song_row_layout(false).is_some() {
+            self.selection.update(cx, |sel, cx| {
+                if sel.retain_visible(&items) {
+                    cx.notify();
+                }
+            });
         }
         self.items=Some(items);
         self.route_load_pending=false;
@@ -413,7 +416,7 @@ where
                 list_horizontal_scroll_handle,
                 horizontal_scroll_id,
                 focus_handle: cx.focus_handle(),
-                selected_id: cx.new(|_| None),
+                selection: cx.new(|_| TrackSelectionState::new()),
                 list_focused: cx.new(|_| false),
                 focus_subscriptions: Rc::new(RefCell::new(Vec::new())),
                 song_layout_compact: false,
@@ -427,6 +430,16 @@ where
 
     pub fn row_count(&self) -> Option<usize> {
         self.items.as_ref().map(|items| items.len())
+    }
+
+    pub fn clear_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        self.selection.update(cx, |sel, cx| {
+            let cleared = sel.clear();
+            if cleared {
+                cx.notify();
+            }
+            cleared
+        })
     }
 
     fn set_song_layout_compact(&mut self, compact: bool, cx: &mut Context<Self>) {
@@ -446,7 +459,7 @@ where
     fn handle_song_key_down(
         &mut self,
         ev: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(layout) = T::song_row_layout(self.song_layout_compact) else {
@@ -456,11 +469,31 @@ where
             return;
         };
 
-        let current = (*self.selected_id.read(cx)).and_then(|sel| {
-            items
-                .iter()
-                .position(|id| T::selection_key(id) == Some(sel))
-        });
+        let mods = ev.keystroke.modifiers;
+        let ctrl = is_primary_modifier(mods.control, mods.platform);
+        let shift = mods.shift;
+        let alt = mods.alt;
+
+        if ctrl && !shift && !alt && ev.keystroke.key.eq_ignore_ascii_case("a") {
+            self.selection.update(cx, |sel, cx| {
+                if sel.select_all(&items) {
+                    cx.notify();
+                }
+            });
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+
+        if ev.keystroke.key == "escape" && !mods.modified() {
+            if self.clear_selection(cx) {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        let current = self.selection.read(cx).focus_index(&items);
         let viewport_h: f32 = self
             .list_vertical_scroll_handle
             .0
@@ -473,7 +506,7 @@ where
 
         let Some(action) = T::resolve_song_nav_action(
             &ev.keystroke.key,
-            ev.keystroke.modifiers.modified(),
+            ctrl || alt,
             current,
             items.len(),
             viewport_h,
@@ -484,26 +517,23 @@ where
 
         match action {
             SongNavAction::MoveTo(next_idx) => {
-                if let Some(target_id) = items.get(next_idx) {
-                    let next_key = T::selection_key(target_id);
-                    self.selected_id.update(cx, |slot, cx| {
-                        if *slot != next_key {
-                            *slot = next_key;
+                if items.get(next_idx).is_some() {
+                    self.selection.update(cx, |sel, cx| {
+                        if sel.navigate(next_idx, shift, &items) {
                             cx.notify();
                         }
                     });
                     self.list_vertical_scroll_handle
                         .scroll_to_item(next_idx, ScrollStrategy::Nearest);
+                    window.prevent_default();
+                    cx.stop_propagation();
                 }
             }
             SongNavAction::ActivateSelected => {
+                if shift {
+                    return;
+                }
                 let Some(idx) = current else {
-                    self.selected_id.update(cx, |slot, cx| {
-                        if slot.is_some() {
-                            *slot = None;
-                            cx.notify();
-                        }
-                    });
                     return;
                 };
                 if let Some(target_id) = items.get(idx)
@@ -519,10 +549,10 @@ where
                         cx.defer(move |cx| on_select(cx, &target_id));
                     }
                 }
+                window.prevent_default();
+                cx.stop_propagation();
             }
         }
-
-        cx.stop_propagation();
     }
 
     pub fn get_scroll_offset(&self, cx: &App) -> f32 {
@@ -1257,7 +1287,7 @@ where
                     let list_horizontal_scroll_handle = self.list_horizontal_scroll_handle.clone();
                     let prefetch_state = self.prefetch_state.clone();
                     let song_compact = self.song_layout_compact;
-                    let selected_id = self.selected_id.clone();
+                    let selection = self.selection.clone();
                     let list_focused = self.list_focused.clone();
                     let table_focus_handle = self.focus_handle.clone();
 
@@ -1367,7 +1397,8 @@ where
                                                             Some(SongItemState {
                                                                 row_index: idx,
                                                                 compact: song_compact,
-                                                                selected_id: selected_id.clone(),
+                                                                selection: selection.clone(),
+                                                                items: items.clone(),
                                                                 list_focused: list_focused.clone(),
                                                                 table_focus_handle:
                                                                     table_focus_handle.clone(),

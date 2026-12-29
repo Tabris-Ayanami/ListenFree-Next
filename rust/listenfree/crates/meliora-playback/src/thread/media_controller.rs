@@ -110,15 +110,17 @@ impl MediaController {
                 && !cancelled()
                 && access.can_resolve_queue_marker()
                 && access.validate_path(path)
-                && let Some(fresh) = refresh.and_then(|resolve| resolve())
+                && let Some(fresh) = refresh.as_ref().and_then(|resolve| resolve())
                 && !cancelled()
                 && fresh.as_os_str() != path.as_os_str()
                 && access.can_resolve_queue_marker()
                 && access.validate_path(&fresh)
             {
-                // Consume the one renewal allowance. No recursion, third GET
-                // or ambient cache fallback if the replacement also expires.
-                let second = open_http_media_with_access(&fresh, None, false, access);
+                // Consume the one open-time renewal allowance (no recursive
+                // third open GET or ambient cache fallback), while keeping the
+                // refresh hook attached to the opened stream so mid-stream
+                // expiry after a long pause can still self-heal.
+                let second = open_http_media_with_access(&fresh, refresh.clone(), false, access);
                 (second.map(Some), Some(fresh))
             } else {
                 (first.map(Some), None)

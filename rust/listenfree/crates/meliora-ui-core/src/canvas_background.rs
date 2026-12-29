@@ -106,6 +106,7 @@ pub fn detail_morph_active() -> bool {
 fn regular_canvas(cx: &App) -> bool {
     let Some(models) = cx.try_global::<crate::models::Models>() else { return true; };
     if *models.immersive.read(cx) && !DETAIL_MORPH_ACTIVE.load(Ordering::Relaxed) { return false; }
+    if *models.settings_open.read(cx) { return true; }
     let s = &cx.global::<SettingsGlobal>().model.read(cx).interface;
     !(s.album_layout == meliora_settings::interface::AlbumLayout::Mosaic
         && models.switcher_model.read(cx).current() == crate::navigation::ViewSwitchMessage::Albums)
@@ -173,8 +174,14 @@ pub fn is_dark_canvas(cx: &App) -> bool {
 /// panel capture, even if the projected palette remains enabled.
 pub fn artwork_panel_glass(cx: &App) -> bool {
     regular_canvas(cx) && cx.try_global::<CanvasBackground>().is_some_and(|v| {
-        matches!(v.spec.mode, BackgroundMode::AutoCover | BackgroundMode::Image)
-            && v.artwork_rgb.is_some() && v.spec.mask < 100
+        matches!(
+            v.spec.mode,
+            BackgroundMode::AutoCover
+                | BackgroundMode::Image
+                | BackgroundMode::Video
+                | BackgroundMode::Wallpaper
+        ) && v.artwork_rgb.is_some()
+            && v.spec.mask < 100
     })
 }
 pub fn sidebar_tint(cx: &App) -> Option<Rgba> {

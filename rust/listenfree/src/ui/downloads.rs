@@ -1,9 +1,10 @@
 //! Original AppShell.qml download specification popup + DownloadPanel.qml.
 //! Formal catalog identity and bounded workers, no ambient stream downloads.
 mod worker;
-use gpui::{App,AppContext,Context,Entity,Global,FocusHandle,Render,Window,IntoElement,AnyElement,
-    InteractiveElement,StatefulInteractiveElement,Styled,ParentElement,FontWeight,UniformListScrollHandle,
-    uniform_list,div,px,rgb,prelude::FluentBuilder};
+use gpui::{AnyElement,App,AppContext,ClickEvent,ColorExt,Context,Div,Entity,FocusHandle,FontWeight,Global,
+    InteractiveElement,IntoElement,ParentElement,Render,SharedString,Stateful,
+    StatefulInteractiveElement,Styled,UniformListScrollHandle,Window,div,prelude::FluentBuilder,
+    px,rgba,uniform_list};
 use meliora_core::{media::authorized_download::{DownloadError,DownloadResult,ResumeSlot,ResumeSnapshot},
     online_sources::{OnlineIdentity,lx_resolver::{self,AuthorizedLxTrack,LxQuality},catalog_search::{CatalogItem,CatalogProvider}}};
 use meliora_library::mixed_playlist::OnlineTrackRef;
@@ -291,14 +292,38 @@ pub(crate) fn can_request(provider:CatalogProvider,cx:&App)->bool{
     enabled(cx)&&if provider==CatalogProvider::Bilibili{mixed_catalog::playback_available(provider,cx)}
         else{!lx_resolver::download_qualities(provider).is_empty()}
 }
+pub(crate) fn item_can_download(item:&CatalogItem,cx:&App)->bool{
+    let identity_ready=item.provider==CatalogProvider::Bilibili||lx_resolver::catalog_identity_available(item);
+    identity_ready&&can_request(item.provider,cx)
+}
+fn lx_track_supports(track:&OnlineTrackRef,quality:DownloadQuality)->bool{
+    let Some(value)=quality.lx_value()else{return false;};
+    mixed_catalog::to_catalog(track).is_some_and(|item|
+        item.provider!=CatalogProvider::Bilibili
+            &&lx_resolver::download_qualities(item.provider).contains(&value)
+            &&lx_resolver::catalog_quality_available(&item,value))
+}
 fn specs(tracks:&[OnlineTrackRef],cx:&App)->Vec<DownloadQuality>{
     if tracks.is_empty()||!enabled(cx){return vec![];}
     if tracks.iter().all(|t|t.provider=="bili"){
         return if can_request(CatalogProvider::Bilibili,cx){vec![DownloadQuality::Auto]}else{vec![]};
     }
     [DownloadQuality::Standard,DownloadQuality::Medium,DownloadQuality::High,DownloadQuality::Flac].into_iter()
-        .filter(|q|tracks.iter().all(|t|mixed_catalog::to_catalog(t).is_some_and(|item|
-            lx_resolver::download_qualities(item.provider).contains(&q.lx_value().unwrap_or(""))&&lx_resolver::catalog_quality_available(&item,q.lx_value().unwrap_or(""))))).collect()
+        .filter(|&q|tracks.iter().any(|t|lx_track_supports(t,q))).collect()
+}
+fn resolve_track_quality(track:&OnlineTrackRef,requested:DownloadQuality,allow_fallback:bool,cx:&App)->Option<DownloadQuality>{
+    if track.provider=="bili"{
+        return can_request(CatalogProvider::Bilibili,cx).then_some(DownloadQuality::Auto);
+    }
+    if lx_track_supports(track,requested){return Some(requested);}
+    if !allow_fallback{return None;}
+    let fallback:&[DownloadQuality]=match requested{
+        DownloadQuality::Flac=>&[DownloadQuality::High,DownloadQuality::Medium,DownloadQuality::Standard],
+        DownloadQuality::High=>&[DownloadQuality::Medium,DownloadQuality::Standard],
+        DownloadQuality::Medium=>&[DownloadQuality::Standard],
+        DownloadQuality::Standard|DownloadQuality::Auto=>&[],
+    };
+    fallback.iter().copied().find(|&q|lx_track_supports(track,q))
 }
 fn authority(track:&OnlineTrackRef,quality:DownloadQuality,cx:&App)->Option<OnlineIdentity>{
     let item=mixed_catalog::to_catalog(track)?;
@@ -341,20 +366,34 @@ impl DownloadHost{
     fn refresh(&self,cx:&mut Context<Self>){if self.drawer_open||self.picker.is_some()||self.deleting.is_some(){cx.notify();}}
     fn close_drawer(&mut self,cx:&mut Context<Self>){self.drawer_open=false;self.deleting=None;cx.notify();cx.refresh_windows();}
     fn dismiss_picker(&mut self,cx:&mut Context<Self>){self.picker=None;cx.notify();}
+    // Enqueues one or more selected online tracks using a single quality choice.
+    // Respects `DownloadSettings::limit()` via `pump()`; `DownloadSettings::try_alternate_source`
+    // remains intentionally uninvoked until an independently authorized secondary source exists.
     fn add(&mut self,q:DownloadQuality,cx:&mut Context<Self>){
         if !self.history_loaded{toast(cx,"正在读取下载记录，请稍候","Loading download history; please wait");return;}
         let Some(picker)=self.picker.take()else{return;};
         if !specs(&picker.tracks,cx).contains(&q){toast(cx,"音源规格或授权已经变化","Source specification or authorization changed");cx.notify();return;}
-        let mut added=0;
+        let batch=picker.tracks.len()>1;
+        let mut added=0usize;
         for track in picker.tracks{
             if self.records.len()>=MAX_JOBS{toast(cx,"下载记录已达上限，请清空不需要的记录","Download history is full; clear unneeded records");break;}
             if self.records.iter().any(|r|r.track.provider==track.provider&&r.track.catalog_id==track.catalog_id&&!matches!(r.state,JobState::Completed|JobState::Cancelled)){continue;}
-            let Some(identity)=authority(&track,q,cx)else{continue;};
+            let Some(effective_q)=resolve_track_quality(&track,q,batch,cx)else{continue;};
+            let Some(identity)=authority(&track,effective_q,cx)else{continue;};
             let id=self.next_id;if id==u64::MAX{break;}self.next_id+=1;
-            self.records.insert(0,Record{id,track,quality:q,state:JobState::Queued,received:0,total:None,file:None,notice:None,resume:None});
+            self.records.insert(0,Record{id,track,quality:effective_q,state:JobState::Queued,received:0,total:None,file:None,notice:None,resume:None});
             self.queued.insert(id,identity);added+=1;
         }
-        if added>0{self.persist(cx);self.pump(cx);toast(cx,"已添加下载任务","Download tasks added");}
+        if added>0{
+            self.persist(cx);self.pump(cx);
+            if added>1{
+                let zh_msg=format!("已添加 {added} 首下载任务");
+                let en_msg=format!("Added {added} download tasks");
+                mixed_catalog::toast(cx,&zh_msg,&en_msg);
+            }else{
+                toast(cx,"已添加下载任务","Download task added");
+            }
+        }
         else{toast(cx,"没有新增可授权的下载任务","No new authorized download tasks");}
         cx.notify();
     }
@@ -555,37 +594,256 @@ fn recycle_file(file:&CompletedFile)->bool{
 #[cfg(not(windows))]
 fn recycle_file(_file:&CompletedFile)->bool{false}
 
-fn round_button(id:impl Into<gpui::ElementId>,glyph:&'static str,label:&'static str,size:f32,enabled:bool,cx:&App)->gpui::Stateful<gpui::Div>{
-    let theme=meliora_ui_core::canvas_background::glass_theme(cx).clone();
-    div().id(id).size(px(size)).rounded_full().flex().items_center().justify_center().flex_shrink_0().tooltip(build_tooltip(label))
-        .when(enabled,|d|d.cursor_pointer().hover(|d|d.bg(theme.nav_button_hover)).active(|d|d.bg(theme.nav_button_active)))
-        .when(!enabled,|d|d.opacity(0.4))
-        .child(icon(glyph).size(px(18.)).text_color(theme.text))
+fn header_pill_button(
+    id: &'static str,
+    label: SharedString,
+    enabled: bool,
+    theme: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let bg = if enabled {
+        theme.button_secondary
+    } else {
+        theme.background_tertiary
+    };
+    let border = if enabled {
+        theme.button_secondary_border
+    } else {
+        theme.border_color
+    };
+    let text = if enabled {
+        theme.button_secondary_text
+    } else {
+        theme.text_disabled
+    };
+    let hover_bg = theme.button_secondary_hover;
+    let hover_border = theme.button_secondary_border_hover;
+    let active_bg = theme.button_secondary_active;
+
+    let mut pill = div()
+        .id(id)
+        .h(px(30.0))
+        .px(px(12.0))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(15.0))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(text)
+        .whitespace_nowrap()
+        .child(label);
+
+    if enabled {
+        pill = pill
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+            .active(move |s| s.bg(active_bg))
+            .on_click(on_click);
+    } else {
+        pill = pill.opacity(0.45).cursor_default();
+    }
+
+    pill
 }
-fn render_row(record:Record,host:gpui::WeakEntity<DownloadHost>,cx:&App)->AnyElement{
-    let z=zh(cx);let theme=meliora_ui_core::canvas_background::glass_theme(cx);
-    let id=record.id;
-    let mut status=record.state.label(z).to_owned();
-    if record.received>0{status.push_str(&format!(" · {:.1} MB",record.received as f64/1048576.));}
-    if let Some(notice)=record.notice{status.push_str(" · ");status.push_str(notice.label(z));}
-    let progress=record.total.filter(|t|*t>0).map_or(0.,|t|(record.received as f32/t as f32).clamp(0.,1.));
-    let glyph=if record.state==JobState::Completed{FOLDER}else if record.state.stoppable(){PAUSE}else{PLAY};
-    let label=if record.state==JobState::Completed{l(z,"打开文件位置","Show in folder")}else if record.state.stoppable(){l(z,"暂停","Pause")}else{l(z,"继续","Resume")};
-    let enabled=record.state!=JobState::Finalizing;
-    let a=host.clone();let b=host;
-    let cover=record.track.artwork.as_deref().map(|url|crate::ui::search::online_catalog::render_catalog_cover(&format!("download-cover-{id}"),url,43.,7.,96))
-        .unwrap_or_else(||div().size(px(43.)).rounded(px(7.)).bg(theme.elevated_background).flex().items_center().justify_center().child(icon(LISTENFREE_MUSIC).size(px(20.))).into_any_element());
-    div().h(px(84.)).pb(px(5.)).w_full().child(div().id(("download-row",id)).h(px(79.)).w_full().rounded(px(11.)).bg(theme.elevated_background)
-        .flex().items_center().pl(px(10.)).pr(px(7.)).gap(px(12.))
-        .child(cover)
-        .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(5.))
-            .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).truncate().child(record.track.title))
-            .child(div().text_size(px(10.)).text_color(theme.text_secondary).truncate().child(status))
-            .child(div().w_full().h(px(3.)).rounded(px(2.)).bg(theme.border_color)
-                .child(div().h_full().w(gpui::relative(progress)).rounded(px(2.)).bg(theme.text_link))))
-        .child(div().flex().gap(px(1.))
-            .child(round_button(("download-action",id),glyph,label,32.,enabled,cx).when(enabled,|d|d.on_click(move|_,_,cx|{let _=a.update(cx,|this,cx|this.action(id,cx));})))
-            .child(round_button(("download-remove",id),CROSS,l(z,"移除","Remove"),32.,enabled,cx).when(enabled,|d|d.on_click(move|_,_,cx|{let _=b.update(cx,|this,cx|this.remove(id,cx));})))))
+
+fn compact_icon_button(
+    id: impl Into<gpui::ElementId>,
+    glyph: &'static str,
+    label: &'static str,
+    size: f32,
+    icon_size: f32,
+    radius: f32,
+    enabled: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let hover_bg = theme.nav_button_hover;
+    let active_bg = theme.nav_button_active;
+    let glyph_color = theme.text_secondary;
+    div()
+        .id(id)
+        .size(px(size))
+        .rounded(px(radius))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .tooltip(build_tooltip(label))
+        .when(enabled, |d| {
+            d.cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .active(move |s| s.bg(active_bg))
+        })
+        .when(!enabled, |d| d.opacity(0.35).cursor_default())
+        .child(icon(glyph).size(px(icon_size)).text_color(glyph_color))
+}
+
+fn render_row(record: Record, host: gpui::WeakEntity<DownloadHost>, cx: &App) -> AnyElement {
+    let z = zh(cx);
+    let theme = meliora_ui_core::canvas_background::theme(cx).clone();
+    let id = record.id;
+    let mut status = record.state.label(z).to_owned();
+    if record.received > 0 {
+        status.push_str(&format!(" · {:.1} MB", record.received as f64 / 1048576.));
+    }
+    if let Some(notice) = record.notice {
+        status.push_str(" · ");
+        status.push_str(notice.label(z));
+    }
+    let progress = record
+        .total
+        .filter(|t| *t > 0)
+        .map_or(0., |t| (record.received as f32 / t as f32).clamp(0., 1.));
+    let show_progress = !matches!(record.state, JobState::Completed | JobState::Cancelled);
+    let glyph = if record.state == JobState::Completed {
+        FOLDER
+    } else if record.state.stoppable() {
+        PAUSE
+    } else {
+        PLAY
+    };
+    let label = if record.state == JobState::Completed {
+        l(z, "打开文件位置", "Show in folder")
+    } else if record.state.stoppable() {
+        l(z, "暂停", "Pause")
+    } else {
+        l(z, "继续", "Resume")
+    };
+    let enabled = record.state != JobState::Finalizing;
+    let a = host.clone();
+    let b = host;
+    let row_hover_bg = theme.queue_item_hover;
+    let row_active_bg = theme.queue_item_active;
+    let cover = record
+        .track
+        .artwork
+        .as_deref()
+        .map(|url| {
+            crate::ui::search::online_catalog::render_catalog_cover(
+                &format!("download-cover-{id}"),
+                url,
+                40.,
+                7.,
+                96,
+            )
+        })
+        .unwrap_or_else(|| {
+            div()
+                .size(px(40.))
+                .rounded(px(7.))
+                .bg(theme.album_art_background)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    icon(LISTENFREE_MUSIC)
+                        .size(px(16.))
+                        .text_color(theme.text_disabled),
+                )
+                .into_any_element()
+        });
+    div()
+        .h(px(70.))
+        .py(px(2.))
+        .w_full()
+        .child(
+            div()
+                .id(("download-row", id))
+                .h(px(66.))
+                .w_full()
+                .rounded(px(10.))
+                .hover(move |s| s.bg(row_hover_bg))
+                .active(move |s| s.bg(row_active_bg))
+                .flex()
+                .items_center()
+                .px(px(10.))
+                .gap(px(10.))
+                .child(cover)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .truncate()
+                                .child(record.track.title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme.text_secondary)
+                                .truncate()
+                                .child(status),
+                        )
+                        .when(show_progress, |col| {
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .h(px(2.5))
+                                    .mt(px(2.))
+                                    .rounded_full()
+                                    .bg(theme.border_color)
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(gpui::relative(progress))
+                                            .rounded_full()
+                                            .bg(theme.text_link),
+                                    ),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .child(
+                            compact_icon_button(
+                                ("download-action", id),
+                                glyph,
+                                label,
+                                28.,
+                                16.,
+                                8.,
+                                enabled,
+                                &theme,
+                            )
+                            .when(enabled, |d| {
+                                d.on_click(move |_, _, cx| {
+                                    let _ = a.update(cx, |this, cx| this.action(id, cx));
+                                })
+                            }),
+                        )
+                        .child(
+                            compact_icon_button(
+                                ("download-remove", id),
+                                CROSS,
+                                l(z, "移除", "Remove"),
+                                28.,
+                                15.,
+                                8.,
+                                enabled,
+                                &theme,
+                            )
+                            .when(enabled, |d| {
+                                d.on_click(move |_, _, cx| {
+                                    let _ = b.update(cx, |this, cx| this.remove(id, cx));
+                                })
+                            }),
+                        ),
+                ),
+        )
         .into_any_element()
 }
 
@@ -609,41 +867,65 @@ impl Render for DownloadHost{
         }
         if visible{
             cx.global::<ModalActive>().mark(window.window_handle().window_id());
-            let width=450f32.min(window.viewport_size().width.as_f32());
-            let theme=meliora_ui_core::canvas_background::glass_theme(cx).clone();
-            let glass=meliora_ui_core::glass::Material::Sheet;
-            let fg=theme.text;let dark=0.2126*fg.red+0.7152*fg.green+0.0722*fg.blue>=0.5;
-            let base=if dark{0x27313a}else{0xf5f7f9};
-            let count=self.records.len();let weak=cx.weak_entity();
+            let width=390f32.min(window.viewport_size().width.as_f32());
+            let theme=meliora_ui_core::canvas_background::theme(cx).clone();
+            let count=self.records.len();
+            let has_stoppable=self.history_loaded&&self.records.iter().any(|r|r.state.stoppable());
+            let has_records=self.history_loaded&&count>0;
+            let count_text:SharedString=if z{format!("{count} 项").into()}else if count==1{"1 item".into()}else{format!("{count} items").into()};
+            let weak=cx.weak_entity();
             let list=uniform_list("downloadTaskList",count,move|range,_,cx|{
                 let Some(host)=weak.upgrade()else{return Vec::<AnyElement>::new();};
                 let rows=range.filter_map(|i|host.read(cx).records.get(i).cloned()).collect::<Vec<_>>();
                 rows.into_iter().map(|r|render_row(r,weak.clone(),cx)).collect()
             }).track_scroll(&self.scroll).size_full();
             root=root
-                .child(div().id("download-mask").absolute().inset_0().occlude().on_scroll_wheel(|_,_,cx|cx.stop_propagation())
+                .child(div().id("download-mask").absolute().top(px(58.)).left_0().right_0().bottom_0().occlude()
+                    .bg(rgba(0x00000048)).opacity(phase)
+                    .on_scroll_wheel(|_,_,cx|cx.stop_propagation())
                     .on_click(cx.listener(|this,_,_,cx|this.close_drawer(cx))))
-                .child(div().id("downloadPanel").absolute().top(px(60.)).bottom_0().right(px(-width*(1.-phase))).w(px(width))
-                    .occlude().border_l_1().border_color(theme.border_color)
-                    .backdrop_filter(glass.filters()).bg(glass.tint_color(rgb(base))).text_color(theme.text)
-                    .flex().flex_col().overflow_hidden()
-                    .child(div().relative().h(px(65.)).flex_shrink_0()
-                        .child(div().absolute().left(px(22.)).top(px(20.)).text_size(px(23.)).font_weight(FontWeight::SEMIBOLD).child(l(z,"下载管理","Downloads")))
-                        .child(div().absolute().right(px(14.)).top(px(16.)).child(round_button("download-panel-close",CROSS,l(z,"关闭","Close"),34.,true,cx).on_click(cx.listener(|this,_,_,cx|this.close_drawer(cx))))))
-                    .child(div().h(px(45.)).flex_shrink_0().pl(px(20.)).flex().gap(px(12.)).items_start()
-                        .child(button().style(ButtonStyle::Regular).id("download-pause-all").child(l(z,"全部暂停","Pause all")).on_click(cx.listener(|this,_,_,cx|this.pause_all(cx))))
-                        .child(button().style(ButtonStyle::Regular).id("download-clear-records").child(l(z,"清空记录","Clear records")).on_click(cx.listener(|this,_,_,cx|this.clear_records(cx)))))
-                    .child(div().h(px(28.)).pl(px(22.)).text_size(px(11.)).text_color(theme.text_secondary).child(l(z,"按添加时间排序 · 清空记录保留文件","By added time · clearing records keeps files")))
-                    .child(div().flex_1().min_h(px(0.)).px(px(12.)).pb(px(12.)).relative()
-                        .when(count==0,|d|d.flex().items_center().justify_center().child(div().text_color(theme.text_secondary).child(if self.history_loaded{l(z,"暂无下载任务","No download tasks")}else{l(z,"正在读取下载记录…","Loading download history…")})))
+                .child(div().id("downloadPanel").absolute().top(px(58.)).bottom_0().right(px(-width*(1.-phase))).w(px(width))
+                    .rounded_tl(px(20.)).rounded_bl(px(20.)).overflow_hidden()
+                    .border_1().border_color(theme.border_color)
+                    .opacity(0.82+0.18*phase).occlude()
+                    .backdrop_filter(crate::ui::controls::island_glass_filters())
+                    .bg(theme.background_secondary.opacity(0.86)).text_color(theme.text)
+                    .flex().flex_col()
+                    .child(div().w_full().flex_shrink_0().px(px(20.)).pt(px(14.)).pb(px(12.)).flex().flex_col().gap(px(10.))
+                        .child(div().w_full().flex().items_center().justify_between().gap(px(8.))
+                            .child(div().flex().items_baseline().min_w(px(0.)).overflow_hidden()
+                                .child(div().flex_shrink_0().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(theme.text).whitespace_nowrap().child(l(z,"下载管理","Downloads")))
+                                .child(div().ml(px(9.)).flex_shrink_0().text_size(px(12.)).text_color(theme.text_secondary).whitespace_nowrap().child(count_text)))
+                            .child(compact_icon_button("download-panel-close",CROSS,l(z,"关闭","Close"),28.,16.,14.,true,&theme)
+                                .on_click(cx.listener(|this,_,_,cx|this.close_drawer(cx)))))
+                        .child(div().w_full().flex().items_center().justify_between().gap(px(8.))
+                            .child(div().flex_1().min_w(px(0.)).text_size(px(11.)).text_color(theme.text_secondary).truncate().child(l(z,"按添加时间 · 清空保留文件","By added time · clear keeps files")))
+                            .child(div().flex().items_center().gap(px(7.)).flex_shrink_0()
+                                .child(header_pill_button("download-pause-all",l(z,"全部暂停","Pause all").into(),has_stoppable,&theme,cx.listener(|this,_,_,cx|{cx.stop_propagation();this.pause_all(cx);})))
+                                .child(header_pill_button("download-clear-records",l(z,"清空记录","Clear").into(),has_records,&theme,cx.listener(|this,_,_,cx|{cx.stop_propagation();this.clear_records(cx);}))))))
+                    .child(div().flex_shrink_0().mx(px(20.)).h(px(1.)).bg(theme.border_color))
+                    .child(div().flex_1().min_h(px(0.)).px(px(12.)).pt(px(8.)).pb(px(10.)).relative()
+                        .when(count==0,|d|d.flex().items_center().justify_center().child(div().text_size(px(13.)).text_color(theme.text_secondary).child(if self.history_loaded{l(z,"暂无下载任务","No download tasks")}else{l(z,"正在读取下载记录…","Loading download history…")})))
                         .when(count>0,|d|d.child(list))));
         }
         if let Some(picker)=self.picker.as_ref(){
-            let weak=cx.weak_entity();let options=picker.specs.clone();
+            let weak=cx.weak_entity();let options=picker.specs.clone();let batch_count=picker.tracks.len();
+            let picker_title:SharedString=if batch_count>1{
+                if z{format!("批量下载（{batch_count} 首）").into()}else{format!("Batch download ({batch_count} tracks)").into()}
+            }else{
+                l(z,"选择下载规格","Choose download quality").into()
+            };
+            let picker_subtitle:SharedString=if options.is_empty(){
+                l(z,"当前音源未提供这些歌曲的可用下载规格。请在设置中选择支持对应平台的音源。","No declared download quality for these tracks. Select a supported source in Settings.").into()
+            }else if batch_count>1{
+                l(z,"为选中的歌曲统一选择目标音质；不支持该音质的曲目将自动匹配最高可用音质。","Choose target quality for selected tracks; unsupported tracks fall back to their highest available quality.").into()
+            }else{
+                l(z,"按当前音源声明的能力提供选项，具体歌曲以解析结果为准。","Options follow the current source declaration; the resolved track must match.").into()
+            };
             root=root.child(modal().on_exit(move|_,cx|{let _=weak.update(cx,|this,cx|this.dismiss_picker(cx));})
                 .child(div().id("downloadSpecificationDialog").w(px(390.)).max_w_full().p(px(20.)).flex().flex_col().gap(px(12.))
-                    .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(l(z,"选择下载规格","Choose download quality")))
-                    .child(div().text_size(px(12.)).child(if options.is_empty(){l(z,"当前音源未提供这些歌曲的可用下载规格。请在设置中选择支持对应平台的音源。","No declared download quality for these tracks. Select a supported source in Settings.")}else{l(z,"按当前音源声明的能力提供选项，具体歌曲以解析结果为准。","Options follow the current source declaration; the resolved track must match.")}))
+                    .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(picker_title))
+                    .child(div().text_size(px(12.)).child(picker_subtitle))
                     .children(options.into_iter().map(|q|button().style(ButtonStyle::Regular).id(("download-quality",q as usize)).w_full().child(q.label(z)).on_click(cx.listener(move|this,_,_,cx|this.add(q,cx)))))
                     .child(button().style(ButtonStyle::Regular).id("download-picker-cancel").child(l(z,"取消","Cancel")).on_click(cx.listener(|this,_,_,cx|this.dismiss_picker(cx))))));
         }

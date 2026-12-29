@@ -9,7 +9,7 @@ use crate::ui::{
     components::icons::{
         LISTENFREE_HEART, LISTENFREE_HEART_FILLED, LISTENFREE_MUSIC, LISTENFREE_PLAY, icon,
     },
-    components::tooltip::build_tooltip,
+    library::context_menus::batch::{BatchContextMenuData, BatchMenuOverlay},
     models::Models,
 };
 use gpui::{
@@ -18,6 +18,9 @@ use gpui::{
     Window, div, prelude::FluentBuilder, px, rgba,
 };
 use meliora_library::mixed_playlist::{self, MixedPlaylistRow, OnlinePlaylistEntry};
+use meliora_ui_core::selection::{
+    TrackSelectionState, is_primary_modifier, should_activate_double_click,
+};
 use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub(crate) struct CatalogPlaylistDrag {
@@ -194,10 +197,11 @@ pub(super) fn render(
     playlist_id: i64,
     snapshot: Arc<Vec<MixedPlaylistRow>>,
     metrics: Entity<SongTableLayout>,
-    selected: Entity<Option<i64>>,
+    selection: Entity<TrackSelectionState<i64>>,
     focused: Entity<bool>,
     focus: FocusHandle,
     menu: Menu,
+    batch_menu: Entity<BatchMenuOverlay>,
     generation: u64,
     drag_manager: Entity<DragDropListManager>,
 ) -> AnyElement {
@@ -206,7 +210,7 @@ pub(super) fn render(
     let primary = theme.text;
     let secondary = theme.text_secondary;
     let key = -entry.id;
-    let selected_now = *selected.read(cx) == Some(key);
+    let selected_now = selection.read(cx).contains(&key);
     let focus_flag = *focused.read(cx);
     #[cfg(feature = "online_sources")]
     let identity_ready = entry.track.provider != "tx" || entry.track.source_fields.as_ref()
@@ -245,20 +249,15 @@ pub(super) fn render(
         .duration_ms
         .map(|ms| format!("{}:{:02}", ms / 60000, ms / 1000 % 60))
         .unwrap_or_default();
-    let select = move |window: &mut Window, cx: &mut App| {
-        selected.update(cx, |slot, cx| {
-            if *slot != Some(key) {
-                *slot = Some(key);
-                cx.notify();
-            }
-        });
-        focus.focus(window, cx);
-    };
-    let select = std::rc::Rc::new(select);
-    let select_row = select.clone();
-    let select_play = select.clone();
+    let selection_row = selection.clone();
+    let selection_play = selection.clone();
+    let selection_rclick = selection;
+    let focus_row = focus.clone();
+    let focus_play = focus.clone();
+    let focus_rclick = focus;
     let play_rows = snapshot.clone();
     let play_button_rows = snapshot.clone();
+    let rclick_rows = snapshot.clone();
     let title = entry.track.title.clone();
     let mut cover = div()
         .absolute()
@@ -399,8 +398,17 @@ pub(super) fn render(
             d.border_1().border_color(theme.text_link)
         })
         .on_click(move |event: &ClickEvent, window, cx| {
-            select_row(window, cx);
-            if event.click_count() > 1 {
+            let mods = event.modifiers();
+            let ctrl = is_primary_modifier(mods.control, mods.platform);
+            let shift = mods.shift;
+            let ordered: Vec<i64> = play_rows.iter().map(MixedPlaylistRow::selection_key).collect();
+            selection_row.update(cx, |sel, cx| {
+                if sel.click(key, ctrl, shift, &ordered) {
+                    cx.notify();
+                }
+            });
+            focus_row.focus(window, cx);
+            if should_activate_double_click(event.click_count(), ctrl, shift) {
                 activate(cx, &play_rows, key, true);
             }
         })
@@ -437,7 +445,12 @@ pub(super) fn render(
                 .when(can_play, |d| d.cursor_pointer())
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
-                    select_play(window, cx);
+                    selection_play.update(cx, |sel, cx| {
+                        if sel.select_single(key) {
+                            cx.notify();
+                        }
+                    });
+                    focus_play.focus(window, cx);
                     activate(cx, &play_button_rows, key, true);
                 })
                 .child(icon(LISTENFREE_PLAY).size(px(16.)).text_color(primary)),
@@ -500,60 +513,98 @@ pub(super) fn render(
                 .text_color(secondary)
                 .child(duration),
         );
-    #[cfg(feature = "online_sources")]
     {
+        #[cfg(feature = "online_sources")]
         let provider = entry.track.provider.clone();
+        #[cfg(feature = "online_sources")]
         let id = entry.track.catalog_id.clone();
+        #[cfg(feature = "online_sources")]
         let locale = if zh {
             SongContextLocale::Chinese
         } else {
             SongContextLocale::English
         };
+        #[cfg(feature = "online_sources")]
         let dark = (primary.red + primary.green + primary.blue) > 1.5;
+        #[cfg(not(feature = "online_sources"))]
+        let _ = (menu, zh);
+
         row = row.on_mouse_down(MouseButton::Right, move |ev, window, cx| {
             cx.stop_propagation();
-            select(window, cx);
-            let mut caps = SongContextCapabilities::online_metadata_only(locale);
-            caps.favorite = ActionCapability::Enabled;
-            caps.add_to_playlist = ActionCapability::Enabled;
-            caps.remove_from_playlist = ActionCapability::Enabled;
-            if can_download{caps.download=ActionCapability::Enabled;}
-            if can_play {
-                caps.play_now = ActionCapability::Enabled;
-                caps.play_next = ActionCapability::Enabled;
-                caps.add_to_queue = ActionCapability::Enabled;
-            }
-            menu.update(cx, |m, cx| {
-                m.sync_snapshot(
-                    Arc::new(SongContextSnapshot {
-                        generation,
-                        playlist_mode: true,
-                        locale,
-                        theme: SongContextTheme { dark_mode: dark },
-                        capabilities: caps,
-                        ..Default::default()
-                    }),
-                    cx,
-                );
-                let target = SongContextTarget::new(
-                    ProviderId::new(provider.as_str()),
-                    TrackStableId::new(id.clone()),
-                    idx,
-                    generation,
-                    SongTrackFlags::online(),
-                );
-                if m.open_at(ev.position.x.into(), ev.position.y.into(), target, cx)
-                    .is_ok()
-                {
-                    m.focus_handle().focus(window, cx);
+            selection_rclick.update(cx, |sel, cx| {
+                if sel.right_click(key) {
+                    cx.notify();
                 }
             });
-            window.refresh();
+            focus_rclick.focus(window, cx);
+
+            let is_multi = {
+                let sel = selection_rclick.read(cx);
+                sel.len() > 1 && sel.contains(&key)
+            };
+            if is_multi {
+                #[cfg(feature = "online_sources")]
+                menu.update(cx, |m, cx| {
+                    if m.is_open() {
+                        m.sync_snapshot(Arc::new(SongContextSnapshot::default()), cx);
+                    }
+                });
+                let batch_data = {
+                    let app: &App = cx;
+                    BatchContextMenuData::from_mixed_playlist(
+                        &rclick_rows,
+                        selection_rclick.read(app),
+                        playlist_id,
+                        app,
+                    )
+                };
+                batch_menu.update(cx, |bm, cx| bm.open_at(ev.position, batch_data, window, cx));
+                return;
+            }
+
+            batch_menu.update(cx, |bm, cx| bm.close(cx));
+            #[cfg(feature = "online_sources")]
+            {
+                let mut caps = SongContextCapabilities::online_metadata_only(locale);
+                caps.favorite = ActionCapability::Enabled;
+                caps.add_to_playlist = ActionCapability::Enabled;
+                caps.remove_from_playlist = ActionCapability::Enabled;
+                if can_download {
+                    caps.download = ActionCapability::Enabled;
+                }
+                if can_play {
+                    caps.play_now = ActionCapability::Enabled;
+                    caps.play_next = ActionCapability::Enabled;
+                    caps.add_to_queue = ActionCapability::Enabled;
+                }
+                menu.update(cx, |m, cx| {
+                    m.sync_snapshot(
+                        Arc::new(SongContextSnapshot {
+                            generation,
+                            playlist_mode: true,
+                            locale,
+                            theme: SongContextTheme { dark_mode: dark },
+                            capabilities: caps,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    let target = SongContextTarget::new(
+                        ProviderId::new(provider.as_str()),
+                        TrackStableId::new(id.clone()),
+                        idx,
+                        generation,
+                        SongTrackFlags::online(),
+                    );
+                    if m.open_at(ev.position.x.into(), ev.position.y.into(), target, cx)
+                        .is_ok()
+                    {
+                        m.focus_handle().focus(window, cx);
+                    }
+                });
+                window.refresh();
+            }
         });
-    }
-    #[cfg(not(feature = "online_sources"))]
-    {
-        let _ = (menu, generation, zh, playlist_id, select);
     }
     let drag_state = DragDropItemState::for_index(drag_manager.read(cx), idx);
     let drag_title: SharedString = entry.track.title.clone().into();

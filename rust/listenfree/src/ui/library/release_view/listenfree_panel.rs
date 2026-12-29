@@ -44,6 +44,9 @@ use gpui::{
 };
 use meliora_library::types::{Album, DBString, Track};
 use meliora_playback::interface::replace_queue;
+use meliora_ui_core::selection::{
+    TrackSelectionState, is_primary_modifier, should_activate_double_click,
+};
 
 use crate::ui::{
     components::{
@@ -62,7 +65,9 @@ use crate::ui::{
     library::{
         EscapeBack,
         context_menus::{
-            AlbumContextMenuContext, TrackContextMenuContext, album::AlbumContextMenu,
+            AlbumContextMenuContext, TrackContextMenuContext,
+            album::AlbumContextMenu,
+            batch::{BatchContextMenu, BatchContextMenuData},
             navigate_to_album_artists, play_from_track_listing, play_track_next,
             queue_items_from_tracks, track::TrackContextMenu,
         },
@@ -725,7 +730,21 @@ pub(crate) fn render_album_meta_column(
     }
 }
 
-pub(crate) fn render_close_button(m: &AlbumWindowLayout) -> AnyElement {
+/// Bottom scroll clearance so the floating playback island never covers the bottom track
+/// when `Release` draws beneath the playback island (`draws_under_playback_island`).
+pub(crate) const TRACK_LIST_BOTTOM_CLEARANCE: f32 = 112.0;
+
+pub(crate) fn render_track_list_bottom_clearance() -> AnyElement {
+    div()
+        .w_full()
+        .pb(px(TRACK_LIST_BOTTOM_CLEARANCE))
+        .into_any_element()
+}
+
+pub(crate) fn render_close_button(
+    m: &AlbumWindowLayout,
+    selection: Entity<TrackSelectionState<i64>>,
+) -> AnyElement {
     div()
         .id("release_close")
         .absolute()
@@ -740,7 +759,12 @@ pub(crate) fn render_close_button(m: &AlbumWindowLayout) -> AnyElement {
         .hover(|style| style.bg(rgba(layout::ACTION_HOVER_RGBA)))
         .active(|style| style.bg(rgba(layout::ACTION_PRESSED_RGBA)))
         .tooltip(build_tooltip(tr!("CLOSE_RELEASE_DETAIL")))
-        .on_click(|_, window, cx| {
+        .on_click(move |_, window, cx| {
+            selection.update(cx, |sel, cx| {
+                if sel.clear() {
+                    cx.notify();
+                }
+            });
             window.dispatch_action(Box::new(EscapeBack), cx);
         })
         .child(
@@ -917,8 +941,9 @@ pub(crate) struct ReleaseTrackRow {
     drag_data: TrackDragData,
     is_available: bool,
     is_liked: Option<i64>,
+    is_selected: bool,
     is_hovered: bool,
-    selected_track_id: Entity<Option<i64>>,
+    selection: Entity<TrackSelectionState<i64>>,
     table_focus_handle: FocusHandle,
     table_layout: Entity<ReleaseTableLayout>,
 }
@@ -934,15 +959,22 @@ impl ReleaseTrackRow {
         album_title: SharedString,
         album_artist: Option<DBString>,
         queue_tracks: Arc<Vec<Track>>,
-        selected_track_id: Entity<Option<i64>>,
+        selection: Entity<TrackSelectionState<i64>>,
         table_focus_handle: FocusHandle,
         table_layout: Entity<ReleaseTableLayout>,
     ) -> Entity<Self> {
         cx.new(|cx| {
             let track_id = track.id;
+            let is_selected = selection.read(cx).contains(&track_id);
             subscribe_liked_updates(cx, move |_| Some(track_id));
-            cx.observe(&selected_track_id, |_, _, cx| cx.notify())
-                .detach();
+            cx.observe(&selection, |this: &mut Self, model, cx| {
+                let now_selected = model.read(cx).contains(&this.track.id);
+                if now_selected != this.is_selected {
+                    this.is_selected = now_selected;
+                    cx.notify();
+                }
+            })
+            .detach();
             cx.observe(&table_layout, |_, _, cx| cx.notify()).detach();
 
             let ordinal_text =
@@ -976,8 +1008,9 @@ impl ReleaseTrackRow {
                 drag_data,
                 is_available,
                 is_liked,
+                is_selected,
                 is_hovered: false,
-                selected_track_id,
+                selection,
                 table_focus_handle,
                 table_layout,
             }
@@ -995,17 +1028,16 @@ impl HasLikedState for ReleaseTrackRow {
     }
 }
 
-fn select_track_and_focus(
-    selected_track_id: &Entity<Option<i64>>,
+fn select_single_track_and_focus(
+    selection: &Entity<TrackSelectionState<i64>>,
     track_id: i64,
     focus_handle: &FocusHandle,
     window: &mut Window,
     cx: &mut App,
 ) {
     focus_handle.focus(window, cx);
-    selected_track_id.update(cx, |slot, cx| {
-        if *slot != Some(track_id) {
-            *slot = Some(track_id);
+    selection.update(cx, |sel, cx| {
+        if sel.select_single(track_id) {
             cx.notify();
         }
     });
@@ -1105,7 +1137,7 @@ impl Render for ReleaseTrackRow {
         let track_id = self.track.id;
         let is_available = self.is_available;
         let is_liked = self.is_liked.is_some();
-        let is_selected = *self.selected_track_id.read(cx) == Some(track_id);
+        let is_selected = self.is_selected;
         let is_current = cx
             .global::<PlaybackInfo>()
             .current_track
@@ -1213,7 +1245,7 @@ impl Render for ReleaseTrackRow {
             );
 
         let number_or_play = if self.is_hovered {
-            let selected_track_id = self.selected_track_id.clone();
+            let selection = self.selection.clone();
             let focus_handle = self.table_focus_handle.clone();
             let track = self.track.clone();
             let queue_tracks = self.queue_tracks.clone();
@@ -1234,8 +1266,8 @@ impl Render for ReleaseTrackRow {
                         .when(is_available, |this| {
                             this.cursor_pointer().on_click(move |_, window, cx| {
                                 cx.stop_propagation();
-                                select_track_and_focus(
-                                    &selected_track_id,
+                                select_single_track_and_focus(
+                                    &selection,
                                     track_id,
                                     &focus_handle,
                                     window,
@@ -1338,8 +1370,11 @@ impl Render for ReleaseTrackRow {
                 ))
             });
 
-        let selected_track_id = self.selected_track_id.clone();
+        let selection = self.selection.clone();
+        let selection_for_rclick = self.selection.clone();
+        let selection_for_menu = self.selection.clone();
         let focus_handle = self.table_focus_handle.clone();
+        let focus_for_rclick = self.table_focus_handle.clone();
         let track_for_click = self.track.clone();
         let track_for_aux = self.track.clone();
         let queue_for_click = self.queue_tracks.clone();
@@ -1375,9 +1410,28 @@ impl Render for ReleaseTrackRow {
                     cx.notify();
                 }
             }))
+            .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                focus_for_rclick.focus(window, cx);
+                selection_for_rclick.update(cx, |sel, cx| {
+                    if sel.right_click(track_id) {
+                        cx.notify();
+                    }
+                });
+            })
             .on_click(move |ev: &ClickEvent, window, cx| {
-                select_track_and_focus(&selected_track_id, track_id, &focus_handle, window, cx);
-                if layout::should_play_on_click(ev.click_count(), is_available) {
+                let mods = ev.modifiers();
+                let ctrl = is_primary_modifier(mods.control, mods.platform);
+                let shift = mods.shift;
+                let ordered: Vec<i64> = queue_for_click.iter().map(|t| t.id).collect();
+                focus_handle.focus(window, cx);
+                selection.update(cx, |sel, cx| {
+                    if sel.click(track_id, ctrl, shift, &ordered) {
+                        cx.notify();
+                    }
+                });
+                if should_activate_double_click(ev.click_count(), ctrl, shift)
+                    && layout::should_play_on_click(ev.click_count(), is_available)
+                {
                     play_from_track_listing(
                         cx,
                         &track_for_click,
@@ -1474,6 +1528,26 @@ impl Render for ReleaseTrackRow {
         let row_with_menu = context(("release-song-context", track_id as u64))
             .with(row_inner)
             .menu_on_open(move |_, cx| {
+                let selected_tracks: Option<Vec<Track>> = {
+                    let sel = selection_for_menu.read(cx);
+                    if sel.len() > 1 && sel.contains(&track_id) {
+                        Some(
+                            queue_for_menu
+                                .iter()
+                                .filter(|t| sel.contains(&t.id))
+                                .cloned()
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    }
+                };
+                if let Some(selected_tracks) = selected_tracks
+                    && selected_tracks.len() > 1
+                {
+                    let batch_data = BatchContextMenuData::from_local_tracks(&selected_tracks, cx);
+                    return elevated_menu_element(cx, BatchContextMenu::new(batch_data));
+                }
                 let is_liked_live = is_song_liked(cx, track_for_menu.id);
                 let menu_context = TrackContextMenuContext {
                     show_go_to_album: false,

@@ -102,6 +102,24 @@ pub enum EditorArtworkRef {
     InternalUri(String),
 }
 
+/// Strips a Windows verbatim extended-length prefix (`\\?\`) ONLY when it
+/// immediately precedes a local drive root (`X:\...` or `X:/...`).
+/// UNC paths (`\\?\UNC\...`), Win32 device namespaces (`\\.\...`), and non-drive
+/// verbatim paths are returned unchanged.
+pub fn strip_windows_verbatim_drive(path: &str) -> &str {
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\')
+        {
+            return rest;
+        }
+    }
+    path
+}
+
 impl EditorArtworkRef {
     pub fn is_local_only(&self) -> bool {
         let value = match self {
@@ -122,16 +140,22 @@ impl EditorArtworkRef {
             }
             EditorArtworkRef::EmbeddedTrack(_) | EditorArtworkRef::ImagePath(_) => {
                 // Reject URI schemes, relative paths, UNC/mapped device names and
-                // Win32 device namespaces. Filesystem canonicalization and the
-                // actual local-file authorization remain the host's responsibility.
-                let bytes = value.as_bytes();
-                let posix = value.starts_with('/') && !value.starts_with("//");
+                // Win32 device namespaces, while permitting canonical Windows
+                // verbatim local-drive paths (`\\?\X:\...`) stored by the scanner.
+                // Filesystem canonicalization and actual local-file authorization
+                // remain the host's responsibility.
+                if value.contains('\0') {
+                    return false;
+                }
+                let candidate = strip_windows_verbatim_drive(value);
+                let bytes = candidate.as_bytes();
+                let posix = candidate.starts_with('/') && !candidate.starts_with("//");
                 let drive = bytes.len() >= 3
                     && bytes[0].is_ascii_alphabetic()
                     && bytes[1] == b':'
                     && matches!(bytes[2], b'/' | b'\\');
-                !value.contains('\0') && (posix || drive)
-            },
+                posix || drive
+            }
         }
     }
 
@@ -1321,9 +1345,39 @@ mod tests {
         assert!(!EditorArtworkRef::InternalUri("http://example.com/a.jpg".into()).is_local_only());
         assert!(!EditorArtworkRef::InternalUri("/music/a.png".into()).is_local_only());
         assert!(EditorArtworkRef::ImagePath(r"C:\Music\cover.jpg".into()).is_local_only());
-        for remote in ["ftp://example.com/a", "file:///etc/a", "//server/share/a",
-            r"\\server\share\a", r"\\?\UNC\server\share\a", "cover.jpg", "C:relative"] {
+        assert!(EditorArtworkRef::EmbeddedTrack(r"\\?\F:\Music\song.flac".into()).is_local_only());
+        assert!(EditorArtworkRef::ImagePath(r"\\?\C:\Users\me\cover.png".into()).is_local_only());
+        assert!(EditorArtworkRef::EmbeddedTrack(r"\\?\d:/Music/song.mp3".into()).is_local_only());
+        assert!(!EditorArtworkRef::InternalUri(r"\\?\F:\Music\song.flac".into()).is_local_only());
+        assert_eq!(
+            strip_windows_verbatim_drive(r"\\?\F:\Music\song.flac"),
+            r"F:\Music\song.flac"
+        );
+        assert_eq!(
+            strip_windows_verbatim_drive(r"\\?\UNC\server\share\a.flac"),
+            r"\\?\UNC\server\share\a.flac"
+        );
+        for remote in [
+            "ftp://example.com/a",
+            "file:///etc/a",
+            "//server/share/a",
+            r"\\server\share\a",
+            r"\\server\share\a.flac",
+            r"\\?\UNC\server\share\a",
+            r"\\?\UNC\server\share\a.flac",
+            r"\\?\unc\server\share\a.flac",
+            r"\\.\PhysicalDrive0",
+            r"\\.\C:\a.flac",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\a.flac",
+            r"\\?\F:relative.flac",
+            r"\\?\/etc/passwd",
+            "\\\\?\\F:\\Music\\bad\0.flac",
+            "cover.jpg",
+            "relative/song.flac",
+            "C:relative",
+        ] {
             assert!(!EditorArtworkRef::ImagePath(remote.into()).is_local_only(), "{remote}");
+            assert!(!EditorArtworkRef::EmbeddedTrack(remote.into()).is_local_only(), "{remote}");
         }
     }
 

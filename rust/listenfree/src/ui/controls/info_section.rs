@@ -173,6 +173,8 @@ impl InfoSection {
                 queue_artwork_path: None,
                 queue_item_subscription: None,
             };
+            info_section.current_artwork
+                .set_track(info_section.current_track_path.as_deref());
             info_section.update_track_metadata(&initial_metadata);
             #[cfg(feature = "kugou")]
             info_section.detect_online_track();
@@ -426,7 +428,8 @@ impl InfoSection {
         self.can_navigate_to_album = false;
         self.can_navigate_to_artist = false;
         self.is_liked = None;
-        self.current_artwork.clear();
+        self.current_artwork
+            .set_track(self.current_track_path.as_deref());
         self.image_element_key = self.image_element_key.wrapping_add(1);
 
         self.spawn_library_resolve(cx);
@@ -601,7 +604,8 @@ impl InfoSection {
             .overflow_hidden()
             .when_some(key, |d,key| d.child(
                 managed_image(("now-playing-morph-art",self.image_element_key),key.clone())
-                    .fallback_frame(self.current_artwork.for_key(&key))
+                    .fallback_frame(self.current_artwork.for_current_track(&key, self.current_track_path.as_deref()))
+                    .capture_current(self.current_artwork.clone())
                     .thumb_max(512).size_full().object_fit(ObjectFit::Cover).rounded(px(radius)).right_fade(right_fade)
             )).into_any_element()
     }
@@ -675,17 +679,30 @@ impl InfoSection {
                 })
                 .child(
                     {
-                        let art=managed_image(("album-art-thumb", image_element_key), key)
+                        let fallback = self
+                            .current_artwork
+                            .for_current_track(&key, self.current_track_path.as_deref());
+                        let art = managed_image(("album-art-thumb", image_element_key), key)
+                            .fallback_frame(fallback)
                             .size_full()
                             .object_fit(ObjectFit::Cover)
-                            .rounded(px(corner_radius))
-                            .uncached();
+                            .rounded(px(corner_radius));
                         if floating_island {
                             // FloatingPlayer.qml sourcePixelSize: 256, independent of the
                             // 46/52 logical px geometry (also sharp at high DPI).
-                            let art=art.thumb_max(256).capture_current(self.current_artwork.clone());
-                            if let Some((angle,animate))=disc {art.disc_texture(angle,animate)}else{art}
-                        } else { art.thumb() }
+                            // Use RenderCache (not uncached) so reverse-close from Now Playing
+                            // hits synchronously on Frame 0 with zero blank cover flash.
+                            let art = art
+                                .thumb_max(256)
+                                .capture_current(self.current_artwork.clone());
+                            if let Some((angle, animate)) = disc {
+                                art.disc_texture(angle, animate)
+                            } else {
+                                art
+                            }
+                        } else {
+                            art.uncached().thumb()
+                        }
                     },
                 )
             });

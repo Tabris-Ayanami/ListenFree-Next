@@ -235,6 +235,9 @@ pub struct InterfaceSettings {
     pub grid_min_item_width: f32,
     #[serde(default, deserialize_with = "crate::deserialize_lenient")]
     pub album_layout: AlbumLayout,
+    /// Original appearance.dynamicArtworkEnabled, default enabled.
+    #[serde(default = "default_enabled")]
+    pub dynamic_artwork_enabled: bool,
     #[serde(default, deserialize_with = "crate::deserialize_lenient")]
     pub now_playing_background: NowPlayingBackgroundStyle,
     #[serde(default, deserialize_with = "crate::deserialize_lenient")]
@@ -346,6 +349,16 @@ pub struct InterfaceSettings {
     /// 启动时直接以托盘隐藏状态启动。
     #[serde(default)]
     pub start_minimized: bool,
+    /// Original settingsBackup.includeDevicePaths (default false).
+    #[serde(default)]
+    pub backup_include_device_paths: bool,
+    /// Original settingsBackup.devicePathHandling ("Ignore" | "Create", default "Ignore").
+    #[serde(default = "default_backup_device_path_handling")]
+    pub backup_device_path_handling: String,
+}
+
+fn default_backup_device_path_handling() -> String {
+    "Ignore".to_owned()
 }
 
 fn default_enabled() -> bool { true }
@@ -462,6 +475,7 @@ impl Default for InterfaceSettings {
             startup_library_view: StartupLibraryView::default(),
             grid_min_item_width: default_grid_min_item_width(),
             album_layout: AlbumLayout::default(),
+            dynamic_artwork_enabled: true,
             now_playing_background: NowPlayingBackgroundStyle::default(),
             now_playing_player_style: NowPlayingPlayerStyle::default(),
             immersive: ImmersivePreferences::default(),
@@ -508,6 +522,8 @@ impl Default for InterfaceSettings {
             tray_icon_style: TrayIconStyle::Auto,
             ask_before_closing: true,
             start_minimized: false,
+            backup_include_device_paths: false,
+            backup_device_path_handling: default_backup_device_path_handling(),
         }
     }
 }

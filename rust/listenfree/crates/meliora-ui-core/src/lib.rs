@@ -15,6 +15,7 @@ pub mod navigation;
 pub mod route_filter;
 pub mod queue_metadata;
 pub mod scroll_follow;
+pub mod selection;
 pub mod storage_data;
 pub mod theme;
 pub mod ui_font;

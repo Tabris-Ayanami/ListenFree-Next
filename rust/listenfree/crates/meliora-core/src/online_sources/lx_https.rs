@@ -33,6 +33,7 @@ const MAX_REPLY: usize = 512 * 1024;
 const PUBLIC_MAX_REPLY: usize = 2 * 1024 * 1024;
 const MAX_DNS_ANSWERS: usize = 16;
 const MAX_REQUEST: Duration = Duration::from_secs(4);
+const HTTPS_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const PUBLIC_DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const PUBLIC_MAX_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_PUBLIC_REDIRECTS: usize = 5;
@@ -41,6 +42,7 @@ fn is_tun_fake_ipv4(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(v) if v.octets()[0] == 198 && matches!(v.octets()[1], 18 | 19))
 }
 
+#[cfg(test)]
 fn validate_dns_answers_for_port(answers: &[SocketAddr], expected_port: u16) -> Result<()> {
     if answers.is_empty()
         || answers.len() > MAX_DNS_ANSWERS
@@ -245,6 +247,7 @@ pub(crate) async fn pinned_public_http(u: &Url, total_timeout: Option<Duration>)
     {
         return Err(HostError::NetworkPolicy);
     }
+    checked_public_url(u.as_str()).ok_or(HostError::NetworkPolicy)?;
     let port = u
         .port_or_known_default()
         .filter(|&p| p != 0)
@@ -275,8 +278,10 @@ pub(crate) async fn pinned_public_http(u: &Url, total_timeout: Option<Duration>)
     builder.build().map_err(|_| HostError::NetworkPolicy)
 }
 
-/// Shared strict bounded public-DNS HTTPS:443 primitive. Callers separately
-/// validate exact authority; never uses proxy or TUN Fake-IP exceptions.
+/// Shared bounded public-DNS HTTPS:443 primitive. Callers separately validate
+/// exact authority; honors configured proxy env vars (after validating the
+/// destination is a public domain/IP) and domain-resolved TUN Fake-IP
+/// (`198.18.0.0/15`) while blocking direct private/loopback/CGNAT IP SSRF.
 pub(crate) async fn pinned_public_https(u: &Url, total_timeout: Option<Duration>) -> Result<Client> {
     if u.scheme() != "https"
         || u.port_or_known_default() != Some(443)
@@ -286,21 +291,27 @@ pub(crate) async fn pinned_public_https(u: &Url, total_timeout: Option<Duration>
     {
         return Err(HostError::NetworkPolicy);
     }
+    checked_public_url(u.as_str()).ok_or(HostError::NetworkPolicy)?;
     let host = u.host_str().ok_or(HostError::NetworkPolicy)?;
-    let answers = tokio::time::timeout(MAX_REQUEST, tokio::net::lookup_host((host, 443)))
-        .await
-        .map_err(|_| HostError::Timeout)?
-        .map_err(|_| HostError::NetworkPolicy)?;
-    let answers: Vec<SocketAddr> = answers.take(MAX_DNS_ANSWERS + 1).collect();
-    validate_dns_answers_for_port(&answers, 443)?;
+    let is_domain = matches!(u.host(), Some(url::Host::Domain(_)));
     let mut builder = Client::builder()
-        .no_proxy()
         .redirect_policy(zed_reqwest::redirect::Policy::none())
         .https_only(true)
-        .connect_timeout(MAX_REQUEST);
-    if matches!(u.host(), Some(url::Host::Domain(_))) {
-        builder = builder.resolve_to_addrs(host, &answers);
+        .connect_timeout(HTTPS_CONNECT_TIMEOUT);
+    if !has_configured_proxy_env() {
+        let answers =
+            tokio::time::timeout(HTTPS_CONNECT_TIMEOUT, tokio::net::lookup_host((host, 443)))
+                .await
+                .map_err(|_| HostError::Timeout)?
+                .map_err(|_| HostError::NetworkPolicy)?;
+        let answers: Vec<SocketAddr> = answers.take(MAX_DNS_ANSWERS + 1).collect();
+        validate_dns_answers_for_public(&answers, 443, is_domain)?;
+        builder = builder.no_proxy();
+        if is_domain {
+            builder = builder.resolve_to_addrs(host, &answers);
+        }
     }
+    builder = apply_env_root_certs(builder)?;
     if let Some(timeout) = total_timeout {
         builder = builder.timeout(timeout);
     }
@@ -1268,6 +1279,33 @@ mod tests {
         assert!(strict_pkt["response"]["headers"].get("x-custom-token").is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[tokio::test]
+    async fn pinned_public_https_rejects_raw_private_loopback_and_fake_ip_ssrf() {
+        for bad in [
+            "http://api.bilibili.com/x/web-interface/nav",
+            "https://api.bilibili.com:8443/x/web-interface/nav",
+            "https://127.0.0.1/a.m4s",
+            "https://10.0.0.1/a.m4s",
+            "https://192.168.1.1/a.m4s",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://198.18.0.5/a.m4s",
+            "https://[::1]/a.m4s",
+            "https://localhost/a.m4s",
+            "https://edge.local/a.m4s",
+            "https://user:pass@api.bilibili.com/x/web-interface/nav",
+            "https://api.bilibili.com/x/web-interface/nav#frag",
+        ] {
+            let url = Url::parse(bad).unwrap();
+            assert_eq!(
+                pinned_public_https(&url, Some(Duration::from_secs(2)))
+                    .await
+                    .err(),
+                Some(HostError::NetworkPolicy),
+                "{bad}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn denied_requests_fail_before_any_network() {
         let broker = ApprovedHttpsBroker::new(&["https://example.com/".into()]).unwrap();

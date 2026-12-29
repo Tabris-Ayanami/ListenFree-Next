@@ -1,4 +1,5 @@
 pub mod album;
+pub mod batch;
 pub mod info_section;
 pub mod track;
 

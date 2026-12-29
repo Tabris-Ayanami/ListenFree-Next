@@ -1,6 +1,8 @@
 //! Crash recovery is narrower than startup. A failed TCP request alone never
-//! grants permission to start a process. Only the GUI that owns the failed
-//! Child handle may restart it, in its original mode, with its old binding.
+//! grants permission to start a process. Recovery relaunches only in the
+//! core's original bound mode after confirming `host.lock` is released and the
+//! stale endpoint still belongs to the crashed instance (never after clean
+//! Shutdown, never for unbound standalone hosts, and bounded by a retry cap).
 use super::{CoreLaunchMode, endpoint, start_under_launch_lock};
 use crate::core_ipc::{Snapshot, catalog_profile_identity, source_profile_identity};
 use anyhow::Result;
@@ -26,7 +28,9 @@ static FAILED_CHILD: Mutex<Option<ChildIdentity>> = Mutex::new(None);
 
 impl ChildIdentity {
     pub(super) fn capture(child: &mut Child, dir: &Path, mode: CoreLaunchMode) -> Option<Self> {
-        if mode == CoreLaunchMode::Local || child.try_wait().ok()?.is_some() {
+        if matches!(mode, CoreLaunchMode::Local | CoreLaunchMode::InProcess)
+            || child.try_wait().ok()?.is_some()
+        {
             return None;
         }
         Some(Self {
@@ -35,6 +39,38 @@ impl ChildIdentity {
             instance: endpoint::Endpoint::load(dir).ok()?.instance,
             pid: child.id(),
         })
+    }
+
+    /// Infer a verified recovery target for a GUI that attached to an
+    /// already-running core (for example after detaching to tray and later
+    /// reopening, where `FAILED_CHILD` is `None` in the new GUI process).
+    fn inferred_for_detached(
+        dir: &Path,
+        data: &Path,
+        previous: &Snapshot,
+    ) -> Result<Option<Self>> {
+        if previous.process_id == 0 {
+            return Ok(None);
+        }
+        if previous.catalog_profile != Some(catalog_profile_identity(data)?) {
+            return Ok(None);
+        }
+        let mode = match previous.authorized_source_profile {
+            None => CoreLaunchMode::Library,
+            Some(bound)
+                if cfg!(all(windows, feature = "online_sources"))
+                    && bound == source_profile_identity(data)? =>
+            {
+                CoreLaunchMode::Authorized
+            }
+            Some(_) => return Ok(None),
+        };
+        Ok(Some(Self {
+            dir: dir.to_owned(),
+            mode,
+            instance: previous.instance,
+            pid: previous.process_id,
+        }))
     }
 
     pub(super) fn exited(self, successful: bool) {
@@ -57,7 +93,7 @@ impl ChildIdentity {
             return Ok(false);
         }
         Ok(match self.mode {
-            CoreLaunchMode::Local => false,
+            CoreLaunchMode::Local | CoreLaunchMode::InProcess => false,
             CoreLaunchMode::Library => source.is_none(),
             CoreLaunchMode::Authorized => {
                 cfg!(all(windows, feature = "online_sources"))
@@ -94,22 +130,33 @@ impl Recovery {
         if self.launches >= 2 || cancelled() {
             return Ok(false);
         }
-        let Some(child) = FAILED_CHILD
+        let data = meliora_core::paths::data_dir();
+        let child = FAILED_CHILD
             .lock_recovered()
             .as_ref()
             .filter(|c| c.owns(previous.instance, previous.process_id))
-            .cloned()
-        else {
-            return Ok(false);
+            .cloned();
+        let child = match child {
+            Some(child) => {
+                if !child.binding_matches(
+                    &data,
+                    previous.catalog_profile,
+                    previous.authorized_source_profile,
+                )? {
+                    return Ok(false);
+                }
+                child
+            }
+            None => {
+                let dir = endpoint::state_directory(profile, false)?;
+                let Some(inferred) = ChildIdentity::inferred_for_detached(&dir, &data, previous)?
+                else {
+                    return Ok(false);
+                };
+                inferred
+            }
         };
-        if !child.binding_matches(
-            &meliora_core::paths::data_dir(),
-            previous.catalog_profile,
-            previous.authorized_source_profile,
-        )? {
-            return Ok(false);
-        }
-        self.restart_if_stale(profile, &child, cancelled, |dir, probe| {
+        let launched = self.restart_if_stale(profile, &child, cancelled, |dir, probe| {
             start_under_launch_lock(
                 profile,
                 child.mode,
@@ -117,7 +164,17 @@ impl Recovery {
                 Instant::now() + Duration::from_secs(8),
                 Some(probe),
             )
-        })
+        })?;
+        if launched {
+            let mut failed = FAILED_CHILD.lock_recovered();
+            if failed
+                .as_ref()
+                .is_some_and(|c| c.owns(previous.instance, previous.process_id))
+            {
+                *failed = None;
+            }
+        }
+        Ok(launched)
     }
 
     fn restart_if_stale(
@@ -287,5 +344,110 @@ mod tests {
         assert_eq!(Recovery::delay(0), Duration::from_millis(500));
         assert_eq!(Recovery::delay(2), Duration::from_secs(2));
         assert_eq!(Recovery::delay(u32::MAX), Duration::from_secs(8));
+    }
+
+    #[test]
+    fn detached_reopened_gui_infers_only_verified_bound_targets_and_respects_bounds() {
+        use crate::thread::PlaybackState;
+        use meliora_settings::playback::PlaybackMode;
+
+        let (profile, child, ep) = fixture();
+        let data = TestDir::new("lf-core-detached-data");
+        let catalog = catalog_profile_identity(data.path()).unwrap();
+        let source = source_profile_identity(data.path()).unwrap();
+        let mut snap = Snapshot {
+            version: endpoint::ENDPOINT_VERSION,
+            process_id: child.pid,
+            instance: ep.instance,
+            cursor: 1,
+            queue_revision: 1,
+            queue: None,
+            queue_position: None,
+            current_uid: None,
+            current_path: None,
+            state: PlaybackState::Stopped,
+            position_ms: 0,
+            duration_ms: None,
+            volume: 0.8,
+            mode: PlaybackMode::LoopAll,
+            sample_rate: 48_000,
+            mixing: false,
+            position_broadcast_active: false,
+            spectrum_active: false,
+            authorized_source_profile: None,
+            catalog_profile: Some(catalog),
+            duplicate_reconcile_supported: true,
+            idle_power_owned: false,
+            history_owned: false,
+            system_media_owned: false,
+            tray_owned: false,
+            background_hotkeys_supported: false,
+            metadata: None,
+            last_error: None,
+            failure: None,
+        };
+
+        // Bound Library core is inferred when FAILED_CHILD is absent.
+        let inferred = ChildIdentity::inferred_for_detached(&child.dir, data.path(), &snap)
+            .unwrap()
+            .unwrap();
+        assert_eq!(inferred.mode, CoreLaunchMode::Library);
+        assert_eq!(inferred.instance, ep.instance);
+
+        // Legacy PID=0 or unbound catalog core is never auto-relaunched.
+        snap.process_id = 0;
+        assert!(
+            ChildIdentity::inferred_for_detached(&child.dir, data.path(), &snap)
+                .unwrap()
+                .is_none()
+        );
+        snap.process_id = child.pid;
+        snap.catalog_profile = None;
+        assert!(
+            ChildIdentity::inferred_for_detached(&child.dir, data.path(), &snap)
+                .unwrap()
+                .is_none()
+        );
+        snap.catalog_profile = Some(catalog);
+
+        // Authorized mode requires matching source identity and Windows+online_sources.
+        snap.authorized_source_profile = Some(source);
+        let auth = ChildIdentity::inferred_for_detached(&child.dir, data.path(), &snap).unwrap();
+        assert_eq!(
+            auth.map(|c| c.mode),
+            cfg!(all(windows, feature = "online_sources")).then_some(CoreLaunchMode::Authorized)
+        );
+        snap.authorized_source_profile = Some([0xAB; 32]);
+        assert!(
+            ChildIdentity::inferred_for_detached(&child.dir, data.path(), &snap)
+                .unwrap()
+                .is_none()
+        );
+
+        // Bounded relaunch succeeds when lock is free and stale endpoint matches,
+        // then stops after retry budget (2), and vetoes after endpoint removal.
+        let mut recovery = Recovery::default();
+        assert!(
+            recovery
+                .restart_if_stale(profile.path(), &inferred, || false, |_, _| Ok(()))
+                .unwrap()
+        );
+        assert!(
+            recovery
+                .restart_if_stale(profile.path(), &inferred, || false, |_, _| Ok(()))
+                .unwrap()
+        );
+        assert!(
+            !recovery
+                .restart_if_stale(profile.path(), &inferred, || false, |_, _| panic!("over cap"))
+                .unwrap()
+        );
+        recovery.disconnected(Duration::from_secs(60));
+        ep.remove_own(&child.dir);
+        assert!(
+            !recovery
+                .restart_if_stale(profile.path(), &inferred, || false, |_, _| panic!("clean shutdown"))
+                .unwrap()
+        );
     }
 }

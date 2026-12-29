@@ -675,6 +675,26 @@ fn render_cache_lookup(cache_key: RenderCacheKey) -> Option<Arc<RenderImage>> {
     Some(hit)
 }
 
+/// 非阻塞同步探测 `RENDER_CACHE`：用于 UI 线程 `request_image` Frame 0 零闪烁直出。
+/// 锁竞争时不阻塞，直接回退到异步路径；锁中毒时恢复内部状态。
+fn render_cache_try_lookup(cache_key: &RenderCacheKey) -> Option<Arc<RenderImage>> {
+    let lock = RENDER_CACHE.get()?;
+    let mut cache = match lock.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let hit = cache
+        .cache
+        .get(cache_key)
+        .map(|(image, _)| image.clone())?;
+    if let Some(pos) = cache.usage.iter().position(|k| k == cache_key) {
+        cache.usage.remove(pos);
+        cache.usage.push_back(cache_key.clone());
+    }
+    Some(hit)
+}
+
 fn render_cache_insert(cache_key:RenderCacheKey, image: Arc<RenderImage>) {
     let new_bytes = image_bytes(&image);
 
@@ -1032,6 +1052,20 @@ fn backdrop_cache_lookup(key: &RenderCacheKey) -> Option<Arc<RenderImage>> {
     Some(image)
 }
 
+/// 非阻塞同步探测 `BACKDROP_CACHE`：用于 UI 线程 `request_image` Frame 0 零闪烁直出。
+fn backdrop_cache_try_lookup(key: &RenderCacheKey) -> Option<Arc<RenderImage>> {
+    let lock = BACKDROP_CACHE.get()?;
+    let mut cache = match lock.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let image = cache.cache.get(key).map(|(image, _)| image.clone())?;
+    cache.usage.retain(|k| k != key);
+    cache.usage.push_back(key.clone());
+    Some(image)
+}
+
 /// 插入并按容量逐出；逐出项经回收漏斗释放（背景类大图走
 /// [`RECLAIM_DELAY_LARGE`] 1s 短门，见 [`reclaim_delay_for`]）。
 fn backdrop_cache_insert(key: RenderCacheKey, image: Arc<RenderImage>) {
@@ -1163,12 +1197,43 @@ fn request_image(
     cache: ImageCacheMode,
     cx: &mut gpui::Context<ManagedImageState>,
 ) {
+    let result_key = RenderCacheKey::new(key.clone(), thumb_size);
+    let result_revision = result_key.revision;
+
+    // 同步快路径：图像已在内存缓存中时直接落在 Frame 0，跳过 Tokio 调度往返与空白闪烁。
+    let sync_hit = match cache {
+        ImageCacheMode::RenderCache if thumb_size > 0 => render_cache_try_lookup(&result_key),
+        ImageCacheMode::Backdrop(target) => {
+            let thumb = match target {
+                Some((w, h)) => pack_backdrop_thumb(w, h),
+                None => thumb_size,
+            };
+            let backdrop_key = RenderCacheKey {
+                key: key.clone(),
+                thumb,
+                revision: result_revision,
+            };
+            backdrop_cache_try_lookup(&backdrop_key)
+        }
+        _ => None,
+    };
+    if let Some(image) = sync_hit {
+        if let Some(old) = state.image.take()
+            && !Arc::ptr_eq(&old, &image)
+        {
+            queue_tile_drop(state.cache_key.clone(), old);
+        }
+        state.image = Some(image);
+        state.bridge = None;
+        state.task = None;
+        state.cache_key = result_key;
+        return;
+    }
+
     let pool = cx.global::<Pool>().0.clone();
     let bridge: ImageBridge = Arc::new(OnceLock::new());
     let bridge_clone = bridge.clone();
     let task_key = key.clone();
-    let result_key=RenderCacheKey::new(key.clone(),thumb_size);
-    let result_revision=result_key.revision;
 
     let handle = meliora_core::RUNTIME.spawn(async move {
         let result = if revision_for(&task_key)==result_revision {
@@ -1271,21 +1336,100 @@ pub enum ImageReady {
     None,
 }
 
+fn keys_equivalent(a: &ManagedImageKey, b: &ManagedImageKey) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(feature = "online_sources")]
+    if matches!(
+        (a, b),
+        (ManagedImageKey::HttpCover(x), ManagedImageKey::HttpCoverLarge(y))
+            | (ManagedImageKey::HttpCoverLarge(x), ManagedImageKey::HttpCover(y))
+            if x == y
+    ) {
+        return true;
+    }
+    false
+}
+
+fn keys_local_track_variants(a: &ManagedImageKey, b: &ManagedImageKey) -> bool {
+    matches!(
+        (a, b),
+        (ManagedImageKey::Track(_), ManagedImageKey::TrackFile(_))
+            | (ManagedImageKey::TrackFile(_), ManagedImageKey::Track(_))
+    )
+}
+
+#[derive(Default)]
+struct CurrentArtworkInner {
+    entry: Option<(ManagedImageKey, u64, Arc<RenderImage>)>,
+    track_path: Option<Arc<Path>>,
+}
+
 /// A single current artwork frame retained by a live view for a shared-element
 /// transition; no additional decoding/cache slot. The original image-state
 /// retirement funnel still owns GPU tile disposal and observes Arc holders.
-#[derive(Clone,Default)]
-pub struct CurrentArtwork(Rc<RefCell<Option<(ManagedImageKey,u64,Arc<RenderImage>)>>>);
+#[derive(Clone, Default)]
+pub struct CurrentArtwork(Rc<RefCell<CurrentArtworkInner>>);
 impl CurrentArtwork {
-    pub fn clear(&self) { self.0.borrow_mut().take(); }
-    pub fn for_key(&self,key:&ManagedImageKey)->Option<Arc<RenderImage>> {
-        self.0.borrow().as_ref().filter(|(k,rev,_)| k==key&&*rev==revision_for(key)).map(|(_,_,image)|image.clone())
+    pub fn clear(&self) {
+        let mut inner = self.0.borrow_mut();
+        inner.entry = None;
+        inner.track_path = None;
     }
-    fn publish(&self,key:&ManagedImageKey,image:&Arc<RenderImage>) {
-        let mut slot=self.0.borrow_mut();
-        let rev=revision_for(key);
-        if !slot.as_ref().is_some_and(|(k,r,old)| k==key && *r==rev && Arc::ptr_eq(old,image)) {
-            *slot=Some((key.clone(),rev,image.clone()));
+    /// Associates the snapshot with the active track path, clearing any frame
+    /// from a different track without clobbering a frame already captured for
+    /// the same track.
+    pub fn set_track(&self, path: Option<&Path>) {
+        let mut inner = self.0.borrow_mut();
+        if inner.track_path.as_deref() != path {
+            inner.track_path = path.map(Arc::from);
+            inner.entry = None;
+        }
+    }
+    pub fn for_key(&self, key: &ManagedImageKey) -> Option<Arc<RenderImage>> {
+        let rev = revision_for(key);
+        self.0
+            .borrow()
+            .entry
+            .as_ref()
+            .filter(|(k, r, _)| *r == rev && keys_equivalent(k, key))
+            .map(|(_, _, image)| image.clone())
+    }
+    /// Returns the retained frame if it matches `key` directly (including
+    /// `HttpCover` ↔ `HttpCoverLarge`) or represents the same active local
+    /// track across `Track(id)` ↔ `TrackFile(path)` key forms.
+    pub fn for_current_track(
+        &self,
+        key: &ManagedImageKey,
+        track_path: Option<&Path>,
+    ) -> Option<Arc<RenderImage>> {
+        let rev = revision_for(key);
+        let inner = self.0.borrow();
+        let (k, r, image) = inner.entry.as_ref()?;
+        if *r != rev {
+            return None;
+        }
+        if keys_equivalent(k, key) {
+            return Some(image.clone());
+        }
+        if track_path.is_some()
+            && inner.track_path.as_deref() == track_path
+            && keys_local_track_variants(k, key)
+        {
+            return Some(image.clone());
+        }
+        None
+    }
+    fn publish(&self, key: &ManagedImageKey, image: &Arc<RenderImage>) {
+        let mut inner = self.0.borrow_mut();
+        let rev = revision_for(key);
+        if !inner
+            .entry
+            .as_ref()
+            .is_some_and(|(k, r, old)| k == key && *r == rev && Arc::ptr_eq(old, image))
+        {
+            inner.entry = Some((key.clone(), rev, image.clone()));
         }
     }
 }
@@ -1573,6 +1717,32 @@ mod tests {
         holder.clear();
         assert!(holder.for_key(&b).is_none());
         assert_eq!(Arc::strong_count(&frame),1);
+    }
+
+    #[test]
+    fn current_artwork_bridges_local_track_id_and_file_key_for_same_track() {
+        let holder = CurrentArtwork::default();
+        let path_a = Path::new("D:/music/a.flac");
+        let path_b = Path::new("D:/music/b.flac");
+        let frame = Arc::new(RenderImage::new(smallvec![image::Frame::new(
+            image::RgbaImage::new(2, 2)
+        )]));
+        holder.set_track(Some(path_a));
+        holder.publish(&ManagedImageKey::Track(7), &frame);
+        // Same track path bridges Track(id) -> TrackFile(path).
+        assert!(holder
+            .for_current_track(&ManagedImageKey::track_file(path_a), Some(path_a))
+            .is_some());
+        // Different track path must not reuse the previous track's artwork.
+        assert!(holder
+            .for_current_track(&ManagedImageKey::track_file(path_b), Some(path_b))
+            .is_none());
+        // set_track with same path preserves the published frame.
+        holder.set_track(Some(path_a));
+        assert!(holder.for_key(&ManagedImageKey::Track(7)).is_some());
+        // set_track with a new path clears the old frame immediately.
+        holder.set_track(Some(path_b));
+        assert!(holder.for_key(&ManagedImageKey::Track(7)).is_none());
     }
 
     #[test]

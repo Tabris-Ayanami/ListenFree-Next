@@ -339,7 +339,10 @@ impl AccountStore {
         }
         let epoch = epoch(provider);
         let _guard = epoch.lock.lock().map_err(|_| AccountError::Storage)?;
-        if provider == Provider::Bilibili { bili_grant::revoke(&self.root)?; }
+        if provider == Provider::Bilibili {
+            bili_grant::revoke(&self.root)?;
+            invalidate_bili_wbi_mixin_cache();
+        }
         platform_save(&self.root, &self.file(provider), provider, &account.secret)?;
         epoch.revoke();
         Ok(())
@@ -356,7 +359,10 @@ impl AccountStore {
         let epoch = epoch(provider);
         let _guard = epoch.lock.lock().map_err(|_| AccountError::Storage)?;
         epoch.revoke();
-        if provider == Provider::Bilibili { bili_grant::revoke(&self.root)?; }
+        if provider == Provider::Bilibili {
+            bili_grant::revoke(&self.root)?;
+            invalidate_bili_wbi_mixin_cache();
+        }
         platform_logout(&self.root, &self.file(provider))
     }
 }
@@ -459,6 +465,84 @@ impl BiliCatalogSession {
         result
     }
 }
+const BILI_WBI_MIXIN_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+struct CachedBiliWbiMixin {
+    mixin_key: String,
+    grant_revision: String,
+    epoch: u64,
+    fetched_at: std::time::Instant,
+}
+
+#[derive(Default)]
+struct BiliWbiMixinCache {
+    entry: Option<CachedBiliWbiMixin>,
+}
+
+impl BiliWbiMixinCache {
+    fn get(&mut self, grant_revision: &str, epoch: u64, now: std::time::Instant) -> Option<String> {
+        match self.entry.as_ref() {
+            Some(entry)
+                if entry.grant_revision == grant_revision
+                    && entry.epoch == epoch
+                    && now.saturating_duration_since(entry.fetched_at) < BILI_WBI_MIXIN_TTL =>
+            {
+                Some(entry.mixin_key.clone())
+            }
+            _ => {
+                self.entry = None;
+                None
+            }
+        }
+    }
+
+    fn set(
+        &mut self,
+        mixin_key: String,
+        grant_revision: String,
+        epoch: u64,
+        now: std::time::Instant,
+    ) {
+        self.entry = Some(CachedBiliWbiMixin {
+            mixin_key,
+            grant_revision,
+            epoch,
+            fetched_at: now,
+        });
+    }
+
+    fn invalidate(&mut self) {
+        self.entry = None;
+    }
+}
+
+fn bili_wbi_mixin_cache() -> &'static std::sync::Mutex<BiliWbiMixinCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<BiliWbiMixinCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(BiliWbiMixinCache::default()))
+}
+
+fn get_cached_bili_wbi_mixin(grant_revision: &str, epoch: u64) -> Option<String> {
+    let mut guard = bili_wbi_mixin_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.get(grant_revision, epoch, std::time::Instant::now())
+}
+
+fn set_cached_bili_wbi_mixin(mixin_key: String, grant_revision: String, epoch: u64) {
+    let mut guard = bili_wbi_mixin_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.set(mixin_key, grant_revision, epoch, std::time::Instant::now());
+}
+
+fn invalidate_bili_wbi_mixin_cache() {
+    let mut guard = bili_wbi_mixin_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.invalidate();
+}
+
 /// Separate, grant-bound playback session. It cannot be used by the metadata
 /// catalog, SourceHost, or an arbitrary URL consumer. Never sends the account
 /// Cookie to a media origin.
@@ -521,13 +605,53 @@ impl BiliPlaybackSession {
         if !self.current(){return Err(AccountError::Unverified);}
         result
     }
-    pub(super) async fn resolve(&self,key:&super::bilibili_playback::BiliCatalogKey,quality:super::bilibili_playback::BiliQuality)
-      ->Result<super::bilibili_playback::ResolvedBiliAudio,AccountError> {
-        let nav=self.get(url::Url::parse("https://api.bilibili.com/x/web-interface/nav").expect("fixed Bili navigation")).await?;
-        parse_profile(Provider::Bilibili,&nav)?;
-        let endpoint=super::bilibili_playback::playback_endpoint(key,&nav).ok_or(AccountError::Protocol)?;
-        let reply=self.get(endpoint).await?;
-        super::bilibili_playback::select_audio(&reply,quality).ok_or(AccountError::Unverified)
+    async fn fetch_wbi_mixin(&self) -> Result<String, AccountError> {
+        let nav = self
+            .get(
+                url::Url::parse("https://api.bilibili.com/x/web-interface/nav")
+                    .expect("fixed Bili navigation"),
+            )
+            .await?;
+        parse_profile(Provider::Bilibili, &nav)?;
+        let mixin = super::bilibili_catalog::mixin(&nav).ok_or(AccountError::Protocol)?;
+        let epoch = *self.generation.borrow();
+        if self.current() {
+            set_cached_bili_wbi_mixin(
+                mixin.clone(),
+                self.grant.revision().to_owned(),
+                epoch,
+            );
+        }
+        Ok(mixin)
+    }
+
+    pub(super) async fn resolve(
+        &self,
+        key: &super::bilibili_playback::BiliCatalogKey,
+        quality: super::bilibili_playback::BiliQuality,
+    ) -> Result<super::bilibili_playback::ResolvedBiliAudio, AccountError> {
+        if !self.current() {
+            return Err(AccountError::Unverified);
+        }
+        let epoch = *self.generation.borrow();
+        let (mixin, used_cache) = match get_cached_bili_wbi_mixin(self.grant.revision(), epoch) {
+            Some(cached) => (cached, true),
+            None => (self.fetch_wbi_mixin().await?, false),
+        };
+        let endpoint = super::bilibili_playback::playback_endpoint_with_mixin(key, &mixin)
+            .ok_or(AccountError::Protocol)?;
+        let mut reply = self.get(endpoint).await?;
+        // Invalidate and re-fetch WBI mixin once if a cached signature is rejected
+        // by Bilibili (`-403` access/WBI denied or `-352` risk/signature invalid).
+        if used_cache && matches!(reply.get("code").and_then(Value::as_i64), Some(-403 | -352)) {
+            invalidate_bili_wbi_mixin_cache();
+            let fresh_mixin = self.fetch_wbi_mixin().await?;
+            let fresh_endpoint =
+                super::bilibili_playback::playback_endpoint_with_mixin(key, &fresh_mixin)
+                    .ok_or(AccountError::Protocol)?;
+            reply = self.get(fresh_endpoint).await?;
+        }
+        super::bilibili_playback::select_audio(&reply, quality).ok_or(AccountError::Unverified)
     }
 }
 
@@ -1046,6 +1170,35 @@ mod tests {
                 Err(CatalogError::Account));
         });
     }
+    #[test]
+    fn bili_wbi_mixin_cache_respects_ttl_grant_epoch_and_invalidation() {
+        let mut cache = BiliWbiMixinCache::default();
+        let t0 = std::time::Instant::now();
+        let key = "0123456789abcdef0123456789abcdef".to_owned();
+        let rev_a = "a".repeat(64);
+        let rev_b = "b".repeat(64);
+
+        assert!(cache.get(&rev_a, 1, t0).is_none());
+        cache.set(key.clone(), rev_a.clone(), 1, t0);
+        assert_eq!(
+            cache.get(&rev_a, 1, t0 + std::time::Duration::from_secs(60)),
+            Some(key.clone())
+        );
+        // Different grant revision or bumped credential epoch invalidates immediately.
+        assert!(cache.get(&rev_b, 1, t0).is_none());
+        cache.set(key.clone(), rev_a.clone(), 1, t0);
+        assert!(cache.get(&rev_a, 2, t0).is_none());
+
+        // TTL expiry clears the cached key.
+        cache.set(key.clone(), rev_a.clone(), 1, t0);
+        assert!(cache.get(&rev_a, 1, t0 + BILI_WBI_MIXIN_TTL).is_none());
+
+        // Explicit invalidation (e.g. after -403 / -352) clears immediately.
+        cache.set(key, rev_a.clone(), 1, t0);
+        cache.invalidate();
+        assert!(cache.get(&rev_a, 1, t0).is_none());
+    }
+
     #[test]
     fn requires_actual_verified_identity() {
         assert!(

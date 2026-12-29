@@ -135,6 +135,14 @@ fn route_draws_under_island(route: super::library::ViewSwitchMessage) -> bool {
     route.draws_under_playback_island()
 }
 
+fn morph_contact_shadow() -> Vec<BoxShadow> {
+    // Matches `controls::optical_contact_shadow()` so the moving glass shell
+    // preserves the floating island's border and contact shadow on Frame 0.
+    vec![BoxShadow::new(px(0.0), px(5.0), hsla(0.0, 0.0, 0.0, 0.065))
+        .blur_radius(px(9.0))
+        .spread_radius(px(-2.0))]
+}
+
 impl MainWindow{
     pub(crate) fn open_settings_section(
         &mut self,
@@ -321,10 +329,20 @@ impl Render for MainWindow {
         let (canvas_color, animating) = self.canvas_transition.sample(cx,std::time::Instant::now());
         if animating && !mosaic { window.request_animation_frame(); }
 
+        let esc_effects = self.show_audio_effects.clone();
         div()
             .image_cache(self.image_cache.clone())
             .font_family(meliora_ui_core::ui_font::family(cx))
             .key_context("app")
+            .capture_key_down(move |ev: &gpui::KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape"
+                    && !ev.keystroke.modifiers.modified()
+                    && *esc_effects.read(cx)
+                {
+                    esc_effects.write(cx, false);
+                    cx.stop_propagation();
+                }
+            })
             .capture_key_up(super::settings::shortcut_host::release)
             .size_full()
             .relative()
@@ -420,7 +438,6 @@ impl Render for MainWindow {
                             .min_h(px(0.0))
                             .w_full()
                             .child(div().h_full().flex_shrink_0()
-                                .when(float_over_content, |d| d.pb(dock_height))
                                 .child(self.sidebar.clone()))
                             .child(
                                 div()
@@ -538,15 +555,20 @@ impl Render for MainWindow {
                 let detail_alpha=(morph.surface/0.85).clamp(0.0,1.0);
                 let island_alpha=(1.0-morph.surface/0.22).clamp(0.0,1.0);
                 let frame=|f:MorphFrame| div().absolute().left(px(f.x)).top(px(f.y)).w(px(f.w)).h(px(f.h)).rounded(px(f.radius));
-                let tint=super::controls::island_tint(meliora_ui_core::canvas_background::glass_theme(cx));
+                let glass_theme=meliora_ui_core::canvas_background::glass_theme(cx);
+                let tint=super::controls::island_tint(glass_theme);
                 outer
                     .when(surface_alpha>0.001, |root|root.child(
                         frame(surface).opacity(surface_alpha)
-                            .backdrop_filter(super::controls::island_glass_filters_with_light(source.light_at(morph_now))).bg(tint)))
-                    .when(detail_alpha>0.001, |root|root.child(
+                            .backdrop_filter(super::controls::island_glass_filters_with_light(source.light_at(morph_now)))
+                            .bg(tint)
+                            .border_1()
+                            .border_color(glass_theme.elevated_border_color)
+                            .shadow(morph_contact_shadow())))
+                    .child(
                         frame(surface).overflow_hidden().opacity(detail_alpha)
                             .child(div().absolute().left(px(-surface.x)).top(px(-surface.y))
-                                .w(px(vw)).h(px(vh)).child(self.immersive_view.clone()))))
+                                .w(px(vw)).h(px(vh)).child(self.immersive_view.clone())))
                     // Float buttons are above the glass surface; only the one shared
                     // cover is drawn outside the mask. Never blur a second copy of text.
                     .when(island_alpha>0.001, |root|root.child(
@@ -675,6 +697,7 @@ pub(crate) fn set_main_window_fullscreen(fullscreen: bool, cx: &mut App) {
                                     window.zoom_window();
                                 }
                             });
+                            window.request_animation_frame();
                         } else {
                             window.zoom_window();
                         }
@@ -693,6 +716,7 @@ fn enter_fullscreen_when_restored(window: &mut Window, remaining: u8) {
     if window.is_maximized() && remaining > 0 {
         window
             .on_next_frame(move |window, _| enter_fullscreen_when_restored(window, remaining - 1));
+        window.request_animation_frame();
     } else if !window.is_maximized() {
         window.toggle_fullscreen();
     }
@@ -1032,25 +1056,29 @@ pub fn run() -> anyhow::Result<()> {
         )
     })?;
 
-    // Explicit developer/acceptance route. The verified sibling core starts
-    // only for this distinct profile when there is no running host. A bad
-    // endpoint is a startup error, never a second in-process audio device.
-    // Normal startup is unchanged until independent mode has feature parity.
-    let remote_profile = std::env::var_os("LISTENFREE_CORE_PROFILE").map(std::path::PathBuf::from);
-    let using_remote = remote_profile.is_some();
+    // Resolve independent background playback core:
+    // - Explicit LISTENFREE_CORE_PROFILE / LISTENFREE_CORE_MODE retains full
+    //   control for isolated acceptance scripts and tray relaunches.
+    // - On Windows portable bundles with a trusted sibling listenfree-core.exe,
+    //   automatically default to Independent Core using `<portable_root>/core`
+    //   unless opted out via LISTENFREE_CORE_MODE=inprocess|off|disabled.
+    // - A bad endpoint is a startup error, never a second in-process audio device.
+    let env_core_profile = std::env::var_os("LISTENFREE_CORE_PROFILE");
+    let env_core_mode = std::env::var_os("LISTENFREE_CORE_MODE");
+    let core_target = meliora_playback::core_ipc::resolve_gui_target(
+        env_core_profile.as_deref().map(std::path::Path::new),
+        env_core_mode.as_deref(),
+        paths::portable_preview_root(),
+        &std::env::current_exe()?,
+        &data_dir,
+    )?;
+    let using_remote = core_target.is_some();
     let remote_queue: Option<Arc<RwLock<Arc<Vec<QueueItemData>>>>> =
         using_remote.then(|| Arc::new(RwLock::new(Arc::new(Vec::new()))));
-    let remote_interface = if let Some(profile) = remote_profile.as_deref() {
-        let profile = profile.canonicalize().map_err(|_| anyhow::anyhow!("independent core profile is unavailable"))?;
-        let gui_data = data_dir.canonicalize()?;
-        anyhow::ensure!(profile != gui_data && !profile.starts_with(&gui_data),
-            "use a separate independent-core test profile");
-        let mode = meliora_playback::core_ipc::CoreLaunchMode::from_env(
-            std::env::var_os("LISTENFREE_CORE_MODE").as_deref(),
-        )?;
-        meliora_playback::core_ipc::ensure_core_running(&profile, mode.for_gui())?;
+    let remote_interface = if let Some((profile, mode)) = core_target {
+        meliora_playback::core_ipc::ensure_core_running(&profile, mode)?;
         let interface = PlaybackInterface::attach_remote(&profile, remote_queue.as_ref().unwrap().clone())?;
-        tracing::info!("[startup] independent local playback core connected; GUI has no decoder/device");
+        tracing::info!(?mode, "[startup] independent local playback core connected; GUI has no decoder/device");
         Some(interface)
     } else { None };
 

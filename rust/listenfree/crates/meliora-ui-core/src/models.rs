@@ -111,6 +111,8 @@ pub struct Models {
     pub immersive: Entity<bool>,
     /// 嵌入式设置页是否打开（对应原版 `AppShell.qml` `settingsOpen`，取代独立弹窗）。
     pub settings_open: Entity<bool>,
+    /// 顶栏统一搜索框驱动设置页实时过滤的查询文本。
+    pub settings_filter: Entity<String>,
     /// 独立音效面板（Meliora PEQ + ReplayGain）是否打开，由播放详情页与快捷键呼出。
     pub show_audio_effects: Entity<bool>,
     /// 当前详情页（歌单/专辑/艺人）封面键，驱动 `GlobalBackground` 平滑过渡到详情封面。
@@ -272,6 +274,7 @@ pub fn build_models(
     let window_information = cx.new(|_| None);
     let immersive: Entity<bool> = cx.new(|_| false);
     let settings_open: Entity<bool> = cx.new(|_| false);
+    let settings_filter: Entity<String> = cx.new(|_| String::new());
     let show_audio_effects: Entity<bool> = cx.new(|_| false);
     let route_artwork: Entity<Option<crate::components::managed_image::ManagedImageKey>> =
         cx.new(|_| None);
@@ -309,6 +312,7 @@ pub fn build_models(
         window_information,
         immersive,
         settings_open,
+        settings_filter,
         show_audio_effects,
         route_artwork,
     });

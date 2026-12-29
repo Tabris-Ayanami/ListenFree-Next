@@ -154,6 +154,7 @@ pub(super) struct GlobalBackground {
     #[cfg(windows)]wallpaper_result:Option<Result<super::background_media::Media,String>>,
     #[cfg(windows)]wallpaper_task:Option<Task<()>>,
     #[cfg(windows)]wallpaper_generation:u64,
+    #[cfg(windows)]morph_suspend_task:Option<Task<()>>,
     viewport: Option<(u32, u32, f32)>,
     desired: Option<Request>,
     source: Option<(BackgroundSource, u64, Arc<RenderImage>)>,
@@ -173,6 +174,7 @@ impl GlobalBackground {
         let settings = cx.global::<SettingsGlobal>().model.clone();
         let nav = cx.global::<Models>().switcher_model.clone();
         let immersive = cx.global::<Models>().immersive.clone();
+        let settings_open = cx.global::<Models>().settings_open.clone();
         let route_artwork = cx.global::<Models>().route_artwork.clone();
         cx.observe(&current, |this, _, cx| this.refresh(cx))
             .detach();
@@ -187,6 +189,8 @@ impl GlobalBackground {
         cx.observe(&nav, |this, _, cx| this.refresh(cx)).detach();
         cx.observe(&immersive, |this, _, cx| this.refresh(cx))
             .detach();
+        cx.observe(&settings_open, |this, _, cx| this.refresh(cx))
+            .detach();
         cx.observe(&route_artwork, |this, _, cx| this.refresh(cx))
             .detach();
         cx.observe_global::<Theme>(|this, cx| this.refresh(cx))
@@ -200,6 +204,7 @@ impl GlobalBackground {
             #[cfg(windows)]wallpaper_result:None,
             #[cfg(windows)]wallpaper_task:None,
             #[cfg(windows)]wallpaper_generation:0,
+            #[cfg(windows)]morph_suspend_task:None,
             viewport: None,
             desired: None,
             source: None,
@@ -314,10 +319,48 @@ impl GlobalBackground {
             if mode==BackgroundMode::Video||(mode==BackgroundMode::Wallpaper&&!wallpaper_static) {
                 if self.desired.is_some()||self.current.is_some()||self.source.is_some(){self.clear(cx);}
                 let models=cx.global::<Models>();
-                let exposed=!*models.immersive.read(cx)&&!(album_layout==AlbumLayout::Mosaic&&models.switcher_model.read(cx).current()==ViewSwitchMessage::Albums);
-                if !exposed{self.video.suspend(cx);self.video_sample_key=None;}
+                let immersive=*models.immersive.read(cx);
+                let morphing=canvas_background::detail_morph_active();
+                let mosaic_covering=!*models.settings_open.read(cx)&&album_layout==AlbumLayout::Mosaic&&models.switcher_model.read(cx).current()==ViewSwitchMessage::Albums;
+                let exposed=(!immersive||morphing)&&!mosaic_covering;
+                if !exposed{
+                    self.morph_suspend_task=None;
+                    self.video.suspend(cx);
+                    self.video_sample_key=None;
+                } else if immersive && morphing {
+                    if self.morph_suspend_task.is_none() {
+                        self.morph_suspend_task = Some(cx.spawn(async move |owner, cx| {
+                            for _ in 0..25 {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(100))
+                                    .await;
+                                let done = owner
+                                    .update(cx, |this, cx| {
+                                        if !canvas_background::detail_morph_active()
+                                            || !*cx.global::<Models>().immersive.read(cx)
+                                        {
+                                            this.morph_suspend_task = None;
+                                            this.refresh(cx);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    })
+                                    .unwrap_or(true);
+                                if done {
+                                    break;
+                                }
+                            }
+                            let _ = owner.update(cx, |this, _| {
+                                this.morph_suspend_task = None;
+                            });
+                        }));
+                    }
+                } else {
+                    self.morph_suspend_task=None;
+                }
                 cx.notify();return;
-            }else if self.video.clear(cx){self.video_sample_key=None;canvas_background::set_artwork_rgb(cx,None);}
+            }else if self.video.clear(cx){self.morph_suspend_task=None;self.video_sample_key=None;canvas_background::set_artwork_rgb(cx,None);}
         }
         let key = match mode {
             BackgroundMode::Image => BackgroundSource::Image(image_path),
@@ -349,7 +392,8 @@ impl GlobalBackground {
         // Keep the already displayed frame during the library/detail transition,
         // but don't decode new background work invisible behind the detail/mosaic.
         if *models.immersive.read(cx)
-            || (album_layout == AlbumLayout::Mosaic
+            || (!*models.settings_open.read(cx)
+                && album_layout == AlbumLayout::Mosaic
                 && models.switcher_model.read(cx).current() == ViewSwitchMessage::Albums)
         {
             self.task = None;
@@ -595,7 +639,7 @@ impl Render for GlobalBackground {
             let path=if wallpaper_mode{match self.wallpaper_result.as_ref(){Some(Ok(super::background_media::Media::Video(path)))=>Some(path.clone()),_=>None}}else{s.background_video_path.clone()};let mask_byte=s.background_mask.min(100);
             let album_layout=s.album_layout;let theme=cx.global::<Theme>().background_primary;
             let dark=0.2126*theme.red+0.7152*theme.green+0.0722*theme.blue<0.5;
-            let models=cx.global::<Models>();let exposed=(!*models.immersive.read(cx)||canvas_background::detail_morph_active())&&!(album_layout==AlbumLayout::Mosaic&&models.switcher_model.read(cx).current()==ViewSwitchMessage::Albums);
+            let models=cx.global::<Models>();let exposed=(!*models.immersive.read(cx)||canvas_background::detail_morph_active())&&!(!*models.settings_open.read(cx)&&album_layout==AlbumLayout::Mosaic&&models.switcher_model.read(cx).current()==ViewSwitchMessage::Albums);
             let frame=self.video.render(if video_mode{path.clone()}else{None},exposed,window,cx);
             if video_mode&&exposed{
                 let sample_key=(path.clone(),super::global_video::revision(),viewport.0,viewport.1,mask_byte,dark,reduced);

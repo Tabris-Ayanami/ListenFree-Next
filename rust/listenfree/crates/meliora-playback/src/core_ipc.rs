@@ -11,7 +11,7 @@ mod history;
 use history::HistoryWriter;
 mod endpoint;
 mod launch;
-pub use launch::{CoreLaunchMode, CoreShutdownRequest, ensure_core_running};
+pub use launch::{CoreLaunchMode, CoreShutdownRequest, ensure_core_running, resolve_gui_target};
 pub mod local_control;
 pub mod mirror;
 #[cfg(feature = "online_sources")]
@@ -52,8 +52,41 @@ const HANDSHAKE_MAX: usize = 4096;
 const FRAME_MAX: usize = 64 * 1024 * 1024;
 const CLIENT_LIMIT: usize = 8;
 const MAX_ENTRIES: usize = 100_000;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(18);
 const WAIT_MAX_MS: u64 = 5_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrayLabels {
+    pub name: String,
+    pub play: String,
+    pub previous: String,
+    pub next: String,
+    pub show: String,
+    pub hide: String,
+    pub settings: String,
+    pub quit: String,
+}
+impl TrayLabels {
+    pub fn validate(&self) -> Result<()> {
+        for field in [
+            &self.name,
+            &self.play,
+            &self.previous,
+            &self.next,
+            &self.show,
+            &self.hide,
+            &self.settings,
+            &self.quit,
+        ] {
+            ensure!(
+                !field.is_empty() && field.len() <= 256,
+                "invalid core tray label"
+            );
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -82,6 +115,7 @@ pub enum Action {
     ReconcileDuplicates { source_ids: Vec<i64> },
     Spectrum { active: bool, after: Option<u64> },
     ConfigureTray { enabled: bool, style: meliora_settings::interface::TrayIconStyle },
+    ConfigureTrayLabels { labels: TrayLabels },
     ClaimBackgroundHotkeys { lease:[u8;16], bindings:[String;5] },
     ReleaseBackgroundHotkeys { lease:Option<[u8;16]> },
     Shutdown,
@@ -394,7 +428,7 @@ fn configure(io: &TcpStream, handshake: bool) -> Result<()> {
     io.set_read_timeout(Some(if handshake {
         Duration::from_secs(3)
     } else {
-        Duration::from_secs(20)
+        Duration::from_secs(24)
     }))?;
     io.set_write_timeout(Some(Duration::from_secs(5)))?;
     Ok(())
@@ -542,15 +576,48 @@ pub struct CoreTrayRequest {
     pub(crate) instance: [u8; 16],
     pub(crate) enabled: bool,
     pub(crate) style: meliora_settings::interface::TrayIconStyle,
+    pub(crate) labels: Option<TrayLabels>,
+    pub(crate) labels_only: bool,
 }
 #[cfg(windows)]
 impl CoreTrayRequest {
+    pub fn with_labels(mut self, labels: TrayLabels) -> Self {
+        self.labels = Some(labels);
+        self
+    }
+    pub fn with_language(mut self, language: &str) -> Self {
+        self.labels = Some(TrayLabels::from_language(language));
+        self
+    }
+    pub fn labels_only(mut self) -> Self {
+        self.labels_only = true;
+        self
+    }
     pub fn execute(self) -> Result<()> {
         let mut client=CoreClient::connect(&self.profile)?;
         ensure!(client.instance==self.instance, "playback core instance changed");
-        let reply=client.request(&Request { action: Action::ConfigureTray { enabled: self.enabled, style: self.style },
-            known_revision: None, expected_instance: Some(self.instance), expected_revision: None, expected_uid: None })?;
-        ensure!(reply.accepted, "notification area preference was not accepted: {}", reply.message.unwrap_or_default());
+        if !self.labels_only {
+            let reply=client.request(&Request { action: Action::ConfigureTray { enabled: self.enabled, style: self.style },
+                known_revision: None, expected_instance: Some(self.instance), expected_revision: None, expected_uid: None })?;
+            ensure!(reply.accepted, "notification area preference was not accepted: {}", reply.message.unwrap_or_default());
+        }
+        if let Some(labels) = self.labels {
+            let reply = client.request(&Request {
+                action: Action::ConfigureTrayLabels { labels },
+                known_revision: None,
+                expected_instance: Some(self.instance),
+                expected_revision: None,
+                expected_uid: None,
+            });
+            if self.labels_only {
+                let reply = reply?;
+                ensure!(reply.accepted, "notification area labels were not accepted: {}", reply.message.unwrap_or_default());
+            } else if let Err(error) = reply {
+                tracing::debug!(%error, "live tray label update not supported by running core");
+            } else if let Ok(reply) = reply && !reply.accepted {
+                tracing::debug!(message = ?reply.message, "live tray label update skipped by running core");
+            }
+        }
         Ok(())
     }
 }
@@ -736,6 +803,20 @@ impl Host {
             #[cfg(not(windows))]
             { let _ = (enabled, style); bail!("native core tray only supported on Windows"); }
         }
+        if let Action::ConfigureTrayLabels { labels } = &request.action {
+            ensure!(same_instance && self.running.load(Ordering::Acquire)
+                && request.expected_revision.is_none() && request.expected_uid.is_none(),
+                "invalid core tray labels request");
+            labels.validate()?;
+            #[cfg(windows)]
+            {
+                let tray = self.tray_control.as_ref().context("core tray unavailable")?;
+                tray.update_labels(labels.clone())?;
+                return Ok(Response { accepted: true, message: None, snapshot: None, spectrum: None });
+            }
+            #[cfg(not(windows))]
+            { let _ = labels; bail!("native core tray only supported on Windows"); }
+        }
         if matches!(&request.action,Action::ClaimBackgroundHotkeys{..}|Action::ReleaseBackgroundHotkeys{..}) {
             ensure!(same_instance && self.running.load(Ordering::Acquire)
                 && request.expected_revision.is_none() && request.expected_uid.is_none(),
@@ -830,6 +911,12 @@ impl Host {
             });
         }
         let shutdown = matches!(&request.action, Action::Shutdown);
+        let wake_waiters = matches!(
+            &request.action,
+            Action::Local {
+                control: LocalControl::PositionBroadcast { .. }
+            }
+        );
         let command = match request.action {
             Action::Snapshot | Action::Wait { .. } => None,
             Action::Enqueue { paths } => Some(PlaybackCommand::QueueList(local_queue(paths)?)),
@@ -913,13 +1000,18 @@ impl Host {
                 Some(control.resolve(self.authorized_source_profile.is_some())?)
             }
 
-            Action::Spectrum { .. } | Action::ConfigureTray { .. } |
+            Action::Spectrum { .. } | Action::ConfigureTray { .. } | Action::ConfigureTrayLabels { .. } |
             Action::ClaimBackgroundHotkeys { .. } | Action::ReleaseBackgroundHotkeys { .. } =>
                 unreachable!("shell/spectrum handled before command gate"),
             Action::Shutdown => Some(PlaybackCommand::Pause),
         };
         let reply = self.reply(request.expected_revision, request.expected_uid, command)?;
         let accepted = reply.accepted;
+        if wake_waiters && accepted {
+            let mut events = self.sequence.0.lock_recovered();
+            events.cursor = events.cursor.wrapping_add(1);
+            self.sequence.1.notify_all();
+        }
         let response = Response {
             accepted,
             message: (!accepted).then(|| {
@@ -1041,11 +1133,37 @@ fn state_file(path: &Path, max: u64) -> Result<Option<fs::File>> {
 }
 #[cfg(any(windows,test))]
 fn read_approved_global_hotkeys(path:&Path,expected:&[String;5])->Result<[Option<meliora_settings::shortcuts::NativeShortcut>;5]> {
-    use meliora_settings::shortcuts::{validated_global_group,native_windows_shortcut};
+    use meliora_settings::shortcuts::{ShortcutAction,validated_global_group,native_windows_shortcut};
+    fn default_tray_enabled()->bool { true }
+    fn default_global_shortcuts()->[String;5] {
+        ShortcutAction::GLOBAL_ACTIONS.map(|action|action.default_binding().to_string())
+    }
     #[derive(Deserialize)]
-    struct Document { interface:Approval }
+    struct Document {
+        #[serde(default)]
+        interface:Approval,
+    }
     #[derive(Deserialize)]
-    struct Approval { global_shortcuts_enabled:bool,global_shortcuts:[String;5],tray_enabled:bool,desktop_lyrics:bool }
+    struct Approval {
+        #[serde(default)]
+        global_shortcuts_enabled:bool,
+        #[serde(default="default_global_shortcuts")]
+        global_shortcuts:[String;5],
+        #[serde(default="default_tray_enabled")]
+        tray_enabled:bool,
+        #[serde(default)]
+        desktop_lyrics:bool,
+    }
+    impl Default for Approval {
+        fn default()->Self {
+            Self {
+                global_shortcuts_enabled:false,
+                global_shortcuts:default_global_shortcuts(),
+                tray_enabled:default_tray_enabled(),
+                desktop_lyrics:false,
+            }
+        }
+    }
     ensure!(expected.iter().all(|s|s.len()<=128),"invalid requested shortcuts");
     const MAX:u64=2*1024*1024;
     let file=state_file(path,MAX)?.context("shortcut approval settings missing")?;
@@ -1087,7 +1205,7 @@ fn load_session(path: &Path, allow_authorized: bool) -> Result<PlaybackSessionDa
     );
     Ok(session)
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct LastPlayback {
     volume: f64,
     position_ms: u64,
@@ -1292,6 +1410,7 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
     } else { (None, None) };
     #[cfg(not(windows))]
     let (power_worker, power_control): (Option<crate::idle_power::CorePowerService>, Option<crate::idle_power::CorePowerControl>) = (None, None);
+    let initial_mode = settings.default_mode.or(last.mode);
     let mut interface = PlaybackThread::start_with_services(
         queue, settings, last.volume, session, storage_tx, history_recorder, power_control,
     );
@@ -1342,14 +1461,151 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
 
     let catalog_binding=catalog.clone();
     let mut catalog_worker = CatalogWorker::new(catalog, sender.clone());
+    #[derive(Clone)]
+    struct CheckpointUpdate {
+        snapshot: LastPlayback,
+        urgent: bool,
+    }
+    const CHECKPOINT_DEBOUNCE: Duration = Duration::from_millis(500);
+    const CHECKPOINT_PLAYING_INTERVAL: Duration = Duration::from_secs(10);
+    let mut checkpoint_state = LastPlayback {
+        volume: last.volume,
+        position_ms: last.position_ms,
+        position_index: initial_position,
+        duration_ms: last.duration_ms,
+        track_path: initial_path.clone(),
+        mode: initial_mode,
+    };
+    let (checkpoint_tx, mut checkpoint_rx) = tokio::sync::watch::channel(CheckpointUpdate {
+        snapshot: checkpoint_state.clone(),
+        urgent: false,
+    });
+    let (checkpoint_stop_tx, mut checkpoint_stop_rx) = tokio::sync::watch::channel(false);
+    let checkpoint_worker = {
+        let checkpoint_path = last_path.clone();
+        meliora_core::RUNTIME.spawn(async move {
+            let mut last_written: Option<LastPlayback> = None;
+            loop {
+                if *checkpoint_stop_rx.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    changed = checkpoint_stop_rx.changed() => {
+                        if changed.is_err() || *checkpoint_stop_rx.borrow() { break; }
+                    }
+                    changed = checkpoint_rx.changed() => {
+                        if changed.is_err() { break; }
+                    }
+                }
+                if *checkpoint_stop_rx.borrow() { break; }
+                let first = checkpoint_rx.borrow_and_update().clone();
+                if first.urgent {
+                    let deadline = tokio::time::Instant::now() + CHECKPOINT_DEBOUNCE;
+                    loop {
+                        tokio::select! {
+                            changed = checkpoint_stop_rx.changed() => {
+                                if changed.is_err() || *checkpoint_stop_rx.borrow() { return; }
+                            }
+                            _ = tokio::time::sleep_until(deadline) => break,
+                            changed = checkpoint_rx.changed() => {
+                                if changed.is_err() { break; }
+                                let _ = checkpoint_rx.borrow_and_update();
+                            }
+                        }
+                    }
+                }
+                if *checkpoint_stop_rx.borrow() { break; }
+                let snapshot = checkpoint_rx.borrow_and_update().snapshot.clone();
+                if last_written.as_ref() == Some(&snapshot) {
+                    continue;
+                }
+                let write_path = checkpoint_path.clone();
+                let to_write = snapshot.clone();
+                match tokio::task::spawn_blocking(move || atomic_json(&write_path, &to_write)).await {
+                    Ok(Ok(())) => {
+                        last_written = Some(snapshot);
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "core playback checkpoint write failed");
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "core playback checkpoint task failed");
+                    }
+                }
+            }
+        })
+    };
     std::thread::Builder::new()
         .name("lf-core-events".into())
         .spawn(move || {
+            let mut checkpoint_playing = false;
+            let mut last_tick_sent: Option<std::time::Instant> = None;
             while let Some(event) = events.blocking_recv() {
                 #[cfg(windows)]
                 if let Some(media) = &media_events {media.publish(&event);}
                 #[cfg(windows)]
                 if let Some(tray) = &tray_events { tray.publish(&event); }
+                // Track meaningful transitions and throttled ~10s playing ticks
+                // so unexpected core exits retain recent volume/position/mode.
+                let mut urgent_checkpoint = false;
+                let mut periodic_checkpoint = false;
+                match &event {
+                    PlaybackEvent::SongChanged(path) => {
+                        checkpoint_state.track_path = Some(path.clone());
+                        checkpoint_state.position_ms = 0;
+                        checkpoint_state.duration_ms = None;
+                        urgent_checkpoint = true;
+                    }
+                    PlaybackEvent::QueuePositionChanged(idx) => {
+                        checkpoint_state.position_index = Some(*idx);
+                        urgent_checkpoint = true;
+                    }
+                    PlaybackEvent::DurationChanged(ms) => {
+                        checkpoint_state.duration_ms = (*ms > 0).then_some(*ms);
+                        urgent_checkpoint = true;
+                    }
+                    PlaybackEvent::VolumeChanged(volume)
+                        if volume.is_finite() && (0.0..=1.0).contains(volume) =>
+                    {
+                        checkpoint_state.volume = *volume;
+                        urgent_checkpoint = true;
+                    }
+                    PlaybackEvent::PlaybackModeChanged(mode) => {
+                        checkpoint_state.mode = Some(*mode);
+                        urgent_checkpoint = true;
+                    }
+                    PlaybackEvent::StateChanged(state) => {
+                        checkpoint_playing = *state == PlaybackState::Playing;
+                        if *state == PlaybackState::Stopped {
+                            checkpoint_state.track_path = None;
+                            checkpoint_state.position_ms = 0;
+                            checkpoint_state.duration_ms = None;
+                        }
+                        if !checkpoint_playing {
+                            urgent_checkpoint = true;
+                        }
+                    }
+                    PlaybackEvent::PositionChanged(ms) => {
+                        let jumped = ms.abs_diff(checkpoint_state.position_ms) >= 1500;
+                        checkpoint_state.position_ms = *ms;
+                        if jumped {
+                            urgent_checkpoint = true;
+                        } else if checkpoint_playing
+                            && last_tick_sent
+                                .is_none_or(|at| at.elapsed() >= CHECKPOINT_PLAYING_INTERVAL)
+                        {
+                            periodic_checkpoint = true;
+                        }
+                    }
+                    _ => {}
+                }
+                if urgent_checkpoint || periodic_checkpoint {
+                    last_tick_sent = Some(std::time::Instant::now());
+                    let _ = checkpoint_tx.send(CheckpointUpdate {
+                        snapshot: checkpoint_state.clone(),
+                        urgent: urgent_checkpoint,
+                    });
+                }
                 // Real disk catalog I/O is scheduled on the existing data
                 // runtime, not the audio pump or the IPC sequence lock.
                 match &event {
@@ -1505,6 +1761,8 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
     let reply = host.reply(None, None, None)?;
     worker.abort();
     let _ = meliora_core::RUNTIME.block_on(worker);
+    let _ = checkpoint_stop_tx.send(true);
+    let _ = meliora_core::RUNTIME.block_on(checkpoint_worker);
     atomic_json(&session_path, &*storage_final.borrow())?;
     atomic_json(
         &last_path,
@@ -1525,6 +1783,80 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
 mod tests {
     use super::*;
     use meliora_test_support::TestDir;
+    #[test]
+    fn background_hotkey_claim_tolerates_partial_migrated_settings() {
+        use meliora_settings::shortcuts::ShortcutAction;
+        let dir = meliora_test_support::TestDir::new("lf-background-shortcut-partial");
+        let path = dir.join("settings.json");
+        let defaults = ShortcutAction::GLOBAL_ACTIONS.map(|action| action.default_binding().to_string());
+
+        // Partial settings omitting tray_enabled, desktop_lyrics, and global_shortcuts
+        // must deserialize with InterfaceSettings defaults (tray_enabled=true, desktop_lyrics=false).
+        fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "interface": { "global_shortcuts_enabled": true }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(read_approved_global_hotkeys(&path, &defaults).is_ok());
+
+        // Partial settings with explicit custom bindings but omitted tray_enabled/desktop_lyrics.
+        let mut custom = defaults.clone();
+        custom[0] = "Ctrl+Alt+F6".into();
+        fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "interface": {
+                    "global_shortcuts_enabled": true,
+                    "global_shortcuts": custom,
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(read_approved_global_hotkeys(&path, &custom).is_ok());
+
+        // Empty settings document fails closed because global_shortcuts_enabled defaults to false.
+        fs::write(&path, b"{}").unwrap();
+        assert!(read_approved_global_hotkeys(&path, &defaults).is_err());
+    }
+
+    #[test]
+    fn tray_labels_validation_and_action_wire_compatibility() {
+        let labels = TrayLabels {
+            name: "ListenFree Next".into(),
+            play: "Play/Pause".into(),
+            previous: "Previous".into(),
+            next: "Next".into(),
+            show: "Show Window".into(),
+            hide: "Hide Window".into(),
+            settings: "Settings…".into(),
+            quit: "Quit".into(),
+        };
+        assert!(labels.validate().is_ok());
+        let mut empty = labels.clone();
+        empty.quit.clear();
+        assert!(empty.validate().is_err());
+
+        // Existing ConfigureTray wire payload continues to deserialize cleanly.
+        let legacy: Action = serde_json::from_value(serde_json::json!({
+            "op": "configure_tray",
+            "enabled": true,
+            "style": "Auto"
+        }))
+        .unwrap();
+        assert!(matches!(legacy, Action::ConfigureTray { enabled: true, .. }));
+
+        let labels_wire = serde_json::to_vec(&Action::ConfigureTrayLabels {
+            labels: labels.clone(),
+        })
+        .unwrap();
+        let roundtrip: Action = serde_json::from_slice(&labels_wire).unwrap();
+        assert!(matches!(roundtrip, Action::ConfigureTrayLabels { labels: parsed } if parsed == labels));
+    }
+
     #[test]
     fn background_hotkey_claim_requires_exact_enabled_bound_settings() {
         use meliora_settings::shortcuts::ShortcutAction;

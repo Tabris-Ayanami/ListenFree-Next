@@ -427,8 +427,22 @@ fn dispatch(
                 window.dispatch_action(Box::new(global_actions::CloseWindow), cx);
             } else if *cx.global::<Models>().immersive.read(cx) {
                 if *cx.global::<Models>().detail_show_queue.read(cx) {
-                    cx.global::<Models>().detail_show_queue.clone().write(cx,false);
-                } else { crate::ui::immersive::set_immersive(false, cx); }
+                    cx.global::<Models>().detail_show_queue.clone().write(cx, false);
+                } else if let Some(main) = crate::ui::app::find_main_window(cx) {
+                    cx.defer(move |cx| {
+                        let handled = main
+                            .update(cx, |main, _, cx| {
+                                main.immersive_view
+                                    .update(cx, |view, cx| view.handle_original_stage_escape(cx))
+                            })
+                            .unwrap_or(false);
+                        if !handled {
+                            crate::ui::immersive::set_immersive(false, cx);
+                        }
+                    });
+                } else {
+                    crate::ui::immersive::set_immersive(false, cx);
+                }
             } else if *cx.global::<Models>().show_queue.read(cx) {
                 cx.global::<Models>().show_queue.clone().write(cx, false);
             } else {

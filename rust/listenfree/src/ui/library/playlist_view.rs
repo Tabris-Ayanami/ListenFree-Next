@@ -27,7 +27,10 @@ use crate::ui::{
         },
         scrollbar::{ScrollableHandle, floating_scrollbar},
     },
-    library::collection_summary::format_collection_summary,
+    library::{
+        collection_summary::format_collection_summary,
+        context_menus::batch::BatchMenuOverlay,
+    },
     
     library_access::LibraryAccess,
     models::{
@@ -43,6 +46,7 @@ use meliora_library::{
     types::{DBString, Playlist, PlaylistType, Track},
 };
 use meliora_playback::queue::QueueItemData;
+use meliora_ui_core::selection::{TrackSelectionState, is_primary_modifier};
 
 #[allow(dead_code)]
 pub(crate) mod layout;
@@ -293,14 +297,17 @@ pub struct PlaylistView {
     pending_measured_size: Rc<Cell<Option<(f32, f32)>>>,
     /// `SongTable` 实际布局几何（扣除 `capped_table_width` 与左右 `24px` 留白）。
     table_layout: Entity<SongTableLayout>,
-    /// 当前选中行（按稳定的 `playlist_item_id`，区分同一歌单里的重复曲目）。
-    selected_item_id: Entity<Option<i64>>,
+    /// 多选状态（按稳定的 `MixedPlaylistRow::selection_key()`，区分本地与在线及重复曲目）。
+    selection: Entity<TrackSelectionState<i64>>,
+    /// 当前可见行中是否包含内联渲染的在线曲目行（用于精确门控选区重绘）。
+    has_catalog_rows: bool,
     /// 列表是否持有键盘焦点，用于区分焦点/失焦选框样式。
     list_focused: Entity<bool>,
     focus_subscriptions: Vec<Subscription>,
     measured_table_width: Option<f32>,
     pending_table_width: Rc<Cell<Option<f32>>>,
     catalog_menu: catalog_row::Menu,
+    batch_menu: Entity<BatchMenuOverlay>,
 }
 
 /// 后台加载落地前显示的占位：id 此刻已知，而「我喜欢的」歌单是固定的系统歌单
@@ -372,8 +379,17 @@ impl PlaylistView {
             let drag_drop_manager = DragDropListManager::new(cx, config);
 
             let table_layout = cx.new(|_| initial_table_metrics);
-            let selected_item_id = cx.new(|_| None);
+            let selection = cx.new(|_| TrackSelectionState::new());
             let list_focused = cx.new(|_| false);
+
+            cx.observe(&selection, |this: &mut Self, _, cx| {
+                // Only repaint PlaylistView when inline catalog rows are present;
+                // pure local playlists repaint strictly the rows whose selection bit flipped.
+                if this.has_catalog_rows {
+                    cx.notify();
+                }
+            })
+            .detach();
 
             let sort_method = cx
                 .global::<Models>()
@@ -398,6 +414,7 @@ impl PlaylistView {
             let focus_handle = cx.focus_handle();
             let view_weak=cx.weak_entity();
             let catalog_menu=catalog_row::new_menu(cx,view_weak,focus_handle.clone());
+            let batch_menu = BatchMenuOverlay::new(cx, Some(focus_handle.clone()));
 
             // 换曲时整视图重渲：保持与 release_view / kugou_ranks 相同的全局观测契约。
             if cx.has_global::<PlaybackInfo>() {
@@ -467,12 +484,14 @@ impl PlaylistView {
                 measured_size: None,
                 pending_measured_size: Rc::new(Cell::new(None)),
                 table_layout,
-                selected_item_id,
+                selection,
+                has_catalog_rows: false,
                 list_focused,
                 focus_subscriptions: Vec::new(),
                 measured_table_width: None,
                 pending_table_width: Rc::new(Cell::new(None)),
                 catalog_menu,
+                batch_menu,
             };
             // Restore only after the asynchronous rows and viewport have real bounds.
             // 打开视图时在运行时上加载歌单头部 + 其排序后的曲目列表（见 reload）；
@@ -555,10 +574,47 @@ impl PlaylistView {
         self.set_sort_method(next_sort, cx);
     }
 
-    fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let items = &self.playlist_track_ids;
-        let current = (*self.selected_item_id.read(cx))
-            .and_then(|sel| items.iter().position(|row| row.selection_key() == sel));
+        let ordered: Vec<i64> = items.iter().map(MixedPlaylistRow::selection_key).collect();
+        let mods = ev.keystroke.modifiers;
+        let ctrl = is_primary_modifier(mods.control, mods.platform);
+        let shift = mods.shift;
+        let alt = mods.alt;
+
+        if ctrl && !shift && !alt && ev.keystroke.key.eq_ignore_ascii_case("a") {
+            self.selection.update(cx, |sel, cx| {
+                if sel.select_all(&ordered) {
+                    cx.notify();
+                }
+            });
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+
+        if ev.keystroke.key == "escape" && !mods.modified() {
+            if self.batch_menu.read(cx).is_open() {
+                self.batch_menu.update(cx, |m, cx| m.close(cx));
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+            let cleared = self.selection.update(cx, |sel, cx| {
+                let c = sel.clear();
+                if c {
+                    cx.notify();
+                }
+                c
+            });
+            if cleared {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        let current = self.selection.read(cx).focus_index(&ordered);
         let viewport_h: f32 = self
             .scroll_handle
             .0
@@ -573,7 +629,7 @@ impl PlaylistView {
 
         let Some(action) = resolve_nav_action(
             &ev.keystroke.key,
-            ev.keystroke.modifiers.modified(),
+            ctrl || alt,
             current,
             items.len(),
             viewport_h,
@@ -584,26 +640,23 @@ impl PlaylistView {
 
         match action {
             SongNavAction::MoveTo(next_idx) => {
-                if let Some(target_row) = items.get(next_idx) {
-                    let next_id = Some(target_row.selection_key());
-                    self.selected_item_id.update(cx, |slot, cx| {
-                        if *slot != next_id {
-                            *slot = next_id;
+                if items.get(next_idx).is_some() {
+                    self.selection.update(cx, |sel, cx| {
+                        if sel.navigate(next_idx, shift, &ordered) {
                             cx.notify();
                         }
                     });
                     self.scroll_handle
                         .scroll_to_item(next_idx, ScrollStrategy::Nearest);
+                    window.prevent_default();
+                    cx.stop_propagation();
                 }
             }
             SongNavAction::ActivateSelected => {
+                if shift {
+                    return;
+                }
                 let Some(idx) = current else {
-                    self.selected_item_id.update(cx, |slot, cx| {
-                        if slot.is_some() {
-                            *slot = None;
-                            cx.notify();
-                        }
-                    });
                     return;
                 };
                 if let Some(target_row) = items.get(idx) {
@@ -623,10 +676,10 @@ impl PlaylistView {
                         }
                     }
                 }
+                window.prevent_default();
+                cx.stop_propagation();
             }
         }
-
-        cx.stop_propagation();
     }
 
     /// 导航历史用的滚动记忆：列表 handle 的纵向原始偏移。
@@ -821,15 +874,27 @@ impl PlaylistView {
             ||(self.all_playlist_rows.clone(),Vec::new()),
             |index|playlist_visible_rows(&self.all_playlist_rows,index,&self.route_query));
         self.playlist_track_ids=rows;
+        self.has_catalog_rows = self
+            .playlist_track_ids
+            .iter()
+            .any(|row| matches!(row, MixedPlaylistRow::Catalog(_)));
         self.row_generation=self.row_generation.wrapping_add(1);
         self.route_suggestions=suggestions;
         self.views=cx.new(|_|FxHashMap::default());
         self.render_counter=cx.new(|_|0);
         self.prefetch_state.set((u64::MAX,usize::MAX));
         self.drag_drop_manager.update(cx,|m,_|m.state.end_drag());
-        if (*self.selected_item_id.read(cx)).is_some_and(|sel|!self.playlist_track_ids.iter().any(|row|row.selection_key()==sel)){
-            self.selected_item_id.update(cx,|slot,cx|{*slot=None;cx.notify();});
-        }
+        self.batch_menu.update(cx, |m, cx| m.close(cx));
+        let ordered: Vec<i64> = self
+            .playlist_track_ids
+            .iter()
+            .map(MixedPlaylistRow::selection_key)
+            .collect();
+        self.selection.update(cx, |sel, cx| {
+            if sel.retain_visible(&ordered) {
+                cx.notify();
+            }
+        });
         if self.playlist_track_ids.is_empty(){
             self.pending_scroll_restore=None;
             self.scroll_handle.0.borrow().base_handle.set_offset(gpui::point(px(0.),px(0.)));
@@ -1088,6 +1153,7 @@ impl Render for PlaylistView {
 
         let items_clone = self.playlist_track_ids.clone();
         let catalog_menu=self.catalog_menu.clone();
+        let batch_menu = self.batch_menu.clone();
         let catalog_generation=self.row_generation;
         let views_model = self.views.clone();
         let render_counter = self.render_counter.clone();
@@ -1148,7 +1214,7 @@ impl Render for PlaylistView {
         let table_layout = self.table_layout.clone();
         let table_metrics = *table_layout.read(cx);
         let row_height = table_metrics.row_height;
-        let selected_item_id = self.selected_item_id.clone();
+        let selection = self.selection.clone();
         let list_focused = self.list_focused.clone();
         let table_focus_handle = self.focus_handle.clone();
         let table_inset = table_inset_x(page_w);
@@ -1348,6 +1414,23 @@ impl Render for PlaylistView {
             .role(gpui::Role::Table)
             .key_context("Library")
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_action(cx.listener(|this, _: &super::EscapeBack, _, cx| {
+                if this.batch_menu.read(cx).is_open() {
+                    this.batch_menu.update(cx, |m, cx| m.close(cx));
+                    cx.stop_propagation();
+                    return;
+                }
+                let cleared = this.selection.update(cx, |sel, cx| {
+                    let c = sel.clear();
+                    if c {
+                        cx.notify();
+                    }
+                    c
+                });
+                if cleared {
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(move |_: &Export, _, cx| {
                 if let Err(err) = export_playlist(cx, pl_id, &playlist_name) {
                     error!("Failed to export playlist: {}", err);
@@ -1585,14 +1668,14 @@ impl Render for PlaylistView {
                                             let row_queue_snapshot = items_clone.clone();
                                             let row_album_labels = album_labels.clone();
                                             let table_layout = table_layout.clone();
-                                            let selected_item_id = selected_item_id.clone();
+                                            let selection = selection.clone();
                                             let list_focused = list_focused.clone();
                                             let table_focus_handle = table_focus_handle.clone();
                                             let Some(item)=item.local() else {
                                                 let MixedPlaylistRow::Catalog(remote)=item else{unreachable!()};
                                                 return div().h(px(row_height)).child(catalog_row::render(
                                                     cx,remote.clone(),idx,pl_id,row_queue_snapshot,
-                                                    table_layout,selected_item_id,list_focused,table_focus_handle,catalog_menu.clone(),catalog_generation,drag_drop_manager.clone(),
+                                                    table_layout,selection,list_focused,table_focus_handle,catalog_menu.clone(),batch_menu.clone(),catalog_generation,drag_drop_manager.clone(),
                                                 )).into_any_element();
                                             };
                                             let playlist_item_id = item.playlist_item_id;
@@ -1617,7 +1700,7 @@ impl Render for PlaylistView {
                                                                 album_label,
                                                                 row_queue_snapshot,
                                                                 table_layout,
-                                                                selected_item_id,
+                                                                selection,
                                                                 list_focused,
                                                                 table_focus_handle,
                                                                 drag_drop_manager.clone(),
@@ -1704,6 +1787,7 @@ impl Render for PlaylistView {
             .when(show_filter_error,|d|d.child(div().absolute().top(px(4.)).left(px(24.)).right(px(24.))
                 .text_size(px(12.)).text_color(theme.text_secondary).child(filter_error)))
             .child(catalog_row::overlay(&self.catalog_menu))
+            .child(div().absolute().inset_0().child(self.batch_menu.clone()))
     }
 }
 

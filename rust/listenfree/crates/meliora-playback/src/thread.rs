@@ -58,11 +58,11 @@ const MAX_CONSECUTIVE_FAILURES: u8 = 5;
 /// 重试探询，设备恢复后额外延迟 ≤100 ms（音频已死秒级，无感）。
 const DEVICE_BACKOFF_POLL_INTERVAL_MS: u64 = 100;
 
-/// 播放循环内在线 URL 刷新的上限：提供者客户端没有逐请求超时，而这个重试在播放
-/// 线程上同步执行，所以无响应的 API 绝不能拖住音频循环。
+/// 播放循环内在线 URL 刷新的上限：覆盖 LX SourceHost 冷启动 + HTTPS 解析
+/// 与 Bilibili 签名请求，同时给 IPC 留出安全边际，避免无响应 API 拖死循环。
 /// 只由 `build_refresh_hook` 消费（online_sources 门控）。
 #[cfg(feature = "online_sources")]
-const STREAM_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+const STREAM_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
 
 /// 无进展周期之后的休眠：从 2 ms 指数增长到 50 ms，让持续错误不至于占死一个核。
 fn no_progress_backoff(cycles: u32) -> std::time::Duration {
@@ -75,9 +75,36 @@ fn no_progress_backoff(cycles: u32) -> std::time::Duration {
 /// 覆盖最慢的在线打开（签名 URL 刷新 + 连接 + 探测）。
 const PREPARE_LEAD_MS: u64 = 15_000;
 
-/// 开播稳定延时：当前曲目稳定播放超过此阈值后，提前为下一曲布防预取（秒播引擎），
+/// 开播稳定延时：当前曲目稳定播放超过此阈值后，提前为本地下一曲布防预取（秒播引擎），
 /// 兼顾防抖（快速连跳时不触发无谓预取）与任意时刻切歌的瞬时响应。
 const STABLE_PREPARE_DELAY_MS: u64 = 3_000;
+
+/// 在线下一曲的预解析提前窗（毫秒）：仅在当前曲目临近尾声（剩余 <= 25s，
+/// 或短曲已播 >= 75%）且处于播放态时才启动在线下一曲预解析，避免刚起播 3s
+/// 就为下一首在线曲目拉起 LPAC 并下载 6 MiB 后闲置过期。
+const ONLINE_PREPARE_LEAD_MS: u64 = 25_000;
+
+fn is_online_prepare_path(path: &Path) -> bool {
+    if meliora_core::media::is_http_path(path) {
+        return true;
+    }
+    #[cfg(feature = "online_sources")]
+    if meliora_core::online_sources::is_reserved_queue_path(path) {
+        return true;
+    }
+    false
+}
+
+fn online_prepare_window_open(state: PlaybackState, position_ms: u64, duration_ms: u64) -> bool {
+    if state != PlaybackState::Playing || position_ms == u64::MAX || duration_ms == 0 {
+        return false;
+    }
+    if duration_ms <= ONLINE_PREPARE_LEAD_MS {
+        position_ms.saturating_mul(4) >= duration_ms.saturating_mul(3)
+    } else {
+        duration_ms.saturating_sub(position_ms) <= ONLINE_PREPARE_LEAD_MS
+    }
+}
 
 /// 队列条目的路径是否指向可播放的东西：仍存在的本地文件，或（启用酷狗 feature 时）
 /// 一个 HTTP(S) 流 URL。
@@ -190,6 +217,10 @@ pub struct PlaybackThread {
     initial_online_open: bool,
     #[cfg(feature = "online_sources")]
     last_source_check: Instant,
+    /// `restore_session(..., autoplay=false)` 恢复的在线曲目逻辑路径：
+    /// 引擎保持 Stopped 不主动联网，但向快照保留 `current_path` 供 GUI / 重连核心显示。
+    #[cfg(feature = "online_sources")]
+    restored_online_path: Option<PathBuf>,
 }
 
 /// 就地折叠连续 Next / Seek，只保留每串最后一个。用 swap 搬运，
@@ -411,6 +442,8 @@ impl PlaybackThread {
                     initial_online_open,
                     #[cfg(feature = "online_sources")]
                     last_source_check: Instant::now(),
+                    #[cfg(feature = "online_sources")]
+                    restored_online_path: None,
                 };
 
                 thread.run();
@@ -422,6 +455,10 @@ impl PlaybackThread {
 
     /// 初始化引擎并运行主循环。
     pub fn run(&mut self) {
+        #[cfg(feature = "online_sources")]
+        meliora_core::media::audio_cache::set_audio_cache_enabled(
+            self.playback_settings.audio_cache_enabled,
+        );
         // 初始化音频引擎（媒体提供者、设备提供者、初始流）
         self.engine.configure_initial_output(&self.playback_settings);
         if let Err(e) = self.engine.initialize() {
@@ -718,7 +755,22 @@ impl PlaybackThread {
         let current_uid=if playback_state==PlaybackState::Stopped{None}else{position.and_then(|idx|queue.get(idx)).map(|item|item.uid())};
         // A local core snapshot is a cheap shared queue, not JSON or audio.
         // Serialization is performed later on the transport thread.
-        let current_path=if current_uid.is_some(){position.and_then(|idx|queue.get(idx)).map(|item|item.get_path().clone())}else{None};
+        let current_path=if current_uid.is_some(){
+            position.and_then(|idx|queue.get(idx)).map(|item|item.get_path().clone())
+        }else{
+            #[cfg(feature = "online_sources")]
+            {
+                self.restored_online_path.as_ref().and_then(|restored| {
+                    position
+                        .and_then(|idx| queue.get(idx))
+                        .map(|item| item.get_path())
+                        .filter(|path| *path == restored)
+                        .cloned()
+                })
+            }
+            #[cfg(not(feature = "online_sources"))]
+            { None }
+        };
         request.finish(crate::core_control::CoreReply{
             accepted,queue_revision:self.core_revision,queue,position,current_uid,current_path,playback_state,
             position_ms:if playback_state==PlaybackState::Stopped{0}else{self.engine.position_ms().unwrap_or(0)},
@@ -922,10 +974,23 @@ impl PlaybackThread {
         );
         Arc::new(move || {
             if let meliora_core::online_sources::OnlineIdentity::AuthorizedBili(_) = &identity {
-                let meliora_core::media::http_source::MediaAccess::Bilibili{broker}=&access else {return None;};
-                return meliora_core::RUNTIME.block_on(async {
-                    tokio::time::timeout(STREAM_REFRESH_TIMEOUT,broker.resolve(quality.into())).await
-                }).ok().flatten();
+                let meliora_core::media::http_source::MediaAccess::Bilibili { broker } = &access
+                else {
+                    return None;
+                };
+                let resolved = meliora_core::RUNTIME.block_on(async {
+                    tokio::time::timeout(STREAM_REFRESH_TIMEOUT, broker.resolve(quality.into()))
+                        .await
+                });
+                let timed_out = resolved.is_err();
+                let fresh = resolved.ok().flatten();
+                if fresh.is_none() {
+                    warn!(
+                        reason = if timed_out { "timeout" } else { "no-bili-url" },
+                        "failed to resolve Bilibili playback stream"
+                    );
+                }
+                return fresh;
             }
             if let meliora_core::online_sources::OnlineIdentity::AuthorizedLx(track) = &identity {
                 let track = track.clone().with_quality(quality);
@@ -933,9 +998,26 @@ impl PlaybackThread {
                 let store = meliora_core::source_store::profile_store();
                 let resolved = meliora_core::RUNTIME.block_on(async {
                     tokio::time::timeout(STREAM_REFRESH_TIMEOUT, track.resolve(&store, &item)).await
-                }).ok()?.ok()?;
-                let (path, resolved_access) = resolved.into_transport();
-                return (resolved_access == access && access.validate_path(&path)).then_some(path);
+                });
+                let timed_out = resolved.is_err();
+                let fresh = match resolved {
+                    Ok(Ok(resolved)) => {
+                        let (path, resolved_access) = resolved.into_transport();
+                        (resolved_access == access && access.validate_path(&path)).then_some(path)
+                    }
+                    Ok(Err(err)) => {
+                        warn!(?err, "failed to resolve LX playback stream");
+                        None
+                    }
+                    Err(_) => None,
+                };
+                if fresh.is_none() && timed_out {
+                    warn!(
+                        timeout = ?STREAM_REFRESH_TIMEOUT,
+                        "timed out resolving LX playback stream"
+                    );
+                }
+                return fresh;
             }
             let ctx = meliora_core::online_sources::RefreshContext {
                 #[cfg(not(feature = "kugou"))]
@@ -1030,6 +1112,10 @@ impl PlaybackThread {
         path: &Path,
         preserve_resampler: bool,
     ) -> Result<(), PlaybackStartError> {
+        #[cfg(feature = "online_sources")]
+        {
+            self.restored_online_path = None;
+        }
         self.cancel_manual_mix();
         // 启动恢复出来的在线曲目先行刷新：队列里的 HTTP 直链是跨进程持久化的
         // 签名 URL，必然已过期，直接打开只会吃一轮 403 再走下面的重试——
@@ -1174,6 +1260,11 @@ impl PlaybackThread {
             if self.current_mode() == PlaybackMode::Endless { self.request_endless(); }
             return;
         };
+        if is_online_prepare_path(&next_path)
+            && !online_prepare_window_open(self.state(), self.last_timestamp, duration)
+        {
+            return;
+        }
         // 失败冷却长达 30 s，而这里每个解码周期都跑：当 prepare_next 只会拒绝这次
         // 尝试时，先跳过注册表扫描与闭包分配。
         if self.engine.prepare_rejected(&next_path) {
@@ -1840,8 +1931,10 @@ impl PlaybackThread {
         #[cfg(feature = "online_sources")]
         if !autoplay && meliora_core::online_sources::is_reserved_queue_path(&path) {
             // A saved queue identity is not a request to connect while paused.
-            // An explicit later Play resolves the current generation fresh.
+            // An explicit later Play resolves the current generation fresh, while
+            // preserving the logical current_path for GUI / reattaching core clients.
             self.stop();
+            self.restored_online_path = Some(path.clone());
             self.send_event(PlaybackEvent::SongChanged(path));
             self.send_event(PlaybackEvent::DurationChanged(0));
             self.send_event(PlaybackEvent::QueuePositionChanged(index));
@@ -2059,6 +2152,10 @@ impl PlaybackThread {
 
     /// 停止当前播放。
     fn stop(&mut self) {
+        #[cfg(feature = "online_sources")]
+        {
+            self.restored_online_path = None;
+        }
         self.cancel_manual_mix();
         self.error_skip_at = None;
         self.error_waiting_endless = false;
@@ -2290,6 +2387,8 @@ impl PlaybackThread {
         if let Some(power) = &mut self.core_power {
             power.enabled(settings.prevent_idle);
         }
+        #[cfg(feature = "online_sources")]
+        meliora_core::media::audio_cache::set_audio_cache_enabled(settings.audio_cache_enabled);
         settings.default_mode = self.playback_settings.default_mode;
         if self.playback_settings.default_mode.is_some() { settings.always_repeat = false; }
         let shuffle_history_changed = self.playback_settings.clear_shuffle_history != settings.clear_shuffle_history;
@@ -2563,6 +2662,8 @@ mod tests {
             initial_online_open: false,
             #[cfg(feature = "online_sources")]
             last_source_check: Instant::now(),
+            #[cfg(feature = "online_sources")]
+            restored_online_path: None,
         };
         (thread, events_rx)
     }
@@ -3892,5 +3993,166 @@ mod tests {
         assert!(!thread.engine.prepare_failure_cooldown_active());
         assert!(!thread.engine.prepare_rejected(&online_marker));
         thread.engine.stop();
+    }
+
+    #[test]
+    fn fail_open_error_skips_online_resolution_failure_but_stops_on_access_denied() {
+        let _guard = engine_lock();
+        register_test_media_providers();
+        configure_dummy_device(44_100, "S16", 2);
+        let (_dir, items) = wav_dir_items("lf-online-skip-eligibility", 2);
+        let (mut thread, mut rx) = thread_with_queue(items);
+        thread.engine.initialize().unwrap();
+        thread.set_playback_mode(PlaybackMode::LoopAll);
+        thread.queue.jump(0);
+
+        // Online resolution failure (timeout / CDN / VIP / script rejection) is
+        // skip-eligible so skip_on_error advances to the next playable song.
+        thread.fail_open_error(&PlaybackStartError::MediaError(
+            "online stream resolution failed".into(),
+        ));
+        assert_eq!(thread.consecutive_failures, 1);
+        let deadline = thread
+            .error_skip_at
+            .expect("online resolution failure must schedule skip_on_error");
+        thread.service_error_skip(deadline);
+        assert_eq!(thread.queue.current_position(), Some(1));
+        assert_eq!(thread.state(), PlaybackState::Playing);
+        thread.engine.stop();
+
+        // Genuine local authorization revocation ("media access denied") must
+        // NOT skip and must emit PlaybackFailed immediately.
+        while rx.try_recv().is_ok() {}
+        thread.reset_error_sequence();
+        thread.fail_open_error(&PlaybackStartError::MediaError(
+            "media access denied".into(),
+        ));
+        assert!(
+            thread.error_skip_at.is_none(),
+            "local media access denial must not schedule skip_on_error"
+        );
+        assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|e| {
+            e == PlaybackEvent::PlaybackFailed {
+                consecutive: 1,
+                device: false,
+            }
+        }));
+    }
+
+    #[test]
+    fn online_prepare_window_defers_until_lead_window_or_short_track_threshold() {
+        // Long track (4 min = 240s): defer until <= 25s remaining while Playing.
+        assert!(!online_prepare_window_open(PlaybackState::Playing, 3_500, 240_000));
+        assert!(!online_prepare_window_open(PlaybackState::Playing, 180_000, 240_000));
+        assert!(!online_prepare_window_open(PlaybackState::Playing, 214_999, 240_000));
+        assert!(online_prepare_window_open(PlaybackState::Playing, 215_000, 240_000));
+        assert!(online_prepare_window_open(PlaybackState::Playing, 235_000, 240_000));
+
+        // Short track (20s <= 25s): defer until >= 75% played (15s).
+        assert!(!online_prepare_window_open(PlaybackState::Playing, 0, 20_000));
+        assert!(!online_prepare_window_open(PlaybackState::Playing, 3_500, 20_000));
+        assert!(!online_prepare_window_open(PlaybackState::Playing, 14_999, 20_000));
+        assert!(online_prepare_window_open(PlaybackState::Playing, 15_000, 20_000));
+        assert!(online_prepare_window_open(PlaybackState::Playing, 19_000, 20_000));
+
+        // Never trigger when Paused, Stopped, timestamp uninitialized, or zero duration.
+        assert!(!online_prepare_window_open(PlaybackState::Paused, 230_000, 240_000));
+        assert!(!online_prepare_window_open(PlaybackState::Stopped, 230_000, 240_000));
+        assert!(!online_prepare_window_open(PlaybackState::Playing, u64::MAX, 240_000));
+        assert!(!online_prepare_window_open(PlaybackState::Playing, 5_000, 0));
+    }
+
+    #[cfg(feature = "online_sources")]
+    #[test]
+    fn online_maybe_prepare_next_defers_early_and_triggers_in_lead_window() {
+        register_test_media_providers();
+        let (_dir, mut items) = wav_dir_items("lf-online-prepare-defer", 1);
+        let online_item = revoked_lx_queue_item("99999", "Deferred Online Next");
+        items.push(online_item);
+        let (mut thread, _events_rx) = thread_with_queue(items);
+
+        thread.jump(0);
+        thread.duration_ms = Some(240_000);
+
+        // Past the 3s local stable delay, but far from EOF: online next must stay deferred.
+        thread.last_timestamp = 3_500;
+        thread.maybe_prepare_next();
+        assert!(!thread.engine.is_next_prepared());
+
+        thread.last_timestamp = 180_000;
+        thread.maybe_prepare_next();
+        assert!(!thread.engine.is_next_prepared());
+
+        // Inside the 25s lead window, but Paused: still deferred.
+        thread.pause();
+        thread.last_timestamp = 220_000;
+        thread.maybe_prepare_next();
+        assert!(!thread.engine.is_next_prepared());
+
+        // Resumed Playing inside the 25s lead window: pre-resolve triggers.
+        thread.play();
+        thread.last_timestamp = 215_000;
+        thread.maybe_prepare_next();
+        assert!(thread.engine.is_next_prepared());
+
+        // Reset prepare + cooldowns and check short track (20s -> 75% = 15s).
+        thread.engine.drop_prepared();
+        thread.engine.invalidate_source_preparations();
+        thread.duration_ms = Some(20_000);
+        thread.last_timestamp = 10_000;
+        thread.maybe_prepare_next();
+        assert!(!thread.engine.is_next_prepared());
+
+        thread.last_timestamp = 15_000;
+        thread.maybe_prepare_next();
+        assert!(thread.engine.is_next_prepared());
+        thread.engine.drop_prepared();
+        thread.engine.stop();
+    }
+
+    #[cfg(feature = "online_sources")]
+    #[test]
+    fn paused_online_restore_preserves_current_path_in_core_snapshot() {
+        use crate::core_control::CoreRequest;
+        let online_item = revoked_lx_queue_item("54321", "Restored Online");
+        let marker = online_item.get_path().clone();
+        let (mut thread, _events) = thread_with_queue(vec![online_item]);
+        let (tx, rx) = unbounded_channel();
+        thread.commands_rx = rx;
+
+        thread.restore_session(0, Some((12_000, 180_000)), false);
+
+        let (req, reply_rx) = CoreRequest::new(None, None, None);
+        tx.send(PlaybackCommand::CoreRequest(req)).unwrap();
+        thread.command_intake();
+        let snapshot = reply_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(snapshot.accepted);
+        assert_eq!(snapshot.playback_state, PlaybackState::Stopped);
+        assert_eq!(snapshot.position, Some(0));
+        assert_eq!(snapshot.current_uid, None);
+        assert_eq!(snapshot.current_path.as_deref(), Some(marker.as_path()));
+
+        // An explicit stop clears the restored online path from subsequent snapshots.
+        thread.stop();
+        let (req, reply_rx) = CoreRequest::new(None, None, None);
+        tx.send(PlaybackCommand::CoreRequest(req)).unwrap();
+        thread.command_intake();
+        let after_stop = reply_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(after_stop.current_path, None);
+    }
+
+    #[cfg(feature = "online_sources")]
+    #[test]
+    fn settings_changed_syncs_audio_cache_enabled() {
+        let _guard = engine_lock();
+        let (mut thread, _events) = thread_with_queue(Vec::new());
+        let mut settings = thread.playback_settings.clone();
+        settings.audio_cache_enabled = false;
+        thread.settings_changed(settings.clone());
+        assert!(!meliora_core::media::audio_cache::audio_cache_enabled());
+
+        settings.audio_cache_enabled = true;
+        thread.settings_changed(settings);
+        assert!(meliora_core::media::audio_cache::audio_cache_enabled());
     }
 }

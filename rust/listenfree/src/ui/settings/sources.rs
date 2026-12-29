@@ -17,7 +17,6 @@ use super::listenfree_source_manager::{
     },
 };
 use super::source_review::{self, PendingSource, SourceRecord};
-use crate::ui::theme::Theme;
 use cntp_i18n::tr;
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, IntoElement, ParentElement, PathPromptOptions,
@@ -184,6 +183,7 @@ pub struct SourceSettings {
 impl SourceSettings {
     pub fn new(cx: &mut App) -> Entity<Self> {
         cx.new(|cx| {
+            meliora_ui_core::canvas_background::observe_palette(cx, |_, cx| cx.notify()).detach();
             let weak = cx.entity().downgrade();
             let manage_focus = cx.focus_handle();
             let manager = cx.new(|cx| {
@@ -408,9 +408,9 @@ impl SourceSettings {
             status_message,
             error_message,
             locale: SourceManagerLocale::from_is_chinese(zh),
-            theme: SourceManagerTheme::from_dark_mode(super::listenfree_shell::is_dark_theme(
-                cx.global::<Theme>(),
-            )),
+            theme: SourceManagerTheme::from_dark_mode(
+                meliora_ui_core::canvas_background::is_dark_canvas(cx),
+            ),
             reduced_motion: settings.interface.reduced_motion,
             motion_style: if settings.interface.motion_style.is_bright() {
                 SourceManagerMotionStyle::Bright

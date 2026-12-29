@@ -1094,9 +1094,21 @@ fn enforce_single_instance() -> anyhow::Result<Option<std::time::Duration>> {
         let _ = unsafe { CloseHandle(mutex) };
         if !handoff || std::time::Instant::now() >= deadline {
             // 已有实例：优先唤回它的窗口（托盘宿主窗口接收激活消息；窗口隐藏
-            // 时这是用户唯一的"再点一次桌面图标"恢复路径）。唤回失败（目标实例
-            // 可能还在启动中、托盘壳未建）才退回提示对话框。
+            // 时这是用户唯一的"再点一次桌面图标"恢复路径）。若前一个 GUI 刚刚
+            // 卸载到独立核心托盘（正在退出并释放互斥量），激活查找结束后再尝试
+            // 一次获取互斥量，成功则无缝接管并附着到已运行的 listenfree-core.exe，
+            // 避免误弹"已在运行"或拉起第二套音频引擎。
             if !crate::tray::activate_existing_instance() {
+                if !handoff {
+                    let retry = unsafe {
+                        CreateMutexW(None, false, w!("Local\\ListenFreeNextPreviewSingleInstance"))?
+                    };
+                    if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+                        let _ = retry;
+                        return Ok(None);
+                    }
+                    let _ = unsafe { CloseHandle(retry) };
+                }
                 // 这里跑在 logging/i18n 初始化之前，所以提示用普通对话框配固定
                 // 双语硬编码文本，而不是 tr! 查表。
                 unsafe {

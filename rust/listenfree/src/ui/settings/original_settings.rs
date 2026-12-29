@@ -3,7 +3,6 @@
 //! Unsupported controllers remain explicit at the original row; only real
 //! backend actions are enabled.
 use super::{
-    listenfree_shell::is_dark_theme,
     listenfree_shell_layout::{SettingsCategory, SettingsShellPalette},
     original_rows::{GROUPS, Kind, L, RowSpec},
     original_motion_panel::{OriginalMotionPanel, model::{MotionPanelSnapshot,MotionPanelIntent,MotionPanelCapabilities,RefreshRateLimit,MotionStyle}},
@@ -24,7 +23,6 @@ use crate::ui::{
         textbox::Textbox,
     },
     models::Models,
-    theme::Theme,
 };
 #[cfg(feature = "online_sources")]
 mod account_host;
@@ -93,6 +91,9 @@ pub(super) struct OriginalSettings {
     startup_registration: Registration,
     startup_update_failed: bool,
     clear_collections_pending:bool,
+    clear_index_pending: bool,
+    update_check_busy: bool,
+    update_check_notice: String,
     duplicate_analysis:Option<Entity<super::duplicate_analysis::DuplicateAnalysis>>,
     #[cfg(feature = "online_sources")]
     account_host: Option<account_host::AccountHost>,
@@ -159,6 +160,8 @@ fn save(cx: &mut App, f: impl FnOnce(&mut Settings)) {
 fn bool_setting(key: &str, s: &Settings) -> Option<bool> {
     match key {
         "ui.motionEnabled" => Some(!s.interface.reduced_motion),
+        "appearance.dynamicArtworkEnabled" => Some(s.interface.dynamic_artwork_enabled),
+        "settingsBackup.includeDevicePaths" => Some(s.interface.backup_include_device_paths),
         #[cfg(feature="online_sources")]
         "download.enabled" => Some(s.download.enabled),
         #[cfg(feature="online_sources")]
@@ -179,6 +182,8 @@ fn bool_setting(key: &str, s: &Settings) -> Option<bool> {
         "download.embedContent.Artist" => Some(s.download.embed_artist),
         #[cfg(feature="online_sources")]
         "download.embedContent.Album" => Some(s.download.embed_album),
+        #[cfg(feature="online_sources")]
+        "download.tryAlternateSource" => Some(s.download.try_alternate_source),
 
         #[cfg(feature = "online_sources")]
         "account.bilibili.sourceEnabled" => Some(s.interface.bilibili_source_enabled),
@@ -229,6 +234,8 @@ fn toggle(key: &str, cx: &mut App) {
     }
     save(cx, |s| match key {
         "ui.motionEnabled" => s.interface.reduced_motion = old,
+        "appearance.dynamicArtworkEnabled" => s.interface.dynamic_artwork_enabled = !old,
+        "settingsBackup.includeDevicePaths" => s.interface.backup_include_device_paths = !old,
         #[cfg(feature="online_sources")]
         "download.enabled" => s.download.enabled=!old,
         #[cfg(feature="online_sources")]
@@ -249,6 +256,8 @@ fn toggle(key: &str, cx: &mut App) {
         "download.embedContent.Artist" => s.download.embed_artist=!old,
         #[cfg(feature="online_sources")]
         "download.embedContent.Album" => s.download.embed_album=!old,
+        #[cfg(feature="online_sources")]
+        "download.tryAlternateSource" => s.download.try_alternate_source = !old,
 
         #[cfg(feature = "online_sources")]
         "account.bilibili.sourceEnabled" => s.interface.bilibili_source_enabled = !old,
@@ -318,6 +327,13 @@ fn select_value(key: &str, s: &Settings) -> Option<&'static str> {
             Some("light") => "Light",
             _ => "Dark",
         }),
+        "settingsBackup.devicePathHandling" => Some(
+            if s.interface.backup_device_path_handling == "Create" {
+                "Create"
+            } else {
+                "Ignore"
+            },
+        ),
         #[cfg(windows)]
         "window.closeAction" => Some(if s.interface.tray_enabled && s.interface.close_to_tray {
             "MinimizeToTray"
@@ -423,6 +439,11 @@ fn select(key: &str, value: &str, cx: &mut App) {
             };
             save(cx, |s| s.interface.theme = Some(theme.to_string()));
         }
+        ("settingsBackup.devicePathHandling", "Ignore" | "Create") => {
+            save(cx, |s| {
+                s.interface.backup_device_path_handling = value.to_owned();
+            });
+        }
         #[cfg(windows)]
         ("window.closeAction", "Quit" | "MinimizeToTray") if crate::tray::tray_settings_available() => save(cx, |s| {
             if s.interface.tray_enabled {
@@ -445,6 +466,7 @@ impl OriginalSettings {
         let scan = cx.global::<Models>().scan_state.clone();
         let modal_focus = cx.focus_handle();
         cx.new(|cx: &mut Context<Self>| {
+            meliora_ui_core::canvas_background::observe_palette(cx, |_, cx| cx.notify()).detach();
             cx.observe(&settings, |_, _, cx| cx.notify()).detach();
             cx.observe(&scan, |this, event, cx| {
                 if this.category == SettingsCategory::Library
@@ -492,6 +514,9 @@ impl OriginalSettings {
                 startup_registration: if category == SettingsCategory::General { launch_at_login::read() } else { Registration::Unavailable },
                 startup_update_failed: false,
                 clear_collections_pending:false,
+                clear_index_pending: false,
+                update_check_busy: false,
+                update_check_notice: String::new(),
                 duplicate_analysis:None,
                 #[cfg(feature = "online_sources")]
                 account_host: if category == SettingsCategory::Accounts {account_host::AccountHost::new(cx)} else {None},
@@ -766,7 +791,7 @@ impl OriginalSettings {
             preview,
             true,
             TransferLocale::from_is_chinese(chinese),
-            TransferTheme::from_dark_mode(is_dark_theme(cx.global::<Theme>())),
+            TransferTheme::from_dark_mode(meliora_ui_core::canvas_background::is_dark_canvas(cx)),
             s.interface.reduced_motion,
             if s.interface.motion_style.is_bright(){TransferMotionStyle::Bright}else{TransferMotionStyle::Elegant},
         );
@@ -1226,34 +1251,88 @@ impl OriginalSettings {
                 self.transfer_error("no import preview", cx);
                 return;
             };
+            let create_device_paths = current.interface.backup_device_path_handling == "Create";
+            let device_paths_to_restore = if create_device_paths {
+                pending.device_paths_for(&ids)
+            } else {
+                None
+            };
             let playlists_to_restore = pending.playlists_for(&ids);
             let has_settings = pending.has_settings_for(&ids);
-            if !has_settings && playlists_to_restore.is_none() {
+            if !has_settings && playlists_to_restore.is_none() && device_paths_to_restore.is_none()
+            {
                 self.transfer_error("no implemented settings in selection", cx);
                 return;
             }
-            if has_settings {
+            let base_next = if has_settings {
                 match pending.apply(&current, &ids) {
-                    Ok(next) => {
-                        if meliora_settings::replace_settings_confirmed(cx, next).is_err() {
-                            self.transfer_error(
-                                "Settings save failed; original settings retained",
-                                cx,
-                            );
-                            return;
-                        }
-                    }
+                    Ok(next) => next,
                     Err(e) => {
                         self.transfer_error(e, cx);
                         return;
                     }
                 }
+            } else {
+                current.clone()
+            };
+            if device_paths_to_restore.is_none() && playlists_to_restore.is_none() {
+                if meliora_settings::replace_settings_confirmed(cx, base_next).is_err() {
+                    self.transfer_error("Settings save failed; original settings retained", cx);
+                    return;
+                }
+                self.transfer_snapshot.open = false;
+                self.transfer_pending = None;
+                self.transfer_notice = L(
+                    "已应用所选分类中已接入的设置；其他设置未改动。",
+                    "Applied implemented settings in selected categories; other settings unchanged.",
+                )
+                .get(chinese)
+                .into();
+                self.modal_focus.focus(window, cx);
+                return;
             }
-            if let Some(entries) = playlists_to_restore {
-                self.transfer_snapshot.busy = true;
-                let pool = cx.global::<Pool>().0.clone();
-                let tracker = cx.global::<Models>().playlist_tracker.clone();
-                cx.spawn(async move |this, cx| {
+            self.transfer_snapshot.busy = true;
+            let pool = cx.global::<Pool>().0.clone();
+            let tracker = cx.global::<Models>().playlist_tracker.clone();
+            let ids_for_dp = ids.clone();
+            cx.spawn(async move |this, cx| {
+                let mut next = base_next;
+                let mut library_changed = false;
+                let mut applied_device_paths = false;
+                if let Some(dp) = device_paths_to_restore {
+                    if let Ok((scan_paths, dl_dir)) = meliora_core::RUNTIME
+                        .spawn_blocking(move || transfer::resolve_device_paths(&dp, &ids_for_dp, true))
+                        .await
+                    {
+                        if !scan_paths.is_empty() || dl_dir.is_some() {
+                            library_changed = transfer::apply_resolved_device_paths(
+                                &mut next,
+                                scan_paths,
+                                dl_dir,
+                            );
+                            applied_device_paths = true;
+                        }
+                    }
+                }
+                if has_settings || applied_device_paths {
+                    let saved = cx.update(|cx| {
+                        let ok = meliora_settings::replace_settings_confirmed(cx, next).is_ok();
+                        if ok && library_changed {
+                            cx.global::<ScanInterface>().scan();
+                        }
+                        ok
+                    });
+                    if !saved {
+                        let _ = this.update(cx, |this, cx| {
+                            this.transfer_error(
+                                "Settings save failed; original settings retained",
+                                cx,
+                            );
+                        });
+                        return;
+                    }
+                }
+                if let Some(entries) = playlists_to_restore {
                     let result = meliora_core::RUNTIME
                         .spawn(async move { transfer::restore_playlists(&pool, &entries).await })
                         .await;
@@ -1284,19 +1363,22 @@ impl OriginalSettings {
                         }
                         cx.notify();
                     });
-                })
-                .detach();
-                return;
-            }
-            self.transfer_snapshot.open = false;
-            self.transfer_pending = None;
-            self.transfer_notice = L(
-                "已应用所选分类中已接入的设置；其他设置未改动。",
-                "Applied implemented settings in selected categories; other settings unchanged.",
-            )
-            .get(chinese)
-            .into();
-            self.modal_focus.focus(window, cx);
+                    return;
+                }
+                let _ = this.update(cx, |this, cx| {
+                    this.transfer_snapshot.busy = false;
+                    this.transfer_snapshot.open = false;
+                    this.transfer_pending = None;
+                    this.transfer_notice = L(
+                        "已导入所选设置与本机路径。",
+                        "Imported selected settings and device paths.",
+                    )
+                    .get(zh(this.settings.read(cx)))
+                    .into();
+                    cx.notify();
+                });
+            })
+            .detach();
             return;
         }
         let next = if self.transfer_snapshot.operation == TransferOperation::Reset {
@@ -1453,6 +1535,387 @@ impl OriginalSettings {
         }).detach();
     }
 
+    fn clear_library_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.clear_index_pending {
+            return;
+        }
+        let chinese = zh(self.settings.read(cx));
+        if scanning(cx.global::<Models>().scan_state.read(cx)) {
+            meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(
+                L(
+                    "请先等待或停止资料库扫描，再清空索引。",
+                    "Wait for or stop library scanning before clearing the index.",
+                )
+                .get(chinese)
+                .into(),
+            ));
+            return;
+        }
+        self.clear_index_pending = true;
+        cx.notify();
+        let title = L("清空资料库索引", "Clear library index").get(chinese);
+        let detail = L(
+            "确定清空所有本地歌曲、专辑和艺术家索引？不会删除磁盘上的音乐文件或已配置的音乐目录，稍后可随时重新扫描。",
+            "Clear all locally indexed tracks, albums and artists? Music files on disk and configured music folders are preserved, and you can rescan anytime.",
+        )
+        .get(chinese);
+        let reply = window.prompt(
+            gpui::PromptLevel::Warning,
+            title,
+            Some(detail),
+            &[
+                gpui::PromptButton::cancel(L("取消", "Cancel").get(chinese)),
+                gpui::PromptButton::new(L("清空", "Clear").get(chinese)),
+            ],
+            cx,
+        );
+        cx.spawn(async move |owner, cx| {
+            if !matches!(reply.await, Ok(1)) {
+                let _ = owner.update(cx, |this, cx| {
+                    this.clear_index_pending = false;
+                    cx.notify();
+                });
+                return;
+            }
+            let acquired = cx.update(|cx| {
+                let Some(permit) = cx.global::<ScanInterface>().try_begin_maintenance() else {
+                    meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(
+                        L(
+                            "资料库正在执行扫描或维护任务，请稍后再试。",
+                            "A library scan or maintenance task is in progress; please try again shortly.",
+                        )
+                        .get(chinese)
+                        .into(),
+                    ));
+                    return None;
+                };
+                Some((permit, cx.global::<Pool>().0.clone()))
+            });
+            if let Some((permit, pool)) = acquired {
+                let result = meliora_core::RUNTIME
+                    .spawn(async move {
+                        let _permit = permit;
+                        let res = meliora_library::db::clear_library_index(&pool).await;
+                        if res.is_ok() {
+                            let data_dir = meliora_core::paths::data_dir();
+                            let _ = tokio::fs::remove_file(data_dir.join("scan_record.hsr")).await;
+                            let _ = tokio::fs::remove_file(
+                                data_dir.join("scan_record_checkpoint.hsr"),
+                            )
+                            .await;
+                        }
+                        res
+                    })
+                    .await;
+                cx.update(|cx| match result {
+                    Ok(Ok(())) => {
+                        let models = cx.global::<Models>();
+                        let album_cache = models.album_cache.clone();
+                        let available_albums = models.available_albums.clone();
+                        let available_artists = models.available_artists.clone();
+                        let available_tracks = models.available_tracks.clone();
+                        let navigation = models.switcher_model.clone();
+                        album_cache.update(cx, |cache, cx| {
+                            cache.clear();
+                            cx.notify();
+                        });
+                        let empty = std::sync::Arc::new(rustc_hash::FxHashSet::default());
+                        available_albums.update(cx, |slot, cx| {
+                            *slot = Some(empty.clone());
+                            cx.notify();
+                        });
+                        available_artists.update(cx, |slot, cx| {
+                            *slot = Some(empty.clone());
+                            cx.notify();
+                        });
+                        available_tracks.update(cx, |slot, cx| {
+                            *slot = Some(empty);
+                            cx.notify();
+                        });
+                        meliora_ui_core::assets::db::clear_shrunk_thumb_cache();
+                        meliora_ui_core::components::managed_image::invalidate_local_artwork();
+                        use crate::ui::library::ViewSwitchMessage;
+                        navigation.update(cx, |nav, cx| {
+                            let before = nav.current();
+                            nav.retain(|route| {
+                                !matches!(
+                                    route,
+                                    ViewSwitchMessage::Release(..) | ViewSwitchMessage::Artist(_)
+                                )
+                            });
+                            if before != nav.current() {
+                                cx.emit(ViewSwitchMessage::Refresh);
+                            }
+                            cx.notify();
+                        });
+                        cx.global::<ScanInterface>()
+                            .publish_index_merge(vec![crate::ui::models::LIKED_SONGS_PLAYLIST_ID]);
+                        cx.refresh_windows();
+                        meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(
+                            L("资料库索引已清空", "Library index cleared")
+                                .get(chinese)
+                                .into(),
+                        ));
+                    }
+                    other => {
+                        tracing::warn!(?other, "library index clear failed");
+                        meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::warning(
+                            L(
+                                "未能清空资料库索引，未完成的修改已回滚。",
+                                "Could not clear library index; incomplete changes were rolled back.",
+                            )
+                            .get(chinese)
+                            .into(),
+                        ));
+                    }
+                });
+            }
+            let _ = owner.update(cx, |this, cx| {
+                this.clear_index_pending = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        if self.update_check_busy {
+            return;
+        }
+        let chinese = zh(self.settings.read(cx));
+        #[cfg(not(any(feature = "online", feature = "online_sources")))]
+        {
+            let msg: String = L(
+                "当前离线构建未启用联网检查，请打开下载页面查看最新版本。",
+                "Network update checks are not enabled in this offline build; open the download page instead.",
+            )
+            .get(chinese)
+            .into();
+            self.update_check_notice = msg.clone();
+            meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(msg.into()));
+            cx.notify();
+        }
+        #[cfg(any(feature = "online", feature = "online_sources"))]
+        {
+            self.update_check_busy = true;
+            self.update_check_notice =
+                L("正在检查 GitHub 最新版本…", "Checking GitHub for updates…")
+                    .get(chinese)
+                    .into();
+            cx.notify();
+
+            enum UpdateCheckOutcome {
+                Available { tag: String },
+                UpToDate { tag: String },
+                NoReleaseWithCommit { short_sha: String },
+                NoRelease,
+                HttpError(u16),
+                NetworkError,
+            }
+
+            fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
+                let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+                let core = trimmed.split(['-', '+', ' ']).next()?;
+                let mut parts = core.split('.');
+                let major = parts.next()?.parse().ok()?;
+                let minor = parts.next()?.parse().ok()?;
+                let patch = parts.next().unwrap_or("0").parse().ok()?;
+                Some((major, minor, patch))
+            }
+
+            cx.spawn(async move |owner, cx| {
+                let outcome = meliora_core::RUNTIME
+                    .spawn(async move {
+                        let Ok(client) = zed_reqwest::Client::builder()
+                            .connect_timeout(std::time::Duration::from_secs(6))
+                            .timeout(std::time::Duration::from_secs(10))
+                            .user_agent(concat!("ListenFree-Next/", env!("CARGO_PKG_VERSION")))
+                            .build()
+                        else {
+                            return UpdateCheckOutcome::NetworkError;
+                        };
+                        let current_ver = parse_semver_triple(env!("CARGO_PKG_VERSION"));
+                        let release_url =
+                            "https://api.github.com/repos/Tabris-Ayanami/ListenFree-Next/releases/latest";
+                        let resp = match client
+                            .get(release_url)
+                            .header("Accept", "application/vnd.github+json")
+                            .send()
+                            .await
+                        {
+                            Ok(resp) => resp,
+                            Err(_) => return UpdateCheckOutcome::NetworkError,
+                        };
+                        if resp.status().is_success() {
+                            let Ok(json) = resp.json::<serde_json::Value>().await else {
+                                return UpdateCheckOutcome::NetworkError;
+                            };
+                            let Some(tag) = json
+                                .get("tag_name")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                            else {
+                                return UpdateCheckOutcome::NoRelease;
+                            };
+                            let is_newer = match (parse_semver_triple(&tag), current_ver) {
+                                (Some(latest), Some(cur)) => latest > cur,
+                                _ => tag.trim_start_matches(['v', 'V']) != env!("CARGO_PKG_VERSION"),
+                            };
+                            return if is_newer {
+                                UpdateCheckOutcome::Available { tag }
+                            } else {
+                                UpdateCheckOutcome::UpToDate { tag }
+                            };
+                        }
+                        if resp.status() != zed_reqwest::StatusCode::NOT_FOUND {
+                            return UpdateCheckOutcome::HttpError(resp.status().as_u16());
+                        }
+                        // No formal Release published yet: try latest tag, then latest commit.
+                        if let Ok(tags_resp) = client
+                            .get("https://api.github.com/repos/Tabris-Ayanami/ListenFree-Next/tags?per_page=1")
+                            .header("Accept", "application/vnd.github+json")
+                            .send()
+                            .await
+                            && tags_resp.status().is_success()
+                            && let Ok(serde_json::Value::Array(arr)) =
+                                tags_resp.json::<serde_json::Value>().await
+                            && let Some(tag) = arr
+                                .first()
+                                .and_then(|v| v.get("name"))
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        {
+                            let is_newer = match (parse_semver_triple(&tag), current_ver) {
+                                (Some(latest), Some(cur)) => latest > cur,
+                                _ => false,
+                            };
+                            return if is_newer {
+                                UpdateCheckOutcome::Available { tag }
+                            } else {
+                                UpdateCheckOutcome::UpToDate { tag }
+                            };
+                        }
+                        if let Ok(commits_resp) = client
+                            .get("https://api.github.com/repos/Tabris-Ayanami/ListenFree-Next/commits?per_page=1")
+                            .header("Accept", "application/vnd.github+json")
+                            .send()
+                            .await
+                            && commits_resp.status().is_success()
+                            && let Ok(serde_json::Value::Array(arr)) =
+                                commits_resp.json::<serde_json::Value>().await
+                            && let Some(sha) = arr
+                                .first()
+                                .and_then(|v| v.get("sha"))
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|s| s.len() >= 7)
+                        {
+                            return UpdateCheckOutcome::NoReleaseWithCommit {
+                                short_sha: sha[..7].to_owned(),
+                            };
+                        }
+                        UpdateCheckOutcome::NoRelease
+                    })
+                    .await
+                    .unwrap_or(UpdateCheckOutcome::NetworkError);
+
+                let _ = owner.update(cx, |this, cx| {
+                    this.update_check_busy = false;
+                    let chinese = zh(this.settings.read(cx));
+                    let (msg, is_warning) = match outcome {
+                        UpdateCheckOutcome::Available { tag } => (
+                            if chinese {
+                                format!(
+                                    "发现新版本 {tag}（当前 {}），可点击下方打开下载页面获取。",
+                                    crate::VERSION_STRING
+                                )
+                            } else {
+                                format!(
+                                    "New version {tag} available (current {}); open the download page below.",
+                                    crate::VERSION_STRING
+                                )
+                            },
+                            false,
+                        ),
+                        UpdateCheckOutcome::UpToDate { tag } => (
+                            if chinese {
+                                format!("已是最新（当前 {}，最新 {tag}）。", crate::VERSION_STRING)
+                            } else {
+                                format!("Up to date (current {}, latest {tag}).", crate::VERSION_STRING)
+                            },
+                            false,
+                        ),
+                        UpdateCheckOutcome::NoReleaseWithCommit { short_sha } => {
+                            let same_commit = crate::VERSION_STRING.contains(&short_sha);
+                            (
+                                if chinese {
+                                    if same_commit {
+                                        format!(
+                                            "未发布正式 Release；当前已是最新提交 {short_sha}（{}）。",
+                                            crate::VERSION_STRING
+                                        )
+                                    } else {
+                                        format!(
+                                            "未发布正式 Release；当前 {}，仓库最新提交 {short_sha}。",
+                                            crate::VERSION_STRING
+                                        )
+                                    }
+                                } else if same_commit {
+                                    format!(
+                                        "No formal release published; already on latest commit {short_sha} ({}).",
+                                        crate::VERSION_STRING
+                                    )
+                                } else {
+                                    format!(
+                                        "No formal release published; current {}, latest commit {short_sha}.",
+                                        crate::VERSION_STRING
+                                    )
+                                },
+                                false,
+                            )
+                        }
+                        UpdateCheckOutcome::NoRelease => (
+                            if chinese {
+                                format!("仓库暂未发布正式 Release（当前 {}）。", crate::VERSION_STRING)
+                            } else {
+                                format!("No formal release published yet (current {}).", crate::VERSION_STRING)
+                            },
+                            false,
+                        ),
+                        UpdateCheckOutcome::HttpError(code) => (
+                            if chinese {
+                                format!("检查更新失败（GitHub 返回 HTTP {code}），请稍后重试。")
+                            } else {
+                                format!("Update check failed (GitHub HTTP {code}); try again later.")
+                            },
+                            true,
+                        ),
+                        UpdateCheckOutcome::NetworkError => (
+                            if chinese {
+                                "检查更新失败：无法连接 GitHub，请检查网络后重试。".into()
+                            } else {
+                                "Update check failed: could not reach GitHub; check your network and retry.".into()
+                            },
+                            true,
+                        ),
+                    };
+                    this.update_check_notice = msg.clone();
+                    let toast = if is_warning {
+                        meliora_core::toasts::Toast::warning(msg.into())
+                    } else {
+                        meliora_core::toasts::Toast::info(msg.into())
+                    };
+                    meliora_core::toasts::emit_toast(toast);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
     fn action(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         match key {
             #[cfg(feature="online_sources")]
@@ -1476,6 +1939,7 @@ impl OriginalSettings {
                 meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(
                     L("已清理可回收的界面资源缓存","Reclaimable interface resources cleared").get(zh(self.settings.read(cx))).into()));
             }
+            "library.clearIndex" => self.clear_library_index(window, cx),
             "playlist.clearSavedLists"=>self.clear_saved_collections(window,cx),
             "settingsBackup.export"=>self.open_transfer(TransferOperation::Export,cx),
             "settingsBackup.import"=>self.open_transfer(TransferOperation::Import,cx),
@@ -1519,6 +1983,7 @@ impl OriginalSettings {
             "diagnostics.copy" => cx.defer(|cx| {
                 cx.dispatch_action(&crate::ui::troubleshooting::CopyTroubleshootingInfo)
             }),
+            "updates.checkManually" => self.check_for_updates(cx),
             "updates.openReleasePage" => {
                 cx.open_url("https://github.com/Tabris-Ayanami/ListenFree-Next/releases")
             }
@@ -1817,18 +2282,26 @@ impl OriginalSettings {
             "library.addFolder"
                 | "library.analyzeDuplicates"
                 | "library.rescan"
+                | "library.clearIndex"
                 | "source.manage"
                 | "background.chooseImage"
                 | "diagnostics.copy"
                 | "cache.resources.clear"
                 | "playlist.clearSavedLists"
                 | "about.licenses"
+                | "updates.checkManually"
                 | "updates.openReleasePage"
                 | "settingsBackup.export" | "settingsBackup.import" | "settings.resetDefaults"
         ) || (cfg!(windows)&&r.key=="background.chooseVideo") {
             let key = r.key;
-            if key=="playlist.clearSavedLists" && self.clear_collections_pending{
+            if (key == "playlist.clearSavedLists" && self.clear_collections_pending)
+                || (key == "library.clearIndex" && self.clear_index_pending)
+            {
                 return action_pill(key, L("处理中", "Working").get(chinese), p.is_dark, false)
+                    .into_any_element();
+            }
+            if key == "updates.checkManually" && self.update_check_busy {
+                return action_pill(key, L("检查中…", "Checking…").get(chinese), p.is_dark, false)
                     .into_any_element();
             }
             let label =
@@ -1867,8 +2340,6 @@ impl OriginalSettings {
         }
         let pending = if matches!(r.key, "account.netease.inputCookie" | "account.bilibili.inputCookie") {
             L("安全凭据服务仅支持 Windows 构建", "Protected credentials require the Windows build").get(chinese)
-        } else if r.key=="download.tryAlternateSource" {
-            L("待独立音源授权","Separate source authorization required").get(chinese)
         } else if matches!(r.key, "window.showTaskbarProgress" | "window.closeAction" | "tray.enabled" | "tray.iconStyle") {
             L("当前系统不可用", "Unavailable on this system").get(chinese)
         } else { L("待接入", "Not implemented").get(chinese) };
@@ -2002,7 +2473,9 @@ impl OriginalSettings {
 }
 impl Render for OriginalSettings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = SettingsShellPalette::for_theme(is_dark_theme(cx.global::<Theme>()));
+        let p = SettingsShellPalette::for_theme(meliora_ui_core::canvas_background::is_dark_canvas(
+            cx,
+        ));
         let s = self.settings.read(cx).clone();
         let chinese = zh(&s);
         if self.category!=SettingsCategory::Appearance||s.interface.background_mode!=BackgroundMode::Wallpaper{
@@ -2018,7 +2491,7 @@ impl Render for OriginalSettings {
         }
         if category==SettingsCategory::Backup {
             page=page.child(div().text_size(px(12.)).text_color(rgb(p.canvas_secondary_rgb))
-              .child(L("此版本导入、导出已接入的可移植原版设置，不转移本机路径；恢复默认仅重置所选分类中已接入的设置。","Import and export transfer implemented portable original settings, not device paths; reset only affects implemented settings in chosen categories.").get(chinese)));
+              .child(L("导出与导入支持已接入的可移植原版设置及歌单；开启“包含本机路径”后可随备份转移音乐目录与下载目录。恢复默认仅重置所选分类中已接入的设置。","Export and import transfer implemented portable settings and playlists; enable \"Include device paths\" to include music and download folders. Reset only affects implemented settings in chosen categories.").get(chinese)));
             if !self.transfer_notice.is_empty(){
                 page=page.child(div().text_size(px(12.)).text_color(rgb(p.canvas_secondary_rgb)).child(self.transfer_notice.clone()));
             }
@@ -2152,6 +2625,8 @@ impl Render for OriginalSettings {
                 }else if r.key=="background.chooseWallpaper"{s.interface.background_wallpaper_path.as_ref().map(|p|p.to_string_lossy().into_owned().into()).unwrap_or_else(||r.detail.get(chinese).into())
                 }else if r.key=="download.folder" && cfg!(feature="online_sources"){
                     s.download.effective_folder().map(|path|path.to_string_lossy().into_owned().into()).unwrap_or_else(||r.detail.get(chinese).into())
+                }else if r.key=="updates.checkManually" && !self.update_check_notice.is_empty(){
+                    self.update_check_notice.clone().into()
                 }else{r.detail.get(chinese).into()};
                 card = card.child(self.row(title, detail, control, p, compact));
                 n += 1;

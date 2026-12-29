@@ -3,7 +3,7 @@
 //! Its activation relay only targets the exact core profile's GUI endpoint.
 use crate::{
     background_hotkeys::{BackgroundHotkeys, HotkeyLease},
-    core_ipc::{Action, CoreClient, Request},
+    core_ipc::{Action, CoreClient, Request, TrayLabels},
     events::{PlaybackCommand, PlaybackEvent},
     tray_session_state::{TrayState, write_tray_tip},
 };
@@ -207,9 +207,8 @@ impl GuiRelay {
     }
 }
 
-struct TrayLabels { name: String, play: String, previous: String, next: String, show: String, hide: String, settings: String, quit: String }
 impl TrayLabels {
-    fn from_language(language: &str) -> Self {
+    pub fn from_language(language: &str) -> Self {
         // These are the same existing UI dictionaries, not a second set
         // of translated labels. Only the selected dictionary is parsed.
         let language = language.split(['-', '_']).next().unwrap_or_default().to_ascii_lowercase();
@@ -245,6 +244,7 @@ impl Wake {
 impl Drop for Wake { fn drop(&mut self) { let _ = unsafe { CloseHandle(self.handle()) }; } }
 enum Config {
     Icon { enabled:bool, style:TrayIconStyle, reply:mpsc::SyncSender<Result<()>> },
+    Labels { labels:TrayLabels, reply:mpsc::SyncSender<Result<()>> },
     Claim { token:HotkeyLease, keys:[Option<NativeShortcut>;5], deadline:Instant,
         cancelled:Arc<AtomicBool>, reply:mpsc::SyncSender<Result<()>> },
     Release { token:Option<HotkeyLease>, reply:mpsc::SyncSender<Result<()>> },
@@ -269,6 +269,14 @@ impl TrayEvents {
             .map_err(|_| anyhow::anyhow!("core tray request unavailable"))?;
         self.wake_config();
         rx.recv_timeout(Duration::from_secs(3)).context("notification area did not confirm the preference")?
+    }
+    pub(crate) fn update_labels(&self, labels: TrayLabels) -> Result<()> {
+        ensure!(!self.0.stop.load(Ordering::Acquire), "core tray stopped");
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.0.config.try_send(Config::Labels { labels, reply: tx })
+            .map_err(|_| anyhow::anyhow!("core tray labels request unavailable"))?;
+        self.wake_config();
+        rx.recv_timeout(Duration::from_secs(3)).context("notification area did not confirm tray labels")?
     }
     fn wake_config(&self) {
         self.0.wake.notify();
@@ -306,7 +314,7 @@ impl CoreTrayService {
     pub(crate) fn start(sender: UnboundedSender<PlaybackCommand>, profile: &Path,
         instance: [u8;16], authorized: bool, language: &str, enabled: bool, style: TrayIconStyle) -> Result<Option<Self>> {
         let Some(relay) = GuiRelay::from_launch(profile, instance, authorized)? else { return Ok(None); };
-        let (config, configs) = mpsc::sync_channel(4);
+        let (config, configs) = mpsc::sync_channel(8);
         let shared = Arc::new(Shared { config, enabled: AtomicBool::new(enabled), state: Mutex::new(TrayState::default()), wake: Wake::new()?,
             stop: AtomicBool::new(false), active: AtomicBool::new(false), hwnd: AtomicUsize::new(0) });
         let state = shared.clone();
@@ -340,7 +348,7 @@ impl CoreTrayService {
 impl Drop for CoreTrayService { fn drop(&mut self) { self.stop(); } }
 
 struct Context {
-    shared: Arc<Shared>, sender: UnboundedSender<PlaybackCommand>, relay: GuiRelay, labels: TrayLabels,
+    shared: Arc<Shared>, sender: UnboundedSender<PlaybackCommand>, relay: GuiRelay, labels: RefCell<TrayLabels>,
     taskbar_created: u32, rebuild: Cell<bool>, menu_open: Cell<bool>,
     hotkeys:RefCell<BackgroundHotkeys>,
 }
@@ -386,7 +394,8 @@ fn run(shared: Arc<Shared>, sender: UnboundedSender<PlaybackCommand>, relay: Gui
     labels: TrayLabels, ready: mpsc::SyncSender<()>, configs: mpsc::Receiver<Config>, mut style: TrayIconStyle) -> Result<()> {
     let hinstance = HINSTANCE(unsafe { GetModuleHandleW(PCWSTR::null())? }.0);
     let icon = NativeTrayIcon::load(&relay.executable, style)?;
-    let context = Rc::new(Context { shared: shared.clone(), sender, relay, labels,
+    let initial_name = labels.name.clone();
+    let context = Rc::new(Context { shared: shared.clone(), sender, relay, labels: RefCell::new(labels),
         taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         rebuild: Cell::new(false), menu_open: Cell::new(false),hotkeys:RefCell::new(BackgroundHotkeys::default()) });
     CONTEXT.with(|c| *c.borrow_mut() = Some(context.clone()));
@@ -400,13 +409,13 @@ fn run(shared: Arc<Shared>, sender: UnboundedSender<PlaybackCommand>, relay: Gui
     let mut shell = ShellWindow(hwnd, icon, shared.clone());
     shared.hwnd.store(hwnd.0 as usize, Ordering::Release);
     let mut registered = shared.enabled.load(Ordering::Acquire)
-        && notification(hwnd, shell.1.0, NIM_ADD, &context.labels.name);
+        && notification(hwnd, shell.1.0, NIM_ADD, &initial_name);
     // Have a live activation/configuration service even when the icon was
     // disabled at startup. A missing icon is never a confirmed reopen route.
     if shared.stop.load(Ordering::Acquire) || ready.send(()).is_err() { return Ok(()); }
     // Reuse original 30-second shell heartbeat and bounded retry cadence.
     // Content changes wake the worker; no position polling or rendering.
-    let mut last = context.labels.name.clone();
+    let mut last = initial_name;
     let mut retry = u32::from(shared.enabled.load(Ordering::Acquire) && !registered);
     let mut next_service = Instant::now() + if retry>0 {Duration::from_millis(200)} else {Duration::from_secs(30)};
     let handles = [shared.wake.handle()];
@@ -423,11 +432,14 @@ fn run(shared: Arc<Shared>, sender: UnboundedSender<PlaybackCommand>, relay: Gui
             }
         } else if result != WAIT_OBJECT_0 && result != WAIT_TIMEOUT { break; }
         if shared.stop.load(Ordering::Acquire) { break; }
-        let tip = shared.state.lock().unwrap_or_else(|p| p.into_inner()).tooltip(&context.labels.name);
         let rebuild = context.rebuild.replace(false);
         let now = Instant::now();
         while let Ok(config) = configs.try_recv() {
             match config {
+            Config::Labels { labels, reply } => {
+                *context.labels.borrow_mut() = labels;
+                let _ = reply.send(Ok(()));
+            }
             Config::Claim{token,keys,deadline,cancelled,reply}=>{
                 let result=(|| -> Result<()> {
                     ensure!(registered && shared.active.load(Ordering::Acquire)
@@ -453,6 +465,10 @@ fn run(shared: Arc<Shared>, sender: UnboundedSender<PlaybackCommand>, relay: Gui
                 let _=reply.send(result);
             }
             Config::Icon{enabled,style:requested_style,reply}=>{
+            let tip = {
+                let app_name = context.labels.borrow().name.clone();
+                shared.state.lock().unwrap_or_else(|p| p.into_inner()).tooltip(&app_name)
+            };
             let result = (|| -> Result<()> {
                 if !enabled {
                     context.hotkeys.borrow_mut().release(None,|id|unregister_hotkey(hwnd,id))?;
@@ -485,6 +501,10 @@ fn run(shared: Arc<Shared>, sender: UnboundedSender<PlaybackCommand>, relay: Gui
             }
         }
         if !shared.enabled.load(Ordering::Acquire) { continue; }
+        let tip = {
+            let app_name = context.labels.borrow().name.clone();
+            shared.state.lock().unwrap_or_else(|p| p.into_inner()).tooltip(&app_name)
+        };
         if rebuild || (retry != 0 && now >= next_service) {
             registered = notification(hwnd, shell.1.0, NIM_ADD, &tip) || notification(hwnd, shell.1.0, NIM_MODIFY, &tip);
             if registered {
@@ -559,11 +579,12 @@ fn open_menu(hwnd: HWND, ctx: &Context) {
     impl Drop for Reset<'_> { fn drop(&mut self) { self.0.set(false); } }
     let _reset = Reset(&ctx.menu_open);
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else { return; };
-    append(menu, 1001, &ctx.labels.play); append(menu, 1002, &ctx.labels.previous); append(menu, 1003, &ctx.labels.next);
+    let labels = ctx.labels.borrow().clone();
+    append(menu, 1001, &labels.play); append(menu, 1002, &labels.previous); append(menu, 1003, &labels.next);
     let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
-    append(menu, 1004, if ctx.relay.visible() { &ctx.labels.hide } else { &ctx.labels.show });
+    append(menu, 1004, if ctx.relay.visible() { &labels.hide } else { &labels.show });
     let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
-    append(menu, 1006, &ctx.labels.settings); append(menu, 1005, &ctx.labels.quit);
+    append(menu, 1006, &labels.settings); append(menu, 1005, &labels.quit);
     let mut point = POINT::default();
     let _ = unsafe { GetCursorPos(&mut point) };
     let _ = unsafe { SetForegroundWindow(hwnd) };

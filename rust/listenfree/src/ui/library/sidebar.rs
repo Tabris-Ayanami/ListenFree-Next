@@ -56,7 +56,7 @@ pub(crate) fn collapse_sidebar_label() -> SharedString {
 
 /// Auxiliary section header matching ListenFree `AppShell.qml` (`SectionLabel`):
 /// fixed left-anchored text crossfades cleanly into a fixed `30×2px` capsule
-/// centered in the 52px collapsed inner band so neither shifts horizontally.
+/// centered in the 42px collapsed inner band so neither shifts horizontally.
 fn section_label(
     label: impl Into<SharedString>,
     _show_collapsed_pill: bool,
@@ -694,6 +694,9 @@ impl Render for Sidebar {
 
         // ListenFree primary navigation order: 发现 / 歌单 / 电台 / 歌曲 / 专辑 / 艺术家 / 我的收藏.
         let settings_open = *cx.global::<Models>().settings_open.read(cx);
+        let mosaic = crate::ui::library::album_view::mosaic_host::mosaic_active(cx);
+        let float_over_content =
+            !mosaic && (settings_open || current_view.draws_under_playback_island());
         for key in PRIMARY_NAV_ORDER {
             let mut spec = Self::build_primary_spec(key, sidebar_view);
             if settings_open {
@@ -723,7 +726,19 @@ impl Render for Sidebar {
         sidebar_content = sidebar_content
             .gap(px(SIDEBAR_ITEM_GAP))
             .child(nav_group)
-            .child(self.queue_list.clone());
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .when(float_over_content && !cfg!(feature = "kugou"), |d| {
+                        d.pb(px(108.0))
+                    })
+                    .child(self.queue_list.clone()),
+            );
 
         // Preserve KuGou account entry when built with `--features kugou`.
         #[cfg(feature = "kugou")]
@@ -759,9 +774,15 @@ impl Render for Sidebar {
                     .flex()
                     .justify_center()
                     .pt(px(4.0))
+                    .when(float_over_content, |d| d.pb(px(108.0)))
                     .child(kugou_pill)
             } else {
-                div().w_full().flex().pt(px(4.0)).child(kugou_pill)
+                div()
+                    .w_full()
+                    .flex()
+                    .pt(px(4.0))
+                    .when(float_over_content, |d| d.pb(px(108.0)))
+                    .child(kugou_pill)
             };
             sidebar_content = sidebar_content.child(account_row);
         }
@@ -771,7 +792,6 @@ impl Render for Sidebar {
         // 216px expanded / 76px collapsed, no hard 1px solid divider line).
         use meliora_ui_core::{canvas_background as canvas, glass::Material};
         let optical = canvas::artwork_panel_glass(cx);
-        let mosaic = crate::ui::library::album_view::mosaic_host::mosaic_active(cx);
         let dark_shell = {
             let bg = cx.global::<Theme>().background_primary;
             0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5

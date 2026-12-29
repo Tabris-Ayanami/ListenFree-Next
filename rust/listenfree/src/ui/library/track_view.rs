@@ -105,6 +105,13 @@ impl Render for TrackView {
             .flex_col()
             .w_full()
             .h_full()
+            .on_action(cx.listener(|this, _: &super::EscapeBack, _, cx| {
+                let table = this.shell.read(cx).table().clone();
+                let cleared = table.update(cx, |table, cx| table.clear_selection(cx));
+                if cleared {
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 div()
                     .px(px(listenfree_song_layout::PAGE_HORIZONTAL_PADDING))

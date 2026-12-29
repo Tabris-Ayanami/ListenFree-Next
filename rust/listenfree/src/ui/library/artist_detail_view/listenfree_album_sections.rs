@@ -31,11 +31,14 @@ use std::{rc::Rc, sync::Arc};
 use cntp_i18n::{tr, trn};
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, Context, Entity, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, Rgba, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, TextAlign, Window, div, img,
+    InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Render, Rgba,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, TextAlign, Window, div, img,
     prelude::FluentBuilder, px, rgb, rgba,
 };
 use meliora_library::types::{Album, Track};
+use meliora_ui_core::selection::{
+    TrackSelectionState, is_primary_modifier, should_activate_double_click,
+};
 
 use crate::ui::{
     availability::is_online_path,
@@ -52,7 +55,9 @@ use crate::ui::{
     library::{
         NavigationHistory, ViewSwitchMessage,
         context_menus::{
-            AlbumContextMenuContext, TrackContextMenuContext, album::AlbumContextMenu,
+            AlbumContextMenuContext, TrackContextMenuContext,
+            album::AlbumContextMenu,
+            batch::{BatchContextMenu, BatchContextMenuData},
             play_from_track_listing, play_track_next, track::TrackContextMenu,
         },
     },
@@ -87,17 +92,16 @@ pub(crate) struct ArtistAlbumGroup {
     pub(crate) deduped_indices: Vec<usize>,
 }
 
-fn select_track_and_focus(
-    selected_track_id: &Entity<Option<i64>>,
+fn select_single_track_and_focus(
+    selection: &Entity<TrackSelectionState<i64>>,
     track_id: i64,
     focus_handle: &FocusHandle,
     window: &mut Window,
     cx: &mut App,
 ) {
     focus_handle.focus(window, cx);
-    selected_track_id.update(cx, |slot, cx| {
-        if *slot != Some(track_id) {
-            *slot = Some(track_id);
+    selection.update(cx, |sel, cx| {
+        if sel.select_single(track_id) {
             cx.notify();
         }
     });
@@ -374,6 +378,7 @@ pub(crate) struct ArtistTrackCell {
     track_cover_uri: SharedString,
     drag_data: TrackDragData,
     queue_tracks: Arc<Vec<Track>>,
+    visual_tracks: Arc<Vec<Track>>,
     is_local: bool,
     is_available: bool,
     is_liked: Option<i64>,
@@ -381,7 +386,7 @@ pub(crate) struct ArtistTrackCell {
     is_selected: bool,
     is_hovered: bool,
     list_focused_flag: bool,
-    selected_track_id: Entity<Option<i64>>,
+    selection: Entity<TrackSelectionState<i64>>,
     list_focus_handle: FocusHandle,
     cell_layout: Entity<SongCellMetrics>,
 }
@@ -404,7 +409,8 @@ impl ArtistTrackCell {
         local_index: usize,
         album_title: Option<&SharedString>,
         queue_tracks: Arc<Vec<Track>>,
-        selected_track_id: Entity<Option<i64>>,
+        visual_tracks: Arc<Vec<Track>>,
+        selection: Entity<TrackSelectionState<i64>>,
         list_focused: Entity<bool>,
         list_focus_handle: FocusHandle,
         cell_layout: Entity<SongCellMetrics>,
@@ -456,7 +462,7 @@ impl ArtistTrackCell {
                 .read(cx)
                 .as_ref()
                 .is_some_and(|cur| *cur == track.location);
-        let is_selected = *selected_track_id.read(cx) == Some(track_id);
+        let is_selected = selection.read(cx).contains(&track_id);
         let list_focused_flag = *list_focused.read(cx);
 
         cx.new(|cx| {
@@ -478,8 +484,8 @@ impl ArtistTrackCell {
                 .detach();
             }
             cx.observe(&cell_layout, |_, _, cx| cx.notify()).detach();
-            cx.observe(&selected_track_id, |this: &mut Self, model, cx| {
-                let now_selected = *model.read(cx) == Some(this.track.id);
+            cx.observe(&selection, |this: &mut Self, model, cx| {
+                let now_selected = model.read(cx).contains(&this.track.id);
                 if now_selected != this.is_selected {
                     this.is_selected = now_selected;
                     cx.notify();
@@ -509,6 +515,7 @@ impl ArtistTrackCell {
                 track_cover_uri,
                 drag_data,
                 queue_tracks,
+                visual_tracks,
                 is_local,
                 is_available,
                 is_liked,
@@ -516,7 +523,7 @@ impl ArtistTrackCell {
                 is_selected,
                 is_hovered: false,
                 list_focused_flag,
-                selected_track_id,
+                selection,
                 list_focus_handle,
                 cell_layout,
             }
@@ -629,7 +636,7 @@ impl Render for ArtistTrackCell {
             );
 
         let number_or_play = if self.is_hovered {
-            let selected_track_id = self.selected_track_id.clone();
+            let selection = self.selection.clone();
             let focus_handle = self.list_focus_handle.clone();
             let track = self.track.clone();
             let queue_tracks = self.queue_tracks.clone();
@@ -650,8 +657,8 @@ impl Render for ArtistTrackCell {
                         .when(is_available, |this| {
                             this.cursor_pointer().on_click(move |_, window, cx| {
                                 cx.stop_propagation();
-                                select_track_and_focus(
-                                    &selected_track_id,
+                                select_single_track_and_focus(
+                                    &selection,
                                     track_id,
                                     &focus_handle,
                                     window,
@@ -753,11 +760,15 @@ impl Render for ArtistTrackCell {
                 ))
             });
 
-        let selected_track_id = self.selected_track_id.clone();
+        let selection = self.selection.clone();
+        let selection_for_rclick = self.selection.clone();
+        let selection_for_menu = self.selection.clone();
         let focus_handle = self.list_focus_handle.clone();
+        let focus_for_rclick = self.list_focus_handle.clone();
         let track_for_click = self.track.clone();
         let track_for_aux = self.track.clone();
         let queue_for_click = self.queue_tracks.clone();
+        let visual_for_click = self.visual_tracks.clone();
         let drag_title = self.drag_data.display_name.clone();
 
         let row_inner = div()
@@ -786,9 +797,28 @@ impl Render for ArtistTrackCell {
                     cx.notify();
                 }
             }))
+            .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                focus_for_rclick.focus(window, cx);
+                selection_for_rclick.update(cx, |sel, cx| {
+                    if sel.right_click(track_id) {
+                        cx.notify();
+                    }
+                });
+            })
             .on_click(move |ev: &ClickEvent, window, cx| {
-                select_track_and_focus(&selected_track_id, track_id, &focus_handle, window, cx);
-                if layout::should_play_on_click(ev.click_count(), is_available) {
+                let mods = ev.modifiers();
+                let ctrl = is_primary_modifier(mods.control, mods.platform);
+                let shift = mods.shift;
+                let ordered: Vec<i64> = visual_for_click.iter().map(|t| t.id).collect();
+                focus_handle.focus(window, cx);
+                selection.update(cx, |sel, cx| {
+                    if sel.click(track_id, ctrl, shift, &ordered) {
+                        cx.notify();
+                    }
+                });
+                if should_activate_double_click(ev.click_count(), ctrl, shift)
+                    && layout::should_play_on_click(ev.click_count(), is_available)
+                {
                     play_from_track_listing(
                         cx,
                         &track_for_click,
@@ -882,9 +912,30 @@ impl Render for ArtistTrackCell {
 
         let track_for_menu = self.track.clone();
         let queue_for_menu = self.queue_tracks.clone();
+        let visual_for_menu = self.visual_tracks.clone();
         context(("artist-song-context", track_id as u64))
             .with(row_inner)
             .menu_on_open(move |_, cx| {
+                let selected_tracks: Option<Vec<Track>> = {
+                    let sel = selection_for_menu.read(cx);
+                    if sel.len() > 1 && sel.contains(&track_id) {
+                        Some(
+                            visual_for_menu
+                                .iter()
+                                .filter(|t| sel.contains(&t.id))
+                                .cloned()
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    }
+                };
+                if let Some(selected_tracks) = selected_tracks
+                    && selected_tracks.len() > 1
+                {
+                    let batch_data = BatchContextMenuData::from_local_tracks(&selected_tracks, cx);
+                    return elevated_menu_element(cx, BatchContextMenu::new(batch_data));
+                }
                 let is_liked_live = is_song_liked(cx, track_for_menu.id);
                 let menu_context = TrackContextMenuContext {
                     show_go_to_album: true,

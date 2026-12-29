@@ -106,17 +106,11 @@ impl AuthorizedBiliTrack {
 /// expected DASH segment container. The future transport must additionally
 /// validate and pin public DNS and bind the exact grant on every request.
 pub(crate) fn media_url(raw: &str) -> Option<Url> {
-    if raw.len() > 8192 || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return None;
-    }
-    let u = Url::parse(raw).ok()?;
+    let u = crate::source_origin_policy::checked_https(raw)?;
     let host = u.host_str()?;
-    if u.scheme() != "https"
-        || u.port_or_known_default() != Some(443)
-        || !u.username().is_empty()
-        || u.password().is_some()
-        || u.fragment().is_some()
-        || !(host.ends_with(".bilivideo.com") || host.ends_with(".bilivideo.cn"))
+    if !(host.ends_with(".bilivideo.com")
+        || host.ends_with(".bilivideo.cn")
+        || host.ends_with(".akamaized.net"))
         || !(u.path().ends_with(".m4s") || u.path().ends_with(".mp4") || u.path().ends_with(".m4a"))
     {
         return None;
@@ -238,6 +232,7 @@ mod tests {
                 .starts_with("https://listenfree.invalid/bili-v1/")
         );
         assert!(media_url("https://fixture.bilivideo.com/synthetic.m4s?token=fixture").is_some());
+        assert!(media_url("https://upos-hz-mirrorakam.akamaized.net/synthetic.m4s?e=1").is_some());
         for bad in [
             "https://fixture.bilivideo.com.evil.invalid/a.m4s",
             "https://user@fixture.bilivideo.com/a.m4s",
@@ -290,6 +285,27 @@ mod tests {
         assert!(!access.validate_path(Path::new(
             "https://fixture.bilivideo.com/diagnostic.m4s?token=other"
         )));
+        // Safe public HTTPS redirects are permitted once authorized, while HTTP
+        // downgrades and private/loopback/local hosts remain strictly blocked.
+        assert!(broker.validates_redirect(
+            &Url::parse("https://cn-edge.bilivideo.com/upgcxcode/seg.m4s?deadline=1").unwrap()
+        ));
+        assert!(broker.validates_redirect(
+            &Url::parse("https://upos-hz-mirrorakam.akamaized.net/seg.m4s").unwrap()
+        ));
+        for bad_redirect in [
+            "http://cn-edge.bilivideo.com/seg.m4s",
+            "https://127.0.0.1/seg.m4s",
+            "https://192.168.1.1/seg.m4s",
+            "https://198.18.0.5/seg.m4s",
+            "https://localhost/seg.m4s",
+            "https://edge.local/seg.m4s",
+        ] {
+            assert!(
+                !broker.validates_redirect(&Url::parse(bad_redirect).unwrap()),
+                "{bad_redirect}"
+            );
+        }
         assert!(!access.allows_shared_cache());
         assert!(!format!("{access:?}").contains("token"));
         assert!(!serde_json::to_string(&track).unwrap().contains(raw));
@@ -300,6 +316,9 @@ mod tests {
         .unwrap();
         assert!(!access.is_authorized());
         assert!(!access.validate_path(Path::new(raw)));
+        assert!(!broker.validates_redirect(
+            &Url::parse("https://cn-edge.bilivideo.com/upgcxcode/seg.m4s").unwrap()
+        ));
     }
     #[test]
     fn playback_endpoint_carries_only_canonical_catalog_key_and_advertised_format() {
@@ -364,13 +383,12 @@ impl BiliAuthorization {
     }
 }
 /// Playback API endpoint, constructed exclusively from a canonical catalog
-/// key and a provider-issued navigation signature. No caller-defined request
+/// key and a validated 32-char WBI mixin key. No caller-defined request
 /// URL, arbitrary query parameter, or alternate endpoint is accepted.
-pub(super) fn playback_endpoint(key: &BiliCatalogKey, nav: &Value) -> Option<Url> {
-    if !key.valid() {
+pub(super) fn playback_endpoint_with_mixin(key: &BiliCatalogKey, mixin: &str) -> Option<Url> {
+    if !key.valid() || mixin.len() != 32 || !mixin.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let mixin = super::bilibili_catalog::mixin(nav)?;
     let wts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
@@ -388,8 +406,14 @@ pub(super) fn playback_endpoint(key: &BiliCatalogKey, nav: &Value) -> Option<Url
     Some(super::bilibili_catalog::sign_query(
         "/x/player/wbi/playurl",
         params,
-        &mixin,
+        mixin,
     ))
+}
+
+#[cfg(test)]
+pub(super) fn playback_endpoint(key: &BiliCatalogKey, nav: &Value) -> Option<Url> {
+    let mixin = super::bilibili_catalog::mixin(nav)?;
+    playback_endpoint_with_mixin(key, &mixin)
 }
 
 /// One decoder/prefetch's exact provider-issued URL capability. Equality is
@@ -415,6 +439,18 @@ impl PartialEq for BiliMediaBroker {
 }
 impl Eq for BiliMediaBroker {}
 impl BiliMediaBroker {
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        track: AuthorizedBiliTrack,
+        grant: super::account::BiliGrant,
+        authorized_url: Option<&str>,
+    ) -> Self {
+        Self {
+            track,
+            grant,
+            authorized: std::sync::Mutex::new(authorized_url.and_then(media_url)),
+        }
+    }
     pub(crate) fn capture(track: &AuthorizedBiliTrack) -> Option<Self> {
         if !track.valid() {
             return None;
@@ -439,6 +475,15 @@ impl BiliMediaBroker {
                 .lock()
                 .is_ok_and(|slot| slot.as_ref() == Some(&url))
     }
+    pub(crate) fn validates_redirect(&self, url: &Url) -> bool {
+        if !self.is_current()
+            || !self.authorized.lock().is_ok_and(|slot| slot.is_some())
+        {
+            return false;
+        }
+        crate::source_origin_policy::checked_public_url(url.as_str())
+            .is_some_and(|u| u.scheme() == "https")
+    }
     pub(crate) fn referer(&self) -> String {
         format!("https://www.bilibili.com/video/{}", self.track.key().bvid())
     }
@@ -448,6 +493,13 @@ impl BiliMediaBroker {
         }
         let client = super::lx_https::pinned_public_https(url, None).await.ok()?;
         self.validates(url.as_str()).then_some(client)
+    }
+    pub(crate) async fn redirect_client(&self, url: &Url) -> Option<zed_reqwest::Client> {
+        if !self.validates_redirect(url) {
+            return None;
+        }
+        let client = super::lx_https::pinned_public_http(url, None).await.ok()?;
+        self.validates_redirect(url).then_some(client)
     }
     pub async fn resolve(&self, quality: BiliQuality) -> Option<PathBuf> {
         if !self.is_current() {

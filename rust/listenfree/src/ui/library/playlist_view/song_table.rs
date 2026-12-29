@@ -38,14 +38,17 @@ use std::{rc::Rc, sync::Arc};
 use cntp_i18n::tr;
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, Rgba, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, TextAlign, Window, div, img,
+    InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Render, Rgba,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, TextAlign, Window, div, img,
     prelude::FluentBuilder, px, rgb, rgba,
 };
 use meliora_library::{
     db::PlaylistTrackSortMethod,
     mixed_playlist::MixedPlaylistRow,
     types::Track,
+};
+use meliora_ui_core::selection::{
+    TrackSelectionState, is_primary_modifier, should_activate_double_click,
 };
 
 use crate::ui::{
@@ -63,7 +66,9 @@ use crate::ui::{
         tooltip::build_tooltip,
     },
     library::context_menus::{
-        PlaylistMenuInfo, TrackContextMenuContext, play_track_next,
+        PlaylistMenuInfo, TrackContextMenuContext,
+        batch::{BatchContextMenu, BatchContextMenuData},
+        play_track_next,
         track::TrackContextMenu,
     },
     models::{
@@ -220,16 +225,15 @@ fn row_cover_layer(
     }
 }
 
-fn select_item_and_focus(
-    selected_item_id: &Entity<Option<i64>>,
+fn select_single_item_and_focus(
+    selection: &Entity<TrackSelectionState<i64>>,
     item_id: i64,
     table_focus_handle: &FocusHandle,
     window: &mut Window,
     cx: &mut App,
 ) {
-    selected_item_id.update(cx, |slot, cx| {
-        if *slot != Some(item_id) {
-            *slot = Some(item_id);
+    selection.update(cx, |sel, cx| {
+        if sel.select_single(item_id) {
             cx.notify();
         }
     });
@@ -427,7 +431,7 @@ pub struct PlaylistSongRow {
     list_focused_flag: bool,
     queue_snapshot: Arc<Vec<MixedPlaylistRow>>,
     table_layout: Entity<SongTableLayout>,
-    selected_item_id: Entity<Option<i64>>,
+    selection: Entity<TrackSelectionState<i64>>,
     table_focus_handle: FocusHandle,
     drag_drop_manager: Entity<DragDropListManager>,
     drag_data: Option<TrackDragData>,
@@ -456,7 +460,7 @@ impl PlaylistSongRow {
         album_label: Option<(String, String)>,
         queue_snapshot: Arc<Vec<MixedPlaylistRow>>,
         table_layout: Entity<SongTableLayout>,
-        selected_item_id: Entity<Option<i64>>,
+        selection: Entity<TrackSelectionState<i64>>,
         list_focused: Entity<bool>,
         table_focus_handle: FocusHandle,
         drag_drop_manager: Entity<DragDropListManager>,
@@ -526,7 +530,7 @@ impl PlaylistSongRow {
                 .read(cx)
                 .as_ref()
                 .is_some_and(|cur| *cur == track.location);
-        let is_selected = *selected_item_id.read(cx) == Some(playlist_item_id);
+        let is_selected = selection.read(cx).contains(&playlist_item_id);
         let list_focused_flag = *list_focused.read(cx);
 
         let drag_data = if drag_enabled {
@@ -568,8 +572,8 @@ impl PlaylistSongRow {
 
             cx.observe(&table_layout, |_, _, cx| cx.notify()).detach();
 
-            cx.observe(&selected_item_id, |this: &mut Self, model, cx| {
-                let now_selected = *model.read(cx) == Some(this.playlist_item_id);
+            cx.observe(&selection, |this: &mut Self, model, cx| {
+                let now_selected = model.read(cx).contains(&this.playlist_item_id);
                 if now_selected != this.is_selected {
                     this.is_selected = now_selected;
                     cx.notify();
@@ -612,7 +616,7 @@ impl PlaylistSongRow {
                 list_focused_flag,
                 queue_snapshot,
                 table_layout,
-                selected_item_id,
+                selection,
                 table_focus_handle,
                 drag_drop_manager,
                 drag_data,
@@ -779,15 +783,15 @@ impl Render for PlaylistSongRow {
                 .justify_center()
                 .tooltip(build_tooltip(tr!("PLAY_NOW")))
                 .when(caps.can_play, |this| {
-                    let selected_item_id = self.selected_item_id.clone();
+                    let selection = self.selection.clone();
                     let table_focus_handle = self.table_focus_handle.clone();
                     let track = self.track.clone();
                     let snapshot = self.queue_snapshot.clone();
                     let item_id = self.playlist_item_id;
                     this.cursor_pointer().on_click(move |_, window, cx| {
                         cx.stop_propagation();
-                        select_item_and_focus(
-                            &selected_item_id,
+                        select_single_item_and_focus(
+                            &selection,
                             item_id,
                             &table_focus_handle,
                             window,
@@ -898,8 +902,11 @@ impl Render for PlaylistSongRow {
                 ))
             });
 
-        let selected_item_id = self.selected_item_id.clone();
+        let selection = self.selection.clone();
+        let selection_for_rclick = self.selection.clone();
+        let selection_for_menu = self.selection.clone();
         let table_focus_handle = self.table_focus_handle.clone();
+        let focus_for_rclick = self.table_focus_handle.clone();
         let track_for_click = self.track.clone();
         let snapshot_for_click = self.queue_snapshot.clone();
         let track_for_aux = self.track.clone();
@@ -927,9 +934,31 @@ impl Render for PlaylistSongRow {
                     cx.notify();
                 }
             }))
+            .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                selection_for_rclick.update(cx, |sel, cx| {
+                    if sel.right_click(item_id) {
+                        cx.notify();
+                    }
+                });
+                focus_for_rclick.focus(window, cx);
+            })
             .on_click(move |ev: &ClickEvent, window, cx| {
-                select_item_and_focus(&selected_item_id, item_id, &table_focus_handle, window, cx);
-                if layout::should_play_on_click(ev.click_count(), can_play) {
+                let mods = ev.modifiers();
+                let ctrl = is_primary_modifier(mods.control, mods.platform);
+                let shift = mods.shift;
+                let ordered: Vec<i64> = snapshot_for_click
+                    .iter()
+                    .map(MixedPlaylistRow::selection_key)
+                    .collect();
+                selection.update(cx, |sel, cx| {
+                    if sel.click(item_id, ctrl, shift, &ordered) {
+                        cx.notify();
+                    }
+                });
+                table_focus_handle.focus(window, cx);
+                if should_activate_double_click(ev.click_count(), ctrl, shift)
+                    && layout::should_play_on_click(ev.click_count(), can_play)
+                {
                     play_from_playlist_item(cx, &track_for_click, &snapshot_for_click, item_id);
                 }
             })
@@ -1024,6 +1053,23 @@ impl Render for PlaylistSongRow {
         let row_with_menu = context(("playlist-song-context", playlist_item_id as u64))
             .with(row_inner)
             .menu_on_open(move |_, cx| {
+                let batch_data = {
+                    let app: &App = cx;
+                    let sel = selection_for_menu.read(app);
+                    if sel.len() > 1 && sel.contains(&playlist_item_id) {
+                        Some(BatchContextMenuData::from_mixed_playlist(
+                            &snapshot_for_menu,
+                            sel,
+                            playlist_id,
+                            app,
+                        ))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(batch_data) = batch_data {
+                    return elevated_menu_element(cx, BatchContextMenu::new(batch_data));
+                }
                 let is_liked = if track_for_menu.id > 0 {
                     is_song_liked(cx, track_for_menu.id)
                 } else {

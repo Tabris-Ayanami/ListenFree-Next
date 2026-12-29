@@ -1,3 +1,4 @@
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use gpui::{prelude::FluentBuilder, *};
@@ -7,7 +8,7 @@ use rustc_hash::FxBuildHasher;
 use super::{
     OnSelectHandler,
     table_data::{
-        Column, GridContext, MIN_COLUMN_WIDTH, SongActionLabels, SongRowDisplay,
+        Column, ContextMenuBuilder, GridContext, MIN_COLUMN_WIDTH, SongActionLabels, SongRowDisplay,
         SongRowLayoutMetrics, TABLE_IMAGE_COLUMN_WIDTH, TableData, TableDragData,
         apply_row_selection, with_drag_handlers, wrap_with_context_menu,
     },
@@ -18,6 +19,7 @@ use crate::{
         tooltip::build_tooltip,
     },
     models::{HasLikedState, PlaybackInfo, is_song_liked, subscribe_liked_updates, toggle_like},
+    selection::{TrackSelectionState, is_primary_modifier, should_activate_double_click},
     theme::Theme,
 };
 
@@ -26,11 +28,15 @@ use crate::{
 pub const ROW_HEIGHT: f32 = 36.0;
 
 /// Optional state passed into [`TableItem::new`] when a table opts into ListenFree song rows.
-#[derive(Clone)]
-pub(super) struct SongItemState {
+pub(super) struct SongItemState<T, C>
+where
+    T: TableData<C> + 'static,
+    C: Column + 'static,
+{
     pub(super) row_index: usize,
     pub(super) compact: bool,
-    pub(super) selected_id: Entity<Option<i64>>,
+    pub(super) selection: Entity<TrackSelectionState<T::Identifier>>,
+    pub(super) items: Arc<Vec<T::Identifier>>,
     pub(super) list_focused: Entity<bool>,
     pub(super) table_focus_handle: FocusHandle,
 }
@@ -107,6 +113,7 @@ where
     data: Option<Vec<Option<SharedString>>>,
     columns: Arc<IndexMap<C, f32, FxBuildHasher>>,
     on_select: Option<OnSelectHandler<T, C>>,
+    table_id: T::Identifier,
     row: Option<Arc<T>>,
     id: Option<ElementId>,
     image_path: Option<SharedString>,
@@ -124,7 +131,8 @@ where
     song_is_selected: bool,
     song_list_focused: bool,
     song_is_hovered: bool,
-    selected_id: Option<Entity<Option<i64>>>,
+    selection: Option<Entity<TrackSelectionState<T::Identifier>>>,
+    items_snapshot: Option<Arc<Vec<T::Identifier>>>,
     table_focus_handle: Option<FocusHandle>,
 }
 
@@ -153,8 +161,9 @@ where
         columns: &Entity<Arc<IndexMap<C, f32, FxBuildHasher>>>,
         on_select: Option<OnSelectHandler<T, C>>,
         context_menu_context: T::ContextMenuContext,
-        song_state: Option<SongItemState>,
+        song_state: Option<SongItemState<T, C>>,
     ) -> Entity<Self> {
+        let table_id = id.clone();
         let row = T::get_row(cx, id).ok().flatten();
 
         let id = row.as_ref().map(|row| row.get_element_id().into());
@@ -179,7 +188,8 @@ where
             song_is_current,
             song_is_selected,
             song_list_focused,
-            selected_id,
+            selection,
+            items_snapshot,
             list_focused,
             table_focus_handle,
         ) = if let Some(state) = song_state {
@@ -196,8 +206,7 @@ where
                     .as_ref()
                     .is_some_and(|cur| row.song_matches_current_track(cur))
             });
-            let sel_key = display.as_ref().and_then(|d| d.selection_key);
-            let selected = sel_key.is_some() && sel_key == *state.selected_id.read(cx);
+            let selected = state.selection.read(cx).contains(&table_id);
             let focused = *state.list_focused.read(cx);
             (
                 state.row_index,
@@ -209,13 +218,14 @@ where
                 current,
                 selected,
                 focused,
-                Some(state.selected_id),
+                Some(state.selection),
+                Some(state.items),
                 Some(state.list_focused),
                 Some(state.table_focus_handle),
             )
         } else {
             (
-                0, false, false, None, None, None, false, false, false, None, None, None,
+                0, false, false, None, None, None, false, false, false, None, None, None, None,
             )
         };
 
@@ -263,10 +273,9 @@ where
                 })
                 .detach();
 
-                if let Some(selected_entity) = selected_id.as_ref() {
-                    cx.observe(selected_entity, |this: &mut TableItem<T, C>, model, cx| {
-                        let key = this.song_display.as_ref().and_then(|d| d.selection_key);
-                        let now_selected = key.is_some() && key == *model.read(cx);
+                if let Some(selection_entity) = selection.as_ref() {
+                    cx.observe(selection_entity, |this: &mut TableItem<T, C>, model, cx| {
+                        let now_selected = model.read(cx).contains(&this.table_id);
                         if now_selected != this.song_is_selected {
                             this.song_is_selected = now_selected;
                             cx.notify();
@@ -295,6 +304,7 @@ where
                 image_path,
                 columns: columns_read,
                 on_select,
+                table_id,
                 id,
                 row,
                 is_available,
@@ -309,7 +319,8 @@ where
                 song_is_selected,
                 song_list_focused,
                 song_is_hovered: false,
-                selected_id,
+                selection,
+                items_snapshot,
                 table_focus_handle,
             }
         })
@@ -344,15 +355,53 @@ where
         let is_current = self.song_is_current;
         let is_liked = self.song_is_liked.is_some();
         let show_actions = is_hovered || is_selected;
-        let context_menu = self.row.as_ref().and_then(|row| {
-            T::get_context_menu_shared(
+        let context_menu: Option<ContextMenuBuilder> = self.row.as_ref().and_then(|row| {
+            let single_builder = T::get_context_menu_shared(
                 row,
                 window,
                 cx,
                 &self.context_menu_context,
                 GridContext::Table,
                 is_available,
-            )
+            );
+            let selection = self.selection.clone();
+            let items_snapshot = self.items_snapshot.clone();
+            let table_id = self.table_id.clone();
+            let menu_ctx = self.context_menu_context.clone();
+            single_builder.map(|single| {
+                Rc::new(move |window: &mut Window, cx: &mut App| {
+                    if let (Some(selection), Some(items)) =
+                        (selection.as_ref(), items_snapshot.as_ref())
+                    {
+                        let ordered_selected: Option<Vec<T::Identifier>> = {
+                            let sel = selection.read(cx);
+                            if sel.len() > 1 && sel.contains(&table_id) {
+                                Some(
+                                    sel.selected_in_order(items.as_slice())
+                                        .into_iter()
+                                        .cloned()
+                                        .collect(),
+                                )
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(ordered_selected) = ordered_selected
+                            && ordered_selected.len() > 1
+                            && let Some(multi) = T::get_multi_context_menu(
+                                &ordered_selected,
+                                window,
+                                cx,
+                                &menu_ctx,
+                                GridContext::Table,
+                            )
+                        {
+                            return multi(window, cx);
+                        }
+                    }
+                    single(window, cx)
+                }) as ContextMenuBuilder
+            })
         });
         let theme = crate::canvas_background::theme(cx);
         let drag_data = if is_available {
@@ -428,17 +477,14 @@ where
                     cx.notify();
                 }
             }))
-            .on_click({
-                let row = row_data.clone();
-                let on_select = self.on_select.clone();
-                let selected_id = self.selected_id.clone();
+            .on_mouse_down(MouseButton::Right, {
+                let selection = self.selection.clone();
                 let table_focus_handle = self.table_focus_handle.clone();
-                let selection_key = display.selection_key;
-                move |ev: &ClickEvent, window, cx| {
-                    if let Some(selected_id) = selected_id.as_ref() {
-                        selected_id.update(cx, |sel, cx| {
-                            if *sel != selection_key {
-                                *sel = selection_key;
+                let table_id = self.table_id.clone();
+                move |_, window, cx| {
+                    if let Some(selection) = selection.as_ref() {
+                        selection.update(cx, |sel, cx| {
+                            if sel.right_click(table_id.clone()) {
                                 cx.notify();
                             }
                         });
@@ -446,7 +492,33 @@ where
                     if let Some(focus_handle) = table_focus_handle.as_ref() {
                         focus_handle.focus(window, cx);
                     }
-                    if T::should_play_song_on_click(ev.click_count(), is_available)
+                }
+            })
+            .on_click({
+                let row = row_data.clone();
+                let on_select = self.on_select.clone();
+                let selection = self.selection.clone();
+                let items_snapshot = self.items_snapshot.clone();
+                let table_focus_handle = self.table_focus_handle.clone();
+                let table_id = self.table_id.clone();
+                move |ev: &ClickEvent, window, cx| {
+                    let mods = ev.modifiers();
+                    let ctrl = is_primary_modifier(mods.control, mods.platform);
+                    let shift = mods.shift;
+                    if let Some(selection) = selection.as_ref() {
+                        let ordered: &[T::Identifier] =
+                            items_snapshot.as_deref().map_or(&[], Vec::as_slice);
+                        selection.update(cx, |sel, cx| {
+                            if sel.click(table_id.clone(), ctrl, shift, ordered) {
+                                cx.notify();
+                            }
+                        });
+                    }
+                    if let Some(focus_handle) = table_focus_handle.as_ref() {
+                        focus_handle.focus(window, cx);
+                    }
+                    if should_activate_double_click(ev.click_count(), ctrl, shift)
+                        && T::should_play_song_on_click(ev.click_count(), is_available)
                         && let Some(on_select) = on_select.as_ref()
                         && let Some(row) = row.as_ref()
                     {
@@ -480,9 +552,9 @@ where
             .child(if is_hovered {
                 let row_for_play = row_data.clone();
                 let on_select = self.on_select.clone();
-                let selected_id = self.selected_id.clone();
+                let selection = self.selection.clone();
                 let table_focus_handle = self.table_focus_handle.clone();
-                let selection_key = display.selection_key;
+                let table_id = self.table_id.clone();
                 let mut play_btn = div()
                     .id(("song-row-play", self.row_index))
                     .w(px(26.0))
@@ -494,10 +566,9 @@ where
                     .tooltip(build_tooltip(play_tip))
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
-                        if let Some(selected_id) = selected_id.as_ref() {
-                            selected_id.update(cx, |sel, cx| {
-                                if *sel != selection_key {
-                                    *sel = selection_key;
+                        if let Some(selection) = selection.as_ref() {
+                            selection.update(cx, |sel, cx| {
+                                if sel.select_single(table_id.clone()) {
                                     cx.notify();
                                 }
                             });

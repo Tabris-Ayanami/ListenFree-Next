@@ -75,10 +75,11 @@ const FILL_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// 对该 provider 调用的阻塞由钩子自身限时。
 pub type MediaUrlRefresh = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 
-/// Only an actual HTTP 410 from an authorized media GET is a renewal hint.
-/// Origin/DNS denials, revoked grants, redirects, 401 and 403 never produce it.
+/// Upstream CDN rejection indicating a signed/expiring media URL needs renewal.
+/// Local authorization, origin/DNS policy denials, revoked grants, and redirects
+/// never produce this error.
 #[derive(Debug, thiserror::Error)]
-#[error("remote URL rejected (HTTP 410 Gone)")]
+#[error("remote URL expired or rejected by CDN")]
 pub struct ExpiredMediaLink;
 
 fn expired_link(error: &io::Error) -> bool {
@@ -196,6 +197,20 @@ impl MediaAccess {
         self.get_response(url,range,None).await
     }
 
+    async fn client_for_hop(&self, url: &Url, hop: usize) -> io::Result<zed_reqwest::Client> {
+        if hop > 0
+            && let Self::Bilibili { broker } = self
+        {
+            return broker.redirect_client(url).await.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Bilibili redirect target denied",
+                )
+            });
+        }
+        self.client(url).await
+    }
+
     async fn get_response(
         &self,
         url: &Url,
@@ -204,9 +219,10 @@ impl MediaAccess {
     ) -> io::Result<zed_reqwest::Response> {
         let mut current = url.clone();
         let allow_public_redirects =
-            matches!(self, Self::Approved { broker, .. } if !broker.is_origin_restricted());
+            matches!(self, Self::Approved { broker, .. } if !broker.is_origin_restricted())
+                || matches!(self, Self::Bilibili { .. });
         for hop in 0..=5usize {
-            let client = self.client(&current).await?;
+            let client = self.client_for_hop(&current, hop).await?;
             let mut req = client.get(current.clone());
             if !matches!(self, Self::Legacy) {
                 req = req.header("Accept-Encoding", "identity");
@@ -270,11 +286,41 @@ impl MediaAccess {
         ))
     }
 
+    fn is_expired_cdn_status(&self, status: StatusCode) -> bool {
+        if !self.can_resolve_queue_marker() {
+            return false;
+        }
+        match self {
+            // Real music CDNs (NetEase, QQ, KuWo, KuGou, Migu, Bilibili *.bilivideo.com)
+            // commonly return 403 Forbidden (and occasionally 401/404/410) when signed
+            // media URLs expire. Local grant/SSRF/origin/redirect denials fail before
+            // reaching check_status and never produce ExpiredMediaLink.
+            Self::Approved { .. } | Self::Bilibili { .. } => matches!(
+                status,
+                StatusCode::UNAUTHORIZED
+                    | StatusCode::FORBIDDEN
+                    | StatusCode::NOT_FOUND
+                    | StatusCode::GONE
+            ),
+            #[cfg(feature = "listenfree_source_smoke")]
+            Self::Fixture { .. } => status == StatusCode::GONE,
+            Self::Legacy | Self::Denied => false,
+        }
+    }
+
     fn check_status(&self, status: StatusCode) -> io::Result<()> {
-        if !self.is_authorized() { return Err(io::Error::new(io::ErrorKind::PermissionDenied,"media grant revoked")); }
+        if !self.is_authorized() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "media grant revoked",
+            ));
+        }
         // error_for_status accepts redirects. Never decode or follow a 3xx.
-        if status == StatusCode::GONE && self.can_resolve_queue_marker() {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, ExpiredMediaLink));
+        if self.is_expired_cdn_status(status) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                ExpiredMediaLink,
+            ));
         }
         if !status.is_success() {
             let kind = if status.is_client_error() || status.is_redirection() {
@@ -808,13 +854,16 @@ struct HttpRangeSource {
     /// 针对被拒（过期）签名 URL 的流中途刷新钩子，由播放层构造；
     /// 不知道 provider 身份时为 `None`。
     refresh: Option<MediaUrlRefresh>,
-    /// 本源的刷新钩子是否已跑过：每条流只试一次，
-    /// 以免每个退避周期都去锤一个失败的 provider API。
-    refresh_used: bool,
+    /// 本源已尝试的流中途刷新次数：有界上限，既允许长暂停后多次续期，
+    /// 又避免每个退避周期都去锤一个失败的 provider API。
+    refresh_attempts: u8,
     /// 当前 URL 被 4xx 拒绝，且刷新（若有）也救不回来：重试永远不会成功，
     /// 因此填充线程必须停手。
     url_dead: bool,
 }
+
+/// 单条流生命周期内允许的流中途签名 URL 刷新次数上限。
+const MAX_MIDSTREAM_REFRESHES: u8 = 3;
 
 impl HttpRangeSource {
     /// 打开资源，并用一次 `bytes=0-` 请求探测 range 支持。
@@ -867,7 +916,7 @@ impl HttpRangeSource {
             pending: Vec::new(),
             pending_offset: 0,
             refresh,
-            refresh_used: false,
+            refresh_attempts: 0,
             url_dead: false,
         })
     }
@@ -892,26 +941,35 @@ impl HttpRangeSource {
         };
 
         // Preserve legacy transport behavior. Restricted streams may renew
-        // only on an explicit Gone response, never on a grant or policy denial.
+        // only on an upstream CDN expiry response (ExpiredMediaLink), never
+        // on a local grant revocation, SSRF, scheme, or origin policy denial.
         let legacy = matches!(self.access, MediaAccess::Legacy);
         if Self::client_rejected(&last_err)
-            && !self.refresh_used
+            && self.refresh_attempts < MAX_MIDSTREAM_REFRESHES
             && (legacy || (expired_link(&last_err) && self.access.can_resolve_queue_marker()))
-            && let Some(hook) = self.refresh.take()
-            && let Some(fresh) = hook()
-            && (legacy || self.access.validate_path(&fresh))
-            && let Ok(url) = Url::parse(fresh.to_string_lossy().as_ref())
-            && (legacy || url != self.url)
+            && let Some(hook) = self.refresh.clone()
         {
-            self.refresh_used = true;
-            self.url = url;
-            tracing::info!(
-                url = %crate::media::redact_media_path(self.url.as_str()),
-                "refreshed expired media URL mid-stream"
-            );
-            match self.send_range_request() {
-                Ok(response) => return self.accept_body(response).map(|_| true),
-                Err(err) => last_err = err,
+            self.refresh_attempts += 1;
+            if let Some(fresh) = hook()
+                && (legacy || self.access.validate_path(&fresh))
+                && let Ok(url) = Url::parse(fresh.to_string_lossy().as_ref())
+                && (legacy || url != self.url)
+            {
+                self.url = url;
+                tracing::info!(
+                    url = %crate::media::redact_media_path(self.url.as_str()),
+                    attempt = self.refresh_attempts,
+                    "refreshed expired media URL mid-stream"
+                );
+                match self.send_range_request() {
+                    Ok(response) => return self.accept_body(response).map(|_| true),
+                    Err(err) => {
+                        self.refresh = None;
+                        last_err = err;
+                    }
+                }
+            } else {
+                self.refresh = None;
             }
         }
         if Self::client_rejected(&last_err) {
@@ -1167,15 +1225,35 @@ mod tests {
         let expired = |access: &MediaAccess, status| {
             expired_link(&access.check_status(status).unwrap_err())
         };
-        assert!(expired(&approved, StatusCode::GONE));
-        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN, StatusCode::NOT_FOUND,
-            StatusCode::FOUND, StatusCode::TOO_MANY_REQUESTS, StatusCode::SERVICE_UNAVAILABLE] {
-            assert!(!expired(&approved, status));
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::GONE,
+        ] {
+            assert!(expired(&approved, status), "approved CDN {status} must trigger renewal");
+            assert!(!expired(&MediaAccess::Legacy, status));
+            assert!(!expired(&MediaAccess::Denied, status));
         }
-        assert!(!expired(&MediaAccess::Legacy, StatusCode::GONE));
-        assert!(!expired(&MediaAccess::Denied, StatusCode::GONE));
+        for status in [
+            StatusCode::FOUND,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            assert!(!expired(&approved, status), "{status} must not trigger renewal");
+        }
         revoke_origins(&store, &record.digest).unwrap();
-        assert!(!expired(&approved, StatusCode::GONE));
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::GONE,
+        ] {
+            assert!(
+                !expired(&approved, status),
+                "revoked grant must never treat {status} as renewable"
+            );
+        }
         assert!(!approved.validate_path(Path::new("https://cdn.example.com/a")));
         std::fs::remove_dir_all(path).unwrap();
         assert!(
@@ -1187,6 +1265,87 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn bilibili_and_approved_cdn_403_trigger_expired_link_while_policy_denials_stay_non_refreshable() {
+        use crate::online_sources::{
+            account::synthetic_bili_grant,
+            bilibili_playback::{AuthorizedBiliTrack, BiliCatalogKey, BiliMediaBroker},
+        };
+        let dir = meliora_test_support::TestDir::new("http-source-403-refresh");
+        let root = dir.path().join("provider-accounts");
+        std::fs::create_dir(&root).unwrap();
+        let credential = root.join("bilibili.dpapi");
+        std::fs::write(&credential, b"synthetic ciphertext").unwrap();
+        let config = dir.path().join("settings.json");
+        std::fs::write(&config, b"{\"interface\":{\"bilibili_source_enabled\":true}}").unwrap();
+        let grant = synthetic_bili_grant(&root, &credential);
+        let track = AuthorizedBiliTrack::new(
+            BiliCatalogKey::parse("BV1abcdefgh0_42").unwrap(),
+            grant.revision().into(),
+        )
+        .unwrap();
+        let broker = Arc::new(BiliMediaBroker::for_test(
+            track,
+            grant,
+            Some("https://fixture.bilivideo.com/diagnostic.m4s?token=synthetic"),
+        ));
+        let bili = MediaAccess::Bilibili { broker };
+
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::GONE,
+        ] {
+            let err = bili.check_status(status).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert!(expired_link(&err), "Bilibili CDN {status} must produce ExpiredMediaLink");
+        }
+        for status in [
+            StatusCode::FOUND,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            let err = bili.check_status(status).unwrap_err();
+            assert!(!expired_link(&err), "Bilibili {status} must not trigger ExpiredMediaLink");
+        }
+
+        // Local policy / SSRF / unapproved-host denials fail with PermissionDenied
+        // and NEVER produce ExpiredMediaLink.
+        for bad in [
+            "https://127.0.0.1/diagnostic.m4s",
+            "http://fixture.bilivideo.com/diagnostic.m4s",
+            "https://fixture.bilivideo.com/other.m4s",
+        ] {
+            let err = crate::RUNTIME
+                .block_on(bili.client_for_hop(&Url::parse(bad).unwrap(), 0))
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert!(!expired_link(&err), "local denial for {bad} must not refresh");
+        }
+        for bad_redirect in [
+            "http://fixture.bilivideo.com/edge.m4s",
+            "https://127.0.0.1/edge.m4s",
+            "https://192.168.1.1/edge.m4s",
+            "https://localhost/edge.m4s",
+        ] {
+            let err = crate::RUNTIME
+                .block_on(bili.client_for_hop(&Url::parse(bad_redirect).unwrap(), 1))
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert!(!expired_link(&err), "redirect denial for {bad_redirect} must not refresh");
+        }
+
+        // Once the local grant is revoked, even 403/410 must become non-refreshable.
+        std::fs::write(&config, b"{\"interface\":{\"bilibili_source_enabled\":false}}").unwrap();
+        for status in [StatusCode::FORBIDDEN, StatusCode::GONE] {
+            let err = bili.check_status(status).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert!(!expired_link(&err), "revoked Bilibili grant must not refresh on {status}");
+        }
     }
 
     #[cfg(feature = "listenfree_source_smoke")]

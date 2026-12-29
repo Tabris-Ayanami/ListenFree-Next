@@ -14,7 +14,7 @@ pub(super) struct Worker{state:Arc<State>}
 impl Drop for Worker{fn drop(&mut self){let mut d=self.state.data.lock().unwrap();d.stop=true;d.frame=None;self.state.wake.notify_all();}}
 static ACTIVE_DECODERS:AtomicUsize=AtomicUsize::new(0);
 struct Permit;
-impl Permit{fn acquire()->Option<Self>{ACTIVE_DECODERS.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<2).then_some(n+1)).ok().map(|_|Self)}}
+impl Permit{fn acquire()->Option<Self>{ACTIVE_DECODERS.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<3).then_some(n+1)).ok().map(|_|Self)}}
 impl Drop for Permit{fn drop(&mut self){ACTIVE_DECODERS.fetch_sub(1,Ordering::AcqRel);}}
 impl Worker{
     pub fn start(path:PathBuf,clock:Clock,handle:usize)->Result<(Self,mpsc::Receiver<()>),String>{

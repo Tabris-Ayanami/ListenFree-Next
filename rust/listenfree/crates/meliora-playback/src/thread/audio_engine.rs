@@ -408,7 +408,9 @@ impl AudioEngine {
                 }
                 let requested = path.clone();
                 let initial = if marker {
-                    Err(PlaybackStartError::MediaError("media access denied".into()))
+                    Err(PlaybackStartError::MediaError(
+                        "online stream resolution failed".into(),
+                    ))
                 } else {
                     MediaController::open_stream(&path, source_refresh, OpenPurpose::Prepare, access.clone())
                 };
@@ -649,7 +651,16 @@ impl AudioEngine {
         let resolved = if marker && !matching {
             match refresh.as_ref().and_then(|hook| hook()) {
                 Some(fresh) => Some(fresh),
-                None => { self.fail_open(); return Err(PlaybackStartError::MediaError("media access denied".into())); }
+                None => {
+                    self.fail_open();
+                    #[cfg(feature = "online_sources")]
+                    if !access.can_resolve_queue_marker() {
+                        return Err(PlaybackStartError::MediaError("media access denied".into()));
+                    }
+                    return Err(PlaybackStartError::MediaError(
+                        "online stream resolution failed".into(),
+                    ));
+                }
             }
         } else { None };
         let transport_path = resolved.as_deref().unwrap_or(path);
@@ -2134,5 +2145,48 @@ mod tests {
 
         AudioEngine::drain_device_input_after_resampler_flush(&mut device, &mut p);
         assert_eq!(p.device_input.potentially_available(), 64);
+    }
+
+    #[cfg(feature = "listenfree_source_smoke")]
+    #[test]
+    fn open_distinguishes_online_resolution_failure_from_access_denial() {
+        use meliora_core::media::http_source::MediaAccess;
+        let mut engine = idle_engine();
+        let marker = PathBuf::from("https://listenfree.invalid/lx-v1/diagnostic-resolution-failure");
+
+        // Authorized marker whose resolver fails (timeout / CDN / VIP rejection)
+        // must report "online stream resolution failed", NOT "media access denied".
+        let err = engine
+            .open(
+                &marker,
+                false,
+                Some(OnlineRefresh {
+                    access: MediaAccess::Fixture {
+                        origin: "http://127.0.0.1:1".into(),
+                    },
+                    retry: Arc::new(|| None),
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            PlaybackStartError::MediaError("online stream resolution failed".into())
+        );
+
+        // Unauthorized / revoked marker must still report "media access denied".
+        let denied = engine
+            .open(
+                &marker,
+                false,
+                Some(OnlineRefresh {
+                    access: MediaAccess::Denied,
+                    retry: Arc::new(|| None),
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(
+            denied,
+            PlaybackStartError::MediaError("media access denied".into())
+        );
     }
 }

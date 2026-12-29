@@ -26,6 +26,7 @@ use meliora_library::{
     },
 };
 use meliora_playback::thread::PlaybackState;
+use meliora_ui_core::selection::{TrackSelectionState, is_primary_modifier};
 
 mod listenfree_layout;
 mod listenfree_panel;
@@ -102,7 +103,7 @@ struct TrackListing {
     album_title: SharedString,
     album_artist: Option<DBString>,
     vinyl_numbering: bool,
-    selected_track_id: Entity<Option<i64>>,
+    selection: Entity<TrackSelectionState<i64>>,
     table_focus_handle: FocusHandle,
     table_layout: Entity<ReleaseTableLayout>,
 }
@@ -113,7 +114,7 @@ impl TrackListing {
         album_title: SharedString,
         album_artist: Option<DBString>,
         vinyl_numbering: bool,
-        selected_track_id: Entity<Option<i64>>,
+        selection: Entity<TrackSelectionState<i64>>,
         table_focus_handle: FocusHandle,
         table_layout: Entity<ReleaseTableLayout>,
     ) -> Self {
@@ -122,7 +123,7 @@ impl TrackListing {
             album_title,
             album_artist,
             vinyl_numbering,
-            selected_track_id,
+            selection,
             table_focus_handle,
             table_layout,
         }
@@ -138,7 +139,7 @@ impl TrackListing {
             self.album_title.clone(),
             self.album_artist.clone(),
             self.tracks.clone(),
-            self.selected_track_id.clone(),
+            self.selection.clone(),
             self.table_focus_handle.clone(),
             self.table_layout.clone(),
         )
@@ -176,7 +177,7 @@ pub struct ReleaseView {
     collection_artwork:CurrentArtwork,
     collection_fallback:Option<CurrentArtwork>,
     table_layout: Entity<ReleaseTableLayout>,
-    selected_track_id: Entity<Option<i64>>,
+    selection: Entity<TrackSelectionState<i64>>,
     focus_handle: FocusHandle,
     collection_summary: SharedString,
     year_and_tracks: SharedString,
@@ -228,7 +229,7 @@ impl ReleaseView {
             );
             let initial_table_layout = compute_release_table_layout(initial_window.list_width);
             let table_layout = cx.new(|_| initial_table_layout);
-            let selected_track_id = cx.new(|_| None);
+            let selection = cx.new(|_| TrackSelectionState::new());
             let focus_handle = cx.focus_handle();
             let list_state = ListState::new(2, ListAlignment::Top, px(LIST_OVERDRAW_PX));
 
@@ -247,7 +248,7 @@ impl ReleaseView {
                     SharedString::default(),
                     None,
                     false,
-                    selected_track_id.clone(),
+                    selection.clone(),
                     focus_handle.clone(),
                     table_layout.clone(),
                 )),
@@ -264,7 +265,7 @@ impl ReleaseView {
                 collection_artwork:CurrentArtwork::default(),
                 collection_fallback:None,
                 table_layout,
-                selected_track_id,
+                selection,
                 focus_handle,
                 collection_summary,
                 year_and_tracks: SharedString::default(),
@@ -507,7 +508,7 @@ impl ReleaseView {
         if force||self.tracks!=tracks||self.tracks_available!=available {
             self.tracks=tracks.clone();self.tracks_available=available;
             self.track_listing=Arc::new(TrackListing::new(tracks.clone(),self.album.title.0.clone(),
-                self.artist_name.clone(),self.album.vinyl_numbering,self.selected_track_id.clone(),
+                self.artist_name.clone(),self.album.vinyl_numbering,self.selection.clone(),
                 self.focus_handle.clone(),self.table_layout.clone()));
             self.row_views.update(cx,|views,_|views.clear());
             self.render_counter.update(cx,|n,_|*n=0);
@@ -515,11 +516,20 @@ impl ReleaseView {
         }
         if let Some(target)=target_track_id {
             self.pending_scroll=tracks.iter().position(|t|t.id==target&&is_track_available_snapshot(cx,t));
-            if self.pending_scroll.is_some(){self.selected_track_id.update(cx,|v,cx|{*v=Some(target);cx.notify();});}
+            if self.pending_scroll.is_some(){
+                self.selection.update(cx,|sel,cx|{
+                    if sel.select_single(target) {
+                        cx.notify();
+                    }
+                });
+            }
         }else{self.pending_scroll=None;}
-        if (*self.selected_track_id.read(cx)).is_some_and(|sel|!tracks.iter().any(|t|t.id==sel)){
-            self.selected_track_id.update(cx,|v,cx|{*v=None;cx.notify();});
-        }
+        let ordered: Vec<i64> = tracks.iter().map(|t| t.id).collect();
+        self.selection.update(cx, |sel, cx| {
+            if sel.retain_visible(&ordered) {
+                cx.notify();
+            }
+        });
         self.route_suggestions=suggestions;
         self.publish_route_metadata(cx);
         cx.notify();
@@ -545,14 +555,45 @@ impl ReleaseView {
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let current = (*self.selected_track_id.read(cx))
-            .and_then(|sel| self.tracks.iter().position(|track| track.id == sel));
+        let ordered: Vec<i64> = self.tracks.iter().map(|track| track.id).collect();
+        let mods = ev.keystroke.modifiers;
+        let ctrl = is_primary_modifier(mods.control, mods.platform);
+        let shift = mods.shift;
+        let alt = mods.alt;
+
+        if ctrl && !shift && !alt && ev.keystroke.key.eq_ignore_ascii_case("a") {
+            self.selection.update(cx, |sel, cx| {
+                if sel.select_all(&ordered) {
+                    cx.notify();
+                }
+            });
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+
+        if ev.keystroke.key == "escape" && !mods.modified() {
+            let cleared = self.selection.update(cx, |sel, cx| {
+                let c = sel.clear();
+                if c {
+                    cx.notify();
+                }
+                c
+            });
+            if cleared {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        let current = self.selection.read(cx).focus_index(&ordered);
         let viewport_h: f32 = self.scroll_handle.bounds().size.height.into();
         let row_height = self.table_layout.read(cx).row_height;
 
         let Some(action) = resolve_song_nav_action(
             &ev.keystroke.key,
-            ev.keystroke.modifiers.modified(),
+            ctrl || alt,
             current,
             self.tracks.len(),
             viewport_h,
@@ -567,26 +608,23 @@ impl ReleaseView {
         cx.stop_propagation();
         match action {
             SongNavAction::MoveTo(next_idx) => {
-                if let Some(target_track) = self.tracks.get(next_idx) {
-                    let next_id = Some(target_track.id);
-                    self.selected_track_id.update(cx, |slot, cx| {
-                        if *slot != next_id {
-                            *slot = next_id;
+                if self.tracks.get(next_idx).is_some() {
+                    self.selection.update(cx, |sel, cx| {
+                        if sel.navigate(next_idx, shift, &ordered) {
                             cx.notify();
                         }
                     });
                     self.list_state
                         .scroll_to_reveal_item(track_list_index(next_idx));
-                    cx.stop_propagation();
                 }
             }
             SongNavAction::ActivateSelected => {
-                if let Some(idx) = current
+                if !shift
+                    && let Some(idx) = current
                     && let Some(track) = self.tracks.get(idx)
                     && self.tracks_available.get(idx).copied().unwrap_or(false)
                 {
                     play_from_track_listing(cx, track, None, Some(self.tracks.clone()));
-                    cx.stop_propagation();
                 }
             }
         }
@@ -601,7 +639,7 @@ impl ReleaseView {
             .line_height(px(layout::META_LINE_HEIGHT))
             .px(px(10.0))
             .pt(px(14.0))
-            .pb(px(12.0))
+            .pb(px(listenfree_panel::TRACK_LIST_BOTTOM_CLEARANCE))
             .text_color(rgb(layout::META_COLOR_RGB))
             .when(!self.tracks.is_empty(), |this| {
                 this.child(div().child(self.collection_summary.clone()))
@@ -899,7 +937,7 @@ impl Render for ReleaseView {
                 return if show_footer {
                     this_entity.read(cx).render_footer().into_any_element()
                 } else {
-                    div().into_any_element()
+                    listenfree_panel::render_track_list_bottom_clearance()
                 };
             }
             let track_ix = idx - 1;
@@ -962,7 +1000,7 @@ impl Render for ReleaseView {
                 weak_close.update(cx, |this, cx| this.close_menu(cx)).ok();
             }),
         );
-        let close_button = render_close_button(&window_metrics);
+        let close_button = render_close_button(&window_metrics, self.selection.clone());
 
         let mut panel_children: Vec<AnyElement> = Vec::with_capacity(4);
         if is_narrow {
@@ -1061,19 +1099,37 @@ impl Render for ReleaseView {
         panel_children.push(menu_trigger);
         panel_children.push(close_button);
 
+        let selection_for_backdrop = self.selection.clone();
         div()
             .image_cache(meliora_cache(("release", self.album.id as u64), 100))
             .id("release-backdrop")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_action(cx.listener(|this, _: &EscapeBack, _, cx| {
+                let cleared = this.selection.update(cx, |sel, cx| {
+                    let c = sel.clear();
+                    if c {
+                        cx.notify();
+                    }
+                    c
+                });
+                if cleared {
+                    cx.stop_propagation();
+                }
+            }))
             .relative()
             .w_full()
             .h_full()
             .overflow_hidden()
             .occlude()
             .when(!self.collection_morph, |d|d.bg(rgba(colors.scrim_rgba)))
-            .on_click(|event, window, cx| {
+            .on_click(move |event, window, cx| {
                 if !matches!(event, ClickEvent::Keyboard(_)) {
+                    selection_for_backdrop.update(cx, |sel, cx| {
+                        if sel.clear() {
+                            cx.notify();
+                        }
+                    });
                     window.dispatch_action(Box::new(EscapeBack), cx);
                 }
             })

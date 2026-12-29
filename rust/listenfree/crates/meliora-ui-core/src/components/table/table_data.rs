@@ -290,7 +290,7 @@ pub trait TableData<C>: Sized
 where
     C: Column,
 {
-    type Identifier: Clone + Debug + Send + Sync + 'static;
+    type Identifier: Clone + Debug + Eq + Hash + Send + Sync + 'static;
     type ContextMenuContext: Clone;
 
     /// 取表格名称。
@@ -405,6 +405,18 @@ where
         is_available: bool,
     ) -> Option<ContextMenuBuilder> {
         row.get_context_menu(window, cx, context, grid_context, is_available)
+    }
+
+    /// Optional multi-selection context menu builder when more than one row is selected.
+    /// `selected_ids` contains selected identifiers in current visual order.
+    fn get_multi_context_menu(
+        _selected_ids: &[Self::Identifier],
+        _window: &mut Window,
+        _cx: &mut App,
+        _context: &Self::ContextMenuContext,
+        _grid_context: GridContext,
+    ) -> Option<ContextMenuBuilder> {
+        None
     }
 
     /// 该行的可选中键（鼠标中键）处理器。

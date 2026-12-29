@@ -700,4 +700,26 @@ mod tests {
         assert_eq!(fs::read(&first).unwrap(), bytes);
         assert_eq!(fs::read(&second).unwrap(), bytes);
     }
+
+    #[test]
+    fn canonical_verbatim_path_reads_saves_and_extracts_embedded_lyrics() {
+        let dir = TestDir::new("listenfree-verbatim-path");
+        let raw_path = dir.join("fixture.flac");
+        fs::write(&raw_path, fixture("fixture.flac")).unwrap();
+        // On Windows `fs::canonicalize` returns a `\\?\<Drive>:\...` verbatim path,
+        // matching the exact `track.location` stored in SQLite by the library scanner.
+        let canonical = fs::canonicalize(&raw_path).unwrap();
+        let snap = read_track(42, &canonical).unwrap();
+        assert!(snap.can_save);
+        assert_eq!(snap.data.path, canonical.to_str().unwrap());
+        let mut draft = EditorDraft::from_data(&snap.data);
+        let timed = "[00:01.000]<0,200>Ver<200,300>batim";
+        draft.set_field(EditorField::Title, "Verbatim Title".into());
+        draft.set_field(EditorField::Lyrics, timed.into());
+        assert!(save_track(&snap, &draft).unwrap());
+        let after = read_track(42, &canonical).unwrap();
+        assert_eq!(after.data.fields.title, "Verbatim Title");
+        assert_eq!(embedded_lyrics(&canonical).unwrap(), timed);
+        assert_eq!(playback_embedded_lyrics(&canonical).as_deref(), Some(timed));
+    }
 }

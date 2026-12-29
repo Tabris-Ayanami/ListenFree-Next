@@ -19,6 +19,9 @@ pub(crate) fn mosaic_active(cx: &App) -> bool {
     let Some(models) = cx.try_global::<Models>() else {
         return false;
     };
+    if *models.settings_open.read(cx) {
+        return false;
+    }
     settings.model.read(cx).interface.album_layout == AlbumLayout::Mosaic
         && models.switcher_model.read(cx).current() == ViewSwitchMessage::Albums
 }
@@ -110,7 +113,7 @@ pub(crate) struct AlbumMosaicHost {
 impl AlbumMosaicHost {
     pub fn new(cx: &mut App) -> Entity<Self> {
         cx.new(|cx: &mut Context<Self>| {
-            let (nav, sidebar, scan, liked, available) = {
+            let (nav, sidebar, scan, liked, available, settings_open) = {
                 let m = cx.global::<Models>();
                 (
                     m.switcher_model.clone(),
@@ -118,11 +121,14 @@ impl AlbumMosaicHost {
                     m.scan_state.clone(),
                     m.liked_ids.clone(),
                     m.available_tracks.clone(),
+                    m.settings_open.clone(),
                 )
             };
             let settings = cx.global::<SettingsGlobal>().model.clone();
             let current = cx.global::<PlaybackInfo>().current_track.clone();
             cx.observe(&nav, |this, _, cx| this.reconcile(cx)).detach();
+            cx.observe(&settings_open, |this, _, cx| this.reconcile(cx))
+                .detach();
             cx.observe(&settings, |this, _, cx| this.reconcile(cx))
                 .detach();
             cx.observe_global::<Theme>(|this, cx| this.update_config(cx))

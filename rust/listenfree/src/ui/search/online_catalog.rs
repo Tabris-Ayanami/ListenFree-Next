@@ -17,7 +17,18 @@ use super::listenfree_song_context::{
     SongContextLocale, SongContextSnapshot, SongContextTarget, SongContextTheme, SongTrackFlags,
     TrackStableId,
 };
-use crate::ui::{library::{ViewSwitchMessage,saved_catalog::{self,SavedCatalog,SavedKey}}, models::Models, theme::Theme};
+use crate::ui::{
+    library::{
+        EscapeBack, ViewSwitchMessage,
+        context_menus::batch::{BatchContextMenuData, BatchMenuOverlay},
+        saved_catalog::{self, SavedCatalog, SavedKey},
+    },
+    models::Models,
+    theme::Theme,
+};
+use meliora_ui_core::selection::{
+    TrackSelectionState, is_primary_modifier, should_activate_double_click,
+};
 use gpui::{prelude::FluentBuilder, *};
 use meliora_core::online_sources::catalog_search::{
     self, CatalogCategory, CatalogDetail, CatalogError, CatalogHome, CatalogItem, CatalogProvider,
@@ -396,6 +407,10 @@ fn online_detail_kind(category:CatalogCategory)->Option<OnlineCollectionKind>{
         CatalogCategory::Songs=>None,
     }
 }
+fn catalog_selection_key(item: &CatalogItem) -> String {
+    format!("{}:{}", item.provider.id(), item.id)
+}
+
 pub struct OnlineCatalog {
     saved_catalog: Entity<SavedCatalog>,
     toolbar: Entity<ListenFreeOnlineSearchToolbars>,
@@ -415,6 +430,8 @@ pub struct OnlineCatalog {
     width: f32,
     song_scroll: ScrollHandle,
     song_menu: Entity<ListenFreeSongContextMenu>,
+    batch_menu: Entity<BatchMenuOverlay>,
+    selection: Entity<TrackSelectionState<String>>,
     song_menu_focus: FocusHandle,
     menu_generation: u64,
     discover_menu_context: Option<(u64, DiscoverTrackContext)>,
@@ -441,6 +458,9 @@ impl OnlineCatalog {
 
         let state = OnlineSearchToolbarState::default();
         let song_menu_focus = cx.focus_handle();
+        let selection = cx.new(|_| TrackSelectionState::new());
+        cx.observe(&selection, |_, _, cx| cx.notify()).detach();
+        let batch_menu = BatchMenuOverlay::new(cx, Some(song_menu_focus.clone()));
         let song_menu = cx
             .new(|cx| ListenFreeSongContextMenu::new(Arc::new(SongContextSnapshot::default()), cx));
         let catalog_weak = cx.entity().downgrade();
@@ -742,6 +762,8 @@ impl OnlineCatalog {
             width: 700.,
             song_scroll: ScrollHandle::new(),
             song_menu,
+            batch_menu,
+            selection,
             song_menu_focus,
             menu_generation: 1,
             discover_menu_context: None,
@@ -800,6 +822,11 @@ impl OnlineCatalog {
             if let Some(entry)=self.details.get_mut(&id){entry.clear_filter_data();}
         }
         self.invalidate_song_menu(cx);
+        self.selection.update(cx, |sel, cx| {
+            if sel.clear() {
+                cx.notify();
+            }
+        });
         if let Some((id, _, task)) = self.detail_request.as_ref() {
             if !matches!(route,ViewSwitchMessage::OnlineCollection(route_id,_) if route_id==*id) {
                 task.abort();
@@ -1000,12 +1027,26 @@ impl OnlineCatalog {
             }
         }
         let suggestions=entry.suggestions.clone();
+        let ordered_keys = changed.then(|| {
+            entry
+                .visible_rows()
+                .iter()
+                .map(catalog_selection_key)
+                .collect::<Vec<_>>()
+        });
         if nav.read(cx).route_title(scope)!=Some(title.as_str()) || nav.read(cx).route_suggestions(scope)!=suggestions.as_slice(){
             cx.defer(move|cx|nav.update(cx,|nav,cx|{
                 let title=nav.set_route_title(scope,title);
                 let rows=nav.set_route_suggestions(scope,&query,suggestions);
                 if title||rows{cx.notify();}
             }));
+        }
+        if let Some(ordered) = ordered_keys {
+            self.selection.update(cx, |sel, cx| {
+                if sel.retain_visible(&ordered) {
+                    cx.notify();
+                }
+            });
         }
         if changed{self.invalidate_song_menu(cx);cx.notify();}
     }
@@ -1117,6 +1158,11 @@ impl OnlineCatalog {
         }
         self.generation = self.generation.wrapping_add(1);
         self.rows.clear();
+        self.selection.update(cx, |sel, cx| {
+            if sel.clear() {
+                cx.notify();
+            }
+        });
         self.error = None;
         self.partial = false;
         self.state.busy = false;
@@ -1234,6 +1280,7 @@ impl OnlineCatalog {
         self.menu_generation = self.menu_generation.wrapping_add(1);
         self.discover_menu_context = None;
         let generation = self.menu_generation;
+        self.batch_menu.update(cx, |m, cx| m.close(cx));
         self.song_menu.update(cx, |m, cx| {
             m.sync_snapshot(
                 Arc::new(SongContextSnapshot {
@@ -1285,6 +1332,11 @@ impl OnlineCatalog {
             }
         }
         self.details.retain(|_, entry| entry.item.provider != provider);
+        self.selection.update(cx, |sel, cx| {
+            if sel.clear() {
+                cx.notify();
+            }
+        });
         self.sync(cx);
         cx.notify();
     }
@@ -1651,6 +1703,290 @@ impl OnlineCatalog {
         Self::play_catalog_row(self.visible_song_rows(cx), row_index, provider, id, command, from_double_click, cx);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn handle_song_click(
+        &mut self,
+        generation: u64,
+        row_index: usize,
+        provider: &str,
+        id: &str,
+        click_count: usize,
+        ctrl: bool,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.menu_generation {
+            return;
+        }
+        let ordered: Vec<String> = self
+            .visible_song_rows(cx)
+            .iter()
+            .map(catalog_selection_key)
+            .collect();
+        let key = format!("{provider}:{id}");
+        self.selection.update(cx, |sel, cx| {
+            if sel.click(key, ctrl, shift, &ordered) {
+                cx.notify();
+            }
+        });
+        self.song_menu_focus.focus(window, cx);
+        if should_activate_double_click(click_count, ctrl, shift) {
+            self.catalog_command(
+                generation,
+                row_index,
+                provider,
+                id,
+                SongContextCommand::PlayNow,
+                true,
+                cx,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_song_right_click(
+        &mut self,
+        generation: u64,
+        row_index: usize,
+        provider: CatalogProvider,
+        id: String,
+        identity_ready: bool,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.menu_generation {
+            return;
+        }
+        self.song_menu_focus.focus(window, cx);
+        let key = format!("{}:{}", provider.id(), id);
+        self.selection.update(cx, |sel, cx| {
+            if sel.right_click(key.clone()) {
+                cx.notify();
+            }
+        });
+
+        let is_multi = {
+            let sel = self.selection.read(cx);
+            sel.len() > 1 && sel.contains(&key)
+        };
+        if is_multi {
+            let selected_items: Vec<CatalogItem> = {
+                let sel = self.selection.read(cx);
+                self.visible_song_rows(cx)
+                    .iter()
+                    .filter(|row| sel.contains(&catalog_selection_key(row)))
+                    .cloned()
+                    .collect()
+            };
+            if selected_items.len() > 1 {
+                let menu_gen = self.menu_generation;
+                self.song_menu.update(cx, |m, cx| {
+                    if m.is_open() {
+                        // Force fail-closed dismissal via generation mismatch, then restore
+                        // `menu_gen` so subsequent single-row right-clicks remain valid.
+                        m.sync_snapshot(
+                            Arc::new(SongContextSnapshot {
+                                generation: 0,
+                                ..Default::default()
+                            }),
+                            cx,
+                        );
+                        m.sync_snapshot(
+                            Arc::new(SongContextSnapshot {
+                                generation: menu_gen,
+                                ..Default::default()
+                            }),
+                            cx,
+                        );
+                    }
+                });
+                let batch_data = BatchContextMenuData::from_catalog_items(&selected_items);
+                self.batch_menu
+                    .update(cx, |bm, cx| bm.open_at(pos, batch_data, window, cx));
+                return;
+            }
+        }
+
+        self.batch_menu.update(cx, |bm, cx| bm.close(cx));
+        let locale = if language(cx) {
+            SongContextLocale::Chinese
+        } else {
+            SongContextLocale::English
+        };
+        let dark = self.state.dark_mode;
+        let target = SongContextTarget::new(
+            SongProviderId::new(provider.id()),
+            TrackStableId::new(id),
+            row_index,
+            generation,
+            SongTrackFlags::online(),
+        );
+        let snapshot = SongContextSnapshot {
+            generation,
+            locale,
+            theme: SongContextTheme { dark_mode: dark },
+            capabilities: catalog_menu_capabilities(locale, provider, identity_ready, cx),
+            motion: MenuMotionConfig {
+                motion_enabled: !crate::ui::util::reduced_motion_enabled(cx),
+                reduced_motion: crate::ui::util::reduced_motion_enabled(cx),
+                bright_style: crate::ui::util::bright_motion_style(cx),
+            },
+            ..Default::default()
+        };
+        self.song_menu.update(cx, |m, cx| {
+            if m.snapshot().generation != generation {
+                return;
+            }
+            m.sync_snapshot(Arc::new(snapshot), cx);
+            if m.open_at(pos.x.into(), pos.y.into(), target, cx).is_ok() {
+                m.focus_handle().focus(window, cx);
+            }
+        });
+        window.refresh();
+    }
+
+    fn handle_song_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let route = cx.global::<Models>().switcher_model.read(cx).current();
+        let is_song_list = matches!(route, ViewSwitchMessage::OnlineCollection(..))
+            || (route == ViewSwitchMessage::OnlineSearch
+                && self.state.category == SearchCategory::Songs);
+        if !is_song_list {
+            return;
+        }
+
+        let mods = ev.keystroke.modifiers;
+        let ctrl = is_primary_modifier(mods.control, mods.platform);
+        let shift = mods.shift;
+        let alt = mods.alt;
+
+        if ctrl && !shift && !alt && ev.keystroke.key.eq_ignore_ascii_case("a") {
+            let ordered: Vec<String> = self
+                .visible_song_rows(cx)
+                .iter()
+                .map(catalog_selection_key)
+                .collect();
+            self.selection.update(cx, |sel, cx| {
+                if sel.select_all(&ordered) {
+                    cx.notify();
+                }
+            });
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+
+        if ev.keystroke.key == "escape" && !mods.modified() {
+            if self.batch_menu.read(cx).is_open() {
+                self.batch_menu.update(cx, |bm, cx| bm.close(cx));
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+            let cleared = self.selection.update(cx, |sel, cx| {
+                let c = sel.clear();
+                if c {
+                    cx.notify();
+                }
+                c
+            });
+            if cleared {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        let ordered: Vec<String> = self
+            .visible_song_rows(cx)
+            .iter()
+            .map(catalog_selection_key)
+            .collect();
+        let current = self.selection.read(cx).focus_index(&ordered);
+        let row_height = crate::ui::library_table::listenfree_song_layout::compute_song_metrics(
+            crate::ui::library_table::listenfree_song_layout::is_compact_width(
+                (self.width - 48.0).max(0.0),
+            ),
+        )
+        .row_height;
+        let viewport_h = (self.height - 200.0).max(row_height);
+
+        let Some(action) = crate::ui::library_table::listenfree_song_layout::resolve_song_nav_action(
+            &ev.keystroke.key,
+            ctrl || alt,
+            current,
+            ordered.len(),
+            viewport_h,
+            row_height,
+        ) else {
+            return;
+        };
+
+        match action {
+            crate::ui::library_table::listenfree_song_layout::SongNavAction::MoveTo(next_idx) => {
+                self.selection.update(cx, |sel, cx| {
+                    if sel.navigate(next_idx, shift, &ordered) {
+                        cx.notify();
+                    }
+                });
+                if let ViewSwitchMessage::OnlineCollection(id, _) = route
+                    && let Some(entry) = self.details.get(&id)
+                {
+                    entry
+                        .scroll
+                        .scroll_to_item(next_idx, ScrollStrategy::Nearest);
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            crate::ui::library_table::listenfree_song_layout::SongNavAction::ActivateSelected => {
+                if shift {
+                    return;
+                }
+                if let Some(idx) = current
+                    && let Some(item) = self.visible_song_rows(cx).get(idx).cloned()
+                {
+                    let menu_gen = self.menu_generation;
+                    self.catalog_command(
+                        menu_gen,
+                        idx,
+                        item.provider.id(),
+                        &item.id,
+                        SongContextCommand::PlayNow,
+                        true,
+                        cx,
+                    );
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        }
+    }
+
+    fn handle_escape_back(&mut self, _: &EscapeBack, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.batch_menu.read(cx).is_open() {
+            self.batch_menu.update(cx, |bm, cx| bm.close(cx));
+            cx.stop_propagation();
+            return;
+        }
+        let cleared = self.selection.update(cx, |sel, cx| {
+            let c = sel.clear();
+            if c {
+                cx.notify();
+            }
+            c
+        });
+        if cleared {
+            cx.stop_propagation();
+        }
+    }
+
     fn play_catalog_row(rows: &[CatalogItem], row_index: usize, provider: &str, id: &str,
         command: SongContextCommand, from_double_click: bool, cx: &mut Context<Self>) {
         use meliora_playback::queue::QueueItemData;
@@ -1739,6 +2075,8 @@ impl OnlineCatalog {
         let primary = theme.text;
         let secondary = theme.text_secondary;
         let hover = theme.nav_button_hover;
+        let selected_bg = theme.queue_item_selected;
+        let selected_border = theme.nav_button_active_border;
         let liked_color=theme.liked_song;
         use crate::ui::components::icons::{
             LISTENFREE_HEART, LISTENFREE_MUSIC, LISTENFREE_PLAY, icon,
@@ -1844,14 +2182,8 @@ impl OnlineCatalog {
                 }
             })
         };
-        let menu = self.song_menu.clone();
         let generation = self.menu_generation;
-        let locale = if zh {
-            SongContextLocale::Chinese
-        } else {
-            SongContextLocale::English
-        };
-        let dark = self.state.dark_mode;
+        let selection_entity = self.selection.clone();
         let weak = cx.entity().downgrade();
         let liked=crate::ui::library::mixed_catalog::likes_host(cx).read(cx).snapshot();
         let bili_ready=source_playback_available(CatalogProvider::Bilibili,cx);
@@ -1862,11 +2194,12 @@ impl OnlineCatalog {
             (CatalogProvider::Tencent,crate::ui::downloads::can_request(CatalogProvider::Tencent,cx)),
             (CatalogProvider::Netease,crate::ui::downloads::can_request(CatalogProvider::Netease,cx)),
             (CatalogProvider::Bilibili,crate::ui::downloads::can_request(CatalogProvider::Bilibili,cx))];
-        let row_view = move |i: usize, row: &CatalogItem, fallback: Option<&str>| {
-            let menu = menu.clone();
+        let row_view = move |i: usize, row: &CatalogItem, fallback: Option<&str>, cx: &App| {
             let weak = weak.clone();
+            let rclick_weak = weak.clone();
             let provider = row.provider;
             let track_id = row.id.clone();
+            let rclick_id = track_id.clone();
             let activate_id = track_id.clone();
             let activate_weak = weak.clone();
             let next_id = track_id.clone();
@@ -1876,14 +2209,9 @@ impl OnlineCatalog {
             let playback_ready = if provider==CatalogProvider::Bilibili {bili_ready} else {identity_ready && meliora_core::online_sources::lx_resolver::probe_supports(provider)};
             let downloadable=identity_ready && download_ready.iter().any(|(p,ready)|*p==provider&&*ready);
             let is_liked=liked.contains(&(provider.id().to_owned(),row.id.clone()));
+            let row_sel_key = catalog_selection_key(row);
+            let is_selected = selection_entity.read(cx).contains(&row_sel_key);
 
-            let target = SongContextTarget::new(
-                SongProviderId::new(row.provider.id()),
-                TrackStableId::new(row.id.clone()),
-                i,
-                generation,
-                SongTrackFlags::online(),
-            );
             let d = row
                 .duration_ms
                 .map(|ms| format!("{}:{:02}", ms / 60000, ms / 1000 % 60))
@@ -1907,44 +2235,53 @@ impl OnlineCatalog {
                 .w_full()
                 .h(px(m.row_height))
                 .rounded(px(m.row_radius))
+                .border_1()
+                .border_color(if is_selected {
+                    selected_border
+                } else {
+                    Rgba::new(0.0, 0.0, 0.0, 0.0)
+                })
                 .text_color(primary)
-                .hover(|v| v.bg(hover))
+                .when(is_selected, |v| v.bg(selected_bg))
+                .when(!is_selected, |v| v.hover(move |v| v.bg(hover)))
                 .on_mouse_down(
                     MouseButton::Right,
                     move |event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         let pos = event.position;
-                        let target = target.clone();
-                        menu.update(cx, |m, cx| {
-                            if m.snapshot().generation != generation {
-                                return;
-                            }
-                            let snapshot = SongContextSnapshot {
+                        let id = rclick_id.clone();
+                        let _ = rclick_weak.update(cx, |catalog, cx| {
+                            catalog.handle_song_right_click(
                                 generation,
-                                locale,
-                                theme: SongContextTheme { dark_mode: dark },
-                                capabilities: catalog_menu_capabilities(locale, provider, identity_ready, cx),
-                                                motion: MenuMotionConfig {
-                                                    motion_enabled: !crate::ui::util::reduced_motion_enabled(cx),
-                                                    reduced_motion: crate::ui::util::reduced_motion_enabled(cx),
-                                                    bright_style: crate::ui::util::bright_motion_style(cx),
-                                                },
-                                ..Default::default()
-                            };
-                            m.sync_snapshot(Arc::new(snapshot), cx);
-                            if m.open_at(pos.x.into(), pos.y.into(), target, cx).is_ok() {
-                                m.focus_handle().focus(window, cx);
-                            }
+                                i,
+                                provider,
+                                id,
+                                identity_ready,
+                                pos,
+                                window,
+                                cx,
+                            );
                         });
-                        window.refresh();
                     },
                 )
-                .on_click(move |event: &ClickEvent, _, cx| {
-                    if event.click_count() > 1 {
-                        let _ = weak.update(cx, |catalog, cx| catalog.catalog_command(
-                            generation, i, provider.id(), &track_id, SongContextCommand::PlayNow, true, cx
-                        ));
-                    }
+                .on_click(move |event: &ClickEvent, window, cx| {
+                    let mods = event.modifiers();
+                    let ctrl = is_primary_modifier(mods.control, mods.platform);
+                    let shift = mods.shift;
+                    let click_count = event.click_count();
+                    let _ = weak.update(cx, |catalog, cx| {
+                        catalog.handle_song_click(
+                            generation,
+                            i,
+                            provider.id(),
+                            &track_id,
+                            click_count,
+                            ctrl,
+                            shift,
+                            window,
+                            cx,
+                        );
+                    });
                 })
                 .child(
                     div()
@@ -1973,11 +2310,20 @@ impl OnlineCatalog {
                         .opacity(0.)
                         .group_hover(group.clone(), |v| v.opacity(if playback_ready{1.}else{0.3}))
                         .when(playback_ready, |el| el.cursor_pointer())
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, window, cx| {
                             cx.stop_propagation();
-                            let _ = activate_weak.update(cx, |catalog, cx| catalog.catalog_command(
-                                generation, i, provider.id(), &activate_id, SongContextCommand::PlayNow, true, cx
-                            ));
+                            let _ = activate_weak.update(cx, |catalog, cx| {
+                                let key = format!("{}:{}", provider.id(), activate_id);
+                                catalog.selection.update(cx, |sel, cx| {
+                                    if sel.select_single(key) {
+                                        cx.notify();
+                                    }
+                                });
+                                catalog.song_menu_focus.focus(window, cx);
+                                catalog.catalog_command(
+                                    generation, i, provider.id(), &activate_id, SongContextCommand::PlayNow, true, cx
+                                );
+                            });
                         })
                         .child(icon(LISTENFREE_PLAY).size(px(16.)).text_color(primary)),
                 )
@@ -2041,8 +2387,9 @@ impl OnlineCatalog {
                         .h_full()
                         .flex()
                         .items_center()
-                        .opacity(0.)
-                        .group_hover(group, |v| v.opacity(1.))
+                        .when(!is_selected, |v| {
+                            v.opacity(0.).group_hover(group, |v| v.opacity(1.))
+                        })
                         .children(
                             [
                                 "!bundled:icons/listenfree-download.svg",
@@ -2112,7 +2459,8 @@ impl OnlineCatalog {
                 ("lf-online-detail-rows", id),
                 rows.len(),
                 move |range, _, cx| {
-                    let host = entity.read(cx);
+                    let app: &App = cx;
+                    let host = entity.read(app);
                     let Some(entry) = host.details.get(&id) else {
                         return Vec::new();
                     };
@@ -2121,7 +2469,7 @@ impl OnlineCatalog {
                     };
                     let fallback = detail.collection.artwork.as_deref();
                     range
-                        .filter_map(|i| entry.visible_rows().get(i).map(|row| row_view(i, row, fallback)))
+                        .filter_map(|i| entry.visible_rows().get(i).map(|row| row_view(i, row, fallback, app)))
                         .collect()
                 },
             )
@@ -2130,6 +2478,7 @@ impl OnlineCatalog {
             .size_full()
             .into_any_element()
         } else {
+            let app: &App = cx;
             div()
                 .id("lf-song-results")
                 .size_full()
@@ -2138,7 +2487,7 @@ impl OnlineCatalog {
                 .children(
                     rows.iter()
                         .enumerate()
-                        .map(|(i, row)| row_view(i, row, None)),
+                        .map(|(i, row)| row_view(i, row, None, app)),
                 )
                 .when(self.state.has_query, |v| v.child(self.footer.clone()))
                 .into_any_element()
@@ -2431,8 +2780,11 @@ impl Render for OnlineCatalog {
                 .relative()
                 .child(probe)
                 .track_focus(&self.song_menu_focus)
+                .on_key_down(cx.listener(Self::handle_song_key_down))
+                .on_action(cx.listener(Self::handle_escape_back))
                 .child(self.detail_view(id, window, cx))
                 .child(div().absolute().inset_0().child(self.song_menu.clone()))
+                .child(div().absolute().inset_0().child(self.batch_menu.clone()))
                 .into_any_element();
         }
         let content = if self.state.category == SearchCategory::Songs {
@@ -2446,11 +2798,14 @@ impl Render for OnlineCatalog {
             .overflow_hidden()
             .child(probe)
             .track_focus(&self.song_menu_focus)
+            .on_key_down(cx.listener(Self::handle_song_key_down))
+            .on_action(cx.listener(Self::handle_escape_back))
             .child(content)
             .when(self.partial, |d| d.child(div().absolute().right(px(12.)).bottom(px(10.+meliora_ui_core::navigation::FLOATING_ISLAND_SCROLL_CLEARANCE)).rounded(px(8.)).px(px(10.)).py(px(5.))
                 .bg(rgba(0x252d36ee)).text_color(rgb(0xffffff)).text_size(px(11.))
                 .child(localized(language(cx),"部分视频详情加载失败，结果不完整。","Some video details could not be loaded."))))
             .child(div().absolute().inset_0().child(self.song_menu.clone()))
+            .child(div().absolute().inset_0().child(self.batch_menu.clone()))
             .child(
                 div()
                     .absolute()

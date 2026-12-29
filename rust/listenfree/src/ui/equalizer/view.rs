@@ -236,6 +236,12 @@ impl EqualizerView {
         self.reset_armed
     }
 
+    pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        if self.selected.take().is_some() {
+            cx.notify();
+        }
+    }
+
     /// 所有编辑的唯一汇聚点：先应用，再把结果推向所有下游。
     pub fn mutate(&mut self, cx: &mut Context<Self>, update: impl FnOnce(&mut EqualizerSettings)) {
         update(&mut self.config);
@@ -295,10 +301,22 @@ impl EqualizerView {
         cx.notify();
     }
 
-    /// Escape 取消选中频段；没有选中时这个键继续下传给关闭窗口。
+    /// Escape 取消选中频段；在音效浮层内关闭浮层而非主窗口，否则继续下传关闭窗口。
     fn dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
         if self.selected.take().is_some() {
             cx.notify();
+        } else if cx
+            .try_global::<crate::ui::models::Models>()
+            .is_some_and(|models| *models.show_audio_effects.read(cx))
+        {
+            let show = cx
+                .global::<crate::ui::models::Models>()
+                .show_audio_effects
+                .clone();
+            show.update(cx, |v, cx| {
+                *v = false;
+                cx.notify();
+            });
         } else {
             cx.dispatch_action(&CloseWindow);
         }

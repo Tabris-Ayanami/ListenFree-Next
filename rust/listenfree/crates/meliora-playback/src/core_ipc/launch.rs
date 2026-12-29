@@ -16,6 +16,7 @@ pub enum CoreLaunchMode {
     Local,
     Library,
     Authorized,
+    InProcess,
 }
 
 impl CoreLaunchMode {
@@ -23,6 +24,16 @@ impl CoreLaunchMode {
         match value {
             None => Ok(Self::Local),
             Some(value) if value == "local" => Ok(Self::Local),
+            Some(value)
+                if value.to_str().is_some_and(|text| {
+                    matches!(
+                        text.to_ascii_lowercase().as_str(),
+                        "inprocess" | "off" | "disabled"
+                    )
+                }) =>
+            {
+                Ok(Self::InProcess)
+            }
             Some(value) if value == "authorized" => {
                 ensure!(
                     cfg!(all(windows, feature = "online_sources")),
@@ -30,7 +41,7 @@ impl CoreLaunchMode {
                 );
                 Ok(Self::Authorized)
             }
-            _ => anyhow::bail!("invalid LISTENFREE_CORE_MODE; use local or authorized"),
+            _ => anyhow::bail!("invalid LISTENFREE_CORE_MODE; use local, authorized, or inprocess"),
         }
     }
 
@@ -43,13 +54,103 @@ impl CoreLaunchMode {
         }
     }
 
-    fn verb(self) -> &'static str {
-        match self {
+    fn verb(self) -> Result<&'static str> {
+        Ok(match self {
             Self::Local => "serve",
             Self::Library => "serve-library",
             Self::Authorized => "serve-authorized",
-        }
+            Self::InProcess => anyhow::bail!("inprocess mode does not launch an independent core"),
+        })
     }
+}
+
+#[cfg(windows)]
+fn has_trusted_sibling(executable: &Path, filename: &str) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    let candidate = executable.with_file_name(filename);
+    let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+        return false;
+    };
+    meta.is_file() && !meta.file_type().is_symlink() && meta.file_attributes() & 0x400 == 0
+}
+
+#[cfg(windows)]
+fn ensure_core_profile_dir(path: &Path) -> Result<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(
+                meta.is_dir()
+                    && !meta.file_type().is_symlink()
+                    && meta.file_attributes() & 0x400 == 0,
+                "portable core profile directory is redirected or not a directory"
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(path).context("could not create portable core profile directory")?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    path.canonicalize()
+        .context("portable core profile is unavailable")
+}
+
+/// Resolve the GUI's independent-core target profile and launch mode.
+/// - `LISTENFREE_CORE_MODE=inprocess|off|disabled` explicitly opts out to in-process playback.
+/// - Explicit `LISTENFREE_CORE_PROFILE` preserves the exact isolated test & tray relaunch contract.
+/// - On Windows portable builds with a trusted sibling `listenfree-core.exe`,
+///   automatically activates Independent Core using `<portable_root>/core`
+///   in `Authorized` mode (when `online_sources` and `listenfree-sourcehost.exe`
+///   are present, otherwise `Library`).
+pub fn resolve_gui_target(
+    explicit_profile: Option<&Path>,
+    mode_env: Option<&std::ffi::OsStr>,
+    portable_root: Option<&Path>,
+    current_exe: &Path,
+    data_dir: &Path,
+) -> Result<Option<(PathBuf, CoreLaunchMode)>> {
+    let explicit_mode = match mode_env {
+        None => None,
+        Some(value) => Some(CoreLaunchMode::from_env(Some(value))?),
+    };
+    if explicit_mode == Some(CoreLaunchMode::InProcess) {
+        return Ok(None);
+    }
+    if let Some(profile) = explicit_profile {
+        let profile = profile
+            .canonicalize()
+            .map_err(|_| anyhow::anyhow!("independent core profile is unavailable"))?;
+        let gui_data = data_dir.canonicalize()?;
+        ensure!(
+            profile != gui_data && !profile.starts_with(&gui_data),
+            "use a separate independent-core test profile"
+        );
+        let mode = explicit_mode.unwrap_or(CoreLaunchMode::Local).for_gui();
+        return Ok(Some((profile, mode)));
+    }
+    #[cfg(windows)]
+    if let Some(root) = portable_root
+        && has_trusted_sibling(current_exe, "listenfree-core.exe")
+    {
+        let default_mode = if cfg!(feature = "online_sources")
+            && has_trusted_sibling(current_exe, "listenfree-sourcehost.exe")
+        {
+            CoreLaunchMode::Authorized
+        } else {
+            CoreLaunchMode::Library
+        };
+        let mode = explicit_mode.unwrap_or(default_mode).for_gui();
+        let profile = ensure_core_profile_dir(&root.join("core"))?;
+        let gui_data = data_dir.canonicalize()?;
+        ensure!(
+            profile != gui_data && !profile.starts_with(&gui_data),
+            "portable core profile must be separate from GUI data directory"
+        );
+        return Ok(Some((profile, mode)));
+    }
+    #[cfg(not(windows))]
+    let _ = (portable_root, current_exe, data_dir);
+    Ok(None)
 }
 
 fn sibling(executable: &Path) -> Result<PathBuf> {
@@ -108,7 +209,7 @@ fn exclude_parent_stdio() -> Result<()> {
 fn launch(core: &Path, profile: &Path, mode: CoreLaunchMode) -> Result<Child> {
     let mut command = Command::new(core);
     command
-        .arg(mode.verb())
+        .arg(mode.verb()?)
         .arg(profile)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -184,6 +285,10 @@ fn reap(child: Option<Child>, dir: &Path, mode: CoreLaunchMode, ready: bool) {
 /// readiness. The launch lock serializes two concurrent GUI startups; the
 /// authoritative host lock also excludes independently started manual hosts.
 pub fn ensure_core_running(profile: &Path, mode: CoreLaunchMode) -> Result<()> {
+    ensure!(
+        mode != CoreLaunchMode::InProcess,
+        "inprocess mode does not launch an independent core"
+    );
     ensure!(
         mode != CoreLaunchMode::Authorized || cfg!(all(windows, feature = "online_sources")),
         "authorized core requires Windows SourceHost isolation"
@@ -472,8 +577,104 @@ mod tests {
             CoreLaunchMode::from_env(Some(OsStr::new("local"))).unwrap(),
             CoreLaunchMode::Local
         );
+        assert_eq!(
+            CoreLaunchMode::from_env(Some(OsStr::new("inprocess"))).unwrap(),
+            CoreLaunchMode::InProcess
+        );
+        assert_eq!(
+            CoreLaunchMode::from_env(Some(OsStr::new("off"))).unwrap(),
+            CoreLaunchMode::InProcess
+        );
+        assert_eq!(
+            CoreLaunchMode::from_env(Some(OsStr::new("disabled"))).unwrap(),
+            CoreLaunchMode::InProcess
+        );
         assert!(CoreLaunchMode::from_env(Some(OsStr::new("native-dev"))).is_err());
         #[cfg(not(all(windows, feature = "online_sources")))]
         assert!(CoreLaunchMode::from_env(Some(OsStr::new("authorized"))).is_err());
+    }
+
+    #[test]
+    fn gui_target_resolution_respects_portable_default_explicit_profile_and_opt_out() {
+        use meliora_test_support::TestDir;
+        use std::ffi::OsStr;
+        let root = TestDir::new("lf-core-default-resolve");
+        let bundle = root.join("bundle");
+        let portable = bundle.join("ListenFreeNextPreview-data");
+        let data = portable.join("data");
+        let explicit = root.join("isolated-core");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&explicit).unwrap();
+        let exe = bundle.join("ListenFreeNext.exe");
+        std::fs::write(&exe, b"gui").unwrap();
+
+        // Explicit opt-out always selects in-process playback.
+        for opt_out in ["inprocess", "off", "disabled"] {
+            assert_eq!(
+                resolve_gui_target(None, Some(OsStr::new(opt_out)), Some(&portable), &exe, &data)
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                resolve_gui_target(
+                    Some(&explicit),
+                    Some(OsStr::new(opt_out)),
+                    Some(&portable),
+                    &exe,
+                    &data
+                )
+                .unwrap(),
+                None
+            );
+        }
+
+        // Explicit profile without LISTENFREE_CORE_MODE stays Library for GUI.
+        let (resolved_profile, resolved_mode) =
+            resolve_gui_target(Some(&explicit), None, Some(&portable), &exe, &data)
+                .unwrap()
+                .unwrap();
+        assert_eq!(resolved_profile, explicit.canonicalize().unwrap());
+        assert_eq!(resolved_mode, CoreLaunchMode::Library);
+
+        // Profile inside data_dir is rejected.
+        let nested = data.join("core-inside-data");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert!(resolve_gui_target(Some(&nested), None, Some(&portable), &exe, &data).is_err());
+
+        // Without sibling listenfree-core.exe, portable default stays in-process.
+        assert_eq!(
+            resolve_gui_target(None, None, Some(&portable), &exe, &data).unwrap(),
+            None
+        );
+
+        #[cfg(windows)]
+        {
+            std::fs::write(bundle.join("listenfree-core.exe"), b"core").unwrap();
+            let (profile, mode) =
+                resolve_gui_target(None, None, Some(&portable), &exe, &data)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(profile, portable.join("core").canonicalize().unwrap());
+            assert_eq!(mode, CoreLaunchMode::Library);
+
+            std::fs::write(bundle.join("listenfree-sourcehost.exe"), b"host").unwrap();
+            let (profile, mode) =
+                resolve_gui_target(None, None, Some(&portable), &exe, &data)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(profile, portable.join("core").canonicalize().unwrap());
+            let expected = if cfg!(feature = "online_sources") {
+                CoreLaunchMode::Authorized
+            } else {
+                CoreLaunchMode::Library
+            };
+            assert_eq!(mode, expected);
+
+            // Non-portable startup without explicit profile stays in-process.
+            assert_eq!(
+                resolve_gui_target(None, None, None, &exe, &data).unwrap(),
+                None
+            );
+        }
     }
 }

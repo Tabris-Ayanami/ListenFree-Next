@@ -586,79 +586,152 @@ impl Controls {
             .items_center()
             .child(
                 div()
-                    .id("floating-player-collapsed")
                     .relative()
                     .w(px(pill.width))
                     .h(px(pill.height))
-                    .rounded(px(pill.corner_radius))
-                    .when(!self.detail_in_transition, |d| d.backdrop_filter(island_glass_filters_with_light(self.glass_light.value()))
-                        .bg(island_tint(theme)).border_color(theme.elevated_border_color)
-                        .shadow(optical_contact_shadow()))
-                    .occlude()
-                    .border_1()
-                    .on_mouse_move(cx.listener(Self::on_glass_pointer))
-                    .on_hover(cx.listener(Self::on_glass_hover))
-                    .flex()
-                    .items_center()
-                    .when(transition.is_some(), |d| d.overflow_hidden())
-                    .on_any_mouse_down(|_, _, cx| {
-                        cx.stop_propagation();
+                    .when(!self.detail_in_transition, |d| {
+                        d.child(self.morph_source_probe(
+                            pill.corner_radius,
+                            pill.cover,
+                            pill.cover_corner_radius,
+                            pill.edge_margin,
+                            !target_collapsed,
+                        ))
                     })
-                    .when_some(transition, |surface, (wide, fade)| {
-                        if fade <= 0.001 { return surface; }
-                        let info = self.info_section.read(cx).render_track_info_slot(false, cx);
-                        let b = wide.button_size;
-                        let gap = wide.transport_gap;
-                        let center = pill.play_pause.x + pill.play_pause.width * 0.5;
-                        // The single glass shell and artwork move continuously. Non-shared
-                        // controls fade before their groups could overlap the narrower pill.
-                        surface
-                            .child(div().absolute().left(px(wide.track_info.x)).top(px(wide.track_info.y))
-                                .w(px(wide.track_info.width)).h(px(wide.track_info.height))
-                                .overflow_hidden().opacity(fade).child(info))
-                            .child(div().absolute().left(px(center - pill.play_pause.width * 0.5 - gap - b))
-                                .top(px(wide.transport.y)).opacity(fade)
-                                .child(transport_button(
-                                    "header-prev-transition", LISTENFREE_PREVIOUS,
-                                    build_tooltip(tr!("PREVIOUS_TRACK", "Previous Track")), TransportAction::Previous,
-                                    b, wide.button_glyph_size, theme)))
-                            .child(div().absolute().left(px(center + pill.play_pause.width * 0.5 + gap))
-                                .top(px(wide.transport.y)).opacity(fade)
-                                .child(transport_button(
-                                    "header-next-transition", LISTENFREE_NEXT,
-                                    build_tooltip(tr!("NEXT_TRACK", "Next Track")), TransportAction::Next,
-                                    b, wide.button_glyph_size, theme)))
-                            .child(div().absolute().left(px(pill.expand.x - wide.right_group.width + b))
-                                .top(px(wide.right_group.y)).w(px((wide.right_group.width-b-wide.right_gap).max(0.0)))
-                                .h(px(wide.right_group.height)).overflow_hidden().opacity(fade)
-                                .child(self.secondary_controls.clone()))
-                            .child(div().absolute().left(px(wide.active_scrubber_row.x))
-                                .top(px(wide.active_scrubber_row.y))
-                                .w(px((wide.active_scrubber_row.width - (wide.island_width-pill.width)).max(0.0)))
-                                .h(px(wide.active_scrubber_row.height)).overflow_hidden().opacity(fade)
-                                .child(self.scrubber.clone()))
-                    })
-                    .when(!self.detail_in_transition, |d| d.child(self.morph_source_probe(pill.corner_radius,pill.cover,pill.cover_corner_radius,pill.edge_margin,!target_collapsed)))
-                    .when(!self.detail_in_transition, |d| d.child(
-                        div()
-                            .absolute()
-                            .left(px(pill.cover.x))
-                            .top(px(pill.cover.y))
-                            .child(cover),
-                    ))
                     .child(
                         div()
-                            .absolute()
-                            .left(px(pill.play_pause.x))
-                            .top(px(pill.play_pause.y))
-                            .child(play_pause),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(pill.expand.x))
-                            .top(px(pill.expand.y))
-                            .child(expand_button),
+                            .id("floating-player-collapsed")
+                            .relative()
+                            .size_full()
+                            .rounded(px(pill.corner_radius))
+                            .when(!self.detail_in_transition, |d| {
+                                d.backdrop_filter(island_glass_filters_with_light(
+                                    self.glass_light.value(),
+                                ))
+                                .bg(island_tint(theme))
+                                .shadow(optical_contact_shadow())
+                            })
+                            .occlude()
+                            .on_mouse_move(cx.listener(Self::on_glass_pointer))
+                            .on_hover(cx.listener(Self::on_glass_hover))
+                            .flex()
+                            .items_center()
+                            .when(transition.is_some(), |d| d.overflow_hidden())
+                            .on_any_mouse_down(|_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .when(!self.detail_in_transition, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .rounded(px(pill.corner_radius))
+                                        .border_1()
+                                        .border_color(theme.elevated_border_color),
+                                )
+                            })
+                            .when_some(transition, |surface, (wide, fade)| {
+                                if fade <= 0.001 {
+                                    return surface;
+                                }
+                                let info = self.info_section.read(cx).render_track_info_slot(false, cx);
+                                let b = wide.button_size;
+                                let gap = wide.transport_gap;
+                                let center = pill.play_pause.x + pill.play_pause.width * 0.5;
+                                // The single glass shell and artwork move continuously. Non-shared
+                                // controls fade before their groups could overlap the narrower pill.
+                                surface
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left(px(wide.track_info.x))
+                                            .top(px(wide.track_info.y))
+                                            .w(px(wide.track_info.width))
+                                            .h(px(wide.track_info.height))
+                                            .overflow_hidden()
+                                            .opacity(fade)
+                                            .child(info),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left(px(center - pill.play_pause.width * 0.5 - gap - b))
+                                            .top(px(wide.transport.y))
+                                            .opacity(fade)
+                                            .child(transport_button(
+                                                "header-prev-transition",
+                                                LISTENFREE_PREVIOUS,
+                                                build_tooltip(tr!("PREVIOUS_TRACK", "Previous Track")),
+                                                TransportAction::Previous,
+                                                b,
+                                                wide.button_glyph_size,
+                                                theme,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left(px(center + pill.play_pause.width * 0.5 + gap))
+                                            .top(px(wide.transport.y))
+                                            .opacity(fade)
+                                            .child(transport_button(
+                                                "header-next-transition",
+                                                LISTENFREE_NEXT,
+                                                build_tooltip(tr!("NEXT_TRACK", "Next Track")),
+                                                TransportAction::Next,
+                                                b,
+                                                wide.button_glyph_size,
+                                                theme,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left(px(pill.expand.x - wide.right_group.width + b))
+                                            .top(px(wide.right_group.y))
+                                            .w(px((wide.right_group.width - b - wide.right_gap).max(0.0)))
+                                            .h(px(wide.right_group.height))
+                                            .overflow_hidden()
+                                            .opacity(fade)
+                                            .child(self.secondary_controls.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left(px(wide.active_scrubber_row.x))
+                                            .top(px(wide.active_scrubber_row.y))
+                                            .w(px((wide.active_scrubber_row.width
+                                                - (wide.island_width - pill.width))
+                                                .max(0.0)))
+                                            .h(px(wide.active_scrubber_row.height))
+                                            .overflow_hidden()
+                                            .opacity(fade)
+                                            .child(self.scrubber.clone()),
+                                    )
+                            })
+                            .when(!self.detail_in_transition, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(pill.cover.x))
+                                        .top(px(pill.cover.y))
+                                        .child(cover),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(pill.play_pause.x))
+                                    .top(px(pill.play_pause.y))
+                                    .child(play_pause),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(pill.expand.x))
+                                    .top(px(pill.expand.y))
+                                    .child(expand_button),
+                            ),
                     ),
             )
     }
@@ -715,95 +788,123 @@ impl Render for Controls {
             .flex()
             .child(
                 div()
-                    .id("floating-player-island")
                     .relative()
                     .w_full()
                     .h(px(geom.island_height))
-                    .rounded(px(geom.corner_radius))
-                    .when(!self.detail_in_transition, |d| d.backdrop_filter(island_glass_filters_with_light(self.glass_light.value()))
-                        .bg(island_tint(theme)).border_color(theme.elevated_border_color)
-                        .shadow(optical_contact_shadow()))
-                    .occlude()
-                    .border_1()
-                    .on_mouse_move(cx.listener(Self::on_glass_pointer))
-                    .on_hover(cx.listener(Self::on_glass_hover))
-                    .on_any_mouse_down(|_, _, cx| {
-                        cx.stop_propagation();
+                    .when(!self.detail_in_transition, |d| {
+                        d.child(self.morph_source_probe(
+                            geom.corner_radius,
+                            geom.cover,
+                            geom.cover_corner_radius,
+                            geom.edge_margin,
+                            true,
+                        ))
                     })
-                    // 第一行严格保持 ListenFree FloatingPlayer.qml 坐标与顺序：
-                    // 封面(14,14,52×52) → 歌曲信息(94,15,min(270,root.w/2-190)) → 走带居中(y=10) → 右侧5键(right=18,y=10)
                     .child(
                         div()
-                            .absolute()
-                            .left(px(geom.track_info.x))
-                            .top(px(geom.track_info.y))
-                            .w(px(geom.track_info.width))
-                            .h(px(geom.track_info.height))
-                            .flex()
-                            .items_center()
-                            .overflow_hidden()
-                            .child(track_info),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(geom.transport.x))
-                            .top(px(geom.transport.y))
-                            .w(px(geom.transport.width))
-                            .h(px(geom.transport.height))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(self.playback_section.clone()),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(geom.right_group.x))
-                            .top(px(geom.right_group.y))
-                            .w(px(geom.right_group.width))
-                            .h(px(geom.right_group.height))
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .child(self.secondary_controls.clone()),
-                    )
-                    // 第二行：时间(94,60,42×18) + 进度条(144,64,h=14) + 剩余时间(48×18)，
-                    // 并在右端保留既有 Meliora 扩展入口（宽/中屏平铺，窄窗收进 ⋯ 弹层）。
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(geom.active_scrubber_row.x))
-                            .top(px(geom.active_scrubber_row.y))
-                            .w(px(geom.active_scrubber_row.width))
-                            .h(px(geom.active_scrubber_row.height))
-                            .flex()
-                            .items_start()
-                            .child(self.scrubber.clone()),
-                    )
-                    .when_some(geom.extras_slot, |this, slot| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .left(px(slot.x))
-                                .top(px(slot.y))
-                                .w(px(slot.width))
-                                .h(px(slot.height))
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .child(self.extras_controls.clone()),
-                        )
-                    })
-                    // 封面独立锚定在浮岛左侧 (14,14)，保持单击打开播放详情及右键菜单不受行容器遮挡。
-                    .when(!self.detail_in_transition, |d| d.child(self.morph_source_probe(geom.corner_radius,geom.cover,geom.cover_corner_radius,geom.edge_margin,true)))
-                    .when(!self.detail_in_transition, |d| d.child(
-                        div()
-                            .absolute()
-                            .left(px(geom.cover.x))
-                            .top(px(geom.cover.y))
-                            .child(cover),
-                    )),
+                            .id("floating-player-island")
+                            .relative()
+                            .size_full()
+                            .rounded(px(geom.corner_radius))
+                            .when(!self.detail_in_transition, |d| {
+                                d.backdrop_filter(island_glass_filters_with_light(
+                                    self.glass_light.value(),
+                                ))
+                                .bg(island_tint(theme))
+                                .shadow(optical_contact_shadow())
+                            })
+                            .occlude()
+                            .on_mouse_move(cx.listener(Self::on_glass_pointer))
+                            .on_hover(cx.listener(Self::on_glass_hover))
+                            .on_any_mouse_down(|_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .when(!self.detail_in_transition, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .rounded(px(geom.corner_radius))
+                                        .border_1()
+                                        .border_color(theme.elevated_border_color),
+                                )
+                            })
+                            // 第一行严格保持 ListenFree FloatingPlayer.qml 坐标与顺序：
+                            // 封面(14,14,52×52) → 歌曲信息(94,15,min(270,root.w/2-190)) → 走带居中(y=10) → 右侧5键(right=18,y=10)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(geom.track_info.x))
+                                    .top(px(geom.track_info.y))
+                                    .w(px(geom.track_info.width))
+                                    .h(px(geom.track_info.height))
+                                    .flex()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .child(track_info),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(geom.transport.x))
+                                    .top(px(geom.transport.y))
+                                    .w(px(geom.transport.width))
+                                    .h(px(geom.transport.height))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(self.playback_section.clone()),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(geom.right_group.x))
+                                    .top(px(geom.right_group.y))
+                                    .w(px(geom.right_group.width))
+                                    .h(px(geom.right_group.height))
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .child(self.secondary_controls.clone()),
+                            )
+                            // 第二行：时间(94,60,42×18) + 进度条(144,64,h=14) + 剩余时间(48×18)，
+                            // 并在右端保留既有 Meliora 扩展入口（宽/中屏平铺，窄窗收进 ⋯ 弹层）。
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(geom.active_scrubber_row.x))
+                                    .top(px(geom.active_scrubber_row.y))
+                                    .w(px(geom.active_scrubber_row.width))
+                                    .h(px(geom.active_scrubber_row.height))
+                                    .flex()
+                                    .items_start()
+                                    .child(self.scrubber.clone()),
+                            )
+                            .when_some(geom.extras_slot, |this, slot| {
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(slot.x))
+                                        .top(px(slot.y))
+                                        .w(px(slot.width))
+                                        .h(px(slot.height))
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .child(self.extras_controls.clone()),
+                                )
+                            })
+                            // 封面独立锚定在浮岛左侧 (14,14)，保持单击打开播放详情及右键菜单不受行容器遮挡。
+                            .when(!self.detail_in_transition, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(geom.cover.x))
+                                        .top(px(geom.cover.y))
+                                        .child(cover),
+                                )
+                            }),
+                    ),
             )
     }
 }

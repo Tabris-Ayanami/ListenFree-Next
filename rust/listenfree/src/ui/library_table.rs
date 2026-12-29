@@ -970,6 +970,25 @@ impl TableData<TrackColumn> for Track {
         ))
     }
 
+    fn get_multi_context_menu(
+        selected_ids: &[Self::Identifier],
+        _window: &mut gpui::Window,
+        cx: &mut App,
+        _context: &Self::ContextMenuContext,
+        _grid_context: GridContext,
+    ) -> Option<ContextMenuBuilder> {
+        let data =
+            crate::ui::library::context_menus::batch::BatchContextMenuData::from_local_table_ids(
+                selected_ids,
+                cx,
+            );
+        Some(Rc::new(move |_, _| {
+            gpui::IntoElement::into_any_element(
+                crate::ui::library::context_menus::batch::BatchContextMenu::new(data.clone()),
+            )
+        }))
+    }
+
     fn prefetch_rows(
         pool: sqlx::SqlitePool,
         ids: &[Self::Identifier],

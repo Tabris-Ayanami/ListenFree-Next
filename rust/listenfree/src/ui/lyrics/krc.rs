@@ -13,12 +13,10 @@
 //!
 //! 行级时间/正文/翻译 + 逐字时间均已解析，供卡拉OK 逐字高亮使用。
 
-#[cfg(feature = "kugou")]
 use std::io::Read;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-#[cfg(feature = "kugou")]
 use flate2::read::ZlibDecoder;
 use gpui::SharedString;
 use serde::Deserialize;
@@ -26,7 +24,6 @@ use serde::Deserialize;
 use super::lrc::{LrcLine, LrcWord};
 
 /// KRC 固定异或 key（前 4 字节为长度/头，之后逐一异或此表）。
-#[cfg(feature = "kugou")]
 const KRC_KEY: [u8; 16] = [
     64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105,
 ];
@@ -48,24 +45,23 @@ struct KrcLanguageSection {
 
 /// 解密后的明文上限。逐字歌词通常几十 KB，4 MB 已远超任何真实载荷；
 /// 网络载荷可能是高压缩比数据，无上限解压会撞内存硬上限重启进程。
-#[cfg(feature = "kugou")]
 const MAX_KRC_PLAIN_BYTES: usize = 4 * 1024 * 1024;
 
-/// 解密 base64 KRC 内容，返回解压后的明文；失败（非 base64 / 解压错误 /
-/// 非 UTF-8 / 超出上限）返回 `None`。
-#[cfg(feature = "kugou")]
-pub fn decrypt_krc(base64_content: &str) -> Option<String> {
-    let mut bytes = STANDARD.decode(base64_content.trim()).ok()?;
-    if bytes.len() <= 4 {
+/// 解密原始二进制 KRC 内容（4 字节头 + 异或 + zlib），返回解压后的明文；
+/// 失败（数据过短 / 解压错误 / 非 UTF-8 / 超出上限）返回 `None`。
+#[allow(dead_code)]
+pub fn decrypt_krc_bytes(raw: &[u8]) -> Option<String> {
+    if raw.len() <= 4 {
         return None;
     }
 
-    for (i, byte) in bytes[4..].iter_mut().enumerate() {
-        *byte ^= KRC_KEY[i % KRC_KEY.len()];
+    let mut xored = Vec::with_capacity(raw.len() - 4);
+    for (i, &byte) in raw[4..].iter().enumerate() {
+        xored.push(byte ^ KRC_KEY[i % KRC_KEY.len()]);
     }
 
     // 多读 1 字节用来区分「恰好等于上限」与「被截断」。
-    let mut decoder = ZlibDecoder::new(&bytes[4..]).take(MAX_KRC_PLAIN_BYTES as u64 + 1);
+    let mut decoder = ZlibDecoder::new(xored.as_slice()).take(MAX_KRC_PLAIN_BYTES as u64 + 1);
     let mut out = Vec::new();
     decoder.read_to_end(&mut out).ok()?;
     if out.len() > MAX_KRC_PLAIN_BYTES {
@@ -78,9 +74,18 @@ pub fn decrypt_krc(base64_content: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// 解密 base64 KRC 内容，返回解压后的明文；失败（非 base64 / 解压错误 /
+/// 非 UTF-8 / 超出上限）返回 `None`。
+#[allow(dead_code)]
+pub fn decrypt_krc(base64_content: &str) -> Option<String> {
+    let bytes = STANDARD.decode(base64_content.trim()).ok()?;
+    decrypt_krc_bytes(&bytes)
+}
+
 /// 解析 KRC 明文歌词。返回按时间排序的行列表；没有任何歌词行时返回
 /// `None`（此时调用方应回退到 LRC）。
 pub fn parse_krc(content: &str) -> Option<Vec<LrcLine>> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     // 第一遍：收集 `[language:]` 块里的翻译/音译。
     let (mut translations, mut romanizations) = (None, None);
     for line in content.lines() {
@@ -225,31 +230,30 @@ mod tests {
     use super::*;
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
-    // 压缩样本构造只在 kugou 回环测试（encrypt_krc_for_test）里用。
-    #[cfg(feature = "kugou")]
     use flate2::Compression;
-    #[cfg(feature = "kugou")]
     use flate2::write::ZlibEncoder;
-    #[cfg(feature = "kugou")]
     use std::io::Write;
 
-    /// 按真实 KRC 加密流程构造样本：压缩 → 异或 → 补 4 字节头 → base64。
-    #[cfg(feature = "kugou")]
-    fn encrypt_krc_for_test(plain: &str) -> String {
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    /// 按真实 KRC 加密流程构造二进制 `krc1` 样本：压缩 → 异或 → 补 4 字节 `krc1` 头。
+    fn encrypt_krc_bytes_for_test(plain: &str, level: Compression) -> Vec<u8> {
+        let mut encoder = ZlibEncoder::new(Vec::new(), level);
         encoder.write_all(plain.as_bytes()).unwrap();
         let compressed = encoder.finish().unwrap();
 
-        let mut data = vec![0u8; 4];
+        let mut data = b"krc1".to_vec();
         data.extend_from_slice(&compressed);
         for (i, byte) in data[4..].iter_mut().enumerate() {
             *byte ^= KRC_KEY[i % KRC_KEY.len()];
         }
-        STANDARD.encode(data)
+        data
+    }
+
+    /// 按真实 KRC 加密流程构造 base64 样本：压缩 → 异或 → 补 4 字节头 → base64。
+    fn encrypt_krc_for_test(plain: &str) -> String {
+        STANDARD.encode(encrypt_krc_bytes_for_test(plain, Compression::default()))
     }
 
     /// 高压缩比载荷必须在解压上限处被拒绝，而不是把整段明文读进内存。
-    #[cfg(feature = "kugou")]
     #[test]
     fn oversized_krc_payload_is_rejected() {
         let plain = "a".repeat(MAX_KRC_PLAIN_BYTES + 1024);
@@ -257,8 +261,6 @@ mod tests {
         assert!(decrypt_krc(&encoded).is_none());
     }
 
-    // 只被下方 kugou 门控的回环测试消费。
-    #[cfg(feature = "kugou")]
     const KRC_SAMPLE: &str = "\
 [ar:\u{4F5C}\u{8005}]
 [ti:\u{6B4C}\u{540D}]
@@ -269,7 +271,6 @@ mod tests {
 ";
 
     #[test]
-    #[cfg(feature = "kugou")]
     fn decrypt_roundtrips_real_encryption() {
         // 明文里“你”与“世”隔着一个 `<500,1500,0>` 字级标签，逐字断言。
         let decrypted =
@@ -282,7 +283,38 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "kugou")]
+    fn binary_krc1_decrypts_and_parses_word_timings_across_compression_levels() {
+        let rich = format!(
+            "\u{feff}{}",
+            (0..20)
+                .map(|i| format!(
+                    "[{},1500]<0,400,0>第{i}句 <400,600,0>星河<1000,500,0>璀璨\n",
+                    i * 2000
+                ))
+                .collect::<String>()
+        );
+        for level in [
+            Compression::none(),
+            Compression::fast(),
+            Compression::default(),
+            Compression::best(),
+        ] {
+            let raw = encrypt_krc_bytes_for_test(&rich, level);
+            let flate_plain = decrypt_krc_bytes(&raw).expect("flate2 decrypt");
+            let core_plain =
+                meliora_core::media::text::decrypt_krc_bytes(&raw).expect("meliora-core decrypt");
+            assert_eq!(flate_plain, rich);
+            assert_eq!(core_plain, rich);
+            let lines = parse_krc(&core_plain).expect("parse decrypted krc");
+            assert_eq!(lines.len(), 20);
+            assert_eq!(lines[0].words.len(), 3);
+            assert_eq!(lines[0].words[1].time_ms, 400);
+            assert_eq!(lines[0].words[1].duration_ms, 600);
+            assert_eq!(lines[0].words[1].text.as_ref(), "星河");
+        }
+    }
+
+    #[test]
     fn decrypt_rejects_invalid_input() {
         assert!(decrypt_krc("").is_none(), "empty input should be rejected");
         assert!(

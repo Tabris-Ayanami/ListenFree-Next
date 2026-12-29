@@ -299,7 +299,7 @@ impl ViewSwitchMessage {
     pub fn draws_under_playback_island(&self) -> bool {
         match self {
             Self::Tracks | Self::Albums | Self::Artists | Self::MyLists |
-            Self::Playlist(_) | Self::Artist(_) => true,
+            Self::Playlist(_) | Self::Artist(_) | Self::Release(_, _) => true,
             #[cfg(feature="online_sources")]
             Self::OnlineDiscover | Self::OnlineSearch | Self::OnlinePlaylists |
             Self::Radio | Self::OnlineCollection(..) => true,
@@ -333,10 +333,10 @@ mod tests {
     #[test]
     fn full_height_island_routes_are_explicit() {
         use ViewSwitchMessage::*;
-        for route in [Tracks, Albums, Artists, MyLists, Playlist(7), Artist(3)] {
+        for route in [Tracks, Albums, Artists, MyLists, Playlist(7), Artist(3), Release(2, None)] {
             assert!(route.draws_under_playback_island(), "{route:?}");
         }
-        for route in [Files, Release(2,None), Back, Forward, Refresh] {
+        for route in [Files, Back, Forward, Refresh] {
             assert!(!route.draws_under_playback_island(), "{route:?}");
         }
         #[cfg(feature="online_sources")]
