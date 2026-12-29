@@ -4670,7 +4670,17 @@ impl ImmersiveView {
                 .tooltip(build_tooltip(tr!("IMMERSIVE_EXIT", "Exit Immersive Mode")))
                 .on_click(|_,_,cx|set_immersive(false,cx)))
             .child(header_glyph("classic-np-theme-button",if dark{"!bundled:icons/listenfree-moon.svg"}else{"!bundled:icons/listenfree-sun.svg"})
-                .tooltip(build_tooltip(tr!("INTERFACE_THEME")))
+                .tooltip(build_tooltip({
+                    let lang = &cx.global::<SettingsGlobal>().model.read(cx).interface.language;
+                    let is_zh = lang.is_empty() || lang.starts_with("zh");
+                    let label: SharedString = match (is_zh, dark) {
+                        (true, true) => "切换到日间模式".into(),
+                        (true, false) => "切换到夜间模式".into(),
+                        (false, true) => "Switch to Light Mode".into(),
+                        (false, false) => "Switch to Dark Mode".into(),
+                    };
+                    label
+                }))
                 .on_click(move |_,_,cx|settings.update(cx,|s,cx|{
                     s.interface.theme=Some(if dark{crate::ui::theme::LIGHT_THEME_ID}else{"dark"}.to_string());
                     meliora_settings::save_settings(cx,s);cx.notify();

@@ -950,6 +950,8 @@ impl Header {
             .detach();
             cx.observe(&lyric_line, |_, _, cx| cx.notify()).detach();
             cx.observe(&playback_state, |_, _, cx| cx.notify()).detach();
+            cx.observe_global::<Theme>(|_, cx| cx.notify()).detach();
+            meliora_ui_core::canvas_background::observe_palette(cx, |_, cx| cx.notify()).detach();
 
             Self {
                 scan_status: ScanStatus::new(cx),
@@ -1095,10 +1097,20 @@ impl Render for Header {
         // AppShell.qml:1089: `kind: shell.darkMode ? "moon" : "sun"`
         let theme_button = {
             let settings = self.settings.clone();
+            let zh = {
+                let lang = &self.settings.read(cx).interface.language;
+                lang.is_empty() || lang.starts_with("zh")
+            };
+            let theme_tip: SharedString = match (zh, is_light) {
+                (true, true) => "切换到夜间模式".into(),
+                (true, false) => "切换到日间模式".into(),
+                (false, true) => "Switch to Dark Mode".into(),
+                (false, false) => "Switch to Light Mode".into(),
+            };
             header_round_button(
                 "toggle-theme",
                 if is_light { LISTENFREE_SUN } else { LISTENFREE_MOON },
-                tr!("INTERFACE_THEME").into(),
+                theme_tip,
                 true,
                 &theme,
             )
@@ -1273,27 +1285,34 @@ impl Render for Header {
             .child(
                 {
                 use meliora_ui_core::glass::{self, Material};
-                let dark = !is_light;
+                // Keep search capsule & dropdown polarity consistent with the
+                // surrounding top bar / canvas contrast (no light-flash on dark
+                // artwork, and high-opacity frosted backdrop so underlying page
+                // text never bleeds through or overlaps search text/suggestions).
+                let dark = chrome_dark;
                 let idle_dark = chrome_dark;
-                let (base_text, base_secondary, field_focused_bg) = {
-                    let base_theme = cx.global::<Theme>();
-                    (
-                        base_theme.text,
-                        base_theme.text_secondary,
-                        Material::Popover.tint_color(base_theme.elevated_background),
-                    )
+                let base_text: Rgba = if dark { rgb(0xf4f7fc).into() } else { rgb(0x1b222a).into() };
+                let base_secondary: Rgba = if dark { rgba(0xd4_df_ee_cc) } else { rgba(0x3a_46_54_cc) };
+                let field_idle_bg = if idle_dark {
+                    rgba(0x12_18_22_66)
+                } else {
+                    rgba(0xff_ff_ff_8a)
                 };
-                let field_idle_bg = glass::pill_tint(idle_dark, false);
+                let field_focused_bg = if dark {
+                    rgba(0x16_1d_28_ee)
+                } else {
+                    rgba(0xf7_f9_fc_f4)
+                };
                 let field_idle_border = glass::rim_border(idle_dark);
                 let field_focused_border = if dark {
                     rgba(0xffffff_64)
                 } else {
-                    rgba(0xffffff_d8)
+                    rgba(0x1c2630_30)
                 };
                 let divider_color = if dark {
-                    rgba(0xffffff_20)
+                    rgba(0xffffff_22)
                 } else {
-                    rgba(0x1c2630_18)
+                    rgba(0x1c2630_1a)
                 };
                 let suggestion_hover_bg = if dark { rgba(0xffffff_1f) } else { rgba(0x000000_0f) };
                 let suggestion_selected_bg = if dark { rgba(0xffffff_2e) } else { rgba(0x000000_18) };
@@ -1330,22 +1349,14 @@ impl Render for Header {
                             icon(SEARCH)
                                 .size(ICON_SM)
                                 .flex_shrink_0()
-                                .text_color(if focused {
-                                    base_secondary
-                                } else {
-                                    theme.text_secondary
-                                }),
+                                .text_color(base_secondary),
                         )
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .text_xs()
-                                .text_color(if focused {
-                                    base_text
-                                } else {
-                                    theme.text
-                                })
+                                .text_color(base_text)
                                 .child(self.settings_filter.clone()),
                         )
                         .into_any_element()
@@ -1396,7 +1407,11 @@ impl Render for Header {
                             .overflow_hidden()
                             .occlude()
                             .rounded(px(14.0))
-                            .backdrop_filter(Material::GlassPill.filters())
+                            .backdrop_filter(if panel_visible {
+                                Material::Popover.filters()
+                            } else {
+                                Material::GlassPill.filters()
+                            })
                             .shadow(vec![if panel_visible {
                                 glass::contact_shadow(dark)
                             } else {
@@ -1435,24 +1450,14 @@ impl Render for Header {
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.submit_online(None, window, cx);
                                             }))
-                                            .child(icon(SEARCH).size(ICON_SM).text_color(
-                                                if active_surface {
-                                                    base_secondary
-                                                } else {
-                                                    theme.text_secondary
-                                                },
-                                            )),
+                                            .child(icon(SEARCH).size(ICON_SM).text_color(base_secondary)),
                                     )
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w(px(0.))
                                             .text_xs()
-                                            .text_color(if active_surface {
-                                                base_text
-                                            } else {
-                                                theme.text
-                                            })
+                                            .text_color(base_text)
                                             .child(self.online_filter.clone()),
                                     ),
                             );
@@ -1580,7 +1585,11 @@ impl Render for Header {
                         .overflow_hidden()
                         .occlude()
                         .rounded(px(14.0))
-                        .backdrop_filter(Material::GlassPill.filters())
+                        .backdrop_filter(if panel_visible {
+                            Material::Popover.filters()
+                        } else {
+                            Material::GlassPill.filters()
+                        })
                         .shadow(vec![if panel_visible {
                             glass::contact_shadow(dark)
                         } else {
@@ -1619,24 +1628,14 @@ impl Render for Header {
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.submit_library_filter(None, window, cx)
                                         }))
-                                        .child(icon(SEARCH).size(ICON_SM).text_color(
-                                            if active_surface {
-                                                base_secondary
-                                            } else {
-                                                theme.text_secondary
-                                            },
-                                        )),
+                                        .child(icon(SEARCH).size(ICON_SM).text_color(base_secondary)),
                                 )
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w(px(0.))
                                         .text_xs()
-                                        .text_color(if active_surface {
-                                            base_text
-                                        } else {
-                                            theme.text
-                                        })
+                                        .text_color(base_text)
                                         .child(self.album_filter.clone()),
                                 ),
                         );
@@ -1757,14 +1756,14 @@ impl Render for Header {
                                 .on_click(move |_, window, cx| {
                                     if mosaic {window.blur();} else {window.dispatch_action(Box::new(Search), cx);}
                                 })
-                                .child(icon(SEARCH).size(ICON_SM).text_color(if my_lists_focused { base_secondary } else { theme.text_secondary })),
+                                .child(icon(SEARCH).size(ICON_SM).text_color(base_secondary)),
                         )
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .text_xs()
-                                .text_color(if my_lists_focused { base_text } else { theme.text })
+                                .text_color(base_text)
                                 .child(if mosaic { self.album_filter.clone() } else { self.local_filter.clone() }),
                         )
                         .into_any_element()
@@ -1795,8 +1794,9 @@ impl Render for Header {
                                 .truncate()
                                 .text_center()
                                 .text_size(px(13.0))
-                                .text_color(theme.text_secondary)
-                                .opacity(0.9)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .opacity(0.86)
                                 .child(line),
                         )
                     }),
@@ -1939,18 +1939,31 @@ fn search_bar_sized(cx: &App, width: f32, show_shortcut_hint: bool) -> impl Into
     let hint = show_shortcut_hint
         .then(|| super::settings::shortcut_host::search_hint(cx))
         .flatten();
-    let idle = glass::pill_tint(dark, false);
+    let idle = if dark {
+        rgba(0x12_18_22_66)
+    } else {
+        rgba(0xff_ff_ff_8a)
+    };
     let border = glass::rim_border(dark);
-    let hover = glass::pill_hover_tint(dark, false);
+    let hover = if dark {
+        rgba(0x18_20_2c_88)
+    } else {
+        rgba(0xff_ff_ff_b4)
+    };
     let hover_border = if dark {
         rgba(0xffffff_64)
     } else {
-        rgba(0xffffff_d8)
+        rgba(0x1c2630_30)
     };
     let hint_bg = if dark {
-        rgba(0xffffff_18)
+        rgba(0xffffff_1c)
     } else {
-        rgba(0x000000_0c)
+        rgba(0x000000_0e)
+    };
+    let placeholder_text = if dark {
+        rgba(0xe8_ef_f8_cc)
+    } else {
+        rgba(0x28_32_3e_cc)
     };
 
     div()
@@ -1987,7 +2000,7 @@ fn search_bar_sized(cx: &App, width: f32, show_shortcut_hint: bool) -> impl Into
                     icon(SEARCH)
                         .size(ICON_SM)
                         .flex_shrink_0()
-                        .text_color(theme.text_secondary),
+                        .text_color(placeholder_text),
                 )
                 .child(
                     div()
@@ -1995,7 +2008,7 @@ fn search_bar_sized(cx: &App, width: f32, show_shortcut_hint: bool) -> impl Into
                         .min_w(px(0.0))
                         .truncate()
                         .text_xs()
-                        .text_color(theme.text_secondary)
+                        .text_color(placeholder_text)
                         .child(fallback_search_placeholder(cx)),
                 ),
         )

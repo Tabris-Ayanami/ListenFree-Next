@@ -28,10 +28,11 @@
 // Exact QML constants (SettingsPage.qml, SettingsGroup.qml, AppTheme.qml)
 // ---------------------------------------------------------------------------
 
-/// `categoryPane.width: 223` (`SettingsPage.qml:463`).
-pub(crate) const CATEGORY_PANE_WIDTH: f32 = 223.0;
-/// `anchors.leftMargin: 24; anchors.rightMargin: 24` (`SettingsPage.qml:470-471`).
-pub(crate) const CATEGORY_PANE_PAD_X: f32 = 24.0;
+/// Compact Settings left category rail width sized to fit category labels
+/// cleanly without wasting horizontal space.
+pub(crate) const CATEGORY_PANE_WIDTH: f32 = 156.0;
+/// Left & right horizontal padding inside `categoryPane`.
+pub(crate) const CATEGORY_PANE_PAD_X: f32 = 14.0;
 /// `anchors.topMargin: 22` (`SettingsPage.qml:472`).
 pub(crate) const CATEGORY_PANE_PAD_TOP: f32 = 22.0;
 /// Symmetric bottom inset so scrolled bottom controls stay off the window edge.
@@ -676,15 +677,7 @@ pub(crate) fn compute_sidebar_layout(
         y += CATEGORY_ITEM_HEIGHT;
     }
 
-    // Spacer child (`Item { height: 7 }`) in flex column with `spacing: 3`.
-    y += CATEGORY_ITEM_SPACING + CATEGORY_RETURN_SPACER_HEIGHT + CATEGORY_ITEM_SPACING;
-    let return_button_rect = Rect {
-        x: CATEGORY_PANE_PAD_X,
-        y,
-        width: RETURN_BUTTON_WIDTH.min(inner_item_w),
-        height: RETURN_BUTTON_HEIGHT,
-    };
-    y += RETURN_BUTTON_HEIGHT + CATEGORY_PANE_PAD_BOTTOM;
+    y += CATEGORY_PANE_PAD_BOTTOM;
 
     let viewport_h = viewport_height.max(0.0);
     let max_scroll = (y - viewport_h).max(0.0);
@@ -699,7 +692,12 @@ pub(crate) fn compute_sidebar_layout(
         title_rect,
         items,
         extra_divider_rect,
-        return_button_rect,
+        return_button_rect: Rect {
+            x: CATEGORY_PANE_PAD_X,
+            y,
+            width: 0.0,
+            height: 0.0,
+        },
         content_height: y,
         max_scroll,
         needs_scroll: max_scroll > 0.0,
@@ -794,8 +792,8 @@ mod tests {
 
     #[test]
     fn preserves_exact_qml_category_order_and_metrics() {
-        assert_eq!(CATEGORY_PANE_WIDTH, 223.0);
-        assert_eq!(CATEGORY_PANE_PAD_X, 24.0);
+        assert_eq!(CATEGORY_PANE_WIDTH, 156.0);
+        assert_eq!(CATEGORY_PANE_PAD_X, 14.0);
         assert_eq!(CATEGORY_PANE_PAD_TOP, 22.0);
         assert_eq!(CATEGORY_ITEM_SPACING, 3.0);
         assert_eq!(CATEGORY_TITLE_FONT_SIZE, 27.0);
@@ -805,13 +803,7 @@ mod tests {
         assert_eq!(CATEGORY_ITEM_TEXT_LEFT, 13.0);
         assert_eq!(CATEGORY_ITEM_FONT_SIZE, 13.0);
         assert_eq!(CATEGORY_COLOR_DURATION_MS, 90.0);
-        assert_eq!(RETURN_BUTTON_WIDTH, 144.0);
-        assert_eq!(RETURN_BUTTON_HEIGHT, 34.0);
-        assert_eq!(RETURN_BUTTON_RADIUS, 17.0);
-        assert_eq!(RETURN_BUTTON_FONT_SIZE, 12.0);
-        assert_eq!(RETURN_ICON_SIZE, 12.0);
-        assert_eq!(RETURN_ICON_GAP, 4.0);
-        assert_eq!(CONTENT_X, 223.0);
+        assert_eq!(CONTENT_X, 156.0);
         assert_eq!(BODY_PAD_X, 29.0);
         assert_eq!(BODY_PAD_TOP, 23.0);
         assert_eq!(BODY_SPACING, 13.0);
@@ -862,13 +854,13 @@ mod tests {
         for include_kugou in [false, true] {
             let matching = SettingsCategory::visible_categories(include_kugou);
 
-            // 640×420 (window_min_size): sidebar overflows, scrolling reaches last item & return pill.
+            // 640×420 (window_min_size): sidebar overflows, scrolling reaches last item.
             let min_layout = compute_shell_layout(640.0, 420.0, true, matching, false);
             assert_eq!(min_layout.inner_width, 620.0);
             assert_eq!(min_layout.inner_height, 363.0);
-            assert_eq!(min_layout.body.content_rect.x, 223.0);
-            assert_eq!(min_layout.body.content_rect.width, 397.0);
-            assert_eq!(min_layout.body.body_width, 339.0);
+            assert_eq!(min_layout.body.content_rect.x, 156.0);
+            assert_eq!(min_layout.body.content_rect.width, 464.0);
+            assert_eq!(min_layout.body.body_width, 406.0);
             assert!(min_layout.sidebar.needs_scroll);
             assert!(min_layout.sidebar.extra_divider_rect.is_none());
 
@@ -876,27 +868,27 @@ mod tests {
             let default_layout = compute_shell_layout(900.0, 600.0, true, matching, false);
             assert_eq!(default_layout.inner_width, 880.0);
             assert_eq!(default_layout.inner_height, 543.0);
-            assert_eq!(default_layout.body.content_rect.width, 657.0);
-            assert_eq!(default_layout.body.body_width, 599.0);
-            assert!(!default_layout.body.stats_fits_heatmap_width);
-            assert!(default_layout.sidebar.needs_scroll);
+            assert_eq!(default_layout.body.content_rect.width, 724.0);
+            assert_eq!(default_layout.body.body_width, 666.0);
+            assert!(default_layout.body.stats_fits_heatmap_width);
+            assert!(!default_layout.sidebar.needs_scroll);
 
             // 900×600 without client shadow/header (pure QML coordinate check).
             let raw_default = compute_shell_layout(900.0, 600.0, false, matching, false);
-            assert_eq!(raw_default.body.content_rect.width, 677.0);
-            assert_eq!(raw_default.body.body_width, 619.0);
+            assert_eq!(raw_default.body.content_rect.width, 744.0);
+            assert_eq!(raw_default.body.body_width, 686.0);
             assert!(raw_default.body.stats_fits_heatmap_width);
 
             // 900×600 with always_show_scrollbars reserves +10px on the right edge.
             let sb_layout = compute_shell_layout(900.0, 600.0, true, matching, true);
             assert_eq!(sb_layout.body.body_pad_right, 39.0);
-            assert_eq!(sb_layout.body.body_width, 589.0);
+            assert_eq!(sb_layout.body.body_width, 656.0);
 
-            // 1400×900: all 13 or 14 items plus return button fit with zero sidebar scrolling.
+            // 1400×900: all categories fit with zero sidebar scrolling.
             let wide_layout = compute_shell_layout(1400.0, 900.0, true, matching, false);
             assert_eq!(wide_layout.inner_width, 1380.0);
             assert_eq!(wide_layout.inner_height, 843.0);
-            assert_eq!(wide_layout.body.body_width, 1099.0);
+            assert_eq!(wide_layout.body.body_width, 1166.0);
             assert!(wide_layout.body.stats_fits_heatmap_width);
             assert!(!wide_layout.sidebar.needs_scroll);
             assert_eq!(wide_layout.sidebar.max_scroll, 0.0);
@@ -908,7 +900,7 @@ mod tests {
                 assert!(items[0].rect.y >= layout.sidebar.title_rect.bottom());
                 for pair in items.windows(2) {
                     assert!(pair[1].rect.y >= pair[0].rect.bottom() + CATEGORY_ITEM_SPACING);
-                    assert_eq!(pair[0].rect.width, 223.0 - 48.0);
+                    assert_eq!(pair[0].rect.width, CATEGORY_PANE_WIDTH - CATEGORY_PANE_PAD_X * 2.0);
                     assert_eq!(
                         pair[0].rect.right(),
                         CATEGORY_PANE_WIDTH - CATEGORY_PANE_PAD_X
@@ -916,38 +908,27 @@ mod tests {
                     assert_eq!(pair[0].rect.height, 34.0);
                 }
                 let last_item = items.last().unwrap();
-                let ret = layout.sidebar.return_button_rect;
-                assert_eq!(ret.width, 144.0);
-                assert_eq!(ret.height, 34.0);
-                assert_eq!(
-                    ret.y,
-                    last_item.rect.bottom()
-                        + CATEGORY_ITEM_SPACING
-                        + CATEGORY_RETURN_SPACER_HEIGHT
-                        + CATEGORY_ITEM_SPACING
-                );
                 assert!(
-                    ret.bottom() + CATEGORY_PANE_PAD_BOTTOM <= layout.sidebar.content_height + 0.01
+                    last_item.rect.bottom() + CATEGORY_PANE_PAD_BOTTOM
+                        <= layout.sidebar.content_height + 0.01
                 );
 
-                // Scrolling to `max_scroll` must expose both the last category AND return pill.
+                // Scrolling to `max_scroll` must expose the last category cleanly.
                 let scroll_end = layout.sidebar.max_scroll;
                 let view_bottom = scroll_end + layout.sidebar.viewport_rect.height;
                 assert!(last_item.rect.y >= scroll_end);
                 assert!(last_item.rect.bottom() <= view_bottom + 0.01);
-                assert!(ret.y >= scroll_end);
-                assert!(ret.bottom() <= view_bottom + 0.01);
             }
         }
 
-        // Empty filter still keeps title + return button cleanly without scroll overflow.
+        // Empty filter still keeps title cleanly without scroll overflow.
         let empty = compute_shell_layout(640.0, 420.0, true, &[], false);
         assert!(empty.sidebar.items.is_empty());
         assert!(empty.sidebar.extra_divider_rect.is_none());
         assert!(!empty.sidebar.needs_scroll);
         assert_eq!(empty.sidebar.max_scroll, 0.0);
 
-        // Ultra-short viewport stays non-negative and lets max_scroll reach the return pill.
+        // Ultra-short viewport stays non-negative and lets max_scroll reach the last category.
         let short = compute_shell_layout(
             640.0,
             200.0,
@@ -957,7 +938,7 @@ mod tests {
         );
         assert!(short.sidebar.needs_scroll);
         assert!(
-            short.sidebar.return_button_rect.bottom()
+            short.sidebar.items.last().unwrap().rect.bottom()
                 <= short.sidebar.max_scroll + short.sidebar.viewport_rect.height + 0.01
         );
     }

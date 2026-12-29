@@ -659,14 +659,6 @@ impl Render for SettingsPage {
             ));
         }
 
-        sidebar_items = sidebar_items
-            .child(
-                div()
-                    .h(px(shell_layout::CATEGORY_RETURN_SPACER_HEIGHT))
-                    .flex_shrink_0(),
-            )
-            .child(shell::render_return_button(palette));
-
         // Keep the Settings category rail completely transparent over the single
         // continuous full-window background (no separate dark/blurred rectangular
         // slab under the header) so Header + Categories + Cards read as one unified

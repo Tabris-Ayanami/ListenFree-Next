@@ -2,7 +2,7 @@
 //! Theme of settings/dialog/Now Playing remains independent. Color and actual
 //! AutoCover share one projected canvas palette; absent art falls back to base.
 use crate::theme::Theme;
-use gpui::{App, AppContext, Context, Global, Rgba, Subscription, rgb, rgba};
+use gpui::{App, Context, Global, Rgba, Subscription, rgb, rgba};
 use meliora_settings::{SettingsGlobal, interface::BackgroundMode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -68,12 +68,12 @@ fn projected_theme(base: &Theme, spec: Spec, artwork_rgb: Option<u32>) -> Option
         BackgroundMode::AutoCover | BackgroundMode::Image => {
             if artwork_rgb.is_none() && spec.mask == 0 { return None; }
             let fallback = if spec.theme_dark {0x171d23} else {0xf5f6f8};
-            composite((artwork_rgb.unwrap_or(fallback) << 8) | 0xff, spec.mask, spec.theme_dark)
+            composite_media(artwork_rgb.unwrap_or(fallback), spec.mask, spec.theme_dark)
         },
         BackgroundMode::Video|BackgroundMode::Wallpaper if cfg!(windows) => {
             if artwork_rgb.is_none()&&spec.mask==0{return None;}
             let fallback=if spec.theme_dark{0x171d23}else{0xf5f6f8};
-            composite((artwork_rgb.unwrap_or(fallback)<<8)|0xff,spec.mask,spec.theme_dark)
+            composite_media(artwork_rgb.unwrap_or(fallback), spec.mask, spec.theme_dark)
         },
         _ => return None,
     };
@@ -160,11 +160,22 @@ pub fn is_dark_canvas(cx: &App) -> bool {
         .try_global::<CanvasBackground>()
         .filter(|v| regular_canvas(cx) && v.projected.is_some())
     {
-        let color = if matches!(state.spec.mode,BackgroundMode::AutoCover|BackgroundMode::Image) {
+        if matches!(
+            state.spec.mode,
+            BackgroundMode::AutoCover
+                | BackgroundMode::Image
+                | BackgroundMode::Video
+                | BackgroundMode::Wallpaper
+        ) {
             let fallback = if state.spec.theme_dark {0x171d23} else {0xf5f6f8};
-            (state.artwork_rgb.unwrap_or(fallback) << 8) | 0xff
-        } else { state.spec.color };
-        canvas_dark(composite(color, state.spec.mask, state.spec.theme_dark))
+            canvas_dark(composite_media(
+                state.artwork_rgb.unwrap_or(fallback),
+                state.spec.mask,
+                state.spec.theme_dark,
+            ))
+        } else {
+            canvas_dark(composite(state.spec.color, state.spec.mask, state.spec.theme_dark))
+        }
     } else {
         let bg = cx.global::<Theme>().background_primary;
         0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
@@ -260,6 +271,38 @@ fn project(base: &Theme, spec: Spec, pixel: u32) -> Theme {
     };
     t
 }
+/// Atmospheric Day/Night tint layered over AutoCover / Image / Video media
+/// backgrounds before the user's extra black mask, so toggling Day vs Night
+/// visibly shifts the whole app's brightness and guarantees comfortable contrast.
+pub fn media_theme_veil(dark_theme: bool) -> Rgba {
+    if dark_theme {
+        // 52% deep night slate: guarantees Night mode stays dark and easy on
+        // the eyes even over pure-white album artwork.
+        rgba(0x0c_11_18_85)
+    } else {
+        // 28% soft daylight mist: lifts colorful/mid-tone covers cleanly into
+        // bright Day mode while keeping deep-black covers atmospheric.
+        rgba(0xf5_f6_f8_47)
+    }
+}
+
+fn composite_media(rgb_24: u32, mask: u8, dark_theme: bool) -> u32 {
+    let [_, r, g, b] = rgb_24.to_be_bytes();
+    let (veil, alpha): ([u8; 3], f64) = if dark_theme {
+        ([0x0c, 0x11, 0x18], 0x85 as f64 / 255.0)
+    } else {
+        ([0xf5, 0xf6, 0xf8], 0x47 as f64 / 255.0)
+    };
+    let m = 1.0 - f64::from(mask.min(100)) / 100.0;
+    let src = [r, g, b];
+    let ch = |i: usize| {
+        (((f64::from(src[i]) * (1.0 - alpha) + f64::from(veil[i]) * alpha) * m)
+            .round()
+            .clamp(0.0, 255.0)) as u8
+    };
+    u32::from_be_bytes([0, ch(0), ch(1), ch(2)])
+}
+
 /// Qt Color rectangle over pageBackground, then the black global mask. Rounded
 /// at the final 8-bit display pixel; the saved alpha byte is never altered.
 fn composite(color: u32, mask: u8, dark_theme: bool) -> u32 {
@@ -386,5 +429,15 @@ mod tests {
         assert_eq!(interpolate(0, 0xffffffff, 0.), 0);
         assert_eq!(interpolate(0, 0xffffffff, 1.), 0xffffffff);
         assert_eq!(interpolate(0, 0xffffffff, 0.5), 0x80808080);
+    }
+
+    #[test]
+    fn day_night_media_veil_separates_polarity_and_keeps_night_dark() {
+        // Pure white artwork still yields a dark canvas in Night mode.
+        assert!(canvas_dark(composite_media(0xffffff, 0, true)));
+        // Bright cyan/teal artwork (e.g. Shape of You) switches polarity cleanly
+        // between airy Day mode and deep Night mode.
+        assert!(!canvas_dark(composite_media(0x00a8d8, 0, false)));
+        assert!(canvas_dark(composite_media(0x00a8d8, 0, true)));
     }
 }

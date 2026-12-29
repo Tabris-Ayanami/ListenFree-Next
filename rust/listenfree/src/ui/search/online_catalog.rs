@@ -422,7 +422,6 @@ pub struct OnlineCatalog {
     query: String,
     rows: Vec<CatalogItem>,
     error: Option<String>,
-    partial: bool,
     generation: u64,
     pending: Option<tokio::task::AbortHandle>,
     history: Vec<String>,
@@ -754,7 +753,6 @@ impl OnlineCatalog {
             query: String::new(),
             rows: Vec::new(),
             error: None,
-            partial: false,
             generation: 0,
             pending: None,
             history: Vec::new(),
@@ -1164,7 +1162,6 @@ impl OnlineCatalog {
             }
         });
         self.error = None;
-        self.partial = false;
         self.state.busy = false;
         self.state.has_query = !self.query.is_empty();
         self.state.total_results = None;
@@ -1219,7 +1216,16 @@ impl OnlineCatalog {
                     Ok(Ok(p)) => {
                         this.state.result_len = p.rows.len();
                         this.state.total_results = p.total;
-                        this.partial=p.partial;
+                        if p.partial {
+                            meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::warning(
+                                localized(
+                                    language(cx),
+                                    "部分视频详情加载失败，结果不完整。",
+                                    "Some video details could not be loaded.",
+                                )
+                                .into(),
+                            ));
+                        }
                         this.state.page_count = p.page_count.or_else(||p
                             .total
                             .map(|n| n.div_ceil(u64::from(PAGE_SIZE)).clamp(1, 10_000) as u32))
@@ -1314,7 +1320,7 @@ impl OnlineCatalog {
         if selected == Some(provider) {
             if let Some(task) = self.pending.take() { task.abort(); }
             self.generation = self.generation.wrapping_add(1);
-            self.rows.clear(); self.error = None; self.partial = false;
+            self.rows.clear(); self.error = None;
             self.state.busy = false; self.state.has_query = false;
             self.state.result_len = 0; self.state.total_results = None;
             self.state.current_page = 1; self.state.page_count = 1;
@@ -1381,7 +1387,6 @@ impl OnlineCatalog {
                 self.state.result_len=0;
                 self.rows.clear();
                 self.error=None;
-                self.partial=false;
             }
             if self.detail_request.as_ref().is_some_and(|(id,_,_)| self.details.get(id).is_some_and(|entry|entry.item.provider==CatalogProvider::Bilibili)){
                 if let Some((_,_,task))=self.detail_request.take(){task.abort();}
@@ -2803,9 +2808,6 @@ impl Render for OnlineCatalog {
             .on_key_down(cx.listener(Self::handle_song_key_down))
             .on_action(cx.listener(Self::handle_escape_back))
             .child(content)
-            .when(self.partial, |d| d.child(div().absolute().right(px(12.)).bottom(px(10.+meliora_ui_core::navigation::FLOATING_ISLAND_SCROLL_CLEARANCE)).rounded(px(8.)).px(px(10.)).py(px(5.))
-                .bg(rgba(0x252d36ee)).text_color(rgb(0xffffff)).text_size(px(11.))
-                .child(localized(language(cx),"部分视频详情加载失败，结果不完整。","Some video details could not be loaded."))))
             .child(div().absolute().inset_0().child(self.song_menu.clone()))
             .child(div().absolute().inset_0().child(self.batch_menu.clone()))
             .child(

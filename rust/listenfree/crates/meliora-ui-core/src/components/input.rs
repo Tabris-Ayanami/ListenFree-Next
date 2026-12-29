@@ -10,7 +10,7 @@ use gpui::{
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, GlobalElementId, Hsla,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
     ScrollHandle, ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window,
-    actions, div, fill, hsla, point, prelude::*, px, relative, size,
+    actions, div, fill, point, prelude::*, px, relative, rgba, size,
 };
 use tracing::error;
 use unicode_segmentation::*;
@@ -863,9 +863,22 @@ impl Element for TextElement {
         let (display_text, text_color) = if content.is_empty() {
             (
                 input.placeholder.clone(),
-                input.placeholder_contrast.map(|(idle,active)| {
-                    if input.focus_handle.is_focused(window) { active } else { idle }
-                }).unwrap_or_else(||palette::IntoColor::into_color(cx.global::<Theme>().text_secondary)),
+                input
+                    .placeholder_contrast
+                    .map(|(idle, active)| {
+                        if input.focus_handle.is_focused(window) {
+                            active
+                        } else {
+                            idle
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        // Inherit active surface text color (respecting dark/light
+                        // canvas & glass surfaces) with readable secondary alpha.
+                        let mut c = style.color;
+                        c.alpha = (c.alpha * 0.68).clamp(0.45, 0.82);
+                        c
+                    }),
             )
         } else {
             (content, style.color)
@@ -988,6 +1001,17 @@ impl Element for TextElement {
         });
 
         let theme = cx.global::<Theme>();
+        let surface_is_dark = style.color.lightness > 0.5;
+        let caret_color = if surface_is_dark {
+            rgba(0xf4_f7_fc_eb)
+        } else {
+            theme.caret_color
+        };
+        let selection_color = if surface_is_dark {
+            rgba(0x88_bc_ff_52)
+        } else {
+            theme.text_highlight_background
+        };
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
@@ -996,7 +1020,7 @@ impl Element for TextElement {
                         point(bounds.left() + center_inset + cursor_pos, bounds.top()),
                         size(px(1.), bounds.bottom() - bounds.top()),
                     ),
-                    theme.caret_color,
+                    caret_color,
                 )),
             )
         } else {
@@ -1012,7 +1036,7 @@ impl Element for TextElement {
                             bounds.bottom(),
                         ),
                     ),
-                    theme.text_highlight_background,
+                    selection_color,
                 )),
                 None,
             )

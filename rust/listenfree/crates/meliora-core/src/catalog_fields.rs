@@ -88,9 +88,29 @@ pub fn migu_cover_path(path:&str)->bool{
 /// Exact provider-owned public cover shape observed in Kugou metadata; callers
 /// separately require HTTPS, no userinfo/query/fragment and public DNS pinning.
 pub fn kugou_cover_path(host:&str,path:&str)->bool{
-    let path=path.strip_prefix('/').unwrap_or(path);if path.starts_with('/') {return false;}let mut parts=path.split('/');let Some(kind)=parts.next()else{return false;};let Some(size)=parts.next()else{return false;};let Some(date)=parts.next()else{return false;};let Some(name)=parts.next()else{return false;};
-    if parts.next().is_some()||(!matches!(host,"imge.kugou.com"|"c1.kgimg.com"))||(!matches!(kind,"stdmusic"|"custom"))||(host=="imge.kugou.com"&&kind!="stdmusic")||!matches!(size,"150"|"240"|"300"|"400")||date.len()!=8||!date.bytes().all(|b|b.is_ascii_digit()){return false;}
-    let Some((hash,ext))=name.rsplit_once('.')else{return false;};(32..=64).contains(&hash.len())&&hash.bytes().all(|b|b.is_ascii_hexdigit())&&matches!(ext.to_ascii_lowercase().as_str(),"jpg"|"jpeg"|"png"|"webp")
+    let path=path.strip_prefix('/').unwrap_or(path);
+    if path.starts_with('/') {return false;}
+    let mut parts=path.split('/');
+    let Some(kind)=parts.next()else{return false;};
+    let Some(size)=parts.next()else{return false;};
+    let Some(date)=parts.next()else{return false;};
+    let Some(name)=parts.next()else{return false;};
+    if parts.next().is_some()
+        || !matches!(host,"imge.kugou.com"|"imgessl.kugou.com"|"c1.kgimg.com")
+        || !matches!(kind,"stdmusic"|"custom")
+        || (matches!(host,"imge.kugou.com"|"imgessl.kugou.com") && kind!="stdmusic")
+        || !matches!(size,"150"|"200"|"240"|"300"|"400"|"480")
+        || date.len()!=8
+        || !date.bytes().all(|b|b.is_ascii_digit())
+    {
+        return false;
+    }
+    let Some((stem,ext))=name.rsplit_once('.')else{return false;};
+    // Real Kugou cover filenames are either 20-digit timestamp IDs
+    // (e.g. `20190323005704870171.jpg`) or 32..64-char hex hashes.
+    (10..=64).contains(&stem.len())
+        && stem.bytes().all(|b|b.is_ascii_hexdigit() || b == b'_')
+        && matches!(ext.to_ascii_lowercase().as_str(),"jpg"|"jpeg"|"png"|"webp")
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn exact_hash_identity_and_quality_availability(){let h="0123456789abcdef0123456789abcdef";let f=KugouFields::new(h.into(),Some("42".into()),Some("81".into()),Some(h.to_uppercase()),Some("00000000000000000000000000000000".into()),None).unwrap();assert!(f.valid());assert_eq!(f.catalog_id(),"42");assert!(f.has_quality("128k")&&f.has_quality("320k")&&!f.has_quality("flac"));assert!(CatalogSourceFields::Kugou(f.clone()).valid_for("kg","42"));assert!(!CatalogSourceFields::Kugou(f).valid_for("wy","42"));}
-#[test]fn cover_paths_are_not_arbitrary_cdn_urls(){let h="0123456789abcdef0123456789abcdef";assert!(kugou_cover_path("imge.kugou.com",&format!("/stdmusic/400/20260101/{h}.jpg")));assert!(kugou_cover_path("c1.kgimg.com",&format!("/custom/150/20260101/{h}.jpg")));assert!(!kugou_cover_path("imge.kugou.com","/download/song.mp3"));assert!(!kugou_cover_path("evil.kugou.com",&format!("/stdmusic/400/20260101/{h}.jpg")));}}
+#[test]fn cover_paths_are_not_arbitrary_cdn_urls(){let h="0123456789abcdef0123456789abcdef";assert!(kugou_cover_path("imge.kugou.com",&format!("/stdmusic/400/20260101/{h}.jpg")));assert!(kugou_cover_path("imge.kugou.com","/stdmusic/400/20190323/20190323005704870171.jpg"));assert!(kugou_cover_path("c1.kgimg.com",&format!("/custom/150/20260101/{h}.jpg")));assert!(!kugou_cover_path("imge.kugou.com","/download/song.mp3"));assert!(!kugou_cover_path("evil.kugou.com",&format!("/stdmusic/400/20260101/{h}.jpg")));}}

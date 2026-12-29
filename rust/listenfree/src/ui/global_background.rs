@@ -210,8 +210,11 @@ impl GlobalBackground {
             .detach();
         cx.observe(&route_artwork, |this, _, cx| this.refresh(cx))
             .detach();
-        cx.observe_global::<Theme>(|this, cx| this.refresh(cx))
-            .detach();
+        cx.observe_global::<Theme>(|this, cx| {
+            this.refresh(cx);
+            cx.notify();
+        })
+        .detach();
         if let Some(hub) = super::immersive::dynamic_cover::hub(cx) {
             cx.observe(&hub, |this, _, cx| this.refresh(cx)).detach();
         } else {
@@ -705,6 +708,11 @@ impl Render for GlobalBackground {
             };
         let mask = f32::from(s.background_mask.min(100)) / 100.0;
         let reduced = s.reduced_motion;
+        let dark_theme = {
+            let bg = cx.global::<Theme>().background_primary;
+            0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
+        };
+        let theme_veil = canvas_background::media_theme_veil(dark_theme);
         let video_mode=cfg!(windows)&&(s.background_mode==BackgroundMode::Video||(s.background_mode==BackgroundMode::Wallpaper&&!wallpaper_static));
         let video_blur=s.background_blur_px.min(192);
         #[cfg(windows)]let (video_frame,video_error)={
@@ -751,11 +759,14 @@ impl Render for GlobalBackground {
             .inset_0()
             .overflow_hidden()
             .when(video_mode, |d|{
+                let has_video_frame = video_frame.is_some();
                 d.when_some(video_frame,|d,frame|d.child(div().absolute().inset_0().child(img(frame).size_full().object_fit(ObjectFit::Cover))).when(video_blur>0,|d|d.child(div().absolute().inset_0().backdrop_blur(px(video_blur as f32)))))
+                    .when(has_video_frame, |d| d.child(div().absolute().inset_0().bg(theme_veil)))
                     .when(mask>0.,|d|d.child(div().absolute().inset_0().bg(Rgba::new(0.,0.,0.,mask))))
                     .when_some(video_error,|d,error|d.child(div().absolute().inset_0().flex().items_center().justify_center().child(div().max_w(px(480.)).px(px(20.)).text_center().text_color(error_color).text_size(px(13.)).child(error))))
             })
             .when(draw, |d| {
+                let has_media_layer = self.previous.is_some() || self.current.is_some();
                 d.when_some(
                     self.previous.as_ref().map(|l| l.frame.clone()),
                     |d, frame| {
@@ -813,6 +824,9 @@ impl Render for GlobalBackground {
                             .inset_0(),
                         ),
                     )
+                })
+                .when(has_media_layer, |d| {
+                    d.child(div().absolute().inset_0().bg(theme_veil))
                 })
                 .when(mask > 0.0, |d| {
                     d.child(

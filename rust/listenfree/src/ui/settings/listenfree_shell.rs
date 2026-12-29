@@ -29,7 +29,6 @@ use gpui::{
 };
 
 use crate::ui::{
-    components::icons::{LISTENFREE_CHEVRON_LEFT, icon},
     theme::Theme,
     util::reduced_motion_enabled,
 };
@@ -373,45 +372,6 @@ pub(super) fn render_extra_divider(palette: SettingsShellPalette) -> impl IntoEl
         .mt(px(layout::CATEGORY_EXTRA_DIVIDER_MARGIN_Y))
         .mb(px(layout::CATEGORY_EXTRA_DIVIDER_MARGIN_Y))
         .bg(rgba(palette.divider_rgba))
-}
-
-pub(super) fn render_return_button(palette: SettingsShellPalette) -> impl IntoElement {
-    let dark = palette.is_dark;
-    let hover_bg = glass::pill_hover_tint(dark, false);
-    let active_bg = glass::pill_tint(dark, true);
-    div()
-        .id("settings-return-to-player")
-        .w(px(layout::RETURN_BUTTON_WIDTH))
-        .h(px(layout::RETURN_BUTTON_HEIGHT))
-        .flex_shrink_0()
-        .rounded_full()
-        .backdrop_filter(Material::GlassPill.filters())
-        .bg(glass::pill_tint(dark, false))
-        .border_1()
-        .border_color(glass::rim_border(dark))
-        .shadow(vec![glass::pill_shadow(dark)])
-        .hover(move |style| style.bg(hover_bg))
-        .active(move |style| style.bg(active_bg))
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(layout::RETURN_ICON_GAP))
-        .cursor_pointer()
-        .on_click(|_, _, cx| {
-            crate::ui::settings::close_settings(cx);
-        })
-        .child(
-            icon(LISTENFREE_CHEVRON_LEFT)
-                .size(px(layout::RETURN_ICON_SIZE))
-                .text_color(rgb(palette.canvas_text_rgb)),
-        )
-        .child(
-            div()
-                .text_size(px(layout::RETURN_BUTTON_FONT_SIZE))
-                .text_color(rgb(palette.canvas_text_rgb))
-                .whitespace_nowrap()
-                .child(tr!("LF_SETTINGS_RETURN_TO_PLAYER", "Back to Player")),
-        )
 }
 
 pub(super) fn render_page_header(

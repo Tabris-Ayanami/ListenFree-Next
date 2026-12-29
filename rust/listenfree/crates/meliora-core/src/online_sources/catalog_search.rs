@@ -101,7 +101,9 @@ fn endpoint(
     let offset = (page - 1) * PAGE_SIZE;
     let mut url = match provider {
         CatalogProvider::Kuwo => Url::parse("https://search.kuwo.cn/r.s"),
-        CatalogProvider::Netease => Url::parse("https://music.163.com/api/search/get/web"),
+        // Use cloudsearch/pc so song results include `al.picUrl` album artwork
+        // (legacy `/api/search/get/web` omits `picUrl` on songs).
+        CatalogProvider::Netease => Url::parse("https://music.163.com/api/cloudsearch/pc"),
         CatalogProvider::Bilibili|CatalogProvider::Kugou|CatalogProvider::Migu|CatalogProvider::Tencent => return Err(CatalogError::UnsupportedResponse),
     }
     .expect("static catalog endpoint");
@@ -505,7 +507,7 @@ pub fn catalog_cover_url(raw: &str) -> Option<Url> {
     let path = url.path();
     // QQ's verified playlist image endpoint has no extension. Accept
     // only the explicit CDN image resource shape and fixed size parameter.
-    if url.host_str() == Some("qpic.y.qq.com") {
+    if matches!(url.host_str(), Some("qpic.y.qq.com" | "p.qpic.cn")) {
         let parts: Vec<_> = path.split('/').collect();
         if parts.len() != 4
             || parts[0] != ""
@@ -513,15 +515,37 @@ pub fn catalog_cover_url(raw: &str) -> Option<Url> {
             || parts[2].len() < 8
             || parts[2].len() > 160
             || !parts[2].bytes().all(|b| b.is_ascii_alphanumeric())
-            || parts[3] != "300"
+            || !matches!(parts[3], "300" | "600")
             || !matches!(url.query(), None | Some("n=1"))
         {
             return None;
         }
         return Some(url);
     }
-    if url.query().is_some() {
-        return None;
+    if let Some(query) = url.query() {
+        // Allow only NetEase's static dimension resize query (`param=300y300`);
+        // reject all other queries and tokens.
+        let valid_netease_resize = matches!(
+            url.host_str(),
+            Some(
+                "p1.music.126.net"
+                    | "p2.music.126.net"
+                    | "p3.music.126.net"
+                    | "p4.music.126.net"
+                    | "p5.music.126.net"
+                    | "p6.music.126.net"
+            )
+        ) && query.strip_prefix("param=").is_some_and(|dim| {
+            dim.split_once('y').is_some_and(|(w, h)| {
+                (2..=4).contains(&w.len())
+                    && (2..=4).contains(&h.len())
+                    && w.bytes().all(|b| b.is_ascii_digit())
+                    && h.bytes().all(|b| b.is_ascii_digit())
+            })
+        });
+        if !valid_netease_resize {
+            return None;
+        }
     }
     if !path
         .bytes()
@@ -533,13 +557,22 @@ pub fn catalog_cover_url(raw: &str) -> Option<Url> {
         return None;
     }
     match url.host_str()? {
-        "p1.music.126.net" | "p2.music.126.net" => {
+        "p1.music.126.net"
+        | "p2.music.126.net"
+        | "p3.music.126.net"
+        | "p4.music.126.net"
+        | "p5.music.126.net"
+        | "p6.music.126.net" => {
             if path.split('/').filter(|s| !s.is_empty()).count() != 2 {
                 return None;
             }
         }
         "img1.kuwo.cn" | "img2.kuwo.cn" | "img3.kuwo.cn" | "img4.kuwo.cn" => {
-            if !path.starts_with("/star/albumcover/") && !path.starts_with("/star/userpl2015/") {
+            if !path.starts_with("/star/albumcover/")
+                && !path.starts_with("/star/userpl2015/")
+                && !path.starts_with("/star/starheads/")
+                && !path.starts_with("/wmvpic/")
+            {
                 return None;
             }
         }
@@ -547,11 +580,27 @@ pub fn catalog_cover_url(raw: &str) -> Option<Url> {
             if !crate::catalog_fields::qq_cover_path(path) {return None;}
         }
         "i0.hdslb.com" | "i1.hdslb.com" | "i2.hdslb.com" | "i3.hdslb.com" => {
-            let file=path.strip_prefix("/bfs/archive/")?;
-            let (hash, _)=file.rsplit_once('.')?;
-            if !(32..=64).contains(&hash.len()) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {return None;}
+            let rest = path.strip_prefix("/bfs/")?;
+            let (bucket, file) = rest.split_once('/')?;
+            if !matches!(
+                bucket,
+                "archive" | "baselabs" | "new_dyn" | "face" | "album" | "bangumi"
+            ) || file.contains('/')
+            {
+                return None;
+            }
+            let (hash, _) = file.rsplit_once('.')?;
+            if !(8..=64).contains(&hash.len())
+                || !hash.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return None;
+            }
         }
-        host @ ("imge.kugou.com"|"c1.kgimg.com") => {if !crate::catalog_fields::kugou_cover_path(host,path){return None;}},
+        host @ ("imge.kugou.com" | "imgessl.kugou.com" | "c1.kgimg.com") => {
+            if !crate::catalog_fields::kugou_cover_path(host, path) {
+                return None;
+            }
+        }
         "d.musicapp.migu.cn" => {
             if !crate::catalog_fields::migu_cover_path(path) {
                 return None;
@@ -562,30 +611,46 @@ pub fn catalog_cover_url(raw: &str) -> Option<Url> {
     Some(url)
 }
 pub(super) fn artwork(v: &Value) -> Option<String> {
-    let raw = v.as_str()?;
-    if let Some(url) = catalog_cover_url(raw) {
-        return Some(url.to_string());
-    }
-    // Original NetEase and Kuwo metadata still emit public CDN HTTP
-    // image references. Only rewrite the exact known public CDN to
-    // HTTPS, and then validate the entire canonical image path again.
-    // No request is made over HTTP, and no HTTP fallback exists.
-    if raw.len() > 2048 {
+    let raw = v.as_str()?.trim();
+    if raw.is_empty() || raw.len() > 2048 {
         return None;
     }
-    let mut url = Url::parse(raw).ok()?;
+    let normalized = if raw.starts_with("//") {
+        format!("https:{raw}")
+    } else {
+        raw.to_owned()
+    };
+    if let Some(url) = catalog_cover_url(&normalized) {
+        return Some(url.to_string());
+    }
+    // Original NetEase, Kuwo, Kugou, QQ, Migu, and Bilibili metadata still emit
+    // public CDN HTTP image references. Only rewrite the exact known public CDN
+    // to HTTPS, and then validate the entire canonical image path again.
+    // No request is made over HTTP, and no HTTP fallback exists.
+    let mut url = Url::parse(&normalized).ok()?;
     if url.scheme() != "http"
         || !matches!(
             url.host_str(),
             Some(
                 "p1.music.126.net"
                     | "p2.music.126.net"
+                    | "p3.music.126.net"
+                    | "p4.music.126.net"
+                    | "p5.music.126.net"
+                    | "p6.music.126.net"
                     | "img1.kuwo.cn"
                     | "img2.kuwo.cn"
                     | "img3.kuwo.cn"
                     | "img4.kuwo.cn"
                     | "qpic.y.qq.com"
+                    | "p.qpic.cn"
+                    | "y.gtimg.cn"
+                    | "i0.hdslb.com"
+                    | "i1.hdslb.com"
+                    | "i2.hdslb.com"
+                    | "i3.hdslb.com"
                     | "imge.kugou.com"
+                    | "imgessl.kugou.com"
                     | "c1.kgimg.com"
                     | "d.musicapp.migu.cn"
             )
@@ -601,6 +666,21 @@ pub(super) fn artwork(v: &Value) -> Option<String> {
     catalog_cover_url(url.as_str()).map(|u| u.to_string())
 }
 
+fn kuwo_short_cover(v: &Value, host: &str, prefix: &str) -> Option<String> {
+    let raw = v.as_str()?.trim().trim_start_matches('/');
+    if raw.is_empty() || raw.len() > 256 || raw.contains("..") {
+        return None;
+    }
+    // Upgrade Kuwo's 120px song search thumbnails to 300px for crisp UI covers.
+    let upgraded = if let Some(rest) = raw.strip_prefix("120/") {
+        format!("300/{rest}")
+    } else {
+        raw.to_owned()
+    };
+    let candidate = format!("https://{host}{prefix}{upgraded}");
+    catalog_cover_url(&candidate).map(|u| u.to_string())
+}
+
 /// Scoped cover-only downloader used by the existing bounded image decoder
 /// and renderer cache. Do not use the generic online media URL client.
 pub async fn fetch_catalog_cover(raw: &str) -> Result<Option<bytes::Bytes>, CatalogError> {
@@ -608,13 +688,25 @@ pub async fn fetch_catalog_cover(raw: &str) -> Result<Option<bytes::Bytes>, Cata
     let Some(url) = catalog_cover_url(raw) else {
         return Ok(None);
     };
+    let referer = match url.host_str().unwrap_or("") {
+        h if h.ends_with(".hdslb.com") => Some("https://www.bilibili.com/"),
+        h if h.ends_with(".music.126.net") => Some("https://music.163.com/"),
+        "y.gtimg.cn" | "qpic.y.qq.com" | "p.qpic.cn" => Some("https://y.qq.com/"),
+        "imge.kugou.com" | "imgessl.kugou.com" | "c1.kgimg.com" => Some("https://www.kugou.com/"),
+        h if h.ends_with(".kuwo.cn") => Some("https://www.kuwo.cn/"),
+        _ => None,
+    };
     let _permit = GATE.acquire().await.map_err(|_| CatalogError::Network)?;
-    let mut response = client()?
+    let mut req = client()?
         .get(url)
-        .header("User-Agent", "ListenFree Next")
-        .send()
-        .await
-        .map_err(|_| CatalogError::Network)?;
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        );
+    if let Some(referer) = referer {
+        req = req.header("Referer", referer);
+    }
+    let mut response = req.send().await.map_err(|_| CatalogError::Network)?;
     if !response.status().is_success() {
         return Ok(None);
     }
@@ -662,6 +754,11 @@ fn item(provider: CatalogProvider, category: CatalogCategory, v: &Value) -> Opti
             r.album = text(&v["ALBUM"]);
             r.album_id = id(&v["ALBUMID"]);
             r.duration_ms = number(&v["DURATION"]).and_then(|s| s.checked_mul(1000));
+            r.artwork = kuwo_short_cover(&v["web_albumpic_short"], "img4.kuwo.cn", "/star/albumcover/")
+                .or_else(|| artwork(&v["hts_albumpic"]))
+                .or_else(|| artwork(&v["albumpic"]))
+                .or_else(|| artwork(&v["hts_MVPIC"]))
+                .or_else(|| kuwo_short_cover(&v["web_artistpic_short"], "img1.kuwo.cn", "/star/starheads/"));
         }
         (CatalogProvider::Kuwo, Albums) => {
             r.id = id(&v["albumid"])?;
@@ -1347,7 +1444,20 @@ mod tests {
     #[test]
     fn catalog_cover_hosts_paths_and_transport() {
         assert!(catalog_cover_url("https://p2.music.126.net/abc==/123.jpg").is_some());
+        assert!(catalog_cover_url("https://p4.music.126.net/abc==/123.jpg?param=300y300").is_some());
         assert!(catalog_cover_url("https://img4.kuwo.cn/star/albumcover/240/a/1.jpg").is_some());
+        assert!(catalog_cover_url("https://img1.kuwo.cn/star/starheads/300/s4s88/15/602493211.jpg").is_some());
+        assert!(catalog_cover_url("https://img3.kuwo.cn/wmvpic/324/17/5/1944931085.jpg").is_some());
+        let kw_song = parse_response(
+            CatalogProvider::Kuwo,
+            CatalogCategory::Songs,
+            br#"{'abslist':[{'MUSICRID':'MUSIC_123','SONGNAME':'Shape','ARTIST':'Ed','ALBUM':'Divide','ALBUMID':'9','DURATION':'200','web_albumpic_short':'120/69/77/2471616179.jpg'}],'TOTAL':'1'}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            kw_song.rows[0].artwork.as_deref(),
+            Some("https://img4.kuwo.cn/star/albumcover/300/69/77/2471616179.jpg")
+        );
         assert!(
             catalog_cover_url("https://qpic.y.qq.com/music_cover/abcDEFGH012345/300?n=1").is_some()
         );

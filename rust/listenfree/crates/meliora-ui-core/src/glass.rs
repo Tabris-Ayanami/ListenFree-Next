@@ -32,8 +32,8 @@ impl Material {
 
     pub fn filters_with_light(self, light_x: f32) -> Vec<Filter> {
         let (blur, edge, thickness, reflection) = match self {
-            Self::Popover => (10., 10., 15., 0.72),
-            Self::Sheet => (14., 14., 18., 0.76),
+            Self::Popover => (14., 10., 15., 0.72),
+            Self::Sheet => (18., 14., 18., 0.76),
             Self::Panel => (9., 9., 13., 0.56),
             Self::Toolbar => (7., 11., 18., 0.78),
             Self::GlassPill => (6., 10., 16., 0.80),
@@ -56,10 +56,10 @@ impl Material {
         let [r, g, b, a] = source.to_be_bytes();
         let dark = (r as u32 * 2126 + g as u32 * 7152 + b as u32 * 722) < 128 * 10_000;
         let cap = match (self, dark) {
-            (Self::Popover, false) => 0xb8,
-            (Self::Popover, true) => 0xa6,
-            (Self::Sheet, false) => 0xc4,
-            (Self::Sheet, true) => 0xbe,
+            (Self::Popover, false) => 0xd8,
+            (Self::Popover, true) => 0xd2,
+            (Self::Sheet, false) => 0xe0,
+            (Self::Sheet, true) => 0xdc,
             (Self::Panel, false) => 0x46,
             (Self::Panel, true) => 0x58,
             (Self::Toolbar, false) => 0x36,
@@ -77,10 +77,10 @@ impl Material {
     pub fn tint_color(self, mut source: Rgba) -> Rgba {
         let dark = source.red * 0.2126 + source.green * 0.7152 + source.blue * 0.0722 < 0.5;
         let cap = match (self, dark) {
-            (Self::Popover, false) => 0xb8,
-            (Self::Popover, true) => 0xa6,
-            (Self::Sheet, false) => 0xc4,
-            (Self::Sheet, true) => 0xbe,
+            (Self::Popover, false) => 0xd8,
+            (Self::Popover, true) => 0xd2,
+            (Self::Sheet, false) => 0xe0,
+            (Self::Sheet, true) => 0xdc,
             (Self::Panel, false) => 0x46,
             (Self::Panel, true) => 0x58,
             (Self::Toolbar, false) => 0x36,
@@ -323,10 +323,10 @@ mod tests {
     use super::*;
     #[test]
     fn palette_rgb_and_existing_alpha_are_preserved() {
-        assert_eq!(Material::Sheet.tint_rgba(0x252d36ff), 0x252d36be);
-        assert_eq!(Material::Sheet.tint_rgba(0xf7f8fbff), 0xf7f8fbc4);
+        assert_eq!(Material::Sheet.tint_rgba(0x252d36ff), 0x252d36dc);
+        assert_eq!(Material::Sheet.tint_rgba(0xf7f8fbff), 0xf7f8fbe0);
         assert_eq!(Material::Popover.tint_rgba(0x11223344), 0x11223344);
-        assert_eq!(Material::Popover.tint_rgba(0xffffffff), 0xffffffb8);
+        assert_eq!(Material::Popover.tint_rgba(0xffffffff), 0xffffffd8);
         assert_eq!(Material::Panel.tint_rgba(0x20242aff), 0x20242a58);
         assert_eq!(Material::Panel.tint_rgba(0xf6f7faff), 0xf6f7fa46);
         assert_eq!(Material::GlassPill.tint_rgba(0x20242aff), 0x20242a42);

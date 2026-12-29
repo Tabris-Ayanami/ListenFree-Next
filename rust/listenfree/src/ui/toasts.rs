@@ -85,6 +85,19 @@ impl ToastLayer {
     }
 
     fn push(&mut self, toast: Toast, cx: &mut Context<Self>) {
+        // Deduplicate identical transient toasts already on screen by
+        // refreshing their countdown timer instead of stacking duplicates.
+        if toast.actions.is_empty()
+            && let Some(pos) = self.toasts.iter().position(|active| {
+                active.toast.severity == toast.severity
+                    && active.toast.message == toast.message
+                    && active.toast.actions.is_empty()
+            })
+        {
+            let removed = self.toasts.remove(pos);
+            self.retire(&removed);
+        }
+
         let id = self.next_id;
         self.next_id += 1;
 
@@ -188,15 +201,23 @@ impl Render for ToastLayer {
         let viewport = window.viewport_size();
         let reduced_motion = reduced_motion_enabled(cx);
         let dark = {
+            let immersive = cx
+                .try_global::<crate::ui::models::Models>()
+                .is_some_and(|m| *m.immersive.read(cx));
             let bg = cx.global::<Theme>().background_primary;
-            0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
+            immersive || (0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5)
         };
 
         let mut column = div().flex().flex_col().gap(px(8.0)).w(px(360.0));
         for toast in &self.toasts {
             // 逐 toast 查主题：借来的 &Theme 不能活得比这条语句更久，
             // 因为下面的 render_toast 会重新可变借用 cx。
-            let colors = toast_colors(cx.global::<Theme>(), toast.toast.severity);
+            let base = if dark && cx.global::<Theme>().background_primary.red >= 0.5 {
+                Theme::default()
+            } else {
+                cx.global::<Theme>().clone()
+            };
+            let colors = toast_colors(&base, toast.toast.severity);
             column = column.child(render_toast(toast, colors, reduced_motion, dark, cx));
         }
 
@@ -356,7 +377,7 @@ fn render_toast(
         .occlude()
         .rounded(px(18.0))
         .backdrop_filter(Material::GlassPill.filters())
-        .bg(colors.background.opacity(if dark { 0.62 } else { 0.72 }))
+        .bg(colors.background.opacity(if dark { 0.84 } else { 0.90 }))
         .border_1()
         .border_color(glass::rim_border(dark))
         .text_color(colors.text)
