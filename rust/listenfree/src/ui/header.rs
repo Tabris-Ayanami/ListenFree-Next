@@ -11,8 +11,9 @@ use super::{
             collapse_sidebar_label, expand_sidebar_label,
             listenfree_navigation::{
                 HEADER_RIGHT_GAP, SIDEBAR_BRAND_ICON_LEFT, SIDEBAR_BRAND_ICON_SIZE,
-                SIDEBAR_BRAND_LABEL_GAP, SIDEBAR_CONTENT_MARGIN, TOOLBAR_CONTROL_HEIGHT,
-                TOOLBAR_HEIGHT, compute_header_search_metrics, compute_sidebar_visuals,
+                SIDEBAR_BRAND_LABEL_GAP, SIDEBAR_CONTENT_MARGIN, SIDEBAR_ITEM_HEIGHT,
+                SIDEBAR_ITEM_RADIUS, TOOLBAR_CONTROL_HEIGHT, TOOLBAR_HEIGHT,
+                compute_header_search_metrics, compute_sidebar_visuals,
             },
         },
     },
@@ -663,13 +664,6 @@ impl Header {
                 Some(settings_placeholder),
                 None,
             );
-            settings_filter.update(cx, |input, cx| {
-                input.set_placeholder_contrast(
-                    palette::IntoColor::into_color(rgb(0xd4dce5)),
-                    palette::IntoColor::into_color(rgb(0x646b73)),
-                    cx,
-                );
-            });
             let settings_filter_model = cx.global::<Models>().settings_filter.clone();
             let settings_filter_for_sub = settings_filter_model.clone();
             cx.subscribe(
@@ -704,13 +698,6 @@ impl Header {
                 Some(local_placeholder),
                 None,
             );
-            local_filter.update(cx, |input, cx| {
-                input.set_placeholder_contrast(
-                    palette::IntoColor::into_color(rgb(0xd4dce5)),
-                    palette::IntoColor::into_color(rgb(0x646b73)),
-                    cx,
-                );
-            });
             let nav_for_filter = nav_model.clone();
             cx.subscribe(
                 &local_filter,
@@ -745,7 +732,6 @@ impl Header {
                 let weak=weak.clone();
                 window.defer(cx,move|window,cx|{let _=weak.update(cx,|this,cx|this.local_input_action(action,window,cx));});
             })));
-            album_filter.update(cx,|input,cx|input.set_placeholder_contrast(palette::IntoColor::into_color(rgb(0xd4dce5)),palette::IntoColor::into_color(rgb(0x646b73)),cx));
             let afnav=nav_model.clone();
             cx.subscribe(&album_filter,move |this:&mut Header,_,text:&SharedString,cx|{
                 if let Some(scope)=library_filter_scope(cx){
@@ -786,7 +772,6 @@ impl Header {
                         // The input may still be borrowed by its own action handler.
                         window.defer(cx,move|window,cx|{let _=weak.update(cx,|this,cx|this.online_input_action(action,window,cx));});
                     })));
-                input.update(cx,|input,cx|input.set_placeholder_contrast(palette::IntoColor::into_color(rgb(0xaab4c2)),palette::IntoColor::into_color(rgb(0x646b73)),cx));
                 cx.subscribe(&input,move |this:&mut Header,_,text:&SharedString,cx| {
                     if crate::ui::library::radio_host::is_scope(cx) { crate::ui::library::radio_host::filter_text(text.as_ref(),cx); }
                     else{this.request_suggestions(text.as_ref(),cx);}
@@ -1070,8 +1055,8 @@ impl Render for Header {
                         div()
                             .id("header-sidebar-toggle")
                             .w_full()
-                            .h(px(TOOLBAR_CONTROL_HEIGHT))
-                            .rounded(px(10.0))
+                            .h(px(SIDEBAR_ITEM_HEIGHT))
+                            .rounded(px(SIDEBAR_ITEM_RADIUS))
                             .pl(px(SIDEBAR_BRAND_ICON_LEFT))
                             .gap(px(SIDEBAR_BRAND_LABEL_GAP))
                             .flex()
@@ -1167,6 +1152,28 @@ impl Render for Header {
             .child(nav_buttons())
             .child(
                 {
+                use meliora_ui_core::glass::{self, Material};
+                let dark = !is_light;
+                let idle_dark = if theme.background_primary.alpha == 0.0 {
+                    0.2126 * theme.text.red + 0.7152 * theme.text.green + 0.0722 * theme.text.blue
+                        > 0.5
+                } else {
+                    dark
+                };
+                let (base_text, base_secondary, field_focused_bg, field_focused_border) = {
+                    let base_theme = cx.global::<Theme>();
+                    (
+                        base_theme.text,
+                        base_theme.text_secondary,
+                        Material::Popover.tint_color(base_theme.elevated_background),
+                        base_theme.button_primary_border,
+                    )
+                };
+                let field_idle_bg = glass::pill_tint(idle_dark, false);
+                let field_idle_border = glass::rim_border(idle_dark);
+                let popover_border = glass::rim_border(dark);
+                let suggestion_hover_bg = if dark { rgba(0xffffff_1f) } else { rgba(0x000000_0f) };
+                let suggestion_selected_bg = if dark { rgba(0xffffff_2e) } else { rgba(0x000000_18) };
                 #[cfg(feature = "online_sources")]
                 let online_scope=crate::ui::search::online_catalog::is_scope(cx)||crate::ui::library::radio_host::is_scope(cx);
                 #[cfg(not(feature = "online_sources"))]
@@ -1185,17 +1192,11 @@ impl Render for Header {
                         .px(px(8.0))
                         .gap(px(6.0))
                         .rounded(px(10.0))
+                        .backdrop_filter(Material::GlassPill.filters())
+                        .shadow(vec![glass::pill_shadow(dark)])
                         .border_1()
-                        .bg(if focused {
-                            rgba(0xffffffff)
-                        } else {
-                            theme.background_secondary
-                        })
-                        .border_color(if focused {
-                            theme.border_color
-                        } else {
-                            rgba(0x00000000)
-                        })
+                        .bg(if focused { field_focused_bg } else { field_idle_bg })
+                        .border_color(if focused { field_focused_border } else { field_idle_border })
                         .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
                         .when(focused, |d| {
                             d.on_mouse_down_out(|_, window, _| {
@@ -1207,7 +1208,7 @@ impl Render for Header {
                                 .size(ICON_SM)
                                 .flex_shrink_0()
                                 .text_color(if focused {
-                                    rgb(0x20262b).into()
+                                    base_secondary
                                 } else {
                                     theme.text_secondary
                                 }),
@@ -1218,7 +1219,7 @@ impl Render for Header {
                                 .min_w(px(0.0))
                                 .text_xs()
                                 .text_color(if focused {
-                                    rgb(0x000000).into()
+                                    base_text
                                 } else {
                                     theme.text
                                 })
@@ -1247,18 +1248,20 @@ impl Render for Header {
                         let popup=panel_visible.then(||{
                             let mut panel=div().id("listenfree-online-search-suggestions").role(gpui::Role::ListBox).occlude()
                                 .w(px(online_width)).h(px(extra_height)).overflow_hidden()
-                                .bg(if online_focused{rgba(0xffffffff)}else{theme.background_secondary}).rounded_bl(px(10.)).rounded_br(px(10.))
-                                .border_b_1().border_l_1().border_r_1().border_color(theme.border_color)
+                                .backdrop_filter(Material::Popover.filters())
+                                .bg(field_focused_bg).rounded_bl(px(12.)).rounded_br(px(12.))
+                                .border_b_1().border_l_1().border_r_1().border_color(popover_border)
+                                .shadow(vec![glass::contact_shadow(dark)])
                                 .px(px(6.)).pt(px(4.)).pb(px(4.)).flex().flex_col()
                                 .on_scroll_wheel(|_,_,cx|cx.stop_propagation());
                             for (index,name) in rows.into_iter().enumerate(){
                                 let weak=popup_weak.clone();
                                 let value=name.clone();
                                 panel=panel.child(div().id(("listenfree-search-suggestion",index)).role(gpui::Role::ListBoxOption)
-                                    .w_full().h(px(36.)).flex_shrink_0().opacity(row_alpha).rounded(px(10.)).px(px(9.)).flex().items_center()
-                                    .text_size(px(12.)).text_color(rgb(0x20262b)).cursor_pointer()
-                                    .hover(|s|s.bg(rgb(0xedf1f5)))
-                                    .when(selected==Some(index),|d|d.bg(rgb(0xedf1f5)))
+                                    .w_full().h(px(36.)).flex_shrink_0().opacity(row_alpha).rounded(px(9.)).px(px(9.)).flex().items_center()
+                                    .text_size(px(12.)).text_color(base_text).cursor_pointer()
+                                    .hover(move |s|s.bg(suggestion_hover_bg))
+                                    .when(selected==Some(index),move |d|d.bg(suggestion_selected_bg))
                                     .on_mouse_down(MouseButton::Left,swallow_titlebar_drag)
                                     .on_click(move|_,window,cx|{
                                         cx.stop_propagation();
@@ -1278,8 +1281,11 @@ impl Render for Header {
                             anchor.child(deferred(panel))
                         });
                         div().id("listenfree-online-search-field").relative().occlude().flex().items_center().w(px(online_width)).min_w(px(0.)).flex_shrink(1.)
-                            .h(px(TOOLBAR_CONTROL_HEIGHT)).rounded(px(10.)).bg(if online_focused{rgba(0xffffffff)}else{theme.background_secondary})
-                            .when(online_focused,|d|d.border_1().border_color(theme.border_color))
+                            .h(px(TOOLBAR_CONTROL_HEIGHT)).rounded(px(10.))
+                            .backdrop_filter(Material::GlassPill.filters())
+                            .shadow(vec![glass::pill_shadow(dark)])
+                            .bg(if online_focused{field_focused_bg}else{field_idle_bg})
+                            .border_1().border_color(if online_focused{field_focused_border}else{field_idle_border})
                             .when(panel_visible,|d|d.rounded_bl(px(0.)).rounded_br(px(0.)))
                             .on_mouse_down(MouseButton::Left,swallow_titlebar_drag)
                             .when(online_focused,|d|d.on_mouse_down_out(move|ev,window,_|{
@@ -1289,8 +1295,8 @@ impl Render for Header {
                             .child(div().w_full().h_full().flex().items_center().px(px(8.)).gap(px(6.))
                                 .child(div().id("listenfree-online-search-submit").cursor_pointer().on_click(cx.listener(|this,_,window,cx|{
                                     this.submit_online(None,window,cx);
-                                })).child(icon(SEARCH).size(ICON_SM).text_color(if online_focused{rgb(0x20262b).into()}else{theme.text_secondary})))
-                                .child(div().flex_1().min_w(px(0.)).text_xs().text_color(if online_focused{rgb(0x000000).into()}else{theme.text}).child(self.online_filter.clone())))
+                                })).child(icon(SEARCH).size(ICON_SM).text_color(if online_focused{base_secondary}else{theme.text_secondary})))
+                                .child(div().flex_1().min_w(px(0.)).text_xs().text_color(if online_focused{base_text}else{theme.text}).child(self.online_filter.clone())))
                             .when_some(popup,|d,p|d.child(p))
                             .into_any_element()
                     }
@@ -1316,15 +1322,18 @@ impl Render for Header {
                     let origin=self.local_field_bounds.get().map(|b|point(b.origin.x,b.origin.y+px(TOOLBAR_CONTROL_HEIGHT-1.)));
                     let popup=panel_visible.then(||{
                         let mut panel=div().id("listenfree-library-search-suggestions").role(gpui::Role::ListBox).occlude()
-                            .w(px(filter_width)).h(px(extra_height)).overflow_hidden().bg(if focused{rgba(0xffffffff)}else{theme.background_secondary})
-                            .rounded_bl(px(10.)).rounded_br(px(10.)).border_b_1().border_l_1().border_r_1().border_color(theme.border_color)
+                            .w(px(filter_width)).h(px(extra_height)).overflow_hidden()
+                            .backdrop_filter(Material::Popover.filters())
+                            .bg(field_focused_bg)
+                            .rounded_bl(px(12.)).rounded_br(px(12.)).border_b_1().border_l_1().border_r_1().border_color(popover_border)
+                            .shadow(vec![glass::contact_shadow(dark)])
                             .px(px(6.)).pt(px(4.)).pb(px(4.)).flex().flex_col().on_scroll_wheel(|_,_,cx|cx.stop_propagation());
                         for (index,name) in rows.into_iter().enumerate(){
                             let weak=weak.clone();let value=name.clone();
                             panel=panel.child(div().id(("listenfree-library-suggestion",index)).role(gpui::Role::ListBoxOption)
-                                .w_full().h(px(36.)).flex_shrink_0().opacity(row_alpha).rounded(px(10.)).px(px(9.)).flex().items_center()
-                                .text_size(px(12.)).text_color(rgb(0x20262b)).cursor_pointer().hover(|s|s.bg(rgb(0xedf1f5)))
-                                .when(selected==Some(index),|d|d.bg(rgb(0xedf1f5))).on_mouse_down(MouseButton::Left,swallow_titlebar_drag)
+                                .w_full().h(px(36.)).flex_shrink_0().opacity(row_alpha).rounded(px(9.)).px(px(9.)).flex().items_center()
+                                .text_size(px(12.)).text_color(base_text).cursor_pointer().hover(move |s|s.bg(suggestion_hover_bg))
+                                .when(selected==Some(index),move |d|d.bg(suggestion_selected_bg)).on_mouse_down(MouseButton::Left,swallow_titlebar_drag)
                                 .on_click(move|_,window,cx|{cx.stop_propagation();let _=weak.update(cx,|this,cx|{
                                     if this.local_suggestions_visible(cx)&&this.local_suggestion_rows.get(index)==Some(&value){
                                         this.submit_library_filter(Some(value.clone()),window,cx);
@@ -1336,9 +1345,11 @@ impl Render for Header {
                         anchor.child(deferred(panel))
                     });
                     div().id("listenfree-library-search-field").relative().occlude().flex().items_center().w(px(filter_width)).min_w(px(0.)).flex_shrink(1.)
-                        .h(px(TOOLBAR_CONTROL_HEIGHT)).rounded(px(10.)).bg(if focused{rgba(0xffffffff)}else{theme.background_secondary})
-                        .when(focused,|d|d.border_1().border_color(theme.border_color))
-                        .when(mosaic&&!focused,|el|el.backdrop_blur(px(24.)))
+                        .h(px(TOOLBAR_CONTROL_HEIGHT)).rounded(px(10.))
+                        .backdrop_filter(Material::GlassPill.filters())
+                        .shadow(vec![glass::pill_shadow(dark)])
+                        .bg(if focused{field_focused_bg}else{field_idle_bg})
+                        .border_1().border_color(if focused{field_focused_border}else{field_idle_border})
                         .when(panel_visible,|d|d.rounded_bl(px(0.)).rounded_br(px(0.)))
                         .on_mouse_down(MouseButton::Left,swallow_titlebar_drag)
                         .when(focused,|d|d.on_mouse_down_out(move|ev,window,_|{
@@ -1347,8 +1358,8 @@ impl Render for Header {
                         .child(canvas(|_,_,_|(),move|bounds,_,_,_|probe_bounds.set(Some(bounds))).absolute().inset_0())
                         .child(div().w_full().h_full().flex().items_center().px(px(8.)).gap(px(6.))
                             .child(div().id("listenfree-library-search-submit").cursor_pointer().on_click(cx.listener(|this,_,window,cx|this.submit_library_filter(None,window,cx)))
-                                .child(icon(SEARCH).size(ICON_SM).text_color(if focused{rgb(0x20262b).into()}else{theme.text_secondary})))
-                            .child(div().flex_1().min_w(px(0.)).text_xs().text_color(if focused{rgb(0x000000).into()}else{theme.text}).child(self.album_filter.clone())))
+                                .child(icon(SEARCH).size(ICON_SM).text_color(if focused{base_secondary}else{theme.text_secondary})))
+                            .child(div().flex_1().min_w(px(0.)).text_xs().text_color(if focused{base_text}else{theme.text}).child(self.album_filter.clone())))
                         .when_some(popup,|d,p|d.child(p)).into_any_element()
                 } else if cx.global::<Models>().switcher_model.read(cx).current()
                     == ViewSwitchMessage::MyLists
@@ -1365,10 +1376,11 @@ impl Render for Header {
                         .px(px(8.0))
                         .gap(px(6.0))
                         .rounded(px(10.0))
+                        .backdrop_filter(Material::GlassPill.filters())
+                        .shadow(vec![glass::pill_shadow(dark)])
                         .border_1()
-                        .bg(if my_lists_focused {rgba(0xffffffff)} else {theme.background_secondary})
-                        .when(mosaic && !my_lists_focused, |el| el.backdrop_blur(px(24.0)))
-                        .border_color(if my_lists_focused { theme.border_color } else { rgba(0x00000000) })
+                        .bg(if my_lists_focused { field_focused_bg } else { field_idle_bg })
+                        .border_color(if my_lists_focused { field_focused_border } else { field_idle_border })
                         .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
                         .when(my_lists_focused, |d| {
                             d.on_mouse_down_out(|_, window, _| {
@@ -1387,14 +1399,14 @@ impl Render for Header {
                                 .on_click(move |_, window, cx| {
                                     if mosaic {window.blur();} else {window.dispatch_action(Box::new(Search), cx);}
                                 })
-                                .child(icon(SEARCH).size(ICON_SM).text_color(if my_lists_focused {rgb(0x20262b).into()} else {theme.text_secondary})),
+                                .child(icon(SEARCH).size(ICON_SM).text_color(if my_lists_focused { base_secondary } else { theme.text_secondary })),
                         )
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .text_xs()
-                                .text_color(if my_lists_focused {rgb(0x000000).into()} else {theme.text})
+                                .text_color(if my_lists_focused { base_text } else { theme.text })
                                 .child(if mosaic { self.album_filter.clone() } else { self.local_filter.clone() }),
                         )
                         .into_any_element()
@@ -1548,20 +1560,40 @@ impl Render for ScanStatus {
 }
 
 fn search_bar_sized(cx: &App, width: f32, show_shortcut_hint: bool) -> impl IntoElement {
-    use meliora_ui_core::{canvas_background as canvas, glass::Material};
+    use meliora_ui_core::{
+        canvas_background as canvas,
+        glass::{self, Material},
+    };
     let projected = canvas::active(cx);
-    let optical = canvas::artwork_panel_glass(cx);
-    let theme = if projected { canvas::glass_theme(cx) } else { cx.global::<Theme>() };
-    let hint=show_shortcut_hint.then(||super::settings::shortcut_host::search_hint(cx)).flatten();
-    let idle = if optical { Material::Panel.tint_color(theme.elevated_background) }
-        else if projected { theme.elevated_background.opacity(0.70) }
-        else { theme.background_secondary };
-    let border = if projected { theme.elevated_border_color } else { theme.border_color };
-    let hover = if projected { theme.elevated_background.opacity(0.72) }
-        else { theme.elevated_background };
-    let hover_border = theme.button_primary_border;
-    let hint_bg = if projected { theme.background_primary.opacity(0.55) }
-        else { theme.background_primary };
+    let theme = if projected {
+        canvas::glass_theme(cx)
+    } else {
+        cx.global::<Theme>()
+    };
+    let dark = {
+        let bg = theme.background_primary;
+        if bg.alpha == 0.0 {
+            0.2126 * theme.text.red + 0.7152 * theme.text.green + 0.0722 * theme.text.blue > 0.5
+        } else {
+            0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
+        }
+    };
+    let hint = show_shortcut_hint
+        .then(|| super::settings::shortcut_host::search_hint(cx))
+        .flatten();
+    let idle = glass::pill_tint(dark, false);
+    let border = glass::rim_border(dark);
+    let hover = glass::pill_hover_tint(dark, false);
+    let hover_border = if dark {
+        rgba(0xffffff_5c)
+    } else {
+        rgba(0xffffff_c4)
+    };
+    let hint_bg = if dark {
+        rgba(0xffffff_18)
+    } else {
+        rgba(0x000000_0c)
+    };
 
     div()
         .id("search-bar")
@@ -1575,9 +1607,10 @@ fn search_bar_sized(cx: &App, width: f32, show_shortcut_hint: bool) -> impl Into
         .h(px(TOOLBAR_CONTROL_HEIGHT))
         .px(px(12.0))
         .rounded(px(10.0))
+        .backdrop_filter(Material::GlassPill.filters())
+        .shadow(vec![glass::pill_shadow(dark)])
         .border_1()
         .border_color(border)
-        .when(optical, |el| el.backdrop_filter(Material::Panel.filters()))
         .bg(idle)
         .cursor(CursorStyle::PointingHand)
         .hover(move |style: StyleRefinement| style.bg(hover).border_color(hover_border))

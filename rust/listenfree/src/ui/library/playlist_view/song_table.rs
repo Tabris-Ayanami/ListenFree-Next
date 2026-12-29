@@ -708,7 +708,8 @@ impl Render for PlaylistSongRow {
                 m.cover_size,
                 window.scale_factor(),
             );
-        // Cover: bare rounded placeholder + deduplicated fallback -> album -> track layers.
+        // Cover: inset placeholder prevents DirectX rounded-SDF AA bleed around
+        // cover edges, beneath deduplicated fallback -> album -> track layers.
         let cover_element = div()
             .absolute()
             .left(px(m.cover_x))
@@ -723,14 +724,20 @@ impl Render for PlaylistSongRow {
                     .h(px(m.cover_size))
                     .rounded(px(m.cover_radius))
                     .overflow_hidden()
-                    .bg(rgb(layout::PLACEHOLDER_SURFACE_RGB))
-                    .flex()
-                    .items_center()
-                    .justify_center()
                     .child(
-                        icon(LISTENFREE_MUSIC)
-                            .size(px(layout::placeholder_glyph_size(m.cover_size)))
-                            .text_color(rgba(layout::PLACEHOLDER_GLYPH_RGBA)),
+                        div()
+                            .absolute()
+                            .inset(px(1.0))
+                            .rounded(px((m.cover_radius - 1.0).max(0.0)))
+                            .bg(rgb(layout::PLACEHOLDER_SURFACE_RGB))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                icon(LISTENFREE_MUSIC)
+                                    .size(px(layout::placeholder_glyph_size(m.cover_size)))
+                                    .text_color(rgba(layout::PLACEHOLDER_GLYPH_RGBA)),
+                            ),
                     )
                     .when_some(
                         self.fallback_cover_uri

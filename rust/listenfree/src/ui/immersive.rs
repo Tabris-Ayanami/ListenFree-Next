@@ -108,7 +108,7 @@ use crate::ui::{
             backdrop_cache_shrink, backdrop_decode_allowed, managed_image, memory_pressure,
             render_cache_shrink,
         },
-        scrollbar::{ScrollableHandle, floating_scrollbar},
+        scrollbar::ScrollableHandle,
         slider::slider,
         tooltip::build_tooltip,
     },
@@ -1215,7 +1215,6 @@ impl Render for ClassicLyricsView {
         let playing = self.playing;
 
         let inner: AnyElement = if has_timed_lines {
-            let lyrics_weak = cx.entity().downgrade();
             let this_entity = cx.entity();
 
             let lyrics_list = list(self.list_state.clone(), move |virtual_index, _window, cx| {
@@ -1372,23 +1371,6 @@ impl Render for ClassicLyricsView {
                     cx.notify();
                 }))
                 .child(lyrics_list.flex().flex_col().size_full())
-                .child(
-                    floating_scrollbar(
-                        "classic-lyrics-scrollbar",
-                        ScrollableHandle::List {
-                            state: self.list_state.clone(),
-                        },
-                    )
-                    .right(px(4.0))
-                    .on_interaction(move |_, cx| {
-                        if let Some(lyrics) = lyrics_weak.upgrade() {
-                            lyrics.update(cx, |this, cx| {
-                                this.register_user_interaction(true, cx);
-                                cx.notify();
-                            });
-                        }
-                    }),
-                )
                 .into_any_element()
         } else if let Some(text) = self.plain_text.clone() {
             let scroll_handle = self.plain_scroll.clone();
@@ -1408,13 +1390,6 @@ impl Render for ClassicLyricsView {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(Rgba::new(1.0, 0.992, 0.992, 0.88))
                         .child(text),
-                )
-                .child(
-                    floating_scrollbar(
-                        "classic-lyrics-plain-scrollbar",
-                        ScrollableHandle::Regular(scroll_handle),
-                    )
-                    .right(px(4.0)),
                 )
                 .into_any_element()
         } else {
@@ -1984,6 +1959,97 @@ impl ImmersiveView {
         }
         let lyrics=want&&!self.comment_flip.sample().back;
         if *self.classic_lyrics_visible.read(cx)!=lyrics{self.classic_lyrics_visible.write(cx,lyrics);}
+    }
+
+    #[cfg(all(windows, feature = "online_sources"))]
+    pub(super) fn mv_track_hint(&self, cx: &App) -> meliora_core::online_sources::mv::MvTrackHint {
+        use meliora_core::online_sources::{
+            bilibili_playback::BiliCatalogKey, catalog_search::CatalogProvider, mv::MvTrackHint,
+        };
+        let stopped = *self.playback_state.read(cx) == PlaybackState::Stopped;
+        let current = self.current_track.read(cx).clone();
+        if stopped && current.is_none() {
+            return MvTrackHint::default();
+        }
+        let catalog = crate::ui::library::mixed_catalog::current_catalog(cx);
+        let title = self
+            .track_name
+            .as_ref()
+            .map(ToString::to_string)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                catalog
+                    .as_ref()
+                    .map(|c| c.title.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_default();
+        let artist = self
+            .artist_name
+            .as_ref()
+            .map(ToString::to_string)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                catalog
+                    .as_ref()
+                    .map(|c| c.artist.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_default();
+        let album = self
+            .album_name
+            .as_ref()
+            .map(ToString::to_string)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                catalog
+                    .as_ref()
+                    .map(|c| c.album.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_default();
+        let live_dur = *self.duration.read(cx);
+        let duration_ms = (live_dur > 0)
+            .then_some(live_dur)
+            .or_else(|| {
+                catalog
+                    .as_ref()
+                    .and_then(|c| c.duration_ms)
+                    .filter(|&d| d > 0)
+            })
+            .or_else(|| {
+                self.current_library_track
+                    .as_ref()
+                    .and_then(|t| u64::try_from(t.duration).ok())
+                    .filter(|&s| s > 0)
+                    .and_then(|s| s.checked_mul(1000))
+            });
+        let mut netease_song_id = None;
+        let mut bilibili_bvid = None;
+        let mut bilibili_cid = None;
+        if let Some(item) = catalog {
+            match item.provider {
+                CatalogProvider::Netease => {
+                    netease_song_id = Some(item.id);
+                }
+                CatalogProvider::Bilibili => {
+                    if let Some(key) = BiliCatalogKey::from_catalog(&item) {
+                        bilibili_bvid = Some(key.bvid().to_owned());
+                        bilibili_cid = Some(key.cid());
+                    }
+                }
+                _ => {}
+            }
+        }
+        MvTrackHint {
+            title,
+            artist,
+            album,
+            duration_ms,
+            netease_song_id,
+            bilibili_bvid,
+            bilibili_cid,
+        }
     }
 
     #[cfg(feature="online_sources")]
@@ -4209,10 +4275,30 @@ impl Render for ImmersiveView {
         let playing = *self.playback_state.read(cx) == PlaybackState::Playing;
         let volume = *self.volume.read(cx);
         #[cfg(windows)]
-        let video_image=if self.stage_mode==ImmersiveStageMode::Original {
-            let mv=cx.global::<SettingsGlobal>().model.read(cx).interface.immersive.background=="mv";
-            self.original_stage.video.render(self.track_epoch,mv,position_ms,playing,window,cx)
-        }else{None};
+        let video_image = if self.active && self.stage_mode == ImmersiveStageMode::Original {
+            let mv = cx
+                .global::<SettingsGlobal>()
+                .model
+                .read(cx)
+                .interface
+                .immersive
+                .background
+                == "mv";
+            #[cfg(feature = "online_sources")]
+            let hint = mv.then(|| self.mv_track_hint(cx));
+            self.original_stage.video.render(
+                self.track_epoch,
+                mv,
+                #[cfg(feature = "online_sources")]
+                hint,
+                position_ms,
+                playing,
+                window,
+                cx,
+            )
+        } else {
+            None
+        };
         #[cfg(not(windows))]
         let video_image:Option<Arc<gpui::RenderImage>>=None;
         let video_visible=video_image.is_some();
@@ -4796,12 +4882,12 @@ impl Render for ImmersiveView {
                             .id("stage-console-pod")
                             .w(px(310.0))
                             .h(px(520.0))
-                            .rounded(px(22.0))
-                            .shadow_lg()
+                            .rounded(px(24.0))
+                            .shadow(vec![meliora_ui_core::glass::contact_shadow(true)])
                             .border_1()
-                            .border_color(Rgba::new(1.0, 1.0, 1.0, 0.16))
-                            .bg(Rgba::new(0.06, 0.07, 0.09, 0.88))
-                            .backdrop_blur(px(24.0))
+                            .border_color(meliora_ui_core::glass::rim_border(true))
+                            .bg(meliora_ui_core::glass::Material::GlassPill.tint(0x161c24ff))
+                            .backdrop_filter(meliora_ui_core::glass::Material::GlassPill.filters())
                             .p(px(20.0))
                             .flex()
                             .flex_col()

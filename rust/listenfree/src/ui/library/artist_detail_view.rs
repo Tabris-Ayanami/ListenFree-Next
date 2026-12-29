@@ -22,6 +22,7 @@ use meliora_ui_core::selection::{TrackSelectionState, is_primary_modifier};
 
 mod album_sections;
 mod artist_backdrop;
+mod artist_visual;
 #[allow(dead_code)]
 mod hero_layout;
 mod listenfree_album_sections;
@@ -108,6 +109,7 @@ fn remap_filtered_groups(groups:&[ArtistAlbumGroup],selected:&[usize],tracks:&[T
 pub struct ArtistDetailView {
     artist_id: i64,
     backdrop: Entity<artist_backdrop::ArtistBackdrop>,
+    visual: Entity<artist_visual::ArtistVisualController>,
     favorite_host:Entity<super::local_favorites::LocalFavorites>,
     artist_name: Option<DBString>,
     all_tracks: Arc<Vec<Track>>,
@@ -168,10 +170,12 @@ impl ArtistDetailView {
 
             let backdrop=cx.new(|_|artist_backdrop::ArtistBackdrop::new());
             cx.observe(&backdrop,|_,_,cx|cx.notify()).detach();
+            let visual=cx.new(|_|artist_visual::ArtistVisualController::new());
+            cx.observe(&visual,|_,_,cx|cx.notify()).detach();
             let favorite_host=super::local_favorites::host(cx);
             cx.observe(&favorite_host,|_,_,cx|cx.notify()).detach();
             let mut this = Self {
-                artist_id,backdrop,favorite_host,
+                artist_id,backdrop,visual,favorite_host,
                 artist_name: None,
                 all_tracks:Arc::new(Vec::new()),
                 all_tracks_available:Arc::new(Vec::new()),
@@ -250,10 +254,10 @@ impl ArtistDetailView {
             let old_layout = (self.loaded
                 && self.measured_size.is_some()
                 && self.pending_scroll_restore.is_none())
-            .then(|| self.current_sections_layout());
+            .then(|| self.current_sections_layout(cx));
             self.measured_size = Some((width, height));
             if let Some((_, _, hero, old)) = old_layout {
-                let (_, _, _, new) = self.current_sections_layout();
+                let (_, _, _, new) = self.current_sections_layout(cx);
                 if old.columns != new.columns
                     || old.cell_metrics.row_height != new.cell_metrics.row_height
                 {
@@ -385,6 +389,7 @@ impl ArtistDetailView {
                 this.all_tracks_available=availability_map(cx,&this.all_tracks);
                 this.all_groups=album_groups;
                 let artist=this.artist_name.as_ref().map(|a|a.0.as_ref()).unwrap_or("");
+                this.visual.update(cx, |visual, cx| visual.refresh(artist, cx));
                 this.route_index=artist_filter_index(&this.all_tracks,&this.all_groups,artist);
                 let scope=super::ViewSwitchMessage::Artist(this.artist_id);
                 this.route_query=this.nav_model.read(cx).route_filter(scope).to_owned();
@@ -445,6 +450,7 @@ impl ArtistDetailView {
 
     fn current_sections_layout(
         &self,
+        cx: &App,
     ) -> (
         f32,
         f32,
@@ -457,14 +463,30 @@ impl ArtistDetailView {
         ));
         let scroll_offset =
             hero_layout::scroll_offset_from_handle_y(self.scroll_handle.offset().y.into());
+        let visual = self.visual.read(cx);
+        let artist_artwork_ready = visual.is_portrait_ready();
+        let signature_ready = visual.is_signature_ready();
+        let raw_aspect = visual.aspect();
+        let effective_aspect = if artist_artwork_ready {
+            // Cap expanded hero height to <= 56% of viewport height so album
+            // tracks stay immediately visible on ultrawide displays.
+            let max_hero_h = (page_h * 0.56).max(hero_layout::EXPANDED_HEIGHT_MIN);
+            let min_aspect_for_cap = if max_hero_h > 0.0 {
+                page_w / max_hero_h
+            } else {
+                raw_aspect
+            };
+            raw_aspect.max(min_aspect_for_cap)
+        } else {
+            hero_layout::DEFAULT_ARTIST_IMAGE_ASPECT
+        };
         let hero_metrics = hero_layout::compute_artist_hero_layout(hero_layout::ArtistHeroInput {
             page_width: page_w,
             page_height: page_h,
             scroll_offset,
-            // No artist portrait/signature source exists in Meliora SQLite yet.
-            artist_artwork_ready: false,
-            artist_image_aspect: hero_layout::DEFAULT_ARTIST_IMAGE_ASPECT,
-            signature_ready: false,
+            artist_artwork_ready,
+            artist_image_aspect: effective_aspect,
+            signature_ready,
         });
         let section_counts: Vec<usize> = self
             .album_groups
@@ -482,7 +504,7 @@ impl ArtistDetailView {
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let (_, page_h, hero_metrics, sections_layout) = self.current_sections_layout();
+        let (_, page_h, hero_metrics, sections_layout) = self.current_sections_layout(cx);
         let mut visual_order: Vec<(usize, usize, usize)> =
             Vec::with_capacity(self.deduped_tracks.len());
         for (section_index, group) in self.album_groups.iter().enumerate() {
@@ -646,7 +668,7 @@ impl Render for ArtistDetailView {
         );
         let has_available_artist_tracks = self.all_tracks_available.iter().any(|&a| a);
 
-        let (page_w, page_h, hero_metrics, sections_layout) = self.current_sections_layout();
+        let (page_w, page_h, hero_metrics, sections_layout) = self.current_sections_layout(cx);
         let scroll_offset =
             hero_layout::scroll_offset_from_handle_y(scroll_handle.offset().y.into());
         self.last_scroll_offset.set(scroll_offset);
@@ -666,8 +688,13 @@ impl Render for ArtistDetailView {
         let cover_source = self.all_tracks.first().and_then(|track| {
             hero_layout::select_artist_fallback_cover(track.album_id, Some(track.id))
         });
-        if self.measured_size.is_some(){
-            self.backdrop.update(cx,|backdrop,cx|backdrop.refresh(cover_source,page_w,page_h,cx));
+        let editorial_portrait = self.visual.read(cx).portrait();
+        let signature_image = self.visual.read(cx).signature();
+        let hero_fraction = (hero_metrics.expanded_height / page_h.max(1.0)).clamp(0.22, 0.78);
+        if self.measured_size.is_some() {
+            self.backdrop.update(cx, |backdrop, cx| {
+                backdrop.refresh(editorial_portrait, cover_source, hero_fraction, page_w, page_h, cx)
+            });
         }
         let artwork_field=self.backdrop.read(cx).image();
         let needs_mask=scroll_offset>hero_metrics.expanded_height-hero_metrics.hero_height+0.5;
@@ -905,6 +932,7 @@ impl Render for ArtistDetailView {
                 favorite_tracks:self.all_tracks.clone(),
                 favorite_ready:self.loaded&&self.artist_id>0,
                 display_name,
+                signature_image,
                 cover_source,
                 has_available_tracks: has_available_artist_tracks,
                 current_track_in_artist,
@@ -961,6 +989,8 @@ impl Render for ArtistDetailView {
                                 });
                                 if cleared {
                                     cx.stop_propagation();
+                                } else {
+                                    cx.propagate();
                                 }
                             }))
                             .overflow_y_scroll()

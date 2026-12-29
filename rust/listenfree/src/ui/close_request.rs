@@ -1,24 +1,18 @@
-//! Main-window close semantics from original platform_settings.cpp:320-341.
+//! Main-window close semantics:
 //! Tray minimization is decided first by the platform tray. The explicit tray
-//! Quit command remains an explicit exit (original sets quitting_=true).
-//! A real close-to-quit request uses the original localized question, default
-//! No. A core-owned native tray preserves the original close-to-tray versus
-//! close-to-quit preference. The legacy opt-in GUI-only tray keeps the
-//! previous detach-on-close acceptance route until the native icon is ready.
-use gpui::{AnyWindowHandle, App, AppContext, Global, PromptButton, PromptLevel, Window, WindowId};
+//! Quit command remains an explicit exit. Close-to-quit exits directly without
+//! a blocking confirmation dialog, while close-to-tray hides to the system tray.
+use gpui::{App, AppContext, Global, Window};
 use meliora_settings::SettingsGlobal;
 use meliora_playback::interface::PlaybackInterface;
 use meliora_core::toasts::{Toast, emit_toast};
 use cntp_i18n::tr;
 
-struct PromptPending(Option<WindowId>);
-impl Global for PromptPending {}
 struct PlayerQuitPending(bool);
 impl Global for PlayerQuitPending {}
 
 pub(crate) fn pending(cx: &App) -> bool {
-    cx.try_global::<PromptPending>().is_some_and(|state| state.0.is_some())
-        || cx.try_global::<PlayerQuitPending>().is_some_and(|state| state.0)
+    cx.try_global::<PlayerQuitPending>().is_some_and(|state| state.0)
 }
 
 /// Explicit whole-player Quit (tray or menu/shortcut), distinct from closing
@@ -84,58 +78,24 @@ fn report_quit_failure(error: &anyhow::Error, cx: &mut App) {
 }
 
 /// Returns false for the OS close hook, even when quit is scheduled.
-pub(crate) fn request_quit(window: &mut Window, cx: &mut App) -> bool {
-    if pending(cx) || window.has_active_prompt() {
+/// Always quits directly without a confirmation dialog.
+pub(crate) fn request_quit(_window: &mut Window, cx: &mut App) -> bool {
+    if pending(cx) {
         return false;
     }
-    let (ask, chinese, tray_enabled) = cx.try_global::<SettingsGlobal>().map(|global| {
-        let settings=global.model.read(cx);
-        (settings.interface.ask_before_closing,
-         settings.interface.language.is_empty() || settings.interface.language.starts_with("zh"), settings.interface.tray_enabled)
-    }).unwrap_or((true,true,true));
-    let core_tray = cx.try_global::<PlaybackInterface>()
+    let tray_enabled = cx
+        .try_global::<SettingsGlobal>()
+        .map(|global| global.model.read(cx).interface.tray_enabled)
+        .unwrap_or(true);
+    let core_tray = cx
+        .try_global::<PlaybackInterface>()
         .is_some_and(|interface| interface.remote_tray_profile().is_some());
-    let remote = cx.try_global::<PlaybackInterface>().is_some_and(PlaybackInterface::is_remote)
-        && !core_tray && tray_enabled;
     let quit_core = core_tray || !tray_enabled;
-    if !ask {
-        if quit_core { quit_player(cx); } else { cx.quit(); }
-        return false;
+    if quit_core {
+        quit_player(cx);
+    } else {
+        cx.quit();
     }
-
-    let window_id = window.window_handle().window_id();
-    cx.set_global(PromptPending(Some(window_id)));
-    // The original Windows question is a native QMessageBox, not the custom
-    // QML AlertDialog. Use the platform's native prompt where available.
-    // Cancel/No is first/default; dismissal or any error is never affirmative.
-    let reply = window.prompt(PromptLevel::Info,
-        match (remote, chinese) {
-            (true, true) => "关闭 ListenFree 界面",
-            (true, false) => "Close ListenFree window",
-            (false, true) => "退出 ListenFree",
-            (false, false) => "Quit ListenFree",
-        },
-        Some(match (remote, chinese) {
-            (true, true) => "确定关闭界面？后台播放将继续。",
-            (true, false) => "Close the interface? Playback will continue in the background.",
-            (false, true) => "确定退出播放器？",
-            (false, false) => "Quit the player?",
-        }),
-        &[PromptButton::cancel(if chinese {"否"} else {"No"}), PromptButton::new(if chinese {"是"} else {"Yes"})], cx);
-    cx.spawn(async move |cx| {
-        let accepted = matches!(reply.await, Ok(1));
-        let _ = cx.update(|cx| {
-            let matches = cx.try_global::<PromptPending>().is_some_and(|p| p.0 == Some(window_id));
-            if !matches { return; }
-            cx.set_global(PromptPending(None));
-            // The answer cannot close a new/recreated window after the one
-            // that asked for confirmation has been destroyed.
-            if accepted && crate::ui::app::find_main_window(cx).is_some_and(|main|
-                AnyWindowHandle::from(main).window_id() == window_id) {
-                if quit_core { quit_player(cx); } else { cx.quit(); }
-            }
-        });
-    }).detach();
     false
 }
 

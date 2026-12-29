@@ -11,7 +11,11 @@ use meliora_core::sync::RecoveredRwLock;
 use crate::ui::models::{Models, PlaybackInfo};
 use meliora_core::toasts::{Toast, emit_toast};
 use meliora_library::{types::Track, scan::ScanInterface};
-use std::sync::Arc;
+use meliora_playback::{
+    events::LocalEditReleaseToken,
+    interface::{LocalEditHandoff, PlaybackInterface},
+};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 pub(crate) fn open_track(cx: &mut App, track: &Track) {
     open_path(cx, track.id, track.location.clone());
@@ -158,9 +162,12 @@ fn save(
     let changed_artwork=draft.is_artwork_dirty();
     let path = draft.track_path.clone();
     let scan_path = camino::Utf8PathBuf::from(path.clone());
+    let handoff = cx
+        .try_global::<PlaybackInterface>()
+        .map(PlaybackInterface::local_edit_handoff);
     cx.spawn(async move |_, cx| {
         let result = meliora_core::RUNTIME.spawn_blocking(move || {
-            let result = track_editor_io::save_track_with_artwork(&snapshot, &draft, artwork.as_deref())?;
+            let result = save_coordinated(&snapshot, &draft, artwork.as_deref(), handoff.as_ref())?;
             let metadata = if result {
                 load_saved_metadata(std::path::Path::new(&draft.track_path))
             } else { None };
@@ -205,6 +212,108 @@ fn save(
 }
 
 
+fn save_coordinated(
+    snapshot: &Snapshot,
+    draft: &EditorDraft,
+    artwork: Option<&super::metadata_artwork::StagedArtwork>,
+    handoff: Option<&LocalEditHandoff>,
+) -> anyhow::Result<bool> {
+    save_coordinated_with(
+        snapshot,
+        draft,
+        artwork,
+        40,
+        Duration::from_millis(25),
+        |path| match handoff {
+            Some(coordinator) => coordinator.release_local_media_for_edit(path),
+            None => Err(meliora_core::media::local_write_lease::WriteLeaseError::Busy.into()),
+        },
+        |path, expected_uid, position_ms, paused| {
+            if let Some(coordinator) = handoff
+                && let Err(err) =
+                    coordinator.resume_local_media_after_edit(path, expected_uid, position_ms, paused)
+            {
+                tracing::warn!(%err, "failed to resume local media after track info edit");
+            }
+        },
+    )
+}
+
+fn save_coordinated_with<Release, Resume>(
+    snapshot: &Snapshot,
+    draft: &EditorDraft,
+    artwork: Option<&super::metadata_artwork::StagedArtwork>,
+    retry_attempts: usize,
+    retry_step: Duration,
+    release: Release,
+    resume: Resume,
+) -> anyhow::Result<bool>
+where
+    Release: FnOnce(PathBuf) -> anyhow::Result<LocalEditReleaseToken>,
+    Resume: FnOnce(PathBuf, Option<u64>, u64, bool),
+{
+    let Some(staged) = track_editor_io::stage_save(snapshot, draft, artwork, false)? else {
+        return Ok(false);
+    };
+    // Fast path: 0 IPC if no decoder or preload currently holds the file.
+    match track_editor_io::commit_staged(&staged) {
+        Ok(()) => return Ok(true),
+        Err(track_editor_io::CommitError::Other(err)) => return Err(err),
+        Err(track_editor_io::CommitError::Busy) => {}
+    }
+
+    let target_path = PathBuf::from(&draft.track_path);
+    let token = release(target_path.clone())?;
+
+    struct ResumeGuard<F: FnOnce()>(Option<F>);
+    impl<F: FnOnce()> Drop for ResumeGuard<F> {
+        fn drop(&mut self) {
+            if let Some(f) = self.0.take() {
+                f();
+            }
+        }
+    }
+
+    let _resume_guard = if token.released_current {
+        let resume_path = target_path;
+        Some(ResumeGuard(Some(move || {
+            resume(
+                resume_path,
+                token.expected_uid,
+                token.position_ms,
+                token.paused,
+            );
+        })))
+    } else {
+        None
+    };
+
+    let attempts = retry_attempts.max(1);
+    let mut still_busy = true;
+    for attempt in 0..attempts {
+        match track_editor_io::commit_staged(&staged) {
+            Ok(()) => {
+                still_busy = false;
+                break;
+            }
+            Err(track_editor_io::CommitError::Busy) => {
+                if attempt + 1 < attempts && !retry_step.is_zero() {
+                    std::thread::sleep(retry_step);
+                }
+            }
+            Err(track_editor_io::CommitError::Other(err)) => {
+                return Err(err);
+            }
+        }
+    }
+    if still_busy {
+        return Err(meliora_core::media::local_write_lease::WriteLeaseError::Busy.into());
+    }
+    drop(staged);
+    drop(_resume_guard);
+    Ok(true)
+}
+
 fn load_saved_metadata(path: &std::path::Path) -> Option<meliora_core::media::metadata::Metadata> {
     use meliora_core::media::{lookup_table::try_open_media, traits::MediaProviderFeatures};
     let mut stream = try_open_media(path, MediaProviderFeatures::PROVIDES_METADATA).ok()??;
@@ -236,4 +345,149 @@ fn restore_immersive_focus(cx: &mut App) {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod coordinated_save_tests {
+    use super::*;
+    use crate::ui::library::track_editor::model::EditorField;
+    use meliora_test_support::{TestDir, audio_fixtures::fixture};
+    use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn fast_path_commits_without_calling_release_or_resume() {
+        let dir = TestDir::new("lf-coord-fast-path");
+        let path = dir.join("fixture.flac");
+        std::fs::write(&path, fixture("fixture.flac")).unwrap();
+        let snap = track_editor_io::read_track(1, &path).unwrap();
+        let mut draft = EditorDraft::from_data(&snap.data);
+        draft.set_field(EditorField::Title, "Fast Path".into());
+
+        let released = Cell::new(false);
+        let resumed = Cell::new(false);
+        let changed = save_coordinated_with(
+            &snap,
+            &draft,
+            None,
+            4,
+            Duration::from_millis(5),
+            |_| {
+                released.set(true);
+                Ok(LocalEditReleaseToken::default())
+            },
+            |_, _, _, _| resumed.set(true),
+        )
+        .unwrap();
+        assert!(changed);
+        assert!(!released.get(), "fast path must not invoke playback IPC");
+        assert!(!resumed.get());
+        assert_eq!(track_editor_io::read_track(1, &path).unwrap().data.fields.title, "Fast Path");
+    }
+
+    #[test]
+    fn busy_preloaded_track_releases_and_commits_without_resuming() {
+        let dir = TestDir::new("lf-coord-preloaded");
+        let path = dir.join("fixture.flac");
+        std::fs::write(&path, fixture("fixture.flac")).unwrap();
+        let snap = track_editor_io::read_track(2, &path).unwrap();
+        let mut draft = EditorDraft::from_data(&snap.data);
+        draft.set_field(EditorField::Title, "Preloaded Saved".into());
+
+        let lease = RefCell::new(meliora_core::media::local_write_lease::reader(&path).unwrap());
+        let resumed = Cell::new(false);
+        let changed = save_coordinated_with(
+            &snap,
+            &draft,
+            None,
+            4,
+            Duration::from_millis(5),
+            |_| {
+                lease.borrow_mut().take();
+                Ok(LocalEditReleaseToken::default())
+            },
+            |_, _, _, _| resumed.set(true),
+        )
+        .unwrap();
+        assert!(changed);
+        assert!(!resumed.get());
+        assert_eq!(track_editor_io::read_track(2, &path).unwrap().data.fields.title, "Preloaded Saved");
+    }
+
+    #[test]
+    fn busy_active_track_releases_commits_and_resumes_exact_state() {
+        let dir = TestDir::new("lf-coord-active");
+        let path = dir.join("fixture.flac");
+        std::fs::write(&path, fixture("fixture.flac")).unwrap();
+        let snap = track_editor_io::read_track(3, &path).unwrap();
+        let mut draft = EditorDraft::from_data(&snap.data);
+        draft.set_field(EditorField::Title, "Active Saved".into());
+
+        let lease = RefCell::new(meliora_core::media::local_write_lease::reader(&path).unwrap());
+        let resumed = RefCell::new(None);
+        let changed = save_coordinated_with(
+            &snap,
+            &draft,
+            None,
+            4,
+            Duration::from_millis(5),
+            |_| {
+                lease.borrow_mut().take();
+                Ok(LocalEditReleaseToken {
+                    released_current: true,
+                    expected_uid: Some(77),
+                    position_ms: 42_500,
+                    paused: true,
+                })
+            },
+            |p, uid, pos, paused| {
+                *resumed.borrow_mut() = Some((p, uid, pos, paused));
+            },
+        )
+        .unwrap();
+        assert!(changed);
+        assert_eq!(
+            *resumed.borrow(),
+            Some((path.clone(), Some(77), 42_500, true))
+        );
+        assert_eq!(track_editor_io::read_track(3, &path).unwrap().data.fields.title, "Active Saved");
+    }
+
+    #[test]
+    fn busy_active_track_always_resumes_even_when_commit_fails() {
+        let dir = TestDir::new("lf-coord-resume-on-error");
+        let path = dir.join("fixture.flac");
+        std::fs::write(&path, fixture("fixture.flac")).unwrap();
+        let snap = track_editor_io::read_track(4, &path).unwrap();
+        let mut draft = EditorDraft::from_data(&snap.data);
+        draft.set_field(EditorField::Title, "Still Busy".into());
+
+        // Keep the external read lease held so commit exhausts retries and errors.
+        let _external_lease = meliora_core::media::local_write_lease::reader(&path).unwrap();
+        let resumed = RefCell::new(None);
+        let err = save_coordinated_with(
+            &snap,
+            &draft,
+            None,
+            3,
+            Duration::from_millis(5),
+            |_| {
+                Ok(LocalEditReleaseToken {
+                    released_current: true,
+                    expected_uid: Some(88),
+                    position_ms: 12_345,
+                    paused: false,
+                })
+            },
+            |p, uid, pos, paused| {
+                *resumed.borrow_mut() = Some((p, uid, pos, paused));
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("decoded or preloaded"), "{err}");
+        assert_eq!(
+            *resumed.borrow(),
+            Some((path, Some(88), 12_345, false)),
+            "active track must always resume even when commit fails"
+        );
+    }
 }

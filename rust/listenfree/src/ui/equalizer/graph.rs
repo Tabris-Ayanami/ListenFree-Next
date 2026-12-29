@@ -325,12 +325,14 @@ fn build_curve_paths(curves: &CurveCache, plot: Bounds<Pixels>, scale: f32) -> E
     paths
 }
 
-/// 全出血绘图区：坐标轴标签画在它内部，所以不预留边槽。只有面板那 1px 的上边框在
-/// 绘图区之外。
+/// 全出血绘图区：坐标轴标签画在它内部，四周仅留 1px 给圆角玻璃细边。
 fn plot_bounds(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
     Bounds::new(
-        point(bounds.origin.x, bounds.origin.y + px(1.0)),
-        size(bounds.size.width, bounds.size.height - px(1.0)),
+        point(bounds.origin.x + px(1.0), bounds.origin.y + px(1.0)),
+        size(
+            (bounds.size.width - px(2.0)).max(px(0.0)),
+            (bounds.size.height - px(2.0)).max(px(0.0)),
+        ),
     )
 }
 
@@ -778,8 +780,14 @@ impl Element for EqGraph {
         cx: &mut App,
     ) {
         let theme = cx.global::<Theme>();
-        let panel_bg = theme.background_secondary;
-        let panel_border = theme.border_color;
+        let bg = theme.background_primary;
+        let dark = 0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5;
+        let canvas_bg = if dark {
+            rgba(0x0d121a_48)
+        } else {
+            rgba(0xffffff_42)
+        };
+        let canvas_border = meliora_ui_core::glass::rim_border(dark);
         let grid = theme.eq_grid_line;
         let grid_zero = theme.eq_grid_line_zero;
         let curve_color = theme.eq_curve;
@@ -791,50 +799,46 @@ impl Element for EqGraph {
         let dot_color = theme.eq_dot;
         let dot_selected = theme.eq_dot_selected;
         let dot_disabled = theme.eq_dot_disabled;
-        let elevated_bg = theme.elevated_background;
-        let elevated_border = theme.elevated_border_color;
 
         let plot = prepaint.plot;
+        let canvas_radii = Corners::all(px(14.0)).clamp_radii_for_quad_size(bounds.size);
 
-        // 与窗口边缘齐平：直角，只有上边框把它与上方的分区标题分开
+        // 柔和半透明液态玻璃画布：让底层实时液态玻璃折射穿透频率网格与实时频谱
         window.paint_quad(quad(
             bounds,
-            Corners::default(),
-            panel_bg,
-            Edges {
-                top: px(1.0),
-                ..Default::default()
-            },
-            panel_border,
+            canvas_radii,
+            canvas_bg,
+            Edges::all(px(1.0)),
+            canvas_border,
             BorderStyle::Solid,
         ));
 
         let plot_width: f32 = plot.size.width.into();
         let plot_height: f32 = plot.size.height.into();
-        for freq in GRID_FREQS {
-            let x = plot.origin.x + px(freq_to_x(freq, plot_width));
-            window.paint_quad(quad(
-                Bounds::new(point(x, plot.origin.y), size(px(1.0), plot.size.height)),
-                Corners::default(),
-                grid,
-                Edges::default(),
-                rgba(0x000000),
-                BorderStyle::Solid,
-            ));
-        }
-        for db in (-30..=30).step_by(6) {
-            let y = plot.origin.y + px(db_to_y(db as f32, plot_height));
-            window.paint_quad(quad(
-                Bounds::new(point(plot.origin.x, y), size(plot.size.width, px(1.0))),
-                Corners::default(),
-                if db == 0 { grid_zero } else { grid },
-                Edges::default(),
-                rgba(0x000000),
-                BorderStyle::Solid,
-            ));
-        }
-
         window.with_content_mask(Some(ContentMask { bounds: plot }), |window| {
+            for freq in GRID_FREQS {
+                let x = plot.origin.x + px(freq_to_x(freq, plot_width));
+                window.paint_quad(quad(
+                    Bounds::new(point(x, plot.origin.y), size(px(1.0), plot.size.height)),
+                    Corners::default(),
+                    grid,
+                    Edges::default(),
+                    rgba(0x000000),
+                    BorderStyle::Solid,
+                ));
+            }
+            for db in (-30..=30).step_by(6) {
+                let y = plot.origin.y + px(db_to_y(db as f32, plot_height));
+                window.paint_quad(quad(
+                    Bounds::new(point(plot.origin.x, y), size(plot.size.width, px(1.0))),
+                    Corners::default(),
+                    if db == 0 { grid_zero } else { grid },
+                    Edges::default(),
+                    rgba(0x000000),
+                    BorderStyle::Solid,
+                ));
+            }
+
             // paint_path 按值接收路径，所以每条绘制路径都是镶嵌缓存的一次克隆；
             // 缓存命中仍然省掉 PathBuilder 的反复构建，频谱暂停时也省掉重建。
             let paths = &prepaint.spectrum_paths;
@@ -961,12 +965,23 @@ impl Element for EqGraph {
 
         for readout in [&prepaint.readout, &prepaint.flash].into_iter().flatten() {
             let (line, pill) = readout;
+            let pill_radii = Corners::all(px(10.0)).clamp_radii_for_quad_size(pill.size);
+            window.paint_drop_shadows(
+                *pill,
+                pill_radii,
+                &[meliora_ui_core::glass::pill_shadow(dark)],
+            );
+            window.paint_backdrop_filter(
+                *pill,
+                pill_radii,
+                &meliora_ui_core::glass::Material::GlassPill.filters(),
+            );
             window.paint_quad(quad(
                 *pill,
-                Corners::all(px(4.0)),
-                elevated_bg,
+                pill_radii,
+                meliora_ui_core::glass::pill_tint(dark, !dark),
                 Edges::all(px(1.0)),
-                elevated_border,
+                meliora_ui_core::glass::rim_border(dark),
                 BorderStyle::Solid,
             ));
             if let Err(err) = line.paint(

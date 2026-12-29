@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use cntp_i18n::tr;
 use gpui::{
-    App, AppContext, Context, Entity, Global, IntoElement, ParentElement, Render, Styled, Window,
-    div, px,
+    App, AppContext, Context, Entity, FontWeight, Global, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgba,
 };
+use meliora_settings::SettingsGlobal;
 use nucleo::Utf32String;
 use rustc_hash::FxHashSet;
 use tracing::error;
@@ -14,12 +15,13 @@ use tracing::error;
 use crate::ui::{
     app::Pool,
     components::{
-        icons::PLAYLIST_ADD,
+        icons::{CROSS, PLAYLIST_ADD, icon},
         modal::modal,
         palette::{ExtraItem, ExtraItemProvider, FinderItemLeft, Palette, TrackList},
     },
     library_access::{LibraryAccess, is_duplicate_playlist_name, playlist_name_taken_toast},
     models::{Models, PlaylistInfoTransfer},
+    theme::Theme,
 };
 use meliora_core::toasts::emit_toast;
 use meliora_library::{
@@ -526,20 +528,147 @@ impl Render for AddToPlaylist {
         let show_read = *self.show.read(cx);
 
         if show_read {
+            use meliora_ui_core::glass;
+
             cx.update_entity(&palette, |palette, cx| {
                 palette.focus(window, cx);
             });
 
-            let weak = cx.weak_entity();
+            let sheet_theme = cx.global::<Theme>().clone();
+            let dark = {
+                let bg = sheet_theme.background_primary;
+                0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
+            };
+            let divider = if dark {
+                rgba(0xffffff_1a)
+            } else {
+                rgba(0x000000_12)
+            };
+            let pill_bg = glass::pill_tint(dark, false);
+            let pill_hover = glass::pill_hover_tint(dark, false);
+            let pill_active = glass::pill_tint(dark, true);
+            let pill_border = glass::rim_border(dark);
+            let is_zh = {
+                let lang = &cx
+                    .global::<SettingsGlobal>()
+                    .model
+                    .read(cx)
+                    .interface
+                    .language;
+                lang.is_empty() || lang.starts_with("zh")
+            };
+            let selected_count =
+                self.track_list.borrow().ids().len() + self.online_tracks.borrow().len();
+            let subtitle: SharedString = if selected_count > 1 {
+                if is_zh {
+                    format!("已选 {selected_count} 首 · 搜索歌单或输入新名称创建").into()
+                } else {
+                    format!("{selected_count} tracks · Search playlists or type a new name").into()
+                }
+            } else if is_zh {
+                "搜索已有歌单，或输入名称直接新建".into()
+            } else {
+                "Search playlists or type a name to create one".into()
+            };
+
+            let weak_exit = cx.weak_entity();
+            let show_exit = show.clone();
+            let palette_exit = palette.clone();
+            let weak_close = cx.weak_entity();
+            let show_close = show;
+            let palette_close = palette.clone();
+
             modal()
-                .child(div().w(px(550.0)).h(px(300.0)).child(palette.clone()))
+                .child(
+                    div()
+                        .w(px(500.0))
+                        .max_w_full()
+                        .h(px(360.0))
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .px(px(20.0))
+                                .pt(px(16.0))
+                                .pb(px(12.0))
+                                .border_b_1()
+                                .border_color(divider)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .min_w(px(0.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(16.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(sheet_theme.text)
+                                                .child(tr!("ADD_TO_PLAYLIST")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(sheet_theme.text_secondary)
+                                                .child(subtitle),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("add-to-playlist-close")
+                                        .size(px(26.0))
+                                        .rounded_full()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .bg(pill_bg)
+                                        .border_1()
+                                        .border_color(pill_border)
+                                        .hover(move |s| s.bg(pill_hover))
+                                        .active(move |s| s.bg(pill_active))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = weak_close.update(cx, |this, _| {
+                                                this.album_load_generation =
+                                                    this.album_load_generation.wrapping_add(1);
+                                            });
+                                            show_close.update(cx, |show, cx| {
+                                                *show = false;
+                                                cx.update_entity(&palette_close, |palette, cx| {
+                                                    palette.reset(cx);
+                                                });
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(
+                                            icon(CROSS)
+                                                .size(px(12.0))
+                                                .text_color(sheet_theme.text_secondary),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .w_full()
+                                .overflow_hidden()
+                                .child(palette),
+                        ),
+                )
                 .on_exit(move |_, cx| {
-                    let _ = weak.update(cx, |this, _| {
+                    let _ = weak_exit.update(cx, |this, _| {
                         this.album_load_generation = this.album_load_generation.wrapping_add(1);
                     });
-                    show.update(cx, |show, cx| {
+                    show_exit.update(cx, |show, cx| {
                         *show = false;
-                        cx.update_entity(&palette, |palette, cx| {
+                        cx.update_entity(&palette_exit, |palette, cx| {
                             palette.reset(cx);
                         });
                         cx.notify();

@@ -47,10 +47,11 @@ struct Published {
     // still confirm a dead host without sending commands to its successor.
     last_instance: Option<[u8; 16]>,
     quit_instance: Option<[u8; 16]>,
-    // Cached settings/EQ so edits made right before or during disconnect are
-    // restored immediately after reconnect.
+    // Cached settings/EQ/spatial so edits made right before or during disconnect
+    // are restored immediately after reconnect.
     last_settings: Option<meliora_settings::playback::PlaybackSettings>,
     last_equalizer: Option<meliora_settings::equalizer::EqualizerSettings>,
+    last_spatial: Option<meliora_settings::spatial::SpatialAudioSettings>,
 }
 
 struct CapturedCommand {
@@ -121,6 +122,21 @@ impl RemoteControl {
         anyhow::ensure!(snapshot.catalog_profile.is_some()&&snapshot.duplicate_reconcile_supported,"restart the independent core before merging duplicates");
         Ok(super::CoreDuplicateReconcileRequest{profile:self.profile.clone(),instance:snapshot.instance,source_ids})
     }
+    pub(crate) fn local_edit_handoff(&self) -> Result<super::CoreLocalEditHandoff> {
+        let state = self.state.lock_recovered();
+        let snapshot = state
+            .snapshot
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("core snapshot unavailable"))?;
+        anyhow::ensure!(
+            snapshot.local_edit_handoff_supported,
+            "restart the independent playback core to edit currently playing tracks"
+        );
+        Ok(super::CoreLocalEditHandoff {
+            profile: self.profile.clone(),
+            instance: snapshot.instance,
+        })
+    }
     pub(crate) fn shutdown_request(&self) -> Result<super::CoreShutdownRequest> {
         let mut state = self.state.lock_recovered();
         let instance = state.last_instance
@@ -151,9 +167,13 @@ impl RemoteControl {
                 PlaybackCommand::SettingsChanged(settings) => {
                     p.last_settings = Some(settings.clone());
                     p.last_equalizer = None;
+                    p.last_spatial = None;
                 }
                 PlaybackCommand::SetEqualizer(eq) => {
                     p.last_equalizer = Some(eq.clone());
+                }
+                PlaybackCommand::SetSpatialAudio(spatial) => {
+                    p.last_spatial = Some(*spatial);
                 }
                 _ => {}
             }
@@ -288,6 +308,7 @@ fn command_problem(last: &mut Option<Instant>) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CoalesceKind {
     Equalizer,
+    SpatialAudio,
     Volume,
     Seek,
     PositionBroadcast,
@@ -296,6 +317,7 @@ enum CoalesceKind {
 fn coalesce_kind(command: &PlaybackCommand) -> Option<CoalesceKind> {
     match command {
         PlaybackCommand::SetEqualizer(_) => Some(CoalesceKind::Equalizer),
+        PlaybackCommand::SetSpatialAudio(_) => Some(CoalesceKind::SpatialAudio),
         PlaybackCommand::SetVolume(_) => Some(CoalesceKind::Volume),
         PlaybackCommand::Seek(_) => Some(CoalesceKind::Seek),
         PlaybackCommand::SetPositionBroadcastActive(_) => Some(CoalesceKind::PositionBroadcast),
@@ -340,9 +362,13 @@ fn capture_raw_command(
             PlaybackCommand::SettingsChanged(settings) => {
                 p.last_settings = Some(settings.clone());
                 p.last_equalizer = None;
+                p.last_spatial = None;
             }
             PlaybackCommand::SetEqualizer(eq) => {
                 p.last_equalizer = Some(eq.clone());
+            }
+            PlaybackCommand::SetSpatialAudio(spatial) => {
+                p.last_spatial = Some(*spatial);
             }
             _ => {}
         }
@@ -587,11 +613,11 @@ pub(crate) fn attach(profile: &Path, queue: Queue) -> Result<Attached> {
                                     continue;
                                 }
                                 if !publish(update, subscription.snapshot(), &state, &events_tx, &meta_tx) { return; }
-                                // Re-push cached PlaybackSettings / EqualizerSettings so edits
-                                // made right before or during disconnect are not lost.
-                                let (cached_settings, cached_eq) = {
+                                // Re-push cached PlaybackSettings / EqualizerSettings / SpatialAudioSettings
+                                // so edits made right before or during disconnect are not lost.
+                                let (cached_settings, cached_eq, cached_spatial) = {
                                     let p = state.lock_recovered();
-                                    (p.last_settings.clone(), p.last_equalizer.clone())
+                                    (p.last_settings.clone(), p.last_equalizer.clone(), p.last_spatial)
                                 };
                                 if let Some(settings) = cached_settings
                                     && let Ok(upd) = subscription.execute(PlaybackCommand::SettingsChanged(settings))
@@ -602,6 +628,13 @@ pub(crate) fn attach(profile: &Path, queue: Queue) -> Result<Attached> {
                                 }
                                 if let Some(eq) = cached_eq
                                     && let Ok(upd) = subscription.execute(PlaybackCommand::SetEqualizer(eq))
+                                    && upd.accepted
+                                    && !publish(upd, subscription.snapshot(), &state, &events_tx, &meta_tx)
+                                {
+                                    return;
+                                }
+                                if let Some(spatial) = cached_spatial
+                                    && let Ok(upd) = subscription.execute(PlaybackCommand::SetSpatialAudio(spatial))
                                     && upd.accepted
                                     && !publish(upd, subscription.snapshot(), &state, &events_tx, &meta_tx)
                                 {
@@ -678,6 +711,7 @@ mod tests {
             system_media_owned: false,
             tray_owned: false,
             background_hotkeys_supported: false,
+            local_edit_handoff_supported: true,
             metadata: None,
             last_error: None,
             failure: None,
@@ -699,6 +733,12 @@ mod tests {
                 enabled: true,
             }],
         };
+        let spatial = |width| meliora_settings::spatial::SpatialAudioSettings {
+            enabled: true,
+            preset: meliora_settings::spatial::SpatialPreset::Custom,
+            stereo_width: width,
+            ..Default::default()
+        };
         let mut queue = VecDeque::from(vec![
             CapturedCommand { command: PlaybackCommand::SetVolume(0.1), snapshot: snap_a.clone() },
             CapturedCommand { command: PlaybackCommand::SetVolume(0.3), snapshot: snap_a.clone() },
@@ -706,6 +746,8 @@ mod tests {
             CapturedCommand { command: PlaybackCommand::Pause, snapshot: snap_a.clone() },
             CapturedCommand { command: PlaybackCommand::SetEqualizer(eq(1.0)), snapshot: snap_a.clone() },
             CapturedCommand { command: PlaybackCommand::SetEqualizer(eq(3.5)), snapshot: snap_a.clone() },
+            CapturedCommand { command: PlaybackCommand::SetSpatialAudio(spatial(1.2)), snapshot: snap_a.clone() },
+            CapturedCommand { command: PlaybackCommand::SetSpatialAudio(spatial(1.6)), snapshot: snap_a.clone() },
             CapturedCommand { command: PlaybackCommand::Seek(1.0), snapshot: snap_a.clone() },
             CapturedCommand { command: PlaybackCommand::Seek(4.5), snapshot: snap_a.clone() },
             CapturedCommand { command: PlaybackCommand::Seek(2.0), snapshot: snap_b.clone() },
@@ -716,6 +758,7 @@ mod tests {
         assert_eq!(pop_coalesced(&mut queue).unwrap().command, PlaybackCommand::SetVolume(0.7));
         assert_eq!(pop_coalesced(&mut queue).unwrap().command, PlaybackCommand::Pause);
         assert_eq!(pop_coalesced(&mut queue).unwrap().command, PlaybackCommand::SetEqualizer(eq(3.5)));
+        assert_eq!(pop_coalesced(&mut queue).unwrap().command, PlaybackCommand::SetSpatialAudio(spatial(1.6)));
         assert_eq!(pop_coalesced(&mut queue).unwrap().command, PlaybackCommand::Seek(4.5));
         assert_eq!(pop_coalesced(&mut queue).unwrap().command, PlaybackCommand::Seek(2.0));
         assert_eq!(pop_coalesced(&mut queue).unwrap().command, PlaybackCommand::Next);

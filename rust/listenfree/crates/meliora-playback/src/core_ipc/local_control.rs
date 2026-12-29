@@ -15,6 +15,7 @@ use meliora_core::source_store::SourceSelection;
 use meliora_settings::{
     equalizer::EqualizerSettings,
     playback::{PlaybackMode, PlaybackSettings},
+    spatial::SpatialAudioSettings,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -150,6 +151,9 @@ pub enum LocalControl {
     Equalizer {
         settings: EqualizerSettings,
     },
+    SpatialAudio {
+        settings: SpatialAudioSettings,
+    },
     PositionBroadcast {
         active: bool,
     },
@@ -259,6 +263,7 @@ impl LocalControl {
                     settings.audio_cache_enabled = false;
                 }
                 settings.equalizer.sanitize();
+                settings.spatial.sanitize();
                 use meliora_settings::equalizer::clamp_finite;
                 settings.replaygain.preamp_db =
                     clamp_finite(settings.replaygain.preamp_db, -6.0, 6.0, 0.0);
@@ -269,6 +274,10 @@ impl LocalControl {
             Self::Equalizer { mut settings } => {
                 settings.sanitize();
                 PlaybackCommand::SetEqualizer(settings)
+            }
+            Self::SpatialAudio { mut settings } => {
+                settings.sanitize();
+                PlaybackCommand::SetSpatialAudio(settings)
             }
             Self::PositionBroadcast { active } => {
                 PlaybackCommand::SetPositionBroadcastActive(active)
@@ -416,6 +425,23 @@ impl Request {
             P::SetEqualizer(settings) => Action::Local {
                 control: LocalControl::Equalizer { settings },
             },
+            P::SetSpatialAudio(settings) => Action::Local {
+                control: LocalControl::SpatialAudio { settings },
+            },
+            P::ResumeLocalMediaAfterEdit {
+                path,
+                expected_uid,
+                position_ms,
+                paused,
+            } => {
+                ensure!(is_local_path(&path), "non-local edit resume path");
+                Action::ResumeLocalMediaAfterEdit {
+                    path,
+                    expected_uid,
+                    position_ms,
+                    paused,
+                }
+            }
             P::SetPositionBroadcastActive(active) => Action::Local {
                 control: LocalControl::PositionBroadcast { active },
             },

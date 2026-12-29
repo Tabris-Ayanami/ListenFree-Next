@@ -619,14 +619,22 @@ where
                     .h(px(layout.cover_size))
                     .rounded(px(layout.cover_radius))
                     .overflow_hidden()
-                    .bg(cover_bg)
-                    .flex()
-                    .items_center()
-                    .justify_center()
                     .child(
-                        icon(MUSIC)
-                            .size(px(cover_icon_size))
-                            .text_color(placeholder_color),
+                        // Inset placeholder by 1px so loaded artwork never blends
+                        // over an opaque light edge along the rounded SDF boundary.
+                        div()
+                            .absolute()
+                            .inset(px(1.0))
+                            .rounded(px((layout.cover_radius - 1.0).max(0.0)))
+                            .bg(cover_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                icon(MUSIC)
+                                    .size(px(cover_icon_size))
+                                    .text_color(placeholder_color),
+                            ),
                     )
                     .when_some(self.image_path.clone(), |this, image| {
                         this.child(
@@ -893,17 +901,28 @@ where
                     .flex()
                     .child(
                         div()
+                            .relative()
                             .m_auto()
                             .w(px(22.0))
                             .h(px(22.0))
                             .rounded(px(theme.radius_sm))
-                            .bg(theme.album_art_background)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset(px(1.0))
+                                    .rounded(px((theme.radius_sm - 1.0).max(0.0)))
+                                    .bg(theme.album_art_background),
+                            )
                             .when_some(self.image_path.clone(), |div, image| {
                                 div.child(
                                     img(image)
+                                        .absolute()
+                                        .inset_0()
                                         .w(px(22.0))
                                         .h(px(22.0))
-                                        .rounded(px(theme.radius_sm)),
+                                        .rounded(px(theme.radius_sm))
+                                        .object_fit(ObjectFit::Cover),
                                 )
                             }),
                     ),

@@ -45,11 +45,11 @@ mod tests;
 use std::{rc::Rc, sync::Arc, time::Instant};
 
 use gpui::{
-    AnyElement, App, AppContext, Context, ElementId, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, ListAlignment, ListState, MouseButton, ParentElement, Render, Role, ScrollDelta,
-    ScrollHandle, ScrollStrategy, ScrollWheelEvent, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, UniformListScrollHandle, Window, anchored, deferred, div, list, point,
-    prelude::FluentBuilder, px, rgb, rgba, uniform_list,
+    AnyElement, App, AppContext, ColorExt, Context, ElementId, Entity, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton,
+    ParentElement, Render, Role, ScrollDelta, ScrollHandle, ScrollStrategy, ScrollWheelEvent,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window,
+    anchored, deferred, div, list, point, prelude::FluentBuilder, px, rgb, rgba, uniform_list,
 };
 
 use crate::ui::{
@@ -668,6 +668,24 @@ impl ListenFreeLyricsMatchDialog {
         let dx = (rect.width - w) * 0.5;
         let dy = (rect.height - h) * 0.5;
 
+        let dark = self.model.snapshot().theme.is_dark();
+        let accent = cx.global::<crate::ui::theme::Theme>().button_primary;
+        let accent_text = cx.global::<crate::ui::theme::Theme>().button_primary_text;
+        let bg_fill = if emphasized {
+            if pressed {
+                accent.opacity(0.96)
+            } else if hovered {
+                accent.opacity(0.90)
+            } else {
+                accent.opacity(if dark { 0.80 } else { 0.88 })
+            }
+        } else if pressed {
+            meliora_ui_core::glass::pill_tint(dark, true)
+        } else if hovered {
+            meliora_ui_core::glass::pill_hover_tint(dark, false)
+        } else {
+            meliora_ui_core::glass::pill_tint(dark, false)
+        };
         let mut btn = div()
             .id(id)
             .role(Role::Button)
@@ -676,10 +694,16 @@ impl ListenFreeLyricsMatchDialog {
             .top(px(rect.y + dy))
             .w(px(w))
             .h(px(h))
-            .rounded(px(layout::UI_BUTTON_RADIUS))
-            .bg(rgba(palette.button_bg_rgba(hovered, pressed)))
+            .rounded_full()
+            .backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters())
+            .shadow(vec![meliora_ui_core::glass::pill_shadow(dark)])
+            .bg(bg_fill)
             .border_1()
-            .border_color(rgba(palette.action_border_rgba))
+            .border_color(if emphasized {
+                rgba(0xffffff_48)
+            } else {
+                meliora_ui_core::glass::rim_border(dark)
+            })
             .flex()
             .items_center()
             .justify_center()
@@ -689,7 +713,11 @@ impl ListenFreeLyricsMatchDialog {
             } else {
                 FontWeight::MEDIUM
             })
-            .text_color(rgb(palette.text_primary_rgb))
+            .text_color(if emphasized {
+                accent_text
+            } else {
+                rgb(palette.text_primary_rgb).into()
+            })
             .when(!enabled, |d| {
                 d.opacity(layout::UI_BUTTON_DISABLED_OPACITY)
                     .cursor_default()
@@ -773,15 +801,43 @@ impl ListenFreeLyricsMatchDialog {
         let elem_id =
             SharedString::from(format!("lf-lyrics-match-cand-{}-{}", generation.0, row.key));
 
+        let dark = palette.text_primary_rgb > 0x80_80_80;
+        let card_bg = if selected {
+            if dark {
+                rgba(0xffffff_22)
+            } else {
+                rgba(0xffffff_cc)
+            }
+        } else if dark {
+            rgba(0xffffff_0c)
+        } else {
+            rgba(0xffffff_66)
+        };
+        let card_border = if selected {
+            rgba((palette.accent_rgb << 8) | 0xCC)
+        } else if dark {
+            rgba(0xffffff_1a)
+        } else {
+            rgba(0x1c2630_14)
+        };
         let mut card = div()
             .id(elem_id)
             .role(Role::Button)
             .w_full()
             .h(px(layout::CANDIDATE_HEIGHT))
-            .rounded(px(layout::CANDIDATE_RADIUS))
-            .bg(rgb(palette.candidate_bg(selected)))
+            .rounded(px(14.0))
+            .bg(card_bg)
             .border_1()
-            .border_color(rgb(palette.candidate_border(selected)))
+            .border_color(card_border)
+            .when(interactive && can_preview && !selected, |d| {
+                d.hover(move |s| {
+                    s.bg(if dark {
+                        rgba(0xffffff_18)
+                    } else {
+                        rgba(0xffffff_96)
+                    })
+                })
+            })
             .px(px(layout::CANDIDATE_PAD_X))
             .py(px(layout::CANDIDATE_PAD_Y))
             .overflow_hidden()
@@ -973,6 +1029,9 @@ impl ListenFreeLyricsMatchDialog {
             .items_center()
             .gap(px(layout::SOURCE_TABS_SPACING));
 
+        let dark = palette.text_primary_rgb > 0x80_80_80;
+        let accent = cx.global::<crate::ui::theme::Theme>().button_primary;
+        let accent_text = cx.global::<crate::ui::theme::Theme>().button_primary_text;
         for (idx, tab) in tabs.into_iter().enumerate() {
             let selected = tab.id == active_filter_id;
             let tab_id = tab.id.clone();
@@ -987,22 +1046,41 @@ impl ListenFreeLyricsMatchDialog {
                 .role(Role::Button)
                 .flex_shrink_0()
                 .h(px(layout::SOURCE_TAB_HEIGHT))
-                .px(px(layout::SOURCE_TAB_PAD_X))
-                .rounded(px(layout::SOURCE_TAB_RADIUS))
-                .bg(rgb(if selected {
-                    palette.accent_rgb
+                .px(px(layout::SOURCE_TAB_PAD_X + 2.0))
+                .rounded_full()
+                .backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters())
+                .shadow(vec![meliora_ui_core::glass::pill_shadow(dark)])
+                .bg(if selected {
+                    accent.opacity(if dark { 0.82 } else { 0.90 })
                 } else {
-                    palette.field_bg_rgb
-                }))
+                    meliora_ui_core::glass::pill_tint(dark, false)
+                })
+                .border_1()
+                .border_color(if selected {
+                    rgba(0xffffff_48)
+                } else {
+                    meliora_ui_core::glass::rim_border(dark)
+                })
                 .flex()
                 .items_center()
                 .justify_center()
                 .text_size(px(layout::SOURCE_TAB_FONT_SIZE))
-                .text_color(rgb(if selected {
-                    palette.tab_selected_text_rgb
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
                 } else {
-                    palette.text_secondary_rgb
-                }))
+                    FontWeight::MEDIUM
+                })
+                .text_color(if selected {
+                    accent_text
+                } else {
+                    rgb(palette.text_secondary_rgb).into()
+                })
+                .when(interactive && !selected, |d| {
+                    d.hover(move |s| {
+                        s.bg(meliora_ui_core::glass::pill_hover_tint(dark, false))
+                            .text_color(rgb(palette.text_primary_rgb))
+                    })
+                })
                 .when(interactive, |d| {
                     d.cursor_pointer()
                         .when_some(tooltip, |d, tip| d.tooltip(build_tooltip(tip)))
@@ -1100,6 +1178,7 @@ impl ListenFreeLyricsMatchDialog {
         let close_h = layout_m.close_button.height * frame.close_scale;
         let close_dx = (layout_m.close_button.width - close_w) * 0.5;
         let close_dy = (layout_m.close_button.height - close_h) * 0.5;
+        let dark = snap.theme.is_dark();
         let close_btn = div()
             .id(SharedString::from(format!(
                 "lf-lyrics-match-close-{}",
@@ -1112,9 +1191,17 @@ impl ListenFreeLyricsMatchDialog {
             .w(px(close_w))
             .h(px(close_h))
             .rounded_full()
-            .bg(rgba(
-                palette.close_bg_rgba(frame.close_hovered, frame.close_pressed),
-            ))
+            .backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters())
+            .shadow(vec![meliora_ui_core::glass::pill_shadow(dark)])
+            .border_1()
+            .border_color(meliora_ui_core::glass::rim_border(dark))
+            .bg(if frame.close_pressed {
+                meliora_ui_core::glass::pill_tint(dark, true)
+            } else if frame.close_hovered {
+                meliora_ui_core::glass::pill_hover_tint(dark, false)
+            } else {
+                meliora_ui_core::glass::pill_tint(dark, false)
+            })
             .flex()
             .items_center()
             .justify_center()
@@ -1171,11 +1258,22 @@ impl ListenFreeLyricsMatchDialog {
             .top(px(layout_m.search_input.y))
             .w(px(layout_m.search_input.width))
             .h(px(layout_m.search_input.height))
-            .rounded(px(layout::SEARCH_INPUT_RADIUS))
-            .bg(rgb(palette.field_bg_rgb))
-            .when(query_focused, |d| {
-                d.border(px(layout::SEARCH_INPUT_FOCUS_BORDER_WIDTH))
-                    .border_color(rgb(palette.accent_rgb))
+            .rounded_full()
+            .backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters())
+            .bg(if dark {
+                rgba(0xffffff_14)
+            } else {
+                rgba(0xffffff_82)
+            })
+            .border(px(if query_focused {
+                layout::SEARCH_INPUT_FOCUS_BORDER_WIDTH
+            } else {
+                1.0
+            }))
+            .border_color(if query_focused {
+                rgb(palette.accent_rgb).into()
+            } else {
+                meliora_ui_core::glass::rim_border(dark)
             })
             .pl(px(layout::SEARCH_INPUT_PAD_LEFT))
             .pr(px(layout::SEARCH_INPUT_PAD_RIGHT))
@@ -1466,10 +1564,18 @@ impl ListenFreeLyricsMatchDialog {
             .top(px(layout_m.preview_panel.y))
             .w(px(layout_m.preview_panel.width))
             .h(px(layout_m.preview_panel.height))
-            .rounded(px(layout::PREVIEW_PANEL_RADIUS))
-            .bg(rgb(palette.preview_bg_rgb))
+            .rounded(px(16.0))
+            .bg(if dark {
+                rgba(0x10161e_56)
+            } else {
+                rgba(0xffffff_68)
+            })
             .border_1()
-            .border_color(rgb(palette.preview_border_rgb))
+            .border_color(if dark {
+                rgba(0xffffff_1e)
+            } else {
+                rgba(0x1c2630_14)
+            })
             .overflow_hidden()
             .child(
                 div()
@@ -1860,13 +1966,13 @@ impl Render for ListenFreeLyricsMatchDialog {
             .flex_shrink_0()
             .w(px(scaled_w))
             .h(px(scaled_h))
-            .rounded(px(layout::POPUP_RADIUS))
+            .rounded(px(24.0))
             .overflow_hidden()
             // Shared GPU glass; foreground stays sharp and separate from the sampled backdrop.
             .backdrop_filter(meliora_ui_core::glass::Material::Sheet.filters())
             .bg(meliora_ui_core::glass::Material::Sheet.tint(palette.card_opaque_rgba()))
             .border_1()
-            .border_color(rgba(palette.card_border_rgba))
+            .border_color(meliora_ui_core::glass::rim_border(render_snap.theme.is_dark()))
             .shadow_lg()
             .flex()
             .items_center()

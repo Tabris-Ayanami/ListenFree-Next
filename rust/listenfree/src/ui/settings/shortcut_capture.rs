@@ -1107,6 +1107,8 @@ impl ShortcutSettingsSection {
         } else {
             palette.action_surface_rgba
         };
+        let dark = palette.dialog_title_rgb > 0x80_80_80;
+        let _ = bg;
         let scale = if pressed {
             layout::UI_BUTTON_PRESSED_SCALE
         } else {
@@ -1118,11 +1120,31 @@ impl ShortcutSettingsSection {
             .id(id)
             .min_w(px(layout::UI_BUTTON_MIN_WIDTH * scale))
             .h(px(h))
-            .px(px(layout::UI_BUTTON_PAD_X_TOTAL * 0.5))
-            .rounded(px(layout::UI_BUTTON_RADIUS))
-            .bg(rgba(bg))
+            .px(px(layout::UI_BUTTON_PAD_X_TOTAL * 0.5 + 4.0))
+            .rounded_full()
+            .backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters())
+            .shadow(vec![meliora_ui_core::glass::pill_shadow(dark)])
+            .bg(if emphasized {
+                if pressed {
+                    rgba(0xd64848_ee)
+                } else if hovered {
+                    rgba(0xd64848_d8)
+                } else {
+                    rgba(0xd64848_c4)
+                }
+            } else if pressed {
+                meliora_ui_core::glass::pill_tint(dark, true)
+            } else if hovered {
+                meliora_ui_core::glass::pill_hover_tint(dark, false)
+            } else {
+                meliora_ui_core::glass::pill_tint(dark, false)
+            })
             .border_1()
-            .border_color(rgba(palette.action_border_rgba))
+            .border_color(if emphasized {
+                rgba(0xffffff_48)
+            } else {
+                meliora_ui_core::glass::rim_border(dark)
+            })
             .flex()
             .items_center()
             .justify_center()
@@ -1141,7 +1163,11 @@ impl ShortcutSettingsSection {
                     } else {
                         FontWeight::MEDIUM
                     })
-                    .text_color(rgb(palette.dialog_title_rgb))
+                    .text_color(if emphasized {
+                        rgb(0xffffff)
+                    } else {
+                        rgb(palette.dialog_title_rgb)
+                    })
                     .child(label),
             )
             .into_any_element()
@@ -1239,12 +1265,12 @@ impl ShortcutSettingsSection {
                             .occlude()
                             .w(px(card_w))
                             .min_h(px(card_min_h))
-                            .rounded(px(layout::DIALOG_CARD_RADIUS))
+                            .rounded(px(24.0))
                             .p(px(layout::DIALOG_CARD_PAD))
                             .backdrop_filter(meliora_ui_core::glass::Material::Sheet.filters())
                             .bg(meliora_ui_core::glass::Material::Sheet.tint(palette.dialog_bg_rgba))
                             .border_1()
-                            .border_color(rgba(palette.dialog_border_rgba))
+                            .border_color(meliora_ui_core::glass::rim_border(palette.dialog_title_rgb > 0x80_80_80))
                             .shadow_lg()
                             .role(gpui::Role::Dialog)
                             .track_focus(&self.dialog_focus)

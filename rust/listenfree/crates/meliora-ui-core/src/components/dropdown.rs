@@ -243,9 +243,17 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Dropdown<T> {
             // QML draws the border inside its background rectangle: compensate
             // GPUI's layout border so the text stays 11px from the left and
             // chevron 9px from the right even when the focus border is 2px.
-            let border=if focused||open{2.}else{1.};
-            self.div = self.div.w(px(measured_width)).h(px(28.)).py(px(0.)).pl(px(11.-border)).pr(px(9.-border))
-                .rounded(px(8.)).gap(px(2.)).max_w_full();
+            let border = if focused || open { 1.5 } else { 1. };
+            self.div = self
+                .div
+                .w(px(measured_width))
+                .h(px(30.))
+                .py(px(0.))
+                .pl(px(12. - border))
+                .pr(px(10. - border))
+                .rounded_full()
+                .gap(px(4.))
+                .max_w_full();
         }
         let width = self.div.style().size.width;
         let selected_index = self.selected.as_ref().and_then(|v| options.iter().position(|(x,_,_)|x==v));
@@ -288,13 +296,38 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Dropdown<T> {
                 .with_transformation(Transformation::rotate(radians(std::f32::consts::PI * menu_frame.arrow)))
                 .into_any_element()
         } else { icon(CHEVRON_DOWN).size(ICON_MD).flex_shrink_0().text_color(theme.text_secondary).into_any_element() };
-        let button = self.div
-            .bg(theme.button_secondary)
-            .border_color(theme.button_secondary_border)
+        let button = self
+            .div
+            .backdrop_filter(crate::glass::Material::GlassControl.filters())
+            .shadow(vec![crate::glass::pill_shadow(dark)])
+            .bg(crate::glass::pill_tint(dark, false))
+            .border_color(crate::glass::rim_border(dark))
             .id(self.id)
-            .when(original, |d| d.bg(rgb(if dark {0x3a4650}else{0xfafafa}).mix(rgb(if dark{0x4a5661}else{0xffffff}),menu_frame.hover))
-                .border_color(rgb(if dark{0x5c6872}else{0xd9dade}).mix(rgb(if dark{0xb5bdc5}else{0x58636d}),menu_frame.focus))
-                .when(focused || open, |d| d.border_2()))
+            .when(original, |d| {
+                let base_bg = if dark {
+                    rgba(0x28323e_66)
+                } else {
+                    rgba(0xffffff_8c)
+                };
+                let hover_bg = if dark {
+                    rgba(0x3a4858_82)
+                } else {
+                    rgba(0xffffff_b8)
+                };
+                let rest_border = if dark {
+                    rgba(0xffffff_36)
+                } else {
+                    rgba(0x1c2630_24)
+                };
+                let focus_border = if dark {
+                    rgba(0xffffff_74)
+                } else {
+                    rgba(0x3b6899_7a)
+                };
+                d.bg(base_bg.mix(hover_bg, menu_frame.hover))
+                    .border_color(rest_border.mix(focus_border, menu_frame.focus))
+                    .when(focused || open, |d| d.border_color(focus_border))
+            })
             .when_some(trigger_focus.clone(), |d,focus| d.track_focus(&focus).tab_index(0).role(gpui::Role::Button))
             .child(div().flex_grow(1.0).flex_shrink(1.0).min_w_0()
                 .text_sm().line_height(px(14.0)).text_color(theme.text)
@@ -369,15 +402,15 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Dropdown<T> {
             let popup_content = div().id("dropdown-popup")
                 .w(width.unwrap_or(px(150.0).into())).max_h(px(300.))
                 .backdrop_filter(glass.filters()).bg(glass.tint_color(theme.elevated_background))
-                .border_1().border_color(theme.elevated_border_color).rounded(px(theme.radius_md))
-                .shadow_md().p(px(3.)).mt(px(4.))
+                .border_1().border_color(crate::glass::rim_border(dark)).rounded(px(14.))
+                .shadow_lg().p(px(4.)).mt(px(4.))
                 .when(original, |d| d.w(px(measured_width*scale)).h(px(popup_height)).max_h(px(popup_height))
-                    .ml(px(measured_width*(1.-scale)*0.5)).mt(px(3.-5.*(1.-menu_frame.progress)))
+                    .ml(px(measured_width*(1.-scale)*0.5)).mt(px(4.-5.*(1.-menu_frame.progress)))
                     // 5px total inset including GPUI's layout border, as in
                     // the Qt popup's painted background border and padding.
-                    .p(px((5.*scale-1.).max(0.))).rounded(px(11.*scale)).opacity(menu_frame.progress.clamp(0.,1.))
-                    .bg(glass.tint(if dark {0x38424cf2} else {0xfffffff7}))
-                    .border_color(rgb(if dark {0x66727c} else {0xd7dadd})))
+                    .p(px((5.*scale-1.).max(0.))).rounded(px(14.*scale)).opacity(menu_frame.progress.clamp(0.,1.))
+                    .bg(glass.tint(if dark {0x222a34f2} else {0xf9fbfef5}))
+                    .border_color(crate::glass::rim_border(dark)))
                 .when(open, |d| d.occlude().overflow_y_scroll().overflow_x_hidden().track_scroll(&scroll_handle)
                     .track_focus(&focus_handle).role(gpui::Role::ListBox).key_context("Dropdown")
                     .on_action({let toggle=change_open.clone();move |_:&Close,window,cx| toggle(false,window,cx)})

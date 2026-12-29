@@ -57,8 +57,8 @@ mod tests;
 use std::{rc::Rc, time::Instant};
 
 use gpui::{
-    AnyElement, App, Context, ElementId, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Render, Role, ScrollHandle, SharedString,
+    AnyElement, App, ColorExt, Context, ElementId, FocusHandle, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, Role, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point,
     prelude::FluentBuilder, px, rgb, rgba,
 };
@@ -539,24 +539,36 @@ impl OriginalTransferDialog {
         is_confirm: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let dark = palette.text_primary_rgb > 0x80_80_80;
+        let accent = cx.global::<crate::ui::theme::Theme>().button_primary;
+        let accent_text = cx.global::<crate::ui::theme::Theme>().button_primary_text;
+        let _ = bg_rgba;
         let border_w = if focused {
             layout::CHECKBOX_FOCUS_BORDER_WIDTH
         } else {
             layout::UI_BUTTON_BORDER_WIDTH
         };
         let border_color = if focused {
-            rgb(palette.accent_rgb)
+            rgb(palette.accent_rgb).into()
+        } else if emphasized {
+            rgba(0xffffff_48)
         } else {
-            rgba(palette.action_border_rgba)
+            meliora_ui_core::glass::rim_border(dark)
         };
 
         div()
             .id(id)
             .min_w(px(layout::UI_BUTTON_MIN_WIDTH * scale))
             .h(px(layout::UI_BUTTON_HEIGHT * scale))
-            .px(px(layout::UI_BUTTON_PAD_X))
-            .rounded(px(layout::UI_BUTTON_RADIUS))
-            .bg(rgba(bg_rgba))
+            .px(px(layout::UI_BUTTON_PAD_X + 4.0))
+            .rounded_full()
+            .backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters())
+            .shadow(vec![meliora_ui_core::glass::pill_shadow(dark)])
+            .bg(if emphasized {
+                accent.opacity(if dark { 0.82 } else { 0.90 })
+            } else {
+                meliora_ui_core::glass::pill_tint(dark, false)
+            })
             .border(px(border_w))
             .border_color(border_color)
             .flex()
@@ -661,7 +673,11 @@ impl OriginalTransferDialog {
                     } else {
                         FontWeight::MEDIUM
                     })
-                    .text_color(rgb(palette.text_primary_rgb))
+                    .text_color(if emphasized {
+                        accent_text
+                    } else {
+                        rgb(palette.text_primary_rgb).into()
+                    })
                     .child(label),
             )
             .into_any_element()
@@ -790,11 +806,17 @@ impl Render for OriginalTransferDialog {
             .child(categories_el);
 
         if shows_preview {
+            let dark = self.state.snapshot().theme.is_dark();
             content_col = content_col.child(
                 div()
                     .id("settings-transfer-preview")
                     .w_full()
                     .h(px(layout::PREVIEW_HEIGHT_IMPORT))
+                    .rounded(px(14.0))
+                    .p(px(10.0))
+                    .bg(if dark { rgba(0x10161e_54) } else { rgba(0xffffff_6a) })
+                    .border_1()
+                    .border_color(if dark { rgba(0xffffff_18) } else { rgba(0x1c2630_12) })
                     .overflow_y_scroll()
                     .overflow_x_hidden()
                     .track_scroll(&self.preview_scroll)
@@ -819,12 +841,12 @@ impl Render for OriginalTransferDialog {
             .w(px(card_w))
             .min_h(px(card_min_h))
             .p(px(card_inner_pad))
-            .rounded(px(layout::DIALOG_CARD_RADIUS))
+            .rounded(px(24.0))
             .overflow_hidden()
             .backdrop_filter(meliora_ui_core::glass::Material::Sheet.filters())
             .bg(meliora_ui_core::glass::Material::Sheet.tint(palette.card_bg_rgba))
             .border_1()
-            .border_color(rgba(palette.card_edge_rgba))
+            .border_color(meliora_ui_core::glass::rim_border(self.state.snapshot().theme.is_dark()))
             .shadow_lg()
             .role(Role::Dialog)
             .when(is_open, |d| {

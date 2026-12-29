@@ -103,6 +103,8 @@ impl RenderOnce for BandEditor {
             .clone();
 
         let theme = cx.global::<Theme>();
+        let bg = theme.background_primary;
+        let dark = 0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5;
         let band = self.band;
         let on_edit = self.on_edit;
 
@@ -251,16 +253,17 @@ impl RenderOnce for BandEditor {
             .id("eq-band-editor")
             .track_focus(&focus)
             .role(gpui::Role::Group)
-            .w(px(260.0))
-            .p(px(10.0))
+            .w(px(268.0))
+            .p(px(12.0))
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .bg(theme.elevated_background)
+            .rounded(px(16.0))
+            .backdrop_filter(meliora_ui_core::glass::Material::Popover.filters())
+            .bg(meliora_ui_core::glass::Material::Popover.tint_color(theme.elevated_background))
             .border_1()
-            .border_color(theme.elevated_border_color)
-            .rounded(px(theme.radius_md))
-            .shadow_md()
+            .border_color(meliora_ui_core::glass::rim_border(dark))
+            .shadow(vec![meliora_ui_core::glass::contact_shadow(dark)])
             .occlude()
             .on_mouse_down_out({
                 let on_dismiss = self.on_dismiss.clone();

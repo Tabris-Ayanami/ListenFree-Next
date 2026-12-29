@@ -12,40 +12,43 @@ pub(crate) const SIDEBAR_COLLAPSED_WIDTH: f32 = 76.0;
 pub(crate) const SIDEBAR_MIN_WIDTH: f32 = 175.0;
 /// Resizable maximum width preserved from upstream Meliora (`max_size(350.0)`).
 pub(crate) const SIDEBAR_MAX_WIDTH: f32 = 350.0;
-/// Outer horizontal margin inside the sidebar (`17px` so collapsed inner width
-/// is `76 - 2 * 17 = 42`, matching `SIDEBAR_ITEM_HEIGHT` for a 42×42 square pill).
-pub(crate) const SIDEBAR_CONTENT_MARGIN: f32 = 17.0;
-/// Navigation button height (`AppShell.qml`: `height: 42`).
-pub(crate) const SIDEBAR_ITEM_HEIGHT: f32 = 42.0;
+/// Outer horizontal margin inside the sidebar (`16px` so collapsed inner width
+/// is `76 - 2 * 16 = 44`, matching `SIDEBAR_ITEM_HEIGHT` for a 44×44 square pill).
+pub(crate) const SIDEBAR_CONTENT_MARGIN: f32 = 16.0;
+/// Navigation button height (`44px` so collapsed nav buttons, top toggle, and
+/// bottom queue cover rows form identical `44×44` squares).
+pub(crate) const SIDEBAR_ITEM_HEIGHT: f32 = 44.0;
 /// Navigation button corner radius (`AppShell.qml`: `radius: 12`).
 pub(crate) const SIDEBAR_ITEM_RADIUS: f32 = 12.0;
 /// Vertical gap between navigation items (`AppShell.qml`: `spacing: 6`).
 pub(crate) const SIDEBAR_ITEM_GAP: f32 = 6.0;
-/// Collapsed inner slot width (`76 - 2 * 17 = 42`). Every left-edge anchor in
-/// the sidebar sits centered inside this 42px band so icons and queue covers
+/// Collapsed inner slot width (`76 - 2 * 16 = 44`). Every left-edge anchor in
+/// the sidebar sits centered inside this 44px band so icons and queue covers
 /// remain at an invariant window X across the entire 216 <-> 76px tween while
 /// only the sidebar's right boundary sweeps over the labels.
 pub(crate) const SIDEBAR_COLLAPSED_INNER_WIDTH: f32 =
     SIDEBAR_COLLAPSED_WIDTH - 2.0 * SIDEBAR_CONTENT_MARGIN;
 /// Primary navigation icon size (`AppShell.qml`: `IconGlyph { width: 20; height: 20 }`).
 pub(crate) const SIDEBAR_ICON_SIZE: f32 = 20.0;
-/// Fixed nav icon left padding (`(42 - 20) / 2 = 11`, window X = 28, center = 38).
+/// Fixed nav icon left padding (`(44 - 20) / 2 = 12`, window X = 28, center = 38).
 pub(crate) const SIDEBAR_ICON_LEFT: f32 =
     (SIDEBAR_COLLAPSED_INNER_WIDTH - SIDEBAR_ICON_SIZE) / 2.0;
-/// Label starts right at the collapsed inner right edge (`11 + 20 + 11 = 42`) so
+/// Label starts right at the collapsed inner right edge (`12 + 20 + 12 = 44`) so
 /// the sweeping right edge cleanly finishes clipping text right where it stops.
 pub(crate) const SIDEBAR_LABEL_LEFT: f32 = SIDEBAR_COLLAPSED_INNER_WIDTH;
 pub(crate) const SIDEBAR_LABEL_RIGHT: f32 = 8.0;
 pub(crate) const SIDEBAR_LABEL_GAP: f32 =
     SIDEBAR_LABEL_LEFT - SIDEBAR_ICON_LEFT - SIDEBAR_ICON_SIZE;
 pub(crate) const SIDEBAR_BRAND_ICON_SIZE: f32 = 22.0;
-/// Fixed brand icon left padding (`(42 - 22) / 2 = 10`, window X = 27, center = 38).
+/// Fixed brand icon left padding (`(44 - 22) / 2 = 11`, window X = 27, center = 38).
 pub(crate) const SIDEBAR_BRAND_ICON_LEFT: f32 =
     (SIDEBAR_COLLAPSED_INNER_WIDTH - SIDEBAR_BRAND_ICON_SIZE) / 2.0;
 pub(crate) const SIDEBAR_BRAND_LABEL_GAP: f32 =
     SIDEBAR_LABEL_LEFT - SIDEBAR_BRAND_ICON_LEFT - SIDEBAR_BRAND_ICON_SIZE;
-/// Queue cover thumbnail size (`40px`) and fixed left padding (`(42 - 40) / 2 = 1`).
-pub(crate) const SIDEBAR_QUEUE_COVER_SIZE: f32 = 40.0;
+/// Queue cover thumbnail size (`36px`) and fixed left padding (`(44 - 36) / 2 = 4`),
+/// giving exact `4px` uniform padding and concentric corners (`8 + 4 = 12`) inside
+/// each `44×44` collapsed queue row.
+pub(crate) const SIDEBAR_QUEUE_COVER_SIZE: f32 = 36.0;
 pub(crate) const SIDEBAR_QUEUE_COVER_LEFT: f32 =
     (SIDEBAR_COLLAPSED_INNER_WIDTH - SIDEBAR_QUEUE_COVER_SIZE) / 2.0;
 /// Section label row height (`AppShell.qml`: `SectionLabel { height: 18 }`).
@@ -228,7 +231,7 @@ pub(crate) fn compute_sidebar_visuals(current_width: f32, collapsed: bool) -> Si
     };
     let show_labels = label_opacity > 0.01;
     let show_collapsed_pill = width <= SIDEBAR_COLLAPSED_WIDTH + 10.0;
-    // Item width always tracks the continuous inner width (182 -> 42px) so the
+    // Item width always tracks the continuous inner width (184 -> 44px) so the
     // left edge never jumps and only the right boundary glides across labels.
     let item_width = inner_width;
     SidebarVisuals {
@@ -389,11 +392,13 @@ mod tests {
         assert!(!collapsed.show_labels);
         assert_eq!(collapsed.label_opacity, 0.0);
         assert!(collapsed.show_collapsed_pill);
-        assert_eq!(collapsed.item_width, 42.0);
+        assert_eq!(collapsed.item_width, 44.0);
         assert_eq!(collapsed.item_width, SIDEBAR_ITEM_HEIGHT);
-        assert_eq!(SIDEBAR_ICON_LEFT, 11.0);
-        assert_eq!(SIDEBAR_BRAND_ICON_LEFT, 10.0);
-        assert_eq!(SIDEBAR_QUEUE_COVER_LEFT, 1.0);
+        assert_eq!(SIDEBAR_CONTENT_MARGIN, 16.0);
+        assert_eq!(SIDEBAR_ICON_LEFT, 12.0);
+        assert_eq!(SIDEBAR_BRAND_ICON_LEFT, 11.0);
+        assert_eq!(SIDEBAR_QUEUE_COVER_SIZE, 36.0);
+        assert_eq!(SIDEBAR_QUEUE_COVER_LEFT, 4.0);
         // Verify exact center alignment inside 76px sidebar with fixed left anchors.
         let inner_x = SIDEBAR_CONTENT_MARGIN;
         let inner_w = SIDEBAR_COLLAPSED_WIDTH - 2.0 * SIDEBAR_CONTENT_MARGIN;
@@ -420,7 +425,7 @@ mod tests {
         assert!(expanded.show_labels);
         assert_eq!(expanded.label_opacity, 1.0);
         assert!(!expanded.show_collapsed_pill);
-        assert_eq!(expanded.item_width, 182.0);
+        assert_eq!(expanded.item_width, 184.0);
         assert_eq!(SIDEBAR_ICON_SIZE, 20.0);
         assert_eq!(SIDEBAR_ITEM_RADIUS, 12.0);
         assert_eq!(SIDEBAR_ITEM_GAP, 6.0);
@@ -434,12 +439,12 @@ mod tests {
         for window_width in [800.0, 1000.0, 1200.0, 2560.0] {
             let sidebar = compute_sidebar_target_width(false, SIDEBAR_EXPANDED_WIDTH);
             let row = compute_sidebar_visuals(sidebar, false);
-            assert_eq!(row.item_width, 182.0);
+            assert_eq!(row.item_width, 184.0);
             let first_top = TOOLBAR_HEIGHT + SIDEBAR_BODY_TOP_INSET;
             assert_eq!(first_top, 69.0);
             let section_top = first_top + 7.0 * SIDEBAR_ITEM_HEIGHT
                 + 8.0 * SIDEBAR_ITEM_GAP + SIDEBAR_LIST_SPACER_HEIGHT;
-            assert_eq!(section_top, 419.0);
+            assert_eq!(section_top, 433.0);
             // Left anchor stays identical between expanded (216px) and collapsed (76px).
             let icon_window_x = SIDEBAR_CONTENT_MARGIN + SIDEBAR_ICON_LEFT;
             assert_eq!(icon_window_x, 28.0);

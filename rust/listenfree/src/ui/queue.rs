@@ -38,7 +38,13 @@ use meliora_playback::{interface::PlaybackInterface, queue::QueueItemData, threa
 use meliora_settings::SettingsGlobal;
 use prelude::FluentBuilder;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::Cell,
+    path::PathBuf,
+    rc::Rc,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
 use tracing::{debug, error};
 
 use super::{
@@ -57,6 +63,18 @@ const QUEUE_LIST_ID: &str = "queue";
 const QUEUE_ITEM_HEIGHT: f32 = listenfree_queue_layout::QUEUE_SLOT_HEIGHT;
 /// 队列自动跟随动画的时长。
 const QUEUE_FOLLOW_ANIMATION_DURATION: Duration = Duration::from_millis(180);
+/// 正在播放三段跳动电平的共享时间零点（单调时钟，只在实际播放且非减动效时采样）。
+static PLAYING_BARS_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// 三段相位错开的平滑正弦波高度（px），严格落在 `[4.5, 15.5]` 区间内。
+fn playing_bar_heights(elapsed_secs: f32) -> [f32; 3] {
+    const MIN_H: f32 = 4.5;
+    const MAX_H: f32 = 15.5;
+    const SPAN: f32 = MAX_H - MIN_H;
+    let wave =
+        |freq: f32, phase: f32| MIN_H + SPAN * (0.5 + 0.5 * (elapsed_secs * freq + phase).sin());
+    [wave(6.2, 0.0), wave(7.6, 2.1), wave(5.4, 4.2)]
+}
 
 /// 队列共享的选中状态。
 pub struct QueueSelection {
@@ -402,7 +420,7 @@ impl QueueItem {
 }
 
 impl Render for QueueItem {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render = crate::tally_render(crate::RenderedView::QueueRow);
         let album_id = self.item.get_db_album_id();
         let track_id = self.item.get_db_id();
@@ -745,7 +763,22 @@ impl Render for QueueItem {
                         .into_any_element()
                 });
 
-            // 封面缩略图 + 占位图标；仅正在播放态显示三段电平指示。
+            // 封面缩略图 + 内缩占位图标（消除 DirectX 圆角 SDF 边缘溢色）；
+            // 仅正在播放态显示三段电平指示，非减动效时平滑跳动，暂停/非当前零空转帧。
+            let playing_bars_heights = if is_current && is_playing {
+                if reduced_motion_enabled(cx) {
+                    Some([12.0_f32, 8.0, 14.0])
+                } else {
+                    let elapsed = PLAYING_BARS_EPOCH
+                        .get_or_init(Instant::now)
+                        .elapsed()
+                        .as_secs_f32();
+                    window.request_animation_frame();
+                    Some(playing_bar_heights(elapsed))
+                }
+            } else {
+                None
+            };
             let cover_slot = div()
                 .w(px(metrics.cover_gap_left
                     + metrics.cover_size
@@ -762,14 +795,20 @@ impl Render for QueueItem {
                         .h(px(metrics.cover_size))
                         .rounded(px(metrics.cover_radius))
                         .overflow_hidden()
-                        .bg(cover_bg)
-                        .flex()
-                        .items_center()
-                        .justify_center()
                         .child(
-                            icon(MUSIC)
-                                .size(px(cover_icon_size))
-                                .text_color(placeholder_color),
+                            div()
+                                .absolute()
+                                .inset(px(1.0))
+                                .rounded(px((metrics.cover_radius - 1.0).max(0.0)))
+                                .bg(cover_bg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    icon(MUSIC)
+                                        .size(px(cover_icon_size))
+                                        .text_color(placeholder_color),
+                                ),
                         )
                         .when_some(image_key, |div, key| {
                             div.child(
@@ -780,10 +819,10 @@ impl Render for QueueItem {
                                     .h(px(metrics.cover_size))
                                     .object_fit(ObjectFit::Cover)
                                     .rounded(px(metrics.cover_radius))
-                                    .thumb(),
+                                    .thumb_max(96),
                             )
                         })
-                        .when(is_current && is_playing, |container| {
+                        .when_some(playing_bars_heights, |container, [h1, h2, h3]| {
                             container.child(
                                 div()
                                     .absolute()
@@ -795,13 +834,13 @@ impl Render for QueueItem {
                                     .justify_center()
                                     .gap(px(2.0))
                                     .child(
-                                        div().w(px(2.5)).h(px(12.0)).rounded_full().bg(accent_text),
+                                        div().w(px(2.5)).h(px(h1)).rounded_full().bg(accent_text),
                                     )
                                     .child(
-                                        div().w(px(2.5)).h(px(8.0)).rounded_full().bg(accent_text),
+                                        div().w(px(2.5)).h(px(h2)).rounded_full().bg(accent_text),
                                     )
                                     .child(
-                                        div().w(px(2.5)).h(px(14.0)).rounded_full().bg(accent_text),
+                                        div().w(px(2.5)).h(px(h3)).rounded_full().bg(accent_text),
                                     ),
                             )
                         }),
@@ -1307,41 +1346,64 @@ fn header_pill_button(
     theme: &Theme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let bg = if !enabled {
-        theme.background_tertiary
-    } else if accent {
-        theme.button_primary
+    use meliora_ui_core::glass::{self, Material};
+
+    let base_bg = theme.background_primary;
+    let dark = if base_bg.alpha == 0.0 {
+        0.2126 * theme.text.red + 0.7152 * theme.text.green + 0.0722 * theme.text.blue > 0.5
     } else {
-        theme.button_secondary
+        0.2126 * base_bg.red + 0.7152 * base_bg.green + 0.0722 * base_bg.blue < 0.5
+    };
+
+    let bg = if !enabled {
+        glass::pill_tint(dark, false)
+    } else if accent {
+        theme.button_primary.opacity(if dark { 0.72 } else { 0.84 })
+    } else {
+        glass::pill_tint(dark, false)
     };
     let border = if !enabled {
-        theme.border_color
+        glass::rim_border(dark).opacity(0.45)
     } else if accent {
-        theme.button_primary_border
+        if dark {
+            rgba(0xffffff_54)
+        } else {
+            rgba(0xffffff_aa)
+        }
     } else {
-        theme.button_secondary_border
+        glass::rim_border(dark)
     };
     let text = if !enabled {
         theme.text_disabled
     } else if accent {
         theme.button_primary_text
     } else {
-        theme.button_secondary_text
+        theme.text
     };
     let hover_bg = if accent {
-        theme.button_primary_hover
+        theme
+            .button_primary_hover
+            .opacity(if dark { 0.84 } else { 0.92 })
     } else {
-        theme.button_secondary_hover
+        glass::pill_hover_tint(dark, false)
     };
     let hover_border = if accent {
-        theme.button_primary_border_hover
+        if dark {
+            rgba(0xffffff_72)
+        } else {
+            rgba(0xffffff_c6)
+        }
+    } else if dark {
+        rgba(0xffffff_5c)
     } else {
-        theme.button_secondary_border_hover
+        rgba(0xffffff_c0)
     };
     let active_bg = if accent {
-        theme.button_primary_active
+        theme
+            .button_primary_active
+            .opacity(if dark { 0.90 } else { 0.96 })
     } else {
-        theme.button_secondary_active
+        glass::pill_tint(dark, true)
     };
 
     let mut pill = div()
@@ -1353,11 +1415,17 @@ fn header_pill_button(
         .items_center()
         .justify_center()
         .rounded(px(listenfree_queue_layout::HEADER_PILL_RADIUS))
+        .backdrop_filter(Material::GlassPill.filters())
+        .shadow(vec![glass::pill_shadow(dark)])
         .border_1()
         .border_color(border)
         .bg(bg)
         .text_size(px(listenfree_queue_layout::HEADER_PILL_FONT_SIZE))
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(if accent {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
         .text_color(text)
         .whitespace_nowrap()
         .child(label);
@@ -2922,5 +2990,17 @@ mod tests {
             apply_multi_move(4, &[1, 3], stale_corrected),
             vec![0, 2, 1, 3]
         );
+    }
+
+    #[test]
+    fn playing_bar_heights_stay_in_bounds_and_vary_over_time() {
+        let h0 = super::playing_bar_heights(0.0);
+        let h1 = super::playing_bar_heights(0.25);
+        for bars in [h0, h1, super::playing_bar_heights(1.7)] {
+            for h in bars {
+                assert!((4.5..=15.5).contains(&h), "bar height out of bounds: {h}");
+            }
+        }
+        assert_ne!(h0, h1);
     }
 }

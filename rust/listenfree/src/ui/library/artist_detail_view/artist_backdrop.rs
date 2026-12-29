@@ -1,7 +1,15 @@
-//! Original ArtistBackdrop.qml local cover fallback and artist-list-mask.frag.
-//! Prepare one neutral, deliberately blurred artwork field off the UI thread;
-//! both the page and its list mask use the same actual texture. The remote
-//! portrait/signature path is separate and must not be represented by album art.
+//! Original ArtistBackdrop.qml editorial portrait + local cover fallback and
+//! artist-list-mask.frag.
+//!
+//! Prepares one unified full-page texture off the UI thread so both the page
+//! background and scrolling top list mask share the exact same atlas texture
+//! with zero seam:
+//! - When an Apple Music / NetEase editorial artist portrait is available:
+//!   renders a sharp, upper-third focal-framed full-bleed artist hero that
+//!   dissolves smoothly into a color-matched ambient blurred field across the
+//!   rest of the page.
+//! - Otherwise: falls back to the neutral, deliberately blurred local track/album
+//!   cover field (exact QML fallback).
 use super::hero_layout::ArtistHeroArtworkSource;
 use gpui::{prelude::FluentBuilder, *};
 use image::{DynamicImage, Frame, RgbaImage, imageops::FilterType};
@@ -16,17 +24,26 @@ use std::{
 
 pub(crate) const BASE_RGB:u32=super::hero_layout::HERO_BACKDROP_BASE_RGB;
 const FIELD_WIDTH:u32=512;
+const EDITORIAL_FIELD_WIDTH:u32=1024;
 const BLUR_FRACTION:f32=0.085;
+const EDITORIAL_BLUR_FRACTION:f32=0.070;
 const PALETTE_ALPHA:u32=180;
 const MASK_ALPHA:u32=96;
 const FADE_WIDTH:f32=super::hero_layout::LIST_MASK_FADE_WIDTH_PX;
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum SourceKind {
+    Editorial { portrait_id: u64, hero_permille: u16 },
+    Local { source: ArtistHeroArtworkSource, revision: u64 },
+}
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct Request{
-    source:ArtistHeroArtworkSource,
-    revision:u64,
-    width:u32,
-    height:u32,
+    kind: SourceKind,
+    width: u32,
+    height: u32,
 }
+
 pub(super) struct ArtistBackdrop{
     desired:Option<Request>,
     image:Option<Arc<RenderImage>>,
@@ -41,57 +58,162 @@ impl ArtistBackdrop{
         if let Some(frame)=self.image.take(){queue_orphan_tile_drop(frame)}
     }
     pub(super) fn image(&self)->Option<Arc<RenderImage>>{self.image.clone()}
-    pub(super) fn refresh(&mut self,source:Option<ArtistHeroArtworkSource>,width:f32,height:f32,cx:&mut Context<Self>){
-        let Some(source)=source else{
-            if self.desired.take().is_some()||self.image.is_some(){
-                self.task=None;self.serial.fetch_add(1,Ordering::AcqRel);
-                self.retire();cx.notify();
+    pub(super) fn refresh(
+        &mut self,
+        editorial: Option<(u64, Arc<RenderImage>)>,
+        local_source: Option<ArtistHeroArtworkSource>,
+        hero_fraction: f32,
+        width: f32,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if !width.is_finite() || !height.is_finite() || width < 1. || height < 1. {
+            return;
+        }
+        let hero_frac = if hero_fraction.is_finite() {
+            hero_fraction.clamp(0.22, 0.78)
+        } else {
+            0.46
+        };
+        let hero_permille = (hero_frac * 1000.0).round() as u16;
+
+        let (request, editorial_img) = if let Some((portrait_id, portrait)) = editorial {
+            let field_w = EDITORIAL_FIELD_WIDTH;
+            let field_h = ((field_w as f32 * height / width).round().clamp(1., 2048.)) as u32;
+            (
+                Request {
+                    kind: SourceKind::Editorial {
+                        portrait_id,
+                        hero_permille,
+                    },
+                    width: field_w,
+                    height: field_h,
+                },
+                Some(portrait),
+            )
+        } else if let Some(source) = local_source {
+            let field_w = FIELD_WIDTH;
+            let field_h = ((field_w as f32 * height / width).round().clamp(1., 2048.)) as u32;
+            (
+                Request {
+                    kind: SourceKind::Local {
+                        source,
+                        revision: local_artwork_revision(),
+                    },
+                    width: field_w,
+                    height: field_h,
+                },
+                None,
+            )
+        } else {
+            if self.desired.take().is_some() || self.image.is_some() {
+                self.task = None;
+                self.serial.fetch_add(1, Ordering::AcqRel);
+                self.retire();
+                cx.notify();
             }
             return;
         };
-        if !width.is_finite()||!height.is_finite()||width<1.||height<1.{return;}
-        // The QML source field is fixed 512-wide; quantize to the actual prepared
-        // grid instead of rebuilding for every physical window pixel.
-        let request=Request{source,revision:local_artwork_revision(),width:FIELD_WIDTH,
-            height:((FIELD_WIDTH as f32*height/width).round().clamp(1.,2048.)) as u32};
-        if self.desired==Some(request){return;}
-        let same_source=self.desired.is_some_and(|r|r.source==source&&r.revision==request.revision);
-        if !same_source{self.retire();}
-        self.desired=Some(request);
-        self.task=None;
-        let serial=self.serial.fetch_add(1,Ordering::AcqRel).wrapping_add(1);
-        let generation=self.serial.clone();
-        let pool=cx.global::<crate::ui::app::Pool>().0.clone();
-        self.task=Some(cx.spawn(async move|owner,cx|{
-            if same_source{cx.background_executor().timer(Duration::from_millis(100)).await;}
-            let worker_generation=generation.clone();
-            let work=meliora_core::RUNTIME.spawn(async move{
-                let _permit=crate::ui::global_background::BLUR_GATE.acquire().await.ok()?;
-                if worker_generation.load(Ordering::Acquire)!=serial{return None;}
-                let mut decoded=None;
-                // The foreground fallback cover also prefers its real track art
-                // over the album placeholder. Never request a remote photo here.
+
+        if self.desired == Some(request) {
+            return;
+        }
+        let same_visual_source = match (self.desired.map(|r| r.kind), request.kind) {
+            (
+                Some(SourceKind::Editorial { portrait_id: a, .. }),
+                SourceKind::Editorial { portrait_id: b, .. },
+            ) => a == b,
+            (
+                Some(SourceKind::Local { source: a, revision: ra }),
+                SourceKind::Local { source: b, revision: rb },
+            ) => a == b && ra == rb,
+            _ => false,
+        };
+        // Keep the existing local fallback backdrop on screen while upgrading to
+        // an editorial portrait so there is never an empty flash frame!
+        let upgrading_to_editorial = matches!(
+            (self.desired.map(|r| r.kind), request.kind),
+            (Some(SourceKind::Local { .. }), SourceKind::Editorial { .. })
+        );
+        if !same_visual_source && !upgrading_to_editorial {
+            self.retire();
+        }
+        self.desired = Some(request);
+        self.task = None;
+        let serial = self.serial.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let generation = self.serial.clone();
+        let pool = cx.global::<crate::ui::app::Pool>().0.clone();
+        self.task = Some(cx.spawn(async move |owner, cx| {
+            if same_visual_source {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+            }
+            let worker_generation = generation.clone();
+            let work = meliora_core::RUNTIME.spawn(async move {
+                let _permit = crate::ui::global_background::BLUR_GATE.acquire().await.ok()?;
+                if worker_generation.load(Ordering::Acquire) != serial {
+                    return None;
+                }
+                if let Some(portrait) = editorial_img {
+                    return meliora_core::RUNTIME
+                        .spawn_blocking(move || {
+                            prepare_editorial_frame(
+                                &portrait,
+                                request.width,
+                                request.height,
+                                hero_frac,
+                            )
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                }
+                let SourceKind::Local { source, .. } = request.kind else {
+                    return None;
+                };
+                let mut decoded = None;
                 for key in [
-                    source.track_id.filter(|id|*id>0).map(ManagedImageKey::Track),
-                    source.album_id.filter(|id|*id>0).map(ManagedImageKey::Album),
-                ].into_iter().flatten(){
-                    if worker_generation.load(Ordering::Acquire)!=serial{return None;}
-                    if let Ok(Some(image))=key.retrieve(pool.clone(),1024,ImageCacheMode::None).await{
-                        if usable_artwork(&image){decoded=Some(image);break;}
+                    source.track_id.filter(|id| *id > 0).map(ManagedImageKey::Track),
+                    source.album_id.filter(|id| *id > 0).map(ManagedImageKey::Album),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if worker_generation.load(Ordering::Acquire) != serial {
+                        return None;
+                    }
+                    if let Ok(Some(image)) = key.retrieve(pool.clone(), 1024, ImageCacheMode::None).await {
+                        if usable_artwork(&image) {
+                            decoded = Some(image);
+                            break;
+                        }
                     }
                 }
-                let image=decoded?;
-                if worker_generation.load(Ordering::Acquire)!=serial{return None;}
-                meliora_core::RUNTIME.spawn_blocking(move||prepare_frame(&image,request.width,request.height))
-                    .await.ok().flatten()
+                let image = decoded?;
+                if worker_generation.load(Ordering::Acquire) != serial {
+                    return None;
+                }
+                meliora_core::RUNTIME
+                    .spawn_blocking(move || prepare_frame(&image, request.width, request.height))
+                    .await
+                    .ok()
+                    .flatten()
             });
-            let frame=work.await.ok().flatten();
-            let _=owner.update(cx,|this,cx|{
-                if this.desired!=Some(request)||this.serial.load(Ordering::Acquire)!=serial{return;}
-                this.task=None;
-                this.retire();
-                this.image=frame;
-                cx.notify();
+            let frame = work.await.ok().flatten();
+            let _ = owner.update(cx, |this, cx| {
+                if this.desired != Some(request) || this.serial.load(Ordering::Acquire) != serial {
+                    return;
+                }
+                this.task = None;
+                if let Some(frame) = frame {
+                    this.retire();
+                    this.image = Some(frame);
+                    cx.notify();
+                } else if !upgrading_to_editorial {
+                    this.retire();
+                    cx.notify();
+                }
             });
         }));
     }
@@ -105,6 +227,124 @@ fn usable_artwork(image:&RenderImage)->bool{
     let dims=image.size(0);
     (dims.width.0>1||dims.height.0>1)&&image.as_bytes(0).is_some_and(|bytes|bytes.chunks_exact(4).any(|p|p[3]!=0))
 }
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-5)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Scales `src` to cover `(dst_w, dst_h)` with an upper-third vertical focal
+/// anchor (`focus_y` in `0..=1`, e.g. `0.26`) so artist portraits keep heads
+/// and faces framed cleanly inside the hero header.
+fn resize_cover_focal(src: &RgbaImage, dst_w: u32, dst_h: u32, focus_y: f32) -> RgbaImage {
+    let (sw, sh) = (src.width().max(1), src.height().max(1));
+    let scale = (dst_w as f32 / sw as f32).max(dst_h as f32 / sh as f32);
+    let scaled_w = ((sw as f32 * scale).ceil() as u32).max(dst_w);
+    let scaled_h = ((sh as f32 * scale).ceil() as u32).max(dst_h);
+    let resized = image::imageops::resize(src, scaled_w, scaled_h, FilterType::Lanczos3);
+    let crop_x = (scaled_w - dst_w) / 2;
+    let crop_y = (((scaled_h - dst_h) as f32) * focus_y.clamp(0.0, 1.0)).round() as u32;
+    let crop_y = crop_y.min(scaled_h - dst_h);
+    image::imageops::crop_imm(&resized, crop_x, crop_y, dst_w, dst_h).to_image()
+}
+
+/// Builds the full-page Apple Music / ListenFree editorial artist backdrop in
+/// BGRA order: sharp upper-third framed artist portrait across the hero zone,
+/// dissolving smoothly into a richly blurred atmospheric extension of the same
+/// portrait below, with subtle readability scrims behind the top bar and action
+/// controls.
+pub(super) fn prepare_editorial_frame(
+    image: &RenderImage,
+    width: u32,
+    height: u32,
+    hero_fraction: f32,
+) -> Option<Arc<RenderImage>> {
+    if !usable_artwork(image) || width == 0 || height == 0 {
+        return None;
+    }
+    let dims = image.size(0);
+    let mut input = RgbaImage::from_raw(
+        dims.width.0 as u32,
+        dims.height.0 as u32,
+        image.as_bytes(0)?.to_vec(),
+    )?;
+    for p in input.pixels_mut() {
+        let a = u32::from(p[3]);
+        if a < 255 {
+            for c in 0..3 {
+                p[c] = ((u32::from(p[c]) * a + 0x25 * (255 - a) + 127) / 255) as u8;
+            }
+            p[3] = 255;
+        }
+    }
+
+    // 1. Color-matched ambient field across the entire page height.
+    let sampled = image::imageops::resize(&input, 20, 20, FilterType::Triangle);
+    let mut totals = [0u32; 3];
+    for p in sampled.pixels() {
+        for c in 0..3 {
+            totals[c] += u32::from(p[c]);
+        }
+    }
+    let mean = totals.map(|total| (total + 200) / 400);
+
+    // Compute ambient blur at half resolution for fast off-thread turnaround,
+    // then upscale cleanly to `(width, height)`.
+    let amb_w = (width / 2).max(128).min(width);
+    let amb_h = (height / 2).max(128).min(height);
+    let amb_crop = resize_cover_focal(&input, amb_w, amb_h, 0.35);
+    let amb_blur = image::imageops::blur(&amb_crop, amb_w as f32 * EDITORIAL_BLUR_FRACTION);
+    let mut ambient = image::imageops::resize(&amb_blur, width, height, FilterType::Triangle);
+    for p in ambient.pixels_mut() {
+        for c in 0..3 {
+            let tinted = (u32::from(p[c]) * 145 + mean[c] * 110 + 127) / 255;
+            p[c] = ((tinted * 138 + 127) / 255) as u8;
+        }
+        p[3] = 255;
+    }
+
+    // 2. Crisp editorial portrait spanning the hero zone + soft dissolve skirt.
+    let hero_px = (height as f32 * hero_fraction.clamp(0.22, 0.78)).clamp(1.0, height as f32);
+    let sharp_h = ((hero_px * 1.18).ceil() as u32).clamp(1, height);
+    let sharp = resize_cover_focal(&input, width, sharp_h, 0.26);
+
+    let fade_start = hero_px * 0.64;
+    let fade_end = (hero_px * 1.16).min(height as f32);
+    let top_scrim_h = (hero_px * 0.20).max(24.0);
+    let action_veil_start = hero_px * 0.50;
+    let action_veil_peak = hero_px * 0.96;
+
+    for y in 0..sharp_h {
+        let yf = y as f32;
+        let sharp_weight = 1.0 - smoothstep(fade_start, fade_end, yf);
+        if sharp_weight <= 0.001 {
+            break;
+        }
+        // Subtle readability scrims: light top vignette under window bar +
+        // smooth lower-hero vignette behind Play / Signature / Favorite.
+        let top_scrim = 0.20 * (1.0 - smoothstep(0.0, top_scrim_h, yf));
+        let lower_scrim = 0.34 * smoothstep(action_veil_start, action_veil_peak, yf);
+        let darken = (1.0 - top_scrim.max(lower_scrim)).clamp(0.55, 1.0);
+        let amb_weight = 1.0 - sharp_weight;
+
+        for x in 0..width {
+            let sp = sharp.get_pixel(x, y);
+            let ap = ambient.get_pixel_mut(x, y);
+            for c in 0..3 {
+                let s_val = sp[c] as f32 * darken;
+                let a_val = ap[c] as f32;
+                ap[c] = (s_val * sharp_weight + a_val * amb_weight)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+            ap[3] = 255;
+        }
+    }
+
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(ambient)])))
+}
+
 /// BGRA is the RenderImage channel order. Neutral 20x20 whole-source mean
 /// follows artwork-palette.frag (dark < 0), not a palette fabricated from names.
 fn prepare_frame(image:&RenderImage,width:u32,height:u32)->Option<Arc<RenderImage>>{
@@ -229,5 +469,30 @@ mod tests{
         assert!(left[0]>left[2]+25&&right[2]>right[0]+25);
         assert!(middle[0]<left[0]&&middle[0]>right[0]);
         assert!(middle[2]<right[2]&&middle[2]>left[2]);
+    }
+    #[test]
+    fn editorial_backdrop_preserves_sharp_hero_and_dissolves_into_ambient_field() {
+        let source = RenderImage::new(smallvec![Frame::new(RgbaImage::from_fn(200, 120, |x, _| {
+            if x < 100 {
+                image::Rgba([230, 60, 40, 255])
+            } else {
+                image::Rgba([40, 140, 235, 255])
+            }
+        }))]);
+        let field = super::prepare_editorial_frame(&source, 256, 200, 0.48).unwrap();
+        assert_eq!(field.size(0).width.0, 256);
+        assert_eq!(field.size(0).height.0, 200);
+        let bytes = field.as_bytes(0).unwrap();
+        let px_at = |x: usize, y: usize| &bytes[(y * 256 + x) * 4..][..4];
+        // Upper hero stays crisp with strong left-vs-right color separation.
+        let hero_left = px_at(40, 40);
+        let hero_right = px_at(216, 40);
+        assert!(hero_left[0] > hero_left[2] + 60);
+        assert!(hero_right[2] > hero_right[0] + 60);
+        assert_eq!(hero_left[3], 255);
+        // Lower field is darker ambient extension for readable album cards.
+        let lower_left = px_at(40, 180);
+        assert!(lower_left[0] < hero_left[0]);
+        assert_eq!(lower_left[3], 255);
     }
 }

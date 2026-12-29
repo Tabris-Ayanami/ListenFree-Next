@@ -377,6 +377,7 @@ mod tests {
             authorized_source_profile: None,
             catalog_profile: Some(catalog),
             duplicate_reconcile_supported: true,
+            local_edit_handoff_supported: false,
             idle_power_owned: false,
             history_owned: false,
             system_media_owned: false,

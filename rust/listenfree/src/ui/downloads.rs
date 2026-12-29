@@ -12,7 +12,7 @@ use meliora_settings::SettingsGlobal;
 use serde::{Serialize,Deserialize};
 use std::{collections::{HashMap,HashSet},fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf},time::{Instant,Duration},sync::{Arc,Mutex}};
 use tokio::sync::{mpsc,watch};
-use crate::ui::{components::{button::{button,ButtonStyle},icons::{icon,PLAY,PAUSE,CROSS,FOLDER,LISTENFREE_MUSIC},
+use crate::ui::{components::{icons::{icon,PLAY,PAUSE,CROSS,FOLDER,LISTENFREE_MUSIC},
     tooltip::build_tooltip,modal::{modal,ModalActive}},library::mixed_catalog,theme::Theme};
 
 const MAX_JOBS:usize=4096;
@@ -28,6 +28,9 @@ fn toast(cx:&App,a:&'static str,b:&'static str){mixed_catalog::toast(cx,a,b);}
 pub(super) enum DownloadQuality { Standard, Medium, High, Flac, Auto }
 impl DownloadQuality {
     fn lx_value(self)->Option<&'static str>{Some(match self{Self::Standard=>"128k",Self::Medium=>"192k",Self::High=>"320k",Self::Flac=>"flac",Self::Auto=>return None})}
+    fn badge(self)->&'static str{match self{
+        Self::Standard=>"128K",Self::Medium=>"192K",Self::High=>"320K",Self::Flac=>"FLAC",Self::Auto=>"AUTO"
+    }}
     fn label(self,z:bool)->&'static str{match self{
         Self::Standard=>l(z,"标准 · MP3 · 128 kbps","Standard · MP3 · 128 kbps"),
         Self::Medium=>l(z,"高音质 · MP3 · 192 kbps","High quality · MP3 · 192 kbps"),
@@ -594,6 +597,15 @@ fn recycle_file(file:&CompletedFile)->bool{
 #[cfg(not(windows))]
 fn recycle_file(_file:&CompletedFile)->bool{false}
 
+fn is_dark_surface(theme: &Theme) -> bool {
+    let bg = theme.background_primary;
+    if bg.alpha == 0.0 {
+        0.2126 * theme.text.red + 0.7152 * theme.text.green + 0.0722 * theme.text.blue > 0.5
+    } else {
+        0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
+    }
+}
+
 fn header_pill_button(
     id: &'static str,
     label: SharedString,
@@ -601,24 +613,27 @@ fn header_pill_button(
     theme: &Theme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let bg = if enabled {
-        theme.button_secondary
-    } else {
-        theme.background_tertiary
-    };
+    use meliora_ui_core::glass::{self, Material};
+
+    let dark = is_dark_surface(theme);
+    let bg = glass::pill_tint(dark, false);
     let border = if enabled {
-        theme.button_secondary_border
+        glass::rim_border(dark)
     } else {
-        theme.border_color
+        glass::rim_border(dark).opacity(0.45)
     };
     let text = if enabled {
-        theme.button_secondary_text
+        theme.text
     } else {
         theme.text_disabled
     };
-    let hover_bg = theme.button_secondary_hover;
-    let hover_border = theme.button_secondary_border_hover;
-    let active_bg = theme.button_secondary_active;
+    let hover_bg = glass::pill_hover_tint(dark, false);
+    let hover_border = if dark {
+        rgba(0xffffff_5c)
+    } else {
+        rgba(0xffffff_c0)
+    };
+    let active_bg = glass::pill_tint(dark, true);
 
     let mut pill = div()
         .id(id)
@@ -629,6 +644,8 @@ fn header_pill_button(
         .items_center()
         .justify_center()
         .rounded(px(15.0))
+        .backdrop_filter(Material::GlassPill.filters())
+        .shadow(vec![glass::pill_shadow(dark)])
         .border_1()
         .border_color(border)
         .bg(bg)
@@ -909,7 +926,18 @@ impl Render for DownloadHost{
                         .when(count>0,|d|d.child(list))));
         }
         if let Some(picker)=self.picker.as_ref(){
+            use meliora_ui_core::glass;
             let weak=cx.weak_entity();let options=picker.specs.clone();let batch_count=picker.tracks.len();
+            let sheet_theme=cx.global::<Theme>().clone();
+            let dark=is_dark_surface(&sheet_theme);
+            let divider=if dark{rgba(0xffffff_1a)}else{rgba(0x000000_12)};
+            let group_bg=if dark{rgba(0xffffff_0c)}else{rgba(0x000000_06)};
+            let group_border=if dark{rgba(0xffffff_1c)}else{rgba(0x000000_12)};
+            let badge_bg=if dark{rgba(0xffffff_18)}else{rgba(0x000000_0c)};
+            let pill_bg=glass::pill_tint(dark,false);
+            let pill_hover=glass::pill_hover_tint(dark,false);
+            let pill_active=glass::pill_tint(dark,true);
+            let pill_border=glass::rim_border(dark);
             let picker_title:SharedString=if batch_count>1{
                 if z{format!("批量下载（{batch_count} 首）").into()}else{format!("Batch download ({batch_count} tracks)").into()}
             }else{
@@ -923,21 +951,74 @@ impl Render for DownloadHost{
                 l(z,"按当前音源声明的能力提供选项，具体歌曲以解析结果为准。","Options follow the current source declaration; the resolved track must match.").into()
             };
             root=root.child(modal().on_exit(move|_,cx|{let _=weak.update(cx,|this,cx|this.dismiss_picker(cx));})
-                .child(div().id("downloadSpecificationDialog").w(px(390.)).max_w_full().p(px(20.)).flex().flex_col().gap(px(12.))
-                    .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(picker_title))
-                    .child(div().text_size(px(12.)).child(picker_subtitle))
-                    .children(options.into_iter().map(|q|button().style(ButtonStyle::Regular).id(("download-quality",q as usize)).w_full().child(q.label(z)).on_click(cx.listener(move|this,_,_,cx|this.add(q,cx)))))
-                    .child(button().style(ButtonStyle::Regular).id("download-picker-cancel").child(l(z,"取消","Cancel")).on_click(cx.listener(|this,_,_,cx|this.dismiss_picker(cx))))));
+                .child(div().id("downloadSpecificationDialog").w(px(400.)).max_w_full().flex().flex_col()
+                    .child(div().px(px(22.)).pt(px(20.)).pb(px(14.)).flex().flex_col().gap(px(6.))
+                        .child(div().flex().items_center().justify_between().gap(px(10.))
+                            .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).text_color(sheet_theme.text).child(picker_title))
+                            .child(div().id("download-picker-close").size(px(26.)).rounded_full().flex().items_center().justify_center().cursor_pointer()
+                                .bg(pill_bg).border_1().border_color(pill_border)
+                                .hover(move|s|s.bg(pill_hover)).active(move|s|s.bg(pill_active))
+                                .on_click(cx.listener(|this,_,_,cx|this.dismiss_picker(cx)))
+                                .child(icon(CROSS).size(px(12.)).text_color(sheet_theme.text_secondary))))
+                        .child(div().text_size(px(12.)).line_height(px(17.)).text_color(sheet_theme.text_secondary).child(picker_subtitle)))
+                    .when(!options.is_empty(),|sheet|{
+                        sheet.child(div().px(px(18.)).pb(px(16.))
+                            .child(div().w_full().rounded(px(14.)).p(px(6.)).bg(group_bg).border_1().border_color(group_border).flex().flex_col().gap(px(4.))
+                                .children(options.into_iter().map(|q|
+                                    div().id(("download-quality",q as usize)).w_full().h(px(38.)).px(px(14.)).rounded(px(10.))
+                                        .flex().items_center().justify_between().gap(px(10.)).cursor_pointer()
+                                        .bg(pill_bg).border_1().border_color(pill_border.opacity(0.65))
+                                        .hover(move|s|s.bg(pill_hover).border_color(pill_border))
+                                        .active(move|s|s.bg(pill_active))
+                                        .on_click(cx.listener(move|this,_,_,cx|this.add(q,cx)))
+                                        .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(sheet_theme.text).child(q.label(z)))
+                                        .child(div().px(px(7.)).py(px(2.)).rounded_full().bg(badge_bg)
+                                            .text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(sheet_theme.text_secondary).child(q.badge()))
+                                ))))
+                    })
+                    .child(div().px(px(22.)).py(px(14.)).border_t_1().border_color(divider).flex().items_center().justify_end()
+                        .child(div().id("download-picker-cancel").h(px(32.)).px(px(18.)).rounded_full()
+                            .flex().items_center().justify_center().cursor_pointer()
+                            .bg(pill_bg).border_1().border_color(pill_border).shadow(vec![glass::pill_shadow(dark)])
+                            .hover(move|s|s.bg(pill_hover)).active(move|s|s.bg(pill_active))
+                            .text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(sheet_theme.text)
+                            .on_click(cx.listener(|this,_,_,cx|this.dismiss_picker(cx)))
+                            .child(l(z,"取消","Cancel"))))));
         }
         if self.deleting.is_some(){
+            use meliora_ui_core::glass;
             let weak=cx.weak_entity();
+            let sheet_theme=cx.global::<Theme>().clone();
+            let dark=is_dark_surface(&sheet_theme);
+            let divider=if dark{rgba(0xffffff_1a)}else{rgba(0x000000_12)};
+            let pill_bg=glass::pill_tint(dark,false);
+            let pill_hover=glass::pill_hover_tint(dark,false);
+            let pill_active=glass::pill_tint(dark,true);
+            let pill_border=glass::rim_border(dark);
+            let danger_bg=sheet_theme.button_danger.opacity(if dark{0.84}else{0.92});
+            let danger_hover=sheet_theme.button_danger_hover.opacity(if dark{0.92}else{0.98});
+            let danger_active=sheet_theme.button_danger_active;
+            let danger_border=if dark{rgba(0xffffff_44)}else{rgba(0xffffff_96)};
             root=root.child(modal().on_exit(move|_,cx|{let _=weak.update(cx,|this,cx|{this.deleting=None;cx.notify();});})
-                .child(div().id("download-delete-confirm").w(px(390.)).max_w_full().p(px(20.)).flex().flex_col().gap(px(12.))
-                    .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(l(z,"删除下载文件","Delete downloaded file")))
-                    .child(div().text_size(px(12.)).child(l(z,"将此音频移入回收站，并移除下载记录。","Move this audio to the recycle bin and remove its record.")))
-                    .child(div().flex().justify_end().gap(px(12.))
-                        .child(button().style(ButtonStyle::Regular).id("delete-download-cancel").child(l(z,"取消","Cancel")).on_click(cx.listener(|this,_,_,cx|{this.deleting=None;cx.notify();})))
-                        .child(button().style(ButtonStyle::Regular).id("delete-download-confirm").child(l(z,"删除","Delete")).on_click(cx.listener(|this,_,_,cx|this.recycle_confirmed(cx)))))));
+                .child(div().id("download-delete-confirm").w(px(390.)).max_w_full().flex().flex_col()
+                    .child(div().px(px(22.)).pt(px(20.)).pb(px(18.)).flex().flex_col().gap(px(8.))
+                        .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).text_color(sheet_theme.text).child(l(z,"删除下载文件","Delete downloaded file")))
+                        .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(sheet_theme.text_secondary).child(l(z,"将此音频移入回收站，并移除下载记录。","Move this audio to the recycle bin and remove its record."))))
+                    .child(div().px(px(22.)).py(px(14.)).border_t_1().border_color(divider).flex().items_center().justify_end().gap(px(10.))
+                        .child(div().id("delete-download-cancel").h(px(32.)).px(px(16.)).rounded_full()
+                            .flex().items_center().justify_center().cursor_pointer()
+                            .bg(pill_bg).border_1().border_color(pill_border).shadow(vec![glass::pill_shadow(dark)])
+                            .hover(move|s|s.bg(pill_hover)).active(move|s|s.bg(pill_active))
+                            .text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(sheet_theme.text)
+                            .on_click(cx.listener(|this,_,_,cx|{this.deleting=None;cx.notify();}))
+                            .child(l(z,"取消","Cancel")))
+                        .child(div().id("delete-download-confirm").h(px(32.)).px(px(18.)).rounded_full()
+                            .flex().items_center().justify_center().cursor_pointer()
+                            .bg(danger_bg).border_1().border_color(danger_border).shadow(vec![glass::pill_shadow(dark)])
+                            .hover(move|s|s.bg(danger_hover)).active(move|s|s.bg(danger_active))
+                            .text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(sheet_theme.button_danger_text)
+                            .on_click(cx.listener(|this,_,_,cx|this.recycle_confirmed(cx)))
+                            .child(l(z,"删除","Delete"))))));
         }
         root
     }

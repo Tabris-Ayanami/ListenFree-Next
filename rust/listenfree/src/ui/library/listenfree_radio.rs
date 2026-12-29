@@ -59,6 +59,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, UniformListScrollHandle, WeakEntity, Window, canvas, div,
     point, prelude::FluentBuilder, px, relative, rgb, rgba, size,
 };
+use meliora_ui_core::glass::{self, Material};
 
 use crate::ui::components::{
     icons::{
@@ -335,17 +336,24 @@ impl ListenFreeRadio {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let copy = snapshot.locale.copy();
+        let dark = palette.canvas_dark;
+        let active_border = if dark {
+            rgba(0xffffff_58)
+        } else {
+            rgba(0xffffff_cc)
+        };
+        let hover_tint = glass::pill_hover_tint(dark, false);
         let weights = self.bridge.borrow().model.slot_weights();
-        let bg_colors = self.bridge.borrow().model.slot_bg_colors();
         let slot_rects = layout::compute_source_slot_rects(pl.sources.width, weights);
         let generation = snapshot.generation;
         let allow_switch = snapshot.capabilities.allow_provider_select;
         let entity = cx.entity().downgrade();
+        let inner_pad = (layout::SOURCES_INNER_MARGIN - 1.0).max(0.0);
 
         let mut row = div()
             .absolute()
-            .left(px(layout::SOURCES_INNER_MARGIN))
-            .top(px(layout::SOURCES_INNER_MARGIN))
+            .left(px(inner_pad))
+            .top(px(inner_pad))
             .w(px((pl.sources.width - layout::SOURCES_INNER_MARGIN * 2.0).max(0.0)))
             .h(px(layout::SOURCE_SLOT_HEIGHT))
             .flex()
@@ -355,15 +363,11 @@ impl ListenFreeRadio {
             let selected = snapshot.provider == provider;
             let rect = slot_rects[idx];
             let title_rgb = if selected {
-                palette.text_primary_rgb
+                if dark { 0xFF_FF_FF } else { 0x1D_22_26 }
             } else {
                 palette.canvas_text_rgb
             };
-            let desc_rgb = if selected {
-                palette.text_secondary_rgb
-            } else {
-                palette.canvas_secondary_rgb
-            };
+            let desc_rgb = palette.canvas_secondary_rgb;
             let text_w = layout::source_text_width(rect.width);
             let ent_hover = entity.clone();
             let ent_down = entity.clone();
@@ -381,9 +385,18 @@ impl ListenFreeRadio {
                 .w(px(rect.width))
                 .h(px(rect.height))
                 .rounded(px(layout::SOURCE_SLOT_RADIUS))
-                .bg(rgba(bg_colors[idx]))
+                .when(selected, |d| {
+                    d.bg(glass::pill_tint(dark, true))
+                        .border_1()
+                        .border_color(active_border)
+                        .shadow_sm()
+                })
                 .overflow_hidden()
-                .when(allow_switch, |d| d.cursor_pointer())
+                .when(allow_switch, |d| {
+                    d.cursor_pointer().when(!selected, |d| {
+                        d.hover(move |h| h.bg(hover_tint))
+                    })
+                })
                 .when(!allow_switch, |d| d.cursor_default())
                 .on_hover(move |hovered, _, cx| {
                     let _ = ent_hover.update(cx, |this, cx| {
@@ -478,8 +491,6 @@ impl ListenFreeRadio {
             row = row.child(slot);
         }
 
-        // Exact QML tint recorded over transparent container; real backdrop glass
-        // sampling belongs to the shared material layer and is not faked here.
         div()
             .id("lf-radio-sources")
             .role(Role::Group)
@@ -488,9 +499,12 @@ impl ListenFreeRadio {
             .w(px(pl.sources.width))
             .h(px(layout::SOURCES_HEIGHT))
             .rounded(px(layout::SOURCES_RADIUS))
-            .when(meliora_ui_core::canvas_background::artwork_panel_glass(cx),|d|d.backdrop_filter(meliora_ui_core::glass::Material::Toolbar.filters()))
-            .bg(rgba(palette.sources_glass_tint_rgba))
             .overflow_hidden()
+            .backdrop_filter(Material::GlassPill.filters())
+            .bg(glass::pill_tint(dark, false))
+            .border_1()
+            .border_color(glass::rim_border(dark))
+            .shadow(vec![glass::pill_shadow(dark)])
             .child(row)
             .into_any_element()
     }
@@ -664,22 +678,29 @@ impl ListenFreeRadio {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let copy = snapshot.locale.copy();
+        let dark = palette.canvas_dark;
+        let active_border = if dark {
+            rgba(0xffffff_58)
+        } else {
+            rgba(0xffffff_cc)
+        };
+        let hover_tint = glass::pill_hover_tint(dark, false);
         let generation = snapshot.generation;
         let allow_mode = snapshot.capabilities.allow_mode_select;
-        let (indicator_x, indicator_bg, hovered_tab) = {
+        let (indicator_x, hovered_tab) = {
             let b = self.bridge.borrow();
             (
                 b.model.mode_tab_indicator_x(),
-                b.model.mode_tab_indicator_bg(),
                 b.model.hovered_mode_tab(),
             )
         };
         let entity = cx.entity().downgrade();
+        let inner_pad = (layout::MODE_TAB_OUTER_PADDING - 1.0).max(0.0);
 
         let mut cells = div()
             .absolute()
-            .left(px(layout::MODE_TAB_OUTER_PADDING))
-            .top(px(layout::MODE_TAB_OUTER_PADDING))
+            .left(px(inner_pad))
+            .top(px(inner_pad))
             .flex()
             .flex_row();
 
@@ -690,7 +711,7 @@ impl ListenFreeRadio {
             let selected = mode == effective_mode;
             let hovered = hovered_tab == Some(mode) && !selected;
             let fg_rgb = if selected {
-                palette.text_primary_rgb
+                if dark { 0xFF_FF_FF } else { 0x1D_22_26 }
             } else {
                 palette.canvas_secondary_rgb
             };
@@ -714,7 +735,7 @@ impl ListenFreeRadio {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .when(hovered, |d| d.bg(rgba(0xFF_FF_FF_24)))
+                    .when(hovered, |d| d.bg(hover_tint))
                     .when(allow_mode, |d| d.cursor_pointer())
                     .when(!allow_mode, |d| d.cursor_default())
                     .on_hover(move |yes, _, cx| {
@@ -759,17 +780,24 @@ impl ListenFreeRadio {
             .w(px(layout::MODE_TAB_TOTAL_WIDTH))
             .h(px(layout::MODE_TAB_TOTAL_HEIGHT))
             .rounded(px(layout::MODE_TAB_RADIUS))
-            .bg(rgba(palette.canvas_hover_rgba))
             .overflow_hidden()
+            .backdrop_filter(Material::GlassPill.filters())
+            .bg(glass::pill_tint(dark, false))
+            .border_1()
+            .border_color(glass::rim_border(dark))
+            .shadow(vec![glass::pill_shadow(dark)])
             .child(
                 div()
                     .absolute()
-                    .left(px(layout::MODE_TAB_OUTER_PADDING + indicator_x))
-                    .top(px(layout::MODE_TAB_OUTER_PADDING))
+                    .left(px(inner_pad + indicator_x))
+                    .top(px(inner_pad))
                     .w(px(layout::MODE_TAB_CELL_WIDTH))
                     .h(px(layout::MODE_TAB_CELL_HEIGHT))
                     .rounded(px(layout::MODE_TAB_CELL_RADIUS))
-                    .bg(rgba(indicator_bg)),
+                    .bg(glass::pill_tint(dark, true))
+                    .border_1()
+                    .border_color(active_border)
+                    .shadow_sm(),
             )
             .child(cells)
             .into_any_element()
@@ -827,6 +855,12 @@ impl ListenFreeRadio {
             .ml(px(-scroll_x))
             .child(probe);
 
+        let dark = palette.canvas_dark;
+        let active_border = if dark {
+            rgba(0xffffff_58)
+        } else {
+            rgba(0xffffff_cc)
+        };
         for (idx, cat) in categories.iter().enumerate() {
             let selected = self
                 .bridge
@@ -834,14 +868,9 @@ impl ListenFreeRadio {
                 .model
                 .is_category_selected(&cat.id);
             let fg_rgb = if selected {
-                palette.text_primary_rgb
+                if dark { 0xFF_FF_FF } else { 0x1D_22_26 }
             } else {
                 palette.canvas_text_rgb
-            };
-            let bg_rgba = if selected {
-                palette.tab_selected_rgba
-            } else {
-                palette.canvas_hover_rgba
             };
             let cat_id = cat.id.clone();
             let ent_click = entity.clone();
@@ -866,11 +895,23 @@ impl ListenFreeRadio {
                     .min_w(px(layout::CATEGORY_PILL_MIN_WIDTH))
                     .px(px(layout::CATEGORY_PILL_TEXT_PAD * 0.5))
                     .rounded(px(layout::CATEGORY_PILL_RADIUS * scale))
-                    .bg(rgba(bg_rgba))
+                    .overflow_hidden()
+                    .backdrop_filter(Material::GlassControl.filters())
+                    .bg(glass::pill_tint(dark, selected))
+                    .border_1()
+                    .border_color(if selected {
+                        active_border
+                    } else {
+                        glass::rim_border(dark)
+                    })
+                    .when(selected, |d| d.shadow_sm())
                     .flex()
                     .items_center()
                     .justify_center()
-                    .when(can_select, |d| d.cursor_pointer())
+                    .when(can_select, |d| {
+                        d.cursor_pointer()
+                            .hover(move |h| h.bg(glass::pill_hover_tint(dark, selected)))
+                    })
                     .when(!can_select, |d| d.cursor_default())
                     .on_hover(move |yes, _, cx| {
                         let _ = ent_hover.update(cx, |this, cx| {

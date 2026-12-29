@@ -144,8 +144,19 @@ impl RightSidebar {
                     .when(show_queue && show_lyrics, {
                         let show_queue_model = show_queue_model.clone();
                         let show_lyrics_model = show_lyrics_model.clone();
+                        let base_bg = theme.background_primary;
+                        let dark = if base_bg.alpha == 0.0 {
+                            0.2126 * theme.text.red
+                                + 0.7152 * theme.text.green
+                                + 0.0722 * theme.text.blue
+                                > 0.5
+                        } else {
+                            0.2126 * base_bg.red + 0.7152 * base_bg.green + 0.0722 * base_bg.blue
+                                < 0.5
+                        };
                         move |d| {
-                            // 两者同时开启时，默认呈现队列，并在顶部提供分段开关切换
+                            use meliora_ui_core::glass;
+                            // 两者同时开启时，默认呈现队列，并在顶部提供 Liquid Glass 分段开关切换
                             let queue_view = AnyView::from(queue_entity)
                                 .cached(StyleRefinement::default().size_full());
                             d.child(
@@ -160,7 +171,7 @@ impl RightSidebar {
                                             .flex()
                                             .items_center()
                                             .justify_between()
-                                            .h(px(40.0))
+                                            .h(px(42.0))
                                             .px(px(10.0))
                                             .border_b_1()
                                             .border_color(theme.border_color)
@@ -168,12 +179,14 @@ impl RightSidebar {
                                                 div()
                                                     .flex()
                                                     .items_center()
+                                                    .gap(px(2.0))
                                                     .p(px(2.5))
                                                     .rounded_full()
-                                                    .bg(theme.elevated_background)
+                                                    .backdrop_filter(Material::GlassPill.filters())
+                                                    .bg(glass::pill_tint(dark, false))
                                                     .border_1()
-                                                    .border_color(theme.elevated_border_color)
-                                                    .shadow_sm()
+                                                    .border_color(glass::rim_border(dark))
+                                                    .shadow(vec![glass::pill_shadow(dark)])
                                                     .child(
                                                         div()
                                                             .id("right-sidebar-queue-tab")
@@ -182,9 +195,15 @@ impl RightSidebar {
                                                             .rounded_full()
                                                             .text_xs()
                                                             .font_weight(FontWeight::SEMIBOLD)
-                                                            .bg(theme.button_primary)
-                                                            .text_color(theme.button_primary_text)
-                                                            .shadow_sm()
+                                                            .bg(if dark {
+                                                                rgba(0xffffff_34)
+                                                            } else {
+                                                                rgba(0xffffff_c4)
+                                                            })
+                                                            .border_1()
+                                                            .border_color(glass::rim_border(dark))
+                                                            .shadow(vec![glass::pill_shadow(dark)])
+                                                            .text_color(theme.text)
                                                             .cursor_pointer()
                                                             .child(tr!("QUEUE_TITLE")),
                                                     )
@@ -198,7 +217,12 @@ impl RightSidebar {
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .text_color(theme.text_secondary)
                                                             .cursor_pointer()
-                                                            .hover(|s| s.text_color(theme.text))
+                                                            .hover(move |s| {
+                                                                s.bg(glass::pill_hover_tint(
+                                                                    dark, false,
+                                                                ))
+                                                                .text_color(theme.text)
+                                                            })
                                                             .on_click(move |_, _, cx| {
                                                                 show_queue_model.update(
                                                                     cx,

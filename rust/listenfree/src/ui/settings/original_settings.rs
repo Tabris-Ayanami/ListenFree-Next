@@ -40,6 +40,7 @@ use meliora_library::{
     scan::{ScanEvent, ScanInterface},
 };
 use meliora_settings::{Settings, SettingsGlobal, save_settings, interface::BackgroundMode};
+use meliora_ui_core::glass::{self, Material};
 
 // Platform-only fallback when GPUI reports the native file chooser is unavailable.
 // Not a new setting: the original import/export flow still requires the same
@@ -66,9 +67,6 @@ pub(super) struct OriginalSettings {
     output_loading: bool,
     output_failed: bool,
     source: Option<Entity<SourceSettings>>,
-    source_summary_hovered: bool,
-    source_summary_color: Option<super::listenfree_source_manager::layout::ColorTrack>,
-    source_summary_clock: std::time::Instant,
     modal_focus: FocusHandle,
     sliders: std::collections::HashMap<OriginalSliderKind, Entity<OriginalSlider>>,
     slider_save: DebouncedSave,
@@ -104,41 +102,43 @@ fn zh(s: &Settings) -> bool {
     s.interface.language.is_empty() || s.interface.language.starts_with("zh")
 }
 
-/// Exact `SettingsRow.qml:163-205` pill action button (`min_w: 68, h: 30, r: 15`).
+/// Apple Liquid Glass pill action button (`min_w: 68, h: 30, rounded_full`).
 pub(super) fn action_pill(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
     is_dark: bool,
     enabled: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    let idle_bg = rgb(if is_dark { 0x3b4751 } else { 0xf8fafb });
-    let idle_border = rgb(if is_dark { 0x59656e } else { 0xd5dde2 });
-    let idle_text = rgb(if is_dark { 0xf2f5f7 } else { 0x25272a });
-    let accent = rgb(if is_dark { 0xb5bdc5 } else { 0x58636d });
-    let hover_text = rgb(if is_dark { 0x1b242c } else { 0xffffff });
+    let idle_text = rgb(if is_dark { 0xf2f5f7 } else { 0x20262b });
+    let hover_bg = glass::pill_hover_tint(is_dark, false);
+    let active_bg = glass::pill_tint(is_dark, true);
+    let rim = glass::rim_border(is_dark);
     div()
         .id(id)
         .role(gpui::Role::Button)
         .min_w(px(68.0))
         .h(px(30.0))
-        .px(px(13.0))
-        .rounded(px(15.0))
+        .px(px(14.0))
+        .rounded_full()
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
-        .bg(idle_bg)
+        .backdrop_filter(Material::GlassControl.filters())
+        .bg(glass::pill_tint(is_dark, false))
         .border_1()
-        .border_color(idle_border)
+        .border_color(rim)
+        .shadow(vec![glass::pill_shadow(is_dark)])
         .text_color(idle_text)
         .text_size(px(11.0))
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
         .when(enabled, |d| {
             d.cursor_pointer()
-                .hover(move |s| s.bg(accent).border_color(accent).text_color(hover_text))
+                .hover(move |s| s.bg(hover_bg).border_color(rim))
+                .active(move |s| s.bg(active_bg))
         })
-        .when(!enabled, |d| d.opacity(0.48))
+        .when(!enabled, |d| d.opacity(0.45))
         .child(label.into())
 }
 fn scanning(event: &ScanEvent) -> bool {
@@ -205,7 +205,6 @@ fn bool_setting(key: &str, s: &Settings) -> Option<bool> {
         "playback.transition.smart" => Some(s.playback.smart_transition),
         "playback.clearShuffleHistory" => Some(s.playback.clear_shuffle_history),
         "window.startInFullScreen" => Some(s.interface.start_in_full_screen),
-        "window.askBeforeClosing" => Some(s.interface.ask_before_closing),
         #[cfg(windows)]
         "tray.enabled" => Some(s.interface.tray_enabled),
         #[cfg(windows)]
@@ -279,7 +278,6 @@ fn toggle(key: &str, cx: &mut App) {
         "playback.transition.smart" => s.playback.smart_transition = !old,
         "playback.clearShuffleHistory" => s.playback.clear_shuffle_history = !old,
         "window.startInFullScreen" => s.interface.start_in_full_screen = !old,
-        "window.askBeforeClosing" => s.interface.ask_before_closing = !old,
         #[cfg(windows)]
         "tray.enabled" => s.interface.tray_enabled = !old,
         #[cfg(windows)]
@@ -489,9 +487,6 @@ impl OriginalSettings {
                 output_loading: false,
                 output_failed: false,
                 source: None,
-                source_summary_hovered: false,
-                source_summary_color: None,
-                source_summary_clock: std::time::Instant::now(),
                 modal_focus,
                 sliders: Default::default(),
                 slider_save: DebouncedSave::new(),
@@ -555,7 +550,14 @@ impl OriginalSettings {
         }
     }
 
-    fn startup_control(&self, r: &RowSpec, chinese: bool, p: SettingsShellPalette, cx: &mut Context<Self>) -> AnyElement {
+    fn startup_control(
+        &self,
+        r: &RowSpec,
+        chinese: bool,
+        p: SettingsShellPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let state = self.startup_registration;
         let enabled = matches!(state, Registration::Absent | Registration::Registered);
         let value = state == Registration::Registered;
@@ -569,22 +571,45 @@ impl OriginalSettings {
         } else {
             ""
         };
-        div().flex().items_center().gap(px(6.))
-            .child(div().id(key).w(px(48.)).h(px(26.)).rounded(px(13.)).flex()
-                .items_center().px(px(2.)).when(value, |d| d.justify_end())
-                .bg(rgb(if value { 0x34c759 } else if p.is_dark {0x59636c} else {0xc7c9cc}))
-                .child(div().size(px(22.)).rounded_full().bg(rgb(0xffffff)).border_1().border_color(rgba(0x00000016)))
-                .when(!enabled, |d| d.opacity(0.55))
-                .when(value, |d| d.tooltip(build_tooltip(
-                    L("已注册；实际启动由 Windows 启动应用设置控制。", "Registered; Windows startup app settings determine whether it runs.").get(chinese)
-                )))
-                .when(enabled, |d| d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+        let tooltip = value.then_some(
+            L(
+                "已注册；实际启动由 Windows 启动应用设置控制。",
+                "Registered; Windows startup app settings determine whether it runs.",
+            )
+            .get(chinese),
+        );
+        let owner = cx.entity().downgrade();
+        let switch = super::original_toggle::liquid_switch_view(
+            key,
+            r.title.get(chinese),
+            value,
+            enabled,
+            p.is_dark,
+            tooltip,
+            move |_, cx| {
+                let _ = owner.update(cx, |this, cx| {
                     let result = launch_at_login::set_enabled(!value);
                     this.startup_update_failed = result.is_err();
                     this.startup_registration = result.unwrap_or_else(|state| state);
                     cx.notify();
-                }))))
-            .when(!note.is_empty(), |d| d.child(div().text_size(px(11.)).text_color(rgb(p.canvas_secondary_rgb)).child(note)))
+                });
+            },
+            window,
+            cx,
+        );
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(switch)
+            .when(!note.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(p.canvas_secondary_rgb))
+                        .child(note),
+                )
+            })
             .into_any_element()
     }
 
@@ -951,14 +976,14 @@ impl OriginalSettings {
         };
         let busy = self.transfer_snapshot.busy;
         let owner = cx.entity().downgrade();
-        Some(modal().on_exit(move|window,cx|{let _=owner.update(cx,|this,cx|this.close_manual_transfer(window,cx));})
+        Some(modal().corner_radius(px(24.)).on_exit(move|window,cx|{let _=owner.update(cx,|this,cx|this.close_manual_transfer(window,cx));})
             .child(div().id("settings-path-fallback").w(px(460.)).max_w_full().p(px(24.))
-              .flex().flex_col().gap(px(12.)).rounded(px(22.)).bg(rgb(p.surface_rgb))
+              .flex().flex_col().gap(px(12.))
               .on_action(cx.listener(|this,_:&crate::ui::global_actions::CloseWindow,window,cx|this.close_manual_transfer(window,cx)))
               .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child(title.get(chinese)))
-              .child(div().text_size(px(13.)).child(L("系统文件选择器不可用。请输入本机 JSON 文件的绝对路径。","The system file chooser is unavailable. Enter the absolute path of a local JSON file.").get(chinese)))
+              .child(div().text_size(px(13.)).text_color(rgb(p.canvas_secondary_rgb)).child(L("系统文件选择器不可用。请输入本机 JSON 文件的绝对路径。","The system file chooser is unavailable. Enter the absolute path of a local JSON file.").get(chinese)))
               .child(manual.input.clone())
-              .when(!manual.error.is_empty(),|d|d.child(div().text_size(px(12.)).child(manual.error.clone())))
+              .when(!manual.error.is_empty(),|d|d.child(div().text_size(px(12.)).text_color(rgb(if p.is_dark { 0xff9a96 } else { 0xc74452 })).child(manual.error.clone())))
               .child(div().flex().justify_end().gap(px(10.))
                  .child(button().style(ButtonStyle::Regular).id("transfer-path-cancel")
                     .child(L("取消","Cancel").get(chinese)).when(!busy,|b|b.on_click(cx.listener(|this,_,window,cx|this.close_manual_transfer(window,cx)))))
@@ -1930,14 +1955,45 @@ impl OriginalSettings {
             }
             "about.licenses" => super::original_licenses::open(zh(self.settings.read(cx)),cx),
             "cache.resources.clear" => {
-                // Only re-creatable decoded UI resources. The existing
-                // reference/age gate retires GPU tiles after they are no
-                // longer drawable, not in the middle of a frame.
+                // Only re-creatable decoded UI resources and disk caches (MV,
+                // dynamic covers, artist visuals). The existing reference/age
+                // gate retires GPU tiles after they are no longer drawable,
+                // not in the middle of a frame.
                 crate::ui::components::managed_image::render_cache_shrink(0);
                 crate::ui::components::managed_image::backdrop_cache_shrink(0);
                 meliora_ui_core::assets::db::clear_shrunk_thumb_cache();
+                let data_dir = meliora_core::paths::data_dir();
+                let cache_dirs = [
+                    data_dir.join("cache").join("mv"),
+                    data_dir.join("cache").join("artist_visuals"),
+                    data_dir.join("cache").join("dynamic_covers"),
+                ];
+                meliora_core::RUNTIME.spawn(async move {
+                    for dir in cache_dirs {
+                        if let Ok(mut entries) = tokio::fs::read_dir(&dir).await {
+                            while let Ok(Some(entry)) = entries.next_entry().await {
+                                let path = entry.path();
+                                let is_dir = entry
+                                    .file_type()
+                                    .await
+                                    .is_ok_and(|ft| ft.is_dir());
+                                if is_dir {
+                                    let _ = tokio::fs::remove_dir_all(&path).await;
+                                } else {
+                                    let _ = tokio::fs::remove_file(&path).await;
+                                }
+                            }
+                        }
+                    }
+                });
                 meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(
-                    L("已清理可回收的界面资源缓存","Reclaimable interface resources cleared").get(zh(self.settings.read(cx))).into()));
+                    L(
+                        "已清理封面、MV、动态视觉与界面资源缓存",
+                        "Cleared artwork, MV, visual and interface resource caches",
+                    )
+                    .get(zh(self.settings.read(cx)))
+                    .into(),
+                ));
             }
             "library.clearIndex" => self.clear_library_index(window, cx),
             "playlist.clearSavedLists"=>self.clear_saved_collections(window,cx),
@@ -2122,7 +2178,7 @@ impl OriginalSettings {
         }
 
         if r.key == "app.launchAtLogin" {
-            return self.startup_control(r, chinese, p, cx);
+            return self.startup_control(r, chinese, p, window, cx);
         }
         if r.key == "audio.outputDeviceId" {
             let requested = s.playback.output_device_id.as_str();
@@ -2178,8 +2234,14 @@ impl OriginalSettings {
         if matches!(r.key,"window.closeAction"|"tray.iconStyle") && !s.interface.tray_enabled {
             let selected=select_value(r.key,s).unwrap_or("Quit");
             let label=r.options.iter().find(|o|o.value==selected).map(|o|o.label.get(chinese)).unwrap_or(r.initial.get(chinese));
-            return div().w(px(206.)).h(px(34.)).rounded(px(5.)).items_center().flex()
-                .px(px(10.)).border_1().border_color(rgba(p.divider_rgba)).opacity(0.55)
+            return div()
+                .w(px(206.)).h(px(30.)).rounded_full().items_center().flex()
+                .px(px(12.))
+                .backdrop_filter(Material::GlassControl.filters())
+                .bg(glass::pill_tint(p.is_dark, false))
+                .border_1().border_color(glass::rim_border(p.is_dark))
+                .text_size(px(11.)).text_color(rgb(p.canvas_text_rgb))
+                .opacity(0.48)
                 .child(label).into_any_element();
         }
         let toggle_value = bool_setting(r.key, s).filter(|_| {
@@ -2315,14 +2377,26 @@ impl OriginalSettings {
                 .into_any_element();
         }
         if r.key == "nowPlaying.backgroundStyle" && s.interface.now_playing_player_style==meliora_settings::interface::NowPlayingPlayerStyle::Overflow {
-            return div().w(px(206.)).h(px(34.)).rounded(px(5.)).items_center().flex()
-                .px(px(10.)).border_1().border_color(rgba(p.divider_rgba)).opacity(0.55)
+            return div()
+                .w(px(206.)).h(px(30.)).rounded_full().items_center().flex()
+                .px(px(12.))
+                .backdrop_filter(Material::GlassControl.filters())
+                .bg(glass::pill_tint(p.is_dark, false))
+                .border_1().border_color(glass::rim_border(p.is_dark))
+                .text_size(px(11.)).text_color(rgb(p.canvas_text_rgb))
+                .opacity(0.48)
                 .child(L("模糊背景", "Blurred artwork").get(chinese)).into_any_element();
         }
         if r.key == "lyrics.secondaryLineOrder" {
             let label = if s.interface.lyrics_romanization_first { L("罗马音优先", "Romanization first") } else { L("翻译优先", "Translation first") };
-            return div().w(px(206.)).h(px(34.)).rounded(px(5.)).items_center().flex()
-                .px(px(10.)).border_1().border_color(rgba(p.divider_rgba)).opacity(0.55)
+            return div()
+                .w(px(206.)).h(px(30.)).rounded_full().items_center().flex()
+                .px(px(12.))
+                .backdrop_filter(Material::GlassControl.filters())
+                .bg(glass::pill_tint(p.is_dark, false))
+                .border_1().border_color(glass::rim_border(p.is_dark))
+                .text_size(px(11.)).text_color(rgb(p.canvas_text_rgb))
+                .opacity(0.48)
                 .child(label.get(chinese)).into_any_element();
         }
         // No write-only booleans, pseudo-logins, or invented values. The
@@ -2507,13 +2581,16 @@ impl Render for OriginalSettings {
             let mut card = div()
                 .w_full()
                 .px(px(16.))
-                .py(px(1.))
-                .rounded(px(14.))
+                .py(px(2.))
+                .rounded(px(18.))
+                .backdrop_filter(Material::GlassCard.filters())
+                .bg(Material::GlassCard.tint(p.panel_rgba))
                 .border_1()
-                .border_color(rgba(p.card_border_rgba))
-                .bg(rgba(p.panel_rgba))
+                .border_color(glass::rim_border(p.is_dark))
+                .shadow(vec![glass::contact_shadow(p.is_dark)])
                 .flex()
                 .flex_col();
+            let row_divider = rgba(if p.is_dark { 0xffffff_18 } else { 0x1c2630_12 });
             let mut n = 0;
             for r in g.rows {
                 // Preserve the original per-type row visibility, including
@@ -2549,7 +2626,7 @@ impl Render for OriginalSettings {
                     for (idx, path) in s.scanning.paths.iter().enumerate() {
                         let location = path.clone();
                         if n > 0 {
-                            card = card.child(div().h(px(1.)).bg(rgba(p.divider_rgba)));
+                            card = card.child(div().h(px(1.)).bg(row_divider));
                         }
                         let btn = action_pill(
                             ("original-remove-root", idx as u64),
@@ -2573,42 +2650,93 @@ impl Render for OriginalSettings {
                     continue;
                 }
                 if n > 0 {
-                    card = card.child(div().h(px(1.)).bg(rgba(p.divider_rgba)));
+                    card = card.child(div().h(px(1.)).bg(row_divider));
                 }
                 if r.key == "source.manage" {
                     let (title,focus) = self.source.as_ref().map(|source| {
                         let source=source.read(cx); (source.selection_summary(chinese),source.manage_focus())
                     }).unwrap_or_else(|| (L("当前音源 · 读取中", "Current source · loading").get(chinese).into(),self.modal_focus.clone()));
-                    use super::listenfree_source_manager::layout::{ColorTrack,SourceManagerPalette,SUMMARY_BUTTON_COLOR_ANIM_MS};
-                    let pal=SourceManagerPalette::for_theme(p.is_dark);
-                    let target=pal.pill_bg_rgba(true,self.source_summary_hovered);
-                    let track=self.source_summary_color.get_or_insert_with(||ColorTrack::settled(pal.pill_bg_rgba(true,false)));
-                    let now=self.source_summary_clock.elapsed().as_secs_f64()*1000.;
-                    let duration=if s.interface.reduced_motion||crate::ui::util::reduced_motion_enabled(cx){0.}else{SUMMARY_BUTTON_COLOR_ANIM_MS * s.interface.motion_style.scale()};
-                    track.retarget(target,now,duration);
-                    let (button_bg,animating)=track.advance(now);
-                    if animating {window.request_animation_frame();}
-                    // QML summary card: height=64, left/right 16, gap=18,
-                    // capsule 94x32, text elided rather than wrapping.
-                    card=div().w_full().h(px(64.)).px(px(16.)).rounded(px(14.)).border_1()
-                        .border_color(rgb(pal.summary_border_rgb)).bg(rgba(pal.summary_panel_rgba))
-                        .flex().flex_col().justify_center()
-                        .child(div().w_full().flex().items_center().gap(px(18.))
-                        .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
-                            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(p.canvas_text_rgb)).truncate().child(title))
-                            .child(div().text_size(px(10.)).text_color(rgb(p.canvas_secondary_rgb)).truncate().child(r.detail.get(chinese))))
-                        .child(div().id("lf-source-manager-summary").role(gpui::Role::Button).track_focus(&focus).tab_index(0).w(px(94.)).h(px(32.)).flex_shrink_0()
-                            .rounded(px(16.)).border_1().border_color(rgb(pal.pill_border_rgb(true,self.source_summary_hovered)))
-                            .bg(rgba(button_bg)).text_color(rgb(pal.pill_text_rgb(true,self.source_summary_hovered)))
-                            .on_hover(cx.listener(|this,hovered:&bool,_,cx|{this.source_summary_hovered=*hovered;cx.notify();}))
-                            .flex().items_center().justify_center().cursor_pointer().text_size(px(11.)).font_weight(FontWeight::MEDIUM)
-                            .on_key_down(cx.listener(|this,ev:&gpui::KeyDownEvent,window,cx|{
-                                if ev.keystroke.key.eq_ignore_ascii_case("enter") {
-                                    cx.stop_propagation();this.action("source.manage",window,cx);
-                                }
-                            }))
-                            .on_click(cx.listener(|this,_,window,cx|this.action("source.manage",window,cx)))
-                            .child(r.initial.get(chinese))));
+                    let dark = p.is_dark;
+                    let hover_bg = glass::pill_hover_tint(dark, false);
+                    let active_bg = glass::pill_tint(dark, true);
+                    let rim = glass::rim_border(dark);
+                    card = div()
+                        .w_full()
+                        .h(px(66.))
+                        .px(px(16.))
+                        .rounded(px(18.))
+                        .backdrop_filter(Material::GlassCard.filters())
+                        .bg(Material::GlassCard.tint(p.panel_rgba))
+                        .border_1()
+                        .border_color(rim)
+                        .shadow(vec![glass::contact_shadow(dark)])
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap(px(18.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(p.canvas_text_rgb))
+                                                .truncate()
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(rgb(p.canvas_secondary_rgb))
+                                                .truncate()
+                                                .child(r.detail.get(chinese)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("lf-source-manager-summary")
+                                        .role(gpui::Role::Button)
+                                        .track_focus(&focus)
+                                        .tab_index(0)
+                                        .min_w(px(94.))
+                                        .h(px(32.))
+                                        .px(px(14.))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .backdrop_filter(Material::GlassControl.filters())
+                                        .bg(glass::pill_tint(dark, false))
+                                        .border_1()
+                                        .border_color(rim)
+                                        .shadow(vec![glass::pill_shadow(dark)])
+                                        .text_color(rgb(p.canvas_text_rgb))
+                                        .hover(move |s| s.bg(hover_bg).border_color(rim))
+                                        .active(move |s| s.bg(active_bg))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .whitespace_nowrap()
+                                        .on_key_down(cx.listener(|this,ev:&gpui::KeyDownEvent,window,cx|{
+                                            if ev.keystroke.key.eq_ignore_ascii_case("enter") {
+                                                cx.stop_propagation();this.action("source.manage",window,cx);
+                                            }
+                                        }))
+                                        .on_click(cx.listener(|this,_,window,cx|this.action("source.manage",window,cx)))
+                                        .child(r.initial.get(chinese)),
+                                ),
+                        );
                     n+=1;continue;
                 }
                 let title: SharedString = r.title.get(chinese).into();

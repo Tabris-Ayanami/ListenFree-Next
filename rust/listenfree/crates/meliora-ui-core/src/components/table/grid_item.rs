@@ -134,25 +134,31 @@ where
         container = with_drag_handlers(container, drag_data);
 
         let mut img_container = div()
+            .relative()
             .w_full()
             .flex_1()
             .rounded(px(theme.radius_md))
             .shadow_md()
-            .border_1()
-            .border_color(theme.border_color)
-            .bg(theme.album_art_background)
             .overflow_hidden();
 
         if let Some(image) = self.image_key.clone() {
-            img_container = img_container.child(
-                managed_image((self.id.clone(), "grid_image"), image)
-                    .thumb_max(256)
-                    .w_full()
-                    .h_full()
-                    .aspect_square()
-                    .rounded(px(theme.radius_md))
-                    .object_fit(ObjectFit::Fill),
-            );
+            img_container = img_container
+                .child(
+                    div()
+                        .absolute()
+                        .inset(px(1.0))
+                        .rounded(px((theme.radius_md - 1.0).max(0.0)))
+                        .bg(theme.album_art_background),
+                )
+                .child(
+                    managed_image((self.id.clone(), "grid_image"), image)
+                        .thumb_max(256)
+                        .w_full()
+                        .h_full()
+                        .aspect_square()
+                        .rounded(px(theme.radius_md))
+                        .object_fit(ObjectFit::Cover),
+                );
         } else {
             // 无封面或占位态：优雅的黑胶唱片浮雕与同心环光晕
             img_container = img_container.child(

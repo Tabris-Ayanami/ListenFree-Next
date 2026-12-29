@@ -97,12 +97,12 @@ impl CommentsPanel {
 
 }
 #[derive(Clone,Copy)]
-struct Palette{primary:Rgba,secondary:Rgba,muted:Rgba,divider:Rgba,border:Rgba,card:Rgba,avatar:Rgba,reply:Rgba,tab:Rgba,dark:bool}
+struct Palette{primary:Rgba,secondary:Rgba,muted:Rgba,divider:Rgba,card:Rgba,avatar:Rgba,reply:Rgba,dark:bool}
 impl Palette{fn from(cx:&App)->Self{let dark=cx.global::<Theme>().text.red>0.5;
     Self{primary:rgb(if dark{0xf3f6f8}else{0x20262b}),secondary:rgb(if dark{0xbdc6cd}else{0x68747c}),muted:rgb(if dark{0x89959f}else{0x858d93}),
-        divider:rgba(if dark{0xffffff2e}else{0x00000026}),border:rgba(if dark{0xffffff56}else{0xffffff8f}),
+        divider:rgba(if dark{0xffffff2e}else{0x00000026}),
         card:rgba(if dark{0x212935b3}else{0xeef2f7cc}),avatar:rgba(if dark{0x47748f5c}else{0x84b7d9ff}),reply:rgba(if dark{0x37424cb9}else{0xf6f6f6c8}),
-        tab:rgba(if dark{0x434f59d4}else{0xf7f8fad9}),dark}}}
+        dark}}}
 fn user_name<'a>(name:&'a str,z:bool)->&'a str{if name.trim().is_empty(){l(z,"匿名用户","Anonymous")}else{name}}
 fn avatar(id:ElementId,user:&str,art:Option<&str>,nested:bool,p:Palette,z:bool)->AnyElement{
     let d=if nested{30.}else{38.};let initial=user_name(user,z).trim().chars().next().map(|c|c.to_uppercase().collect::<String>()).unwrap_or_else(||"?".into());
@@ -138,13 +138,73 @@ impl Render for CommentsPanel {
     fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
         let p=Palette::from(cx);let z=zh(cx);let provider=self.target.as_ref().map(Target::provider);
         let duration=if reduced_motion_enabled(cx){0}else{motion_duration_ms(cx,220)};let (tab,moving)=self.shift.sample(Instant::now(),duration);if moving{window.request_animation_frame();}
-        let tabs=div().relative().w(px(120.)).h(px(34.)).rounded(px(17.)).flex_shrink_0().border_1().border_color(rgba(if p.dark{0xffffff38}else{0x0000002c})).bg(rgba(if p.dark{0x303a4366}else{0xffffff38}))
-            .child(div().absolute().left(px(2.+58.*tab)).top(px(2.)).w(px(58.)).h(px(30.)).rounded(px(15.)).bg(p.tab))
-            .child(div().absolute().left(px(2.)).top(px(2.)).flex().children([Sort::Latest,Sort::Popular].into_iter().map(|sort|{
-                div().id(if sort==Sort::Latest{"comments-latest"}else{"comments-popular"}).w(px(58.)).h(px(30.)).rounded(px(15.)).flex().items_center().justify_center().text_size(px(12.)).text_color(p.primary).cursor_pointer()
-                    .when(self.sort!=sort,|d|d.hover(|d|d.bg(rgba(0xffffff24))))
-                    .child(if sort==Sort::Latest{l(z,"最新","Latest")}else{l(z,"最热","Popular")}).on_click(cx.listener(move|this,_,_,cx|this.sort(sort,cx)))
-            })));
+        let glass_pill_filters = meliora_ui_core::glass::Material::GlassPill.filters();
+        let tabs = div()
+            .relative()
+            .w(px(124.))
+            .h(px(34.))
+            .rounded_full()
+            .flex_shrink_0()
+            .backdrop_filter(glass_pill_filters)
+            .shadow(vec![meliora_ui_core::glass::pill_shadow(p.dark)])
+            .border_1()
+            .border_color(meliora_ui_core::glass::rim_border(p.dark))
+            .bg(meliora_ui_core::glass::pill_tint(p.dark, false))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(3. + 59. * tab))
+                    .top(px(2.))
+                    .w(px(59.))
+                    .h(px(28.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(meliora_ui_core::glass::rim_border(p.dark))
+                    .bg(meliora_ui_core::glass::pill_tint(p.dark, true))
+                    .shadow(vec![meliora_ui_core::glass::pill_shadow(p.dark)]),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(3.))
+                    .top(px(2.))
+                    .flex()
+                    .children([Sort::Latest, Sort::Popular].into_iter().map(|sort| {
+                        let active = self.sort == sort;
+                        div()
+                            .id(if sort == Sort::Latest {
+                                "comments-latest"
+                            } else {
+                                "comments-popular"
+                            })
+                            .w(px(59.))
+                            .h(px(28.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if active { p.primary } else { p.secondary })
+                            .cursor_pointer()
+                            .when(!active, |d| {
+                                d.hover(|d| {
+                                    d.bg(meliora_ui_core::glass::pill_hover_tint(p.dark, false))
+                                        .text_color(p.primary)
+                                })
+                            })
+                            .child(if sort == Sort::Latest {
+                                l(z, "最新", "Latest")
+                            } else {
+                                l(z, "最热", "Popular")
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| this.sort(sort, cx)))
+                    })),
+            );
         let this=cx.entity();let weak=this.downgrade();let body=if self.rows.is_empty(){
             let text=if self.busy{l(z,"正在加载评论…","Loading comments…")}else if let Some(e)=self.error{failure_text(e,z)}else{l(z,"暂无评论","No comments")};
             div().id("comments-retry").size_full().flex().items_center().justify_center().text_size(px(13.)).text_color(p.secondary).child(text)
@@ -161,8 +221,11 @@ impl Render for CommentsPanel {
             }
         }).size_full().into_any_element()};
         // Footer is an actual list row; pagination retains measured old rows.
-        div().id("now-playing-comments").relative().size_full().rounded(px(22.)).overflow_hidden().border_1().border_color(p.border)
-            .backdrop_filter(meliora_ui_core::glass::Material::Sheet.filters()).bg(p.card)
+        div().id("now-playing-comments").relative().size_full().rounded(px(24.)).overflow_hidden()
+            .border_1().border_color(meliora_ui_core::glass::rim_border(p.dark))
+            .shadow(vec![meliora_ui_core::glass::contact_shadow(p.dark)])
+            .backdrop_filter(meliora_ui_core::glass::Material::Sheet.filters())
+            .bg(meliora_ui_core::glass::Material::Sheet.tint_color(p.card))
             .child(div().absolute().left(px(24.)).right(px(24.)).top(px(18.)).h(px(48.)).flex().items_center().justify_between().gap(px(8.))
                 .child(div().flex_1().min_w(px(0.)).text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).text_color(p.primary).text_ellipsis().child(if provider==Some(CatalogProvider::Netease){l(z,"网易云评论","NetEase comments")}else{l(z,"评论","Comments")})).child(tabs))
             .child(div().absolute().left(px(24.)).right(px(24.)).top(px(70.)).h(px(1.)).bg(p.divider))

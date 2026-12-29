@@ -102,8 +102,8 @@ impl RenderOnce for LabeledSlider {
         let track = slider()
             .id(slider_id)
             .w_full()
-            .h(px(8.0))
-            .rounded(px(theme.radius_sm))
+            .h(px(18.0))
+            .rounded_full()
             // 默认 1ms 档会让拖动期近乎每个鼠标事件都写设置模型 + notify +
             // 排保存；33ms 与其余滑条一致，并启用松手时的最终 flush
             .change_interval(SLIDER_CHANGE_INTERVAL)
@@ -122,6 +122,9 @@ impl RenderOnce for LabeledSlider {
         } else {
             track
         };
+
+        let bg = theme.background_primary;
+        let dark = 0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5;
 
         self.div
             .id(self.id)
@@ -148,12 +151,13 @@ impl RenderOnce for LabeledSlider {
                             .child(
                                 div()
                                     .text_color(theme.text)
+                                    .backdrop_filter(crate::glass::Material::GlassControl.filters())
                                     .border_1()
-                                    .border_color(theme.elevated_border_color)
-                                    .bg(theme.elevated_background)
-                                    .rounded(px(theme.radius_sm))
-                                    .px(px(6.0))
-                                    .py(px(1.0))
+                                    .border_color(crate::glass::rim_border(dark))
+                                    .bg(crate::glass::pill_tint(dark, false))
+                                    .rounded_full()
+                                    .px(px(8.0))
+                                    .py(px(1.5))
                                     .child(current_text),
                             )
                             .child(div().h(px(1.0)).w(relative(right_flex))),

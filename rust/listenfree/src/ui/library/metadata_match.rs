@@ -52,7 +52,7 @@ mod tests;
 use std::{rc::Rc, sync::Arc, time::Instant};
 
 use gpui::{
-    AnyElement, App, AppContext, Context, ElementId, Entity, FocusHandle, FontWeight,
+    AnyElement, App, AppContext, ColorExt, Context, ElementId, Entity, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, Role,
     ScrollHandle, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Subscription,
     UniformListScrollHandle, Window, anchored, deferred, div, point, prelude::FluentBuilder, px,
@@ -714,6 +714,24 @@ impl ListenFreeMetadataMatchDialog {
         let dx = (rect.width - w) * 0.5;
         let dy = (rect.height - h) * 0.5;
 
+        let dark = self.model.snapshot().theme.is_dark();
+        let accent = cx.global::<crate::ui::theme::Theme>().button_primary;
+        let accent_text = cx.global::<crate::ui::theme::Theme>().button_primary_text;
+        let bg_fill = if emphasized {
+            if pressed {
+                accent.opacity(0.96)
+            } else if hovered {
+                accent.opacity(0.90)
+            } else {
+                accent.opacity(if dark { 0.80 } else { 0.88 })
+            }
+        } else if pressed {
+            meliora_ui_core::glass::pill_tint(dark, true)
+        } else if hovered {
+            meliora_ui_core::glass::pill_hover_tint(dark, false)
+        } else {
+            meliora_ui_core::glass::pill_tint(dark, false)
+        };
         let mut btn = div()
             .id(id)
             .role(Role::Button)
@@ -722,10 +740,16 @@ impl ListenFreeMetadataMatchDialog {
             .top(px(rect.y + dy))
             .w(px(w))
             .h(px(h))
-            .rounded(px(layout::UI_BUTTON_RADIUS))
-            .bg(rgba(palette.button_bg_rgba(hovered, pressed)))
+            .rounded_full()
+            .backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters())
+            .shadow(vec![meliora_ui_core::glass::pill_shadow(dark)])
+            .bg(bg_fill)
             .border_1()
-            .border_color(rgba(palette.action_border_rgba))
+            .border_color(if emphasized {
+                rgba(0xffffff_48)
+            } else {
+                meliora_ui_core::glass::rim_border(dark)
+            })
             .flex()
             .items_center()
             .justify_center()
@@ -735,7 +759,11 @@ impl ListenFreeMetadataMatchDialog {
             } else {
                 FontWeight::MEDIUM
             })
-            .text_color(rgb(palette.text_primary_rgb))
+            .text_color(if emphasized {
+                accent_text
+            } else {
+                rgb(palette.text_primary_rgb).into()
+            })
             .when(!enabled, |d| {
                 d.opacity(layout::UI_BUTTON_DISABLED_OPACITY)
                     .cursor_default()
@@ -819,15 +847,35 @@ impl ListenFreeMetadataMatchDialog {
             generation.0, row.key
         ));
 
+        let dark = palette.text_primary_rgb > 0x80_80_80;
+        let card_bg = if selected {
+            if dark { rgba(0xffffff_22) } else { rgba(0xffffff_cc) }
+        } else if dark {
+            rgba(0xffffff_0c)
+        } else {
+            rgba(0xffffff_66)
+        };
+        let card_border = if selected {
+            rgba((palette.accent_rgb << 8) | 0xCC)
+        } else if dark {
+            rgba(0xffffff_1a)
+        } else {
+            rgba(0x1c2630_14)
+        };
         let mut card = div()
             .id(elem_id)
             .role(Role::Button)
             .w_full()
             .h(px(layout::CANDIDATE_HEIGHT))
-            .rounded(px(layout::CANDIDATE_RADIUS))
-            .bg(rgb(palette.candidate_bg(selected)))
+            .rounded(px(14.0))
+            .bg(card_bg)
             .border_1()
-            .border_color(rgb(palette.candidate_border(selected)))
+            .border_color(card_border)
+            .when(interactive && !selected, |d| {
+                d.hover(move |s| {
+                    s.bg(if dark { rgba(0xffffff_18) } else { rgba(0xffffff_96) })
+                })
+            })
             .px(px(layout::CANDIDATE_PAD_X))
             .py(px(layout::CANDIDATE_PAD_Y))
             .overflow_hidden()
@@ -923,17 +971,19 @@ impl ListenFreeMetadataMatchDialog {
             .left(px(layout::CHECKBOX_INDICATOR_X))
             .top(px(layout::CHECKBOX_INDICATOR_Y))
             .size(px(layout::CHECKBOX_INDICATOR_SIZE))
-            .rounded(px(layout::CHECKBOX_INDICATOR_RADIUS))
+            .rounded(px(6.0))
             .border_1()
             .border_color(rgb(palette.checkbox_border_rgb(checked)))
             .when(checked, |d| d.bg(rgb(palette.accent_rgb)))
             .flex()
             .items_center()
-            .justify_center()
-            .text_size(px(layout::CHECKBOX_CHECK_FONT_SIZE))
-            .text_color(rgb(palette.checkbox_check_rgb));
+            .justify_center();
         if checked {
-            indicator = indicator.child(layout::CHECKBOX_CHECK_GLYPH);
+            indicator = indicator.child(
+                icon(meliora_ui_core::components::icons::CHECK)
+                    .size(px(12.0))
+                    .text_color(rgb(palette.checkbox_check_rgb)),
+            );
         }
 
         let mut row = div()
@@ -1027,6 +1077,7 @@ impl ListenFreeMetadataMatchDialog {
         let source_focused = interactive && self.source_focus.is_focused(window);
         let menu_open = source_enabled && self.source_menu_open;
 
+        let dark = snap.theme.is_dark();
         let mut trigger = div()
             .id(SharedString::from(format!(
                 "lf-metadata-match-source-{}",
@@ -1038,13 +1089,15 @@ impl ListenFreeMetadataMatchDialog {
             .top(px(layout_m.source_combo.y))
             .w(px(layout_m.source_combo.width))
             .h(px(layout_m.source_combo.height))
-            .rounded(px(layout::SEARCH_CONTROL_RADIUS))
-            .bg(rgb(palette.input_bg_rgb))
+            .rounded_full()
+            .backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters())
+            .shadow(vec![meliora_ui_core::glass::pill_shadow(dark)])
+            .bg(meliora_ui_core::glass::pill_tint(dark, false))
             .border_1()
             .border_color(if source_focused || menu_open {
                 rgba((palette.accent_rgb << 8) | 0xff)
             } else {
-                rgba(palette.border_rgba)
+                meliora_ui_core::glass::rim_border(dark)
             })
             .pl(px(layout::SEARCH_COMBO_PAD_LEFT))
             .pr(px(layout::SEARCH_COMBO_PAD_RIGHT))
@@ -1164,11 +1217,11 @@ impl ListenFreeMetadataMatchDialog {
                     .w(px(layout_m.source_combo.width))
                     .h(px(menu_h))
                     .p(px(layout::SELECT_MENU_PAD))
-                    .rounded(px(layout::SELECT_MENU_RADIUS))
+                    .rounded(px(14.0))
                     .backdrop_filter(meliora_ui_core::glass::Material::Popover.filters())
                     .bg(meliora_ui_core::glass::Material::Popover.tint(palette.menu_bg_rgba))
                     .border_1()
-                    .border_color(rgb(palette.menu_border_rgb))
+                    .border_color(meliora_ui_core::glass::rim_border(dark))
                     .shadow_lg()
                     .on_any_mouse_down(|_, _, cx| {
                         cx.stop_propagation();
@@ -1215,6 +1268,7 @@ impl ListenFreeMetadataMatchDialog {
         let close_h = layout_m.close_button.height * frame.close_scale;
         let close_dx = (layout_m.close_button.width - close_w) * 0.5;
         let close_dy = (layout_m.close_button.height - close_h) * 0.5;
+        let dark = snap.theme.is_dark();
         let close_btn = div()
             .id(SharedString::from(format!(
                 "lf-metadata-match-close-{}",
@@ -1227,9 +1281,17 @@ impl ListenFreeMetadataMatchDialog {
             .w(px(close_w))
             .h(px(close_h))
             .rounded_full()
-            .bg(rgba(
-                palette.close_bg_rgba(frame.close_hovered, frame.close_pressed),
-            ))
+            .backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters())
+            .shadow(vec![meliora_ui_core::glass::pill_shadow(dark)])
+            .border_1()
+            .border_color(meliora_ui_core::glass::rim_border(dark))
+            .bg(if frame.close_pressed {
+                meliora_ui_core::glass::pill_tint(dark, true)
+            } else if frame.close_hovered {
+                meliora_ui_core::glass::pill_hover_tint(dark, false)
+            } else {
+                meliora_ui_core::glass::pill_tint(dark, false)
+            })
             .flex()
             .items_center()
             .justify_center()
@@ -1300,11 +1362,18 @@ impl ListenFreeMetadataMatchDialog {
                 .top(px(layout_m.search_input.y))
                 .w(px(layout_m.search_input.width))
                 .h(px(layout_m.search_input.height))
-                .rounded(px(layout::SEARCH_CONTROL_RADIUS))
-                .bg(rgb(palette.input_bg_rgb))
-                .when(query_focused, |d| {
-                    d.border(px(layout::SEARCH_QUERY_FOCUS_BORDER_WIDTH))
-                        .border_color(rgb(palette.accent_rgb))
+                .rounded_full()
+                .backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters())
+                .bg(if dark { rgba(0xffffff_14) } else { rgba(0xffffff_82) })
+                .border(px(if query_focused {
+                    layout::SEARCH_QUERY_FOCUS_BORDER_WIDTH
+                } else {
+                    1.0
+                }))
+                .border_color(if query_focused {
+                    rgb(palette.accent_rgb).into()
+                } else {
+                    meliora_ui_core::glass::rim_border(dark)
                 })
                 .pl(px(layout::SEARCH_QUERY_PAD_LEFT))
                 .pr(px(layout::SEARCH_QUERY_PAD_RIGHT))
@@ -1952,12 +2021,12 @@ impl Render for ListenFreeMetadataMatchDialog {
             .flex_shrink_0()
             .w(px(scaled_w))
             .h(px(scaled_h))
-            .rounded(px(layout::POPUP_RADIUS))
+            .rounded(px(24.0))
             .overflow_hidden()
             .backdrop_filter(meliora_ui_core::glass::Material::Sheet.filters())
             .bg(meliora_ui_core::glass::Material::Sheet.tint(palette.card_bg_rgba))
             .border_1()
-            .border_color(rgba(palette.border_rgba))
+            .border_color(meliora_ui_core::glass::rim_border(render_snap.theme.is_dark()))
             .shadow_lg()
             .flex()
             .items_center()

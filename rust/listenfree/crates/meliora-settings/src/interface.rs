@@ -343,8 +343,9 @@ pub struct InterfaceSettings {
     pub tray_enabled: bool,
     #[serde(default)]
     pub tray_icon_style: TrayIconStyle,
-    /// Original window.askBeforeClosing; only when closing would actually quit.
-    #[serde(default = "default_enabled")]
+    /// Legacy window.askBeforeClosing; retained for backward-compatible
+    /// deserialization of existing settings.json, defaults off (direct close).
+    #[serde(default)]
     pub ask_before_closing: bool,
     /// 启动时直接以托盘隐藏状态启动。
     #[serde(default)]
@@ -520,7 +521,7 @@ impl Default for InterfaceSettings {
             close_to_tray: default_close_to_tray(),
             tray_enabled: true,
             tray_icon_style: TrayIconStyle::Auto,
-            ask_before_closing: true,
+            ask_before_closing: false,
             start_minimized: false,
             backup_include_device_paths: false,
             backup_device_path_handling: default_backup_device_path_handling(),
@@ -607,8 +608,11 @@ mod original_defaults {
     #[test]
     fn original_ask_before_closing_defaults_on_and_round_trips() {
         let missing: InterfaceSettings = serde_json::from_str("{}").unwrap();
-        assert!(missing.ask_before_closing);
-        assert!(InterfaceSettings::default().ask_before_closing);
+        assert!(!missing.ask_before_closing);
+        assert!(!InterfaceSettings::default().ask_before_closing);
+        let legacy_on: InterfaceSettings = serde_json::from_str(r#"{"ask_before_closing":true}"#).unwrap();
+        let restored_on: InterfaceSettings = serde_json::from_str(&serde_json::to_string(&legacy_on).unwrap()).unwrap();
+        assert!(restored_on.ask_before_closing);
         let disabled: InterfaceSettings = serde_json::from_str(r#"{"ask_before_closing":false}"#).unwrap();
         let restored: InterfaceSettings = serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
         assert!(!restored.ask_before_closing);

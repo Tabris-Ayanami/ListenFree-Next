@@ -63,7 +63,7 @@ use tracing::error;
 use crate::ui::{
     app::Pool,
     components::{
-        button::{ButtonIntent, ButtonSize, button},
+        button::button,
         context::context,
         icons::{CROSS, FILE_EXPORT, LISTENFREE_MUSIC, LISTENFREE_REPEAT, PENCIL, PLUS, icon},
         managed_image::{ManagedImageKey, managed_image},
@@ -1133,16 +1133,22 @@ impl MyListsView {
         let image = div()
             .size(px(side))
             .rounded(px(radius))
-            .bg(rgb(0x8597a5))
             .overflow_hidden()
             .relative()
-            .flex()
-            .items_center()
-            .justify_center()
             .child(
-                icon(LISTENFREE_MUSIC)
-                    .size(px(glyph_size))
-                    .text_color(rgba(0xffffffe0)),
+                div()
+                    .absolute()
+                    .inset(px(1.0))
+                    .rounded(px((radius - 1.0).max(0.0)))
+                    .bg(rgb(0x8597a5))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        icon(LISTENFREE_MUSIC)
+                            .size(px(glyph_size))
+                            .text_color(rgba(0xffffffe0)),
+                    ),
             )
             .when_some(artwork, |this, key| {
                 this.child(
@@ -1582,26 +1588,26 @@ impl MyListsView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let glass_bg = if is_dark {
-            rgba(0xffffff1f)
-        } else {
-            rgba(0xffffff29)
-        };
-        let glass_border = if is_dark {
-            rgba(0xffffff38)
-        } else {
-            rgba(0x0000002c)
-        };
+        use meliora_ui_core::glass::{self, Material};
+
+        let glass_bg = glass::pill_tint(is_dark, false);
+        let glass_border = glass::rim_border(is_dark);
         let pill_bg = if is_dark {
-            rgba(0x434f59d4)
+            rgba(0xffffff_36)
         } else {
-            rgba(0xf7f8fad9)
+            rgba(0xffffff_c6)
         };
-        let hover_bg = rgba(0xffffff24);
+        let pill_border = if is_dark {
+            rgba(0xffffff_54)
+        } else {
+            rgba(0xffffff_cc)
+        };
+        let hover_bg = glass::pill_hover_tint(is_dark, false);
         let pill_x = layout::tab_indicator_x(self.tab_indicator_progress);
         let active_tab = self.collection_tab;
 
         let text_color = theme.text;
+        let inactive_color = theme.text_secondary;
         let mut tab_items = Vec::with_capacity(2);
         for (tab, id, label) in [
             (
@@ -1626,14 +1632,16 @@ impl MyListsView {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .when(!selected, |this| this.hover(move |s| s.bg(hover_bg)))
+                    .when(!selected, |this| {
+                        this.hover(move |s| s.bg(hover_bg).text_color(text_color))
+                    })
                     .text_size(px(layout::TAB_FONT_SIZE))
                     .font_weight(if selected {
-                        FontWeight::BOLD
+                        FontWeight::SEMIBOLD
                     } else {
                         FontWeight::MEDIUM
                     })
-                    .text_color(text_color)
+                    .text_color(if selected { text_color } else { inactive_color })
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
@@ -1652,18 +1660,11 @@ impl MyListsView {
             .w(px(layout::TAB_BAR_WIDTH))
             .h(px(layout::TAB_BAR_HEIGHT))
             .rounded(px(layout::TAB_BAR_RADIUS))
+            .backdrop_filter(Material::GlassPill.filters())
+            .shadow(vec![glass::pill_shadow(is_dark)])
             .bg(glass_bg)
             .border_1()
             .border_color(glass_border)
-            // Preserve the QML bar's diffusion/tint/radius, add the same
-            // restrained convex optical edge used on compact glass controls.
-            .backdrop_filter(vec![Filter::LiquidGlass {
-                blur: px(layout::TAB_BAR_BLUR_PX),
-                edge: px(7.0),
-                thickness: px(8.0),
-                reflection: 0.38,
-                light_x: Filter::DEFAULT_GLASS_LIGHT_X,
-            }])
             .overflow_hidden()
             .child(
                 div()
@@ -1673,7 +1674,10 @@ impl MyListsView {
                     .w(px(layout::TAB_CELL_WIDTH))
                     .h(px(layout::TAB_CELL_HEIGHT))
                     .rounded(px(layout::TAB_CELL_RADIUS))
-                    .bg(pill_bg),
+                    .bg(pill_bg)
+                    .border_1()
+                    .border_color(pill_border)
+                    .shadow(vec![glass::pill_shadow(is_dark)]),
             )
             .child(
                 div()
@@ -1688,6 +1692,8 @@ impl MyListsView {
     }
 
     fn render_name_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        use meliora_ui_core::glass;
+
         let Some(popup) = self.name_popup.as_mut() else {
             return div().into_any_element();
         };
@@ -1704,24 +1710,61 @@ impl MyListsView {
                 input.select_all(cx);
             });
         }
+        let focus_handle = self.name_input.read(cx).focus_handle();
         if should_focus {
-            let focus = self.name_input.read(cx).focus_handle();
-            focus.focus(window, cx);
+            focus_handle.focus(window, cx);
         }
+        let input_focused = focus_handle.is_focused(window);
+        let input_model = self.name_input.read(cx).input_model();
 
         // The modal sheet is an independent base-theme surface, not the
         // bright/dark palette projected onto the surrounding music canvas.
-        let title_color = cx.global::<Theme>().text;
+        let sheet_theme = cx.global::<Theme>().clone();
+        let dark = {
+            let bg = sheet_theme.background_primary;
+            0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
+        };
         let popup_title: SharedString = if is_renaming {
             tr!("RENAME_PLAYLIST").into()
         } else {
             tr!("MY_LISTS_CREATE_TITLE", "New Playlist").into()
         };
-        let input = self.name_input.clone();
-        let valid_name = !input.read(cx).value(cx).trim().is_empty();
+        let valid_name = !self.name_input.read(cx).value(cx).trim().is_empty();
         #[cfg(feature = "online_sources")]
         let valid_name = valid_name && !self.name_saving;
         let weak_exit = cx.entity().downgrade();
+
+        let divider = if dark {
+            rgba(0xffffff_1a)
+        } else {
+            rgba(0x000000_12)
+        };
+        let pill_bg = glass::pill_tint(dark, false);
+        let pill_hover = glass::pill_hover_tint(dark, false);
+        let pill_active = glass::pill_tint(dark, true);
+        let pill_border = glass::rim_border(dark);
+        let input_bg = if dark {
+            rgba(0x161c24_68)
+        } else {
+            rgba(0xffffff_92)
+        };
+        let input_border = if input_focused {
+            sheet_theme.button_primary_border
+        } else {
+            pill_border
+        };
+        let primary_bg = sheet_theme
+            .button_primary
+            .opacity(if dark { 0.80 } else { 0.90 });
+        let primary_hover = sheet_theme
+            .button_primary_hover
+            .opacity(if dark { 0.90 } else { 0.96 });
+        let primary_active = sheet_theme.button_primary_active;
+        let primary_border = if dark {
+            rgba(0xffffff_48)
+        } else {
+            rgba(0xffffff_9e)
+        };
 
         modal()
             .on_exit(move |_, cx| {
@@ -1731,47 +1774,130 @@ impl MyListsView {
             })
             .child(
                 div()
-                    .w(px(layout::NAME_POPUP_WIDTH))
-                    .h(px(layout::NAME_POPUP_HEIGHT))
-                    .p(px(layout::NAME_POPUP_PADDING))
+                    .w(px(380.0))
+                    .max_w_full()
                     .flex()
                     .flex_col()
-                    .gap(px(layout::NAME_POPUP_SPACING))
                     .child(
                         div()
-                            .text_size(px(layout::NAME_POPUP_TITLE_FONT_SIZE))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(title_color)
-                            .child(popup_title),
+                            .px(px(22.0))
+                            .pt(px(20.0))
+                            .pb(px(14.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .text_size(px(17.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(sheet_theme.text)
+                                    .child(popup_title),
+                            )
+                            .child(
+                                div()
+                                    .id("my-lists-name-close")
+                                    .size(px(26.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .bg(pill_bg)
+                                    .border_1()
+                                    .border_color(pill_border)
+                                    .hover(move |s| s.bg(pill_hover))
+                                    .active(move |s| s.bg(pill_active))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_name_popup(cx);
+                                    }))
+                                    .child(
+                                        icon(CROSS)
+                                            .size(px(12.0))
+                                            .text_color(sheet_theme.text_secondary),
+                                    ),
+                            ),
                     )
-                    .child(input)
+                    .child(
+                        div().px(px(22.0)).pb(px(18.0)).child(
+                            div()
+                                .id("my-lists-name-field")
+                                .track_focus(&focus_handle)
+                                .w_full()
+                                .h(px(38.0))
+                                .px(px(12.0))
+                                .rounded(px(12.0))
+                                .bg(input_bg)
+                                .border_1()
+                                .border_color(input_border)
+                                .shadow(vec![glass::pill_shadow(dark)])
+                                .flex()
+                                .items_center()
+                                .text_sm()
+                                .text_color(sheet_theme.text)
+                                .child(div().w_full().child(input_model)),
+                        ),
+                    )
                     .child(
                         div()
+                            .px(px(22.0))
+                            .py(px(14.0))
+                            .border_t_1()
+                            .border_color(divider)
                             .flex()
                             .items_center()
                             .justify_end()
-                            .gap(px(8.0))
+                            .gap(px(10.0))
                             .child(
-                                button()
+                                div()
                                     .id("my-lists-name-cancel")
-                                    .size(ButtonSize::Small)
-                                    .child(tr!("CANCEL"))
+                                    .h(px(32.0))
+                                    .px(px(16.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .bg(pill_bg)
+                                    .border_1()
+                                    .border_color(pill_border)
+                                    .shadow(vec![glass::pill_shadow(dark)])
+                                    .hover(move |s| s.bg(pill_hover))
+                                    .active(move |s| s.bg(pill_active))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(sheet_theme.text)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.close_name_popup(cx);
-                                    })),
+                                    }))
+                                    .child(tr!("CANCEL")),
                             )
                             .child(
-                                button()
+                                div()
                                     .id("my-lists-name-save")
-                                    .size(ButtonSize::Small)
-                                    .intent(ButtonIntent::Primary)
-                                    .child(tr!("MY_LISTS_SAVE", "Save"))
-                                    .when(!valid_name, |button| button.opacity(0.38))
-                                    .when(valid_name, |button| {
-                                        button.on_click(cx.listener(|this, _, _, cx| {
-                                            this.submit_name_popup(cx);
-                                        }))
-                                    }),
+                                    .h(px(32.0))
+                                    .px(px(18.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(primary_bg)
+                                    .border_1()
+                                    .border_color(primary_border)
+                                    .shadow(vec![glass::pill_shadow(dark)])
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(sheet_theme.button_primary_text)
+                                    .when(!valid_name, |b| b.opacity(0.42).cursor_default())
+                                    .when(valid_name, |b| {
+                                        b.cursor_pointer()
+                                            .hover(move |s| s.bg(primary_hover))
+                                            .active(move |s| s.bg(primary_active))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.submit_name_popup(cx);
+                                            }))
+                                    })
+                                    .child(tr!("MY_LISTS_SAVE", "Save")),
                             ),
                     ),
             )

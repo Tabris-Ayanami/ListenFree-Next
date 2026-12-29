@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::equalizer::EqualizerSettings;
 use super::replaygain::ReplayGainSettings;
+use super::spatial::SpatialAudioSettings;
 
 fn default_keep_current_on_queue_clear() -> bool {
     // ListenFree 的清空列表默认移除全部曲目并停止播放。
@@ -152,6 +153,10 @@ pub struct PlaybackSettings {
     #[serde(default)]
     pub equalizer: EqualizerSettings,
 
+    /// 空间音效与声场设置。
+    #[serde(default)]
+    pub spatial: SpatialAudioSettings,
+
     /// Original audio.outputDeviceId; the literal default follows the OS.
     #[serde(default = "default_output_device_id", deserialize_with = "crate::deserialize_lenient")]
     pub output_device_id: String,
@@ -238,6 +243,7 @@ impl Default for PlaybackSettings {
             keep_current_on_queue_clear: default_keep_current_on_queue_clear(),
             replaygain: ReplayGainSettings::default(),
             equalizer: EqualizerSettings::default(),
+            spatial: SpatialAudioSettings::default(),
             output_device_id: default_output_device_id(),
             pause_on_device_removal: default_pause_on_device_removal(),
             prevent_idle: default_prevent_idle(),

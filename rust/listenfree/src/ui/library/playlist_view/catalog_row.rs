@@ -265,15 +265,21 @@ pub(super) fn render(
         .top(px((m.row_height - m.cover_size) / 2.))
         .size(px(m.cover_size))
         .rounded(px(m.cover_radius))
-        .bg(gpui::rgb(0x8597a5))
         .overflow_hidden()
-        .flex()
-        .items_center()
-        .justify_center()
         .child(
-            icon(LISTENFREE_MUSIC)
-                .size(px(17.))
-                .text_color(rgba(0xffffffe0)),
+            div()
+                .absolute()
+                .inset(px(1.0))
+                .rounded(px((m.cover_radius - 1.0).max(0.0)))
+                .bg(gpui::rgb(0x8597a5))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    icon(LISTENFREE_MUSIC)
+                        .size(px(17.))
+                        .text_color(rgba(0xffffffe0)),
+                ),
         );
     #[cfg(feature = "online_sources")]
     if let Some(url) = entry

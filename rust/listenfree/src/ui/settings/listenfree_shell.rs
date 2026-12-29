@@ -33,6 +33,7 @@ use crate::ui::{
     theme::Theme,
     util::reduced_motion_enabled,
 };
+use meliora_ui_core::glass::{self, Material};
 
 use super::listenfree_shell_layout::{
     self as layout, CategoryColorMotion, CategorySearchEntry, SettingsCategory,
@@ -313,17 +314,27 @@ pub(super) fn render_category_item(
     }
 
     let hover_state = state.clone();
+    let dark = palette.is_dark;
     div()
         .id(category.element_id())
         .w_full()
         .h(px(layout::CATEGORY_ITEM_HEIGHT))
         .flex_shrink_0()
-        .rounded(px(layout::CATEGORY_ITEM_RADIUS))
+        .rounded_full()
         .pl(px(layout::CATEGORY_ITEM_TEXT_LEFT))
-        .pr(px(10.0))
+        .pr(px(12.0))
         .flex()
         .items_center()
-        .bg(rgba(bg_rgba))
+        .border_1()
+        .when(selected, |d| {
+            d.backdrop_filter(Material::GlassPill.filters())
+                .bg(glass::pill_tint(dark, true))
+                .border_color(glass::rim_border(dark))
+                .shadow(vec![glass::pill_shadow(dark)])
+        })
+        .when(!selected, |d| {
+            d.bg(rgba(bg_rgba)).border_color(rgba(0x00_00_00_00))
+        })
         .cursor_pointer()
         .on_hover(move |hovered, _, cx| {
             let reduced = reduced_motion_enabled(cx);
@@ -365,17 +376,22 @@ pub(super) fn render_extra_divider(palette: SettingsShellPalette) -> impl IntoEl
 }
 
 pub(super) fn render_return_button(palette: SettingsShellPalette) -> impl IntoElement {
-    let hover_bg = rgba(palette.return_hover_bg_rgba);
+    let dark = palette.is_dark;
+    let hover_bg = glass::pill_hover_tint(dark, false);
+    let active_bg = glass::pill_tint(dark, true);
     div()
         .id("settings-return-to-player")
         .w(px(layout::RETURN_BUTTON_WIDTH))
         .h(px(layout::RETURN_BUTTON_HEIGHT))
         .flex_shrink_0()
-        .rounded(px(layout::RETURN_BUTTON_RADIUS))
-        .bg(rgba(palette.return_bg_rgba))
+        .rounded_full()
+        .backdrop_filter(Material::GlassPill.filters())
+        .bg(glass::pill_tint(dark, false))
         .border_1()
-        .border_color(rgb(palette.return_border_rgb))
+        .border_color(glass::rim_border(dark))
+        .shadow(vec![glass::pill_shadow(dark)])
         .hover(move |style| style.bg(hover_bg))
+        .active(move |style| style.bg(active_bg))
         .flex()
         .items_center()
         .justify_center()
@@ -433,10 +449,12 @@ pub(super) fn render_page_header(
 pub(super) fn render_group_card(palette: SettingsShellPalette, content: AnyElement) -> AnyElement {
     div()
         .w_full()
-        .rounded(px(layout::GROUP_CARD_RADIUS))
-        .bg(rgba(palette.panel_rgba))
+        .rounded(px(18.0))
+        .backdrop_filter(Material::GlassCard.filters())
+        .bg(Material::GlassCard.tint(palette.panel_rgba))
         .border_1()
-        .border_color(rgba(palette.card_border_rgba))
+        .border_color(glass::rim_border(palette.is_dark))
+        .shadow(vec![glass::contact_shadow(palette.is_dark)])
         .p(px(layout::GROUP_CARD_PAD))
         .child(content)
         .into_any_element()
@@ -450,10 +468,12 @@ pub(super) fn render_unavailable_card(
     div()
         .w_full()
         .min_h(px(layout::UNAVAILABLE_CARD_MIN_HEIGHT))
-        .rounded(px(layout::GROUP_CARD_RADIUS))
-        .bg(rgba(palette.panel_rgba))
+        .rounded(px(18.0))
+        .backdrop_filter(Material::GlassCard.filters())
+        .bg(Material::GlassCard.tint(palette.panel_rgba))
         .border_1()
-        .border_color(rgb(palette.unavailable_border_rgb))
+        .border_color(glass::rim_border(palette.is_dark))
+        .shadow(vec![glass::contact_shadow(palette.is_dark)])
         .px(px(layout::UNAVAILABLE_CARD_PAD_X))
         .py(px(layout::UNAVAILABLE_CARD_PAD_Y))
         .flex()

@@ -8,7 +8,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, error, info, trace_span, warn};
 
 use crate::{
-    dsp::{equalizer::EqualizerProcessor, spectrum::SpectrumTap},
+    dsp::{equalizer::EqualizerProcessor, spatial::SpatialProcessor, spectrum::SpectrumTap},
     events::PlaybackEvent,
     thread::media_controller::{CompleteMetadata, OpenPurpose, PreparedMedia},
 };
@@ -24,7 +24,11 @@ use meliora_core::{
         traits::MediaStream,
     },
 };
-use meliora_settings::{equalizer::EqualizerSettings, playback::PlaybackSettings};
+use meliora_settings::{
+    equalizer::EqualizerSettings,
+    playback::PlaybackSettings,
+    spatial::SpatialAudioSettings,
+};
 
 use super::device_controller::{DeviceController, DeviceError};
 use super::media_controller::MediaController;
@@ -120,7 +124,9 @@ pub struct AudioEngine {
     mixer: Option<ChannelMixer>,
     /// 参数化均衡器，跑在混音后的设备采样率块上。
     eq: EqualizerProcessor,
-    /// 夹在均衡级两端的频谱抽头，受分析器的 UI 开关门控。
+    /// 零分配空间音效与声场处理器，跑在均衡器之后、后置频谱抽头之前。
+    spatial: SpatialProcessor,
+    /// 夹在均衡与空间处理级两端的频谱抽头，受分析器的 UI 开关门控。
     tap: SpectrumTap,
     /// 通往 UI 的事件通道，用于上报设备流的采样率。
     events_tx: UnboundedSender<PlaybackEvent>,
@@ -231,6 +237,7 @@ impl AudioEngine {
             mixer: None,
             // 建流时会重新同步到真实的流格式
             eq: EqualizerProcessor::new(48_000.0, 2),
+            spatial: SpatialProcessor::new(48_000.0, 2),
             tap,
             events_tx,
             reported_sample_rate: 0,
@@ -566,6 +573,15 @@ impl AudioEngine {
         self.prepare_rx = None;
     }
 
+    /// 为本地标签写替换释放一切预加载与尾音探测句柄，并短暂冷却该路径的重新预加载。
+    pub fn release_preparations_for_edit(&mut self, cooldown_path: &Path) {
+        self.smart_probe.cancel();
+        self.smart_probed_path = None;
+        self.smart_tail_end = None;
+        self.drop_prepared();
+        self.dropped_prepare = Some((cooldown_path.to_path_buf(), std::time::Instant::now()));
+    }
+
     /// 仅当队列的下一条条目不再与（正在）预备的内容匹配时才丢弃预打开的媒体。
     /// 不改动下一曲的那些编辑——元数据刷新、别处重排、无关新增——否则会让一个
     /// 有效的预打开作废，并在 [`PREPARE_COOLDOWN`] 窗口之后重付一次完整打开。
@@ -605,6 +621,7 @@ impl AudioEngine {
 
         if !preserve_resampler {
             self.reset_resampler();
+            self.spatial.reset();
         }
 
         let mut recreation_required = self.needs_device_after_revocation;
@@ -785,6 +802,7 @@ impl AudioEngine {
                         })?;
                     }
                     self.eq.reset();
+                    self.spatial.reset();
 
                     if let Err(err) = self.device.play() {
                         warn!(
@@ -924,6 +942,7 @@ impl AudioEngine {
             mixer.reset();
         }
         self.eq.reset();
+        self.spatial.reset();
         if let Some(pipeline) = &mut self.pipeline {
             pipeline.flush_buffers();
         }
@@ -1024,10 +1043,13 @@ impl AudioEngine {
                 .send(PlaybackEvent::SampleRateChanged(format.sample_rate));
         }
         if format.sample_rate > 0 {
-            self.eq.set_sample_rate(f64::from(format.sample_rate));
+            let rate = f64::from(format.sample_rate);
+            self.eq.set_sample_rate(rate);
+            self.spatial.set_sample_rate(rate);
         }
-        self.eq
-            .set_channel_count(format.channels.to_layout().count().max(1));
+        let channels = format.channels.to_layout().count().max(1);
+        self.eq.set_channel_count(channels);
+        self.spatial.set_channel_count(channels);
     }
 
     /// 用当前声道格式重建设备流并把均衡器重新同步到它。返回原始设备错误，
@@ -1147,6 +1169,7 @@ impl AudioEngine {
     pub fn update_settings(&mut self, settings: &PlaybackSettings) {
         let enabled=settings.smart_transition&&settings.replaygain.mode==meliora_settings::replaygain::ReplayGainMode::Off;if self.smart_enabled&&!enabled{self.cancel_smart_plan();self.smart_probe.cancel();self.smart_probed_path=None;self.smart_tail_end=None;self.smart_clock.reset();}if !self.smart_enabled&&enabled&&self.prepared.as_ref().is_some_and(|p|!reserved_marker(&p.path)&&!meliora_core::media::is_http_path(&p.path)){self.drop_prepared();self.dropped_prepare=None;}self.smart_enabled=enabled;
         self.eq.set_config(&settings.equalizer);
+        self.spatial.set_config(&settings.spatial);
         self.pause_on_device_removal = settings.pause_on_device_removal;
         if self.device.set_requested_output(Some(settings.output_device_id.clone())) {
             self.device_recreate_defer = None;
@@ -1162,6 +1185,11 @@ impl AudioEngine {
     /// 实时应用新的均衡器设置。
     pub fn set_equalizer(&mut self, settings: &EqualizerSettings) {
         self.eq.set_config(settings);
+    }
+
+    /// 实时应用新的空间音效与声场设置。
+    pub fn set_spatial_audio(&mut self, settings: &SpatialAudioSettings) {
+        self.spatial.set_config(settings);
     }
 
     /// 开启或关闭媒体流上的循环感知解码。
@@ -1288,6 +1316,7 @@ impl AudioEngine {
                 self.resampler.as_mut(),
                 &mut self.mixer,
                 &mut self.eq,
+                &mut self.spatial,
                 &mut self.tap,
             );
         }
@@ -1498,6 +1527,7 @@ impl AudioEngine {
         self.resampler = None;
         self.mixer = None;
         self.eq.reset();
+        self.spatial.reset();
         self.drain = DrainState::Inactive;
         self.rebuild_attempts = 0;
     }
@@ -1668,6 +1698,7 @@ impl AudioEngine {
                             p,
                             &mut self.mixer,
                             &mut self.eq,
+                            &mut self.spatial,
                             &mut self.tap,
                         );
                         // 尾巴已进输入环：先排一轮腾容量，再让本周期末尾的
@@ -1701,6 +1732,7 @@ impl AudioEngine {
                                 p,
                                 &mut self.mixer,
                                 &mut self.eq,
+                                &mut self.spatial,
                                 &mut self.tap,
                             );
                             // 同上：尾巴先排水再写首包，两段写入不叠加在同一个
@@ -1742,6 +1774,7 @@ impl AudioEngine {
             self.resampler.as_mut(),
             &mut self.mixer,
             &mut self.eq,
+            &mut self.spatial,
             &mut self.tap,
         );
 
@@ -1755,6 +1788,7 @@ impl AudioEngine {
         resampler: Option<&mut Resampler>,
         mixer: &mut Option<ChannelMixer>,
         eq: &mut EqualizerProcessor,
+        spatial: &mut SpatialProcessor,
         tap: &mut SpectrumTap,
     ) {
         match resampler {
@@ -1774,18 +1808,19 @@ impl AudioEngine {
             }
         }
 
-        Self::route_resampler_output(p, mixer, eq, tap);
+        Self::route_resampler_output(p, mixer, eq, spatial, tap);
     }
 
     fn route_resampler_output(
         p: &mut AudioPipeline,
         mixer: &mut Option<ChannelMixer>,
         eq: &mut EqualizerProcessor,
+        spatial: &mut SpatialProcessor,
         tap: &mut SpectrumTap,
     ) {
         let result = if let Some(mixer) = mixer {
             let frames = mixer.mix(&p.resampler_output);
-            Self::eq_with_tap(eq, tap, mixer.output_planes_mut(), frames);
+            Self::eq_with_tap(eq, spatial, tap, mixer.output_planes_mut(), frames);
             Self::passthrough_to_device(
                 mixer.output_planes(),
                 frames,
@@ -1793,7 +1828,7 @@ impl AudioEngine {
             )
         } else if p.source_channel_count == p.device_channel_count {
             let frames = p.resampler_output.iter().map(Vec::len).min().unwrap_or(0);
-            Self::eq_with_tap(eq, tap, &mut p.resampler_output, frames);
+            Self::eq_with_tap(eq, spatial, tap, &mut p.resampler_output, frames);
             Self::passthrough_to_device(&p.resampler_output, frames, &mut p.device_input_producers)
         } else {
             warn!(
@@ -1812,16 +1847,18 @@ impl AudioEngine {
         p.clear_resampler_output();
     }
 
-    /// 在均衡级两端抽频谱：前置与后置环形缓冲看到的永远是同一批帧。
+    /// 在均衡与空间音效级两端抽频谱：前置与后置环形缓冲看到的永远是同一批帧。
     fn eq_with_tap(
         eq: &mut EqualizerProcessor,
+        spatial: &mut SpatialProcessor,
         tap: &mut SpectrumTap,
         planes: &mut [Vec<f64>],
         frames: usize,
     ) {
         let tapped = tap.push_pre(planes, frames);
         eq.process(planes, frames);
-        tap.push_post(planes, tapped, eq.audible());
+        spatial.process(planes, frames);
+        tap.push_post(planes, tapped, eq.audible() || spatial.audible());
     }
 
     /// 冲刷旧重采样器并清空它的输出。
@@ -1830,6 +1867,7 @@ impl AudioEngine {
         p: &mut AudioPipeline,
         mixer: &mut Option<ChannelMixer>,
         eq: &mut EqualizerProcessor,
+        spatial: &mut SpatialProcessor,
         tap: &mut SpectrumTap,
     ) {
         // 设备率在两曲间漂移（重建流格式漂移、系统切默认率）时，旧尾巴按旧
@@ -1855,7 +1893,7 @@ impl AudioEngine {
         let flushed = old.flush_into(&mut p.resampler_output);
         if flushed > 0 {
             info!("flushed {flushed} tail frames from the previous resampler");
-            Self::route_resampler_output(p, mixer, eq, tap);
+            Self::route_resampler_output(p, mixer, eq, spatial, tap);
         }
     }
 
@@ -1898,7 +1936,14 @@ impl AudioEngine {
             return;
         };
 
-        Self::flush_old_resampler(resampler, p, &mut self.mixer, &mut self.eq, &mut self.tap);
+        Self::flush_old_resampler(
+            resampler,
+            p,
+            &mut self.mixer,
+            &mut self.eq,
+            &mut self.spatial,
+            &mut self.tap,
+        );
 
         // 重复几轮以确保缓冲中的帧全部冲刷干净（单趟未必能消费完整块）
         for _ in 0..8 {
@@ -2041,6 +2086,7 @@ mod tests {
     fn route_passthrough_applies_eq() {
         let mut p = AudioPipeline::new(2, 2, 48_000, 48_000, 64, 0);
         let mut eq = EqualizerProcessor::new(48_000.0, 2);
+        let mut spatial = SpatialProcessor::new(48_000.0, 2);
         eq.set_config(&config(EqBandKind::Bell, 1_000.0, 24.0, true));
 
         let dry = sine(1_000.0, 64 * 64, 48_000.0);
@@ -2051,7 +2097,7 @@ mod tests {
         for block in 0..64 {
             let chunk: Vec<f64> = dry[block * 64..(block + 1) * 64].to_vec();
             p.resampler_output = vec![chunk.clone(), chunk];
-            AudioEngine::route_resampler_output(&mut p, &mut None, &mut eq, &mut tap);
+            AudioEngine::route_resampler_output(&mut p, &mut None, &mut eq, &mut spatial, &mut tap);
             assert_eq!(p.device_input.try_read_to_staging(64), 64);
             out_peak = peak(p.device_input.staging());
         }
@@ -2064,15 +2110,42 @@ mod tests {
     fn route_passthrough_bypassed_eq_is_bit_exact() {
         let mut p = AudioPipeline::new(2, 2, 48_000, 48_000, 64, 0);
         let mut eq = EqualizerProcessor::new(48_000.0, 2);
+        let mut spatial = SpatialProcessor::new(48_000.0, 2);
         eq.set_config(&config(EqBandKind::Bell, 1_000.0, 24.0, false));
 
         let dry = sine(1_000.0, 64, 48_000.0);
         let (mut tap, _consumer) = spectrum_tap();
         p.resampler_output = vec![dry.clone(), dry.clone()];
-        AudioEngine::route_resampler_output(&mut p, &mut None, &mut eq, &mut tap);
+        AudioEngine::route_resampler_output(&mut p, &mut None, &mut eq, &mut spatial, &mut tap);
 
         assert_eq!(p.device_input.try_read_to_staging(64), 64);
         assert_eq!(p.device_input.staging()[0], dry);
+    }
+
+    #[test]
+    fn route_passthrough_applies_spatial_after_eq() {
+        let mut p = AudioPipeline::new(2, 2, 48_000, 48_000, 64, 0);
+        let mut eq = EqualizerProcessor::new(48_000.0, 2);
+        let mut spatial = SpatialProcessor::new(48_000.0, 2);
+        spatial.set_config(&SpatialAudioSettings {
+            enabled: true,
+            preset: meliora_settings::spatial::SpatialPreset::Custom,
+            stereo_width: 0.0,
+            ..Default::default()
+        });
+
+        let dry_l = sine(440.0, 64, 48_000.0);
+        let dry_r = vec![0.0; 64];
+        let (mut tap, _consumer) = spectrum_tap();
+        p.resampler_output = vec![dry_l.clone(), dry_r];
+        AudioEngine::route_resampler_output(&mut p, &mut None, &mut eq, &mut spatial, &mut tap);
+
+        assert_eq!(p.device_input.try_read_to_staging(64), 64);
+        let staging = p.device_input.staging();
+        for i in 0..64 {
+            assert!((staging[0][i] - staging[1][i]).abs() < 1e-12);
+            assert!((staging[0][i] - 0.5 * dry_l[i]).abs() < 1e-12);
+        }
     }
 
     #[test]
@@ -2084,6 +2157,7 @@ mod tests {
             MixOptions::default(),
         ));
         let mut eq = EqualizerProcessor::new(48_000.0, 2);
+        let mut spatial = SpatialProcessor::new(48_000.0, 2);
         eq.set_config(&config(EqBandKind::Notch, 1_000.0, 0.0, true));
 
         let dry = sine(1_000.0, 64 * 64, 48_000.0);
@@ -2091,7 +2165,13 @@ mod tests {
         let mut out_peak = 1.0;
         for block in 0..64 {
             p.resampler_output = vec![dry[block * 64..(block + 1) * 64].to_vec()];
-            AudioEngine::route_resampler_output(&mut p, &mut mixer, &mut eq, &mut tap);
+            AudioEngine::route_resampler_output(
+                &mut p,
+                &mut mixer,
+                &mut eq,
+                &mut spatial,
+                &mut tap,
+            );
             assert_eq!(p.device_input.try_read_to_staging(64), 64);
             assert_eq!(p.device_input.staging().len(), 2);
             out_peak = peak(p.device_input.staging());
@@ -2116,10 +2196,11 @@ mod tests {
 
         let mut p = AudioPipeline::new(2, 2, 48_000, 48_000, 64, 0);
         let mut eq = EqualizerProcessor::new(48_000.0, 2);
+        let mut spatial = SpatialProcessor::new(48_000.0, 2);
         let dry = sine(1_000.0, 64, 48_000.0);
         let (mut tap, _consumer) = spectrum_tap();
         p.resampler_output = vec![dry.clone(), dry];
-        AudioEngine::route_resampler_output(&mut p, &mut None, &mut eq, &mut tap);
+        AudioEngine::route_resampler_output(&mut p, &mut None, &mut eq, &mut spatial, &mut tap);
         assert_eq!(p.device_input.potentially_available(), 64);
 
         AudioEngine::drain_device_input_after_resampler_flush(&mut device, &mut p);
@@ -2137,10 +2218,11 @@ mod tests {
         let mut device = DeviceController::new(); // 无 provider 无流
         let mut p = AudioPipeline::new(2, 2, 48_000, 48_000, 64, 0);
         let mut eq = EqualizerProcessor::new(48_000.0, 2);
+        let mut spatial = SpatialProcessor::new(48_000.0, 2);
         let dry = sine(1_000.0, 64, 48_000.0);
         let (mut tap, _consumer) = spectrum_tap();
         p.resampler_output = vec![dry.clone(), dry];
-        AudioEngine::route_resampler_output(&mut p, &mut None, &mut eq, &mut tap);
+        AudioEngine::route_resampler_output(&mut p, &mut None, &mut eq, &mut spatial, &mut tap);
         assert_eq!(p.device_input.potentially_available(), 64);
 
         AudioEngine::drain_device_input_after_resampler_flush(&mut device, &mut p);

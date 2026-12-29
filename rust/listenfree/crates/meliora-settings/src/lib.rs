@@ -5,6 +5,7 @@ pub mod playback;
 pub mod replaygain;
 pub mod scan;
 pub mod shortcuts;
+pub mod spatial;
 pub mod update;
 
 use std::{
@@ -54,6 +55,7 @@ impl Settings {
             clamp_finite(self.playback.replaygain.preamp_db, -6.0, 6.0, 0.0);
         self.playback.replaygain.fallback_preamp_db =
             clamp_finite(self.playback.replaygain.fallback_preamp_db, -6.0, 6.0, 0.0);
+        self.playback.spatial.sanitize();
     }
 }
 

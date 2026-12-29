@@ -497,7 +497,7 @@ mod tests {
             assert_eq!(request.known_revision, Some(7));
             assert!(request.expected_revision.is_none());
             io.write(&super::super::Response {
-                accepted: true, message: None, snapshot: None, spectrum: None,
+                accepted: true, message: None, snapshot: None, spectrum: None, local_edit_release: None,
             }).unwrap();
             // Model the real host's delayed persistence/lease release.
             thread::sleep(Duration::from_millis(200));
@@ -557,7 +557,7 @@ mod tests {
             let request: Request = io.read().unwrap().unwrap();
             assert_eq!(request.expected_instance, Some(instance));
             io.write(&super::super::Response {
-                accepted: false, message: Some("refused".into()), snapshot: None, spectrum: None,
+                accepted: false, message: Some("refused".into()), snapshot: None, spectrum: None, local_edit_release: None,
             }).unwrap();
         });
         assert!(CoreShutdownRequest::new(profile.path().to_owned(), instance, Some(7)).execute().is_err());

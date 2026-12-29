@@ -1190,25 +1190,36 @@ fn resolve_display_volume(
 #[derive(Clone)]
 struct VerticalVolumeDragState {
     hovered: bool,
-    handle_width: round_button_motion::Tween,
+    hover_tween: round_button_motion::Tween,
+    press_tween: round_button_motion::Tween,
     dragging: bool,
     drag_value: f32,
     released_at: Option<Instant>,
 }
 
 impl VerticalVolumeDragState {
-    fn handle_size(&mut self, now: Instant, ms: u64) -> (f32, f32, bool) {
-        // ProgressBar.qml's non-compact handle shares the RoundIconButton
-        // width easing. Height changes immediately on press and release.
-        let target = if self.dragging { 19.0 } else if self.hovered { 17.0 } else { 14.0 };
-        let width = self.handle_width.step(now, target, ms);
-        (width, if self.dragging { 9.0 } else { 7.0 }, self.handle_width.active())
+    /// Apple Liquid Glass magnifying droplet dimensions & optical motion factors:
+    /// rest `18×10` -> hover `20×11.5` -> press `25×15`, 0 idle frames when settled.
+    fn handle_motion(&mut self, now: Instant, ms: u64) -> (f32, f32, f32, f32, bool) {
+        let target_hover = if self.hovered || self.dragging {
+            1.0
+        } else {
+            0.0
+        };
+        let target_press = if self.dragging { 1.0 } else { 0.0 };
+        let hover_t = self.hover_tween.step(now, target_hover, ms);
+        let press_t = self.press_tween.step(now, target_press, ms);
+        let width = 18.0 + 2.0 * hover_t + 5.0 * press_t;
+        let height = 10.0 + 1.5 * hover_t + 3.5 * press_t;
+        let active = self.hover_tween.active() || self.press_tween.active();
+        (width, height, hover_t, press_t, active)
     }
 
     fn new() -> Self {
         Self {
             hovered: false,
-            handle_width: round_button_motion::Tween::new(14.0),
+            hover_tween: round_button_motion::Tween::new(0.0),
+            press_tween: round_button_motion::Tween::new(0.0),
             dragging: false,
             drag_value: 0.0,
             released_at: None,
@@ -1532,28 +1543,31 @@ impl Element for VerticalVolumeSlider {
         let ms = if crate::ui::util::reduced_motion_enabled(cx) {
             0
         } else {
-            crate::ui::util::motion_duration_ms(cx, 120)
+            crate::ui::util::motion_duration_ms(cx, 150)
         };
         let hovered = self.interactive && hitbox.is_hovered(window);
-        let (width, height, active) = drag_entity.update(cx, |state, _| {
+        let (width, height, hover_t, press_t, active) = drag_entity.update(cx, |state, _| {
             state.hovered = hovered;
-            state.handle_size(Instant::now(), ms)
+            state.handle_motion(Instant::now(), ms)
         });
-        if active { window.request_animation_frame(); }
+        if active {
+            window.request_animation_frame();
+        }
         let knob_center_y = bounds.origin.y + bounds.size.height * (1.0 - display_value);
         let knob_y = knob_center_y - px(height / 2.0);
         let knob_x = bounds.origin.x + (bounds.size.width - px(width)) / 2.0;
-        window.paint_quad(quad(
-            Bounds {
-                origin: point(knob_x, knob_y),
-                size: size(px(width), px(height)),
-            },
-            Corners::all(px(height / 2.0)),
-            rgb(if dark { 0xf4f7f8 } else { 0x596975 }),
-            Edges::all(px(1.0)),
-            rgba(if dark { 0xffffff42 } else { 0x00000024 }),
-            BorderStyle::Solid,
-        ));
+        let knob_bounds = Bounds {
+            origin: point(knob_x, knob_y),
+            size: size(px(width), px(height)),
+        };
+        meliora_ui_core::glass::paint_liquid_glass_thumb(
+            window,
+            knob_bounds,
+            px(height / 2.0),
+            dark,
+            press_t,
+            hover_t,
+        );
 
         if !self.interactive { return; }
         let top_y: f32 = bounds.origin.y.into();
@@ -2544,19 +2558,22 @@ mod tests {
     fn volume_handle_tracks_hover_press_release_and_reduced_motion() {
         let start = Instant::now();
         let mut state = VerticalVolumeDragState::new();
-        assert_eq!(state.handle_size(start, 120), (14.0, 7.0, false));
+        assert_eq!(state.handle_motion(start, 150), (18.0, 10.0, 0.0, 0.0, false));
         state.hovered = true;
-        assert_eq!(state.handle_size(start, 120), (14.0, 7.0, true));
-        let hover = start + Duration::from_millis(120);
-        assert_eq!(state.handle_size(hover, 120), (17.0, 7.0, false));
+        let (w0, h0, _, _, active0) = state.handle_motion(start, 150);
+        assert_eq!((w0, h0, active0), (18.0, 10.0, true));
+        let hover = start + Duration::from_millis(150);
+        assert_eq!(state.handle_motion(hover, 150), (20.0, 11.5, 1.0, 0.0, false));
         state.dragging = true;
-        assert_eq!(state.handle_size(hover, 120), (17.0, 9.0, true));
+        let (w1, h1, _, _, active1) = state.handle_motion(hover, 150);
+        assert_eq!((w1, h1, active1), (20.0, 11.5, true));
         state.hovered = false;
-        let drag = hover + Duration::from_millis(120);
-        assert_eq!(state.handle_size(drag, 120), (19.0, 9.0, false));
+        let drag = hover + Duration::from_millis(150);
+        assert_eq!(state.handle_motion(drag, 150), (25.0, 15.0, 1.0, 1.0, false));
         state.dragging = false;
-        assert_eq!(state.handle_size(drag, 120), (19.0, 7.0, true));
-        assert_eq!(state.handle_size(drag, 0), (14.0, 7.0, false));
+        let (w2, h2, _, _, active2) = state.handle_motion(drag, 150);
+        assert_eq!((w2, h2, active2), (25.0, 15.0, true));
+        assert_eq!(state.handle_motion(drag, 0), (18.0, 10.0, 0.0, 0.0, false));
     }
 
     #[::core::prelude::v1::test]

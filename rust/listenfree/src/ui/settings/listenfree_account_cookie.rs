@@ -78,11 +78,11 @@ mod tests;
 use std::{ops::Range, rc::Rc, sync::Arc, time::Instant};
 
 use gpui::{
-    App, AppContext, Bounds, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Focusable, Font, FontWeight, GlobalElementId, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels, Point, Render, Role,
-    ShapedLine, SharedString, StatefulInteractiveElement, Style, Styled, TextAlign, TextRun,
+    App, AppContext, Bounds, ColorExt, Context, CursorStyle, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Font, FontWeight,
+    GlobalElementId, Hsla, InteractiveElement, IntoElement, KeyDownEvent, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels, Point, Render,
+    Role, ShapedLine, SharedString, StatefulInteractiveElement, Style, Styled, TextAlign, TextRun,
     UTF16Selection, UnderlineStyle, Window, anchored, deferred, div, fill, point,
     prelude::FluentBuilder, px, rgb, rgba, size,
 };
@@ -1935,14 +1935,16 @@ impl ListenFreeAccountCookieDialog {
                     .top(px(rect.y + dy))
                     .w(px(w))
                     .h(px(h))
-                    .px(px(layout::UI_BUTTON_PAD_X))
-                    .rounded(px(layout::UI_BUTTON_RADIUS))
-                    .bg(rgba(frame.paste.bg_rgba))
+                    .px(px(layout::UI_BUTTON_PAD_X + 2.0))
+                    .rounded_full()
+                    .backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters())
+                    .shadow(vec![meliora_ui_core::glass::pill_shadow(snap.theme.is_dark())])
+                    .bg(meliora_ui_core::glass::pill_tint(snap.theme.is_dark(), false))
                     .border(px(if paste_focused { 2.0 } else { 1.0 }))
                     .border_color(if paste_focused {
                         rgba((palette.accent_rgb << 8) | 0xFF)
                     } else {
-                        rgba(palette.action_border_rgba)
+                        meliora_ui_core::glass::rim_border(snap.theme.is_dark())
                     })
                     .flex()
                     .items_center()
@@ -2036,14 +2038,16 @@ impl ListenFreeAccountCookieDialog {
                         .top(px(rect.y + dy))
                         .w(px(w))
                         .h(px(h))
-                        .px(px(layout::UI_BUTTON_PAD_X))
-                        .rounded(px(layout::UI_BUTTON_RADIUS))
-                        .bg(rgba(frame.cancel.bg_rgba))
+                        .px(px(layout::UI_BUTTON_PAD_X + 2.0))
+                        .rounded_full()
+                        .backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters())
+                        .shadow(vec![meliora_ui_core::glass::pill_shadow(snap.theme.is_dark())])
+                        .bg(meliora_ui_core::glass::pill_tint(snap.theme.is_dark(), false))
                         .border(px(if cancel_focused { 2.0 } else { 1.0 }))
                         .border_color(if cancel_focused {
                             rgba((palette.accent_rgb << 8) | 0xFF)
                         } else {
-                            rgba(palette.action_border_rgba)
+                            meliora_ui_core::glass::rim_border(snap.theme.is_dark())
                         })
                         .flex()
                         .items_center()
@@ -2116,14 +2120,16 @@ impl ListenFreeAccountCookieDialog {
                     .top(px(rect.y + dy))
                     .w(px(w))
                     .h(px(h))
-                    .px(px(layout::UI_BUTTON_PAD_X))
-                    .rounded(px(layout::UI_BUTTON_RADIUS))
-                    .bg(rgba(frame.save.bg_rgba))
+                    .px(px(layout::UI_BUTTON_PAD_X + 4.0))
+                    .rounded_full()
+                    .backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters())
+                    .shadow(vec![meliora_ui_core::glass::pill_shadow(snap.theme.is_dark())])
+                    .bg(cx.global::<crate::ui::theme::Theme>().button_primary.opacity(if snap.theme.is_dark() { 0.82 } else { 0.90 }))
                     .border(px(if save_focused { 2.0 } else { 1.0 }))
                     .border_color(if save_focused {
                         rgba((palette.accent_rgb << 8) | 0xFF)
                     } else {
-                        rgba(palette.action_border_rgba)
+                        rgba(0xffffff_48)
                     })
                     .flex()
                     .items_center()
@@ -2133,7 +2139,7 @@ impl ListenFreeAccountCookieDialog {
                             .whitespace_nowrap()
                             .text_size(px(layout::UI_BUTTON_FONT_SIZE))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.button_text_rgb))
+                            .text_color(cx.global::<crate::ui::theme::Theme>().button_primary_text)
                             .child(copy.save),
                     )
             })
@@ -2265,12 +2271,12 @@ impl Render for ListenFreeAccountCookieDialog {
             .flex_shrink_0()
             .w(px(scaled_w))
             .h(px(scaled_h))
-            .rounded(px(layout::DIALOG_CARD_RADIUS))
+            .rounded(px(24.0))
             .overflow_hidden()
             .backdrop_filter(meliora_ui_core::glass::Material::Sheet.filters())
             .bg(meliora_ui_core::glass::Material::Sheet.tint(palette.card_opaque_rgba()))
             .border_1()
-            .border_color(rgba(palette.card_edge_rgba()))
+            .border_color(meliora_ui_core::glass::rim_border(dark_mode))
             .shadow_lg()
             .flex()
             .items_center()

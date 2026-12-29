@@ -1,12 +1,13 @@
 //! Original `AppShell.qml:900-1033` left-sidebar live playback queue (`sidebarQueue`).
 //!
 //! Displays the active playback queue under the sidebar's `List` section:
-//! - Row height `52px`, corner radius `12px`, `6px` vertical spacing (`58px` stride)
-//! - `40×40px` cover art (`radius: 9px`), centered when collapsed, `left: 4px` when expanded
+//! - Row height `44px`, corner radius `12px`, `6px` vertical spacing (`50px` stride)
+//! - `36×36px` cover art (`radius: 8px`), centered with exact `4px` uniform padding
+//!   and concentric corners (`8 + 4 = 12`) inside the `44×44` collapsed frame
 //! - Title (`12px` SemiBold) + Artist (`10px` secondary) when expanded
 //! - Active track highlighted with `nav_button_active` + 1 device-px border
 //! - Left-click activates the track; right-click or hover `×` button removes it
-//! - Trailing clearance (`116px`) keeps the last track above the floating player island
+//! - Trailing clearance (`100px`) keeps the last track above the floating player island
 use gpui::{
     App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
     ObjectFit, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
@@ -29,12 +30,12 @@ use crate::ui::{
     queue_metadata,
 };
 
-const ROW_HEIGHT: f32 = 52.0;
+const ROW_HEIGHT: f32 = 44.0;
 const ROW_SPACING: f32 = 6.0;
 const COVER_SIZE: f32 = SIDEBAR_QUEUE_COVER_SIZE;
-const COVER_RADIUS: f32 = 9.0;
+const COVER_RADIUS: f32 = 8.0;
 const COVER_TEXT_GAP: f32 = 10.0;
-/// Two empty 58px slots (`116px`) clear the 80px expanded floating island + 18px gap.
+/// Two empty 50px slots (`100px`) clear the 80px expanded floating island + 18px gap.
 const TRAILING_CLEARANCE_ROWS: usize = 2;
 
 pub(super) struct SidebarQueueList {
@@ -169,14 +170,20 @@ impl Render for SidebarQueueList {
                             .rounded(px(COVER_RADIUS))
                             .overflow_hidden()
                             .flex_shrink_0()
-                            .bg(rgb(0x8597a5))
-                            .flex()
-                            .items_center()
-                            .justify_center()
                             .child(
-                                icon(LISTENFREE_MUSIC)
-                                    .size(px(18.0))
-                                    .text_color(rgba(0xffffffe0)),
+                                div()
+                                    .absolute()
+                                    .inset(px(1.0))
+                                    .rounded(px((COVER_RADIUS - 1.0).max(0.0)))
+                                    .bg(rgb(0x8597a5))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        icon(LISTENFREE_MUSIC)
+                                            .size(px(16.0))
+                                            .text_color(rgba(0xffffffe0)),
+                                    ),
                             )
                             .child(
                                 div()
@@ -321,4 +328,24 @@ fn fallback_title(item: &meliora_playback::queue::QueueItemData) -> SharedString
         .and_then(|s| s.to_str())
         .map(|s| SharedString::from(s.to_owned()))
         .unwrap_or_else(|| SharedString::from("Unknown Track"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::library::sidebar::listenfree_navigation::{
+        SIDEBAR_COLLAPSED_INNER_WIDTH, SIDEBAR_ITEM_HEIGHT, SIDEBAR_ITEM_RADIUS,
+    };
+
+    #[test]
+    fn collapsed_queue_cover_frame_is_44x44_square_with_concentric_corners() {
+        assert_eq!(ROW_HEIGHT, 44.0);
+        assert_eq!(ROW_HEIGHT, SIDEBAR_COLLAPSED_INNER_WIDTH);
+        assert_eq!(ROW_HEIGHT, SIDEBAR_ITEM_HEIGHT);
+        assert_eq!(COVER_SIZE, 36.0);
+        assert_eq!(COVER_RADIUS, 8.0);
+        assert_eq!(SIDEBAR_QUEUE_COVER_LEFT, 4.0);
+        assert_eq!((ROW_HEIGHT - COVER_SIZE) / 2.0, SIDEBAR_QUEUE_COVER_LEFT);
+        assert_eq!(COVER_RADIUS + SIDEBAR_QUEUE_COVER_LEFT, SIDEBAR_ITEM_RADIUS);
+    }
 }

@@ -135,14 +135,16 @@ impl RenderOnce for Modal {
                         on_exit(window, cx);
                     })
                 })
-                .child(
+                .child({
+                    let bg = theme.background_primary;
+                    let dark = 0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5;
                     self.div
                         .occlude()
                         .m_auto()
                         .shadow_lg()
-                        .border_color(theme.elevated_border_color)
+                        .border_color(crate::glass::rim_border(dark))
                         .border_1()
-                        .rounded(self.corner_radius.unwrap_or(px(theme.radius_lg)))
+                        .rounded(self.corner_radius.unwrap_or(px(22.0)))
                         .backdrop_filter(Material::Sheet.filters())
                         .bg(Material::Sheet.tint_color(theme.elevated_background))
                         // A bright custom canvas can project dark inherited
@@ -152,8 +154,8 @@ impl RenderOnce for Modal {
                         .flex_col()
                         .on_any_mouse_down(|_, _, cx| {
                             cx.stop_propagation();
-                        }),
-                ),
+                        })
+                }),
         ))
     }
 }

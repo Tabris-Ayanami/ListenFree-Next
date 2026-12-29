@@ -28,12 +28,13 @@ use meliora_settings::{
     equalizer::EqualizerSettings,
     playback::{PlaybackMode, PlaybackSettings},
     replaygain::{ReplayGainAutoHint, ReplayGainMode, calculate_gain},
+    spatial::SpatialAudioSettings,
 };
 
 #[cfg(feature = "online_sources")]
 use super::queue::PersistedDisplay;
 use super::{
-    events::{PlaybackCommand, PlaybackEvent},
+    events::{LocalEditReleaseToken, PlaybackCommand, PlaybackEvent},
     interface::PlaybackInterface,
     queue::QueueItemData,
 };
@@ -115,6 +116,22 @@ fn path_playable(path: &Path) -> bool {
     }
 
     path.exists()
+}
+
+fn same_local_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let ca = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let cb = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    #[cfg(windows)]
+    {
+        ca.to_string_lossy().to_lowercase() == cb.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        ca == cb
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize,serde::Deserialize)]
@@ -466,6 +483,8 @@ impl PlaybackThread {
         }
 
         self.engine.set_equalizer(&self.playback_settings.equalizer);
+        self.engine
+            .set_spatial_audio(&self.playback_settings.spatial);
 
         self.set_volume(self.initial_volume);
         let mode = self.playback_settings.default_mode.unwrap_or_else(|| {
@@ -620,7 +639,9 @@ impl PlaybackThread {
                 PlaybackCommand::Seek(_) | PlaybackCommand::SetPlaybackMode(_) |
                 PlaybackCommand::CyclePlaybackMode | PlaybackCommand::ToggleEndless |
                 PlaybackCommand::ToggleShuffle | PlaybackCommand::SetShuffle(_) |
-                PlaybackCommand::SetRepeat(_) | PlaybackCommand::StopAfterCurrent) {
+                PlaybackCommand::SetRepeat(_) | PlaybackCommand::StopAfterCurrent |
+                PlaybackCommand::ReleaseLocalMediaForEdit { .. } |
+                PlaybackCommand::ResumeLocalMediaAfterEdit { .. }) {
                 self.reset_error_sequence();
             }
             #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -628,7 +649,8 @@ impl PlaybackThread {
             if self.manual_mix.is_some() && !matches!(&command,
                 PlaybackCommand::Next|PlaybackCommand::Previous|
                 PlaybackCommand::SetVolume(_)|PlaybackCommand::AdjustVolume(_)|
-                PlaybackCommand::SetPositionBroadcastActive(_)|PlaybackCommand::SetEqualizer(_)) {
+                PlaybackCommand::SetPositionBroadcastActive(_)|PlaybackCommand::SetEqualizer(_)|
+                PlaybackCommand::SetSpatialAudio(_)) {
                 self.cancel_manual_mix();
             }
             match command {
@@ -683,6 +705,17 @@ impl PlaybackThread {
                 PlaybackCommand::Undo => self.undo(),
                 PlaybackCommand::SettingsChanged(settings) => self.settings_changed(settings),
                 PlaybackCommand::SetEqualizer(settings) => self.set_equalizer(settings),
+                PlaybackCommand::SetSpatialAudio(settings) => self.set_spatial_audio(settings),
+                PlaybackCommand::ReleaseLocalMediaForEdit { path, reply } => {
+                    let token = self.release_local_media_for_edit(&path);
+                    reply.send(token);
+                }
+                PlaybackCommand::ResumeLocalMediaAfterEdit {
+                    path,
+                    expected_uid,
+                    position_ms,
+                    paused,
+                } => self.resume_local_media_after_edit(&path, expected_uid, position_ms, paused),
                 PlaybackCommand::SetPositionBroadcastActive(active) => {
                     self.set_position_broadcast_active(active)
                 }
@@ -726,6 +759,90 @@ impl PlaybackThread {
             }
             self.refresh_rg_auto_hint();
             self.send_event(PlaybackEvent::QueueUpdated);
+        }
+    }
+
+    fn release_local_media_for_edit(&mut self, path: &Path) -> LocalEditReleaseToken {
+        self.cancel_manual_mix();
+        let cooldown_path = self
+            .queue
+            .peek_next_path()
+            .filter(|next| same_local_path(next, path))
+            .unwrap_or_else(|| path.to_path_buf());
+        self.engine.release_preparations_for_edit(&cooldown_path);
+
+        let state = self.state();
+        if state == PlaybackState::Stopped {
+            return LocalEditReleaseToken::default();
+        }
+        let matches_current = self
+            .engine
+            .current_path()
+            .is_some_and(|cur| same_local_path(cur, path))
+            || self
+                .queue
+                .current_path()
+                .is_some_and(|cur| same_local_path(&cur, path));
+        if !matches_current {
+            return LocalEditReleaseToken::default();
+        }
+
+        let expected_uid = self.core_current_uid();
+        let position_ms = self.engine.position_ms().unwrap_or(
+            if self.last_timestamp == u64::MAX {
+                0
+            } else {
+                self.last_timestamp
+            },
+        );
+        let paused = state == PlaybackState::Paused;
+        self.stop();
+        self.engine.release_preparations_for_edit(&cooldown_path);
+        LocalEditReleaseToken {
+            released_current: true,
+            expected_uid,
+            position_ms,
+            paused,
+        }
+    }
+
+    fn resume_local_media_after_edit(
+        &mut self,
+        path: &Path,
+        expected_uid: Option<u64>,
+        position_ms: u64,
+        paused: bool,
+    ) {
+        if self.state() != PlaybackState::Stopped {
+            return;
+        }
+        let Some(current_item) = self
+            .queue
+            .current_position()
+            .and_then(|idx| self.queue.core_queue_snapshot().get(idx).cloned())
+        else {
+            return;
+        };
+        if !same_local_path(current_item.get_path(), path) {
+            return;
+        }
+        if let Some(uid) = expected_uid
+            && current_item.uid() != uid
+        {
+            return;
+        }
+        let open_path = current_item.get_path().clone();
+        self.open_or_log(&open_path);
+        if self.state() == PlaybackState::Playing {
+            if paused {
+                self.pause();
+            }
+            if position_ms > 0 && position_ms != u64::MAX {
+                let bounded = self
+                    .duration_ms
+                    .map_or(position_ms, |duration| position_ms.min(duration));
+                self.seek(bounded as f64 / 1000.0);
+            }
         }
     }
 
@@ -2397,6 +2514,7 @@ impl PlaybackThread {
             self.engine.invalidate_source_preparations_for_quality();
         }
         if settings.consume && !self.playback_settings.consume { self.engine.cancel_smart_plan(); }
+        settings.spatial.sanitize();
         self.engine.update_settings(&settings);
         self.queue.update_settings(settings.clone());
         self.playback_settings = settings;
@@ -2425,6 +2543,13 @@ impl PlaybackThread {
     fn set_equalizer(&mut self, settings: EqualizerSettings) {
         self.engine.set_equalizer(&settings);
         self.playback_settings.equalizer = settings;
+    }
+
+    /// 实时应用新的空间音效与声场设置。持久化由 save_settings 另行负责。
+    fn set_spatial_audio(&mut self, mut settings: SpatialAudioSettings) {
+        settings.sanitize();
+        self.engine.set_spatial_audio(&settings);
+        self.playback_settings.spatial = settings;
     }
 
     fn set_position_broadcast_active(&mut self, active: bool) {
@@ -2756,6 +2881,138 @@ mod tests {
         thread.engine.stop();
         thread.engine.drop_prepared();
         assert!(try_writer(&path).is_ok());
+    }
+
+    #[test]
+    fn local_edit_handoff_releases_and_resumes_playing_paused_and_preloaded_tracks() {
+        use crate::events::LocalEditReleaseReply;
+        use meliora_core::media::local_write_lease::{WriteLeaseError, try_writer};
+        let _lock = engine_lock();
+        configure_dummy_device(44_100, "S16", 2);
+        register_test_media_providers();
+
+        let dir = TestDir::new("lf-local-edit-handoff");
+        let track_a = dir.join("a.wav");
+        let track_b = dir.join("b.wav");
+        write_wav_i16(&track_a, 44_100, 2, &vec![100_i16; 44_100 * 2 * 4]);
+        write_wav_i16(&track_b, 44_100, 2, &vec![100_i16; 44_100 * 2 * 4]);
+
+        let item_a = QueueItemData::new(track_a.clone(), Some(1), None);
+        let item_b = QueueItemData::new(track_b.clone(), Some(2), None);
+        let uid_a = item_a.uid();
+        let (mut thread, _rx) = thread_with_queue(vec![item_a, item_b]);
+        thread.engine.initialize().unwrap();
+        let (tx, rx) = unbounded_channel();
+        thread.commands_rx = rx;
+
+        // 1) Playing track A with preloaded track B.
+        thread.jump(0);
+        thread.seek(1.5);
+        assert_eq!(thread.state(), PlaybackState::Playing);
+        thread.engine.prepare_next(&track_b, None);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(report) = thread.engine.poll_prepared() {
+                assert!(report.succeeded);
+                break;
+            }
+            assert!(Instant::now() < deadline, "prepare timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(try_writer(&track_a), Err(WriteLeaseError::Busy)));
+        assert!(matches!(try_writer(&track_b), Err(WriteLeaseError::Busy)));
+
+        // Releasing preloaded track B drops prepared without stopping track A.
+        let (reply_b, rx_b) = LocalEditReleaseReply::channel();
+        tx.send(PlaybackCommand::ReleaseLocalMediaForEdit {
+            path: track_b.clone(),
+            reply: reply_b,
+        })
+        .unwrap();
+        thread.command_intake();
+        let tok_b = rx_b.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(!tok_b.released_current);
+        assert_eq!(thread.state(), PlaybackState::Playing);
+        assert!(try_writer(&track_b).is_ok());
+
+        // 2) Releasing active playing track A stops decoder & releases lease, then resumes playing at ~1500ms.
+        let (reply_a, rx_a) = LocalEditReleaseReply::channel();
+        tx.send(PlaybackCommand::ReleaseLocalMediaForEdit {
+            path: track_a.clone(),
+            reply: reply_a,
+        })
+        .unwrap();
+        thread.command_intake();
+        let tok_a = rx_a.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(tok_a.released_current);
+        assert_eq!(tok_a.expected_uid, Some(uid_a));
+        assert!(!tok_a.paused);
+        assert!(tok_a.position_ms.abs_diff(1500) <= 60);
+        assert_eq!(thread.state(), PlaybackState::Stopped);
+        assert!(try_writer(&track_a).is_ok());
+
+        tx.send(PlaybackCommand::ResumeLocalMediaAfterEdit {
+            path: track_a.clone(),
+            expected_uid: tok_a.expected_uid,
+            position_ms: tok_a.position_ms,
+            paused: tok_a.paused,
+        })
+        .unwrap();
+        thread.command_intake();
+        assert_eq!(thread.state(), PlaybackState::Playing);
+        assert!(
+            thread
+                .engine
+                .position_ms()
+                .unwrap()
+                .abs_diff(tok_a.position_ms)
+                <= 60
+        );
+
+        // 3) Paused track A stays paused at the same position after release + resume.
+        thread.pause();
+        assert_eq!(thread.state(), PlaybackState::Paused);
+        let (reply_p, rx_p) = LocalEditReleaseReply::channel();
+        tx.send(PlaybackCommand::ReleaseLocalMediaForEdit {
+            path: track_a.clone(),
+            reply: reply_p,
+        })
+        .unwrap();
+        thread.command_intake();
+        let tok_p = rx_p.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(tok_p.released_current);
+        assert!(tok_p.paused);
+        assert!(try_writer(&track_a).is_ok());
+
+        // Mismatched UID must NOT resume.
+        tx.send(PlaybackCommand::ResumeLocalMediaAfterEdit {
+            path: track_a.clone(),
+            expected_uid: Some(uid_a.wrapping_add(999)),
+            position_ms: tok_p.position_ms,
+            paused: tok_p.paused,
+        })
+        .unwrap();
+        thread.command_intake();
+        assert_eq!(thread.state(), PlaybackState::Stopped);
+
+        // Matching UID restores Paused state & position.
+        tx.send(PlaybackCommand::ResumeLocalMediaAfterEdit {
+            path: track_a.clone(),
+            expected_uid: tok_p.expected_uid,
+            position_ms: tok_p.position_ms,
+            paused: tok_p.paused,
+        })
+        .unwrap();
+        thread.command_intake();
+        assert_eq!(thread.state(), PlaybackState::Paused);
+        assert!(
+            thread
+                .engine
+                .position_ms()
+                .unwrap()
+                .abs_diff(tok_p.position_ms)
+                <= 60
+        );
     }
 
     #[test]

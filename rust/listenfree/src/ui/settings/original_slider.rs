@@ -47,6 +47,7 @@ use gpui::{
 };
 
 use crate::ui::components::tooltip::build_tooltip;
+use meliora_ui_core::glass;
 
 use self::{
     layout::{HandleSizeState, HandleWidthAnimator, OriginalSliderPalette},
@@ -55,6 +56,92 @@ use self::{
         SliderInteractionState,
     },
 };
+
+/// Smooth `[0.0, 1.0]` Bezier transition for Liquid Glass thumb hover & press
+/// states (`[0.23, 1, 0.32, 1]`), zero idle frames when settled.
+#[derive(Clone, Copy, Debug)]
+struct UnitAnimator {
+    current: f32,
+    from: f32,
+    target: f32,
+    started_at_ms: Option<f64>,
+    duration_ms: f32,
+}
+
+impl UnitAnimator {
+    const fn new(initial: f32) -> Self {
+        Self {
+            current: initial,
+            from: initial,
+            target: initial,
+            started_at_ms: None,
+            duration_ms: 0.0,
+        }
+    }
+
+    fn snap(&mut self, value: f32) {
+        self.current = value;
+        self.from = value;
+        self.target = value;
+        self.started_at_ms = None;
+        self.duration_ms = 0.0;
+    }
+
+    fn set_target(
+        &mut self,
+        next: f32,
+        now_ms: f64,
+        motion_enabled: bool,
+        bright_style: bool,
+        reduced_motion: bool,
+    ) -> bool {
+        let _ = self.advance(now_ms);
+        if (next - self.target).abs() < 1.0e-4 && self.started_at_ms.is_some() {
+            return true;
+        }
+        if (next - self.current).abs() < 1.0e-4 {
+            self.target = next;
+            self.started_at_ms = None;
+            self.duration_ms = 0.0;
+            return false;
+        }
+        let dur = layout::effective_anim_duration_ms(
+            140.0,
+            motion_enabled,
+            bright_style,
+            reduced_motion,
+        );
+        if dur <= 0.0 || !now_ms.is_finite() {
+            self.snap(next);
+            return false;
+        }
+        self.from = self.current;
+        self.target = next;
+        self.started_at_ms = Some(now_ms);
+        self.duration_ms = dur;
+        true
+    }
+
+    fn advance(&mut self, now_ms: f64) -> (f32, bool) {
+        let Some(start) = self.started_at_ms else {
+            return (self.current, false);
+        };
+        if self.duration_ms <= 0.0 || !now_ms.is_finite() {
+            self.current = self.target;
+            self.started_at_ms = None;
+            return (self.current, false);
+        }
+        let elapsed = (now_ms - start).max(0.0) as f32;
+        if elapsed >= self.duration_ms {
+            self.current = self.target;
+            self.started_at_ms = None;
+            return (self.current, false);
+        }
+        let progress = layout::handle_width_curve(elapsed / self.duration_ms);
+        self.current = self.from + (self.target - self.from) * progress;
+        (self.current, true)
+    }
+}
 
 /// Callback invoked when the user emits a live value change or interaction end.
 /// Wrapped in `Rc` so the closure can be cloned out before invoking and safely
@@ -92,6 +179,8 @@ pub struct OriginalSlider {
     snapshot: OriginalSliderSnapshot,
     state: SliderInteractionState,
     animator: HandleWidthAnimator,
+    hover_anim: UnitAnimator,
+    press_anim: UnitAnimator,
     origin_instant: Instant,
     on_intent: Option<OriginalSliderIntentHandler>,
 }
@@ -103,12 +192,28 @@ impl OriginalSlider {
             snapshot.spec.kind.element_slug()
         )));
         let state = SliderInteractionState::new(&snapshot);
-        let animator = HandleWidthAnimator::new(to_handle_size_state(state.handle_visual_state()));
+        let visual = state.handle_visual_state();
+        let animator = HandleWidthAnimator::new(to_handle_size_state(visual));
+        let hover_init = if matches!(
+            visual,
+            HandleVisualState::Hovered | HandleVisualState::Pressed
+        ) {
+            1.0
+        } else {
+            0.0
+        };
+        let press_init = if visual == HandleVisualState::Pressed {
+            1.0
+        } else {
+            0.0
+        };
         Self {
             id,
             snapshot,
             state,
             animator,
+            hover_anim: UnitAnimator::new(hover_init),
+            press_anim: UnitAnimator::new(press_init),
             origin_instant: Instant::now(),
             on_intent: None,
         }
@@ -146,10 +251,38 @@ impl OriginalSlider {
     }
 
     fn update_handle_target(&mut self) {
-        let target = to_handle_size_state(self.state.handle_visual_state());
+        let visual = self.state.handle_visual_state();
+        let target = to_handle_size_state(visual);
         let now_ms = self.now_ms();
         let _ = self.animator.set_target(
             target,
+            now_ms,
+            self.snapshot.motion_enabled,
+            self.snapshot.bright_motion_style,
+            self.snapshot.reduced_motion,
+        );
+        let hover_target = if matches!(
+            visual,
+            HandleVisualState::Hovered | HandleVisualState::Pressed
+        ) {
+            1.0
+        } else {
+            0.0
+        };
+        let press_target = if visual == HandleVisualState::Pressed {
+            1.0
+        } else {
+            0.0
+        };
+        let _ = self.hover_anim.set_target(
+            hover_target,
+            now_ms,
+            self.snapshot.motion_enabled,
+            self.snapshot.bright_motion_style,
+            self.snapshot.reduced_motion,
+        );
+        let _ = self.press_anim.set_target(
+            press_target,
             now_ms,
             self.snapshot.motion_enabled,
             self.snapshot.bright_motion_style,
@@ -170,8 +303,21 @@ impl OriginalSlider {
             && self.snapshot.reduced_motion == snapshot.reduced_motion;
         self.snapshot = snapshot;
         if !self.snapshot.motion_active() {
-            self.animator
-                .snap(to_handle_size_state(self.state.handle_visual_state()));
+            let visual = self.state.handle_visual_state();
+            self.animator.snap(to_handle_size_state(visual));
+            self.hover_anim.snap(if matches!(
+                visual,
+                HandleVisualState::Hovered | HandleVisualState::Pressed
+            ) {
+                1.0
+            } else {
+                0.0
+            });
+            self.press_anim.snap(if visual == HandleVisualState::Pressed {
+                1.0
+            } else {
+                0.0
+            });
         } else if !unchanged_motion || cancelled.is_some() || !self.snapshot.is_enabled() {
             self.update_handle_target();
         }
@@ -303,11 +449,18 @@ impl Render for OriginalSlider {
         let normalized = self.snapshot.spec.normalized(display_value);
         let value_text = SharedString::from(self.snapshot.spec.format_value(display_value));
 
-        let (handle_width, still_animating) = self.animator.advance(self.now_ms());
-        if still_animating {
+        let now_ms = self.now_ms();
+        let (_legacy_w, width_animating) = self.animator.advance(now_ms);
+        let (hover_t, hover_animating) = self.hover_anim.advance(now_ms);
+        let (press_t, press_animating) = self.press_anim.advance(now_ms);
+        if width_animating || hover_animating || press_animating {
             window.request_animation_frame();
         }
-        let handle_height = to_handle_size_state(self.state.handle_visual_state()).target_height();
+
+        // Apple Liquid Glass droplet:
+        // Rest: 20×11 px; Hover: 23×12.5 px; Press/Drag: 30×16.5 px magnifying lens.
+        let handle_width = 20.0 + 3.0 * hover_t + 7.0 * press_t;
+        let handle_height = 11.0 + 1.5 * hover_t + 4.0 * press_t;
 
         let track = OriginalSliderTrack {
             id: ElementId::from((self.id.clone(), SharedString::from("track"))),
@@ -315,13 +468,15 @@ impl Render for OriginalSlider {
             normalized,
             handle_width,
             handle_height,
+            hover_t,
+            press_t,
             enabled,
             palette,
             entity: cx.entity().downgrade(),
         }
         .flex_1()
         .min_w(px(0.0))
-        .h(px(layout::SLIDER_CONTROL_HEIGHT));
+        .h(px(22.0));
 
         let value_label = div()
             .flex_shrink_0()
@@ -340,7 +495,7 @@ impl Render for OriginalSlider {
             .h(px(layout::ROW_EDITOR_HEIGHT))
             .flex()
             .items_center()
-            .gap(px(layout::SLIDER_VALUE_GAP))
+            .gap(px(16.0))
             .when(!enabled, |this| this.opacity(palette.disabled_opacity))
             .when_some(self.snapshot.unavailable_reason.clone(), |this, reason| {
                 this.tooltip(build_tooltip(reason))
@@ -350,14 +505,16 @@ impl Render for OriginalSlider {
     }
 }
 
-/// Custom unclipped horizontal `ProgressBar` element preserving exact QML
-/// track/fill/handle geometry and DirectX-safe clamped corner radii.
+/// Custom unclipped horizontal Liquid Glass slider track with DirectX-safe
+/// clamped corner radii and GPU-refracted magnifying droplet thumb.
 struct OriginalSliderTrack {
     id: ElementId,
     style: StyleRefinement,
     normalized: f64,
     handle_width: f32,
     handle_height: f32,
+    hover_t: f32,
+    press_t: f32,
     enabled: bool,
     palette: OriginalSliderPalette,
     entity: WeakEntity<OriginalSlider>,
@@ -421,68 +578,89 @@ impl Element for OriginalSliderTrack {
         _: &mut Self::RequestLayoutState,
         hitbox: &mut Self::PrepaintState,
         window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) {
         let track_width: f32 = bounds.size.width.into();
-        let geom = layout::compute_slider_geometry(
-            track_width,
-            self.normalized,
-            self.handle_width,
-            self.handle_height,
-        );
+        let bounds_h: f32 = bounds.size.height.into();
+        let norm = if self.normalized.is_finite() {
+            (self.normalized as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let ox = bounds.origin.x;
         let oy = bounds.origin.y;
+        let dark = self.palette.is_dark;
 
         if self.enabled {
             window.set_cursor_style(CursorStyle::PointingHand, hitbox);
         }
 
-        // Track (`ProgressBar.qml:39-48`, `SettingsRow.qml:244`).
+        // Refined 5px rounded pill track with soft translucent glass backing.
+        let pill_h = 5.0_f32;
+        let pill_r = pill_h * 0.5;
+        let track_y = (bounds_h - pill_h) * 0.5;
         let track_bounds = Bounds {
-            origin: point(ox + px(geom.track.x), oy + px(geom.track.y)),
-            size: size(px(geom.track.width), px(geom.track.height)),
+            origin: point(ox, oy + px(track_y)),
+            size: size(px(track_width.max(0.0)), px(pill_h)),
         };
-        if geom.track.width > 0.0 {
+        if track_width > 0.0 {
+            let track_fill = if dark {
+                rgba(0xffffff_32)
+            } else {
+                rgba(0x1c2630_22)
+            };
+            let track_rim = if dark {
+                rgba(0xffffff_24)
+            } else {
+                rgba(0xffffff_70)
+            };
             window.paint_quad(quad(
                 track_bounds,
-                Corners::all(px(layout::TRACK_RADIUS)).clamp_radii_for_quad_size(track_bounds.size),
-                rgb(self.palette.track_rgb),
-                Edges::all(px(0.0)),
-                rgb(0x00_00_00),
+                Corners::all(px(pill_r)).clamp_radii_for_quad_size(track_bounds.size),
+                track_fill,
+                Edges::all(px(0.5)),
+                track_rim,
                 BorderStyle::Solid,
             ));
         }
 
-        // Fill (`ProgressBar.qml:49-57`, `SettingsRow.qml:245`).
-        if geom.fill.width > 0.0 {
+        // Accent progress fill (matches shared Liquid Glass slider accent).
+        let fill_w = (track_width * norm).max(0.0);
+        if fill_w > 0.0 {
             let fill_bounds = Bounds {
-                origin: point(ox + px(geom.fill.x), oy + px(geom.fill.y)),
-                size: size(px(geom.fill.width), px(geom.fill.height)),
+                origin: point(ox, oy + px(track_y)),
+                size: size(px(fill_w), px(pill_h)),
             };
+            let accent_fill = meliora_ui_core::canvas_background::glass_theme(cx).slider_foreground;
             // Clamp corner radii to avoid degenerate DirectX SDF quads on tiny fill widths.
             window.paint_quad(quad(
                 fill_bounds,
-                Corners::all(px(layout::TRACK_RADIUS)).clamp_radii_for_quad_size(fill_bounds.size),
-                rgb(self.palette.fill_rgb),
+                Corners::all(px(pill_r)).clamp_radii_for_quad_size(fill_bounds.size),
+                accent_fill,
                 Edges::all(px(0.0)),
                 rgb(0x00_00_00),
                 BorderStyle::Solid,
             ));
         }
 
-        // Handle (`ProgressBar.qml:58-68`, `SettingsRow.qml:246`).
+        // Magnifying Apple Liquid Glass droplet thumb.
+        let center_x = track_width * norm;
+        let center_y = bounds_h * 0.5;
         let handle_bounds = Bounds {
-            origin: point(ox + px(geom.handle.x), oy + px(geom.handle.y)),
-            size: size(px(geom.handle.width), px(geom.handle.height)),
+            origin: point(
+                ox + px(center_x - self.handle_width * 0.5),
+                oy + px(center_y - self.handle_height * 0.5),
+            ),
+            size: size(px(self.handle_width), px(self.handle_height)),
         };
-        window.paint_quad(quad(
+        glass::paint_liquid_glass_thumb(
+            window,
             handle_bounds,
-            Corners::all(px(geom.handle_radius)).clamp_radii_for_quad_size(handle_bounds.size),
-            rgb(self.palette.handle_rgb),
-            Edges::all(px(layout::HANDLE_BORDER_WIDTH)),
-            rgba(self.palette.handle_border_rgba),
-            BorderStyle::Solid,
-        ));
+            px(self.handle_height * 0.5),
+            dark,
+            self.press_t,
+            self.hover_t,
+        );
 
         if !self.enabled {
             return;

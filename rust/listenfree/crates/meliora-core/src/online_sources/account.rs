@@ -464,6 +464,65 @@ impl BiliCatalogSession {
         }
         result
     }
+
+    /// Scoped Bilibili MV API helper (nav, view, wbi search, wbi playurl).
+    /// Works both logged-in and anonymous; never forwards cookies to any CDN
+    /// or non-`api.bilibili.com` origin.
+    pub(super) async fn get_mv(
+        &self,
+        url: url::Url,
+        referer: &str,
+    ) -> Result<Value, super::catalog_search::CatalogError> {
+        use super::catalog_search::CatalogError;
+        if !bili_mv_api_url(&url)
+            || !self.current()
+            || !referer.starts_with("https://www.bilibili.com/")
+            || referer.chars().any(char::is_control)
+        {
+            return Err(CatalogError::Account);
+        }
+        const DESKTOP_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
+            AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+        let mut request = self
+            .client
+            .get(url)
+            .header("User-Agent", DESKTOP_UA)
+            .header("Referer", referer)
+            .header("Accept", "application/json, text/plain, */*");
+        if let Some(secret) = &self.secret {
+            let mut header = zed_reqwest::header::HeaderValue::from_bytes(secret.header())
+                .map_err(|_| CatalogError::Account)?;
+            header.set_sensitive(true);
+            request = request.header("Cookie", header);
+        }
+        let mut generation = self.generation.clone();
+        let result = tokio::select! {
+            biased;
+            _ = generation.changed() => Err(CatalogError::Account),
+            data = async {
+                let mut response = request.send().await.map_err(|_| CatalogError::Network)?;
+                if !response.status().is_success() {
+                    return Err(CatalogError::Http);
+                }
+                const LIMIT: usize = 4 * 1024 * 1024;
+                if response.content_length().is_some_and(|n| n > LIMIT as u64) {
+                    return Err(CatalogError::Limit);
+                }
+                let mut body = Zeroizing::new(Vec::new());
+                while let Some(chunk) = response.chunk().await.map_err(|_| CatalogError::Network)? {
+                    if chunk.len() > LIMIT.saturating_sub(body.len()) {
+                        return Err(CatalogError::Limit);
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                serde_json::from_slice(&body).map_err(|_| CatalogError::UnsupportedResponse)
+            } => data,
+        };
+        if !self.current() {
+            return Err(CatalogError::Account);
+        }
+        result
+    }
 }
 const BILI_WBI_MIXIN_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
@@ -732,7 +791,17 @@ fn netease_metadata_url(url: &url::Url) -> bool {
         return !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_digit())
             && id.bytes().any(|b| b != b'0');
     }
-    matches!(path, "/api/search/get/web" | "/api/search/suggest/web" | "/api/v6/playlist/detail" | "/api/song/detail/" | "/api/v3/discovery/recommend/songs")
+    matches!(
+        path,
+        "/api/search/get/web"
+            | "/api/search/suggest/web"
+            | "/api/cloudsearch/pc"
+            | "/api/v6/playlist/detail"
+            | "/api/song/detail/"
+            | "/api/v3/discovery/recommend/songs"
+            | "/api/mv/detail"
+            | "/api/mv/url"
+    )
 }
 
 fn bili_metadata_url(url: &url::Url) -> bool {
@@ -746,6 +815,17 @@ fn bili_metadata_url(url: &url::Url) -> bool {
             url.path(),
             "/x/web-interface/nav" | "/x/web-interface/view" | "/x/web-interface/wbi/search/type"
         )
+}
+
+fn bili_mv_api_url(url: &url::Url) -> bool {
+    bili_metadata_url(url)
+        || (url.scheme() == "https"
+            && url.host_str() == Some("api.bilibili.com")
+            && url.port_or_known_default() == Some(443)
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+            && url.path() == "/x/player/wbi/playurl")
 }
 
 #[cfg(not(windows))]

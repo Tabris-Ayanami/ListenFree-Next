@@ -50,7 +50,7 @@ use crate::ui::{
     components::{
         icons::{MICROPHONE, icon},
         managed_image::{ImageCacheMode, ManagedImageKey},
-        scrollbar::{ScrollableHandle, floating_scrollbar},
+        scrollbar::ScrollableHandle,
     },
     models::{CurrentTrack, Models, PlaybackInfo},
     scroll_follow::ease_out_cubic,
@@ -1366,7 +1366,6 @@ impl Render for Lyrics {
                 .into_any_element()
         // LRC
         } else if self.parsed.is_some() {
-            let lyrics = cx.entity().downgrade();
             let this_entity = cx.entity();
             let (fade_top, fade_bottom) = fade_masks();
 
@@ -1530,23 +1529,6 @@ impl Render for Lyrics {
                 .child(lyrics_list.flex().flex_col().w_full().h_full())
                 .child(fade_top)
                 .child(fade_bottom)
-                .child(
-                    floating_scrollbar(
-                        "lyrics-scrollbar",
-                        ScrollableHandle::List {
-                            state: self.list_state.clone(),
-                        },
-                    )
-                    .right(px(4.0))
-                    .on_interaction(move |_, cx| {
-                        if let Some(lyrics) = lyrics.upgrade() {
-                            lyrics.update(cx, |this, cx| {
-                                this.register_user_interaction(true, cx);
-                                cx.notify();
-                            });
-                        }
-                    }),
-                )
                 .into_any_element()
         } else {
             let text = self.content.clone().unwrap();
@@ -1574,13 +1556,6 @@ impl Render for Lyrics {
                 )
                 .child(fade_top)
                 .child(fade_bottom)
-                .child(
-                    floating_scrollbar(
-                        "lyrics-plain-scrollbar",
-                        ScrollableHandle::Regular(scroll_handle),
-                    )
-                    .right(px(4.0)),
-                )
                 .into_any_element()
         };
 

@@ -1,10 +1,65 @@
 use serde::{Deserialize, Serialize};
 
 use meliora_core::media::metadata::Metadata;
-use meliora_settings::{equalizer::EqualizerSettings, playback::{PlaybackMode, PlaybackSettings}};
+use meliora_settings::{
+    equalizer::EqualizerSettings,
+    playback::{PlaybackMode, PlaybackSettings},
+    spatial::SpatialAudioSettings,
+};
 
 use super::{queue::QueueItemData, thread::PlaybackState};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
+};
+
+/// Result of releasing local media decoders/preloads around an atomic tag write.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LocalEditReleaseToken {
+    /// True if the currently active (playing or paused) track matched the edited
+    /// file and was temporarily stopped to release its OS file handle & lease.
+    pub released_current: bool,
+    /// Queue item UID of the stopped active track, used to verify identity before resuming.
+    pub expected_uid: Option<u64>,
+    /// Playback position (ms) captured right before stopping.
+    pub position_ms: u64,
+    /// True if the stopped active track was paused rather than playing.
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalEditReleaseReply {
+    id: u64,
+    tx: SyncSender<LocalEditReleaseToken>,
+}
+
+impl PartialEq for LocalEditReleaseReply {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl LocalEditReleaseReply {
+    pub fn channel() -> (Self, Receiver<LocalEditReleaseToken>) {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let (tx, rx) = mpsc::sync_channel(1);
+        (
+            Self {
+                id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+                tx,
+            },
+            rx,
+        )
+    }
+
+    pub(crate) fn send(self, token: LocalEditReleaseToken) {
+        let _ = self.tx.try_send(token);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Copy, Serialize, Deserialize)]
 pub enum RepeatState {
@@ -105,6 +160,23 @@ pub enum PlaybackCommand {
     /// 请求播放线程实时应用新的均衡器设置。与 `SettingsChanged` 不同，这里
     /// 不落盘持久化。
     SetEqualizer(EqualizerSettings),
+    /// 请求播放线程实时应用新的空间音效与声场设置。与 `SettingsChanged` 不同，
+    /// 这里不落盘持久化。
+    SetSpatialAudio(SpatialAudioSettings),
+    /// 同步释放本地文件占用的预加载、尾音探测及（若匹配当前曲目）解码器与写租约，
+    /// 供曲目信息编辑器执行原子文件替换。
+    ReleaseLocalMediaForEdit {
+        path: PathBuf,
+        reply: LocalEditReleaseReply,
+    },
+    /// 在曲目信息原子替换完成（或失败回滚）后，如当前队列仍停在同曲目且处于
+    /// Stopped 态，恢复打开并回到原播放进度与播放/暂停状态。
+    ResumeLocalMediaAfterEdit {
+        path: PathBuf,
+        expected_uid: Option<u64>,
+        position_ms: u64,
+        paused: bool,
+    },
     /// 告知播放线程应用窗口当前是否获得焦点。
     SetPositionBroadcastActive(bool),
     /// 请求播放线程用指定队列替换当前队列。与 ReplaceQueue 不同，播放线程会

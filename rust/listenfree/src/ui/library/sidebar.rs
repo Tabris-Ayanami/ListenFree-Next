@@ -56,7 +56,7 @@ pub(crate) fn collapse_sidebar_label() -> SharedString {
 
 /// Auxiliary section header matching ListenFree `AppShell.qml` (`SectionLabel`):
 /// fixed left-anchored text crossfades cleanly into a fixed `30×2px` capsule
-/// centered in the 42px collapsed inner band so neither shifts horizontally.
+/// centered in the 44px collapsed inner band so neither shifts horizontally.
 fn section_label(
     label: impl Into<SharedString>,
     _show_collapsed_pill: bool,

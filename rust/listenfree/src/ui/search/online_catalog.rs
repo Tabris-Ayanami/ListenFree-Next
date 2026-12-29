@@ -1984,6 +1984,8 @@ impl OnlineCatalog {
         });
         if cleared {
             cx.stop_propagation();
+        } else {
+            cx.propagate();
         }
     }
 

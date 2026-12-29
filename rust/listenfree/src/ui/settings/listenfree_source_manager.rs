@@ -654,10 +654,13 @@ impl ListenFreeSourceManager {
             layout::CHECKBOX_BORDER_WIDTH
         };
         let cb_border_rgb = palette.checkbox_border_rgb(checked, cb_focused);
+        let dark = palette.primary_text_rgb > 0x80_80_80;
         let row_border_color = if is_active || select_focused {
-            rgba((palette.accent_rgb << 8) | 0xFF)
+            rgba((palette.accent_rgb << 8) | 0xD8)
+        } else if dark {
+            rgba(0xffffff_18)
         } else {
-            rgba(0x00_00_00_00)
+            rgba(0x1c2630_14)
         };
 
         let hover_id = entry.id.clone();
@@ -683,8 +686,16 @@ impl ListenFreeSourceManager {
             .relative()
             .w_full()
             .h(px(layout::ROW_HEIGHT))
-            .rounded(px(layout::ROW_RADIUS))
-            .bg(rgba(row_bg_rgba))
+            .rounded(px(12.0))
+            .bg(if is_active {
+                if dark {
+                    rgba(0xffffff_1e)
+                } else {
+                    rgba(0xffffff_c6)
+                }
+            } else {
+                rgba(row_bg_rgba)
+            })
             .border_1()
             .border_color(row_border_color)
             .on_hover(move |yes: &bool, _, cx| {
@@ -773,7 +784,7 @@ impl ListenFreeSourceManager {
                         div()
                             .w(px(layout::CHECKBOX_SIZE))
                             .h(px(layout::CHECKBOX_SIZE))
-                            .rounded(px(layout::CHECKBOX_RADIUS))
+                            .rounded(px(6.0))
                             .bg(rgba(checkbox_bg_rgba))
                             .border(px(cb_border_w))
                             .border_color(rgb(cb_border_rgb))
@@ -782,11 +793,11 @@ impl ListenFreeSourceManager {
                             .justify_center()
                             .when(checked, |d| {
                                 d.child(
-                                    div()
-                                        .text_size(px(layout::CHECKBOX_CHECK_FONT_SIZE))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(palette.check_glyph_rgb))
-                                        .child(layout::CHECKBOX_CHECK_GLYPH),
+                                    meliora_ui_core::components::icons::icon(
+                                        meliora_ui_core::components::icons::CHECK,
+                                    )
+                                    .size(px(12.0))
+                                    .text_color(rgb(palette.check_glyph_rgb)),
                                 )
                             }),
                     )
@@ -817,15 +828,16 @@ impl ListenFreeSourceManager {
                             .top(px(auth_rect.y - 1.0))
                             .h(px(auth_rect.height))
                             .min_w(px(auth_rect.width))
-                            .px(px(layout::ROW_AUTH_BUTTON_PAD_X))
-                            .rounded(px(layout::ROW_AUTH_BUTTON_RADIUS))
-                            .bg(rgb(palette.pill_btn_bg_rgb))
+                            .px(px(layout::ROW_AUTH_BUTTON_PAD_X + 2.0))
+                            .rounded_full()
+                            .backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters())
+                            .bg(meliora_ui_core::glass::pill_tint(dark, false))
                             .border(px(if auth_focused { 2.0 } else { 1.0 }))
-                            .border_color(rgb(if auth_focused {
-                                palette.accent_rgb
+                            .border_color(if auth_focused {
+                                rgb(palette.accent_rgb).into()
                             } else {
-                                palette.pill_btn_border_rgb
-                            }))
+                                meliora_ui_core::glass::rim_border(dark)
+                            })
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1011,6 +1023,7 @@ impl ListenFreeSourceManager {
             .effective_footer_notice()
             .map(|(text, is_err)| (SharedString::from(text.to_owned()), is_err));
 
+        let dark = snap.theme.is_dark();
         let inner_h = if dlg.requires_card_scroll {
             dlg.content_height
         } else {
@@ -1075,14 +1088,16 @@ impl ListenFreeSourceManager {
                             .top(px(rec_rect.y + dy))
                             .w(px(rec_w))
                             .h(px(rec_h))
-                            .px(px(layout::UI_BUTTON_PAD_X))
-                            .rounded(px(layout::UI_BUTTON_RADIUS))
-                            .bg(rgba(frame.reconnect.bg_rgba))
+                            .px(px(layout::UI_BUTTON_PAD_X + 2.0))
+                            .rounded_full()
+                            .backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters())
+                            .shadow(vec![meliora_ui_core::glass::pill_shadow(dark)])
+                            .bg(meliora_ui_core::glass::pill_tint(dark, false))
                             .border(px(if reconnect_focused { 2.0 } else { 1.0 }))
                             .border_color(if reconnect_focused {
                                 rgba((palette.accent_rgb << 8) | 0xFF)
                             } else {
-                                rgba(palette.action_border_rgba)
+                                meliora_ui_core::glass::rim_border(dark)
                             })
                             .flex()
                             .items_center()
@@ -1136,10 +1151,19 @@ impl ListenFreeSourceManager {
                     .top(px(dlg.close_button.y))
                     .w(px(dlg.close_button.width))
                     .h(px(dlg.close_button.height))
-                    .rounded(px(layout::CLOSE_BUTTON_RADIUS))
-                    .when(frame.close_hovered, |b| b.bg(rgba(palette.close_hover_rgba)))
-                    .when(close_focused, |b| {
-                        b.border_1().border_color(rgb(palette.accent_rgb))
+                    .rounded_full()
+                    .backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters())
+                    .shadow(vec![meliora_ui_core::glass::pill_shadow(dark)])
+                    .bg(if frame.close_hovered {
+                        meliora_ui_core::glass::pill_hover_tint(dark, false)
+                    } else {
+                        meliora_ui_core::glass::pill_tint(dark, false)
+                    })
+                    .border_1()
+                    .border_color(if close_focused {
+                        rgb(palette.accent_rgb).into()
+                    } else {
+                        meliora_ui_core::glass::rim_border(dark)
                     })
                     .flex()
                     .items_center()
@@ -1153,13 +1177,14 @@ impl ListenFreeSourceManager {
                         this.handle_close(window, cx);
                     }))
                     .child(
-                        div()
-                            .text_size(px(layout::CLOSE_BUTTON_GLYPH_FONT_SIZE))
-                            .text_color(rgb(palette.primary_text_rgb))
-                            .child(layout::CLOSE_BUTTON_GLYPH),
+                        meliora_ui_core::components::icons::icon(
+                            meliora_ui_core::components::icons::LISTENFREE_CLOSE,
+                        )
+                        .size(px(14.0))
+                        .text_color(rgb(palette.primary_text_rgb)),
                     ),
             )
-            // List surface (`left: 24, right: 24, top: 84, h: 250, r: 15`)
+            // List surface (`left: 24, right: 24, top: 84, h: 250, r: 16`)
             .child(
                 div()
                     .id("lf-source-list-surface")
@@ -1170,10 +1195,18 @@ impl ListenFreeSourceManager {
                     .w(px(dlg.list_surface.width))
                     .h(px(dlg.list_surface.height))
                     .p(px(layout::LIST_INNER_MARGIN - layout::LIST_SURFACE_BORDER_WIDTH))
-                    .rounded(px(layout::LIST_SURFACE_RADIUS))
-                    .bg(rgba(palette.list_surface_opaque_rgba()))
+                    .rounded(px(16.0))
+                    .bg(if dark {
+                        rgba(0x10161e_58)
+                    } else {
+                        rgba(0xffffff_68)
+                    })
                     .border_1()
-                    .border_color(rgb(palette.list_border_rgb))
+                    .border_color(if dark {
+                        rgba(0xffffff_1c)
+                    } else {
+                        rgba(0x1c2630_14)
+                    })
                     .overflow_hidden()
                     .child(list_body),
             )
@@ -1196,19 +1229,24 @@ impl ListenFreeSourceManager {
                     .top(px(dlg.url_field.y))
                     .w(px(dlg.url_field.width))
                     .h(px(dlg.url_field.height))
-                    .px(px(layout::IMPORT_FIELD_PAD_X))
-                    .rounded(px(layout::IMPORT_FIELD_RADIUS))
-                    .bg(rgb(palette.url_field_bg_rgb))
+                    .px(px(layout::IMPORT_FIELD_PAD_X + 2.0))
+                    .rounded_full()
+                    .backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters())
+                    .bg(if dark {
+                        rgba(0xffffff_14)
+                    } else {
+                        rgba(0xffffff_82)
+                    })
                     .border(px(if url_focused {
                         layout::IMPORT_FIELD_FOCUS_BORDER_WIDTH
                     } else {
                         layout::IMPORT_FIELD_BORDER_WIDTH
                     }))
-                    .border_color(rgb(if url_focused {
-                        palette.accent_rgb
+                    .border_color(if url_focused {
+                        rgb(palette.accent_rgb).into()
                     } else {
-                        palette.url_field_border_rgb
-                    }))
+                        meliora_ui_core::glass::rim_border(dark)
+                    })
                     .when(!url_enabled, |d| {
                         d.opacity(layout::IMPORT_BUTTON_DISABLED_OPACITY)
                             .tooltip(build_tooltip(copy.online_import_unavailable))
@@ -1249,14 +1287,21 @@ impl ListenFreeSourceManager {
                     .top(px(dlg.online_import_button.y))
                     .w(px(dlg.online_import_button.width))
                     .h(px(dlg.online_import_button.height))
-                    .rounded(px(layout::IMPORT_BUTTON_RADIUS))
-                    .bg(rgba(frame.online_bg_rgba))
-                    .border(px(if online_focused { 2.0 } else { 1.0 }))
-                    .border_color(rgb(if online_focused {
-                        palette.accent_rgb
+                    .rounded_full()
+                    .backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters())
+                    .shadow(vec![meliora_ui_core::glass::pill_shadow(dark)])
+                    .bg(if frame.online_hovered && online_enabled {
+                        meliora_ui_core::glass::pill_hover_tint(dark, false)
                     } else {
-                        online_border_rgb
-                    }))
+                        meliora_ui_core::glass::pill_tint(dark, false)
+                    })
+                    .border(px(if online_focused { 2.0 } else { 1.0 }))
+                    .border_color(if online_focused {
+                        rgb(palette.accent_rgb).into()
+                    } else {
+                        let _ = online_border_rgb;
+                        meliora_ui_core::glass::rim_border(dark)
+                    })
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1295,14 +1340,21 @@ impl ListenFreeSourceManager {
                     .top(px(dlg.local_import_button.y))
                     .w(px(dlg.local_import_button.width))
                     .h(px(dlg.local_import_button.height))
-                    .rounded(px(layout::IMPORT_BUTTON_RADIUS))
-                    .bg(rgba(frame.local_bg_rgba))
-                    .border(px(if local_focused { 2.0 } else { 1.0 }))
-                    .border_color(rgb(if local_focused {
-                        palette.accent_rgb
+                    .rounded_full()
+                    .backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters())
+                    .shadow(vec![meliora_ui_core::glass::pill_shadow(dark)])
+                    .bg(if frame.local_hovered && local_enabled {
+                        meliora_ui_core::glass::pill_hover_tint(dark, false)
                     } else {
-                        local_border_rgb
-                    }))
+                        meliora_ui_core::glass::pill_tint(dark, false)
+                    })
+                    .border(px(if local_focused { 2.0 } else { 1.0 }))
+                    .border_color(if local_focused {
+                        rgb(palette.accent_rgb).into()
+                    } else {
+                        let _ = local_border_rgb;
+                        meliora_ui_core::glass::rim_border(dark)
+                    })
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1408,13 +1460,13 @@ impl Render for ListenFreeSourceManager {
             .flex_shrink_0()
             .w(px(scaled_w))
             .h(px(scaled_h))
-            .rounded(px(layout::DIALOG_CARD_RADIUS))
+            .rounded(px(24.0))
             .overflow_hidden()
             // Shared GPU glass; dense controls retain a protective palette tint.
             .backdrop_filter(meliora_ui_core::glass::Material::Sheet.filters())
             .bg(meliora_ui_core::glass::Material::Sheet.tint(palette.card_opaque_rgba()))
             .border_1()
-            .border_color(rgb(palette.card_border_rgb))
+            .border_color(meliora_ui_core::glass::rim_border(self.model.snapshot().theme.is_dark()))
             .shadow_lg()
             .flex()
             .items_center()

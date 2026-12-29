@@ -39,10 +39,11 @@ use std::{rc::Rc, sync::Arc, time::Instant};
 use cntp_i18n::tr;
 use gpui::{
     AnyElement, App, FontWeight, InteractiveElement, IntoElement, MouseButton, ObjectFit,
-    ParentElement, ScrollHandle, ScrollWheelEvent, SharedString, StatefulInteractiveElement,
-    Styled, Window, div, point, prelude::FluentBuilder, px,
-    rgb, rgba,
+    ParentElement, RenderImage, ScrollHandle, ScrollWheelEvent, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, Window, div, img, point,
+    prelude::FluentBuilder, px, rgb, rgba,
 };
+use meliora_ui_core::glass::{self, Material};
 use meliora_library::{local_collection::LocalCollectionKey,types::Track};
 use meliora_playback::{
     interface::{PlaybackInterface, replace_queue},
@@ -77,6 +78,7 @@ pub(crate) struct ArtistHeroProps {
     pub(crate) favorite_tracks:Arc<Vec<Track>>,
     pub(crate) favorite_ready:bool,
     pub(crate) display_name: SharedString,
+    pub(crate) signature_image: Option<Arc<RenderImage>>,
     pub(crate) cover_source: Option<ArtistHeroArtworkSource>,
     pub(crate) has_available_tracks: bool,
     pub(crate) current_track_in_artist: bool,
@@ -395,8 +397,10 @@ fn render_favorite_button(artist_id:i64,m:&ArtistHeroLayout,
             .on_click(move|_,_,cx|{host.update(cx,|host,cx|host.toggle(key,tracks.iter().map(|t|t.id).collect(),cx));}))
         .when(!enabled,|d|d.opacity(hero_layout::ROUND_BUTTON_DISABLED_OPACITY).cursor_default())
         .child(div().absolute().left(px(inset)).top(px(inset)).size(px(visual)).rounded_full()
-            .bg(rgba(if saved{0xffffff30}else{hero_layout::FAVORITE_SURFACE_RGBA}))
-            .when(!saved,|d|d.border_1().border_color(rgba(hero_layout::FAVORITE_BORDER_RGBA)))
+            .backdrop_filter(Material::GlassPill.filters())
+            .shadow(vec![glass::pill_shadow(true)])
+            .bg(rgba(if saved{0xffffff3c}else{0x1c242e48}))
+            .border_1().border_color(if saved{rgba(0xffffff66)}else{glass::rim_border(true)})
             .flex().items_center().justify_center()
             .when(pressed||hovered,|d|d.child(div().absolute().inset_0().rounded_full().bg(rgba(if pressed{0xffffff38}else{0xffffff24}))))
             .child(icon(if saved{LISTENFREE_HEART_FILLED}else{LISTENFREE_HEART})
@@ -541,6 +545,11 @@ pub(crate) fn render_artist_sticky_hero(
             cx,
         ))
         .when(m.title_width > 0.0, |this| {
+            let sig_img = if m.signature_visible {
+                props.signature_image
+            } else {
+                None
+            };
             this.child(
                 div()
                     .id("artist-name-fallback")
@@ -553,19 +562,31 @@ pub(crate) fn render_artist_sticky_hero(
                     .items_center()
                     .justify_center()
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .w_full()
-                            .text_center()
-                            .text_size(px(m.title_font_size))
-                            .line_height(px(m.title_line_height))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(hero_layout::TITLE_COLOR_RGB))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(props.display_name),
-                    ),
+                    .map(|slot| {
+                        if let Some(signature) = sig_img {
+                            slot.child(
+                                img(signature)
+                                    .id("artist-signature")
+                                    .w(px(m.signature_width))
+                                    .h(px(m.signature_height))
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                        } else {
+                            slot.child(
+                                div()
+                                    .w_full()
+                                    .text_center()
+                                    .text_size(px(m.title_font_size))
+                                    .line_height(px(m.title_line_height))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(hero_layout::TITLE_COLOR_RGB))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(props.display_name),
+                            )
+                        }
+                    }),
             )
         })
         .child(render_favorite_button(props.artist_id,&m,props.favorite_host,props.favorite_tracks,

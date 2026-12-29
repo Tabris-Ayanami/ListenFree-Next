@@ -41,11 +41,12 @@ use gpui::{
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font,
     FontWeight, GlobalElementId, Hsla, InteractiveElement, IntoElement, KeyDownEvent, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PaintQuad, ParentElement,
-    Pixels, Point, Render, ScrollHandle, ShapedLine, SharedString, StatefulInteractiveElement,
+    Pixels, Point, Render, Rgba, ScrollHandle, ShapedLine, SharedString, StatefulInteractiveElement,
     Style, Styled, StyledImage, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
     anchored, deferred, div, fill, img, point, prelude::FluentBuilder, px, relative, rgb, rgba,
     size,
 };
+use meliora_ui_core::glass::{self, Material};
 
 use crate::ui::{
     components::{
@@ -1802,7 +1803,12 @@ impl TrackEditorDialog {
             || self.match_btn_motion.advance(now, reduce)
     }
 
-    fn render_cover(&self, draft: &EditorDraft, palette: EditorPalette) -> impl IntoElement {
+    fn render_cover(
+        &self,
+        draft: &EditorDraft,
+        palette: EditorPalette,
+        dark: bool,
+    ) -> impl IntoElement {
         let artwork = draft
             .effective_artwork()
             .cloned()
@@ -1815,14 +1821,30 @@ impl TrackEditorDialog {
             .size(px(layout::COVER_SIZE))
             .rounded(px(layout::COVER_RADIUS))
             .overflow_hidden()
-            .bg(rgb(palette.cover_placeholder_rgb))
-            .flex()
-            .items_center()
-            .justify_center()
+            .shadow_md()
+            .border_1()
+            .border_color(if dark {
+                rgba(0xffffff_26)
+            } else {
+                rgba(0x000000_14)
+            })
             .child(
-                icon(LISTENFREE_MUSIC)
-                    .size(px(layout::COVER_PLACEHOLDER_ICON_SIZE))
-                    .text_color(rgba(palette.cover_placeholder_glyph_rgba)),
+                div()
+                    .absolute()
+                    .left(px(1.0))
+                    .top(px(1.0))
+                    .right(px(1.0))
+                    .bottom(px(1.0))
+                    .rounded(px((layout::COVER_RADIUS - 1.0).max(0.0)))
+                    .bg(rgb(palette.cover_placeholder_rgb))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        icon(LISTENFREE_MUSIC)
+                            .size(px(layout::COVER_PLACEHOLDER_ICON_SIZE))
+                            .text_color(rgba(palette.cover_placeholder_glyph_rgba)),
+                    ),
             )
             .when_some(artwork, |this, art| match art {
                 EditorArtworkRef::EmbeddedTrack(path) => this.child(
@@ -1867,6 +1889,8 @@ impl TrackEditorDialog {
         enabled: bool,
         motion: &UiButtonMotion,
         palette: EditorPalette,
+        dark: bool,
+        accent: (Rgba, Rgba),
         tooltip_text: Option<SharedString>,
         on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
         on_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
@@ -1880,6 +1904,33 @@ impl TrackEditorDialog {
         let inset_x = width.map_or(0.0, |w| (w - w * motion.scale) * 0.5);
         let on_up = Rc::new(on_up);
         let on_up_out = Rc::clone(&on_up);
+
+        let (accent_bg, accent_text) = accent;
+        let surface_bg = if emphasized {
+            accent_bg
+        } else if enabled && motion.pressed {
+            glass::pill_tint(dark, true)
+        } else if enabled && motion.hovered {
+            glass::pill_hover_tint(dark, false)
+        } else {
+            glass::pill_tint(dark, false)
+        };
+        let border_col = if emphasized {
+            rgba(0xffffff_4c)
+        } else {
+            glass::rim_border(dark)
+        };
+        let state_overlay = if emphasized && enabled {
+            if motion.pressed {
+                rgba(0x000000_20)
+            } else if motion.hovered {
+                rgba(0xffffff_18)
+            } else {
+                rgba(0x000000_00)
+            }
+        } else {
+            rgba(0x000000_00)
+        };
 
         div()
             .id(id)
@@ -1916,13 +1967,20 @@ impl TrackEditorDialog {
                     })
                     .when(width.is_none(), |this| this.w_full().px(px(14.0)))
                     .h(px(scaled_h))
-                    .rounded(px(layout::UI_BUTTON_RADIUS))
-                    .bg(rgba(motion.color_rgba))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .backdrop_filter(Material::GlassControl.filters())
+                    .bg(surface_bg)
                     .border_1()
-                    .border_color(rgba(palette.action_border_rgba))
+                    .border_color(border_col)
+                    .when(emphasized, |this| this.shadow_sm())
+                    .when(!emphasized, |this| {
+                        this.shadow(vec![glass::pill_shadow(dark)])
+                    })
                     .flex()
                     .items_center()
                     .justify_center()
+                    .child(div().absolute().inset_0().rounded_full().bg(state_overlay))
                     .child(
                         div()
                             .text_size(px(layout::UI_BUTTON_FONT_SIZE))
@@ -1931,7 +1989,11 @@ impl TrackEditorDialog {
                             } else {
                                 FontWeight::MEDIUM
                             })
-                            .text_color(rgb(palette.primary_text_rgb))
+                            .text_color(if emphasized {
+                                accent_text
+                            } else {
+                                rgb(palette.primary_text_rgb)
+                            })
                             .whitespace_nowrap()
                             .child(label),
                     ),
@@ -1942,19 +2004,20 @@ impl TrackEditorDialog {
         &self,
         enabled: bool,
         palette: EditorPalette,
+        dark: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let d = layout::CLOSE_BUTTON_DIAMETER;
         let scaled_d = d * self.close_btn_motion.scale;
         let inset = (d - scaled_d) * 0.5;
-        let overlay_rgba = if !enabled {
-            0x0000_0000
+        let surface_bg = if !enabled {
+            glass::pill_tint(dark, false)
         } else if self.close_btn_motion.pressed {
-            palette.action_pressed_rgba
+            glass::pill_tint(dark, true)
         } else if self.close_btn_motion.hovered {
-            palette.action_hover_rgba
+            glass::pill_hover_tint(dark, false)
         } else {
-            0x0000_0000
+            glass::pill_tint(dark, false)
         };
 
         div()
@@ -2009,19 +2072,15 @@ impl TrackEditorDialog {
                     .top(px(inset))
                     .size(px(scaled_d))
                     .rounded_full()
-                    .bg(rgba(palette.close_surface_rgba))
+                    .overflow_hidden()
+                    .backdrop_filter(Material::GlassControl.filters())
+                    .bg(surface_bg)
                     .border_1()
-                    .border_color(rgba(palette.close_border_rgba))
+                    .border_color(glass::rim_border(dark))
+                    .shadow(vec![glass::pill_shadow(dark)])
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .rounded_full()
-                            .bg(rgba(overlay_rgba)),
-                    )
                     .child(
                         icon("!bundled:icons/listenfree-close.svg")
                             .size(px(layout::CLOSE_GLYPH_SIZE))
@@ -2034,6 +2093,7 @@ impl TrackEditorDialog {
         &self,
         m: &EditorLayout,
         palette: EditorPalette,
+        dark: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active_tab = self.session.selected_tab();
@@ -2042,6 +2102,14 @@ impl TrackEditorDialog {
             tr!("LYRICS").into(),
             tr!("LF_TRACK_EDITOR_TAB_PROPERTIES", "File Info").into(),
         ];
+        let active_border = if dark {
+            rgba(0xffffff_64)
+        } else {
+            rgba(0xffffff_dc)
+        };
+        let hover_tint = glass::pill_hover_tint(dark, false);
+        let indicator_top =
+            (EditorLayout::tab_indicator_y(self.tab_pos) - layout::TAB_RAIL_BORDER_WIDTH).max(0.0);
 
         div()
             .id("lf-track-editor-tab-rail")
@@ -2051,9 +2119,11 @@ impl TrackEditorDialog {
             .w(px(m.tab_rail.w))
             .h(px(m.tab_rail.h))
             .rounded(px(layout::TAB_RAIL_RADIUS))
-            .bg(rgba(palette.tab_rail_bg_rgba))
+            .backdrop_filter(Material::GlassPill.filters())
+            .bg(glass::pill_tint(dark, false))
             .border_1()
-            .border_color(rgba(palette.tab_rail_border_rgba))
+            .border_color(glass::rim_border(dark))
+            .shadow(vec![glass::pill_shadow(dark)])
             .overflow_y_scroll()
             .track_scroll(&self.tab_rail_scroll)
             .child(
@@ -2062,35 +2132,40 @@ impl TrackEditorDialog {
                     .w(px(
                         layout::TAB_RAIL_WIDTH - layout::TAB_RAIL_BORDER_WIDTH * 2.0
                     ))
-                    .h(px(layout::TAB_RAIL_HEIGHT))
+                    .h(px(layout::TAB_RAIL_HEIGHT - layout::TAB_RAIL_BORDER_WIDTH * 2.0))
                     .child(
                         div()
                             .absolute()
                             .left(px(layout::TAB_INSET - layout::TAB_RAIL_BORDER_WIDTH))
-                            .top(px(EditorLayout::tab_indicator_y(self.tab_pos)))
+                            .top(px(indicator_top))
                             .w(px(layout::TAB_ITEM_WIDTH))
                             .h(px(layout::TAB_INDICATOR_HEIGHT))
                             .rounded(px(layout::TAB_INDICATOR_RADIUS))
-                            .bg(rgba(palette.tab_indicator_rgba)),
+                            .overflow_hidden()
+                            .backdrop_filter(Material::GlassControl.filters())
+                            .bg(glass::pill_tint(dark, true))
+                            .border_1()
+                            .border_color(active_border)
+                            .shadow_sm(),
                     )
                     .children(EditorTab::ALL.iter().enumerate().map(|(idx, &tab)| {
                         let is_selected = active_tab == tab;
                         let is_hovered = self.hovered_tab == Some(idx) && !is_selected;
                         let chars: Vec<String> =
                             tab_labels[idx].chars().map(|ch| ch.to_string()).collect();
+                        let tab_top = (layout::TAB_INSET
+                            + idx as f32 * layout::TAB_STEP
+                            - layout::TAB_RAIL_BORDER_WIDTH)
+                            .max(0.0);
                         div()
                             .id(("lf-track-editor-tab", idx as u64))
                             .absolute()
                             .left(px(layout::TAB_INSET - layout::TAB_RAIL_BORDER_WIDTH))
-                            .top(px(layout::TAB_INSET + idx as f32 * layout::TAB_STEP))
+                            .top(px(tab_top))
                             .w(px(layout::TAB_ITEM_WIDTH))
-                            .h(px(layout::TAB_ITEM_HEIGHT))
+                            .h(px(layout::TAB_INDICATOR_HEIGHT))
                             .rounded(px(layout::TAB_INDICATOR_RADIUS))
-                            .bg(rgba(if is_hovered {
-                                palette.tab_hover_rgba
-                            } else {
-                                0x0000_0000
-                            }))
+                            .when(is_hovered, |d| d.bg(hover_tint))
                             .flex()
                             .flex_col()
                             .items_center()
@@ -2117,9 +2192,9 @@ impl TrackEditorDialog {
                                         FontWeight::MEDIUM
                                     })
                                     .text_color(rgb(if is_selected {
-                                        palette.accent_rgb
+                                        if dark { 0xFF_FF_FF } else { 0x14_19_1F }
                                     } else {
-                                        palette.primary_text_rgb
+                                        palette.secondary_text_rgb
                                     }))
                                     .child(ch)
                             }))
@@ -2132,7 +2207,10 @@ impl TrackEditorDialog {
         label: SharedString,
         width: f32,
         input: Entity<TextInput>,
+        focused: bool,
         palette: EditorPalette,
+        dark: bool,
+        accent_border: Rgba,
     ) -> impl IntoElement {
         div()
             .w(px(width))
@@ -2156,7 +2234,19 @@ impl TrackEditorDialog {
                     .w_full()
                     .h(px(layout::FIELD_INPUT_HEIGHT))
                     .rounded(px(layout::FIELD_INPUT_RADIUS))
-                    .bg(rgb(palette.field_surface_rgb))
+                    .bg(if dark {
+                        rgba(0x0b0f14_4a)
+                    } else {
+                        rgba(0xffffff_9c)
+                    })
+                    .border_1()
+                    .border_color(if focused {
+                        accent_border
+                    } else if dark {
+                        rgba(0xffffff_20)
+                    } else {
+                        rgba(0x000000_16)
+                    })
                     .px(px(layout::FIELD_INPUT_PAD_X))
                     .flex()
                     .items_center()
@@ -2176,6 +2266,7 @@ impl TrackEditorDialog {
         value: SharedString,
         width: f32,
         palette: EditorPalette,
+        dark: bool,
     ) -> impl IntoElement {
         div()
             .w(px(width))
@@ -2199,9 +2290,17 @@ impl TrackEditorDialog {
                     .w_full()
                     .h(px(layout::FIELD_INPUT_HEIGHT))
                     .rounded(px(layout::FIELD_INPUT_RADIUS))
-                    .bg(rgb(palette.field_surface_rgb))
+                    .bg(if dark {
+                        rgba(0x0b0f14_30)
+                    } else {
+                        rgba(0x000000_08)
+                    })
                     .border_1()
-                    .border_color(rgba(palette.field_readonly_border_rgba))
+                    .border_color(if dark {
+                        rgba(0xffffff_18)
+                    } else {
+                        rgba(0x000000_12)
+                    })
                     .px(px(layout::FIELD_INPUT_PAD_X))
                     .flex()
                     .items_center()
@@ -2223,6 +2322,9 @@ impl TrackEditorDialog {
         &self,
         m: &EditorLayout,
         palette: EditorPalette,
+        dark: bool,
+        accent: (Rgba, Rgba),
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let caps = self.session.capabilities();
@@ -2275,6 +2377,8 @@ impl TrackEditorDialog {
                         search_enabled,
                         &self.search_btn_motion,
                         palette,
+                        dark,
+                        accent,
                         if search_enabled {
                             None
                         } else {
@@ -2324,7 +2428,10 @@ impl TrackEditorDialog {
                     labels[idx].clone(),
                     m.full_field_w,
                     self.basic_inputs[idx].clone(),
+                    self.basic_focus_handles[idx].is_focused(window),
                     palette,
+                    dark,
+                    accent.0,
                 ));
             }
         } else {
@@ -2341,13 +2448,19 @@ impl TrackEditorDialog {
                             labels[left].clone(),
                             m.field_w,
                             self.basic_inputs[left].clone(),
+                            self.basic_focus_handles[left].is_focused(window),
                             palette,
+                            dark,
+                            accent.0,
                         ))
                         .child(self.render_editable_field(
                             labels[right].clone(),
                             m.field_w,
                             self.basic_inputs[right].clone(),
+                            self.basic_focus_handles[right].is_focused(window),
                             palette,
+                            dark,
+                            accent.0,
                         )),
                 );
             }
@@ -2367,6 +2480,9 @@ impl TrackEditorDialog {
         &self,
         m: &EditorLayout,
         palette: EditorPalette,
+        dark: bool,
+        accent: (Rgba, Rgba),
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let caps = self.session.capabilities();
@@ -2387,6 +2503,7 @@ impl TrackEditorDialog {
         self.lyrics_editor.update(cx, |editor, _| {
             editor.set_style_colors(palette.selection_rgba, Some(text_hsla));
         });
+        let lyrics_focused = self.lyrics_editor.read(cx).focus_handle().is_focused(window);
 
         div()
             .id("lf-track-editor-page-lyrics")
@@ -2400,7 +2517,7 @@ impl TrackEditorDialog {
                     .left(px(layout::LYRICS_HEADER_X))
                     .top(px(layout::LYRICS_HEADER_Y))
                     .text_size(px(layout::LYRICS_HEADER_FONT_SIZE))
-                    .font_weight(FontWeight::BOLD)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.primary_text_rgb))
                     .whitespace_nowrap()
                     .child(tr!(
@@ -2422,6 +2539,8 @@ impl TrackEditorDialog {
                         match_enabled,
                         &self.match_btn_motion,
                         palette,
+                        dark,
+                        accent,
                         match_tooltip,
                         cx.listener(|this, yes: &bool, _, cx| {
                             this.match_btn_motion.hovered = *yes;
@@ -2458,9 +2577,19 @@ impl TrackEditorDialog {
                     .w(px(m.lyrics_box_w))
                     .h(px(m.lyrics_box_h))
                     .rounded(px(layout::LYRICS_BOX_RADIUS))
-                    .bg(rgb(palette.field_surface_rgb))
+                    .bg(if dark {
+                        rgba(0x0b0f14_4a)
+                    } else {
+                        rgba(0xffffff_9c)
+                    })
                     .border_1()
-                    .border_color(rgba(palette.lyrics_border_rgba))
+                    .border_color(if lyrics_focused {
+                        accent.0
+                    } else if dark {
+                        rgba(0xffffff_20)
+                    } else {
+                        rgba(0x000000_16)
+                    })
                     .p(px(layout::LYRICS_BOX_INNER_MARGIN))
                     .overflow_hidden()
                     .text_size(px(layout::LYRICS_FONT_SIZE))
@@ -2476,6 +2605,7 @@ impl TrackEditorDialog {
         props: &TrackFileProperties,
         path: &str,
         palette: EditorPalette,
+        dark: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let unknown: SharedString = tr!("LF_TRACK_EDITOR_UNKNOWN", "Unknown").into();
@@ -2546,6 +2676,7 @@ impl TrackEditorDialog {
                     value,
                     m.full_field_w,
                     palette,
+                    dark,
                 ));
             }
         } else {
@@ -2561,12 +2692,14 @@ impl TrackEditorDialog {
                             chunk[0].1.clone(),
                             m.field_w,
                             palette,
+                            dark,
                         ))
                         .child(Self::render_property_field(
                             chunk[1].0.clone(),
                             chunk[1].1.clone(),
                             m.field_w,
                             palette,
+                            dark,
                         )),
                 );
             }
@@ -2595,9 +2728,17 @@ impl TrackEditorDialog {
                         .w_full()
                         .h(px(layout::FIELD_INPUT_HEIGHT))
                         .rounded(px(layout::FIELD_INPUT_RADIUS))
-                        .bg(rgb(palette.field_surface_rgb))
+                        .bg(if dark {
+                            rgba(0x0b0f14_30)
+                        } else {
+                            rgba(0x000000_08)
+                        })
                         .border_1()
-                        .border_color(rgba(palette.field_readonly_border_rgba))
+                        .border_color(if dark {
+                            rgba(0xffffff_18)
+                        } else {
+                            rgba(0x000000_12)
+                        })
                         .px(px(layout::FIELD_INPUT_PAD_X))
                         .flex()
                         .items_center()
@@ -2697,10 +2838,29 @@ impl Render for TrackEditorDialog {
             _ => None,
         };
 
-        let basic_page = self.render_basic_page(&m, palette, cx).into_any_element();
-        let lyrics_page = self.render_lyrics_page(&m, palette, cx).into_any_element();
-        let properties_page =
-            self.render_properties_page(&m, &props, &draft.track_path, palette, cx).into_any_element();
+        let accent = cx
+            .try_global::<Theme>()
+            .map(|t| (t.button_primary, t.button_primary_text))
+            .unwrap_or_else(|| {
+                (
+                    if dark {
+                        rgba(0x0a84ff_e6)
+                    } else {
+                        rgba(0x007aff_f0)
+                    },
+                    rgb(0xffffff),
+                )
+            });
+
+        let basic_page = self
+            .render_basic_page(&m, palette, dark, accent, window, cx)
+            .into_any_element();
+        let lyrics_page = self
+            .render_lyrics_page(&m, palette, dark, accent, window, cx)
+            .into_any_element();
+        let properties_page = self
+            .render_properties_page(&m, &props, &draft.track_path, palette, dark, cx)
+            .into_any_element();
 
         let save_button = Self::render_ui_button(
             "lf-track-editor-save",
@@ -2711,6 +2871,8 @@ impl Render for TrackEditorDialog {
             save_enabled,
             &self.save_btn_motion,
             palette,
+            dark,
+            accent,
             save_tooltip,
             cx.listener(|this, yes: &bool, _, cx| {
                 this.save_btn_motion.hovered = *yes;
@@ -2738,7 +2900,14 @@ impl Render for TrackEditorDialog {
                 }
             },
         );
-        let close_button = self.render_close_button(self.session.is_open() && !self.session.is_saving(), palette, cx).into_any_element();
+        let close_button = self
+            .render_close_button(
+                self.session.is_open() && !self.session.is_saving(),
+                palette,
+                dark,
+                cx,
+            )
+            .into_any_element();
 
         let dialog_surface = div()
             .id("lf-track-editor-surface")
@@ -2749,10 +2918,10 @@ impl Render for TrackEditorDialog {
             .w(px(scaled.w))
             .h(px(scaled.h))
             .rounded(px(layout::DIALOG_RADIUS))
-            .backdrop_filter(meliora_ui_core::glass::Material::Sheet.filters())
-            .bg(meliora_ui_core::glass::Material::Sheet.tint((palette.dialog_surface_rgb << 8) | 0xff))
+            .backdrop_filter(Material::Sheet.filters())
+            .bg(Material::Sheet.tint((palette.dialog_surface_rgb << 8) | 0xff))
             .border_1()
-            .border_color(rgba(palette.dialog_border_rgba))
+            .border_color(glass::rim_border(dark))
             .shadow_lg()
             .overflow_hidden()
             .key_context("MusicEditorDialog")
@@ -2768,7 +2937,7 @@ impl Render for TrackEditorDialog {
                 this.request_close(window, cx);
             }))
             .on_key_down(cx.listener(Self::handle_dialog_key_down))
-            .child(self.render_cover(&draft, palette))
+            .child(self.render_cover(&draft, palette, dark))
             .child(
                 div()
                     .absolute()
@@ -2783,7 +2952,7 @@ impl Render for TrackEditorDialog {
                         div()
                             .w_full()
                             .text_size(px(layout::TITLE_FONT_SIZE))
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.primary_text_rgb))
                             .whitespace_nowrap()
                             .text_ellipsis()
@@ -2812,7 +2981,7 @@ impl Render for TrackEditorDialog {
                     .child(save_button)
                     .child(close_button),
             )
-            .child(self.render_tab_rail(&m, palette, cx))
+            .child(self.render_tab_rail(&m, palette, dark, cx))
             .child(
                 div()
                     .id("lf-track-editor-content")
@@ -2822,9 +2991,17 @@ impl Render for TrackEditorDialog {
                     .w(px(m.content.w))
                     .h(px(m.content.h))
                     .rounded(px(layout::CONTENT_RADIUS))
-                    .bg(rgb(palette.content_surface_rgb))
+                    .bg(if dark {
+                        rgba(0xffffff_0e)
+                    } else {
+                        rgba(0xffffff_78)
+                    })
                     .border_1()
-                    .border_color(rgba(palette.content_border_rgba))
+                    .border_color(if dark {
+                        rgba(0xffffff_22)
+                    } else {
+                        rgba(0xffffff_b2)
+                    })
                     .overflow_hidden()
                     .child(
                         div()

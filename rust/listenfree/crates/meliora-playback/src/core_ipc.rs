@@ -19,7 +19,7 @@ pub mod source_control;
 mod spectrum_service;
 use crate::{
     core_control::{CoreReply, CoreRequest},
-    events::{PlaybackCommand, PlaybackEvent},
+    events::{LocalEditReleaseReply, LocalEditReleaseToken, PlaybackCommand, PlaybackEvent},
     queue::QueueItemData,
     session_storage::{PlaybackSessionData, PlaybackSessionStorageWorker},
     thread::{PlaybackState, PlaybackThread},
@@ -113,6 +113,17 @@ pub enum Action {
     /// Reconcile only durable DB redirects in the bound library. Paths are
     /// never supplied on the wire.
     ReconcileDuplicates { source_ids: Vec<i64> },
+    /// Release any open decoder, preload, or tail probe holding `path` so the
+    /// local tag editor can atomically replace the file.
+    ReleaseLocalMediaForEdit { path: PathBuf },
+    /// Resume playback of `path` after a local tag edit completes or fails if
+    /// the host is still stopped on the same queue entry.
+    ResumeLocalMediaAfterEdit {
+        path: PathBuf,
+        expected_uid: Option<u64>,
+        position_ms: u64,
+        paused: bool,
+    },
     Spectrum { active: bool, after: Option<u64> },
     ConfigureTray { enabled: bool, style: meliora_settings::interface::TrayIconStyle },
     ConfigureTrayLabels { labels: TrayLabels },
@@ -238,6 +249,9 @@ pub struct Snapshot {
     /// Additive v3 capability. Older hosts keep the GUI's hotkeys and hidden UI.
     #[serde(default)]
     pub background_hotkeys_supported: bool,
+    /// Additive capability: core supports synchronous local-edit release/resume handoff.
+    #[serde(default)]
+    pub local_edit_handoff_supported: bool,
     pub metadata: Option<DisplayMetadata>,
     pub last_error: Option<String>,
     #[serde(default)]
@@ -251,6 +265,8 @@ pub struct Response {
     pub snapshot: Option<Snapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spectrum: Option<SpectrumFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_edit_release: Option<LocalEditReleaseToken>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -568,6 +584,64 @@ impl CoreDuplicateReconcileRequest {
     }
 }
 
+/// Exact-instance synchronous handoff for releasing and resuming a local audio
+/// file held by the independent playback core around atomic tag replacement.
+#[derive(Clone)]
+pub struct CoreLocalEditHandoff {
+    pub(crate) profile: PathBuf,
+    pub(crate) instance: [u8; 16],
+}
+impl CoreLocalEditHandoff {
+    pub fn release(&self, path: PathBuf) -> Result<LocalEditReleaseToken> {
+        let mut client = CoreClient::connect(&self.profile)?;
+        ensure!(client.instance == self.instance, "playback core instance changed");
+        let response = client.request(&Request {
+            action: Action::ReleaseLocalMediaForEdit { path },
+            known_revision: None,
+            expected_instance: Some(self.instance),
+            expected_revision: None,
+            expected_uid: None,
+        })?;
+        ensure!(
+            response.accepted,
+            "local media edit release was not accepted: {}",
+            response.message.unwrap_or_default()
+        );
+        response
+            .local_edit_release
+            .context("core did not return a local media edit release token")
+    }
+
+    pub fn resume(
+        &self,
+        path: PathBuf,
+        expected_uid: Option<u64>,
+        position_ms: u64,
+        paused: bool,
+    ) -> Result<()> {
+        let mut client = CoreClient::connect(&self.profile)?;
+        ensure!(client.instance == self.instance, "playback core instance changed");
+        let response = client.request(&Request {
+            action: Action::ResumeLocalMediaAfterEdit {
+                path,
+                expected_uid,
+                position_ms,
+                paused,
+            },
+            known_revision: None,
+            expected_instance: Some(self.instance),
+            expected_revision: None,
+            expected_uid: None,
+        })?;
+        ensure!(
+            response.accepted,
+            "local media edit resume was not accepted: {}",
+            response.message.unwrap_or_default()
+        );
+        Ok(())
+    }
+}
+
 /// Authenticated, exact-instance tray preference; executed off the GPUI
 /// thread and never routed through the audio thread or queue revision gate.
 #[cfg(windows)]
@@ -759,6 +833,7 @@ impl Host {
             system_media_owned: self.system_media_owned,
             tray_owned: self.tray_owned,
             background_hotkeys_supported:self.background_hotkeys_supported,
+            local_edit_handoff_supported: true,
             metadata,
             last_error,
             failure,
@@ -788,6 +863,7 @@ impl Host {
                 message: None,
                 snapshot: None,
                 spectrum,
+                local_edit_release: None,
             });
         }
         if let Action::ConfigureTray { enabled, style } = &request.action {
@@ -798,7 +874,7 @@ impl Host {
             {
                 let tray = self.tray_control.as_ref().context("core tray unavailable")?;
                 tray.configure(*enabled,*style)?;
-                return Ok(Response { accepted: true, message: None, snapshot: None, spectrum: None });
+                return Ok(Response { accepted: true, message: None, snapshot: None, spectrum: None, local_edit_release: None });
             }
             #[cfg(not(windows))]
             { let _ = (enabled, style); bail!("native core tray only supported on Windows"); }
@@ -812,7 +888,7 @@ impl Host {
             {
                 let tray = self.tray_control.as_ref().context("core tray unavailable")?;
                 tray.update_labels(labels.clone())?;
-                return Ok(Response { accepted: true, message: None, snapshot: None, spectrum: None });
+                return Ok(Response { accepted: true, message: None, snapshot: None, spectrum: None, local_edit_release: None });
             }
             #[cfg(not(windows))]
             { let _ = labels; bail!("native core tray only supported on Windows"); }
@@ -834,7 +910,7 @@ impl Host {
                     Action::ReleaseBackgroundHotkeys{lease}=>tray.release_hotkeys(*lease)?,
                     _=>unreachable!(),
                 }
-                return Ok(Response{accepted:true,message:None,snapshot:None,spectrum:None});
+                return Ok(Response{accepted:true,message:None,snapshot:None,spectrum:None,local_edit_release:None});
             }
             #[cfg(not(windows))]
             bail!("native background shortcuts only supported on Windows");
@@ -875,7 +951,13 @@ impl Host {
                 | Action::Move { .. }
         ) || matches!(&request.action, Action::Local { control } if control.requires_revision());
         let seeks = matches!(&request.action, Action::Seek { .. });
-        let local_control = matches!(&request.action, Action::Local { .. }|Action::ReconcileDuplicates{..});
+        let local_control = matches!(
+            &request.action,
+            Action::Local { .. }
+                | Action::ReconcileDuplicates { .. }
+                | Action::ReleaseLocalMediaForEdit { .. }
+                | Action::ResumeLocalMediaAfterEdit { .. }
+        );
         let stale_explicit = request.expected_instance.is_some()
             && !same_instance
             && !matches!(&request.action, Action::Snapshot | Action::Wait { .. });
@@ -892,6 +974,7 @@ impl Host {
                 message: Some("host instance changed or missing; refresh snapshot".into()),
                 snapshot: Some(self.snapshot(None, self.reply(None, None, None)?)),
                 spectrum: None,
+                local_edit_release: None,
             });
         }
         if needs_rev && request.expected_revision.is_none() {
@@ -900,6 +983,7 @@ impl Host {
                 message: Some("queue revision required".into()),
                 snapshot: Some(self.snapshot(known, self.reply(None, None, None)?)),
                 spectrum: None,
+                local_edit_release: None,
             });
         }
         if seeks && request.expected_uid.is_none() {
@@ -908,6 +992,7 @@ impl Host {
                 message: Some("current queue item identity required".into()),
                 snapshot: Some(self.snapshot(known, self.reply(None, None, None)?)),
                 spectrum: None,
+                local_edit_release: None,
             });
         }
         let shutdown = matches!(&request.action, Action::Shutdown);
@@ -917,6 +1002,7 @@ impl Host {
                 control: LocalControl::PositionBroadcast { .. }
             }
         );
+        let mut release_rx = None;
         let command = match request.action {
             Action::Snapshot | Action::Wait { .. } => None,
             Action::Enqueue { paths } => Some(PlaybackCommand::QueueList(local_queue(paths)?)),
@@ -994,6 +1080,32 @@ impl Host {
                 ensure!(redirects.len()==filter.ids.len(),"missing exact duplicate redirect or keeper unavailable");
                 Some(PlaybackCommand::ReconcileLocalDuplicates(redirects))
             }
+            Action::ReleaseLocalMediaForEdit { path } => {
+                ensure!(
+                    is_local_path(&path),
+                    "local edit handoff requires an absolute local audio path"
+                );
+                let (tx, rx) = LocalEditReleaseReply::channel();
+                release_rx = Some(rx);
+                Some(PlaybackCommand::ReleaseLocalMediaForEdit { path, reply: tx })
+            }
+            Action::ResumeLocalMediaAfterEdit {
+                path,
+                expected_uid,
+                position_ms,
+                paused,
+            } => {
+                ensure!(
+                    is_local_path(&path),
+                    "local edit handoff requires an absolute local audio path"
+                );
+                Some(PlaybackCommand::ResumeLocalMediaAfterEdit {
+                    path,
+                    expected_uid,
+                    position_ms,
+                    paused,
+                })
+            }
             Action::Local { control } => {
                 ensure!(!matches!(&control, LocalControl::ToggleEndless) || self.catalog_profile.is_some(),
                     "endless mode requires core-owned catalog service");
@@ -1006,6 +1118,7 @@ impl Host {
             Action::Shutdown => Some(PlaybackCommand::Pause),
         };
         let reply = self.reply(request.expected_revision, request.expected_uid, command)?;
+        let local_edit_release = release_rx.and_then(|rx| rx.try_recv().ok());
         let accepted = reply.accepted;
         if wake_waiters && accepted {
             let mut events = self.sequence.0.lock_recovered();
@@ -1019,6 +1132,7 @@ impl Host {
             }),
             snapshot: Some(self.snapshot(known, reply)),
             spectrum: None,
+            local_edit_release,
         };
         if shutdown && accepted {
             // Retire the crash-recovery rendezvous before acknowledging
@@ -1092,6 +1206,7 @@ fn connection(io: TcpStream, host: Arc<Host>) {
                 message: Some(format!("{e:#}")),
                 snapshot: None,
                 spectrum: None,
+                local_edit_release: None,
             });
         if io.write(&reply).is_err() {
             break;
@@ -1858,6 +1973,56 @@ mod tests {
     }
 
     #[test]
+    fn spatial_and_local_edit_handoff_wire_actions_round_trip() {
+        let path = std::env::temp_dir().join("edited-track.flac");
+        let release = Action::ReleaseLocalMediaForEdit { path: path.clone() };
+        let release_wire = serde_json::to_vec(&release).unwrap();
+        let release_rt: Action = serde_json::from_slice(&release_wire).unwrap();
+        assert!(matches!(release_rt, Action::ReleaseLocalMediaForEdit { path: p } if p == path));
+
+        let resume = Action::ResumeLocalMediaAfterEdit {
+            path: path.clone(),
+            expected_uid: Some(99),
+            position_ms: 12_345,
+            paused: true,
+        };
+        let resume_wire = serde_json::to_vec(&resume).unwrap();
+        let resume_rt: Action = serde_json::from_slice(&resume_wire).unwrap();
+        assert!(matches!(
+            resume_rt,
+            Action::ResumeLocalMediaAfterEdit {
+                path: p,
+                expected_uid: Some(99),
+                position_ms: 12_345,
+                paused: true
+            } if p == path
+        ));
+
+        let spatial = meliora_settings::spatial::SpatialPreset::ConcertHall.values();
+        let spatial_action = Action::Local {
+            control: LocalControl::SpatialAudio { settings: spatial },
+        };
+        let spatial_wire = serde_json::to_vec(&spatial_action).unwrap();
+        let spatial_rt: Action = serde_json::from_slice(&spatial_wire).unwrap();
+        assert!(matches!(
+            spatial_rt,
+            Action::Local {
+                control: LocalControl::SpatialAudio { settings }
+            } if settings == spatial
+        ));
+
+        // Legacy Response omitting `local_edit_release` deserializes cleanly.
+        let legacy_resp: Response = serde_json::from_value(serde_json::json!({
+            "accepted": true,
+            "message": null,
+            "snapshot": null
+        }))
+        .unwrap();
+        assert!(legacy_resp.accepted);
+        assert!(legacy_resp.local_edit_release.is_none());
+    }
+
+    #[test]
     fn background_hotkey_claim_requires_exact_enabled_bound_settings() {
         use meliora_settings::shortcuts::ShortcutAction;
         let dir=meliora_test_support::TestDir::new("lf-background-shortcut-approval");
@@ -1927,6 +2092,7 @@ mod tests {
                     message: None,
                     snapshot: None,
                     spectrum: None,
+                    local_edit_release: None,
                 })
                 .unwrap();
         });

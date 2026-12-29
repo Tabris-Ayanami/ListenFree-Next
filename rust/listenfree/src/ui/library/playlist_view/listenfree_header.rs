@@ -101,17 +101,23 @@ fn render_cover(
     let cover = div()
         .size(px(side))
         .rounded(px(radius))
-        .bg(rgb(layout::PLACEHOLDER_SURFACE_RGB))
         .overflow_hidden()
         .relative()
         .when(hide_cover, |d| d.opacity(0.0))
-        .flex()
-        .items_center()
-        .justify_center()
         .child(
-            icon(LISTENFREE_MUSIC)
-                .size(px(glyph_size))
-                .text_color(rgba(layout::PLACEHOLDER_GLYPH_RGBA)),
+            div()
+                .absolute()
+                .inset(px(1.0))
+                .rounded(px((radius - 1.0).max(0.0)))
+                .bg(rgb(layout::PLACEHOLDER_SURFACE_RGB))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    icon(LISTENFREE_MUSIC)
+                        .size(px(glyph_size))
+                        .text_color(rgba(layout::PLACEHOLDER_GLYPH_RGBA)),
+                ),
         )
         .when_some(cover_source, |this, source| {
             let (elem_id, image_key) = match source {

@@ -1516,8 +1516,8 @@ pub(super) const GROUPS: &[Group] = &[
                 key: "window.closeAction",
                 title: L("关闭按钮行为", "Close button action"),
                 detail: L(
-                    "托盘关闭时只能退出应用。",
-                    "Closing quits the application when the tray icon is disabled.",
+                    "选择点击关闭按钮时直接退出或最小化到托盘；托盘关闭时直接退出。",
+                    "Choose whether closing quits directly or minimizes to tray; quits when the tray icon is disabled.",
                 ),
                 kind: Kind::Select,
                 options: &[
@@ -1531,18 +1531,6 @@ pub(super) const GROUPS: &[Group] = &[
                     },
                 ],
                 initial: L("退出应用", "Quit application"),
-                conditional: "",
-            },
-            RowSpec {
-                key: "window.askBeforeClosing",
-                title: L("关闭时询问", "Ask before closing"),
-                detail: L(
-                    "仅退出应用时生效。",
-                    "Applies when quitting the application.",
-                ),
-                kind: Kind::Toggle,
-                options: &[],
-                initial: L("开启", "On"),
                 conditional: "",
             },
             RowSpec {
@@ -1746,7 +1734,6 @@ mod tests {
             "download.tryAlternateSource",
             "shortcuts.application.enabled",
             "window.transparencyEnabled",
-            "window.askBeforeClosing",
             "tray.enabled",
             "list.rememberScrollPosition",
         ];
@@ -1767,7 +1754,8 @@ mod tests {
                 assert!(!row.title.0.is_empty());
             }
         }
-        assert_eq!(keys.len(), 107);
+        assert_eq!(keys.len(), 106);
+        assert!(!keys.contains("window.askBeforeClosing"));
         assert!(GROUPS.iter().any(|group| group.rows.windows(3).any(|rows|
             rows[0].key == "lyrics.inactiveBlurEnabled"
                 && rows[1].key == "lyrics.inactiveBlurStrength"

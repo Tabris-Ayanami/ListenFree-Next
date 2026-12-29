@@ -2,7 +2,7 @@
 //! ListenFree-desktop@09e69cfe. Analysis is read-only. An explicit original
 //! merge confirmation verifies every pair again, commits durable catalog/queue
 //! redirection, and only then attempts the selected Recycle Bin operation.
-use gpui::{App,AppContext,Context,Entity,Render,Window,IntoElement,InteractiveElement,
+use gpui::{App,AppContext,ColorExt,Context,Entity,Render,Window,IntoElement,InteractiveElement,
     ParentElement,Styled,FontWeight,StatefulInteractiveElement,div,px,prelude::FluentBuilder};
 use meliora_core::sync::RecoveredRwLock;
 use meliora_library::{Pool,scan::{ScanEvent,ScanInterface,duplicates::{MergePair,MergeResult,verify_pair,merge_index}}};
@@ -386,29 +386,30 @@ fn l(z:bool,a:&'static str,b:&'static str)->&'static str{if z{a}else{b}}
 impl Render for DuplicateAnalysis{
     fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
         if !self.open{return div().into_any_element();}
-        let z=chinese(cx);let p=SettingsShellPalette::for_theme(is_dark_theme(cx.global::<Theme>()));
+        let z=chinese(cx);let theme=cx.global::<Theme>().clone();let dark=is_dark_theme(&theme);let p=SettingsShellPalette::for_theme(dark);
         self.report.update(cx,|report,_|report.set_style_colors(p.canvas_selected_rgba,Some(palette::IntoColor::into_color(gpui::rgb(p.canvas_text_rgb)))));
         if self.focus_pending{self.focus_pending=false;self.report.read(cx).focus_handle().focus(window,cx);}
         let weak=cx.weak_entity();
         let options=!self.busy&&self.groups>0;
         let report_height=(window.viewport_size().height.as_f32()-if options{332.}else{245.}).clamp(80.,200.);
-        modal().on_exit(move|_,cx|{let _=weak.update(cx,|this,cx|this.dismiss(cx));})
+        modal().corner_radius(px(24.0)).on_exit(move|_,cx|{let _=weak.update(cx,|this,cx|this.dismiss(cx));})
             .child(div().id("duplicateAnalysisDialog").w(px(460.)).max_w_full().p(px(24.)).flex().flex_col().gap(px(12.))
                 .child(div().text_center().text_size(px(21.)).font_weight(FontWeight::SEMIBOLD).child(l(z,"重复歌曲分析","Duplicate track analysis")))
-                .child(div().text_center().text_size(px(12.)).child(if self.busy{l(z,"正在处理，请稍候…","Processing, please wait…")}else{l(z,"完整内容一致的文件才会列入结果。删除操作将重复文件移入回收站。","Only byte-identical files are listed. Deletion moves duplicates to the Recycle Bin.")}))
-                .when(options,|d|d.child(div().flex().flex_col().gap(px(7.)).children([false,true].into_iter().map(|recycle|{
-                    let selected=self.recycle==recycle;let enabled=!recycle||cfg!(windows);let accent=gpui::rgb(0x339bd4);
-                    div().id(if recycle{"duplicate-recycle-option"}else{"duplicate-index-option"}).w_full().h(px(40.)).rounded(px(11.)).border_1()
-                        .border_color(if selected{accent}else{gpui::rgba(p.divider_rgba)})
-                        .bg(gpui::rgba(if selected{0x339bd42e}else{p.panel_rgba}))
-                        .flex().items_center().gap(px(10.)).px(px(10.)).text_size(px(12.))
+                .child(div().text_center().text_size(px(12.)).text_color(theme.text_secondary).child(if self.busy{l(z,"正在处理，请稍候…","Processing, please wait…")}else{l(z,"完整内容一致的文件才会列入结果。删除操作将重复文件移入回收站。","Only byte-identical files are listed. Deletion moves duplicates to the Recycle Bin.")}))
+                .when(options,|d|d.child(div().flex().flex_col().gap(px(8.)).children([false,true].into_iter().map(|recycle|{
+                    let selected=self.recycle==recycle;let enabled=!recycle||cfg!(windows);let accent=theme.button_primary;
+                    div().id(if recycle{"duplicate-recycle-option"}else{"duplicate-index-option"}).w_full().h(px(42.)).rounded(px(14.)).border_1()
+                        .border_color(if selected{accent.opacity(0.85)}else{if dark{gpui::rgba(0xffffff_1e)}else{gpui::rgba(0x1c2630_14)}})
+                        .bg(if selected{accent.opacity(if dark{0.20}else{0.14})}else{if dark{gpui::rgba(0xffffff_0e)}else{gpui::rgba(0xffffff_66)}})
+                        .flex().items_center().gap(px(10.)).px(px(12.)).text_size(px(12.))
+                        .font_weight(if selected{FontWeight::SEMIBOLD}else{FontWeight::MEDIUM})
                         .text_color(gpui::rgb(if enabled{p.canvas_text_rgb}else{p.canvas_secondary_rgb}))
-                        .child(div().size(px(17.)).rounded_full().border(px(1.5)).border_color(if selected{accent}else{gpui::rgb(0xaab3b9)})
+                        .child(div().size(px(18.)).rounded_full().border(px(1.5)).border_color(if selected{accent}else{gpui::rgb(0xaab3b9)})
                             .flex().items_center().justify_center().when(selected,|d|d.child(div().size(px(9.)).rounded_full().bg(accent))))
                         .child(if recycle{l(z,"移入回收站并合并","Move to Recycle Bin and merge")}else{l(z,"仅合并索引，保留文件","Merge index only; keep files")})
-                        .when(enabled,|d|d.cursor_pointer().hover(|d|d.bg(gpui::rgba(p.canvas_hover_rgba))).on_click(cx.listener(move|this,_,_,cx|{this.recycle=recycle;cx.notify();})))
+                        .when(enabled,|d|d.cursor_pointer().hover(move|d|d.bg(if dark{gpui::rgba(0xffffff_18)}else{gpui::rgba(0xffffff_92)})).on_click(cx.listener(move|this,_,_,cx|{this.recycle=recycle;cx.notify();})))
                 }))))
-                .child(div().w_full().h(px(report_height)).border_1().rounded(px(9.)).border_color(gpui::rgba(p.divider_rgba)).p(px(8.)).text_size(px(12.)).child(self.report.clone()))
+                .child(div().w_full().h(px(report_height)).border_1().rounded(px(14.)).border_color(if dark{gpui::rgba(0xffffff_1a)}else{gpui::rgba(0x1c2630_14)}).bg(if dark{gpui::rgba(0x10161e_54)}else{gpui::rgba(0xffffff_68)}).p(px(10.)).text_size(px(12.)).child(self.report.clone()))
                 .child(div().flex().justify_center().gap(px(10.))
                     .child(button().style(ButtonStyle::Regular).intent(ButtonIntent::Secondary).id("duplicate-cancel").child(l(z,"取消","Cancel"))
                         .on_click(cx.listener(|this,_,_,cx|this.dismiss(cx))))

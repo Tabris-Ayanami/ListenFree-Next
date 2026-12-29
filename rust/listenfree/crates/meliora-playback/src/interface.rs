@@ -1,17 +1,104 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    time::Duration,
+};
 
 use cntp_i18n::tr;
 use gpui::App;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use crate::{dsp::spectrum::SpectrumTapConsumer, events::RepeatState};
+use crate::{
+    core_control::CoreRequest,
+    dsp::spectrum::SpectrumTapConsumer,
+    events::{LocalEditReleaseReply, LocalEditReleaseToken, RepeatState},
+};
 use meliora_core::toasts::{Toast, emit_toast};
-use meliora_settings::{equalizer::EqualizerSettings, playback::{PlaybackMode, PlaybackSettings}};
+use meliora_settings::{
+    equalizer::EqualizerSettings,
+    playback::{PlaybackMode, PlaybackSettings},
+    spatial::SpatialAudioSettings,
+};
 
 use super::{
     events::{PlaybackCommand, PlaybackEvent},
     queue::QueueItemData,
 };
+
+/// Thread-safe handle captured on the UI thread before spawning blocking tag
+/// editor I/O so local media release & resume execute off the GPUI thread.
+#[derive(Clone)]
+pub struct LocalEditHandoff {
+    inner: LocalEditHandoffInner,
+}
+
+#[derive(Clone)]
+enum LocalEditHandoffInner {
+    InProcess(UnboundedSender<PlaybackCommand>),
+    Remote(crate::core_ipc::CoreLocalEditHandoff),
+    RemoteError(String),
+}
+
+impl LocalEditHandoff {
+    const HANDOFF_TIMEOUT: Duration = Duration::from_secs(10);
+
+    pub fn release_local_media_for_edit(&self, path: PathBuf) -> anyhow::Result<LocalEditReleaseToken> {
+        match &self.inner {
+            LocalEditHandoffInner::InProcess(tx) => {
+                let (reply, rx) = LocalEditReleaseReply::channel();
+                let (req, core_rx) = CoreRequest::new(
+                    None,
+                    None,
+                    Some(PlaybackCommand::ReleaseLocalMediaForEdit { path, reply }),
+                );
+                tx.send(PlaybackCommand::CoreRequest(req))
+                    .map_err(|_| anyhow::anyhow!("playback thread unavailable"))?;
+                let core_reply = core_rx
+                    .recv_timeout(Self::HANDOFF_TIMEOUT)
+                    .map_err(|_| anyhow::anyhow!("timed out waiting for playback thread to release media"))?;
+                anyhow::ensure!(core_reply.accepted, "playback thread refused local edit release");
+                rx.recv_timeout(Self::HANDOFF_TIMEOUT)
+                    .map_err(|_| anyhow::anyhow!("missing local edit release token"))
+            }
+            LocalEditHandoffInner::Remote(remote) => remote.release(path),
+            LocalEditHandoffInner::RemoteError(msg) => anyhow::bail!("{msg}"),
+        }
+    }
+
+    pub fn resume_local_media_after_edit(
+        &self,
+        path: PathBuf,
+        expected_uid: Option<u64>,
+        position_ms: u64,
+        paused: bool,
+    ) -> anyhow::Result<()> {
+        match &self.inner {
+            LocalEditHandoffInner::InProcess(tx) => {
+                let (req, core_rx) = CoreRequest::new(
+                    None,
+                    None,
+                    Some(PlaybackCommand::ResumeLocalMediaAfterEdit {
+                        path,
+                        expected_uid,
+                        position_ms,
+                        paused,
+                    }),
+                );
+                tx.send(PlaybackCommand::CoreRequest(req))
+                    .map_err(|_| anyhow::anyhow!("playback thread unavailable"))?;
+                let core_reply = core_rx
+                    .recv_timeout(Self::HANDOFF_TIMEOUT)
+                    .map_err(|_| anyhow::anyhow!("timed out waiting for playback thread to resume media"))?;
+                anyhow::ensure!(core_reply.accepted, "playback thread refused local edit resume");
+                Ok(())
+            }
+            LocalEditHandoffInner::Remote(remote) => {
+                remote.resume(path, expected_uid, position_ms, paused)
+            }
+            LocalEditHandoffInner::RemoteError(_) => Ok(()),
+        }
+    }
+}
 
 /// 播放接口结构体，负责播放线程与主线程之间的通信。实现借助 GPUI 的 Global
 /// trait，使任意函数（只要运行在主线程上）都能向播放线程发送命令。
@@ -274,6 +361,43 @@ impl PlaybackInterface {
 
     pub fn set_equalizer(&self, settings: EqualizerSettings) {
         self.send(PlaybackCommand::SetEqualizer(settings));
+    }
+
+    pub fn set_spatial_audio(&self, settings: SpatialAudioSettings) {
+        self.send(PlaybackCommand::SetSpatialAudio(settings));
+    }
+
+    /// Capture a thread-safe coordinator for releasing & resuming an open local
+    /// media file around atomic tag replacement off the GPUI main thread.
+    pub fn local_edit_handoff(&self) -> LocalEditHandoff {
+        match &self.remote {
+            Some(remote) => match remote.local_edit_handoff() {
+                Ok(handoff) => LocalEditHandoff {
+                    inner: LocalEditHandoffInner::Remote(handoff),
+                },
+                Err(err) => LocalEditHandoff {
+                    inner: LocalEditHandoffInner::RemoteError(err.to_string()),
+                },
+            },
+            None => LocalEditHandoff {
+                inner: LocalEditHandoffInner::InProcess(self.cmd_tx.clone()),
+            },
+        }
+    }
+
+    pub fn release_local_media_for_edit(&self, path: PathBuf) -> anyhow::Result<LocalEditReleaseToken> {
+        self.local_edit_handoff().release_local_media_for_edit(path)
+    }
+
+    pub fn resume_local_media_after_edit(
+        &self,
+        path: PathBuf,
+        expected_uid: Option<u64>,
+        position_ms: u64,
+        paused: bool,
+    ) -> anyhow::Result<()> {
+        self.local_edit_handoff()
+            .resume_local_media_after_edit(path, expected_uid, position_ms, paused)
     }
 
     pub fn set_position_broadcast_active(&self, active: bool) {

@@ -382,7 +382,42 @@ pub(super) fn already_matched(path:&Path,raw:&str)->Result<bool>{
     if embedded_lyrics(path)?!=raw{return Ok(false);}
     Ok(existing_sidecar(path)?.is_none_or(|(_,text)|text==raw))
 }
-fn save_with_options(snapshot:&Snapshot,draft:&EditorDraft,artwork:Option<&super::metadata_artwork::StagedArtwork>,force_lyrics:bool)->Result<bool>{
+pub(super) struct StagedSave {
+    path: PathBuf,
+    protection: PendingProtection,
+    source: Stamp,
+    sidecar: Option<Stamp>,
+    audio_stage: Stage,
+    lyric_stage: Option<(PathBuf, Stage)>,
+}
+
+#[derive(Debug)]
+pub(super) enum CommitError {
+    Busy,
+    Other(anyhow::Error),
+}
+
+impl CommitError {
+    pub(super) fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Busy => meliora_core::media::local_write_lease::WriteLeaseError::Busy.into(),
+            Self::Other(err) => err,
+        }
+    }
+}
+
+/// Phase 1 of local tag editing: validate snapshot & draft, copy the original
+/// file read-only to a same-directory temporary file, write Lofty tags/cover,
+/// verify full round-trip + audio properties, and stage any sidecar `.lrc`.
+///
+/// Deliberately does NOT acquire `local_write_lease::try_writer` so the
+/// currently playing track can keep playing uninterrupted throughout staging.
+pub(super) fn stage_save(
+    snapshot: &Snapshot,
+    draft: &EditorDraft,
+    artwork: Option<&super::metadata_artwork::StagedArtwork>,
+    force_lyrics: bool,
+) -> Result<Option<StagedSave>> {
     ensure!(snapshot.can_save && draft.matches_identity(snapshot.data.id, &snapshot.data.path), "该文件不可写或编辑身份已失效");
     ensure!(draft.initial_fields == snapshot.data.fields && draft.initial_artwork==snapshot.data.artwork, "封面或草稿身份已失效，请重新打开");
     let replacement_picture=if draft.is_artwork_dirty() {
@@ -390,11 +425,8 @@ fn save_with_options(snapshot:&Snapshot,draft:&EditorDraft,artwork:Option<&super
         ensure!(matches!(&draft.artwork_replacement,Some(EditorArtworkRef::ImagePath(path)) if Path::new(path)==artwork.path), "已选封面身份失效");
         Some(artwork.picture()?)
     } else {None};
-    if !draft.is_dirty()&&!force_lyrics { return Ok(false); }
+    if !draft.is_dirty()&&!force_lyrics { return Ok(None); }
     let path = Path::new(&snapshot.data.path);
-    // A busy decoder/preload should not cause a full staging copy. Drop the
-    // preliminary lease immediately; the final lease covers only replacement.
-    drop(meliora_core::media::local_write_lease::try_writer(path)?);
     ensure!(stamp(path)? == snapshot.source, "文件已被其他程序修改，请重新打开");
     let meta = local_regular(path)?;
     ensure!(!meta.permissions().readonly(), "文件只读");
@@ -489,22 +521,73 @@ fn save_with_options(snapshot:&Snapshot,draft:&EditorDraft,artwork:Option<&super
             file.sync_all()?;
             drop(file);
             fs::set_permissions(&stage.0, local_regular(&lrc)?.permissions())?;
-            Some(stage)
+            Some((lrc, stage))
         } else { None }
     } else { None };
-    ensure!(stamp(path)? == snapshot.source, "文件已被其他程序修改，请重新打开");
-    if lyric_stage.is_some() {
-        ensure!(existing_sidecar(path)?.map(|(s,_)|s) == snapshot.sidecar, "歌词文件已发生变化，请重新打开");
+    Ok(Some(StagedSave {
+        path: path.to_path_buf(),
+        protection: snapshot.protection(),
+        source: snapshot.source.clone(),
+        sidecar: snapshot.sidecar.clone(),
+        audio_stage: stage,
+        lyric_stage,
+    }))
+}
+
+/// Phase 2 of local tag editing: acquire the exclusive cross-process write lease,
+/// re-verify the source & sidecar have not changed since staging, and atomically
+/// replace the target files. Returns `Err(CommitError::Busy)` if a decoder or
+/// preloaded stream currently holds a shared read lease, leaving the staged temp
+/// files intact for immediate retry after playback coordination releases them.
+pub(super) fn commit_staged(staged: &StagedSave) -> std::result::Result<(), CommitError> {
+    let _write_lease = match meliora_core::media::local_write_lease::try_writer(&staged.path) {
+        Ok(lease) => lease,
+        Err(meliora_core::media::local_write_lease::WriteLeaseError::Busy) => {
+            return Err(CommitError::Busy);
+        }
+        Err(err) => return Err(CommitError::Other(err.into())),
+    };
+    let fast_ok = staged
+        .protection
+        .fast_matches(&staged.path)
+        .map_err(CommitError::Other)?;
+    if !fast_ok || stamp(&staged.path).map_err(CommitError::Other)? != staged.source {
+        return Err(CommitError::Other(anyhow::anyhow!(
+            "文件或歌词在保存期间发生变化，请重新打开"
+        )));
     }
-    // The real decoder and prepared decoder share this cross-process lease.
-    // Do not wait on them or replace an open stream. All expensive full-file
-    // staging and tag round-trip verification preceded this critical section.
-    let _write_lease=meliora_core::media::local_write_lease::try_writer(path)?;
-    ensure!(snapshot.protection().fast_matches(path)?,"文件或歌词在保存期间发生变化，请重新打开");
-    replacement(path, &stage.0)?;
-    if let Some(stage) = lyric_stage {
-        replacement(&lrc, &stage.0).context("音频标签已保存，但同名 LRC 更新失败，请重新打开后重试")?;
+    if staged.lyric_stage.is_some()
+        && existing_sidecar(&staged.path)
+            .map_err(CommitError::Other)?
+            .map(|(s, _)| s)
+            != staged.sidecar
+    {
+        return Err(CommitError::Other(anyhow::anyhow!(
+            "歌词文件已发生变化，请重新打开"
+        )));
     }
+    replacement(&staged.path, &staged.audio_stage.0).map_err(CommitError::Other)?;
+    if let Some((lrc, stage)) = &staged.lyric_stage {
+        replacement(lrc, &stage.0)
+            .context("音频标签已保存，但同名 LRC 更新失败，请重新打开后重试")
+            .map_err(CommitError::Other)?;
+    }
+    Ok(())
+}
+
+fn save_with_options(snapshot:&Snapshot,draft:&EditorDraft,artwork:Option<&super::metadata_artwork::StagedArtwork>,force_lyrics:bool)->Result<bool>{
+    if !draft.is_dirty()&&!force_lyrics {
+        ensure!(snapshot.can_save && draft.matches_identity(snapshot.data.id, &snapshot.data.path), "该文件不可写或编辑身份已失效");
+        ensure!(draft.initial_fields == snapshot.data.fields && draft.initial_artwork==snapshot.data.artwork, "封面或草稿身份已失效，请重新打开");
+        return Ok(false);
+    }
+    let path = Path::new(&snapshot.data.path);
+    // Uncoordinated background writers avoid staging copies while a decoder is busy.
+    drop(meliora_core::media::local_write_lease::try_writer(path)?);
+    let Some(staged) = stage_save(snapshot, draft, artwork, force_lyrics)? else {
+        return Ok(false);
+    };
+    commit_staged(&staged).map_err(CommitError::into_anyhow)?;
     Ok(true)
 }
 
@@ -721,5 +804,39 @@ mod tests {
         assert_eq!(after.data.fields.title, "Verbatim Title");
         assert_eq!(embedded_lyrics(&canonical).unwrap(), timed);
         assert_eq!(playback_embedded_lyrics(&canonical).as_deref(), Some(timed));
+    }
+
+    #[test]
+    fn two_phase_stage_succeeds_while_reader_lease_held_and_commits_after_release() {
+        let dir = TestDir::new("listenfree-two-phase-lease");
+        let path = dir.join("fixture.flac");
+        fs::write(&path, fixture("fixture.flac")).unwrap();
+        let snap = read_track(55, &path).unwrap();
+        let mut draft = EditorDraft::from_data(&snap.data);
+        draft.set_field(EditorField::Title, "Two-Phase Edited".into());
+
+        // Simulate an active decoder or preloaded stream holding a shared read lease.
+        let reader_lease = meliora_core::media::local_write_lease::reader(&path)
+            .unwrap()
+            .expect("local file lease");
+
+        // Phase 1 stages & verifies without needing exclusive lease.
+        let staged = stage_save(&snap, &draft, None, false)
+            .unwrap()
+            .expect("dirty draft must stage");
+
+        // Phase 2 reports Busy while the read lease is still held and preserves temp stage.
+        assert!(matches!(commit_staged(&staged), Err(CommitError::Busy)));
+        assert_eq!(read_track(55, &path).unwrap().data.fields.title, snap.data.fields.title);
+
+        // Once playback drops the read lease, Phase 2 commits the already-staged file.
+        drop(reader_lease);
+        commit_staged(&staged).unwrap();
+        drop(staged);
+
+        assert_eq!(read_track(55, &path).unwrap().data.fields.title, "Two-Phase Edited");
+        assert!(fs::read_dir(dir.path())
+            .unwrap()
+            .all(|item| !item.unwrap().file_name().to_string_lossy().starts_with(".listenfree-edit-")));
     }
 }

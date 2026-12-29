@@ -23,7 +23,7 @@ pub const DIALOG_MIN_PREFERRED_WIDTH: f32 = 850.0;
 pub const DIALOG_REF_WIDTH: f32 = 1066.0;
 pub const DIALOG_MIN_PREFERRED_HEIGHT: f32 = 548.0;
 pub const DIALOG_REF_HEIGHT: f32 = 709.0;
-pub const DIALOG_RADIUS: f32 = 16.0;
+pub const DIALOG_RADIUS: f32 = 24.0;
 pub const DIALOG_BORDER_WIDTH: f32 = 1.0;
 
 // ---------------------------------------------------------------------------
@@ -33,7 +33,7 @@ pub const DIALOG_BORDER_WIDTH: f32 = 1.0;
 pub const COVER_X: f32 = 21.0;
 pub const COVER_Y: f32 = 11.0;
 pub const COVER_SIZE: f32 = 130.0;
-pub const COVER_RADIUS: f32 = 12.0;
+pub const COVER_RADIUS: f32 = 16.0;
 pub const COVER_PLACEHOLDER_ICON_SIZE: f32 = 30.0;
 
 pub const HEADER_TEXT_X: f32 = 183.0;
@@ -85,7 +85,7 @@ pub const CONTENT_RIGHT_MARGIN: f32 = 30.0;
 pub const CONTENT_BOTTOM_MARGIN: f32 = 32.0;
 pub const CONTENT_WIDTH_SUB: f32 = CONTENT_X + CONTENT_RIGHT_MARGIN; // 112.0
 pub const CONTENT_HEIGHT_SUB: f32 = CONTENT_Y + CONTENT_BOTTOM_MARGIN; // 191.0
-pub const CONTENT_RADIUS: f32 = 12.0;
+pub const CONTENT_RADIUS: f32 = 18.0;
 pub const CONTENT_BORDER_WIDTH: f32 = 1.0;
 
 pub const CONTENT_PADDING: f32 = 16.0;
@@ -102,7 +102,7 @@ pub const FIELD_LABEL_FONT_SIZE: f32 = 12.0;
 pub const FIELD_LABEL_LINE_HEIGHT: f32 = 16.0;
 pub const FIELD_LABEL_GAP: f32 = 3.0;
 pub const FIELD_INPUT_HEIGHT: f32 = 30.0;
-pub const FIELD_INPUT_RADIUS: f32 = 7.0;
+pub const FIELD_INPUT_RADIUS: f32 = 10.0;
 pub const FIELD_INPUT_PAD_X: f32 = 10.0;
 pub const FIELD_INPUT_FONT_SIZE: f32 = 13.0;
 pub const FIELD_BLOCK_HEIGHT: f32 = FIELD_LABEL_LINE_HEIGHT + FIELD_LABEL_GAP + FIELD_INPUT_HEIGHT; // 49.0
@@ -117,7 +117,7 @@ pub const LYRICS_BOX_X: f32 = 16.0;
 pub const LYRICS_BOX_Y: f32 = 40.0;
 pub const LYRICS_BOX_W_SUB: f32 = 32.0;
 pub const LYRICS_BOX_H_SUB: f32 = 56.0;
-pub const LYRICS_BOX_RADIUS: f32 = 8.0;
+pub const LYRICS_BOX_RADIUS: f32 = 14.0;
 pub const LYRICS_BOX_INNER_MARGIN: f32 = 8.0;
 pub const LYRICS_FONT_SIZE: f32 = 13.0;
 pub const LYRICS_LINE_HEIGHT: f32 = 19.0;

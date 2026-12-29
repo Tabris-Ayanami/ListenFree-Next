@@ -43,11 +43,12 @@ use std::{rc::Rc, time::Instant};
 
 use gpui::{
     AnyElement, App, Context, ElementId, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, Role, SharedString,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, Role, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, rgb, rgba,
 };
 
 use crate::ui::components::tooltip::build_tooltip;
+use meliora_ui_core::glass::{self, Material};
 
 use self::{
     layout::MotionPanelPalette,
@@ -79,6 +80,9 @@ pub struct OriginalMotionPanel {
     id: ElementId,
     state: MotionPanelState,
     switch_focus: FocusHandle,
+    switch_pressed: bool,
+    switch_hover_anim: layout::ScalarAnimator,
+    switch_press_anim: layout::ScalarAnimator,
     style_focus: [FocusHandle; 2],
     refresh_focus: [FocusHandle; 4],
     origin_instant: Instant,
@@ -92,6 +96,9 @@ impl OriginalMotionPanel {
             id: ElementId::Name(SharedString::from("original-motion-panel")),
             state: MotionPanelState::new(snapshot),
             switch_focus: cx.focus_handle(),
+            switch_pressed: false,
+            switch_hover_anim: layout::ScalarAnimator::new(0.0, layout::EasingKind::OutCubic),
+            switch_press_anim: layout::ScalarAnimator::new(0.0, layout::EasingKind::OutCubic),
             style_focus: [cx.focus_handle(), cx.focus_handle()],
             refresh_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             origin_instant: Instant::now(),
@@ -176,6 +183,8 @@ impl OriginalMotionPanel {
         &self,
         frame_track_rgba: u32,
         frame_thumb_progress: f32,
+        switch_hover_t: f32,
+        switch_press_t: f32,
         palette: MotionPanelPalette,
         vis: MotionPanelVisibility,
         chinese: bool,
@@ -184,12 +193,11 @@ impl OriginalMotionPanel {
     ) -> AnyElement {
         let enabled = vis.animation_switch_enabled;
         let focused = enabled && self.switch_focus.is_focused(window);
+        let dark = palette.is_dark;
         let opacity = if !enabled {
             layout::SWITCH_DISABLED_OPACITY
-        } else if self.state.switch_hovered() {
-            layout::SWITCH_HOVER_OPACITY
         } else {
-            layout::SWITCH_IDLE_OPACITY
+            1.0
         };
         let tip = self
             .state
@@ -198,13 +206,21 @@ impl OriginalMotionPanel {
             .motion_enabled_reason(chinese)
             .map(|r| SharedString::from(r.to_owned()));
 
+        let track_color = super::original_toggle::liquid_switch_track_color(
+            rgba(frame_track_rgba),
+            frame_thumb_progress,
+            dark,
+        );
+        let (knob_left, knob_top, knob_w, knob_h) =
+            super::original_toggle::liquid_switch_knob_bounds(frame_thumb_progress, switch_press_t);
+
         div()
             .id("lf-motion-enabled-switch")
             .relative()
             .w(px(layout::SWITCH_WIDTH))
             .h(px(layout::SWITCH_HEIGHT))
             .rounded(px(layout::SWITCH_RADIUS))
-            .bg(rgba(frame_track_rgba))
+            .bg(track_color)
             .opacity(opacity)
             .flex_shrink_0()
             .when_some(tip, |this, text| this.tooltip(build_tooltip(text)))
@@ -212,13 +228,53 @@ impl OriginalMotionPanel {
                 this.track_focus(&self.switch_focus)
                     .key_context("OriginalMotionControl")
                     .tab_index(0)
-                    .role(Role::Button)
+                    .role(Role::Switch)
                     .cursor_pointer()
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        if this.state.set_switch_hovered(*hovered) {
+                        let mut changed = this.state.set_switch_hovered(*hovered);
+                        if !*hovered && this.switch_pressed {
+                            this.switch_pressed = false;
+                            changed = true;
+                        }
+                        if changed {
                             cx.notify();
                         }
                     }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.switch_focus.focus(window, cx);
+                            if !this.switch_pressed {
+                                this.switch_pressed = true;
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if this.switch_pressed {
+                                this.switch_pressed = false;
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            let mut changed = false;
+                            if this.switch_pressed {
+                                this.switch_pressed = false;
+                                changed = true;
+                            }
+                            if this.state.set_switch_hovered(false) {
+                                changed = true;
+                            }
+                            if changed {
+                                cx.notify();
+                            }
+                        }),
+                    )
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.switch_focus.focus(window, cx);
                         this.toggle_motion(window, cx);
@@ -235,6 +291,18 @@ impl OriginalMotionPanel {
                     }))
 
             })
+            // Subtle inner rim border so off-state translucent track stays crisp.
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(layout::SWITCH_RADIUS))
+                    .border_1()
+                    .border_color(super::original_toggle::liquid_switch_track_border(
+                        frame_thumb_progress,
+                        dark,
+                    )),
+            )
             // Render focus ring as an overlay so thumb coordinates stay exact.
             .when(focused, |this| {
                 this.child(
@@ -250,15 +318,16 @@ impl OriginalMotionPanel {
                 )
             })
             .child(
-                div()
-                    .absolute()
-                    .left(px(layout::switch_thumb_x(frame_thumb_progress)))
-                    .top(px(layout::SWITCH_THUMB_INSET))
-                    .size(px(layout::SWITCH_THUMB_SIZE))
-                    .rounded(px(layout::SWITCH_THUMB_RADIUS))
-                    .bg(rgb(palette.switch_thumb_rgb))
-                    .border_1()
-                    .border_color(rgba(palette.switch_thumb_border_rgba)),
+                super::original_toggle::liquid_glass_switch_knob(
+                    dark,
+                    switch_press_t,
+                    switch_hover_t,
+                )
+                .absolute()
+                .left(px(knob_left))
+                .top(px(knob_top))
+                .w(px(knob_w))
+                .h(px(knob_h)),
             )
             .into_any_element()
     }
@@ -268,7 +337,7 @@ impl OriginalMotionPanel {
         tab_cell_width: f32,
         tab_total_width: f32,
         tab_progress: f32,
-        tab_selected_bg_rgba: u32,
+        _tab_selected_bg_rgba: u32,
         palette: MotionPanelPalette,
         vis: MotionPanelVisibility,
         chinese: bool,
@@ -277,6 +346,7 @@ impl OriginalMotionPanel {
         let enabled = vis.style_row_enabled;
         let current_style = self.state.snapshot().motion_style;
         let hovered_style = self.state.style_hovered();
+        let dark = palette.is_dark;
         let tip = if !self.state.snapshot().capabilities.motion_style_available {
             self.state
                 .snapshot()
@@ -314,7 +384,7 @@ impl OriginalMotionPanel {
                 palette.primary_text_rgb
             };
             let weight = if selected {
-                FontWeight::BOLD
+                FontWeight::SEMIBOLD
             } else {
                 FontWeight::MEDIUM
             };
@@ -325,7 +395,7 @@ impl OriginalMotionPanel {
                 .id(("lf-motion-style-tab", idx))
                 .w(px(tab_cell_width))
                 .h(px(layout::TAB_CELL_HEIGHT))
-                .rounded(px(layout::TAB_CELL_RADIUS))
+                .rounded_full()
                 .bg(rgba(bg_rgba))
                 .px(px(layout::TAB_LABEL_PAD_X))
                 .flex()
@@ -394,10 +464,12 @@ impl OriginalMotionPanel {
             .relative()
             .w(px(tab_total_width))
             .h(px(layout::TAB_TOTAL_HEIGHT))
-            .rounded(px(layout::TAB_OUTER_RADIUS))
+            .rounded_full()
+            .backdrop_filter(Material::GlassPill.filters())
+            .bg(glass::pill_tint(dark, false))
             .border_1()
-            .border_color(rgba(palette.tab_container_border_rgba))
-            .bg(rgba(palette.tab_container_bg_rgba))
+            .border_color(glass::rim_border(dark))
+            .shadow(vec![glass::pill_shadow(dark)])
             .overflow_hidden()
             .when(!enabled, |this| this.opacity(layout::UNAVAILABLE_CONTROL_OPACITY))
             .when_some(tip, |this, text| this.tooltip(build_tooltip(text)))
@@ -408,17 +480,24 @@ impl OriginalMotionPanel {
                     .left(px(pill_left))
                     .w(px(tab_cell_width))
                     .h(px(layout::TAB_CELL_HEIGHT))
-                    .rounded(px(layout::TAB_CELL_RADIUS))
-                    .bg(rgba(tab_selected_bg_rgba)),
+                    .rounded_full()
+                    .backdrop_filter(Material::GlassControl.filters())
+                    .bg(glass::pill_tint(dark, true))
+                    .border_1()
+                    .border_color(glass::rim_border(dark))
+                    .shadow(vec![glass::pill_shadow(dark)]),
             )
             .child(row)
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_animation_card(
         &self,
         panel_layout: layout::MotionPanelLayout,
         frame: model::MotionFrame,
+        switch_hover_t: f32,
+        switch_press_t: f32,
         palette: MotionPanelPalette,
         vis: MotionPanelVisibility,
         chinese: bool,
@@ -448,10 +527,12 @@ impl OriginalMotionPanel {
             .relative()
             .w_full()
             .h(px(frame.card_height.max(0.0)))
-            .rounded(px(layout::CARD_RADIUS))
+            .rounded(px(18.0))
+            .backdrop_filter(Material::GlassCard.filters())
+            .bg(Material::GlassCard.tint(palette.panel_rgba))
             .border_1()
-            .border_color(rgb(palette.card_border_rgb))
-            .bg(rgba(palette.panel_rgba))
+            .border_color(glass::rim_border(palette.is_dark))
+            .shadow(vec![glass::contact_shadow(palette.is_dark)])
             .overflow_hidden()
             .when(vis.animation_row_visible, |this| {
                 this.child(
@@ -485,6 +566,8 @@ impl OriginalMotionPanel {
                         .child(self.render_switch(
                             frame.switch_track_rgba,
                             frame.switch_thumb_progress,
+                            switch_hover_t,
+                            switch_press_t,
                             palette,
                             vis,
                             chinese,
@@ -566,20 +649,31 @@ impl OriginalMotionPanel {
             .when(!enabled, |this| this.opacity(layout::UNAVAILABLE_CONTROL_OPACITY))
             .when_some(tip, |this, text| this.tooltip(build_tooltip(text)));
 
+        let dark = palette.is_dark;
         for (idx, rate) in RefreshRateLimit::ALL.into_iter().enumerate() {
             let selected = rate == current;
             let hovered = hovered_rate == Some(rate);
-            let bg_rgba = palette.refresh_button_bg_rgba(selected, hovered, enabled);
-            let border_rgb = palette.refresh_button_border_rgb(selected);
+            let bg = if enabled && hovered {
+                glass::pill_hover_tint(dark, selected)
+            } else {
+                glass::pill_tint(dark, selected)
+            };
+            let border = if selected {
+                rgb(palette.accent_rgb).into()
+            } else {
+                glass::rim_border(dark)
+            };
 
             let btn = div()
                 .id(("lf-refresh-rate-btn", idx))
                 .w(px(panel_layout.refresh_button_width))
                 .h(px(layout::REFRESH_BUTTON_HEIGHT))
-                .rounded(px(layout::REFRESH_BUTTON_RADIUS))
+                .rounded_full()
+                .backdrop_filter(Material::GlassControl.filters())
+                .bg(bg)
                 .border_1()
-                .border_color(rgb(border_rgb))
-                .bg(rgba(bg_rgba))
+                .border_color(border)
+                .shadow(vec![glass::pill_shadow(dark)])
                 .flex()
                 .items_center()
                 .justify_center()
@@ -621,15 +715,16 @@ impl OriginalMotionPanel {
                         }))
 
                 })
-                .child(
-                    div()
-                        .whitespace_nowrap()
-                        .text_size(px(layout::REFRESH_BUTTON_FONT_SIZE))
-                        .text_color(rgb(palette.primary_text_rgb))
-                        .min_w(px(0.0))
-                        .overflow_hidden().text_ellipsis()
-                        .child(rate.label(chinese)),
-                );
+            .child(
+                div()
+                    .whitespace_nowrap()
+                    .text_size(px(layout::REFRESH_BUTTON_FONT_SIZE))
+                    .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                    .text_color(rgb(palette.primary_text_rgb))
+                    .min_w(px(0.0))
+                    .overflow_hidden().text_ellipsis()
+                    .child(rate.label(chinese)),
+            );
 
             buttons = buttons.child(btn);
         }
@@ -643,10 +738,12 @@ impl OriginalMotionPanel {
             .when(panel_layout.refresh_allow_wrap, |d| {
                 d.min_h(px(layout::REFRESH_CARD_HEIGHT))
             })
-            .rounded(px(layout::CARD_RADIUS))
+            .rounded(px(18.0))
+            .backdrop_filter(Material::GlassCard.filters())
+            .bg(Material::GlassCard.tint(palette.panel_rgba))
             .border_1()
-            .border_color(rgb(palette.card_border_rgb))
-            .bg(rgba(palette.panel_rgba))
+            .border_color(glass::rim_border(dark))
+            .shadow(vec![glass::contact_shadow(dark)])
             .p(px(layout::REFRESH_CARD_MARGIN - layout::CARD_BORDER_WIDTH))
             .flex()
             .flex_col()
@@ -684,17 +781,36 @@ impl OriginalMotionPanel {
 
 impl Render for OriginalMotionPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let frame = self.state.advance(self.now_ms());
-        if frame.animating {
+        let now_ms = self.now_ms();
+        let frame = self.state.advance(now_ms);
+
+        let vis = self.state.visibility();
+        let snapshot = self.state.snapshot();
+        let bright = snapshot.motion_style == MotionStyle::Bright;
+        let reduced = snapshot.reduced_motion || meliora_ui_core::util::reduced_motion_enabled(cx);
+        let ptr_dur = layout::effective_duration_ms(130.0, snapshot.motion_enabled, bright, reduced);
+        let enabled = vis.animation_switch_enabled;
+        if !enabled {
+            self.switch_pressed = false;
+        }
+        let hover_target = if enabled && (self.state.switch_hovered() || self.switch_pressed) {
+            1.0
+        } else {
+            0.0
+        };
+        let press_target = if enabled && self.switch_pressed { 1.0 } else { 0.0 };
+        self.switch_hover_anim.set_target(hover_target, now_ms, ptr_dur);
+        self.switch_press_anim.set_target(press_target, now_ms, ptr_dur);
+        let (switch_hover_t, sw_hover_anim) = self.switch_hover_anim.advance(now_ms);
+        let (switch_press_t, sw_press_anim) = self.switch_press_anim.advance(now_ms);
+        if frame.animating || sw_hover_anim || sw_press_anim {
             window.request_animation_frame();
         }
 
-        let vis = self.state.visibility();
         if !vis.section_visible {
             return div().id(self.id.clone()).into_any_element();
         }
 
-        let snapshot = self.state.snapshot();
         let chinese = snapshot.chinese;
         let palette = MotionPanelPalette::for_theme(snapshot.dark_mode);
         let container_w = self.container_width_override.unwrap_or_else(|| {
@@ -724,6 +840,8 @@ impl Render for OriginalMotionPanel {
                 this.child(self.render_animation_card(
                     panel_layout,
                     frame,
+                    switch_hover_t,
+                    switch_press_t,
                     palette,
                     vis,
                     chinese,

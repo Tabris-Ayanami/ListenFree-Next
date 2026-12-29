@@ -36,6 +36,7 @@ use gpui::{
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
     div, prelude::FluentBuilder, px, rgb, rgba,
 };
+use meliora_ui_core::glass::{self, Material};
 
 use self::layout::ValueAnimator;
 pub use self::layout::{
@@ -56,31 +57,19 @@ pub enum OnlineSearchToolbarEvent {
 pub type OnlineSearchToolbarEventHandler =
     Rc<dyn Fn(OnlineSearchToolbarEvent, &mut Window, &mut App) + 'static>;
 
-fn capsule_surface(width: f32, height: f32, radius: f32, palette: OnlineSearchPalette, optical: bool) -> Div {
+fn capsule_surface(width: f32, height: f32, radius: f32, palette: OnlineSearchPalette) -> Div {
+    let dark = palette.canvas_dark;
     div()
         .relative()
         .w(px(width))
         .h(px(height))
-        .child(
-            div()
-                .absolute()
-                .left(px(0.0))
-                .top(px(layout::GLASS_SHADOW_OFFSET_Y))
-                .w(px(width))
-                .h(px(height))
-                .rounded(px(radius))
-                .bg(rgba(palette.toolbar_glass_shadow_rgba)),
-        )
-        .child(
-            div()
-                .relative()
-                .w(px(width))
-                .h(px(height))
-                .rounded(px(radius))
-                .overflow_hidden()
-                .when(optical,|d|d.backdrop_filter(meliora_ui_core::glass::Material::Toolbar.filters()))
-                .bg(rgba(palette.toolbar_glass_tint_rgba)),
-        )
+        .rounded(px(radius))
+        .overflow_hidden()
+        .backdrop_filter(Material::Toolbar.filters())
+        .bg(glass::pill_tint(dark, false))
+        .border_1()
+        .border_color(glass::rim_border(dark))
+        .shadow(vec![glass::pill_shadow(dark)])
 }
 
 fn render_tab_bar<T: Copy + 'static>(
@@ -92,25 +81,32 @@ fn render_tab_bar<T: Copy + 'static>(
     palette: OnlineSearchPalette,
     indicator_x: f32,
     controls_enabled: bool,
-    optical: bool,
     entity: WeakEntity<ListenFreeOnlineSearchToolbars>,
     make_event: impl Fn(&ListenFreeOnlineSearchToolbars, T) -> Option<OnlineSearchToolbarEvent>
     + Copy
     + 'static,
 ) -> impl IntoElement {
+    let dark = palette.canvas_dark;
+    let active_border = if dark {
+        rgba(0xffffff_58)
+    } else {
+        rgba(0xffffff_cc)
+    };
+    let hover_tint = glass::pill_hover_tint(dark, false);
+    let inner_pad = (layout::TAB_OUTER_PADDING - 1.0).max(0.0);
+
     let mut row = div()
         .absolute()
-        .left(px(layout::TAB_OUTER_PADDING))
-        .top(px(layout::TAB_OUTER_PADDING))
+        .left(px(inner_pad))
+        .top(px(inner_pad))
         .flex()
         .items_center();
 
     for (i, &item) in items.iter().enumerate() {
         let is_selected = i == geom.selected_index;
         let entity_click = entity.clone();
-        let hover_bg = palette.tab_hover_bg_rgba;
         let label_color = if is_selected {
-            palette.tab_selected_text_rgb
+            if dark { 0xFF_FF_FF } else { 0x1D_22_26 }
         } else {
             palette.tab_text_rgb
         };
@@ -131,7 +127,7 @@ fn render_tab_bar<T: Copy + 'static>(
             .items_center()
             .justify_center()
             .when(!is_selected && controls_enabled, |this| {
-                this.cursor_pointer().hover(move |s| s.bg(rgba(hover_bg)))
+                this.cursor_pointer().hover(move |s| s.bg(hover_tint))
             })
             .when(is_selected && controls_enabled, |this| {
                 this.cursor_pointer()
@@ -170,37 +166,27 @@ fn render_tab_bar<T: Copy + 'static>(
         .top(px(geom.bounds.y))
         .w(px(geom.bounds.width))
         .h(px(geom.bounds.height))
+        .rounded(px(layout::TOOLBAR_RADIUS))
+        .overflow_hidden()
+        .backdrop_filter(Material::Toolbar.filters())
+        .bg(glass::pill_tint(dark, false))
+        .border_1()
+        .border_color(glass::rim_border(dark))
+        .shadow(vec![glass::pill_shadow(dark)])
         .child(
             div()
                 .absolute()
-                .left(px(0.0))
-                .top(px(layout::GLASS_SHADOW_OFFSET_Y))
-                .w(px(geom.bounds.width))
-                .h(px(geom.bounds.height))
-                .rounded(px(layout::TOOLBAR_RADIUS))
-                .bg(rgba(palette.toolbar_glass_shadow_rgba)),
+                .left(px((indicator_x - 1.0).max(0.0)))
+                .top(px(inner_pad))
+                .w(px(geom.cell_width))
+                .h(px(layout::TAB_CELL_HEIGHT))
+                .rounded(px(layout::TAB_CELL_RADIUS))
+                .bg(glass::pill_tint(dark, true))
+                .border_1()
+                .border_color(active_border)
+                .shadow_sm(),
         )
-        .child(
-            div()
-                .relative()
-                .w(px(geom.bounds.width))
-                .h(px(geom.bounds.height))
-                .rounded(px(layout::TOOLBAR_RADIUS))
-                .overflow_hidden()
-                .when(optical,|d|d.backdrop_filter(meliora_ui_core::glass::Material::Toolbar.filters()))
-                .bg(rgba(palette.toolbar_glass_tint_rgba))
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(indicator_x))
-                        .top(px(layout::TAB_OUTER_PADDING))
-                        .w(px(geom.cell_width))
-                        .h(px(layout::TAB_CELL_HEIGHT))
-                        .rounded(px(layout::TAB_CELL_RADIUS))
-                        .bg(rgba(palette.tab_selected_bg_rgba)),
-                )
-                .child(row),
-        )
+        .child(row)
 }
 
 /// Top row hosting `searchPlatformToolbar` (left) and `searchCategoryToolbar`
@@ -326,7 +312,6 @@ impl Render for ListenFreeOnlineSearchToolbars {
         }
 
         let entity = cx.entity().downgrade();
-        let optical=meliora_ui_core::canvas_background::artwork_panel_glass(cx);
         let platforms_bar = render_tab_bar(
             ElementId::from((self.id.clone(), SharedString::from("platforms"))),
             "lf-search-platform",
@@ -336,7 +321,6 @@ impl Render for ListenFreeOnlineSearchToolbars {
             palette,
             geom.platforms.indicator_x_for(p_visual),
             controls_enabled,
-            optical,
             entity.clone(),
             |this, p| {
                 this.state
@@ -353,7 +337,6 @@ impl Render for ListenFreeOnlineSearchToolbars {
             palette,
             geom.categories.indicator_x_for(c_visual),
             controls_enabled,
-            optical,
             entity,
             |this, c| {
                 this.state
@@ -511,6 +494,13 @@ impl Render for ListenFreeOnlineSearchFooter {
             .items_center()
             .gap(px(layout::PAGER_BUTTON_SPACING));
 
+        let dark = palette.canvas_dark;
+        let active_border = if dark {
+            rgba(0xffffff_58)
+        } else {
+            rgba(0xffffff_cc)
+        };
+        let hover_tint = glass::pill_hover_tint(dark, false);
         let entity = cx.entity().downgrade();
         for (i, &button) in footer.buttons.iter().enumerate() {
             let interactive = controls_enabled && button.enabled;
@@ -524,7 +514,6 @@ impl Render for ListenFreeOnlineSearchFooter {
             let entity_up = entity.clone();
             let entity_hover = entity.clone();
             let entity_click = entity.clone();
-            let hover_bg = palette.pager_hover_bg_rgba;
 
             let pill = div()
                 .w(px(visual_size))
@@ -535,16 +524,23 @@ impl Render for ListenFreeOnlineSearchFooter {
                 .justify_center()
                 .opacity(button.opacity)
                 .when(button.selected, |this| {
-                    this.bg(rgba(palette.pager_selected_bg_rgba))
+                    this.bg(glass::pill_tint(dark, true))
+                        .border_1()
+                        .border_color(active_border)
+                        .shadow_sm()
                 })
                 .when(interactive && !button.selected, |this| {
-                    this.group_hover("lf-search-page-slot", move |s| s.bg(rgba(hover_bg)))
+                    this.group_hover("lf-search-page-slot", move |s| s.bg(hover_tint))
                 })
                 .child(
                     div()
                         .text_size(px(button.kind.font_size()))
                         .font_weight(weight)
-                        .text_color(rgb(palette.tab_text_rgb))
+                        .text_color(rgb(if button.selected {
+                            if dark { 0xFF_FF_FF } else { 0x1D_22_26 }
+                        } else {
+                            palette.tab_text_rgb
+                        }))
                         .child(button.kind.format_label()),
                 );
 
@@ -605,7 +601,6 @@ impl Render for ListenFreeOnlineSearchFooter {
                 footer.pager.height,
                 layout::PAGER_RADIUS,
                 palette,
-                meliora_ui_core::canvas_background::artwork_panel_glass(cx),
             ))
             .child(button_row);
 

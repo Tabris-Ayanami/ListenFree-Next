@@ -311,7 +311,6 @@ macro_rules! booleans {
             "backup", "settingsBackup.includeDevicePaths", interface.backup_include_device_paths;
             "other", "search.focusOnLaunch", interface.focus_search_on_launch;
             "other", "list.rememberScrollPosition", interface.remember_scroll_position;
-            "other", "window.askBeforeClosing", interface.ask_before_closing;
             "other", "tray.enabled", interface.tray_enabled;
             "shortcuts", "shortcuts.application.enabled", interface.application_shortcuts_enabled;
             "shortcuts", "shortcuts.global.enabled", interface.global_shortcuts_enabled;
@@ -1324,14 +1323,28 @@ mod tests {
     #[test]
     fn close_confirmation_is_portable_but_os_startup_registration_is_not() {
         let mut s = Settings::default();
-        s.interface.ask_before_closing = false;
+        s.interface.close_to_tray = true;
         let raw = export_bytes(&s, &ids(&["other", "general"]), true).unwrap();
         let text = String::from_utf8_lossy(&raw);
-        assert!(text.contains("window.askBeforeClosing"));
+        assert!(!text.contains("window.askBeforeClosing"));
         assert!(!text.contains("app.launchAtLogin"));
-        let imported = inspect(&raw).unwrap().apply(&Settings::default(), &ids(&["other"])).unwrap();
+        assert!(text.contains("window.closeAction"));
+        // Legacy backups containing obsolete window.askBeforeClosing are gracefully ignored.
+        let legacy = json!({
+            "format": "ListenFree.Settings",
+            "version": 1,
+            "categories": ["other"],
+            "settings": {
+                "window.askBeforeClosing": true,
+                "window.closeAction": "MinimizeToTray"
+            }
+        });
+        let plan = inspect(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(plan.ignored, 1);
+        let imported = plan.apply(&Settings::default(), &ids(&["other"])).unwrap();
+        assert!(imported.interface.close_to_tray);
         assert!(!imported.interface.ask_before_closing);
-        assert!(reset(&imported, &ids(&["other"])).unwrap().interface.ask_before_closing);
+        assert!(!reset(&imported, &ids(&["other"])).unwrap().interface.close_to_tray);
         let old = json!({"format":"ListenFree.Settings","version":1,"categories":["general"],
             "settings":{"app.launchAtLogin":true}});
         let p = inspect(&serde_json::to_vec(&old).unwrap());

@@ -110,6 +110,8 @@ impl Render for TrackView {
                 let cleared = table.update(cx, |table, cx| table.clear_selection(cx));
                 if cleared {
                     cx.stop_propagation();
+                } else {
+                    cx.propagate();
                 }
             }))
             .child(

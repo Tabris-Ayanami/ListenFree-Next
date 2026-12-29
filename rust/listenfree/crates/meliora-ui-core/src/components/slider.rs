@@ -98,7 +98,8 @@ struct SliderDragState {
     hover_ratio: Option<f32>,
     last_hover_emit: Instant,
     original_hover: bool,
-    handle_width: Option<HandleWidth>,
+    hover_t: Option<HandleWidth>,
+    press_t: Option<HandleWidth>,
 }
 
 impl SliderDragState {
@@ -111,7 +112,8 @@ impl SliderDragState {
             hover_ratio: None,
             last_hover_emit: Instant::now(),
             original_hover:false,
-            handle_width:None,
+            hover_t: None,
+            press_t: None,
         }
     }
 }
@@ -317,11 +319,23 @@ impl Element for Slider {
         let theme = cx.global::<Theme>();
         let default_background = theme.slider_background;
         let default_foreground = theme.slider_foreground;
+        let theme_dark = {
+            let bg = theme.background_primary;
+            0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
+        };
 
         let track_bounds = if let Some(original)=self.original_progress {
             let h=px(original.thickness).min(bounds.size.height);
             Bounds { origin:point(bounds.origin.x,if original.bottom {bounds.origin.y+bounds.size.height-h}else{bounds.origin.y+(bounds.size.height-h)/2.}), size:size(bounds.size.width,h) }
-        } else {bounds};
+        } else if f32::from(bounds.size.height) > 8.0 {
+            let h = px(5.0).min(bounds.size.height);
+            Bounds {
+                origin: point(bounds.origin.x, bounds.origin.y + (bounds.size.height - h) / 2.0),
+                size: size(bounds.size.width, h),
+            }
+        } else {
+            bounds
+        };
         let mut corners = Corners::default();
         corners.refine(&self.style.corner_radii);
         // 绘制前先钳位到轨道的半高/半宽：调用方用 `rounded_full` 做药丸形进度条，其相对半径
@@ -398,39 +412,94 @@ impl Element for Slider {
             None => prop_value,
         };
         paint_fill(fill, window);
-        if let Some(original)=self.original_progress.filter(|p|p.show_handle) {
-            let hover=hitbox.is_hovered(window);
-            let drag=drag_entity.as_ref().is_some_and(|s|s.read(cx).dragging);
-            let target=if original.compact { if drag{12.}else if hover{11.}else{10.} }
-                else if drag{19.}else if hover{17.}else{14.};
-            let height=px(if drag{9.}else if original.compact{8.}else{7.});
-            let now=Instant::now();
-            let (width, active) = drag_entity.as_ref().map_or((target, false), |entity| {
-                entity.update(cx, |s, _| {
-                    let mut motion = s
-                        .handle_width
-                        .unwrap_or(HandleWidth { from: target, target, started: now });
-                    let (value, _) = motion.value(now, original.motion_ms);
-                    if target != motion.target {
-                        motion = HandleWidth { from: value, target, started: now };
-                    }
-                    let (width, active) = motion.value(now, original.motion_ms);
-                    // Snap settled `from == target` so steady-state frames hit the O(1) fast path.
-                    s.handle_width = Some(if active {
-                        motion
+
+        let show_liquid_thumb = match self.original_progress {
+            Some(original) => original.show_handle,
+            None => self.on_change.is_some(),
+        };
+        if show_liquid_thumb {
+            let hover = hitbox.is_hovered(window);
+            let drag = drag_entity.as_ref().is_some_and(|s| s.read(cx).dragging);
+            let dark = self.original_progress.map_or(theme_dark, |o| o.dark);
+            let compact = self.original_progress.is_some_and(|o| o.compact);
+            let motion_ms = self.original_progress.map_or_else(
+                || {
+                    if crate::util::reduced_motion_enabled(cx) {
+                        0
                     } else {
-                        HandleWidth { from: target, target, started: now }
-                    });
-                    (width, active)
-                })
-            });
-            if active {window.request_animation_frame();}
-            let width=px(width);
-            let y=(track_bounds.origin.y+(track_bounds.size.height-height)/2.).min(bounds.origin.y+bounds.size.height-height);
-            let knob=Bounds {origin:point(track_bounds.origin.x+track_bounds.size.width*fill-width/2.,y),size:size(width,height)};
-            let handle_fill = original.handle_color.unwrap_or_else(|| rgb(0xffffff));
-            window.paint_quad(quad(knob,Corners::all(height/2.),handle_fill,Edges::all(px(1.)),
-                rgba(if original.dark{0xffffff42}else{0x00000024}),BorderStyle::Solid));
+                        crate::util::motion_duration_ms(cx, 150)
+                    }
+                },
+                |o| if o.motion_ms == 0 { 0 } else { o.motion_ms.max(130) },
+            );
+            let target_hover = if hover || drag { 1.0 } else { 0.0 };
+            let target_press = if drag { 1.0 } else { 0.0 };
+            let now = Instant::now();
+            let (hover_t, press_t, active) = drag_entity.as_ref().map_or(
+                (target_hover, target_press, false),
+                |entity| {
+                    entity.update(cx, |s, _| {
+                        let step = |slot: &mut Option<HandleWidth>, target: f32| {
+                            let mut m = slot.unwrap_or(HandleWidth {
+                                from: target,
+                                target,
+                                started: now,
+                            });
+                            let (cur, _) = m.value(now, motion_ms);
+                            if (target - m.target).abs() > 1e-4 {
+                                m = HandleWidth {
+                                    from: cur,
+                                    target,
+                                    started: now,
+                                };
+                            }
+                            let (val, moving) = m.value(now, motion_ms);
+                            *slot = Some(if moving {
+                                m
+                            } else {
+                                HandleWidth {
+                                    from: target,
+                                    target,
+                                    started: now,
+                                }
+                            });
+                            (val, moving)
+                        };
+                        let (ht, ha) = step(&mut s.hover_t, target_hover);
+                        let (pt, pa) = step(&mut s.press_t, target_press);
+                        (ht, pt, ha || pa)
+                    })
+                },
+            );
+            if active {
+                window.request_animation_frame();
+            }
+
+            // Apple Liquid Glass droplet capsule: sleek at rest, subtly lifts on hover,
+            // smoothly enlarges & clarifies into a magnifying liquid lens when held/dragged.
+            let (base_w, hover_dw, press_dw, base_h, hover_dh, press_dh) = if compact {
+                (16.0_f32, 2.5_f32, 6.5_f32, 9.0_f32, 1.2_f32, 4.5_f32)
+            } else {
+                (20.0_f32, 3.0_f32, 8.0_f32, 11.0_f32, 1.5_f32, 5.5_f32)
+            };
+            let w = base_w + hover_dw * hover_t + press_dw * press_t;
+            let h = base_h + hover_dh * hover_t + press_dh * press_t;
+            let width = px(w);
+            let height = px(h);
+            let y = track_bounds.origin.y + (track_bounds.size.height - height) / 2.0;
+            let center_x = track_bounds.origin.x + track_bounds.size.width * fill;
+            let knob = Bounds {
+                origin: point(center_x - width / 2.0, y),
+                size: size(width, height),
+            };
+            crate::glass::paint_liquid_glass_thumb(
+                window,
+                knob,
+                height / 2.0,
+                dark,
+                press_t,
+                hover_t,
+            );
         }
 
         // 绘制悬停时间预知气泡与当前位置指示刻度针
@@ -448,9 +517,14 @@ impl Element for Slider {
         };
 
         if let (Some(ratio), Some(formatter)) = (preview_ratio, self.preview_formatter.as_ref()) {
+            let dark_preview = self.original_progress.map_or(theme_dark, |o| o.dark);
             let preview_text = formatter(ratio);
             let font = window.text_style().font();
-            let text_color = hsla(0.6, 0.05, 0.98, 0.96);
+            let text_color = if dark_preview {
+                hsla(0.0, 0.0, 0.98, 0.96)
+            } else {
+                hsla(0.6, 0.12, 0.14, 0.96)
+            };
             let run = TextRun {
                 len: preview_text.len(),
                 font,
@@ -464,33 +538,44 @@ impl Element for Slider {
                 .text_system()
                 .shape_line(preview_text, px(11.0), &[run], None);
 
-            let bubble_pad_h = px(8.0);
+            let bubble_pad_h = px(9.0);
             let bubble_w = shaped.width + bubble_pad_h * 2.0;
-            let bubble_h = px(21.0);
+            let bubble_h = px(22.0);
             let cursor_x = track_bounds.origin.x + track_bounds.size.width * ratio;
             let bubble_x = (cursor_x - bubble_w / 2.0)
                 .max(track_bounds.origin.x)
                 .min(track_bounds.origin.x + track_bounds.size.width - bubble_w);
-            let bubble_y = track_bounds.origin.y - bubble_h - px(8.0);
+            let bubble_y = track_bounds.origin.y - bubble_h - px(10.0);
 
-            // 绘制微透暗色磨砂圆角胶囊
+            let bubble_bounds = Bounds {
+                origin: point(bubble_x, bubble_y),
+                size: size(bubble_w, bubble_h),
+            };
+            let bubble_radii = Corners::all(bubble_h / 2.0);
+            window.paint_drop_shadows(
+                bubble_bounds,
+                bubble_radii,
+                &[crate::glass::pill_shadow(dark_preview)],
+            );
+            window.paint_backdrop_filter(
+                bubble_bounds,
+                bubble_radii,
+                &crate::glass::Material::GlassPill.filters(),
+            );
             window.paint_quad(quad(
-                Bounds {
-                    origin: point(bubble_x, bubble_y),
-                    size: size(bubble_w, bubble_h),
-                },
-                Corners::all(px(6.0)),
-                Rgba::new(0.06, 0.06, 0.09, 0.94),
+                bubble_bounds,
+                bubble_radii,
+                crate::glass::pill_tint(dark_preview, !dark_preview),
                 Edges::all(px(1.0)),
-                Rgba::new(1.0, 0.85, 0.45, 0.32),
+                crate::glass::rim_border(dark_preview),
                 BorderStyle::Solid,
             ));
 
             // 绘制气泡中的时间文本
-            let text_origin = point(bubble_x + bubble_pad_h, bubble_y + px(3.0));
+            let text_origin = point(bubble_x + bubble_pad_h, bubble_y + px(3.5));
             let _ = shaped.paint(text_origin, px(15.0), TextAlign::Left, None, window, cx);
 
-            // 绘制轨道上的高亮指示刻度针
+            // 绘制轨道上的清晰高光指示刻度针
             let tick_w = px(1.5);
             let tick_x = (cursor_x - tick_w / 2.0)
                 .max(track_bounds.origin.x)
@@ -501,7 +586,11 @@ impl Element for Slider {
                     size: size(tick_w, track_bounds.size.height + px(4.0)),
                 },
                 Corners::all(px(0.75)),
-                Rgba::new(1.0, 0.90, 0.50, 0.85),
+                if dark_preview {
+                    Rgba::new(1.0, 1.0, 1.0, 0.82)
+                } else {
+                    Rgba::new(0.15, 0.20, 0.28, 0.70)
+                },
                 Edges::all(px(0.0)),
                 rgb(0x000000),
                 BorderStyle::Solid,
@@ -575,7 +664,7 @@ impl Element for Slider {
         let drag_state_move = drag_entity.clone();
         let func_move = func.clone();
         let has_preview = self.preview_formatter.is_some();
-        let has_original_progress = self.original_progress.is_some();
+        let track_hover_thumb = self.original_progress.map_or(true, |p| p.show_handle);
         let hitbox_move = hitbox.clone();
 
         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
@@ -636,9 +725,9 @@ impl Element for Slider {
                     }
                 }
 
-                if has_original_progress && state.original_hover!=is_hovered {
-                    state.original_hover=is_hovered;
-                    hover_changed=true;
+                if track_hover_thumb && state.original_hover != is_hovered {
+                    state.original_hover = is_hovered;
+                    hover_changed = true;
                 }
                 if hover_changed {
                     cx_state.notify();

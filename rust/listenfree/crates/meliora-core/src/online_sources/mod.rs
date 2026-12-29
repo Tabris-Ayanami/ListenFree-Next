@@ -128,6 +128,7 @@ mod migu_catalog;
 mod qq_catalog;
 pub mod comments;
 pub mod metadata_catalog;
+pub mod mv;
 pub mod account;
 mod bilibili_catalog;
 pub mod bilibili_playback;

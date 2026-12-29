@@ -674,20 +674,24 @@ impl Render for SettingsPage {
         } else {
             canvas::sidebar_tint(cx).unwrap_or_else(|| {
                 if palette.is_dark {
-                    rgba(0x141c241f)
+                    rgba(0x141c2438)
                 } else {
-                    rgba(0xffffff24)
+                    rgba(0xffffff38)
                 }
             })
         };
-        let category_border = canvas::theme(cx).border_color;
+        let category_border = if palette.is_dark {
+            rgba(0xffffff22)
+        } else {
+            rgba(0x1c263016)
+        };
         let category_pane = div()
             .relative()
             .w(px(shell_layout::CATEGORY_PANE_WIDTH))
             .h_full()
             .flex_shrink_0()
             .overflow_hidden()
-            .when(optical, |d| d.backdrop_filter(Material::Panel.filters()))
+            .backdrop_filter(Material::Panel.filters())
             .bg(category_tint)
             .border_r_1()
             .border_color(category_border)

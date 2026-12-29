@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use crate::ui::design::{ICON_LG, ICON_SM};
 use gpui::{
-    Anchor, App, AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement,
+    Anchor, App, AppContext, ColorExt, Context, ElementId, Entity, InteractiveElement, IntoElement,
     ParentElement, Render, Rgba, StatefulInteractiveElement, Styled, Window, anchored, deferred,
     div, point, prelude::FluentBuilder, px, relative,
 };
@@ -187,16 +187,17 @@ impl Render for ToastLayer {
 
         let viewport = window.viewport_size();
         let reduced_motion = reduced_motion_enabled(cx);
-        // 整个图层只读一次：render_toast 是每条 toast 每帧都跑的（进度动画每帧
-        // 重渲染），在那里仅为读一个 radius 就克隆整个 Theme 纯属浪费。
-        let radius_lg = px(cx.global::<Theme>().radius_lg);
+        let dark = {
+            let bg = cx.global::<Theme>().background_primary;
+            0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
+        };
 
         let mut column = div().flex().flex_col().gap(px(8.0)).w(px(360.0));
         for toast in &self.toasts {
             // 逐 toast 查主题：借来的 &Theme 不能活得比这条语句更久，
             // 因为下面的 render_toast 会重新可变借用 cx。
             let colors = toast_colors(cx.global::<Theme>(), toast.toast.severity);
-            column = column.child(render_toast(toast, colors, reduced_motion, radius_lg, cx));
+            column = column.child(render_toast(toast, colors, reduced_motion, dark, cx));
         }
 
         anchored()
@@ -250,9 +251,11 @@ fn render_toast(
     active: &ActiveToast,
     colors: ToastColors,
     reduced_motion: bool,
-    radius_md: gpui::Pixels,
+    dark: bool,
     cx: &mut Context<ToastLayer>,
 ) -> impl IntoElement {
+    use meliora_ui_core::glass::{self, Material};
+
     let id = active.id;
     let toast = &active.toast;
     let icon_path = match toast.severity {
@@ -286,27 +289,32 @@ fn render_toast(
         );
     }
 
+    let close_hover = glass::pill_hover_tint(dark, false);
     let main_row = div()
         .flex()
+        .items_center()
+        .px(px(12.0))
+        .py(px(9.0))
+        .gap(px(10.0))
         .child(
             div()
+                .size(px(26.0))
+                .rounded_full()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
-                .border_r_1()
-                .p(px(10.0))
-                .border_color(colors.border)
-                .child(icon(icon_path).size(ICON_LG)),
+                .justify_center()
+                .bg(colors.track.opacity(if dark { 0.22 } else { 0.16 }))
+                .border_1()
+                .border_color(colors.border.opacity(0.45))
+                .child(icon(icon_path).size(ICON_LG).text_color(colors.track)),
         )
         .child(
             div()
                 .flex()
                 .flex_col()
-                .w_full()
-                .flex_shrink(1.0)
-                .pt(px(8.0))
-                .pl(px(12.0))
-                .pb(px(9.0))
-                .pr(px(8.0))
+                .flex_1()
+                .min_w(px(0.0))
                 .gap(px(6.0))
                 .overflow_hidden()
                 .child(
@@ -321,10 +329,14 @@ fn render_toast(
         .child(
             div()
                 .id(ElementId::from(("toast-close", id)))
+                .size(px(24.0))
+                .rounded_full()
+                .flex_shrink_0()
                 .flex()
-                .p(px(6.0))
-                .items_start()
+                .items_center()
+                .justify_center()
                 .cursor_pointer()
+                .hover(move |s| s.bg(close_hover))
                 .child(icon(CROSS).size(ICON_SM))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
@@ -336,18 +348,20 @@ fn render_toast(
         div()
             .h(px(2.0))
             .w(relative(active.remaining()))
+            .rounded_full()
             .bg(colors.track)
     });
 
     div()
         .occlude()
-        .rounded(radius_md)
-        .bg(colors.background)
+        .rounded(px(18.0))
+        .backdrop_filter(Material::GlassPill.filters())
+        .bg(colors.background.opacity(if dark { 0.62 } else { 0.72 }))
         .border_1()
-        .border_color(colors.border)
+        .border_color(glass::rim_border(dark))
         .text_color(colors.text)
         .overflow_hidden()
-        .shadow_lg()
+        .shadow(vec![glass::contact_shadow(dark)])
         .flex()
         .flex_col()
         .child(main_row)

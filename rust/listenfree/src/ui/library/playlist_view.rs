@@ -1429,6 +1429,8 @@ impl Render for PlaylistView {
                 });
                 if cleared {
                     cx.stop_propagation();
+                } else {
+                    cx.propagate();
                 }
             }))
             .on_action(move |_: &Export, _, cx| {

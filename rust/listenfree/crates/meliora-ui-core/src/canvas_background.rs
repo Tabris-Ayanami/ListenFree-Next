@@ -152,6 +152,7 @@ fn glass_projection(base: &Theme, projected: &Theme) -> Theme {
     glass.playback_button_toggled = rgb(if dark {0xc8caff} else {0x4f46e5}).into();
     glass.slider_background = if dark {rgba(0xffffff45)} else {rgba(0x19263235)};
     glass.slider_foreground = rgb(if dark {0xc8caff} else {0x4f46e5}).into();
+    glass.album_art_background = if dark { rgba(0x222a34_d8) } else { rgba(0xd8dfe6_d8) };
     glass
 }
 pub fn is_dark_canvas(cx: &App) -> bool {
@@ -252,6 +253,11 @@ fn project(base: &Theme, spec: Spec, pixel: u32) -> Theme {
     };
     t.queue_item_selected = t.queue_item_active;
     t.queue_item_current = t.queue_item_active;
+    t.album_art_background = if dark {
+        rgba(0x222a34_cc)
+    } else {
+        rgba(0xd8dfe6_cc)
+    };
     t
 }
 /// Qt Color rectangle over pageBackground, then the black global mask. Rounded

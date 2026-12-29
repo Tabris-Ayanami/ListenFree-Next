@@ -56,6 +56,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, UniformListScrollHandle, WeakEntity, Window,
     anchored, deferred, div, point, prelude::FluentBuilder, px, relative, rgb, rgba, size,
 };
+use meliora_ui_core::glass::{self, Material};
 
 use crate::ui::{
     components::{
@@ -516,16 +517,23 @@ impl ListenFreeOnlinePlaylists {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tb = &page_layout.toolbar;
-        let optical = meliora_ui_core::canvas_background::artwork_panel_glass(cx);
+        let dark = palette.canvas_dark;
+        let active_border = if dark {
+            rgba(0xffffff_58)
+        } else {
+            rgba(0xffffff_cc)
+        };
+        let hover_tint = glass::pill_hover_tint(dark, false);
         let copy = snapshot.locale.copy();
         let generation = snapshot.generation;
         let filter_open = snapshot.filter_open;
+        let share_open = snapshot.share_open;
         let allow_filter = snapshot.capabilities.allow_filter_tags;
         let allow_sort = snapshot.capabilities.allow_sort;
         let allow_platform = snapshot.capabilities.allow_platform_switch;
         let allow_share = snapshot.capabilities.allow_share_link;
 
-        // 1. Circular filter button (`44×44`, `RoundIconButton`, original filter SVG)
+        // 1. Circular filter button (`44×44`, Liquid Glass pill, original filter SVG)
         let filter_scaled = tb.filter_button.width * frame.filter_btn_scale;
         let filter_btn = div()
             .id("lf-online-pl-filter-btn")
@@ -540,16 +548,23 @@ impl ListenFreeOnlinePlaylists {
                 tb.filter_button.y + (tb.filter_button.height - filter_scaled) * 0.5
             ))
             .size(px(filter_scaled))
-            .rounded(px(layout::FILTER_BTN_RADIUS))
-            .bg(rgba(palette.round_btn_surface_rgba))
+            .rounded_full()
+            .overflow_hidden()
+            .backdrop_filter(Material::GlassPill.filters())
+            .bg(glass::pill_tint(dark, filter_open))
             .border_1()
-            .border_color(rgba(palette.round_btn_border_rgba))
+            .border_color(if filter_open {
+                active_border
+            } else {
+                glass::rim_border(dark)
+            })
+            .shadow(vec![glass::pill_shadow(dark)])
             .flex()
             .items_center()
             .justify_center()
             .when(allow_filter, |d| {
                 d.cursor_pointer()
-                    .hover(|h| h.bg(rgba(palette.action_hover_rgba)))
+                    .hover(move |h| h.bg(glass::pill_hover_tint(dark, filter_open)))
             })
             .when(!allow_filter, |d| {
                 d.opacity(layout::ROUND_BTN_DISABLED_OPACITY)
@@ -597,32 +612,36 @@ impl ListenFreeOnlinePlaylists {
             );
 
         // 2. Mode capsule (`x: 49`, `115×44`, `[最新, 最热]`, default `最热` = `"hot"`)
+        let mode_pad = (layout::MODE_TABS_OUTER_PADDING - 1.0).max(0.0);
         let mode_indicator_left =
-            layout::MODE_TABS_OUTER_PADDING + frame.mode_indicator_x * layout::MODE_TABS_CELL_WIDTH;
+            mode_pad + frame.mode_indicator_x * layout::MODE_TABS_CELL_WIDTH;
         let mut mode_row = div()
             .relative()
             .w_full()
             .h_full()
             .rounded(px(layout::MODE_TABS_RADIUS))
             .overflow_hidden()
-            .when(optical, |d|d.backdrop_filter(meliora_ui_core::glass::Material::Toolbar.filters()))
-            .bg(rgba(palette.toolbar_glass_tint_rgba))
+            .backdrop_filter(Material::Toolbar.filters())
+            .bg(glass::pill_tint(dark, false))
             .border_1()
-            .border_color(rgba(palette.toolbar_border_rgba))
+            .border_color(glass::rim_border(dark))
+            .shadow(vec![glass::pill_shadow(dark)])
             .child(
                 div()
                     .absolute()
                     .left(px(mode_indicator_left))
-                    .top(px(layout::MODE_TABS_OUTER_PADDING))
+                    .top(px(mode_pad))
                     .w(px(layout::MODE_TABS_CELL_WIDTH))
                     .h(px(layout::MODE_TABS_CELL_HEIGHT))
                     .rounded(px(layout::MODE_TABS_CELL_RADIUS))
-                    .bg(rgba(palette.tab_selected_rgba)),
+                    .bg(glass::pill_tint(dark, true))
+                    .border_1()
+                    .border_color(active_border)
+                    .shadow_sm(),
             );
         for sort in [OnlinePlaylistSort::New, OnlinePlaylistSort::Hot] {
             let selected = snapshot.sort == sort;
-            let cell_x = layout::MODE_TABS_OUTER_PADDING
-                + sort.index() as f32 * layout::MODE_TABS_CELL_WIDTH;
+            let cell_x = mode_pad + sort.index() as f32 * layout::MODE_TABS_CELL_WIDTH;
             mode_row = mode_row.child(
                 div()
                     .id(ElementId::Name(SharedString::from(format!(
@@ -632,7 +651,7 @@ impl ListenFreeOnlinePlaylists {
                     .role(Role::Button)
                     .absolute()
                     .left(px(cell_x))
-                    .top(px(layout::MODE_TABS_OUTER_PADDING))
+                    .top(px(mode_pad))
                     .w(px(layout::MODE_TABS_CELL_WIDTH))
                     .h(px(layout::MODE_TABS_CELL_HEIGHT))
                     .rounded(px(layout::MODE_TABS_CELL_RADIUS))
@@ -641,7 +660,7 @@ impl ListenFreeOnlinePlaylists {
                     .justify_center()
                     .when(allow_sort, |d| {
                         d.cursor_pointer().when(!selected, |d| {
-                            d.hover(|h| h.bg(rgba(palette.tab_hover_rgba)))
+                            d.hover(move |h| h.bg(hover_tint))
                         })
                     })
                     .when(!allow_sort, |d| d.opacity(0.45).cursor_default())
@@ -665,7 +684,11 @@ impl ListenFreeOnlinePlaylists {
                             } else {
                                 FontWeight::MEDIUM
                             })
-                            .text_color(rgb(if selected { palette.text_primary_rgb } else { palette.canvas_text_rgb }))
+                            .text_color(rgb(if selected {
+                                if dark { 0xFF_FF_FF } else { 0x1D_22_26 }
+                            } else {
+                                palette.canvas_text_rgb
+                            }))
                             .child(sort.label(snapshot.locale)),
                     ),
             );
@@ -693,16 +716,24 @@ impl ListenFreeOnlinePlaylists {
             .h(px(tb.share_button.height))
             .rounded(px(layout::SHARE_BTN_RADIUS))
             .overflow_hidden()
-            .when(optical, |d|d.backdrop_filter(meliora_ui_core::glass::Material::Toolbar.filters()))
-            .bg(rgba(palette.toolbar_glass_tint_rgba))
+            .backdrop_filter(Material::GlassPill.filters())
+            .bg(glass::pill_tint(dark, share_open))
             .border_1()
-            .border_color(rgba(palette.toolbar_border_rgba))
+            .border_color(if share_open {
+                active_border
+            } else {
+                glass::rim_border(dark)
+            })
+            .shadow(vec![glass::pill_shadow(dark)])
             .when(!allow_share, |d| {
                 d.opacity(layout::SHARE_SUBMIT_DISABLED_OPACITY)
                     .cursor_default()
                     .tooltip(build_tooltip(copy.share_disabled_hint))
             })
-            .when(allow_share, |d| d.cursor_pointer())
+            .when(allow_share, |d| {
+                d.cursor_pointer()
+                    .hover(move |h| h.bg(glass::pill_hover_tint(dark, share_open)))
+            })
             .on_hover(cx.listener(|this, yes: &bool, _, cx| {
                 let now = this.now_ms();
                 this.bridge
@@ -744,7 +775,6 @@ impl ListenFreeOnlinePlaylists {
                 div()
                     .size_full()
                     .rounded(px(layout::SHARE_BTN_RADIUS))
-                    .bg(rgba(frame.share_btn_bg))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -762,8 +792,9 @@ impl ListenFreeOnlinePlaylists {
             );
 
         // 4. Five-provider capsule (`383×44`, exact order 酷我/酷狗/QQ/网易云/咪咕)
-        let plat_indicator_left = layout::PLATFORM_TABS_OUTER_PADDING
-            + frame.platform_indicator_x * layout::PLATFORM_TABS_CELL_WIDTH;
+        let plat_pad = (layout::PLATFORM_TABS_OUTER_PADDING - 1.0).max(0.0);
+        let plat_indicator_left =
+            plat_pad + frame.platform_indicator_x * layout::PLATFORM_TABS_CELL_WIDTH;
         let mut platform_inner = div()
             .relative()
             .flex_shrink_0()
@@ -771,24 +802,27 @@ impl ListenFreeOnlinePlaylists {
             .h(px(layout::PLATFORM_TABS_HEIGHT))
             .rounded(px(layout::PLATFORM_TABS_RADIUS))
             .overflow_hidden()
-            .when(optical, |d|d.backdrop_filter(meliora_ui_core::glass::Material::Toolbar.filters()))
-            .bg(rgba(palette.toolbar_glass_tint_rgba))
+            .backdrop_filter(Material::Toolbar.filters())
+            .bg(glass::pill_tint(dark, false))
             .border_1()
-            .border_color(rgba(palette.toolbar_border_rgba))
+            .border_color(glass::rim_border(dark))
+            .shadow(vec![glass::pill_shadow(dark)])
             .child(
                 div()
                     .absolute()
                     .left(px(plat_indicator_left))
-                    .top(px(layout::PLATFORM_TABS_OUTER_PADDING))
+                    .top(px(plat_pad))
                     .w(px(layout::PLATFORM_TABS_CELL_WIDTH))
                     .h(px(layout::PLATFORM_TABS_CELL_HEIGHT))
                     .rounded(px(layout::PLATFORM_TABS_CELL_RADIUS))
-                    .bg(rgba(palette.tab_selected_rgba)),
+                    .bg(glass::pill_tint(dark, true))
+                    .border_1()
+                    .border_color(active_border)
+                    .shadow_sm(),
             );
         for provider in PROVIDERS {
             let selected = snapshot.platform == provider;
-            let cell_x = layout::PLATFORM_TABS_OUTER_PADDING
-                + provider.index() as f32 * layout::PLATFORM_TABS_CELL_WIDTH;
+            let cell_x = plat_pad + provider.index() as f32 * layout::PLATFORM_TABS_CELL_WIDTH;
             let label = snapshot.provider_label(provider).to_owned();
             platform_inner = platform_inner.child(
                 div()
@@ -799,7 +833,7 @@ impl ListenFreeOnlinePlaylists {
                     .role(Role::Button)
                     .absolute()
                     .left(px(cell_x))
-                    .top(px(layout::PLATFORM_TABS_OUTER_PADDING))
+                    .top(px(plat_pad))
                     .w(px(layout::PLATFORM_TABS_CELL_WIDTH))
                     .h(px(layout::PLATFORM_TABS_CELL_HEIGHT))
                     .rounded(px(layout::PLATFORM_TABS_CELL_RADIUS))
@@ -809,7 +843,7 @@ impl ListenFreeOnlinePlaylists {
                     .px(px(6.0))
                     .when(allow_platform, |d| {
                         d.cursor_pointer().when(!selected, |d| {
-                            d.hover(|h| h.bg(rgba(palette.tab_hover_rgba)))
+                            d.hover(move |h| h.bg(hover_tint))
                         })
                     })
                     .when(!allow_platform, |d| d.opacity(0.45).cursor_default())
@@ -835,7 +869,11 @@ impl ListenFreeOnlinePlaylists {
                             } else {
                                 FontWeight::MEDIUM
                             })
-                            .text_color(rgb(if selected { palette.text_primary_rgb } else { palette.canvas_text_rgb }))
+                            .text_color(rgb(if selected {
+                                if dark { 0xFF_FF_FF } else { 0x1D_22_26 }
+                            } else {
+                                palette.canvas_text_rgb
+                            }))
                             .child(label),
                     ),
             );
@@ -1042,10 +1080,10 @@ impl ListenFreeOnlinePlaylists {
                     .h(px(pop_h))
                     .opacity(frame.popover_opacity)
                     .rounded(px(layout::FILTER_POPOVER_RADIUS))
-                    .backdrop_filter(meliora_ui_core::glass::Material::Popover.filters())
-                    .bg(meliora_ui_core::glass::Material::Popover.tint(palette.popover_bg_rgba))
+                    .backdrop_filter(Material::Popover.filters())
+                    .bg(Material::Popover.tint(palette.popover_bg_rgba))
                     .border_1()
-                    .border_color(rgba(palette.popover_edge_rgba))
+                    .border_color(glass::rim_border(palette.dark_mode))
                     .shadow_lg()
                     .overflow_hidden()
                     .on_any_mouse_down(|_, _, cx| {
@@ -1082,6 +1120,26 @@ impl ListenFreeOnlinePlaylists {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let sd = page_layout.share_dialog;
+        let dark = palette.dark_mode;
+        let active_border = if dark {
+            rgba(0xffffff_58)
+        } else {
+            rgba(0xffffff_cc)
+        };
+        let hover_tint = glass::pill_hover_tint(dark, false);
+        let (accent_bg, accent_text) = cx
+            .try_global::<crate::ui::theme::Theme>()
+            .map(|t| (t.button_primary, t.button_primary_text))
+            .unwrap_or_else(|| {
+                (
+                    if dark {
+                        rgba(0x0a84ff_e6)
+                    } else {
+                        rgba(0x007aff_f0)
+                    },
+                    rgb(0xffffff),
+                )
+            });
         let copy = snapshot.locale.copy();
         let generation = snapshot.generation;
         let (share_source, submit_enabled) = {
@@ -1090,12 +1148,14 @@ impl ListenFreeOnlinePlaylists {
         };
         let input_focused = self.link_input_focus.is_focused(window);
         let input_border = if input_focused {
-            rgba((palette.field_focus_border_rgb << 8) | 0xff)
+            accent_bg
+        } else if dark {
+            rgba(0xffffff_22)
         } else {
-            rgba(palette.field_border_rgba)
+            rgba(0x000000_16)
         };
 
-        // Close button (`30×30`, transparent surface, bundled owner `listenfree-close.svg`)
+        // Close button (`30×30`, circular Liquid Glass surface, bundled owner `listenfree-close.svg`)
         let close_scaled = sd.close_button.width * frame.close_btn_scale;
         let close_btn = div()
             .id("lf-online-pl-share-close")
@@ -1110,12 +1170,18 @@ impl ListenFreeOnlinePlaylists {
                 sd.close_button.y + (sd.close_button.height - close_scaled) * 0.5
             ))
             .size(px(close_scaled))
-            .rounded(px(layout::SHARE_CLOSE_DIAMETER * 0.5))
+            .rounded_full()
+            .overflow_hidden()
+            .backdrop_filter(Material::GlassControl.filters())
+            .bg(glass::pill_tint(dark, false))
+            .border_1()
+            .border_color(glass::rim_border(dark))
+            .shadow(vec![glass::pill_shadow(dark)])
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .hover(|h| h.bg(rgba(palette.action_hover_rgba)))
+            .hover(move |h| h.bg(hover_tint))
             .tooltip(build_tooltip(copy.close_tooltip))
             .on_hover(cx.listener(|this, yes: &bool, _, cx| {
                 let now = this.now_ms();
@@ -1157,9 +1223,9 @@ impl ListenFreeOnlinePlaylists {
                     .text_color(rgb(palette.text_primary_rgb)),
             );
 
-        // Five-source selector (`y: 72`, `height: 40`, `cellWidth: (width - 8) / 5`)
-        let indicator_x = layout::SHARE_SOURCES_OUTER_PADDING
-            + frame.share_source_indicator_x * sd.source_cell_width;
+        // Five-source selector (`y: 72`, `height: 40`, Liquid Glass segmented pill)
+        let share_pad = (layout::SHARE_SOURCES_OUTER_PADDING - 1.0).max(0.0);
+        let indicator_x = share_pad + frame.share_source_indicator_x * sd.source_cell_width;
         let mut source_bar = div()
             .id("lf-online-pl-share-sources")
             .role(Role::Group)
@@ -1170,9 +1236,13 @@ impl ListenFreeOnlinePlaylists {
             .top(px(sd.source_tabs.y))
             .w(px(sd.source_tabs.width))
             .h(px(sd.source_tabs.height))
-            .rounded(px(layout::SHARE_SOURCES_RADIUS))
+            .rounded_full()
             .overflow_hidden()
-            .bg(rgba(palette.control_bg_rgba))
+            .backdrop_filter(Material::GlassPill.filters())
+            .bg(glass::pill_tint(dark, false))
+            .border_1()
+            .border_color(glass::rim_border(dark))
+            .shadow(vec![glass::pill_shadow(dark)])
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 let key = ev.keystroke.key.as_str();
                 let delta = match key {
@@ -1195,16 +1265,18 @@ impl ListenFreeOnlinePlaylists {
                 div()
                     .absolute()
                     .left(px(indicator_x))
-                    .top(px(layout::SHARE_SOURCES_OUTER_PADDING))
+                    .top(px(share_pad))
                     .w(px(sd.source_cell_width))
                     .h(px(layout::SHARE_SOURCES_CELL_HEIGHT))
                     .rounded(px(layout::SHARE_SOURCES_CELL_RADIUS))
-                    .bg(rgba(palette.tab_selected_rgba)),
+                    .bg(glass::pill_tint(dark, true))
+                    .border_1()
+                    .border_color(active_border)
+                    .shadow_sm(),
             );
         for provider in PROVIDERS {
             let selected = share_source == provider;
-            let cell_x = layout::SHARE_SOURCES_OUTER_PADDING
-                + provider.index() as f32 * sd.source_cell_width;
+            let cell_x = share_pad + provider.index() as f32 * sd.source_cell_width;
             let label = snapshot.provider_label(provider).to_owned();
             source_bar = source_bar.child(
                 div()
@@ -1215,7 +1287,7 @@ impl ListenFreeOnlinePlaylists {
                     .role(Role::Button)
                     .absolute()
                     .left(px(cell_x))
-                    .top(px(layout::SHARE_SOURCES_OUTER_PADDING))
+                    .top(px(share_pad))
                     .w(px(sd.source_cell_width))
                     .h(px(layout::SHARE_SOURCES_CELL_HEIGHT))
                     .rounded(px(layout::SHARE_SOURCES_CELL_RADIUS))
@@ -1225,7 +1297,7 @@ impl ListenFreeOnlinePlaylists {
                     .px(px(4.0))
                     .cursor_pointer()
                     .when(!selected, |d| {
-                        d.hover(|h| h.bg(rgba(palette.tab_hover_rgba)))
+                        d.hover(move |h| h.bg(hover_tint))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
@@ -1260,7 +1332,7 @@ impl ListenFreeOnlinePlaylists {
             );
         }
 
-        // Link input field (`y: 128`, `height: 44`, `radius: 14`, `TextInput`)
+        // Link input field (`y: 128`, `height: 44`, `radius: 14`, translucent inset well)
         let link_box = div()
             .id("lf-online-pl-share-link-box")
             .absolute()
@@ -1270,7 +1342,11 @@ impl ListenFreeOnlinePlaylists {
             .h(px(sd.link_input.height))
             .px(px(layout::SHARE_LINK_PAD_X))
             .rounded(px(layout::SHARE_LINK_RADIUS))
-            .bg(rgba(palette.field_bg_rgba))
+            .bg(if dark {
+                rgba(0x0b0f14_4a)
+            } else {
+                rgba(0xffffff_9c)
+            })
             .border_1()
             .border_color(input_border)
             .flex()
@@ -1292,15 +1368,19 @@ impl ListenFreeOnlinePlaylists {
             .tab_index(0)
             .h(px(layout::SHARE_BUTTON_HEIGHT))
             .min_w(px(layout::SHARE_BUTTON_MIN_WIDTH))
-            .px(px(14.0))
-            .rounded(px(layout::SHARE_BUTTON_RADIUS))
-            .bg(rgba(frame.cancel_btn_bg))
+            .px(px(16.0))
+            .rounded_full()
+            .overflow_hidden()
+            .backdrop_filter(Material::GlassControl.filters())
+            .bg(glass::pill_tint(dark, false))
             .border_1()
-            .border_color(rgba(palette.action_border_rgba))
+            .border_color(glass::rim_border(dark))
+            .shadow(vec![glass::pill_shadow(dark)])
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
+            .hover(move |h| h.bg(hover_tint))
             .on_hover(cx.listener(|this, yes: &bool, _, cx| {
                 let now = this.now_ms();
                 this.bridge
@@ -1355,11 +1435,14 @@ impl ListenFreeOnlinePlaylists {
             })
             .h(px(layout::SHARE_BUTTON_HEIGHT))
             .min_w(px(layout::SHARE_BUTTON_MIN_WIDTH))
-            .px(px(14.0))
-            .rounded(px(layout::SHARE_BUTTON_RADIUS))
-            .bg(rgba(frame.submit_btn_bg))
+            .px(px(16.0))
+            .rounded_full()
+            .overflow_hidden()
+            .backdrop_filter(Material::GlassControl.filters())
+            .bg(accent_bg)
             .border_1()
-            .border_color(rgba(palette.action_border_rgba))
+            .border_color(rgba(0xffffff_48))
+            .shadow_sm()
             .flex()
             .items_center()
             .justify_center()
@@ -1403,8 +1486,8 @@ impl ListenFreeOnlinePlaylists {
                 div()
                     .whitespace_nowrap()
                     .text_size(px(layout::SHARE_BTN_FONT_SIZE))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.text_primary_rgb))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(accent_text)
                     .child(copy.open_playlist),
             );
 
@@ -1417,11 +1500,11 @@ impl ListenFreeOnlinePlaylists {
             .w(px(sd.card.width))
             .h(px(sd.card.height))
             .p(px(layout::SHARE_DIALOG_PADDING))
-            .rounded(px(layout::SHARE_DIALOG_RADIUS))
-            .backdrop_filter(meliora_ui_core::glass::Material::Sheet.filters())
-            .bg(meliora_ui_core::glass::Material::Sheet.tint(palette.modal_bg_rgba))
+            .rounded(px(24.0))
+            .backdrop_filter(Material::Sheet.filters())
+            .bg(Material::Sheet.tint(palette.modal_bg_rgba))
             .border_1()
-            .border_color(rgba(palette.popover_edge_rgba))
+            .border_color(glass::rim_border(dark))
             .shadow_lg()
             .on_any_mouse_down(|_, _, cx| {
                 cx.stop_propagation();
@@ -2079,7 +2162,7 @@ fn render_artwork_tile(
                     };
                     handler(event, window, cx);
                 })
-                // Bare cover placeholder (`#8597a5`, radius `size / 10`, centered `LISTENFREE_MUSIC`)
+                // Bare cover placeholder inset 1px behind artwork to avoid rounded-corner AA halo
                 .child(
                     div()
                         .absolute()
@@ -2087,18 +2170,27 @@ fn render_artwork_tile(
                         .top_0()
                         .size(px(cover_size))
                         .rounded(px(cover_radius))
-                        .bg(rgb(palette.placeholder_bg_rgb))
                         .when(is_selected, |d| {
                             d.border_1().border_color(rgb(palette.accent_rgb))
                         })
                         .overflow_hidden()
-                        .flex()
-                        .items_center()
-                        .justify_center()
                         .child(
-                            icon(LISTENFREE_MUSIC)
-                                .size(px(layout::placeholder_glyph_size(cover_size)))
-                                .text_color(rgba(palette.placeholder_glyph_rgba)),
+                            div()
+                                .absolute()
+                                .left(px(1.0))
+                                .top(px(1.0))
+                                .right(px(1.0))
+                                .bottom(px(1.0))
+                                .rounded(px((cover_radius - 1.0).max(0.0)))
+                                .bg(rgb(palette.placeholder_bg_rgb))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    icon(LISTENFREE_MUSIC)
+                                        .size(px(layout::placeholder_glyph_size(cover_size)))
+                                        .text_color(rgba(palette.placeholder_glyph_rgba)),
+                                ),
                         )
                         .child(div().absolute().inset_0().child(HostArtworkMount {
                             renderer: artwork_renderer,

@@ -92,14 +92,14 @@ impl Render for WallpaperPicker{
         if self.focus_pending{self.focus_pending=false;self.search_focus.focus(window,cx);}
         let zh=cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.language.starts_with("zh");
         let theme=cx.global::<Theme>().clone();let dark=theme.background_primary.red+theme.background_primary.green+theme.background_primary.blue<1.5;
-        let text=rgb(if dark{0xf3f6f8}else{0x20262b});let secondary=rgb(if dark{0xbdc6cd}else{0x68747c});if self.placeholder_dark!=Some(dark){self.placeholder_dark=Some(dark);let muted:Hsla=palette::IntoColor::into_color(secondary);self.search.update(cx,|input,cx|input.set_placeholder_contrast(muted,muted,cx));}let accent=rgb(if dark{0xb5bdc5}else{0x58636d});let border=rgba(if dark{0xffffff56}else{0xffffff8f});let card=rgba(if dark{0x2d3740f0}else{0xfffffff2});
+        let text=rgb(if dark{0xf3f6f8}else{0x20262b});let secondary=rgb(if dark{0xbdc6cd}else{0x68747c});if self.placeholder_dark!=Some(dark){self.placeholder_dark=Some(dark);let muted:Hsla=palette::IntoColor::into_color(secondary);self.search.update(cx,|input,cx|input.set_placeholder_contrast(muted,muted,cx));}let accent=theme.button_primary;let border=meliora_ui_core::glass::rim_border(dark);let card=if dark{rgba(0xffffff12)}else{rgba(0xffffff78)};let card_hover=if dark{rgba(0xffffff22)}else{rgba(0xffffffaa)};
         let view=window.viewport_size();let vw=view.width.as_f32();let vh=view.height.as_f32();let(w,h,cw,ch)=popup_size(vw,vh);
         let rows=self.rows.clone();let indices=self.indices.clone();let count=indices.len();let weak=cx.entity().downgrade();let selected=self.selected.clone();
         let grid=uniform_grid("wallpaperGrid",count,Some(self.scroll.clone()),move|i,_,cx|{
             let row=&rows[indices[i]];let image=weak.update(cx,|this,cx|this.preview(row,cx)).ok().flatten();let chosen=selected.as_ref()==Some(&row.project);let bw=if chosen{2.}else{1.};let project=row.project.clone();let chooser=weak.clone();let tooltip=format!("{}\n{}",row.title,row.directory.to_string_lossy());
-            div().size_full().p(px(5.)).child(div().id(("wallpaperCard",i)).size_full().relative().rounded(px(12.)).border(px(bw)).border_color(if chosen{accent}else{border}).hover(|d|d.bg(card)).cursor_pointer().tooltip(build_tooltip(tooltip)).tooltip_show_delay(std::time::Duration::from_millis(700))
-                .child(div().absolute().left(px(7.-bw)).right(px(7.-bw)).top(px(7.-bw)).h(px(110.)).rounded(px(7.)).overflow_hidden().bg(card).flex().items_center().justify_center().text_size(px(13.)).text_color(secondary).child(if zh{"视频壁纸"}else{"Video wallpaper"}).when_some(image,|d,frame|d.child(img(frame).absolute().inset_0().size_full().object_fit(ObjectFit::Cover))))
-                .child(div().absolute().left(px(10.-bw)).right(px(10.-bw)).top(px(123.-bw)).text_size(px(13.)).text_color(text).whitespace_nowrap().overflow_hidden().text_ellipsis().child(row.title.clone()))
+            div().size_full().p(px(5.)).child(div().id(("wallpaperCard",i)).size_full().relative().rounded(px(14.)).border(px(bw)).border_color(if chosen{accent}else{border}).bg(card).hover(move|d|d.bg(card_hover)).cursor_pointer().tooltip(build_tooltip(tooltip)).tooltip_show_delay(std::time::Duration::from_millis(700))
+                .child(div().absolute().left(px(7.-bw)).right(px(7.-bw)).top(px(7.-bw)).h(px(110.)).rounded(px(9.)).overflow_hidden().bg(if dark{rgba(0x11172070)}else{rgba(0xe3e8ef88)}).flex().items_center().justify_center().text_size(px(13.)).text_color(secondary).child(if zh{"视频壁纸"}else{"Video wallpaper"}).when_some(image,|d,frame|d.child(img(frame).absolute().inset_0().size_full().object_fit(ObjectFit::Cover))))
+                .child(div().absolute().left(px(10.-bw)).right(px(10.-bw)).top(px(123.-bw)).text_size(px(13.)).font_weight(if chosen{FontWeight::SEMIBOLD}else{FontWeight::MEDIUM}).text_color(text).whitespace_nowrap().overflow_hidden().text_ellipsis().child(row.title.clone()))
                 .on_click(move|_,_,cx|{let _=chooser.update(cx,|this,cx|this.choose(project.clone(),cx));})).into_any_element()
         }).min_item_width(px(CELL_MIN)).fixed_item_height(px(CELL_HEIGHT)).overscan_rows(0);
         use crate::ui::library::playlist_view::{layout::header_color_roles,listenfree_header::render_ui_button};
@@ -117,12 +117,17 @@ impl Render for WallpaperPicker{
         let(scale,animating)=motion.update(cx,|s,_|{s.retarget(ms);s.sample(Instant::now(),ms)});if animating{window.request_animation_frame();}
         let (hover,down,up,out)=(motion.clone(),motion.clone(),motion.clone(),motion);
         let glyph=rgb(if dark{0xeef2f5}else{0x394149});
-        let close_button=div().id("wallpaper-close").absolute().top_0().right_0().size(px(28.)).rounded_full().flex().items_center().justify_center().cursor_pointer()
+        let close_button=div().id("wallpaper-close").absolute().top_0().right_0().size(px(30.)).rounded_full()
+            .backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters())
+            .shadow(vec![meliora_ui_core::glass::pill_shadow(dark)])
+            .bg(meliora_ui_core::glass::pill_tint(dark,false)).border_1().border_color(border)
+            .hover(move|d|d.bg(meliora_ui_core::glass::pill_hover_tint(dark,false)))
+            .flex().items_center().justify_center().cursor_pointer()
             .on_hover(move|v,_,cx|{let ms=close_ms(cx);hover.update(cx,|s,cx|{s.hovered=*v;s.retarget(ms);cx.notify();});})
             .on_mouse_down(MouseButton::Left,move|_,_,cx|{let ms=close_ms(cx);down.update(cx,|s,cx|{s.pressed=true;s.retarget(ms);cx.notify();});})
             .on_mouse_up(MouseButton::Left,move|_,_,cx|{let ms=close_ms(cx);up.update(cx,|s,cx|{s.pressed=false;s.retarget(ms);cx.notify();});})
             .on_mouse_up_out(MouseButton::Left,move|_,_,cx|{let ms=close_ms(cx);out.update(cx,|s,cx|{s.pressed=false;s.hovered=false;s.retarget(ms);cx.notify();});})
-            .child(meliora_ui_core::components::icons::icon("!bundled:icons/listenfree-close.svg").size(px(28.*0.52*scale)).text_color(glyph)).on_click(cx.listener(|this,_,_,cx|this.close(cx)));
+            .child(meliora_ui_core::components::icons::icon("!bundled:icons/listenfree-close.svg").size(px(28.*0.48*scale)).text_color(glyph)).on_click(cx.listener(|this,_,_,cx|this.close(cx)));
         let empty_text=if self.busy{
             if zh{"正在读取壁纸列表…"}else{"Loading wallpapers…"}
         }else if !self.query.is_empty(){
@@ -136,10 +141,12 @@ impl Render for WallpaperPicker{
             .child(div().absolute().top_0().left_0().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).text_color(text).child(if zh{"选择视频壁纸"}else{"Choose video wallpaper"}))
             .child(close_button)
             .child(div().absolute().left_0().right_0().top(px(36.)).h(px(40.)).text_size(px(12.)).text_color(if self.error.is_empty(){secondary}else{rgb(0xd65a5a)}).child(self.summary(zh)))
-            .child(div().absolute().left_0().right_0().top(px(78.)).h(px(34.)).rounded(px(10.)).border_1().border_color(border).bg(card).px(px(10.)).flex().items_center().child(div().w_full().text_size(px(13.)).text_color(text).child(self.search.clone())))
+            .child(div().absolute().left_0().right_0().top(px(78.)).h(px(36.)).rounded_full().backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters()).border_1().border_color(border).bg(card).px(px(14.)).flex().items_center().child(div().w_full().text_size(px(13.)).text_color(text).child(self.search.clone())))
             .child(grid_host).child(footer);
         let panel=div().id("wallpaper-picker-panel").w(px(w)).h(px(h)).p(px(23.)).rounded(px(24.)).border_1().border_color(border)
-            .backdrop_filter(crate::ui::controls::island_glass_filters()).bg(if dark{rgba(0x252b34ed)}else{rgba(0xfcfcfeed)})
+            .backdrop_filter(meliora_ui_core::glass::Material::Sheet.filters())
+            .bg(meliora_ui_core::glass::Material::Sheet.tint(if dark{0x1d242eff}else{0xf6f8fbff}))
+            .shadow_lg()
             .relative().overflow_hidden().occlude().role(Role::Dialog).track_focus(&self.focus)
             .on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation())
             .on_key_down(cx.listener(|this,e:&KeyDownEvent,_,cx|{if e.keystroke.key.eq_ignore_ascii_case("escape"){this.close(cx);cx.stop_propagation();}}))

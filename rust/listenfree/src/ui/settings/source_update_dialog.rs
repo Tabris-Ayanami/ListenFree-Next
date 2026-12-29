@@ -9,9 +9,10 @@ use crate::ui::{
     util::{motion_style, reduced_motion_enabled},
 };
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, Role, StatefulInteractiveElement,
-    Styled, Window, anchored, deferred, div, point, prelude::FluentBuilder, px, rgb, rgba,
+    AnyElement, App, AppContext, ColorExt, Context, Entity, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, Role,
+    StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point,
+    prelude::FluentBuilder, px, rgb, rgba,
 };
 use meliora_core::source_store::{self, SourceUpdateNotice};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
@@ -251,14 +252,20 @@ impl Render for SourceUpdateDialog {
         let (secondary_bg, secondary_scale, secondary_moving) =
             self.secondary_button.advance(!busy, palette, now, color_ms, scale_ms);
         if primary_moving || secondary_moving { window.request_animation_frame(); }
+        let dark = super::listenfree_shell::is_dark_theme(cx.global::<Theme>());
+        let accent = cx.global::<Theme>().button_primary;
+        let accent_text = cx.global::<Theme>().button_primary_text;
         let button = |id: &'static str, label: &'static str, primary: bool, focus: &FocusHandle,
             bg: u32, scale: f32, focused: bool, cx: &mut Context<Self>| {
+            let _ = bg;
             div().id(id).min_w(px(layout::UI_BUTTON_MIN_WIDTH * scale)).h(px(layout::UI_BUTTON_HEIGHT * scale))
-                .px(px(layout::UI_BUTTON_PAD_X)).rounded(px(layout::UI_BUTTON_RADIUS))
+                .px(px(layout::UI_BUTTON_PAD_X + 4.0)).rounded_full()
+                .backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters())
+                .shadow(vec![meliora_ui_core::glass::pill_shadow(dark)])
                 .border(px(if focused { 2.0 } else { 1.0 }))
-                .border_color(if focused { rgb(palette.accent_rgb).into() } else { rgba(palette.action_border_rgba) })
-                .bg(rgba(bg))
-                .text_size(px(layout::UI_BUTTON_FONT_SIZE)).text_color(rgb(palette.text_primary_rgb))
+                .border_color(if focused { rgb(palette.accent_rgb).into() } else if primary { rgba(0xffffff_48) } else { meliora_ui_core::glass::rim_border(dark) })
+                .bg(if primary { accent.opacity(if dark { 0.82 } else { 0.90 }) } else { meliora_ui_core::glass::pill_tint(dark, false) })
+                .text_size(px(layout::UI_BUTTON_FONT_SIZE)).text_color(if primary { accent_text } else { rgb(palette.text_primary_rgb).into() })
                 .when(primary, |d| d.font_weight(FontWeight::SEMIBOLD))
                 .flex().items_center().justify_center()
                 .when(busy, |d| d.opacity(layout::UI_BUTTON_DISABLED_OPACITY))
@@ -287,7 +294,7 @@ impl Render for SourceUpdateDialog {
         let card = div().id("source-update-dialog-card")
             .w(px(width * frame.scale)).min_h(px(layout::DIALOG_CARD_MIN_HEIGHT * frame.scale))
             .m_auto().p(px(layout::DIALOG_CARD_INNER_PADDING)).flex_col().gap(px(layout::DIALOG_CONTENT_SPACING))
-            .rounded(px(layout::DIALOG_CARD_RADIUS)).border_1().border_color(rgba(palette.card_edge_rgba))
+            .rounded(px(24.0)).border_1().border_color(meliora_ui_core::glass::rim_border(dark))
             .backdrop_filter(meliora_ui_core::glass::Material::Sheet.filters())
             .bg(meliora_ui_core::glass::Material::Sheet.tint(palette.card_bg_rgba))
             .shadow_lg().role(Role::Dialog)
@@ -304,6 +311,9 @@ impl Render for SourceUpdateDialog {
             .child(div().w_full().text_center().font_weight(FontWeight::SEMIBOLD)
                 .text_size(px(layout::TITLE_FONT_SIZE)).text_color(rgb(palette.text_primary_rgb)).child(title))
             .child(div().id("source-update-log").w_full().max_h(px((vh - 220.0).clamp(60.0, 300.0)))
+                .rounded(px(14.0)).p(px(12.0))
+                .bg(if dark { rgba(0x10161e_54) } else { rgba(0xffffff_6a) })
+                .border_1().border_color(if dark { rgba(0xffffff_18) } else { rgba(0x1c2630_12) })
                 .overflow_y_scroll().whitespace_normal().text_center()
                 .text_size(px(layout::MESSAGE_FONT_SIZE)).line_height(px(layout::MESSAGE_LINE_HEIGHT))
                 .text_color(rgb(palette.text_secondary_rgb)).child(message))

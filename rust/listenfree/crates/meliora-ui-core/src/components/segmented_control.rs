@@ -81,16 +81,20 @@ impl<T: Clone + PartialEq + 'static> Styled for SegmentedControl<T> {
 impl<T: Clone + PartialEq + 'static> RenderOnce for SegmentedControl<T> {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.global::<Theme>();
+        let bg = theme.background_primary;
+        let dark = 0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5;
 
         let mut row = div()
             .flex()
             .when(!self.fit_content, |this| this.w_full())
-            .rounded(px(theme.radius_md))
-            .gap(px(2.0))
-            .p(px(2.5))
+            .rounded_full()
+            .gap(px(3.0))
+            .p(px(3.0))
+            .backdrop_filter(crate::glass::Material::GlassPill.filters())
+            .shadow(vec![crate::glass::pill_shadow(dark)])
             .border_1()
-            .border_color(theme.elevated_border_color)
-            .bg(theme.background_secondary);
+            .border_color(crate::glass::rim_border(dark))
+            .bg(crate::glass::pill_tint(dark, false));
 
         for (i, (value, content)) in self.options.iter().enumerate() {
             let is_selected = self.selected.as_ref() == Some(value);
@@ -106,20 +110,26 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for SegmentedControl<T> {
                 .flex()
                 .items_center()
                 .justify_center()
-                .px(px(8.0))
-                .pt(px(3.0))
-                .pb(px(2.0))
+                .px(px(11.0))
+                .py(px(4.5))
                 .text_xs()
+                .font_weight(if is_selected {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
                 .cursor_pointer()
-                .rounded(px(theme.radius_sm))
+                .rounded_full()
                 .when(is_selected, |this| {
                     this.bg(theme.button_primary)
+                        .border_1()
+                        .border_color(gpui::rgba(0xffffff_3a))
                         .text_color(theme.button_primary_text)
                         .shadow_sm()
                 })
                 .when(!is_selected, |this| {
                     this.text_color(theme.text_secondary)
-                        .hover(|this| this.bg(theme.playback_button_hover))
+                        .hover(|this| this.bg(crate::glass::pill_hover_tint(dark, false)).text_color(theme.text))
                 })
                 .on_click(move |_, window, cx| {
                     if let Some(on_change) = &on_change {

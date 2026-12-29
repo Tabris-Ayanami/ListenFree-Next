@@ -1100,10 +1100,19 @@ impl Render for ReleaseView {
         panel_children.push(close_button);
 
         let selection_for_backdrop = self.selection.clone();
+        let focus_for_backdrop = self.focus_handle.clone();
         div()
             .image_cache(meliora_cache(("release", self.album.id as u64), 100))
             .id("release-backdrop")
             .track_focus(&self.focus_handle)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if !this.focus_handle.contains_focused(window, cx) {
+                        this.focus_handle.focus(window, cx);
+                    }
+                }),
+            )
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_action(cx.listener(|this, _: &EscapeBack, _, cx| {
                 let cleared = this.selection.update(cx, |sel, cx| {
@@ -1115,6 +1124,8 @@ impl Render for ReleaseView {
                 });
                 if cleared {
                     cx.stop_propagation();
+                } else {
+                    cx.propagate();
                 }
             }))
             .relative()
@@ -1130,6 +1141,7 @@ impl Render for ReleaseView {
                             cx.notify();
                         }
                     });
+                    focus_for_backdrop.focus(window, cx);
                     window.dispatch_action(Box::new(EscapeBack), cx);
                 }
             })

@@ -137,17 +137,22 @@ impl Render for FavoritePopup {
             if self.pending_focus{self.pending_focus=false;self.name.read(cx).focus_handle().focus(window,cx);}
             let valid=!state.busy&&!self.name.read(cx).value(cx).trim().is_empty();let weak=cx.entity().downgrade();
             let input=self.name.read(cx).input_model();let focus=self.name.read(cx).focus_handle();
-            let field=cx.global::<Theme>().textbox_background;let secondary=cx.global::<Theme>().text_secondary;
-            return modal().corner_radius(px(22.)).on_exit(move|_,cx|{let _=weak.update(cx,|this,cx|this.cancel_create(cx));})
+            let theme = cx.global::<Theme>();
+            let dark = theme.text.red > 0.5;
+            let secondary = theme.text_secondary;
+            return modal().corner_radius(px(24.)).on_exit(move|_,cx|{let _=weak.update(cx,|this,cx|this.cancel_create(cx));})
                 .child(div().w(px(460.)).min_h(px(218.)).max_w_full().p(px(24.)).flex().flex_col().gap(px(12.))
                     .child(div().w_full().text_center().text_size(px(21.)).font_weight(FontWeight::SEMIBOLD).child(l(z,"新建收藏歌单","New favorite playlist")))
                     .child(div().w_full().text_center().text_size(px(12.)).line_height(px(15.)).text_color(secondary).child(l(z,"输入名称，将当前歌曲收藏到新歌单","Enter a name to save the selected track to a new playlist.")))
-                    .child(div().id("favorite-name-field").track_focus(&focus).h(px(40.)).w_full().rounded(px(10.)).bg(field).px(px(10.)).flex().items_center()
+                    .child(div().id("favorite-name-field").track_focus(&focus).h(px(40.)).w_full().rounded(px(12.))
+                        .border_1().border_color(meliora_ui_core::glass::rim_border(dark))
+                        .bg(meliora_ui_core::glass::pill_tint(dark, false))
+                        .px(px(12.)).flex().items_center()
                         .on_click(move|_,window,cx|focus.focus(window,cx)).child(div().flex_1().min_w(px(0.)).text_size(px(13.)).child(input)))
                     .child(div().h(px(2.)))
-                    .child(div().flex().justify_center().gap(px(10.)).child(button().id("favorite-create-cancel").size(ButtonSize::Regular).min_w(px(76.)).h(px(38.)).rounded(px(10.)).px(px(14.)).text_size(px(13.)).child(l(z,"取消","Cancel"))
+                    .child(div().flex().justify_center().gap(px(10.)).child(button().id("favorite-create-cancel").size(ButtonSize::Regular).min_w(px(76.)).h(px(38.)).rounded_full().px(px(16.)).text_size(px(13.)).child(l(z,"取消","Cancel"))
                         .on_click(cx.listener(|this,_,_,cx|this.cancel_create(cx))))
-                        .child(button().id("favorite-create-save").size(ButtonSize::Regular).min_w(px(76.)).h(px(38.)).rounded(px(10.)).px(px(14.)).text_size(px(13.)).intent(ButtonIntent::Primary).child(l(z,"新建并收藏","Create and add"))
+                        .child(button().id("favorite-create-save").size(ButtonSize::Regular).min_w(px(76.)).h(px(38.)).rounded_full().px(px(16.)).text_size(px(13.)).intent(ButtonIntent::Primary).child(l(z,"新建并收藏","Create and add"))
                             .when(!valid,|b|b.opacity(0.38)).when(valid,|b|b.on_click(cx.listener(|this,_,_,cx|this.submit(cx)))))))
                 .into_any_element();
         }
@@ -158,13 +163,17 @@ impl Render for FavoritePopup {
         if self.pending_focus{self.pending_focus=false;self.focus.focus(window,cx);}
         if active{cx.global::<ModalActive>().mark(window.window_handle().window_id());}
         let theme=cx.global::<Theme>();let text=theme.text;let muted=theme.text_secondary;
-        let border=theme.elevated_border_color;let tint=meliora_ui_core::glass::Material::Popover.tint_color(theme.elevated_background);
+        let dark=theme.text.red>0.5;
+        let border=theme.elevated_border_color;
+        let rim=meliora_ui_core::glass::rim_border(dark);
+        let tint=meliora_ui_core::glass::Material::Popover.tint_color(theme.elevated_background);
+        let hover_tint=meliora_ui_core::glass::pill_hover_tint(dark,false);
         let rows=state.rows.as_deref().map(Vec::as_slice).unwrap_or(&[]);
         let vp=window.viewport_size();let g=placement(vp.width.as_f32(),vp.height.as_f32(),state.anchor,rows.len()+usize::from(state.rows.is_none()));
-        let row=|id:ElementId,label:SharedString,enabled:bool|div().id(id).w_full().h(px(ROW)).rounded(px(8.)).px(px(12.))
+        let row=|id:ElementId,label:SharedString,enabled:bool|div().id(id).w_full().h(px(ROW)).rounded(px(10.)).px(px(12.))
             .flex().items_center().text_size(px(13.)).text_color(if enabled{text}else{muted}).overflow_hidden().text_ellipsis()
             .cursor(if enabled&&active{CursorStyle::PointingHand}else{CursorStyle::Arrow})
-            .when(enabled&&active,|d|d.hover(|d|d.bg(rgba(0x6b747d14)))).child(label);
+            .when(enabled&&active,|d|d.hover(move|d|d.bg(hover_tint))).child(label);
         let separator=||div().relative().h(px(SEP)).child(div().absolute().left(px(8.)).right(px(8.)).top(px(3.)).h(px(1.)).bg(border));
         let mut content=div().flex().flex_col().w_full().child(row("favorite-title".into(),l(z,"收藏到“我的收藏”","Save to My Favorites").into(),false));
         if !rows.is_empty()||state.rows.is_none(){content=content.child(separator());}
@@ -180,8 +189,8 @@ impl Render for FavoritePopup {
         div().id("now-playing-favorite-popup").absolute().inset_0().track_focus(&self.focus)
             .when(active,|d|d.occlude().on_any_mouse_down(cx.listener(|this,_,_,cx|this.dismiss(cx)))
                 .on_key_down(cx.listener(|this,e:&KeyDownEvent,_,cx|{if e.keystroke.key=="escape"{cx.stop_propagation();this.dismiss(cx);}})))
-            .child(div().id("favorite-popup-panel").absolute().left(px(g.x)).top(px(g.y)).w(px(g.w)).h(px(g.h)).rounded(px(14.)).border_1().border_color(border)
-                .bg(tint).backdrop_filter(meliora_ui_core::glass::Material::Popover.filters()).shadow_lg().opacity(alpha)
+            .child(div().id("favorite-popup-panel").absolute().left(px(g.x)).top(px(g.y)).w(px(g.w)).h(px(g.h)).rounded(px(16.)).border_1().border_color(rim)
+                .bg(tint).backdrop_filter(meliora_ui_core::glass::Material::Popover.filters()).shadow(vec![meliora_ui_core::glass::contact_shadow(dark)]).opacity(alpha)
                 .when(active,|d|d.occlude().on_any_mouse_down(|_,_,cx|cx.stop_propagation()))
                 .p(px(PAD)).overflow_hidden().child(div().id("favorite-scroll").size_full().overflow_y_scroll().child(content)))
             .into_any_element()
