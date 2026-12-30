@@ -15,7 +15,7 @@ pub(crate) mod karaoke;
 pub(crate) mod row_stagger;
 use row_stagger::{ROW_MIN_HEIGHT, ROW_VERTICAL_PAD, ROW_RADIUS, row_spacing, wrap_lyric_row};
 use karaoke::{LyricPlayhead, word_elements};
-use presentation_motion::{LyricBlurMotion, LyricSpringFollow, scroll_params, virtual_lyric_count, virtual_lyric_index, lyric_index_from_virtual, lyric_edge_margin};
+use presentation_motion::{LyricBlurMotion, LyricSpringFollow, scroll_params_for_style, virtual_lyric_count, virtual_lyric_index, lyric_index_from_virtual, lyric_edge_margin};
 use original_presentation::{LyricAlignment, LyricLineAnchor};
 
 /// GPUI shapes/wraps the real text; its flex justify distributes each
@@ -74,7 +74,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LYRICS_ACTIVE_LINE_ANIMATION_DURATION: Duration = Duration::from_millis(180);
+const LYRICS_ACTIVE_LINE_ANIMATION_DURATION: Duration = Duration::from_millis(320);
 const LYRICS_USER_INTERACTION_TIMEOUT: Duration = Duration::from_millis(original_presentation::RETURN_TO_FOCUS_DELAY_MS as u64);
 /// 上下渐隐遮罩高度：掩盖滚动边缘的硬裁切，越靠面板边缘越透明。
 const LYRICS_FADE_MASK_HEIGHT: f32 = 56.0;
@@ -1658,10 +1658,11 @@ impl Lyrics {
                 }
                 FollowTarget::Target(target_scroll_top) => {
                     let scroll_handle: ScrollableHandle = self.list_state.clone().into();
-                    let params = scroll_params(self.parsed.as_deref().map(Vec::as_slice), self.last_active_line, self.position_ms, self.follow_seek);
+                    let style = crate::ui::util::motion_style(cx);
+                    let params = scroll_params_for_style(self.parsed.as_deref().map(Vec::as_slice), self.last_active_line, self.position_ms, self.follow_seek, style);
                     let stagger = (!self.follow_seek && self.follow_stagger).then_some(
                         (&self.list_state, self.parsed.as_ref().map_or(0, |lines| lines.len()), self.last_active_line));
-                    changed |= self.scroll_follow.follow_to(&scroll_handle, target_scroll_top, snap, params, stagger);
+                    changed |= self.scroll_follow.follow_to_with_style(&scroll_handle, target_scroll_top, snap, params, stagger, style);
                     self.follow_seek = false;
                     self.follow_stagger = false;
                     self.follow_pending = false;

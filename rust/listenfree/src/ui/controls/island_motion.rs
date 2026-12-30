@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 pub(super) enum Curve {
     Linear,
     Island,
+    /// Unhurried cubic-bezier(0.42, 0.0, 0.18, 1.0) for Elegant expand/collapse.
+    IslandElegant,
     CubicInOut,
     CubicOut,
 }
@@ -16,19 +18,23 @@ fn bezier_axis(t: f32, a: f32, b: f32) -> f32 {
     3.0 * inv * inv * t * a + 3.0 * inv * t * t * b + t * t * t
 }
 
-fn island_spline(x: f32) -> f32 {
-    // QML Easing.BezierSpline [0.77, 0, 0.175, 1, 1, 1].
+fn bezier_spline(x: f32, x1: f32, x2: f32) -> f32 {
     let mut lo = 0.0;
     let mut hi = 1.0;
     for _ in 0..18 {
         let t = (lo + hi) * 0.5;
-        if bezier_axis(t, 0.77, 0.175) < x {
+        if bezier_axis(t, x1, x2) < x {
             lo = t;
         } else {
             hi = t;
         }
     }
     bezier_axis((lo + hi) * 0.5, 0.0, 1.0)
+}
+
+fn island_spline(x: f32) -> f32 {
+    // QML Easing.BezierSpline [0.77, 0, 0.175, 1, 1, 1].
+    bezier_spline(x, 0.77, 0.175)
 }
 
 impl Curve {
@@ -38,6 +44,7 @@ impl Curve {
         match self {
             Self::Linear => t,
             Self::Island => island_spline(t),
+            Self::IslandElegant => bezier_spline(t, 0.42, 0.18),
             Self::CubicInOut => if t < 0.5 { 4.0*t*t*t } else { 1.0 - (-2.0*t + 2.0).powi(3)*0.5 },
             Self::CubicOut => 1.0 - (1.0 - t).powi(3),
         }
@@ -123,6 +130,12 @@ mod tests {
         assert_eq!(prev,1.0);
         assert!((Curve::Island.map(0.5)-0.5).abs()<0.1);
         assert!((Curve::CubicInOut.map(0.5)-0.5).abs()<1e-6);
+        assert_eq!(Curve::IslandElegant.map(0.0), 0.0);
+        assert_eq!(Curve::IslandElegant.map(1.0), 1.0);
+        // Elegant curve has a gentler mid-slope than the aggressive QML quartic whip.
+        let elegant_mid_slope = Curve::IslandElegant.map(0.55) - Curve::IslandElegant.map(0.45);
+        let qml_mid_slope = Curve::Island.map(0.55) - Curve::Island.map(0.45);
+        assert!(elegant_mid_slope < qml_mid_slope);
     }
     #[test]
     fn retarget_is_continuous_with_no_idle_frames() {

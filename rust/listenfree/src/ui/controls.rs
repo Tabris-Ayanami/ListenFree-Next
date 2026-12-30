@@ -361,6 +361,7 @@ pub(super) struct DetailAnchor {
     source: MorphSource,
     shape: MotionValue,
     cover: MotionValue,
+    shape_curve: Curve,
 }
 
 impl DetailAnchor {
@@ -374,7 +375,7 @@ impl DetailAnchor {
         let before = island_frame(geometry(source.viewport.0), self.shape.current(), self.cover.current());
         let after = island_frame(
             geometry(width),
-            self.shape.advance(now, Curve::Island),
+            self.shape.advance(now, self.shape_curve),
             self.cover.advance(now, Curve::CubicInOut),
         );
 
@@ -502,6 +503,11 @@ impl Controls {
             source: self.morph_source(w, h, cx),
             shape: self.surface_motion,
             cover: self.cover_motion,
+            shape_curve: if crate::ui::util::bright_motion_style(cx) {
+                Curve::Island
+            } else {
+                Curve::IslandElegant
+            },
         }
     }
 
@@ -829,9 +835,15 @@ impl Render for Controls {
         let playing=*self.playback_info.playback_state.read(cx)==PlaybackState::Playing;
         let disc_enabled=target_collapsed && !reduced && !self.detail_in_transition;
         let disc=self.disc_motion.sample(now,disc_enabled,playing);
-        let (shape_t, shape_active) = self.surface_motion.update(now, target_collapsed, reduced, crate::ui::util::motion_duration_ms(cx,280), Curve::Island);
-        let (cover_t, cover_active) = self.cover_motion.update(now, target_collapsed, reduced, crate::ui::util::motion_duration_ms(cx,280), Curve::CubicInOut);
-        let (content_t, content_active) = self.island_content_motion.update(now, target_collapsed, reduced, crate::ui::util::motion_duration_ms(cx,150), Curve::Linear);
+        let bright = crate::ui::util::bright_motion_style(cx);
+        let (island_ms, content_ms, shape_curve) = if bright {
+            (240, 130, Curve::Island)
+        } else {
+            (440, 220, Curve::IslandElegant)
+        };
+        let (shape_t, shape_active) = self.surface_motion.update(now, target_collapsed, reduced, island_ms, shape_curve);
+        let (cover_t, cover_active) = self.cover_motion.update(now, target_collapsed, reduced, island_ms, Curve::CubicInOut);
+        let (content_t, content_active) = self.island_content_motion.update(now, target_collapsed, reduced, content_ms, Curve::Linear);
         let viewport_width: f32 = window.viewport_size().width.into();
         let geom = compute_expanded_geometry(viewport_width, IslandExtrasPolicy::None);
         if shape_active || cover_active || content_active {
@@ -2055,8 +2067,14 @@ impl Render for SecondaryControls {
         let hidden = *self.collapsed.read(cx) || *self.immersive.read(cx);
         let volume_expanded = !hidden && self.is_volume_capsule_visible(cx);
         let reduced = hidden || crate::ui::util::reduced_motion_enabled(cx);
-        let (height_t, height_active) = self.volume_height_motion.update(now, volume_expanded, reduced, crate::ui::util::motion_duration_ms(cx,220), Curve::CubicOut);
-        let (content_t, content_active) = self.volume_content_motion.update(now, volume_expanded, reduced, crate::ui::util::motion_duration_ms(cx,170), Curve::CubicOut);
+        let bright = crate::ui::util::bright_motion_style(cx);
+        let (vol_h_ms, vol_c_ms, vol_curve) = if bright {
+            (180, 140, Curve::CubicOut)
+        } else {
+            (310, 230, Curve::IslandElegant)
+        };
+        let (height_t, height_active) = self.volume_height_motion.update(now, volume_expanded, reduced, vol_h_ms, vol_curve);
+        let (content_t, content_active) = self.volume_content_motion.update(now, volume_expanded, reduced, vol_c_ms, Curve::CubicOut);
         if height_active || content_active { window.request_animation_frame(); }
         let capsule_visible = volume_expanded || height_t > 0.001;
 
@@ -2643,7 +2661,7 @@ mod tests {
                 }
             };
             let source = frame(1040., 709., shape.current(), cover.current());
-            let anchor = DetailAnchor { source, shape, cover };
+            let anchor = DetailAnchor { source, shape, cover, shape_curve: Curve::Island };
             let first = anchor.sample(handoff, 1040., 709.);
             assert_eq!(first.surface, source.surface);
             assert_eq!(first.cover, source.cover);

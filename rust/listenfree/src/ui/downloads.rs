@@ -867,7 +867,11 @@ fn render_row(record: Record, host: gpui::WeakEntity<DownloadHost>, cx: &App) ->
 impl Render for DownloadHost{
     fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
         let z=zh(cx);let reduced=crate::ui::util::reduced_motion_enabled(cx);
-        let duration=Duration::from_millis(crate::ui::util::motion_style(cx).duration_ms(240));
+        let duration = Duration::from_millis(if crate::ui::util::bright_motion_style(cx) {
+            180
+        } else {
+            340
+        });
         let (phase,moving)=self.motion.sample(self.drawer_open,Instant::now(),reduced,duration);
         if moving{window.request_animation_frame();}
         let visible=phase>0.001||moving||self.drawer_open;

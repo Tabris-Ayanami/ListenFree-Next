@@ -63,7 +63,12 @@ pub(crate) const SIDEBAR_LIST_SPACER_HEIGHT: f32 = 8.0;
 pub(crate) const SIDEBAR_COLLAPSED_PILL_WIDTH: f32 = 30.0;
 pub(crate) const SIDEBAR_COLLAPSED_PILL_HEIGHT: f32 = 2.0;
 /// Sidebar collapse/expand tween duration (`AppShell.qml`: `220ms`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const SIDEBAR_TWEEN_DURATION_MS: f32 = 220.0;
+/// Slower unhurried sidebar expand/collapse duration under Elegant motion style.
+pub(crate) const SIDEBAR_TWEEN_DURATION_ELEGANT_MS: f32 = 360.0;
+/// Snappy sidebar expand/collapse duration under Bright motion style.
+pub(crate) const SIDEBAR_TWEEN_DURATION_BRIGHT_MS: f32 = 200.0;
 /// Interpolated widths where expanded text labels finish fading near the
 /// collapsed stop after the sidebar's right boundary sweeps over them.
 const SIDEBAR_LABEL_FADE_START: f32 = 78.0;
@@ -161,10 +166,63 @@ pub(crate) fn ease_in_out_cubic(progress: f32) -> f32 {
     }
 }
 
+/// Gentler cubic-bezier(0.38, 0.0, 0.18, 1.0) curve for Elegant sidebar fold.
+pub(crate) fn ease_elegant_sidebar(progress: f32) -> f32 {
+    let x = if progress.is_finite() {
+        progress.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..16 {
+        let t = (lo + hi) * 0.5;
+        let u = 1.0 - t;
+        let bx = 3.0 * u * u * t * 0.38 + 3.0 * u * t * t * 0.18 + t * t * t;
+        if bx < x {
+            lo = t;
+        } else {
+            hi = t;
+        }
+    }
+    let t = (lo + hi) * 0.5;
+    let u = 1.0 - t;
+    3.0 * u * t * t + t * t * t
+}
+
 /// Computes remaining tween duration in milliseconds, scaling proportionally
 /// for mid-animation reversals and returning `0` when reduced motion is active
 /// or the delta is already negligible.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn compute_tween_duration_ms(from: f32, to: f32, reduced_motion: bool) -> u64 {
+    compute_tween_duration_ms_with_base(from, to, reduced_motion, SIDEBAR_TWEEN_DURATION_MS)
+}
+
+pub(crate) fn compute_tween_duration_ms_for_style(
+    from: f32,
+    to: f32,
+    reduced_motion: bool,
+    bright: bool,
+) -> u64 {
+    let base = if bright {
+        SIDEBAR_TWEEN_DURATION_BRIGHT_MS
+    } else {
+        SIDEBAR_TWEEN_DURATION_ELEGANT_MS
+    };
+    compute_tween_duration_ms_with_base(from, to, reduced_motion, base)
+}
+
+fn compute_tween_duration_ms_with_base(
+    from: f32,
+    to: f32,
+    reduced_motion: bool,
+    base_ms: f32,
+) -> u64 {
     if reduced_motion || !from.is_finite() || !to.is_finite() {
         return 0;
     }
@@ -174,15 +232,26 @@ pub(crate) fn compute_tween_duration_ms(from: f32, to: f32, reduced_motion: bool
     }
     let full_span = (SIDEBAR_EXPANDED_WIDTH - SIDEBAR_COLLAPSED_WIDTH).max(1.0);
     let fraction = (delta / full_span).clamp(0.0, 1.0);
-    (SIDEBAR_TWEEN_DURATION_MS * fraction).round() as u64
+    (base_ms * fraction).round() as u64
 }
 
 /// Advances a sidebar width tween and reports `(next_width, finished)`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn interpolate_sidebar_width(
     from: f32,
     to: f32,
     elapsed_ms: f32,
     duration_ms: f32,
+) -> (f32, bool) {
+    interpolate_sidebar_width_with_style(from, to, elapsed_ms, duration_ms, true)
+}
+
+pub(crate) fn interpolate_sidebar_width_with_style(
+    from: f32,
+    to: f32,
+    elapsed_ms: f32,
+    duration_ms: f32,
+    bright: bool,
 ) -> (f32, bool) {
     if !from.is_finite()
         || !to.is_finite()
@@ -194,7 +263,11 @@ pub(crate) fn interpolate_sidebar_width(
         return (to, true);
     }
     let progress = (elapsed_ms.max(0.0) / duration_ms).clamp(0.0, 1.0);
-    let eased = ease_in_out_cubic(progress);
+    let eased = if bright {
+        ease_in_out_cubic(progress)
+    } else {
+        ease_elegant_sidebar(progress)
+    };
     let next = from + (to - from) * eased;
     if progress >= 1.0 || (next - to).abs() <= 0.05 {
         (to, true)
@@ -360,6 +433,10 @@ mod tests {
         assert_eq!(compute_tween_duration_ms(146.0, 216.0, false), 110);
         assert_eq!(compute_tween_duration_ms(216.0, 76.0, true), 0);
         assert_eq!(compute_tween_duration_ms(216.0, 216.05, false), 0);
+        assert_eq!(compute_tween_duration_ms_for_style(216.0, 76.0, false, false), 360);
+        assert_eq!(compute_tween_duration_ms_for_style(216.0, 76.0, false, true), 200);
+        assert_eq!(ease_elegant_sidebar(0.0), 0.0);
+        assert_eq!(ease_elegant_sidebar(1.0), 1.0);
     }
 
     #[test]

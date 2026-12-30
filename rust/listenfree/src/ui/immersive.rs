@@ -61,7 +61,7 @@ mod comments_panel;
 mod lyric_context;
 use self::ambient_field::{AmbientField, Surface as AmbientSurface};
 use crate::ui::lyrics::row_stagger::{ROW_MIN_HEIGHT, ROW_VERTICAL_PAD, ROW_RADIUS, row_spacing};
-use crate::ui::lyrics::{lyric_text_align, lyric_flow_align, lyric_anchor_ratio, presentation_motion::{LyricBlurMotion, LyricSpringFollow, scroll_params, virtual_lyric_count, virtual_lyric_index, lyric_index_from_virtual, lyric_edge_margin}};
+use crate::ui::lyrics::{lyric_text_align, lyric_flow_align, lyric_anchor_ratio, presentation_motion::{LyricBlurMotion, LyricSpringFollow, scroll_params_for_style, virtual_lyric_count, virtual_lyric_index, lyric_index_from_virtual, lyric_edge_margin}};
 
 use std::{
     path::PathBuf,
@@ -1038,10 +1038,11 @@ impl ClassicLyricsView {
                 }
                 ClassicFollowTarget::Target(target_scroll_top) => {
                     let scroll_handle: ScrollableHandle = self.list_state.clone().into();
-                    let params = scroll_params(self.parsed.as_deref().map(Vec::as_slice), self.current_line, self.position_ms, self.follow_seek);
+                    let style = crate::ui::util::motion_style(cx);
+                    let params = scroll_params_for_style(self.parsed.as_deref().map(Vec::as_slice), self.current_line, self.position_ms, self.follow_seek, style);
                     let stagger = (!self.follow_seek && self.follow_stagger).then_some(
                         (&self.list_state, self.parsed.as_ref().map_or(0, |lines| lines.len()), self.current_line));
-                    changed |= self.scroll_follow.follow_to(&scroll_handle, target_scroll_top, snap, params, stagger);
+                    changed |= self.scroll_follow.follow_to_with_style(&scroll_handle, target_scroll_top, snap, params, stagger, style);
                     self.follow_seek = false;
                     self.follow_stagger = false;
                     self.follow_pending = false;

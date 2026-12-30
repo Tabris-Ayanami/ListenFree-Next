@@ -17,6 +17,11 @@ const PAGE: usize = 30;
 const XML_LIMIT: usize = 32 * 1024 * 1024;
 const JSON_LIMIT: usize = 8 * 1024 * 1024;
 const CACHE_TTL: Duration = Duration::from_secs(1800);
+const RADIO_BROWSER_MIRRORS: [&str; 3] = [
+    "https://fi1.api.radio-browser.info/json/stations/search",
+    "https://de2.api.radio-browser.info/json/stations/search",
+    "https://de1.api.radio-browser.info/json/stations/search",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Provider {
@@ -70,6 +75,7 @@ pub struct Page {
 pub struct Directory {
     icecast: Mutex<Option<(Instant, Arc<[Row]>)>>,
     broadcast: Mutex<Option<(String, Instant, Arc<[Row]>, Vec<(String, String)>)>>,
+    browser_mirror: std::sync::atomic::AtomicUsize,
 }
 
 fn numeric_id(s: &str) -> bool {
@@ -364,6 +370,55 @@ fn browser_rows(v: &Value) -> Result<Vec<Row>, CatalogError> {
         })
         .collect())
 }
+/// Fallback directory parser when Xiph's `dir.xiph.org/yp.xml` returns an
+/// empty upstream feed (`<directory></directory>`). Keeps `Provider::Icecast`
+/// SHA-256 stream identities and strips all raw URLs identically to `parse_icecast`.
+fn icecast_fallback_rows(v: &Value) -> Result<Vec<Row>, CatalogError> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for x in array(v)? {
+        let title = catalog::text(&x["name"]);
+        let Some(url) = x
+            .get("url_resolved")
+            .and_then(Value::as_str)
+            .or_else(|| x["url"].as_str())
+            .filter(|u| usable_stream_identity(u))
+        else {
+            continue;
+        };
+        if title.is_empty() {
+            continue;
+        }
+        let id = Sha256::digest(url.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let mut row = empty_row(Provider::Icecast, Kind::Station, id, title, None);
+        row.tags = catalog::text(&x["tags"]);
+        row.codec = catalog::text(&x["codec"]);
+        row.bitrate = catalog::number(&x["bitrate"])
+            .unwrap_or(0)
+            .min(u32::MAX as u64) as u32;
+        let detail = [catalog::text(&x["country"]), row.tags.clone()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        row.artist = if detail.is_empty() {
+            "Icecast".into()
+        } else {
+            format!("Icecast · {detail}")
+        };
+        out.push(row);
+    }
+    if out.is_empty() {
+        return Err(CatalogError::UnsupportedResponse);
+    }
+    Ok(out)
+}
 fn wy_row(x: &Value, kind: Kind, parent: Option<&str>) -> Option<Row> {
     let id = catalog::id(if kind == Kind::Program {
         &x["mainTrackId"]
@@ -430,6 +485,24 @@ fn filtered(rows: &[Row], query: &str, page: u32, categories: Vec<(String, Strin
     }
 }
 impl Directory {
+    async fn browser_json(&self, params: &[(&str, &str)]) -> Result<Value, CatalogError> {
+        use std::sync::atomic::Ordering;
+        let start = self.browser_mirror.load(Ordering::Relaxed) % RADIO_BROWSER_MIRRORS.len();
+        let mut last_err = CatalogError::Network;
+        for step in 0..RADIO_BROWSER_MIRRORS.len() {
+            let idx = (start + step) % RADIO_BROWSER_MIRRORS.len();
+            match json_at(RADIO_BROWSER_MIRRORS[idx], params).await {
+                Ok(v) if v.is_array() => {
+                    self.browser_mirror.store(idx, Ordering::Relaxed);
+                    return Ok(v);
+                }
+                Ok(_) => last_err = CatalogError::UnsupportedResponse,
+                Err(err) => last_err = err,
+            }
+        }
+        Err(last_err)
+    }
+
     pub async fn load(&self, req: &Request) -> Result<Page, CatalogError> {
         if !valid(req) {
             return Err(CatalogError::InvalidQuery);
@@ -439,21 +512,42 @@ impl Directory {
             Provider::Icecast => {
                 let mut cached = self.icecast.lock().await;
                 if req.refresh || cached.as_ref().is_none_or(|(t, _)| t.elapsed() > CACHE_TTL) {
-                    let bytes = fetch(
+                    let yp_rows = match fetch(
                         Url::parse("https://dir.xiph.org/yp.xml").expect("static URL"),
                         XML_LIMIT,
                     )
-                    .await?;
-                    let rows = tokio::task::spawn_blocking(move || parse_icecast(&bytes))
-                        .await
-                        .map_err(|_| CatalogError::UnsupportedResponse)??;
+                    .await
+                    {
+                        Ok(bytes) => tokio::task::spawn_blocking(move || parse_icecast(&bytes))
+                            .await
+                            .map_err(|_| CatalogError::UnsupportedResponse)
+                            .and_then(|res| res),
+                        Err(err) => Err(err),
+                    };
+                    let rows = match yp_rows {
+                        Ok(rows) => rows,
+                        Err(_) => {
+                            // Upstream Xiph YP feed may return an empty `<directory></directory>`.
+                            // Fall back to Radio Browser's public stream directory so the Icecast
+                            // tab stays browsable without exposing or requesting stream URLs.
+                            let v = self
+                                .browser_json(&[
+                                    ("limit", "250"),
+                                    ("offset", "0"),
+                                    ("hidebroken", "true"),
+                                    ("order", "clickcount"),
+                                    ("reverse", "true"),
+                                ])
+                                .await?;
+                            icecast_fallback_rows(&v)?
+                        }
+                    };
                     *cached = Some((Instant::now(), Arc::from(rows)));
                 }
                 let (_, rows) = cached.as_ref().ok_or(CatalogError::UnsupportedResponse)?;
                 Ok(filtered(rows, &req.query, req.page, vec![]))
             }
             Provider::Browser => {
-                let base = "https://de1.api.radio-browser.info/json/stations/search";
                 let mut params = vec![
                     ("limit", "30"),
                     ("offset", offset.as_str()),
@@ -467,7 +561,7 @@ impl Directory {
                 if !req.category.is_empty() {
                     params.push(("countrycode", &req.category));
                 }
-                let v = json_at(base, &params).await?;
+                let v = self.browser_json(&params).await?;
                 let more = array(&v)?.len() == PAGE;
                 Ok(Page {
                     rows: browser_rows(&v)?,
@@ -682,6 +776,21 @@ mod tests {
         assert_eq!(r.len(), 1);
         assert!(r[0].artwork.is_none());
         assert!(!serde_json::to_string(&r).unwrap().contains("example.test"));
+    }
+    #[test]
+    fn icecast_fallback_hashes_url_and_strips_raw_stream_location() {
+        let v = serde_json::json!([
+            {"name":"Jazz FM","url_resolved":"https://stream.example.test/jazz","country":"US","tags":"jazz","codec":"MP3","bitrate":128},
+            {"name":"Dup Jazz","url_resolved":"https://stream.example.test/jazz","country":"US","tags":"jazz","codec":"MP3","bitrate":128},
+            {"name":"Bad","url_resolved":"file:///etc/passwd"}
+        ]);
+        let rows = icecast_fallback_rows(&v).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].identity.provider, Provider::Icecast);
+        assert_eq!(rows[0].identity.id.len(), 64);
+        assert!(valid_favorite(&rows[0]));
+        assert!(!serde_json::to_string(&rows).unwrap().contains("example.test"));
+        assert!(icecast_fallback_rows(&serde_json::json!([])).is_err());
     }
     #[test]
     fn netease_program_id_and_cover_metadata() {

@@ -217,9 +217,9 @@ pub fn sidebar_tint(cx: &App) -> Option<Rgba> {
         .filter(|v| regular_canvas(cx) && v.projected.is_some())
         .map(|v| {
             if v.spec.theme_dark {
-                rgba(0x12_18_22_88)
+                rgba(0x12_18_22_44)
             } else {
-                rgba(0xf8_fa_fc_ba)
+                rgba(0xf8_fa_fc_4c)
             }
         })
 }

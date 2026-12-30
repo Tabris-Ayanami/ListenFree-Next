@@ -295,6 +295,14 @@ fn hydrate_loop(rx: mpsc::Receiver<Hydration>, state: Arc<Mutex<Published>>, eve
     }
 }
 
+fn is_expected_shutdown(
+    stopped: bool,
+    quit_instance: Option<[u8; 16]>,
+    instance: [u8; 16],
+) -> bool {
+    stopped || quit_instance == Some(instance)
+}
+
 fn command_problem(last: &mut Option<Instant>) {
     if last.is_none_or(|v| v.elapsed() >= Duration::from_secs(3)) {
         *last = Some(Instant::now());
@@ -375,7 +383,9 @@ fn capture_raw_command(
         p.snapshot.clone()
     };
     let Some(snapshot) = snapshot else {
-        if !matches!(command, PlaybackCommand::SetPositionBroadcastActive(_)) {
+        if !matches!(command, PlaybackCommand::SetPositionBroadcastActive(_))
+            && state.lock_recovered().quit_instance.is_none()
+        {
             command_problem(last_problem);
         }
         return None;
@@ -445,13 +455,17 @@ fn command_loop(
         let silent_hint = matches!(job.command, PlaybackCommand::SetPositionBroadcastActive(_));
         // Preserve the enqueue-time revision/UID instead of relabeling a
         // stale indexed edit with the newest server revision.
-        if state
-            .lock_recovered()
-            .snapshot
-            .as_ref()
-            .is_none_or(|s| s.instance != job.snapshot.instance)
-        {
-            if !silent_hint {
+        let (stale_instance, shutting_down) = {
+            let p = state.lock_recovered();
+            (
+                p.snapshot
+                    .as_ref()
+                    .is_none_or(|s| s.instance != job.snapshot.instance),
+                p.quit_instance == Some(job.snapshot.instance),
+            )
+        };
+        if stale_instance {
+            if !silent_hint && !shutting_down && !stop.load(Ordering::Acquire) {
                 command_problem(&mut last_problem);
             }
             continue;
@@ -476,7 +490,9 @@ fn command_loop(
             client = CoreClient::connect(&profile).ok();
         }
         let Some(active) = &mut client else {
-            if !silent_hint {
+            let shutting_down = stop.load(Ordering::Acquire)
+                || state.lock_recovered().quit_instance == Some(job.snapshot.instance);
+            if !silent_hint && !shutting_down {
                 command_problem(&mut last_problem);
             }
             continue;
@@ -485,7 +501,9 @@ fn command_loop(
         match active.request(&request) {
             Ok(response) if response.accepted => {}
             Ok(_) => {
-                if !silent_hint {
+                let shutting_down = stop.load(Ordering::Acquire)
+                    || state.lock_recovered().quit_instance == Some(job.snapshot.instance);
+                if !silent_hint && !shutting_down {
                     command_problem(&mut last_problem);
                 }
             }
@@ -493,7 +511,9 @@ fn command_loop(
                 client = None;
                 // The command may have been committed before the connection
                 // broke. Do not replay it on a new connection.
-                if !silent_hint {
+                let shutting_down = stop.load(Ordering::Acquire)
+                    || state.lock_recovered().quit_instance == Some(job.snapshot.instance);
+                if !silent_hint && !shutting_down {
                     command_problem(&mut last_problem);
                 }
             }
@@ -581,15 +601,20 @@ pub(crate) fn attach(profile: &Path, queue: Queue) -> Result<Attached> {
                         if !publish(update, subscription.snapshot(), &state, &events_tx, &meta_tx) { break; }
                     },
                     _ => {
-                        {
-                            let mut p = state.lock_recovered(); p.snapshot = None;
+                        let previous = subscription.snapshot().instance;
+                        let expected_shutdown = {
+                            let mut p = state.lock_recovered();
+                            p.snapshot = None;
                             p.generation = p.generation.wrapping_add(1);
+                            is_expected_shutdown(stop.load(Ordering::Acquire), p.quit_instance, previous)
+                        };
+                        if expected_shutdown {
+                            return;
                         }
                         emit_toast(Toast::warning(tr!("LF_CORE_CONNECTION_LOST",
                             "The playback core connection was lost. Playback may continue independently.")));
                         recovery.disconnected(connected.elapsed());
                         let mut failures = 0u32;
-                        let previous = subscription.snapshot().instance;
                         while !stop.load(Ordering::Acquire) {
                             thread::sleep(super::launch::Recovery::delay(failures));
                             if stop.load(Ordering::Acquire) { return; }
@@ -785,5 +810,15 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(noop_req.action, super::super::Action::Snapshot));
+    }
+
+    #[test]
+    fn expected_shutdown_suppresses_disconnect_warning_for_closing_instance_only() {
+        let a = [1u8; 16];
+        let b = [2u8; 16];
+        assert!(is_expected_shutdown(true, None, a));
+        assert!(is_expected_shutdown(false, Some(a), a));
+        assert!(!is_expected_shutdown(false, None, a));
+        assert!(!is_expected_shutdown(false, Some(b), a));
     }
 }

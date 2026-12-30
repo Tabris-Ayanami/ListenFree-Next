@@ -10,8 +10,8 @@ use super::row_stagger::{StaggeredRows, measured_schedule};
 use super::{
     lrc::LrcLine,
     original_presentation::{
-        LyricInactiveBlurInput, LyricLineSpringInput, LyricSpringParams, LyricSpringState,
-        compute_line_spring_params, evaluate_inactive_blur,
+        LINE_SPRING_GAP_MAX_MS, LINE_SPRING_GAP_MIN_MS, LyricInactiveBlurInput, LyricSpringParams,
+        LyricSpringState, evaluate_inactive_blur,
     },
 };
 
@@ -209,6 +209,13 @@ impl LyricSpringFollow {
         &mut self, handle: &ScrollableHandle, target: Pixels, snap: bool,
         params: LyricSpringParams, stagger: Option<(&ListState, usize, Option<usize>)>,
     ) -> bool {
+        self.follow_to_with_style(handle, target, snap, params, stagger, meliora_settings::interface::UiMotionStyle::Elegant)
+    }
+    pub(crate) fn follow_to_with_style(
+        &mut self, handle: &ScrollableHandle, target: Pixels, snap: bool,
+        params: LyricSpringParams, stagger: Option<(&ListState, usize, Option<usize>)>,
+        style: meliora_settings::interface::UiMotionStyle,
+    ) -> bool {
         let now = Instant::now();
         if self.is_active() {
             let _ = self.advance_at(handle, false, now);
@@ -222,7 +229,7 @@ impl LyricSpringFollow {
             self.rows.clear();
         } else {
             let schedule = stagger.map_or_else(Vec::new, |(list, count, focus)|
-                measured_schedule(list, count, focus, from, target));
+                measured_schedule(list, count, focus, from, target, style.is_bright()));
             self.rows.retarget(self.spring, from, target, params, &schedule, stagger.is_some(), now);
         }
         self.spring.set_enabled(!snap);
@@ -264,27 +271,83 @@ impl LyricSpringFollow {
     }
 }
 
+/// AMLL-calibrated fluid lyric scroll spring parameters (slightly underdamped
+/// `ζ ≈ 0.83` in Elegant / `0.86` in Bright, replacing the overdamped `ζ ≈ 1.16`
+/// QML playback coefficients so line transitions feel weightless and organic).
+pub(crate) fn scroll_params_for_style(
+    lines: Option<&[LrcLine]>,
+    current: Option<usize>,
+    position_ms: u64,
+    seeking: bool,
+    style: meliora_settings::interface::UiMotionStyle,
+) -> LyricSpringParams {
+    let bright = style.is_bright();
+    let mass = if bright { 0.92 } else { 1.0 };
+    let seek_params = if bright {
+        LyricSpringParams { stiffness: 115.0, damping: 17.8, mass }
+    } else {
+        LyricSpringParams { stiffness: 88.0, damping: 15.6, mass }
+    };
+    let tail_params = if bright {
+        LyricSpringParams { stiffness: 155.0, damping: 20.8, mass }
+    } else {
+        LyricSpringParams { stiffness: 116.0, damping: 18.2, mass }
+    };
+
+    let lines = lines.unwrap_or_default();
+    let row = current.and_then(|i| lines.get(i));
+    let previous = current
+        .and_then(|i| i.checked_sub(1))
+        .and_then(|i| lines.get(i));
+
+    let is_last_line = current.is_some_and(|i| i + 1 == lines.len());
+    let last_word_end_ms = row
+        .and_then(|r| r.words.last())
+        .map(|w| w.time_ms.saturating_add(w.duration_ms) as f64);
+    if is_last_line && last_word_end_ms.is_some_and(|end| (position_ms as f64) >= end) {
+        return tail_params;
+    }
+    if seeking {
+        return seek_params;
+    }
+    let (Some(curr), Some(prev)) = (row, previous) else {
+        return seek_params;
+    };
+    let gap = curr.time_ms as f64 - prev.time_ms as f64;
+    if !gap.is_finite() || gap <= 0.0 {
+        return seek_params;
+    }
+    let clamped = gap.clamp(LINE_SPRING_GAP_MIN_MS, LINE_SPRING_GAP_MAX_MS);
+    let normalized =
+        (clamped - LINE_SPRING_GAP_MIN_MS) / (LINE_SPRING_GAP_MAX_MS - LINE_SPRING_GAP_MIN_MS);
+    let (base_k, span_k, zeta) = if bright {
+        (150.0, 48.0, 0.86)
+    } else {
+        (108.0, 36.0, 0.83)
+    };
+    let stiffness = base_k + span_k * (1.0 - normalized).powf(0.25);
+    let damping = 2.0 * zeta * (stiffness * mass).sqrt();
+    LyricSpringParams {
+        stiffness,
+        damping,
+        mass,
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn scroll_params(
     lines: Option<&[LrcLine]>,
     current: Option<usize>,
     position_ms: u64,
     seeking: bool,
 ) -> LyricSpringParams {
-    let lines = lines.unwrap_or_default();
-    let row = current.and_then(|i| lines.get(i));
-    let previous = current
-        .and_then(|i| i.checked_sub(1))
-        .and_then(|i| lines.get(i));
-    compute_line_spring_params(LyricLineSpringInput {
+    scroll_params_for_style(
+        lines,
+        current,
+        position_ms,
         seeking,
-        current_line_time_ms: row.map(|r| r.time_ms as f64),
-        previous_line_time_ms: previous.map(|r| r.time_ms as f64),
-        is_last_line: current.is_some_and(|i| i + 1 == lines.len()),
-        last_word_end_ms: row
-            .and_then(|r| r.words.last())
-            .map(|w| w.time_ms.saturating_add(w.duration_ms) as f64),
-        render_position_ms: position_ms as f64,
-    })
+        meliora_settings::interface::UiMotionStyle::Elegant,
+    )
 }
 
 #[cfg(test)]
@@ -390,5 +453,19 @@ mod tests {
         motion.update(10, Some(4), 600.0, false, false, t);
         assert_eq!(motion.radius_at(2, t), 0.0);
         assert!(!motion.animating(t));
+    }
+    #[test]
+    fn fluid_scroll_springs_are_lightly_underdamped_and_style_aware() {
+        use meliora_settings::interface::UiMotionStyle::{Bright, Elegant};
+        let lines = vec![
+            LrcLine { time_ms: 0, text: "a".into(), translation: None, romanization: None, words: vec![] },
+            LrcLine { time_ms: 600, text: "b".into(), translation: None, romanization: None, words: vec![] },
+        ];
+        let e = scroll_params_for_style(Some(&lines), Some(1), 600, false, Elegant);
+        let b = scroll_params_for_style(Some(&lines), Some(1), 600, false, Bright);
+        let zeta = |p: LyricSpringParams| p.damping / (2.0 * (p.stiffness * p.mass).sqrt());
+        assert!(zeta(e) > 0.78 && zeta(e) < 0.88);
+        assert!(zeta(b) > 0.80 && zeta(b) < 0.90);
+        assert!(e.stiffness < b.stiffness);
     }
 }

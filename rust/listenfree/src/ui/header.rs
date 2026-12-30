@@ -1194,6 +1194,19 @@ impl Render for Header {
             let dark_shell =
                 meliora_ui_core::canvas_background::is_dark_theme(cx) || mosaic || artist_bg;
 
+            let solid_sidebar_gradient = {
+                let (left_tint, right_tint) = if dark_shell {
+                    (rgba(0x12_18_22_52), rgba(0x12_18_22_12))
+                } else {
+                    (rgba(0xf8_fa_fc_58), rgba(0xf8_fa_fc_14))
+                };
+                gpui::linear_gradient(
+                    90.0,
+                    gpui::linear_color_stop(left_tint, 0.0),
+                    gpui::linear_color_stop(right_tint, 1.0),
+                )
+            };
+
             bar = bar.child(
                 div()
                     .w(sidebar_width)
@@ -1201,9 +1214,7 @@ impl Render for Header {
                     .px(px(SIDEBAR_CONTENT_MARGIN))
                     .flex_shrink_0()
                     .overflow_x_hidden()
-                    .when(!transparent_top, |el| {
-                        el.bg(sidebar_theme.background_primary)
-                    })
+                    .when(!transparent_top, |el| el.bg(solid_sidebar_gradient))
                     .flex()
                     .items_center()
                     .child(

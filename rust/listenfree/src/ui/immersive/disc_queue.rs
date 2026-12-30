@@ -535,15 +535,21 @@ impl ImmersiveDiscQueue {
             return;
         }
         self.phase = stage;
-        let base_ms = if target >= 0.5 { 500.0 } else { 380.0 };
-        let scaled = motion_duration_ms(cx, base_ms as u64) as f32;
-        let dur = (scaled * (target - self.travel).abs()).max(80.0);
+        let bright = crate::ui::util::bright_motion_style(cx);
+        let dur_base = if bright {
+            if target >= 0.5 { 360.0 } else { 275.0 }
+        } else if target >= 0.5 {
+            640.0
+        } else {
+            480.0
+        };
+        let dur = (dur_base * (target - self.travel).abs()).max(80.0);
         self.slide_tween = Some(Tween {
             from: self.travel,
             to: target,
             started: now,
             duration_ms: dur,
-            bezier: (0.32, 0.72, 0.0, 1.0),
+            bezier: if bright { (0.32, 0.72, 0.0, 1.0) } else { (0.34, 0.78, 0.16, 1.0) },
         });
     }
 
@@ -555,15 +561,21 @@ impl ImmersiveDiscQueue {
             return;
         }
         self.phase = stage;
-        let base_ms = if target >= 0.5 { 210.0 } else { 120.0 };
-        let scaled = motion_duration_ms(cx, base_ms as u64) as f32;
-        let dur = (scaled * (target - self.expansion).abs()).max(50.0);
+        let bright = crate::ui::util::bright_motion_style(cx);
+        let dur_base = if bright {
+            if target >= 0.5 { 160.0 } else { 100.0 }
+        } else if target >= 0.5 {
+            300.0
+        } else {
+            190.0
+        };
+        let dur = (dur_base * (target - self.expansion).abs()).max(50.0);
         self.radial_tween = Some(Tween {
             from: self.expansion,
             to: target,
             started: now,
             duration_ms: dur,
-            bezier: (0.22, 1.0, 0.36, 1.0),
+            bezier: if bright { (0.22, 1.0, 0.36, 1.0) } else { (0.28, 0.88, 0.24, 1.0) },
         });
     }
 

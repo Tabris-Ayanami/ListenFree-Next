@@ -69,12 +69,19 @@ struct Travel {
     duration: Duration,
     from_surface: f32,
     from_cover: f32,
+    style: meliora_settings::interface::UiMotionStyle,
 }
 pub(super) struct Motion {
     surface: f32,
     cover: f32,
     target_open: bool,
     travel: Option<Travel>,
+}
+fn morph_duration_ms(style: meliora_settings::interface::UiMotionStyle) -> u64 {
+    if style.is_bright() { 360 } else { 660 }
+}
+fn queue_duration_ms(style: meliora_settings::interface::UiMotionStyle) -> u64 {
+    if style.is_bright() { 180 } else { 340 }
 }
 fn axis(t:f32,a:f32,b:f32)->f32 {
     let u=1.0-t;
@@ -104,17 +111,22 @@ impl Motion {
         if let Some(travel)=self.travel {
             let t=(now.saturating_duration_since(travel.started).as_secs_f32()/travel.duration.as_secs_f32()).clamp(0.0,1.0);
             let to=if self.target_open{1.0}else{0.0};
-            self.surface=travel.from_surface+(to-travel.from_surface)*spline(t,0.22,1.0,0.36,1.0);
-            self.cover=travel.from_cover+(to-travel.from_cover)*spline(t,0.28,0.84,0.24,1.0);
+            let (surface_t, cover_t) = if travel.style.is_bright() {
+                (spline(t,0.22,1.0,0.36,1.0), spline(t,0.28,0.84,0.24,1.0))
+            } else {
+                // Gentler launch & longer velvety tail for Elegant mode.
+                (spline(t,0.28,0.88,0.24,1.0), spline(t,0.34,0.78,0.22,1.0))
+            };
+            self.surface=travel.from_surface+(to-travel.from_surface)*surface_t;
+            self.cover=travel.from_cover+(to-travel.from_cover)*cover_t;
             if t>=1.0 {self.travel=None;}
         }
         if open!=self.target_open {
             self.target_open=open;
             let to=if open{1.0}else{0.0};
-            // Snappy 460ms curve avoids a sluggish long double-composite tail.
             let distance=(to-self.surface).abs();
             if distance<1e-5 {(self.surface,self.cover)=(to,to);self.travel=None;}
-            else { self.travel=Some(Travel{started:now,duration:Duration::from_millis((style.duration_ms(460) as f32*distance).round().max(1.0) as u64),from_surface:self.surface,from_cover:self.cover}); }
+            else { self.travel=Some(Travel{started:now,duration:Duration::from_millis((morph_duration_ms(style) as f32*distance).round().max(1.0) as u64),from_surface:self.surface,from_cover:self.cover,style}); }
         }
         Sample{surface:self.surface,cover:self.cover,moving:self.travel.is_some(),target_open:self.target_open}
     }
@@ -142,7 +154,7 @@ impl QueueMotion {
             self.value=from+(self.target-from)*eased;
             if t>=1.0 {self.travel=None;}
         }
-        if to!=self.target {self.target=to;self.travel=Some((now,self.value,Duration::from_millis(style.duration_ms(220))));}
+        if to!=self.target {self.target=to;self.travel=Some((now,self.value,Duration::from_millis(queue_duration_ms(style))));}
         (self.value,self.travel.is_some())
     }
 }
@@ -164,13 +176,13 @@ mod tests {
         assert_eq!((open.surface,open.cover,open.moving),(1.0,1.0,false));
         assert_eq!(m.update(t+Duration::from_millis(1620),false,true).surface,0.0);
     }
-    #[test] fn queue_motion_uses_220ms_and_reverses_from_current_value() {
+    #[test] fn queue_motion_uses_elegant_duration_and_reverses_from_current_value() {
         let start=Instant::now();let mut q=QueueMotion::new();
         q.update(start,true,false);
-        let half=q.update(start+Duration::from_millis(110),true,false);
+        let half=q.update(start+Duration::from_millis(170),true,false);
         assert!((half.0-0.5).abs()<0.001);
-        assert_eq!(q.update(start+Duration::from_millis(110),false,false).0,half.0);
-        assert_eq!(q.update(start+Duration::from_millis(330),false,false),(0.0,false));
+        assert_eq!(q.update(start+Duration::from_millis(170),false,false).0,half.0);
+        assert_eq!(q.update(start+Duration::from_millis(510),false,false),(0.0,false));
     }
     #[test] fn shallow_arc_keeps_endpoints_and_square(){
         let a=Frame::new(29.,640.,52.,52.,10.);
@@ -237,10 +249,10 @@ mod tests {
         assert!(elegant.update_with_style(now,true,false,Elegant).moving);
         let mut q=QueueMotion::new();
         q.update_with_style(t,true,false,Bright);
-        let mid=t+Duration::from_millis(79);
+        let mid=t+Duration::from_millis(90);
         let (value,moving)=q.update_with_style(mid,true,false,Bright);
         assert!(moving && (value-0.5).abs()<0.001);
-        assert_eq!(q.update_with_style(t+Duration::from_millis(158),true,false,Bright),(1.,false));
+        assert_eq!(q.update_with_style(t+Duration::from_millis(180),true,false,Bright),(1.,false));
     }
 
 }

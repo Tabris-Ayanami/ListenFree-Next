@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use gpui::{AnyElement, IntoElement, ListState, ParentElement, Pixels, Styled, div, px};
 
 use super::{
-    original_presentation::{LyricSpringParams, LyricSpringState, compute_row_stagger_delay_ms},
+    original_presentation::{LyricSpringParams, LyricSpringState},
     presentation_motion::{lyric_index_from_virtual, virtual_lyric_count},
 };
 
@@ -173,6 +173,40 @@ impl StaggeredRows {
     }
 }
 
+/// AMLL-calibrated fluid row-cascade stagger delay. Slightly tighter and capped
+/// compared to the unbounded QML accumulation so visible lines ripple together
+/// like Apple Music / AMLL without distant rows lagging far behind.
+pub(crate) fn compute_fluid_stagger_delay_ms(
+    first_visible_line: usize,
+    focus_line_index: Option<usize>,
+    row_index: usize,
+    bright: bool,
+) -> f64 {
+    if row_index <= first_visible_line {
+        return 0.0;
+    }
+    let initial_step = if bright { 30.0 } else { 42.0 };
+    let decay = if bright { 1.07 } else { 1.06 };
+    let max_delay = if bright { 240.0 } else { 360.0 };
+    let before_end = match focus_line_index {
+        Some(focus) => focus.min(row_index),
+        None => first_visible_line,
+    };
+    let before_count = before_end.saturating_sub(first_visible_line);
+    let mut delay_ms = (before_count as f64) * initial_step;
+    let after_start = first_visible_line.max(before_end);
+    let after_count = row_index.saturating_sub(after_start);
+    let mut step = initial_step;
+    for _ in 0..after_count.min(128) {
+        delay_ms += step;
+        step /= decay;
+        if delay_ms >= max_delay {
+            return max_delay;
+        }
+    }
+    delay_ms.min(max_delay)
+}
+
 /// Reconstruct the first intersecting line at the requested target from actual
 /// already measured list geometry. Include current/target near rows only, not
 /// the whole lyric sheet; newly created far delegates simply follow the list.
@@ -182,6 +216,7 @@ pub(crate) fn measured_schedule(
     current: Option<usize>,
     from: f64,
     target: f64,
+    bright: bool,
 ) -> Vec<(usize, f64)> {
     let viewport = state.viewport_bounds();
     if viewport.size.height <= px(0.0) || count == 0 {
@@ -227,7 +262,7 @@ pub(crate) fn measured_schedule(
             .map(|(index, real)| {
                 (
                     index,
-                    compute_row_stagger_delay_ms(first_line, current, real),
+                    compute_fluid_stagger_delay_ms(first_line, current, real, bright),
                 )
             })
             .collect()
@@ -283,5 +318,13 @@ mod tests {
     fn original_spacing_preserves_last_anchor() {
         assert_eq!(row_spacing(0, 4), px(18.0));
         assert_eq!(row_spacing(3, 4), px(0.0));
+    }
+    #[test]
+    fn fluid_stagger_scales_by_motion_style_and_stays_bounded() {
+        assert_eq!(compute_fluid_stagger_delay_ms(2, Some(4), 2, false), 0.0);
+        assert_eq!(compute_fluid_stagger_delay_ms(2, Some(4), 3, false), 42.0);
+        assert_eq!(compute_fluid_stagger_delay_ms(2, Some(4), 3, true), 30.0);
+        assert_eq!(compute_fluid_stagger_delay_ms(0, Some(0), 50, false), 360.0);
+        assert_eq!(compute_fluid_stagger_delay_ms(0, Some(0), 50, true), 240.0);
     }
 }

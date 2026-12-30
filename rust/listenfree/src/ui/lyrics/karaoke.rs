@@ -115,8 +115,18 @@ impl LyricPlayhead {
     }
 }
 
+const EMPHASIS_THRESHOLD_MS: f64 = 720.0;
+const ORDINARY_RELEASE_MS: f64 = 380.0;
+const LIFT_MIN_MS: f64 = 260.0;
+const LIFT_MAX_MS: f64 = 780.0;
+const LIFT_EM: f32 = -0.075;
+
 pub(crate) fn progress(word: &LrcWord, position: f64) -> f32 {
     ((position - word.time_ms as f64) / word.duration_ms.max(1) as f64).clamp(0.0, 1.0) as f32
+}
+
+fn lift_span_ms(word: &LrcWord) -> f64 {
+    (word.duration_ms as f64).clamp(LIFT_MIN_MS, LIFT_MAX_MS)
 }
 
 pub(crate) fn visual_changed(
@@ -128,10 +138,8 @@ pub(crate) fn visual_changed(
 ) -> bool {
     (animation && before != after && (effect_window(words, before) || effect_window(words, after)))
         || words.iter().any(|word| {
-            let lift = |position: f64| {
-                ((position - word.time_ms as f64) / word.duration_ms.max(1000) as f64)
-                    .clamp(0.0, 1.0)
-            };
+            let span = lift_span_ms(word);
+            let lift = |position: f64| ((position - word.time_ms as f64) / span).clamp(0.0, 1.0);
             (karaoke && progress(word, before) != progress(word, after))
                 || (animation && lift(before) != lift(after))
         })
@@ -174,9 +182,8 @@ fn vertical_lift(word: &LrcWord, position: f64, focus: f32, animation: bool) -> 
     if !animation {
         return 0.0;
     }
-    let t = ((position - word.time_ms as f64) / word.duration_ms.max(1000) as f64).clamp(0.0, 1.0)
-        as f32;
-    -0.05 * lift_curve(t) * focus.clamp(0.0, 1.0)
+    let t = ((position - word.time_ms as f64) / lift_span_ms(word)).clamp(0.0, 1.0) as f32;
+    LIFT_EM * lift_curve(t) * focus.clamp(0.0, 1.0)
 }
 
 // Original sustained-note grouping, including final-group boost. No
@@ -211,7 +218,8 @@ fn mergeable(text: &str) -> bool {
 }
 fn eligible(text: &str, duration: f64) -> bool {
     let text = text.trim();
-    duration >= 1000.0 && (is_cjk(text) || (2..=7).contains(&text.encode_utf16().count()))
+    duration >= EMPHASIS_THRESHOLD_MS
+        && (is_cjk(text) || (2..=8).contains(&text.encode_utf16().count()))
 }
 fn group_at(words: &[LrcWord], first: usize, last_visible: Option<usize>) -> (usize, AccentGroup) {
     let mut end = first + 1;
@@ -237,27 +245,29 @@ fn group_at(words: &[LrcWord], first: usize, last_visible: Option<usize>) -> (us
         utf16 += word.text.trim().encode_utf16().count();
         emphasized |= eligible(&word.text, word.duration_ms as f64);
     }
-    emphasized |=
-        !is_cjk(words[first].text.trim()) && (2..=7).contains(&utf16) && stop - start >= 1000.0;
+    emphasized |= !is_cjk(words[first].text.trim())
+        && (2..=8).contains(&utf16)
+        && stop - start >= EMPHASIS_THRESHOLD_MS;
     let last = last_visible.is_some_and(|last| first <= last && last < end);
-    let duration = (stop - start).max(1000.0);
-    let strength = duration / 2000.0;
-    let amount =
-        (0.6 * if strength <= 1.0 {
+    let duration = (stop - start).max(EMPHASIS_THRESHOLD_MS);
+    let strength = duration / 1700.0;
+    let amount = (0.68
+        * if strength <= 1.0 {
             strength
         } else {
             strength.sqrt()
-        } * if last { 1.6 } else { 1.0 })
-        .min(1.2);
-    let glow_strength = duration / 3000.0;
+        }
+        * if last { 1.45 } else { 1.0 })
+    .min(1.35);
+    let glow_strength = duration / 2200.0;
     let curve = if glow_strength <= 1.0 {
-        glow_strength.powi(3)
+        glow_strength.powi(2)
     } else {
         glow_strength.sqrt()
     };
-    let glow = (0.5 * amount)
-        .max(0.5 * curve * if last { 1.5 } else { 1.0 })
-        .min(0.8);
+    let glow = (0.58 * amount)
+        .max(0.65 * curve * if last { 1.4 } else { 1.0 })
+        .min(0.94);
     (
         end,
         AccentGroup {
@@ -273,7 +283,8 @@ fn group_at(words: &[LrcWord], first: usize, last_visible: Option<usize>) -> (us
 fn effect_window(words: &[LrcWord], position: f64) -> bool {
     if words.iter().any(|w| {
         let start = w.time_ms as f64;
-        position >= start && position < start + (w.duration_ms as f64 + 320.0).max(1000.0)
+        let tail = (w.duration_ms as f64 + ORDINARY_RELEASE_MS).max(lift_span_ms(w));
+        position >= start && position < start + tail
     }) {
         return true;
     }
@@ -288,7 +299,7 @@ fn effect_window(words: &[LrcWord], position: f64) -> bool {
                     + group.duration
                         * (1.0
                             + group.count.saturating_sub(1) as f64
-                                / (2.5 * group.count.max(1) as f64))
+                                / (2.4 * group.count.max(1) as f64))
         {
             return true;
         }
@@ -355,12 +366,13 @@ impl WordAccent {
         }
         if self.group.emphasized {
             let g = self.group;
-            let step = g.duration / (2.5 * g.count.max(1) as f64);
+            let step = g.duration / (2.4 * g.count.max(1) as f64);
             self.position >= g.start + step * self.offset as f64
                 && self.position
                     < g.start + step * (self.offset + self.count - 1) as f64 + g.duration
         } else {
-            self.position >= self.start && self.position < self.start + self.duration + 320.0
+            self.position >= self.start
+                && self.position < self.start + self.duration + ORDINARY_RELEASE_MS
         }
     }
     fn envelope(self, ordinal: usize, focus: f32) -> f32 {
@@ -371,7 +383,7 @@ impl WordAccent {
             let g = self.group;
             let t = (self.position
                 - g.start
-                - g.duration * (self.offset + ordinal) as f64 / (2.5 * g.count.max(1) as f64))
+                - g.duration * (self.offset + ordinal) as f64 / (2.4 * g.count.max(1) as f64))
                 / g.duration;
             if !(0.0..1.0).contains(&t) {
                 return 0.0;
@@ -383,11 +395,11 @@ impl WordAccent {
             }) * focus
         } else {
             let t = self.position - self.start;
-            if t < 0. || t >= self.duration + 320. {
+            if t < 0. || t >= self.duration + ORDINARY_RELEASE_MS {
                 return 0.0;
             }
-            lift_curve((t / self.duration.clamp(80., 250.)) as f32)
-                * (1. - sampled_curve(((t - self.duration) / 320.) as f32, false))
+            lift_curve((t / self.duration.clamp(80., 210.)) as f32)
+                * (1. - sampled_curve(((t - self.duration) / ORDINARY_RELEASE_MS) as f32, false))
                 * focus
         }
     }
@@ -395,11 +407,11 @@ impl WordAccent {
         let env = self.envelope(ordinal, focus);
         if self.group.emphasized {
             (
-                (self.group.glow * 0.3).clamp(0.16, 0.3),
+                (0.18 + self.group.glow * 0.24).clamp(0.20, 0.42),
                 self.group.glow * env,
             )
         } else {
-            (0.09, 0.16 * env)
+            (0.17, 0.38 * env)
         }
     }
     /// Scale and translation in em; stable shaped advances and atlas keys.
@@ -411,12 +423,12 @@ impl WordAccent {
             let e = self.group.amount * env;
             let ordinal = (self.offset + ordinal) as f32;
             (
-                1.0 + 0.1 * e,
-                (-0.03 * e * (self.group.count as f32 / 2.0 - ordinal)).clamp(-1.0, 1.0),
-                -0.025 * e,
+                1.0 + 0.115 * e,
+                (-0.036 * e * (self.group.count as f32 / 2.0 - ordinal)).clamp(-1.0, 1.0),
+                -0.058 * e,
             )
         } else {
-            (1.0 + 0.015 * env, 0., 0.)
+            (1.0 + 0.055 * env, 0., -0.042 * env)
         }
     }
 }
@@ -526,7 +538,7 @@ impl Element for KaraokeWord {
         cx: &mut App,
     ) {
         let sung = self.foreground.alpha * (0.2 + 0.8 * self.focus);
-        let unsung = self.foreground.alpha * (0.2 + 0.2 * self.focus);
+        let unsung = self.foreground.alpha * (0.2 + 0.24 * self.focus);
         let (sung, unsung) = if !self.karaoke {
             (self.foreground.alpha, self.foreground.alpha)
         } else if self.phase <= 0.0 {
@@ -564,9 +576,9 @@ impl Element for KaraokeWord {
         let baseline = (layout.line_height - line.ascent - line.descent) / 2.0 + line.ascent;
         let mut tint: gpui::Hsla = self.foreground.into_color();
         tint.alpha = 1.0;
-        // Cover the maximum bounded spread, halo radius and scaled word width.
+        // Cover the maximum bounded spread, expanded halo radius and scaled word width.
         // Ordinary short words still have a strictly local paint layer.
-        let padding = layout.font_size * 1.8 + line.width() * 0.06 + px(2.0);
+        let padding = layout.font_size * 2.1 + line.width() * 0.09 + px(4.0);
         let layer =
             Bounds::new(origin, gpui::size(line.width(), layout.line_height)).dilate(padding);
         let trimmed = self.text.trim();
@@ -839,7 +851,7 @@ mod tests {
             enabled: true,
         };
         let (scale, dx, dy) = accent.geometry(0, 1.);
-        assert!(scale > 1.0 && scale <= 1.12);
+        assert!(scale > 1.0 && scale <= 1.16);
         assert!(dx < 0.0 && dy < 0.0);
         assert_eq!(accent.geometry(3, 1.), (1., 0., 0.));
         accent.position = 1500.;
@@ -851,6 +863,23 @@ mod tests {
         assert_eq!(accent.geometry(0, 1.).1, -1.0);
         accent.enabled = false;
         assert_eq!(accent.geometry(0, 1.), (1., 0., 0.));
+
+        // Ordinary active words get crisp pop scale, bounce lift and luminous halo.
+        let ordinary = WordAccent {
+            group: AccentGroup::default(),
+            offset: 0,
+            count: 2,
+            start: 100.,
+            duration: 240.,
+            position: 300.,
+            enabled: true,
+        };
+        let (ord_scale, ord_dx, ord_dy) = ordinary.geometry(0, 1.);
+        assert!(ord_scale > 1.04 && ord_scale <= 1.06);
+        assert_eq!(ord_dx, 0.0);
+        assert!(ord_dy < -0.035);
+        let (ord_radius, ord_alpha) = ordinary.halo(0, 1.);
+        assert!(ord_radius >= 0.16 && ord_alpha >= 0.35);
     }
 
     #[test]
@@ -872,8 +901,8 @@ mod tests {
         assert_eq!(progress(&words[0], 200.0), 0.5);
         assert_eq!(progress(&words[0], 300.0), 1.0);
         assert_eq!(vertical_lift(&words[0], 100.0, 1.0, true), 0.0);
-        assert!(vertical_lift(&words[0], 600.0, 1.0, true) < 0.0);
-        assert_eq!(vertical_lift(&words[0], 1100.0, 1.0, true), -0.05);
+        assert!(vertical_lift(&words[0], 220.0, 1.0, true) < 0.0);
+        assert_eq!(vertical_lift(&words[0], 400.0, 1.0, true), LIFT_EM);
         assert_eq!(vertical_lift(&words[0], 500.0, 1.0, false), 0.0);
     }
 }

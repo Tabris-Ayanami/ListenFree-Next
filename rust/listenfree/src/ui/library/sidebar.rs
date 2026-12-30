@@ -40,8 +40,8 @@ use listenfree_navigation::{
     SIDEBAR_COLLAPSED_INNER_WIDTH, SIDEBAR_CONTENT_MARGIN, SIDEBAR_DISABLED_OPACITY,
     SIDEBAR_ICON_LEFT, SIDEBAR_ICON_SIZE, SIDEBAR_ITEM_GAP, SIDEBAR_ITEM_HEIGHT,
     SIDEBAR_ITEM_RADIUS, SIDEBAR_LABEL_GAP, SIDEBAR_LIST_SPACER_HEIGHT, SIDEBAR_SECTION_HEIGHT,
-    compute_sidebar_target_width, compute_sidebar_visuals, compute_tween_duration_ms,
-    interpolate_sidebar_width, primary_nav_enabled, resolve_initial_sidebar_width,
+    compute_sidebar_target_width, compute_sidebar_visuals, compute_tween_duration_ms_for_style,
+    interpolate_sidebar_width_with_style, primary_nav_enabled, resolve_initial_sidebar_width,
 };
 
 /// Single definition point for `EXPAND_SIDEBAR`, shared by `header.rs` and macOS `sidebar.rs`.
@@ -548,11 +548,7 @@ impl Render for Sidebar {
         } else {
             meliora_ui_core::canvas_background::glass_theme(cx).clone()
         };
-        let sidebar_color = if mosaic || artist_bg || canvas_active {
-            gpui::rgba(0x00000000)
-        } else {
-            theme.background_primary
-        };
+        let sidebar_color = gpui::rgba(0x00000000);
         let current_view = self.nav_model.read(cx).current();
         let two_column = two_column_enabled(cx);
 
@@ -576,11 +572,16 @@ impl Render for Sidebar {
         let target_width =
             compute_sidebar_target_width(collapsed, f32::from(*sidebar_width.read(cx)));
 
+        let bright_motion = crate::ui::util::bright_motion_style(cx);
         if self.last_collapsed != collapsed {
             self.last_collapsed = collapsed;
             let from = f32::from(*animated_sidebar_width.read(cx));
-            let duration_ms = crate::ui::util::motion_duration_ms(cx,
-                compute_tween_duration_ms(from, target_width, reduced_motion_enabled(cx)));
+            let duration_ms = compute_tween_duration_ms_for_style(
+                from,
+                target_width,
+                reduced_motion_enabled(cx),
+                bright_motion,
+            );
             if duration_ms == 0 {
                 self.width_tween = None;
             } else {
@@ -595,11 +596,12 @@ impl Render for Sidebar {
 
         if let Some(tween) = &self.width_tween {
             let elapsed_ms = tween.started_at.elapsed().as_secs_f32() * 1000.0;
-            let (next_width, done) = interpolate_sidebar_width(
+            let (next_width, done) = interpolate_sidebar_width_with_style(
                 tween.from,
                 tween.to,
                 elapsed_ms,
                 tween.duration_ms as f32,
+                bright_motion,
             );
             if done {
                 self.width_tween = None;
@@ -795,25 +797,39 @@ impl Render for Sidebar {
             sidebar_content = sidebar_content.child(account_row);
         }
 
-        // One uninterrupted frosted surface beneath both brand/header and the
-        // navigation + live queue body (`AppShell.qml:835-845`: `sidebarWidth`
-        // 216px expanded / 76px collapsed, no hard 1px solid divider line).
-        use meliora_ui_core::{canvas_background as canvas, glass::Material};
+        // One uninterrupted airy surface beneath both brand/header and the
+        // navigation + live queue body. Use a soft horizontal gradient (slightly
+        // anchored on the left, more transparent on the right) and pure subtle
+        // gaussian blur without a convex bevel edge so the sidebar flows seamlessly
+        // into the main canvas with minimal visual split.
+        use meliora_ui_core::canvas_background as canvas;
         let optical = canvas::artwork_panel_glass(cx);
         let dark_shell = canvas::is_dark_theme(cx);
-        let tint = if artist_bg {
-            gpui::rgba(0x10182038)
+        let dark_canvas = canvas::is_dark_canvas(cx);
+        let (left_tint, right_tint) = if artist_bg {
+            (gpui::rgba(0x10_18_20_34), gpui::rgba(0x10_18_20_08))
         } else if dark_shell {
-            gpui::rgba(0x12_18_22_8c)
+            (gpui::rgba(0x12_18_22_52), gpui::rgba(0x12_18_22_12))
+        } else if dark_canvas && canvas_active {
+            // Light theme over dark cover art: keep dark ink legible while still
+            // staying airy and feathering gently toward the content edge.
+            (gpui::rgba(0xf8_fa_fc_82), gpui::rgba(0xf8_fa_fc_48))
         } else {
-            gpui::rgba(0xf8_fa_fc_bc)
+            (gpui::rgba(0xf8_fa_fc_58), gpui::rgba(0xf8_fa_fc_14))
         };
+        let sidebar_backdrop = gpui::linear_gradient(
+            90.0,
+            gpui::linear_color_stop(left_tint, 0.0),
+            gpui::linear_color_stop(right_tint, 1.0),
+        );
         let sidebar_content = div().relative().w(animated_width).h_full()
             .when(artist_bg || canvas_active || !mosaic, |el| el.child(
                 div().absolute().top(px(-listenfree_navigation::TOOLBAR_HEIGHT))
                     .left_0().right_0().bottom_0()
-                    .when(artist_bg || optical || canvas_active, |d| d.backdrop_filter(Material::Panel.filters()))
-                    .bg(tint)
+                    .when(artist_bg || optical || canvas_active, |d| {
+                        d.backdrop_filter(vec![gpui::Filter::Blur(px(5.0))])
+                    })
+                    .bg(sidebar_backdrop)
             ))
             .child(sidebar_content);
         div()
