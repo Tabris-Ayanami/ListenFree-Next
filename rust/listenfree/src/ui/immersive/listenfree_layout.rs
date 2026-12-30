@@ -98,14 +98,14 @@ pub(super) fn classic_volume_icon_level(volume: f64) -> u8 {
     rounded.clamp(0.0, 2.0) as u8
 }
 
-/// Unscaled width of the 5-button ListenFree Classic transport row:
-/// Mode(40) + gap(10) + Prev(48) + gap(10) + Play(64) + gap(10) + Next(48) + gap(10) + EQ(40) = 280.
-const UNSCALED_TRANSPORT_WIDTH: f32 = 40.0 + 48.0 + 64.0 + 48.0 + 40.0 + 4.0 * 10.0;
+/// Unscaled width of the compact 5-button Classic transport row:
+/// Mode(32) + gap(8) + Prev(38) + gap(8) + Play(50) + gap(8) + Next(38) + gap(8) + EQ(32) = 222.
+const UNSCALED_TRANSPORT_WIDTH: f32 = 32.0 + 38.0 + 50.0 + 38.0 + 32.0 + 4.0 * 8.0;
 const RIGHT_UTILITY_RESERVE: f32 = 54.0;
-const COVER_SIDE_MARGIN: f32 = 12.0;
+const COVER_SIDE_MARGIN: f32 = 10.0;
 
-/// Compute ListenFree Classic double-column geometry for a `(width, height)`
-/// logical-pixel viewport.
+/// Compute refined compact Classic double-column geometry (inspired by AM-Light
+/// balanced split proportions) for a `(width, height)` logical-pixel viewport.
 pub(super) fn compute_classic_layout(width: f32, height: f32) -> ClassicNowPlayingLayout {
     let w = clean_dim(width);
     let h = clean_dim(height);
@@ -114,29 +114,27 @@ pub(super) fn compute_classic_layout(width: f32, height: f32) -> ClassicNowPlayi
     let horizontal_inset = (w * 0.0825).clamp(32.0, 144.0);
     let content_width = (w - 2.0 * horizontal_inset).clamp(0.0, 1600.0);
     let content_left = (w - content_width) / 2.0;
-    let column_gap = (w * 0.06).clamp(48.0, 112.0);
-    let left_column_width = ((content_width - column_gap) * 0.41).max(0.0);
+    let column_gap = (w * 0.06).clamp(44.0, 108.0);
+    let left_column_width = ((content_width - column_gap) * 0.34).max(0.0);
 
-    let top_inset = (h * 0.09).clamp(48.0, 96.0);
-    let bottom_inset = (h * 0.09).clamp(62.0, 96.0);
+    let top_inset = (h * 0.095).clamp(48.0, 96.0);
+    let bottom_inset = (h * 0.095).clamp(56.0, 96.0);
     let available_height = (h - top_inset - bottom_inset).max(0.0);
 
-    let title_font_size = 22.0 * control_scale;
-    let subtitle_font_size = (12.0 * control_scale).max(10.5);
+    let title_font_size = 18.5 * control_scale;
+    let subtitle_font_size = (11.5 * control_scale).max(10.0);
     let min_title_h = title_font_size * 1.2 + subtitle_font_size * 1.25 + 2.0;
-    let title_area_height = (44.0 * control_scale).max(min_title_h);
-    let title_top_gap = 20.0 * control_scale;
+    let title_area_height = (38.0 * control_scale).max(min_title_h);
+    let title_top_gap = 16.0 * control_scale;
     let progress_top_gap = 8.0 * control_scale;
-    let progress_height = 16.0 * control_scale;
+    let progress_height = 14.0 * control_scale;
     let time_top_gap = 2.0 * control_scale;
-    let time_height = 16.0 * control_scale;
-    let transport_top_gap = 20.0 * control_scale;
-    let volume_top_gap = 24.0 * control_scale;
-    let volume_height = 30.0 * control_scale;
+    let time_height = 14.0 * control_scale;
+    let transport_top_gap = 14.0 * control_scale;
+    let volume_top_gap = 16.0 * control_scale;
+    let volume_height = 24.0 * control_scale;
 
-    // Matches NowPlayingPage.qml `244 * controlScale` (with a small floor when
-    // subtitle readability clamp lifts `title_area_height` by ~2px at 0.75 scale).
-    let raw_controls_height = 244.0 * control_scale;
+    let raw_controls_height = 196.0 * control_scale;
     let summed_controls_height = title_top_gap
         + title_area_height
         + progress_top_gap
@@ -144,13 +142,15 @@ pub(super) fn compute_classic_layout(width: f32, height: f32) -> ClassicNowPlayi
         + time_top_gap
         + time_height
         + transport_top_gap
-        + 64.0 * control_scale
+        + 50.0 * control_scale
         + volume_top_gap
         + volume_height;
     let controls_height = raw_controls_height.max(summed_controls_height);
 
+    let cover_cap = (w * 0.238).min(h * 0.39).clamp(150.0, 320.0);
     let cover_size = (left_column_width - COVER_SIDE_MARGIN)
         .min(available_height - controls_height)
+        .min(cover_cap)
         .max(0.0)
         .floor();
 
@@ -160,8 +160,7 @@ pub(super) fn compute_classic_layout(width: f32, height: f32) -> ClassicNowPlayi
     let lyrics_height = (h - lyrics_y).max(0.0);
 
     // Defensive widening & scaling for ultra-narrow windows where `cover_size`
-    // dips below the 5-button transport row width. On standard viewports
-    // (`>= 720px`), `controls_width == cover_size` and `transport_scale == control_scale`.
+    // dips below the compact 5-button transport row width.
     let standard_panel_x =
         content_left + ((left_column_width - cover_size - COVER_SIDE_MARGIN) / 2.0).max(0.0);
     let desired_transport_w = UNSCALED_TRANSPORT_WIDTH * control_scale;
@@ -189,10 +188,10 @@ pub(super) fn compute_classic_layout(width: f32, height: f32) -> ClassicNowPlayi
         control_scale
     };
 
-    let mode_button_size = 40.0 * transport_scale;
-    let skip_button_size = 48.0 * transport_scale;
-    let play_button_size = 64.0 * transport_scale;
-    let transport_gap = 10.0 * transport_scale;
+    let mode_button_size = 32.0 * transport_scale;
+    let skip_button_size = 38.0 * transport_scale;
+    let play_button_size = 50.0 * transport_scale;
+    let transport_gap = 8.0 * transport_scale;
 
     let actual_controls_height = title_top_gap
         + title_area_height
@@ -217,12 +216,12 @@ pub(super) fn compute_classic_layout(width: f32, height: f32) -> ClassicNowPlayi
     } else {
         controls_width
     };
-    let title_action_size = (32.0 * control_scale).max(24.0);
-    let title_action_gap = (8.0 * control_scale).max(4.0);
+    let title_action_size = (28.0 * control_scale).max(22.0);
+    let title_action_gap = (6.0 * control_scale).max(4.0);
 
-    let volume_icon_size = (20.0 * control_scale).max(18.0);
-    let volume_gap = (14.0 * control_scale).max(6.0);
-    let volume_label_width = (30.0 * control_scale).max(28.0);
+    let volume_icon_size = (17.0 * control_scale).max(15.0);
+    let volume_gap = (10.0 * control_scale).max(6.0);
+    let volume_label_width = (28.0 * control_scale).max(24.0);
 
     ClassicNowPlayingLayout {
         viewport_width: w,
@@ -239,7 +238,7 @@ pub(super) fn compute_classic_layout(width: f32, height: f32) -> ClassicNowPlayi
         available_height,
         controls_height,
         cover_size,
-        cover_corner_radius: 20.0,
+        cover_corner_radius: 18.0,
         panel_x,
         panel_y,
         controls_width,
@@ -478,25 +477,25 @@ mod tests {
         approx_eq(ref_layout.control_scale, 1.0);
         approx_eq(ref_layout.horizontal_inset, 1066.0 * 0.0825);
         approx_eq(ref_layout.column_gap, 1066.0 * 0.06);
-        approx_eq(ref_layout.controls_height, 244.0);
+        assert!(ref_layout.cover_size >= 220.0 && ref_layout.cover_size <= 270.0);
         assert_eq!(ref_layout.controls_width, ref_layout.cover_size);
         approx_eq(ref_layout.transport_scale, 1.0);
         assert!(!ref_layout.is_narrow);
 
-        // 2560x1600 target display
+        // 2560x1600 target display: compact refined left panel leaves spacious lyrics column
         let hi_res = compute_classic_layout(2560.0, 1600.0);
         approx_eq(hi_res.control_scale, 1.25);
         approx_eq(hi_res.horizontal_inset, 144.0);
         approx_eq(hi_res.content_width, 1600.0);
         approx_eq(hi_res.content_left, 480.0);
-        approx_eq(hi_res.column_gap, 112.0);
-        approx_eq(hi_res.left_column_width, (1600.0 - 112.0) * 0.41);
+        approx_eq(hi_res.column_gap, 108.0);
+        approx_eq(hi_res.left_column_width, (1600.0 - 108.0) * 0.34);
         approx_eq(hi_res.top_inset, 96.0);
         approx_eq(hi_res.bottom_inset, 96.0);
-        approx_eq(hi_res.cover_size, 598.0);
+        approx_eq(hi_res.cover_size, 320.0);
         approx_eq(
             hi_res.lyrics_x,
-            480.0 + hi_res.left_column_width + 112.0 * 0.82,
+            480.0 + hi_res.left_column_width + 108.0 * 0.82,
         );
         approx_eq(hi_res.lyrics_width, 2560.0 - hi_res.lyrics_x - 54.0);
         assert_eq!(hi_res.controls_width, hi_res.cover_size);
@@ -507,10 +506,9 @@ mod tests {
         approx_eq(min_win.horizontal_inset, 66.0);
         approx_eq(min_win.content_width, 668.0);
         approx_eq(min_win.column_gap, 48.0);
-        approx_eq(min_win.left_column_width, (668.0 - 48.0) * 0.41);
-        approx_eq(min_win.cover_size, 242.0);
-        assert_eq!(min_win.controls_width, min_win.cover_size);
-        assert!(min_win.lyrics_width > 350.0);
+        approx_eq(min_win.left_column_width, (668.0 - 48.0) * 0.34);
+        assert!(min_win.cover_size >= 180.0 && min_win.cover_size <= 210.0);
+        assert!(min_win.lyrics_width > 390.0);
     }
 
     #[test]
@@ -766,15 +764,14 @@ mod tests {
     }
 
     #[test]
-    fn classic_transport_glyph_sizes_match_qml_at_target_viewports() {
-        // NowPlayingPage.qml controlScale = clamp(min(w/1066, h/709), 0.75, 1.25)
+    fn classic_transport_glyph_sizes_match_compact_proportions_at_target_viewports() {
+        // controlScale = clamp(min(w/1066, h/709), 0.75, 1.25)
         // RoundIconButton.qml glyphSize = diameter * 0.52
-        // Note: existing compute_classic_layout keeps volume_icon_size.max(18.0) unchanged.
         let cases = [
-            // (w, h, expected_scale, expected_vol_icon_in_existing_layout)
-            (800.0, 600.0, 800.0 / 1066.0, 18.0),
-            (1000.0, 660.0, 660.0 / 709.0, 20.0 * (660.0 / 709.0)),
-            (2560.0, 1600.0, 1.25, 25.0),
+            // (w, h, expected_scale, expected_vol_icon)
+            (800.0, 600.0, 800.0 / 1066.0, 15.0),
+            (1000.0, 660.0, 660.0 / 709.0, 17.0 * (660.0 / 709.0)),
+            (2560.0, 1600.0, 1.25, 17.0 * 1.25),
         ];
 
         for (w, h, scale, expected_vol_icon) in cases {
@@ -782,9 +779,9 @@ mod tests {
             approx_eq(l.control_scale, scale);
             approx_eq(l.transport_scale, scale);
 
-            let mode_d = 40.0 * scale;
-            let skip_d = 48.0 * scale;
-            let play_d = 64.0 * scale;
+            let mode_d = 32.0 * scale;
+            let skip_d = 38.0 * scale;
+            let play_d = 50.0 * scale;
 
             approx_eq(l.mode_button_size, mode_d);
             approx_eq(l.skip_button_size, skip_d);

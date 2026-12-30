@@ -18,11 +18,142 @@ pub struct LrcLine {
     /// 时间戳，单位毫秒。
     pub time_ms: u64,
     pub text: SharedString,
-    /// 可选的译文，由 KRC 解析填充（`[language:]` 块）。
+    /// 可选的译文，由 KRC / TTML / 副轨解析填充。
     pub translation: Option<SharedString>,
     pub romanization: Option<SharedString>,
     /// 逐字卡拉OK 时间；普通 LRC 行为空。
     pub words: Vec<LrcWord>,
+    /// 对唱 / 双声部第二声部标志（Apple Music / AMLL `isDuet` / `ttm:agent="v2"` / `v2:`）。
+    /// 当整首歌存在对唱行时，主声部居左、第二声部居右交替呈现。
+    pub is_duet: bool,
+    /// 和声 / 背景人声行（TTML `ttm:role="x-bg"`）。
+    pub is_bg: bool,
+}
+
+/// Strip leading `v1:` / `v2:` Enhanced-LRC duet agent tags and infer explicit
+/// 2-speaker duet lines (e.g. `男：`/`女：`, `A：`/`B：`, recurring `SingerA：`/`SingerB：`)
+/// while ignoring metadata prefixes (`作词：`/`作曲：`/`编曲：` etc.).
+fn apply_duet_annotations(lines: &mut [LrcLine]) {
+    let mut explicit_agent = false;
+    for line in lines.iter_mut() {
+        let trimmed = line.text.trim_start();
+        let prefix_info = if let Some(rest) = trimmed
+            .strip_prefix("v2:")
+            .or_else(|| trimmed.strip_prefix("V2:"))
+            .or_else(|| trimmed.strip_prefix("v2："))
+            .or_else(|| trimmed.strip_prefix("V2："))
+        {
+            Some((true, trimmed.len() - rest.trim_start().len(), rest.trim_start().to_owned()))
+        } else if let Some(rest) = trimmed
+            .strip_prefix("v1:")
+            .or_else(|| trimmed.strip_prefix("V1:"))
+            .or_else(|| trimmed.strip_prefix("v1："))
+            .or_else(|| trimmed.strip_prefix("V1："))
+        {
+            Some((false, trimmed.len() - rest.trim_start().len(), rest.trim_start().to_owned()))
+        } else {
+            None
+        };
+        if let Some((is_v2, stripped_bytes, cleaned)) = prefix_info {
+            explicit_agent = true;
+            line.is_duet = is_v2;
+            line.text = cleaned.into();
+            if !line.words.is_empty() {
+                let mut drop_bytes = stripped_bytes;
+                let mut remove_count = 0usize;
+                for w in &mut line.words {
+                    if drop_bytes == 0 {
+                        break;
+                    }
+                    if w.text.len() <= drop_bytes {
+                        drop_bytes -= w.text.len();
+                        remove_count += 1;
+                    } else if w.text.is_char_boundary(drop_bytes) {
+                        w.text = SharedString::from(w.text[drop_bytes..].to_owned());
+                        drop_bytes = 0;
+                    } else {
+                        break;
+                    }
+                }
+                if remove_count > 0 {
+                    line.words.drain(0..remove_count);
+                }
+            }
+        }
+    }
+    if explicit_agent || lines.iter().any(|l| l.is_duet) {
+        return;
+    }
+
+    // Detect genuine 2-singer LRC speaker prefixes (e.g. `男：` / `女：` or `歌手A：` / `歌手B：`).
+    const META_SPEAKERS: &[&str] = &[
+        "词", "曲", "作词", "作曲", "编曲", "演唱", "制作", "制作人", "混音", "母带",
+        "录音", "监制", "出品", "发行", "统筹", "和声", "合声", "吉他", "贝斯", "鼓",
+        "钢琴", "弦乐", "策划", "文案", "美工", "题字", "封面", "合", "合唱", "齐",
+        "齐唱", "众", "all", "chorus", "both",
+    ];
+    let extract_speaker = |text: &str| -> Option<String> {
+        let t = text.trim();
+        let (sep_idx, sep_len) = t
+            .find('：')
+            .map(|i| (i, '：'.len_utf8()))
+            .or_else(|| t.find(':').map(|i| (i, 1)))?;
+        let head = t[..sep_idx].trim();
+        let body = t[sep_idx + sep_len..].trim();
+        if head.is_empty() || body.is_empty() {
+            return None;
+        }
+        let chars = head.chars().count();
+        if chars == 0 || chars > 8 {
+            return None;
+        }
+        let lower = head.to_ascii_lowercase();
+        if META_SPEAKERS.iter().any(|&m| m == head || m == lower) {
+            return None;
+        }
+        Some(head.to_owned())
+    };
+
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for line in lines.iter() {
+        if let Some(sp) = extract_speaker(&line.text) {
+            if let Some(entry) = counts.iter_mut().find(|(k, _)| k == &sp) {
+                entry.1 += 1;
+            } else {
+                counts.push((sp, 1));
+            }
+        }
+    }
+    let recurring: Vec<&str> = counts
+        .iter()
+        .filter(|(_, c)| *c >= 2)
+        .map(|(k, _)| k.as_str())
+        .collect();
+    if recurring.len() == 2 {
+        let secondary = recurring[1].to_owned();
+        let primary = recurring[0].to_owned();
+        let mut active_duet = false;
+        for line in lines.iter_mut() {
+            let trimmed = line.text.trim();
+            if trimmed.starts_with("合：")
+                || trimmed.starts_with("合:")
+                || trimmed.starts_with("合唱：")
+                || trimmed.starts_with("合唱:")
+            {
+                active_duet = false;
+                line.is_duet = false;
+                continue;
+            }
+            if let Some(sp) = extract_speaker(trimmed) {
+                if sp == secondary {
+                    active_duet = true;
+                } else if sp == primary {
+                    active_duet = false;
+                }
+            }
+            line.is_duet = active_duet;
+        }
+    }
 }
 
 /// All playback cursors use the last row at or before the clock. As in
@@ -54,6 +185,7 @@ pub(super) fn focus_rows(mut lines: Vec<LrcLine>) -> Vec<LrcLine> {
         }
         true
     });
+    apply_duet_annotations(&mut lines);
     lines
 }
 
@@ -186,6 +318,8 @@ fn parse_lrc_line_inner(line: &str) -> Option<(Vec<LrcLine>, bool)> {
                     words,
                     translation: None,
                     romanization: None,
+                    is_duet: false,
+                    is_bg: false,
                 }],
                 open_final,
             ));
@@ -206,6 +340,8 @@ fn parse_lrc_line_inner(line: &str) -> Option<(Vec<LrcLine>, bool)> {
                 translation: None,
                 romanization: None,
                 words: Vec::new(),
+                is_duet: false,
+                is_bg: false,
             })
             .collect(),
         false,
@@ -381,6 +517,8 @@ pub fn parse_lxlyric(content: &str) -> Option<Vec<LrcLine>> {
                 translation: None,
                 romanization: None,
                 words,
+                is_duet: false,
+                is_bg: false,
             });
         } else {
             result.push(LrcLine {
@@ -389,6 +527,8 @@ pub fn parse_lxlyric(content: &str) -> Option<Vec<LrcLine>> {
                 translation: None,
                 romanization: None,
                 words: Vec::new(),
+                is_duet: false,
+                is_bg: false,
             });
         }
     }
@@ -458,6 +598,8 @@ pub fn parse_yrc(content: &str) -> Option<Vec<LrcLine>> {
                 translation: None,
                 romanization: None,
                 words: Vec::new(),
+                is_duet: false,
+                is_bg: false,
             });
             continue;
         }
@@ -493,6 +635,8 @@ pub fn parse_yrc(content: &str) -> Option<Vec<LrcLine>> {
                 translation: None,
                 romanization: None,
                 words,
+                is_duet: false,
+                is_bg: false,
             });
         } else {
             lines.push(LrcLine {
@@ -501,6 +645,8 @@ pub fn parse_yrc(content: &str) -> Option<Vec<LrcLine>> {
                 translation: None,
                 romanization: None,
                 words: Vec::new(),
+                is_duet: false,
+                is_bg: false,
             });
         }
     }
@@ -639,6 +785,8 @@ pub fn parse_qrc(content: &str) -> Option<Vec<LrcLine>> {
                 translation: None,
                 romanization: None,
                 words,
+                is_duet: false,
+                is_bg: false,
             });
         } else {
             lines.push(LrcLine {
@@ -647,6 +795,8 @@ pub fn parse_qrc(content: &str) -> Option<Vec<LrcLine>> {
                 translation: None,
                 romanization: None,
                 words: Vec::new(),
+                is_duet: false,
+                is_bg: false,
             });
         }
     }
@@ -723,7 +873,7 @@ pub(crate) fn parse_kuwo_timed(content: &str) -> Option<Vec<LrcLine>> {
                 words.push(LrcWord {time_ms,duration_ms:duration,text:text.into()});
             }
             has_words |= !words.is_empty();
-            rows.push(LrcLine {time_ms:start,text:line_text.trim().into(),translation:None,romanization:None,words});
+            rows.push(LrcLine {time_ms:start,text:line_text.trim().into(),translation:None,romanization:None,words,is_duet:false,is_bg:false});
         }
     }
     // Do not misrepresent an empty or malformed encrypted file as karaoke.
@@ -828,6 +978,321 @@ pub(crate) fn parse_awlrc_bundle(content: &str) -> Option<Vec<LrcLine>> {
 /// Attach the provider's independent LRC streams only at the exact original
 /// timestamp. A missing translation/reading is not guessed or moved to a
 /// different line. Explicit tracks take priority over flattened auxiliary rows.
+/// Parse a TTML timestamp (`HH:MM:SS.mmm`, `MM:SS.mmm`, `SS.mmm`, or `12.3s`) into ms.
+fn parse_ttml_time_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(sec_str) = s.strip_suffix('s') {
+        let secs: f64 = sec_str.trim().parse().ok()?;
+        return (secs.is_finite() && secs >= 0.0).then_some((secs * 1000.0).round() as u64);
+    }
+    let parts: Vec<&str> = s.split(':').collect();
+    let parse_sec_ms = |part: &str| -> Option<u64> {
+        let (sec, frac) = part.split_once('.').unwrap_or((part, ""));
+        let s_val: u64 = sec.trim().parse().ok()?;
+        let ms = match frac.len() {
+            0 => 0,
+            1 => frac.parse::<u64>().ok()? * 100,
+            2 => frac.parse::<u64>().ok()? * 10,
+            _ => frac[..3].parse::<u64>().ok()?,
+        };
+        Some(s_val.saturating_mul(1000).saturating_add(ms))
+    };
+    match parts.as_slice() {
+        [s_part] => parse_sec_ms(s_part),
+        [m_part, s_part] => {
+            let mins: u64 = m_part.trim().parse().ok()?;
+            Some(mins.saturating_mul(60_000).saturating_add(parse_sec_ms(s_part)?))
+        }
+        [h_part, m_part, s_part] => {
+            let hrs: u64 = h_part.trim().parse().ok()?;
+            let mins: u64 = m_part.trim().parse().ok()?;
+            Some(
+                hrs.saturating_mul(3_600_000)
+                    .saturating_add(mins.saturating_mul(60_000))
+                    .saturating_add(parse_sec_ms(s_part)?),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn extract_ttml_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    let mut rest = attrs;
+    while let Some(pos) = rest.find(name) {
+        let boundary_ok = pos == 0
+            || rest[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace() || c == '<');
+        let after = &rest[pos + name.len()..];
+        let trimmed = after.trim_start();
+        if boundary_ok && let Some(val_rest) = trimmed.strip_prefix('=') {
+            let val_rest = val_rest.trim_start();
+            let quote = val_rest.chars().next()?;
+            if quote == '"' || quote == '\'' {
+                let inner = &val_rest[1..];
+                let end = inner.find(quote)?;
+                return Some(&inner[..end]);
+            }
+        }
+        rest = after;
+    }
+    None
+}
+
+fn strip_ttml_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    unescape_xml_entities(&out)
+}
+
+/// Native dependency-free parser for Apple Music / AMLL TTML synchronized lyrics:
+/// supports `<p begin end ttm:agent="v2">` duet separation, syllable `<span>` word
+/// timing, inline & header `<translations>` / `x-translation`, `x-roman`, and `x-bg`.
+pub fn parse_ttml(content: &str) -> Option<Vec<LrcLine>> {
+    if content.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let src = content.trim_start_matches('\u{feff}');
+    let tt_open = src.find("<tt")?;
+    let tt_gt = src[tt_open..].find('>')?;
+    let tt_head = &src[tt_open..tt_open + tt_gt + 1];
+    if extract_ttml_attr(tt_head, "itunes:timing")
+        .is_some_and(|v| v.eq_ignore_ascii_case("none"))
+    {
+        return None;
+    }
+
+    // Collect optional header `<translations>...<text for="L1">...</text></translations>`.
+    let mut header_translations: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    if let Some(tr_start) = src.find("<translations")
+        && let Some(tr_end_rel) = src[tr_start..].find("</translations>")
+    {
+        let block = &src[tr_start..tr_start + tr_end_rel];
+        let mut cursor = 0usize;
+        while let Some(rel) = block[cursor..].find("<text") {
+            let tag_start = cursor + rel;
+            let Some(gt) = block[tag_start..].find('>') else { break; };
+            let head = &block[tag_start..tag_start + gt + 1];
+            let body_start = tag_start + gt + 1;
+            let Some(close_rel) = block[body_start..].find("</text>") else { break; };
+            let body = &block[body_start..body_start + close_rel];
+            if let Some(key) = extract_ttml_attr(head, "for") {
+                let text = strip_ttml_tags(body).trim().to_owned();
+                if !key.is_empty() && !text.is_empty() {
+                    header_translations.entry(key.to_owned()).or_insert(text);
+                }
+            }
+            cursor = body_start + close_rel + "</text>".len();
+        }
+    }
+
+    let mut primary_agent: Option<String> = None;
+    let mut lines: Vec<LrcLine> = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel_p) = src[cursor..].find("<p") {
+        let p_start = cursor + rel_p;
+        let next_ch = src[p_start + 2..].chars().next();
+        if !matches!(next_ch, Some(c) if c.is_whitespace() || c == '>') {
+            cursor = p_start + 2;
+            continue;
+        }
+        let Some(p_gt) = src[p_start..].find('>') else { break; };
+        let p_attrs = &src[p_start + 2..p_start + p_gt];
+        let body_start = p_start + p_gt + 1;
+        let Some(p_close_rel) = src[body_start..].find("</p>") else { break; };
+        let p_body = &src[body_start..body_start + p_close_rel];
+        cursor = body_start + p_close_rel + "</p>".len();
+
+        let Some(p_begin) = extract_ttml_attr(p_attrs, "begin").and_then(parse_ttml_time_ms) else {
+            continue;
+        };
+        let p_end = extract_ttml_attr(p_attrs, "end")
+            .and_then(parse_ttml_time_ms)
+            .or_else(|| {
+                extract_ttml_attr(p_attrs, "dur")
+                    .and_then(parse_ttml_time_ms)
+                    .map(|d| p_begin.saturating_add(d))
+            });
+        let agent = extract_ttml_attr(p_attrs, "ttm:agent");
+        let is_duet = if let Some(ag) = agent {
+            if ag == "v2" || ag == "v2000" {
+                true
+            } else if let Some(prim) = &primary_agent {
+                prim != ag
+            } else {
+                primary_agent = Some(ag.to_owned());
+                false
+            }
+        } else {
+            false
+        };
+        let itunes_key = extract_ttml_attr(p_attrs, "itunes:key");
+
+        let mut words: Vec<LrcWord> = Vec::new();
+        let mut main_text = String::new();
+        let mut translation = itunes_key
+            .and_then(|k| header_translations.get(k).cloned());
+        let mut romanization: Option<String> = None;
+        let mut bg_line: Option<LrcLine> = None;
+
+        // Scan child `<span>` tags & literal whitespace/text between spans.
+        let mut s_cur = 0usize;
+        while s_cur < p_body.len() {
+            let Some(rel_lt) = p_body[s_cur..].find("<span") else {
+                let tail = strip_ttml_tags(&p_body[s_cur..]);
+                if !tail.is_empty() {
+                    if let Some(last) = words.last_mut() && tail.chars().all(char::is_whitespace) {
+                        let mut owned = last.text.to_string();
+                        owned.push_str(&tail);
+                        last.text = owned.into();
+                        main_text.push_str(&tail);
+                    } else if words.is_empty() {
+                        main_text.push_str(&tail);
+                    }
+                }
+                break;
+            };
+            let span_start = s_cur + rel_lt;
+            let between = strip_ttml_tags(&p_body[s_cur..span_start]);
+            if !between.is_empty() {
+                if let Some(last) = words.last_mut() && between.chars().all(char::is_whitespace) {
+                    let mut owned = last.text.to_string();
+                    owned.push_str(&between);
+                    last.text = owned.into();
+                    main_text.push_str(&between);
+                } else if words.is_empty() {
+                    main_text.push_str(&between);
+                }
+            }
+            let Some(span_gt) = p_body[span_start..].find('>') else { break; };
+            let span_head = &p_body[span_start..span_start + span_gt + 1];
+            let span_attrs = &p_body[span_start + 5..span_start + span_gt];
+            let inner_start = span_start + span_gt + 1;
+            if span_head.trim_end().ends_with("/>") {
+                s_cur = inner_start;
+                continue;
+            }
+            let mut depth = 1i32;
+            let mut scan = inner_start;
+            let mut inner_end = p_body.len();
+            while scan < p_body.len() {
+                if let Some(lt_r) = p_body[scan..].find('<') {
+                    let tag_pos = scan + lt_r;
+                    let Some(gt_r) = p_body[tag_pos..].find('>') else { break; };
+                    let tag = &p_body[tag_pos..tag_pos + gt_r + 1];
+                    if tag.starts_with("<span") && !tag.trim_end().ends_with("/>") {
+                        depth += 1;
+                    } else if tag.starts_with("</span") {
+                        depth -= 1;
+                        if depth == 0 {
+                            inner_end = tag_pos;
+                            scan = tag_pos + gt_r + 1;
+                            break;
+                        }
+                    }
+                    scan = tag_pos + gt_r + 1;
+                } else {
+                    break;
+                }
+            }
+            let inner = &p_body[inner_start..inner_end];
+            s_cur = scan;
+
+            let role = extract_ttml_attr(span_attrs, "ttm:role")
+                .or_else(|| extract_ttml_attr(span_attrs, "role"))
+                .unwrap_or("");
+            match role {
+                "x-translation" => {
+                    let tr = strip_ttml_tags(inner).trim().to_owned();
+                    if !tr.is_empty() {
+                        translation = Some(tr);
+                    }
+                }
+                "x-roman" => {
+                    let rom = strip_ttml_tags(inner).trim().to_owned();
+                    if !rom.is_empty() {
+                        romanization = Some(rom);
+                    }
+                }
+                "x-bg" => {
+                    let bg_text = strip_ttml_tags(inner).trim().to_owned();
+                    let bg_begin = extract_ttml_attr(span_attrs, "begin")
+                        .and_then(parse_ttml_time_ms)
+                        .unwrap_or(p_begin);
+                    if !bg_text.is_empty() {
+                        bg_line = Some(LrcLine {
+                            time_ms: bg_begin,
+                            text: bg_text.into(),
+                            translation: None,
+                            romanization: None,
+                            words: Vec::new(),
+                            is_duet,
+                            is_bg: true,
+                        });
+                    }
+                }
+                _ => {
+                    let w_text = strip_ttml_tags(inner);
+                    if let Some(w_begin) =
+                        extract_ttml_attr(span_attrs, "begin").and_then(parse_ttml_time_ms)
+                    {
+                        let w_end = extract_ttml_attr(span_attrs, "end")
+                            .and_then(parse_ttml_time_ms)
+                            .or(p_end)
+                            .unwrap_or(w_begin.saturating_add(300));
+                        if !w_text.is_empty() {
+                            main_text.push_str(&w_text);
+                            words.push(LrcWord {
+                                time_ms: w_begin,
+                                duration_ms: w_end.saturating_sub(w_begin),
+                                text: w_text.into(),
+                            });
+                        }
+                    } else if !w_text.is_empty() {
+                        main_text.push_str(&w_text);
+                    }
+                }
+            }
+        }
+
+        let clean_text = main_text.trim().to_owned();
+        if !clean_text.is_empty() {
+            lines.push(LrcLine {
+                time_ms: p_begin,
+                text: clean_text.into(),
+                translation: translation.map(SharedString::from),
+                romanization: romanization.map(SharedString::from),
+                words,
+                is_duet,
+                is_bg: false,
+            });
+            if let Some(bg) = bg_line {
+                lines.push(bg);
+            }
+        }
+    }
+
+    if lines.is_empty() {
+        return None;
+    }
+    lines.sort_by_key(|row| (row.time_ms, row.is_bg));
+    Some(lines)
+}
+
 #[cfg(feature = "online_sources")]
 pub(crate) fn parse_authorized_lyrics(
     lyrics: &meliora_core::online_sources::lx_resolver::LxLyrics,
@@ -836,12 +1301,14 @@ pub(crate) fn parse_authorized_lyrics(
         .word_timing
         .as_deref()
         .and_then(|text| {
-            parse_kuwo_timed(text)
+            parse_ttml(text)
+                .or_else(|| parse_kuwo_timed(text))
                 .or_else(|| parse_lxlyric(text))
                 .or_else(|| parse_yrc(text))
                 .or_else(|| parse_qrc(text))
                 .or_else(|| super::krc::parse_krc(text))
         })
+        .or_else(|| parse_ttml(&lyrics.lyric))
         .or_else(|| parse_awlrc_bundle(&lyrics.lyric))
         .or_else(|| parse_kuwo_timed(&lyrics.lyric))
         .or_else(|| parse_lxlyric(&lyrics.lyric))
@@ -1080,6 +1547,45 @@ pub fn interpolate_missing_words(lines: &mut [LrcLine]) {
 #[cfg(test)]
 mod tests {
     use super::{interpolate_missing_words, parse_lrc, parse_lrc_line, parse_time_tag};
+
+    #[test]
+    fn ttml_and_lrc_duet_annotations_split_left_and_right_voices() {
+        let ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+  <body><div>
+    <p begin="00:01.000" end="00:03.000" ttm:agent="v1">
+      <span begin="00:01.000" end="00:02.000">逃げる様に</span>
+      <span begin="00:02.000" end="00:03.000">隠れる様に</span>
+      <span ttm:role="x-translation">仿佛逃避般躲藏着</span>
+    </p>
+    <p begin="00:03.500" end="00:05.500" ttm:agent="v2">
+      <span begin="00:03.500" end="00:05.500">どんな物語にでも出来る</span>
+    </p>
+  </div></body>
+</tt>"#;
+        let parsed = super::parse_ttml(ttml).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert!(!parsed[0].is_duet);
+        assert!(parsed[1].is_duet);
+        assert_eq!(parsed[0].words.len(), 2);
+        assert_eq!(parsed[0].translation.as_deref(), Some("仿佛逃避般躲藏着"));
+
+        let lrc_v = parse_lrc("[00:01.00]v1: Left voice\n[00:03.00]v2: Right voice").unwrap();
+        assert!(!lrc_v[0].is_duet);
+        assert_eq!(lrc_v[0].text.as_ref(), "Left voice");
+        assert!(lrc_v[1].is_duet);
+        assert_eq!(lrc_v[1].text.as_ref(), "Right voice");
+
+        let lrc_duet = parse_lrc(
+            "[00:01.00]作词：某某\n[00:02.00]男：第一句\n[00:04.00]女：第二句\n[00:06.00]男：第三句\n[00:08.00]女：第四句\n[00:10.00]合：一起唱",
+        )
+        .unwrap();
+        assert!(!lrc_duet[1].is_duet);
+        assert!(lrc_duet[2].is_duet);
+        assert!(!lrc_duet[3].is_duet);
+        assert!(lrc_duet[4].is_duet);
+        assert!(!lrc_duet[5].is_duet);
+    }
 
     #[test]
     fn lx_relative_word_times_keep_exact_utf8_and_overlap() {

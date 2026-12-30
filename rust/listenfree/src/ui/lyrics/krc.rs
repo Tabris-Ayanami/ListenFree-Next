@@ -136,6 +136,8 @@ pub fn parse_krc(content: &str) -> Option<Vec<LrcLine>> {
             translation: translation.filter(|s| !s.is_empty()).map(SharedString::from),
             romanization: romanization.filter(|s| !s.is_empty()).map(SharedString::from),
             words,
+            is_duet: false,
+            is_bg: false,
         });
         line_index += 1;
     }

@@ -417,10 +417,10 @@ fn palette_from_oklch_pair(
         (pc * 1.10).clamp(0.11, 0.19),
         ph,
     );
-    // 歌词主题色泛光：高明度、高色度柔光。
+    // 歌词高亮颜色（字体本身 + 泛光）：在暗底上清晰鲜明、色相一眼可辨而不刺眼。
     let lyric_glow = oklch_to_rgba_gamut(
-        (0.78 + (pl - 0.5) * 0.08).clamp(0.73, 0.84),
-        (pc * 1.25).clamp(0.14, 0.23),
+        (0.75 + (pl - 0.5) * 0.08).clamp(0.71, 0.81),
+        (pc * 1.38).clamp(0.16, 0.24),
         ph,
     );
     // 详情页「纯色」背景：保留专辑真实色相的深邃哑光色，兼顾白色歌词超高对比度。
@@ -432,20 +432,20 @@ fn palette_from_oklch_pair(
         (sc.max(pc * 0.8) * 0.62).clamp(0.05, 0.11),
         sh,
     );
-    // 详情页「动态流转」三色氛围场：深底 + 主色流光云 + 伴随对比色云。
+    // 详情页「动态流转」三色氛围场：深邃基调 + 高对比主/副流光云，让流转层次清晰可见。
     let flow_base = oklch_to_rgba_gamut(
-        (0.20 + (ml - 0.45) * 0.06).clamp(0.17, 0.25),
-        (mc.max(pc * 0.45) * 0.60).clamp(0.038, 0.088),
+        (0.17 + (ml - 0.45) * 0.06).clamp(0.14, 0.22),
+        (mc.max(pc * 0.45) * 0.62).clamp(0.040, 0.092),
         if mc > 0.03 { mh } else { ph },
     );
     let flow_a = oklch_to_rgba_gamut(
-        (0.47 + (pl - 0.5) * 0.12).clamp(0.42, 0.55),
-        (pc * 0.96).clamp(0.11, 0.185),
+        (0.55 + (pl - 0.5) * 0.12).clamp(0.48, 0.62),
+        (pc * 1.15).clamp(0.14, 0.215),
         ph,
     );
     let flow_b = oklch_to_rgba_gamut(
-        (0.42 + (sl - 0.5) * 0.12).clamp(0.36, 0.50),
-        (sc.max(pc * 0.78) * 0.92).clamp(0.095, 0.17),
+        (0.46 + (sl - 0.5) * 0.12).clamp(0.40, 0.54),
+        (sc.max(pc * 0.85) * 1.08).clamp(0.12, 0.20),
         sh,
     );
 
@@ -599,9 +599,9 @@ fn extract_cover_palette_bgra(bytes: &[u8]) -> Option<CoverPalette> {
         .map(|&(_, l, c, h)| (l, c, h))
         .unwrap_or_else(|| {
             (
-                (pl + if pl > 0.55 { -0.10 } else { 0.10 }).clamp(0.25, 0.80),
-                (pc * 0.88).clamp(0.06, 0.18),
-                ph + 0.56,
+                (pl + if pl > 0.55 { -0.12 } else { 0.12 }).clamp(0.25, 0.80),
+                (pc * 0.92).clamp(0.08, 0.20),
+                ph + 0.95,
             )
         });
 

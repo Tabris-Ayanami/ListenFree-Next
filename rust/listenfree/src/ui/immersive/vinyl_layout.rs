@@ -58,15 +58,15 @@ impl VinylLayout {
     pub fn info_time_rect(self) -> VinylRect {
         VinylRect {
             x: self.info.x,
-            y: self.info.y + (58.0 * self.control_scale).round(),
+            y: self.info.y + (52.0 * self.control_scale).round(),
             w: self.info.w,
-            h: (18.0 * self.control_scale).max(15.0),
+            h: (16.0 * self.control_scale).max(14.0),
         }
     }
 
     /// Top offset (relative to `self.info.y`) for the bottom-right volume row.
     pub fn info_volume_top(self) -> f32 {
-        (84.0 * self.control_scale).round()
+        (74.0 * self.control_scale).round()
     }
 }
 
@@ -79,11 +79,12 @@ pub(super) fn layout(vw: f32, vh: f32, control_scale: f32) -> VinylLayout {
         1.0
     };
 
-    // Left-biased lyrics / comments column.
-    let left_margin = (w * 0.048).clamp(32.0, 76.0);
-    let lyrics_top = 60.0;
-    let lyrics_bottom = 58.0;
-    let lyrics_w = (w * 0.455).clamp(310.0, 760.0);
+    // Lyrics column shifted slightly right to give generous room for the
+    // bottom-left 3-button vertical utility rail (immersive / comments / queue).
+    let left_margin = (w * 0.088).clamp(76.0, 148.0);
+    let lyrics_top = 56.0;
+    let lyrics_bottom = 44.0;
+    let lyrics_w = (w * 0.42).clamp(290.0, 660.0);
     let lyrics_h = (h - lyrics_top - lyrics_bottom).max(200.0);
     let lyrics = VinylRect {
         x: left_margin,
@@ -92,17 +93,13 @@ pub(super) fn layout(vw: f32, vh: f32, control_scale: f32) -> VinylLayout {
         h: lyrics_h,
     };
 
-    // Right stage region starts after lyrics + generous breathing corridor.
-    let right_start = lyrics.x + lyrics.w + (w * 0.032).clamp(24.0, 56.0);
-    let right_margin = (w * 0.042).clamp(28.0, 68.0);
-    let right_w = (w - right_start - right_margin).max(240.0);
-
-    // Reserve clean bottom-right card height for track info + time + volume bar.
-    let info_h = (132.0 * scale).clamp(112.0, 160.0);
-    let info_bottom_pad = (h * 0.075).clamp(44.0, 76.0);
-    let info_y = (h - info_bottom_pad - info_h).max(h * 0.64);
-    let info_w = right_w.clamp(240.0, 460.0);
-    let info_x = (w - right_margin - info_w).max(right_start);
+    // Narrower track info & volume card tucked cleanly into the bottom-right corner.
+    let right_margin = (w * 0.034).clamp(24.0, 52.0);
+    let info_h = (108.0 * scale).clamp(96.0, 134.0);
+    let info_bottom_pad = (h * 0.048).clamp(26.0, 48.0);
+    let info_y = (h - info_bottom_pad - info_h).max(h * 0.68);
+    let info_w = (w * 0.245).clamp(216.0, 312.0);
+    let info_x = (w - right_margin - info_w).max(lyrics.x + lyrics.w + 24.0);
     let info = VinylRect {
         x: info_x,
         y: info_y,
@@ -110,52 +107,43 @@ pub(super) fn layout(vw: f32, vh: f32, control_scale: f32) -> VinylLayout {
         h: info_h,
     };
 
-    // Top-right vinyl disc sized to fit comfortably above the info card with room
-    // for the hugging circular progress ring and the lower-left arc of transport buttons.
-    let top_clear = 68.0;
-    let ring_gap = (12.0 * scale).clamp(9.0, 15.0);
-    let arc_gap = (34.0 * scale).clamp(26.0, 44.0);
-    let max_btn = (52.0 * scale).clamp(42.0, 60.0);
-    let avail_h_for_disc = (info.y - top_clear - 20.0).max(180.0);
-    let max_r_by_h = ((avail_h_for_disc - ring_gap - arc_gap - max_btn * 0.5) * 0.52).max(74.0);
-    let max_r_by_w = ((right_w - ring_gap - arc_gap - max_btn * 0.5) * 0.56).max(74.0);
-    let disc_radius = (w * 0.132)
-        .min(h * 0.215)
-        .min(max_r_by_h)
-        .min(max_r_by_w)
-        .clamp(82.0, 192.0);
-    let cover_radius = (disc_radius * 0.635).round();
-    let ring_radius = disc_radius + ring_gap;
-    let arc_radius = ring_radius + arc_gap;
+    // Dramatic wide-groove black vinyl record shifted up-right so ~35-40% of its
+    // outer black rim bleeds smoothly off the top and right edges of the window,
+    // while the circular album cover and seam progress ring remain 100% visible.
+    let mode_d = (34.0 * scale).clamp(28.0, 40.0);
+    let skip_d = (40.0 * scale).clamp(34.0, 46.0);
+    let play_d = (48.0 * scale).clamp(40.0, 56.0);
+    let arc_gap = (28.0 * scale).clamp(22.0, 36.0);
 
-    // Anchor disc in the upper-right so the lower-left transport arc stays inside
-    // the right stage corridor and never collides with the lyrics panel or right edge.
-    let min_cx = right_start + arc_radius + max_btn * 0.5;
-    let max_cx = w - right_margin - ring_radius - 6.0;
-    let disc_cx = if min_cx <= max_cx {
-        (right_start + right_w * 0.57).clamp(min_cx, max_cx)
-    } else {
-        (min_cx + max_cx) * 0.5
-    };
-    let min_cy = top_clear + ring_radius + 6.0;
-    let max_cy = info.y - arc_radius - max_btn * 0.5 - 12.0;
-    let disc_cy = if min_cy <= max_cy {
-        (top_clear + avail_h_for_disc * 0.44).clamp(min_cy, max_cy)
-    } else {
-        min_cy.max((min_cy + max_cy) * 0.5)
-    };
+    let cx_ratio = 0.59f32;
+    let cy_ratio = 0.65f32;
+    let max_r_horiz = ((w - (lyrics.x + lyrics.w + 18.0) - arc_gap - play_d * 0.5)
+        / (cx_ratio + 0.985))
+        .max(120.0);
+    let max_r_vert =
+        ((info.y - 16.0 - arc_gap - play_d * 0.5) / (cy_ratio + 1.0)).max(120.0);
+    let disc_radius = (w * 0.245)
+        .min(h * 0.39)
+        .min(max_r_horiz)
+        .min(max_r_vert)
+        .clamp(135.0, 320.0);
+    // Wide black vinyl band (49% of radius), framing the circular cover dramatically.
+    let cover_radius = (disc_radius * 0.51).round();
+    // Circular progress ring nestled right at the junction between cover & black vinyl.
+    let ring_radius = cover_radius + 3.5;
+    let arc_radius = disc_radius + arc_gap;
 
-    // 5 transport buttons arrayed smoothly around the lower-left arc of the vinyl.
-    // Angles in screen coordinates (+x right, +y down; 90° = bottom, 180° = left).
-    let mode_d = (36.0 * scale).clamp(30.0, 42.0);
-    let skip_d = (42.0 * scale).clamp(36.0, 48.0);
-    let play_d = max_btn;
+    let disc_cx = w - cx_ratio * disc_radius;
+    let disc_cy = cy_ratio * disc_radius;
+
+    // 5 transport buttons arranged cleanly along the visible lower-left outer arc
+    // of the black vinyl record (angles in screen coords: 90° = bottom, 180° = left).
     let specs: [(f32, f32); 5] = [
-        (188.0, mode_d), // Mode
-        (158.0, skip_d), // Prev
-        (128.0, play_d), // Play/Pause (hero)
-        (98.0, skip_d),  // Next
-        (68.0, mode_d),  // EQ
+        (168.0, mode_d), // Mode
+        (149.0, skip_d), // Prev
+        (130.0, play_d), // Play/Pause (hero)
+        (111.0, skip_d), // Next
+        (92.0, mode_d),  // EQ
     ];
     let arc_buttons = specs.map(|(deg, size)| {
         let rad = deg.to_radians();
@@ -177,9 +165,9 @@ pub(super) fn layout(vw: f32, vh: f32, control_scale: f32) -> VinylLayout {
         arc_radius,
         arc_buttons,
         info,
-        title_font_size: (21.0 * scale).clamp(17.0, 26.0),
-        subtitle_font_size: (13.5 * scale).clamp(11.5, 16.0),
-        action_button_size: (32.0 * scale).clamp(28.0, 36.0),
+        title_font_size: (19.0 * scale).clamp(16.0, 24.0),
+        subtitle_font_size: (12.5 * scale).clamp(11.0, 15.0),
+        action_button_size: (28.0 * scale).clamp(24.0, 34.0),
     }
 }
 
@@ -221,20 +209,30 @@ mod tests {
             (2560.0, 1440.0, 1.25),
         ] {
             let l = layout(w, h, scale);
-            assert!(l.disc_radius > l.cover_radius);
-            assert!(l.ring_radius > l.disc_radius);
-            assert!(l.arc_radius > l.ring_radius);
-            // Disc + ring stays inside viewport right & top edges.
-            assert!(l.disc_cx + l.ring_radius <= w, "{w}x{h}");
-            assert!(l.disc_cy - l.ring_radius >= 58.0, "{w}x{h}");
-            // Lyrics stay on the left, separated from the right info card.
+            assert!(l.disc_radius > l.cover_radius * 1.8, "{w}x{h} wide vinyl band");
+            // Progress ring sits right at the cover/vinyl junction.
+            assert!(l.ring_radius > l.cover_radius && l.ring_radius < l.disc_radius, "{w}x{h}");
+            assert!(l.arc_radius > l.disc_radius, "{w}x{h}");
+            // Black vinyl partially bleeds off the top & right edges, while the
+            // circular cover and seam progress ring remain completely visible.
+            assert!(l.disc_cx + l.disc_radius > w, "{w}x{h} vinyl right bleed");
+            assert!(l.disc_cy - l.disc_radius < 0.0, "{w}x{h} vinyl top bleed");
+            assert!(l.disc_cx + l.ring_radius <= w, "{w}x{h} ring visible right");
+            assert!(l.disc_cy - l.ring_radius >= 0.0, "{w}x{h} ring visible top");
+            // Lyrics stay clear of the bottom-left 3-button rail and right info card.
+            assert!(l.lyrics.x >= 72.0, "{w}x{h}");
             assert!(l.lyrics.x + l.lyrics.w < l.info.x, "{w}x{h}");
-            // Adjacent arc buttons do not overlap each other.
+            // Arc buttons stay inside the viewport, clear of lyrics, info card, and each other.
+            for btn in l.arc_buttons {
+                assert!(btn.left() > l.lyrics.x + l.lyrics.w, "{w}x{h} arc clear of lyrics");
+                assert!(btn.top() + btn.size < l.info.y, "{w}x{h} arc clear of info");
+            }
             for pair in l.arc_buttons.windows(2) {
                 let d = (pair[0].cx - pair[1].cx).hypot(pair[0].cy - pair[1].cy);
                 assert!(d > (pair[0].size + pair[1].size) * 0.5, "{w}x{h} d={d}");
             }
-            // Info card stays inside bottom-right bounds.
+            // Narrow bottom-right info card stays strictly inside viewport bounds.
+            assert!(l.info.w <= 315.0, "{w}x{h} narrow info");
             assert!(l.info.y + l.info.h <= h, "{w}x{h}");
         }
     }

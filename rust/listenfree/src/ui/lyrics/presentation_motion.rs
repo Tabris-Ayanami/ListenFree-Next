@@ -458,8 +458,8 @@ mod tests {
     fn fluid_scroll_springs_are_lightly_underdamped_and_style_aware() {
         use meliora_settings::interface::UiMotionStyle::{Bright, Elegant};
         let lines = vec![
-            LrcLine { time_ms: 0, text: "a".into(), translation: None, romanization: None, words: vec![] },
-            LrcLine { time_ms: 600, text: "b".into(), translation: None, romanization: None, words: vec![] },
+            LrcLine { time_ms: 0, text: "a".into(), translation: None, romanization: None, words: vec![], is_duet: false, is_bg: false },
+            LrcLine { time_ms: 600, text: "b".into(), translation: None, romanization: None, words: vec![], is_duet: false, is_bg: false },
         ];
         let e = scroll_params_for_style(Some(&lines), Some(1), 600, false, Elegant);
         let b = scroll_params_for_style(Some(&lines), Some(1), 600, false, Bright);

@@ -172,8 +172,8 @@ impl VisualClock {
         self.motion_enabled=enabled;
     }
     fn phase(&self,now:Instant)->f32{
-        // Smooth, visibly alive flowing drift (~19.6s per full 2π cycle).
-        (self.sample(now)*0.00032).rem_euclid(std::f64::consts::TAU) as f32
+        // Visibly fluid drifting motion (~8.7s per full 2π cycle).
+        (self.sample(now)*0.00072).rem_euclid(std::f64::consts::TAU) as f32
     }
 }
 
@@ -272,9 +272,28 @@ impl Render for AmbientField {
             }
             match mode {
                 SurfaceMode::DynamicFlow => {
-                    // One opaque GPUI ambient quad at every point of the fade.
-                    // Foreground sharpness and field shader are unchanged.
-                    field=field.child(div().absolute().inset_0().bg(gpui::ambient_flow(self.clock.phase(now),base,a,b)));
+                    // Dual counter-drifting GPU ambient quads create multi-lobe
+                    // silk-like color ribbons with zero texture allocation.
+                    let raw = self.clock.phase(now);
+                    let phase_a = (raw + 0.18 * (raw * 0.65).sin()).rem_euclid(std::f32::consts::TAU);
+                    let phase_b = (-raw * 1.32 + 2.25).rem_euclid(std::f32::consts::TAU);
+                    let breathe_a = 1.0 + 0.08 * (raw * 1.25).sin();
+                    let breathe_b = 1.0 + 0.08 * (raw * 1.15 + 2.1).cos();
+                    let scale_rgb = |c: Rgba, k: f32| {
+                        Rgba::new((c.red * k).clamp(0.0, 1.0), (c.green * k).clamp(0.0, 1.0), (c.blue * k).clamp(0.0, 1.0), 1.0)
+                    };
+                    let a_live = scale_rgb(a, breathe_a);
+                    let b_live = scale_rgb(b, breathe_b);
+                    let a_lift = scale_rgb(a, (breathe_a * 1.08).min(1.18));
+                    field = field
+                        .child(div().absolute().inset_0().bg(gpui::ambient_flow(phase_a, base, a_live, b_live)))
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .opacity(0.42)
+                                .bg(gpui::ambient_flow(phase_b, base, b_live, a_lift)),
+                        );
                 }
                 SurfaceMode::SolidMaterial => {
                     // Deep cover-derived solid material with a delicate atmospheric sheen

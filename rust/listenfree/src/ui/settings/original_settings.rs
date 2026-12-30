@@ -546,6 +546,7 @@ fn select_value(key: &str, s: &Settings) -> Option<&'static str> {
         "source.nameStyle" => Some(if s.interface.source_original_names { "Original" } else { "Alias" }),
         "lyrics.chineseConversion" => Some(s.interface.lyrics_chinese_conversion.setting_value()),
         "lyrics.glowColor" => Some(s.interface.lyrics_glow_style.setting_value()),
+        "appearance.controlAccentColor" => Some(s.interface.control_accent_style.setting_value()),
         "lyrics.alignment" => Some(s.interface.lyric_display_options().alignment),
         "lyrics.currentLineAnchor" => Some(s.interface.lyric_display_options().anchor),
         "lyrics.secondaryLineOrder" if s.interface.lyrics_show_translation && s.interface.lyrics_show_romanization =>
@@ -632,6 +633,11 @@ fn select(key: &str, value: &str, cx: &mut App) {
         ("lyrics.glowColor", value) => {
             if let Some(mode) = meliora_settings::interface::LyricGlowStyle::from_setting(value) {
                 save(cx, |s| s.interface.lyrics_glow_style = mode);
+            }
+        }
+        ("appearance.controlAccentColor", value) => {
+            if let Some(mode) = meliora_settings::interface::ControlAccentStyle::from_setting(value) {
+                save(cx, |s| s.interface.control_accent_style = mode);
             }
         }
         ("lyrics.alignment", "Left" | "Center" | "Right") => {

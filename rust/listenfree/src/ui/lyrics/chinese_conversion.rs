@@ -117,6 +117,8 @@ mod tests {
             words: ["头", "发", "与", "发", "展"].into_iter().enumerate().map(|(i,t)| LrcWord {
                 time_ms: 100+i as u64*50, duration_ms: 50, text: t.into(),
             }).collect(),
+            is_duet: false,
+            is_bg: false,
         };
         let new = convert_line(&cc, Mode::Traditional, &line);
         assert_eq!(new.text.as_str(), "頭髮與發展");

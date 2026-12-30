@@ -139,7 +139,7 @@ impl NowPlayingPlayerStyle {
     }
 }
 
-/// Karaoke word glow color mode: neutral monochrome or album-cover theme accent.
+/// Lyric highlight (text + karaoke glow) color mode: monochrome or album-cover theme accent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LyricGlowStyle {
     #[default]
@@ -147,6 +147,30 @@ pub enum LyricGlowStyle {
     ThemeAccent,
 }
 impl LyricGlowStyle {
+    pub const fn setting_value(self) -> &'static str {
+        match self {
+            Self::Monochrome => "Monochrome",
+            Self::ThemeAccent => "ThemeAccent",
+        }
+    }
+    pub fn from_setting(value: &str) -> Option<Self> {
+        match value {
+            "Monochrome" => Some(Self::Monochrome),
+            "ThemeAccent" => Some(Self::ThemeAccent),
+            _ => None,
+        }
+    }
+}
+
+/// Interactive control accent mode (play/pause button, progress bars, volume bars, toggles):
+/// monochrome black/white or cover/background theme color.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControlAccentStyle {
+    Monochrome,
+    #[default]
+    ThemeAccent,
+}
+impl ControlAccentStyle {
     pub const fn setting_value(self) -> &'static str {
         match self {
             Self::Monochrome => "Monochrome",
@@ -346,6 +370,8 @@ pub struct InterfaceSettings {
     pub lyrics_karaoke: bool,
     #[serde(default, deserialize_with = "crate::deserialize_lenient")]
     pub lyrics_glow_style: LyricGlowStyle,
+    #[serde(default, deserialize_with = "crate::deserialize_lenient")]
+    pub control_accent_style: ControlAccentStyle,
     #[serde(default, deserialize_with = "crate::deserialize_lenient")]
     pub lyrics_chinese_conversion: LyricChineseConversion,
     #[serde(default = "default_enabled")]
@@ -574,6 +600,7 @@ impl Default for InterfaceSettings {
             lyrics_word_timing: true,
             lyrics_karaoke: true,
             lyrics_glow_style: LyricGlowStyle::default(),
+            control_accent_style: ControlAccentStyle::default(),
             lyrics_chinese_conversion: LyricChineseConversion::Off,
             application_shortcuts_enabled: true,
             application_shortcuts: default_application_shortcuts(),
@@ -728,6 +755,11 @@ mod original_defaults {
         assert_eq!(loaded.album_layout, AlbumLayout::Mosaic);
         let invalid: InterfaceSettings = serde_json::from_str(r#"{"album_layout":"bad"}"#).unwrap();
         assert_eq!(invalid.album_layout, AlbumLayout::Flow);
+        assert_eq!(missing.control_accent_style, ControlAccentStyle::ThemeAccent);
+        let mono: InterfaceSettings = serde_json::from_str(r#"{"control_accent_style":"Monochrome"}"#).unwrap();
+        assert_eq!(mono.control_accent_style, ControlAccentStyle::Monochrome);
+        assert_eq!(ControlAccentStyle::from_setting("Monochrome"), Some(ControlAccentStyle::Monochrome));
+        assert_eq!(ControlAccentStyle::from_setting("ThemeAccent"), Some(ControlAccentStyle::ThemeAccent));
     }
 }
 

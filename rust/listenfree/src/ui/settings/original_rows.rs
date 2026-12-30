@@ -903,10 +903,10 @@ pub(super) const GROUPS: &[Group] = &[
             },
             RowSpec {
                 key: "lyrics.glowColor",
-                title: L("歌词泛光颜色", "Lyric glow color"),
+                title: L("歌词高亮颜色", "Lyric highlight color"),
                 detail: L(
-                    "逐字高亮时的泛光色：黑白或跟随封面主题色。",
-                    "Karaoke word glow color: monochrome or album theme color.",
+                    "高亮歌词字体与泛光颜色：黑白或跟随封面主题色。",
+                    "Active lyric text and glow color: monochrome or album theme color.",
                 ),
                 kind: Kind::Select,
                 options: &[
@@ -920,6 +920,27 @@ pub(super) const GROUPS: &[Group] = &[
                     },
                 ],
                 initial: L("黑白", "Monochrome"),
+                conditional: "",
+            },
+            RowSpec {
+                key: "appearance.controlAccentColor",
+                title: L("控件主题色", "Control accent color"),
+                detail: L(
+                    "播放按钮、进度条、音量条等控件高亮颜色：黑白或跟随主题色。",
+                    "Play button, progress bar and volume accent color: monochrome or theme color.",
+                ),
+                kind: Kind::Select,
+                options: &[
+                    OptionSpec {
+                        value: "ThemeAccent",
+                        label: L("主题色", "Theme color"),
+                    },
+                    OptionSpec {
+                        value: "Monochrome",
+                        label: L("黑白", "Monochrome"),
+                    },
+                ],
+                initial: L("主题色", "Theme color"),
                 conditional: "",
             },
         ],
@@ -1784,9 +1805,11 @@ mod tests {
                 assert!(!row.title.0.is_empty());
             }
         }
-        assert_eq!(keys.len(), 108);
-        assert!(GROUPS.iter().any(|group| group.rows.windows(2).any(|rows|
-            rows[0].key == "lyrics.karaokeEnabled" && rows[1].key == "lyrics.glowColor"
+        assert_eq!(keys.len(), 109);
+        assert!(GROUPS.iter().any(|group| group.rows.windows(3).any(|rows|
+            rows[0].key == "lyrics.karaokeEnabled"
+                && rows[1].key == "lyrics.glowColor"
+                && rows[2].key == "appearance.controlAccentColor"
         )));
         assert!(!keys.contains("window.transparencyEnabled"));
         assert!(!keys.contains("window.askBeforeClosing"));

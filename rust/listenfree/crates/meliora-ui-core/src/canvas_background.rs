@@ -4,7 +4,10 @@
 use crate::theme::Theme;
 use crate::util::{CoverPalette, cover_palette_from_rgb};
 use gpui::{App, Context, Global, Pixels, Point, Rgba, Subscription, rgb, rgba};
-use meliora_settings::{SettingsGlobal, interface::BackgroundMode};
+use meliora_settings::{
+    SettingsGlobal,
+    interface::{BackgroundMode, ControlAccentStyle},
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -15,6 +18,7 @@ struct Spec {
     mask: u8,
     theme_dark: bool,
     reduced: bool,
+    control_accent: ControlAccentStyle,
 }
 pub fn is_dark_theme(cx: &App) -> bool {
     let bg = cx.global::<Theme>().background_primary;
@@ -30,6 +34,7 @@ impl Spec {
             mask: s.background_mask.min(100),
             theme_dark: is_dark_theme(cx),
             reduced: s.reduced_motion,
+            control_accent: s.control_accent_style,
         }
     }
 }
@@ -108,9 +113,62 @@ fn resolved_track_palette(
     })
 }
 
-/// Active theme accent color derived from the playing album cover (or custom
-/// solid color background), falling back cleanly to the base theme accent.
+fn apply_monochrome_accents(theme: &mut Theme, dark: bool) {
+    let (accent, btn_bg, btn_hover, btn_active, btn_border, btn_text): (
+        Rgba,
+        Rgba,
+        Rgba,
+        Rgba,
+        Rgba,
+        Rgba,
+    ) = if dark {
+        (
+            rgb(0xf4f6f8).into(),
+            rgb(0xf2f4f7).into(),
+            rgb(0xffffff).into(),
+            rgb(0xdbe0e6).into(),
+            rgba(0xffffff70),
+            rgb(0x11151c).into(),
+        )
+    } else {
+        (
+            rgb(0x181c22).into(),
+            rgb(0x1c2128).into(),
+            rgb(0x2e3540).into(),
+            rgb(0x0f1217).into(),
+            rgba(0x00000038),
+            rgb(0xffffff).into(),
+        )
+    };
+    theme.button_primary = btn_bg;
+    theme.button_primary_hover = btn_hover;
+    theme.button_primary_active = btn_active;
+    theme.button_primary_border = btn_border;
+    theme.button_primary_border_hover = btn_border;
+    theme.button_primary_border_active = btn_border;
+    theme.button_primary_text = btn_text;
+    theme.slider_foreground = accent;
+    theme.playback_button_toggled = accent;
+    theme.text_link = accent;
+    theme.liked_song = accent;
+}
+
+/// Returns true when the user chose monochrome (black/white) control accents.
+pub fn control_accent_is_monochrome(cx: &App) -> bool {
+    cx.try_global::<CanvasBackground>()
+        .map(|s| s.spec.control_accent == ControlAccentStyle::Monochrome)
+        .unwrap_or_else(|| {
+            cx.try_global::<SettingsGlobal>()
+                .is_some_and(|g| g.model.read(cx).interface.control_accent_style == ControlAccentStyle::Monochrome)
+        })
+}
+
+/// Active control accent color: crisp monochrome when `control_accent_style == Monochrome`,
+/// otherwise derived from the playing album cover (or custom solid color background).
 pub fn theme_accent(cx: &App, dark: bool) -> Rgba {
+    if control_accent_is_monochrome(cx) {
+        return rgb(if dark { 0xf4f6f8 } else { 0x181c22 }).into();
+    }
     if let Some(state) = cx.try_global::<CanvasBackground>()
         && let Some(p) = resolved_track_palette(state.spec, state.cover_palette, state.track_palette)
     {
@@ -135,26 +193,38 @@ fn build_state(
 ) -> CanvasBackground {
     let canvas_palette = resolved_canvas_palette(spec, cover_palette, track_palette);
     let projected = projected_theme_with_palette(base, spec, artwork_rgb, canvas_palette);
-    let glass = match (&projected, canvas_palette) {
-        (Some(proj), _) => Some(glass_projection_with_palette(
+    let monochrome = spec.control_accent == ControlAccentStyle::Monochrome;
+    let glass = match (&projected, canvas_palette, monochrome) {
+        (Some(proj), _, _) => Some(glass_projection_with_palette(
             base,
             spec,
             proj,
             canvas_palette,
         )),
-        (None, Some(pal)) => {
+        (None, _, true) => {
+            let mut t = base.clone();
+            apply_monochrome_accents(&mut t, spec.theme_dark);
+            Some(t)
+        }
+        (None, Some(pal), false) => {
             let mut t = base.clone();
             apply_palette_accents(&mut t, pal, spec.theme_dark);
             Some(t)
         }
-        (None, None) => None,
+        (None, None, false) => None,
     };
     let accented_base = if projected.is_none() {
-        canvas_palette.map(|pal| {
+        if monochrome {
             let mut t = base.clone();
-            apply_palette_accents(&mut t, pal, spec.theme_dark);
-            t
-        })
+            apply_monochrome_accents(&mut t, spec.theme_dark);
+            Some(t)
+        } else {
+            canvas_palette.map(|pal| {
+                let mut t = base.clone();
+                apply_palette_accents(&mut t, pal, spec.theme_dark);
+                t
+            })
+        }
     } else {
         None
     };
@@ -364,7 +434,9 @@ fn glass_projection_with_palette(
     glass.slider_background = if dark { rgba(0xffffff45) } else { rgba(0x16222e30) };
     glass.slider_foreground = accent;
     glass.text_link = accent;
-    if let Some(p) = palette {
+    if spec.control_accent == ControlAccentStyle::Monochrome {
+        apply_monochrome_accents(&mut glass, dark);
+    } else if let Some(p) = palette {
         apply_palette_accents(&mut glass, p, dark);
     }
     glass.nav_button_hover = if dark { rgba(0xffffff16) } else { rgba(0x16222e12) };
@@ -455,7 +527,9 @@ fn project(base: &Theme, spec: Spec, pixel: u32, palette: Option<CoverPalette>) 
     t.liked_song = accent;
     t.slider_foreground = accent;
     t.playback_button_toggled = accent;
-    if let Some(p) = palette {
+    if spec.control_accent == ControlAccentStyle::Monochrome {
+        apply_monochrome_accents(&mut t, dark);
+    } else if let Some(p) = palette {
         apply_palette_accents(&mut t, p, dark);
     }
     t.text_disabled = if dark {
@@ -747,8 +821,8 @@ mod tests {
     #[test]
     fn artwork_glass_chooses_matching_contrast_without_changing_the_user_theme() {
         let base = Theme::light();
-        let spec_light = Spec {mode: BackgroundMode::AutoCover, color: 0, mask: 0, theme_dark: false, reduced: false};
-        let spec_dark = Spec {mode: BackgroundMode::AutoCover, color: 0, mask: 0, theme_dark: true, reduced: false};
+        let spec_light = Spec {mode: BackgroundMode::AutoCover, color: 0, mask: 0, theme_dark: false, reduced: false, control_accent: ControlAccentStyle::ThemeAccent};
+        let spec_dark = Spec {mode: BackgroundMode::AutoCover, color: 0, mask: 0, theme_dark: true, reduced: false, control_accent: ControlAccentStyle::ThemeAccent};
         assert!(projected_theme(&base, spec_light, None).is_none());
 
         // Dark user theme: glass chrome stays dark + light ink even over bright artwork.
@@ -803,6 +877,7 @@ mod tests {
             mask: 0,
             theme_dark: true,
             reduced: false,
+            control_accent: ControlAccentStyle::ThemeAccent,
         };
         let state = build_state(&base_dark, spec_cover, Some(0xe85d26), Some(warm_palette), Some(warm_palette));
         let glass = state.glass.expect("glass theme present");
@@ -813,6 +888,22 @@ mod tests {
         assert!(projected.button_primary.red > projected.button_primary.blue * 1.6);
         assert_ne!(glass.button_primary, base_dark.button_primary);
 
+        // Monochrome control accent uses neutral white/black regardless of cover color.
+        let mono_state = build_state(
+            &base_dark,
+            Spec {
+                control_accent: ControlAccentStyle::Monochrome,
+                ..spec_cover
+            },
+            Some(0xe85d26),
+            Some(warm_palette),
+            Some(warm_palette),
+        );
+        let mono_glass = mono_state.glass.expect("monochrome glass present");
+        assert!((mono_glass.button_primary.red - mono_glass.button_primary.blue).abs() < 0.05);
+        assert!(mono_glass.button_primary.red > 0.9);
+        assert!(mono_glass.button_primary_text.red < 0.15);
+
         // Custom solid Color mode derives theme accent from the selected color.
         let spec_color = Spec {
             mode: BackgroundMode::Color,
@@ -820,6 +911,7 @@ mod tests {
             mask: 0,
             theme_dark: false,
             reduced: false,
+            control_accent: ControlAccentStyle::ThemeAccent,
         };
         let color_state = build_state(&Theme::light(), spec_color, None, None, None);
         let color_glass = color_state.glass.expect("color glass theme present");
@@ -834,6 +926,7 @@ mod tests {
             mask: 0,
             theme_dark: true,
             reduced: false,
+            control_accent: ControlAccentStyle::ThemeAccent,
         };
         let unframed_state = build_state(&base_dark, spec_unframed, None, None, Some(warm_palette));
         assert!(unframed_state.projected.is_none());

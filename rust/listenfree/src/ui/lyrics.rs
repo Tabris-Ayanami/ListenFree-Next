@@ -516,7 +516,17 @@ impl Lyrics {
     /// a matching tag only to recover word spans or as embedded fallback.
     fn read_local_lyrics(path: &std::path::Path) -> Option<CachedLyric> {
         use crate::ui::library::track_editor_io::playback_embedded_lyrics;
-        use meliora_core::media::text::{read_local_lrc, read_local_qrc, read_local_yrc};
+        use meliora_core::media::text::{LOCAL_LYRIC_LIMIT, read_local_lrc, read_local_qrc, read_local_yrc};
+        // Native Apple Music / AMLL TTML sidecar next to the audio file (preserves duet & syllable spans).
+        let ttml_path = path.with_extension("ttml");
+        if let Ok(meta) = std::fs::metadata(&ttml_path)
+            && meta.is_file()
+            && meta.len() <= LOCAL_LYRIC_LIMIT as u64
+            && let Ok(raw) = std::fs::read_to_string(&ttml_path)
+            && let Some(parsed) = lrc::parse_ttml(&raw)
+        {
+            return Some((Some(raw), Some(Arc::new(parsed))));
+        }
         if let Some(raw) = read_local_lrc(path) {
             let mut parsed = parse_lyrics(&raw);
             if let Some(rows) = parsed.as_mut()
@@ -1416,8 +1426,26 @@ impl Render for Lyrics {
                     let emphasis = this.line_emphasis_for(idx);
                     let is_active = Some(idx) == this.blur_motion.focus(this.last_active_line);
                     let blur_radius = this.blur_motion.scaled_radius_at(idx, blur_frame_time, lyric_options.inactive_blur_strength);
-                    let highlight = this.accent.unwrap_or(normal);
+                    let use_theme_lyric = lyric_options.glow_style
+                        == meliora_settings::interface::LyricGlowStyle::ThemeAccent;
+                    let theme_color = use_theme_lyric
+                        .then(|| {
+                            meliora_ui_core::canvas_background::cover_palette(cx)
+                                .map(|p| p.lyric_glow)
+                                .or(this.accent)
+                        })
+                        .flatten();
+                    let highlight = theme_color.unwrap_or(normal);
                     let text_color = lerp_color(muted, highlight, emphasis);
+                    let has_duet = this
+                        .parsed
+                        .as_ref()
+                        .is_some_and(|lines| lines.iter().any(|l| l.is_duet));
+                    let row_alignment = if has_duet {
+                        if line.is_duet { "Right" } else { "Left" }
+                    } else {
+                        lyric_options.alignment
+                    };
                     // 几何（字号、行高、内边距）必须走离散网格：字形图集瓦片以
                     // 精确 f32 字号「加上」字形原点的亚像素小数相位
                     // （RenderGlyphParams）为键，而字形瓦片永不逐出。连续的
@@ -1429,11 +1457,16 @@ impl Render for Lyrics {
                     // 「字符集 × 网格档位」封住上界。颜色、滚动时序与不透明度
                     // 照旧连续动画。
                     let snapped_emphasis = (emphasis * 3.0).round() / 3.0;
-                    let font_size = lerp(
+                    let raw_font_size = lerp(
                         if playback_state == PlaybackState::Playing { lyric_options.primary_inactive_size() } else { lyric_options.primary_size() },
                         lyric_options.primary_size(),
                         snapped_emphasis,
                     );
+                    let font_size = if line.is_bg {
+                        (raw_font_size * 0.80).round().max(12.0)
+                    } else {
+                        raw_font_size
+                    };
 
 
                     div()
@@ -1464,7 +1497,17 @@ impl Render for Lyrics {
                         .py(px(ROW_VERTICAL_PAD))
                         .min_h(px(ROW_MIN_HEIGHT))
                         .rounded(px(ROW_RADIUS))
-                        .flex().flex_col().justify_center()
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .when(has_duet, |d| {
+                            if line.is_duet {
+                                d.items_end()
+                            } else {
+                                d.items_start()
+                            }
+                        })
+                        .when(line.is_bg, |d| d.opacity(0.76))
                         .hover(|s| s.bg(Rgba::new(1.0, 1.0, 1.0, 0.07)))
                         .text_size(px(font_size))
                         // The QML Text uses intrinsic line metrics; do not let the
@@ -1473,24 +1516,21 @@ impl Render for Lyrics {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(text_color)
                         .child(
-                            lyric_text_align(div(), lyric_options.alignment)
+                            lyric_text_align(div(), row_alignment)
+                                .when(has_duet, |d| d.max_w(relative(0.86)))
+                                .when(!has_duet, |d| d.w_full())
                                 .when(blur_radius > 0.008, |d| d.blur(px(blur_radius)))
                                 .flex()
                                 .flex_col()
                                 .child(if is_active && lyric_options.word_timing && !line.words.is_empty() {
                                     // Use the same real shaped word and atlas coverage; the GPUI
                                     // glyph shaders evaluate the original spatial soft edge.
-                                    let halo_color = if lyric_options.glow_style == meliora_settings::interface::LyricGlowStyle::ThemeAccent {
-                                        this.accent.or_else(|| meliora_ui_core::canvas_background::cover_palette(cx).map(|p| p.lyric_glow))
-                                    } else {
-                                        None
-                                    };
-                                    lyric_flow_align(div(), lyric_options.alignment)
+                                    lyric_flow_align(div(), row_alignment)
                                         .w_full()
                                         .flex()
                                         .flex_wrap()
                                         .children(word_elements_with_halo(
-                                            &line.words, this.karaoke_clock.position(), highlight, halo_color, emphasis,
+                                            &line.words, this.karaoke_clock.position(), highlight, theme_color, emphasis,
                                             !reduced_motion, lyric_options.karaoke,
                                         ))
                                         .into_any_element()
@@ -1498,7 +1538,7 @@ impl Render for Lyrics {
                                     line.text.clone().into_any_element()
                                 })
                                 .children(lyric_options.secondary_lines(line.translation.as_ref(), line.romanization.as_ref()).into_iter().flatten().enumerate().map(|(aux_idx, translation)| {
-                                        lyric_text_align(div(), lyric_options.alignment)
+                                        lyric_text_align(div(), row_alignment)
                                             .w_full()
                                             .mt(px(if aux_idx == 0 { 7.0 } else { 0.0 }))
                                             .text_size(px(lyric_options.secondary_size()))
@@ -1883,7 +1923,8 @@ enum FollowTarget {
 /// 不伪造缺失的逐字时间：普通 LRC 保持 `words` 为空并按整行呈现，只有真实
 /// 携带字级时间标签的歌词（如 YRC/QRC/KRC/LX/增强 LRC）才保留 `words`。
 pub(crate) fn parse_lyrics(content: &str) -> Option<Vec<LrcLine>> {
-    lrc::parse_awlrc_bundle(content)
+    lrc::parse_ttml(content)
+        .or_else(|| lrc::parse_awlrc_bundle(content))
         .or_else(|| lrc::parse_kuwo_timed(content))
         .or_else(|| lrc::parse_lxlyric(content))
         .or_else(|| lrc::parse_yrc(content))

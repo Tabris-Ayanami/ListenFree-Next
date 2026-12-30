@@ -673,6 +673,8 @@ mod tests {
                 translation: None,
                 romanization: None,
                 words: Vec::new(),
+                is_duet: false,
+                is_bg: false,
             },
             LrcLine {
                 time_ms: 2000,
@@ -691,6 +693,8 @@ mod tests {
                         text: "OK".into(),
                     },
                 ],
+                is_duet: false,
+                is_bg: false,
             },
         ];
 
