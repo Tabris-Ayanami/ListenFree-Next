@@ -638,8 +638,8 @@ impl Render for MainWindow {
             .when_some(morph_source, |outer, source| {
                 let surface=source.surface.mix(MorphFrame::new(0.0,0.0,vw,vh,0.0),morph.surface);
                 let surface_alpha=1.0-((morph.surface-0.45)/0.45).clamp(0.0,1.0);
-                let detail_alpha=((morph.surface-0.04)/0.58).clamp(0.0,1.0);
-                let island_alpha=(1.0-morph.surface/0.20).clamp(0.0,1.0);
+                let detail_alpha=((morph.surface-0.06)/0.48).clamp(0.0,1.0);
+                let island_alpha=(1.0-morph.surface/0.26).clamp(0.0,1.0);
                 let frame=|f:MorphFrame| div().absolute().left(px(f.x)).top(px(f.y)).w(px(f.w)).h(px(f.h)).rounded(px(f.radius));
                 let glass_theme=meliora_ui_core::canvas_background::glass_theme(cx);
                 let mut shell_tint=super::controls::island_tint(glass_theme);

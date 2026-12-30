@@ -886,7 +886,7 @@ impl Render for Controls {
         let (island_ms, content_ms, shape_curve) = if bright {
             (240, 130, Curve::Island)
         } else {
-            (440, 220, Curve::IslandElegant)
+            (540, 270, Curve::IslandElegant)
         };
         let (shape_t, shape_active) = self.surface_motion.update(now, target_collapsed, reduced, island_ms, shape_curve);
         let (cover_t, cover_active) = self.cover_motion.update(now, target_collapsed, reduced, island_ms, Curve::CubicInOut);
@@ -2164,7 +2164,7 @@ impl Render for SecondaryControls {
         let (vol_h_ms, vol_c_ms, vol_curve) = if bright {
             (180, 140, Curve::CubicOut)
         } else {
-            (310, 230, Curve::IslandElegant)
+            (380, 280, Curve::IslandElegant)
         };
         let (height_t, height_active) = self.volume_height_motion.update(now, volume_expanded, reduced, vol_h_ms, vol_curve);
         let (content_t, content_active) = self.volume_content_motion.update(now, volume_expanded, reduced, vol_c_ms, Curve::CubicOut);

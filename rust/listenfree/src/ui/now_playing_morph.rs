@@ -26,13 +26,10 @@ impl Frame {
         if t >= 1.0 {
             return to;
         }
-        // Lead size/radius slightly ahead of position so the cover organically
-        // blossoms in mid-air rather than dragging linearly.
-        let size_t = (t * (1.16 - 0.16 * t)).clamp(0.0, 1.0);
-        let mix = |a, b, u| a + (b - a) * u;
-        let w = mix(self.w, to.w, size_t);
-        let h = mix(self.h, to.h, size_t);
-        let radius = mix(self.radius, to.radius, size_t);
+        let mix = |a, b| a + (b - a) * t;
+        let w = mix(self.w, to.w);
+        let h = mix(self.h, to.h);
+        let radius = mix(self.radius, to.radius);
 
         let from_cx = self.x + self.w * 0.5;
         let from_cy = self.y + self.h * 0.5;
@@ -42,14 +39,14 @@ impl Frame {
         let dy = to_cy - from_cy;
         let dist = dx.hypot(dy);
 
-        // Shooting-star perpendicular arc peaking early (~t=0.44) and landing
-        // tangentially into its socket with zero abrupt hook at either endpoint.
-        let bell = 4.0 * t * (1.0 - t) * (0.84 + 0.32 * (1.0 - t));
+        // Symmetric parabolic shooting-star arc so expanding and collapsing
+        // trace the exact same curved path with matching velocity feel.
+        let bell = 4.0 * t * (1.0 - t);
         let (arc_x, arc_y) = if dist > 1.0 {
             let amp = (dist * 0.115).clamp(0.0, 74.0);
             if dx.abs() > dy.abs() {
-                // Wide cross-screen flight (e.g., island bottom-left -> vinyl top-right):
-                // sweep gracefully upward like a shooting star into the vinyl turntable.
+                // Wide cross-screen flight (e.g., island bottom-left <-> vinyl top-right):
+                // sweep gracefully upward like a shooting star.
                 let mut nx = -dy / dist;
                 let mut ny = dx / dist;
                 if ny > 0.0 {
@@ -71,8 +68,8 @@ impl Frame {
             (0.0, 0.0)
         };
 
-        let cx = mix(from_cx, to_cx, t) + arc_x;
-        let cy = mix(from_cy, to_cy, t) + arc_y;
+        let cx = mix(from_cx, to_cx) + arc_x;
+        let cy = mix(from_cy, to_cy) + arc_y;
         Self::new(cx - w * 0.5, cy - h * 0.5, w, h, radius)
     }
 }
@@ -130,10 +127,10 @@ pub(super) struct Motion {
     travel: Option<Travel>,
 }
 fn morph_duration_ms(style: meliora_settings::interface::UiMotionStyle) -> u64 {
-    if style.is_bright() { 360 } else { 580 }
+    if style.is_bright() { 360 } else { 780 }
 }
 fn queue_duration_ms(style: meliora_settings::interface::UiMotionStyle) -> u64 {
-    if style.is_bright() { 180 } else { 340 }
+    if style.is_bright() { 180 } else { 420 }
 }
 fn axis(t:f32,a:f32,b:f32)->f32 {
     let u=1.0-t;
@@ -164,13 +161,12 @@ impl Motion {
             let t=(now.saturating_duration_since(travel.started).as_secs_f32()/travel.duration.as_secs_f32()).clamp(0.0,1.0);
             let to=if self.target_open{1.0}else{0.0};
             let (surface_t, cover_t) = if travel.style.is_bright() {
-                (spline(t, 0.14, 1.0, 0.28, 1.0), spline(t, 0.16, 0.98, 0.20, 1.0))
-            } else if self.target_open {
-                // Snappy fluid launch with a weightless exponential settle (zero constant velocity).
-                (spline(t, 0.18, 0.96, 0.22, 1.0), spline(t, 0.14, 0.94, 0.18, 1.0))
+                // Crisp, symmetric S-curve for Bright mode (matching pace open & collapse).
+                (spline(t, 0.32, 0.0, 0.24, 1.0), spline(t, 0.28, 0.0, 0.22, 1.0))
             } else {
-                // Tactile collapse pull-in back into the floating island.
-                (spline(t, 0.20, 0.94, 0.24, 1.0), spline(t, 0.22, 0.96, 0.20, 1.0))
+                // Unhurried, symmetric ease-in-out S-curve for Elegant mode: poised takeoff,
+                // graceful mid-arc glide, and velvety settle at identical pace open & collapse.
+                (spline(t, 0.40, 0.0, 0.26, 1.0), spline(t, 0.36, 0.0, 0.24, 1.0))
             };
             self.surface=travel.from_surface+(to-travel.from_surface)*surface_t;
             self.cover=travel.from_cover+(to-travel.from_cover)*cover_t;
@@ -227,17 +223,30 @@ mod tests {
         let end=m.update(t+Duration::from_millis(900),false,false);
         assert_eq!((end.surface,end.cover,end.moving),(0.0,0.0,false));
         let _=m.update(t+Duration::from_millis(900),true,false);
-        let open=m.update(t+Duration::from_millis(1620),true,false);
+        let open=m.update(t+Duration::from_millis(1700),true,false);
         assert_eq!((open.surface,open.cover,open.moving),(1.0,1.0,false));
-        assert_eq!(m.update(t+Duration::from_millis(1620),false,true).surface,0.0);
+        assert_eq!(m.update(t+Duration::from_millis(1700),false,true).surface,0.0);
+    }
+    #[test] fn expand_and_collapse_have_matching_symmetric_velocity() {
+        let t = Instant::now();
+        let mut open = Motion::new(false);
+        let mut close = Motion::new(true);
+        open.update(t, true, false);
+        close.update(t, false, false);
+        for ms in [120, 260, 390, 540, 680] {
+            let s_open = open.update(t + Duration::from_millis(ms), true, false);
+            let s_close = close.update(t + Duration::from_millis(ms), false, false);
+            assert!((s_open.surface - (1.0 - s_close.surface)).abs() < 1e-5, "ms={ms}");
+            assert!((s_open.cover - (1.0 - s_close.cover)).abs() < 1e-5, "ms={ms}");
+        }
     }
     #[test] fn queue_motion_uses_elegant_duration_and_reverses_from_current_value() {
         let start=Instant::now();let mut q=QueueMotion::new();
         q.update(start,true,false);
-        let half=q.update(start+Duration::from_millis(170),true,false);
+        let half=q.update(start+Duration::from_millis(210),true,false);
         assert!((half.0-0.5).abs()<0.001);
-        assert_eq!(q.update(start+Duration::from_millis(170),false,false).0,half.0);
-        assert_eq!(q.update(start+Duration::from_millis(510),false,false),(0.0,false));
+        assert_eq!(q.update(start+Duration::from_millis(210),false,false).0,half.0);
+        assert_eq!(q.update(start+Duration::from_millis(630),false,false),(0.0,false));
     }
     #[test] fn shallow_arc_keeps_endpoints_and_square(){
         let a=Frame::new(29.,640.,52.,52.,10.);
