@@ -73,8 +73,15 @@ pub(super) fn island_glass_filters_with_light(light_x: f32) -> Vec<Filter> {
 pub(super) fn island_tint(theme: &Theme) -> Rgba {
     let base = theme.background_secondary;
     let dark = 0.2126 * base.red + 0.7152 * base.green + 0.0722 * base.blue < 0.5;
-    // Maintain ambient color while giving white text a more protective dark tint.
-    base.opacity(if dark { 0.48 } else { 0.30 })
+    // Keep the floating island clearly white in Light mode and clearly dark in
+    // Dark mode even over high-contrast artwork, while preserving glass refraction.
+    base.opacity(if dark { 0.56 } else { 0.68 })
+}
+
+pub(crate) fn expanded_dock_height() -> Pixels {
+    px(listenfree_island_geometry::HEIGHT_EXPANDED
+        + listenfree_island_geometry::EDGE_MARGIN
+        + 2.0)
 }
 
 fn optical_contact_shadow() -> Vec<BoxShadow> {
@@ -309,6 +316,7 @@ pub struct Controls {
     glass_light: glass_light::GlassLight,
     detail_in_transition: bool,
     last_morph_source: Rc<Cell<Option<MorphSource>>>,
+    last_dock_frame: Rc<Cell<Option<MorphFrame>>>,
     playback_info: PlaybackInfo,
     #[allow(dead_code)]
     left_width: Entity<Pixels>,
@@ -378,6 +386,9 @@ impl DetailAnchor {
         source.surface.w += after.width - before.width;
         source.surface.h += after.height - before.height;
         source.surface.radius = after.corner_radius;
+        source.dock_frame.y += dy;
+        source.dock_frame.w = (source.dock_frame.w + (width - source.viewport.0)).max(1.0);
+        source.dock_frame.h = (source.dock_frame.h + (after.height - before.height)).max(1.0);
         source.cover.x += after.cover.x - before.cover.x;
         source.cover.y += dy + (after.cover.y - before.cover.y);
         source.cover.w = after.cover.width;
@@ -429,6 +440,7 @@ impl Controls {
                 glass_light: glass_light::GlassLight::new(),
                 detail_in_transition: false,
                 last_morph_source: Rc::new(Cell::new(None)),
+                last_dock_frame: Rc::new(Cell::new(None)),
                 playback_info,
                 left_width,
                 right_width,
@@ -459,6 +471,19 @@ impl Controls {
         } else {
             listenfree_island_geometry::HEIGHT_EXPANDED
         } + listenfree_island_geometry::EDGE_MARGIN + 2.0)
+    }
+
+    pub(crate) fn current_dock_height(&self, cx: &App) -> Pixels {
+        if self.surface_motion.moving() {
+            let t = self.surface_motion.current().clamp(0.0, 1.0);
+            let h = listenfree_island_geometry::HEIGHT_EXPANDED
+                + (listenfree_island_geometry::HEIGHT_COLLAPSED
+                    - listenfree_island_geometry::HEIGHT_EXPANDED)
+                    * t;
+            px(h + listenfree_island_geometry::EDGE_MARGIN + 2.0)
+        } else {
+            self.dock_height(cx)
+        }
     }
 
     pub(super) fn set_detail_transition(&mut self, value: bool, cx: &mut Context<Self>) {
@@ -497,20 +522,49 @@ impl Controls {
         let y=h-sh-edge;
         MorphSource{surface:MorphFrame::new(edge,y,sw,sh,r),
             cover:MorphFrame::new(edge+c.x,y+c.y,c.width,c.height,cr),
+            dock_frame:MorphFrame::new(0.0,y-2.0,w,sh+edge+2.0,0.0),
             edge_margin:edge,viewport:(w,h),expanded:!collapsed,
             light_x:self.glass_light.value(),light_started:Instant::now()}
     }
 
+    fn dock_frame_probe(&self) -> impl IntoElement {
+        let saved = self.last_dock_frame.clone();
+        canvas(|_, _, _| (), move |bounds, _, _, _| {
+            saved.set(Some(MorphFrame::new(
+                bounds.origin.x.as_f32(),
+                bounds.origin.y.as_f32(),
+                bounds.size.width.as_f32(),
+                bounds.size.height.as_f32(),
+                0.0,
+            )));
+        })
+        .absolute()
+        .inset_0()
+    }
+
     fn morph_source_probe(&self, radius: f32, cover: IslandRect, cover_radius: f32, edge: f32, expanded: bool) -> impl IntoElement {
         let saved = self.last_morph_source.clone();
+        let saved_dock = self.last_dock_frame.clone();
         let light_x = self.glass_light.value();
         canvas(|_,_,_| (), move |bounds,_,window,_| {
             let (x,y,w,h)=(bounds.origin.x.as_f32(),bounds.origin.y.as_f32(),bounds.size.width.as_f32(),bounds.size.height.as_f32());
             let vp=window.viewport_size();
+            let (vw, vh) = (vp.width.as_f32(), vp.height.as_f32());
+            let dock_frame = saved_dock.get().unwrap_or_else(|| {
+                let dock_x = x - edge;
+                MorphFrame::new(
+                    dock_x,
+                    y - 2.0,
+                    (vw - dock_x.max(0.0) * 2.0).max(w + edge * 2.0),
+                    h + edge + 2.0,
+                    0.0,
+                )
+            });
             saved.set(Some(MorphSource {
                 surface:MorphFrame::new(x,y,w,h,radius),
                 cover:MorphFrame::new(x+cover.x,y+cover.y,cover.width,cover.height,cover_radius),
-                viewport:(vp.width.as_f32(),vp.height.as_f32()),expanded,edge_margin:edge,
+                dock_frame,
+                viewport:(vw,vh),expanded,edge_margin:edge,
                 light_x,light_started:Instant::now(),
             }));
         }).absolute().inset_0()
@@ -598,12 +652,16 @@ impl Controls {
                 });
 
         div()
+            .relative()
             .w_full()
             .px(px(pill.edge_margin))
             .pt(px(2.0))
             .pb(px(pill.edge_margin))
             .flex()
             .items_center()
+            .when(!self.detail_in_transition, |d| {
+                d.child(self.dock_frame_probe())
+            })
             .child(
                 div()
                     .relative()
@@ -801,11 +859,15 @@ impl Render for Controls {
             .render_track_info_slot(false, cx);
 
         div()
+            .relative()
             .w_full()
             .px(px(geom.edge_margin))
             .pt(px(2.0))
             .pb(px(geom.edge_margin))
             .flex()
+            .when(!self.detail_in_transition, |d| {
+                d.child(self.dock_frame_probe())
+            })
             .child(
                 div()
                     .relative()
@@ -2119,7 +2181,7 @@ impl Render for SecondaryControls {
                             thickness: px(13.0), reflection: 0.72,
                             light_x: Filter::DEFAULT_GLASS_LIGHT_X,
                         }])
-                        .bg(theme.elevated_background.opacity(0.48))
+                        .bg(theme.elevated_background.opacity(if dark { 0.66 } else { 0.78 }))
                         .border_1()
                         .border_color(theme.elevated_border_color)
                         .shadow(optical_contact_shadow())
@@ -2570,8 +2632,10 @@ mod tests {
                 let pill = island_frame(g, s, c);
                 let x = pill.edge_margin + 0.25;
                 let y = h - pill.edge_margin - pill.height - 0.5;
+                let surface = MorphFrame::new(x, y, pill.width, pill.height, pill.corner_radius);
                 MorphSource {
-                    surface: MorphFrame::new(x, y, pill.width, pill.height, pill.corner_radius),
+                    surface,
+                    dock_frame: surface,
                     cover: MorphFrame::new(x + pill.cover.x, y + pill.cover.y,
                         pill.cover.width, pill.cover.height, pill.cover_corner_radius),
                     viewport: (w, h), expanded: !collapsing, edge_margin: pill.edge_margin,

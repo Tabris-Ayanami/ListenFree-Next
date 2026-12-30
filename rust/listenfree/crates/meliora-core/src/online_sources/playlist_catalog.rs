@@ -129,7 +129,11 @@ fn entry(
         id,
         title,
         subtitle: catalog::text(subtitle),
-        artwork: if provider == Provider::Migu { super::migu_catalog::cover(cover) } else { catalog::artwork(cover) },
+        artwork: match provider {
+            Provider::Migu => super::migu_catalog::cover(cover),
+            Provider::Kugou => super::kugou_catalog::cover_value(cover),
+            _ => catalog::artwork(cover),
+        },
         count: catalog::number(count),
     })
 }
@@ -223,7 +227,11 @@ fn parse(provider: Provider, v: &Value) -> Result<Vec<Entry>, CatalogError> {
                 &r["specialid"],
                 &r["specialname"],
                 &r["nickname"],
-                &Value::Null,
+                r.get("imgurl")
+                    .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+                    .or_else(|| r.get("special_img").filter(|v| v.as_str().is_some_and(|s| !s.is_empty())))
+                    .or_else(|| r.get("img"))
+                    .unwrap_or(&Value::Null),
                 &r["songcount"],
             ),
             Provider::Qq => entry(

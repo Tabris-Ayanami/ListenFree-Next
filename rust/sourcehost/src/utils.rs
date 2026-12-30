@@ -172,16 +172,18 @@ fn aes_encrypt(data: &[u8], mode: &str, key: &[u8], iv: &[u8]) -> Result<Vec<u8>
     Ok(out)
 }
 fn rsa_encrypt(data: &[u8], pem: &str) -> Result<Vec<u8>> {
-    // LX desktop's public-only compatibility operation: left-zero padded 128
-    // bytes, RSA_NO_PADDING. This is not safe general-purpose encryption; no
-    // private key or decrypt API is accepted. Bound modulus and exponent.
-    if data.len() > 128 || pem.len() > 4096 {
+    // LX desktop's public-only compatibility operation: left-zero padded to key
+    // modulus size (1024-bit / 128 bytes or 2048-bit / 256 bytes), RSA_NO_PADDING.
+    // This is not safe general-purpose encryption; no private key or decrypt API
+    // is accepted. Bound modulus and exponent.
+    if data.len() > 256 || pem.len() > 4096 {
         return Err("util_invalid");
     }
     let key = RsaPublicKey::from_public_key_pem(pem)
         .or_else(|_| RsaPublicKey::from_pkcs1_pem(pem))
         .map_err(|_| "util_invalid")?;
-    if key.size() != 128 || key.e().bits() > 32 {
+    let key_size = key.size();
+    if !matches!(key_size, 128 | 256) || data.len() > key_size || key.e().bits() > 32 {
         return Err("util_invalid");
     }
     let n = BigUint::from_bytes_be(data);
@@ -191,7 +193,7 @@ fn rsa_encrypt(data: &[u8], pem: &str) -> Result<Vec<u8>> {
     let result = rsa::hazmat::rsa_encrypt(&key, &n)
         .map_err(|_| "util_invalid")?
         .to_bytes_be();
-    let mut out = vec![0; 128 - result.len()];
+    let mut out = vec![0; key_size.saturating_sub(result.len())];
     out.extend_from_slice(&result);
     Ok(out)
 }

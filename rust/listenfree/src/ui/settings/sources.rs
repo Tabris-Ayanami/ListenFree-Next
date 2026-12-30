@@ -117,6 +117,23 @@ fn host_error_message(error: meliora_core::online_sources::lx_host::HostError, z
     }
 }
 
+#[cfg(feature = "online_sources")]
+fn host_error_detail(
+    digest: &str,
+    error: meliora_core::online_sources::lx_host::HostError,
+    zh: bool,
+) -> SharedString {
+    let base = host_error_message(error, zh);
+    if let Some(reason) =
+        meliora_core::online_sources::lx_resolver::probe_init_message_for_digest(digest)
+    {
+        let sep = if zh { "：" } else { ": " };
+        SharedString::from(format!("{base}{sep}{reason}"))
+    } else {
+        SharedString::from(base)
+    }
+}
+
 /// Automatically initializes the previously selected source in the background
 /// on Windows GUI startup so online tracks work immediately after restart
 /// without opening Settings -> Sources.
@@ -313,7 +330,7 @@ impl SourceSettings {
             {
                 self.selected.as_deref().and_then(|digest| {
                     meliora_core::online_sources::lx_resolver::probe_error_for_digest(digest)
-                        .map(|err| SharedString::from(host_error_message(err, zh)))
+                        .map(|err| host_error_detail(digest, err, zh))
                 })
             }
             #[cfg(not(feature = "online_sources"))]
@@ -409,7 +426,7 @@ impl SourceSettings {
             error_message,
             locale: SourceManagerLocale::from_is_chinese(zh),
             theme: SourceManagerTheme::from_dark_mode(
-                meliora_ui_core::canvas_background::is_dark_canvas(cx),
+                meliora_ui_core::canvas_background::is_dark_theme(cx),
             ),
             reduced_motion: settings.interface.reduced_motion,
             motion_style: if settings.interface.motion_style.is_bright() {
@@ -788,11 +805,11 @@ impl SourceSettings {
                     }
                     Err(error) => {
                         meliora_core::online_sources::lx_resolver::record_probe_error(
-                            expected_for_err,
+                            expected_for_err.clone(),
                             error,
                         );
                         v.status_message = None;
-                        v.error_message = Some(SharedString::from(host_error_message(error, zh)));
+                        v.error_message = Some(host_error_detail(&expected_for_err, error, zh));
                     }
                 }
                 crate::ui::search::online_catalog::refresh_source_capabilities(cx);

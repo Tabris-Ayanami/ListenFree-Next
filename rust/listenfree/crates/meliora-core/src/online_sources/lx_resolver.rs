@@ -34,6 +34,13 @@ impl LxQuality {
             Self::Standard => "128k",
         }
     }
+    pub const fn fallback_chain(self) -> &'static [&'static str] {
+        match self {
+            Self::Lossless => &["flac", "320k", "128k", "flac24bit", "192k"],
+            Self::High => &["320k", "128k", "flac", "192k"],
+            Self::Standard => &["128k", "320k", "192k"],
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LxCatalogPlatform {
@@ -215,24 +222,59 @@ impl AuthorizedLxTrack {
                 "title":name,"name":name,"artist":singer,"singer":singer,
                 "album":album,"albumName":album,"albumId":album_id,"durationMs":duration_ms,"duration":duration,"interval":duration,
                 "artwork":"","img":"",
-                "types":[],"typeUrl":{}
+                "types":[],"_types":{},"typeUrl":{},
+                "meta":{
+                    "songId":self.track_id,
+                    "albumName":album,
+                    "picUrl":"",
+                    "qualitys":[],
+                    "_qualitys":{}
+                }
             }}});
         if let Some(CatalogSourceFields::Kugou(fields))=&self.source_fields{
             let info=&mut event["info"]["musicInfo"];
             info["hash"]=json!(fields.hash);if let Some(id)=&fields.album_audio_id{info["albumAudioId"]=json!(id);}
-            let types=fields.qualities();info["types"]=json!(types.iter().map(|(q,h)|json!({"type":q,"hash":h})).collect::<Vec<_>>());
-            info["_types"]=Value::Object(types.into_iter().map(|(q,h)|(q.to_owned(),json!({"hash":h}))).collect());
+            let types=fields.qualities();
+            let types_arr=json!(types.iter().map(|(q,h)|json!({"type":q,"hash":h})).collect::<Vec<_>>());
+            let types_map=Value::Object(types.into_iter().map(|(q,h)|(q.to_owned(),json!({"hash":h}))).collect());
+            info["types"]=types_arr.clone();
+            info["_types"]=types_map.clone();
+            info["meta"]["hash"]=json!(fields.hash);
+            info["meta"]["albumId"]=json!(album_id);
+            info["meta"]["qualitys"]=types_arr;
+            info["meta"]["_qualitys"]=types_map;
         }
-        if let Some(CatalogSourceFields::Migu(fields))=&self.source_fields {event["info"]["musicInfo"]["copyrightId"]=json!(fields.copyright_id);}
+        if let Some(CatalogSourceFields::Migu(fields))=&self.source_fields {
+            let info=&mut event["info"]["musicInfo"];
+            info["copyrightId"]=json!(fields.copyright_id);
+            info["meta"]["copyrightId"]=json!(fields.copyright_id);
+            info["meta"]["lrcUrl"]=json!("");
+        }
         if let Some(CatalogSourceFields::Qq(fields)) = &self.source_fields {
             let music = &mut event["info"]["musicInfo"];
             music["strMediaMid"] = json!(fields.media_mid);
             music["songId"] = json!(fields.song_id);
             music["albumMid"] = json!(album_id);
-            music["types"] = Value::Array(fields.qualities()
+            let types_arr = Value::Array(fields.qualities()
                 .map(|(kind, size)| json!({"type":kind,"size":size})).collect());
-            music["_types"] = Value::Object(fields.qualities()
+            let types_map = Value::Object(fields.qualities()
                 .map(|(kind, size)| (kind.to_owned(), json!({"size":size}))).collect());
+            music["types"] = types_arr.clone();
+            music["_types"] = types_map.clone();
+            music["meta"]["strMediaMid"] = json!(fields.media_mid);
+            music["meta"]["albumMid"] = json!(album_id);
+            music["meta"]["qualitys"] = types_arr;
+            music["meta"]["_qualitys"] = types_map;
+        }
+        if self.source_fields.is_none() || matches!(self.source_fields, Some(CatalogSourceFields::Migu(_))) {
+            // Provide default `_types` and `meta._qualitys` buckets so LX v2 scripts
+            // checking `musicInfo._types[type]` or `musicInfo.meta._qualitys` never
+            // hit `TypeError: cannot read property of undefined`, without inventing
+            // per-song entries inside `types`.
+            let default_map = json!({"128k":{},"192k":{},"320k":{},"flac":{},"flac24bit":{}});
+            let info = &mut event["info"]["musicInfo"];
+            info["_types"] = default_map.clone();
+            info["meta"]["_qualitys"] = default_map;
         }
         Ok(event)
     }
@@ -246,6 +288,33 @@ impl AuthorizedLxTrack {
         Ok(event)
     }
 
+    pub fn pic_event(&self, item: &CatalogItem) -> Result<Value, HostError> {
+        let mut event = self.music_event(item)?;
+        event["action"] = json!("pic");
+        event["info"]["type"] = json!("pic");
+        Ok(event)
+    }
+
+    /// Resolve an artwork URL via an active LX script that explicitly declares
+    /// the `"pic"` action for this platform.
+    pub async fn resolve_pic(
+        &self,
+        store: &Path,
+        item: &CatalogItem,
+    ) -> Result<String, HostError> {
+        if !probe_supports_pic(self) {
+            return Err(HostError::Rejected);
+        }
+        let event = self.pic_event(item)?;
+        let result = Session::run_approved(store, &self.selection, event).await?;
+        if !result.broker.bound_to_selection(&self.selection) || !result.broker.is_current() {
+            return Err(HostError::NetworkPolicy);
+        }
+        let url = result.value.as_str().ok_or(HostError::Protocol)?;
+        result.broker.validate_media_url(url)?;
+        Ok(url.to_owned())
+    }
+
     /// Same isolated worker and exact selection/grant checks as playback.
     /// Neither URLs nor arbitrary response fields cross the typed boundary.
     pub async fn resolve_lyrics(
@@ -255,14 +324,15 @@ impl AuthorizedLxTrack {
     ) -> Result<ResolvedLxLyrics, HostError> {
         let event = self.lyric_event(item)?;
         if probe_supports_lyrics(self) {
-            let result = Session::run_approved(store, &self.selection, event).await?;
-            return self.finish_lyrics(result);
-        }
-        // Standard online LX scripts usually expose only musicUrl. Preserve
-        // built-in public lyric fetchers for supported platforms, while still
-        // requiring the exact active source selection grant and DNS-pinned
-        // public HTTPS validation; no ambient HTTP fallback.
-        if !has_builtin_lyric_fallback(self.platform) || !probe_matches_play(self) {
+            if let Ok(result) = Session::run_approved(store, &self.selection, event).await
+                && let Ok(resolved) = self.finish_lyrics(result)
+            {
+                return Ok(resolved);
+            }
+            if !has_builtin_lyric_fallback(self.platform) {
+                return Err(HostError::Rejected);
+            }
+        } else if !has_builtin_lyric_fallback(self.platform) || !probe_matches_play(self) {
             return Err(HostError::Rejected);
         }
         let broker = self.active_lyric_broker(store)?;
@@ -327,87 +397,43 @@ impl AuthorizedLxTrack {
         Ok(broker)
     }
     fn netease_lyric_url(&self) -> Result<url::Url, HostError> {
-        if self.platform != LxCatalogPlatform::Netease || !valid_id(&self.track_id) {
+        if self.platform != LxCatalogPlatform::Netease {
             return Err(HostError::Protocol);
         }
-        let mut url =
-            url::Url::parse("https://music.163.com/api/song/lyric").expect("fixed HTTPS URL");
-        url.query_pairs_mut()
-            .append_pair("os", "pc")
-            .append_pair("id", &self.track_id)
-            .append_pair("lv", "-1")
-            .append_pair("tv", "-1")
-            .append_pair("rv", "-1")
-            .append_pair("yv", "-1")
-            .append_pair("ytv", "-1")
-            .append_pair("yrv", "-1");
-        Ok(url)
+        netease_lyric_url_for(&self.track_id)
     }
     fn qq_lyric_url(&self) -> Result<url::Url, HostError> {
-        if self.platform != LxCatalogPlatform::Tencent
-            || !crate::catalog_fields::qq_mid(&self.track_id)
-        {
+        if self.platform != LxCatalogPlatform::Tencent {
             return Err(HostError::Protocol);
         }
-        let mut url = url::Url::parse("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg")
-            .expect("fixed HTTPS URL");
-        url.query_pairs_mut()
-            .append_pair("songmid", &self.track_id)
-            .append_pair("format", "json")
-            .append_pair("nobase64", "1")
-            .append_pair("g_tk", "5381");
-        Ok(url)
+        qq_lyric_url_for(&self.track_id)
     }
     fn kugou_lyric_search_url(&self, item: &CatalogItem) -> Result<url::Url, HostError> {
+        if self.platform != LxCatalogPlatform::Kugou {
+            return Err(HostError::Protocol);
+        }
         let Some(CatalogSourceFields::Kugou(fields)) = &self.source_fields else {
             return Err(HostError::Protocol);
         };
-        if self.platform != LxCatalogPlatform::Kugou
-            || !crate::catalog_fields::kugou_hash(&fields.hash)
-        {
-            return Err(HostError::Protocol);
-        }
-        let mut url =
-            url::Url::parse("https://krcs.kugou.com/search").expect("fixed HTTPS URL");
-        url.query_pairs_mut()
-            .append_pair("ver", "1")
-            .append_pair("man", "yes")
-            .append_pair("client", "mobi")
-            .append_pair("hash", &fields.hash);
-        if let Some(dur) = item.duration_ms.filter(|&d| d > 0) {
-            url.query_pairs_mut()
-                .append_pair("duration", &dur.to_string());
-        }
-        let keyword = format!("{} - {}", bounded_text(&item.artist), bounded_text(&item.title));
-        let keyword = keyword.trim().trim_matches('-').trim();
-        if !keyword.is_empty() {
-            url.query_pairs_mut().append_pair("keyword", keyword);
-        }
-        Ok(url)
+        kugou_lyric_search_url_for(&fields.hash, item)
     }
     fn kuwo_lyric_url(&self) -> Result<url::Url, HostError> {
-        if self.platform != LxCatalogPlatform::Kuwo || !valid_id(&self.track_id) {
+        if self.platform != LxCatalogPlatform::Kuwo {
             return Err(HostError::Protocol);
         }
-        let mut url = url::Url::parse("https://m.kuwo.cn/newh5/singles/songinfoandlrc")
-            .expect("fixed HTTPS URL");
-        url.query_pairs_mut()
-            .append_pair("musicId", &self.track_id)
-            .append_pair("httpsStatus", "1");
-        Ok(url)
+        kuwo_lyric_url_for(&self.track_id)
     }
     fn migu_lyric_url(&self) -> Result<url::Url, HostError> {
+        if self.platform != LxCatalogPlatform::Migu {
+            return Err(HostError::Protocol);
+        }
         let Some(CatalogSourceFields::Migu(fields)) = &self.source_fields else {
             return Err(HostError::Protocol);
         };
-        if self.platform != LxCatalogPlatform::Migu || !fields.valid() {
+        if !fields.valid() {
             return Err(HostError::Protocol);
         }
-        let mut url = url::Url::parse("https://music.migu.cn/v3/api/music/audioPlayer/getLyric")
-            .expect("fixed HTTPS URL");
-        url.query_pairs_mut()
-            .append_pair("copyrightId", &fields.copyright_id);
-        Ok(url)
+        migu_lyric_url_for(&fields.copyright_id)
     }
     fn finish_lyrics(&self, result: ApprovedResult) -> Result<ResolvedLxLyrics, HostError> {
         if !result.broker.bound_to_selection(&self.selection) || !result.broker.is_current() {
@@ -417,31 +443,249 @@ impl AuthorizedLxTrack {
         Ok(ResolvedLxLyrics { lyrics, broker: result.broker })
     }
 
+    fn url_cache_key(&self) -> UrlCacheKey {
+        UrlCacheKey {
+            digest: self.selection.digest().to_owned(),
+            activation: format!("{:?}", self.queue_marker()),
+            platform: self.platform,
+            track_id: self.track_id.clone(),
+            quality: self.quality,
+        }
+    }
+
+    fn lookup_cached_url(&self, store: &Path) -> Option<ResolvedLxMedia> {
+        let key = self.url_cache_key();
+        let cached_path = {
+            let mut guard = URL_CACHE.lock().ok()?;
+            let now = std::time::Instant::now();
+            guard.retain(|entry| now.duration_since(entry.stored_at) < URL_CACHE_TTL);
+            guard
+                .iter()
+                .find(|entry| entry.key == key)
+                .map(|entry| entry.url.clone())
+        }?;
+        let access = self.capture_access(store);
+        if !access.is_authorized() || !access.validate_path(&cached_path) {
+            invalidate_url_cache(self);
+            return None;
+        }
+        Some(ResolvedLxMedia {
+            path: cached_path,
+            access,
+        })
+    }
+
+    fn store_cached_url(&self, path: &Path) {
+        let key = self.url_cache_key();
+        if let Ok(mut guard) = URL_CACHE.lock() {
+            let now = std::time::Instant::now();
+            guard.retain(|entry| {
+                entry.key != key && now.duration_since(entry.stored_at) < URL_CACHE_TTL
+            });
+            if guard.len() >= URL_CACHE_MAX {
+                guard.remove(0);
+            }
+            guard.push(CachedResolvedUrl {
+                key,
+                url: path.to_path_buf(),
+                stored_at: now,
+            });
+        }
+    }
+
     /// Actual production resolver, never a Linux unsandboxed fallback.
-    /// Return media authority paired with the URL, not a naked string.
-    /// The caller must keep the transient URL in memory and use this exact
-    /// restricted access on every decoder open, seek and prefetch.
+    /// Includes: (1) bounded in-memory URL cache (revalidated against active grant),
+    /// (2) hot single-child runtime quality degradation, and (3) cross-platform
+    /// auto-fallback (`findMusic` 换源) on the same explicitly selected source.
     pub async fn resolve(
         &self,
         store: &Path,
         item: &CatalogItem,
     ) -> Result<ResolvedLxMedia, HostError> {
-        let event = self.music_event(item)?;
-        let result = Session::run_approved(store, &self.selection, event).await?;
-        self.finish(result)
+        self.resolve_with_alternate(store, item, true).await
     }
+
+    pub async fn resolve_with_alternate(
+        &self,
+        store: &Path,
+        item: &CatalogItem,
+        allow_alternate: bool,
+    ) -> Result<ResolvedLxMedia, HostError> {
+        if let Some(cached) = self.lookup_cached_url(store) {
+            return Ok(cached);
+        }
+        let event = self.music_event(item)?;
+        match Session::run_approved_qualities(
+            store,
+            &self.selection,
+            event,
+            self.quality.fallback_chain(),
+        )
+        .await
+        {
+            Ok(result) => {
+                let media = self.finish(result)?;
+                self.store_cached_url(&media.path);
+                return Ok(media);
+            }
+            Err(err @ (HostError::NetworkPolicy | HostError::Launch)) => return Err(err),
+            Err(primary_err) => {
+                if !allow_alternate || item.title.trim().is_empty() {
+                    return Err(primary_err);
+                }
+                if let Ok(media) = self.resolve_alternate(store, item, None).await {
+                    self.store_cached_url(&media.path);
+                    return Ok(media);
+                }
+                Err(primary_err)
+            }
+        }
+    }
+
+    async fn resolve_alternate(
+        &self,
+        store: &Path,
+        item: &CatalogItem,
+        exact_quality: Option<&str>,
+    ) -> Result<ResolvedLxMedia, HostError> {
+        let query = format!("{} {}", bounded_text(&item.title), bounded_text(&item.artist))
+            .trim()
+            .to_owned();
+        if query.is_empty() {
+            return Err(HostError::Rejected);
+        }
+        let alt_providers = alternate_providers_for(&self.selection, self.platform);
+        if alt_providers.is_empty() {
+            return Err(HostError::Rejected);
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for provider in alt_providers {
+            let q = query.clone();
+            set.spawn(async move {
+                tokio::time::timeout(
+                    Duration::from_secs(6),
+                    super::catalog_search::search(provider, CatalogCategory::Songs, &q, 1),
+                )
+                .await
+                .ok()
+                .and_then(|res| res.ok())
+            });
+        }
+        let seed = super::metadata_catalog::Seed {
+            title: item.title.clone(),
+            artist: item.artist.clone(),
+            album: item.album.clone(),
+            duration_ms: item.duration_ms,
+        };
+        let mut candidates: Vec<(u8, CatalogItem)> = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            let Ok(Some(page)) = joined else { continue };
+            for row in page.rows {
+                if !catalog_identity_available(&row) {
+                    continue;
+                }
+                if let Some(q) = exact_quality
+                    && !catalog_quality_available(&row, q)
+                {
+                    continue;
+                }
+                if let (Some(a), Some(b)) = (item.duration_ms.filter(|&d| d > 0), row.duration_ms.filter(|&d| d > 0))
+                    && a.abs_diff(b) > 10_000
+                {
+                    continue;
+                }
+                let song = super::metadata_catalog::Song {
+                    provider: super::metadata_catalog::Provider::All,
+                    id: row.id.clone(),
+                    title: row.title.clone(),
+                    artist: row.artist.clone(),
+                    album: row.album.clone(),
+                    duration_ms: row.duration_ms,
+                    cover: None,
+                    year: None,
+                    track_number: None,
+                    disc_number: None,
+                    genre: None,
+                    album_artist: None,
+                };
+                let score = super::metadata_catalog::score(&seed, &song);
+                if score >= 72 {
+                    candidates.push((score, row));
+                }
+            }
+        }
+        candidates.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        for (score, candidate) in candidates.into_iter().take(2) {
+            let Ok(alt_key) =
+                AuthorizedLxTrack::from_catalog(self.selection.clone(), &candidate, self.quality)
+            else {
+                continue;
+            };
+            let Ok(mut alt_event) = alt_key.music_event(&candidate) else {
+                continue;
+            };
+            let result = if let Some(q) = exact_quality {
+                alt_event["info"]["type"] = json!(q);
+                Session::run_approved_exact(store, &self.selection, alt_event).await
+            } else {
+                Session::run_approved_qualities(
+                    store,
+                    &self.selection,
+                    alt_event,
+                    self.quality.fallback_chain(),
+                )
+                .await
+            };
+            if let Ok(approved) = result
+                && let Ok(media) = self.finish(approved)
+            {
+                tracing::info!(
+                    from = self.platform.id(),
+                    to = candidate.provider.id(),
+                    score,
+                    "LX auto-fallback resolved track from alternate platform"
+                );
+                return Ok(media);
+            }
+        }
+        Err(HostError::Rejected)
+    }
+
     /// Revalidate the requested specification in the exact newly initialized
     /// child. No alternate source or implicit quality fallback is allowed.
     pub async fn resolve_download(
         &self, store: &Path, item: &CatalogItem, quality: &str,
     ) -> Result<ResolvedLxMedia, HostError> {
-        if !matches!(quality, "128k" | "192k" | "320k" | "flac") || !catalog_quality_available(item,quality) {
+        self.resolve_download_with_alternate(store, item, quality, false).await
+    }
+
+    /// Download resolver honoring the `download.try_alternate_source` setting:
+    /// always enforces the exact requested quality (never silently downgrades
+    /// FLAC to lossy), optionally trying a matched alternate platform within
+    /// the same explicitly selected LX source.
+    pub async fn resolve_download_with_alternate(
+        &self,
+        store: &Path,
+        item: &CatalogItem,
+        quality: &str,
+        allow_alternate: bool,
+    ) -> Result<ResolvedLxMedia, HostError> {
+        if !matches!(quality, "128k" | "192k" | "320k" | "flac") {
             return Err(HostError::Rejected);
         }
-        let mut event = self.music_event(item)?;
-        event["info"]["type"] = json!(quality);
-        let result = Session::run_approved_exact(store, &self.selection, event).await?;
-        self.finish(result)
+        if catalog_quality_available(item, quality) {
+            let mut event = self.music_event(item)?;
+            event["info"]["type"] = json!(quality);
+            match Session::run_approved_exact(store, &self.selection, event).await {
+                Ok(result) => return self.finish(result),
+                Err(err @ (HostError::NetworkPolicy | HostError::Launch)) => return Err(err),
+                Err(_) if allow_alternate && !item.title.trim().is_empty() => {}
+                Err(err) => return Err(err),
+            }
+        } else if !allow_alternate || item.title.trim().is_empty() {
+            return Err(HostError::Rejected);
+        }
+        self.resolve_alternate(store, item, Some(quality)).await
     }
     fn finish(&self, result: ApprovedResult) -> Result<ResolvedLxMedia, HostError> {
         if !result.broker.bound_to_selection(&self.selection) {
@@ -487,6 +731,40 @@ fn bounded_text(s: &str) -> String {
         .collect()
 }
 
+// Bounded in-memory resolved media URL cache (cleared on source change/error).
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct UrlCacheKey {
+    digest: String,
+    activation: String,
+    platform: LxCatalogPlatform,
+    track_id: String,
+    quality: LxQuality,
+}
+struct CachedResolvedUrl {
+    key: UrlCacheKey,
+    url: PathBuf,
+    stored_at: std::time::Instant,
+}
+const URL_CACHE_MAX: usize = 64;
+const URL_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+static URL_CACHE: std::sync::Mutex<Vec<CachedResolvedUrl>> = std::sync::Mutex::new(Vec::new());
+
+pub fn clear_url_cache() {
+    if let Ok(mut guard) = URL_CACHE.lock() {
+        guard.clear();
+    }
+}
+
+pub fn invalidate_url_cache(track: &AuthorizedLxTrack) {
+    if let Ok(mut guard) = URL_CACHE.lock() {
+        guard.retain(|entry| {
+            !(entry.key.digest == track.selection.digest()
+                && entry.key.platform == track.platform
+                && entry.key.track_id == track.track_id)
+        });
+    }
+}
+
 // A successful explicit Settings reconnect is session-only evidence of
 // actual sandbox initialization, not a persistent grant and never media data.
 struct Probe {
@@ -496,13 +774,19 @@ struct Probe {
 static PROBE: std::sync::Mutex<Option<Probe>> = std::sync::Mutex::new(None);
 static LAST_PROBE_ERROR: std::sync::Mutex<Option<(String, HostError)>> =
     std::sync::Mutex::new(None);
+static LAST_PROBE_MESSAGE: std::sync::Mutex<Option<(String, String)>> =
+    std::sync::Mutex::new(None);
 
 pub fn forget_probe() {
+    clear_url_cache();
     if let Ok(mut probe) = PROBE.lock() {
         *probe = None;
     }
     if let Ok(mut err) = LAST_PROBE_ERROR.lock() {
         *err = None;
+    }
+    if let Ok(mut msg) = LAST_PROBE_MESSAGE.lock() {
+        *msg = None;
     }
 }
 pub fn remember_probe(
@@ -530,11 +814,15 @@ pub fn remember_probe(
     if let Ok(mut err) = LAST_PROBE_ERROR.lock() {
         *err = None;
     }
+    if let Ok(mut msg) = LAST_PROBE_MESSAGE.lock() {
+        *msg = None;
+    }
     true
 }
-/// Record only the bounded `HostError` variant for the attempted digest so
-/// Settings can explain why startup or manual connect failed without exposing
-/// any script text, URLs, or credentials.
+/// Record only the bounded `HostError` variant (and optional sanitized
+/// `init_failed` reason from `lx.send('inited', { status: false, message })`)
+/// for the attempted digest so Settings can explain why connect failed without
+/// exposing any script text, URLs, or credentials.
 pub fn record_probe_error(digest: String, error: HostError) {
     if !cfg!(windows) {
         return;
@@ -547,8 +835,46 @@ pub fn record_probe_error(digest: String, error: HostError) {
         *probe = None;
     }
     if let Ok(mut last) = LAST_PROBE_ERROR.lock() {
-        *last = Some((digest, error));
+        *last = Some((digest.clone(), error));
     }
+    let init_msg = super::lx_host::take_last_init_message();
+    if let Ok(mut slot) = LAST_PROBE_MESSAGE.lock() {
+        *slot = init_msg.map(|m| (digest, m));
+    }
+}
+pub fn probe_init_message_for_digest(digest: &str) -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let guard = LAST_PROBE_MESSAGE.lock().ok()?;
+    let (failed_digest, message) = guard.as_ref()?;
+    (failed_digest == digest).then(|| message.clone())
+}
+fn alternate_providers_for(
+    selection: &SourceSelection,
+    exclude: LxCatalogPlatform,
+) -> Vec<CatalogProvider> {
+    const PRIORITY: [CatalogProvider; 5] = [
+        CatalogProvider::Netease,
+        CatalogProvider::Tencent,
+        CatalogProvider::Kuwo,
+        CatalogProvider::Kugou,
+        CatalogProvider::Migu,
+    ];
+    let Ok(guard) = PROBE.lock() else {
+        return Vec::new();
+    };
+    let Some(probe) = guard.as_ref().filter(|p| &p.selection == selection) else {
+        return Vec::new();
+    };
+    PRIORITY
+        .into_iter()
+        .filter(|&provider| {
+            LxCatalogPlatform::from_catalog(provider) != Some(exclude)
+                && supports(&probe.declarations, provider)
+        })
+        .take(3)
+        .collect()
 }
 pub fn probe_platforms_for_digest(digest: &str) -> Option<Vec<String>> {
     if !cfg!(windows) {
@@ -578,7 +904,7 @@ pub fn probe_error_for_digest(digest: &str) -> Option<HostError> {
 fn supports(declarations: &[super::lx_host::DeclaredSource], provider: CatalogProvider) -> bool {
     LxCatalogPlatform::from_catalog(provider).is_some() && declarations.iter().any(|source| source.platform == provider.id()
         && source.actions.iter().any(|action| action == "musicUrl")
-        && source.qualities.iter().any(|quality| matches!(quality.as_str(), "flac" | "320k" | "192k" | "128k" | "flac24bit")))
+        && source.qualities.iter().any(|quality| matches!(quality.as_str(), "flac" | "320k" | "192k" | "128k" | "flac24bit" | "hires" | "atmos" | "master")))
 }
 /// Cheap display capability; this is not authority and can never execute a script.
 pub fn probe_supports(provider: CatalogProvider) -> bool {
@@ -592,6 +918,13 @@ pub fn probe_supports_lyrics(key: &AuthorizedLxTrack) -> bool {
         &p.selection == key.selection() &&
         p.declarations.iter().any(|d| d.platform == key.platform().id()
             && d.actions.iter().any(|action| action == "lyric"))
+    )).unwrap_or(false)
+}
+pub fn probe_supports_pic(key: &AuthorizedLxTrack) -> bool {
+    cfg!(windows) && PROBE.lock().ok().and_then(|p| p.as_ref().map(|p|
+        &p.selection == key.selection() &&
+        p.declarations.iter().any(|d| d.platform == key.platform().id()
+            && d.actions.iter().any(|action| action == "pic"))
     )).unwrap_or(false)
 }
 fn probe_matches_play(key: &AuthorizedLxTrack) -> bool {
@@ -884,6 +1217,188 @@ impl LxLyrics {
 const MAX_LYRIC_HTTP_BYTES: usize = 1024 * 1024;
 const LYRIC_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
+fn netease_lyric_url_for(track_id: &str) -> Result<url::Url, HostError> {
+    if !valid_id(track_id) {
+        return Err(HostError::Protocol);
+    }
+    let mut url =
+        url::Url::parse("https://music.163.com/api/song/lyric").expect("fixed HTTPS URL");
+    url.query_pairs_mut()
+        .append_pair("os", "pc")
+        .append_pair("id", track_id)
+        .append_pair("lv", "-1")
+        .append_pair("tv", "-1")
+        .append_pair("rv", "-1")
+        .append_pair("yv", "-1")
+        .append_pair("ytv", "-1")
+        .append_pair("yrv", "-1");
+    Ok(url)
+}
+
+fn qq_lyric_url_for(track_id: &str) -> Result<url::Url, HostError> {
+    if !crate::catalog_fields::qq_mid(track_id) {
+        return Err(HostError::Protocol);
+    }
+    let mut url = url::Url::parse("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg")
+        .expect("fixed HTTPS URL");
+    url.query_pairs_mut()
+        .append_pair("songmid", track_id)
+        .append_pair("format", "json")
+        .append_pair("nobase64", "1")
+        .append_pair("g_tk", "5381");
+    Ok(url)
+}
+
+fn kugou_lyric_search_url_for(hash: &str, item: &CatalogItem) -> Result<url::Url, HostError> {
+    if !crate::catalog_fields::kugou_hash(hash) {
+        return Err(HostError::Protocol);
+    }
+    let mut url = url::Url::parse("https://krcs.kugou.com/search").expect("fixed HTTPS URL");
+    url.query_pairs_mut()
+        .append_pair("ver", "1")
+        .append_pair("man", "yes")
+        .append_pair("client", "mobi")
+        .append_pair("hash", hash);
+    if let Some(dur) = item.duration_ms.filter(|&d| d > 0) {
+        url.query_pairs_mut()
+            .append_pair("duration", &dur.to_string());
+    }
+    let keyword = format!("{} - {}", bounded_text(&item.artist), bounded_text(&item.title));
+    let keyword = keyword.trim().trim_matches('-').trim();
+    if !keyword.is_empty() {
+        url.query_pairs_mut().append_pair("keyword", keyword);
+    }
+    Ok(url)
+}
+
+fn kuwo_lyric_url_for(track_id: &str) -> Result<url::Url, HostError> {
+    if !valid_id(track_id) {
+        return Err(HostError::Protocol);
+    }
+    let mut url = url::Url::parse("https://m.kuwo.cn/newh5/singles/songinfoandlrc")
+        .expect("fixed HTTPS URL");
+    url.query_pairs_mut()
+        .append_pair("musicId", track_id)
+        .append_pair("httpsStatus", "1");
+    Ok(url)
+}
+
+fn migu_lyric_url_for(copyright_id: &str) -> Result<url::Url, HostError> {
+    if !(6..=32).contains(&copyright_id.len())
+        || !copyright_id.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err(HostError::Protocol);
+    }
+    let mut url = url::Url::parse("https://music.migu.cn/v3/api/music/audioPlayer/getLyric")
+        .expect("fixed HTTPS URL");
+    url.query_pairs_mut()
+        .append_pair("copyrightId", copyright_id);
+    Ok(url)
+}
+
+fn parse_lyric_json_bytes(raw: &[u8]) -> Result<Value, HostError> {
+    let trimmed = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+    let text = std::str::from_utf8(trimmed)
+        .map_err(|_| HostError::Rejected)?
+        .trim();
+    if let Ok(value) = serde_json::from_str::<Value>(text) {
+        return Ok(value);
+    }
+    // Defensive unwrap if a QQ endpoint returns JSONP callback wrapping.
+    if let Some(inner) = text
+        .strip_prefix("MusicJsonCallback(")
+        .and_then(|s| s.strip_suffix(");").or_else(|| s.strip_suffix(')')))
+    {
+        return serde_json::from_str::<Value>(inner.trim()).map_err(|_| HostError::Rejected);
+    }
+    Err(HostError::Rejected)
+}
+
+async fn fetch_public_catalog_lyric_json(url: &url::Url, referer: &str) -> Result<Value, HostError> {
+    let client = super::catalog_search::client().map_err(|_| HostError::Rejected)?;
+    tokio::time::timeout(LYRIC_HTTP_TIMEOUT, async {
+        let mut response = client
+            .get(url.clone())
+            .header("Referer", referer)
+            .header("Accept", "application/json")
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            )
+            .send()
+            .await
+            .map_err(|_| HostError::Rejected)?;
+        if !response.status().is_success() {
+            return Err(HostError::Rejected);
+        }
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_LYRIC_HTTP_BYTES as u64)
+        {
+            return Err(HostError::Limit);
+        }
+        let mut raw = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| HostError::Rejected)? {
+            if raw.len().saturating_add(chunk.len()) > MAX_LYRIC_HTTP_BYTES {
+                return Err(HostError::Limit);
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        parse_lyric_json_bytes(&raw)
+    })
+    .await
+    .map_err(|_| HostError::Timeout)?
+}
+
+/// Public lyric lookup for the metadata/lyric matching dialogs (MusicTag-style)
+/// without requiring an active LX playback script. Queries only compiled-in
+/// public HTTPS lyric endpoints using the catalog client (no media URLs, no
+/// cookies, no user scripts).
+pub async fn fetch_public_lyrics(item: &CatalogItem) -> Result<LxLyrics, HostError> {
+    if item.category != CatalogCategory::Songs {
+        return Err(HostError::Protocol);
+    }
+    match item.provider {
+        CatalogProvider::Netease => {
+            let url = netease_lyric_url_for(&item.id)?;
+            let body = fetch_public_catalog_lyric_json(&url, "https://music.163.com/").await?;
+            LxLyrics::from_netease(&body)
+        }
+        CatalogProvider::Tencent => {
+            let url = qq_lyric_url_for(&item.id)?;
+            let body = fetch_public_catalog_lyric_json(&url, "https://y.qq.com/").await?;
+            LxLyrics::from_qq(&body)
+        }
+        CatalogProvider::Kugou => {
+            let Some(CatalogSourceFields::Kugou(fields)) = &item.source_fields else {
+                return Err(HostError::Protocol);
+            };
+            let search_url = kugou_lyric_search_url_for(&fields.hash, item)?;
+            let search_body =
+                fetch_public_catalog_lyric_json(&search_url, "https://www.kugou.com/").await?;
+            let (id, accesskey) = kugou_pick_candidate(&search_body)?;
+            let dl_url = kugou_lyric_download_url(&id, &accesskey)?;
+            let dl_body =
+                fetch_public_catalog_lyric_json(&dl_url, "https://www.kugou.com/").await?;
+            LxLyrics::from_kugou_download(&dl_body)
+        }
+        CatalogProvider::Kuwo => {
+            let url = kuwo_lyric_url_for(&item.id)?;
+            let body = fetch_public_catalog_lyric_json(&url, "https://m.kuwo.cn/").await?;
+            LxLyrics::from_kuwo(&body)
+        }
+        CatalogProvider::Migu => {
+            let Some(CatalogSourceFields::Migu(fields)) = &item.source_fields else {
+                return Err(HostError::Protocol);
+            };
+            let url = migu_lyric_url_for(&fields.copyright_id)?;
+            let body = fetch_public_catalog_lyric_json(&url, "https://music.migu.cn/").await?;
+            LxLyrics::from_migu(&body)
+        }
+        CatalogProvider::Bilibili => Err(HostError::Rejected),
+    }
+}
+
 /// Bounded, DNS-pinned public HTTPS GET for built-in provider lyric fallbacks.
 /// Enforces active source grant + broker origin/SSRF policy before and after
 /// the network request and never logs URLs, headers, or response bodies.
@@ -902,7 +1417,10 @@ async fn fetch_public_lyric_json(
             .get(url.clone())
             .header("Referer", referer)
             .header("Accept", "application/json")
-            .header("User-Agent", "Mozilla/5.0")
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            )
             .send()
             .await
             .map_err(|_| HostError::Rejected)?;
@@ -925,21 +1443,7 @@ async fn fetch_public_lyric_json(
         if !broker.is_current() {
             return Err(HostError::NetworkPolicy);
         }
-        let trimmed = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
-        let text = std::str::from_utf8(trimmed)
-            .map_err(|_| HostError::Rejected)?
-            .trim();
-        if let Ok(value) = serde_json::from_str::<Value>(text) {
-            return Ok(value);
-        }
-        // Defensive unwrap if a QQ endpoint returns JSONP callback wrapping.
-        if let Some(inner) = text
-            .strip_prefix("MusicJsonCallback(")
-            .and_then(|s| s.strip_suffix(");").or_else(|| s.strip_suffix(')')))
-        {
-            return serde_json::from_str::<Value>(inner.trim()).map_err(|_| HostError::Rejected);
-        }
-        Err(HostError::Rejected)
+        parse_lyric_json_bytes(&raw)
     })
     .await
     .map_err(|_| HostError::Timeout)?

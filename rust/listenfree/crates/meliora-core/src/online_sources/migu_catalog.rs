@@ -152,14 +152,18 @@ fn first_text(v: &Value, keys: &[&str]) -> String {
         .unwrap_or_default()
 }
 pub(super) fn cover(raw: &Value) -> Option<String> {
-    let raw = raw.as_str()?;
-    let url = if raw.starts_with("/data/oss/") {
+    let raw = raw.as_str()?.trim();
+    let url = if raw.starts_with("/data/oss/") || raw.starts_with("/prod/file-service/file-down/") {
         format!("https://d.musicapp.migu.cn{raw}")
     } else {
         raw.to_owned()
     };
     let url = catalog::artwork(&Value::String(url))?;
-    (Url::parse(&url).ok()?.host_str() == Some("d.musicapp.migu.cn")).then_some(url)
+    matches!(
+        Url::parse(&url).ok()?.host_str(),
+        Some("d.musicapp.migu.cn" | "cdnmusic.migu.cn")
+    )
+    .then_some(url)
 }
 fn duration(v: &Value) -> Option<u64> {
     if let Some(s) = catalog::number(&v["duration"]) {

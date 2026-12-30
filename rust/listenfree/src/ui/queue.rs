@@ -107,7 +107,7 @@ fn queue_effective_theme(immersive_overlay: bool, cx: &App) -> Theme {
     if immersive_overlay {
         immersive_glass_queue_theme(cx.global::<Theme>())
     } else {
-        meliora_ui_core::canvas_background::theme(cx).clone()
+        meliora_ui_core::canvas_background::glass_theme(cx).clone()
     }
 }
 

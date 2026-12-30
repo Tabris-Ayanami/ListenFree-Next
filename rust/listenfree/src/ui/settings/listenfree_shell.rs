@@ -328,7 +328,11 @@ pub(super) fn render_category_item(
         .when(selected, |d| {
             d.backdrop_filter(Material::GlassPill.filters())
                 .bg(glass::pill_tint(dark, true))
-                .border_color(glass::rim_border(dark))
+                .border_color(if dark {
+                    glass::rim_border(true)
+                } else {
+                    rgba(0x1c_26_30_1a)
+                })
                 .shadow(vec![glass::pill_shadow(dark)])
         })
         .when(!selected, |d| {
@@ -359,7 +363,11 @@ pub(super) fn render_category_item(
                 } else {
                     FontWeight::NORMAL
                 })
-                .text_color(rgb(palette.canvas_text_rgb))
+                .text_color(rgb(if selected {
+                    palette.card_text_rgb
+                } else {
+                    palette.canvas_text_rgb
+                }))
                 .child(category_label(category)),
         )
 }
@@ -411,7 +419,7 @@ pub(super) fn render_group_card(palette: SettingsShellPalette, content: AnyEleme
         .w_full()
         .rounded(px(18.0))
         .backdrop_filter(Material::GlassCard.filters())
-        .bg(Material::GlassCard.tint(palette.panel_rgba))
+        .bg(Material::GlassCard.tint(palette.card_panel_rgba))
         .border_1()
         .border_color(glass::rim_border(palette.is_dark))
         .shadow(vec![glass::contact_shadow(palette.is_dark)])
@@ -430,7 +438,7 @@ pub(super) fn render_unavailable_card(
         .min_h(px(layout::UNAVAILABLE_CARD_MIN_HEIGHT))
         .rounded(px(18.0))
         .backdrop_filter(Material::GlassCard.filters())
-        .bg(Material::GlassCard.tint(palette.panel_rgba))
+        .bg(Material::GlassCard.tint(palette.card_panel_rgba))
         .border_1()
         .border_color(glass::rim_border(palette.is_dark))
         .shadow(vec![glass::contact_shadow(palette.is_dark)])

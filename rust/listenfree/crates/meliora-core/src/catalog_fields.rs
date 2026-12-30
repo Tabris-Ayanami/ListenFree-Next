@@ -37,10 +37,36 @@ impl QqFields {
     }
 }
 
+fn qq_photo_id(value: &str) -> bool {
+    if qq_mid(value) {
+        return true;
+    }
+    value.split_once('_').is_some_and(|(mid, suffix)| {
+        qq_mid(mid)
+            && !suffix.is_empty()
+            && suffix.len() <= 6
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
 pub fn qq_cover_path(path: &str) -> bool {
-    path.strip_prefix('/').unwrap_or(path).strip_prefix("music/photo_new/T002R500x500M000")
-        .and_then(|p| p.strip_suffix(".jpg"))
-        .is_some_and(qq_mid)
+    let trimmed = path.strip_prefix('/').unwrap_or(path);
+    let Some(rest) = trimmed.strip_prefix("music/photo_new/") else {
+        return false;
+    };
+    const PREFIXES: [&str; 6] = [
+        "T002R300x300M000",
+        "T002R500x500M000",
+        "T002R800x800M000",
+        "T002R1200x1200M000",
+        "T001R300x300M000",
+        "T001R500x500M000",
+    ];
+    PREFIXES.iter().any(|prefix| {
+        rest.strip_prefix(prefix)
+            .and_then(|p| p.strip_suffix(".jpg"))
+            .is_some_and(qq_photo_id)
+    })
 }
 
 pub fn positive_numeric_id(id:&str)->bool{!id.is_empty()&&id.len()<=64&&id.bytes().all(|b|b.is_ascii_digit())&&id.bytes().any(|b|b!=b'0')}
@@ -76,41 +102,62 @@ impl CatalogSourceFields{
 pub struct MiguFields { pub song_id:String, pub copyright_id:String }
 impl MiguFields {
     pub fn new(song_id:String,copyright_id:String)->Option<Self>{let v=Self{song_id,copyright_id};v.valid().then_some(v)}
-    pub fn valid(&self)->bool {positive_numeric_id(&self.song_id)&&self.copyright_id.len()==11&&self.copyright_id.bytes().all(|b|b.is_ascii_alphanumeric())}
+    pub fn valid(&self)->bool {positive_numeric_id(&self.song_id)&&(6..=32).contains(&self.copyright_id.len())&&self.copyright_id.bytes().all(|b|b.is_ascii_alphanumeric())}
 }
 pub fn migu_cover_path(path:&str)->bool{
     let path=path.strip_prefix('/').unwrap_or(path);
-    let Some(rest)=path.strip_prefix("data/oss/") else{return false;};
-    let Some((kind,file))=rest.split_once('/') else{return false;};
-    let allowed=kind=="resource"||kind.strip_prefix("service").is_some_and(|v|!v.is_empty()&&v.bytes().all(|b|b.is_ascii_digit()));
-    allowed&&!file.is_empty()&&file.split('/').all(|p|!p.is_empty()&&p!="."&&p!="..")&&file.bytes().all(|b|b.is_ascii_alphanumeric()||b"/_-.=".contains(&b))&&file.rsplit_once('.').is_some_and(|(_,e)|matches!(e.to_ascii_lowercase().as_str(),"jpg"|"jpeg"|"png"|"webp"))
+    let valid_file = |file: &str| {
+        !file.is_empty()
+            && file.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
+            && file
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/_-.=".contains(&b))
+            && file
+                .rsplit_once('.')
+                .is_some_and(|(_, e)| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "webp"))
+    };
+    if let Some(rest) = path.strip_prefix("data/oss/") {
+        let Some((kind, file)) = rest.split_once('/') else {
+            return false;
+        };
+        let allowed = kind == "resource"
+            || kind
+                .strip_prefix("service")
+                .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()));
+        return allowed && valid_file(file);
+    }
+    if let Some(file) = path.strip_prefix("prod/file-service/file-down/") {
+        return valid_file(file);
+    }
+    false
 }
 /// Exact provider-owned public cover shape observed in Kugou metadata; callers
 /// separately require HTTPS, no userinfo/query/fragment and public DNS pinning.
 pub fn kugou_cover_path(host:&str,path:&str)->bool{
     let path=path.strip_prefix('/').unwrap_or(path);
-    if path.starts_with('/') {return false;}
-    let mut parts=path.split('/');
-    let Some(kind)=parts.next()else{return false;};
-    let Some(size)=parts.next()else{return false;};
-    let Some(date)=parts.next()else{return false;};
-    let Some(name)=parts.next()else{return false;};
-    if parts.next().is_some()
-        || !matches!(host,"imge.kugou.com"|"imgessl.kugou.com"|"c1.kgimg.com")
-        || !matches!(kind,"stdmusic"|"custom")
-        || (matches!(host,"imge.kugou.com"|"imgessl.kugou.com") && kind!="stdmusic")
-        || !matches!(size,"150"|"200"|"240"|"300"|"400"|"480")
-        || date.len()!=8
-        || !date.bytes().all(|b|b.is_ascii_digit())
-    {
+    if path.starts_with('/') || !matches!(host,"imge.kugou.com"|"imgessl.kugou.com"|"c1.kgimg.com") {return false;}
+    let parts: Vec<&str> = path.split('/').collect();
+    let valid_size = |s: &str| {
+        matches!(
+            s,
+            "100" | "120" | "150" | "200" | "240" | "256" | "300" | "400" | "480" | "720" | "1024" | "1280"
+        )
+    };
+    let valid_date = |d: &str| d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit());
+    let (date, name) = match parts.as_slice() {
+        ["stdmusic", date, name] => (*date, *name),
+        ["stdmusic", size, date, name] if valid_size(size) => (*date, *name),
+        ["custom", size, date, name] if host == "c1.kgimg.com" && valid_size(size) => (*date, *name),
+        ["soft", "collection", size, date, name] if valid_size(size) => (*date, *name),
+        _ => return false,
+    };
+    if !valid_date(date) {
         return false;
     }
     let Some((stem,ext))=name.rsplit_once('.')else{return false;};
-    // Real Kugou cover filenames are either 20-digit timestamp IDs
-    // (e.g. `20190323005704870171.jpg`) or 32..64-char hex hashes.
-    (10..=64).contains(&stem.len())
-        && stem.bytes().all(|b|b.is_ascii_hexdigit() || b == b'_')
+    (6..=64).contains(&stem.len())
+        && stem.bytes().all(|b|b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
         && matches!(ext.to_ascii_lowercase().as_str(),"jpg"|"jpeg"|"png"|"webp")
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn exact_hash_identity_and_quality_availability(){let h="0123456789abcdef0123456789abcdef";let f=KugouFields::new(h.into(),Some("42".into()),Some("81".into()),Some(h.to_uppercase()),Some("00000000000000000000000000000000".into()),None).unwrap();assert!(f.valid());assert_eq!(f.catalog_id(),"42");assert!(f.has_quality("128k")&&f.has_quality("320k")&&!f.has_quality("flac"));assert!(CatalogSourceFields::Kugou(f.clone()).valid_for("kg","42"));assert!(!CatalogSourceFields::Kugou(f).valid_for("wy","42"));}
-#[test]fn cover_paths_are_not_arbitrary_cdn_urls(){let h="0123456789abcdef0123456789abcdef";assert!(kugou_cover_path("imge.kugou.com",&format!("/stdmusic/400/20260101/{h}.jpg")));assert!(kugou_cover_path("imge.kugou.com","/stdmusic/400/20190323/20190323005704870171.jpg"));assert!(kugou_cover_path("c1.kgimg.com",&format!("/custom/150/20260101/{h}.jpg")));assert!(!kugou_cover_path("imge.kugou.com","/download/song.mp3"));assert!(!kugou_cover_path("evil.kugou.com",&format!("/stdmusic/400/20260101/{h}.jpg")));}}
+#[test]fn cover_paths_are_not_arbitrary_cdn_urls(){let h="0123456789abcdef0123456789abcdef";assert!(kugou_cover_path("imge.kugou.com",&format!("/stdmusic/400/20260101/{h}.jpg")));assert!(kugou_cover_path("imge.kugou.com","/stdmusic/400/20190323/20190323005704870171.jpg"));assert!(kugou_cover_path("imge.kugou.com",&format!("/stdmusic/20260101/{h}.jpg")));assert!(kugou_cover_path("imgessl.kugou.com",&format!("/soft/collection/400/20260101/{h}.jpg")));assert!(kugou_cover_path("c1.kgimg.com",&format!("/custom/150/20260101/{h}.jpg")));assert!(!kugou_cover_path("imge.kugou.com","/download/song.mp3"));assert!(!kugou_cover_path("evil.kugou.com",&format!("/stdmusic/400/20260101/{h}.jpg")));assert!(qq_cover_path("/music/photo_new/T002R500x500M000002fRO0N4FftzY_1.jpg"));assert!(qq_cover_path("/music/photo_new/T001R300x300M0000025NhlN2yWrP4.jpg"));assert!(migu_cover_path("/prod/file-service/file-down/abc/def/cover.jpg"));}}

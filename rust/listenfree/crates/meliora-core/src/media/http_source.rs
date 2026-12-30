@@ -228,7 +228,10 @@ impl MediaAccess {
                 req = req.header("Accept-Encoding", "identity");
             }
             if matches!(self, Self::Approved { broker, .. } if !broker.is_origin_restricted()) {
-                req = req.header("User-Agent", "Mozilla/5.0");
+                req = req.header(
+                    "User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                );
             }
             if let Self::Bilibili { broker } = self {
                 req = req
@@ -692,6 +695,33 @@ pub async fn http_cover_bytes_cached(url: &str) -> anyhow::Result<Option<bytes::
     };
     if let Some(bytes) = &bytes {
         write_cached_cover(url, bytes.clone()).await;
+    }
+    Ok(bytes)
+}
+
+/// Generic bounded disk-cached + in-flight-coalesced cover fetcher used by
+/// scoped catalog artwork (`ManagedImageKey::CatalogCover`) without bypassing
+/// the caller's URL validation and scoped HTTP client.
+#[cfg(feature = "online_sources")]
+pub(crate) async fn fetch_or_cache_cover_bytes<E, F, Fut>(
+    cache_key: &str,
+    fetch: F,
+) -> Result<Option<bytes::Bytes>, E>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<bytes::Bytes>, E>>,
+{
+    if let Some(bytes) = read_cached_cover(cache_key).await {
+        return Ok(Some(bytes.into()));
+    }
+    let (gate, _creator_guard) = inflight_cover_gate(cache_key);
+    let _gate = gate.lock().await;
+    if let Some(bytes) = read_cached_cover(cache_key).await {
+        return Ok(Some(bytes.into()));
+    }
+    let bytes = fetch().await?;
+    if let Some(bytes) = &bytes {
+        write_cached_cover(cache_key, bytes.clone()).await;
     }
     Ok(bytes)
 }

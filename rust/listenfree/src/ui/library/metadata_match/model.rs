@@ -136,16 +136,29 @@ impl MetadataTarget {
     }
 }
 
-/// Exact two metadata search sources from `MetadataMatchPopup.qml:19, 67`.
+/// Multi-source metadata search providers (MusicTag-style concurrent All + single source).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub enum MetadataSource {
     #[default]
-    NetEase = 0,
-    QqMusic = 1,
+    All = 0,
+    NetEase = 1,
+    QqMusic = 2,
+    Kugou = 3,
+    Kuwo = 4,
+    Migu = 5,
+    Itunes = 6,
 }
 
 impl MetadataSource {
-    pub const ALL: [MetadataSource; 2] = [Self::NetEase, Self::QqMusic];
+    pub const ALL: [MetadataSource; 7] = [
+        Self::All,
+        Self::NetEase,
+        Self::QqMusic,
+        Self::Kugou,
+        Self::Kuwo,
+        Self::Migu,
+        Self::Itunes,
+    ];
 
     pub const fn index(self) -> usize {
         self as usize
@@ -153,64 +166,133 @@ impl MetadataSource {
 
     pub const fn from_index(idx: usize) -> Option<Self> {
         match idx {
-            0 => Some(Self::NetEase),
-            1 => Some(Self::QqMusic),
+            0 => Some(Self::All),
+            1 => Some(Self::NetEase),
+            2 => Some(Self::QqMusic),
+            3 => Some(Self::Kugou),
+            4 => Some(Self::Kuwo),
+            5 => Some(Self::Migu),
+            6 => Some(Self::Itunes),
             _ => None,
         }
     }
 
     pub const fn id(self) -> &'static str {
         match self {
+            Self::All => "all",
             Self::NetEase => "wy",
             Self::QqMusic => "tx",
+            Self::Kugou => "kg",
+            Self::Kuwo => "kw",
+            Self::Migu => "mg",
+            Self::Itunes => "itunes",
         }
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
         match id.trim() {
+            "all" => Some(Self::All),
             "wy" => Some(Self::NetEase),
             "tx" => Some(Self::QqMusic),
+            "kg" => Some(Self::Kugou),
+            "kw" => Some(Self::Kuwo),
+            "mg" => Some(Self::Migu),
+            "itunes" => Some(Self::Itunes),
             _ => None,
         }
     }
 
     pub const fn label(self, copy: &MetadataMatchCopy) -> &'static str {
         match self {
+            Self::All => copy.source_all,
             Self::NetEase => copy.source_netease,
             Self::QqMusic => copy.source_qq,
+            Self::Kugou => copy.source_kugou,
+            Self::Kuwo => copy.source_kuwo,
+            Self::Migu => copy.source_migu,
+            Self::Itunes => copy.source_itunes,
+        }
+    }
+
+    pub const fn short_label(self, copy: &MetadataMatchCopy) -> &'static str {
+        match self {
+            Self::All => copy.source_all,
+            Self::NetEase => copy.source_badge_wy,
+            Self::QqMusic => copy.source_badge_tx,
+            Self::Kugou => copy.source_badge_kg,
+            Self::Kuwo => copy.source_badge_kw,
+            Self::Migu => copy.source_badge_mg,
+            Self::Itunes => copy.source_badge_itunes,
         }
     }
 }
 
-/// The 4 selectable fields in `MetadataMatchPopup.qml:11, 29, 127, 156`.
+/// Primary + extended MusicTag selectable fields.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum MetadataField {
     Title,
     Artist,
     Album,
+    Year,
+    Track,
+    Genre,
+    AlbumArtist,
     Artwork,
 }
 
 impl MetadataField {
     pub const TEXT_FIELDS: [Self; 3] = [Self::Title, Self::Artist, Self::Album];
+    pub const EXTRA_TEXT_FIELDS: [Self; 4] =
+        [Self::Year, Self::Track, Self::Genre, Self::AlbumArtist];
+    pub const ALL_FIELDS: [Self; 8] = [
+        Self::Title,
+        Self::Artist,
+        Self::Album,
+        Self::Year,
+        Self::Track,
+        Self::Genre,
+        Self::AlbumArtist,
+        Self::Artwork,
+    ];
 
     pub const fn key(self) -> &'static str {
         match self {
             Self::Title => "title",
             Self::Artist => "artist",
             Self::Album => "album",
+            Self::Year => "year",
+            Self::Track => "track",
+            Self::Genre => "genre",
+            Self::AlbumArtist => "album_artist",
             Self::Artwork => "artwork",
+        }
+    }
+
+    pub const fn focus_index(self) -> usize {
+        match self {
+            Self::Title => 0,
+            Self::Artist => 1,
+            Self::Album => 2,
+            Self::Year => 3,
+            Self::Track => 4,
+            Self::Genre => 5,
+            Self::AlbumArtist => 6,
+            Self::Artwork => 7,
         }
     }
 }
 
-/// Boolean selection mask matching `MetadataMatchPopup.qml:11, 29`.
-/// Defaults to all four fields enabled whenever a popup opens or a candidate is selected.
+/// Boolean selection mask across primary & extended MusicTag metadata fields.
+/// Defaults to all fields enabled whenever a popup opens or a candidate is selected.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct MetadataFieldFlags {
     pub title: bool,
     pub artist: bool,
     pub album: bool,
+    pub year: bool,
+    pub track: bool,
+    pub genre: bool,
+    pub album_artist: bool,
     pub artwork: bool,
 }
 
@@ -226,6 +308,10 @@ impl MetadataFieldFlags {
             title: true,
             artist: true,
             album: true,
+            year: true,
+            track: true,
+            genre: true,
+            album_artist: true,
             artwork: true,
         }
     }
@@ -235,6 +321,10 @@ impl MetadataFieldFlags {
             title: false,
             artist: false,
             album: false,
+            year: false,
+            track: false,
+            genre: false,
+            album_artist: false,
             artwork: false,
         }
     }
@@ -244,6 +334,10 @@ impl MetadataFieldFlags {
             MetadataField::Title => self.title,
             MetadataField::Artist => self.artist,
             MetadataField::Album => self.album,
+            MetadataField::Year => self.year,
+            MetadataField::Track => self.track,
+            MetadataField::Genre => self.genre,
+            MetadataField::AlbumArtist => self.album_artist,
             MetadataField::Artwork => self.artwork,
         }
     }
@@ -253,12 +347,23 @@ impl MetadataFieldFlags {
             MetadataField::Title => self.title = checked,
             MetadataField::Artist => self.artist = checked,
             MetadataField::Album => self.album = checked,
+            MetadataField::Year => self.year = checked,
+            MetadataField::Track => self.track = checked,
+            MetadataField::Genre => self.genre = checked,
+            MetadataField::AlbumArtist => self.album_artist = checked,
             MetadataField::Artwork => self.artwork = checked,
         }
     }
 
     pub const fn any(self) -> bool {
-        self.title || self.artist || self.album || self.artwork
+        self.title
+            || self.artist
+            || self.album
+            || self.year
+            || self.track
+            || self.genre
+            || self.album_artist
+            || self.artwork
     }
 }
 
@@ -299,14 +404,25 @@ impl MetadataMatchMotionStyle {
     }
 }
 
-/// Exact localized copy matching `MetadataMatchPopup.qml` and `en_US.json`.
+/// Exact localized copy matching `MetadataMatchPopup.qml` and MusicTag extensions.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct MetadataMatchCopy {
     pub title: &'static str,
     pub subtitle: &'static str,
     pub close_tooltip: &'static str,
+    pub source_all: &'static str,
     pub source_netease: &'static str,
     pub source_qq: &'static str,
+    pub source_kugou: &'static str,
+    pub source_kuwo: &'static str,
+    pub source_migu: &'static str,
+    pub source_itunes: &'static str,
+    pub source_badge_wy: &'static str,
+    pub source_badge_tx: &'static str,
+    pub source_badge_kg: &'static str,
+    pub source_badge_kw: &'static str,
+    pub source_badge_mg: &'static str,
+    pub source_badge_itunes: &'static str,
     pub query_placeholder: &'static str,
     pub search_label: &'static str,
     pub results_header: &'static str,
@@ -315,9 +431,14 @@ pub struct MetadataMatchCopy {
     pub relevance_prefix: &'static str,
     pub searching_empty: &'static str,
     pub fields_header: &'static str,
+    pub fill_empty_only_label: &'static str,
     pub field_title: &'static str,
     pub field_artist: &'static str,
     pub field_album: &'static str,
+    pub field_year: &'static str,
+    pub field_track: &'static str,
+    pub field_genre: &'static str,
+    pub field_album_artist: &'static str,
     pub field_artwork: &'static str,
     pub current_prefix: &'static str,
     pub fill_prefix: &'static str,
@@ -340,10 +461,21 @@ impl MetadataMatchLocale {
         match self {
             Self::ZhCn => MetadataMatchCopy {
                 title: "搜索基本信息",
-                subtitle: "选择歌曲版本，逐项预览后填入编辑器",
+                subtitle: "多源并发检索，逐项预览后填入编辑器",
                 close_tooltip: "关闭",
+                source_all: "全部音源",
                 source_netease: "网易云音乐",
                 source_qq: "QQ 音乐",
+                source_kugou: "酷狗音乐",
+                source_kuwo: "酷我音乐",
+                source_migu: "咪咕音乐",
+                source_itunes: "iTunes / Apple",
+                source_badge_wy: "网易云",
+                source_badge_tx: "QQ",
+                source_badge_kg: "酷狗",
+                source_badge_kw: "酷我",
+                source_badge_mg: "咪咕",
+                source_badge_itunes: "iTunes",
                 query_placeholder: "歌曲名 / 艺术家 / 专辑",
                 search_label: "搜索",
                 results_header: "搜索结果",
@@ -352,9 +484,14 @@ impl MetadataMatchLocale {
                 relevance_prefix: "    相关度 ",
                 searching_empty: "正在搜索…",
                 fields_header: "选择要填入的字段",
+                fill_empty_only_label: "仅填空白",
                 field_title: "歌曲名",
                 field_artist: "艺术家",
                 field_album: "专辑名",
+                field_year: "发行年份",
+                field_track: "音轨号",
+                field_genre: "流派",
+                field_album_artist: "专辑艺术家",
                 field_artwork: "封面",
                 current_prefix: "当前   ",
                 fill_prefix: "填入   ",
@@ -366,17 +503,28 @@ impl MetadataMatchLocale {
                 loading_artwork: "正在加载…",
                 embed_on_save_suffix: "\n保存后嵌入音频",
                 embed_on_save_plain: "保存后嵌入音频",
-                footer_note: "年份、曲号等其他字段保持原值。填入后可继续编辑，点击「保存」才会写入文件。",
+                footer_note: "未勾选字段保持原值。填入后可继续编辑，点击「保存」才会写入文件。",
                 cancel_label: "取消",
                 fill_label: "填入所选字段",
                 capability_disabled_tooltip: "当前能力未授权或不可用",
             },
             Self::EnUs => MetadataMatchCopy {
                 title: "Find metadata",
-                subtitle: "Choose a release, review each field, then fill the editor",
+                subtitle: "Multi-source search; review each field before filling the editor",
                 close_tooltip: "Close",
+                source_all: "All sources",
                 source_netease: "NetEase Cloud Music",
                 source_qq: "QQ Music",
+                source_kugou: "KuGou",
+                source_kuwo: "Kuwo",
+                source_migu: "Migu",
+                source_itunes: "iTunes / Apple",
+                source_badge_wy: "NetEase",
+                source_badge_tx: "QQ",
+                source_badge_kg: "KuGou",
+                source_badge_kw: "Kuwo",
+                source_badge_mg: "Migu",
+                source_badge_itunes: "iTunes",
                 query_placeholder: "Track / Artist / Album",
                 search_label: "Search",
                 results_header: "Search results",
@@ -385,9 +533,14 @@ impl MetadataMatchLocale {
                 relevance_prefix: "    Relevance ",
                 searching_empty: "Searching…",
                 fields_header: "Choose fields to fill",
+                fill_empty_only_label: "Fill empty only",
                 field_title: "Track title",
                 field_artist: "Artists",
                 field_album: "Album title",
+                field_year: "Year",
+                field_track: "Track #",
+                field_genre: "Genre",
+                field_album_artist: "Album artist",
                 field_artwork: "Artwork",
                 current_prefix: "Current   ",
                 fill_prefix: "Use   ",
@@ -399,7 +552,7 @@ impl MetadataMatchLocale {
                 loading_artwork: "Loading…",
                 embed_on_save_suffix: "\nEmbedded in audio when saved",
                 embed_on_save_plain: "Embedded in audio when saved",
-                footer_note: "Other fields such as year and track number are preserved. You can edit the result before saving it to the file.",
+                footer_note: "Unchecked fields are preserved. You can edit the result before saving it to the file.",
                 cancel_label: "Cancel",
                 fill_label: "Fill selected fields",
                 capability_disabled_tooltip: "Unavailable until authorized by host",
@@ -435,24 +588,126 @@ pub struct MetadataMatchSeed {
     pub title: String,
     pub artist: String,
     pub album: String,
+    pub year: String,
+    pub track: String,
+    pub genre: String,
+    pub album_artist: String,
     pub current_artwork: Option<ArtworkToken>,
 }
 
-impl MetadataMatchSeed {
-    /// Exact `MetadataMatchPopup.qml:23-25` initialization formula:
-    /// `filename || [title, artist].filter(Boolean).join(" ")`.
-    pub fn default_query(&self) -> String {
-        let stem = extract_filename_stem(&self.filename_stem);
-        if !stem.is_empty() {
-            return stem;
+fn is_placeholder_seed_tag(raw: &str) -> bool {
+    let lower = raw.trim().to_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    if matches!(
+        lower.as_str(),
+        "未知歌曲"
+            | "未知标题"
+            | "未知曲目"
+            | "未知艺术家"
+            | "未知歌手"
+            | "未知专辑"
+            | "未知"
+            | "无标题"
+            | "unknown"
+            | "unknown artist"
+            | "unknown album"
+            | "unknown title"
+            | "unknown track"
+            | "<unknown>"
+            | "[unknown]"
+            | "untitled"
+            | "no title"
+            | "no artist"
+            | "none"
+    ) {
+        return true;
+    }
+    for prefix in ["audio track", "audiotrack", "track", "音轨", "曲目"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let rest = rest.trim_start_matches([' ', '_', '-', '#', '.']);
+            if !rest.is_empty() && rest.len() <= 3 && rest.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
         }
-        join_non_empty(
-            &[
-                sanitize_single_line(&self.title, MAX_QUERY_CHARS),
-                sanitize_single_line(&self.artist, MAX_QUERY_CHARS),
-            ],
-            " ",
-        )
+    }
+    false
+}
+
+fn clean_filename_query(raw: &str) -> String {
+    let stem = extract_filename_stem(raw);
+    if stem.is_empty() {
+        return String::new();
+    }
+    // Strip leading numeric track indices like `01. `, `01 - `, `1-02 `
+    let mut s = stem.as_str().trim_start();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() && i < 3 {
+        i += 1;
+    }
+    if i > 0 && i <= 3 {
+        let mut idx = i;
+        if idx < bytes.len() && bytes[idx] == b'-' {
+            let mut j = idx + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() && (j - idx - 1) < 3 {
+                j += 1;
+            }
+            if j > idx + 1 && j < bytes.len() && !bytes[j].is_ascii_digit() {
+                idx = j;
+            }
+        }
+        let rest = &s[idx..];
+        if let Some(after) = rest.strip_prefix('.').or_else(|| rest.strip_prefix('_')) {
+            let c = after.trim_start_matches([' ', '_', '-']);
+            if !c.is_empty() {
+                s = c;
+            }
+        } else {
+            let trimmed_ws = rest.trim_start();
+            if trimmed_ws.len() < rest.len() {
+                let candidate = trimmed_ws
+                    .strip_prefix('-')
+                    .or_else(|| trimmed_ws.strip_prefix('–'))
+                    .or_else(|| trimmed_ws.strip_prefix('—'))
+                    .map(str::trim_start)
+                    .filter(|c| !c.is_empty())
+                    .unwrap_or(trimmed_ws);
+                if !candidate.is_empty() {
+                    s = candidate;
+                }
+            }
+        }
+    }
+    let cleaned = if !s.contains(' ') && s.contains('_') {
+        s.replace('_', " ")
+    } else {
+        s.to_owned()
+    };
+    sanitize_single_line(&cleaned, MAX_QUERY_CHARS)
+}
+
+impl MetadataMatchSeed {
+    /// MusicTag-style query initialization:
+    /// prefers clean `title + artist` tags (ignoring placeholder tags like `"未知歌曲"` / `"Track 01"`),
+    /// and falls back to cleaned filename stem when tags are missing or placeholders.
+    pub fn default_query(&self) -> String {
+        let title = sanitize_single_line(&self.title, MAX_QUERY_CHARS);
+        let artist = sanitize_single_line(&self.artist, MAX_QUERY_CHARS);
+        let clean_title = (!is_placeholder_seed_tag(&title)).then_some(title);
+        let clean_artist = (!is_placeholder_seed_tag(&artist)).then_some(artist);
+        if let Some(t) = clean_title {
+            return match clean_artist {
+                Some(a) => join_non_empty(&[t, a], " "),
+                None => t,
+            };
+        }
+        let from_file = clean_filename_query(&self.filename_stem);
+        if !from_file.is_empty() {
+            return from_file;
+        }
+        clean_artist.unwrap_or_default()
     }
 
     pub fn current_field(&self, field: MetadataField) -> &str {
@@ -460,6 +715,10 @@ impl MetadataMatchSeed {
             MetadataField::Title => &self.title,
             MetadataField::Artist => &self.artist,
             MetadataField::Album => &self.album,
+            MetadataField::Year => &self.year,
+            MetadataField::Track => &self.track,
+            MetadataField::Genre => &self.genre,
+            MetadataField::AlbumArtist => &self.album_artist,
             MetadataField::Artwork => "",
         }
     }
@@ -473,6 +732,10 @@ pub struct MetadataCandidate {
     pub title: String,
     pub artist: String,
     pub album: String,
+    pub year: String,
+    pub track: String,
+    pub genre: String,
+    pub album_artist: String,
     pub duration: String,
     pub score: u8,
 }
@@ -483,6 +746,10 @@ impl MetadataCandidate {
             MetadataField::Title => self.title.as_str(),
             MetadataField::Artist => self.artist.as_str(),
             MetadataField::Album => self.album.as_str(),
+            MetadataField::Year => self.year.as_str(),
+            MetadataField::Track => self.track.as_str(),
+            MetadataField::Genre => self.genre.as_str(),
+            MetadataField::AlbumArtist => self.album_artist.as_str(),
             MetadataField::Artwork => return None,
         };
         let trimmed = raw.trim();
@@ -574,11 +841,21 @@ pub struct MetadataFillValues {
     pub title: Option<String>,
     pub artist: Option<String>,
     pub album: Option<String>,
+    pub year: Option<String>,
+    pub track: Option<String>,
+    pub genre: Option<String>,
+    pub album_artist: Option<String>,
 }
 
 impl MetadataFillValues {
     pub fn is_empty(&self) -> bool {
-        self.title.is_none() && self.artist.is_none() && self.album.is_none()
+        self.title.is_none()
+            && self.artist.is_none()
+            && self.album.is_none()
+            && self.year.is_none()
+            && self.track.is_none()
+            && self.genre.is_none()
+            && self.album_artist.is_none()
     }
 }
 
@@ -785,6 +1062,20 @@ impl MetadataMatchModel {
 
     pub fn generation(&self) -> MetadataMatchGeneration {
         self.snapshot.generation
+    }
+
+    /// Next safe artwork generation for the host to assign when starting or
+    /// cancelling a preview, guaranteed >= `artwork_generation_floor` so
+    /// switching sources or rapid searches never permanently desync preview epochs.
+    pub fn next_host_artwork_generation(&self) -> MetadataArtworkGeneration {
+        MetadataArtworkGeneration(
+            self.snapshot
+                .artwork
+                .generation
+                .0
+                .max(self.artwork_generation_floor.0)
+                .saturating_add(1),
+        )
     }
 
     pub fn target(&self) -> Option<&MetadataTarget> {
@@ -1113,10 +1404,8 @@ impl MetadataMatchModel {
             return false;
         };
         match field {
-            MetadataField::Title | MetadataField::Artist | MetadataField::Album => {
-                candidate.field_value(field).is_some()
-            }
             MetadataField::Artwork => self.active_artwork_ready().is_some(),
+            _ => candidate.field_value(field).is_some(),
         }
     }
 
@@ -1183,6 +1472,30 @@ impl MetadataMatchModel {
             flags.album = true;
             values.album = Some(v.to_string());
         }
+        if self.selected_fields.year
+            && let Some(v) = candidate.field_value(MetadataField::Year)
+        {
+            flags.year = true;
+            values.year = Some(v.to_string());
+        }
+        if self.selected_fields.track
+            && let Some(v) = candidate.field_value(MetadataField::Track)
+        {
+            flags.track = true;
+            values.track = Some(v.to_string());
+        }
+        if self.selected_fields.genre
+            && let Some(v) = candidate.field_value(MetadataField::Genre)
+        {
+            flags.genre = true;
+            values.genre = Some(v.to_string());
+        }
+        if self.selected_fields.album_artist
+            && let Some(v) = candidate.field_value(MetadataField::AlbumArtist)
+        {
+            flags.album_artist = true;
+            values.album_artist = Some(v.to_string());
+        }
         let (artwork_token, artwork_generation) = if self.selected_fields.artwork {
             if let Some((tok, agen)) = self.active_artwork_ready() {
                 flags.artwork = true;
@@ -1234,6 +1547,30 @@ impl MetadataMatchModel {
             return false;
         }
         self.selected_fields.set(field, checked);
+        self.fill_pending = None;
+        true
+    }
+
+    /// MusicTag-style helper: checks ONLY fields whose current track value is
+    /// empty (or placeholder) and leaves already-populated fields untouched.
+    pub fn select_empty_fields_only(&mut self) -> bool {
+        if !self.snapshot.open || self.selected_candidate().is_none() {
+            return false;
+        }
+        let mut next = MetadataFieldFlags::none();
+        for field in MetadataField::ALL_FIELDS {
+            let empty_in_seed = match field {
+                MetadataField::Artwork => self.snapshot.seed.current_artwork.is_none(),
+                _ => is_placeholder_seed_tag(self.snapshot.seed.current_field(field)),
+            };
+            if empty_in_seed {
+                next.set(field, true);
+            }
+        }
+        if next == self.selected_fields {
+            return false;
+        }
+        self.selected_fields = next;
         self.fill_pending = None;
         true
     }
@@ -1779,6 +2116,10 @@ fn sanitize_snapshot(mut s: MetadataMatchSnapshot) -> MetadataMatchSnapshot {
     s.seed.title = sanitize_single_line(&s.seed.title, MAX_QUERY_CHARS);
     s.seed.artist = sanitize_single_line(&s.seed.artist, MAX_QUERY_CHARS);
     s.seed.album = sanitize_single_line(&s.seed.album, MAX_QUERY_CHARS);
+    s.seed.year = sanitize_single_line(&s.seed.year, 32);
+    s.seed.track = sanitize_single_line(&s.seed.track, 32);
+    s.seed.genre = sanitize_single_line(&s.seed.genre, MAX_QUERY_CHARS);
+    s.seed.album_artist = sanitize_single_line(&s.seed.album_artist, MAX_QUERY_CHARS);
     s.seed.current_artwork = s
         .seed
         .current_artwork
@@ -1790,6 +2131,10 @@ fn sanitize_snapshot(mut s: MetadataMatchSnapshot) -> MetadataMatchSnapshot {
         c.title = sanitize_single_line(&c.title, MAX_TEXT_CHARS);
         c.artist = sanitize_single_line(&c.artist, MAX_TEXT_CHARS);
         c.album = sanitize_single_line(&c.album, MAX_TEXT_CHARS);
+        c.year = sanitize_single_line(&c.year, 32);
+        c.track = sanitize_single_line(&c.track, 32);
+        c.genre = sanitize_single_line(&c.genre, MAX_TEXT_CHARS);
+        c.album_artist = sanitize_single_line(&c.album_artist, MAX_TEXT_CHARS);
         c.duration = sanitize_single_line(&c.duration, MAX_DURATION_CHARS);
         c.score = c.score.min(100);
         if c.key.is_empty() {

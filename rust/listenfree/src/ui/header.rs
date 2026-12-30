@@ -1186,6 +1186,13 @@ impl Render for Header {
             } else {
                 collapse_sidebar_label()
             };
+            let sidebar_theme = if mosaic || artist_bg {
+                theme.clone()
+            } else {
+                meliora_ui_core::canvas_background::glass_theme(cx).clone()
+            };
+            let dark_shell =
+                meliora_ui_core::canvas_background::is_dark_theme(cx) || mosaic || artist_bg;
 
             bar = bar.child(
                 div()
@@ -1194,7 +1201,9 @@ impl Render for Header {
                     .px(px(SIDEBAR_CONTENT_MARGIN))
                     .flex_shrink_0()
                     .overflow_x_hidden()
-                    .when(!transparent_top, |el| el.bg(theme.background_primary))
+                    .when(!transparent_top, |el| {
+                        el.bg(sidebar_theme.background_primary)
+                    })
                     .flex()
                     .items_center()
                     .child(
@@ -1212,8 +1221,8 @@ impl Render for Header {
                             .cursor_pointer()
                             .occlude()
                             .overflow_x_hidden()
-                            .hover(move |el| meliora_ui_core::glass::droplet_hover(el, chrome_dark))
-                            .active(move |el| meliora_ui_core::glass::droplet_active(el, chrome_dark))
+                            .hover(move |el| meliora_ui_core::glass::droplet_hover(el, dark_shell))
+                            .active(move |el| meliora_ui_core::glass::droplet_active(el, dark_shell))
                             .tooltip(build_tooltip(toggle_tip))
                             .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
                             .on_click(move |_, _, cx| {
@@ -1226,12 +1235,12 @@ impl Render for Header {
                                 icon(LISTENFREE_SIDEBAR)
                                     .size(px(SIDEBAR_BRAND_ICON_SIZE))
                                     .flex_shrink_0()
-                                    .text_color(theme.text),
+                                    .text_color(sidebar_theme.text),
                             )
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_color(theme.text)
+                                    .text_color(sidebar_theme.text)
                                     .italic()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_size(px(19.0))
@@ -1301,21 +1310,21 @@ impl Render for Header {
             .child(
                 {
                 use meliora_ui_core::glass::{self, Material};
-                // Keep search capsule & dropdown polarity consistent with the
-                // surrounding top bar / canvas contrast (no light-flash on dark
-                // artwork, and high-opacity frosted backdrop so underlying page
-                // text never bleeds through or overlaps search text/suggestions).
-                let dark = chrome_dark;
-                let idle_dark = chrome_dark;
-                let base_text: Rgba = if dark { rgb(0xf4f7fc).into() } else { rgb(0x1b222a).into() };
-                let base_secondary: Rgba = if dark { rgba(0xd4_df_ee_cc) } else { rgba(0x3a_46_54_cc) };
+                // Search capsule & suggestion dropdown follow the user's Day/Night
+                // theme polarity (`theme_dark`: Light = bright white frosted glass +
+                // dark ink; Dark = deep charcoal frosted glass + crisp white ink),
+                // independent of the unobstructed background artwork's luminance.
+                let dark = meliora_ui_core::canvas_background::is_dark_theme(cx);
+                let idle_dark = dark;
+                let base_text: Rgba = if dark { rgb(0xf4f7fc).into() } else { rgb(0x161d26).into() };
+                let base_secondary: Rgba = if dark { rgba(0xd4_df_ee_cc) } else { rgba(0x3b_46_54_cc) };
                 let field_idle_bg = if idle_dark {
-                    rgba(0x12_18_22_74)
+                    rgba(0x12_18_22_9e)
                 } else {
-                    rgba(0xff_ff_ff_d8)
+                    rgba(0xff_ff_ff_dc)
                 };
                 let field_focused_bg = if dark {
-                    rgba(0x16_1d_28_ee)
+                    rgba(0x16_1d_28_f2)
                 } else {
                     rgba(0xff_ff_ff_fa)
                 };
@@ -1942,27 +1951,15 @@ fn search_bar_sized(cx: &App, width: f32, show_shortcut_hint: bool) -> impl Into
         canvas_background as canvas,
         glass::{self, Material},
     };
-    let projected = canvas::active(cx);
-    let theme = if projected {
-        canvas::glass_theme(cx)
-    } else {
-        cx.global::<Theme>()
-    };
-    let dark = {
-        let bg = theme.background_primary;
-        if bg.alpha == 0.0 {
-            0.2126 * theme.text.red + 0.7152 * theme.text.green + 0.0722 * theme.text.blue > 0.5
-        } else {
-            0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
-        }
-    };
+    let theme = canvas::glass_theme(cx);
+    let dark = canvas::is_dark_theme(cx);
     let hint = show_shortcut_hint
         .then(|| super::settings::shortcut_host::search_hint(cx))
         .flatten();
     let idle = if dark {
-        rgba(0x12_18_22_74)
+        rgba(0x12_18_22_9e)
     } else {
-        rgba(0xff_ff_ff_d8)
+        rgba(0xff_ff_ff_dc)
     };
     let border = if dark {
         glass::rim_border(true)
@@ -1970,9 +1967,9 @@ fn search_bar_sized(cx: &App, width: f32, show_shortcut_hint: bool) -> impl Into
         rgba(0x1c_26_30_1e)
     };
     let hover = if dark {
-        rgba(0x18_20_2c_92)
+        rgba(0x16_1d_28_f2)
     } else {
-        rgba(0xff_ff_ff_f0)
+        rgba(0xff_ff_ff_fa)
     };
     let hover_border = if dark {
         rgba(0xffffff_64)
@@ -1985,9 +1982,9 @@ fn search_bar_sized(cx: &App, width: f32, show_shortcut_hint: bool) -> impl Into
         rgba(0x000000_0e)
     };
     let placeholder_text = if dark {
-        rgba(0xe8_ef_f8_cc)
+        rgba(0xf4_f7_fc_cc)
     } else {
-        rgba(0x28_32_3e_cc)
+        rgba(0x16_1d_26_cc)
     };
 
     div()

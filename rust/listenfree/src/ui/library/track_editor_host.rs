@@ -85,7 +85,7 @@ fn mount(main: &mut MainWindow, data: Snapshot, cx: &mut Context<MainWindow>) {
     let captured = data.clone();
     let weak = cx.entity().downgrade();
     let mount_generation=main.track_editor_generation;
-    let caps = EditorCapabilities { save: data.can_save, search_metadata:cfg!(feature="online_sources"), match_lyrics:data.can_save&&cfg!(feature="online_sources"), ..Default::default() };
+    let caps = EditorCapabilities { save: data.can_save, search_metadata: data.can_save && cfg!(feature="online_sources"), match_lyrics: data.can_save && cfg!(feature="online_sources"), ..Default::default() };
     let selected_cover=std::rc::Rc::new(std::cell::RefCell::new(None::<Arc<super::metadata_artwork::StagedArtwork>>));
     let editor = TrackEditorDialog::new(cx, caps, move |command, generation, _, cx| {
         if matches!(command, EditorCommand::Close) {

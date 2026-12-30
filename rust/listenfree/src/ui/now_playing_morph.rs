@@ -28,6 +28,7 @@ impl Frame {
 pub(super) struct Source {
     pub surface: Frame,
     pub cover: Frame,
+    pub dock_frame: Frame,
     pub viewport: (f32,f32),
     pub expanded: bool,
     pub edge_margin: f32,
@@ -48,6 +49,8 @@ impl Source {
         let (dw,dh)=(w-self.viewport.0,h-self.viewport.1);
         self.surface.y+=dh;
         self.cover.y+=dh;
+        self.dock_frame.y+=dh;
+        self.dock_frame.w=(self.dock_frame.w+dw).max(1.0);
         if self.expanded { self.surface.w=(self.surface.w+dw).max(1.0); }
         self.viewport=(w,h);
         self
@@ -182,6 +185,7 @@ mod tests {
         let source=Source {
             surface:Frame::new(10.,50.,100.,60.,20.),
             cover:Frame::new(15.,55.,40.,40.,12.),
+            dock_frame:Frame::new(0.,48.,120.,72.,0.),
             viewport:(200.,160.),expanded:true,edge_margin:10.,
             light_x:0.2,light_started:t,
         };
@@ -190,6 +194,37 @@ mod tests {
         assert!(mid<0.2 && mid>gpui::Filter::DEFAULT_GLASS_LIGHT_X);
         assert_eq!(source.resized(300.,200.).light_at(t+Duration::from_millis(50)),mid);
         assert_eq!(source.light_at(t+Duration::from_secs(1)),gpui::Filter::DEFAULT_GLASS_LIGHT_X);
+    }
+
+    #[test] fn dock_frame_resizes_cleanly_when_expanded_and_collapsed() {
+        let t=Instant::now();
+        let expanded=Source {
+            surface:Frame::new(22.,614.,996.,80.,18.),
+            cover:Frame::new(36.,628.,52.,52.,11.),
+            dock_frame:Frame::new(8.,612.,1024.,96.,0.),
+            viewport:(1040.,709.),expanded:true,edge_margin:14.,
+            light_x:gpui::Filter::DEFAULT_GLASS_LIGHT_X,light_started:t,
+        };
+        let grown=expanded.resized(1240.,809.);
+        assert_eq!(grown.dock_frame,Frame::new(8.,712.,1224.,96.,0.));
+        assert_eq!(grown.surface,Frame::new(22.,714.,1196.,80.,18.));
+        assert_eq!(grown.cover,Frame::new(36.,728.,52.,52.,11.));
+
+        let collapsed=Source {
+            surface:Frame::new(22.,632.,166.,62.,31.),
+            cover:Frame::new(32.,640.,46.,46.,23.),
+            dock_frame:Frame::new(8.,630.,1024.,78.,0.),
+            viewport:(1040.,709.),expanded:false,edge_margin:14.,
+            light_x:gpui::Filter::DEFAULT_GLASS_LIGHT_X,light_started:t,
+        };
+        let resized_pill=collapsed.resized(1240.,809.);
+        assert_eq!(resized_pill.dock_frame,Frame::new(8.,730.,1224.,78.,0.));
+        assert_eq!(resized_pill.surface,Frame::new(22.,732.,166.,62.,31.));
+        assert_eq!(resized_pill.cover,Frame::new(32.,740.,46.,46.,23.));
+
+        let clamped=expanded.resized(10.,709.);
+        assert_eq!(clamped.dock_frame.w,1.0);
+        assert_eq!(clamped.surface.w,1.0);
     }
 
     #[test] fn bright_original_scale_applies_to_real_morph_and_queue(){

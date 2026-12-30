@@ -43,6 +43,12 @@ fn cover(m: &str) -> Option<String> {
     ))
     .map(|u| u.to_string())
 }
+fn singer_cover(m: &str) -> Option<String> {
+    catalog::catalog_cover_url(&format!(
+        "https://y.gtimg.cn/music/photo_new/T001R500x500M000{m}.jpg"
+    ))
+    .map(|u| u.to_string())
+}
 fn comm() -> Value {
     json!({"ct":"11","cv":"14090508","v":"14090508","tmeAppID":"qqmusic","phonetype":"EBG-AN10","os_ver":"12","QIMEI36":"0"})
 }
@@ -105,16 +111,49 @@ fn song(raw: &Value) -> Option<CatalogItem> {
     }
     let album_id = mid(&v["album"]["mid"]);
     let file = &v["file"];
+    let size_128 = number(&file["size_128mp3"])
+        .filter(|&n| n > 0)
+        .or_else(|| number(&file["size_96aac"]).filter(|&n| n > 0))
+        .or_else(|| number(&file["size_ogg"]).filter(|&n| n > 0))
+        .unwrap_or(0);
+    let size_320 = number(&file["size_320mp3"])
+        .filter(|&n| n > 0)
+        .or_else(|| number(&file["size_192ogg"]).filter(|&n| n > 0))
+        .or_else(|| number(&file["size_192aac"]).filter(|&n| n > 0))
+        .unwrap_or(0);
+    let size_flac = number(&file["size_flac"]).unwrap_or(0);
+    let size_hires = number(&file["size_hires"])
+        .filter(|&n| n > 0)
+        .or_else(|| file["size_new"].get(0).and_then(number).filter(|&n| n > 0))
+        .unwrap_or(0);
     let qq = number(&v["id"])
         .zip(mid(&file["media_mid"]))
         .map(|(song_id, media_mid)| QqFields {
             song_mid: id.clone(),
             song_id,
             media_mid,
-            quality_sizes: ["size_128mp3", "size_320mp3", "size_flac", "size_hires"]
-                .map(|k| number(&file[k]).unwrap_or(0)),
+            quality_sizes: [size_128, size_320, size_flac, size_hires],
         })
         .filter(QqFields::valid);
+    let artwork = v["album"]["pmid"]
+        .as_str()
+        .and_then(cover)
+        .or_else(|| album_id.as_deref().and_then(cover))
+        .or_else(|| {
+            v["vs"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .and_then(cover)
+        })
+        .or_else(|| {
+            v["singer"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|s| mid(&s["mid"]))
+                .as_deref()
+                .and_then(singer_cover)
+        });
     Some(CatalogItem {
         provider: PROVIDER,
         category: Kind::Songs,
@@ -122,12 +161,12 @@ fn song(raw: &Value) -> Option<CatalogItem> {
         title,
         artist: singer(&v["singer"]),
         album: text(&v["album"]["name"]),
-        album_id: album_id.clone(),
+        album_id,
         duration_ms: number(&v["interval"])
             .and_then(|n| n.checked_mul(1000))
             .filter(|n| *n <= 24 * 60 * 60 * 1000),
         count: None,
-        artwork: album_id.as_deref().and_then(cover),
+        artwork,
         source_fields: qq.map(CatalogSourceFields::Qq),
     })
 }
@@ -236,57 +275,86 @@ pub(super) async fn search(kind: Kind, query: &str, page: u32) -> Result<Catalog
     const NATIVE_PAGE: u32 = 5;
     const SLICES: u32 = catalog::PAGE_SIZE / NATIVE_PAGE;
     let first = (page - 1) * SLICES + 1;
-    let mut rows = Vec::new();
-    let mut seen = HashSet::new();
-    let mut total: Option<u64> = None;
-    let mut partial = false;
-    for native_page in first..first + SLICES {
+    let fetch_slice = move |native_page: u32, query_owned: String| async move {
         let req = body(
             "music.search.SearchCgiService",
             "DoSearchForQQMusicMobile",
-            json!({"query":query,"search_type":search_type,"page_num":native_page,
+            json!({"query":query_owned,"search_type":search_type,"page_num":native_page,
                 "num_per_page":NATIVE_PAGE,"highlight":0,"nqc_flag":0,"multi_zhida":0,"cat":2,"grp":1,"sin":0,"sem":0}),
             false,
         );
-        let slice = match request(req)
+        request(req)
             .await
             .and_then(|data| parse_search(&data, kind))
-        {
-            Ok(v) => v,
-            Err(e) if native_page == first => return Err(e),
-            Err(_) => {
+    };
+
+    let first_slice = fetch_slice(first, query.to_owned()).await?;
+    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    let mut total: Option<u64> = first_slice.total;
+    let mut partial = first_slice.partial;
+    let first_n = first_slice.rows.len();
+    if first_n > NATIVE_PAGE as usize {
+        return Err(Error::UnsupportedResponse);
+    }
+    rows.extend(first_slice.rows.into_iter().filter(|r| seen.insert(r.id.clone())));
+
+    let first_done = total.is_some_and(|t| first as u64 * NATIVE_PAGE as u64 >= t) || first_n == 0;
+    if first_n == 0 {
+        partial |= total.is_some_and(|t| (first as u64) * (NATIVE_PAGE as u64) < t);
+    }
+
+    if !first_done {
+        let remaining_end = match total {
+            Some(t) => {
+                let needed_pages = t.div_ceil(NATIVE_PAGE as u64);
+                ((first + SLICES) as u64).min(needed_pages + 1) as u32
+            }
+            None => first + SLICES,
+        };
+        let mut set = tokio::task::JoinSet::new();
+        for native_page in (first + 1)..remaining_end {
+            let q = query.to_owned();
+            set.spawn(async move { (native_page, fetch_slice(native_page, q).await) });
+        }
+        let mut fetched = std::collections::BTreeMap::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok((native_page, res)) = joined {
+                fetched.insert(native_page, res);
+            }
+        }
+        for native_page in (first + 1)..remaining_end {
+            let slice = match fetched.remove(&native_page) {
+                Some(Ok(v)) => v,
+                _ => {
+                    partial = true;
+                    break;
+                }
+            };
+            total = match (total, slice.total) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (None, b) => b,
+                (a, None) => a,
+            };
+            partial |= slice.partial;
+            let n = slice.rows.len();
+            if n > NATIVE_PAGE as usize {
                 partial = true;
                 break;
             }
-        };
-        total = match (total, slice.total) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (None, b) => b,
-            (a, None) => a,
-        };
-        partial |= slice.partial;
-        let n = slice.rows.len();
-        if n > NATIVE_PAGE as usize {
-            // A changed paging contract must not overfill a GPUI page or
-            // advance offsets that no longer describe the provider response.
-            if rows.is_empty() {
-                return Err(Error::UnsupportedResponse);
+            let before = rows.len();
+            rows.extend(slice.rows.into_iter().filter(|r| seen.insert(r.id.clone())));
+            if n > 0 && rows.len() == before {
+                partial = true;
+                break;
             }
-            partial = true;
-            break;
-        }
-        let before = rows.len();
-        rows.extend(slice.rows.into_iter().filter(|r| seen.insert(r.id.clone())));
-        if n > 0 && rows.len() == before {
-            partial = true;
-            break;
-        }
-        if total.is_some_and(|t| native_page as u64 * NATIVE_PAGE as u64 >= t) {
-            break;
-        }
-        if n == 0 {
-            partial |= total.is_some_and(|t| native_page as u64 * (NATIVE_PAGE as u64) < t);
-            break;
+            if total.is_some_and(|t| native_page as u64 * NATIVE_PAGE as u64 >= t) {
+                break;
+            }
+            if n == 0 {
+                partial |= total.is_some_and(|t| native_page as u64 * (NATIVE_PAGE as u64) < t);
+                break;
+            }
         }
     }
     if let Some(t) = total {

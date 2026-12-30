@@ -286,7 +286,10 @@ pub(crate) fn frame_label_for_index(index: u8) -> &'static str {
 /// and `AppTheme.qml` (no fake glass/blur; Dot owns the shared backdrop layer).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SettingsShellPalette {
+    /// Boxed chrome / card / pill polarity (tracks user Day/Night theme).
     pub(crate) is_dark: bool,
+    /// Unboxed text / divider polarity directly over the background artwork.
+    pub(crate) canvas_dark: bool,
     /// `page.surfaceColor` (`SettingsPage.qml:194`).
     pub(crate) surface_rgb: u32,
     /// `AppTheme.sidebarStart` / `sidebarEnd` (`AppTheme.qml:95-96`) give the
@@ -295,14 +298,22 @@ pub(crate) struct SettingsShellPalette {
     pub(crate) sidebar_start_rgb: u32,
     pub(crate) sidebar_end_rgb: u32,
     pub(crate) sidebar_divider_rgba: u32,
-    /// `AppTheme.canvasText` / `canvasSecondary` (`AppTheme.qml:61-62`).
+    /// `AppTheme.canvasText` / `canvasSecondary` (`AppTheme.qml:61-62`) for
+    /// unboxed titles, descriptions, and unselected category labels.
     pub(crate) canvas_text_rgb: u32,
     pub(crate) canvas_secondary_rgb: u32,
+    /// Foreground ink inside frosted `SettingsGroup` cards and selected pills
+    /// (tracks `is_dark` so white cards always have crisp dark ink and dark
+    /// cards always have crisp light ink).
+    pub(crate) card_text_rgb: u32,
+    pub(crate) card_secondary_rgb: u32,
     /// `AppTheme.canvasSelected` / `canvasHover` (`AppTheme.qml:63-64`).
     pub(crate) canvas_selected_rgba: u32,
     pub(crate) canvas_hover_rgba: u32,
-    /// `page.panelColor` (`SettingsPage.qml:196`).
+    /// `page.panelColor` (`SettingsPage.qml:196`, exact upstream QML token).
     pub(crate) panel_rgba: u32,
+    /// Luminous frosted glass card fill fed to `Material::GlassCard.tint(...)`.
+    pub(crate) card_panel_rgba: u32,
     /// `SettingsGroup.qml:55` card border.
     pub(crate) card_border_rgba: u32,
     /// `AppTheme.divider` (`AppTheme.qml:109`).
@@ -319,20 +330,34 @@ pub(crate) struct SettingsShellPalette {
 
 impl SettingsShellPalette {
     pub(crate) const fn for_theme(is_dark: bool) -> Self {
-        if is_dark {
+        Self::for_theme_and_canvas(is_dark, is_dark)
+    }
+
+    pub(crate) const fn for_theme_and_canvas(dark_mode: bool, canvas_dark: bool) -> Self {
+        let (canvas_text_rgb, canvas_secondary_rgb, canvas_hover_rgba, divider_rgba) =
+            if canvas_dark {
+                (0xF9_FB_FF, 0xD4_DC_E5, 0xFF_FF_FF_12, 0xFF_FF_FF_2E)
+            } else {
+                (0x20_26_2B, 0x4E_58_64, 0xFF_FF_FF_24, 0x00_00_00_26)
+            };
+        if dark_mode {
             Self {
                 is_dark: true,
+                canvas_dark,
                 surface_rgb: 0x20_2A_33,             // #202a33
                 sidebar_start_rgb: 0x2B_33_3B,       // #2b333b
                 sidebar_end_rgb: 0x22_2A_31,         // #222a31
                 sidebar_divider_rgba: 0xFF_FF_FF_2E, // Qt #2effffff
-                canvas_text_rgb: 0xF9_FB_FF,         // #f9fbff
-                canvas_secondary_rgb: 0xD4_DC_E5,    // #d4dce5
+                canvas_text_rgb,
+                canvas_secondary_rgb,
+                card_text_rgb: 0xF6_F9_FE,
+                card_secondary_rgb: 0xD0_D8_E2,
                 canvas_selected_rgba: 0xFF_FF_FF_28, // Qt #28ffffff
-                canvas_hover_rgba: 0xFF_FF_FF_12,    // Qt #12ffffff
+                canvas_hover_rgba,
                 panel_rgba: 0x24_2C_35_98,           // Qt #98242c35
+                card_panel_rgba: 0x1E_25_2F_CC,      // frosted dark charcoal card
                 card_border_rgba: 0xFF_FF_FF_24,     // Qt #24ffffff
-                divider_rgba: 0xFF_FF_FF_2E,         // Qt #2effffff
+                divider_rgba,
                 return_bg_rgba: 0xFF_FF_FF_28,       // AppTheme.canvasSelected
                 return_hover_bg_rgba: 0xFF_FF_FF_28, // Qt #28ffffff
                 return_border_rgb: 0x52_60_6B,       // #52606b
@@ -343,17 +368,21 @@ impl SettingsShellPalette {
         } else {
             Self {
                 is_dark: false,
+                canvas_dark,
                 surface_rgb: 0xF5_F5_F7,             // #f5f5f7
                 sidebar_start_rgb: 0xE7_ED_F3,       // #e7edf3
                 sidebar_end_rgb: 0xE3_EA_F1,         // #e3eaf1
                 sidebar_divider_rgba: 0x00_00_00_26, // Qt #26000000
-                canvas_text_rgb: 0x20_26_2B,         // #20262b
-                canvas_secondary_rgb: 0x4E_58_64,    // #4e5864
+                canvas_text_rgb,
+                canvas_secondary_rgb,
+                card_text_rgb: 0x16_1D_26,
+                card_secondary_rgb: 0x3B_46_54,
                 canvas_selected_rgba: 0xFF_FF_FF_50, // Qt #50ffffff
-                canvas_hover_rgba: 0xFF_FF_FF_24,    // Qt #24ffffff
+                canvas_hover_rgba,
                 panel_rgba: 0xFF_FF_FF_AD,           // Qt #adffffff
+                card_panel_rgba: 0xFF_FF_FF_CC,      // frosted luminous white card
                 card_border_rgba: 0xFF_FF_FF_70,     // Qt #70ffffff
-                divider_rgba: 0x00_00_00_26,         // Qt #26000000
+                divider_rgba,
                 return_bg_rgba: 0xFF_FF_FF_50,       // AppTheme.canvasSelected
                 return_hover_bg_rgba: 0xFF_FF_FF_FF, // #ffffff
                 return_border_rgb: 0xD2_D6_DA,       // #d2d6da
@@ -1016,6 +1045,11 @@ mod tests {
     fn color_motion_interpolates_linearly_over_90ms_and_honors_reduced_motion() {
         let light = SettingsShellPalette::for_theme(false);
         let dark = SettingsShellPalette::for_theme(true);
+        let light_over_dark = SettingsShellPalette::for_theme_and_canvas(false, true);
+        assert!(!light_over_dark.is_dark && light_over_dark.canvas_dark);
+        assert_eq!(light_over_dark.canvas_text_rgb, 0xF9_FB_FF);
+        assert_eq!(light_over_dark.card_text_rgb, 0x16_1D_26);
+        assert_eq!(light_over_dark.card_panel_rgba, 0xFF_FF_FF_CC);
 
         // Explicit Qt #AARRGGBB -> GPUI 0xRRGGBBAA verification.
         assert_eq!(light.panel_rgba, 0xFF_FF_FF_AD);

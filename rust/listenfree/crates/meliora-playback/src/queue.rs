@@ -76,11 +76,43 @@ fn validated_catalog_cover(track: &meliora_core::online_sources::lx_resolver::Au
     use meliora_core::online_sources::{catalog_search::catalog_cover_url, lx_resolver::LxCatalogPlatform};
     let url = catalog_cover_url(raw)?;
     let allowed = match track.platform() {
-        LxCatalogPlatform::Netease => matches!(url.host_str(), Some("p1.music.126.net" | "p2.music.126.net")),
-        LxCatalogPlatform::Kuwo => matches!(url.host_str(), Some("img1.kuwo.cn" | "img2.kuwo.cn" | "img3.kuwo.cn" | "img4.kuwo.cn")),
-        LxCatalogPlatform::Kugou=>matches!(url.host_str(),Some("imge.kugou.com"|"c1.kgimg.com")),
-        LxCatalogPlatform::Tencent => url.host_str() == Some("y.gtimg.cn"),
-        LxCatalogPlatform::Migu=>url.host_str()==Some("d.musicapp.migu.cn"),
+        LxCatalogPlatform::Netease => matches!(
+            url.host_str(),
+            Some(
+                "p1.music.126.net"
+                    | "p2.music.126.net"
+                    | "p3.music.126.net"
+                    | "p4.music.126.net"
+                    | "p5.music.126.net"
+                    | "p6.music.126.net"
+                    | "p7.music.126.net"
+                    | "p8.music.126.net"
+            )
+        ),
+        LxCatalogPlatform::Kuwo => matches!(
+            url.host_str(),
+            Some(
+                "img1.kuwo.cn"
+                    | "img2.kuwo.cn"
+                    | "img3.kuwo.cn"
+                    | "img4.kuwo.cn"
+                    | "kwcdn.kuwo.cn"
+                    | "star.kuwo.cn"
+                    | "artistpicserver.kuwo.cn"
+            )
+        ),
+        LxCatalogPlatform::Kugou => matches!(
+            url.host_str(),
+            Some("imge.kugou.com" | "imgessl.kugou.com" | "c1.kgimg.com")
+        ),
+        LxCatalogPlatform::Tencent => matches!(
+            url.host_str(),
+            Some("y.gtimg.cn" | "qpic.y.qq.com" | "p.qpic.cn")
+        ),
+        LxCatalogPlatform::Migu => matches!(
+            url.host_str(),
+            Some("d.musicapp.migu.cn" | "cdnmusic.migu.cn")
+        ),
     };
     allowed.then(|| url.to_string())
 }

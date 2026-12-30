@@ -40,6 +40,7 @@ cpal = { version = "0.18.2", features = ["pipewire"] }
 dateparser = "0.3"
 directories = "6"
 encoding_rs = "0.8"
+flate2 = "1"
 # 与根 gpui 同源（workspace [patch] 见根 Cargo.toml；toasts 的 ToastAction 回调
 # 签名引用 gpui::App）。
 gpui = { package = "gpui-unofficial", path = "../../vendor/gpui-unofficial-shim" }

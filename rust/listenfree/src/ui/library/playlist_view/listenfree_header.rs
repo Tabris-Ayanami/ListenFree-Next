@@ -79,7 +79,11 @@ pub(crate) struct PlaylistHeaderProps {
 
 fn is_dark_theme(theme: &Theme) -> bool {
     let bg = theme.background_primary;
-    0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
+    if bg.alpha == 0.0 {
+        0.2126 * theme.text.red + 0.7152 * theme.text.green + 0.0722 * theme.text.blue > 0.5
+    } else {
+        0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
+    }
 }
 
 fn render_cover(
@@ -277,20 +281,26 @@ impl UiButtonMotion {
         self.color_transition.is_some() || self.scale_transition.is_some()
     }
 
-    fn retarget(&mut self, colors: PlaylistHeaderColors, enabled: bool, reduced: bool, style: meliora_settings::interface::UiMotionStyle) {
+    fn retarget(
+        &mut self,
+        dark: bool,
+        enabled: bool,
+        reduced: bool,
+        style: meliora_settings::interface::UiMotionStyle,
+    ) {
         let now = Instant::now();
         self.advance(now, reduced);
         if !enabled {
             self.hovered = false;
             self.pressed = false;
         }
-        let color = rgba(if self.pressed {
-            colors.action_pressed_rgba
+        let color = if self.pressed {
+            glass::pill_tint(dark, true)
         } else if self.hovered {
-            colors.action_hover_rgba
+            glass::pill_hover_tint(dark, false)
         } else {
-            colors.action_surface_rgba
-        });
+            glass::pill_tint(dark, false)
+        };
         let scale = if self.pressed {
             layout::UI_BUTTON_PRESSED_SCALE
         } else {
@@ -315,32 +325,35 @@ pub(crate) fn render_ui_button(
     playlist_id: i64,
     label: SharedString,
     enabled: bool,
-    colors: PlaylistHeaderColors,
+    _colors: PlaylistHeaderColors,
     window: &mut Window,
     cx: &mut App,
     on_click: impl Fn(&mut App) + 'static,
 ) -> AnyElement {
+    let dark = meliora_ui_core::canvas_background::is_dark_theme(cx);
     let motion = window.use_keyed_state((id, playlist_id as u64), cx, |_, _| {
-        UiButtonMotion::new(rgba(colors.action_surface_rgba))
+        UiButtonMotion::new(glass::pill_tint(dark, false))
     });
     let reduced = reduced_motion_enabled(cx);
     let style = crate::ui::util::motion_style(cx);
     let (background, hovered, pressed, scale, animating) = motion.update(cx, |s, _| {
-        s.retarget(colors, enabled, reduced, style);
+        s.retarget(dark, enabled, reduced, style);
         let animating = s.advance(Instant::now(), reduced);
         (s.color, s.hovered, s.pressed, s.scale, animating)
     });
     if animating {
         window.request_animation_frame();
     }
-    let dark = colors.canvas_text_rgb == layout::CANVAS_TEXT_DARK_RGB;
     let border_color = if pressed {
-        if dark { rgba(0xff_ff_ff_6e) } else { rgba(0xff_ff_ff_dc) }
+        if dark { rgba(0xff_ff_ff_6e) } else { rgba(0x1c_26_30_30) }
     } else if hovered {
-        if dark { rgba(0xff_ff_ff_5c) } else { rgba(0xff_ff_ff_cc) }
+        if dark { rgba(0xff_ff_ff_5c) } else { rgba(0x1c_26_30_24) }
+    } else if dark {
+        glass::rim_border(true)
     } else {
-        rgba(colors.action_border_rgba)
+        rgba(0x1c_26_30_1e)
     };
+    let text_color = rgb(if dark { 0xf6_f9_fe } else { 0x16_1d_26 });
     let inset = (1.0 - scale) * 0.5;
     let hover = motion.clone();
     let down = motion.clone();
@@ -364,37 +377,41 @@ pub(crate) fn render_ui_button(
                 .on_hover(move |yes, _, cx| {
                     let reduced = reduced_motion_enabled(cx);
                     let style = crate::ui::util::motion_style(cx);
+                    let dark = meliora_ui_core::canvas_background::is_dark_theme(cx);
                     hover.update(cx, |s, cx| {
                         s.hovered = *yes;
-                        s.retarget(colors, true, reduced, style);
+                        s.retarget(dark, true, reduced, style);
                         cx.notify();
                     });
                 })
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     let reduced = reduced_motion_enabled(cx);
                     let style = crate::ui::util::motion_style(cx);
+                    let dark = meliora_ui_core::canvas_background::is_dark_theme(cx);
                     down.update(cx, |s, cx| {
                         s.pressed = true;
-                        s.retarget(colors, true, reduced, style);
+                        s.retarget(dark, true, reduced, style);
                         cx.notify();
                     });
                 })
                 .on_mouse_up(MouseButton::Left, move |_, _, cx| {
                     let reduced = reduced_motion_enabled(cx);
                     let style = crate::ui::util::motion_style(cx);
+                    let dark = meliora_ui_core::canvas_background::is_dark_theme(cx);
                     up.update(cx, |s, cx| {
                         s.pressed = false;
-                        s.retarget(colors, true, reduced, style);
+                        s.retarget(dark, true, reduced, style);
                         cx.notify();
                     });
                 })
                 .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
                     let reduced = reduced_motion_enabled(cx);
                     let style = crate::ui::util::motion_style(cx);
+                    let dark = meliora_ui_core::canvas_background::is_dark_theme(cx);
                     up_out.update(cx, |s, cx| {
                         s.pressed = false;
                         s.hovered = false;
-                        s.retarget(colors, true, reduced, style);
+                        s.retarget(dark, true, reduced, style);
                         cx.notify();
                     });
                 })
@@ -415,9 +432,7 @@ pub(crate) fn render_ui_button(
                 .bottom(px(layout::UI_BUTTON_HEIGHT * inset))
                 .rounded(px(layout::UI_BUTTON_RADIUS * scale))
                 .backdrop_filter(Material::GlassControl.filters())
-                .when(hovered || pressed, |d| {
-                    d.shadow(vec![glass::pill_shadow(dark)])
-                })
+                .shadow(vec![glass::pill_shadow(dark)])
                 .border_1()
                 .border_color(border_color)
                 .bg(background)
@@ -425,7 +440,7 @@ pub(crate) fn render_ui_button(
                 .items_center()
                 .justify_center()
                 .text_size(px(layout::UI_BUTTON_FONT_SIZE * scale))
-                .text_color(rgb(colors.canvas_text_rgb))
+                .text_color(text_color)
                 .child(label),
         )
         .into_any_element()

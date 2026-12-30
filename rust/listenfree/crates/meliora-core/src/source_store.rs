@@ -91,17 +91,83 @@ fn visible_field(text: &str, max: usize) -> String {
         .take(max).collect::<String>().trim().to_owned()
 }
 
+fn decode_gz_script_text(trimmed: &str) -> Result<Option<String>> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let Some(rest) = trimmed.strip_prefix("gz_") else {
+        return Ok(None);
+    };
+    let clean: Vec<u8> = rest.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() || clean.len() % 4 != 0 || (clean.len() / 4) * 3 > MAX_SCRIPT as usize + 3 {
+        return Err(ImportError::Invalid);
+    }
+    let compressed = STANDARD.decode(&clean).map_err(|_| ImportError::Invalid)?;
+    if compressed.len() as u64 > MAX_SCRIPT {
+        return Err(ImportError::TooLarge);
+    }
+    let mut out = vec![0u8; MAX_SCRIPT as usize + 1];
+    let mut decoder = flate2::Decompress::new(true);
+    let status = decoder
+        .decompress(&compressed, &mut out, flate2::FlushDecompress::Finish)
+        .map_err(|_| ImportError::Invalid)?;
+    let written = decoder.total_out() as usize;
+    if status != flate2::Status::StreamEnd || written == 0 || written as u64 > MAX_SCRIPT {
+        return Err(ImportError::Invalid);
+    }
+    out.truncate(written);
+    let decoded = String::from_utf8(out).map_err(|_| ImportError::Invalid)?;
+    if decoded.contains('\0') {
+        return Err(ImportError::Invalid);
+    }
+    Ok(Some(decoded))
+}
+
+fn skip_leading_line_comments(mut text: &str) -> &str {
+    for _ in 0..16 {
+        text = text.trim_start();
+        if let Some(rest) = text.strip_prefix("//") {
+            match rest.find('\n') {
+                Some(idx) => text = &rest[idx + 1..],
+                None => return "",
+            }
+        } else {
+            break;
+        }
+    }
+    text.trim_start()
+}
+
+pub(crate) fn inspect_review_header(bytes: &[u8]) -> Result<(bool, bool)> {
+    let text = std::str::from_utf8(bytes).map_err(|_| ImportError::Invalid)?;
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    let decoded = decode_gz_script_text(trimmed)?;
+    let body = decoded
+        .as_deref()
+        .map(|s| s.trim_start_matches('\u{feff}').trim_start())
+        .unwrap_or(trimmed);
+    let looks_html = body.starts_with('<');
+    let has_lx_name = skip_leading_line_comments(body)
+        .strip_prefix("/*")
+        .and_then(|s| s.split_once("*/"))
+        .is_some_and(|(header, _)| header.len() <= MAX_HEADER && header.contains("@name"));
+    Ok((looks_html, has_lx_name))
+}
+
 fn metadata(bytes: &[u8]) -> Result<SourceRecord> {
     let text = std::str::from_utf8(bytes).map_err(|_| ImportError::Invalid)?;
     let text = text.trim_start_matches('\u{feff}');
     if text.trim().is_empty() || text.contains('\0') {
         return Err(ImportError::Invalid);
     }
+    let decoded = decode_gz_script_text(text.trim_start())?;
+    let header_source = decoded
+        .as_deref()
+        .map(|s| s.trim_start_matches('\u{feff}'))
+        .unwrap_or(text);
     let mut name = String::new();
     let mut version = String::new();
-    // LX header metadata: only the leading block comment, never scan JS strings.
-    if let Some(header) = text
-        .trim_start()
+    // LX header metadata: only the leading block comment (after optional `//` lines),
+    // never scan JS strings.
+    if let Some(header) = skip_leading_line_comments(header_source)
         .strip_prefix("/*")
         .and_then(|s| s.split_once("*/").map(|(head, _)| head))
     {
@@ -1243,5 +1309,23 @@ mod tests {
         fs::write(active_path(&store), b"corrupt").unwrap();
         assert!(select_source(&store, &b.digest).is_err());
         assert_eq!(fs::read(active_path(&store)).unwrap(), b"corrupt");
+    }
+
+    #[test]
+    fn metadata_decodes_gz_scripts_and_skips_leading_line_comments() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let commented = b"// banner line\n/*\n * @name Commented Source\n * @version 2.4.1\n */\n";
+        let rec = metadata(commented).unwrap();
+        assert_eq!(rec.name, "Commented Source");
+        assert_eq!(rec.version, "2.4.1");
+
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(commented).unwrap();
+        let gz_payload = format!("gz_{}", STANDARD.encode(enc.finish().unwrap()));
+        let gz_rec = metadata(gz_payload.as_bytes()).unwrap();
+        assert_eq!(gz_rec.name, "Commented Source");
+        assert_eq!(gz_rec.version, "2.4.1");
+        assert_eq!(inspect_review_header(gz_payload.as_bytes()).unwrap(), (false, true));
+        assert!(metadata(b"gz_!!!invalid!!!").is_err());
     }
 }

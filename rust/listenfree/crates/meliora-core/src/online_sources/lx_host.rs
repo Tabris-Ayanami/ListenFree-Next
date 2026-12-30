@@ -31,6 +31,52 @@ const MAX_EVENTS: usize = 512;
 const MAX_PENDING: usize = 16;
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
 static HOST_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+static LAST_INIT_FAILED_MESSAGE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn clear_last_init_message() {
+    if let Ok(mut slot) = LAST_INIT_FAILED_MESSAGE.lock() {
+        *slot = None;
+    }
+}
+
+fn record_last_init_message(raw: &str) {
+    let clean: String = raw
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061c}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .take(256)
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    if !clean.is_empty()
+        && let Ok(mut slot) = LAST_INIT_FAILED_MESSAGE.lock()
+    {
+        *slot = Some(clean);
+    }
+}
+
+pub(crate) fn take_last_init_message() -> Option<String> {
+    LAST_INIT_FAILED_MESSAGE
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+}
+
+fn is_supported_quality(q: &str) -> bool {
+    matches!(
+        q,
+        "128k" | "192k" | "320k" | "flac" | "flac24bit" | "hires" | "atmos" | "master"
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostError {
@@ -285,7 +331,7 @@ fn parse_declarations(value: &Value) -> Result<Vec<DeclaredSource>> {
         let mut qualities: Vec<_> = qualities_raw
             .iter()
             .filter_map(Value::as_str)
-            .filter(|s| matches!(*s, "128k" | "192k" | "320k" | "flac" | "flac24bit"))
+            .filter(|s| is_supported_quality(s))
             .map(str::to_owned)
             .collect();
         // QML SourceController::resolve selects the first declared quality
@@ -333,19 +379,104 @@ fn validate_event_shape(event: &Value) -> Result<(&str, &'static str)> {
         return Err(HostError::Protocol);
     }
     if action == "musicUrl"
-        && !matches!(
-            info.get("type").and_then(Value::as_str),
-            Some("128k" | "192k" | "320k" | "flac" | "flac24bit")
-        )
+        && !info
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(is_supported_quality)
     {
         return Err(HostError::Protocol);
     }
     Ok((source, action))
 }
 
+fn supported_song_qualities(
+    initialized: &Value,
+    event: &Value,
+) -> Result<(Vec<String>, Option<HashSet<String>>)> {
+    let (source, action) = validate_event_shape(event)?;
+    let declared = parse_declarations(initialized)?;
+    let provider = declared
+        .iter()
+        .find(|d| d.platform == source)
+        .ok_or(HostError::Rejected)?;
+    if !provider.actions.iter().any(|a| a == action) {
+        return Err(HostError::Rejected);
+    }
+    if action != "musicUrl" {
+        return Ok((Vec::new(), None));
+    }
+    let available = if source == "kg"
+        && event
+            .pointer("/info/musicInfo/hash")
+            .and_then(Value::as_str)
+            .is_some_and(crate::catalog_fields::kugou_hash)
+    {
+        Some(
+            event
+                .pointer("/info/musicInfo/types")
+                .and_then(Value::as_array)
+                .ok_or(HostError::Protocol)?
+                .iter()
+                .filter_map(|v| {
+                    let name = v["type"].as_str()?;
+                    let hash = v["hash"].as_str()?;
+                    crate::catalog_fields::kugou_hash(hash).then_some(name.to_owned())
+                })
+                .collect::<HashSet<_>>(),
+        )
+    } else if source == "tx" {
+        let types = event
+            .pointer("/info/musicInfo/types")
+            .and_then(Value::as_array)
+            .ok_or(HostError::Protocol)?;
+        Some(
+            types
+                .iter()
+                .filter_map(|v| {
+                    let name = v["type"].as_str()?;
+                    (v["size"].as_u64()? > 0).then_some(name.to_owned())
+                })
+                .collect::<HashSet<_>>(),
+        )
+    } else {
+        None
+    };
+    Ok((provider.qualities.clone(), available))
+}
+
+fn ordered_fallback_qualities(
+    initialized: &Value,
+    event: &Value,
+    preferred: &[&str],
+) -> Result<Vec<String>> {
+    let (declared_qualities, available) = supported_song_qualities(initialized, event)?;
+    let supported = |q: &str| {
+        declared_qualities.iter().any(|d| d == q)
+            && available.as_ref().is_none_or(|a| a.contains(q))
+    };
+    let mut out = Vec::new();
+    for &q in preferred {
+        if supported(q) && !out.iter().any(|x: &String| x == q) {
+            out.push(q.to_owned());
+        }
+    }
+    for q in &declared_qualities {
+        if available.as_ref().is_none_or(|a| a.contains(q.as_str()))
+            && !out.iter().any(|x| x == q)
+        {
+            out.push(q.clone());
+        }
+    }
+    if out.is_empty() {
+        return Err(HostError::Rejected);
+    }
+    Ok(out)
+}
+
 /// The exact initialized session must advertise the requested platform and
 /// action. Match the original SourceController::resolve quality fallback:
 /// selected preference, then 320k, then first supported declared quality.
+#[cfg(test)]
 fn gate_declared_event(initialized: &Value, event: Value) -> Result<Value> {
     gate_declared_event_mode(initialized, event, false)
 }
@@ -464,7 +595,18 @@ impl Session {
         selection: &crate::source_store::SourceSelection,
         event: Value,
     ) -> Result<ApprovedResult> {
-        Self::run_approved_session(store, selection, Some(event), false).await
+        Self::run_approved_session(store, selection, Some(event), false, None).await
+    }
+    /// Hot single-child runtime quality degradation: initializes the Windows LPAC
+    /// child once and tries each supported quality in `qualities` order until one
+    /// returns a validated public media URL.
+    pub(crate) async fn run_approved_qualities(
+        store: &Path,
+        selection: &crate::source_store::SourceSelection,
+        base_event: Value,
+        qualities: &[&str],
+    ) -> Result<ApprovedResult> {
+        Self::run_approved_session(store, selection, Some(base_event), false, Some(qualities)).await
     }
     /// Explicit download specification must match the same isolated child's
     /// initialized declaration. Unlike playback, never silently replace a
@@ -474,7 +616,7 @@ impl Session {
         selection: &crate::source_store::SourceSelection,
         event: Value,
     ) -> Result<ApprovedResult> {
-        Self::run_approved_session(store, selection, Some(event), true).await
+        Self::run_approved_session(store, selection, Some(event), true, None).await
     }
     /// The original source-manager reconnect action initializes a selected
     /// source but does not resolve, play or download a track.
@@ -482,7 +624,7 @@ impl Session {
         store: &Path,
         selection: &crate::source_store::SourceSelection,
     ) -> Result<Vec<DeclaredSource>> {
-        let result = Self::run_approved_session(store, selection, None, false).await?;
+        let result = Self::run_approved_session(store, selection, None, false, None).await?;
         parse_declarations(&result.value)
     }
     async fn run_approved_session(
@@ -490,10 +632,11 @@ impl Session {
         selection: &crate::source_store::SourceSelection,
         event: Option<Value>,
         exact_quality: bool,
+        quality_chain: Option<&[&str]>,
     ) -> Result<ApprovedResult> {
         #[cfg(not(windows))]
         {
-            let _ = (store, selection, event, exact_quality);
+            let _ = (store, selection, event, exact_quality, quality_chain);
             Err(HostError::Launch)
         }
         #[cfg(windows)]
@@ -512,7 +655,15 @@ impl Session {
             }
             let broker =
                 std::sync::Arc::new(ApprovedHttpsBroker::from_grant(approved.grant().clone())?);
-            let result = Self::run_session(&exe, broker.clone(), approved.script(), event, exact_quality).await?;
+            let result = Self::run_session_inner(
+                &exe,
+                broker.clone(),
+                approved.script(),
+                event,
+                exact_quality,
+                quality_chain,
+            )
+            .await?;
             if !approved.grant().is_current() {
                 return Err(HostError::NetworkPolicy);
             }
@@ -523,6 +674,7 @@ impl Session {
         }
     }
 
+    #[cfg(any(test, feature = "listenfree_source_smoke"))]
     async fn run_session(
         exe: &Path,
         broker: std::sync::Arc<dyn SourceHostTransport>,
@@ -530,9 +682,21 @@ impl Session {
         event: Option<Value>,
         exact_quality: bool,
     ) -> Result<Value> {
+        Self::run_session_inner(exe, broker, script, event, exact_quality, None).await
+    }
+
+    async fn run_session_inner(
+        exe: &Path,
+        broker: std::sync::Arc<dyn SourceHostTransport>,
+        script: &str,
+        event: Option<Value>,
+        exact_quality: bool,
+        quality_chain: Option<&[&str]>,
+    ) -> Result<Value> {
         if !exe.is_absolute() || script.len() > 1024 * 1024 {
             return Err(HostError::Limit);
         }
+        clear_last_init_message();
         let action = event
             .as_ref()
             .map(validate_event_shape)
@@ -604,23 +768,68 @@ impl Session {
         }
         s.broker.check_authorization()?;
         s.send(json!({"type":"load","script":script})).await?;
-        let initialized = s.drive(true).await?;
+        let initialized = s.drive(true, None).await?;
         s.broker.check_authorization()?;
         let result = if let Some(event) = event {
-            let event = gate_declared_event_mode(&initialized, event, exact_quality)?;
-            s.broker.check_authorization()?;
-            s.send(json!({"type":"call","id":"resolve-1","event":event}))
-                .await?;
-            let result = s.drive(false).await?;
-            s.broker.check_authorization()?;
-            match action {
-                Some("musicUrl" | "pic") => s
-                    .broker
-                    .validate_result_url(result.as_str().ok_or(HostError::Protocol)?)?,
-                Some("lyric") if result["lyric"].is_string() => {}
-                _ => return Err(HostError::Protocol),
+            if action == Some("musicUrl")
+                && let Some(chain) = quality_chain
+            {
+                let qualities = ordered_fallback_qualities(&initialized, &event, chain)?;
+                let mut resolved = None;
+                let mut last_err = HostError::Rejected;
+                for (idx, quality) in qualities.into_iter().enumerate() {
+                    let mut attempt = event.clone();
+                    attempt["info"]["type"] = Value::String(quality);
+                    let call_id = format!("resolve-{}", idx + 1);
+                    s.broker.check_authorization()?;
+                    s.send(json!({"type":"call","id":call_id,"event":attempt}))
+                        .await?;
+                    match s.drive(false, Some(&call_id)).await {
+                        Ok(value) => {
+                            s.broker.check_authorization()?;
+                            match value
+                                .as_str()
+                                .ok_or(HostError::Protocol)
+                                .and_then(|url| s.broker.validate_result_url(url))
+                            {
+                                Ok(()) => {
+                                    resolved = Some(value);
+                                    break;
+                                }
+                                Err(err) => {
+                                    last_err = err;
+                                    if matches!(err, HostError::NetworkPolicy) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Err(HostError::Rejected) => {
+                            last_err = HostError::Rejected;
+                        }
+                        Err(err) => {
+                            last_err = err;
+                            break;
+                        }
+                    }
+                }
+                resolved.ok_or(last_err)?
+            } else {
+                let event = gate_declared_event_mode(&initialized, event, exact_quality)?;
+                s.broker.check_authorization()?;
+                s.send(json!({"type":"call","id":"resolve-1","event":event}))
+                    .await?;
+                let result = s.drive(false, Some("resolve-1")).await?;
+                s.broker.check_authorization()?;
+                match action {
+                    Some("musicUrl" | "pic") => s
+                        .broker
+                        .validate_result_url(result.as_str().ok_or(HostError::Protocol)?)?,
+                    Some("lyric") if result["lyric"].is_string() => {}
+                    _ => return Err(HostError::Protocol),
+                }
+                result
             }
-            result
         } else {
             initialized
         };
@@ -638,14 +847,14 @@ impl Session {
         Ok(result)
     }
 
-    async fn drive(&mut self, initializing: bool) -> Result<Value> {
-        let mut terminal = None;
+    async fn drive(&mut self, initializing: bool, expected_call_id: Option<&str>) -> Result<Value> {
+        let mut terminal: Option<Result<Value>> = None;
         loop {
             let packet = self.next().await?;
             match packet["type"].as_str() {
                 Some("idle") => {
                     if let Some(result) = terminal.take() {
-                        return Ok(result);
+                        return result;
                     }
                     // At idle the child awaits a parent response. Await a
                     // real HTTP/timer completion, ignoring cancelled jobs.
@@ -663,12 +872,31 @@ impl Session {
                     }
                 }
                 Some("initialized") if initializing && terminal.is_none() => {
-                    terminal = Some(packet["data"].clone())
+                    terminal = Some(Ok(packet["data"].clone()))
+                }
+                Some("init_failed") if initializing => {
+                    if let Some(msg) = packet["message"].as_str() {
+                        record_last_init_message(msg);
+                    }
+                    return Err(HostError::Rejected);
                 }
                 Some("result")
-                    if !initializing && packet["id"] == "resolve-1" && terminal.is_none() =>
+                    if !initializing
+                        && expected_call_id.is_some_and(|id| packet["id"] == id)
+                        && terminal.is_none() =>
                 {
-                    terminal = Some(packet["value"].clone())
+                    terminal = Some(Ok(packet["value"].clone()))
+                }
+                Some("error")
+                    if !initializing
+                        && expected_call_id.is_some_and(|id| packet["id"] == id)
+                        && terminal.is_none() =>
+                {
+                    // Drain pending background jobs and wait for the trailing `idle`
+                    // frame so the caller can issue a fallback quality on the same child.
+                    self.jobs.abort_all();
+                    self.live.clear();
+                    terminal = Some(Err(HostError::Rejected));
                 }
                 Some("error" | "fatal") => return Err(HostError::Rejected),
                 Some("update_available") => {

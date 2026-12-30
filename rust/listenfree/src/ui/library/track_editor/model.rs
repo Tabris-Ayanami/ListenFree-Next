@@ -418,6 +418,10 @@ pub struct MetadataFill {
     pub title: Option<String>,
     pub artist: Option<String>,
     pub album: Option<String>,
+    pub year: Option<String>,
+    pub track: Option<String>,
+    pub genre: Option<String>,
+    pub album_artist: Option<String>,
     pub artwork: Option<EditorArtworkRef>,
 }
 
@@ -513,9 +517,9 @@ impl EditorDraft {
         self.artwork_replacement = None;
     }
 
-    /// Mirrors `MusicEditorDialog.qml:110-116`: non-empty trimmed title,
-    /// artist, and album overwrite current draft values; artwork sets an
-    /// explicit replacement intent.
+    /// Mirrors `MusicEditorDialog.qml:110-116` plus extended MusicTag fields:
+    /// non-empty trimmed metadata values overwrite current draft values;
+    /// artwork sets an explicit replacement intent.
     pub fn apply_metadata_fill(&mut self, fill: MetadataFill) {
         if let Some(title) = fill.title.filter(|s| !s.trim().is_empty()) {
             self.fields.title = title;
@@ -525,6 +529,18 @@ impl EditorDraft {
         }
         if let Some(album) = fill.album.filter(|s| !s.trim().is_empty()) {
             self.fields.album = album;
+        }
+        if let Some(year) = fill.year.filter(|s| !s.trim().is_empty()) {
+            self.fields.year = year;
+        }
+        if let Some(track) = fill.track.filter(|s| !s.trim().is_empty()) {
+            self.fields.track = track;
+        }
+        if let Some(genre) = fill.genre.filter(|s| !s.trim().is_empty()) {
+            self.fields.genre = genre;
+        }
+        if let Some(album_artist) = fill.album_artist.filter(|s| !s.trim().is_empty()) {
+            self.fields.album_artist = album_artist;
         }
         if let Some(artwork) = fill.artwork.filter(EditorArtworkRef::is_local_only) {
             self.artwork_replacement = Some(artwork);
@@ -1532,6 +1548,7 @@ mod tests {
                 artist: Some("   ".into()), // blank ignored per QML trim() check
                 album: Some("New Album".into()),
                 artwork: Some(EditorArtworkRef::ImagePath("/music/b.png".into())),
+                ..Default::default()
             }
         ));
         assert_eq!(session.selected_tab(), EditorTab::Basic);

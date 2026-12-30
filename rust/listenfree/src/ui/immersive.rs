@@ -4959,18 +4959,16 @@ impl Render for ImmersiveView {
             .overflow_hidden()
             .when(dynamic, |surface| surface.child(self.ambient_field.clone()))
             .when(!dynamic, |surface| {
-                // Keep wrapper element ancestry identical across transition frames so
-                // backdrop_layer keyed states never reset. During morph, apply element
-                // blur to the artwork itself instead of backdrop_blur so GPUI never
-                // captures and smears the bright Library UI behind opacity(detail_alpha).
+                // Keep one consistent isolated content-blur pass across morph and steady
+                // state so GPUI never captures/smears the bright Library UI behind
+                // opacity(detail_alpha) and never pops when cover_in_transition flips.
                 surface.child(
                     div()
                         .absolute()
                         .inset_0()
-                        .when(
-                            blurred_mode && has_backdrop_image && self.cover_in_transition,
-                            |el| el.bg(Rgba::new(0.02, 0.02, 0.03, 1.0)).blur(px(blur_radius)),
-                        )
+                        .when(blurred_mode && has_backdrop_image, |el| {
+                            el.bg(Rgba::new(0.02, 0.02, 0.03, 1.0)).blur(px(blur_radius))
+                        })
                         .child(self.backdrop_layer(
                             1 - self.backdrop_active,
                             (1.0 - fade_progress).clamp(0.0, 1.0),
@@ -4980,13 +4978,7 @@ impl Render for ImmersiveView {
                             fade_progress.clamp(0.0, 1.0),
                         )),
                 )
-            })
-            .when(
-                blurred_mode && has_backdrop_image && !self.cover_in_transition,
-                |surface| {
-                    surface.child(div().absolute().inset_0().backdrop_blur(px(blur_radius)))
-                },
-            );
+            });
         // 整体暗度：Classic 模式对齐 ArtworkBackground.qml 柔和氛围遮罩，保持清晰对比但不压黑右半区。
         let (v_top, v_bottom, r_left, r_right) = if self.background_style == NowPlayingBackgroundStyle::DynamicFlow {
             (0.14, 0.18, 0.08, 0.24)

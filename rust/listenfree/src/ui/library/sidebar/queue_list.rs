@@ -86,7 +86,13 @@ impl SidebarQueueList {
 
 impl Render for SidebarQueueList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = crate::ui::library::album_view::mosaic_host::chrome_theme(cx);
+        let mosaic = crate::ui::library::album_view::mosaic_host::mosaic_active(cx);
+        let artist_bg = crate::ui::library::artist_detail_view::artist_backdrop_active(cx);
+        let theme = if mosaic || artist_bg {
+            crate::ui::library::album_view::mosaic_host::chrome_theme(cx)
+        } else {
+            meliora_ui_core::canvas_background::glass_theme(cx).clone()
+        };
         let models = cx.global::<Models>();
         let animated_width = f32::from(*models.animated_sidebar_width.read(cx));
         let expanded_width = f32::from(*models.sidebar_width.read(cx)).max(SIDEBAR_EXPANDED_WIDTH);
@@ -105,15 +111,8 @@ impl Render for SidebarQueueList {
         let hairline = px(1.0 / scale);
         let label_opacity = visuals.label_opacity;
         let show_remove = !collapsed && animated_width > 140.0;
-        let dark_chrome = {
-            let bg = theme.background_primary;
-            if bg.alpha == 0.0 {
-                0.2126 * theme.text.red + 0.7152 * theme.text.green + 0.0722 * theme.text.blue
-                    > 0.5
-            } else {
-                0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
-            }
-        };
+        let dark_chrome =
+            mosaic || artist_bg || meliora_ui_core::canvas_background::is_dark_theme(cx);
         // Fixed expanded text width so the row's right boundary glides smoothly
         // across the text during collapse without shifting the cover or reflowing.
         let text_width = (expanded_width

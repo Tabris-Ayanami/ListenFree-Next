@@ -29,11 +29,22 @@ impl StagedArtwork {
             // Validated original JPEG/PNG bytes, avoid quality loss from re-encoding.
             (data.to_vec(),if format==image::ImageFormat::Jpeg{"jpg"}else{"png"},w,h)
         } else {
-            // Original QML maximum side 1600; encode required conversion losslessly.
+            // Maximum side 1600; keep PNG only when non-opaque alpha exists,
+            // otherwise encode high-quality JPEG (q=92) to avoid 4-8 MiB tag bloat.
             let pixels=if w>1600||h>1600 {decoded.thumbnail(1600,1600)}else{decoded};
             let (width,height)=(pixels.width(),pixels.height());
-            let mut out=Cursor::new(Vec::new());pixels.write_to(&mut out,image::ImageFormat::Png)?;
-            (out.into_inner(),"png",width,height)
+            let has_alpha=pixels.color().has_alpha()
+                && pixels.to_rgba8().pixels().any(|p|p.0[3]<255);
+            let mut out=Cursor::new(Vec::new());
+            if has_alpha {
+                pixels.write_to(&mut out,image::ImageFormat::Png)?;
+                (out.into_inner(),"png",width,height)
+            } else {
+                let rgb=pixels.to_rgb8();
+                let mut encoder=image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out,92);
+                encoder.encode(rgb.as_raw(),width,height,image::ExtendedColorType::Rgb8)?;
+                (out.into_inner(),"jpg",width,height)
+            }
         };
         ensure!(bytes.len()<=MAX_OUTPUT,"封面编码尺寸过大");
         for _ in 0..8 {

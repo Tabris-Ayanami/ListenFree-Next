@@ -53,12 +53,15 @@ impl RightSidebar {
 
     /// 渲染可拖宽的右侧面板：队列与歌词采用全高度独立或分段呈现，避免挤压截断。
     pub fn render(&self, cx: &mut App, show_queue: bool, show_lyrics: bool) -> impl IntoElement {
-        let theme = meliora_ui_core::canvas_background::theme(cx);
         use meliora_ui_core::{canvas_background as canvas, glass::Material};
-        let optical = canvas::artwork_panel_glass(cx);
+        let theme = canvas::glass_theme(cx);
+        let dark = canvas::is_dark_theme(cx);
+        let optical = canvas::artwork_panel_glass(cx) || canvas::active(cx);
         let panel_tint = if optical {
-            Material::Panel.tint_color(canvas::glass_theme(cx).background_secondary)
-        } else { theme.background_secondary };
+            Material::Panel.tint_color(theme.background_secondary)
+        } else {
+            theme.background_secondary
+        };
 
         let queue_width = cx.global::<Models>().queue_width.clone();
         let show_queue_model = cx.global::<Models>().show_queue.clone();
@@ -122,10 +125,11 @@ impl RightSidebar {
                                             div()
                                                 .text_sm()
                                                 .font_weight(FontWeight::BOLD)
+                                                .text_color(theme.text)
                                                 .child(tr!("LYRICS")),
                                         )
                                         .child(
-                                            nav_button("close-lyrics", CROSS).canvas()
+                                            nav_button("close-lyrics", CROSS)
                                                 .on_click(move |_, _, cx| {
                                                     show_lyrics_model.update(cx, |v, cx| {
                                                         *v = false;
@@ -144,16 +148,6 @@ impl RightSidebar {
                     .when(show_queue && show_lyrics, {
                         let show_queue_model = show_queue_model.clone();
                         let show_lyrics_model = show_lyrics_model.clone();
-                        let base_bg = theme.background_primary;
-                        let dark = if base_bg.alpha == 0.0 {
-                            0.2126 * theme.text.red
-                                + 0.7152 * theme.text.green
-                                + 0.0722 * theme.text.blue
-                                > 0.5
-                        } else {
-                            0.2126 * base_bg.red + 0.7152 * base_bg.green + 0.0722 * base_bg.blue
-                                < 0.5
-                        };
                         move |d| {
                             use meliora_ui_core::glass;
                             // 两者同时开启时，默认呈现队列，并在顶部提供 Liquid Glass 分段开关切换
@@ -195,11 +189,7 @@ impl RightSidebar {
                                                             .rounded_full()
                                                             .text_xs()
                                                             .font_weight(FontWeight::SEMIBOLD)
-                                                            .bg(if dark {
-                                                                rgba(0xffffff_34)
-                                                            } else {
-                                                                rgba(0xffffff_c4)
-                                                            })
+                                                            .bg(glass::pill_tint(dark, true))
                                                             .border_1()
                                                             .border_color(glass::rim_border(dark))
                                                             .shadow(vec![glass::pill_shadow(dark)])
@@ -246,7 +236,7 @@ impl RightSidebar {
                                                     .justify_center()
                                                     .hover(|s| s.bg(theme.nav_button_hover))
                                                     .child(
-                                                        nav_button("close-sidebar", CROSS).canvas()
+                                                        nav_button("close-sidebar", CROSS)
                                                             .on_click(move |_, _, cx| {
                                                                 show_lyrics_model.update(
                                                                     cx,

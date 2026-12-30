@@ -701,7 +701,7 @@ fn compact_icon_button(
 
 fn render_row(record: Record, host: gpui::WeakEntity<DownloadHost>, cx: &App) -> AnyElement {
     let z = zh(cx);
-    let theme = meliora_ui_core::canvas_background::theme(cx).clone();
+    let theme = meliora_ui_core::canvas_background::glass_theme(cx).clone();
     let id = record.id;
     let mut status = record.state.label(z).to_owned();
     if record.received > 0 {
@@ -885,7 +885,9 @@ impl Render for DownloadHost{
         if visible{
             cx.global::<ModalActive>().mark(window.window_handle().window_id());
             let width=390f32.min(window.viewport_size().width.as_f32());
-            let theme=meliora_ui_core::canvas_background::theme(cx).clone();
+            let dark=meliora_ui_core::canvas_background::is_dark_theme(cx);
+            let theme=meliora_ui_core::canvas_background::glass_theme(cx).clone();
+            let drawer_bg=if dark{rgba(0x14_19_21_c8)}else{rgba(0xf8_fa_fc_d8)};
             let count=self.records.len();
             let has_stoppable=self.history_loaded&&self.records.iter().any(|r|r.state.stoppable());
             let has_records=self.history_loaded&&count>0;
@@ -903,10 +905,10 @@ impl Render for DownloadHost{
                     .on_click(cx.listener(|this,_,_,cx|this.close_drawer(cx))))
                 .child(div().id("downloadPanel").absolute().top(px(58.)).bottom_0().right(px(-width*(1.-phase))).w(px(width))
                     .rounded_tl(px(20.)).rounded_bl(px(20.)).overflow_hidden()
-                    .border_1().border_color(theme.border_color)
+                    .border_1().border_color(meliora_ui_core::glass::rim_border(dark))
                     .opacity(0.82+0.18*phase).occlude()
                     .backdrop_filter(crate::ui::controls::island_glass_filters())
-                    .bg(theme.background_secondary.opacity(0.86)).text_color(theme.text)
+                    .bg(drawer_bg).text_color(theme.text)
                     .flex().flex_col()
                     .child(div().w_full().flex_shrink_0().px(px(20.)).pt(px(14.)).pb(px(12.)).flex().flex_col().gap(px(10.))
                         .child(div().w_full().flex().items_center().justify_between().gap(px(8.))

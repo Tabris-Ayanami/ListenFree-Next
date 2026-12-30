@@ -334,6 +334,163 @@ pub struct FlowReflectionRenderPayload {
     pub gradient_stops: [(f32, u32); 3],
 }
 
+/// Coplanar 3D perspective projection parameters for GPUI's `LayerProjection` (`flip_y = true`),
+/// placing a card's vertically flipped cover reflection on the exact same Y-axis-rotated plane
+/// as its parent card.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CoplanarReflectionProjection {
+    /// Staging rectangle in `#albumFlow`-local coordinates where the unflipped cover is laid out.
+    pub source: RectF32,
+    /// Projection pivot in `#albumFlow`-local source space (shifted below `source` by `top_offset`
+    /// so `flip_y = true` aligns the reflection seamlessly beneath the tilted card).
+    pub source_center: PointF32,
+    /// Projection pivot in `#albumFlow`-local destination space (`card.center`).
+    pub target_center: PointF32,
+    /// Per-reflection clip & vertical fade region in `#albumFlow`-local coordinates, starting at
+    /// the higher (farther) top corner so tilted side reflections are never horizontally chopped.
+    pub clip: RectF32,
+    /// Y-axis rotation angle in degrees (`+28°` left, `0°` center, `-28°` right).
+    pub angle_deg: f32,
+    /// Pinhole camera distance in logical pixels matching the parent card.
+    pub perspective_distance_px: f32,
+    /// Corner radius for the reflected cover matching the parent card's artwork radius.
+    pub corner_radius: f32,
+    /// Projected 4 corners of the flipped reflection in `#albumFlow`-local coordinates:
+    /// `top_left`/`top_right` lie along the reflection's top edge (tucked 3px behind the card's
+    /// bottom edge); `bottom_left`/`bottom_right` lie along its far bottom edge.
+    pub projected_corners: FlowQuad,
+}
+
+/// Computes exact coplanar 3D reflection projection parameters for `payload` paired with its
+/// matching `card` (`binding.album_id` & `binding.album_index`).
+///
+/// Returns `None` when the reflection has zero opacity, degenerate dimensions, or its projected
+/// bounding box lies completely outside its clip bounds.
+pub fn compute_coplanar_reflection_projection(
+    payload: &FlowReflectionRenderPayload,
+    card: Option<&FlowCardRenderPayload>,
+    metrics: &FlowMetrics,
+) -> Option<CoplanarReflectionProjection> {
+    if payload.item_opacity <= 0.001 || metrics.flow_width <= 0.0 || metrics.flow_height <= 0.0 {
+        return None;
+    }
+
+    let (cover_w, cover_h, target_center, angle_deg, distance, top_offset, corner_radius) =
+        if let Some(card) = card {
+            let cw = card.artwork_unprojected_rect.width;
+            let ch = card.artwork_unprojected_rect.height;
+            let top_offset = card.unprojected_bounds.height * 0.5
+                - 3.0 * metrics.layout_scale * card.effective_scale;
+            (
+                cw,
+                ch,
+                card.center,
+                payload.angle_deg,
+                layout::sanitize_perspective_distance(card.perspective_distance_px),
+                top_offset,
+                card.artwork_corner_radius,
+            )
+        } else {
+            let cw = payload.rect.width;
+            let ch = payload.rect.height;
+            let top_offset = -ch * 0.5;
+            (
+                cw,
+                ch,
+                payload.center,
+                0.0,
+                DEFAULT_PERSPECTIVE_DISTANCE_PX,
+                top_offset,
+                0.0,
+            )
+        };
+
+    if !cover_w.is_finite()
+        || !cover_h.is_finite()
+        || cover_w <= 0.0
+        || cover_h <= 0.0
+        || !target_center.x.is_finite()
+        || !target_center.y.is_finite()
+        || !top_offset.is_finite()
+    {
+        return None;
+    }
+
+    let x = ((metrics.flow_width - cover_w) * 0.5).max(0.0);
+    let y = ((metrics.flow_height - cover_h) * 0.5).max(0.0);
+    let source = RectF32::new(x, y, cover_w, cover_h);
+    let source_center = PointF32::new(x + cover_w * 0.5, y + cover_h + top_offset);
+
+    let angle_deg = if angle_deg.is_finite() {
+        angle_deg
+    } else {
+        0.0
+    };
+    let (sin_y, cos_y) = angle_deg.to_radians().sin_cos();
+    let half_w = cover_w * 0.5;
+    let d = distance.max(half_w * sin_y.abs() + 1.0);
+
+    let project_flipped = |lx: f32, ly_flipped: f32| -> PointF32 {
+        let q = d / (d + lx * sin_y).max(1.0);
+        PointF32::new(
+            target_center.x + lx * cos_y * q,
+            target_center.y + ly_flipped * q,
+        )
+    };
+
+    // With flip_y = true:
+    // - bottom of source (`y + cover_h`) -> ly = +top_offset (top edge of reflection)
+    // - top of source (`y`)              -> ly = +(top_offset + cover_h) (bottom edge of reflection)
+    let top_left = project_flipped(-half_w, top_offset);
+    let top_right = project_flipped(half_w, top_offset);
+    let bottom_right = project_flipped(half_w, top_offset + cover_h);
+    let bottom_left = project_flipped(-half_w, top_offset + cover_h);
+    let projected_corners = FlowQuad {
+        top_left,
+        top_right,
+        bottom_right,
+        bottom_left,
+    };
+
+    let y_top_min = top_left.y.min(top_right.y).clamp(0.0, metrics.flow_height);
+    let clip = if card.is_some() {
+        RectF32::new(
+            0.0,
+            y_top_min,
+            metrics.flow_width,
+            (metrics.flow_height - y_top_min).max(0.0),
+        )
+    } else {
+        payload.clip_rect
+    };
+
+    if clip.width <= 0.0 || clip.height <= 0.0 {
+        return None;
+    }
+
+    let bbox = projected_corners.bounding_rect();
+    if bbox.width <= 0.0
+        || bbox.height <= 0.0
+        || bbox.x + bbox.width < clip.x
+        || bbox.x > clip.x + clip.width
+        || bbox.y + bbox.height < clip.y
+        || bbox.y > clip.y + clip.height
+    {
+        return None;
+    }
+
+    Some(CoplanarReflectionProjection {
+        source,
+        source_center,
+        target_center,
+        clip,
+        angle_deg,
+        perspective_distance_px: d,
+        corner_radius,
+        projected_corners,
+    })
+}
+
 /// Complete immutable frame snapshot emitted by [`FlowState::build_render_frame`].
 /// Both `cards` and `reflections` are bounded to at most 9 entries (`±4`) and
 /// sorted back-to-front by ascending `z_index` (ties broken by `album_index`).

@@ -932,7 +932,9 @@ impl ManagedImageKey {
             }
             #[cfg(feature = "online_sources")]
             ManagedImageKey::CatalogCover(url) => {
-                let bytes = meliora_core::online_sources::catalog_search::fetch_catalog_cover(url).await?;
+                let bytes =
+                    meliora_core::online_sources::catalog_search::fetch_catalog_cover_cached(url)
+                        .await?;
                 let Some(bytes) = bytes else { return Ok(None) };
                 Ok(decode_bounded_with_permit(bytes, thumb_size).await?)
             }

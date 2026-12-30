@@ -58,7 +58,7 @@ pub type OnlineSearchToolbarEventHandler =
     Rc<dyn Fn(OnlineSearchToolbarEvent, &mut Window, &mut App) + 'static>;
 
 fn capsule_surface(width: f32, height: f32, radius: f32, palette: OnlineSearchPalette) -> Div {
-    let dark = palette.canvas_dark;
+    let dark = palette.dark_mode;
     div()
         .relative()
         .w(px(width))
@@ -86,11 +86,11 @@ fn render_tab_bar<T: Copy + 'static>(
     + Copy
     + 'static,
 ) -> impl IntoElement {
-    let dark = palette.canvas_dark;
+    let dark = palette.dark_mode;
     let active_border = if dark {
         rgba(0xffffff_58)
     } else {
-        rgba(0xffffff_cc)
+        rgba(0x1c2630_1a)
     };
     let hover_tint = glass::pill_hover_tint(dark, false);
     let inner_pad = (layout::TAB_OUTER_PADDING - 1.0).max(0.0);
@@ -106,9 +106,11 @@ fn render_tab_bar<T: Copy + 'static>(
         let is_selected = i == geom.selected_index;
         let entity_click = entity.clone();
         let label_color = if is_selected {
-            if dark { 0xFF_FF_FF } else { 0x1D_22_26 }
+            if dark { 0xFF_FF_FF } else { 0x16_1D_26 }
+        } else if dark {
+            0xD6_DF_EA
         } else {
-            palette.tab_text_rgb
+            0x3B_46_54
         };
         let weight = if is_selected {
             FontWeight::BOLD
@@ -494,11 +496,11 @@ impl Render for ListenFreeOnlineSearchFooter {
             .items_center()
             .gap(px(layout::PAGER_BUTTON_SPACING));
 
-        let dark = palette.canvas_dark;
+        let dark = palette.dark_mode;
         let active_border = if dark {
             rgba(0xffffff_58)
         } else {
-            rgba(0xffffff_cc)
+            rgba(0x1c2630_1a)
         };
         let hover_tint = glass::pill_hover_tint(dark, false);
         let entity = cx.entity().downgrade();
@@ -537,9 +539,11 @@ impl Render for ListenFreeOnlineSearchFooter {
                         .text_size(px(button.kind.font_size()))
                         .font_weight(weight)
                         .text_color(rgb(if button.selected {
-                            if dark { 0xFF_FF_FF } else { 0x1D_22_26 }
+                            if dark { 0xFF_FF_FF } else { 0x16_1D_26 }
+                        } else if dark {
+                            0xD6_DF_EA
                         } else {
-                            palette.tab_text_rgb
+                            0x3B_46_54
                         }))
                         .child(button.kind.format_label()),
                 );

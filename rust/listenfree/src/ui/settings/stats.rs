@@ -6,7 +6,7 @@ use cntp_i18n::tr;
 use gpui::{
     App, AppContext, Bounds, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, PathBuilder, Render, Rgba, SharedString, Stateful, StatefulInteractiveElement,
-    Styled, Window, canvas, div, fill, point, px, relative, size,
+    Styled, Window, canvas, div, fill, point, prelude::FluentBuilder, px, relative, size,
 };
 
 use crate::{
@@ -156,13 +156,19 @@ fn compute_streak(daily: &BTreeMap<NaiveDate, i64>, today: NaiveDate) -> i64 {
 
 fn effective_theme(cx: &App) -> (Theme, bool, Rgba, Rgba, bool) {
     use super::listenfree_shell_layout::SettingsShellPalette;
-    use meliora_ui_core::canvas_background as canvas;
+    use meliora_ui_core::{
+        canvas_background as canvas,
+        glass::{self, Material},
+    };
     let projected = canvas::active(cx);
-    let dark = canvas::is_dark_canvas(cx);
-    let theme = canvas::theme(cx).clone();
+    let dark = canvas::is_dark_theme(cx);
+    let theme = canvas::glass_theme(cx).clone();
     let (card_bg, card_border) = if projected {
         let pal = SettingsShellPalette::for_theme(dark);
-        (gpui::rgba(pal.panel_rgba), gpui::rgba(pal.card_border_rgba))
+        (
+            Material::GlassCard.tint(pal.card_panel_rgba),
+            glass::rim_border(dark),
+        )
     } else {
         (theme.elevated_background, theme.elevated_border_color)
     };
@@ -605,7 +611,14 @@ impl StatsSettings {
         self.load_top(cx);
     }
 
-    fn render_overview(&self, theme: &Theme, card_bg: Rgba, card_border: Rgba) -> impl IntoElement {
+    fn render_overview(
+        &self,
+        theme: &Theme,
+        dark: bool,
+        card_bg: Rgba,
+        card_border: Rgba,
+        projected: bool,
+    ) -> impl IntoElement {
         let cards = [
             (
                 SharedString::from(tr!("STATS_OVERVIEW_TOTAL", "Total")),
@@ -636,11 +649,16 @@ impl StatsSettings {
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
+                    .when(projected, |d| {
+                        d.backdrop_filter(meliora_ui_core::glass::Material::GlassCard.filters())
+                            .shadow(vec![meliora_ui_core::glass::contact_shadow(dark)])
+                    })
+                    .when(!projected, |d| d.shadow_md())
                     .bg(card_bg)
                     .border_1()
                     .border_color(card_border)
                     .rounded(px(theme.radius_lg))
-                    .shadow_md()
+                    .text_color(theme.text)
                     .hover(|s| s.border_color(theme.button_primary))
                     .px(px(16.0))
                     .py(px(14.0))
@@ -667,6 +685,7 @@ impl StatsSettings {
         dark: bool,
         card_bg: Rgba,
         card_border: Rgba,
+        projected: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let window_label = self.heat_window_label.clone();
@@ -815,9 +834,14 @@ impl StatsSettings {
             .gap(px(8.0))
             .w_full()
             .rounded(px(14.0))
+            .when(projected, |d| {
+                d.backdrop_filter(meliora_ui_core::glass::Material::GlassCard.filters())
+                    .shadow(vec![meliora_ui_core::glass::contact_shadow(dark)])
+            })
             .bg(card_bg)
             .border_1()
             .border_color(card_border)
+            .text_color(theme.text)
             .p(px(14.0))
             .overflow_hidden()
             .child(
@@ -889,6 +913,7 @@ impl StatsSettings {
     fn render_top(
         &mut self,
         theme: &Theme,
+        dark: bool,
         card_bg: Rgba,
         card_border: Rgba,
         projected: bool,
@@ -1010,9 +1035,14 @@ impl StatsSettings {
             .gap(px(8.0))
             .w_full()
             .rounded(px(14.0))
+            .when(projected, |d| {
+                d.backdrop_filter(meliora_ui_core::glass::Material::GlassCard.filters())
+                    .shadow(vec![meliora_ui_core::glass::contact_shadow(dark)])
+            })
             .bg(card_bg)
             .border_1()
             .border_color(card_border)
+            .text_color(theme.text)
             .p(px(14.0))
             .child(
                 div()
@@ -1070,7 +1100,7 @@ impl Render for HoursChart {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 主题派生的颜色每帧解析：缓存它们会让浅色调色板在实时切换主题后漏进深色
         // 主题。
-        let (theme, _dark, card_bg, card_border, _projected) = effective_theme(cx);
+        let (theme, dark, card_bg, card_border, projected) = effective_theme(cx);
         let points = self.hours_points;
 
         let mut area_color = theme.button_primary;
@@ -1203,9 +1233,14 @@ impl Render for HoursChart {
             .gap(px(8.0))
             .w_full()
             .rounded(px(14.0))
+            .when(projected, |d| {
+                d.backdrop_filter(meliora_ui_core::glass::Material::GlassCard.filters())
+                    .shadow(vec![meliora_ui_core::glass::contact_shadow(dark)])
+            })
             .bg(card_bg)
             .border_1()
             .border_color(card_border)
+            .text_color(theme.text)
             .p(px(14.0))
             .child(
                 div()
@@ -1229,19 +1264,20 @@ impl Render for StatsSettings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render = crate::tally_render(crate::RenderedView::Stats);
         let (theme, dark, card_bg, card_border, projected) = effective_theme(cx);
+        let canvas_theme = meliora_ui_core::canvas_background::theme(cx).clone();
 
         if self.loaded && !self.has_data {
             return div()
                 .flex()
                 .flex_col()
                 .gap(px(14.0))
-                .text_color(theme.text)
+                .text_color(canvas_theme.text)
                 .child(section_header(tr!("STATS_SECTION")))
                 .child(
                     div().w_full().flex().justify_center().pt(px(40.0)).child(
                         div()
                             .text_size(px(13.0))
-                            .text_color(theme.text_secondary)
+                            .text_color(canvas_theme.text_secondary)
                             .child(tr!("STATS_EMPTY", "No listening data yet.")),
                     ),
                 );
@@ -1251,14 +1287,14 @@ impl Render for StatsSettings {
             .flex()
             .flex_col()
             .gap(px(14.0))
-            .text_color(theme.text)
+            .text_color(canvas_theme.text)
             .child(section_header(tr!("STATS_SECTION")));
         if self.loaded {
             section = section
-                .child(self.render_overview(&theme, card_bg, card_border))
-                .child(self.render_heatmap(&theme, dark, card_bg, card_border, cx))
+                .child(self.render_overview(&theme, dark, card_bg, card_border, projected))
+                .child(self.render_heatmap(&theme, dark, card_bg, card_border, projected, cx))
                 .child(self.hours_chart.clone())
-                .child(self.render_top(&theme, card_bg, card_border, projected, cx));
+                .child(self.render_top(&theme, dark, card_bg, card_border, projected, cx));
         }
         section
     }

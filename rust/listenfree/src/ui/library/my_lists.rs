@@ -221,11 +221,6 @@ impl TileMotion {
     }
 }
 
-fn is_dark_theme(theme: &Theme) -> bool {
-    let bg = theme.background_primary;
-    0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
-}
-
 fn playlist_display_title(playlist: &Playlist) -> SharedString {
     if playlist.is_liked_songs() {
         tr!("LIKED_SONGS").into()
@@ -1592,15 +1587,11 @@ impl MyListsView {
 
         let glass_bg = glass::pill_tint(is_dark, false);
         let glass_border = glass::rim_border(is_dark);
-        let pill_bg = if is_dark {
-            rgba(0xffffff_36)
-        } else {
-            rgba(0xffffff_c6)
-        };
+        let pill_bg = glass::pill_tint(is_dark, true);
         let pill_border = if is_dark {
             rgba(0xffffff_54)
         } else {
-            rgba(0xffffff_cc)
+            rgba(0x1c2630_1a)
         };
         let hover_bg = glass::pill_hover_tint(is_dark, false);
         let pill_x = layout::tab_indicator_x(self.tab_indicator_progress);
@@ -1983,7 +1974,8 @@ impl Render for MyListsView {
         let empty_state = layout::resolve_empty_state(self.collection_tab, visible_count, self.load_failed, &self.filter_text);
 
         let theme = meliora_ui_core::canvas_background::theme(cx).clone();
-        let is_dark = if meliora_ui_core::canvas_background::active(cx){meliora_ui_core::canvas_background::is_dark_canvas(cx)}else{is_dark_theme(&theme)};
+        let tabs_dark = meliora_ui_core::canvas_background::is_dark_theme(cx);
+        let tabs_theme = meliora_ui_core::canvas_background::glass_theme(cx).clone();
         let count_text: SharedString = if self.collection_tab.is_radio() {
             trn!(
                 "MY_LISTS_RADIO_COUNT",
@@ -2030,7 +2022,7 @@ impl Render for MyListsView {
             })
         };
 
-        let tabs = self.render_segmented_tabs(is_dark, &theme, cx);
+        let tabs = self.render_segmented_tabs(tabs_dark, &tabs_theme, cx);
         let nav = self.navigation.clone();
         let tile_weak = cx.entity().downgrade();
         let tile_theme = theme.clone();

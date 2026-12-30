@@ -1354,8 +1354,9 @@ impl Render for ShortcutSettingsSection {
             window.request_animation_frame();
         }
 
-        let palette =
-            ShortcutPalette::for_theme(meliora_ui_core::canvas_background::is_dark_canvas(cx));
+        let dark_mode = meliora_ui_core::canvas_background::is_dark_theme(cx);
+        let dark_canvas = meliora_ui_core::canvas_background::is_dark_canvas(cx);
+        let palette = ShortcutPalette::for_theme(dark_mode);
         let chinese = self.session.is_chinese();
         let viewport = window.viewport_size();
         let viewport_w = f32::from(viewport.width);
@@ -1460,10 +1461,16 @@ impl Render for ShortcutSettingsSection {
                 .w_full()
                 .px(px(layout::GROUP_CARD_PAD_X))
                 .py(px(layout::GROUP_CARD_PAD_Y))
-                .rounded(px(layout::GROUP_CARD_RADIUS))
-                .bg(rgba(palette.panel_rgba))
+                .rounded(px(18.0))
+                .backdrop_filter(meliora_ui_core::glass::Material::GlassCard.filters())
+                .bg(meliora_ui_core::glass::Material::GlassCard.tint(if dark_mode {
+                    0x1E_25_2F_CC
+                } else {
+                    0xFF_FF_FF_CC
+                }))
                 .border_1()
-                .border_color(rgba(palette.card_border_rgba))
+                .border_color(meliora_ui_core::glass::rim_border(dark_mode))
+                .shadow(vec![meliora_ui_core::glass::contact_shadow(dark_mode)])
                 .flex()
                 .flex_col();
 
@@ -1488,7 +1495,11 @@ impl Render for ShortcutSettingsSection {
                     .child(
                         div()
                             .text_size(px(layout::GROUP_SECTION_FONT_SIZE))
-                            .text_color(rgb(palette.section_text_rgb))
+                            .text_color(rgb(if dark_canvas {
+                                0xD4_DC_E5
+                            } else {
+                                0x4E_58_64
+                            }))
                             .child(group.section_title(chinese).to_uppercase()),
                     )
                     .child(card),

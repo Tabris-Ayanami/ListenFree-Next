@@ -134,7 +134,7 @@ pub struct ListenFreeMetadataMatchDialog {
     source_focus: FocusHandle,
     search_focus: FocusHandle,
     close_focus: FocusHandle,
-    field_focus: [FocusHandle; 4],
+    field_focus: [FocusHandle; 8],
     cancel_focus: FocusHandle,
     fill_focus: FocusHandle,
     return_focus: Option<FocusHandle>,
@@ -171,6 +171,10 @@ impl ListenFreeMetadataMatchDialog {
             search_focus: cx.focus_handle(),
             close_focus: cx.focus_handle(),
             field_focus: [
+                cx.focus_handle(),
+                cx.focus_handle(),
+                cx.focus_handle(),
+                cx.focus_handle(),
                 cx.focus_handle(),
                 cx.focus_handle(),
                 cx.focus_handle(),
@@ -225,6 +229,10 @@ impl ListenFreeMetadataMatchDialog {
 
     pub fn snapshot(&self) -> &MetadataMatchSnapshot {
         self.model.snapshot()
+    }
+
+    pub fn next_host_artwork_generation(&self) -> MetadataArtworkGeneration {
+        self.model.next_host_artwork_generation()
     }
 
     fn matches_query_binding(&self, binding: QueryInputBinding) -> bool {
@@ -670,14 +678,8 @@ impl ListenFreeMetadataMatchDialog {
                 self.handle_fill(binding, &target, &key, agen, window, cx);
             }
         } else {
-            let fields = [
-                MetadataField::Title,
-                MetadataField::Artist,
-                MetadataField::Album,
-                MetadataField::Artwork,
-            ];
-            for (idx, field) in fields.into_iter().enumerate() {
-                if self.field_focus[idx].is_focused(window) {
+            for field in MetadataField::ALL_FIELDS {
+                if self.field_focus[field.focus_index()].is_focused(window) {
                     self.handle_toggle_field(field, binding, cx);
                     break;
                 }
@@ -917,16 +919,46 @@ impl ListenFreeMetadataMatchDialog {
             .child(
                 div()
                     .w_full()
-                    .whitespace_nowrap()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
                     .overflow_hidden()
-                    .text_ellipsis()
-                    .text_size(px(layout::CANDIDATE_META_FONT_SIZE))
-                    .text_color(rgb(if selected {
-                        palette.accent_rgb
-                    } else {
-                        palette.text_muted_rgb
-                    }))
-                    .child(row.meta_line(copy)),
+                    .when_some(
+                        row.source.filter(|s| *s != MetadataSource::All),
+                        |d, src| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(if dark {
+                                        rgba(0xffffff_18)
+                                    } else {
+                                        rgba(0x1c2630_12)
+                                    })
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.text_secondary_rgb))
+                                    .child(src.short_label(copy)),
+                            )
+                        },
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(layout::CANDIDATE_META_FONT_SIZE))
+                            .text_color(rgb(if selected {
+                                palette.accent_rgb
+                            } else {
+                                palette.text_muted_rgb
+                            }))
+                            .child(row.meta_line(copy)),
+                    ),
             );
 
         if interactive && let Some(binding) = binding {
@@ -1536,8 +1568,9 @@ impl ListenFreeMetadataMatchDialog {
             col.into_any_element()
         };
 
-        // Right column: heading + 3 field comparison cards + artwork card + footer note.
+        // Right column: heading (+ "仅填空白" quick action) + primary & available extra field cards + artwork card + footer note.
         let right_w = layout_m.right_column.width;
+        let can_fill_empty_toggle = interactive && selected_candidate.is_some();
         let mut right_col = div()
             .w_full()
             .flex()
@@ -1545,16 +1578,71 @@ impl ListenFreeMetadataMatchDialog {
             .gap(px(layout::RIGHT_COLUMN_SPACING))
             .child(
                 div()
-                    .text_size(px(layout::RIGHT_HEADER_FONT_SIZE))
-                    .text_color(rgb(palette.text_secondary_rgb))
-                    .child(copy.fields_header),
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(layout::RIGHT_HEADER_FONT_SIZE))
+                            .text_color(rgb(palette.text_secondary_rgb))
+                            .child(copy.fields_header),
+                    )
+                    .when(can_fill_empty_toggle, |d| {
+                        let dark_pill = snap.theme.is_dark();
+                        d.when_some(binding, |d, binding| {
+                            d.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "lf-metadata-match-empty-only-{}",
+                                        generation.0
+                                    )))
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .bg(meliora_ui_core::glass::pill_tint(dark_pill, false))
+                                    .border_1()
+                                    .border_color(meliora_ui_core::glass::rim_border(dark_pill))
+                                    .cursor_pointer()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.text_primary_rgb))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if binding.is_valid_for(&this.model)
+                                            && this.model.select_empty_fields_only()
+                                        {
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(copy.fill_empty_only_label),
+                            )
+                        })
+                    }),
             );
 
-        for (focus_idx, field) in MetadataField::TEXT_FIELDS.into_iter().enumerate() {
+        let mut visible_fields: Vec<MetadataField> = MetadataField::TEXT_FIELDS.to_vec();
+        if let Some(cand) = selected_candidate {
+            for extra in MetadataField::EXTRA_TEXT_FIELDS {
+                if cand.field_value(extra).is_some() {
+                    visible_fields.push(extra);
+                }
+            }
+        }
+        let extra_field_count = visible_fields.len().saturating_sub(MetadataField::TEXT_FIELDS.len());
+
+        for field in visible_fields {
             let label = match field {
                 MetadataField::Title => copy.field_title,
                 MetadataField::Artist => copy.field_artist,
                 MetadataField::Album => copy.field_album,
+                MetadataField::Year => copy.field_year,
+                MetadataField::Track => copy.field_track,
+                MetadataField::Genre => copy.field_genre,
+                MetadataField::AlbumArtist => copy.field_album_artist,
                 MetadataField::Artwork => copy.field_artwork,
             };
             let new_val = selected_candidate.and_then(|c| c.field_value(field));
@@ -1592,7 +1680,7 @@ impl ListenFreeMetadataMatchDialog {
                 right_w,
                 available,
                 checked,
-                &self.field_focus[focus_idx],
+                &self.field_focus[field.focus_index()],
                 palette,
                 interactive,
                 binding,
@@ -1658,7 +1746,7 @@ impl ListenFreeMetadataMatchDialog {
             right_w,
             artwork_available,
             artwork_checked,
-            &self.field_focus[3],
+            &self.field_focus[MetadataField::Artwork.focus_index()],
             palette,
             interactive,
             binding,
@@ -1750,6 +1838,7 @@ impl ListenFreeMetadataMatchDialog {
                 .child(copy.footer_note),
         );
 
+        let right_scroll_needed = layout_m.right_scroll_needed || extra_field_count > 0;
         let right_pane = div()
             .id(SharedString::from(format!(
                 "lf-metadata-match-right-{}",
@@ -1760,10 +1849,10 @@ impl ListenFreeMetadataMatchDialog {
             .top(px(layout_m.right_column.y))
             .w(px(layout_m.right_column.width))
             .h(px(layout_m.right_column.height))
-            .when(layout_m.right_scroll_needed, |d| {
+            .when(right_scroll_needed, |d| {
                 d.overflow_y_scroll().track_scroll(&self.right_scroll)
             })
-            .when(!layout_m.right_scroll_needed, |d| d.overflow_hidden())
+            .when(!right_scroll_needed, |d| d.overflow_hidden())
             .child(right_col);
 
         // Footer buttons (`MetadataMatchPopup.qml:179-189`).

@@ -1250,3 +1250,174 @@ fn overlapping_cards_z_order_fallthrough_and_mixed_mode_hit_testing() {
         tie_high.binding.album_id
     );
 }
+
+#[test]
+fn coplanar_reflection_matches_center_and_tilted_side_cards() {
+    let mut state = FlowState::new(FlowConfig {
+        viewport_width: 1000.0,
+        viewport_height: 700.0,
+        ..FlowConfig::default()
+    });
+    let albums: Vec<_> = (0..7)
+        .map(|i| make_album(i + 1, &format!("Album {i}"), "Artist"))
+        .collect();
+    state.sync_snapshot(make_snapshot(1, "", albums), 0.0);
+    state.select_index(3, 0.0);
+    state.tick(500.0);
+
+    let frame = state.build_render_frame();
+    let metrics = frame.metrics;
+    let find_pair = |rel: i64| {
+        let refl = frame
+            .reflections
+            .iter()
+            .find(|r| r.relative_index == rel)
+            .unwrap();
+        let card = frame
+            .cards
+            .iter()
+            .find(|c| {
+                c.binding.album_id == refl.binding.album_id
+                    && c.binding.album_index == refl.binding.album_index
+            })
+            .unwrap();
+        (refl, card)
+    };
+
+    // 1. Center card (0°): top edge aligns with reflection_clip_y and cover width exactly.
+    let (center_refl, center_card) = find_pair(0);
+    let center_proj =
+        model::compute_coplanar_reflection_projection(center_refl, Some(center_card), &metrics)
+            .unwrap();
+    assert!(approx_eq(center_proj.angle_deg, 0.0, 1e-4));
+    assert!(approx_eq(
+        center_proj.corner_radius,
+        center_card.artwork_corner_radius,
+        1e-4
+    ));
+    assert!(approx_eq(
+        center_proj.projected_corners.top_left.y,
+        metrics.reflection_clip_y,
+        1e-3
+    ));
+    assert!(approx_eq(
+        center_proj.projected_corners.top_right.y,
+        metrics.reflection_clip_y,
+        1e-3
+    ));
+    assert!(approx_eq(
+        center_proj.projected_corners.top_left.x,
+        center_card.artwork_corners.bottom_left.x,
+        1e-3
+    ));
+    assert!(approx_eq(
+        center_proj.projected_corners.top_right.x,
+        center_card.artwork_corners.bottom_right.x,
+        1e-3
+    ));
+    assert!(approx_eq(
+        center_proj.projected_corners.top_right.x - center_proj.projected_corners.top_left.x,
+        center_card.artwork_unprojected_rect.width,
+        1e-3
+    ));
+    assert!(approx_eq(center_proj.clip.y, metrics.reflection_clip_y, 1e-3));
+    assert!(approx_eq(
+        center_proj.clip.height,
+        metrics.reflection_clip_height,
+        1e-3
+    ));
+
+    // 2. Left card (+28°) and right card (-28°): coplanar 3D perspective reflection.
+    let (left_refl, left_card) = find_pair(-1);
+    let left_proj =
+        model::compute_coplanar_reflection_projection(left_refl, Some(left_card), &metrics).unwrap();
+    assert!(approx_eq(left_proj.angle_deg, 28.0, 1e-4));
+    // Left/right edge X coordinates align pixel-for-pixel with card's projected cover art.
+    assert!(approx_eq(
+        left_proj.projected_corners.top_left.x,
+        left_card.artwork_corners.bottom_left.x,
+        0.01
+    ));
+    assert!(approx_eq(
+        left_proj.projected_corners.top_right.x,
+        left_card.artwork_corners.bottom_right.x,
+        0.01
+    ));
+    assert!(approx_eq(
+        left_proj.projected_corners.bottom_left.x,
+        left_card.artwork_corners.top_left.x,
+        0.01
+    ));
+    assert!(approx_eq(
+        left_proj.projected_corners.bottom_right.x,
+        left_card.artwork_corners.top_right.x,
+        0.01
+    ));
+    // Left card (+28°): closer left edge sits lower (larger Y) than farther right edge.
+    assert!(left_proj.projected_corners.top_left.y > left_proj.projected_corners.top_right.y);
+    assert!(left_proj.projected_corners.bottom_left.y > left_proj.projected_corners.bottom_right.y);
+    // Reflection top edge tucks cleanly behind card bottom edge with zero gap or cover overlap.
+    assert!(left_proj.projected_corners.top_left.y < left_card.corners.bottom_left.y);
+    assert!(left_proj.projected_corners.top_right.y < left_card.corners.bottom_right.y);
+    assert!(left_proj.projected_corners.top_left.y > left_card.artwork_corners.bottom_left.y);
+    assert!(left_proj.projected_corners.top_right.y > left_card.artwork_corners.bottom_right.y);
+    // Farther higher corner extends above flat reflection_clip_y and is NOT clipped off!
+    assert!(left_proj.projected_corners.top_right.y < metrics.reflection_clip_y);
+    assert!(left_proj.clip.y <= left_proj.projected_corners.top_right.y + 1e-4);
+
+    let (right_refl, right_card) = find_pair(1);
+    let right_proj =
+        model::compute_coplanar_reflection_projection(right_refl, Some(right_card), &metrics)
+            .unwrap();
+    assert!(approx_eq(right_proj.angle_deg, -28.0, 1e-4));
+    assert!(approx_eq(
+        right_proj.projected_corners.top_left.x,
+        right_card.artwork_corners.bottom_left.x,
+        0.01
+    ));
+    assert!(approx_eq(
+        right_proj.projected_corners.top_right.x,
+        right_card.artwork_corners.bottom_right.x,
+        0.01
+    ));
+    assert!(approx_eq(
+        right_proj.projected_corners.bottom_left.x,
+        right_card.artwork_corners.top_left.x,
+        0.01
+    ));
+    assert!(approx_eq(
+        right_proj.projected_corners.bottom_right.x,
+        right_card.artwork_corners.top_right.x,
+        0.01
+    ));
+    // Right card (-28°): closer right edge sits lower (larger Y) than farther left edge.
+    assert!(right_proj.projected_corners.top_right.y > right_proj.projected_corners.top_left.y);
+    assert!(
+        right_proj.projected_corners.bottom_right.y > right_proj.projected_corners.bottom_left.y
+    );
+    assert!(right_proj.projected_corners.top_left.y < right_card.corners.bottom_left.y);
+    assert!(right_proj.projected_corners.top_right.y < right_card.corners.bottom_right.y);
+    assert!(right_proj.projected_corners.top_left.y > right_card.artwork_corners.bottom_left.y);
+    assert!(right_proj.projected_corners.top_right.y > right_card.artwork_corners.bottom_right.y);
+    assert!(right_proj.projected_corners.top_left.y < metrics.reflection_clip_y);
+    assert!(right_proj.clip.y <= right_proj.projected_corners.top_left.y + 1e-4);
+
+    // Mirror symmetry between +28° (rel = -1) and -28° (rel = +1).
+    assert!(approx_eq(
+        left_proj.projected_corners.top_left.y,
+        right_proj.projected_corners.top_right.y,
+        1e-3
+    ));
+    assert!(approx_eq(
+        left_proj.projected_corners.top_right.y,
+        right_proj.projected_corners.top_left.y,
+        1e-3
+    ));
+    assert!(approx_eq(left_proj.clip.y, right_proj.clip.y, 1e-3));
+
+    // Distance-3 reflection has item_opacity = 0.0 -> culled (None).
+    let (far_refl, far_card) = find_pair(3);
+    assert!(
+        model::compute_coplanar_reflection_projection(far_refl, Some(far_card), &metrics).is_none()
+    );
+}

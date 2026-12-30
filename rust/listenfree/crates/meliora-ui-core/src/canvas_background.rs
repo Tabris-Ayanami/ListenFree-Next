@@ -15,15 +15,19 @@ struct Spec {
     theme_dark: bool,
     reduced: bool,
 }
+pub fn is_dark_theme(cx: &App) -> bool {
+    let bg = cx.global::<Theme>().background_primary;
+    0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
+}
+
 impl Spec {
     fn from_app(cx: &App) -> Self {
         let s = &cx.global::<SettingsGlobal>().model.read(cx).interface;
-        let bg = cx.global::<Theme>().background_primary;
         Self {
             mode: s.background_mode,
             color: s.background_color_rgba,
             mask: s.background_mask.min(100),
-            theme_dark: 0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5,
+            theme_dark: is_dark_theme(cx),
             reduced: s.reduced_motion,
         }
     }
@@ -58,7 +62,9 @@ fn sync(cx: &mut App, force: bool) {
     }
     let artwork_rgb = cx.try_global::<CanvasBackground>().and_then(|state| state.artwork_rgb);
     let projected = projected_theme(cx.global::<Theme>(), spec, artwork_rgb);
-    let glass = projected.as_ref().map(|projected| glass_projection(cx.global::<Theme>(), projected));
+    let glass = projected
+        .as_ref()
+        .map(|projected| glass_projection(cx.global::<Theme>(), spec, projected));
     cx.set_global(CanvasBackground { spec, projected, glass, artwork_rgb });
     cx.refresh_windows();
 }
@@ -86,7 +92,9 @@ pub fn set_artwork_rgb(cx: &mut App, artwork_rgb: Option<u32>) {
     if cx.try_global::<CanvasBackground>().is_some_and(|state| state.artwork_rgb == artwork_rgb) { return; }
     let spec = Spec::from_app(cx);
     let projected = projected_theme(cx.global::<Theme>(), spec, artwork_rgb);
-    let glass = projected.as_ref().map(|projected| glass_projection(cx.global::<Theme>(), projected));
+    let glass = projected
+        .as_ref()
+        .map(|projected| glass_projection(cx.global::<Theme>(), spec, projected));
     cx.set_global(CanvasBackground { spec, projected, glass, artwork_rgb });
     cx.refresh_windows();
 }
@@ -137,22 +145,31 @@ pub fn glass_theme(cx: &App) -> &Theme {
         .and_then(|v| v.glass.as_ref())
         .unwrap_or_else(|| cx.global::<Theme>())
 }
-fn glass_projection(base: &Theme, projected: &Theme) -> Theme {
-    let dark = projected.text.red > 0.5;
+fn glass_projection(base: &Theme, spec: Spec, _projected: &Theme) -> Theme {
+    let dark = spec.theme_dark;
     let mut glass = base.clone();
-    glass.background_primary = rgb(if dark {0x20242a} else {0xf6f7fa}).into();
-    glass.background_secondary = rgb(if dark {0x141820} else {0xf6f7fa}).into();
-    glass.text = projected.text;
-    glass.text_secondary = rgb(if dark {0xe3eaf3} else {0x303943}).into();
-    glass.text_disabled = if dark {rgba(0xe3eaf3c7)} else {rgba(0x303943c7)};
-    glass.elevated_background = rgb(if dark {0x20252e} else {0xf6f8fb}).into();
-    glass.elevated_border_color = if dark {rgba(0xffffff36)} else {rgba(0xffffff6c)};
-    glass.playback_button_hover = if dark {rgba(0xffffff22)} else {rgba(0x19263215)};
-    glass.playback_button_active = if dark {rgba(0xffffff36)} else {rgba(0x19263226)};
-    glass.playback_button_toggled = rgb(if dark {0xc8caff} else {0x4f46e5}).into();
-    glass.slider_background = if dark {rgba(0xffffff45)} else {rgba(0x19263235)};
-    glass.slider_foreground = rgb(if dark {0xc8caff} else {0x4f46e5}).into();
-    glass.album_art_background = if dark { rgba(0x222a34_d8) } else { rgba(0xd8dfe6_d8) };
+    glass.background_primary = rgb(if dark { 0x1e242c } else { 0xf8fafc }).into();
+    glass.background_secondary = rgb(if dark { 0x141921 } else { 0xffffff }).into();
+    glass.text = rgb(if dark { 0xf6f9fe } else { 0x161d26 }).into();
+    glass.text_secondary = rgb(if dark { 0xd6dfea } else { 0x3b4654 }).into();
+    glass.text_disabled = if dark { rgba(0xd6dfeac7) } else { rgba(0x3b4654c7) };
+    glass.elevated_background = rgb(if dark { 0x1e252f } else { 0xf8fafc }).into();
+    glass.elevated_border_color = if dark { rgba(0xffffff38) } else { rgba(0xffffffc4) };
+    glass.playback_button_hover = if dark { rgba(0xffffff22) } else { rgba(0x16222e18) };
+    glass.playback_button_active = if dark { rgba(0xffffff36) } else { rgba(0x16222e2a) };
+    glass.playback_button_toggled = rgb(if dark { 0xc8caff } else { 0x4f46e5 }).into();
+    glass.slider_background = if dark { rgba(0xffffff45) } else { rgba(0x16222e30) };
+    glass.slider_foreground = rgb(if dark { 0xc8caff } else { 0x4f46e5 }).into();
+    glass.nav_button_hover = if dark { rgba(0xffffff16) } else { rgba(0x16222e12) };
+    glass.nav_button_active = if dark { rgba(0xffffff2a) } else { rgba(0xffffffd8) };
+    glass.nav_button_active_border = if dark { rgba(0xffffff34) } else { rgba(0x16222e1e) };
+    glass.nav_button_pressed = if dark { rgba(0xffffff38) } else { rgba(0xffffffec) };
+    glass.queue_item_hover = if dark { rgba(0xffffff14) } else { rgba(0x16222e10) };
+    glass.queue_item_active = if dark { rgba(0xffffff28) } else { rgba(0xffffffd4) };
+    glass.queue_item_selected = glass.queue_item_active;
+    glass.queue_item_current = glass.queue_item_active;
+    glass.border_color = if dark { rgba(0xffffff24) } else { rgba(0x1c263022) };
+    glass.album_art_background = if dark { rgba(0x222a34d8) } else { rgba(0xd8dfe6d8) };
     glass
 }
 pub fn is_dark_canvas(cx: &App) -> bool {
@@ -177,8 +194,7 @@ pub fn is_dark_canvas(cx: &App) -> bool {
             canvas_dark(composite(state.spec.color, state.spec.mask, state.spec.theme_dark))
         }
     } else {
-        let bg = cx.global::<Theme>().background_primary;
-        0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
+        is_dark_theme(cx)
     }
 }
 /// Only sample the GPU backdrop when an actual non-uniform artwork layer is
@@ -201,9 +217,9 @@ pub fn sidebar_tint(cx: &App) -> Option<Rgba> {
         .filter(|v| regular_canvas(cx) && v.projected.is_some())
         .map(|v| {
             if v.spec.theme_dark {
-                rgba(0x141c241f)
+                rgba(0x12_18_22_88)
             } else {
-                rgba(0xffffff24)
+                rgba(0xf8_fa_fc_ba)
             }
         })
 }
@@ -272,18 +288,19 @@ fn project(base: &Theme, spec: Spec, pixel: u32) -> Theme {
     t
 }
 /// Atmospheric Day/Night tint layered over AutoCover / Image / Video media
-/// backgrounds before the user's extra black mask, so toggling Day vs Night
-/// visibly shifts the whole app's brightness and guarantees comfortable contrast.
+/// backgrounds before the user's extra black mask. Night mode keeps a deep
+/// slate veil for comfortable viewing; Light mode stays completely clear so
+/// artwork clarity is never washed out by a milky haze.
 pub fn media_theme_veil(dark_theme: bool) -> Rgba {
     if dark_theme {
         // 52% deep night slate: guarantees Night mode stays dark and easy on
         // the eyes even over pure-white album artwork.
         rgba(0x0c_11_18_85)
     } else {
-        // 68% luminous daylight white wash: keeps Light mode genuinely bright
-        // and airy (with white search bars/cards and dark ink) even over dark
-        // album artwork, while letting ~32% of the artwork's hue shine through.
-        rgba(0xf7_f9_fc_ad)
+        // Zero full-screen white wash: Light mode keeps the background 100%
+        // crisp and relies on frosted chrome surfaces (`theme_dark`) + adaptive
+        // canvas ink (`canvas_dark`) for contrast.
+        rgba(0x00_00_00_00)
     }
 }
 
@@ -397,7 +414,7 @@ fn composite_media(rgb_24: u32, mask: u8, dark_theme: bool) -> u32 {
     let (veil, alpha): ([u8; 3], f64) = if dark_theme {
         ([0x0c, 0x11, 0x18], 0x85 as f64 / 255.0)
     } else {
-        ([0xf7, 0xf9, 0xfc], 0xad as f64 / 255.0)
+        ([0x00, 0x00, 0x00], 0.0)
     };
     let m = 1.0 - f64::from(mask.min(100)) / 100.0;
     let src = [r, g, b];
@@ -518,16 +535,26 @@ mod tests {
         let spec_light = Spec {mode: BackgroundMode::AutoCover, color: 0, mask: 0, theme_dark: false, reduced: false};
         let spec_dark = Spec {mode: BackgroundMode::AutoCover, color: 0, mask: 0, theme_dark: true, reduced: false};
         assert!(projected_theme(&base, spec_light, None).is_none());
-        let dark = projected_theme(&base, spec_dark, Some(0x242d55)).unwrap();
-        let dark_glass = glass_projection(&base, &dark);
+
+        // Dark user theme: glass chrome stays dark + light ink even over bright artwork.
+        let dark_over_dark = projected_theme(&base, spec_dark, Some(0x242d55)).unwrap();
+        let dark_glass = glass_projection(&base, spec_dark, &dark_over_dark);
         assert!(dark_glass.text.red > 0.9 && dark_glass.text_secondary.red > 0.8);
         assert!(dark_glass.background_secondary.red < 0.15);
         assert_eq!(dark_glass.background_secondary.alpha, 1.0);
-        let light = projected_theme(&base, spec_light, Some(0x242d55)).unwrap();
-        let light_glass = glass_projection(&base, &light);
+        let dark_over_bright = projected_theme(&base, spec_dark, Some(0xefdfcf)).unwrap();
+        let dark_glass_bright = glass_projection(&base, spec_dark, &dark_over_bright);
+        assert!(dark_glass_bright.text.red > 0.9 && dark_glass_bright.background_secondary.red < 0.15);
+
+        // Light user theme over dark artwork: raw canvas text adapts to light ink,
+        // while frosted glass chrome follows `theme_dark` (white surface + dark ink).
+        let light_over_dark = projected_theme(&base, spec_light, Some(0x242d55)).unwrap();
+        assert!(light_over_dark.text.red > 0.9);
+        let light_glass = glass_projection(&base, spec_light, &light_over_dark);
         assert!(light_glass.text.red < 0.2 && light_glass.background_secondary.red > 0.9);
         assert_eq!(light_glass.button_primary, base.button_primary);
         assert!(base.text.red < 0.2);
+
         let masked = projected_theme(&base, Spec {mask:100,..spec_light}, None).unwrap();
         assert!(masked.text.red > 0.9);
     }
@@ -540,13 +567,14 @@ mod tests {
 
     #[test]
     fn day_night_media_veil_separates_polarity_and_keeps_night_dark() {
+        // Light mode has zero milky veil so artwork clarity stays untouched.
+        assert_eq!(media_theme_veil(false).alpha, 0.0);
+        assert!(media_theme_veil(true).alpha > 0.4);
         // Pure white artwork still yields a dark canvas in Night mode.
         assert!(canvas_dark(composite_media(0xffffff, 0, true)));
-        // Pure black artwork still yields a bright airy canvas in Day mode.
-        assert!(!canvas_dark(composite_media(0x000000, 0, false)));
-        // Colorful artwork (e.g. Shape of You) switches polarity cleanly
-        // between bright Day mode and deep Night mode.
-        assert!(!canvas_dark(composite_media(0x00a8d8, 0, false)));
-        assert!(canvas_dark(composite_media(0x00a8d8, 0, true)));
+        assert!(canvas_dark(composite_media(0xefdfcf, 0, true)));
+        // Light mode preserves actual artwork luminance for unboxed canvas ink.
+        assert!(canvas_dark(composite_media(0x242d55, 0, false)));
+        assert!(!canvas_dark(composite_media(0xefdfcf, 0, false)));
     }
 }

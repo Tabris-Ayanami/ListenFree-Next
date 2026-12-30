@@ -332,9 +332,18 @@ impl Render for MainWindow {
         }
         let main_queue_model = self.show_queue.clone();
         let main_queue_width = vw.min(super::queue::listenfree_queue_layout::PANEL_REGULAR_WIDTH);
-        let main_queue_theme = meliora_ui_core::canvas_background::theme(cx);
-        let main_queue_tint = main_queue_theme.background_secondary.opacity(0.86);
-        let main_queue_border = main_queue_theme.border_color;
+        let dark_drawer = meliora_ui_core::canvas_background::is_dark_theme(cx);
+        let main_queue_tint = if dark_drawer {
+            rgba(0x14_1b_25_d8)
+        } else {
+            rgba(0xf8_fa_fc_dc)
+        };
+        let main_queue_border = meliora_ui_core::glass::rim_border(dark_drawer);
+        let main_queue_morph_fade = if morph.moving {
+            (1.0 - morph.surface * 3.5).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let mosaic = !settings_open && self.album_mosaic.read(cx).active();
         let artist_bg = !mosaic && super::library::artist_detail_view::artist_backdrop_active(cx);
         // AppShell.qml contentLoader takes the entire page height. Every
@@ -344,7 +353,12 @@ impl Render for MainWindow {
         let float_over_content = !mosaic && (settings_open || route_draws_under_island(
             cx.global::<Models>().switcher_model.read(cx).current(),
         ));
-        let dock_height = self.controls.read(cx).dock_height(cx);
+        let sidebar_w = *cx.global::<Models>().animated_sidebar_width.read(cx);
+        let header_h = px(super::library::sidebar::listenfree_navigation::TOOLBAR_HEIGHT);
+        let dock_height = morph_source
+            .map(|source| px(source.dock_frame.h))
+            .unwrap_or_else(|| self.controls.read(cx).current_dock_height(cx));
+        let lyrics_dock_clearance = super::controls::expanded_dock_height();
 
         let (canvas_color, animating) = self.canvas_transition.sample(cx,std::time::Instant::now());
         if animating && !mosaic && !artist_bg { window.request_animation_frame(); }
@@ -460,13 +474,24 @@ impl Render for MainWindow {
                             .flex_grow(1.0)
                             .min_h(px(0.0))
                             .w_full()
-                            .child(div().h_full().flex_shrink_0().child(if morph.moving {
-                                AnyView::from(self.sidebar.clone())
-                                    .cached(StyleRefinement::default().h_full())
-                                    .into_any_element()
-                            } else {
-                                self.sidebar.clone().into_any_element()
-                            }))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .flex_shrink_0()
+                                    .when(morph.moving, |d| d.w(sidebar_w))
+                                    .child(if morph.moving {
+                                        AnyView::from(self.sidebar.clone())
+                                            .cached(
+                                                StyleRefinement::default()
+                                                    .w(sidebar_w)
+                                                    .h_full()
+                                                    .flex_shrink_0(),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        self.sidebar.clone().into_any_element()
+                                    }),
+                            )
                             .child(
                                 div()
                                     .w_full()
@@ -503,7 +528,7 @@ impl Render for MainWindow {
                                     .when(show_lyrics, |this| {
                                         this.child(
                                             div().h_full().flex_shrink_0()
-                                                .when(float_over_content, |d| d.pb(dock_height))
+                                                .when(float_over_content, |d| d.pb(lyrics_dock_clearance))
                                                 .child(self.right_sidebar.render(cx, false, show_lyrics)),
                                         )
                                     }),
@@ -515,51 +540,65 @@ impl Render for MainWindow {
                     })
                     .child(if morph.moving {
                         AnyView::from(self.header.clone())
-                            .cached(StyleRefinement::default().w_full())
+                            .cached(
+                                StyleRefinement::default()
+                                    .w_full()
+                                    .h(header_h)
+                                    .min_h(header_h)
+                                    .max_h(header_h)
+                                    .flex_shrink_0(),
+                            )
                             .into_any_element()
                     } else {
                         self.header.clone().into_any_element()
                     })
-                    .when((main_queue_phase > 0.001 || main_queue_moving) && !morph.moving, |root| {
-                        let close_queue = main_queue_model.clone();
-                        root
-                            .child(
-                                div()
-                                    .id("main-queue-scrim")
-                                    .absolute()
-                                    .top(px(58.0))
-                                    .left_0()
-                                    .right_0()
-                                    .bottom_0()
-                                    .occlude()
-                                    .bg(rgba(0x00000048))
-                                    .opacity(main_queue_phase)
-                                    .on_click(move |_, _, cx| {
-                                        close_queue.update(cx, |v, cx| {
-                                            *v = false;
-                                            cx.notify();
-                                        });
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top(px(58.0))
-                                    .bottom_0()
-                                    .right(px(-main_queue_width * (1.0 - main_queue_phase)))
-                                    .w(px(main_queue_width))
-                                    .rounded_tl(px(20.0))
-                                    .rounded_bl(px(20.0))
-                                    .overflow_hidden()
-                                    .border_1()
-                                    .border_color(main_queue_border)
-                                    .opacity(0.82 + 0.18 * main_queue_phase)
-                                    .occlude()
-                                    .backdrop_filter(super::controls::island_glass_filters())
-                                    .bg(main_queue_tint)
-                                    .child(self.right_sidebar.detail_queue()),
-                            )
-                    })
+                    .when(
+                        (main_queue_phase > 0.001 || main_queue_moving)
+                            && main_queue_morph_fade > 0.001,
+                        |root| {
+                            let close_queue = main_queue_model.clone();
+                            root
+                                .child(
+                                    div()
+                                        .id("main-queue-scrim")
+                                        .absolute()
+                                        .top(header_h)
+                                        .left_0()
+                                        .right_0()
+                                        .bottom_0()
+                                        .occlude()
+                                        .bg(rgba(0x00000048))
+                                        .opacity(main_queue_phase * main_queue_morph_fade)
+                                        .on_click(move |_, _, cx| {
+                                            close_queue.update(cx, |v, cx| {
+                                                *v = false;
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top(header_h)
+                                        .bottom_0()
+                                        .right(px(-main_queue_width * (1.0 - main_queue_phase)))
+                                        .w(px(main_queue_width))
+                                        .rounded_tl(px(20.0))
+                                        .rounded_bl(px(20.0))
+                                        .overflow_hidden()
+                                        .border_1()
+                                        .border_color(main_queue_border)
+                                        .opacity(
+                                            (0.82 + 0.18 * main_queue_phase)
+                                                * main_queue_morph_fade,
+                                        )
+                                        .occlude()
+                                        .backdrop_filter(super::controls::island_glass_filters())
+                                        .bg(main_queue_tint)
+                                        .child(self.right_sidebar.detail_queue()),
+                                )
+                        },
+                    )
                     .child(self.search.clone())
                     .child(self.artist_picker.clone())
                     .child(self.palette.clone())
@@ -585,18 +624,20 @@ impl Render for MainWindow {
             ))
             .when_some(morph_source, |outer, source| {
                 let surface=source.surface.mix(MorphFrame::new(0.0,0.0,vw,vh,0.0),morph.surface);
-                let surface_alpha=1.0-((morph.surface-0.35)/0.55).clamp(0.0,1.0);
-                let detail_alpha=(morph.surface/0.72).clamp(0.0,1.0);
+                let surface_alpha=1.0-((morph.surface-0.45)/0.45).clamp(0.0,1.0);
+                let detail_alpha=((morph.surface-0.04)/0.58).clamp(0.0,1.0);
                 let island_alpha=(1.0-morph.surface/0.20).clamp(0.0,1.0);
                 let frame=|f:MorphFrame| div().absolute().left(px(f.x)).top(px(f.y)).w(px(f.w)).h(px(f.h)).rounded(px(f.radius));
                 let glass_theme=meliora_ui_core::canvas_background::glass_theme(cx);
                 let mut shell_tint=super::controls::island_tint(glass_theme);
-                shell_tint.alpha = shell_tint.alpha.max(0.84);
+                let base_alpha=shell_tint.alpha;
+                let tint_ramp=(morph.surface/0.35).clamp(0.0,1.0);
+                shell_tint.alpha = base_alpha + (0.94 - base_alpha) * tint_ramp;
                 outer
                     // Avoid running a full-viewport multi-pass GPU backdrop blur on every
                     // morph frame (which causes severe frame drops when expanding to 100%);
-                    // paint a crisp frosted tinted card that crossfades into the cached
-                    // ImmersiveView display list at locked 60-120fps.
+                    // smoothly ramp the frosted card tint from the resting island alpha into
+                    // the opaque ImmersiveView with zero Frame-0 flash and zero mid-morph dip.
                     .when(surface_alpha>0.001, |root|root.child(
                         frame(surface).opacity(surface_alpha)
                             .bg(shell_tint)
@@ -612,23 +653,24 @@ impl Render for MainWindow {
                                     .top(px(-surface.y))
                                     .w(px(vw))
                                     .h(px(vh))
-                                    .child(
-                                        AnyView::from(self.immersive_view.clone()).cached(
-                                            StyleRefinement::default().w(px(vw)).h(px(vh)),
-                                        ),
-                                    ),
+                                    .child(self.immersive_view.clone()),
                             ),
                     )
-                    // Float buttons are above the glass surface; only the one shared
-                    // cover is drawn outside the mask. Never blur a second copy of text.
-                    .when(island_alpha>0.001, |root|root.child(
-                        div().absolute().left(px(source.surface.x-source.edge_margin))
-                            .top(px(source.surface.y-2.0)).w(px(vw-(source.surface.x-source.edge_margin).max(0.0)*2.0))
-                            .opacity(island_alpha)
-                            .child(
-                                AnyView::from(self.controls.clone())
-                                    .cached(StyleRefinement::default().w_full()),
-                            )))
+                    // Float buttons sit above the glass surface at the exact measured
+                    // dock coordinates; only the shared cover travels outside the mask.
+                    .when(island_alpha>0.001, |root| {
+                        let dock = source.dock_frame;
+                        root.child(
+                            div()
+                                .absolute()
+                                .left(px(dock.x))
+                                .top(px(dock.y))
+                                .w(px(dock.w))
+                                .h(px(dock.h))
+                                .opacity(island_alpha)
+                                .child(self.controls.clone()),
+                        )
+                    })
                     .child(div().absolute().inset_0().occlude().on_any_mouse_down(|_,_,cx|cx.stop_propagation()))
                     .when_some(cover_target,|root,target| {
                         let cover=source.cover.cover_arc(target,morph.cover);

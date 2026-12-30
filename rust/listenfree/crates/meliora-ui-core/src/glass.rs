@@ -60,16 +60,16 @@ impl Material {
             (Self::Popover, true) => 0xd2,
             (Self::Sheet, false) => 0xe0,
             (Self::Sheet, true) => 0xdc,
-            (Self::Panel, false) => 0x46,
-            (Self::Panel, true) => 0x58,
-            (Self::Toolbar, false) => 0x36,
+            (Self::Panel, false) => 0xba,
+            (Self::Panel, true) => 0x88,
+            (Self::Toolbar, false) => 0xb8,
             (Self::Toolbar, true) => 0x38,
-            (Self::GlassPill, false) => 0x3a,
+            (Self::GlassPill, false) => 0xb8,
             (Self::GlassPill, true) => 0x42,
-            (Self::GlassControl, false) => 0x48,
+            (Self::GlassControl, false) => 0xbc,
             (Self::GlassControl, true) => 0x4c,
-            (Self::GlassCard, false) => 0x8c,
-            (Self::GlassCard, true) => 0x7c,
+            (Self::GlassCard, false) => 0xc8,
+            (Self::GlassCard, true) => 0xa8,
         };
         (source & 0xffff_ff00) | if a < cap { a as u32 } else { cap as u32 }
     }
@@ -81,16 +81,16 @@ impl Material {
             (Self::Popover, true) => 0xd2,
             (Self::Sheet, false) => 0xe0,
             (Self::Sheet, true) => 0xdc,
-            (Self::Panel, false) => 0x46,
-            (Self::Panel, true) => 0x58,
-            (Self::Toolbar, false) => 0x36,
+            (Self::Panel, false) => 0xba,
+            (Self::Panel, true) => 0x88,
+            (Self::Toolbar, false) => 0xb8,
             (Self::Toolbar, true) => 0x38,
-            (Self::GlassPill, false) => 0x3a,
+            (Self::GlassPill, false) => 0xb8,
             (Self::GlassPill, true) => 0x42,
-            (Self::GlassControl, false) => 0x48,
+            (Self::GlassControl, false) => 0xbc,
             (Self::GlassControl, true) => 0x4c,
-            (Self::GlassCard, false) => 0x8c,
-            (Self::GlassCard, true) => 0x7c,
+            (Self::GlassCard, false) => 0xc8,
+            (Self::GlassCard, true) => 0xa8,
         };
         source.alpha = source.alpha.min(cap as f32 / 255.);
         source
@@ -136,20 +136,20 @@ pub fn rim_border(dark: bool) -> Rgba {
 /// Subtle translucent surface tint for Liquid Glass pills (rest vs active).
 pub fn pill_tint(dark: bool, active: bool) -> Rgba {
     match (dark, active) {
-        (true, true) => rgba(0xffffff_2e),
-        (true, false) => rgba(0x1f2732_48),
-        (false, true) => rgba(0xffffff_dc),
-        (false, false) => rgba(0xffffff_9c),
+        (true, true) => rgba(0x26_30_40_c4),
+        (true, false) => rgba(0x14_1a_24_8c),
+        (false, true) => rgba(0xff_ff_ff_ec),
+        (false, false) => rgba(0xff_ff_ff_c4),
     }
 }
 
 /// Hover tint for Liquid Glass pills.
 pub fn pill_hover_tint(dark: bool, active: bool) -> Rgba {
     match (dark, active) {
-        (true, true) => rgba(0xffffff_3d),
-        (true, false) => rgba(0x283240_5e),
-        (false, true) => rgba(0xffffff_ee),
-        (false, false) => rgba(0xffffff_be),
+        (true, true) => rgba(0x32_3e_50_d8),
+        (true, false) => rgba(0x1e_26_34_a6),
+        (false, true) => rgba(0xff_ff_ff_f6),
+        (false, false) => rgba(0xff_ff_ff_dc),
     }
 }
 
@@ -327,10 +327,11 @@ mod tests {
         assert_eq!(Material::Sheet.tint_rgba(0xf7f8fbff), 0xf7f8fbe0);
         assert_eq!(Material::Popover.tint_rgba(0x11223344), 0x11223344);
         assert_eq!(Material::Popover.tint_rgba(0xffffffff), 0xffffffd8);
-        assert_eq!(Material::Panel.tint_rgba(0x20242aff), 0x20242a58);
-        assert_eq!(Material::Panel.tint_rgba(0xf6f7faff), 0xf6f7fa46);
+        assert_eq!(Material::Panel.tint_rgba(0x20242aff), 0x20242a88);
+        assert_eq!(Material::Panel.tint_rgba(0xf6f7faff), 0xf6f7faba);
         assert_eq!(Material::GlassPill.tint_rgba(0x20242aff), 0x20242a42);
-        assert_eq!(Material::GlassCard.tint_rgba(0xf6f7faff), 0xf6f7fa8c);
+        assert_eq!(Material::GlassCard.tint_rgba(0xf6f7faff), 0xf6f7fac8);
+        assert_eq!(Material::GlassCard.tint_rgba(0x1e252fcc), 0x1e252fa8);
     }
 
     #[test]

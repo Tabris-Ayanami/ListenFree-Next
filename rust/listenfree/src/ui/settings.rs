@@ -502,8 +502,9 @@ impl Render for SettingsPage {
             window.request_animation_frame();
         }
 
+        let dark_mode = meliora_ui_core::canvas_background::is_dark_theme(cx);
         let dark_canvas = meliora_ui_core::canvas_background::is_dark_canvas(cx);
-        let palette = SettingsShellPalette::for_theme(dark_canvas);
+        let palette = SettingsShellPalette::for_theme_and_canvas(dark_mode, dark_canvas);
         let scroll_handle = self.scroll_handle.clone();
         let sidebar_scroll_handle = self.sidebar_scroll_handle.clone();
         let matching_owned: Vec<SettingsCategory>;
@@ -663,7 +664,7 @@ impl Render for SettingsPage {
         // continuous full-window background (no separate dark/blurred rectangular
         // slab under the header) so Header + Categories + Cards read as one unified
         // canvas, with only a whisper-soft inset vertical hairline divider.
-        let category_hairline = if palette.is_dark {
+        let category_hairline = if palette.canvas_dark {
             rgba(0xffffff1a)
         } else {
             rgba(0x1c263014)

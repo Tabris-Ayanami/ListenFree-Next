@@ -3,19 +3,19 @@
 //! Search and preview never modify the local file; Accept fills the same
 //! identity-bound editor draft, leaving the normal explicit Save workflow.
 use super::track_editor::{TrackEditorDialog, model::EditorDraft};
-use crate::ui::{
-    lyrics::{
-        listenfree_match::{ListenFreeLyricsMatchDialog, model::*},
-        lrc,
-        matched_online::MatchedTarget,
-    },
-    theme::Theme,
+use crate::ui::lyrics::{
+    listenfree_match::{ListenFreeLyricsMatchDialog, model::*},
+    lrc,
+    matched_online::MatchedTarget,
 };
 use gpui::{App, AppContext, Context, Entity, WeakEntity};
 use meliora_core::online_sources::{
     catalog_search::{self, CatalogCategory, CatalogItem, CatalogProvider},
-    lx_resolver::{AuthorizedLxTrack, LxQuality, ResolvedLxLyrics, selection_for_lyrics},
-    metadata_catalog::{Seed, lyric_candidate_score},
+    lx_resolver::{
+        AuthorizedLxTrack, LxLyrics, LxQuality, ResolvedLxLyrics, fetch_public_lyrics,
+        selection_for_lyrics,
+    },
+    metadata_catalog::{self, Seed, lyric_candidate_score},
 };
 use meliora_settings::SettingsGlobal;
 use std::{cell::RefCell, collections::HashMap, path::Path, rc::Rc, sync::Arc};
@@ -36,15 +36,19 @@ const IMPLEMENTED: [CatalogProvider; 5] = [
 const MAX_MATCHES_PER_PROVIDER: usize = 5;
 
 struct VerifiedRow {
-    key: AuthorizedLxTrack,
-    result: ResolvedLxLyrics,
+    lx_auth: Option<(AuthorizedLxTrack, ResolvedLxLyrics)>,
     candidate: LyricCandidate,
     lines: Vec<LyricPreviewLine>,
     raw: String,
 }
 impl VerifiedRow {
     fn current(&self) -> bool {
-        self.result.is_current(&self.key)
+        self.lx_auth
+            .as_ref()
+            .is_none_or(|(key, result)| result.is_current(key))
+    }
+    fn lx_selection(&self) -> Option<&meliora_core::source_store::SourceSelection> {
+        self.lx_auth.as_ref().map(|(key, _)| key.selection())
     }
 }
 #[derive(Clone)]
@@ -58,7 +62,7 @@ enum Target {
     Online(MatchedTarget),
     Local {
         snapshot: Arc<super::track_editor_io::Snapshot>,
-        selection: meliora_core::source_store::SourceSelection,
+        selection: Option<meliora_core::source_store::SourceSelection>,
     },
 }
 struct Host {
@@ -296,33 +300,37 @@ fn pack(lyrics: &meliora_core::online_sources::lx_resolver::LxLyrics) -> String 
         .join(",");
     format!("[awlrc:{fields}]\n{}", lyrics.lyric)
 }
-fn verified_row(
-    item: &CatalogItem,
-    key: AuthorizedLxTrack,
-    result: ResolvedLxLyrics,
+fn build_verified_row(
+    key_id: String,
+    lyric_source: String,
+    source_label: String,
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_ms: Option<u64>,
+    lyrics: &LxLyrics,
+    lx_auth: Option<(AuthorizedLxTrack, ResolvedLxLyrics)>,
     score: u8,
     zh: bool,
 ) -> Option<VerifiedRow> {
-    if !result.is_current(&key) {
+    if let Some((key, result)) = lx_auth.as_ref()
+        && !result.is_current(key)
+    {
         return None;
     }
     let safe_text = |s: &str| {
         !s.chars()
             .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
     };
-    if !safe_text(&result.lyrics.lyric)
-        || [
-            &result.lyrics.translation,
-            &result.lyrics.romanization,
-            &result.lyrics.word_timing,
-        ]
-        .into_iter()
-        .flatten()
-        .any(|text| !safe_text(text))
+    if !safe_text(&lyrics.lyric)
+        || [&lyrics.translation, &lyrics.romanization, &lyrics.word_timing]
+            .into_iter()
+            .flatten()
+            .any(|text| !safe_text(text))
     {
         return None;
     }
-    let (lines, mut features) = preview_lines(&result.lyrics);
+    let (lines, mut features) = preview_lines(lyrics);
     if !usable(&lines) {
         return None;
     }
@@ -338,42 +346,61 @@ fn verified_row(
             .into();
         }
     }
-    let raw = pack(&result.lyrics);
+    let raw = pack(lyrics);
     // Original editor accepts at most its own bounded input; never truncate a
     // timed bundle (which would corrupt base64 and timing).
     if raw.len() > 1024 * 1024 {
         return None;
     }
     let candidate = LyricCandidate {
-        key: format!("{}:{}", item.provider.id(), item.id),
-        lyric_source: item.provider.id().into(),
-        title: sanitize_single_line(&item.title, MAX_TEXT_CHARS),
-        artist: sanitize_single_line(&item.artist, MAX_TEXT_CHARS),
-        album: sanitize_single_line(&item.album, MAX_TEXT_CHARS),
-        duration: item
-            .duration_ms
+        key: key_id,
+        lyric_source,
+        title: sanitize_single_line(title, MAX_TEXT_CHARS),
+        artist: sanitize_single_line(artist, MAX_TEXT_CHARS),
+        album: sanitize_single_line(album, MAX_TEXT_CHARS),
+        duration: duration_ms
             .map(super::track_editor::model::format_duration_ms)
             .unwrap_or_default(),
         creator: String::new(),
         score,
-        source_label: provider_name(item.provider, zh),
+        source_label,
         features,
         community_source_url: None,
     };
     Some(VerifiedRow {
-        key,
-        result,
+        lx_auth,
         candidate,
         lines,
         raw,
     })
 }
 
+fn verified_catalog_row(
+    item: &CatalogItem,
+    lyrics: &LxLyrics,
+    lx_auth: Option<(AuthorizedLxTrack, ResolvedLxLyrics)>,
+    score: u8,
+    zh: bool,
+) -> Option<VerifiedRow> {
+    build_verified_row(
+        format!("{}:{}", item.provider.id(), item.id),
+        item.provider.id().into(),
+        provider_name(item.provider, zh),
+        &item.title,
+        &item.artist,
+        &item.album,
+        item.duration_ms,
+        lyrics,
+        lx_auth,
+        score,
+        zh,
+    )
+}
+
 enum SearchUpdate {
-    Unavailable(CatalogProvider),
-    Failed(CatalogProvider),
-    Row(CatalogProvider, VerifiedRow),
-    Done(CatalogProvider),
+    Failed(&'static str),
+    Row(&'static str, VerifiedRow),
+    Done(&'static str),
 }
 async fn search_provider(
     provider: CatalogProvider,
@@ -383,12 +410,10 @@ async fn search_provider(
     zh: bool,
     tx: tokio::sync::mpsc::UnboundedSender<SearchUpdate>,
 ) {
-    let Some(selection) = selection_for_lyrics(provider) else {
-        let _ = tx.send(SearchUpdate::Unavailable(provider));
-        return;
-    };
+    let source_id = provider.id();
+    let selection = selection_for_lyrics(provider);
     let Ok(page) = catalog_search::search(provider, CatalogCategory::Songs, &query, 1).await else {
-        let _ = tx.send(SearchUpdate::Failed(provider));
+        let _ = tx.send(SearchUpdate::Failed(source_id));
         return;
     };
     let mut ranked = page
@@ -408,28 +433,103 @@ async fn search_provider(
         })
         .collect::<Vec<_>>();
     ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    // Do not ask the source to resolve every page item. The top candidates
-    // still require actual usable lyric text and current authorization.
+    // Prefer an active LX script when available; otherwise fall back directly to
+    // the built-in public lyric fetcher so local tracks and metadata editing
+    // never require an imported LX playback script.
     for (score, item) in ranked.into_iter().take(MAX_MATCHES_PER_PROVIDER) {
         if tx.is_closed() {
             return;
         }
-        let Ok(key) =
-            AuthorizedLxTrack::from_catalog(selection.clone(), &item, LxQuality::Lossless)
-        else {
-            continue;
-        };
         let store = meliora_core::source_store::profile_store();
-        let Ok(result) = key.resolve_lyrics(&store, &item).await else {
-            continue;
+        let row = if let Some(sel) = selection.as_ref()
+            && let Ok(key) = AuthorizedLxTrack::from_catalog(sel.clone(), &item, LxQuality::Lossless)
+            && let Ok(result) = key.resolve_lyrics(&store, &item).await
+        {
+            let lyrics = LxLyrics {
+                lyric: result.lyrics.lyric.clone(),
+                translation: result.lyrics.translation.clone(),
+                romanization: result.lyrics.romanization.clone(),
+                word_timing: result.lyrics.word_timing.clone(),
+            };
+            verified_catalog_row(&item, &lyrics, Some((key, result)), score, zh)
+        } else if let Ok(lyrics) = fetch_public_lyrics(&item).await {
+            verified_catalog_row(&item, &lyrics, None, score, zh)
+        } else {
+            None
         };
-        if let Some(row) = verified_row(&item, key, result, score, zh) {
-            if tx.send(SearchUpdate::Row(provider, row)).is_err() {
+        if let Some(row) = row {
+            if tx.send(SearchUpdate::Row(source_id, row)).is_err() {
                 return;
             }
         }
     }
-    let _ = tx.send(SearchUpdate::Done(provider));
+    let _ = tx.send(SearchUpdate::Done(source_id));
+}
+
+async fn search_lrclib_provider(
+    query: String,
+    seed: Seed,
+    query_from_filename: bool,
+    zh: bool,
+    tx: tokio::sync::mpsc::UnboundedSender<SearchUpdate>,
+) {
+    let Ok(items) = metadata_catalog::search_lrclib(&query, &seed).await else {
+        let _ = tx.send(SearchUpdate::Failed("lrclib"));
+        return;
+    };
+    let mut ranked = items
+        .into_iter()
+        .filter(|c| !c.instrumental)
+        .filter_map(|c| {
+            let lyric_text = c
+                .synced_lyrics
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| c.plain_lyrics.as_deref().filter(|s| !s.trim().is_empty()))?;
+            let score = lyric_candidate_score(
+                &seed,
+                &query,
+                query_from_filename,
+                &c.title,
+                &c.artist,
+                &c.album,
+                c.duration_ms,
+            )?;
+            // Slight bonus for timestamped synced lyrics over plain text.
+            let synced_bonus = u8::from(c.synced_lyrics.is_some());
+            Some((score.saturating_add(synced_bonus).min(100), lyric_text.to_owned(), c))
+        })
+        .collect::<Vec<_>>();
+    ranked.sort_by_key(|(score, _, _)| std::cmp::Reverse(*score));
+    for (score, lyric_text, cand) in ranked.into_iter().take(MAX_MATCHES_PER_PROVIDER) {
+        if tx.is_closed() {
+            return;
+        }
+        let lyrics = LxLyrics {
+            lyric: lyric_text,
+            translation: None,
+            romanization: None,
+            word_timing: None,
+        };
+        if let Some(row) = build_verified_row(
+            format!("lrclib:{}", cand.id),
+            "lrclib".into(),
+            "LRCLIB".into(),
+            &cand.title,
+            &cand.artist,
+            &cand.album,
+            cand.duration_ms,
+            &lyrics,
+            None,
+            score,
+            zh,
+        ) {
+            if tx.send(SearchUpdate::Row("lrclib", row)).is_err() {
+                return;
+            }
+        }
+    }
+    let _ = tx.send(SearchUpdate::Done("lrclib"));
 }
 fn start_search(
     d: &mut ListenFreeLyricsMatchDialog,
@@ -477,7 +577,9 @@ fn start_search(
         let zh = h.zh();
         for state in &mut h.snapshot.sources {
             state.count = 0;
-            state.done = !IMPLEMENTED.iter().any(|p| p.id() == state.id.as_str());
+            let active = IMPLEMENTED.iter().any(|p| p.id() == state.id.as_str())
+                || state.id == "lrclib";
+            state.done = !active;
             state.state = if state.done {
                 if zh { "待接入" } else { "Not implemented" }
             } else {
@@ -496,11 +598,17 @@ fn start_search(
     sync(d, h, cx);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let job = meliora_core::RUNTIME.spawn(async move {
-        // Only providers with a current, matching grant may issue requests.
-        // Keep provider completion in sync with every row marked as searching.
-        futures::future::join_all(IMPLEMENTED.into_iter().map(|provider| {
+        let lrclib_fut = search_lrclib_provider(
+            query.clone(),
+            seed.clone(),
+            from_filename,
+            zh,
+            tx.clone(),
+        );
+        let chinese_fut = futures::future::join_all(IMPLEMENTED.into_iter().map(|provider| {
             search_provider(provider, query.clone(), seed.clone(), from_filename, zh, tx.clone())
-        })).await;
+        }));
+        tokio::join!(chinese_fut, lrclib_fut);
     });
     h.borrow_mut().search_abort = Some(job.abort_handle());
     let state = h.clone();
@@ -511,25 +619,21 @@ fn start_search(
                     let mut h=state.borrow_mut();
                     if h.epoch!=epoch||!h.snapshot.open||!h.current(cx){return;}
                     match update {
-                        SearchUpdate::Unavailable(p)=>{
-                            let status=h.msg("当前音源未连接或不支持","Source not connected or unsupported");
-                            h.set_source(p.id(),0,status,String::new());
-                        }
-                        SearchUpdate::Failed(p)=>{
+                        SearchUpdate::Failed(id)=>{
                             let status=h.msg("目录请求失败","Catalog request failed");
-                            h.set_source(p.id(),0,status,String::new());
+                            h.set_source(id,0,status,String::new());
                         }
-                        SearchUpdate::Row(p,row)=>{
+                        SearchUpdate::Row(id,row)=>{
                             if !row.current(){return;}
                             h.snapshot.candidates.push(row.candidate.clone());
                             h.snapshot.candidates.sort_by_key(|c|std::cmp::Reverse(c.score));
                             h.rows.insert(row.candidate.key.clone(),row);
-                            let count=h.snapshot.candidates.iter().filter(|r|r.lyric_source==p.id()).count();
-                            if let Some(s)=h.snapshot.sources.iter_mut().find(|s|s.id==p.id()){s.count=count;}
+                            let count=h.snapshot.candidates.iter().filter(|r|r.lyric_source==id).count();
+                            if let Some(s)=h.snapshot.sources.iter_mut().find(|s|s.id==id){s.count=count;}
                         }
-                        SearchUpdate::Done(p)=>{
-                            let count=h.snapshot.candidates.iter().filter(|r|r.lyric_source==p.id()).count();
-                            let status=h.msg("完成","Done");h.set_source(p.id(),count,status,String::new());
+                        SearchUpdate::Done(id)=>{
+                            let count=h.snapshot.candidates.iter().filter(|r|r.lyric_source==id).count();
+                            let status=h.msg("完成","Done");h.set_source(id,count,status,String::new());
                         }
                     }
                 }
@@ -540,7 +644,7 @@ fn start_search(
         let _=this.update(cx,|dialog,cx|{
             {let mut h=state.borrow_mut();if h.epoch!=epoch||!h.snapshot.open||!h.current(cx){return;}
                 h.search_abort=None;h.snapshot.busy=false;
-                if h.rows.is_empty(){h.snapshot.error=Some(h.msg("没有可用歌词；请检查设置中的已授权音源，或调整关键词","No usable lyrics. Check the authorized source in Settings or adjust the query."));}}
+                if h.rows.is_empty(){h.snapshot.error=Some(h.msg("没有找到可用歌词，请尝试调整关键词","No usable lyrics found. Try adjusting the search query."));}}
             sync(dialog,&state,cx);
         });
     }).detach();
@@ -628,7 +732,7 @@ fn event(
             generation,
             into_editor,
         } => {
-            let (target, raw) = {
+            let (target, raw, row_selection) = {
                 let s = h.borrow();
                 if into_editor != s.snapshot.into_editor
                     || !s.matches(generation, cx)
@@ -641,16 +745,28 @@ fn event(
                     return;
                 };
                 if let Target::Online(target) = &s.target {
-                    if row.key.selection() != target.source_selection() {
+                    if let Some(sel) = row.lx_selection()
+                        && sel != target.source_selection()
+                    {
                         return;
                     }
                 }
-                if let Target::Local { selection, .. } = &s.target {
-                    if row.key.selection() != selection {
+                if let Target::Local {
+                    selection: Some(expected_sel),
+                    ..
+                } = &s.target
+                {
+                    if let Some(sel) = row.lx_selection()
+                        && sel != expected_sel
+                    {
                         return;
                     }
                 }
-                (s.target.clone(), row.raw.clone())
+                (
+                    s.target.clone(),
+                    row.raw.clone(),
+                    row.lx_selection().cloned(),
+                )
             };
             match target {
                 Target::Editor {
@@ -686,8 +802,11 @@ fn event(
                     let pool = cx.global::<crate::ui::app::Pool>().0.clone();
                     cx.spawn(async move|this,cx|{
                         let result=meliora_core::RUNTIME.spawn(async move{
-                            let selected=meliora_core::source_store::current_selection(&meliora_core::source_store::profile_store()).ok().flatten();
-                            if selected.as_ref()!=Some(&selection){return false;}
+                            let _ = selection;
+                            if let Some(expected_sel) = row_selection {
+                                let selected=meliora_core::source_store::current_selection(&meliora_core::source_store::profile_store()).ok().flatten();
+                                if selected.as_ref()!=Some(&expected_sel){return false;}
+                            }
                             super::pending_local_lyrics::enqueue(&pool,&snapshot,&raw).await.is_ok()
                         }).await.unwrap_or(false);
                         if result {
@@ -876,16 +995,17 @@ fn online_target_matches(target: &MatchedTarget, cx: &App) -> bool {
 fn local_candidate(path: &Path) -> bool {
     path.is_absolute()
         && !meliora_core::media::is_http_path(path)
-        && path
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("flac") || s.eq_ignore_ascii_case("mp3"))
+        && path.extension().and_then(|s| s.to_str()).is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "flac" | "mp3" | "m4a" | "ogg" | "opus" | "wav" | "wv" | "ape"
+            )
+        })
 }
 fn local_target_matches(path: &Path, cx: &App) -> bool {
     use crate::ui::models::{Models, PlaybackInfo};
     local_candidate(path)
         && *cx.global::<Models>().immersive.read(cx)
-        && meliora_core::online_sources::lx_resolver::lyric_match_probe_available()
         && cx
             .global::<PlaybackInfo>()
             .current_track
@@ -895,7 +1015,7 @@ fn local_target_matches(path: &Path, cx: &App) -> bool {
 }
 fn open_local(
     path: std::path::PathBuf,
-    selection: meliora_core::source_store::SourceSelection,
+    selection: Option<meliora_core::source_store::SourceSelection>,
     focus: Option<gpui::FocusHandle>,
     cx: &mut App,
 ) {
@@ -1000,17 +1120,20 @@ fn open_local(
 }
 pub(crate) fn match_available(cx: &App) -> bool {
     use crate::ui::models::{Models, PlaybackInfo};
-    if !*cx.global::<Models>().immersive.read(cx)
-        || !meliora_core::online_sources::lx_resolver::lyric_match_probe_available()
-    {
+    if !*cx.global::<Models>().immersive.read(cx) {
         return false;
     }
     let Some(track) = cx.global::<PlaybackInfo>().current_track.read(cx).as_ref() else {
         return false;
     };
     let path = track.get_path();
-    local_candidate(path)
-        || crate::ui::lyrics::Lyrics::authorized_item(path, cx).is_some()
+    if local_candidate(path) {
+        return true;
+    }
+    if !meliora_core::online_sources::lx_resolver::lyric_match_probe_available() {
+        return false;
+    }
+    crate::ui::lyrics::Lyrics::authorized_item(path, cx).is_some()
         || (cx
             .global::<SettingsGlobal>()
             .model
@@ -1050,16 +1173,16 @@ pub(crate) fn open_current(focus: Option<gpui::FocusHandle>, cx: &mut App) {
     let Some(track) = cx.global::<PlaybackInfo>().current_track.read(cx).as_ref() else {
         return;
     };
-    let Some(selection) = IMPLEMENTED.into_iter().find_map(selection_for_lyrics)
-    else {
-        unavailable(cx);
-        return;
-    };
+    let selection = IMPLEMENTED.into_iter().find_map(selection_for_lyrics);
     let path = track.get_path().clone();
     if local_candidate(&path) {
         open_local(path, selection, focus, cx);
         return;
     }
+    let Some(selection) = selection else {
+        unavailable(cx);
+        return;
+    };
     let path = path.as_path();
     let (target, item) = if let Some((key, display)) =
         crate::ui::lyrics::Lyrics::authorized_item(path, cx)
@@ -1147,8 +1270,7 @@ fn open_target(
         query: query.clone(),
         query_from_filename,
     };
-    let bg = cx.global::<Theme>().background_primary;
-    let dark = 0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5;
+    let dark = meliora_ui_core::canvas_background::is_dark_theme(cx);
     let settings = cx.global::<SettingsGlobal>().model.read(cx);
     let zh =
         settings.interface.language.starts_with("zh") || settings.interface.language.is_empty();

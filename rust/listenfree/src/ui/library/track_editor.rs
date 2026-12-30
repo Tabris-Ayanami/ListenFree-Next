@@ -1747,6 +1747,14 @@ impl TrackEditorDialog {
                 cx.stop_propagation();
                 self.cycle_tab_focus(ev.keystroke.modifiers.shift, window, cx);
             }
+            k if k.eq_ignore_ascii_case("s")
+                && (ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform)
+                && !ev.keystroke.modifiers.alt =>
+            {
+                window.prevent_default();
+                cx.stop_propagation();
+                self.request_save(window, cx);
+            }
             _ => {}
         }
     }

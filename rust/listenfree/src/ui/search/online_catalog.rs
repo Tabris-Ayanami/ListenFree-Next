@@ -1217,13 +1217,19 @@ impl OnlineCatalog {
                         this.state.result_len = p.rows.len();
                         this.state.total_results = p.total;
                         if p.partial {
-                            meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::warning(
-                                localized(
-                                    language(cx),
+                            let (zh_msg, en_msg) = if provider == CatalogProvider::Bilibili {
+                                (
                                     "部分视频详情加载失败，结果不完整。",
                                     "Some video details could not be loaded.",
                                 )
-                                .into(),
+                            } else {
+                                (
+                                    "部分搜索结果加载不完整。",
+                                    "Some search results could not be loaded.",
+                                )
+                            };
+                            meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::warning(
+                                localized(language(cx), zh_msg, en_msg).into(),
                             ));
                         }
                         this.state.page_count = p.page_count.or_else(||p

@@ -331,13 +331,14 @@ fn review_mime_allowed(mime: Option<&str>) -> bool {
         "application/octet-stream" | "binary/octet-stream")
 }
 fn check_review_body(raw: Vec<u8>, js_path: bool, javascript_mime: bool) -> Result<crate::source_store::PendingSource> {
-    let text=std::str::from_utf8(&raw).map_err(|_|HostError::Rejected)?;
-    let trimmed=text.trim_start_matches('\u{feff}').trim_start();
+    let (looks_html, has_lx_name) = crate::source_store::inspect_review_header(&raw)
+        .map_err(|e| match e {
+            crate::source_store::ImportError::TooLarge => HostError::Limit,
+            _ => HostError::Rejected,
+        })?;
     // Block HTML/login documents even if mislabeled as plain text. A plain,
     // extensionless LX source must have leading metadata, not arbitrary text.
-    if trimmed.starts_with('<') || (!js_path && !javascript_mime &&
-        !trimmed.strip_prefix("/*").and_then(|s|s.split_once("*/"))
-            .is_some_and(|(header,_)|header.len()<=8192 && header.contains("@name"))) {
+    if looks_html || (!js_path && !javascript_mime && !has_lx_name) {
         return Err(HostError::Rejected);
     }
     crate::source_store::PendingSource::review_bytes(raw).map_err(|e|match e {
@@ -517,6 +518,7 @@ fn encode_multipart(value: &Value) -> Result<(Vec<u8>, String)> {
 fn encode_body_bounded(
     opts: &serde_json::Map<String, Value>,
     max_body: usize,
+    restricted: bool,
 ) -> Result<(Option<Vec<u8>>, Option<String>)> {
     let body = opts.get("body").filter(|v| !v.is_null());
     let form = opts.get("form").filter(|v| !v.is_null());
@@ -528,9 +530,13 @@ fn encode_body_bounded(
         let (data, mime) = encode_multipart_bounded(value, max_body)?;
         return Ok((Some(data), Some(mime)));
     }
+    let json_flag = !restricted && opts.get("json").and_then(Value::as_bool) == Some(true);
     let (data, mime) = if let Some(v) = body {
         if let Some(s) = v.as_str() {
-            (s.as_bytes().to_vec(), None)
+            (
+                s.as_bytes().to_vec(),
+                json_flag.then_some("application/json"),
+            )
         } else if let Some(bytes) = decode_buffer_bounded(v, max_body)? {
             (bytes, Some("application/octet-stream"))
         } else {
@@ -550,6 +556,7 @@ fn encode_body_bounded(
                 Value::String(s) => s.clone(),
                 Value::Number(_) | Value::Bool(_) => v.to_string(),
                 Value::Null => String::new(),
+                _ if !restricted => serde_json::to_string(v).map_err(|_| HostError::Protocol)?,
                 _ => return Err(HostError::Protocol),
             };
             encoded.append_pair(k, &value);
@@ -571,7 +578,7 @@ fn encode_body_bounded(
 fn encode_body(
     opts: &serde_json::Map<String, Value>,
 ) -> Result<(Option<Vec<u8>>, Option<String>)> {
-    encode_body_bounded(opts, MAX_BODY)
+    encode_body_bounded(opts, MAX_BODY, true)
 }
 
 /// Match the legacy LX callback envelope while keeping the existing response
@@ -603,8 +610,9 @@ pub(super) fn response_packet(status: StatusCode, headers: &HeaderMap, raw: &[u8
 pub(super) fn response_packet_public(status: StatusCode, headers: &HeaderMap, raw: &[u8]) -> Value {
     let mut exposed = serde_json::Map::new();
     let mut total_bytes = 0usize;
+    let mut header_count = 0usize;
     for (name, value) in headers {
-        if exposed.len() >= 64 {
+        if header_count >= 64 {
             break;
         }
         let Ok(val) = value.to_str() else {
@@ -618,7 +626,24 @@ pub(super) fn response_packet_public(status: StatusCode, headers: &HeaderMap, ra
         if total_bytes > 32 * 1024 {
             break;
         }
-        exposed.insert(key.to_owned(), json!(val));
+        header_count += 1;
+        if key == "set-cookie" {
+            match exposed.get_mut(key) {
+                Some(Value::Array(arr)) => arr.push(json!(val)),
+                Some(existing) => {
+                    let prev = std::mem::replace(existing, Value::Null);
+                    *existing = Value::Array(vec![prev, json!(val)]);
+                }
+                None => {
+                    exposed.insert(key.to_owned(), json!(val));
+                }
+            }
+        } else if let Some(Value::String(existing)) = exposed.get_mut(key) {
+            existing.push_str(", ");
+            existing.push_str(val);
+        } else {
+            exposed.insert(key.to_owned(), json!(val));
+        }
     }
     let body = serde_json::from_slice::<Value>(raw)
         .unwrap_or_else(|_| json!(String::from_utf8_lossy(raw)));
@@ -700,11 +725,32 @@ fn is_forbidden_public_header(name: &str) -> bool {
     )
 }
 
+fn follow_max_public(value: Option<&Value>) -> usize {
+    let Some(value) = value else {
+        return MAX_PUBLIC_REDIRECTS;
+    };
+    let parsed = if let Some(n) = value.as_i64() {
+        Some(n)
+    } else if let Some(n) = value.as_u64() {
+        Some(n.min(MAX_PUBLIC_REDIRECTS as u64) as i64)
+    } else if let Some(f) = value.as_f64() {
+        f.is_finite().then_some(f.clamp(0.0, MAX_PUBLIC_REDIRECTS as f64) as i64)
+    } else {
+        None
+    };
+    match parsed {
+        Some(n) if n <= 0 => 0,
+        Some(n) => (n as usize).min(MAX_PUBLIC_REDIRECTS),
+        None => MAX_PUBLIC_REDIRECTS,
+    }
+}
+
 struct PreparedRequest {
     method: Method,
     body: Option<Vec<u8>>,
     headers: HeaderMap,
     timeout: Duration,
+    follow_max: usize,
 }
 
 impl ApprovedHttpsBroker {
@@ -723,7 +769,7 @@ impl ApprovedHttpsBroker {
         }
         let method = approved_method(opts, restricted)?;
         let max_body = if restricted { MAX_BODY } else { PUBLIC_MAX_BODY };
-        let (mut body, mut mime) = encode_body_bounded(opts, max_body)?;
+        let (mut body, mut mime) = encode_body_bounded(opts, max_body, restricted)?;
         if !restricted
             && matches!(method, Method::GET | Method::HEAD)
             && body.as_ref().is_some_and(Vec::is_empty)
@@ -732,10 +778,8 @@ impl ApprovedHttpsBroker {
             mime = None;
         }
         if body.is_some()
-            && !matches!(
-                method,
-                Method::POST | Method::PUT | Method::PATCH
-            )
+            && !matches!(method, Method::POST | Method::PUT | Method::PATCH)
+            && (restricted || method != Method::DELETE)
         {
             return Err(HostError::Protocol);
         }
@@ -743,6 +787,11 @@ impl ApprovedHttpsBroker {
             request_timeout_bounded(opts.get("timeout"), MAX_REQUEST, MAX_REQUEST)?
         } else {
             request_timeout_public(opts.get("timeout"))
+        };
+        let follow_max = if restricted {
+            0
+        } else {
+            follow_max_public(opts.get("follow_max"))
         };
         let mut headers = HeaderMap::new();
         if let Some(v) = opts.get("headers").filter(|v| !v.is_null()) {
@@ -817,7 +866,12 @@ impl ApprovedHttpsBroker {
             }
         }
         if !restricted && !headers.contains_key(USER_AGENT) {
-            headers.insert(USER_AGENT, HeaderValue::from_static("Mozilla/5.0"));
+            headers.insert(
+                USER_AGENT,
+                HeaderValue::from_static(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                ),
+            );
         }
         if let Some(mime) = mime {
             // The broker owns multipart framing. A common bare type is OK,
@@ -832,7 +886,7 @@ impl ApprovedHttpsBroker {
                 headers.insert(CONTENT_TYPE, HeaderValue::from_str(&mime).map_err(|_| HostError::Protocol)?);
             }
         }
-        Ok(PreparedRequest { method, body, headers, timeout })
+        Ok(PreparedRequest { method, body, headers, timeout, follow_max })
     }
 }
 
@@ -858,17 +912,14 @@ impl SourceHostTransport for ApprovedHttpsBroker {
             mut body,
             mut headers,
             timeout,
+            follow_max,
         } = self.prepare_request(opts)?;
         let max_reply = if self.hosts.is_some() {
             MAX_REPLY
         } else {
             PUBLIC_MAX_REPLY
         };
-        let max_hops = if self.hosts.is_some() {
-            0
-        } else {
-            MAX_PUBLIC_REDIRECTS
-        };
+        let max_hops = follow_max;
         // One total request deadline including DNS, safe public redirects, and body chunks.
         tokio::time::timeout(timeout, async {
             let mut current = initial_url;
@@ -881,8 +932,17 @@ impl SourceHostTransport for ApprovedHttpsBroker {
                 self.check_grant()?;
                 let mut resp = req.send().await.map_err(|_| HostError::Rejected)?;
                 if resp.status().is_redirection() {
-                    if hop == max_hops {
+                    if self.hosts.is_some() {
                         return Err(HostError::NetworkPolicy);
+                    }
+                    if hop == max_hops {
+                        // In public mode (especially `follow_max: 0`), return the 3xx
+                        // status and `location` header cleanly to the LX script rather
+                        // than failing or downloading the redirected media stream.
+                        let status = resp.status();
+                        let resp_headers = resp.headers().clone();
+                        self.check_grant()?;
+                        return Ok(response_packet_public(status, &resp_headers, &[]));
                     }
                     let loc = resp
                         .headers()

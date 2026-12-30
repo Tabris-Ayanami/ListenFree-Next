@@ -211,7 +211,17 @@ impl Snapshot {
 }
 
 fn writable_type(file: FileType) -> bool {
-    matches!(file, FileType::Flac | FileType::Mpeg)
+    matches!(
+        file,
+        FileType::Flac
+            | FileType::Mpeg
+            | FileType::Mp4
+            | FileType::Vorbis
+            | FileType::Opus
+            | FileType::Wav
+            | FileType::WavPack
+            | FileType::Ape
+    )
 }
 
 fn existing_sidecar(path: &Path) -> Result<Option<(Stamp,String)>> {
@@ -241,12 +251,18 @@ pub(super) fn read_track(id: i64, path: &Path) -> Result<Snapshot> {
     let file_format = match tagged.file_type() {
         FileType::Flac => "FLAC".to_owned(),
         FileType::Mpeg => "MP3".to_owned(),
+        FileType::Mp4 => "M4A".to_owned(),
+        FileType::Vorbis => "OGG".to_owned(),
+        FileType::Opus => "OPUS".to_owned(),
+        FileType::Wav => "WAV".to_owned(),
+        FileType::WavPack => "WV".to_owned(),
+        FileType::Ape => "APE".to_owned(),
         other => format!("{other:?}"),
     };
     let path_str = path.to_str().context("路径不是 UTF-8")?.to_owned();
     let artwork = tagged.tags().iter().any(|t| !t.pictures().is_empty())
         .then(|| EditorArtworkRef::EmbeddedTrack(path_str.clone()));
-    ensure!(stamp(path)? == source, "文件读取期间发生变化");
+    ensure!(source.fast_matches(path)?, "文件读取期间发生变化");
     let meta = local_regular(path)?;
     let can_save = writable_type(tagged.file_type()) && !meta.permissions().readonly()
         && {
@@ -468,6 +484,36 @@ pub(super) fn stage_save(
     } else {
         tag.save_to_path(&stage.0, WriteOptions::default())?;
     }
+    // Clear edited/cleared fields from secondary tags (e.g. ID3v1 companion on MP3)
+    // so clearing a tag in ID3v2 never falls back to stale ID3v1 values on read-back.
+    let secondary_types: Vec<TagType> = tagged
+        .tags()
+        .iter()
+        .map(Tag::tag_type)
+        .filter(|&t| t != tag_type)
+        .collect();
+    let mut cleared_secondary_keys: Vec<(TagType, Vec<ItemKey>)> = Vec::new();
+    for sec_type in secondary_types {
+        let Some(sec) = tagged.tag_mut(sec_type) else {
+            continue;
+        };
+        let mut removed = Vec::new();
+        for field in FIELDS {
+            if !dirty(draft, field, force_lyrics) {
+                continue;
+            }
+            for alias in writable_keys(sec, field) {
+                if sec.get_strings(alias).next().is_some() {
+                    sec.remove_key(alias);
+                    removed.push(alias);
+                }
+            }
+        }
+        if !removed.is_empty() {
+            sec.save_to_path(&stage.0, WriteOptions::default())?;
+            cleared_secondary_keys.push((sec_type, removed));
+        }
+    }
     let checked = lofty::read_from_path(&stage.0)?;
     // No destructive fallback: a write that cannot round-trip the requested
     // field or that changes a different displayed field is rejected.
@@ -480,7 +526,13 @@ pub(super) fn stage_save(
         let dirty: Vec<ItemKey> = if tag.tag_type() == tag_type {
             FIELDS.into_iter().filter(|f| dirty(draft,*f,force_lyrics))
                 .flat_map(|f| writable_keys(tag, f)).collect()
-        } else { vec![] };
+        } else {
+            cleared_secondary_keys
+                .iter()
+                .find(|(t, _)| *t == tag.tag_type())
+                .map(|(_, keys)| keys.clone())
+                .unwrap_or_default()
+        };
         let untouched = |t: &Tag| {
             let mut result = std::collections::HashMap::new();
             for item in t.items().filter(|i| !dirty.contains(&i.key())) {

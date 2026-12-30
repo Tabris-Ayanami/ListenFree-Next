@@ -53,6 +53,7 @@ fn cand(key: &str, title: &str, artist: &str, album: &str, score: u8) -> Metadat
         album: album.to_string(),
         duration: "03:45".to_string(),
         score,
+        ..Default::default()
     }
 }
 
@@ -72,6 +73,7 @@ fn open_snapshot(
             artist: "Original Artist".to_string(),
             album: "Original Album".to_string(),
             current_artwork: Some(tok("curr_art_1")),
+            ..Default::default()
         },
         busy: false,
         candidates: vec![
@@ -246,20 +248,34 @@ fn filename_stem_and_opaque_token_target_validation() {
         artist: "Fallback Artist".to_string(),
         album: String::new(),
         current_artwork: None,
+        ..Default::default()
     };
     assert_eq!(
         hidden_seed.default_query(),
         "Fallback Title Fallback Artist"
     );
 
-    let path_seed = MetadataMatchSeed {
+    // MusicTag priority: clean tags take priority over noisy filenames,
+    // while empty/placeholder tags fall back to cleaned filename stem.
+    let clean_tag_seed = MetadataMatchSeed {
         filename_stem: r"C:\Users\private\track_07.wav".to_string(),
-        title: "Ignored".to_string(),
-        artist: "Ignored".to_string(),
+        title: "Clean Song".to_string(),
+        artist: "Clean Artist".to_string(),
         album: String::new(),
         current_artwork: None,
+        ..Default::default()
     };
-    assert_eq!(path_seed.default_query(), "track_07");
+    assert_eq!(clean_tag_seed.default_query(), "Clean Song Clean Artist");
+
+    let untagged_seed = MetadataMatchSeed {
+        filename_stem: r"C:\Users\private\01 - Jay_Chou.flac".to_string(),
+        title: "未知歌曲".to_string(),
+        artist: "Unknown Artist".to_string(),
+        album: String::new(),
+        current_artwork: None,
+        ..Default::default()
+    };
+    assert_eq!(untagged_seed.default_query(), "Jay Chou");
 
     // Reject URLs, schemes, paths, traversal, whitespace, control chars, and oversized tokens.
     let bad_tokens = [
@@ -367,15 +383,12 @@ fn fail_closed_defaults_and_field_selection_fill_never_saves() {
             generation: MetadataMatchGeneration(2),
             candidate_key: "wy:2".to_string(),
             fields: MetadataFieldFlags {
-                title: false,
                 artist: true,
-                album: false,
-                artwork: false,
+                ..MetadataFieldFlags::none()
             },
             values: MetadataFillValues {
-                title: None,
                 artist: Some("Artist B".to_string()),
-                album: None,
+                ..Default::default()
             },
             artwork_token: None,
             artwork_generation: None,
@@ -585,7 +598,7 @@ fn stale_input_session_binding_and_deferred_ticket_revalidation() {
     assert!(m.can_focus_for_binding(bind_b));
     assert!(!m.can_return_focus_for_generation(MetadataMatchGeneration(1)));
     assert_eq!(m.set_query_draft_for_binding(bind_a, "hijack"), None);
-    assert_eq!(m.query_draft(), "01 - Synth Demo");
+    assert_eq!(m.query_draft(), "Original Title Original Artist");
 
     // Deferred ticket revalidation across benign reorder, stale artwork, and invalidation.
     m.select_candidate_ticketed("wy:1", MetadataMatchGeneration(2));
@@ -763,4 +776,43 @@ fn motion_curves_bright_scale_reduced_motion_and_idle_settlement() {
     // Reduced motion snaps instantaneously in 0ms.
     let f_red = motion.advance(1600, true, true, 1.0, true);
     assert!(f_red.visible && !f_red.animating && approx(f_red.opacity, 1.0));
+}
+
+#[test]
+fn next_host_artwork_generation_prevents_source_switch_desync_and_empty_only_works() {
+    let mut snap = open_snapshot(1, target(9, "t9"), all_enabled());
+    snap.seed.title = "Existing Title".to_string();
+    snap.seed.artist = "未知艺术家".to_string();
+    snap.seed.album = String::new();
+    snap.seed.year = String::new();
+    snap.candidates[0].year = "2004".to_string();
+    let mut m = MetadataMatchModel::new(snap.clone());
+
+    // Simulate switching source -> model bumps artwork floor multiple times.
+    let _ = m.select_source_ticketed(MetadataSource::QqMusic, MetadataMatchGeneration(1));
+    snap.source = MetadataSource::QqMusic;
+    m.sync_snapshot(snap.clone());
+    m.select_candidate_ticketed("wy:1", MetadataMatchGeneration(1));
+
+    // Host queries next_host_artwork_generation() -> guaranteed >= floor!
+    let next_gen = m.next_host_artwork_generation();
+    snap.artwork = MetadataArtworkState {
+        generation: next_gen,
+        candidate_key: Some("wy:1".to_string()),
+        busy: false,
+        token: Some(tok("after_switch_ok")),
+        width: 500,
+        height: 500,
+        error: None,
+    };
+    m.sync_snapshot(snap);
+    assert!(m.active_artwork_ready().is_some());
+
+    // Fill-empty-only leaves already-filled Title unchecked, checks empty/placeholder Artist/Album/Year!
+    assert!(m.select_empty_fields_only());
+    assert!(!m.is_field_checked(MetadataField::Title));
+    assert!(m.is_field_checked(MetadataField::Artist));
+    assert!(m.is_field_checked(MetadataField::Album));
+    assert!(m.is_field_checked(MetadataField::Year));
+    assert!(!m.is_field_checked(MetadataField::Artwork));
 }

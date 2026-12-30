@@ -63,7 +63,7 @@ const DEVICE_BACKOFF_POLL_INTERVAL_MS: u64 = 100;
 /// 与 Bilibili 签名请求，同时给 IPC 留出安全边际，避免无响应 API 拖死循环。
 /// 只由 `build_refresh_hook` 消费（online_sources 门控）。
 #[cfg(feature = "online_sources")]
-const STREAM_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+const STREAM_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(24);
 
 /// 无进展周期之后的休眠：从 2 ms 指数增长到 50 ms，让持续错误不至于占死一个核。
 fn no_progress_backoff(cycles: u32) -> std::time::Duration {
@@ -1026,7 +1026,7 @@ impl PlaybackThread {
             .current_display()
             .unwrap_or((None, None, None, None));
         let access=meliora_core::online_sources::media_access(&identity);
-        let refresh = self.build_refresh_hook(identity, display, access);
+        let refresh = self.build_refresh_hook(identity, display, access, true);
         let path = refresh()?;
         self.queue.replace_current_path(path.clone());
         Some(path)
@@ -1055,7 +1055,7 @@ impl PlaybackThread {
             .unwrap_or((None, None, None, None));
         let access=meliora_core::online_sources::media_access(&identity);
         Some(OnlineRefresh {
-            retry:self.build_refresh_hook(identity,display,access.clone()),
+            retry:self.build_refresh_hook(identity,display,access.clone(),true),
             access,
         })
     }
@@ -1082,6 +1082,7 @@ impl PlaybackThread {
         identity: meliora_core::online_sources::OnlineIdentity,
         display: meliora_core::online_sources::OnlineDisplay,
         access:meliora_core::media::http_source::MediaAccess,
+        notify_on_failure: bool,
     ) -> meliora_core::media::http_source::MediaUrlRefresh {
         // `as_str` 返回 `&'static str`，因此音质快照能直接随闭包带走，不必借用 `self`。
         #[cfg(feature = "kugou")]
@@ -1089,7 +1090,9 @@ impl PlaybackThread {
         let quality = meliora_core::online_sources::lx_resolver::LxQuality::from_setting_value(
             self.playback_settings.lx_streaming_quality.as_setting_value()
         );
+        let attempted = std::sync::atomic::AtomicBool::new(false);
         Arc::new(move || {
+            let is_retry = attempted.swap(true, std::sync::atomic::Ordering::AcqRel);
             if let meliora_core::online_sources::OnlineIdentity::AuthorizedBili(_) = &identity {
                 let meliora_core::media::http_source::MediaAccess::Bilibili { broker } = &access
                 else {
@@ -1111,28 +1114,64 @@ impl PlaybackThread {
             }
             if let meliora_core::online_sources::OnlineIdentity::AuthorizedLx(track) = &identity {
                 let track = track.clone().with_quality(quality);
+                if is_retry {
+                    // A prior URL was rejected/expired by the CDN; bypass the in-memory URL cache.
+                    meliora_core::online_sources::lx_resolver::invalidate_url_cache(&track);
+                }
                 let item = track.catalog_from_display(&display);
                 let store = meliora_core::source_store::profile_store();
                 let resolved = meliora_core::RUNTIME.block_on(async {
                     tokio::time::timeout(STREAM_REFRESH_TIMEOUT, track.resolve(&store, &item)).await
                 });
                 let timed_out = resolved.is_err();
+                let mut err_kind = None;
                 let fresh = match resolved {
                     Ok(Ok(resolved)) => {
                         let (path, resolved_access) = resolved.into_transport();
                         (resolved_access == access && access.validate_path(&path)).then_some(path)
                     }
                     Ok(Err(err)) => {
+                        meliora_core::online_sources::lx_resolver::invalidate_url_cache(&track);
+                        err_kind = Some(err);
                         warn!(?err, "failed to resolve LX playback stream");
                         None
                     }
-                    Err(_) => None,
+                    Err(_) => {
+                        meliora_core::online_sources::lx_resolver::invalidate_url_cache(&track);
+                        None
+                    }
                 };
-                if fresh.is_none() && timed_out {
-                    warn!(
-                        timeout = ?STREAM_REFRESH_TIMEOUT,
-                        "timed out resolving LX playback stream"
-                    );
+                if fresh.is_none() {
+                    if timed_out {
+                        warn!(
+                            timeout = ?STREAM_REFRESH_TIMEOUT,
+                            "timed out resolving LX playback stream"
+                        );
+                    }
+                    if notify_on_failure {
+                        use meliora_core::online_sources::lx_host::HostError;
+                        let reason = if timed_out {
+                            "音源解析超时，请检查网络或切换音源"
+                        } else {
+                            match err_kind {
+                                Some(HostError::NetworkPolicy) => "音源授权已变更或目标地址受策略限制",
+                                Some(HostError::Launch) => "音源宿主启动失败，请检查设置中的音源状态",
+                                _ => "音源无法获取当前歌曲的播放链接（已尝试音质降级与换源）",
+                            }
+                        };
+                        let label = display
+                            .0
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let message = match label {
+                            Some(title) => format!("《{title}》：{reason}"),
+                            None => reason.to_owned(),
+                        };
+                        meliora_core::toasts::emit_toast(
+                            meliora_core::toasts::Toast::warning(message.into()),
+                        );
+                    }
                 }
                 return fresh;
             }
@@ -1203,7 +1242,7 @@ impl PlaybackThread {
             .unwrap_or((None, None, None, None));
         let access=meliora_core::online_sources::media_access(&identity);
         Some(OnlineRefresh {
-            retry:self.build_refresh_hook(identity,display,access.clone()),
+            retry:self.build_refresh_hook(identity,display,access.clone(),false),
             access,
         })
     }
@@ -1213,7 +1252,7 @@ impl PlaybackThread {
         let identity=item.online_identity()?.clone();
         let display=item.persisted_display().unwrap_or((None,None,None,None));
         let access=meliora_core::online_sources::media_access(&identity);
-        Some(OnlineRefresh{retry:self.build_refresh_hook(identity,display,access.clone()),access})
+        Some(OnlineRefresh{retry:self.build_refresh_hook(identity,display,access.clone(),false),access})
     }
     #[cfg(not(feature="online_sources"))]
     fn manual_prepare_refresh(&self,_item:&QueueItemData)->Option<OnlineRefresh>{None}

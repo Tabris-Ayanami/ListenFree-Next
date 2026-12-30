@@ -117,7 +117,7 @@ async fn run(
         match &identity{
             OnlineIdentity::AuthorizedLx(key)=>{
                 if let Some(q)=quality.lx_value(){
-                    key.resolve_download(&store,&item,q).await.ok().map(|m|m.into_transport())
+                    key.resolve_download_with_alternate(&store,&item,q,prefs.try_alternate_source).await.ok().map(|m|m.into_transport())
                 }else{None}
             }
             OnlineIdentity::AuthorizedBili(key) if quality==DownloadQuality::Auto=>{

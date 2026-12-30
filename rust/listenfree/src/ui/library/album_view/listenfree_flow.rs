@@ -616,25 +616,51 @@ impl ListenFreeAlbumFlow {
             distance:payload.perspective_distance_px,flip_y:false }.into_any_element()
     }
 
-    fn render_native_reflection(&self,payload:&FlowReflectionRenderPayload,metrics:&FlowMetrics)
-        ->Option<AnyElement> {
-        if payload.item_opacity<=0.001 || payload.rect.width<=0. || payload.rect.height<=0.
-            || payload.clip_rect.height<=0. { return None; }
-        let r=payload.rect;
-        let c=payload.clip_rect;
-        if r.x+r.width<c.x||r.x>c.x+c.width||r.y+r.height<c.y||r.y>c.y+c.height{return None;}
-        let x=((metrics.flow_width-r.width)*0.5).max(0.0);
-        let y=((metrics.flow_height-r.height)*0.5).max(0.0);
-        let source=RectF32::new(x,y,r.width,r.height);
-        let id=ElementId::Name(SharedString::from(format!("flow-reflect:{}:{}",payload.binding.album_index,payload.binding.album_id)));
-        let cover=render_cover_layer(id,&payload.cover_target,payload.cover_pixel_size,0.0)?;
-        let child=div().absolute().left(px(x)).top(px(y)).w(px(r.width)).h(px(r.height))
-            .overflow_hidden().opacity(payload.effective_opacity).child(cover).into_any_element();
-        // Compose only the reflected artwork; native shader applies the three
-        // original mask stops against the actual current background.
-        Some(ProjectedVisual {child,source,source_center:PointF32::new(x+r.width*0.5,y+r.height*0.5),
-            target_center:payload.center,clip:payload.clip_rect,angle:0.,
-            distance:layout::DEFAULT_PERSPECTIVE_DISTANCE_PX,flip_y:true}.into_any_element())
+    fn render_native_reflection(
+        &self,
+        payload: &FlowReflectionRenderPayload,
+        card: Option<&FlowCardRenderPayload>,
+        metrics: &FlowMetrics,
+    ) -> Option<AnyElement> {
+        let proj = model::compute_coplanar_reflection_projection(payload, card, metrics)?;
+        let id = ElementId::Name(SharedString::from(format!(
+            "flow-reflect:{}:{}",
+            payload.binding.album_index, payload.binding.album_id
+        )));
+        let cover = render_cover_layer(
+            id,
+            &payload.cover_target,
+            payload.cover_pixel_size,
+            proj.corner_radius,
+        )?;
+        let child = div()
+            .absolute()
+            .left(px(proj.source.x))
+            .top(px(proj.source.y))
+            .w(px(proj.source.width))
+            .h(px(proj.source.height))
+            .when(proj.corner_radius > 0.0, |d| {
+                d.rounded(px(proj.corner_radius))
+            })
+            .overflow_hidden()
+            .opacity(payload.effective_opacity)
+            .child(cover)
+            .into_any_element();
+        // Compose only the reflected artwork; native shader projects it onto the
+        // exact same Y-axis plane as its card and applies the 3-stop vertical fade.
+        Some(
+            ProjectedVisual {
+                child,
+                source: proj.source,
+                source_center: proj.source_center,
+                target_center: proj.target_center,
+                clip: proj.clip,
+                angle: proj.angle_deg,
+                distance: proj.perspective_distance_px,
+                flip_y: true,
+            }
+            .into_any_element(),
+        )
     }
 
     /// Flat fallback rectangular hitbox used ONLY when no interactive card is
@@ -777,8 +803,16 @@ impl Render for ListenFreeAlbumFlow {
         let mut reflection_elements = Vec::with_capacity(frame.reflections.len());
         if self.native_gpu {
             for reflection in &frame.reflections {
-                if self.collection_hidden_album!=Some(reflection.binding.album_id) {
-                    if let Some(el)=self.render_native_reflection(reflection,&metrics) {reflection_elements.push(el);}
+                if self.collection_hidden_album != Some(reflection.binding.album_id) {
+                    let matching_card = frame.cards.iter().find(|card| {
+                        card.binding.album_id == reflection.binding.album_id
+                            && card.binding.album_index == reflection.binding.album_index
+                    });
+                    if let Some(el) =
+                        self.render_native_reflection(reflection, matching_card, &metrics)
+                    {
+                        reflection_elements.push(el);
+                    }
                 }
             }
         } else if let Some(renderer) = self.reflection_renderer.as_ref() {

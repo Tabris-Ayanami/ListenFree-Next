@@ -143,8 +143,14 @@ impl Host {
                         p["type"].as_str() == Some("initialized")
                             && sanitize_sources(&p["data"]["sources"]).is_some()
                     });
+                    let emitted_init_failed = output
+                        .borrow()
+                        .0
+                        .iter()
+                        .any(|p| p["type"].as_str() == Some("init_failed"));
                     if (eval_res.is_err() || drain_res.is_err())
-                        && (!emitted_valid_inited || Instant::now() >= deadline.get())
+                        && ((!emitted_valid_inited && !emitted_init_failed)
+                            || Instant::now() >= deadline.get())
                     {
                         return Err(Error::Exception);
                     }
@@ -184,9 +190,10 @@ impl Host {
                 }
                 if action == "musicUrl" && source != "local" {
                     let quality = event["info"]["type"].as_str();
-                    let valid_quality = selected["qualitys"].as_array().is_some_and(|a| {
-                        quality.is_some() && a.iter().any(|v| v.as_str() == quality)
-                    });
+                    let valid_quality = quality.is_some_and(is_supported_quality)
+                        && selected["qualitys"]
+                            .as_array()
+                            .is_some_and(|a| a.iter().any(|v| v.as_str() == quality));
                     if !valid_quality {
                         return Ok(vec![
                             json!({"type":"error","id":id,"code":"unsupported_quality"}),
@@ -214,51 +221,92 @@ impl Host {
             }
             _ => return Err("unsupported_command"),
         }
-        let (mut packets, _) = std::mem::take(&mut *self.output.borrow_mut());
-        for packet in &mut packets {
-            match packet["type"].as_str() {
-                Some("initialized") => {
-                    if self.initialized {
-                        return Err("duplicate_initialization");
-                    }
-                    let filtered =
-                        sanitize_sources(&packet["data"]["sources"]).ok_or("invalid_sources")?;
-                    packet["data"]["sources"] = Value::Object(filtered.clone());
-                    self.sources = Value::Object(filtered);
-                    self.initialized = true;
-                }
-                Some("result" | "error") => {
-                    let id = packet["id"].as_str().ok_or("invalid_result_id")?;
-                    let Some((active, action)) = self.active.take() else {
-                        return Err("unexpected_result_id");
-                    };
-                    if active != id {
-                        return Err("unexpected_result_id");
-                    }
-                    if packet["type"] == "result" {
-                        let valid = match action.as_str() {
-                            "musicUrl" | "pic" => {
-                                packet["value"].as_str().is_some_and(valid_http_url)
-                            }
-                            "lyric" => packet["value"]["lyric"].is_string(),
-                            _ => false,
-                        };
-                        if !valid {
-                            *packet =
-                                json!({"type":"error","id":active,"code":"invalid_source_result"});
+        let mut out_packets = Vec::new();
+        for _round in 0..8 {
+            let (packets, _) = std::mem::take(&mut *self.output.borrow_mut());
+            if packets.is_empty() {
+                break;
+            }
+            let mut rejected_http_ids = Vec::new();
+            for mut packet in packets {
+                match packet["type"].as_str() {
+                    Some("initialized") => {
+                        if self.initialized {
+                            return Err("duplicate_initialization");
                         }
+                        let filtered = sanitize_sources(&packet["data"]["sources"])
+                            .ok_or("invalid_sources")?;
+                        packet["data"]["sources"] = Value::Object(filtered.clone());
+                        self.sources = Value::Object(filtered);
+                        self.initialized = true;
+                        out_packets.push(packet);
                     }
-                }
-                Some("http_request") => {
-                    if !packet["url"].as_str().is_some_and(valid_http_url) {
-                        return Err("invalid_http_url");
+                    Some("init_failed") => {
+                        let clean = packet["message"]
+                            .as_str()
+                            .unwrap_or("")
+                            .chars()
+                            .filter(|c| {
+                                !c.is_control()
+                                    && !matches!(
+                                        c,
+                                        '\u{061c}'
+                                            | '\u{200e}'
+                                            | '\u{200f}'
+                                            | '\u{202a}'..='\u{202e}'
+                                            | '\u{2066}'..='\u{2069}'
+                                    )
+                            })
+                            .take(512)
+                            .collect::<String>()
+                            .trim()
+                            .to_owned();
+                        out_packets.push(json!({"type": "init_failed", "message": clean}));
                     }
+                    Some("result" | "error") => {
+                        let id = packet["id"].as_str().ok_or("invalid_result_id")?;
+                        let Some((active, action)) = self.active.take() else {
+                            return Err("unexpected_result_id");
+                        };
+                        if active != id {
+                            return Err("unexpected_result_id");
+                        }
+                        if packet["type"] == "result" {
+                            let valid = match action.as_str() {
+                                "musicUrl" | "pic" => {
+                                    packet["value"].as_str().is_some_and(valid_http_url)
+                                }
+                                "lyric" => packet["value"]["lyric"].is_string(),
+                                _ => false,
+                            };
+                            if !valid {
+                                packet = json!({"type":"error","id":active,"code":"invalid_source_result"});
+                            }
+                        }
+                        out_packets.push(packet);
+                    }
+                    Some("http_request") => {
+                        if !packet["url"].as_str().is_some_and(valid_http_url) {
+                            let id = request_id(&packet)?;
+                            rejected_http_ids.push(id.to_owned());
+                            continue;
+                        }
+                        out_packets.push(packet);
+                    }
+                    Some("http_cancel" | "timer_set" | "timer_cancel" | "update_available") => {
+                        out_packets.push(packet);
+                    }
+                    _ => return Err("invalid_outgoing_packet"),
                 }
-                Some("http_cancel" | "timer_set" | "timer_cancel" | "update_available") => {}
-                _ => return Err("invalid_outgoing_packet"),
+            }
+            if rejected_http_ids.is_empty() {
+                break;
+            }
+            for bad_id in rejected_http_ids {
+                self.invoke("completeHttp", (bad_id, true, "{}"))?;
             }
         }
-        Ok(packets)
+        Ok(out_packets)
     }
 
     fn invoke<'a, A>(&self, method: &str, args: A) -> HostResult<()>
@@ -266,22 +314,33 @@ impl Host {
         A: for<'js> rquickjs::function::IntoArgs<'js> + 'a,
     {
         let api = self.api.as_ref().ok_or("not_loaded")?.clone();
-        self.context
-            .with(|ctx| {
-                let api = api.restore(&ctx)?;
-                let func: Function = api.get(method)?;
-                func.call::<_, ()>(args)?;
-                ctx.drain_jobs().map_err(|_| Error::Exception)?;
-                // A callback exception is finalized only after settled
-                // continuations. Deadline or VM job failures remain fatal.
-                if Instant::now() >= self.deadline.get() {
-                    return Err(Error::Exception);
-                }
-                let end: Function = api.get("endTurn")?;
-                end.call::<_, ()>(())?;
-                Ok::<_, Error>(())
-            })
-            .map_err(|_| "script_execution_failed")
+        let res = self.context.with(|ctx| {
+            let api = api.restore(&ctx)?;
+            let func: Function = api.get(method)?;
+            func.call::<_, ()>(args)?;
+            ctx.drain_jobs().map_err(|_| Error::Exception)?;
+            // A callback exception is finalized only after settled
+            // continuations. Deadline or VM job failures remain fatal.
+            if Instant::now() >= self.deadline.get() {
+                return Err(Error::Exception);
+            }
+            let end: Function = api.get("endTurn")?;
+            end.call::<_, ()>(())?;
+            Ok::<_, Error>(())
+        });
+        if res.is_err() {
+            let emitted_init_failed = self
+                .output
+                .borrow()
+                .0
+                .iter()
+                .any(|p| p["type"].as_str() == Some("init_failed"));
+            if emitted_init_failed && Instant::now() < self.deadline.get() {
+                return Ok(());
+            }
+            return Err("script_execution_failed");
+        }
+        Ok(())
     }
 }
 
@@ -359,7 +418,7 @@ fn decode_base64_bounded(encoded: &str, max_bytes: usize) -> HostResult<Vec<u8>>
 /// Match original ListenFree `decodePluginSource`: decode `gz_<base64-zlib>`
 /// compressed LX scripts into a strictly bounded 1 MiB buffer.
 fn decode_plugin_source(raw: &str) -> HostResult<Option<String>> {
-    let trimmed = raw.trim_start_matches('\u{feff}');
+    let trimmed = raw.trim_start_matches('\u{feff}').trim_start();
     let Some(rest) = trimmed.strip_prefix("gz_") else {
         return Ok(None);
     };
@@ -378,11 +437,25 @@ fn decode_plugin_source(raw: &str) -> HostResult<Option<String>> {
     Ok(Some(decoded))
 }
 
+fn skip_leading_line_comments(mut text: &str) -> &str {
+    for _ in 0..16 {
+        text = text.trim_start();
+        if let Some(rest) = text.strip_prefix("//") {
+            match rest.find('\n') {
+                Some(idx) => text = &rest[idx + 1..],
+                None => return "",
+            }
+        } else {
+            break;
+        }
+    }
+    text.trim_start()
+}
+
 fn script_info(script: &str) -> Value {
     let text = script.trim_start_matches('\u{feff}');
     let mut info = json!({"name":"","description":"","version":"","author":"","homepage":"","rawScript":text});
-    if let Some(header) = text
-        .trim_start()
+    if let Some(header) = skip_leading_line_comments(text)
         .strip_prefix("/*")
         .and_then(|s| s.split_once("*/").map(|(h, _)| h))
     {
@@ -452,6 +525,13 @@ fn run(input: &mut impl BufRead, out: &mut impl Write, isolation: &str) -> io::R
         write_packet(out, &json!({"type":"idle"}))?;
     }
 }
+fn is_supported_quality(q: &str) -> bool {
+    matches!(
+        q,
+        "128k" | "192k" | "320k" | "flac" | "flac24bit" | "hires" | "atmos" | "master"
+    )
+}
+
 fn sanitize_sources(raw: &Value) -> Option<serde_json::Map<String, Value>> {
     let sources = raw.as_object()?;
     if sources.is_empty() || sources.len() > 32 {
@@ -476,7 +556,16 @@ fn sanitize_sources(raw: &Value) -> Option<serde_json::Map<String, Value>> {
         let has_music_url = actions.iter().any(|a| a.as_str() == Some("musicUrl"));
         let qualitys = match obj.get("qualitys").filter(|v| !v.is_null()) {
             Some(q) => match q.as_array() {
-                Some(arr) => Value::Array(arr.clone()),
+                Some(arr) => {
+                    let clean_q: Vec<Value> = arr
+                        .iter()
+                        .take(32)
+                        .filter_map(Value::as_str)
+                        .filter(|s| is_supported_quality(s))
+                        .map(|s| Value::String(s.to_owned()))
+                        .collect();
+                    Value::Array(clean_q)
+                }
                 None => continue,
             },
             None if key == "local" || !has_music_url => Value::Array(Vec::new()),
@@ -573,5 +662,61 @@ mod tests {
         assert_eq!(info["name"], "Synthetic GZ");
         assert_eq!(info["version"], "2.1.0");
         assert!(decode_plugin_source("gz_!!!not-base64!!!").is_err());
+    }
+
+    #[test]
+    fn script_info_skips_leading_line_comments_and_supports_modern_qualities() {
+        let script = "// banner line 1\n// banner line 2\n/*\n * @name Commented Source\n * @version 3.0\n */\n";
+        let info = script_info(script);
+        assert_eq!(info["name"], "Commented Source");
+        assert_eq!(info["version"], "3.0");
+        let sanitized = sanitize_sources(&json!({
+            "wy": {
+                "type": "music",
+                "actions": ["musicUrl"],
+                "qualitys": ["128k", "320k", "flac", "flac24bit", "hires", "atmos", "master", "bogus"]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            sanitized["wy"]["qualitys"],
+            json!(["128k", "320k", "flac", "flac24bit", "hires", "atmos", "master"])
+        );
+    }
+
+    #[test]
+    fn host_propagates_init_failed_and_rejects_bad_http_url_without_killing_child() {
+        let mut host = Host::new().unwrap();
+        let packets = host
+            .execute(json!({
+                "type": "load",
+                "script": "lx.send(lx.EVENT_NAMES.inited, { status: false, message: '密钥已过期\\n' }).catch(()=>{});"
+            }))
+            .unwrap();
+        assert!(packets.iter().any(|p| p["type"] == "init_failed" && p["message"] == "密钥已过期"));
+
+        let mut host2 = Host::new().unwrap();
+        let init = host2
+            .execute(json!({
+                "type": "load",
+                "script": r#"
+                    lx.on('request', () => new Promise((resolve) => {
+                        lx.request('http://user:pass@example.com/bad', (err) => {
+                            if (err) resolve('https://example.com/ok.flac');
+                        });
+                    }));
+                    lx.send('inited', { sources: { kw: { type: 'music', actions: ['musicUrl'], qualitys: ['flac'] } } });
+                "#
+            }))
+            .unwrap();
+        assert!(init.iter().any(|p| p["type"] == "initialized"));
+        let res = host2
+            .execute(json!({
+                "type": "call",
+                "id": "r1",
+                "event": { "source": "kw", "action": "musicUrl", "info": { "type": "flac", "musicInfo": { "id": "1" } } }
+            }))
+            .unwrap();
+        assert!(res.iter().any(|p| p["type"] == "result" && p["value"] == "https://example.com/ok.flac"));
     }
 }

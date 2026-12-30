@@ -534,6 +534,8 @@ pub fn catalog_cover_url(raw: &str) -> Option<Url> {
                     | "p4.music.126.net"
                     | "p5.music.126.net"
                     | "p6.music.126.net"
+                    | "p7.music.126.net"
+                    | "p8.music.126.net"
             )
         ) && query.strip_prefix("param=").is_some_and(|dim| {
             dim.split_once('y').is_some_and(|(w, h)| {
@@ -562,22 +564,33 @@ pub fn catalog_cover_url(raw: &str) -> Option<Url> {
         | "p3.music.126.net"
         | "p4.music.126.net"
         | "p5.music.126.net"
-        | "p6.music.126.net" => {
+        | "p6.music.126.net"
+        | "p7.music.126.net"
+        | "p8.music.126.net" => {
             if path.split('/').filter(|s| !s.is_empty()).count() != 2 {
                 return None;
             }
         }
-        "img1.kuwo.cn" | "img2.kuwo.cn" | "img3.kuwo.cn" | "img4.kuwo.cn" => {
+        "img1.kuwo.cn"
+        | "img2.kuwo.cn"
+        | "img3.kuwo.cn"
+        | "img4.kuwo.cn"
+        | "kwcdn.kuwo.cn"
+        | "star.kuwo.cn"
+        | "artistpicserver.kuwo.cn" => {
             if !path.starts_with("/star/albumcover/")
                 && !path.starts_with("/star/userpl2015/")
                 && !path.starts_with("/star/starheads/")
+                && !path.starts_with("/star/upload/")
                 && !path.starts_with("/wmvpic/")
             {
                 return None;
             }
         }
         "y.gtimg.cn" => {
-            if !crate::catalog_fields::qq_cover_path(path) {return None;}
+            if !crate::catalog_fields::qq_cover_path(path) {
+                return None;
+            }
         }
         "i0.hdslb.com" | "i1.hdslb.com" | "i2.hdslb.com" | "i3.hdslb.com" => {
             let rest = path.strip_prefix("/bfs/")?;
@@ -601,8 +614,19 @@ pub fn catalog_cover_url(raw: &str) -> Option<Url> {
                 return None;
             }
         }
-        "d.musicapp.migu.cn" => {
+        "d.musicapp.migu.cn" | "cdnmusic.migu.cn" => {
             if !crate::catalog_fields::migu_cover_path(path) {
+                return None;
+            }
+        }
+        "is1-ssl.mzstatic.com"
+        | "is2-ssl.mzstatic.com"
+        | "is3-ssl.mzstatic.com"
+        | "is4-ssl.mzstatic.com"
+        | "is5-ssl.mzstatic.com" => {
+            if !path.starts_with("/image/thumb/")
+                || path.split('/').any(|seg| seg == "." || seg == "..")
+            {
                 return None;
             }
         }
@@ -638,10 +662,15 @@ pub(super) fn artwork(v: &Value) -> Option<String> {
                     | "p4.music.126.net"
                     | "p5.music.126.net"
                     | "p6.music.126.net"
+                    | "p7.music.126.net"
+                    | "p8.music.126.net"
                     | "img1.kuwo.cn"
                     | "img2.kuwo.cn"
                     | "img3.kuwo.cn"
                     | "img4.kuwo.cn"
+                    | "kwcdn.kuwo.cn"
+                    | "star.kuwo.cn"
+                    | "artistpicserver.kuwo.cn"
                     | "qpic.y.qq.com"
                     | "p.qpic.cn"
                     | "y.gtimg.cn"
@@ -653,6 +682,7 @@ pub(super) fn artwork(v: &Value) -> Option<String> {
                     | "imgessl.kugou.com"
                     | "c1.kgimg.com"
                     | "d.musicapp.migu.cn"
+                    | "cdnmusic.migu.cn"
             )
         )
         || url.port_or_known_default() != Some(80)
@@ -681,6 +711,78 @@ fn kuwo_short_cover(v: &Value, host: &str, prefix: &str) -> Option<String> {
     catalog_cover_url(&candidate).map(|u| u.to_string())
 }
 
+fn cover_referer_for(url: &Url) -> Option<&'static str> {
+    match url.host_str().unwrap_or("") {
+        h if h.ends_with(".hdslb.com") => Some("https://www.bilibili.com/"),
+        h if h.ends_with(".music.126.net") => Some("https://music.163.com/"),
+        "y.gtimg.cn" | "qpic.y.qq.com" | "p.qpic.cn" => Some("https://y.qq.com/"),
+        "imge.kugou.com" | "imgessl.kugou.com" | "c1.kgimg.com" => Some("https://www.kugou.com/"),
+        "d.musicapp.migu.cn" | "cdnmusic.migu.cn" => Some("https://music.migu.cn/"),
+        h if h.ends_with(".kuwo.cn") => Some("https://www.kuwo.cn/"),
+        _ => None,
+    }
+}
+
+async fn download_validated_cover(initial: Url) -> Result<Option<bytes::Bytes>, CatalogError> {
+    let mut current = initial;
+    for hop in 0..=3usize {
+        let mut req = client()?
+            .get(current.clone())
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            );
+        if let Some(referer) = cover_referer_for(&current) {
+            req = req.header("Referer", referer);
+        }
+        let mut response = req.send().await.map_err(|_| CatalogError::Network)?;
+        if response.status().is_redirection() {
+            if hop == 3 {
+                return Ok(None);
+            }
+            let Some(loc) = response
+                .headers()
+                .get(zed_reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Ok(None);
+            };
+            let Ok(joined) = current.join(loc) else {
+                return Ok(None);
+            };
+            let Some(validated) = catalog_cover_url(joined.as_str()) else {
+                return Ok(None);
+            };
+            current = validated;
+            continue;
+        }
+        if !response.status().is_success() {
+            return Ok(None);
+        }
+        let image_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !image_type.trim().to_ascii_lowercase().starts_with("image/")
+            || response
+                .content_length()
+                .is_some_and(|n| n > MAX_RESPONSE as u64)
+        {
+            return Ok(None);
+        }
+        let mut data = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| CatalogError::Network)? {
+            if chunk.len() > MAX_RESPONSE.saturating_sub(data.len()) {
+                return Err(CatalogError::Limit);
+            }
+            data.extend_from_slice(&chunk);
+        }
+        return Ok((!data.is_empty()).then(|| bytes::Bytes::from(data)));
+    }
+    Ok(None)
+}
+
 /// Scoped cover-only downloader used by the existing bounded image decoder
 /// and renderer cache. Do not use the generic online media URL client.
 pub async fn fetch_catalog_cover(raw: &str) -> Result<Option<bytes::Bytes>, CatalogError> {
@@ -688,48 +790,36 @@ pub async fn fetch_catalog_cover(raw: &str) -> Result<Option<bytes::Bytes>, Cata
     let Some(url) = catalog_cover_url(raw) else {
         return Ok(None);
     };
-    let referer = match url.host_str().unwrap_or("") {
-        h if h.ends_with(".hdslb.com") => Some("https://www.bilibili.com/"),
-        h if h.ends_with(".music.126.net") => Some("https://music.163.com/"),
-        "y.gtimg.cn" | "qpic.y.qq.com" | "p.qpic.cn" => Some("https://y.qq.com/"),
-        "imge.kugou.com" | "imgessl.kugou.com" | "c1.kgimg.com" => Some("https://www.kugou.com/"),
-        h if h.ends_with(".kuwo.cn") => Some("https://www.kuwo.cn/"),
-        _ => None,
-    };
     let _permit = GATE.acquire().await.map_err(|_| CatalogError::Network)?;
-    let mut req = client()?
-        .get(url)
-        .header(
-            "User-Agent",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        );
-    if let Some(referer) = referer {
-        req = req.header("Referer", referer);
+    if let Some(bytes) = download_validated_cover(url.clone()).await? {
+        return Ok(Some(bytes));
     }
-    let mut response = req.send().await.map_err(|_| CatalogError::Network)?;
-    if !response.status().is_success() {
-        return Ok(None);
-    }
-    let image_type = response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if !image_type.starts_with("image/")
-        || response
-            .content_length()
-            .is_some_and(|n| n > MAX_RESPONSE as u64)
+    // Kuwo's 120px -> 300px upgrade can occasionally 404 on older catalog entries;
+    // retry the verified 120px path once before giving up.
+    if url.host_str().is_some_and(|h| h.ends_with(".kuwo.cn"))
+        && url.path().contains("/star/albumcover/300/")
     {
-        return Ok(None);
-    }
-    let mut data = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| CatalogError::Network)? {
-        if chunk.len() > MAX_RESPONSE.saturating_sub(data.len()) {
-            return Err(CatalogError::Limit);
+        let fallback_str = url.as_str().replace("/star/albumcover/300/", "/star/albumcover/120/");
+        if let Some(fallback_url) = catalog_cover_url(&fallback_str) {
+            return download_validated_cover(fallback_url).await;
         }
-        data.extend_from_slice(&chunk);
     }
-    Ok((!data.is_empty()).then(|| bytes::Bytes::from(data)))
+    Ok(None)
+}
+
+/// Disk-cached + in-flight-coalesced variant of `fetch_catalog_cover` for UI
+/// cover lists (`ManagedImageKey::CatalogCover`) so scrolling 30-row search
+/// results does not re-download the same validated CDN artwork repeatedly.
+pub async fn fetch_catalog_cover_cached(raw: &str) -> Result<Option<bytes::Bytes>, CatalogError> {
+    let Some(url) = catalog_cover_url(raw) else {
+        return Ok(None);
+    };
+    let canonical = url.to_string();
+    let cache_key = format!("catalog:{canonical}");
+    crate::media::http_source::fetch_or_cache_cover_bytes(&cache_key, || {
+        fetch_catalog_cover(&canonical)
+    })
+    .await
 }
 
 fn item(provider: CatalogProvider, category: CatalogCategory, v: &Value) -> Option<CatalogItem> {
@@ -1006,7 +1096,9 @@ async fn kuwo_playlist_detail(item: &CatalogItem) -> Result<CatalogDetail, Catal
                 album_id: id(&r["albumid"]),
                 duration_ms: number(&r["duration"]).and_then(|s| s.checked_mul(1000)),
                 count: None,
-                artwork: artwork(&r["albumpic"]),
+                artwork: artwork(&r["albumpic"])
+                    .or_else(|| artwork(&r["hts_albumpic"]))
+                    .or_else(|| kuwo_short_cover(&r["web_albumpic_short"], "img4.kuwo.cn", "/star/albumcover/")),
             });
         }
         if a.len() < 100
@@ -1099,7 +1191,7 @@ fn parse_detail(item: &CatalogItem, data: &[u8]) -> Result<CatalogDetail, Catalo
     let total = number(&parent[total_key]).or(item.count);
     collection.count = total;
     collection.artwork = match (item.provider, item.category) {
-        (CatalogProvider::Kuwo, _) => artwork(&parent["hts_img"]),
+        (CatalogProvider::Kuwo, _) => artwork(&parent["hts_img"]).or_else(|| artwork(&parent["img"])),
         (_, CatalogCategory::Albums) => artwork(&parent["picUrl"]),
         (_, _) => artwork(&parent["coverImgUrl"]),
     }
@@ -1121,7 +1213,10 @@ fn parse_detail(item: &CatalogItem, data: &[u8]) -> Result<CatalogDetail, Catalo
                 album_id: Some(item.id.clone()),
                 duration_ms: number(&row["duration"]).and_then(|v| v.checked_mul(1000)),
                 count: None,
-                artwork: None,
+                artwork: artwork(&row["albumpic"])
+                    .or_else(|| artwork(&row["hts_albumpic"]))
+                    .or_else(|| kuwo_short_cover(&row["web_albumpic_short"], "img4.kuwo.cn", "/star/albumcover/"))
+                    .or_else(|| collection.artwork.clone()),
             };
             if track.album.is_empty() {
                 track.album = collection.title.clone();

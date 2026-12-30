@@ -218,7 +218,7 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Dropdown<T> {
         if menu_frame.animating { window.request_animation_frame(); }
         let theme = cx.global::<Theme>();
         let dark = if original {
-            crate::canvas_background::is_dark_canvas(cx)
+            crate::canvas_background::is_dark_theme(cx)
         } else {
             theme.background_primary.red * 0.2126
                 + theme.background_primary.green * 0.7152

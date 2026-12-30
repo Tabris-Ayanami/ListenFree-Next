@@ -33,7 +33,8 @@ fn first<'a>(v:&'a Value,keys:&[&str])->Option<&'a Value>{keys.iter().find_map(|
 fn first_text(v:&Value,keys:&[&str])->String{first(v,keys).map(catalog::text).unwrap_or_default()}
 fn first_id(v:&Value,keys:&[&str])->Option<String>{keys.iter().find_map(|k|numeric(&v[*k]))}
 fn first_hash(v:&Value,keys:&[&str])->Option<String>{keys.iter().filter_map(|k|v[*k].as_str()).find(|h|crate::catalog_fields::kugou_hash(h)).map(str::to_owned)}
-fn cover(v:&Value)->Option<String>{[v.get("imgurl"),v.get("AlbumImage"),v.get("Image"),v.pointer("/trans_param/union_cover")].into_iter().flatten().filter_map(Value::as_str).find_map(|raw|catalog::artwork(&Value::String(raw.replace("{size}","400"))))}
+pub(super) fn cover_value(v:&Value)->Option<String>{v.as_str().and_then(|raw|catalog::artwork(&Value::String(raw.replace("{size}","400"))))}
+fn cover(v:&Value)->Option<String>{[v.get("imgurl"),v.get("AlbumImage"),v.get("Image"),v.pointer("/trans_param/union_cover"),v.pointer("/trans_param/album_img"),v.get("sizable_cover")].into_iter().flatten().find_map(cover_value)}
 fn song(v:&Value,parent:Option<&CatalogItem>)->Option<CatalogItem>{
     let audio_id=first_id(v,&["Audioid","audio_id"]);let hash=first_hash(v,&["FileHash","hash"]);
     let fields=hash.and_then(|h|KugouFields::new(h,audio_id.clone(),first_id(v,&["MixSongID","mixsongid","album_audio_id"]),first_hash(v,&["HQFileHash","320hash"]),first_hash(v,&["SQFileHash","sqhash"]),first_hash(v,&["ResFileHash","reshash"])));

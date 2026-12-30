@@ -135,8 +135,8 @@ fn account_pill(
         .rounded_full()
         .border_1()
         // load-bearing color，同 sidebar_item：不设边框色 hover 就不生效
-        .border_color(theme.background_primary)
-        .bg(theme.background_primary)
+        .border_color(gpui::rgba(0x00000000))
+        .bg(gpui::rgba(0x00000000))
         .cursor_pointer()
         .flex()
         .items_center()
@@ -540,8 +540,19 @@ impl Sidebar {
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render = crate::tally_render(crate::RenderedView::Sidebar);
-        let theme = crate::ui::library::album_view::mosaic_host::chrome_theme(cx);
-        let sidebar_color = theme.background_primary; // projected canvas is transparent over its optical underlay
+        let mosaic = crate::ui::library::album_view::mosaic_host::mosaic_active(cx);
+        let artist_bg = crate::ui::library::artist_detail_view::artist_backdrop_active(cx);
+        let canvas_active = meliora_ui_core::canvas_background::active(cx);
+        let theme = if mosaic || artist_bg {
+            crate::ui::library::album_view::mosaic_host::chrome_theme(cx)
+        } else {
+            meliora_ui_core::canvas_background::glass_theme(cx).clone()
+        };
+        let sidebar_color = if mosaic || artist_bg || canvas_active {
+            gpui::rgba(0x00000000)
+        } else {
+            theme.background_primary
+        };
         let current_view = self.nav_model.read(cx).current();
         let two_column = two_column_enabled(cx);
 
@@ -694,8 +705,6 @@ impl Render for Sidebar {
 
         // ListenFree primary navigation order: 发现 / 歌单 / 电台 / 歌曲 / 专辑 / 艺术家 / 我的收藏.
         let settings_open = *cx.global::<Models>().settings_open.read(cx);
-        let mosaic = crate::ui::library::album_view::mosaic_host::mosaic_active(cx);
-        let artist_bg = crate::ui::library::artist_detail_view::artist_backdrop_active(cx);
         #[cfg(feature = "kugou")]
         let float_over_content =
             !mosaic && (settings_open || current_view.draws_under_playback_island());
@@ -791,28 +800,19 @@ impl Render for Sidebar {
         // 216px expanded / 76px collapsed, no hard 1px solid divider line).
         use meliora_ui_core::{canvas_background as canvas, glass::Material};
         let optical = canvas::artwork_panel_glass(cx);
-        let dark_shell = {
-            let bg = cx.global::<Theme>().background_primary;
-            0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
-        };
+        let dark_shell = canvas::is_dark_theme(cx);
         let tint = if artist_bg {
             gpui::rgba(0x10182038)
-        } else if optical {
-            Material::Panel.tint_color(canvas::glass_theme(cx).background_secondary)
+        } else if dark_shell {
+            gpui::rgba(0x12_18_22_8c)
         } else {
-            canvas::sidebar_tint(cx).unwrap_or_else(|| {
-                if dark_shell {
-                    gpui::rgba(0x141c241f)
-                } else {
-                    gpui::rgba(0xffffff24)
-                }
-            })
+            gpui::rgba(0xf8_fa_fc_bc)
         };
         let sidebar_content = div().relative().w(animated_width).h_full()
-            .when(artist_bg || canvas::active(cx) || !mosaic, |el| el.child(
+            .when(artist_bg || canvas_active || !mosaic, |el| el.child(
                 div().absolute().top(px(-listenfree_navigation::TOOLBAR_HEIGHT))
                     .left_0().right_0().bottom_0()
-                    .when(artist_bg || optical, |d| d.backdrop_filter(Material::Panel.filters()))
+                    .when(artist_bg || optical || canvas_active, |d| d.backdrop_filter(Material::Panel.filters()))
                     .bg(tint)
             ))
             .child(sidebar_content);
@@ -820,7 +820,7 @@ impl Render for Sidebar {
             .w(animated_width)
             .h_full()
             .flex_shrink_0()
-            .when(!mosaic && !artist_bg && !canvas::active(cx), |el| el.bg(theme.background_primary))
+            .when(!mosaic && !artist_bg && !canvas_active, |el| el.bg(theme.background_primary))
             .child(sidebar_content)
             .into_any_element()
     }

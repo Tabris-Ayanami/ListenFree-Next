@@ -109,7 +109,7 @@ pub(super) fn action_pill(
     is_dark: bool,
     enabled: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    let idle_text = rgb(if is_dark { 0xf2f5f7 } else { 0x20262b });
+    let idle_text = rgb(if is_dark { 0xf2f5f7 } else { 0x161d26 });
     let hover_bg = glass::pill_hover_tint(is_dark, false);
     let active_bg = glass::pill_tint(is_dark, true);
     let rim = glass::rim_border(is_dark);
@@ -839,7 +839,7 @@ impl OriginalSettings {
                 d.child(
                     div()
                         .text_size(px(11.))
-                        .text_color(rgb(p.canvas_secondary_rgb))
+                        .text_color(rgb(p.card_secondary_rgb))
                         .child(note),
                 )
             })
@@ -1049,7 +1049,7 @@ impl OriginalSettings {
             preview,
             true,
             TransferLocale::from_is_chinese(chinese),
-            TransferTheme::from_dark_mode(meliora_ui_core::canvas_background::is_dark_canvas(cx)),
+            TransferTheme::from_dark_mode(meliora_ui_core::canvas_background::is_dark_theme(cx)),
             s.interface.reduced_motion,
             if s.interface.motion_style.is_bright(){TransferMotionStyle::Bright}else{TransferMotionStyle::Elegant},
         );
@@ -1214,7 +1214,7 @@ impl OriginalSettings {
               .flex().flex_col().gap(px(12.))
               .on_action(cx.listener(|this,_:&crate::ui::global_actions::CloseWindow,window,cx|this.close_manual_transfer(window,cx)))
               .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child(title.get(chinese)))
-              .child(div().text_size(px(13.)).text_color(rgb(p.canvas_secondary_rgb)).child(L("系统文件选择器不可用。请输入本机 JSON 文件的绝对路径。","The system file chooser is unavailable. Enter the absolute path of a local JSON file.").get(chinese)))
+              .child(div().text_size(px(13.)).text_color(rgb(p.card_secondary_rgb)).child(L("系统文件选择器不可用。请输入本机 JSON 文件的绝对路径。","The system file chooser is unavailable. Enter the absolute path of a local JSON file.").get(chinese)))
               .child(manual.input.clone())
               .when(!manual.error.is_empty(),|d|d.child(div().text_size(px(12.)).text_color(rgb(if p.is_dark { 0xff9a96 } else { 0xc74452 })).child(manual.error.clone())))
               .child(div().flex().justify_end().gap(px(10.))
@@ -2383,7 +2383,7 @@ impl OriginalSettings {
             slider.into_any_element()
         } else {
             div().w_full().flex().flex_col().items_end().child(slider)
-                .child(div().text_size(px(10.)).text_color(rgb(p.canvas_secondary_rgb))
+                .child(div().text_size(px(10.)).text_color(rgb(p.card_secondary_rgb))
                     .child(if kind==OriginalSliderKind::BackgroundBlur && background==BackgroundType::Color { L("纯色无需模糊", "No blur for solid color").get(zh(s)) } else {L("待接入", "Not implemented").get(zh(s))})).into_any_element()
         }
     }
@@ -2441,7 +2441,7 @@ impl OriginalSettings {
             });
             return div().flex().flex_col().items_end().child(picker)
                 .when(self.output_failed, |d| d.child(
-                    div().text_size(px(10.)).text_color(rgb(p.canvas_secondary_rgb))
+                    div().text_size(px(10.)).text_color(rgb(p.card_secondary_rgb))
                         .child(L("无法读取设备列表", "Could not read output devices").get(chinese))))
                 .into_any_element();
         }
@@ -2473,7 +2473,7 @@ impl OriginalSettings {
                 .backdrop_filter(Material::GlassControl.filters())
                 .bg(glass::pill_tint(p.is_dark, false))
                 .border_1().border_color(glass::rim_border(p.is_dark))
-                .text_size(px(11.)).text_color(rgb(p.canvas_text_rgb))
+                .text_size(px(11.)).text_color(rgb(p.card_text_rgb))
                 .opacity(0.48)
                 .child(label).into_any_element();
         }
@@ -2567,7 +2567,7 @@ impl OriginalSettings {
         if let Some(value) = info {
             return div()
                 .text_size(px(12.))
-                .text_color(rgb(p.canvas_secondary_rgb))
+                .text_color(rgb(p.card_secondary_rgb))
                 .child(value)
                 .into_any_element();
         }
@@ -2621,7 +2621,7 @@ impl OriginalSettings {
                 .backdrop_filter(Material::GlassControl.filters())
                 .bg(glass::pill_tint(p.is_dark, false))
                 .border_1().border_color(glass::rim_border(p.is_dark))
-                .text_size(px(11.)).text_color(rgb(p.canvas_text_rgb))
+                .text_size(px(11.)).text_color(rgb(p.card_text_rgb))
                 .opacity(0.48)
                 .child(L("模糊背景", "Blurred artwork").get(chinese)).into_any_element();
         }
@@ -2633,7 +2633,7 @@ impl OriginalSettings {
                 .backdrop_filter(Material::GlassControl.filters())
                 .bg(glass::pill_tint(p.is_dark, false))
                 .border_1().border_color(glass::rim_border(p.is_dark))
-                .text_size(px(11.)).text_color(rgb(p.canvas_text_rgb))
+                .text_size(px(11.)).text_color(rgb(p.card_text_rgb))
                 .opacity(0.48)
                 .child(label.get(chinese)).into_any_element();
         }
@@ -2705,7 +2705,7 @@ impl OriginalSettings {
                         .py(px(6.))
                         .rounded(px(8.))
                         .border_1()
-                        .border_color(rgba(p.divider_rgba))
+                        .border_color(rgba(if p.is_dark { 0xffffff_2e } else { 0x1c2630_24 }))
                         .opacity(0.65)
                         .child(if initial.is_empty() {
                             pending.to_owned()
@@ -2729,7 +2729,7 @@ impl OriginalSettings {
             .items_center()
             .gap(px(4.))
             .text_size(px(11.))
-            .text_color(rgb(p.canvas_secondary_rgb))
+            .text_color(rgb(p.card_secondary_rgb))
             .child(disabled)
             .when(!hint.is_empty(), |d| d.tooltip(build_tooltip(hint)))
             .into_any_element()
@@ -2761,13 +2761,13 @@ impl OriginalSettings {
                         div()
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(p.canvas_text_rgb))
+                            .text_color(rgb(p.card_text_rgb))
                             .child(title.into()),
                     )
                     .child(
                         div()
                             .text_size(px(10.))
-                            .text_color(rgb(p.canvas_secondary_rgb))
+                            .text_color(rgb(p.card_secondary_rgb))
                             .child(detail.into()),
                     ),
             )
@@ -2785,9 +2785,10 @@ impl OriginalSettings {
 }
 impl Render for OriginalSettings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = SettingsShellPalette::for_theme(meliora_ui_core::canvas_background::is_dark_canvas(
-            cx,
-        ));
+        let p = SettingsShellPalette::for_theme_and_canvas(
+            meliora_ui_core::canvas_background::is_dark_theme(cx),
+            meliora_ui_core::canvas_background::is_dark_canvas(cx),
+        );
         let s = self.settings.read(cx).clone();
         let chinese = zh(&s);
         if self.category!=SettingsCategory::Appearance||s.interface.background_mode!=BackgroundMode::Wallpaper{
@@ -2822,7 +2823,7 @@ impl Render for OriginalSettings {
                 .py(px(2.))
                 .rounded(px(18.))
                 .backdrop_filter(Material::GlassCard.filters())
-                .bg(Material::GlassCard.tint(p.panel_rgba))
+                .bg(Material::GlassCard.tint(p.card_panel_rgba))
                 .border_1()
                 .border_color(glass::rim_border(p.is_dark))
                 .shadow(vec![glass::contact_shadow(p.is_dark)])
@@ -2904,7 +2905,7 @@ impl Render for OriginalSettings {
                         .px(px(16.))
                         .rounded(px(18.))
                         .backdrop_filter(Material::GlassCard.filters())
-                        .bg(Material::GlassCard.tint(p.panel_rgba))
+                        .bg(Material::GlassCard.tint(p.card_panel_rgba))
                         .border_1()
                         .border_color(rim)
                         .shadow(vec![glass::contact_shadow(dark)])
@@ -2928,14 +2929,14 @@ impl Render for OriginalSettings {
                                             div()
                                                 .text_size(px(13.))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(p.canvas_text_rgb))
+                                                .text_color(rgb(p.card_text_rgb))
                                                 .truncate()
                                                 .child(title),
                                         )
                                         .child(
                                             div()
                                                 .text_size(px(10.))
-                                                .text_color(rgb(p.canvas_secondary_rgb))
+                                                .text_color(rgb(p.card_secondary_rgb))
                                                 .truncate()
                                                 .child(r.detail.get(chinese)),
                                         ),
@@ -2956,7 +2957,7 @@ impl Render for OriginalSettings {
                                         .border_1()
                                         .border_color(rim)
                                         .shadow(vec![glass::pill_shadow(dark)])
-                                        .text_color(rgb(p.canvas_text_rgb))
+                                        .text_color(rgb(p.card_text_rgb))
                                         .hover(move |s| s.bg(hover_bg).border_color(rim))
                                         .active(move |s| s.bg(active_bg))
                                         .flex()
