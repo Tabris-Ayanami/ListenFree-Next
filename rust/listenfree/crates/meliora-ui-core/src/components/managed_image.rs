@@ -261,6 +261,10 @@ impl ManagedImageKey {
 /// 常规封面活动瓦片上限（从旧版 32 缩减为 16）：直接削减一半常驻显存瓦片开销，
 /// 保持足够的视口滚动复用能力，同时将非活动瓦片更快推进回收漏斗。
 const RENDER_CACHE_MAX: usize = 16;
+// A Large cover at 150% scale is 960x960, about 3.5 MiB. Limit retained
+// pixels independently of the number of tiny thumbnails. Displayed images
+// keep their own Arc and are never resampled to meet this cache budget.
+const RENDER_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// 所有 `ManagedImage` 元素共享的有界已解码封面集合。按 (源, thumb 尺寸) 为键，因为 72px
 /// 表格行与 256px 网格瓦片是不同的解码。缓存瓦片只经 `queue_tile_drop` +
@@ -275,6 +279,29 @@ struct RenderCacheKey {
     thumb: u32,
     revision: u64,
 }
+
+// The card and its reflection can miss the LRU in the same layout pass.
+// Share the actual RenderImage (including its GPU tile identity). A cancelled
+// initializer leaves OnceCell empty so another live subscriber can take over.
+type DecodeCell = tokio::sync::OnceCell<Option<Arc<RenderImage>>>;
+
+#[derive(Default)]
+struct PendingDecodes(FxHashMap<RenderCacheKey, std::sync::Weak<DecodeCell>>);
+
+impl PendingDecodes {
+    fn join(&mut self, key: RenderCacheKey) -> Arc<DecodeCell> {
+        if let Some(cell) = self.0.get(&key).and_then(std::sync::Weak::upgrade) {
+            return cell;
+        }
+        self.0.retain(|_, cell| cell.strong_count() > 0);
+        let cell = Arc::new(DecodeCell::new());
+        self.0.insert(key, Arc::downgrade(&cell));
+        cell
+    }
+}
+
+static PENDING_DECODES: LazyLock<Mutex<PendingDecodes>> = LazyLock::new(Mutex::default);
+
 static LOCAL_ARTWORK_REVISION: AtomicU64=AtomicU64::new(0);
 /// Bumped on actual library changes or explicit local artwork writes. Only
 /// local identities use it; remote/bundled images and zero-change scans keep
@@ -291,6 +318,7 @@ impl RenderCacheKey {
     }
 }
 
+#[derive(Default)]
 struct RenderCache {
     cache: FxHashMap<RenderCacheKey, (Arc<RenderImage>, u64)>,
     usage: VecDeque<RenderCacheKey>,
@@ -302,13 +330,7 @@ struct RenderCache {
 /// 锁住 `RENDER_CACHE`，首次使用时初始化。
 fn lock_render_cache() -> MutexGuard<'static, RenderCache> {
     RENDER_CACHE
-        .get_or_init(|| {
-            Mutex::new(RenderCache {
-                cache: FxHashMap::default(),
-                usage: VecDeque::new(),
-                bytes: 0,
-            })
-        })
+        .get_or_init(Mutex::default)
         .lock_recovered()
 }
 
@@ -319,8 +341,10 @@ fn try_lock_render_cache() -> Option<MutexGuard<'static, RenderCache>> {
 
 /// 已解码封面的 RGBA 占用估算字节数。
 pub fn image_bytes(image: &RenderImage) -> u64 {
-    let size = image.size(0);
-    (size.width.0 as u64) * (size.height.0 as u64) * 4
+    (0..image.frame_count())
+        .filter_map(|frame| image.as_bytes(frame))
+        .map(|pixels| pixels.len() as u64)
+        .sum()
 }
 
 /// 已解码封面 LRU 的活动占用（MiB）。由 [mem] 周期探针上报。
@@ -482,20 +506,31 @@ pub fn funnel_pending_detail() -> (u64, u64, u64) {
         return (0, 0, TILE_DROP_STATS.pushed_large.load(Ordering::Relaxed));
     };
     let queue = queue.lock_recovered();
+    let (bytes, large) = pending_pixels(&queue);
+    (
+        bytes / (1024 * 1024),
+        large,
+        TILE_DROP_STATS.pushed_large.load(Ordering::Relaxed),
+    )
+}
+
+// Multiple elements can release the same image. Count unique pixel buffers,
+// not references. The queue may still overlap live views or the LRU.
+fn pending_pixels(queue: &[PendingTileDrop]) -> (u64, u64) {
+    let mut seen = rustc_hash::FxHashSet::default();
     let mut bytes = 0u64;
     let mut large = 0u64;
     for entry in queue.iter() {
+        if !seen.insert(entry.image.id) {
+            continue;
+        }
         let entry_bytes = image_bytes(&entry.image);
         bytes = bytes.saturating_add(entry_bytes);
         if entry_bytes >= LARGE_IMAGE_BYTES {
             large += 1;
         }
     }
-    (
-        bytes / (1024 * 1024),
-        large,
-        TILE_DROP_STATS.pushed_large.load(Ordering::Relaxed),
-    )
+    (bytes, large)
 }
 
 /// 进程级内存压力旗标（0 = 正常，1 = private commit 越过软顶），由 `[mem]` 探针置位并按
@@ -613,6 +648,11 @@ pub fn drain_pending_tile_drops(cx: &mut App) {
     let now = Instant::now();
     let (ready, young) = {
         let mut queue = queue.lock_recovered();
+        // Playback can call this at 30 Hz. Keep young entries in place until
+        // a deadline actually expires instead of repartitioning on every tick.
+        if !queue.iter().any(|entry| entry.due <= now) {
+            return;
+        }
         partition_ready(queue.drain(..).collect(), now)
     };
 
@@ -695,10 +735,23 @@ fn render_cache_try_lookup(cache_key: &RenderCacheKey) -> Option<Arc<RenderImage
     Some(hit)
 }
 
-fn render_cache_insert(cache_key:RenderCacheKey, image: Arc<RenderImage>) {
+fn render_cache_insert(cache_key: RenderCacheKey, image: Arc<RenderImage>) {
+    store_cover(&mut lock_render_cache(), cache_key, image, queue_tile_drop);
+}
+
+fn store_cover(
+    cache: &mut RenderCache,
+    cache_key: RenderCacheKey,
+    image: Arc<RenderImage>,
+    mut retire: impl FnMut(RenderCacheKey, Arc<RenderImage>),
+) {
     let new_bytes = image_bytes(&image);
 
-    let mut cache = lock_render_cache();
+    if new_bytes > RENDER_CACHE_BYTES {
+        // A single large request must not flush all the small, reusable tiles.
+        retire(cache_key, image);
+        return;
+    }
 
     // 替换已有条目（可能是并发元素解码出来的），或预算满后逐出最久未用槽位。两条路径都把
     // 被丢弃的图像排进图集瓦片回收——这是缓存瓦片的唯一回收路径（单一持有者），所以每张图
@@ -706,16 +759,18 @@ fn render_cache_insert(cache_key:RenderCacheKey, image: Arc<RenderImage>) {
     if let Some((old_image, old_bytes)) = cache.cache.insert(cache_key.clone(), (image, new_bytes))
     {
         cache.bytes = cache.bytes.saturating_sub(old_bytes) + new_bytes;
-        queue_tile_drop(cache_key, old_image);
+        retire(cache_key, old_image);
     } else {
         cache.bytes += new_bytes;
         cache.usage.push_back(cache_key);
-        if cache.usage.len() > RENDER_CACHE_MAX
-            && let Some(oldest) = cache.usage.pop_front()
-            && let Some((image, bytes)) = cache.cache.remove(&oldest)
-        {
+    }
+    while cache.usage.len() > RENDER_CACHE_MAX || cache.bytes > RENDER_CACHE_BYTES {
+        let Some(oldest) = cache.usage.pop_front() else {
+            break;
+        };
+        if let Some((image, bytes)) = cache.cache.remove(&oldest) {
             cache.bytes = cache.bytes.saturating_sub(bytes);
-            queue_tile_drop(oldest, image);
+            retire(oldest, image);
         }
     }
 }
@@ -733,7 +788,30 @@ impl ManagedImageKey {
         thumb_size: u32,
         cache: ImageCacheMode,
     ) -> anyhow::Result<Option<Arc<RenderImage>>> {
-        let revision=revision_for(self);
+        let revision = revision_for(self);
+        if cache == ImageCacheMode::RenderCache {
+            let key = RenderCacheKey {
+                key: self.clone(),
+                thumb: thumb_size,
+                revision,
+            };
+            let cell = PENDING_DECODES.lock_recovered().join(key);
+            let result = cell
+                .get_or_try_init(|| self.retrieve_at_revision(pool, thumb_size, cache, revision))
+                .await?;
+            return Ok(result.clone());
+        }
+        self.retrieve_at_revision(pool, thumb_size, cache, revision)
+            .await
+    }
+
+    async fn retrieve_at_revision(
+        &self,
+        pool: SqlitePool,
+        thumb_size: u32,
+        cache: ImageCacheMode,
+        revision: u64,
+    ) -> anyhow::Result<Option<Arc<RenderImage>>> {
         let backdrop_target = match cache {
             ImageCacheMode::RenderCache => {
                 // 硬不变量：RenderCache 模式必须带非零 thumb。构造器默认
@@ -1004,7 +1082,7 @@ type ImageBridge = Arc<OnceLock<Option<Arc<RenderImage>>>>;
 /// 解码结果的缓存去向（[`ManagedImageKey::retrieve`] 第三参）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ImageCacheMode {
-    /// 常规封面：进共享的 `RENDER_CACHE`（16 条 LRU，条目 ≤512px）。
+    /// 常规封面按条目数和解码后的像素字节数同时限制。
     RenderCache,
     /// 解码即弃：一次性图像（取色等从不绘制的用途）——像素只被调用方
     /// 短暂持有，零缓存条目、零图集瓦片。
@@ -1929,6 +2007,75 @@ mod tests {
             thumb,
             revision:0,
         }
+    }
+
+    #[tokio::test]
+    async fn simultaneous_cover_and_reflection_share_one_tile_and_release_the_cell() {
+        let mut pending = PendingDecodes::default();
+        let card = pending.join(key(1, 960));
+        let reflection = pending.join(key(1, 960));
+        assert!(!Arc::ptr_eq(&card, &pending.join(key(1, 72))));
+        let mut revised = key(1, 960);
+        revised.revision = 1;
+        assert!(!Arc::ptr_eq(&card, &pending.join(revised)));
+        let (a, b) = tokio::join!(
+            card.get_or_init(|| async { Some(test_image()) }),
+            reflection.get_or_init(|| async { Some(test_image()) })
+        );
+        assert!(Arc::ptr_eq(a.as_ref().unwrap(), b.as_ref().unwrap()));
+        let weak = Arc::downgrade(a.as_ref().unwrap());
+        drop((card, reflection));
+        assert!(weak.upgrade().is_none());
+        assert!(pending.join(key(1, 960)).get().is_none());
+        assert_eq!(pending.0.len(), 1);
+    }
+
+    #[test]
+    fn cover_lru_limits_pixels_and_count_without_invalidating_visible_images() {
+        let mut cache = RenderCache::default();
+        let mut retired = Vec::new();
+        let mut insert = |id, image| {
+            store_cover(&mut cache, key(id, 960), image, |key, _| retired.push(key));
+        };
+        let visible = test_image();
+        insert(1, visible.clone());
+        for i in 2..=17 {
+            insert(i, test_image());
+        }
+        for i in 18..=22 {
+            insert(
+                i,
+                Arc::new(RenderImage::new(smallvec![Frame::new(RgbaImage::new(
+                    960, 960
+                ))])),
+            );
+        }
+        assert!(retired[0] == key(1, 960));
+        assert_eq!(image_bytes(&visible), 16);
+        assert_eq!(cache.cache.len(), 4);
+        assert_eq!(cache.bytes, 4 * 960 * 960 * 4);
+        assert_eq!(retired.len(), 18);
+    }
+
+    #[test]
+    fn pending_bytes_count_duplicate_holders_only_once() {
+        let image = test_image();
+        let drop_entry = |image| PendingTileDrop {
+            image,
+            key: key(1, 72),
+            due: Instant::now(),
+        };
+        let queue = [
+            drop_entry(image.clone()),
+            drop_entry(image),
+            drop_entry(test_image()),
+        ];
+        assert_eq!(pending_pixels(&queue), (32, 0));
+        let animation = RenderImage::new(smallvec![
+            Frame::new(RgbaImage::new(2, 2)),
+            Frame::new(RgbaImage::new(3, 3)),
+        ]);
+        assert_eq!(image_bytes(&animation), 52);
     }
 
     /// `RENDER_CACHE` 的替身：把缓存键映射到它服务的 Arc。这里持有克隆是在模拟真实缓存——

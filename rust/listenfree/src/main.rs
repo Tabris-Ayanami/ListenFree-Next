@@ -59,71 +59,56 @@ extern crate mimalloc as _;
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// 把 mimalloc 的 purge delay 设为程序默认 0：释放的页立即去提交，而不是等出厂
-/// 延迟，从而压低交互内存峰值（重度浏览点击会话实测 468 -> 407 MB）。该选项必须
-/// 经 C API 设置，因为进程启动后无法再注入环境变量。`purge_delay` 在内置 v3
-/// mimalloc 树（libmimalloc-sys 0.1.49）的枚举里位于下标 15；出厂默认 10 ms 兼作
-/// 合理性校验，这样未来枚举重排时会安全失败，而不是误改无关选项。
 #[cfg(not(test))]
-fn tune_mimalloc_purge_delay() {
-    use std::ffi::{c_int, c_long};
-
-    unsafe extern "C" {
-        fn mi_option_get(option: c_int) -> c_long;
-        fn mi_option_set(option: c_int, value: c_long);
-    }
-
-    const MI_OPTION_PURGE_DELAY: c_int = 15;
-    // 头注释声称默认 10 ms，但 v3 的 options.c 表实际发的是 1000 ms。
-    const PURGE_DELAY_FACTORY_DEFAULT: c_long = 1000;
-    unsafe {
-        if mi_option_get(MI_OPTION_PURGE_DELAY) != PURGE_DELAY_FACTORY_DEFAULT {
-            return;
-        }
-        mi_option_set(MI_OPTION_PURGE_DELAY, 0);
-        let applied = mi_option_get(MI_OPTION_PURGE_DELAY);
-        meliora_core::MIMALLOC_PURGE_DELAY_APPLIED
-            .store(applied == 0, std::sync::atomic::Ordering::Relaxed);
-    }
+#[derive(Default)]
+struct AllocatorTuning {
+    immediate_purge: bool,
+    commit_on_demand: bool,
 }
 
-/// 让空闲页空间尽早去提交，而不是滞留在 arena 里：v3 的 `page_reset` 在每次释放时
-/// 把页空间重置给 OS，`abandoned_page_purge` 在线程抛弃某页的瞬间就 purge 它。只有
-/// `purge_delay = 0` 时，收集器仍只在 5 分钟一次的强制 collect 才 purge，于是两次
-/// collect 之间会停着几十 MB「已提交但空闲」的 arena。内置的 v3 树不导出
-/// `mi_option_get_name`，所以这两个选项只能按枚举下标寻址（v3 表里 page_reset = 10、
-/// abandoned_page_purge = 11；由 `tune_mimalloc_purge_delay` 的锚点间接验证：
-/// purge_delay 在下标 15、出厂默认 1000，据此钉死表布局）。故障安全：回读值不符就
-/// 把旗标置 off，并由探针上报。旗标本体住 meliora-core（R35 spike 随 RUNTIME 下沉）。
 #[cfg(not(test))]
-fn tune_mimalloc_page_reset() {
+static ALLOCATOR_TUNING: std::sync::OnceLock<AllocatorTuning> = std::sync::OnceLock::new();
+
+/// libmimalloc-sys 0.1.49 ships mimalloc v3.3.2. The public API exposes
+/// numeric options, but the Rust bindings do not name these two v3 options.
+/// Do not write through a guessed index when the linked version changes.
+#[cfg(not(test))]
+fn tune_mimalloc() -> AllocatorTuning {
     use std::ffi::{c_int, c_long};
 
     unsafe extern "C" {
+        fn mi_version() -> c_int;
         fn mi_option_get(option: c_int) -> c_long;
         fn mi_option_set(option: c_int, value: c_long);
     }
 
-    const MI_OPTION_PAGE_RESET: c_int = 10;
-    const MI_OPTION_ABANDONED_PAGE_PURGE: c_int = 11;
-    // 幂等闸：本函数设计为每进程一次（main_inner）；二次调用会把已置 1/1 的
-    // 选项回读判成「未应用」而把旗标打回 false（探针误报 page_reset0=false，
-    // R30 main.rs 深审）。旗标已真即幂等退出。
-    if meliora_core::MIMALLOC_PAGE_RESET_APPLIED.load(std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    // 两者出厂都是禁用；回读非零说明表布局与预期不符，改动它会误伤无关选项。
-    let mut applied = unsafe { mi_option_get(MI_OPTION_PAGE_RESET) } == 0
-        && unsafe { mi_option_get(MI_OPTION_ABANDONED_PAGE_PURGE) } == 0;
-    if applied {
-        unsafe {
-            mi_option_set(MI_OPTION_PAGE_RESET, 1);
-            mi_option_set(MI_OPTION_ABANDONED_PAGE_PURGE, 1);
+    // c_src/mimalloc/v3/include/mimalloc.h, mi_option_t.
+    const MI_VERSION: c_int = 30302;
+    const PURGE_DELAY: c_int = 15;
+    const PAGE_COMMIT_ON_DEMAND: c_int = 40;
+    // SAFETY: The allocator linked into this binary exports these C functions.
+    // Validate the exact version before using its enum and read back the result.
+    unsafe {
+        if mi_version() != MI_VERSION {
+            return AllocatorTuning::default();
         }
-        applied = unsafe { mi_option_get(MI_OPTION_PAGE_RESET) } == 1
-            && unsafe { mi_option_get(MI_OPTION_ABANDONED_PAGE_PURGE) } == 1;
+        if mi_option_get(PURGE_DELAY) == 1000 && std::env::var_os("MIMALLOC_PURGE_DELAY").is_none()
+        {
+            mi_option_set(PURGE_DELAY, 0);
+        }
+        // On Windows commit medium pages incrementally as slots are needed.
+        // Small pages and allocations that fill a page keep their usual path.
+        if cfg!(windows)
+            && std::env::var_os("MIMALLOC_PAGE_COMMIT_ON_DEMAND").is_none()
+            && mi_option_get(PAGE_COMMIT_ON_DEMAND) == 0
+        {
+            mi_option_set(PAGE_COMMIT_ON_DEMAND, 1);
+        }
+        AllocatorTuning {
+            immediate_purge: mi_option_get(PURGE_DELAY) == 0,
+            commit_on_demand: mi_option_get(PAGE_COMMIT_ON_DEMAND) == 1,
+        }
     }
-    meliora_core::MIMALLOC_PAGE_RESET_APPLIED.store(applied, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// 累计 kernel+user CPU 时间（100ns 单位）。与 `[mem]` 探针配套：跨采样
@@ -669,7 +654,7 @@ fn spawn_memory_probe() {
         // p50/p99/max、超 8/16/33ms 计数、合并的 invalidation 数、dirty→
         // draw 延迟），作为渲染优化的测量基线。空闲 UI 不产生帧：frames
         // 长期偏高 = notify 泄漏/无谓重绘，本探针兼任其检测器。环形缓冲
-        // 有界（16MiB），无驻留风险；MELIORA_FRAME_TRACE=0 关闭。
+        // 最多保留 32768 帧，MELIORA_FRAME_TRACE=0 关闭。
         // 首个 [frame] 行最早出现在启动后 ~90s（60s 延迟 + 30s 首
         // 个聚合窗口），更早检查日志看到零行不是探针失效。
         let frame_trace = env_override("MELIORA_FRAME_TRACE", 1) != 0;
@@ -686,7 +671,8 @@ fn spawn_memory_probe() {
             if frame_trace {
                 log_frame_aggregate(&mut frame_collector);
             }
-            let (private, working) = meliora_core::process_memory_mb();
+            let memory = meliora_core::process_memory_snapshot_mb();
+            let (private, working) = (memory.private_commit, memory.working_set);
             // 全机逻辑核归一的进程 CPU 占用（千分比）。用千分比而不是百分比：
             // 16 核 × 30 s 归一化下 1% = 480 ms 核心时间，而本应用的全部工作
             // 区间都在 1% 以下（一条背景重管线 570 ms 单线程 ≈ 0.2%；该数字是
@@ -724,10 +710,10 @@ fn spawn_memory_probe() {
             let (backdrop_cache_entries, backdrop_cache_mb) =
                 crate::ui::components::managed_image::backdrop_cache_stats();
             let (mi_commit_mb, mi_rss_mb) = mimalloc_memory_mb();
-            // mi_process_info 的 commit 只是镜像 OS 电荷（它由
-            // GetProcessMemoryInfo 回填），所以真正的 mimalloc 记账来自 stats API：
-            // heap = 分配器拥有的量，non-heap = 驱动/D3D/图集/栈的提交。
-            let heap_committed_mb = meliora_core::mimalloc_stats::committed_mb().unwrap_or(mi_commit_mb);
+            // mi_process_info on Windows mirrors the process commit charge.
+            // If allocator stats are unavailable, omit both derived fields.
+            let heap_committed_mb = meliora_core::mimalloc_stats::committed_mb();
+            let outside_mimalloc_mb = heap_committed_mb.map(|heap| private.saturating_sub(heap));
             // 每第 10 次采样（~5 分钟）强制一次完整 purge，并记录它换回多少：
             // 大量回收 = 空闲页碎片，约 0 = 增长是实时数据、泄漏是真的。
             tick_count += 1;
@@ -884,10 +870,9 @@ fn spawn_memory_probe() {
                 tracing::warn!(
                     step_mb = delta,
                     private_mb = private,
-                    // 堆/非堆拆分同 periodic 行的口径：异常的步子落在哪一侧
-                    // 一眼可判（heap = 分配器实活，non-heap = 驱动/图集/栈）。
+                    // The residual includes other heaps, stacks and driver allocations.
                     heap_commit_mb = heap_committed_mb,
-                    non_heap_mb = private.saturating_sub(heap_committed_mb),
+                    non_heap_mb = outside_mimalloc_mb,
                     render_cache_mb = render_cache,
                     img_cache_mb = img_mb,
                     // 阶梯值：低频档刷新（见上方 covers_mb 刷新点）
@@ -988,10 +973,7 @@ fn spawn_memory_probe() {
                 tracing::error!("memory hard cap: replacement spawn failed; continuing degraded");
                 hard_cap_valve.reset();
             } else {
-                let purge0 =
-                    meliora_core::MIMALLOC_PURGE_DELAY_APPLIED.load(std::sync::atomic::Ordering::Relaxed);
-                let page_reset0 =
-                    meliora_core::MIMALLOC_PAGE_RESET_APPLIED.load(std::sync::atomic::Ordering::Relaxed);
+                let allocator = ALLOCATOR_TUNING.get();
                 // 只在 atlas-probe feature 打开时才会解析（本地打过补丁的 gpui
                 // checkout）；其余场合用 None，既保住日志字段形状，又不碰那个缺失
                 // 的 extern 符号。
@@ -1006,8 +988,9 @@ fn spawn_memory_probe() {
                 tracing::info!(
                     private_mb = private,
                     working_mb = working,
+                    private_ws_mb = memory.private_working_set,
                     heap_commit_mb = heap_committed_mb,
-                    non_heap_mb = private.saturating_sub(heap_committed_mb),
+                    non_heap_mb = outside_mimalloc_mb,
                     cpu_permille = cpu_permille,
                     ui_query_calls,
                     ui_query_total_ms,
@@ -1033,8 +1016,8 @@ fn spawn_memory_probe() {
                     tiles_kept_by_cache = funnel.3,
                     tiles_kept_holders = funnel.4,
                     tiles_leaked = funnel.5,
-                    purge_delay0 = purge0,
-                    page_reset0 = page_reset0,
+                    purge_delay0 = allocator.map(|a| a.immediate_purge),
+                    commit_on_demand = allocator.map(|a| a.commit_on_demand),
                     "[mem] periodic"
                 );
             }
@@ -1210,9 +1193,7 @@ fn main_inner() -> anyhow::Result<()> {
     set_trace_enabled(false);
 
     #[cfg(not(test))]
-    tune_mimalloc_purge_delay();
-    #[cfg(not(test))]
-    tune_mimalloc_page_reset();
+    ALLOCATOR_TUNING.get_or_init(tune_mimalloc);
 
     // The preview starts fresh. Never migrate upstream data or login state.
     I18N_MANAGER.load_source(tr_load!());

@@ -24,16 +24,6 @@ pub static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
         .unwrap()
 });
 
-/// purge-delay 覆盖是否生效；日志起来后由内存探针上报。
-#[cfg(not(test))]
-pub static MIMALLOC_PURGE_DELAY_APPLIED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// page-reset 覆盖是否生效（根 main.rs 的 `tune_mimalloc_page_reset` 维护）。
-#[cfg(not(test))]
-pub static MIMALLOC_PAGE_RESET_APPLIED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 pub mod devices;
 pub mod duplicate_identity;
 pub mod catalog_fields;
@@ -57,76 +47,84 @@ pub mod online_sources;
 pub mod source_origin_policy;
 pub mod source_store;
 
-// Phase B3：播放线程的 [mem] 采样探针用（原在根 main.rs）。
-/// 当前进程内存，单位 MiB：`(private_committed, working_set)`。
-/// `private_committed` 是*提交电荷*（任务管理器显示的那个 / OS 实际保留的量），
-/// 不是常驻集；常驻页波动大得多，以往日志里的长期曲线会被它低估。
+/// Private commit is the charge against the commit limit. The working set
+/// includes shared pages. Only private_working_set measures private residency.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProcessMemoryMb {
+    pub private_commit: u64,
+    pub working_set: u64,
+    pub private_working_set: Option<u64>,
+}
+
 pub fn process_memory_mb() -> (u64, u64) {
-    #[cfg(target_os = "windows")]
-    {
-        use core::ffi::c_void;
+    let sample = process_memory_snapshot_mb();
+    (sample.private_commit, sample.working_set)
+}
 
-        #[repr(C)]
-        #[derive(Default)]
-        struct ProcessMemoryCounters {
-            cb: u32,
-            page_fault_count: u32,
-            peak_working_set_size: usize,
-            working_set_size: usize,
-            quota_peak_paged_pool_usage: usize,
-            quota_paged_pool_usage: usize,
-            quota_peak_nonpaged_pool_usage: usize,
-            quota_nonpaged_pool_usage: usize,
-            pagefile_usage: usize,
-            peak_pagefile_usage: usize,
-            private_usage: usize,
-        }
+#[cfg(windows)]
+pub fn process_memory_snapshot_mb() -> ProcessMemoryMb {
+    use windows::Win32::System::{
+        ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX, PROCESS_MEMORY_COUNTERS_EX2,
+        },
+        Threading::GetCurrentProcess,
+    };
 
-        #[link(name = "psapi")]
-        unsafe extern "system" {
-            fn GetCurrentProcess() -> *mut c_void;
-            fn GetProcessMemoryInfo(
-                process: *mut c_void,
-                counters: *mut ProcessMemoryCounters,
-                size: u32,
-            ) -> i32;
-        }
-
-        // `cb` 必须在调用前置好；每个计数器都是纯输出参数，初值为零
-        let mut counters = ProcessMemoryCounters {
-            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: 缓冲区大小与类型都正确；伪句柄在查询当前进程时恒有效。
+    const MIB: usize = 1024 * 1024;
+    // Some older systems accept the larger buffer but only fill the EX prefix.
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX2 {
+        PrivateWorkingSetSize: usize::MAX,
+        ..Default::default()
+    };
+    for size in [
+        size_of::<PROCESS_MEMORY_COUNTERS_EX2>(),
+        size_of::<PROCESS_MEMORY_COUNTERS_EX>(),
+    ] {
+        counters.cb = size as u32;
+        // SAFETY: Both supported layouts are prefixes of our EX2 allocation.
+        // The current-process pseudo handle remains valid throughout the call.
         let ok = unsafe {
-            GetProcessMemoryInfo(
+            K32GetProcessMemoryInfo(
                 GetCurrentProcess(),
-                &mut counters,
-                std::mem::size_of::<ProcessMemoryCounters>() as u32,
+                std::ptr::from_mut(&mut counters).cast(),
+                size as u32,
             )
         };
-        if ok != 0 {
-            let committed = (counters.private_usage / (1024 * 1024)) as u64;
-            let working = (counters.working_set_size / (1024 * 1024)) as u64;
-            (committed, working)
-        } else {
-            (0, 0)
+        if ok.as_bool() {
+            let resident = counters.PrivateWorkingSetSize;
+            return ProcessMemoryMb {
+                private_commit: (counters.PrivateUsage / MIB) as u64,
+                working_set: (counters.WorkingSetSize / MIB) as u64,
+                private_working_set: (size == size_of::<PROCESS_MEMORY_COUNTERS_EX2>()
+                    && resident <= counters.WorkingSetSize)
+                    .then_some((resident / MIB) as u64),
+            };
         }
     }
+    ProcessMemoryMb::default()
+}
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        use sysinfo::ProcessesToUpdate;
+#[cfg(not(windows))]
+pub fn process_memory_snapshot_mb() -> ProcessMemoryMb {
+    use sysinfo::ProcessesToUpdate;
 
-        let pid = sysinfo::Pid::from_u32(std::process::id());
-        let mut sys = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::default());
-        sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), false);
-        match sys.process(pid) {
-            Some(process) => (
-                process.memory() / (1024 * 1024),
-                process.virtual_memory() / (1024 * 1024),
-            ),
-            None => (0, 0),
-        }
+    let pid = sysinfo::Pid::from_u32(std::process::id());
+    let mut sys = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::default());
+    sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), false);
+    sys.process(pid)
+        .map_or_else(ProcessMemoryMb::default, |process| ProcessMemoryMb {
+            private_commit: process.memory() / (1024 * 1024),
+            working_set: process.virtual_memory() / (1024 * 1024),
+            private_working_set: None,
+        })
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn process_memory_reports_commit_and_residency_separately() {
+    let sample = process_memory_snapshot_mb();
+    assert!(sample.private_commit > 0 && sample.working_set > 0);
+    if let Some(private) = sample.private_working_set {
+        assert!(private > 0 && private <= sample.working_set);
     }
 }

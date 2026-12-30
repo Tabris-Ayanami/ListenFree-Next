@@ -242,6 +242,23 @@ index 94ac002..0f14b3f 100644
                          ..cmp::min(last_visible_element_ix, self.item_count);
  
                      let items = if y_flipped {
+diff --git a/crates/gpui/src/profiler.rs b/crates/gpui/src/profiler.rs
+index e640ff6..b0958ae 100644
+--- a/crates/gpui/src/profiler.rs
++++ b/crates/gpui/src/profiler.rs
+@@ -742,8 +742,10 @@ impl FrameTiming {
+     }
+ }
+
+-// Allow 16MiB of frame timing entries.
+-const MAX_FRAME_TIMINGS: usize = (16 * 1024 * 1024) / core::mem::size_of::<FrameTiming>();
++// ListenFree polls every 30 seconds. Even three 240 Hz windows fit into
++// one sampling period with headroom. A power of two avoids VecDeque's
++// growth step beyond a non-aligned byte budget in long playback sessions.
++const MAX_FRAME_TIMINGS: usize = 32 * 1024;
+
+ struct FrameTimings {
+     timings: VecDeque<FrameTiming>,
 diff --git a/crates/gpui/src/scene.rs b/crates/gpui/src/scene.rs
 index 0a8205c..84d3196 100644
 --- a/crates/gpui/src/scene.rs
@@ -3122,11 +3139,235 @@ index 4d93b0a..90d2338 100644
              "shadow",
              "path_rasterization",
              "path_sprite",
+diff --git a/crates/gpui_windows/src/directx_atlas.rs b/crates/gpui_windows/src/directx_atlas.rs
+index 6238699..e28f047 100644
+--- a/crates/gpui_windows/src/directx_atlas.rs
++++ b/crates/gpui_windows/src/directx_atlas.rs
+@@ -3,7 +3,8 @@ use etagere::BucketedAtlasAllocator;
+ use parking_lot::Mutex;
+ use windows::Win32::Graphics::{
+     Direct3D11::{
+-        D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
++        D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
++        D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE,
+         ID3D11Device, ID3D11DeviceContext, ID3D11ShaderResourceView, ID3D11Texture2D,
+     },
+     Dxgi::Common::*,
+@@ -28,7 +29,8 @@ struct DirectXAtlasState {
+ struct DirectXAtlasTexture {
+     id: AtlasTextureId,
+     bytes_per_pixel: u32,
+-    allocator: BucketedAtlasAllocator,
++    // A large, immutable image occupies its whole texture. No suballocation.
++    allocator: Option<BucketedAtlasAllocator>,
+     texture: ID3D11Texture2D,
+     view: [Option<ID3D11ShaderResourceView>; 1],
+     live_atlas_keys: u32,
+@@ -85,6 +87,35 @@ impl PlatformAtlas for DirectXAtlas {
+             let Some((size, bytes)) = build()? else {
+                 return Ok(None);
+             };
++            if matches!(key, AtlasKey::Image(_)) {
++                let (w, h) = (size.width.0, size.height.0);
++                anyhow::ensure!(
++                    (1..=16384).contains(&w)
++                        && (1..=16384).contains(&h)
++                        && bytes.len() >= (w * h * 4) as usize,
++                    "invalid BGRA image size or pitch"
++                );
++                // Large squares cannot share a 1024px page with one another.
++                // Upload once at creation, without a mutable padded page or a
++                // separate UpdateSubresource. Keep the general atlas as fallback.
++                if w >= 768
++                    && h >= 768
++                    && let Some(texture) = lock.push_texture(size, key.texture_kind(), Some(&bytes))
++                {
++                    texture.live_atlas_keys = 1;
++                    let tile = AtlasTile {
++                        texture_id: texture.id,
++                        tile_id: gpui::TileId(0),
++                        bounds: Bounds {
++                            origin: Point::default(),
++                            size,
++                        },
++                        padding: 0,
++                    };
++                    lock.tiles_by_key.insert(key.clone(), tile);
++                    return Ok(Some(tile));
++                }
++            }
+             let tile = lock
+                 .allocate(size, key.texture_kind())
+                 .ok_or_else(|| anyhow::anyhow!("failed to allocate"))?;
+@@ -114,7 +145,9 @@ impl PlatformAtlas for DirectXAtlas {
+         };
+
+         if let Some(mut texture) = texture_slot.take() {
+-            texture.allocator.deallocate(tile.tile_id.into());
++            if let Some(allocator) = &mut texture.allocator {
++                allocator.deallocate(tile.tile_id.into());
++            }
+             texture.decrement_ref_count();
+             if texture.is_unreferenced() {
+                 textures.free_list.push(texture.id.index as usize);
+@@ -147,7 +180,7 @@ impl DirectXAtlasState {
+             }
+         }
+
+-        let texture = self.push_texture(size, texture_kind)?;
++        let texture = self.push_texture(size, texture_kind, None)?;
+         texture.allocate(size)
+     }
+
+@@ -155,6 +188,7 @@ impl DirectXAtlasState {
+         &mut self,
+         min_size: Size<DevicePixels>,
+         kind: AtlasTextureKind,
++        initial: Option<&[u8]>,
+     ) -> Option<&mut DirectXAtlasTexture> {
+         const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
+             width: DevicePixels(1024),
+@@ -166,7 +200,11 @@ impl DirectXAtlasState {
+             width: DevicePixels(16384),
+             height: DevicePixels(16384),
+         };
+-        let size = min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE);
++        let size = if initial.is_some() {
++            min_size
++        } else {
++            min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE)
++        };
+         let pixel_format;
+         let bind_flag;
+         let bytes_per_pixel;
+@@ -197,27 +235,38 @@ impl DirectXAtlasState {
+                 Count: 1,
+                 Quality: 0,
+             },
+-            Usage: D3D11_USAGE_DEFAULT,
++            Usage: if initial.is_some() {
++                D3D11_USAGE_IMMUTABLE
++            } else {
++                D3D11_USAGE_DEFAULT
++            },
+             BindFlags: bind_flag.0 as u32,
+             CPUAccessFlags: 0,
+             MiscFlags: 0,
+         };
+         let mut texture: Option<ID3D11Texture2D> = None;
++        let data = initial.map(|bytes| D3D11_SUBRESOURCE_DATA {
++            pSysMem: bytes.as_ptr().cast(),
++            SysMemPitch: texture_desc.Width * bytes_per_pixel,
++            SysMemSlicePitch: 0,
++        });
++        // SAFETY: Initial data is a validated, tightly packed BGRA slice. It
++        // stays alive for the call and the descriptor has one mip and layer.
+         unsafe {
+-            // This only returns None if the device is lost, which we will recreate later.
+-            // So it's ok to return None here.
+             self.device
+-                .CreateTexture2D(&texture_desc, None, Some(&mut texture))
++                .CreateTexture2D(
++                    &texture_desc,
++                    data.as_ref().map(std::ptr::from_ref),
++                    Some(&mut texture),
++                )
+                 .ok()?;
+         }
+-        let texture = texture.unwrap();
+-
++        let texture = texture?;
+         let texture_list = match kind {
+             AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
+             AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
+             AtlasTextureKind::Subpixel => &mut self.subpixel_textures,
+         };
+-        let index = texture_list.free_list.pop();
+         let view = unsafe {
+             let mut view = None;
+             self.device
+@@ -225,13 +274,16 @@ impl DirectXAtlasState {
+                 .ok()?;
+             [view]
+         };
++        let index = texture_list.free_list.pop();
+         let atlas_texture = DirectXAtlasTexture {
+             id: AtlasTextureId {
+                 index: index.unwrap_or(texture_list.textures.len()) as u32,
+                 kind,
+             },
+             bytes_per_pixel,
+-            allocator: etagere::BucketedAtlasAllocator::new(device_size_to_etagere(size)),
++            allocator: initial
++                .is_none()
++                .then(|| BucketedAtlasAllocator::new(device_size_to_etagere(size))),
+             texture,
+             view,
+             live_atlas_keys: 0,
+@@ -262,7 +314,10 @@ impl DirectXAtlasState {
+
+ impl DirectXAtlasTexture {
+     fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
+-        let allocation = self.allocator.allocate(device_size_to_etagere(size))?;
++        let allocation = self
++            .allocator
++            .as_mut()?
++            .allocate(device_size_to_etagere(size))?;
+         let tile = AtlasTile {
+             texture_id: self.id,
+             tile_id: allocation.id.into(),
+@@ -389,6 +444,39 @@ mod tests {
+             .expect("callback returns Some")
+     }
+
++    #[test]
++    fn large_images_use_one_exact_immutable_texture_and_return_their_slot() {
++        let Some(atlas) = create_atlas() else { return };
++        let key = make_image_key(77);
++        let size = Size {
++            width: DevicePixels(959),
++            height: DevicePixels(961),
++        };
++        let tile = insert_tile(&atlas, &key, size);
++        {
++            let state = atlas.0.lock();
++            let texture = state.texture(tile.texture_id);
++            assert!(texture.allocator.is_none());
++            let mut desc = D3D11_TEXTURE2D_DESC::default();
++            unsafe { texture.texture.GetDesc(&mut desc) };
++            assert_eq!((desc.Width, desc.Height), (959, 961));
++            assert_eq!(desc.Usage, D3D11_USAGE_IMMUTABLE);
++        }
++        let small = Size {
++            width: DevicePixels(16),
++            height: DevicePixels(16),
++        };
++        assert_ne!(
++            tile.texture_id,
++            insert_tile(&atlas, &make_image_key(78), small).texture_id
++        );
++        atlas.remove(&key);
++        assert_eq!(
++            tile.texture_id,
++            insert_tile(&atlas, &make_image_key(79), size).texture_id
++        );
++    }
++
+     #[test]
+     fn test_remove_deallocates_tile_space_for_reuse() {
+         let Some(atlas) = create_atlas() else {
 diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
-index ba71c34..fa642a6 100644
+index ba71c34..cde034d 100644
 --- a/crates/gpui_windows/src/directx_renderer.rs
 +++ b/crates/gpui_windows/src/directx_renderer.rs
-@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
+@@ -1,13 +1,14 @@
+ use std::{
+     slice,
+     sync::{Arc, OnceLock},
++    time::{Duration, Instant},
+ };
+
+ use anyhow::{Context, Result};
  use gpui_util::ResultExt;
  use windows::{
      Win32::{
@@ -3135,7 +3376,7 @@ index ba71c34..fa642a6 100644
          Graphics::{
              Direct3D::*,
              Direct3D11::*,
-@@ -32,6 +32,7 @@ use gpui::*;
+@@ -32,6 +33,7 @@ use gpui::*;
  fn max_blur_radius(filters: &[ScaledFilter]) -> f32 {
      filters.iter().fold(0.0, |acc, filter| match filter {
          ScaledFilter::Blur(radius) => acc.max(radius.0),
@@ -3143,28 +3384,184 @@ index ba71c34..fa642a6 100644
      })
  }
  
-@@ -127,6 +128,12 @@ struct BlurResources {
-     pong: ID3D11Texture2D,
-     pong_rtv: Option<ID3D11RenderTargetView>,
-     pong_srv: Option<ID3D11ShaderResourceView>,
-+    /// Optical-only half-res capture, allocated once when first needed.
-+    glass_capture: OnceLock<(
-+        ID3D11Texture2D,
-+        Option<ID3D11RenderTargetView>,
-+        Option<ID3D11ShaderResourceView>,
-+    )>,
-     // Kept alive for the lifetime of their views; indexed by isolation depth.
-     #[expect(dead_code)]
-     groups: Vec<ID3D11Texture2D>,
-@@ -161,6 +168,7 @@ impl BlurResources {
-             pong,
-             pong_rtv,
-             pong_srv,
+@@ -96,74 +98,117 @@ struct DirectXResources {
+     render_target: Option<ID3D11Texture2D>,
+     render_target_view: Option<ID3D11RenderTargetView>,
+
+-    // Path intermediate textures (with MSAA)
+-    path_intermediate_texture: ID3D11Texture2D,
+-    path_intermediate_srv: Option<ID3D11ShaderResourceView>,
+-    path_intermediate_msaa_texture: ID3D11Texture2D,
+-    path_intermediate_msaa_view: Option<ID3D11RenderTargetView>,
++    swap_srv: Option<ID3D11ShaderResourceView>,
++    scratch: FrameScratch,
++    viewport: D3D11_VIEWPORT,
++}
+
+-    // Offscreen targets for blur filters (each is render-target + shader-resource).
+-    blur: BlurResources,
++struct PathTargets {
++    resolved: ID3D11Texture2D,
++    srv: Option<ID3D11ShaderResourceView>,
++    msaa: ID3D11Texture2D,
++    msaa_view: Option<ID3D11RenderTargetView>,
++}
+
+-    // Cached viewport
+-    viewport: D3D11_VIEWPORT,
++impl PathTargets {
++    fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
++        let (resolved, srv) = create_path_intermediate_texture(device, width, height)?;
++        let (msaa, msaa_view) =
++            create_path_intermediate_msaa_texture_and_view(device, width, height)?;
++        Ok(Self {
++            resolved,
++            srv,
++            msaa,
++            msaa_view,
++        })
++    }
++}
++
++type ColorTarget = (
++    ID3D11Texture2D,
++    Option<ID3D11RenderTargetView>,
++    Option<ID3D11ShaderResourceView>,
++);
++
++// These targets are never sampled across frames. Keep them over short gaps in
++// an animation, and release them on the next inactive draw after the grace
++// period. No timer or extra presentation is required for garbage collection.
++struct Scratch<T> {
++    value: Option<(Instant, T)>,
++}
++
++impl<T> Default for Scratch<T> {
++    fn default() -> Self {
++        Self { value: None }
++    }
++}
++
++impl<T> Scratch<T> {
++    fn acquire(&mut self, now: Instant, make: impl FnOnce() -> Result<T>) -> Result<&T> {
++        if self.value.is_none() {
++            self.value = Some((now, make()?));
++        }
++        let (last_use, target) = self.value.as_mut().unwrap();
++        *last_use = now;
++        Ok(target)
++    }
++
++    fn expire(&mut self, now: Instant) {
++        if let Some((last_use, _)) = &self.value
++            && now.duration_since(*last_use) >= Duration::from_secs(2)
++        {
++            self.value = None;
++        }
++    }
++}
++
++#[derive(Default)]
++struct FrameScratch {
++    paths: Scratch<PathTargets>,
++    groups: [Scratch<ColorTarget>; MAX_FILTER_DEPTH],
++    // Only needed on drivers without a shader-readable swap chain.
++    fallback: Scratch<ColorTarget>,
++    blur: OnceLock<BlurResources>,
++    reported: Option<(bool, usize, bool, bool, bool)>,
++}
++
++impl FrameScratch {
++    fn finish(&mut self, now: Instant, width: u32, height: u32, direct: bool) {
++        self.paths.expire(now);
++        self.fallback.expire(now);
++        for group in &mut self.groups {
++            group.expire(now);
++        }
++        let paths = self.paths.value.is_some();
++        let groups = self.groups.iter().filter(|g| g.value.is_some()).count();
++        let fallback = self.fallback.value.is_some();
++        let blur = self.blur.get();
++        let glass = blur.is_some_and(|b| b.glass_capture.get().is_some());
++        let state = (paths, groups, fallback, blur.is_some(), glass);
++        if self.reported != Some(state) {
++            self.reported = Some(state);
++            log::info!(
++                "[dx] targets {width}x{height} shader_input={direct} fallback={fallback} paths={paths} groups={groups} blur={} glass={glass}",
++                blur.is_some()
++            );
++        }
++    }
+ }
+
+-/// Offscreen render targets used by the blur filters. The scene is rendered into `scene_color`
+-/// (so filters can sample it), `ping`/`pong` are half-resolution scratch for the separable
+-/// gaussian, and `groups` isolate content-filter (`filter`) subtrees — one per nesting level
+-/// (indexed by isolation depth), up to [`MAX_FILTER_DEPTH`], so nested content blurs isolate
+-/// correctly; deeper nests render inline.
++// Scissored blur uses two half-resolution textures, plus the original
++// downsample for optical filters. Projection alone needs none of these.
+ struct BlurResources {
+-    #[expect(dead_code)]
+-    scene_color: ID3D11Texture2D,
+-    scene_color_rtv: Option<ID3D11RenderTargetView>,
+-    scene_color_srv: Option<ID3D11ShaderResourceView>,
+-    #[expect(dead_code)]
+-    ping: ID3D11Texture2D,
+-    ping_rtv: Option<ID3D11RenderTargetView>,
+-    ping_srv: Option<ID3D11ShaderResourceView>,
+-    #[expect(dead_code)]
+-    pong: ID3D11Texture2D,
+-    pong_rtv: Option<ID3D11RenderTargetView>,
+-    pong_srv: Option<ID3D11ShaderResourceView>,
+-    // Kept alive for the lifetime of their views; indexed by isolation depth.
+-    #[expect(dead_code)]
+-    groups: Vec<ID3D11Texture2D>,
+-    group_rtvs: Vec<Option<ID3D11RenderTargetView>>,
+-    group_srvs: Vec<Option<ID3D11ShaderResourceView>>,
++    ping: ColorTarget,
++    pong: ColorTarget,
++    glass_capture: OnceLock<ColorTarget>,
+ }
+
+ impl BlurResources {
+-    fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
+-        let half_w = (width / 2).max(1);
+-        let half_h = (height / 2).max(1);
+-        let (scene_color, scene_color_rtv, scene_color_srv) =
+-            create_color_target(device, width, height)?;
+-        let (ping, ping_rtv, ping_srv) = create_color_target(device, half_w, half_h)?;
+-        let (pong, pong_rtv, pong_srv) = create_color_target(device, half_w, half_h)?;
+-        let mut groups = Vec::with_capacity(MAX_FILTER_DEPTH);
+-        let mut group_rtvs = Vec::with_capacity(MAX_FILTER_DEPTH);
+-        let mut group_srvs = Vec::with_capacity(MAX_FILTER_DEPTH);
+-        for _ in 0..MAX_FILTER_DEPTH {
+-            let (group, group_rtv, group_srv) = create_color_target(device, width, height)?;
+-            groups.push(group);
+-            group_rtvs.push(group_rtv);
+-            group_srvs.push(group_srv);
+-        }
++    fn new(device: &ID3D11Device, half_w: u32, half_h: u32) -> Result<Self> {
+         Ok(Self {
+-            scene_color,
+-            scene_color_rtv,
+-            scene_color_srv,
+-            ping,
+-            ping_rtv,
+-            ping_srv,
+-            pong,
+-            pong_rtv,
+-            pong_srv,
+-            groups,
+-            group_rtvs,
+-            group_srvs,
++            ping: create_color_target(device, half_w, half_h)?,
++            pong: create_color_target(device, half_w, half_h)?,
 +            glass_capture: OnceLock::new(),
-             groups,
-             group_rtvs,
-             group_srvs,
-@@ -171,6 +179,9 @@ impl BlurResources {
+         })
+     }
+ }
+@@ -171,6 +216,9 @@ impl BlurResources {
  struct DirectXRenderPipelines {
      shadow_pipeline: PipelineState<Shadow>,
      quad_pipeline: PipelineState<Quad>,
@@ -3174,7 +3571,7 @@ index ba71c34..fa642a6 100644
      path_rasterization_pipeline: PipelineState<PathRasterizationSprite>,
      path_sprite_pipeline: PipelineState<PathSprite>,
      underline_pipeline: PipelineState<Underline>,
-@@ -189,6 +200,7 @@ struct DirectXRenderPipelines {
+@@ -189,6 +237,7 @@ struct DirectXRenderPipelines {
      blur_params_buffer: ID3D11Buffer,
      blur_blend_replace: ID3D11BlendState,
      blur_blend_composite: ID3D11BlendState,
@@ -3182,20 +3579,130 @@ index ba71c34..fa642a6 100644
  }
  
  struct DirectXGlobalElements {
-@@ -434,6 +446,12 @@ impl DirectXRenderer {
-         })?;
+@@ -298,7 +347,11 @@ impl DirectXRenderer {
+         self.atlas.clone()
+     }
+
+-    fn pre_draw(&self, clear_color: &[f32; 4]) -> Result<()> {
++    fn pre_draw(
++        &self,
++        target: &Option<ID3D11RenderTargetView>,
++        clear_color: &[f32; 4],
++    ) -> Result<()> {
+         let resources = self.resources.as_ref().expect("resources missing");
+         let device_context = &self
+             .devices
+@@ -319,14 +372,10 @@ impl DirectXRenderer {
+         )?;
+         unsafe {
+             device_context.ClearRenderTargetView(
+-                resources
+-                    .render_target_view
+-                    .as_ref()
+-                    .context("missing render target view")?,
++                target.as_ref().context("missing render target view")?,
+                 clear_color,
+             );
+-            device_context
+-                .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
++            device_context.OMSetRenderTargets(Some(slice::from_ref(target)), None);
+             device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
+         }
+         Ok(())
+@@ -428,57 +477,47 @@ impl DirectXRenderer {
+             // and so likely do not have the textures anymore that are required for drawing
+             return Ok(());
+         }
+-        self.pre_draw(&match background_appearance {
+-            WindowBackgroundAppearance::Opaque => [1.0f32; 4],
+-            _ => [0.0f32; 4],
+-        })?;
  
          self.upload_scene_buffers(scene)?;
+-
+-        // Only route through the offscreen scene texture when the scene contains blur filters;
+-        // otherwise render straight to the swapchain exactly as before.
+-        let use_offscreen =
+-            !scene.backdrop_filters.is_empty() || !scene.filter_boundaries.is_empty();
+-
+-        // Clone the views we need (AddRef) so the loop can rebind render targets without holding a
+-        // borrow of `self` across the `&mut self` draw_* calls.
+-        let (scene_rtv, scene_srv, group_rtvs, group_srvs, swapchain_rtv) = {
+-            let r = self.resources.as_ref().context("resources missing")?;
+-            (
+-                r.blur.scene_color_rtv.clone(),
+-                r.blur.scene_color_srv.clone(),
+-                r.blur.group_rtvs.clone(),
+-                r.blur.group_srvs.clone(),
+-                r.render_target_view.clone(),
+-            )
+-        };
+-        let ctx = self
+-            .devices
+-            .as_ref()
+-            .context("devices missing")?
+-            .device_context
+-            .clone();
+-
+-        if use_offscreen {
+-            unsafe {
+-                if let Some(rtv) = scene_rtv.as_ref() {
+-                    ctx.ClearRenderTargetView(rtv, &[0.0; 4]);
+-                }
+-                ctx.OMSetRenderTargets(Some(slice::from_ref(&scene_rtv)), None);
+-            }
+-            self.active_render_target = scene_rtv.clone();
+-        } else {
+-            self.active_render_target = swapchain_rtv.clone();
 +        if scene.dioramas.is_empty()&&self.pipelines.diorama_geometry.take().is_some(){
 +            let d=self.devices.as_ref().context("devices missing")?;
 +            let buffer=create_buffer(&d.device,std::mem::size_of::<DioramaParticle>(),1)?;
 +            self.pipelines.diorama_pipeline.view=create_buffer_view(&d.device,&buffer)?;
 +            self.pipelines.diorama_pipeline.buffer=buffer;self.pipelines.diorama_pipeline.buffer_size=1;
-+        }
+         }
  
-         // Only route through the offscreen scene texture when the scene contains blur filters;
-         // otherwise render straight to the swapchain exactly as before.
-@@ -497,6 +515,7 @@ impl DirectXRenderer {
+-        // Current target for the main scene + a parent stack for content-filter groups.
+-        let mut current_rtv = self.active_render_target.clone();
+-        let mut current_srv = if use_offscreen {
+-            scene_srv.clone()
++        // Sample buffer 0 only after dx_blur_pass has unbound its RTV.
++        // The last pass reads ping/capture, never the RTV it writes to.
++        let now = Instant::now();
++        let filtered = !scene.backdrop_filters.is_empty() || !scene.filter_boundaries.is_empty();
++        let devices = self.devices.as_ref().context("devices missing")?;
++        let ctx = devices.device_context.clone();
++        let device = devices.device.clone();
++        let resources = self.resources.as_mut().context("resources missing")?;
++        let direct = resources.swap_srv.is_some();
++        let swapchain_rtv = resources.render_target_view.clone();
++        let (mut current_rtv, mut current_srv) = if filtered && !direct {
++            let (_, rtv, srv) = resources.scratch.fallback.acquire(now, || {
++                create_color_target(&device, self.width, self.height)
++            })?;
++            (rtv.clone(), srv.clone())
+         } else {
+-            None
++            (swapchain_rtv.clone(), resources.swap_srv.clone())
++        };
++        if !scene.paths.is_empty() {
++            resources
++                .scratch
++                .paths
++                .acquire(now, || PathTargets::new(&device, self.width, self.height))?;
++        }
++        let clear = match background_appearance {
++            WindowBackgroundAppearance::Opaque if !filtered => [1.0; 4],
++            _ => [0.0; 4],
+         };
+-        // (parent_rtv, parent_srv, isolated)
++        self.pre_draw(&current_rtv, &clear)?;
++        self.active_render_target = current_rtv.clone();
++        let fallback_srv = (!direct && filtered).then(|| current_srv.clone());
++
+         let mut filter_stack: Vec<(
+             Option<ID3D11RenderTargetView>,
+             Option<ID3D11ShaderResourceView>,
+@@ -497,6 +536,7 @@ impl DirectXRenderer {
              match batch {
                  PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
                  PrimitiveBatch::Quads(range) => self.draw_quads(range.start, range.len()),
@@ -3203,7 +3710,7 @@ index ba71c34..fa642a6 100644
                  PrimitiveBatch::Paths(range) => {
                      let paths = &scene.paths[range];
                      self.draw_paths_to_intermediate(paths)?;
-@@ -525,6 +544,7 @@ impl DirectXRenderer {
+@@ -525,6 +565,7 @@ impl DirectXRenderer {
                                  max_blur_radius(&filter.filters),
                                  filter.opacity,
                                  true,
@@ -3211,7 +3718,22 @@ index ba71c34..fa642a6 100644
                              )?;
                          }
                          Ok::<(), anyhow::Error>(())
-@@ -550,7 +570,13 @@ impl DirectXRenderer {
+@@ -543,14 +584,24 @@ impl DirectXRenderer {
+                         // (MAX_FILTER_DEPTH) deeper filters render inline without isolation rather
+                         // than corrupting an outer group.
+                         let depth = filter_stack.iter().filter(|entry| entry.2).count();
+-                        if depth < group_rtvs.len() {
+-                            filter_stack.push((current_rtv.clone(), current_srv.clone(), true));
+-                            current_rtv = group_rtvs[depth].clone();
+-                            current_srv = group_srvs[depth].clone();
++                        if depth < MAX_FILTER_DEPTH {
++                            let resources = self.resources.as_mut().context("resources missing")?;
++                            let (_, rtv, srv) = resources.scratch.groups[depth].acquire(now, || {
++                                create_color_target(&device, self.width, self.height)
++                            })?;
++                            filter_stack.push((current_rtv, current_srv, true));
++                            current_rtv = rtv.clone();
++                            current_srv = srv.clone();
                              self.active_render_target = current_rtv.clone();
                              unsafe {
                                  if let Some(rtv) = current_rtv.as_ref() {
@@ -3226,7 +3748,7 @@ index ba71c34..fa642a6 100644
                                  }
                                  ctx.OMSetRenderTargets(Some(slice::from_ref(&current_rtv)), None);
                              }
-@@ -559,7 +585,19 @@ impl DirectXRenderer {
+@@ -559,7 +610,19 @@ impl DirectXRenderer {
                          }
                          Ok(())
                      } else if let Some((parent_rtv, parent_srv, isolated)) = filter_stack.pop() {
@@ -3247,7 +3769,7 @@ index ba71c34..fa642a6 100644
                              self.dx_blur_and_composite(
                                  &current_srv,
                                  &parent_rtv,
-@@ -569,6 +607,7 @@ impl DirectXRenderer {
+@@ -569,6 +632,7 @@ impl DirectXRenderer {
                                  max_blur_radius(&boundary.filters),
                                  boundary.opacity,
                                  false,
@@ -3255,7 +3777,45 @@ index ba71c34..fa642a6 100644
                              )
                          } else {
                              Ok(())
-@@ -729,6 +768,18 @@ impl DirectXRenderer {
+@@ -602,10 +666,15 @@ impl DirectXRenderer {
+         }
+
+         // Present the offscreen scene by blitting it into the swapchain.
+-        if use_offscreen {
++        if let Some(scene_srv) = fallback_srv {
+             self.dx_blit(&scene_srv, &swapchain_rtv)?;
+         }
+         self.active_render_target = None;
++        self.resources
++            .as_mut()
++            .context("resources missing")?
++            .scratch
++            .finish(now, self.width, self.height, direct);
+         self.present()
+     }
+
+@@ -620,8 +689,19 @@ impl DirectXRenderer {
+
+         // Clear the render target before resizing
+         let devices = self.devices.as_ref().context("devices missing")?;
+-        unsafe { devices.device_context.OMSetRenderTargets(None, None) };
++        unsafe {
++            devices.device_context.OMSetRenderTargets(None, None);
++            devices
++                .device_context
++                .PSSetShaderResources(0, Some(&[None]));
++            devices
++                .device_context
++                .PSSetShaderResources(2, Some(&[None]));
++        }
++        self.active_render_target = None;
+         let resources = self.resources.as_mut().context("resources missing")?;
++        resources.scratch = FrameScratch::default();
++        resources.swap_srv.take();
+         resources.render_target.take();
+         resources.render_target_view.take();
+
+@@ -729,6 +809,18 @@ impl DirectXRenderer {
          )
      }
  
@@ -3274,7 +3834,65 @@ index ba71c34..fa642a6 100644
      fn draw_quads(&mut self, start: usize, len: usize) -> Result<()> {
          if len == 0 {
              return Ok(());
-@@ -974,11 +1025,13 @@ impl DirectXRenderer {
+@@ -758,15 +850,21 @@ impl DirectXRenderer {
+
+         let devices = self.devices.as_ref().context("devices missing")?;
+         let resources = self.resources.as_ref().context("resources missing")?;
++        let (_, targets) = resources
++            .scratch
++            .paths
++            .value
++            .as_ref()
++            .context("path targets missing")?;
+         // Clear intermediate MSAA texture
+         unsafe {
+             devices.device_context.ClearRenderTargetView(
+-                resources.path_intermediate_msaa_view.as_ref().unwrap(),
++                targets.msaa_view.as_ref().unwrap(),
+                 &[0.0; 4],
+             );
+             // Set intermediate MSAA texture as render target
+             devices.device_context.OMSetRenderTargets(
+-                Some(slice::from_ref(&resources.path_intermediate_msaa_view)),
++                Some(slice::from_ref(&targets.msaa_view)),
+                 None,
+             );
+         }
+@@ -801,9 +899,9 @@ impl DirectXRenderer {
+         // Resolve MSAA to non-MSAA intermediate texture
+         unsafe {
+             devices.device_context.ResolveSubresource(
+-                &resources.path_intermediate_texture,
++                &targets.resolved,
+                 0,
+-                &resources.path_intermediate_msaa_texture,
++                &targets.msaa,
+                 0,
+                 RENDER_TARGET_FORMAT,
+             );
+@@ -851,6 +949,12 @@ impl DirectXRenderer {
+
+         let devices = self.devices.as_ref().context("devices missing")?;
+         let resources = self.resources.as_ref().context("resources missing")?;
++        let (_, targets) = resources
++            .scratch
++            .paths
++            .value
++            .as_ref()
++            .context("path targets missing")?;
+         self.pipelines.path_sprite_pipeline.update_buffer(
+             &devices.device,
+             &devices.device_context,
+@@ -860,7 +964,7 @@ impl DirectXRenderer {
+         // Draw the sprites with the path texture
+         self.pipelines.path_sprite_pipeline.draw_with_texture(
+             &devices.device_context,
+-            slice::from_ref(&resources.path_intermediate_srv),
++            slice::from_ref(&targets.srv),
+             slice::from_ref(&resources.viewport),
+             slice::from_ref(&self.globals.global_params_buffer),
+             slice::from_ref(&self.globals.sampler),
+@@ -974,11 +1078,13 @@ impl DirectXRenderer {
          blend: &ID3D11BlendState,
          target_rtv: &Option<ID3D11RenderTargetView>,
          source_srv: &Option<ID3D11ShaderResourceView>,
@@ -3288,7 +3906,7 @@ index ba71c34..fa642a6 100644
      ) -> Result<()> {
          let devices = self.devices.as_ref().context("devices missing")?;
          let ctx = &devices.device_context;
-@@ -988,7 +1041,18 @@ impl DirectXRenderer {
+@@ -988,7 +1094,18 @@ impl DirectXRenderer {
          unsafe {
              // Unbind any SRV at slot 0 so the target texture isn't simultaneously bound as input.
              ctx.PSSetShaderResources(0, Some(&null_srv));
@@ -3308,7 +3926,7 @@ index ba71c34..fa642a6 100644
                  ctx.ClearRenderTargetView(
                      target_rtv.as_ref().context("blur target view missing")?,
                      &[0.0; 4],
-@@ -1005,10 +1069,17 @@ impl DirectXRenderer {
+@@ -1005,10 +1122,17 @@ impl DirectXRenderer {
              ctx.PSSetConstantBuffers(1, Some(&blur_params));
              ctx.PSSetSamplers(0, Some(slice::from_ref(&self.globals.sampler)));
              ctx.PSSetShaderResources(0, Some(slice::from_ref(source_srv)));
@@ -3326,7 +3944,7 @@ index ba71c34..fa642a6 100644
          }
          Ok(())
      }
-@@ -1028,6 +1099,7 @@ impl DirectXRenderer {
+@@ -1028,6 +1152,7 @@ impl DirectXRenderer {
          opacity: f32,
          // Backdrop clips to the rounded rect; content (`filter`) bleeds past its bounds.
          clip_rounded: bool,
@@ -3334,7 +3952,7 @@ index ba71c34..fa642a6 100644
      ) -> Result<()> {
          // Sigma is halved because the blur runs at half resolution.
          let sigma = (blur_radius * 0.5).max(0.0);
-@@ -1047,6 +1119,34 @@ impl DirectXRenderer {
+@@ -1047,6 +1172,34 @@ impl DirectXRenderer {
          };
          let half_w = (self.width / 2).max(1);
          let half_h = (self.height / 2).max(1);
@@ -3369,29 +3987,43 @@ index ba71c34..fa642a6 100644
          let half_vp = D3D11_VIEWPORT {
              TopLeftX: 0.0,
              TopLeftY: 0.0,
-@@ -1066,13 +1166,31 @@ impl DirectXRenderer {
-             )
+@@ -1055,24 +1208,35 @@ impl DirectXRenderer {
+             MinDepth: 0.0,
+             MaxDepth: 1.0,
          };
- 
--        // Downsample source -> ping, then separable gaussian ping -> pong -> ping.
-+        // Reuse the optical capture at half-res. No extra pass: the first
-+        // downsample is retained instead of overwritten by the last blur axis.
+-        let (full_vp, ping_rtv, ping_srv, pong_rtv, pong_srv) = {
+-            let r = self.resources.as_ref().context("resources missing")?;
+-            (
+-                r.viewport,
+-                r.blur.ping_rtv.clone(),
+-                r.blur.ping_srv.clone(),
+-                r.blur.pong_rtv.clone(),
+-                r.blur.pong_srv.clone(),
+-            )
++        let resources = self.resources.as_ref().context("resources missing")?;
++        let device = &self.devices.as_ref().context("devices missing")?.device;
++        let full_vp = resources.viewport;
++        let blur = &resources.scratch.blur;
++        if blur.get().is_none() {
++            let _ = blur.set(BlurResources::new(device, half_w, half_h)?);
++        }
++        let blur = blur.get().unwrap();
++        let (_, ping_rtv, ping_srv) = &blur.ping;
++        let (_, pong_rtv, pong_srv) = &blur.pong;
 +        let capture = if glass[3] > 0.5 {
-+            let resources = self.resources.as_ref().context("resources missing")?;
-+            let device = &self.devices.as_ref().context("devices missing")?.device;
-+            let capture = &resources.blur.glass_capture;
++            let capture = &blur.glass_capture;
 +            if capture.get().is_none() {
 +                let new = create_color_target(device, half_w, half_h)?;
 +                let _ = capture.set(new);
 +            }
-+            capture
-+                .get()
-+                .map(|(_, rtv, srv)| (rtv.clone(), srv.clone()))
++            capture.get()
 +        } else {
 +            None
-+        };
-+        let downsample_rtv = capture.as_ref().map(|(rtv, _)| rtv).unwrap_or(&ping_rtv);
-+        let downsample_srv = capture.as_ref().map(|(_, srv)| srv).unwrap_or(&ping_srv);
+         };
+-
+-        // Downsample source -> ping, then separable gaussian ping -> pong -> ping.
++        let downsample_rtv = capture.map(|(_, rtv, _)| rtv).unwrap_or(ping_rtv);
++        let downsample_srv = capture.map(|(_, _, srv)| srv).unwrap_or(ping_srv);
          self.dx_blur_pass(
              &self.pipelines.blur_downsample_vertex,
              &self.pipelines.blur_downsample_fragment,
@@ -3403,7 +4035,7 @@ index ba71c34..fa642a6 100644
              BlurParams {
                  downsample: 1.0,
                  ..Default::default()
-@@ -1081,13 +1199,15 @@ impl DirectXRenderer {
+@@ -1081,13 +1245,15 @@ impl DirectXRenderer {
              D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
              3,
              true,
@@ -3413,14 +4045,15 @@ index ba71c34..fa642a6 100644
              &self.pipelines.blur_vertex,
              &self.pipelines.blur_fragment,
              &self.pipelines.blur_blend_replace,
-             &pong_rtv,
+-            &pong_rtv,
 -            &ping_srv,
++            pong_rtv,
 +            downsample_srv,
 +            None,
              BlurParams {
                  direction: [1.0 / half_w as f32, 0.0],
                  sigma,
-@@ -1099,6 +1219,7 @@ impl DirectXRenderer {
+@@ -1099,13 +1265,15 @@ impl DirectXRenderer {
              D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
              3,
              true,
@@ -3428,15 +4061,17 @@ index ba71c34..fa642a6 100644
          )?;
          self.dx_blur_pass(
              &self.pipelines.blur_vertex,
-@@ -1106,6 +1227,7 @@ impl DirectXRenderer {
+             &self.pipelines.blur_fragment,
              &self.pipelines.blur_blend_replace,
-             &ping_rtv,
-             &pong_srv,
+-            &ping_rtv,
+-            &pong_srv,
++            ping_rtv,
++            pong_srv,
 +            None,
              BlurParams {
                  direction: [0.0, 1.0 / half_h as f32],
                  sigma,
-@@ -1117,6 +1239,7 @@ impl DirectXRenderer {
+@@ -1117,6 +1285,7 @@ impl DirectXRenderer {
              D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
              3,
              true,
@@ -3444,11 +4079,13 @@ index ba71c34..fa642a6 100644
          )?;
          // Composite the blurred result into the target (preserving its contents).
          self.dx_blur_pass(
-@@ -1125,18 +1248,21 @@ impl DirectXRenderer {
+@@ -1124,19 +1293,22 @@ impl DirectXRenderer {
+             &self.pipelines.blur_composite_fragment,
              &self.pipelines.blur_blend_composite,
              target_rtv,
-             &ping_srv,
-+            capture.as_ref().map(|(_, srv)| srv),
+-            &ping_srv,
++            ping_srv,
++            capture.map(|(_, _, srv)| srv),
              BlurParams {
                  bounds: composite_bounds,
                  content_mask,
@@ -3466,7 +4103,7 @@ index ba71c34..fa642a6 100644
          )?;
          Ok(())
      }
-@@ -1158,11 +1284,13 @@ impl DirectXRenderer {
+@@ -1158,11 +1330,13 @@ impl DirectXRenderer {
              &self.pipelines.blur_blend_replace,
              target_rtv,
              source_srv,
@@ -3480,7 +4117,74 @@ index ba71c34..fa642a6 100644
          )
      }
  
-@@ -1304,6 +1432,8 @@ impl DirectXRenderPipelines {
+@@ -1235,55 +1409,31 @@ impl DirectXResources {
+             )?
+         };
+
+-        let (
+-            render_target,
+-            render_target_view,
+-            path_intermediate_texture,
+-            path_intermediate_srv,
+-            path_intermediate_msaa_texture,
+-            path_intermediate_msaa_view,
+-            viewport,
+-        ) = create_resources(devices, &swap_chain, width, height)?;
++        let (render_target, render_target_view) =
++            create_render_target_and_its_view(&swap_chain, &devices.device)?;
++        let swap_srv = swap_shader_view(&devices.device, &render_target);
+         set_rasterizer_state(&devices.device, &devices.device_context)?;
+-        let blur = BlurResources::new(&devices.device, width, height)?;
+-
+         Ok(Self {
+             swap_chain,
+             render_target: Some(render_target),
+             render_target_view,
+-            path_intermediate_texture,
+-            path_intermediate_msaa_texture,
+-            path_intermediate_msaa_view,
+-            path_intermediate_srv,
+-            blur,
+-            viewport,
++            swap_srv,
++            scratch: FrameScratch::default(),
++            viewport: set_viewport(&devices.device_context, width as f32, height as f32),
+         })
+     }
+
+-    #[inline]
+     fn recreate_resources(
+         &mut self,
+         devices: &DirectXRendererDevices,
+         width: u32,
+         height: u32,
+     ) -> Result<()> {
+-        let (
+-            render_target,
+-            render_target_view,
+-            path_intermediate_texture,
+-            path_intermediate_srv,
+-            path_intermediate_msaa_texture,
+-            path_intermediate_msaa_view,
+-            viewport,
+-        ) = create_resources(devices, &self.swap_chain, width, height)?;
+-        self.render_target = Some(render_target);
+-        self.render_target_view = render_target_view;
+-        self.path_intermediate_texture = path_intermediate_texture;
+-        self.path_intermediate_msaa_texture = path_intermediate_msaa_texture;
+-        self.path_intermediate_msaa_view = path_intermediate_msaa_view;
+-        self.path_intermediate_srv = path_intermediate_srv;
+-        self.blur = BlurResources::new(&devices.device, width, height)?;
+-        self.viewport = viewport;
++        let (target, view) = create_render_target_and_its_view(&self.swap_chain, &devices.device)?;
++        self.swap_srv = swap_shader_view(&devices.device, &target);
++        self.render_target = Some(target);
++        self.render_target_view = view;
++        self.viewport = set_viewport(&devices.device_context, width as f32, height as f32);
+         Ok(())
+     }
+ }
+@@ -1304,6 +1454,8 @@ impl DirectXRenderPipelines {
              64,
              create_blend_state(device)?,
          )?;
@@ -3489,7 +4193,7 @@ index ba71c34..fa642a6 100644
          let path_rasterization_pipeline = PipelineState::new(
              device,
              "path_rasterization_pipeline",
-@@ -1376,10 +1506,14 @@ impl DirectXRenderPipelines {
+@@ -1376,10 +1528,14 @@ impl DirectXRenderPipelines {
          // Premultiplied (One / InvSrcAlpha) — the composite outputs a premultiplied blurred sample;
          // straight-alpha blending would darken the faded edges.
          let blur_blend_composite = create_blend_state_for_path_sprite(device)?;
@@ -3504,7 +4208,7 @@ index ba71c34..fa642a6 100644
              path_rasterization_pipeline,
              path_sprite_pipeline,
              underline_pipeline,
-@@ -1395,6 +1529,7 @@ impl DirectXRenderPipelines {
+@@ -1395,6 +1551,7 @@ impl DirectXRenderPipelines {
              blur_params_buffer,
              blur_blend_replace,
              blur_blend_composite,
@@ -3512,7 +4216,7 @@ index ba71c34..fa642a6 100644
          })
      }
  }
-@@ -1473,7 +1608,7 @@ struct GlobalParams {
+@@ -1473,7 +1630,7 @@ struct GlobalParams {
      _pad: [u32; 3],
  }
  
@@ -3521,7 +4225,7 @@ index ba71c34..fa642a6 100644
  /// as constant buffers require). Updated per blur pass via `update_buffer`.
  #[repr(C)]
  #[derive(Clone, Copy)]
-@@ -1495,7 +1630,18 @@ struct BlurParams {
+@@ -1495,7 +1652,18 @@ struct BlurParams {
      /// Spacing between taps in pixels (gaussian passes only); >1 lets `tap_count` taps span very
      /// large radii without truncating the gaussian, matching the wgpu backend.
      tap_step: f32,
@@ -3540,7 +4244,7 @@ index ba71c34..fa642a6 100644
  
  impl Default for BlurParams {
      fn default() -> Self {
-@@ -1510,6 +1656,11 @@ impl Default for BlurParams {
+@@ -1510,6 +1678,11 @@ impl Default for BlurParams {
              clip_rounded: 0.0,
              downsample: 0.0,
              tap_step: 0.0,
@@ -3552,7 +4256,108 @@ index ba71c34..fa642a6 100644
          }
      }
  }
-@@ -1950,7 +2101,7 @@ fn set_viewport(device_context: &ID3D11DeviceContext, width: f32, height: f32) -
+@@ -1721,6 +1894,23 @@ fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
+     Ok(unsafe { DCompositionCreateDevice(dxgi_device)? })
+ }
+
++// Retain the original offscreen path when the adapter rejects shader input.
++// The environment switch lets the same binary exercise both paths in A/B tests.
++fn create_readable_swap_chain(
++    mut desc: DXGI_SWAP_CHAIN_DESC1,
++    create: impl Fn(&DXGI_SWAP_CHAIN_DESC1) -> windows::core::Result<IDXGISwapChain1>,
++) -> Result<IDXGISwapChain1> {
++    if std::env::var_os("GPUI_FORCE_OFFSCREEN").is_none() {
++        desc.BufferUsage |= DXGI_USAGE_SHADER_INPUT;
++        match create(&desc) {
++            Ok(chain) => return Ok(chain),
++            Err(error) => log::warn!("Shader-readable swap chain unavailable: {error}"),
++        }
++    }
++    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
++    Ok(create(&desc)?)
++}
++
+ fn create_swap_chain_for_composition(
+     dxgi_factory: &IDXGIFactory6,
+     device: &ID3D11Device,
+@@ -1744,7 +1934,9 @@ fn create_swap_chain_for_composition(
+         AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+         Flags: 0,
+     };
+-    Ok(unsafe { dxgi_factory.CreateSwapChainForComposition(device, &desc, None)? })
++    create_readable_swap_chain(desc, |desc| unsafe {
++        dxgi_factory.CreateSwapChainForComposition(device, desc, None)
++    })
+ }
+
+ fn create_swap_chain(
+@@ -1772,47 +1964,32 @@ fn create_swap_chain(
+         AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+         Flags: 0,
+     };
+-    let swap_chain =
+-        unsafe { dxgi_factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None) }?;
++    let swap_chain = create_readable_swap_chain(desc, |desc| unsafe {
++        dxgi_factory.CreateSwapChainForHwnd(device, hwnd, desc, None, None)
++    })?;
+     unsafe { dxgi_factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) }?;
+     Ok(swap_chain)
+ }
+
+ #[inline]
+-fn create_resources(
+-    devices: &DirectXRendererDevices,
+-    swap_chain: &IDXGISwapChain1,
+-    width: u32,
+-    height: u32,
+-) -> Result<(
+-    ID3D11Texture2D,
+-    Option<ID3D11RenderTargetView>,
+-    ID3D11Texture2D,
+-    Option<ID3D11ShaderResourceView>,
+-    ID3D11Texture2D,
+-    Option<ID3D11RenderTargetView>,
+-    D3D11_VIEWPORT,
+-)> {
+-    let (render_target, render_target_view) =
+-        create_render_target_and_its_view(swap_chain, &devices.device)?;
+-    let (path_intermediate_texture, path_intermediate_srv) =
+-        create_path_intermediate_texture(&devices.device, width, height)?;
+-    let (path_intermediate_msaa_texture, path_intermediate_msaa_view) =
+-        create_path_intermediate_msaa_texture_and_view(&devices.device, width, height)?;
+-    let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
+-    Ok((
+-        render_target,
+-        render_target_view,
+-        path_intermediate_texture,
+-        path_intermediate_srv,
+-        path_intermediate_msaa_texture,
+-        path_intermediate_msaa_view,
+-        viewport,
+-    ))
++fn swap_shader_view(
++    device: &ID3D11Device,
++    target: &ID3D11Texture2D,
++) -> Option<ID3D11ShaderResourceView> {
++    let mut desc = D3D11_TEXTURE2D_DESC::default();
++    let mut srv = None;
++    unsafe {
++        target.GetDesc(&mut desc);
++        if desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0 {
++            device
++                .CreateShaderResourceView(target, None, Some(&mut srv))
++                .log_err()?;
++        }
++    }
++    srv
+ }
+
+ #[inline]
+-/// Flatten a `Corners` into the `[tl, tr, br, bl]` order expected by the blur composite shader.
+ fn corner_radii_array(corners: Corners<ScaledPixels>) -> [f32; 4] {
+     [
+         corners.top_left.0,
+@@ -1950,7 +2127,7 @@ fn set_viewport(device_context: &ID3D11DeviceContext, width: f32, height: f32) -
  }
  
  #[inline]
@@ -3561,7 +4366,7 @@ index ba71c34..fa642a6 100644
      let desc = D3D11_RASTERIZER_DESC {
          FillMode: D3D11_FILL_SOLID,
          CullMode: D3D11_CULL_NONE,
-@@ -1959,7 +2110,7 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
+@@ -1959,7 +2136,7 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
          DepthBiasClamp: 0.0,
          SlopeScaledDepthBias: 0.0,
          DepthClipEnable: true.into(),
@@ -3570,7 +4375,7 @@ index ba71c34..fa642a6 100644
          MultisampleEnable: true.into(),
          AntialiasedLineEnable: false.into(),
      };
-@@ -1968,6 +2119,11 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
+@@ -1968,6 +2145,11 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
          device.CreateRasterizerState(&desc, Some(&mut state))?;
          state.unwrap()
      };
@@ -3582,7 +4387,7 @@ index ba71c34..fa642a6 100644
      unsafe { device_context.RSSetState(&rasterizer_state) };
      Ok(())
  }
-@@ -2219,6 +2375,7 @@ pub(crate) mod shader_resources {
+@@ -2219,6 +2401,7 @@ pub(crate) mod shader_resources {
      #[derive(Copy, Clone, Debug, Eq, PartialEq)]
      pub(crate) enum ShaderModule {
          Quad,
@@ -3590,7 +4395,7 @@ index ba71c34..fa642a6 100644
          Shadow,
          Underline,
          PathRasterization,
-@@ -2275,6 +2432,7 @@ pub(crate) mod shader_resources {
+@@ -2275,6 +2458,7 @@ pub(crate) mod shader_resources {
                      ShaderTarget::Vertex => QUAD_VERTEX_BYTES,
                      ShaderTarget::Fragment => QUAD_FRAGMENT_BYTES,
                  },
@@ -3598,7 +4403,7 @@ index ba71c34..fa642a6 100644
                  ShaderModule::Shadow => match target {
                      ShaderTarget::Vertex => SHADOW_VERTEX_BYTES,
                      ShaderTarget::Fragment => SHADOW_FRAGMENT_BYTES,
-@@ -2398,6 +2556,7 @@ pub(crate) mod shader_resources {
+@@ -2398,6 +2582,7 @@ pub(crate) mod shader_resources {
          pub fn as_str(self) -> &'static str {
              match self {
                  ShaderModule::Quad => "quad",

@@ -1113,13 +1113,45 @@ impl Render for PlaybackSection {
     }
 }
 
+/// Reading the high-rate position entity in render invalidates the entire
+/// window on every audio update, even when the observer skips notify().
+#[derive(Default)]
+struct ProgressDisplay {
+    position_ms: u64,
+    last_draw_ms: u64,
+    seek_revision: u64,
+    ms_per_pixel: u64,
+}
+
+impl ProgressDisplay {
+    fn observe(&mut self, position_ms: u64, seek_revision: u64, playing: bool) -> bool {
+        let previous = self.position_ms;
+        let seek = self.seek_revision != seek_revision;
+        self.seek_revision = seek_revision;
+        self.position_ms = position_ms;
+        seek || position_ms < previous
+            || (!playing && position_ms != previous)
+            || position_ms / POSITION_DISPLAY_QUANTUM_MS
+                != self.last_draw_ms / POSITION_DISPLAY_QUANTUM_MS
+            || position_ms.abs_diff(self.last_draw_ms) >= self.ms_per_pixel.max(1)
+    }
+
+    fn painted(&mut self, duration_ms: u64, width_px: f32) {
+        self.last_draw_ms = self.position_ms;
+        // Short tracks can move several pixels per normal display quantum.
+        self.ms_per_pixel = if duration_ms == 0 {
+            POSITION_DISPLAY_QUANTUM_MS
+        } else {
+            duration_ms / (width_px.ceil() as u64).max(1)
+        };
+    }
+}
+
 pub struct Scrubber {
-    position: Entity<u64>,
+    progress: ProgressDisplay,
     duration: Entity<u64>,
     playback_state: Entity<PlaybackState>,
     time_labels: CachedTimeText<(SharedString, SharedString)>,
-    /// 上次触发重绘的 position 量化值（`POSITION_DISPLAY_QUANTUM_MS` 粒度）。
-    drawn_position_quantum: u64,
     track_epoch: u64,
     wave_frame_scheduled: bool,
 }
@@ -1130,14 +1162,13 @@ impl Scrubber {
             let position_model = cx.global::<PlaybackInfo>().position.clone();
             let duration_model = cx.global::<PlaybackInfo>().duration.clone();
             let playback_state_model = cx.global::<PlaybackInfo>().playback_state.clone();
-            // 进度条按 250ms 档量化 notify；沉浸全屏模式下直接短路早退。
+            let position_ms = *position_model.read(cx);
             cx.observe(&position_model, |this: &mut Self, pos, cx| {
-                if *cx.global::<crate::ui::models::Models>().immersive.read(cx) {
-                    return;
-                }
-                let quantum = *pos.read(cx) / POSITION_DISPLAY_QUANTUM_MS;
-                if quantum != this.drawn_position_quantum {
-                    this.drawn_position_quantum = quantum;
+                let revision = cx.global::<PlaybackInterface>().seek_revision();
+                let playing = *this.playback_state.read(cx) == PlaybackState::Playing;
+                if this.progress.observe(*pos.read(cx), revision, playing)
+                    && !*cx.global::<Models>().immersive.read(cx)
+                {
                     cx.notify();
                 }
             })
@@ -1152,12 +1183,14 @@ impl Scrubber {
             .detach();
 
             Self {
-                position: position_model,
+                progress: ProgressDisplay {
+                    position_ms,
+                    ..Default::default()
+                },
                 duration: duration_model,
                 playback_state: playback_state_model,
                 // 整秒键缓存：u64::MAX 种子永不匹配真实秒数，强制首建。
                 time_labels: CachedTimeText::unseeded(),
-                drawn_position_quantum: 0,
                 track_epoch: 0,
                 wave_frame_scheduled: false,
             }
@@ -1213,7 +1246,7 @@ impl Render for Scrubber {
                         )),
                 );
         }
-        let position_ms = *self.position.read(cx);
+        let position_ms = self.progress.position_ms;
         let duration_ms = *self.duration.read(cx);
         let position_secs = position_ms / 1_000;
         let duration_secs = duration_ms / 1_000;
@@ -1236,6 +1269,10 @@ impl Render for Scrubber {
         let geom = compute_expanded_geometry(
             window.viewport_size().width.into(),
             IslandExtrasPolicy::None,
+        );
+        self.progress.painted(
+            duration_ms,
+            geom.active_progress_bar.width * window.scale_factor(),
         );
         let dark = theme.text.red > 0.5;
         let handle_ms = if crate::ui::util::reduced_motion_enabled(cx) {
@@ -2659,6 +2696,25 @@ pub fn build_volume_tooltip(
 mod tests {
     use super::listenfree_island_geometry::IslandLayoutTier;
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn progress_preserves_exact_time_and_repaints_on_visible_changes() {
+        let mut view = ProgressDisplay::default();
+        view.painted(240_000, 600.0);
+        assert!(!view.observe(49, 0, true));
+        assert!(!view.observe(249, 0, true));
+        assert_eq!(view.position_ms, 249);
+        assert!(view.observe(250, 0, true));
+        view.painted(240_000, 600.0);
+        assert!(view.observe(261, 1, true));
+        assert!(view.observe(255, 1, true));
+        assert!(view.observe(258, 1, false));
+        view.painted(10_000, 500.0);
+        assert!(!view.observe(277, 1, true));
+        assert!(view.observe(278, 1, true));
+        view.painted(0, 0.0);
+        assert!(!view.observe(300, 1, true));
+    }
 
     #[::core::prelude::v1::test]
     fn responsive_breakpoints_follow_qml_feasibility_bounds() {
