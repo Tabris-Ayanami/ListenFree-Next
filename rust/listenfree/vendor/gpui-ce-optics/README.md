@@ -1,5 +1,18 @@
 # ListenFree optical GPUI dependency
 
+The Windows patch now requests a shader-readable DXGI back buffer and
+keeps an offscreen fallback. Set `GPUI_FORCE_OFFSCREEN=1` before launch
+to exercise the latter. Bind the destination before reading any source
+that was previously bound as a render target. On resize, release both
+views and clear the relevant context bindings before `ResizeBuffers`.
+
+Path targets and nested filter groups follow actual use, with a two-second
+grace period evaluated on subsequent draws. Large BGRA images (both sides
+at least 768 pixels) can occupy an exact-size immutable texture. Glyphs and
+smaller images use the existing suballocator. The frame profiler retains at
+most 32,768 entries across windows. See the [Windows evaluation](../../../../docs/windows-render-performance.md)
+for the workload, measurements, fallback checks and remaining limitations.
+
 Single upstream revision: https://github.com/gpui-ce/gpui-ce/tree/ae7c41157feb180ce096cd1afdb2d6b48850b539 (upstream license retained verbatim from its checkout). The checked-in dependency diff adds typed backdrop-only optical parameters, HLSL/WGSL compositing, and virtual-list trailing clearance. It is a narrowly scoped dependency companion, not a product-page patch replay system. The product UI is directly maintained Rust code.
 
 Optical formulation is independently authored in this project: rounded SDF gradient, convex bevel, Snell refraction with glass IOR, small edge dispersion, Schlick Fresnel and directional reflection. Apple Liquid Glass is the experiential reference, not copied Apple source. GPUI Fusion and its documentation were consulted for architectural context; no Fusion or Apple shader/assets incorporated. macOS Metal deliberately retains ordinary blur; target here is Windows D3D11 and Linux WGPU.
