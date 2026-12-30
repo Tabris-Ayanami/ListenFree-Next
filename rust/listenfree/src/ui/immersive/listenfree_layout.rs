@@ -196,10 +196,17 @@ pub(super) fn compute_classic_layout(width: f32, height: f32) -> ClassicNowPlayi
         + volume_top_gap
         + volume_height;
     let panel_height = cover_size + actual_controls_height;
-    let panel_y = if available_height >= panel_height {
-        // Keep cover lifted slightly higher while the wider `title_top_gap`
-        // shifts track info, progress, transport, and volume comfortably lower.
-        top_inset + (available_height - panel_height) * 0.34
+    // Align the bottom volume bar vertically with the top edge of the bottom-right
+    // comment button (`bottom 18 + 32 immersive + 14 gap + 32 comment = h - 96`),
+    // while keeping safe clearance below the top-left collapse button and above bottom.
+    let comment_button_top = h - 96.0;
+    let target_panel_y = comment_button_top + volume_height * 0.5 - panel_height;
+    let min_panel_y = top_inset.max(54.0);
+    let max_panel_y = (h - panel_height - 20.0).max(8.0);
+    let panel_y = if h >= panel_height + min_panel_y + 20.0 {
+        target_panel_y.clamp(min_panel_y, max_panel_y)
+    } else if available_height >= panel_height {
+        top_inset + (available_height - panel_height) * 0.5
     } else {
         // Ultra-short viewport fallback: keep controls vertically anchored inside the window.
         ((h - panel_height) / 2.0).max(8.0)
@@ -472,6 +479,20 @@ mod tests {
         assert_eq!(ref_layout.title_area_width, ref_layout.controls_width);
         approx_eq(ref_layout.transport_scale, 1.0);
         assert!(!ref_layout.is_narrow);
+        let ref_panel_h = ref_layout.cover_size
+            + ref_layout.title_top_gap
+            + ref_layout.title_area_height
+            + ref_layout.progress_top_gap
+            + ref_layout.progress_height
+            + ref_layout.time_top_gap
+            + ref_layout.time_height
+            + ref_layout.transport_top_gap
+            + ref_layout.play_button_size
+            + ref_layout.volume_top_gap
+            + ref_layout.volume_height;
+        let ref_vol_center_y = ref_layout.panel_y + ref_panel_h - ref_layout.volume_height * 0.5;
+        // Volume bar aligns right around the comment button's top edge (h - 96).
+        assert!((ref_vol_center_y - (709.0 - 96.0)).abs() < 2.0, "vol center={ref_vol_center_y}");
 
         // 2560x1600 target display: compact cover with slightly wider info/progress/volume below
         let hi_res = compute_classic_layout(2560.0, 1600.0);

@@ -48,7 +48,7 @@ pub(crate) struct LyricBlurMotion {
     target: Option<BlurTarget>,
     starts: Vec<f32>,
     started: Option<Instant>,
-    browsing_focus: Option<Option<usize>>,
+    browsing: bool,
     touch: bool,
 }
 
@@ -60,20 +60,22 @@ impl LyricBlurMotion {
         self.clear_browsing();
     }
 
-    pub(crate) fn browse(&mut self, current: Option<usize>, continuous: bool) {
-        if self.browsing_focus.is_none() {
-            self.browsing_focus = Some(current);
-        }
-        self.touch |= continuous;
+    /// Manual wheel/drag browsing pauses auto-scroll and clears inactive-line
+    /// blur so scrolled lines stay readable, without freezing live lyric focus.
+    pub(crate) fn browse(&mut self, _current: Option<usize>, _continuous: bool) {
+        self.browsing = true;
+        self.touch = true;
     }
 
     pub(crate) fn clear_browsing(&mut self) {
-        self.browsing_focus = None;
+        self.browsing = false;
         self.touch = false;
     }
 
+    /// Playback focus is decoupled from manual scroll browsing and always tracks
+    /// the live active lyric line.
     pub(crate) fn focus(&self, current: Option<usize>) -> Option<usize> {
-        self.browsing_focus.unwrap_or(current)
+        current
     }
 
     pub(crate) fn update(
@@ -435,22 +437,25 @@ mod tests {
         assert!(!motion.animating(mid + Duration::from_millis(401)));
     }
     #[test]
-    fn browsing_preserves_focus_discrete_keeps_blur_continuous_clears() {
+    fn browsing_decouples_scroll_from_live_focus_and_clears_blur() {
         let mut motion = LyricBlurMotion::default();
         let t = Instant::now();
         motion.update(10, Some(3), 600.0, true, true, t);
         motion.browse(Some(3), false);
         motion.update(10, Some(4), 600.0, true, true, t);
-        assert_eq!(motion.focus(Some(4)), Some(3));
-        assert!((motion.radius_at(2, t) - 2.4).abs() < 0.001);
+        // Active focus keeps advancing with playback while browsing.
+        assert_eq!(motion.focus(Some(4)), Some(4));
+        // Inactive blur clears while scrolling so the user can read browsed lines.
+        assert_eq!(motion.radius_at(2, t), 0.0);
         motion.browse(Some(4), true);
-        motion.update(10, Some(4), 600.0, true, true, t);
+        motion.update(10, Some(5), 600.0, true, true, t);
+        assert_eq!(motion.focus(Some(5)), Some(5));
         assert_eq!(motion.radius_at(2, t), 0.0);
         motion.clear_browsing();
-        motion.update(10, Some(4), 600.0, true, true, t);
-        assert_eq!(motion.focus(Some(4)), Some(4));
+        motion.update(10, Some(5), 600.0, true, true, t);
+        assert_eq!(motion.focus(Some(5)), Some(5));
         assert!(motion.radius_at(2, t) > 0.0);
-        motion.update(10, Some(4), 600.0, false, false, t);
+        motion.update(10, Some(5), 600.0, false, false, t);
         assert_eq!(motion.radius_at(2, t), 0.0);
         assert!(!motion.animating(t));
     }

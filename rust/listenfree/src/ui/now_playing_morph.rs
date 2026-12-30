@@ -19,9 +19,61 @@ impl Frame {
         Self::new(m(self.x,to.x),m(self.y,to.y),m(self.w,to.w),m(self.h,to.h),m(self.radius,to.radius))
     }
     pub fn cover_arc(self, to: Self, t: f32) -> Self {
-        let mut frame=self.mix(to,t);
-        frame.x += 4.0*t*(1.0-t)*(self.y-to.y).abs().mul_add(0.05,0.0).min(32.0);
-        frame
+        let t = t.clamp(0.0, 1.0);
+        if t <= 0.0 {
+            return self;
+        }
+        if t >= 1.0 {
+            return to;
+        }
+        // Lead size/radius slightly ahead of position so the cover organically
+        // blossoms in mid-air rather than dragging linearly.
+        let size_t = (t * (1.16 - 0.16 * t)).clamp(0.0, 1.0);
+        let mix = |a, b, u| a + (b - a) * u;
+        let w = mix(self.w, to.w, size_t);
+        let h = mix(self.h, to.h, size_t);
+        let radius = mix(self.radius, to.radius, size_t);
+
+        let from_cx = self.x + self.w * 0.5;
+        let from_cy = self.y + self.h * 0.5;
+        let to_cx = to.x + to.w * 0.5;
+        let to_cy = to.y + to.h * 0.5;
+        let dx = to_cx - from_cx;
+        let dy = to_cy - from_cy;
+        let dist = dx.hypot(dy);
+
+        // Shooting-star perpendicular arc peaking early (~t=0.44) and landing
+        // tangentially into its socket with zero abrupt hook at either endpoint.
+        let bell = 4.0 * t * (1.0 - t) * (0.84 + 0.32 * (1.0 - t));
+        let (arc_x, arc_y) = if dist > 1.0 {
+            let amp = (dist * 0.115).clamp(0.0, 74.0);
+            if dx.abs() > dy.abs() {
+                // Wide cross-screen flight (e.g., island bottom-left -> vinyl top-right):
+                // sweep gracefully upward like a shooting star into the vinyl turntable.
+                let mut nx = -dy / dist;
+                let mut ny = dx / dist;
+                if ny > 0.0 {
+                    nx = -nx;
+                    ny = -ny;
+                }
+                (nx * amp * bell, ny * amp * bell)
+            } else {
+                // Vertical-dominant flight (e.g., Classic): bow cleanly outward-right.
+                let mut nx = -dy / dist;
+                let mut ny = dx / dist;
+                if nx < 0.0 {
+                    nx = -nx;
+                    ny = -ny;
+                }
+                (nx * amp * bell, ny * amp * bell)
+            }
+        } else {
+            (0.0, 0.0)
+        };
+
+        let cx = mix(from_cx, to_cx, t) + arc_x;
+        let cy = mix(from_cy, to_cy, t) + arc_y;
+        Self::new(cx - w * 0.5, cy - h * 0.5, w, h, radius)
     }
 }
 #[derive(Clone, Copy, Debug)]
@@ -78,7 +130,7 @@ pub(super) struct Motion {
     travel: Option<Travel>,
 }
 fn morph_duration_ms(style: meliora_settings::interface::UiMotionStyle) -> u64 {
-    if style.is_bright() { 360 } else { 660 }
+    if style.is_bright() { 360 } else { 580 }
 }
 fn queue_duration_ms(style: meliora_settings::interface::UiMotionStyle) -> u64 {
     if style.is_bright() { 180 } else { 340 }
@@ -112,10 +164,13 @@ impl Motion {
             let t=(now.saturating_duration_since(travel.started).as_secs_f32()/travel.duration.as_secs_f32()).clamp(0.0,1.0);
             let to=if self.target_open{1.0}else{0.0};
             let (surface_t, cover_t) = if travel.style.is_bright() {
-                (spline(t,0.22,1.0,0.36,1.0), spline(t,0.28,0.84,0.24,1.0))
+                (spline(t, 0.14, 1.0, 0.28, 1.0), spline(t, 0.16, 0.98, 0.20, 1.0))
+            } else if self.target_open {
+                // Snappy fluid launch with a weightless exponential settle (zero constant velocity).
+                (spline(t, 0.18, 0.96, 0.22, 1.0), spline(t, 0.14, 0.94, 0.18, 1.0))
             } else {
-                // Gentler launch & longer velvety tail for Elegant mode.
-                (spline(t,0.28,0.88,0.24,1.0), spline(t,0.34,0.78,0.22,1.0))
+                // Tactile collapse pull-in back into the floating island.
+                (spline(t, 0.20, 0.94, 0.24, 1.0), spline(t, 0.22, 0.96, 0.20, 1.0))
             };
             self.surface=travel.from_surface+(to-travel.from_surface)*surface_t;
             self.cover=travel.from_cover+(to-travel.from_cover)*cover_t;

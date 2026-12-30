@@ -790,7 +790,28 @@ impl ImmersiveView {
                     ),
                 )
             });
-        let strip = if self.original_stage.shown && duration > 0 {
+        let is_live_radio = crate::ui::radio_wave::current_track_is_live_radio(cx);
+        let strip = if is_live_radio {
+            let strip_h = if self.original_stage.shown { 14.0 } else { 8.0 };
+            let amp = if self.original_stage.shown { 4.2 } else { 2.4 };
+            div()
+                .absolute()
+                .bottom(px(2.0))
+                .left(px(16.0))
+                .right(px(16.0))
+                .h(px(strip_h))
+                .child(crate::ui::radio_wave::live_wave_bar(
+                    ("immersive-original-live-wave", epoch),
+                    2.6,
+                    amp,
+                    gpui::rgba(0xffffffe8),
+                    Some(gpui::rgba(0xffffff44)),
+                    playing,
+                    reduced,
+                    window,
+                ))
+                .into_any_element()
+        } else if self.original_stage.shown && duration > 0 {
             let weak = cx.entity().downgrade();
             div()
                 .absolute()

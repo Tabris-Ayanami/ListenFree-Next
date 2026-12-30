@@ -54,19 +54,20 @@ pub(super) struct VinylLayout {
 }
 
 impl VinylLayout {
-    /// Bounding box for the live elapsed / remaining time row inside the bottom-right info block.
+    /// Bounding box for the live elapsed / remaining time or mixing indicator row inside the bottom-right info block.
     pub fn info_time_rect(self) -> VinylRect {
         VinylRect {
             x: self.info.x,
-            y: self.info.y + (52.0 * self.control_scale).round(),
+            y: self.info.y + (46.0 * self.control_scale).round(),
             w: self.info.w,
             h: (16.0 * self.control_scale).max(14.0),
         }
     }
 
     /// Top offset (relative to `self.info.y`) for the bottom-right volume row.
+    /// Tightened now that time progress is engraved directly onto the vinyl dead-wax.
     pub fn info_volume_top(self) -> f32 {
-        (74.0 * self.control_scale).round()
+        (56.0 * self.control_scale).round()
     }
 }
 
@@ -95,7 +96,7 @@ pub(super) fn layout(vw: f32, vh: f32, control_scale: f32) -> VinylLayout {
 
     // Narrower track info & volume card tucked cleanly into the bottom-right corner.
     let right_margin = (w * 0.034).clamp(24.0, 52.0);
-    let info_h = (108.0 * scale).clamp(96.0, 134.0);
+    let info_h = (90.0 * scale).clamp(80.0, 112.0);
     let info_bottom_pad = (h * 0.048).clamp(26.0, 48.0);
     let info_y = (h - info_bottom_pad - info_h).max(h * 0.68);
     let info_w = (w * 0.245).clamp(216.0, 312.0);

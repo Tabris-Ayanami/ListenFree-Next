@@ -368,7 +368,7 @@ impl Lyrics {
                         let reduced_motion = reduced_motion_enabled(cx);
                         this.follow_seek |= pos_ms.abs_diff(previous_pos_ms) > 650;
                         this.follow_stagger = !this.follow_seek && this.last_active_line.is_some() && new_line.is_some();
-                        if !this.has_recent_user_interaction() { this.start_line_emphasis_animation(new_line, reduced_motion); }
+                        this.start_line_emphasis_animation(new_line, reduced_motion);
                         this.last_active_line = new_line;
                         this.follow_pending = new_line.is_some();
                         this.sync_top_bar_lyric(cx);

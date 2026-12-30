@@ -1116,10 +1116,12 @@ impl Render for PlaybackSection {
 pub struct Scrubber {
     position: Entity<u64>,
     duration: Entity<u64>,
+    playback_state: Entity<PlaybackState>,
     time_labels: CachedTimeText<(SharedString, SharedString)>,
     /// 上次触发重绘的 position 量化值（`POSITION_DISPLAY_QUANTUM_MS` 粒度）。
     drawn_position_quantum: u64,
     track_epoch: u64,
+    wave_frame_scheduled: bool,
 }
 
 impl Scrubber {
@@ -1127,6 +1129,7 @@ impl Scrubber {
         cx.new(|cx| {
             let position_model = cx.global::<PlaybackInfo>().position.clone();
             let duration_model = cx.global::<PlaybackInfo>().duration.clone();
+            let playback_state_model = cx.global::<PlaybackInfo>().playback_state.clone();
             // 进度条按 250ms 档量化 notify；沉浸全屏模式下直接短路早退。
             cx.observe(&position_model, |this: &mut Self, pos, cx| {
                 if *cx.global::<crate::ui::models::Models>().immersive.read(cx) {
@@ -1140,6 +1143,7 @@ impl Scrubber {
             })
             .detach();
             observe_notify(cx, &duration_model);
+            observe_notify(cx, &playback_state_model);
             let track_model = cx.global::<PlaybackInfo>().current_track.clone();
             cx.observe(&track_model, |this: &mut Self, _, cx| {
                 this.track_epoch = this.track_epoch.wrapping_add(1);
@@ -1150,10 +1154,12 @@ impl Scrubber {
             Self {
                 position: position_model,
                 duration: duration_model,
+                playback_state: playback_state_model,
                 // 整秒键缓存：u64::MAX 种子永不匹配真实秒数，强制首建。
                 time_labels: CachedTimeText::unseeded(),
                 drawn_position_quantum: 0,
                 track_epoch: 0,
+                wave_frame_scheduled: false,
             }
         })
     }
@@ -1163,6 +1169,50 @@ impl Render for Scrubber {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render = crate::tally_render(crate::RenderedView::Scrubber);
         let theme = meliora_ui_core::canvas_background::glass_theme(cx);
+        let playing = *self.playback_state.read(cx) == PlaybackState::Playing;
+        if crate::ui::radio_wave::current_track_is_live_radio(cx) {
+            let geom = compute_expanded_geometry(
+                window.viewport_size().width.into(),
+                IslandExtrasPolicy::None,
+            );
+            let reduced = crate::ui::util::reduced_motion_enabled(cx);
+            if playing && !reduced && !self.wave_frame_scheduled {
+                self.wave_frame_scheduled = true;
+                cx.on_next_animation_frame(window, |this, _, cx| {
+                    this.wave_frame_scheduled = false;
+                    if !*cx.global::<crate::ui::models::Models>().immersive.read(cx)
+                        && *this.playback_state.read(cx) == PlaybackState::Playing
+                        && crate::ui::radio_wave::current_track_is_live_radio(cx)
+                    {
+                        cx.notify();
+                    }
+                });
+            }
+            let wave_color = theme.slider_foreground;
+            let wave_glow = Rgba::new(wave_color.red, wave_color.green, wave_color.blue, 0.24);
+            return div()
+                .w_full()
+                .h_full()
+                .min_w(px(0.0))
+                .flex()
+                .items_center()
+                .px(px(2.0))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px((geom.active_progress_bar.height + 6.0).max(16.0)))
+                        .child(crate::ui::radio_wave::live_wave_bar(
+                            ("island-live-radio-wave", self.track_epoch),
+                            2.4,
+                            4.2,
+                            wave_color,
+                            Some(wave_glow),
+                            playing,
+                            reduced,
+                            window,
+                        )),
+                );
+        }
         let position_ms = *self.position.read(cx);
         let duration_ms = *self.duration.read(cx);
         let position_secs = position_ms / 1_000;

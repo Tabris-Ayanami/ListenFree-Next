@@ -666,7 +666,11 @@ impl Render for MainWindow {
                                     .top(px(-surface.y))
                                     .w(px(vw))
                                     .h(px(vh))
-                                    .child(self.immersive_view.clone()),
+                                    .child(
+                                        AnyView::from(self.immersive_view.clone()).cached(
+                                            StyleRefinement::default().w(px(vw)).h(px(vh)),
+                                        ),
+                                    ),
                             ),
                     )
                     // Float buttons sit above the glass surface at the exact measured
@@ -687,7 +691,17 @@ impl Render for MainWindow {
                     .child(div().absolute().inset_0().occlude().on_any_mouse_down(|_,_,cx|cx.stop_propagation()))
                     .when_some(cover_target,|root,target| {
                         let cover=source.cover.cover_arc(target,morph.cover);
+                        let lift=(morph.cover*std::f32::consts::PI).sin().clamp(0.0,1.0);
                         root.child(frame(cover).id("shared-cover-morph-hitbox").cursor_pointer().occlude()
+                            .shadow(vec![
+                                BoxShadow::new(
+                                    px(0.0),
+                                    px(4.0 + 12.0 * lift),
+                                    hsla(0.0, 0.0, 0.0, 0.18 + 0.22 * lift),
+                                )
+                                .blur_radius(px(12.0 + 18.0 * lift))
+                                .spread_radius(px(-2.0)),
+                            ])
                             .on_click(move |_,_,cx| {
                                 if morph.target_open {super::immersive::set_immersive(false,cx)} else {super::immersive::open_now_playing(cx)}
                             })

@@ -41,6 +41,7 @@ mod ambient_field;
 mod lyric_edge;
 mod lyric_focus;
 mod overflow_layout;
+mod vinyl_disc;
 mod vinyl_layout;
 mod favorite_popup;
 mod comment_flip;
@@ -387,6 +388,7 @@ struct ClassicProgressView {
     time_labels: CachedTimeText<(SharedString, SharedString)>,
     ring_drag: Option<f32>,
     ring_hovered: bool,
+    wave_frame_scheduled: bool,
 }
 
 impl ClassicProgressView {
@@ -498,6 +500,7 @@ impl ClassicProgressView {
                 time_labels: CachedTimeText::unseeded(),
                 ring_drag: None,
                 ring_hovered: false,
+                wave_frame_scheduled: false,
             }
         })
     }
@@ -510,8 +513,32 @@ impl Render for ClassicProgressView {
         let layout = compute_classic_layout(vp.width.as_f32(), vp.height.as_f32());
         let state = *self.playback_state.read(cx);
         let stopped = state == PlaybackState::Stopped;
+        let playing = state == PlaybackState::Playing;
+        let reduced = crate::ui::util::reduced_motion_enabled(cx);
+        let is_live_radio = crate::ui::radio_wave::current_track_is_live_radio(cx);
+        if is_live_radio
+            && playing
+            && !reduced
+            && *self.visible.read(cx)
+            && !self.wave_frame_scheduled
+        {
+            self.wave_frame_scheduled = true;
+            cx.on_next_animation_frame(window, |this, _, cx| {
+                this.wave_frame_scheduled = false;
+                if *this.visible.read(cx)
+                    && *this.playback_state.read(cx) == PlaybackState::Playing
+                    && crate::ui::radio_wave::current_track_is_live_radio(cx)
+                {
+                    cx.notify();
+                }
+            });
+        }
         let position_ms = if stopped { 0 } else { *self.position.read(cx) };
-        let duration_ms = if stopped { 0 } else { *self.duration.read(cx) };
+        let duration_ms = if stopped || is_live_radio {
+            0
+        } else {
+            *self.duration.read(cx)
+        };
         let progress = progress_fraction(position_ms, duration_ms);
         let track_epoch = self.track_epoch;
         let progress_view = cx.entity().downgrade();
@@ -571,25 +598,50 @@ impl Render for ClassicProgressView {
             let v = vinyl_layout::layout(vp.width.as_f32(), vp.height.as_f32(), layout.control_scale);
             let time_rect = v.info_time_rect();
             let shown_progress = self.ring_drag.unwrap_or(progress).clamp(0.0, 1.0);
-            let ring_active = self.ring_hovered || self.ring_drag.is_some();
-            let dragging_ring = self.ring_drag.is_some();
-            let ring_pad = 16.0f32;
+            let ring_active = !is_live_radio && (self.ring_hovered || self.ring_drag.is_some());
+            let dragging_ring = !is_live_radio && self.ring_drag.is_some();
+            let ring_pad = 30.0f32;
             let ring_box = (v.ring_radius + ring_pad) * 2.0;
             let ring_left = v.disc_cx - v.ring_radius - ring_pad;
             let ring_top = v.disc_cy - v.ring_radius - ring_pad;
             let (disc_cx, disc_cy, ring_r) = (v.disc_cx, v.disc_cy, v.ring_radius);
-            let (display_elapsed, display_remaining) = if let Some(drag_frac) = self.ring_drag {
-                let preview_ms = (drag_frac as f64 * duration_ms as f64).round().max(0.0) as u64;
-                let (e, r) = format_elapsed_and_remaining(preview_ms, duration_ms);
-                (SharedString::from(e), SharedString::from(r))
+            let etched_time: Option<String> = if !is_live_radio && duration_ms > 0 {
+                let shown_ms = if let Some(drag_frac) = self.ring_drag {
+                    (drag_frac as f64 * duration_ms as f64).round().max(0.0) as u64
+                } else {
+                    position_ms
+                };
+                Some(format!(
+                    "{}/{}",
+                    format_mm_ss(shown_ms),
+                    format_mm_ss(duration_ms)
+                ))
             } else {
-                (elapsed_text, remaining_text)
+                None
             };
+            let etch_radius = ring_r + (12.5 * layout.control_scale).clamp(10.0, 15.0);
+            let etch_font_size = (9.5 * layout.control_scale).clamp(8.5, 11.2);
+            let live_wave = is_live_radio
+                .then(|| crate::ui::radio_wave::sample_wave_phase(window, playing, reduced));
             let ring_canvas = canvas(
                 |_, _, _| (),
-                move |bounds, _, window, _| {
+                move |bounds, _, window, cx| {
                     let cx_px = bounds.origin.x.as_f32() + bounds.size.width.as_f32() * 0.5;
                     let cy_px = bounds.origin.y.as_f32() + bounds.size.height.as_f32() * 0.5;
+                    if let Some((wave_phase, wave_scale)) = live_wave {
+                        crate::ui::radio_wave::paint_live_wave_ring(
+                            window,
+                            cx_px,
+                            cy_px,
+                            ring_r,
+                            wave_phase,
+                            2.4 * wave_scale,
+                            3.0,
+                            Rgba::new(progress_fill.red, progress_fill.green, progress_fill.blue, 0.94),
+                            Rgba::new(accent.red, accent.green, accent.blue, 0.28),
+                        );
+                        return;
+                    }
                     let start = -std::f32::consts::FRAC_PI_2;
                     let rail_w = if ring_active { 4.4 } else { 3.2 };
                     let arc_w = if ring_active { 4.8 } else { 3.8 };
@@ -667,6 +719,19 @@ impl Render for ClassicProgressView {
                             progress_fill,
                             gpui::BorderStyle::Solid,
                         ));
+                    }
+                    // Curved dead-wax etched `xx/xx` time at 7 o'clock just outside the progress ring
+                    if let Some(time_text) = etched_time.as_deref() {
+                        vinyl_disc::paint_curved_vinyl_time(
+                            window,
+                            cx,
+                            cx_px,
+                            cy_px,
+                            etch_radius,
+                            time_text,
+                            etch_font_size,
+                            ring_active,
+                        );
                     }
                 },
             )
@@ -809,31 +874,18 @@ impl Render for ClassicProgressView {
                 })
                 .child(ring_canvas);
 
-            let time_row = div()
-                .absolute()
-                .left(px(time_rect.x))
-                .top(px(time_rect.y))
-                .w(px(time_rect.w))
-                .h(px(time_rect.h))
-                .flex()
-                .items_center()
-                .justify_between()
-                .text_size(px((12.0 * layout.control_scale).max(10.5)))
-                .text_color(Rgba::new(0.94, 0.93, 0.94, 0.86))
-                .child(display_elapsed)
-                .child(display_remaining)
-                .when(mix, |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .top_0()
-                            .flex()
-                            .justify_center()
-                            .child(mix_label(64.0 * layout.control_scale, time_rect.h)),
-                    )
-                });
+            let mix_row = mix.then(|| {
+                div()
+                    .absolute()
+                    .left(px(time_rect.x))
+                    .top(px(time_rect.y))
+                    .w(px(time_rect.w))
+                    .h(px(time_rect.h))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(mix_label(64.0 * layout.control_scale, time_rect.h))
+            });
 
             return div()
                 .relative()
@@ -885,19 +937,38 @@ impl Render for ClassicProgressView {
                     )
                 })
                 .child(ring_el)
-                .child(time_row);
+                .children(mix_row);
         }
         let overflow = player_style == NowPlayingPlayerStyle::Overflow;
         if overflow {
             let geo=overflow_layout::layout(vp.width.as_f32(),vp.height.as_f32(),layout.control_scale);
             let shown=self.overflow_controls.read(cx).open();
-            let reduced=crate::ui::util::reduced_motion_enabled(cx);
             let (alpha,moving)=self.overflow_controls.read(cx).alpha(Instant::now(),reduced);
             if moving {window.request_animation_frame();}
             let ms=if reduced{0}else{crate::ui::util::motion_duration_ms(cx,120)};
             let dark=cx.global::<Theme>().text.red>0.5;
             return div().relative().w_full().h_full()
-                .child(if shown && duration_ms>0 {
+                .child(if is_live_radio {
+                    let wave_h = if shown { 14.0 } else { 8.0 };
+                    let wave_amp = if shown { 4.2 } else { 2.4 };
+                    div()
+                        .absolute()
+                        .left(px(16.0))
+                        .right(px(16.0))
+                        .bottom(px(2.0))
+                        .h(px(wave_h))
+                        .child(crate::ui::radio_wave::live_wave_bar(
+                            ("overflow-np-live-wave", track_epoch),
+                            2.6,
+                            wave_amp,
+                            progress_fill,
+                            Some(Rgba::new(accent.red, accent.green, accent.blue, 0.28)),
+                            playing,
+                            reduced,
+                            window,
+                        ))
+                        .into_any_element()
+                } else if shown && duration_ms>0 {
                     div().absolute().left_0().bottom_0().w_full().h(px(geo.progress.h))
                         .on_scroll_wheel(move |e:&gpui::ScrollWheelEvent,_,cx| {
                             let dy=e.delta.pixel_delta(px(1.0)).y.as_f32();
@@ -915,10 +986,38 @@ impl Render for ClassicProgressView {
                     div().absolute().left_0().bottom_0().w_full().h(px(track_h)).bg(gpui::rgba(0xffffff57))
                         .child(div().h_full().w(relative(progress)).bg(progress_fill)).into_any_element()
                 })
-                .when(alpha>0.001,|d|d.child(div().absolute().left(px(geo.times.x)).top(px(geo.times.y))
+                .when(!is_live_radio && alpha>0.001,|d|d.child(div().absolute().left(px(geo.times.x)).top(px(geo.times.y))
                     .w(px(geo.times.w)).h(px(geo.times.h)).opacity(alpha).flex().items_center().justify_between()
                     .text_size(px(12.*layout.control_scale)).text_color(gpui::rgb(0xf2eeee)).child(elapsed_text).child(remaining_text)))
                 .when(mix,|d|d.child(div().absolute().left(px(geo.times.x)).top(px(geo.times.y)).child(mix_label(geo.times.w,geo.times.h))));
+        }
+        if is_live_radio {
+            return div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(layout.progress_height + layout.time_top_gap + layout.time_height))
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px((layout.progress_height + 6.0).max(18.0)))
+                                .child(crate::ui::radio_wave::live_wave_bar(
+                                    ("classic-np-live-wave", track_epoch),
+                                    2.8,
+                                    4.8,
+                                    progress_fill,
+                                    Some(Rgba::new(accent.red, accent.green, accent.blue, 0.28)),
+                                    playing,
+                                    reduced,
+                                    window,
+                                )),
+                        ),
+                );
         }
         let classic_ms = if crate::ui::util::reduced_motion_enabled(cx) {
             0
@@ -1159,6 +1258,9 @@ impl ClassicLyricsView {
                 if new_line != prev_line {
                     if let Some(prev) = prev_line {
                         this.list_state.remeasure_items(virtual_lyric_index(prev)..virtual_lyric_index(prev) + 1);
+                    }
+                    if let Some(next) = new_line {
+                        this.list_state.remeasure_items(virtual_lyric_index(next)..virtual_lyric_index(next) + 1);
                     }
                     this.follow_seek |= pos_ms.abs_diff(prev_pos_ms) > 650;
                     this.follow_stagger = !this.follow_seek && prev_line.is_some() && new_line.is_some();
@@ -1588,9 +1690,8 @@ impl Render for ClassicLyricsView {
             panel_width, lyric_display.inactive_blur && lyric_display.inactive_blur_strength > 0,
             reduced_motion, blur_frame_time,
         );
-        // LyricsPanel.qml:110–134, 270–273. Browsing pins the visual
-        // focus. Seek and resume release it. Use the same focus and frame
-        // time as the blur pass, including reversals within one syllable.
+        // Playback focus is decoupled from manual scroll browsing so active
+        // highlight and karaoke progress continue advancing while scrolling.
         let focused = self.blur_motion.focus(self.current_line);
         self.line_focus.retarget(focused, reduced_motion || !*self.visible.read(cx), blur_frame_time);
         let dpi_key = (window.scale_factor() * 100.0).round() as u32;
@@ -2106,7 +2207,7 @@ pub struct ImmersiveView {
     cover_palettes: [Option<CoverPalette>; 2],
     ambient_field: Entity<AmbientField>,
     background_style: NowPlayingBackgroundStyle,
-    disc_motion: crate::ui::controls::disc_motion::DiscMotion,
+    vinyl_disc: Entity<vinyl_disc::VinylDiscView>,
     /// 当前背景所在的槽位 index（0/1），每次晋升翻转。
     backdrop_active: usize,
     /// 背景元素 id 代数：仅在晋升时递增（新图进入槽位时取下一代号）。
@@ -2185,6 +2286,7 @@ impl ImmersiveView {
         let classic_progress = ClassicProgressView::new(cx, classic_visible.clone(),overflow_controls.clone());
         let classic_lyrics_visible=cx.new(|_|initial_active);
         let classic_lyrics = ClassicLyricsView::new(cx, classic_lyrics_visible.clone(), lyrics.clone());
+        let vinyl_disc = vinyl_disc::VinylDiscView::new(artwork_snapshot.clone(), cx);
         #[cfg(feature="online_sources")]
         let comments_panel=comments_panel::CommentsPanel::new(cx);
 
@@ -2298,7 +2400,7 @@ impl ImmersiveView {
                 }
                 if next_style!=this.player_style {
                     this.player_style=next_style;
-                    this.disc_motion.reset();
+                    this.vinyl_disc.update(cx, |v, _| v.deactivate());
                     this.overflow_hide_task=None;
                     this.overflow_controls.update(cx,|s,cx|{s.reset();cx.notify();});
                     if this.active {
@@ -2487,7 +2589,7 @@ impl ImmersiveView {
                 cover_palettes: [None, None],
                 ambient_field,
                 background_style,
-                disc_motion: crate::ui::controls::disc_motion::DiscMotion::default(),
+                vinyl_disc,
                 backdrop_active: 0,
                 backdrop_gen: 0,
                 backdrop_target: None,
@@ -2833,7 +2935,7 @@ impl ImmersiveView {
         self.set_active(visible,cx);
         if !visible || hide_cover {
             self.dynamic_cover.suspend(cx);
-            self.disc_motion.reset();
+            self.vinyl_disc.update(cx, |v, _| v.reset_motion());
         }
         if self.cover_in_transition != hide_cover {
             self.cover_in_transition=hide_cover;
@@ -2959,7 +3061,7 @@ impl ImmersiveView {
 
     fn deactivate(&mut self, cx: &mut Context<Self>) {
         self.dynamic_cover.reset(cx);
-        self.disc_motion.reset();
+        self.vinyl_disc.update(cx, |v, _| v.deactivate());
         if self.stage_mode==ImmersiveStageMode::Original {self.stage_mode=ImmersiveStageMode::Classic;self.original_stage.reset(cx);let pref=cx.global::<SettingsGlobal>().model.read(cx).interface.now_playing_background;self.set_background_style(if self.uses_overflow(){NowPlayingBackgroundStyle::BlurredArtwork}else{pref},cx);}
         self.reset_comments(cx);
         self.favorite_popup.update(cx,|popup,cx|popup.reset(cx));
@@ -4442,19 +4544,6 @@ impl ImmersiveView {
             .map(|t| t.get_path().clone());
         let cover_placeholder_size = (layout.cover_size * 0.28).clamp(24.0, 84.0);
         let artwork = if vinyl {
-            let disc_state = self
-                .disc_motion
-                .sample(Instant::now(), !reduced && !self.cover_in_transition, playing);
-            let (disc_angle, disc_animating) = disc_state.unwrap_or((0.0, false));
-            if disc_animating {
-                window.request_animation_frame();
-            }
-            let disc_d = v.disc_radius * 2.0;
-            let cover_d = v.cover_radius * 2.0;
-            let cover_inset = v.disc_radius - v.cover_radius;
-            let xlarge_bound = ((cover_d * window.scale_factor()).ceil().max(512.0) as u32)
-                .next_power_of_two()
-                .clamp(512, 2048);
             // Vinyl outer-edge theme aura always uses the album's true cover palette.
             let halo_primary = active_palette
                 .map(|p| p.accent_dark)
@@ -4462,313 +4551,24 @@ impl ImmersiveView {
             let halo_secondary = active_palette
                 .map(|p| lerp_color(p.flow_palette[2], p.accent_dark, 0.35))
                 .unwrap_or(halo_primary);
-            // Two orbiting luminous theme lobes tracing underneath the outer rim
-            // of the wide black vinyl record so the perimeter aura glows & turns.
-            let lobe_angle_a = disc_angle * 0.85;
-            let lobe_angle_b = lobe_angle_a + std::f32::consts::PI;
-            let orbit_r = v.disc_radius * 0.52;
-            let lobe_d = v.disc_radius * 1.10;
-            let lobe_ax = v.disc_cx + orbit_r * lobe_angle_a.cos() - lobe_d * 0.5;
-            let lobe_ay = v.disc_cy + orbit_r * lobe_angle_a.sin() - lobe_d * 0.5;
-            let lobe_bx = v.disc_cx + orbit_r * lobe_angle_b.cos() - lobe_d * 0.5;
-            let lobe_by = v.disc_cy + orbit_r * lobe_angle_b.sin() - lobe_d * 0.5;
-            let disc_r = v.disc_radius;
-            let cover_r = v.cover_radius;
-            let sheen_angle = disc_angle * 0.40;
-            let spindle_outer = (cover_r * 0.16).clamp(13.0, 20.0);
-            let spindle_inner = (spindle_outer * 0.40).clamp(5.0, 7.5);
-            let vinyl_canvas = canvas(
-                |_, _, _| (),
-                move |bounds, _, window, _| {
-                    let cx_px = bounds.origin.x.as_f32() + bounds.size.width.as_f32() * 0.5;
-                    let cy_px = bounds.origin.y.as_f32() + bounds.size.height.as_f32() * 0.5;
-                    // Wide matte black vinyl disc base + subtle theme-tinted metallic rim
-                    window.paint_quad(gpui::quad(
-                        bounds,
-                        gpui::Corners::all(px(disc_r)),
-                        Rgba::new(0.052, 0.056, 0.070, 0.99),
-                        gpui::Edges::all(px(1.6)),
-                        Rgba::new(
-                            halo_primary.red * 0.35 + 0.65,
-                            halo_primary.green * 0.35 + 0.65,
-                            halo_primary.blue * 0.35 + 0.65,
-                            0.24,
-                        ),
-                        gpui::BorderStyle::Solid,
-                    ));
-                    // Subtle recessed groove plateau across the wide black vinyl ring
-                    let band_r = disc_r - 6.0;
-                    window.paint_quad(gpui::quad(
-                        gpui::Bounds {
-                            origin: point(px(cx_px - band_r), px(cy_px - band_r)),
-                            size: gpui::size(px(band_r * 2.0), px(band_r * 2.0)),
-                        },
-                        gpui::Corners::all(px(band_r)),
-                        Rgba::new(0.032, 0.035, 0.044, 0.96),
-                        gpui::Edges::all(px(1.0)),
-                        Rgba::new(1.0, 1.0, 1.0, 0.06),
-                        gpui::BorderStyle::Solid,
-                    ));
-                    // 14 concentric fine micro-grooves filling the wide black vinyl surface
-                    let groove_inner = cover_r + 12.0;
-                    let groove_outer = disc_r - 9.0;
-                    let groove_span = (groove_outer - groove_inner).max(12.0);
-                    for i in 0..14 {
-                        let t = i as f32 / 13.0;
-                        let r = groove_inner + groove_span * t;
-                        let alpha = if i % 3 == 0 {
-                            0.060
-                        } else if i % 2 == 0 {
-                            0.038
-                        } else {
-                            0.024
-                        };
-                        paint_circular_arc(
-                            window,
-                            cx_px,
-                            cy_px,
-                            r,
-                            0.0,
-                            std::f32::consts::TAU,
-                            84,
-                            0.9,
-                            Rgba::new(1.0, 1.0, 1.0, alpha),
-                        );
-                    }
-                    // Rotating anisotropic specular sheen across the black vinyl grooves
-                    let mid_r = (groove_inner + groove_outer) * 0.5;
-                    let band_w = (groove_outer - groove_inner).max(8.0);
-                    for base_offset in [0.0f32, std::f32::consts::PI] {
-                        let start_a = sheen_angle + base_offset - 0.55;
-                        paint_circular_arc(
-                            window,
-                            cx_px,
-                            cy_px,
-                            mid_r,
-                            start_a,
-                            1.10,
-                            24,
-                            band_w * 0.72,
-                            Rgba::new(1.0, 1.0, 1.0, 0.035),
-                        );
-                        paint_circular_arc(
-                            window,
-                            cx_px,
-                            cy_px,
-                            mid_r,
-                            start_a + 0.24,
-                            0.58,
-                            16,
-                            band_w * 0.55,
-                            Rgba::new(1.0, 1.0, 1.0, 0.060),
-                        );
-                        paint_circular_arc(
-                            window,
-                            cx_px,
-                            cy_px,
-                            mid_r,
-                            start_a + 0.42,
-                            0.24,
-                            10,
-                            band_w * 0.40,
-                            Rgba::new(
-                                halo_primary.red * 0.45 + 0.55,
-                                halo_primary.green * 0.45 + 0.55,
-                                halo_primary.blue * 0.45 + 0.55,
-                                0.075,
-                            ),
-                        );
-                    }
-                    // Crisp inner label border ring
-                    paint_circular_arc(
-                        window,
-                        cx_px,
-                        cy_px,
-                        cover_r + 2.0,
-                        0.0,
-                        std::f32::consts::TAU,
-                        64,
-                        1.6,
-                        Rgba::new(1.0, 1.0, 1.0, 0.14),
-                    );
-                },
-            )
-            .size_full();
-
+            let props = vinyl_disc::VinylDiscProps {
+                active: self.active && vinyl,
+                playing,
+                cover_in_transition: self.cover_in_transition,
+                image_key: image_key.clone(),
+                image_gen,
+                track_path: current_track_path.clone(),
+                dynamic_cover_frame: dynamic_cover_frame.clone(),
+                halo_primary,
+                halo_secondary,
+            };
+            self.vinyl_disc.update(cx, |view, cx| view.sync_props(props, cx));
             div()
                 .absolute()
                 .inset_0()
-                // Orbiting theme-colored glow lobe A
                 .child(
-                    div()
-                        .absolute()
-                        .left(px(lobe_ax))
-                        .top(px(lobe_ay))
-                        .size(px(lobe_d))
-                        .rounded_full()
-                        .bg(Rgba::new(halo_primary.red, halo_primary.green, halo_primary.blue, 0.01))
-                        .shadow(vec![
-                            gpui::BoxShadow::new(
-                                px(0.0),
-                                px(0.0),
-                                Rgba::new(halo_primary.red, halo_primary.green, halo_primary.blue, 0.46)
-                                    .into_color(),
-                            )
-                            .blur_radius(px((disc_r * 0.48).clamp(44.0, 96.0)))
-                            .spread_radius(px((disc_r * 0.08).clamp(6.0, 18.0))),
-                        ]),
-                )
-                // Orbiting theme-colored glow lobe B
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(lobe_bx))
-                        .top(px(lobe_by))
-                        .size(px(lobe_d))
-                        .rounded_full()
-                        .bg(Rgba::new(
-                            halo_secondary.red,
-                            halo_secondary.green,
-                            halo_secondary.blue,
-                            0.01,
-                        ))
-                        .shadow(vec![
-                            gpui::BoxShadow::new(
-                                px(0.0),
-                                px(0.0),
-                                Rgba::new(
-                                    halo_secondary.red,
-                                    halo_secondary.green,
-                                    halo_secondary.blue,
-                                    0.38,
-                                )
-                                .into_color(),
-                            )
-                            .blur_radius(px((disc_r * 0.44).clamp(40.0, 88.0)))
-                            .spread_radius(px((disc_r * 0.06).clamp(4.0, 14.0))),
-                        ]),
-                )
-                // Main matte black vinyl record with circular GPU-rotated cover & spindle
-                .child(
-                    div()
-                        .id("vinyl-np-disc-body")
-                        .absolute()
-                        .left(px(v.disc_cx - v.disc_radius))
-                        .top(px(v.disc_cy - v.disc_radius))
-                        .size(px(disc_d))
-                        .rounded_full()
-                        .shadow(vec![
-                            gpui::BoxShadow::new(
-                                px(0.0),
-                                px(14.0),
-                                Rgba::new(0.0, 0.0, 0.0, 0.54).into_color(),
-                            )
-                            .blur_radius(px(34.0))
-                            .spread_radius(px(-2.0)),
-                            // Broad luminous theme-colored outer-edge back-glow under the black vinyl rim
-                            gpui::BoxShadow::new(
-                                px(0.0),
-                                px(0.0),
-                                Rgba::new(halo_primary.red, halo_primary.green, halo_primary.blue, 0.54)
-                                    .into_color(),
-                            )
-                            .blur_radius(px((disc_r * 0.24).clamp(32.0, 68.0)))
-                            .spread_radius(px(6.0)),
-                            // Tighter crisp theme-colored edge halo right beneath the vinyl perimeter
-                            gpui::BoxShadow::new(
-                                px(0.0),
-                                px(0.0),
-                                Rgba::new(halo_primary.red, halo_primary.green, halo_primary.blue, 0.42)
-                                    .into_color(),
-                            )
-                            .blur_radius(px(18.0))
-                            .spread_radius(px(2.5)),
-                        ])
-                        .child(vinyl_canvas)
-                        // Circular album cover nested inside the vinyl center
-                        .child(
-                            div()
-                                .id("vinyl-np-cover-slot")
-                                .absolute()
-                                .left(px(cover_inset))
-                                .top(px(cover_inset))
-                                .size(px(cover_d))
-                                .rounded_full()
-                                .overflow_hidden()
-                                .opacity(if self.cover_in_transition { 0.0 } else { 1.0 })
-                                .bg(gpui::rgb(0x28323e))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    icon(MUSIC)
-                                        .size(px((cover_d * 0.28).clamp(24.0, 64.0)))
-                                        .text_color(gpui::rgba(0xffffffd0)),
-                                )
-                                .when_some(image_key.clone(), |el, key| {
-                                    el.child(
-                                        div()
-                                            .absolute()
-                                            .inset_0()
-                                            .rounded_full()
-                                            .overflow_hidden()
-                                            .child(
-                                                managed_image(("vinyl-np-art", image_gen), key.clone())
-                                                    .fallback_frame(self.artwork_snapshot.for_current_track(
-                                                        &key,
-                                                        current_track_path.as_deref(),
-                                                    ))
-                                                    .capture_current(self.artwork_snapshot.clone())
-                                                    .thumb_max(xlarge_bound)
-                                                    .size_full()
-                                                    .rounded_full()
-                                                    .object_fit(ObjectFit::Cover)
-                                                    .disc_texture(disc_angle, disc_animating),
-                                            ),
-                                    )
-                                })
-                                .when_some(
-                                    dynamic_cover_frame.filter(|_| !self.cover_in_transition),
-                                    |el, frame| {
-                                        el.child(
-                                            div()
-                                                .absolute()
-                                                .inset_0()
-                                                .rounded_full()
-                                                .overflow_hidden()
-                                                .child(
-                                                    gpui::img(frame)
-                                                        .size_full()
-                                                        .rounded_full()
-                                                        .object_fit(ObjectFit::Cover),
-                                                ),
-                                        )
-                                    },
-                                )
-                                // Center metallic vinyl spindle pin
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left(px((cover_d - spindle_outer) * 0.5))
-                                        .top(px((cover_d - spindle_outer) * 0.5))
-                                        .size(px(spindle_outer))
-                                        .rounded_full()
-                                        .bg(Rgba::new(0.08, 0.09, 0.12, 0.90))
-                                        .border_1()
-                                        .border_color(Rgba::new(1.0, 1.0, 1.0, 0.28))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(
-                                            div()
-                                                .size(px(spindle_inner))
-                                                .rounded_full()
-                                                .bg(Rgba::new(0.02, 0.02, 0.03, 0.98))
-                                                .border_1()
-                                                .border_color(Rgba::new(1.0, 1.0, 1.0, 0.20)),
-                                        ),
-                                ),
-                        ),
+                    gpui::AnyView::from(self.vinyl_disc.clone())
+                        .cached(gpui::StyleRefinement::default().size_full()),
                 )
                 .into_any_element()
         } else if overflow {
@@ -5441,16 +5241,9 @@ impl ImmersiveView {
                 .rounded_full()
                 .when(!self.cover_in_transition, |d| {
                     d.cursor_pointer()
-                        .tooltip(build_tooltip({
-                            let tip: SharedString = if playing {
-                                tr!("PAUSE").into()
-                            } else {
-                                tr!("PLAY").into()
-                            };
-                            tip
-                        }))
+                        .tooltip(build_tooltip(if zh { "收拢" } else { "Collapse" }))
                         .on_click(|_, _, cx| {
-                            cx.global::<PlaybackInterface>().toggle_play_pause();
+                            set_immersive(false, cx);
                         })
                 });
             let vinyl_info_card = div()
@@ -5734,11 +5527,21 @@ impl ImmersiveView {
                 .child(icon(path).size(px(22.)).text_color(gpui::rgb(0xe9e6e7)))
         };
         let settings=cx.global::<SettingsGlobal>().model.clone();
+        let collapse_label: SharedString = if zh { "收拢" } else { "Collapse" }.into();
+        let top_left_collapse = div()
+            .id("classic-np-top-left-controls")
+            .absolute()
+            .top(px(13.))
+            .left(px(17.))
+            .flex()
+            .items_center()
+            .child(
+                header_glyph("classic-np-close-button", CHEVRON_DOWN)
+                    .tooltip(build_tooltip(collapse_label))
+                    .on_click(|_, _, cx| set_immersive(false, cx)),
+            );
         let mut top_controls = div().id("classic-np-top-controls").absolute().top(px(13.)).right(px(17.))
             .flex().items_center().gap(px(10.))
-            .child(header_glyph("classic-np-close-button",CHEVRON_DOWN)
-                .tooltip(build_tooltip(tr!("IMMERSIVE_EXIT", "Exit Immersive Mode")))
-                .on_click(|_,_,cx|set_immersive(false,cx)))
             .child(header_glyph("classic-np-theme-button",if dark{"!bundled:icons/listenfree-moon.svg"}else{"!bundled:icons/listenfree-sun.svg"})
                 .tooltip(build_tooltip({
                     let lang = &cx.global::<SettingsGlobal>().model.read(cx).interface.language;
@@ -5783,7 +5586,7 @@ impl ImmersiveView {
                 }));
         #[cfg(not(target_os="macos"))]
         {top_controls=top_controls.child(crate::ui::header::traffic_cluster(window,cx));}
-        let title_drag=div().id("np-title-drag").absolute().left_0().top_0().w(px((viewport_w-180.).max(0.))).h(px(44.))
+        let title_drag=div().id("np-title-drag").absolute().left(px(58.)).top_0().w(px((viewport_w-58.-180.).max(0.))).h(px(44.))
             .window_control_area(gpui::WindowControlArea::Drag)
             .when(cfg!(not(target_os="windows")),|d|d.on_mouse_down(MouseButton::Left,|_,window,_|window.start_window_move()));
 
@@ -5876,6 +5679,7 @@ impl ImmersiveView {
                 .child(lyrics_region)
                 .child(left_panel)
                 .child(title_drag)
+                .child(top_left_collapse)
                 .child(top_controls)
                 .into_any_element()
         } else {
@@ -5884,6 +5688,7 @@ impl ImmersiveView {
                 .child(left_panel)
                 .child(lyrics_region)
                 .child(title_drag)
+                .child(top_left_collapse)
                 .child(top_controls)
                 .child(queue_button)
                 .child(utility_column)
@@ -6001,7 +5806,16 @@ impl ImmersiveView {
                     .hover(|el| meliora_ui_core::glass::droplet_hover(el.opacity(1.0), true))
                     .active(|el| meliora_ui_core::glass::droplet_active(el.opacity(1.0), true))
                     .on_click(|_: &ClickEvent, _, cx| set_immersive(false, cx))
-                    .tooltip(build_tooltip(tr!("IMMERSIVE_EXIT")))
+                    .tooltip(build_tooltip({
+                        let zh = cx
+                            .global::<SettingsGlobal>()
+                            .model
+                            .read(cx)
+                            .interface
+                            .language
+                            .starts_with("zh");
+                        if zh { "收拢" } else { "Collapse" }
+                    }))
                     .child(icon(MINIMIZE).size(px(18.0)).text_color(text)),
             )
             .into_any_element()
@@ -6141,25 +5955,10 @@ impl Render for ImmersiveView {
         };
         let halo_frame = if use_ambient_surface
             && !self.cover_in_transition
+            && !vinyl
             && surface_palettes[self.backdrop_active].is_some()
         {
-            if vinyl {
-                let cl = compute_classic_layout(viewport.width.as_f32(), viewport.height.as_f32());
-                let vl = vinyl_layout::layout(
-                    viewport.width.as_f32(),
-                    viewport.height.as_f32(),
-                    cl.control_scale,
-                );
-                Some(super::now_playing_morph::Frame::new(
-                    vl.disc_cx - vl.disc_radius,
-                    vl.disc_cy - vl.disc_radius,
-                    vl.disc_radius * 2.0,
-                    vl.disc_radius * 2.0,
-                    vl.disc_radius,
-                ))
-            } else {
-                self.morph_cover_target(viewport.width.as_f32(), viewport.height.as_f32())
-            }
+            self.morph_cover_target(viewport.width.as_f32(), viewport.height.as_f32())
         } else {
             None
         };
