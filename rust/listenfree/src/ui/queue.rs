@@ -76,6 +76,50 @@ fn playing_bar_heights(elapsed_secs: f32) -> [f32; 3] {
     [wave(6.2, 0.0), wave(7.6, 2.1), wave(5.4, 4.2)]
 }
 
+/// GPUI rounds absolute lengths before flex layout. Continue sampling the
+/// original animation at the window's cadence but only dirty the row when
+/// the three layout heights change. Other invalidations still draw live values.
+#[derive(Default)]
+struct PlayingBars {
+    painted: Option<[Pixels; 3]>,
+    scheduled: bool,
+}
+
+impl PlayingBars {
+    fn sample() -> [f32; 3] {
+        let epoch = PLAYING_BARS_EPOCH.get_or_init(Instant::now);
+        playing_bar_heights(epoch.elapsed().as_secs_f32())
+    }
+
+    fn layout(heights: [f32; 3], window: &Window) -> [Pixels; 3] {
+        heights.map(|height| window.pixel_snap(px(height)))
+    }
+
+    fn needs_paint(&mut self, next: [Pixels; 3]) -> bool {
+        if self.painted.is_some_and(|painted| painted != next) {
+            self.painted = None;
+            return true;
+        }
+        false
+    }
+
+    fn schedule(&mut self, window: &mut Window, cx: &Context<QueueItem>) {
+        if self.scheduled {
+            return;
+        }
+        self.scheduled = true;
+        cx.on_next_animation_frame(window, |row, window, cx| {
+            row.bars.scheduled = false;
+            if row.bars.needs_paint(Self::layout(Self::sample(), window)) {
+                // Only another visible render rearms after a changed sample.
+                cx.notify();
+            } else if row.bars.painted.is_some() {
+                row.bars.schedule(window, cx);
+            }
+        });
+    }
+}
+
 /// Dedicated dark Apple Liquid Glass theme used by `Queue` and `QueueItem`
 /// when rendered inside Now Playing / Immersive Mode, so the queue drawer
 /// never flashes light-mode white surfaces over the dark immersive canvas.
@@ -265,6 +309,7 @@ pub struct QueueItem {
     /// 格式化后的时长文本，仅在条目时长变化时重建。
     duration_text: Option<SharedString>,
     cached_duration: Option<i64>,
+    bars: PlayingBars,
     /// 缓存的拖拽负载基底，仅在该行显示名变化（元数据加载）时重建。
     /// 每帧只克隆它并重新盖上实时索引与选中状态，不再重新分配路径与名称。
     drag_base: Option<(SharedString, TrackDragData)>,
@@ -435,6 +480,7 @@ impl QueueItem {
                 is_available,
                 duration_text: None,
                 cached_duration: None,
+                bars: PlayingBars::default(),
                 drag_base: None,
                 drag_others: None,
             }
@@ -457,6 +503,7 @@ impl QueueItem {
 impl Render for QueueItem {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render = crate::tally_render(crate::RenderedView::QueueRow);
+        self.bars.painted = None;
         let album_id = self.item.get_db_album_id();
         let track_id = self.item.get_db_id();
         let item_uid = self.item.uid();
@@ -811,12 +858,10 @@ impl Render for QueueItem {
                 if reduced_motion_enabled(cx) {
                     Some([12.0_f32, 8.0, 14.0])
                 } else {
-                    let elapsed = PLAYING_BARS_EPOCH
-                        .get_or_init(Instant::now)
-                        .elapsed()
-                        .as_secs_f32();
-                    window.request_animation_frame();
-                    Some(playing_bar_heights(elapsed))
+                    let heights = PlayingBars::sample();
+                    self.bars.painted = Some(PlayingBars::layout(heights, window));
+                    self.bars.schedule(window, cx);
+                    Some(heights)
                 }
             } else {
                 None
@@ -3096,6 +3141,31 @@ mod tests {
             apply_multi_move(4, &[1, 3], stale_corrected),
             vec![0, 2, 1, 3]
         );
+    }
+
+    #[test]
+    fn bar_sampling_preserves_every_distinct_layout_and_disarms_offscreen() {
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let mut bars = super::PlayingBars::default();
+            let frame = |n: u32| {
+                super::playing_bar_heights(n as f32 / 120.0)
+                    .map(|h| gpui::px((h * scale).round() / scale))
+            };
+            assert!(!bars.needs_paint(frame(0)));
+            bars.painted = Some(frame(0));
+            let mut skipped = 0;
+            for n in 1..=1200 {
+                if bars.needs_paint(frame(n)) {
+                    assert!(bars.painted.is_none());
+                    assert!(!bars.needs_paint(frame(n + 1)));
+                    bars.painted = Some(frame(n));
+                } else {
+                    skipped += 1;
+                }
+                assert_eq!(bars.painted, Some(frame(n)));
+            }
+            assert!((1..1200).contains(&skipped));
+        }
     }
 
     #[test]
