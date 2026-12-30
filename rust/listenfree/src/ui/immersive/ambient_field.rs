@@ -171,9 +171,62 @@ impl VisualClock {
         self.received=now;
         self.motion_enabled=enabled;
     }
-    fn phase(&self,now:Instant)->f32{
-        // Visibly fluid drifting motion (~8.7s per full 2π cycle).
-        (self.sample(now)*0.00072).rem_euclid(std::f64::consts::TAU) as f32
+    fn elapsed_secs(&self, now: Instant) -> f64 {
+        self.sample(now) * 0.001
+    }
+}
+
+/// Quasi-periodic, strictly continuous flow kinematics computed directly from
+/// unwrapped `elapsed_secs` so no non-integer harmonic ever wraps or snaps.
+#[derive(Clone, Copy, Debug)]
+struct FlowKinematics {
+    /// Strictly 2π-periodic angle passed to `gpui::ambient_flow`.
+    shader_phase: f32,
+    /// Strictly 360°-periodic angle passed to `gpui::linear_gradient`.
+    grad_angle: f32,
+    /// Normalized viewport center `(x, y)` of the primary luminous pool.
+    orb_a: (f32, f32),
+    /// Normalized viewport center `(x, y)` of the secondary luminous pool.
+    orb_b: (f32, f32),
+    /// Normalized viewport center `(x, y)` of the drifting dark contour valley.
+    valley: (f32, f32),
+    /// Subtle harmonic luminance breathing multipliers.
+    glow_a: f32,
+    glow_b: f32,
+}
+
+fn sample_flow_kinematics(s: f64) -> FlowKinematics {
+    let s = if s.is_finite() { s.max(0.0) } else { 0.0 };
+    // Incommensurate frequencies prevent a short mechanical loop while remaining
+    // C∞ continuous; wrapping happens strictly at periodic shader boundaries.
+    let raw_phase = s * 0.155 + 0.44 * (s * 0.053).sin() + 0.26 * (s * 0.089 + 1.3).cos();
+    let shader_phase = raw_phase.rem_euclid(std::f64::consts::TAU) as f32;
+    let raw_angle = 32.0 + s * 4.4 + 24.0 * (s * 0.067).sin() + 14.0 * (s * 0.041 + 0.8).cos();
+    let grad_angle = raw_angle.rem_euclid(360.0) as f32;
+
+    let orb_a = (
+        (0.28 + 0.23 * (s * 0.131 + 0.38 * (s * 0.047).sin()).cos()) as f32,
+        (0.32 + 0.21 * (s * 0.107 + 0.5).sin()) as f32,
+    );
+    let orb_b = (
+        (0.72 + 0.21 * (s * 0.119 + 2.7).cos()) as f32,
+        (0.68 + 0.20 * (s * 0.143 + 1.1).sin()) as f32,
+    );
+    let valley = (
+        (0.50 + 0.25 * (s * 0.083 + 1.9).sin()) as f32,
+        (0.48 + 0.21 * (s * 0.097 + 0.6).cos()) as f32,
+    );
+    let glow_a = (0.98 + 0.08 * (s * 0.173).sin()) as f32;
+    let glow_b = (0.98 + 0.08 * (s * 0.157 + 1.9).cos()) as f32;
+
+    FlowKinematics {
+        shader_phase,
+        grad_angle,
+        orb_a,
+        orb_b,
+        valley,
+        glow_a,
+        glow_b,
     }
 }
 
@@ -272,28 +325,97 @@ impl Render for AmbientField {
             }
             match mode {
                 SurfaceMode::DynamicFlow => {
-                    // Dual counter-drifting GPU ambient quads create multi-lobe
-                    // silk-like color ribbons with zero texture allocation.
-                    let raw = self.clock.phase(now);
-                    let phase_a = (raw + 0.18 * (raw * 0.65).sin()).rem_euclid(std::f32::consts::TAU);
-                    let phase_b = (-raw * 1.32 + 2.25).rem_euclid(std::f32::consts::TAU);
-                    let breathe_a = 1.0 + 0.08 * (raw * 1.25).sin();
-                    let breathe_b = 1.0 + 0.08 * (raw * 1.15 + 2.1).cos();
-                    let scale_rgb = |c: Rgba, k: f32| {
-                        Rgba::new((c.red * k).clamp(0.0, 1.0), (c.green * k).clamp(0.0, 1.0), (c.blue * k).clamp(0.0, 1.0), 1.0)
+                    // Continuous quasi-periodic mesh-style flow:
+                    // 1) Deep single ambient_flow base (no muddying full-screen second wash)
+                    // 2) Spatially separated sculpted primary/secondary light pools + dark contour valley
+                    // 3) Slow Oklab directional silk gradient (with GPU TPDF dithering)
+                    let k = sample_flow_kinematics(self.clock.elapsed_secs(now));
+                    let scale_rgb = |c: Rgba, factor: f32, alpha: f32| {
+                        Rgba::new(
+                            (c.red * factor).clamp(0.0, 1.0),
+                            (c.green * factor).clamp(0.0, 1.0),
+                            (c.blue * factor).clamp(0.0, 1.0),
+                            alpha,
+                        )
                     };
-                    let a_live = scale_rgb(a, breathe_a);
-                    let b_live = scale_rgb(b, breathe_b);
-                    let a_lift = scale_rgb(a, (breathe_a * 1.08).min(1.18));
+                    let a_live = scale_rgb(a, k.glow_a, 1.0);
+                    let b_live = scale_rgb(b, k.glow_b, 1.0);
+                    let vp = window.viewport_size();
+                    let vw = vp.width.as_f32().max(640.0);
+                    let vh = vp.height.as_f32().max(480.0);
+                    let min_dim = vw.min(vh);
+
+                    let orb_a_d = (min_dim * 0.44).clamp(240.0, 560.0);
+                    let orb_a_blur = (min_dim * 0.25).clamp(130.0, 320.0);
+                    let orb_b_d = (min_dim * 0.40).clamp(220.0, 520.0);
+                    let orb_b_blur = (min_dim * 0.24).clamp(120.0, 300.0);
+                    let valley_d = (min_dim * 0.50).clamp(260.0, 620.0);
+                    let valley_blur = (min_dim * 0.28).clamp(140.0, 340.0);
+
+                    let orb_a_col = scale_rgb(a, (k.glow_a * 1.12).min(1.22), 0.46);
+                    let orb_b_col = scale_rgb(b, (k.glow_b * 1.14).min(1.22), 0.44);
+                    let valley_col = scale_rgb(base, 0.52, 0.52);
+                    let silk_a = scale_rgb(a, 1.06, 0.20);
+                    let silk_b = scale_rgb(base, 0.65, 0.14);
+
                     field = field
-                        .child(div().absolute().inset_0().bg(gpui::ambient_flow(phase_a, base, a_live, b_live)))
                         .child(
                             div()
                                 .absolute()
                                 .inset_0()
-                                .opacity(0.42)
-                                .bg(gpui::ambient_flow(phase_b, base, b_live, a_lift)),
-                        );
+                                .bg(gpui::ambient_flow(k.shader_phase, base, a_live, b_live)),
+                        )
+                        // Sculpted primary light pool
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(vw * k.orb_a.0 - orb_a_d * 0.5))
+                                .top(px(vh * k.orb_a.1 - orb_a_d * 0.5))
+                                .size(px(orb_a_d))
+                                .rounded_full()
+                                .shadow(vec![
+                                    BoxShadow::new(px(0.0), px(0.0), orb_a_col.into_color())
+                                        .blur_radius(px(orb_a_blur))
+                                        .spread_radius(px(12.0)),
+                                ]),
+                        )
+                        // Sculpted secondary light pool
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(vw * k.orb_b.0 - orb_b_d * 0.5))
+                                .top(px(vh * k.orb_b.1 - orb_b_d * 0.5))
+                                .size(px(orb_b_d))
+                                .rounded_full()
+                                .shadow(vec![
+                                    BoxShadow::new(px(0.0), px(0.0), orb_b_col.into_color())
+                                        .blur_radius(px(orb_b_blur))
+                                        .spread_radius(px(10.0)),
+                                ]),
+                        )
+                        // Drifting deep dark contour valley for crisp figure-ground contrast
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(vw * k.valley.0 - valley_d * 0.5))
+                                .top(px(vh * k.valley.1 - valley_d * 0.5))
+                                .size(px(valley_d))
+                                .rounded_full()
+                                .shadow(vec![
+                                    BoxShadow::new(px(0.0), px(0.0), valley_col.into_color())
+                                        .blur_radius(px(valley_blur))
+                                        .spread_radius(px(8.0)),
+                                ]),
+                        )
+                        // Slow Oklab directional silk sheen (includes GPU TPDF gradient dither)
+                        .child(div().absolute().inset_0().bg(
+                            linear_gradient(
+                                k.grad_angle,
+                                linear_color_stop(silk_a, 0.0),
+                                linear_color_stop(silk_b, 1.0),
+                            )
+                            .color_space(gpui::ColorSpace::Oklab),
+                        ));
                 }
                 SurfaceMode::SolidMaterial => {
                     // Deep cover-derived solid material with a delicate atmospheric sheen
@@ -417,6 +539,35 @@ mod tests{
                     for i in 0..3{assert!((mixed[i]-(lhs[i]+(rhs[i]-lhs[i])*t)).abs()<0.000002);}
                 }
             }
+        }
+    }
+
+    #[test]
+    fn flow_kinematics_are_continuous_without_jumps_across_ten_minutes() {
+        let mut prev = sample_flow_kinematics(0.0);
+        let angular_dist = |a: f32, b: f32, period: f32| {
+            let d = (a - b).rem_euclid(period);
+            d.min(period - d)
+        };
+        for step in 1..=6000 {
+            let cur = sample_flow_kinematics(step as f64 * 0.1);
+            assert!(
+                angular_dist(cur.shader_phase, prev.shader_phase, std::f32::consts::TAU) < 0.05,
+                "shader_phase jump at step {step}"
+            );
+            assert!(
+                angular_dist(cur.grad_angle, prev.grad_angle, 360.0) < 1.5,
+                "grad_angle jump at step {step}"
+            );
+            assert!((cur.orb_a.0 - prev.orb_a.0).abs() < 0.01);
+            assert!((cur.orb_a.1 - prev.orb_a.1).abs() < 0.01);
+            assert!((cur.orb_b.0 - prev.orb_b.0).abs() < 0.01);
+            assert!((cur.orb_b.1 - prev.orb_b.1).abs() < 0.01);
+            assert!((cur.valley.0 - prev.valley.0).abs() < 0.01);
+            assert!((cur.valley.1 - prev.valley.1).abs() < 0.01);
+            assert!((cur.glow_a - prev.glow_a).abs() < 0.01);
+            assert!((cur.glow_b - prev.glow_b).abs() < 0.01);
+            prev = cur;
         }
     }
 }

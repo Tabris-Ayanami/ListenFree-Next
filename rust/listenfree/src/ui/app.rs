@@ -139,9 +139,9 @@ fn route_draws_under_island(route: super::library::ViewSwitchMessage) -> bool {
 fn morph_contact_shadow() -> Vec<BoxShadow> {
     // Matches `controls::optical_contact_shadow()` so the moving glass shell
     // preserves the floating island's border and contact shadow on Frame 0.
-    vec![BoxShadow::new(px(0.0), px(5.0), hsla(0.0, 0.0, 0.0, 0.065))
-        .blur_radius(px(9.0))
-        .spread_radius(px(-2.0))]
+    vec![BoxShadow::new(px(0.0), px(6.0), hsla(0.0, 0.0, 0.0, 0.11))
+        .blur_radius(px(12.0))
+        .spread_radius(px(-3.0))]
 }
 
 impl MainWindow{

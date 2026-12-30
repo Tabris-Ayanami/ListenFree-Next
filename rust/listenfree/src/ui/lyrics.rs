@@ -398,13 +398,10 @@ impl Lyrics {
 
             let playback_state = cx.global::<PlaybackInfo>().playback_state.clone();
 
-            cx.observe(&playback_state, |this, _state, cx| {
+            cx.observe(&playback_state, |this, state, cx| {
                 cx.defer(crate::ui::library::pending_local_lyrics::pump);
-                this.karaoke_clock.reset(this.position_ms, Instant::now());
-                if let Some(lines) = &this.parsed {
-                    this.list_state.remeasure_items(0..virtual_lyric_count(lines.len()));
-                }
-                this.follow_pending = this.last_active_line.is_some();
+                let playing = *state.read(cx) == PlaybackState::Playing;
+                this.karaoke_clock.set_playing(playing, Instant::now());
 
                 if *cx.global::<Models>().show_lyrics.read(cx) {
                     cx.notify();
@@ -1317,7 +1314,7 @@ impl Render for Lyrics {
         };
         let blur_frame_time = Instant::now();
         let running = self.word_clock_running(cx);
-        self.karaoke_clock.configure(running, blur_frame_time);
+        self.karaoke_clock.set_playing(running, blur_frame_time);
         self.karaoke_clock.advance(blur_frame_time);
         self.blur_motion.update(
             self.parsed.as_ref().map_or(0, |lines| lines.len()), self.last_active_line,
@@ -1458,7 +1455,7 @@ impl Render for Lyrics {
                     // 照旧连续动画。
                     let snapped_emphasis = (emphasis * 3.0).round() / 3.0;
                     let raw_font_size = lerp(
-                        if playback_state == PlaybackState::Playing { lyric_options.primary_inactive_size() } else { lyric_options.primary_size() },
+                        lyric_options.primary_inactive_size(),
                         lyric_options.primary_size(),
                         snapped_emphasis,
                     );
@@ -1530,7 +1527,7 @@ impl Render for Lyrics {
                                         .flex()
                                         .flex_wrap()
                                         .children(word_elements_with_halo(
-                                            &line.words, this.karaoke_clock.position(), highlight, theme_color, emphasis,
+                                            &line.words, this.karaoke_clock.position(), normal, theme_color, emphasis,
                                             !reduced_motion, lyric_options.karaoke,
                                         ))
                                         .into_any_element()
@@ -1634,7 +1631,7 @@ impl Lyrics {
         }
         let now = Instant::now();
         let running = self.word_clock_running(cx);
-        self.karaoke_clock.configure(running, now);
+        self.karaoke_clock.set_playing(running, now);
         let mut changed = self.karaoke_clock.advance(now);
         if self.refresh_lyric_edge(window, cx) { return; }
 

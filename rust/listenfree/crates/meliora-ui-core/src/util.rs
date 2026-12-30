@@ -432,20 +432,20 @@ fn palette_from_oklch_pair(
         (sc.max(pc * 0.8) * 0.62).clamp(0.05, 0.11),
         sh,
     );
-    // 详情页「动态流转」三色氛围场：深邃基调 + 高对比主/副流光云，让流转层次清晰可见。
+    // 详情页「动态流转」三色氛围场：深邃丝绒底色 + 鲜明通透的主/副流光色块，避免灰蒙混沌。
     let flow_base = oklch_to_rgba_gamut(
-        (0.17 + (ml - 0.45) * 0.06).clamp(0.14, 0.22),
-        (mc.max(pc * 0.45) * 0.62).clamp(0.040, 0.092),
+        (0.14 + (ml - 0.45) * 0.05).clamp(0.11, 0.18),
+        (mc.max(pc * 0.42) * 0.56).clamp(0.036, 0.082),
         if mc > 0.03 { mh } else { ph },
     );
     let flow_a = oklch_to_rgba_gamut(
-        (0.55 + (pl - 0.5) * 0.12).clamp(0.48, 0.62),
-        (pc * 1.15).clamp(0.14, 0.215),
+        (0.57 + (pl - 0.5) * 0.12).clamp(0.50, 0.65),
+        (pc * 1.22).clamp(0.15, 0.225),
         ph,
     );
     let flow_b = oklch_to_rgba_gamut(
-        (0.46 + (sl - 0.5) * 0.12).clamp(0.40, 0.54),
-        (sc.max(pc * 0.85) * 1.08).clamp(0.12, 0.20),
+        (0.49 + (sl - 0.5) * 0.12).clamp(0.42, 0.57),
+        (sc.max(pc * 0.88) * 1.15).clamp(0.135, 0.21),
         sh,
     );
 

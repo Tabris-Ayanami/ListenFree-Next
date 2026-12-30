@@ -75,6 +75,20 @@ impl LyricPlayhead {
         }
     }
 
+    /// Smooth play/pause transition without snapping the visual karaoke sweep
+    /// backward to a stale decoder tick.
+    pub(crate) fn set_playing(&mut self, running: bool, now: Instant) {
+        if self.running == running {
+            return;
+        }
+        if self.running {
+            self.advance(now);
+        }
+        self.running = running;
+        self.received = now;
+        self.frame = now;
+    }
+
     pub(crate) fn advance(&mut self, now: Instant) -> bool {
         if !self.running {
             return false;
@@ -450,7 +464,10 @@ fn ordinal_for_glyph(text: &str, byte: usize) -> Option<(usize, usize, usize)> {
 /// never by painting over duplicate text or splitting unicode into characters.
 struct KaraokeWord {
     text: SharedString,
+    /// Monochrome base color used for unreached glyphs (and full word in monochrome mode).
     foreground: Rgba,
+    /// Optional theme accent color applied strictly to reached/sung glyphs and their halo.
+    sung_color: Option<Rgba>,
     halo_color: Option<Rgba>,
     phase: f32,
     focus: f32,
@@ -461,6 +478,9 @@ struct KaraokeWord {
 
 struct WordLayout {
     line: ShapedLine,
+    /// Shaped only for the single actively sweeping word (`0 < phase < 1`) when
+    /// `sung_color` differs from monochrome `foreground`.
+    sung_line: Option<ShapedLine>,
     font_size: Pixels,
     line_height: Pixels,
 }
@@ -496,11 +516,34 @@ impl Element for KaraokeWord {
                 .to_pixels(font_size.into(), window.rem_size()),
         );
         let mut run = style.to_run(self.text.len());
-        run.color = self.foreground.into_color();
+        let split_sweep = self.sung_color.is_some()
+            && self.karaoke
+            && self.phase > 0.0
+            && self.phase < 1.0;
+        let single_color = if let Some(sc) = self.sung_color
+            && (!self.karaoke || self.phase >= 1.0)
+        {
+            sc
+        } else {
+            self.foreground
+        };
+        run.color = single_color.into_color();
         run.color.alpha = 1.0; // Sweep controls opacity without creating extra glyph cache variants.
         let line = window
             .text_system()
             .shape_line(self.text.clone(), font_size, &[run], None);
+        let sung_line = if split_sweep && let Some(sc) = self.sung_color {
+            let mut srun = style.to_run(self.text.len());
+            srun.color = sc.into_color();
+            srun.color.alpha = 1.0;
+            Some(
+                window
+                    .text_system()
+                    .shape_line(self.text.clone(), font_size, &[srun], None),
+            )
+        } else {
+            None
+        };
         let mut layout = Style::default();
         layout.size.width = line.width().ceil().into();
         layout.size.height = line_height.into();
@@ -511,6 +554,7 @@ impl Element for KaraokeWord {
             id,
             WordLayout {
                 line,
+                sung_line,
                 font_size,
                 line_height,
             },
@@ -559,24 +603,51 @@ impl Element for KaraokeWord {
         let origin = point(bounds.origin.x, y);
         let animated = self.phase > 0.0 && self.accent.active() && self.focus > 0.0;
         if !animated {
-            window.with_glyph_alpha_sweep(head, px(edge), sung, unsung, |window| {
-                let _ = layout.line.paint(
-                    origin,
-                    layout.line_height,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
-            });
+            if let Some(sung_line) = &layout.sung_line {
+                // Pass 1: monochrome base for unreached glyphs on the right of `head`.
+                window.with_glyph_alpha_sweep(head, px(edge), unsung, unsung, |window| {
+                    let _ = layout.line.paint(
+                        origin,
+                        layout.line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                });
+                // Pass 2: theme-colored sweep strictly over reached glyphs on the left of `head`.
+                window.with_glyph_alpha_sweep(head, px(edge), sung, 0.0, |window| {
+                    let _ = sung_line.paint(
+                        origin,
+                        layout.line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                });
+            } else {
+                window.with_glyph_alpha_sweep(head, px(edge), sung, unsung, |window| {
+                    let _ = layout.line.paint(
+                        origin,
+                        layout.line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                });
+            }
             return;
         }
         // Both the halo and sharp foreground share the same paint transform.
         // They are shaped/rasterized at the unmodified native font size.
         let line = &layout.line;
         let baseline = (layout.line_height - line.ascent - line.descent) / 2.0 + line.ascent;
-        let mut tint: gpui::Hsla = self.foreground.into_color();
-        tint.alpha = 1.0;
+        let mut mono_tint: gpui::Hsla = self.foreground.into_color();
+        mono_tint.alpha = 1.0;
+        let mut sung_tint: gpui::Hsla = self.sung_color.unwrap_or(self.foreground).into_color();
+        sung_tint.alpha = 1.0;
         let mut halo_tint: gpui::Hsla = self.halo_color.unwrap_or(self.foreground).into_color();
         halo_tint.alpha = 1.0;
         let halo_boost = if self.halo_color.is_some() { 1.18 } else { 1.0 };
@@ -589,7 +660,7 @@ impl Element for KaraokeWord {
         let start = self.text.len() - self.text.trim_start().len();
         let end = start + trimmed.len();
         let whole_center = (line.x_for_index(start) + line.x_for_index(end)) / 2.0;
-        let paint = |window: &mut Window, halo_only: bool| {
+        let paint = |window: &mut Window, halo_only: bool, glyph_tint: gpui::Hsla| {
             window.paint_layer(layer, |window| {
                 for run in &line.runs {
                     for glyph in &run.glyphs {
@@ -657,7 +728,7 @@ impl Element for KaraokeWord {
                                         run.font_id,
                                         glyph.id,
                                         layout.font_size,
-                                        tint,
+                                        glyph_tint,
                                     );
                                 }
                             });
@@ -666,8 +737,25 @@ impl Element for KaraokeWord {
                 }
             });
         };
-        paint(window, true);
-        window.with_glyph_alpha_sweep(head, px(edge), sung, unsung, |window| paint(window, false));
+        paint(window, true, halo_tint);
+        if self.sung_color.is_some() && self.karaoke && self.phase < 1.0 {
+            // Unreached glyphs remain pure monochrome; reached glyphs sweep into theme color.
+            window.with_glyph_alpha_sweep(head, px(edge), unsung, unsung, |window| {
+                paint(window, false, mono_tint);
+            });
+            window.with_glyph_alpha_sweep(head, px(edge), sung, 0.0, |window| {
+                paint(window, false, sung_tint);
+            });
+        } else {
+            let fg_tint = if !self.karaoke || self.phase >= 1.0 {
+                sung_tint
+            } else {
+                mono_tint
+            };
+            window.with_glyph_alpha_sweep(head, px(edge), sung, unsung, |window| {
+                paint(window, false, fg_tint);
+            });
+        }
     }
 }
 
@@ -732,6 +820,11 @@ fn word_element(
     // Do not send multiline/empty malformed tokens to single-line shaper.
     // Keep the same source text and a real native non-timed fallback.
     if word.text.is_empty() || word.text.contains(['\r', '\n']) {
+        let base_c = if !karaoke || phase >= 0.5 {
+            halo_color.unwrap_or(foreground)
+        } else {
+            foreground
+        };
         return div()
             .text_color(Rgba {
                 alpha: foreground.alpha
@@ -740,7 +833,7 @@ fn word_element(
                     } else {
                         1.0
                     },
-                ..foreground
+                ..base_c
             })
             .child(word.text.clone())
             .into_any_element();
@@ -748,6 +841,7 @@ fn word_element(
     KaraokeWord {
         text: word.text.clone(),
         foreground,
+        sung_color: halo_color,
         halo_color,
         phase,
         focus,

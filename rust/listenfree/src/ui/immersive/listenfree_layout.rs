@@ -115,26 +115,26 @@ pub(super) fn compute_classic_layout(width: f32, height: f32) -> ClassicNowPlayi
     let content_width = (w - 2.0 * horizontal_inset).clamp(0.0, 1600.0);
     let content_left = (w - content_width) / 2.0;
     let column_gap = (w * 0.06).clamp(44.0, 108.0);
-    let left_column_width = ((content_width - column_gap) * 0.34).max(0.0);
+    let left_column_width = ((content_width - column_gap) * 0.36).max(0.0);
 
-    let top_inset = (h * 0.095).clamp(48.0, 96.0);
-    let bottom_inset = (h * 0.095).clamp(56.0, 96.0);
+    let top_inset = (h * 0.072).clamp(38.0, 82.0);
+    let bottom_inset = (h * 0.076).clamp(44.0, 84.0);
     let available_height = (h - top_inset - bottom_inset).max(0.0);
 
     let title_font_size = 18.5 * control_scale;
     let subtitle_font_size = (11.5 * control_scale).max(10.0);
     let min_title_h = title_font_size * 1.2 + subtitle_font_size * 1.25 + 2.0;
     let title_area_height = (38.0 * control_scale).max(min_title_h);
-    let title_top_gap = 16.0 * control_scale;
-    let progress_top_gap = 8.0 * control_scale;
+    let title_top_gap = 28.0 * control_scale;
+    let progress_top_gap = 9.0 * control_scale;
     let progress_height = 14.0 * control_scale;
     let time_top_gap = 2.0 * control_scale;
     let time_height = 14.0 * control_scale;
-    let transport_top_gap = 14.0 * control_scale;
-    let volume_top_gap = 16.0 * control_scale;
+    let transport_top_gap = 15.0 * control_scale;
+    let volume_top_gap = 17.0 * control_scale;
     let volume_height = 24.0 * control_scale;
 
-    let raw_controls_height = 196.0 * control_scale;
+    let raw_controls_height = 208.0 * control_scale;
     let summed_controls_height = title_top_gap
         + title_area_height
         + progress_top_gap
@@ -147,7 +147,7 @@ pub(super) fn compute_classic_layout(width: f32, height: f32) -> ClassicNowPlayi
         + volume_height;
     let controls_height = raw_controls_height.max(summed_controls_height);
 
-    let cover_cap = (w * 0.238).min(h * 0.39).clamp(150.0, 320.0);
+    let cover_cap = (w * 0.232).min(h * 0.38).clamp(150.0, 312.0);
     let cover_size = (left_column_width - COVER_SIDE_MARGIN)
         .min(available_height - controls_height)
         .min(cover_cap)
@@ -159,26 +159,18 @@ pub(super) fn compute_classic_layout(width: f32, height: f32) -> ClassicNowPlayi
     let lyrics_width = (w - lyrics_x - RIGHT_UTILITY_RESERVE).max(0.0);
     let lyrics_height = (h - lyrics_y).max(0.0);
 
-    // Defensive widening & scaling for ultra-narrow windows where `cover_size`
-    // dips below the compact 5-button transport row width.
-    let standard_panel_x =
-        content_left + ((left_column_width - cover_size - COVER_SIDE_MARGIN) / 2.0).max(0.0);
+    // Track info, progress bar, transport, and volume sit slightly wider than
+    // the compact square cover for cleaner balance while staying centered.
     let desired_transport_w = UNSCALED_TRANSPORT_WIDTH * control_scale;
     let max_left_width = (lyrics_x - content_left - 12.0).max(0.0);
-    let controls_width = if cover_size >= desired_transport_w {
-        cover_size
-    } else {
-        cover_size
-            .max(desired_transport_w)
-            .min(max_left_width)
-            .max(0.0)
-    };
-    let panel_x = if controls_width == cover_size {
-        standard_panel_x
-    } else {
-        let centered = content_left + ((left_column_width - controls_width) / 2.0).max(0.0);
-        centered.min((lyrics_x - controls_width - 12.0).max(0.0))
-    };
+    let widened_controls = cover_size + (34.0 * control_scale).round();
+    let controls_width = widened_controls
+        .max(desired_transport_w)
+        .min(max_left_width)
+        .max(cover_size.min(max_left_width))
+        .max(0.0);
+    let centered = content_left + ((left_column_width - controls_width) / 2.0).max(0.0);
+    let panel_x = centered.min((lyrics_x - controls_width - 12.0).max(0.0));
 
     let transport_scale = if controls_width > 0.0 && controls_width < desired_transport_w {
         (controls_width / UNSCALED_TRANSPORT_WIDTH)
@@ -205,17 +197,15 @@ pub(super) fn compute_classic_layout(width: f32, height: f32) -> ClassicNowPlayi
         + volume_height;
     let panel_height = cover_size + actual_controls_height;
     let panel_y = if available_height >= panel_height {
-        top_inset + (available_height - panel_height) / 2.0
+        // Bias cover slightly upward while the increased `title_top_gap` shifts
+        // info, progress, and volume slightly downward.
+        top_inset + (available_height - panel_height) * 0.38
     } else {
         // Ultra-short viewport fallback: keep controls vertically anchored inside the window.
         ((h - panel_height) / 2.0).max(8.0)
     };
 
-    let title_area_width = if controls_width == cover_size {
-        (cover_size + COVER_SIDE_MARGIN).min(max_left_width)
-    } else {
-        controls_width
-    };
+    let title_area_width = controls_width;
     let title_action_size = (28.0 * control_scale).max(22.0);
     let title_action_gap = (6.0 * control_scale).max(4.0);
 
@@ -477,28 +467,29 @@ mod tests {
         approx_eq(ref_layout.control_scale, 1.0);
         approx_eq(ref_layout.horizontal_inset, 1066.0 * 0.0825);
         approx_eq(ref_layout.column_gap, 1066.0 * 0.06);
-        assert!(ref_layout.cover_size >= 220.0 && ref_layout.cover_size <= 270.0);
-        assert_eq!(ref_layout.controls_width, ref_layout.cover_size);
+        assert!(ref_layout.cover_size >= 220.0 && ref_layout.cover_size <= 260.0);
+        assert!(ref_layout.controls_width > ref_layout.cover_size + 24.0);
+        assert_eq!(ref_layout.title_area_width, ref_layout.controls_width);
         approx_eq(ref_layout.transport_scale, 1.0);
         assert!(!ref_layout.is_narrow);
 
-        // 2560x1600 target display: compact refined left panel leaves spacious lyrics column
+        // 2560x1600 target display: compact cover with slightly wider info/progress/volume below
         let hi_res = compute_classic_layout(2560.0, 1600.0);
         approx_eq(hi_res.control_scale, 1.25);
         approx_eq(hi_res.horizontal_inset, 144.0);
         approx_eq(hi_res.content_width, 1600.0);
         approx_eq(hi_res.content_left, 480.0);
         approx_eq(hi_res.column_gap, 108.0);
-        approx_eq(hi_res.left_column_width, (1600.0 - 108.0) * 0.34);
-        approx_eq(hi_res.top_inset, 96.0);
-        approx_eq(hi_res.bottom_inset, 96.0);
-        approx_eq(hi_res.cover_size, 320.0);
+        approx_eq(hi_res.left_column_width, (1600.0 - 108.0) * 0.36);
+        approx_eq(hi_res.top_inset, 82.0);
+        approx_eq(hi_res.bottom_inset, 84.0);
+        approx_eq(hi_res.cover_size, 312.0);
         approx_eq(
             hi_res.lyrics_x,
             480.0 + hi_res.left_column_width + 108.0 * 0.82,
         );
         approx_eq(hi_res.lyrics_width, 2560.0 - hi_res.lyrics_x - 54.0);
-        assert_eq!(hi_res.controls_width, hi_res.cover_size);
+        assert!(hi_res.controls_width > hi_res.cover_size + 36.0);
 
         // 800x600 minimum Meliora window
         let min_win = compute_classic_layout(800.0, 600.0);
@@ -506,9 +497,10 @@ mod tests {
         approx_eq(min_win.horizontal_inset, 66.0);
         approx_eq(min_win.content_width, 668.0);
         approx_eq(min_win.column_gap, 48.0);
-        approx_eq(min_win.left_column_width, (668.0 - 48.0) * 0.34);
-        assert!(min_win.cover_size >= 180.0 && min_win.cover_size <= 210.0);
-        assert!(min_win.lyrics_width > 390.0);
+        approx_eq(min_win.left_column_width, (668.0 - 48.0) * 0.36);
+        assert!(min_win.cover_size >= 175.0 && min_win.cover_size <= 205.0);
+        assert!(min_win.controls_width > min_win.cover_size + 18.0);
+        assert!(min_win.lyrics_width > 380.0);
     }
 
     #[test]

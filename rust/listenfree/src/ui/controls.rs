@@ -60,12 +60,12 @@ pub(super) fn island_glass_filters() -> Vec<Filter> {
 }
 pub(super) fn island_glass_filters_with_light(light_x: f32) -> Vec<Filter> {
     vec![Filter::LiquidGlass {
-        // The independent glossy bevel now keeps edge definition; the body
-        // can provide a stronger regular-glass diffusion behind text.
-        blur: px(6.0),
-        edge: px(15.0),
-        thickness: px(24.0),
-        reflection: 0.84,
+        // Crystalline Liquid Glass lens: tight clear diffusion, deep bevel edge,
+        // pronounced Snell refraction thickness, and vivid Fresnel light catch.
+        blur: px(3.8),
+        edge: px(16.0),
+        thickness: px(28.0),
+        reflection: 0.94,
         light_x,
     }]
 }
@@ -73,9 +73,60 @@ pub(super) fn island_glass_filters_with_light(light_x: f32) -> Vec<Filter> {
 pub(super) fn island_tint(theme: &Theme) -> Rgba {
     let base = theme.background_secondary;
     let dark = 0.2126 * base.red + 0.7152 * base.green + 0.0722 * base.blue < 0.5;
-    // Keep the floating island clearly white in Light mode and clearly dark in
-    // Dark mode even over high-contrast artwork, while preserving glass refraction.
-    base.opacity(if dark { 0.56 } else { 0.68 })
+    // Translucent crystal white glass in Light mode and smoked obsidian glass
+    // in Dark mode so Snell refraction & chromatic rim stay vividly visible.
+    if dark {
+        Rgba::new(0.08, 0.10, 0.14, 0.34)
+    } else {
+        Rgba::new(1.0, 1.0, 1.0, 0.38)
+    }
+}
+
+fn island_is_dark(theme: &Theme) -> bool {
+    let base = theme.background_secondary;
+    0.2126 * base.red + 0.7152 * base.green + 0.0722 * base.blue < 0.5
+}
+
+/// Crisp 3D optical glass rim + top/bottom meniscus specular sheen that gives
+/// the floating island convex liquid-glass volume without muddying transparency.
+fn island_glass_rim_overlay(radius: f32, dark: bool) -> impl IntoElement {
+    let border_col = if dark {
+        rgba(0xffffff_58)
+    } else {
+        rgba(0xffffff_e2)
+    };
+    let top_glint = if dark {
+        Rgba::new(1.0, 1.0, 1.0, 0.14)
+    } else {
+        Rgba::new(1.0, 1.0, 1.0, 0.30)
+    };
+    let bottom_bounce = if dark {
+        Rgba::new(1.0, 1.0, 1.0, 0.05)
+    } else {
+        Rgba::new(1.0, 1.0, 1.0, 0.16)
+    };
+    let clear = Rgba::new(1.0, 1.0, 1.0, 0.0);
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(px(radius))
+        .overflow_hidden()
+        .border_1()
+        .border_color(border_col)
+        .child(
+            div().absolute().inset_0().bg(linear_gradient(
+                180.0,
+                linear_color_stop(top_glint, 0.0),
+                linear_color_stop(clear, 0.42),
+            )),
+        )
+        .child(
+            div().absolute().inset_0().bg(linear_gradient(
+                0.0,
+                linear_color_stop(bottom_bounce, 0.0),
+                linear_color_stop(clear, 0.20),
+            )),
+        )
 }
 
 pub(crate) fn expanded_dock_height() -> Pixels {
@@ -85,11 +136,11 @@ pub(crate) fn expanded_dock_height() -> Pixels {
 }
 
 fn optical_contact_shadow() -> Vec<BoxShadow> {
-    // GPUI paints box shadow before capture, so a conventional opaque elevation
-    // shadow would darken its own glass. Use a single soft, low-alpha contact shadow.
-    vec![BoxShadow::new(px(0.0), px(5.0), hsla(0.0, 0.0, 0.0, 0.065))
-        .blur_radius(px(9.0))
-        .spread_radius(px(-2.0))]
+    // GPUI paints box shadow before capture, so keep negative spread and
+    // downward offset to lift the floating island cleanly without darkening glass.
+    vec![BoxShadow::new(px(0.0), px(6.0), hsla(0.0, 0.0, 0.0, 0.11))
+        .blur_radius(px(12.0))
+        .spread_radius(px(-3.0))]
 }
 
 /// Maps volume in `[0.0, 1.0]` to ListenFree's `volume0`/`volume1`/`volume2` SVGs,
@@ -705,14 +756,10 @@ impl Controls {
                                 cx.stop_propagation();
                             })
                             .when(!self.detail_in_transition, |d| {
-                                d.child(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .rounded(px(pill.corner_radius))
-                                        .border_1()
-                                        .border_color(theme.elevated_border_color),
-                                )
+                                d.child(island_glass_rim_overlay(
+                                    pill.corner_radius,
+                                    island_is_dark(theme),
+                                ))
                             })
                             .when_some(transition, |surface, (wide, fade)| {
                                 if fade <= 0.001 {
@@ -914,14 +961,10 @@ impl Render for Controls {
                                 cx.stop_propagation();
                             })
                             .when(!self.detail_in_transition, |d| {
-                                d.child(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .rounded(px(geom.corner_radius))
-                                        .border_1()
-                                        .border_color(theme.elevated_border_color),
-                                )
+                                d.child(island_glass_rim_overlay(
+                                    geom.corner_radius,
+                                    island_is_dark(theme),
+                                ))
                             })
                             // 第一行严格保持 ListenFree FloatingPlayer.qml 坐标与顺序：
                             // 封面(14,14,52×52) → 歌曲信息(94,15,min(270,root.w/2-190)) → 走带居中(y=10) → 右侧5键(right=18,y=10)
@@ -2195,13 +2238,17 @@ impl Render for SecondaryControls {
                         .h(px(h))
                         .rounded(px(capsule.corner_radius))
                         .backdrop_filter(vec![Filter::LiquidGlass {
-                            blur: px(6.0), edge: px(9.0),
-                            thickness: px(13.0), reflection: 0.72,
+                            blur: px(4.0), edge: px(10.0),
+                            thickness: px(18.0), reflection: 0.90,
                             light_x: Filter::DEFAULT_GLASS_LIGHT_X,
                         }])
-                        .bg(theme.elevated_background.opacity(if dark { 0.66 } else { 0.78 }))
+                        .bg(if dark {
+                            Rgba::new(0.08, 0.10, 0.14, 0.36)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.42)
+                        })
                         .border_1()
-                        .border_color(theme.elevated_border_color)
+                        .border_color(if dark { rgba(0xffffff_52) } else { rgba(0xffffff_dc) })
                         .shadow(optical_contact_shadow())
                         .occlude()
                         .flex()

@@ -1122,11 +1122,7 @@ impl ClassicLyricsView {
                 let playing = *state.read(cx) == PlaybackState::Playing;
                 if this.playing != playing {
                     this.playing = playing;
-                    this.karaoke_clock.reset(this.position_ms, Instant::now());
-                    if let Some(lines) = &this.parsed {
-                        this.list_state.remeasure_items(0..virtual_lyric_count(lines.len()));
-                    }
-                    this.follow_pending = this.current_line.is_some();
+                    this.karaoke_clock.set_playing(playing, Instant::now());
                     if *this.visible.read(cx) { cx.notify(); }
                 }
             })
@@ -1375,7 +1371,7 @@ impl ClassicLyricsView {
         }
         let now = Instant::now();
         let running = self.word_clock_running(cx);
-        self.karaoke_clock.configure(running, now);
+        self.karaoke_clock.set_playing(running, now);
         let mut changed = self.karaoke_clock.advance(now);
         if self.refresh_lyric_edge(window, cx) { return; }
         if self.has_recent_user_interaction() {
@@ -1585,7 +1581,7 @@ impl Render for ClassicLyricsView {
         };
         let blur_frame_time = Instant::now();
         let running = self.word_clock_running(cx);
-        self.karaoke_clock.configure(running, blur_frame_time);
+        self.karaoke_clock.set_playing(running, blur_frame_time);
         self.karaoke_clock.advance(blur_frame_time);
         self.blur_motion.update(
             self.parsed.as_ref().map_or(0, |lines| lines.len()), self.current_line,
@@ -1707,19 +1703,17 @@ impl Render for ClassicLyricsView {
                     })
                     .flatten();
                 let base_white = Rgba::new(1.0, 253.0 / 255.0, 253.0 / 255.0, primary_alpha);
+                // Unreached / inactive lines stay pure monochrome; reached active lines
+                // transition strictly into the album theme color when ThemeAccent is enabled.
                 let text_color = if let Some(tc) = theme_lyric {
                     let themed = Rgba::new(tc.red, tc.green, tc.blue, primary_alpha);
-                    lerp_color(base_white, themed, (0.30 + 0.70 * emphasis).clamp(0.0, 1.0))
+                    lerp_color(base_white, themed, emphasis.clamp(0.0, 1.0))
                 } else {
                     base_white
                 };
-                let word_foreground = if let Some(tc) = theme_lyric {
-                    Rgba::new(tc.red, tc.green, tc.blue, primary_alpha)
-                } else {
-                    base_white
-                };
+                let word_foreground = base_white;
                 let raw_font_size = discrete_classic_lyric_font_size(
-                    if playing { lyric_options.primary_inactive_size() } else { lyric_options.primary_size() },
+                    lyric_options.primary_inactive_size(),
                     lyric_options.primary_size(),
                     emphasis,
                 );
@@ -1764,10 +1758,11 @@ impl Render for ClassicLyricsView {
                     .map(|(gap_start, gap_end)| {
                         let gap_len = gap_end.saturating_sub(gap_start).max(1);
                         let p = ((this.position_ms - gap_start) as f32 / gap_len as f32).clamp(0.0, 1.0);
-                        let dot_base = theme_lyric.unwrap_or(Rgba::new(0.96, 0.94, 0.90, 1.0));
-                        let dot_opacities: [f32; 3] = std::array::from_fn(|i| {
+                        let mono_dot = Rgba::new(0.96, 0.94, 0.92, 1.0);
+                        let theme_dot = theme_lyric.unwrap_or(mono_dot);
+                        let dots: [(Rgba, f32); 3] = std::array::from_fn(|i| {
                             let seg = ((p * 3.0) - i as f32).clamp(0.0, 1.0);
-                            0.22 + 0.72 * seg
+                            (lerp_color(mono_dot, theme_dot, seg), 0.22 + 0.72 * seg)
                         });
                         lyric_flow_align(div(), row_alignment)
                             .w_full()
@@ -1775,11 +1770,11 @@ impl Render for ClassicLyricsView {
                             .flex()
                             .items_center()
                             .gap(px(10.0))
-                            .children(dot_opacities.into_iter().map(|alpha| {
+                            .children(dots.into_iter().map(|(c, alpha)| {
                                 div()
                                     .size(px(10.0))
                                     .rounded_full()
-                                    .bg(Rgba::new(dot_base.red, dot_base.green, dot_base.blue, alpha))
+                                    .bg(Rgba::new(c.red, c.green, c.blue, alpha))
                             }))
                     });
 
@@ -4856,65 +4851,104 @@ impl ImmersiveView {
             let xlarge_bound = ((layout.cover_size * window.scale_factor()).ceil().max(512.0) as u32)
                 .next_power_of_two()
                 .clamp(512, 2048);
+            // Outer shadow frame ensures strong omnidirectional 4-sided elevation shadow
+            // without being clipped by the inner artwork `.overflow_hidden()`.
             div()
-            .id("classic-np-artwork")
-            .relative()
-            .size(px(layout.cover_size))
-            .rounded(px(layout.cover_corner_radius))
-            .overflow_hidden()
-            // Keep Classic artwork mounted during morph (like Overflow) so
-            // classic-np-art decodes during the 720ms flight and never flashes on Frame K.
-            .opacity(if self.cover_in_transition { 0.0 } else { 1.0 })
-            .bg(gpui::rgb(0x8597a5))
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(!self.cover_in_transition, |el| {
-                el.cursor_pointer()
-                    .on_click(|_, _, cx| set_immersive(false, cx))
-            })
-            .child(
-                icon(MUSIC)
-                    .size(px(cover_placeholder_size))
-                    .text_color(gpui::rgba(0xffffffe0)),
-            )
-            .when_some(image_key, |el, key| {
-                el.child(
+                .relative()
+                .size(px(layout.cover_size))
+                .rounded(px(layout.cover_corner_radius))
+                .opacity(if self.cover_in_transition { 0.0 } else { 1.0 })
+                .shadow(vec![
+                    gpui::BoxShadow::new(
+                        px(0.0),
+                        px(0.0),
+                        Rgba::new(0.0, 0.0, 0.0, 0.44).into_color(),
+                    )
+                    .blur_radius(px(36.0))
+                    .spread_radius(px(4.0)),
+                    gpui::BoxShadow::new(
+                        px(0.0),
+                        px(10.0),
+                        Rgba::new(0.0, 0.0, 0.0, 0.44).into_color(),
+                    )
+                    .blur_radius(px(28.0))
+                    .spread_radius(px(-1.0)),
+                    gpui::BoxShadow::new(
+                        px(0.0),
+                        px(2.0),
+                        Rgba::new(0.0, 0.0, 0.0, 0.30).into_color(),
+                    )
+                    .blur_radius(px(10.0))
+                    .spread_radius(px(1.0)),
+                ])
+                .child(
                     div()
-                        .absolute()
-                        .inset_0()
+                        .id("classic-np-artwork")
+                        .relative()
+                        .size_full()
                         .rounded(px(layout.cover_corner_radius))
                         .overflow_hidden()
+                        // Keep Classic artwork mounted during morph (like Overflow) so
+                        // classic-np-art decodes during the 720ms flight and never flashes on Frame K.
+                        .bg(gpui::rgb(0x8597a5))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(!self.cover_in_transition, |el| {
+                            el.cursor_pointer()
+                                .on_click(|_, _, cx| set_immersive(false, cx))
+                        })
                         .child(
-                            managed_image(("classic-np-art", image_gen), key.clone())
-                                .fallback_frame(self.artwork_snapshot.for_current_track(&key, current_track_path.as_deref()))
-                                .capture_current(self.artwork_snapshot.clone())
-                                .thumb_max(xlarge_bound)
-                                .size_full()
+                            icon(MUSIC)
+                                .size(px(cover_placeholder_size))
+                                .text_color(gpui::rgba(0xffffffe0)),
+                        )
+                        .when_some(image_key, |el, key| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .rounded(px(layout.cover_corner_radius))
+                                    .overflow_hidden()
+                                    .child(
+                                        managed_image(("classic-np-art", image_gen), key.clone())
+                                            .fallback_frame(self.artwork_snapshot.for_current_track(&key, current_track_path.as_deref()))
+                                            .capture_current(self.artwork_snapshot.clone())
+                                            .thumb_max(xlarge_bound)
+                                            .size_full()
+                                            .rounded(px(layout.cover_corner_radius))
+                                            .object_fit(ObjectFit::Cover),
+                                    ),
+                            )
+                        })
+                        .when_some(
+                            dynamic_cover_frame.filter(|_| !self.cover_in_transition),
+                            |el, frame| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .rounded(px(layout.cover_corner_radius))
+                                        .overflow_hidden()
+                                        .child(
+                                            gpui::img(frame)
+                                                .size_full()
+                                                .rounded(px(layout.cover_corner_radius))
+                                                .object_fit(ObjectFit::Cover),
+                                        ),
+                                )
+                            },
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
                                 .rounded(px(layout.cover_corner_radius))
-                                .object_fit(ObjectFit::Cover),
+                                .border_1()
+                                .border_color(Rgba::new(1.0, 1.0, 1.0, 0.14)),
                         ),
                 )
-            })
-            .when_some(
-                dynamic_cover_frame.filter(|_| !self.cover_in_transition),
-                |el, frame| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .rounded(px(layout.cover_corner_radius))
-                            .overflow_hidden()
-                            .child(
-                                gpui::img(frame)
-                                    .size_full()
-                                    .rounded(px(layout.cover_corner_radius))
-                                    .object_fit(ObjectFit::Cover),
-                            ),
-                    )
-                },
-            )
-            .into_any_element() };
+                .into_any_element() };
 
         let favorite_anchor = if overflow {
             (geo.favorite.x, geo.favorite.y + geo.favorite.h)

@@ -32,13 +32,13 @@ impl Material {
 
     pub fn filters_with_light(self, light_x: f32) -> Vec<Filter> {
         let (blur, edge, thickness, reflection) = match self {
-            Self::Popover => (14., 10., 15., 0.72),
-            Self::Sheet => (18., 14., 18., 0.76),
-            Self::Panel => (9., 9., 13., 0.56),
-            Self::Toolbar => (7., 11., 18., 0.78),
-            Self::GlassPill => (6., 10., 16., 0.80),
-            Self::GlassControl => (5., 8., 13., 0.76),
-            Self::GlassCard => (10., 10., 14., 0.60),
+            Self::Popover => (12., 11., 17., 0.78),
+            Self::Sheet => (16., 14., 20., 0.80),
+            Self::Panel => (7.5, 10., 15., 0.68),
+            Self::Toolbar => (4.5, 12., 20., 0.88),
+            Self::GlassPill => (4.0, 11., 18., 0.90),
+            Self::GlassControl => (3.6, 9., 15., 0.86),
+            Self::GlassCard => (8.5, 10., 15., 0.68),
         };
         vec![Filter::LiquidGlass {
             blur: px(blur),
@@ -51,25 +51,25 @@ impl Material {
 
     /// Preserve the exact source palette RGB and cap its opacity only; no
     /// arbitrary new colors or user setting. RGB luminance selects a protective
-    /// tint level for high-contrast type on light and dark materials.
+    /// tint level for high-contrast type while preserving crystal refraction.
     pub const fn tint_rgba(self, source: u32) -> u32 {
         let [r, g, b, a] = source.to_be_bytes();
         let dark = (r as u32 * 2126 + g as u32 * 7152 + b as u32 * 722) < 128 * 10_000;
         let cap = match (self, dark) {
-            (Self::Popover, false) => 0xd8,
-            (Self::Popover, true) => 0xd2,
-            (Self::Sheet, false) => 0xe0,
-            (Self::Sheet, true) => 0xdc,
-            (Self::Panel, false) => 0xba,
-            (Self::Panel, true) => 0x88,
-            (Self::Toolbar, false) => 0xb8,
+            (Self::Popover, false) => 0xcc,
+            (Self::Popover, true) => 0xc4,
+            (Self::Sheet, false) => 0xd6,
+            (Self::Sheet, true) => 0xd0,
+            (Self::Panel, false) => 0x8c,
+            (Self::Panel, true) => 0x68,
+            (Self::Toolbar, false) => 0x6e,
             (Self::Toolbar, true) => 0x38,
-            (Self::GlassPill, false) => 0xb8,
-            (Self::GlassPill, true) => 0x42,
-            (Self::GlassControl, false) => 0xbc,
-            (Self::GlassControl, true) => 0x4c,
-            (Self::GlassCard, false) => 0xc8,
-            (Self::GlassCard, true) => 0xa8,
+            (Self::GlassPill, false) => 0x72,
+            (Self::GlassPill, true) => 0x3c,
+            (Self::GlassControl, false) => 0x78,
+            (Self::GlassControl, true) => 0x44,
+            (Self::GlassCard, false) => 0xa0,
+            (Self::GlassCard, true) => 0x88,
         };
         (source & 0xffff_ff00) | if a < cap { a as u32 } else { cap as u32 }
     }
@@ -77,20 +77,20 @@ impl Material {
     pub fn tint_color(self, mut source: Rgba) -> Rgba {
         let dark = source.red * 0.2126 + source.green * 0.7152 + source.blue * 0.0722 < 0.5;
         let cap = match (self, dark) {
-            (Self::Popover, false) => 0xd8,
-            (Self::Popover, true) => 0xd2,
-            (Self::Sheet, false) => 0xe0,
-            (Self::Sheet, true) => 0xdc,
-            (Self::Panel, false) => 0xba,
-            (Self::Panel, true) => 0x88,
-            (Self::Toolbar, false) => 0xb8,
+            (Self::Popover, false) => 0xcc,
+            (Self::Popover, true) => 0xc4,
+            (Self::Sheet, false) => 0xd6,
+            (Self::Sheet, true) => 0xd0,
+            (Self::Panel, false) => 0x8c,
+            (Self::Panel, true) => 0x68,
+            (Self::Toolbar, false) => 0x6e,
             (Self::Toolbar, true) => 0x38,
-            (Self::GlassPill, false) => 0xb8,
-            (Self::GlassPill, true) => 0x42,
-            (Self::GlassControl, false) => 0xbc,
-            (Self::GlassControl, true) => 0x4c,
-            (Self::GlassCard, false) => 0xc8,
-            (Self::GlassCard, true) => 0xa8,
+            (Self::GlassPill, false) => 0x72,
+            (Self::GlassPill, true) => 0x3c,
+            (Self::GlassControl, false) => 0x78,
+            (Self::GlassControl, true) => 0x44,
+            (Self::GlassCard, false) => 0xa0,
+            (Self::GlassCard, true) => 0x88,
         };
         source.alpha = source.alpha.min(cap as f32 / 255.);
         source
@@ -127,29 +127,29 @@ pub fn pill_shadow(dark: bool) -> BoxShadow {
 /// Crisp specular rim border for Liquid Glass capsules and sheets.
 pub fn rim_border(dark: bool) -> Rgba {
     if dark {
-        rgba(0xffffff_3c)
+        rgba(0xffffff_4a)
     } else {
-        rgba(0xffffff_98)
+        rgba(0xffffff_d2)
     }
 }
 
 /// Subtle translucent surface tint for Liquid Glass pills (rest vs active).
 pub fn pill_tint(dark: bool, active: bool) -> Rgba {
     match (dark, active) {
-        (true, true) => rgba(0x26_30_40_c4),
-        (true, false) => rgba(0x14_1a_24_8c),
-        (false, true) => rgba(0xff_ff_ff_ec),
-        (false, false) => rgba(0xff_ff_ff_c4),
+        (true, true) => rgba(0x26_32_42_8c),
+        (true, false) => rgba(0x16_1c_26_58),
+        (false, true) => rgba(0xff_ff_ff_b8),
+        (false, false) => rgba(0xff_ff_ff_72),
     }
 }
 
 /// Hover tint for Liquid Glass pills.
 pub fn pill_hover_tint(dark: bool, active: bool) -> Rgba {
     match (dark, active) {
-        (true, true) => rgba(0x32_3e_50_d8),
-        (true, false) => rgba(0x1e_26_34_a6),
-        (false, true) => rgba(0xff_ff_ff_f6),
-        (false, false) => rgba(0xff_ff_ff_dc),
+        (true, true) => rgba(0x30_3e_52_a6),
+        (true, false) => rgba(0x20_2a_38_72),
+        (false, true) => rgba(0xff_ff_ff_d2),
+        (false, false) => rgba(0xff_ff_ff_92),
     }
 }
 
@@ -323,15 +323,15 @@ mod tests {
     use super::*;
     #[test]
     fn palette_rgb_and_existing_alpha_are_preserved() {
-        assert_eq!(Material::Sheet.tint_rgba(0x252d36ff), 0x252d36dc);
-        assert_eq!(Material::Sheet.tint_rgba(0xf7f8fbff), 0xf7f8fbe0);
+        assert_eq!(Material::Sheet.tint_rgba(0x252d36ff), 0x252d36d0);
+        assert_eq!(Material::Sheet.tint_rgba(0xf7f8fbff), 0xf7f8fbd6);
         assert_eq!(Material::Popover.tint_rgba(0x11223344), 0x11223344);
-        assert_eq!(Material::Popover.tint_rgba(0xffffffff), 0xffffffd8);
-        assert_eq!(Material::Panel.tint_rgba(0x20242aff), 0x20242a88);
-        assert_eq!(Material::Panel.tint_rgba(0xf6f7faff), 0xf6f7faba);
-        assert_eq!(Material::GlassPill.tint_rgba(0x20242aff), 0x20242a42);
-        assert_eq!(Material::GlassCard.tint_rgba(0xf6f7faff), 0xf6f7fac8);
-        assert_eq!(Material::GlassCard.tint_rgba(0x1e252fcc), 0x1e252fa8);
+        assert_eq!(Material::Popover.tint_rgba(0xffffffff), 0xffffffcc);
+        assert_eq!(Material::Panel.tint_rgba(0x20242aff), 0x20242a68);
+        assert_eq!(Material::Panel.tint_rgba(0xf6f7faff), 0xf6f7fa8c);
+        assert_eq!(Material::GlassPill.tint_rgba(0x20242aff), 0x20242a3c);
+        assert_eq!(Material::GlassCard.tint_rgba(0xf6f7faff), 0xf6f7faa0);
+        assert_eq!(Material::GlassCard.tint_rgba(0x1e252fcc), 0x1e252f88);
     }
 
     #[test]
