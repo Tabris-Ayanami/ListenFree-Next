@@ -114,6 +114,30 @@ fn wheel_volume_delta(vertical: f32) -> f64 {
     f64::from(vertical.signum()) * VOLUME_WHEEL_STEP
 }
 
+const VOLUME_PIXEL_STEP_PX: f32 = 24.0;
+
+fn volume_wheel_delta_from_scroll(delta: ScrollDelta, wheel_debt: &mut f32) -> f64 {
+    match delta {
+        ScrollDelta::Lines(lines) => {
+            *wheel_debt = 0.0;
+            wheel_volume_delta(lines.y)
+        }
+        ScrollDelta::Pixels(pixels) => {
+            let py = f32::from(pixels.y);
+            if !py.is_finite() || py.abs() < 0.01 {
+                return 0.0;
+            }
+            *wheel_debt += py / VOLUME_PIXEL_STEP_PX;
+            let steps = wheel_debt.trunc();
+            if steps == 0.0 {
+                return 0.0;
+            }
+            *wheel_debt -= steps;
+            (f64::from(steps) * VOLUME_WHEEL_STEP).clamp(-1.0, 1.0)
+        }
+    }
+}
+
 fn scroll_volume(
     controls: &WeakEntity<SecondaryControls>,
     event: &ScrollWheelEvent,
@@ -121,11 +145,7 @@ fn scroll_volume(
 ) {
     // The deferred capsule and the button can be under the same pointer.
     cx.stop_propagation();
-    let delta = wheel_volume_delta(event.delta.pixel_delta(px(1.0)).y.into());
-    if delta != 0.0 {
-        let _ = controls.update(cx, |this, cx| this.cancel_volume_drag(cx));
-        cx.global::<PlaybackInterface>().adjust_volume(delta);
-    }
+    let _ = controls.update(cx, |this, cx| this.handle_volume_wheel(event.delta, cx));
 }
 
 const VOLUME_ESCAPE_BLOCKED_CONTEXTS: &[&str] = &[
@@ -1677,6 +1697,7 @@ pub struct SecondaryControls {
     volume_throttle: VolumeCommitThrottle,
     volume_trailing_task: Option<Task<()>>,
     volume_drag_state: Entity<VerticalVolumeDragState>,
+    volume_wheel_debt: f32,
     _escape_observer: Subscription,
 }
 
@@ -1763,6 +1784,7 @@ impl SecondaryControls {
                 volume_throttle: VolumeCommitThrottle::new(SLIDER_CHANGE_INTERVAL),
                 volume_trailing_task: None,
                 volume_drag_state,
+                volume_wheel_debt: 0.0,
                 _escape_observer: escape_observer,
             }
         })
@@ -1779,6 +1801,7 @@ impl SecondaryControls {
     fn cancel_volume_drag(&mut self, cx: &mut Context<Self>) {
         self.volume_throttle.cancel();
         drop(self.volume_trailing_task.take());
+        self.volume_wheel_debt = 0.0;
         self.volume_drag_state.update(cx, |state, cx| {
             if state.dragging || state.released_at.is_some() {
                 state.dragging = false;
@@ -1786,6 +1809,43 @@ impl SecondaryControls {
                 cx.notify();
             }
         });
+    }
+
+    /// Updates the local slider/percentage/icon immediately on frame 0 and sends
+    /// a coalesced `SetVolume` command so rapid wheel ticks never pile up behind
+    /// uncoalesced serial `AdjustVolume` IPC round-trips.
+    fn apply_optimistic_volume(&mut self, target: f64, cx: &mut Context<Self>) {
+        if !target.is_finite() {
+            return;
+        }
+        let next = target.clamp(0.0, 1.0);
+        let now = Instant::now();
+        self.volume_throttle.cancel();
+        drop(self.volume_trailing_task.take());
+        self.volume_drag_state.update(cx, |state, cx_state| {
+            state.dragging = false;
+            state.drag_value = next as f32;
+            state.released_at = Some(now);
+            cx_state.notify();
+        });
+        cx.global::<PlaybackInterface>().set_volume(next);
+        cx.notify();
+    }
+
+    fn handle_volume_wheel(&mut self, delta: ScrollDelta, cx: &mut Context<Self>) {
+        let step = volume_wheel_delta_from_scroll(delta, &mut self.volume_wheel_debt);
+        if step == 0.0 {
+            return;
+        }
+        let now = Instant::now();
+        let backend_vol = *self.info.volume.read(cx) as f32;
+        let current = f64::from(resolve_display_volume(
+            backend_vol,
+            self.volume_drag_state.read(cx),
+            now,
+        ));
+        let next = (current + step).clamp(0.0, 1.0);
+        self.apply_optimistic_volume(next, cx);
     }
 
     fn schedule_volume_trailing_task(
@@ -1925,10 +1985,10 @@ impl Render for SecondaryControls {
 
         let volume = *self.info.volume.read(cx);
         let prev_volume = *self.info.prev_volume.read(cx);
-        let (volume_target, _) = volume_toggle_target(volume, prev_volume);
         let now = Instant::now();
         let display_volume =
             resolve_display_volume(volume as f32, self.volume_drag_state.read(cx), now);
+        let (volume_target, _) = volume_toggle_target(f64::from(display_volume), prev_volume);
         let volume_icon = listenfree_volume_icon(display_volume as f64);
         let hidden = *self.collapsed.read(cx) || *self.immersive.read(cx);
         let volume_expanded = !hidden && self.is_volume_capsule_visible(cx);
@@ -2033,11 +2093,10 @@ impl Render for SecondaryControls {
                 island_round_button("volume-button",geom.button_size,geom.button_glyph_size,volume_icon,theme.text,true,theme)
                     .when(capsule_visible, |button| button.opacity(0.0))
                     .on_click(move |_, _, cx| {
-                        let _ =
-                            weak_for_button_mute.update(cx, |this, cx| this.cancel_volume_drag(cx));
-                        cx.global::<PlaybackInterface>().set_volume(volume_target);
+                        let _ = weak_for_button_mute
+                            .update(cx, |this, cx| this.apply_optimistic_volume(volume_target, cx));
                     })
-                    .tooltip(build_tooltip(volume_mute_tooltip(volume <= 0.0))),
+                    .tooltip(build_tooltip(volume_mute_tooltip(display_volume <= 0.0))),
             )
             .when(capsule_visible, |this| {
                 let capsule = geom.volume_capsule;
@@ -2131,11 +2190,11 @@ impl Render for SecondaryControls {
                                 volume_icon,theme.text,true,RoundStyle::flat(dark))
                                 .on_mouse_down(MouseButton::Left, swallow_press)
                                 .on_click(move |_, _, cx| {
-                                    let _ = weak_for_capsule_mute
-                                        .update(cx, |this, cx| this.cancel_volume_drag(cx));
-                                    cx.global::<PlaybackInterface>().set_volume(volume_target);
+                                    let _ = weak_for_capsule_mute.update(cx, |this, cx| {
+                                        this.apply_optimistic_volume(volume_target, cx);
+                                    });
                                 })
-                                .tooltip(build_tooltip(volume_mute_tooltip(volume <= 0.0))),
+                                .tooltip(build_tooltip(volume_mute_tooltip(display_volume <= 0.0))),
                         ),
                 ))
             });
@@ -2962,5 +3021,32 @@ mod tests {
             0.65
         );
         assert_eq!(resolve_display_volume(f32::NAN, &VerticalVolumeDragState::new(), t0), 0.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn volume_wheel_scroll_lines_step_once_and_pixels_accumulate() {
+        let mut debt = 0.0;
+        assert_eq!(
+            volume_wheel_delta_from_scroll(ScrollDelta::Lines(point(0.0, 3.0)), &mut debt),
+            VOLUME_WHEEL_STEP
+        );
+        assert_eq!(debt, 0.0);
+        assert_eq!(
+            volume_wheel_delta_from_scroll(ScrollDelta::Lines(point(0.0, -3.0)), &mut debt),
+            -VOLUME_WHEEL_STEP
+        );
+        assert_eq!(
+            volume_wheel_delta_from_scroll(ScrollDelta::Pixels(point(px(0.0), px(10.0))), &mut debt),
+            0.0
+        );
+        assert_eq!(
+            volume_wheel_delta_from_scroll(ScrollDelta::Pixels(point(px(0.0), px(16.0))), &mut debt),
+            VOLUME_WHEEL_STEP
+        );
+        assert_eq!(
+            volume_wheel_delta_from_scroll(ScrollDelta::Lines(point(0.0, -1.0)), &mut debt),
+            -VOLUME_WHEEL_STEP
+        );
+        assert_eq!(debt, 0.0);
     }
 }

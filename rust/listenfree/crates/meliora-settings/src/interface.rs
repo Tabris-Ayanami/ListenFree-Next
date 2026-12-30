@@ -336,10 +336,6 @@ pub struct InterfaceSettings {
     /// 桌面歌词窗口拖动后的屏幕坐标（逻辑 px）；None = 默认主屏底部居中。
     #[serde(default)]
     pub desktop_lyrics_pos: Option<[f64; 2]>,
-    /// Original window.transparencyEnabled: lets the desktop backdrop shine
-    /// through the sidebar while keeping the content pane opaque.
-    #[serde(default)]
-    pub window_transparency_enabled: bool,
     /// 关闭主窗口时隐藏到托盘而不是退出（需托盘壳可用；Linux 无托盘，
     /// 该设置在那里无效）。
     #[serde(default = "default_close_to_tray")]
@@ -548,7 +544,6 @@ impl Default for InterfaceSettings {
             queue_select_on_click: true,
             desktop_lyrics: false,
             desktop_lyrics_pos: None,
-            window_transparency_enabled: false,
             close_to_tray: default_close_to_tray(),
             tray_enabled: true,
             tray_icon_style: TrayIconStyle::Auto,

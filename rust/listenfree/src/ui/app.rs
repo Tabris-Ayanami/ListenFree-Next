@@ -111,7 +111,6 @@ pub(crate) struct MainWindow {
     pub audio_effects_modal: Option<Entity<super::audio_effects_modal::AudioEffectsModal>>,
     pub immersive_view: Entity<ImmersiveView>,
     pub disc_queue: Entity<super::immersive::disc_queue::ImmersiveDiscQueue>,
-    applied_backdrop: Option<(bool, bool)>,
     pub about_focus: FocusHandle,
     pub missing_folder_dialog: Entity<MissingFolderDialog>,
     pub corrupt_settings_dialog: Entity<CorruptSettingsDialog>,
@@ -200,22 +199,6 @@ impl Render for MainWindow {
         let immersive = *self.immersive.read(cx);
         let settings_open = *self.settings_open.read(cx);
         let show_audio_effects = *self.show_audio_effects.read(cx);
-        let transparency_pref = cfg!(windows)
-            && cx
-                .global::<SettingsGlobal>()
-                .model
-                .read(cx)
-                .interface
-                .window_transparency_enabled;
-        let base_dark = {
-            let bg = cx.global::<super::theme::Theme>().background_primary;
-            0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
-        };
-        let desired_backdrop = (transparency_pref && !immersive, base_dark);
-        if self.applied_backdrop != Some(desired_backdrop) {
-            self.applied_backdrop = Some(desired_backdrop);
-            sync_windows_backdrop(window, desired_backdrop.0, desired_backdrop.1);
-        }
         let theme_transition_overlay = render_theme_transition_overlay(window, cx);
         if settings_open {
             self.settings_page.get_or_insert_with(|| {
@@ -431,57 +414,34 @@ impl Render for MainWindow {
                     }
                 }
             })
-            .child({
-                let sidebar_transparency = transparency_pref && !mosaic && !artist_bg;
-                let sidebar_cut_x = *cx.global::<Models>().animated_sidebar_width.read(cx);
-                let base_bg = cx.global::<super::theme::Theme>().background_primary;
-                window_chrome(
-                    div()
-                        .cursor(CursorStyle::Arrow)
-                        .on_drop(|ev: &ExternalPaths, _, cx| {
-                            let items = ev
-                                .paths()
-                                .iter()
-                                .map(|path| QueueItemData::new(path.clone(), None, None))
-                                .collect();
+            .child(window_chrome(
+                div()
+                    .cursor(CursorStyle::Arrow)
+                    .on_drop(|ev: &ExternalPaths, _, cx| {
+                        let items = ev
+                            .paths()
+                            .iter()
+                            .map(|path| QueueItemData::new(path.clone(), None, None))
+                            .collect();
 
-                            let playback_interface = cx.global::<PlaybackInterface>();
-                            playback_interface.queue_list(items);
-                        })
-                        .overflow_hidden()
-                        .size_full()
-                        .when(!sidebar_transparency, |d| {
-                            d.when_some(canvas_color, |d, color| d.bg(color))
-                        })
-                        .text_color(meliora_ui_core::canvas_background::theme(cx).text)
-                        .flex()
-                        // 否则整个应用都得翻转过来，不然侧栏图标会压住菜单栏的菜单
-                        .flex_col_reverse()
-                        .max_w_full()
-                        .max_h_full()
-                        .relative()
-                        .when(sidebar_transparency, |el| {
-                            // Keep only the sidebar transparent to the Windows desktop;
-                            // the content pane remains opaque with its base/canvas/artwork layer.
-                            el.child(
-                                div()
-                                    .absolute()
-                                    .left(sidebar_cut_x)
-                                    .right_0()
-                                    .top_0()
-                                    .bottom_0()
-                                    .overflow_hidden()
-                                    .bg(canvas_color.unwrap_or(base_bg))
-                                    .child(self.artwork_background.clone()),
-                            )
-                        })
-                        .when(!sidebar_transparency && !mosaic && !artist_bg, |el| {
-                            el.child(self.artwork_background.clone())
-                        })
-                        .when(artist_bg, |el| {
-                            el.child(super::library::artist_detail_view::render_artist_window_background(cx))
-                        })
-                        .when(mosaic, |el| el.child(div().absolute().inset_0().child(self.album_mosaic.clone())))
+                        let playback_interface = cx.global::<PlaybackInterface>();
+                        playback_interface.queue_list(items);
+                    })
+                    .overflow_hidden()
+                    .size_full()
+                    .when_some(canvas_color, |d, color| d.bg(color))
+                    .text_color(meliora_ui_core::canvas_background::theme(cx).text)
+                    .flex()
+                    // 否则整个应用都得翻转过来，不然侧栏图标会压住菜单栏的菜单
+                    .flex_col_reverse()
+                    .max_w_full()
+                    .max_h_full()
+                    .relative()
+                    .when(!mosaic && !artist_bg, |el| el.child(self.artwork_background.clone()))
+                    .when(artist_bg, |el| {
+                        el.child(super::library::artist_detail_view::render_artist_window_background(cx))
+                    })
+                    .when(mosaic, |el| el.child(div().absolute().inset_0().child(self.album_mosaic.clone())))
                     .when(!float_over_content, |root| root.child(
                         // ListenFree 浮岛 dock：跨越左侧栏与内容区，底部独立悬浮且不遮挡侧栏底部按钮。
                         // 不固定 68px 且不包 cached，以便展开(80+margin)/收起(62+margin)高度变化即时生效。
@@ -500,8 +460,13 @@ impl Render for MainWindow {
                             .flex_grow(1.0)
                             .min_h(px(0.0))
                             .w_full()
-                            .child(div().h_full().flex_shrink_0()
-                                .child(self.sidebar.clone()))
+                            .child(div().h_full().flex_shrink_0().child(if morph.moving {
+                                AnyView::from(self.sidebar.clone())
+                                    .cached(StyleRefinement::default().h_full())
+                                    .into_any_element()
+                            } else {
+                                self.sidebar.clone().into_any_element()
+                            }))
                             .child(
                                 div()
                                     .w_full()
@@ -548,7 +513,13 @@ impl Render for MainWindow {
                         root.child(div().absolute().left_0().right_0().bottom_0()
                             .child(self.controls.clone()))
                     })
-                    .child(self.header.clone())
+                    .child(if morph.moving {
+                        AnyView::from(self.header.clone())
+                            .cached(StyleRefinement::default().w_full())
+                            .into_any_element()
+                    } else {
+                        self.header.clone().into_any_element()
+                    })
                     .when((main_queue_phase > 0.001 || main_queue_moving) && !morph.moving, |root| {
                         let close_queue = main_queue_model.clone();
                         root
@@ -611,35 +582,53 @@ impl Render for MainWindow {
                     .when_some(self.metadata_match.clone(),|this,dialog|this.child(dialog))
                     .when_some(self.lyric_match.clone(),|this,dialog|this.child(dialog))
                     .when(!morph.moving,|d|d.child(self.toast_layer.clone())),
-                )
-                .transparent_background(sidebar_transparency)
-            })
+            ))
             .when_some(morph_source, |outer, source| {
                 let surface=source.surface.mix(MorphFrame::new(0.0,0.0,vw,vh,0.0),morph.surface);
-                let surface_alpha=1.0-((morph.surface-0.45)/0.55).clamp(0.0,1.0);
-                let detail_alpha=(morph.surface/0.85).clamp(0.0,1.0);
-                let island_alpha=(1.0-morph.surface/0.22).clamp(0.0,1.0);
+                let surface_alpha=1.0-((morph.surface-0.35)/0.55).clamp(0.0,1.0);
+                let detail_alpha=(morph.surface/0.72).clamp(0.0,1.0);
+                let island_alpha=(1.0-morph.surface/0.20).clamp(0.0,1.0);
                 let frame=|f:MorphFrame| div().absolute().left(px(f.x)).top(px(f.y)).w(px(f.w)).h(px(f.h)).rounded(px(f.radius));
                 let glass_theme=meliora_ui_core::canvas_background::glass_theme(cx);
-                let tint=super::controls::island_tint(glass_theme);
+                let mut shell_tint=super::controls::island_tint(glass_theme);
+                shell_tint.alpha = shell_tint.alpha.max(0.84);
                 outer
+                    // Avoid running a full-viewport multi-pass GPU backdrop blur on every
+                    // morph frame (which causes severe frame drops when expanding to 100%);
+                    // paint a crisp frosted tinted card that crossfades into the cached
+                    // ImmersiveView display list at locked 60-120fps.
                     .when(surface_alpha>0.001, |root|root.child(
                         frame(surface).opacity(surface_alpha)
-                            .backdrop_filter(super::controls::island_glass_filters_with_light(source.light_at(morph_now)))
-                            .bg(tint)
+                            .bg(shell_tint)
                             .border_1()
                             .border_color(glass_theme.elevated_border_color)
                             .shadow(morph_contact_shadow())))
                     .child(
                         frame(surface).overflow_hidden().opacity(detail_alpha)
-                            .child(div().absolute().left(px(-surface.x)).top(px(-surface.y))
-                                .w(px(vw)).h(px(vh)).child(self.immersive_view.clone())))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(-surface.x))
+                                    .top(px(-surface.y))
+                                    .w(px(vw))
+                                    .h(px(vh))
+                                    .child(
+                                        AnyView::from(self.immersive_view.clone()).cached(
+                                            StyleRefinement::default().w(px(vw)).h(px(vh)),
+                                        ),
+                                    ),
+                            ),
+                    )
                     // Float buttons are above the glass surface; only the one shared
                     // cover is drawn outside the mask. Never blur a second copy of text.
                     .when(island_alpha>0.001, |root|root.child(
                         div().absolute().left(px(source.surface.x-source.edge_margin))
                             .top(px(source.surface.y-2.0)).w(px(vw-(source.surface.x-source.edge_margin).max(0.0)*2.0))
-                            .opacity(island_alpha).child(self.controls.clone())))
+                            .opacity(island_alpha)
+                            .child(
+                                AnyView::from(self.controls.clone())
+                                    .cached(StyleRefinement::default().w_full()),
+                            )))
                     .child(div().absolute().inset_0().occlude().on_any_mouse_down(|_,_,cx|cx.stop_propagation()))
                     .when_some(cover_target,|root,target| {
                         let cover=source.cover.cover_arc(target,morph.cover);
@@ -662,87 +651,6 @@ impl Render for MainWindow {
             .when_some(theme_transition_overlay, |d, overlay| d.child(overlay))
     }
 }
-
-#[cfg(windows)]
-fn sync_windows_backdrop(window: &mut Window, transparency_enabled: bool, dark_mode: bool) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Dwm::{
-        DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
-    };
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-    use windows::core::PCSTR;
-
-    window.set_background_appearance(if transparency_enabled {
-        WindowBackgroundAppearance::Blurred
-    } else {
-        WindowBackgroundAppearance::Opaque
-    });
-
-    let Ok(handle) = window.window_handle() else {
-        return;
-    };
-    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
-        return;
-    };
-    let hwnd = HWND(win32.hwnd.get() as *mut _);
-
-    #[repr(C)]
-    struct Margins {
-        left: i32,
-        right: i32,
-        top: i32,
-        bottom: i32,
-    }
-    type DwmExtendFrameFn = unsafe extern "system" fn(HWND, *const Margins) -> i32;
-
-    unsafe {
-        let dark_val: i32 = i32::from(dark_mode);
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark_val as *const _ as *const _,
-            std::mem::size_of_val(&dark_val) as u32,
-        );
-
-        let margins = if transparency_enabled {
-            Margins {
-                left: -1,
-                right: -1,
-                top: -1,
-                bottom: -1,
-            }
-        } else {
-            Margins {
-                left: 0,
-                right: 0,
-                top: 0,
-                bottom: 0,
-            }
-        };
-        if let Ok(dwm) = GetModuleHandleA(PCSTR::from_raw(c"dwmapi.dll".as_ptr() as *const u8))
-            && let Some(raw_fn) =
-                GetProcAddress(dwm, PCSTR::from_raw(c"DwmExtendFrameIntoClientArea".as_ptr() as *const u8))
-        {
-            let extend: DwmExtendFrameFn = std::mem::transmute(raw_fn);
-            let _ = extend(hwnd, &margins);
-        }
-
-        // Win11 build >= 22621: DWMSBT_TRANSIENTWINDOW (3 = Acrylic) when enabled,
-        // DWMSBT_NONE (1) when disabled. Older builds silently ignore this attribute
-        // and use GPUI's SetWindowCompositionAttribute Acrylic fallback.
-        let backdrop_type: u32 = if transparency_enabled { 3 } else { 1 };
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            &backdrop_type as *const _ as *const _,
-            std::mem::size_of_val(&backdrop_type) as u32,
-        );
-    }
-}
-
-#[cfg(not(windows))]
-fn sync_windows_backdrop(_window: &mut Window, _transparency_enabled: bool, _dark_mode: bool) {}
 
 fn render_theme_transition_overlay(window: &mut Window, cx: &App) -> Option<AnyElement> {
     let frame = meliora_ui_core::canvas_background::active_theme_transition(
@@ -1254,7 +1162,6 @@ fn build_main_window(
             disc_queue: timed_build("disc_queue", &mut view_build_us, || {
                 super::immersive::disc_queue::ImmersiveDiscQueue::new(cx)
             }),
-            applied_backdrop: None,
             about_focus,
             missing_folder_dialog: timed_build("missing_folder_dialog", &mut view_build_us, || {
                 MissingFolderDialog::new(cx)

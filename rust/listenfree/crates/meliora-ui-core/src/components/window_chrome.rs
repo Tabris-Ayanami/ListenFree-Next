@@ -17,7 +17,6 @@ static TNUM_FEATURES: LazyLock<FontFeatures> =
 pub struct WindowChrome {
     content: AnyElement,
     div: Div,
-    transparent_background: bool,
 }
 
 impl WindowChrome {
@@ -25,13 +24,7 @@ impl WindowChrome {
         Self {
             content: content.into_any_element(),
             div: div(),
-            transparent_background: false,
         }
-    }
-
-    pub fn transparent_background(mut self, transparent: bool) -> Self {
-        self.transparent_background = transparent;
-        self
     }
 }
 
@@ -145,9 +138,7 @@ impl RenderOnce for WindowChrome {
                         cx.stop_propagation();
                     })
                     .overflow_hidden()
-                    .when(!self.transparent_background, |d| {
-                        d.bg(theme.background_primary)
-                    })
+                    .bg(theme.background_primary)
                     .size_full()
                     .flex()
                     .flex_col()

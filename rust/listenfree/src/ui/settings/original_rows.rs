@@ -1519,18 +1519,6 @@ pub(super) const GROUPS: &[Group] = &[
         title: L("窗口与托盘", "Window and tray"),
         rows: &[
             RowSpec {
-                key: "window.transparencyEnabled",
-                title: L("窗口透明效果", "Window transparency"),
-                detail: L(
-                    "仅侧栏背景透出桌面，其余区域保持不透明。",
-                    "Let the desktop show through the application background.",
-                ),
-                kind: Kind::Toggle,
-                options: &[],
-                initial: L("开启", "On"),
-                conditional: "",
-            },
-            RowSpec {
                 key: "window.closeAction",
                 title: L("关闭按钮行为", "Close button action"),
                 detail: L(
@@ -1751,7 +1739,6 @@ mod tests {
             "download.embedContent.Artist",
             "download.tryAlternateSource",
             "shortcuts.application.enabled",
-            "window.transparencyEnabled",
             "tray.enabled",
             "list.rememberScrollPosition",
         ];
@@ -1772,7 +1759,8 @@ mod tests {
                 assert!(!row.title.0.is_empty());
             }
         }
-        assert_eq!(keys.len(), 108);
+        assert_eq!(keys.len(), 107);
+        assert!(!keys.contains("window.transparencyEnabled"));
         assert!(!keys.contains("window.askBeforeClosing"));
         assert!(keys.contains("shortcuts.application.volumeUp"));
         assert!(keys.contains("shortcuts.application.volumeDown"));

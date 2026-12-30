@@ -4219,10 +4219,29 @@ impl ImmersiveView {
                             if overflow && !state.read(cx).open() {
                                 return;
                             }
-                            let dy = e.delta.pixel_delta(px(1.0)).y.as_f32();
-                            if dy != 0.0 {
-                                cx.global::<PlaybackInterface>()
-                                    .adjust_volume(0.04 * f64::from(dy.signum()));
+                            let delta = match e.delta {
+                                gpui::ScrollDelta::Lines(lines) if lines.y.is_finite() && lines.y != 0.0 => {
+                                    0.04 * f64::from(lines.y.signum())
+                                }
+                                gpui::ScrollDelta::Pixels(pixels) => {
+                                    let dy = pixels.y.as_f32();
+                                    if dy.is_finite() && dy.abs() >= 4.0 {
+                                        0.04 * f64::from(dy.signum())
+                                    } else {
+                                        0.0
+                                    }
+                                }
+                                _ => 0.0,
+                            };
+                            if delta != 0.0 {
+                                let info = cx.global::<PlaybackInfo>().clone();
+                                let current = *info.volume.read(cx);
+                                let next = (current + delta).clamp(0.0, 1.0);
+                                info.volume.write(cx, next);
+                                if next > crate::ui::models::MIN_REMEMBERED_VOLUME {
+                                    info.prev_volume.write(cx, next);
+                                }
+                                cx.global::<PlaybackInterface>().set_volume(next);
                                 cx.stop_propagation();
                             }
                         }

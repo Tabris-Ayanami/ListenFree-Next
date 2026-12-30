@@ -1,7 +1,8 @@
 //! Faithful GPUI implementation of ListenFree's original `ImmersiveDiscQueue.qml`
 //! + `QueueDiscSector.qml`: a radial vinyl disc on the left whose outer ring fans
-//! out queue cover wedges with smooth Bezier entrance, rotation, and radial
-//! selection expansion, paired with editorial track info and controls on the right.
+//! out queue cover wedges (cropped pixel-perfectly to each curved annular sector)
+//! with smooth Bezier entrance, rotation, and radial selection expansion, paired
+//! with editorial track info and controls on the right.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -14,14 +15,16 @@ use gpui::{
     App, AppContext, BorderStyle, Bounds, Context, Corners, Edges, Entity, FocusHandle, Focusable,
     FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, ParentElement, PathBuilder, Pixels, Point, Render, RenderImage, Rgba,
-    ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div,
-    point, prelude::FluentBuilder, px, quad, relative, rgb, rgba, size,
+    ScrollDelta, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, Window, canvas,
+    div, point, prelude::FluentBuilder, px, quad, relative, rgb, rgba, size,
 };
+use image::{Frame, RgbaImage};
 use meliora_core::sync::RecoveredRwLock;
 use meliora_library::Pool;
 use meliora_playback::{interface::PlaybackInterface, thread::PlaybackState};
 use meliora_settings::SettingsGlobal;
 use meliora_ui_core::components::managed_image::{ImageCacheMode, ManagedImageKey};
+use smallvec::smallvec;
 
 use crate::ui::{
     components::{
@@ -38,6 +41,38 @@ const ANGULAR_STEP_DEG: f32 = 11.0;
 const SPREAD_MAX_DEG: f32 = 1.35;
 const WINDOW_HALF_SPAN: isize = 5;
 const MAX_COVER_CACHE: usize = 36;
+const WEDGE_TEX_SIZE: u32 = 320;
+const DISC_PIXEL_STEP_PX: f32 = 56.0;
+
+/// Maps wheel/touchpad scroll events to track steps: discrete mouse wheel
+/// notches (`ScrollDelta::Lines`, typically ±3.0 on Windows) advance strictly
+/// one track per notch; continuous touchpad pixels accumulate smoothly.
+fn disc_scroll_steps(delta: ScrollDelta, wheel_debt: &mut f32) -> isize {
+    match delta {
+        ScrollDelta::Lines(lines) => {
+            *wheel_debt = 0.0;
+            if !lines.y.is_finite() || lines.y.abs() <= 0.001 {
+                0
+            } else if lines.y > 0.0 {
+                -1
+            } else {
+                1
+            }
+        }
+        ScrollDelta::Pixels(pixels) => {
+            let py = pixels.y.as_f32();
+            if !py.is_finite() || py.abs() < 0.01 {
+                return 0;
+            }
+            *wheel_debt -= py / DISC_PIXEL_STEP_PX;
+            let steps = wheel_debt.trunc() as isize;
+            if steps != 0 {
+                *wheel_debt -= steps as f32;
+            }
+            steps
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -77,6 +112,7 @@ struct DiscGeometry {
     radius: f32,
     inner_radius: f32,
     disc_edge: f32,
+    expand_px: f32,
     center_x: f32,
     center_y: f32,
     disc_tilt_deg: f32,
@@ -88,6 +124,7 @@ impl DiscGeometry {
         let radius = (h * 0.96).max(w * 0.64).max(260.0);
         let inner_radius = (radius - (w * 0.20).min(h * 0.33)).max(radius * 0.55);
         let disc_edge = w * 0.37;
+        let expand_px = (w * 0.055).min(78.0);
         let center_x = disc_edge - radius - (1.0 - travel) * (disc_edge + 140.0);
         let center_y = h * 0.5 - (travel * std::f32::consts::PI).sin() * 24.0;
         let disc_tilt_deg = (1.0 - travel) * -7.0;
@@ -96,12 +133,37 @@ impl DiscGeometry {
             radius,
             inner_radius,
             disc_edge,
+            expand_px,
             center_x,
             center_y,
             disc_tilt_deg,
             disc_scale,
         }
     }
+
+    /// Coarse geometry signature (32px buckets) so cached pre-cropped wedges
+    /// rebuild automatically if the window aspect ratio changes markedly.
+    fn wedge_sig(self) -> (u32, u32, u32) {
+        (
+            (self.inner_radius / 32.0).round() as u32,
+            (self.radius / 32.0).round() as u32,
+            (self.expand_px / 16.0).round() as u32,
+        )
+    }
+}
+
+/// Pre-cropped curved annular wedge textures (BGRA straight alpha, padded inside
+/// the inscribed circle of a square texture so GPU `uv_rotation` rotates the
+/// exact curved sector at 120fps with zero corner bleed or per-frame CPU work).
+#[derive(Clone)]
+struct WedgeCoverSet {
+    sig: (u32, u32, u32),
+    normal: Arc<RenderImage>,
+    normal_cx_local: f32,
+    normal_diam: f32,
+    selected: Arc<RenderImage>,
+    selected_cx_local: f32,
+    selected_diam: f32,
 }
 
 #[derive(Clone)]
@@ -114,11 +176,163 @@ struct SectorSnapshot {
     left_edge_deg: f32,
     right_edge_deg: f32,
     angle_deg: f32,
-    half_angle_deg: f32,
     inner_radius: f32,
     outer_radius: f32,
     opacity: f32,
-    cover: Option<Arc<RenderImage>>,
+    wedge_cover: Option<WedgeCoverSet>,
+}
+
+/// Compute exact local center and circumscribed square diameter of an annular
+/// sector aligned along `+X` (angle = 0), keeping the entire curved wedge inside
+/// the inscribed circle (`r <= 0.47 * diam`) for arbitrary GPU UV rotation.
+fn wedge_local_box(inner_r: f32, outer_r: f32, half_angle_deg: f32) -> (f32, f32, f32, f32, f32) {
+    let half_rad = half_angle_deg.to_radians();
+    let x_min = inner_r * half_rad.cos();
+    let x_max = outer_r;
+    let cx_local = (x_min + x_max) * 0.5;
+    let y_half = outer_r * half_rad.sin();
+    let w_box = (x_max - x_min).max(1.0);
+    let h_box = (2.0 * y_half).max(1.0);
+    // Circumscribed diagonal + 6% transparent margin ensures every border texel
+    // of the square sprite is alpha == 0 under any rotation angle.
+    let diam = w_box.hypot(h_box) * 1.06;
+    (x_min, cx_local, w_box, h_box, diam)
+}
+
+/// Rasterize an annular-sector-cropped square texture (`tex_size × tex_size`)
+/// from a BGRA straight-alpha source image using exact polar SDF anti-aliasing
+/// and `object-fit: cover` bilinear sampling.
+fn rasterize_annular_wedge(
+    src_bytes: &[u8],
+    src_w: u32,
+    src_h: u32,
+    inner_r: f32,
+    outer_r: f32,
+    half_angle_deg: f32,
+    tex_size: u32,
+) -> (RgbaImage, f32, f32) {
+    let (x_min, cx_local, w_box, h_box, diam) = wedge_local_box(inner_r, outer_r, half_angle_deg);
+    let half_rad = half_angle_deg.to_radians();
+    let y_half = h_box * 0.5;
+    let world_per_px = diam / tex_size as f32;
+    let half_tex = tex_size as f32 * 0.5;
+
+    // Object-fit: cover mapping from normalized sector box [0..1]x[0..1] into source pixels.
+    let src_wf = src_w.max(1) as f32;
+    let src_hf = src_h.max(1) as f32;
+    let box_aspect = w_box / h_box;
+    let src_aspect = src_wf / src_hf;
+    let (u_scale, v_scale, u_off, v_off) = if src_aspect > box_aspect {
+        let s = box_aspect / src_aspect;
+        (s, 1.0, (1.0 - s) * 0.5, 0.0)
+    } else {
+        let s = src_aspect / box_aspect;
+        (1.0, s, 0.0, (1.0 - s) * 0.5)
+    };
+
+    let sample_bilinear = |u: f32, v: f32| -> [u8; 3] {
+        let fx = (u * (src_wf - 1.0)).clamp(0.0, src_wf - 1.0);
+        let fy = (v * (src_hf - 1.0)).clamp(0.0, src_hf - 1.0);
+        let x0 = fx.floor() as usize;
+        let y0 = fy.floor() as usize;
+        let x1 = (x0 + 1).min(src_w as usize - 1);
+        let y1 = (y0 + 1).min(src_h as usize - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+        let stride = src_w as usize * 4;
+        let p00 = &src_bytes[y0 * stride + x0 * 4..][..4];
+        let p10 = &src_bytes[y0 * stride + x1 * 4..][..4];
+        let p01 = &src_bytes[y1 * stride + x0 * 4..][..4];
+        let p11 = &src_bytes[y1 * stride + x1 * 4..][..4];
+        let mut out = [0u8; 3];
+        for c in 0..3 {
+            let top = p00[c] as f32 + (p10[c] as f32 - p00[c] as f32) * tx;
+            let bot = p01[c] as f32 + (p11[c] as f32 - p01[c] as f32) * tx;
+            out[c] = (top + (bot - top) * ty).round().clamp(0.0, 255.0) as u8;
+        }
+        out
+    };
+
+    let mut out = RgbaImage::new(tex_size, tex_size);
+    let max_idx = src_w as usize * src_h as usize * 4;
+    if src_w == 0 || src_h == 0 || src_bytes.len() < max_idx {
+        return (out, cx_local, diam);
+    }
+
+    for py in 0..tex_size {
+        let ly = (py as f32 + 0.5 - half_tex) * world_per_px;
+        for px in 0..tex_size {
+            let lx = (px as f32 + 0.5 - half_tex) * world_per_px;
+            let dx = cx_local + lx;
+            let dy = ly;
+            let r = dx.hypot(dy);
+            let theta = dy.atan2(dx).abs();
+
+            // Signed distance in texels (negative inside the curved annular wedge).
+            let d_in = (inner_r - r) / world_per_px;
+            let d_out = (r - outer_r) / world_per_px;
+            let d_ang = (r * (theta - half_rad).sin()) / world_per_px;
+            let sdf = d_in.max(d_out).max(d_ang);
+            let cov = (0.5 - sdf).clamp(0.0, 1.0);
+            if cov <= 0.002 {
+                continue;
+            }
+
+            let u_box = ((dx - x_min) / w_box).clamp(0.0, 1.0);
+            let v_box = ((dy + y_half) / h_box).clamp(0.0, 1.0);
+            let u_src = u_off + u_box * u_scale;
+            let v_src = v_off + v_box * v_scale;
+            let bgr = sample_bilinear(u_src, v_src);
+            let alpha = (cov * 255.0).round().clamp(0.0, 255.0) as u8;
+            out.put_pixel(px, py, image::Rgba([bgr[0], bgr[1], bgr[2], alpha]));
+        }
+    }
+
+    (out, cx_local, diam)
+}
+
+fn build_wedge_cover_set(
+    source: &RenderImage,
+    geom: DiscGeometry,
+) -> Option<WedgeCoverSet> {
+    let bytes = source.as_bytes(0)?;
+    let dims = source.size(0);
+    let src_w = u32::from(dims.width);
+    let src_h = u32::from(dims.height);
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+
+    let normal_half_deg = ANGULAR_STEP_DEG * 0.5;
+    let selected_half_deg = ANGULAR_STEP_DEG * 0.5 + SPREAD_MAX_DEG;
+    let (normal_img, normal_cx_local, normal_diam) = rasterize_annular_wedge(
+        bytes,
+        src_w,
+        src_h,
+        geom.inner_radius,
+        geom.radius,
+        normal_half_deg,
+        WEDGE_TEX_SIZE,
+    );
+    let (selected_img, selected_cx_local, selected_diam) = rasterize_annular_wedge(
+        bytes,
+        src_w,
+        src_h,
+        geom.inner_radius,
+        geom.radius + geom.expand_px,
+        selected_half_deg,
+        WEDGE_TEX_SIZE,
+    );
+
+    Some(WedgeCoverSet {
+        sig: geom.wedge_sig(),
+        normal: Arc::new(RenderImage::new(smallvec![Frame::new(normal_img)])),
+        normal_cx_local,
+        normal_diam,
+        selected: Arc::new(RenderImage::new(smallvec![Frame::new(selected_img)])),
+        selected_cx_local,
+        selected_diam,
+    })
 }
 
 pub(crate) struct ImmersiveDiscQueue {
@@ -137,9 +351,9 @@ pub(crate) struct ImmersiveDiscQueue {
     spin_tween: Option<Tween>,
 
     focus_handle: FocusHandle,
-    covers: HashMap<u64, Arc<RenderImage>>,
+    covers: HashMap<u64, WedgeCoverSet>,
     cover_order: Vec<u64>,
-    in_flight: HashSet<u64>,
+    in_flight: HashSet<(u64, (u32, u32, u32))>,
     missing_covers: HashSet<u64>,
 }
 
@@ -294,8 +508,9 @@ impl ImmersiveDiscQueue {
                 self.spin_tween = None;
                 let (count, _) = self.queue_counts(cx);
                 if count > 0 {
-                    self.selected_index =
-                        Some((self.wheel_position.round() as isize).clamp(0, count as isize - 1) as usize);
+                    self.selected_index = Some(
+                        (self.wheel_position.round() as isize).clamp(0, count as isize - 1) as usize,
+                    );
                 }
                 finished = true;
             }
@@ -313,7 +528,10 @@ impl ImmersiveDiscQueue {
     }
 
     fn animate_slide(&mut self, target: f32, stage: Phase, now: Instant, cx: &App) {
-        if self.slide_tween.is_some_and(|t| (t.to - target).abs() < 0.001) {
+        if self
+            .slide_tween
+            .is_some_and(|t| (t.to - target).abs() < 0.001)
+        {
             return;
         }
         self.phase = stage;
@@ -337,20 +555,18 @@ impl ImmersiveDiscQueue {
             return;
         }
         self.phase = stage;
-        let base_ms = if target >= 0.5 { 260.0 } else { 180.0 };
+        let base_ms = if target >= 0.5 { 210.0 } else { 120.0 };
         let scaled = motion_duration_ms(cx, base_ms as u64) as f32;
-        let dur = (scaled * (target - self.expansion).abs()).max(70.0);
+        let dur = (scaled * (target - self.expansion).abs()).max(50.0);
         self.radial_tween = Some(Tween {
             from: self.expansion,
             to: target,
             started: now,
             duration_ms: dur,
-            bezier: (0.23, 1.0, 0.32, 1.0),
+            bezier: (0.22, 1.0, 0.36, 1.0),
         });
     }
 
-    /// Retargetable QML state machine: rapid input only shifts destination,
-    /// never queueing a backlog of full animation sequences.
     fn advance(&mut self, now: Instant, cx: &App) {
         let (count, _) = self.queue_counts(cx);
         let reduced = reduced_motion_enabled(cx);
@@ -407,15 +623,16 @@ impl ImmersiveDiscQueue {
         };
         let target_pos = target_idx.unwrap_or(0) as f32;
         if target_idx != self.selected_index || (self.wheel_position - target_pos).abs() > 0.001 {
+            // Start spinning immediately on frame 0 while smoothly retracting
+            // any expanded sector in parallel (zero pre-spin retract freeze).
             if self.expansion > 0.001 {
-                self.spin_tween = None;
-                self.animate_expansion(0.0, Phase::Retract, now, cx);
-                return;
+                self.animate_expansion(0.0, Phase::Rotate, now, cx);
             }
             if self
                 .spin_tween
                 .is_some_and(|t| (t.to - target_pos).abs() < 0.001)
             {
+                self.phase = Phase::Rotate;
                 return;
             }
             self.spin_tween = None;
@@ -425,14 +642,14 @@ impl ImmersiveDiscQueue {
                     target_pos + if self.wheel_position > target_pos { 4.0 } else { -4.0 };
             }
             let dist = (target_pos - self.wheel_position).abs();
-            let base_ms = (280.0 + dist * 55.0).min(500.0);
-            let dur = motion_duration_ms(cx, base_ms as u64).max(80) as f32;
+            let base_ms = (200.0 + dist * 32.0).min(360.0);
+            let dur = motion_duration_ms(cx, base_ms as u64).max(70) as f32;
             self.spin_tween = Some(Tween {
                 from: self.wheel_position,
                 to: target_pos,
                 started: now,
                 duration_ms: dur,
-                bezier: (0.77, 0.0, 0.175, 1.0),
+                bezier: (0.22, 1.0, 0.36, 1.0),
             });
             return;
         }
@@ -464,14 +681,9 @@ impl ImmersiveDiscQueue {
         self.select_index(next, cx);
     }
 
-    fn turn_wheel(&mut self, pixel_delta_y: f32, cx: &mut Context<Self>) {
-        if pixel_delta_y.abs() < 0.01 {
-            return;
-        }
-        self.wheel_debt -= pixel_delta_y / 42.0;
-        let steps = self.wheel_debt.trunc() as isize;
+    fn handle_scroll_delta(&mut self, delta: ScrollDelta, cx: &mut Context<Self>) {
+        let steps = disc_scroll_steps(delta, &mut self.wheel_debt);
         if steps != 0 {
-            self.wheel_debt -= steps as f32;
             self.step(steps, cx);
         }
     }
@@ -497,11 +709,17 @@ impl ImmersiveDiscQueue {
         model.write(cx, false);
     }
 
-    fn ensure_covers_loaded(&mut self, rows: &[(usize, u64, ManagedImageKey)], cx: &mut Context<Self>) {
+    fn ensure_covers_loaded(
+        &mut self,
+        rows: &[(usize, u64, ManagedImageKey)],
+        geom: DiscGeometry,
+        cx: &mut Context<Self>,
+    ) {
+        let sig = geom.wedge_sig();
         let pool = cx.global::<Pool>().0.clone();
         for (_, uid, key) in rows {
-            if self.covers.contains_key(uid)
-                || self.in_flight.contains(uid)
+            if self.covers.get(uid).is_some_and(|c| c.sig == sig)
+                || self.in_flight.contains(&(*uid, sig))
                 || self.missing_covers.contains(uid)
             {
                 continue;
@@ -509,11 +727,16 @@ impl ImmersiveDiscQueue {
             let uid = *uid;
             let key = key.clone();
             let pool = pool.clone();
-            self.in_flight.insert(uid);
+            self.in_flight.insert((uid, sig));
             cx.spawn(async move |weak, cx| {
-                let decoded = meliora_core::RUNTIME
+                let wedge_set = meliora_core::RUNTIME
                     .spawn(async move {
-                        key.retrieve(pool, 256, ImageCacheMode::None)
+                        let source = key
+                            .retrieve(pool, 320, ImageCacheMode::None)
+                            .await
+                            .ok()
+                            .flatten()?;
+                        tokio::task::spawn_blocking(move || build_wedge_cover_set(&source, geom))
                             .await
                             .ok()
                             .flatten()
@@ -522,9 +745,9 @@ impl ImmersiveDiscQueue {
                     .ok()
                     .flatten();
                 let _ = weak.update(cx, |this, cx| {
-                    this.in_flight.remove(&uid);
-                    if let Some(image) = decoded {
-                        this.covers.insert(uid, image);
+                    this.in_flight.remove(&(uid, sig));
+                    if let Some(set) = wedge_set {
+                        this.covers.insert(uid, set);
                         this.cover_order.retain(|id| *id != uid);
                         this.cover_order.push(uid);
                         while this.cover_order.len() > MAX_COVER_CACHE {
@@ -543,7 +766,6 @@ impl ImmersiveDiscQueue {
 
     fn build_sectors(
         &self,
-        w: f32,
         geom: DiscGeometry,
         count: usize,
         visible_uids: &[(usize, u64)],
@@ -553,7 +775,6 @@ impl ImmersiveDiscQueue {
         }
         let selected_idx = self.selected_index.unwrap_or(0) as f32;
         let spread = self.expansion * SPREAD_MAX_DEG;
-        let expand_px = (w * 0.055).min(78.0);
         let mut sectors = Vec::with_capacity(visible_uids.len());
         for &(row, uid) in visible_uids {
             let row_f = row as f32;
@@ -564,7 +785,7 @@ impl ImmersiveDiscQueue {
                 + if diff < 0.0 { -spread } else { spread };
             let selected = self.selected_index == Some(row);
             let emphasis = if selected { self.expansion } else { 0.0 };
-            let outer_radius = geom.radius + if selected { self.expansion * expand_px } else { 0.0 };
+            let outer_radius = geom.radius + if selected { self.expansion * geom.expand_px } else { 0.0 };
             let opacity = (1.0 - (row_f - self.wheel_position).abs() * 0.13).clamp(0.30, 1.0);
             sectors.push(SectorSnapshot {
                 row,
@@ -575,14 +796,12 @@ impl ImmersiveDiscQueue {
                 left_edge_deg: left_edge + geom.disc_tilt_deg,
                 right_edge_deg: right_edge + geom.disc_tilt_deg,
                 angle_deg: (left_edge + right_edge) * 0.5 + geom.disc_tilt_deg,
-                half_angle_deg: ((right_edge - left_edge) * 0.5).max(1.0),
                 inner_radius: geom.inner_radius * geom.disc_scale,
                 outer_radius: outer_radius * geom.disc_scale,
                 opacity,
-                cover: self.covers.get(&uid).cloned(),
+                wedge_cover: self.covers.get(&uid).cloned(),
             });
         }
-        // Paint selected sector last so it sits cleanly on top of neighbors.
         sectors.sort_by_key(|s| u8::from(s.selected));
         sectors
     }
@@ -594,9 +813,8 @@ impl ImmersiveDiscQueue {
     ) -> Option<usize> {
         let dx = pos.x.as_f32() - geom.center_x;
         let dy = pos.y.as_f32() - geom.center_y;
-        let dist = (dx * dx + dy * dy).sqrt();
+        let dist = dx.hypot(dy);
         let angle_deg = dy.atan2(dx).to_degrees();
-        // Check from top z-order down.
         for sector in sectors.iter().rev() {
             if dist >= sector.inner_radius
                 && dist <= sector.outer_radius
@@ -662,6 +880,27 @@ fn arc_ribbon_path(
     )
 }
 
+fn radial_spoke_path(
+    cx: f32,
+    cy: f32,
+    inner_r: f32,
+    outer_r: f32,
+    angle_deg: f32,
+    half_width: f32,
+) -> Option<gpui::Path<Pixels>> {
+    let rad = angle_deg.to_radians();
+    let (sn, cs) = rad.sin_cos();
+    let nx = -sn * half_width;
+    let ny = cs * half_width;
+    let mut builder = PathBuilder::fill();
+    builder.move_to(point(px(cx + inner_r * cs + nx), px(cy + inner_r * sn + ny)));
+    builder.line_to(point(px(cx + outer_r * cs + nx), px(cy + outer_r * sn + ny)));
+    builder.line_to(point(px(cx + outer_r * cs - nx), px(cy + outer_r * sn - ny)));
+    builder.line_to(point(px(cx + inner_r * cs - nx), px(cy + inner_r * sn - ny)));
+    builder.close();
+    builder.build().ok()
+}
+
 impl Render for ImmersiveDiscQueue {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
@@ -690,18 +929,20 @@ impl Render for ImmersiveDiscQueue {
         let playing = playback_state == PlaybackState::Playing;
         let (track_count, current_index) = self.queue_counts(cx);
 
-        // Snapshot visible window of at most 11 queue rows around wheel_position.
         let middle = self.wheel_position.round() as isize;
         let first = (middle - WINDOW_HALF_SPAN).max(0) as usize;
         let last = if track_count == 0 {
             0
         } else {
-            (middle + WINDOW_HALF_SPAN).min(track_count as isize - 1).max(0) as usize
+            (middle + WINDOW_HALF_SPAN)
+                .min(track_count as isize - 1)
+                .max(0) as usize
         };
 
         let mut visible_rows: Vec<(usize, u64, ManagedImageKey)> = Vec::new();
         let mut visible_uids: Vec<(usize, u64)> = Vec::new();
-        let mut selected_meta: Option<(SharedString, SharedString, SharedString, Option<i64>)> = None;
+        let mut selected_meta: Option<(SharedString, SharedString, SharedString, Option<i64>)> =
+            None;
 
         let (visible_items, selected_item) = {
             let queue = cx.global::<Models>().queue.read(cx);
@@ -776,8 +1017,8 @@ impl Render for ImmersiveDiscQueue {
             selected_meta = Some((title, artist, album, duration));
         }
 
-        self.ensure_covers_loaded(&visible_rows, cx);
-        let sectors = self.build_sectors(w, geom, track_count, &visible_uids);
+        self.ensure_covers_loaded(&visible_rows, geom, cx);
+        let sectors = self.build_sectors(geom, track_count, &visible_uids);
         let sectors_for_paint = sectors.clone();
         let sectors_for_hover = sectors.clone();
         let sectors_for_click = sectors;
@@ -785,8 +1026,6 @@ impl Render for ImmersiveDiscQueue {
         let expansion = self.expansion;
         let disc_alpha = travel;
 
-        // Paint giant vinyl disc, rotating annular cover sectors, crisp inner vinyl
-        // clip disc with 7 concentric grooves, and glowing outer selection arc.
         let disc_canvas = canvas(
             |_, _, _| (),
             move |_bounds, _, window, _| {
@@ -806,30 +1045,36 @@ impl Render for ImmersiveDiscQueue {
                 window.paint_quad(quad(
                     disc_bounds,
                     Corners::all(px(outer_disc_r)),
-                    Rgba::new(0x15 as f32 / 255.0, 0x1b as f32 / 255.0, 0x21 as f32 / 255.0, 0.92 * disc_alpha),
+                    Rgba::new(
+                        0x15 as f32 / 255.0,
+                        0x1b as f32 / 255.0,
+                        0x21 as f32 / 255.0,
+                        0.92 * disc_alpha,
+                    ),
                     Edges::all(px(1.0)),
                     Rgba::new(1.0, 1.0, 1.0, 0.16 * disc_alpha),
                     BorderStyle::Solid,
                 ));
 
-                // 2. Annular cover wedges around the right arc.
+                // 2. Annular cover wedges cropped pixel-perfectly to each curved sector.
                 for sector in &sectors_for_paint {
                     let s_alpha = sector.opacity * disc_alpha;
                     if s_alpha <= 0.005 {
                         continue;
                     }
-                    // Base annular wedge fill.
-                    if let Some(wedge) = annular_sector_path(
+                    let wedge_path = annular_sector_path(
                         cx_f,
                         cy_f,
                         sector.inner_radius,
                         sector.outer_radius,
                         sector.left_edge_deg,
                         sector.right_edge_deg,
-                        14,
-                    ) {
+                        16,
+                    );
+                    // Fallback muted slate sector fill visible until cover decodes.
+                    if let Some(ref wedge) = wedge_path {
                         window.paint_path(
-                            wedge,
+                            wedge.clone(),
                             Rgba::new(
                                 0x3b as f32 / 255.0,
                                 0x45 as f32 / 255.0,
@@ -839,72 +1084,103 @@ impl Render for ImmersiveDiscQueue {
                         );
                     }
 
-                    // Cover image rotated along the sector's polar angle.
-                    if let Some(cover) = sector.cover.as_ref() {
+                    // Paint pre-cropped curved annular wedge texture rotated via GPU UV rotation!
+                    if let Some(set) = sector.wedge_cover.as_ref() {
                         let angle_rad = sector.angle_deg.to_radians();
-                        let thickness = (sector.outer_radius - sector.inner_radius).max(24.0);
-                        let r_mid = (sector.inner_radius + sector.outer_radius) * 0.5;
-                        let half_rad = sector.half_angle_deg.to_radians();
-                        let chord = (2.0 * r_mid * half_rad.sin()).max(24.0);
-                        let art_w = (thickness * 0.92).min(chord * 1.38);
-                        let art_h = (chord * 0.92).min(thickness * 1.15);
-                        let mid_x = cx_f + r_mid * angle_rad.cos();
-                        let mid_y = cy_f + r_mid * angle_rad.sin();
-                        let box_bounds = Bounds::new(
-                            point(px(mid_x - art_w * 0.5), px(mid_y - art_h * 0.5)),
-                            size(px(art_w), px(art_h)),
+                        let use_expanded = sector.selected && sector.emphasis > 0.35;
+                        let (tex, base_cx, base_diam) = if use_expanded {
+                            (&set.selected, set.selected_cx_local, set.selected_diam)
+                        } else {
+                            (&set.normal, set.normal_cx_local, set.normal_diam)
+                        };
+                        let target_half_deg = (sector.right_edge_deg - sector.left_edge_deg) * 0.5;
+                        let (_, target_cx_local, _, _, target_diam) = wedge_local_box(
+                            sector.inner_radius,
+                            sector.outer_radius,
+                            target_half_deg,
                         );
-                        let img_side = art_w.max(art_h);
-                        let img_bounds = Bounds::new(
-                            point(px(mid_x - img_side * 0.5), px(mid_y - img_side * 0.5)),
-                            size(px(img_side), px(img_side)),
+                        let radial_cx = if base_cx > 1.0 {
+                            target_cx_local
+                        } else {
+                            (sector.inner_radius + sector.outer_radius) * 0.5
+                        };
+                        let diam = if base_diam > 1.0 {
+                            target_diam
+                        } else {
+                            (sector.outer_radius - sector.inner_radius).max(64.0)
+                        };
+                        let mid_x = cx_f + radial_cx * angle_rad.cos();
+                        let mid_y = cy_f + radial_cx * angle_rad.sin();
+                        let sq_bounds = Bounds::new(
+                            point(px(mid_x - diam * 0.5), px(mid_y - diam * 0.5)),
+                            size(px(diam), px(diam)),
                         );
-                        let radius = px(10.0 + 4.0 * sector.emphasis);
                         let _ = window.paint_image_with_uv_rotation(
-                            box_bounds,
-                            img_bounds,
-                            Corners::all(radius),
-                            cover.clone(),
+                            sq_bounds,
+                            sq_bounds,
+                            Corners::default(),
+                            tex.clone(),
                             0,
                             false,
                             angle_rad,
                         );
-                        let dim = (1.0 - s_alpha).clamp(0.0, 0.85);
-                        if dim > 0.01 {
-                            window.paint_quad(quad(
-                                box_bounds,
-                                Corners::all(radius),
-                                Rgba::new(0.04, 0.05, 0.08, dim * 0.78),
-                                Edges::all(px(0.0)),
-                                Rgba::new(0.0, 0.0, 0.0, 0.0),
-                                BorderStyle::Solid,
-                            ));
-                        }
                     }
 
-                    // Subtle wedge rim highlight (brighter on hover / selection).
+                    // Curved annular dim overlay for distant/unselected sectors (zero rectangle bleed).
+                    let dim = (1.0 - s_alpha).clamp(0.0, 0.85);
+                    if dim > 0.01
+                        && let Some(ref wedge) = wedge_path
+                    {
+                        window.paint_path(
+                            wedge.clone(),
+                            Rgba::new(0.04, 0.05, 0.08, dim * 0.74),
+                        );
+                    }
+
+                    // Subtle wedge border (outer arc + two radial spoke edges).
                     let rim_alpha =
-                        (0.10 + sector.emphasis * 0.28 + if sector.hovered { 0.18 } else { 0.0 })
+                        (0.10 + sector.emphasis * 0.25 + if sector.hovered { 0.18 } else { 0.0 })
                             * disc_alpha;
+                    let rim_color = Rgba::new(1.0, 1.0, 1.0, rim_alpha);
                     if let Some(outer_rim) = arc_ribbon_path(
                         cx_f,
                         cy_f,
                         sector.outer_radius,
-                        if sector.selected { 1.6 } else { 1.0 },
+                        if sector.selected { 1.4 } else { 1.0 },
                         sector.left_edge_deg,
                         sector.right_edge_deg,
-                        14,
+                        16,
                     ) {
-                        window.paint_path(outer_rim, Rgba::new(1.0, 1.0, 1.0, rim_alpha));
+                        window.paint_path(outer_rim, rim_color);
+                    }
+                    if let Some(left_spoke) = radial_spoke_path(
+                        cx_f,
+                        cy_f,
+                        sector.inner_radius,
+                        sector.outer_radius,
+                        sector.left_edge_deg,
+                        0.6,
+                    ) {
+                        window.paint_path(left_spoke, rim_color);
+                    }
+                    if let Some(right_spoke) = radial_spoke_path(
+                        cx_f,
+                        cy_f,
+                        sector.inner_radius,
+                        sector.outer_radius,
+                        sector.right_edge_deg,
+                        0.6,
+                    ) {
+                        window.paint_path(right_spoke, rim_color);
                     }
 
-                    // Glowing white outer arc on the active expanded sector (`#e4ffffff`, 2.2px).
+                    // Bright `#e4ffffff` 2px outer arc along the active expanded sector.
                     if sector.emphasis > 0.01
                         && let Some(glow_arc) = arc_ribbon_path(
                             cx_f,
                             cy_f,
-                            sector.outer_radius + 1.0,
-                            2.4,
+                            sector.outer_radius + 0.8,
+                            2.2,
                             sector.left_edge_deg,
                             sector.right_edge_deg,
                             18,
@@ -917,7 +1193,7 @@ impl Render for ImmersiveDiscQueue {
                     }
                 }
 
-                // 3. Inner vinyl center disc cleanly clips sector inner arcs + 7 vinyl grooves.
+                // 3. Inner vinyl center disc + 7 concentric vinyl grooves.
                 let inner_bounds = Bounds::new(
                     point(px(cx_f - inner_disc_r), px(cy_f - inner_disc_r)),
                     size(px(inner_disc_r * 2.0), px(inner_disc_r * 2.0)),
@@ -925,14 +1201,20 @@ impl Render for ImmersiveDiscQueue {
                 window.paint_quad(quad(
                     inner_bounds,
                     Corners::all(px(inner_disc_r)),
-                    Rgba::new(0x15 as f32 / 255.0, 0x1b as f32 / 255.0, 0x21 as f32 / 255.0, 0.98 * disc_alpha),
+                    Rgba::new(
+                        0x15 as f32 / 255.0,
+                        0x1b as f32 / 255.0,
+                        0x21 as f32 / 255.0,
+                        0.98 * disc_alpha,
+                    ),
                     Edges::all(px(1.0)),
                     Rgba::new(1.0, 1.0, 1.0, 0.16 * disc_alpha),
                     BorderStyle::Solid,
                 ));
 
                 for i in 0..7 {
-                    let ring_r = (inner_disc_r - (20.0 + i as f32 * 19.0) * geom.disc_scale).max(8.0);
+                    let ring_r =
+                        (inner_disc_r - (20.0 + i as f32 * 19.0) * geom.disc_scale).max(8.0);
                     let ring_bounds = Bounds::new(
                         point(px(cx_f - ring_r), px(cy_f - ring_r)),
                         size(px(ring_r * 2.0), px(ring_r * 2.0)),
@@ -1022,8 +1304,7 @@ impl Render for ImmersiveDiscQueue {
                 }
             }))
             .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
-                let dy = ev.delta.pixel_delta(px(36.0)).y.as_f32();
-                this.turn_wheel(dy, cx);
+                this.handle_scroll_delta(ev.delta, cx);
                 cx.stop_propagation();
             }))
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
@@ -1048,18 +1329,15 @@ impl Render for ImmersiveDiscQueue {
                             this.select_index(hit_row, cx);
                         }
                     } else {
-                        // Clicking the scrim outside the disc & info closes the queue.
                         let dx = ev.position.x.as_f32() - geom.center_x;
                         let dy = ev.position.y.as_f32() - geom.center_y;
-                        let inside_disc =
-                            (dx * dx + dy * dy).sqrt() <= geom.radius * geom.disc_scale;
+                        let inside_disc = dx.hypot(dy) <= geom.radius * geom.disc_scale;
                         if !inside_disc {
                             this.close_requested(cx);
                         }
                     }
                 }),
             )
-            // Dark atmospheric backdrop (`#080a10`, opacity `travel * 0.90`).
             .child(
                 div()
                     .absolute()
@@ -1068,7 +1346,6 @@ impl Render for ImmersiveDiscQueue {
                     .opacity(travel * 0.90),
             )
             .child(disc_canvas)
-            // Top-left header (`播放列表` + `{N} 首歌曲`).
             .child(
                 div()
                     .absolute()
@@ -1096,7 +1373,6 @@ impl Render for ImmersiveDiscQueue {
                             }),
                     ),
             )
-            // Right-hand editorial track info & playback control column.
             .child(
                 div()
                     .id("disc-queue-information")
@@ -1240,7 +1516,6 @@ impl Render for ImmersiveDiscQueue {
                         )
                     }),
             )
-            // Bottom-right interaction hint (`滚轮浏览 · 点击封面选曲`).
             .child(
                 div()
                     .absolute()
@@ -1266,7 +1541,6 @@ impl Render for ImmersiveDiscQueue {
                             }),
                     ),
             )
-            // Top-right close button (`返回沉浸`).
             .child(
                 div()
                     .id("disc-queue-close")
@@ -1312,5 +1586,36 @@ mod tests {
             assert!(g.inner_radius > 100.0);
             assert!((g.center_x + g.radius - g.disc_edge).abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn annular_wedge_crop_masks_outside_transparent_and_keeps_center_opaque() {
+        let src = vec![200u8; 64 * 64 * 4];
+        let (out, _cx, _diam) = rasterize_annular_wedge(&src, 64, 64, 560.0, 800.0, 5.5, 128);
+        // Texture corners lie outside the curved sector and must stay transparent.
+        assert_eq!(out.get_pixel(0, 0).0[3], 0);
+        assert_eq!(out.get_pixel(127, 0).0[3], 0);
+        assert_eq!(out.get_pixel(0, 127).0[3], 0);
+        assert_eq!(out.get_pixel(127, 127).0[3], 0);
+        // Sector center must be fully opaque and sample the source color.
+        let center = out.get_pixel(64, 64).0;
+        assert_eq!(center[3], 255);
+        assert_eq!(center[0], 200);
+    }
+
+    #[test]
+    fn discrete_wheel_notch_steps_strictly_one_track() {
+        let mut debt = 0.0;
+        // Standard Windows mouse wheel sends +/-3.0 lines per detent; each detent must step strictly 1 track.
+        assert_eq!(disc_scroll_steps(ScrollDelta::Lines(point(0.0, -3.0)), &mut debt), 1);
+        assert_eq!(debt, 0.0);
+        assert_eq!(disc_scroll_steps(ScrollDelta::Lines(point(0.0, -3.0)), &mut debt), 1);
+        assert_eq!(disc_scroll_steps(ScrollDelta::Lines(point(0.0, 3.0)), &mut debt), -1);
+        // Continuous touchpad pixels accumulate smoothly using DISC_PIXEL_STEP_PX.
+        assert_eq!(disc_scroll_steps(ScrollDelta::Pixels(point(px(0.0), px(-30.0))), &mut debt), 0);
+        assert_eq!(disc_scroll_steps(ScrollDelta::Pixels(point(px(0.0), px(-30.0))), &mut debt), 1);
+        // Discrete line event clears leftover touchpad debt cleanly.
+        assert_eq!(disc_scroll_steps(ScrollDelta::Lines(point(0.0, 1.0)), &mut debt), -1);
+        assert_eq!(debt, 0.0);
     }
 }

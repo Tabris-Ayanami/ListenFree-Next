@@ -217,7 +217,14 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Dropdown<T> {
         } else { SelectFrame::settled(open) };
         if menu_frame.animating { window.request_animation_frame(); }
         let theme = cx.global::<Theme>();
-        let dark = theme.background_primary.red * 0.2126 + theme.background_primary.green * 0.7152 + theme.background_primary.blue * 0.0722 < 0.5;
+        let dark = if original {
+            crate::canvas_background::is_dark_canvas(cx)
+        } else {
+            theme.background_primary.red * 0.2126
+                + theme.background_primary.green * 0.7152
+                + theme.background_primary.blue * 0.0722
+                < 0.5
+        };
 
         // 用 Rc 共享选项：打开弹窗的路径每帧会把它克隆进好几个闭包，否则每次都要深拷贝整个
         // SmallVec。
@@ -311,20 +318,12 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Dropdown<T> {
             .border_color(crate::glass::rim_border(dark))
             .id(self.id)
             .when(original, |d| {
-                let base_bg = if dark {
-                    rgba(0x28323e_66)
-                } else {
-                    rgba(0xffffff_8c)
-                };
-                let hover_bg = if dark {
-                    rgba(0x3a4858_82)
-                } else {
-                    rgba(0xffffff_b8)
-                };
+                let base_bg = crate::glass::pill_tint(dark, false);
+                let hover_bg = crate::glass::pill_hover_tint(dark, false);
                 let rest_border = if dark {
-                    rgba(0xffffff_36)
+                    crate::glass::rim_border(true)
                 } else {
-                    rgba(0x1c2630_24)
+                    rgba(0x1c2630_20)
                 };
                 let focus_border = if dark {
                     rgba(0xffffff_74)

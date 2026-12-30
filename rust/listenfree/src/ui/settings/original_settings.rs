@@ -203,9 +203,9 @@ fn render_theme_mode_switcher(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    const SLOT_W: f32 = 40.0;
-    const SLOT_H: f32 = 30.0;
-    const PAD: f32 = 3.0;
+    const SLOT_W: f32 = 36.0;
+    const SLOT_H: f32 = 26.0;
+    const PAD: f32 = 2.0;
     const TRACK_W: f32 = SLOT_W * 3.0 + PAD * 2.0 + 2.0; // +2 for 1px border on left/right
     const TRACK_H: f32 = SLOT_H + PAD * 2.0 + 2.0;
 
@@ -229,33 +229,40 @@ fn render_theme_mode_switcher(
         window.request_animation_frame();
     }
 
-    let track_bg = if is_dark {
-        rgba(0x10_15_1c_8c)
-    } else {
-        rgba(0xdc_e2_ea_9c)
-    };
+    let track_bg = glass::pill_tint(is_dark, false);
     let track_border = if is_dark {
-        rgba(0xff_ff_ff_24)
+        glass::rim_border(true)
     } else {
-        rgba(0x1c_26_30_1f)
+        rgba(0x1c_26_30_20)
     };
     let thumb_bg = if is_dark {
-        rgba(0x2d_36_42_e6)
+        glass::pill_tint(true, true)
     } else {
-        rgba(0xff_ff_ff_f2)
+        rgba(0xff_ff_ff_f5)
     };
     let thumb_border = if is_dark {
-        rgba(0xff_ff_ff_38)
+        rgba(0xff_ff_ff_52)
     } else {
-        rgba(0x1c_26_30_16)
+        rgba(0x1c_26_30_18)
     };
-    let icon_active = rgb(if is_dark { 0xf5f7fa } else { 0x1a222b });
+    let thumb_shadow = if is_dark {
+        glass::pill_shadow(true)
+    } else {
+        gpui::BoxShadow {
+            color: gpui::hsla(0.0, 0.0, 0.0, 0.11),
+            offset: gpui::point(px(0.0), px(1.5)),
+            blur_radius: px(5.0),
+            spread_radius: px(-0.5),
+            inset: false,
+        }
+    };
+    let icon_active = rgb(if is_dark { 0xf9fbff } else { 0x182028 });
     let icon_idle = if is_dark {
-        rgba(0xc8_d2_de_b0)
+        rgba(0xd4_dc_e5_9c)
     } else {
-        rgba(0x4a_56_64_c0)
+        rgba(0x46_52_60_a8)
     };
-    let icon_hover = rgb(if is_dark { 0xf0f4f8 } else { 0x1e262f });
+    let icon_hover = rgb(if is_dark { 0xf9fbff } else { 0x182028 });
 
     let items: [(&'static str, &'static str, &'static str, &'static str, &'static str); 3] = [
         (
@@ -332,7 +339,7 @@ fn render_theme_mode_switcher(
                         to_dark,
                     );
                 })
-                .child(crate::ui::components::icons::icon(icon_path).size(px(16.0))),
+                .child(crate::ui::components::icons::icon(icon_path).size(px(15.0))),
         );
     }
 
@@ -362,7 +369,7 @@ fn render_theme_mode_switcher(
                 .bg(thumb_bg)
                 .border_1()
                 .border_color(thumb_border)
-                .shadow(vec![glass::pill_shadow(is_dark)]),
+                .shadow(vec![thumb_shadow]),
         )
         .child(row)
         .into_any_element()
@@ -431,8 +438,6 @@ fn bool_setting(key: &str, s: &Settings) -> Option<bool> {
         "playback.transition.smart" => Some(s.playback.smart_transition),
         "playback.clearShuffleHistory" => Some(s.playback.clear_shuffle_history),
         "window.startInFullScreen" => Some(s.interface.start_in_full_screen),
-        #[cfg(windows)]
-        "window.transparencyEnabled" => Some(s.interface.window_transparency_enabled),
         #[cfg(windows)]
         "tray.enabled" => Some(s.interface.tray_enabled),
         #[cfg(windows)]
@@ -506,8 +511,6 @@ fn toggle(key: &str, cx: &mut App) {
         "playback.transition.smart" => s.playback.smart_transition = !old,
         "playback.clearShuffleHistory" => s.playback.clear_shuffle_history = !old,
         "window.startInFullScreen" => s.interface.start_in_full_screen = !old,
-        #[cfg(windows)]
-        "window.transparencyEnabled" => s.interface.window_transparency_enabled = !old,
         #[cfg(windows)]
         "tray.enabled" => s.interface.tray_enabled = !old,
         #[cfg(windows)]

@@ -138,8 +138,8 @@ pub fn pill_tint(dark: bool, active: bool) -> Rgba {
     match (dark, active) {
         (true, true) => rgba(0xffffff_2e),
         (true, false) => rgba(0x1f2732_48),
-        (false, true) => rgba(0xffffff_92),
-        (false, false) => rgba(0xffffff_58),
+        (false, true) => rgba(0xffffff_dc),
+        (false, false) => rgba(0xffffff_9c),
     }
 }
 
@@ -148,8 +148,8 @@ pub fn pill_hover_tint(dark: bool, active: bool) -> Rgba {
     match (dark, active) {
         (true, true) => rgba(0xffffff_3d),
         (true, false) => rgba(0x283240_5e),
-        (false, true) => rgba(0xffffff_ae),
-        (false, false) => rgba(0xffffff_78),
+        (false, true) => rgba(0xffffff_ee),
+        (false, false) => rgba(0xffffff_be),
     }
 }
 

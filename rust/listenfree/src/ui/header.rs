@@ -1141,19 +1141,13 @@ impl Render for Header {
         };
 
         let artist_bg = crate::ui::library::artist_detail_view::artist_backdrop_active(cx);
-        let sidebar_transparency = cfg!(windows)
-            && self.settings.read(cx).interface.window_transparency_enabled
-            && !mosaic
-            && !artist_bg;
         let transparent_top = mosaic || artist_bg || meliora_ui_core::canvas_background::active(cx);
         let mut bar = div()
             .id("titlebar")
             .w_full()
             .min_h(px(TOOLBAR_HEIGHT))
             .max_h(px(TOOLBAR_HEIGHT))
-            .when(!transparent_top && !sidebar_transparency, |el| {
-                el.bg(theme.background_primary)
-            })
+            .when(!transparent_top, |el| el.bg(theme.background_primary))
             .when(mosaic, |el| el.occlude())
             .flex()
             .items_center()
@@ -1193,17 +1187,6 @@ impl Render for Header {
                 collapse_sidebar_label()
             };
 
-            let brand_strip_bg = if sidebar_transparency {
-                Some(if !is_light {
-                    rgba(0x14_1b_24_7a)
-                } else {
-                    rgba(0xf4_f7_fb_86)
-                })
-            } else if !transparent_top {
-                Some(theme.background_primary)
-            } else {
-                None
-            };
             bar = bar.child(
                 div()
                     .w(sidebar_width)
@@ -1211,14 +1194,7 @@ impl Render for Header {
                     .px(px(SIDEBAR_CONTENT_MARGIN))
                     .flex_shrink_0()
                     .overflow_x_hidden()
-                    .when_some(brand_strip_bg, |el, color| el.bg(color))
-                    .when(sidebar_transparency, |el| {
-                        el.border_r_1().border_color(if !is_light {
-                            rgba(0xff_ff_ff_1c)
-                        } else {
-                            rgba(0x1c_26_30_18)
-                        })
-                    })
+                    .when(!transparent_top, |el| el.bg(theme.background_primary))
                     .flex()
                     .items_center()
                     .child(
@@ -1334,20 +1310,24 @@ impl Render for Header {
                 let base_text: Rgba = if dark { rgb(0xf4f7fc).into() } else { rgb(0x1b222a).into() };
                 let base_secondary: Rgba = if dark { rgba(0xd4_df_ee_cc) } else { rgba(0x3a_46_54_cc) };
                 let field_idle_bg = if idle_dark {
-                    rgba(0x12_18_22_66)
+                    rgba(0x12_18_22_74)
                 } else {
-                    rgba(0xff_ff_ff_8a)
+                    rgba(0xff_ff_ff_d8)
                 };
                 let field_focused_bg = if dark {
                     rgba(0x16_1d_28_ee)
                 } else {
-                    rgba(0xf7_f9_fc_f4)
+                    rgba(0xff_ff_ff_fa)
                 };
-                let field_idle_border = glass::rim_border(idle_dark);
+                let field_idle_border = if idle_dark {
+                    glass::rim_border(true)
+                } else {
+                    rgba(0x1c_26_30_1e)
+                };
                 let field_focused_border = if dark {
                     rgba(0xffffff_64)
                 } else {
-                    rgba(0x1c2630_30)
+                    rgba(0x1c2630_34)
                 };
                 let divider_color = if dark {
                     rgba(0xffffff_22)
@@ -1980,15 +1960,19 @@ fn search_bar_sized(cx: &App, width: f32, show_shortcut_hint: bool) -> impl Into
         .then(|| super::settings::shortcut_host::search_hint(cx))
         .flatten();
     let idle = if dark {
-        rgba(0x12_18_22_66)
+        rgba(0x12_18_22_74)
     } else {
-        rgba(0xff_ff_ff_8a)
+        rgba(0xff_ff_ff_d8)
     };
-    let border = glass::rim_border(dark);
-    let hover = if dark {
-        rgba(0x18_20_2c_88)
+    let border = if dark {
+        glass::rim_border(true)
     } else {
-        rgba(0xff_ff_ff_b4)
+        rgba(0x1c_26_30_1e)
+    };
+    let hover = if dark {
+        rgba(0x18_20_2c_92)
+    } else {
+        rgba(0xff_ff_ff_f0)
     };
     let hover_border = if dark {
         rgba(0xffffff_64)

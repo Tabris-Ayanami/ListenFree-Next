@@ -101,17 +101,17 @@ impl Motion {
         if let Some(travel)=self.travel {
             let t=(now.saturating_duration_since(travel.started).as_secs_f32()/travel.duration.as_secs_f32()).clamp(0.0,1.0);
             let to=if self.target_open{1.0}else{0.0};
-            self.surface=travel.from_surface+(to-travel.from_surface)*spline(t,0.23,1.0,0.32,1.0);
-            self.cover=travel.from_cover+(to-travel.from_cover)*spline(t,0.32,0.72,0.0,1.0);
+            self.surface=travel.from_surface+(to-travel.from_surface)*spline(t,0.22,1.0,0.36,1.0);
+            self.cover=travel.from_cover+(to-travel.from_cover)*spline(t,0.28,0.84,0.24,1.0);
             if t>=1.0 {self.travel=None;}
         }
         if open!=self.target_open {
             self.target_open=open;
             let to=if open{1.0}else{0.0};
-            // Original duration scales with morph surface distance. Cover uses same clock.
+            // Snappy 460ms curve avoids a sluggish long double-composite tail.
             let distance=(to-self.surface).abs();
             if distance<1e-5 {(self.surface,self.cover)=(to,to);self.travel=None;}
-            else { self.travel=Some(Travel{started:now,duration:Duration::from_millis((style.duration_ms(720) as f32*distance).round().max(1.0) as u64),from_surface:self.surface,from_cover:self.cover}); }
+            else { self.travel=Some(Travel{started:now,duration:Duration::from_millis((style.duration_ms(460) as f32*distance).round().max(1.0) as u64),from_surface:self.surface,from_cover:self.cover}); }
         }
         Sample{surface:self.surface,cover:self.cover,moving:self.travel.is_some(),target_open:self.target_open}
     }
@@ -197,7 +197,7 @@ mod tests {
         let t=Instant::now();let mut bright=Motion::new(false);let mut elegant=Motion::new(false);
         bright.update_with_style(t,true,false,Bright);
         elegant.update_with_style(t,true,false,Elegant);
-        let now=t+Duration::from_millis(518);
+        let now=t+Duration::from_millis(360);
         assert!(!bright.update_with_style(now,true,false,Bright).moving);
         assert!(elegant.update_with_style(now,true,false,Elegant).moving);
         let mut q=QueueMotion::new();

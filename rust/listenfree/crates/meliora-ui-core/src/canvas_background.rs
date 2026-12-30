@@ -223,44 +223,44 @@ fn project(base: &Theme, spec: Spec, pixel: u32) -> Theme {
     } else {
         rgba(0xffffff50)
     };
-    t.text = rgb(if dark { 0xf9fbff } else { 0x20262b }).into();
-    t.text_secondary = rgb(if dark { 0xd4dce5 } else { 0x4e5864 }).into();
+    t.text = rgb(if dark { 0xf9fbff } else { 0x182028 }).into();
+    t.text_secondary = rgb(if dark { 0xd4dce5 } else { 0x465260 }).into();
     t.text_link = rgb(if dark { 0xd1d2ff } else { 0x3730a3 }).into();
     t.liked_song = t.text_link;
     t.text_disabled = if dark {
         rgba(0xd4dce57a)
     } else {
-        rgba(0x4e58647a)
+        rgba(0x4652607a)
     };
     t.border_color = if dark {
         rgba(0xffffff22)
     } else {
-        rgba(0x28384720)
+        rgba(0x28384722)
     };
     t.nav_button_hover = if dark {
         rgba(0xffffff10)
     } else {
-        rgba(0xffffff18)
+        rgba(0xffffff52)
     };
     t.nav_button_active = if dark {
         rgba(0xffffff26)
     } else {
-        rgba(0xffffff38)
+        rgba(0xffffff94)
     };
     t.nav_button_pressed = if dark {
         rgba(0xffffff38)
     } else {
-        rgba(0xffffff50)
+        rgba(0xffffffb0)
     };
     t.queue_item_hover = if dark {
         rgba(0xffffff12)
     } else {
-        rgba(0xffffff24)
+        rgba(0xffffff54)
     };
     t.queue_item_active = if dark {
         rgba(0xffffff28)
     } else {
-        rgba(0xffffff50)
+        rgba(0xffffff98)
     };
     t.queue_item_selected = t.queue_item_active;
     t.queue_item_current = t.queue_item_active;
@@ -280,9 +280,10 @@ pub fn media_theme_veil(dark_theme: bool) -> Rgba {
         // the eyes even over pure-white album artwork.
         rgba(0x0c_11_18_85)
     } else {
-        // 28% soft daylight mist: lifts colorful/mid-tone covers cleanly into
-        // bright Day mode while keeping deep-black covers atmospheric.
-        rgba(0xf5_f6_f8_47)
+        // 68% luminous daylight white wash: keeps Light mode genuinely bright
+        // and airy (with white search bars/cards and dark ink) even over dark
+        // album artwork, while letting ~32% of the artwork's hue shine through.
+        rgba(0xf7_f9_fc_ad)
     }
 }
 
@@ -396,7 +397,7 @@ fn composite_media(rgb_24: u32, mask: u8, dark_theme: bool) -> u32 {
     let (veil, alpha): ([u8; 3], f64) = if dark_theme {
         ([0x0c, 0x11, 0x18], 0x85 as f64 / 255.0)
     } else {
-        ([0xf5, 0xf6, 0xf8], 0x47 as f64 / 255.0)
+        ([0xf7, 0xf9, 0xfc], 0xad as f64 / 255.0)
     };
     let m = 1.0 - f64::from(mask.min(100)) / 100.0;
     let src = [r, g, b];
@@ -514,19 +515,20 @@ mod tests {
     #[test]
     fn artwork_glass_chooses_matching_contrast_without_changing_the_user_theme() {
         let base = Theme::light();
-        let spec = Spec {mode: BackgroundMode::AutoCover, color: 0, mask: 0, theme_dark: false, reduced: false};
-        assert!(projected_theme(&base, spec, None).is_none());
-        let dark = projected_theme(&base, spec, Some(0x242d55)).unwrap();
+        let spec_light = Spec {mode: BackgroundMode::AutoCover, color: 0, mask: 0, theme_dark: false, reduced: false};
+        let spec_dark = Spec {mode: BackgroundMode::AutoCover, color: 0, mask: 0, theme_dark: true, reduced: false};
+        assert!(projected_theme(&base, spec_light, None).is_none());
+        let dark = projected_theme(&base, spec_dark, Some(0x242d55)).unwrap();
         let dark_glass = glass_projection(&base, &dark);
         assert!(dark_glass.text.red > 0.9 && dark_glass.text_secondary.red > 0.8);
         assert!(dark_glass.background_secondary.red < 0.15);
         assert_eq!(dark_glass.background_secondary.alpha, 1.0);
-        let light = projected_theme(&base, spec, Some(0xefdfcf)).unwrap();
+        let light = projected_theme(&base, spec_light, Some(0x242d55)).unwrap();
         let light_glass = glass_projection(&base, &light);
         assert!(light_glass.text.red < 0.2 && light_glass.background_secondary.red > 0.9);
         assert_eq!(light_glass.button_primary, base.button_primary);
         assert!(base.text.red < 0.2);
-        let masked = projected_theme(&base, Spec {mask:100,..spec}, None).unwrap();
+        let masked = projected_theme(&base, Spec {mask:100,..spec_light}, None).unwrap();
         assert!(masked.text.red > 0.9);
     }
     #[test]
@@ -540,8 +542,10 @@ mod tests {
     fn day_night_media_veil_separates_polarity_and_keeps_night_dark() {
         // Pure white artwork still yields a dark canvas in Night mode.
         assert!(canvas_dark(composite_media(0xffffff, 0, true)));
-        // Bright cyan/teal artwork (e.g. Shape of You) switches polarity cleanly
-        // between airy Day mode and deep Night mode.
+        // Pure black artwork still yields a bright airy canvas in Day mode.
+        assert!(!canvas_dark(composite_media(0x000000, 0, false)));
+        // Colorful artwork (e.g. Shape of You) switches polarity cleanly
+        // between bright Day mode and deep Night mode.
         assert!(!canvas_dark(composite_media(0x00a8d8, 0, false)));
         assert!(canvas_dark(composite_media(0x00a8d8, 0, true)));
     }
