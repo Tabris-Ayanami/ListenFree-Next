@@ -451,6 +451,7 @@ fn ordinal_for_glyph(text: &str, byte: usize) -> Option<(usize, usize, usize)> {
 struct KaraokeWord {
     text: SharedString,
     foreground: Rgba,
+    halo_color: Option<Rgba>,
     phase: f32,
     focus: f32,
     lift_em: f32,
@@ -576,6 +577,9 @@ impl Element for KaraokeWord {
         let baseline = (layout.line_height - line.ascent - line.descent) / 2.0 + line.ascent;
         let mut tint: gpui::Hsla = self.foreground.into_color();
         tint.alpha = 1.0;
+        let mut halo_tint: gpui::Hsla = self.halo_color.unwrap_or(self.foreground).into_color();
+        halo_tint.alpha = 1.0;
+        let halo_boost = if self.halo_color.is_some() { 1.18 } else { 1.0 };
         // Cover the maximum bounded spread, expanded halo radius and scaled word width.
         // Ordinary short words still have a strictly local paint layer.
         let padding = layout.font_size * 2.1 + line.width() * 0.09 + px(4.0);
@@ -616,7 +620,7 @@ impl Element for KaraokeWord {
                                 continue;
                             }
                             let (radius, alpha) = self.accent.halo(ordinal, self.focus);
-                            let opacity = alpha * sung;
+                            let opacity = (alpha * halo_boost * sung).min(0.98);
                             if opacity <= 0.001 {
                                 continue;
                             }
@@ -633,7 +637,7 @@ impl Element for KaraokeWord {
                                             run.font_id,
                                             glyph.id,
                                             layout.font_size,
-                                            tint,
+                                            halo_tint,
                                         );
                                     },
                                 );
@@ -667,10 +671,23 @@ impl Element for KaraokeWord {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn word_elements(
     words: &[LrcWord],
     position: f64,
     foreground: Rgba,
+    focus: f32,
+    animation: bool,
+    karaoke: bool,
+) -> impl Iterator<Item = AnyElement> + '_ {
+    word_elements_with_halo(words, position, foreground, None, focus, animation, karaoke)
+}
+
+pub(crate) fn word_elements_with_halo(
+    words: &[LrcWord],
+    position: f64,
+    foreground: Rgba,
+    halo_color: Option<Rgba>,
     focus: f32,
     animation: bool,
     karaoke: bool,
@@ -695,14 +712,16 @@ pub(crate) fn word_elements(
         };
         offset += accent.count;
         word_element(
-            word, position, foreground, focus, animation, karaoke, accent,
+            word, position, foreground, halo_color, focus, animation, karaoke, accent,
         )
     })
 }
+#[allow(clippy::too_many_arguments)]
 fn word_element(
     word: &LrcWord,
     position: f64,
     foreground: Rgba,
+    halo_color: Option<Rgba>,
     focus: f32,
     animation: bool,
     karaoke: bool,
@@ -729,6 +748,7 @@ fn word_element(
     KaraokeWord {
         text: word.text.clone(),
         foreground,
+        halo_color,
         phase,
         focus,
         lift_em: vertical_lift(word, position, focus, animation),

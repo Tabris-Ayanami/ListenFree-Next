@@ -351,6 +351,7 @@ fn category(key: &str) -> Option<&'static str> {
         | "nowPlaying.backgroundStyle"
         | "immersive.background" | "immersive.lyricStyle" | "immersive.visualization" | "immersive.visualHeight" | "immersive.hideDelay"
         | "lyrics.chineseConversion"
+        | "lyrics.glowColor"
         | "lyrics.alignment"
         | "lyrics.currentLineAnchor"
         | "lyrics.secondaryLineOrder"
@@ -448,6 +449,7 @@ fn values(s: &Settings) -> Values {
     );
     let l = s.interface.lyric_display_options();
     add("lyrics.chineseConversion", json!(l.chinese_conversion.setting_value()));
+    add("lyrics.glowColor", json!(l.glow_style.setting_value()));
     add("lyrics.alignment", json!(l.alignment));
     add("lyrics.currentLineAnchor", json!(l.anchor));
     add("lyrics.textSize", json!(l.text_size_px));
@@ -592,7 +594,7 @@ fn set(s: &mut Settings, key: &str, v: &Value) -> Result<()> {
                 .into()
         }
         "nowPlaying.playerStyle" => {
-            s.interface.now_playing_player_style=meliora_settings::interface::NowPlayingPlayerStyle::parse(enum_text(v,&["Classic","Overflow"])?);
+            s.interface.now_playing_player_style=meliora_settings::interface::NowPlayingPlayerStyle::parse(enum_text(v,&["Classic","Overflow","Vinyl"])?);
         }
         "nowPlaying.backgroundStyle" => {
             s.interface.now_playing_background = meliora_settings::interface::NowPlayingBackgroundStyle::parse(enum_text(v, &["SolidMaterial", "BlurredArtwork","DynamicFlow"])?);
@@ -651,6 +653,11 @@ fn set(s: &mut Settings, key: &str, v: &Value) -> Result<()> {
             s.interface.lyrics_chinese_conversion = meliora_settings::interface::LyricChineseConversion::from_setting(
                 enum_text(v, &["Off", "Simplified", "Traditional"])?
             ).ok_or("invalid conversion")?;
+        }
+        "lyrics.glowColor" => {
+            s.interface.lyrics_glow_style = meliora_settings::interface::LyricGlowStyle::from_setting(
+                enum_text(v, &["Monochrome", "ThemeAccent"])?
+            ).ok_or("invalid lyric glow color")?;
         }
         "lyrics.alignment" => {
             s.interface.lyrics_alignment = enum_text(v, &["Left", "Center", "Right"])?.into()

@@ -113,17 +113,53 @@ impl NowPlayingBackgroundStyle {
     pub fn parse(value: &str) -> Self { match value { "BlurredArtwork" => Self::BlurredArtwork, "DynamicFlow" => Self::DynamicFlow, _ => Self::SolidMaterial } }
 }
 
-/// Original NowPlayingPage.qml player style, independent of the immersive
-/// full-screen stages and the retained classic-background preference.
+/// Original NowPlayingPage.qml player style plus Vinyl record stage,
+/// independent of the immersive full-screen stages and the retained background preference.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NowPlayingPlayerStyle {
     #[default]
     Classic,
     Overflow,
+    Vinyl,
 }
 impl NowPlayingPlayerStyle {
-    pub const fn setting_value(self) -> &'static str { match self { Self::Classic => "Classic", Self::Overflow => "Overflow" } }
-    pub fn parse(value: &str) -> Self { if value == "Overflow" { Self::Overflow } else { Self::Classic } }
+    pub const fn setting_value(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::Overflow => "Overflow",
+            Self::Vinyl => "Vinyl",
+        }
+    }
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "Overflow" => Self::Overflow,
+            "Vinyl" => Self::Vinyl,
+            _ => Self::Classic,
+        }
+    }
+}
+
+/// Karaoke word glow color mode: neutral monochrome or album-cover theme accent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LyricGlowStyle {
+    #[default]
+    Monochrome,
+    ThemeAccent,
+}
+impl LyricGlowStyle {
+    pub const fn setting_value(self) -> &'static str {
+        match self {
+            Self::Monochrome => "Monochrome",
+            Self::ThemeAccent => "ThemeAccent",
+        }
+    }
+    pub fn from_setting(value: &str) -> Option<Self> {
+        match value {
+            "Monochrome" => Some(Self::Monochrome),
+            "ThemeAccent" => Some(Self::ThemeAccent),
+            _ => None,
+        }
+    }
 }
 
 /// Five original background types; unsupported media types remain representable
@@ -309,6 +345,8 @@ pub struct InterfaceSettings {
     #[serde(default = "default_enabled")]
     pub lyrics_karaoke: bool,
     #[serde(default, deserialize_with = "crate::deserialize_lenient")]
+    pub lyrics_glow_style: LyricGlowStyle,
+    #[serde(default, deserialize_with = "crate::deserialize_lenient")]
     pub lyrics_chinese_conversion: LyricChineseConversion,
     #[serde(default = "default_enabled")]
     pub application_shortcuts_enabled: bool,
@@ -416,6 +454,7 @@ pub struct LyricDisplayOptions {
     pub romanization_first: bool,
     pub word_timing: bool,
     pub karaoke: bool,
+    pub glow_style: LyricGlowStyle,
     pub chinese_conversion: LyricChineseConversion,
 }
 fn default_lyric_text_size() -> u32 { 28 }
@@ -423,11 +462,12 @@ fn default_lyric_blur_strength() -> u32 { 100 }
 fn default_lyric_center() -> String { "Center".to_owned() }
 
 impl LyricDisplayOptions {
-    /// Dragging a blur control only changes the filter, never text metrics or scroll targets.
+    /// Dragging a blur control or switching glow color only changes paint filters, never text metrics or scroll targets.
     pub fn same_except_blur(self, other: Self) -> bool {
         Self {
             inactive_blur: other.inactive_blur,
             inactive_blur_strength: other.inactive_blur_strength,
+            glow_style: other.glow_style,
             ..self
         } == other
     }
@@ -473,6 +513,7 @@ impl InterfaceSettings {
             romanization_first: self.lyrics_romanization_first,
             word_timing: self.lyrics_word_timing,
             karaoke: self.lyrics_karaoke,
+            glow_style: self.lyrics_glow_style,
             chinese_conversion: self.lyrics_chinese_conversion,
         }
     }
@@ -532,6 +573,7 @@ impl Default for InterfaceSettings {
             lyrics_romanization_first: false,
             lyrics_word_timing: true,
             lyrics_karaoke: true,
+            lyrics_glow_style: LyricGlowStyle::default(),
             lyrics_chinese_conversion: LyricChineseConversion::Off,
             application_shortcuts_enabled: true,
             application_shortcuts: default_application_shortcuts(),
@@ -573,7 +615,13 @@ mod original_defaults {
         setting.now_playing_player_style=NowPlayingPlayerStyle::Overflow;
         let restored:InterfaceSettings=serde_json::from_value(serde_json::to_value(&setting).unwrap()).unwrap();
         assert_eq!(restored.now_playing_player_style,NowPlayingPlayerStyle::Overflow);
+        setting.now_playing_player_style=NowPlayingPlayerStyle::Vinyl;
+        let restored:InterfaceSettings=serde_json::from_value(serde_json::to_value(&setting).unwrap()).unwrap();
+        assert_eq!(restored.now_playing_player_style,NowPlayingPlayerStyle::Vinyl);
+        assert_eq!(NowPlayingPlayerStyle::parse("Vinyl"),NowPlayingPlayerStyle::Vinyl);
         assert_eq!(NowPlayingPlayerStyle::parse("unknown"),NowPlayingPlayerStyle::Classic);
+        assert_eq!(LyricGlowStyle::from_setting("ThemeAccent"), Some(LyricGlowStyle::ThemeAccent));
+        assert_eq!(LyricGlowStyle::from_setting("Monochrome"), Some(LyricGlowStyle::Monochrome));
     }
     #[test]
     fn legacy_five_slot_application_shortcuts_upgrade_with_volume_defaults() {

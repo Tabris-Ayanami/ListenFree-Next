@@ -512,8 +512,8 @@ pub(super) const GROUPS: &[Group] = &[
                 key: "nowPlaying.playerStyle",
                 title: L("播放器样式", "Player style"),
                 detail: L(
-                    "经典保留方形封面；满溢将封面铺满左侧，底边悬停显示控件。",
-                    "Classic keeps square artwork; Overflow fills the left side and reveals controls when hovering along the bottom.",
+                    "经典保留方形封面；满溢铺满左侧封面；唱片以右上旋转黑胶与环形进度条呈现。",
+                    "Classic keeps square artwork; Overflow fills the left side; Vinyl displays a spinning record with a circular progress ring.",
                 ),
                 kind: Kind::Select,
                 options: &[
@@ -524,6 +524,10 @@ pub(super) const GROUPS: &[Group] = &[
                     OptionSpec {
                         value: "Overflow",
                         label: L("满溢", "Overflow"),
+                    },
+                    OptionSpec {
+                        value: "Vinyl",
+                        label: L("唱片", "Vinyl"),
                     },
                 ],
                 initial: L("经典", "Classic"),
@@ -570,8 +574,8 @@ pub(super) const GROUPS: &[Group] = &[
                 key: "nowPlaying.backgroundStyle",
                 title: L("播放详情背景样式", "Now Playing background"),
                 detail: L(
-                    "适用于经典播放器；满溢自动使用封面模糊背景。",
-                    "Applies to Classic; Overflow automatically uses blurred artwork.",
+                    "适用于经典与唱片播放器；满溢自动使用封面模糊背景。",
+                    "Applies to Classic and Vinyl; Overflow automatically uses blurred artwork.",
                 ),
                 kind: Kind::Select,
                 options: &[
@@ -895,6 +899,27 @@ pub(super) const GROUPS: &[Group] = &[
                 kind: Kind::Toggle,
                 options: &[],
                 initial: L("开启", "On"),
+                conditional: "",
+            },
+            RowSpec {
+                key: "lyrics.glowColor",
+                title: L("歌词泛光颜色", "Lyric glow color"),
+                detail: L(
+                    "逐字高亮时的泛光色：黑白或跟随封面主题色。",
+                    "Karaoke word glow color: monochrome or album theme color.",
+                ),
+                kind: Kind::Select,
+                options: &[
+                    OptionSpec {
+                        value: "Monochrome",
+                        label: L("黑白", "Monochrome"),
+                    },
+                    OptionSpec {
+                        value: "ThemeAccent",
+                        label: L("主题色", "Theme color"),
+                    },
+                ],
+                initial: L("黑白", "Monochrome"),
                 conditional: "",
             },
         ],
@@ -1759,7 +1784,10 @@ mod tests {
                 assert!(!row.title.0.is_empty());
             }
         }
-        assert_eq!(keys.len(), 107);
+        assert_eq!(keys.len(), 108);
+        assert!(GROUPS.iter().any(|group| group.rows.windows(2).any(|rows|
+            rows[0].key == "lyrics.karaokeEnabled" && rows[1].key == "lyrics.glowColor"
+        )));
         assert!(!keys.contains("window.transparencyEnabled"));
         assert!(!keys.contains("window.askBeforeClosing"));
         assert!(keys.contains("shortcuts.application.volumeUp"));

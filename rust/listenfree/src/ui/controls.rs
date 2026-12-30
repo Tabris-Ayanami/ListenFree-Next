@@ -2,7 +2,7 @@ mod info_section;
 mod glass_light;
 mod island_motion;
 mod round_button_motion;
-mod disc_motion;
+pub(crate) mod disc_motion;
 mod listenfree_island_geometry;
 mod replaygain;
 pub(crate) mod original_mode_button;
@@ -1627,7 +1627,7 @@ impl Element for VerticalVolumeSlider {
             window.paint_quad(quad(
                 fill_bounds,
                 track_radius.clamp_radii_for_quad_size(fill_bounds.size),
-                rgb(if dark { 0xeef2f4 } else { 0x495158 }),
+                theme.slider_foreground,
                 Edges::all(px(0.0)),
                 rgb(0x000000),
                 BorderStyle::Solid,

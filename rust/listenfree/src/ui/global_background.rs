@@ -75,6 +75,7 @@ struct Request {
 struct Layer {
     frame: Arc<RenderImage>,
     rgb: u32,
+    palette: Option<meliora_ui_core::util::CoverPalette>,
     stamp: (BackgroundSource, u64),
 }
 // GPUI RenderImage stores BGRA bytes. Average the actual cover crop; partial
@@ -118,10 +119,12 @@ fn cover_sample(image: &RenderImage, request: &Request) -> Option<u32> {
 /// the original decoded artwork without any prefiltering or downsampling.
 fn build_layer(source: Arc<RenderImage>, request: &Request) -> Option<Layer> {
     let rgb = cover_sample(&source, request)?;
+    let palette = meliora_ui_core::util::extract_cover_palette(&source);
     if request.blur == 0 {
         return Some(Layer {
             frame: source,
             rgb,
+            palette,
             stamp: (request.key.clone(), request.revision),
         });
     }
@@ -156,6 +159,7 @@ fn build_layer(source: Arc<RenderImage>, request: &Request) -> Option<Layer> {
     Some(Layer {
         frame,
         rgb,
+        palette,
         stamp: (request.key.clone(), request.revision),
     })
 }
@@ -351,7 +355,7 @@ impl GlobalBackground {
         self.palette_pending = false;
         Self::retire(self.previous.take());
         Self::retire(self.current.take());
-        canvas_background::set_artwork_rgb(cx, None);
+        canvas_background::set_artwork_palette(cx, None, None);
         cx.notify();
     }
     #[cfg(windows)]
@@ -425,7 +429,7 @@ impl GlobalBackground {
                     self.morph_suspend_task=None;
                 }
                 cx.notify();return;
-            }else if self.video.clear(cx){self.morph_suspend_task=None;self.video_sample_key=None;canvas_background::set_artwork_rgb(cx,None);}
+            }else if self.video.clear(cx){self.morph_suspend_task=None;self.video_sample_key=None;canvas_background::set_artwork_palette(cx,None,None);}
         }
         let (key, preloaded_source) = match mode {
             BackgroundMode::Image => (BackgroundSource::Image(image_path), None),
@@ -592,7 +596,7 @@ impl GlobalBackground {
                     Self::retire(this.current.take());
                     this.fade = None;
                     this.palette_pending = false;
-                    canvas_background::set_artwork_rgb(cx, None);
+                    canvas_background::set_artwork_palette(cx, None, None);
                     cx.notify();
                     return;
                 };
@@ -610,6 +614,7 @@ impl GlobalBackground {
                 this.source = (request.blur == 0 || bytes <= 16 * 1024 * 1024)
                     .then(|| (request.key.clone(), request.revision, source));
                 let rgb = layer.rgb;
+                let palette = layer.palette;
                 Self::retire(this.previous.take());
                 let reduced = cx
                     .global::<SettingsGlobal>()
@@ -631,12 +636,12 @@ impl GlobalBackground {
                     this.current = Some(layer);
                     this.fade = None;
                     this.palette_pending = false;
-                    canvas_background::set_artwork_rgb(cx, Some(rgb));
+                    canvas_background::set_artwork_palette(cx, Some(rgb), palette);
                 } else if reduced || same_source {
                     Self::retire(this.current.replace(layer));
                     this.fade = None;
                     this.palette_pending = false;
-                    canvas_background::set_artwork_rgb(cx, Some(rgb));
+                    canvas_background::set_artwork_palette(cx, Some(rgb), palette);
                 } else {
                     this.previous = this.current.replace(layer);
                     this.fade = Some(Instant::now());
@@ -653,7 +658,8 @@ impl GlobalBackground {
                             } else {
                                 0xf5f6f8
                             });
-                    canvas_background::set_artwork_rgb(cx, Some(old_rgb));
+                    let old_palette = this.previous.as_ref().and_then(|l| l.palette).or(palette);
+                    canvas_background::set_artwork_palette(cx, Some(old_rgb), old_palette);
                 }
                 cx.notify();
             });
@@ -731,9 +737,9 @@ impl Render for GlobalBackground {
                 if self.video_sample_key.as_ref()!=Some(&sample_key){self.video_sample_key=Some(sample_key);self.video_samples=if reduced{1}else{5};self.video_sample_after=None;}
                 if let Some(frame)=frame.as_ref().filter(|_|self.video_samples>0&&self.video_sample_after.is_none_or(|next|Instant::now()>=next)){
                     let request=Request{key:BackgroundSource::Image(path),revision:0,width:viewport.0,height:viewport.1,blur:0,dark_base:dark};
-                    if let Some(rgb)=cover_sample(frame,&request){canvas_background::set_artwork_rgb(cx,Some(rgb));self.video_samples-=1;self.video_sample_after=Some(Instant::now()+Duration::from_millis(if reduced{50}else{120}));}
+                    if let Some(rgb)=cover_sample(frame,&request){let pal=meliora_ui_core::util::extract_cover_palette(frame);canvas_background::set_artwork_palette(cx,Some(rgb),pal);self.video_samples-=1;self.video_sample_after=Some(Instant::now()+Duration::from_millis(if reduced{50}else{120}));}
                 }
-                if frame.is_none(){self.video_sample_key=None;canvas_background::set_artwork_rgb(cx,None);}
+                if frame.is_none(){self.video_sample_key=None;canvas_background::set_artwork_palette(cx,None,None);}
             }else{self.video_sample_key=None;}
             (frame,if wallpaper_mode{self.wallpaper_result.as_ref().and_then(|r|r.as_ref().err()).cloned().or_else(||self.video.error().map(str::to_owned))}else{self.video.error().map(str::to_owned)})
         };
@@ -751,7 +757,11 @@ impl Render for GlobalBackground {
         // rebuild for every animation frame and a bright/dark flash at t=0.
         if self.palette_pending && p >= 0.5 {
             self.palette_pending = false;
-            canvas_background::set_artwork_rgb(cx, self.current.as_ref().map(|l| l.rgb));
+            canvas_background::set_artwork_palette(
+                cx,
+                self.current.as_ref().map(|l| l.rgb),
+                self.current.as_ref().and_then(|l| l.palette),
+            );
         }
         if linear < 1.0 && draw {
             window.request_animation_frame();

@@ -41,6 +41,7 @@ mod ambient_field;
 mod lyric_edge;
 mod lyric_focus;
 mod overflow_layout;
+mod vinyl_layout;
 mod favorite_popup;
 mod comment_flip;
 mod fume_layout;
@@ -59,7 +60,8 @@ mod video_backdrop;
 #[cfg(feature="online_sources")]
 mod comments_panel;
 mod lyric_context;
-use self::ambient_field::{AmbientField, Surface as AmbientSurface};
+use self::ambient_field::{AmbientField, Surface as AmbientSurface, SurfaceMode as AmbientSurfaceMode};
+use meliora_ui_core::util::CoverPalette;
 use crate::ui::lyrics::row_stagger::{ROW_MIN_HEIGHT, ROW_VERTICAL_PAD, ROW_RADIUS, row_spacing};
 use crate::ui::lyrics::{lyric_text_align, lyric_flow_align, lyric_anchor_ratio, presentation_motion::{LyricBlurMotion, LyricSpringFollow, scroll_params_for_style, virtual_lyric_count, virtual_lyric_index, lyric_index_from_virtual, lyric_edge_margin}};
 
@@ -142,38 +144,48 @@ const LABEL_THUMB_PX: u32 = 512;
 const BACKDROP_RETRY: Duration = Duration::from_millis(500);
 const BACKDROP_MAX_RETRIES: u32 = 3;
 
-/// A successful local metadata/artwork probe that returns no image is a
-/// conclusive absence, not a transport failure. Other misses get a finite
-/// retry budget, then a neutral background replaces the previous track's art.
+/// Extracts a perceptual Oklch cover palette (`CoverPalette`) for Now Playing
+/// DynamicFlow, SolidMaterial, theme accents, and Vinyl glow.
+fn extract_detail_palette(image: &gpui::RenderImage) -> Option<CoverPalette> {
+    meliora_ui_core::util::extract_cover_palette(image)
+}
+
 fn ambient_cover_palette(image: &gpui::RenderImage) -> Option<[Rgba; 3]> {
-    let bytes = image.as_bytes(0)?;
-    let pixels = bytes.len()/4;
-    if pixels == 0 { return None; }
-    let mut buckets = [[0u64; 4]; 64];
-    let stride = pixels.div_ceil(2048).max(1);
-    let mut average = [0u64; 4];
-    for v in bytes.chunks_exact(4).step_by(stride) {
-        if v[3] < 128 { continue; }
-        let (red,green,blue) = (v[2] as u64,v[1] as u64,v[0] as u64);
-        let max = red.max(green).max(blue);
-        let min = red.min(green).min(blue);
-        let weight = 16 + max-min;
-        let idx = ((red>>6)<<4 | (green>>6)<<2 | (blue>>6)) as usize;
-        for (slot, c) in [red,green,blue].into_iter().enumerate() {
-            buckets[idx][slot] += c*weight; average[slot]+=c;
-        }
-        buckets[idx][3]+=weight; average[3]+=1;
+    extract_detail_palette(image).map(|p| p.flow_palette)
+}
+
+fn solid_surface_palette(p: CoverPalette) -> [Rgba; 3] {
+    [p.solid_bg, p.solid_glow, p.accent_dark]
+}
+
+fn paint_circular_arc(
+    window: &mut Window,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    start_angle: f32,
+    sweep_angle: f32,
+    segments: usize,
+    stroke_width: f32,
+    color: Rgba,
+) {
+    if !radius.is_finite() || radius <= 1.0 || sweep_angle.abs() < 1e-4 || segments < 2 {
+        return;
     }
-    if average[3] == 0 { return None; }
-    let avg = [average[0] as f32,average[1] as f32,average[2] as f32].map(|x| x/(average[3] as f32*255.0));
-    let color = |bucket: &[u64;4]| [bucket[0] as f32,bucket[1] as f32,bucket[2] as f32].map(|v| v/(bucket[3].max(1) as f32*255.0));
-    let first = buckets.iter().max_by_key(|b| b[3])?;
-    let a = color(first);
-    let b = buckets.iter().filter(|b| b[3]>0).filter(|b| {
-        let c=color(b); (0..3).map(|i| (a[i]-c[i]).abs()).sum::<f32>()>0.42
-    }).max_by_key(|b| b[3]).map(color).unwrap_or([a[1]*0.4+a[0]*0.6,a[2]*0.4+a[1]*0.6,a[0]*0.4+a[2]*0.6]);
-    let ink = |c:[f32;3],k:f32| Rgba::new(0.035+c[0]*k,0.035+c[1]*k,0.045+c[2]*k,1.0);
-    Some([ink(avg,0.24),ink(a,0.56),ink(b,0.48)])
+    let mut builder = PathBuilder::stroke(px(stroke_width));
+    for i in 0..=segments {
+        let t = i as f32 / segments as f32;
+        let angle = start_angle + sweep_angle * t;
+        let pt = point(px(cx + radius * angle.cos()), px(cy + radius * angle.sin()));
+        if i == 0 {
+            builder.move_to(pt);
+        } else {
+            builder.line_to(pt);
+        }
+    }
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
 }
 
 fn retry_missing_backdrop(definitive_local_absence: bool, misses: u32) -> bool {
@@ -352,6 +364,8 @@ struct ClassicProgressView {
     mix_started: Option<Instant>,
     track_epoch: u64,
     time_labels: CachedTimeText<(SharedString, SharedString)>,
+    ring_drag: Option<f32>,
+    ring_hovered: bool,
 }
 
 impl ClassicProgressView {
@@ -368,6 +382,12 @@ impl ClassicProgressView {
             cx.observe(&settings, |this:&mut Self,_,cx| {
                 if *this.visible.read(cx) {cx.notify();}
             }).detach();
+            meliora_ui_core::canvas_background::observe_palette(cx, |this: &mut Self, cx| {
+                if *this.visible.read(cx) {
+                    cx.notify();
+                }
+            })
+            .detach();
 
             cx.observe(&visible, |this: &mut Self, flag, cx| {
                 if *flag.read(cx) {
@@ -433,6 +453,8 @@ impl ClassicProgressView {
             let track_model = info.current_track.clone();
             cx.observe(&track_model, |this: &mut Self, _, cx| {
                 this.track_epoch = this.track_epoch.wrapping_add(1);
+                this.ring_drag = None;
+                this.ring_hovered = false;
                 if *this.visible.read(cx) {
                     cx.notify();
                 }
@@ -453,6 +475,8 @@ impl ClassicProgressView {
                 mix_started: None,
                 track_epoch: 0,
                 time_labels: CachedTimeText::unseeded(),
+                ring_drag: None,
+                ring_hovered: false,
             }
         })
     }
@@ -508,7 +532,335 @@ impl Render for ClassicProgressView {
                 } else {let _=line.paint(origin,bounds.size.height,gpui::TextAlign::Left,None,window,cx);}
             }).w(px(width)).h(px(height))
         };
-        let overflow=cx.global::<SettingsGlobal>().model.read(cx).interface.now_playing_player_style==NowPlayingPlayerStyle::Overflow;
+        let accent = meliora_ui_core::canvas_background::theme_accent(cx, true);
+        let progress_fill = lerp_color(accent, Rgba::new(1.0, 1.0, 1.0, 1.0), 0.14);
+        let player_style = cx
+            .global::<SettingsGlobal>()
+            .model
+            .read(cx)
+            .interface
+            .now_playing_player_style;
+        if player_style == NowPlayingPlayerStyle::Vinyl {
+            let v = vinyl_layout::layout(vp.width.as_f32(), vp.height.as_f32(), layout.control_scale);
+            let time_rect = v.info_time_rect();
+            let shown_progress = self.ring_drag.unwrap_or(progress).clamp(0.0, 1.0);
+            let ring_active = self.ring_hovered || self.ring_drag.is_some();
+            let dragging_ring = self.ring_drag.is_some();
+            let ring_pad = 20.0f32;
+            let ring_box = (v.ring_radius + ring_pad) * 2.0;
+            let ring_left = v.disc_cx - v.ring_radius - ring_pad;
+            let ring_top = v.disc_cy - v.ring_radius - ring_pad;
+            let (disc_cx, disc_cy, ring_r) = (v.disc_cx, v.disc_cy, v.ring_radius);
+            let (display_elapsed, display_remaining) = if let Some(drag_frac) = self.ring_drag {
+                let preview_ms = (drag_frac as f64 * duration_ms as f64).round().max(0.0) as u64;
+                let (e, r) = format_elapsed_and_remaining(preview_ms, duration_ms);
+                (SharedString::from(e), SharedString::from(r))
+            } else {
+                (elapsed_text, remaining_text)
+            };
+            let ring_canvas = canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let cx_px = bounds.origin.x.as_f32() + bounds.size.width.as_f32() * 0.5;
+                    let cy_px = bounds.origin.y.as_f32() + bounds.size.height.as_f32() * 0.5;
+                    let start = -std::f32::consts::FRAC_PI_2;
+                    let rail_w = if ring_active { 5.0 } else { 3.5 };
+                    let arc_w = if ring_active { 5.2 } else { 4.0 };
+                    let glow_w = if ring_active { 12.5 } else { 9.5 };
+                    // Full subtle 360° circular track rail
+                    paint_circular_arc(
+                        window,
+                        cx_px,
+                        cy_px,
+                        ring_r,
+                        0.0,
+                        std::f32::consts::TAU,
+                        96,
+                        rail_w,
+                        Rgba::new(1.0, 1.0, 1.0, if ring_active { 0.22 } else { 0.15 }),
+                    );
+                    if shown_progress > 0.001 && duration_ms > 0 {
+                        let sweep = shown_progress * std::f32::consts::TAU;
+                        let segs = ((shown_progress * 96.0).ceil() as usize).max(4);
+                        // Outer theme-colored luminous halo arc
+                        paint_circular_arc(
+                            window,
+                            cx_px,
+                            cy_px,
+                            ring_r,
+                            start,
+                            sweep,
+                            segs,
+                            glow_w,
+                            Rgba::new(
+                                accent.red,
+                                accent.green,
+                                accent.blue,
+                                if ring_active { 0.36 } else { 0.24 },
+                            ),
+                        );
+                        // Crisp theme-colored active arc
+                        paint_circular_arc(
+                            window,
+                            cx_px,
+                            cy_px,
+                            ring_r,
+                            start,
+                            sweep,
+                            segs,
+                            arc_w,
+                            Rgba::new(progress_fill.red, progress_fill.green, progress_fill.blue, 0.98),
+                        );
+                    }
+                    if duration_ms > 0 {
+                        let tip = start + shown_progress * std::f32::consts::TAU;
+                        let tx = cx_px + ring_r * tip.cos();
+                        let ty = cy_px + ring_r * tip.sin();
+                        let halo_d = if ring_active { 19.0 } else { 14.0 };
+                        let bead_d = if ring_active { 10.5 } else { 7.5 };
+                        window.paint_quad(gpui::quad(
+                            gpui::Bounds {
+                                origin: point(px(tx - halo_d * 0.5), px(ty - halo_d * 0.5)),
+                                size: gpui::size(px(halo_d), px(halo_d)),
+                            },
+                            gpui::Corners::all(px(halo_d * 0.5)),
+                            Rgba::new(accent.red, accent.green, accent.blue, if ring_active { 0.44 } else { 0.30 }),
+                            gpui::Edges::all(px(0.0)),
+                            gpui::rgba(0x00000000),
+                            gpui::BorderStyle::Solid,
+                        ));
+                        window.paint_quad(gpui::quad(
+                            gpui::Bounds {
+                                origin: point(px(tx - bead_d * 0.5), px(ty - bead_d * 0.5)),
+                                size: gpui::size(px(bead_d), px(bead_d)),
+                            },
+                            gpui::Corners::all(px(bead_d * 0.5)),
+                            Rgba::new(1.0, 1.0, 1.0, 0.98),
+                            gpui::Edges::all(px(1.5)),
+                            progress_fill,
+                            gpui::BorderStyle::Solid,
+                        ));
+                    }
+                },
+            )
+            .size_full();
+            let ring_el = div()
+                .id(("vinyl-np-progress-ring", track_epoch))
+                .absolute()
+                .left(px(ring_left))
+                .top(px(ring_top))
+                .w(px(ring_box))
+                .h(px(ring_box))
+                .when(ring_active && duration_ms > 0, |d| d.cursor_pointer())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
+                        if stopped || duration_ms == 0 {
+                            return;
+                        }
+                        if let Some(frac) = vinyl_layout::ring_fraction_from_point(
+                            disc_cx,
+                            disc_cy,
+                            ring_r,
+                            e.position.x.as_f32(),
+                            e.position.y.as_f32(),
+                            20.0,
+                        ) {
+                            this.ring_drag = Some(frac);
+                            this.ring_hovered = true;
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_mouse_move(cx.listener(move |this, e: &gpui::MouseMoveEvent, _, cx| {
+                    if let Some(cur) = this.ring_drag {
+                        if e.pressed_button != Some(MouseButton::Left) {
+                            this.ring_drag = None;
+                            if this.track_epoch == track_epoch && duration_ms > 0 {
+                                seek_to_fraction(cur as f64, duration_ms, cx);
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        if let Some(frac) = vinyl_layout::ring_fraction_from_point(
+                            disc_cx,
+                            disc_cy,
+                            ring_r,
+                            e.position.x.as_f32(),
+                            e.position.y.as_f32(),
+                            f32::INFINITY,
+                        ) {
+                            this.ring_drag = Some(frac);
+                            cx.notify();
+                        }
+                    } else if duration_ms > 0 && !stopped {
+                        let near = vinyl_layout::ring_fraction_from_point(
+                            disc_cx,
+                            disc_cy,
+                            ring_r,
+                            e.position.x.as_f32(),
+                            e.position.y.as_f32(),
+                            18.0,
+                        )
+                        .is_some();
+                        if this.ring_hovered != near {
+                            this.ring_hovered = near;
+                            cx.notify();
+                        }
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, e: &gpui::MouseUpEvent, _, cx| {
+                        if let Some(cur) = this.ring_drag.take() {
+                            let final_frac = vinyl_layout::ring_fraction_from_point(
+                                disc_cx,
+                                disc_cy,
+                                ring_r,
+                                e.position.x.as_f32(),
+                                e.position.y.as_f32(),
+                                f32::INFINITY,
+                            )
+                            .unwrap_or(cur);
+                            if this.track_epoch == track_epoch && duration_ms > 0 {
+                                seek_to_fraction(final_frac as f64, duration_ms, cx);
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(move |this, e: &gpui::MouseUpEvent, _, cx| {
+                        if let Some(cur) = this.ring_drag.take() {
+                            let final_frac = vinyl_layout::ring_fraction_from_point(
+                                disc_cx,
+                                disc_cy,
+                                ring_r,
+                                e.position.x.as_f32(),
+                                e.position.y.as_f32(),
+                                f32::INFINITY,
+                            )
+                            .unwrap_or(cur);
+                            this.ring_hovered = false;
+                            if this.track_epoch == track_epoch && duration_ms > 0 {
+                                seek_to_fraction(final_frac as f64, duration_ms, cx);
+                            }
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    if !*hovered && this.ring_hovered && this.ring_drag.is_none() {
+                        this.ring_hovered = false;
+                        cx.notify();
+                    }
+                }))
+                .on_scroll_wheel(move |e: &gpui::ScrollWheelEvent, _, cx| {
+                    if stopped || duration_ms == 0 {
+                        return;
+                    }
+                    let dy = e.delta.pixel_delta(px(1.0)).y.as_f32();
+                    if dy != 0.0
+                        && progress_view
+                            .read_with(cx, |this, _| this.track_epoch == track_epoch)
+                            .unwrap_or(false)
+                    {
+                        let pos = *cx.global::<PlaybackInfo>().position.read(cx);
+                        seek_to_fraction(
+                            (progress_fraction(pos, duration_ms) as f64
+                                + 0.04 * f64::from(dy.signum()))
+                            .clamp(0.0, 1.0),
+                            duration_ms,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }
+                })
+                .child(ring_canvas);
+
+            let time_row = div()
+                .absolute()
+                .left(px(time_rect.x))
+                .top(px(time_rect.y))
+                .w(px(time_rect.w))
+                .h(px(time_rect.h))
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(px((12.0 * layout.control_scale).max(10.5)))
+                .text_color(Rgba::new(0.94, 0.93, 0.94, 0.86))
+                .child(display_elapsed)
+                .child(display_remaining)
+                .when(mix, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .top_0()
+                            .flex()
+                            .justify_center()
+                            .child(mix_label(64.0 * layout.control_scale, time_rect.h)),
+                    )
+                });
+
+            return div()
+                .relative()
+                .w_full()
+                .h_full()
+                .when(dragging_ring, |d| {
+                    d.on_mouse_move(cx.listener(move |this, e: &gpui::MouseMoveEvent, _, cx| {
+                        if let Some(cur) = this.ring_drag {
+                            if e.pressed_button != Some(MouseButton::Left) {
+                                this.ring_drag = None;
+                                if this.track_epoch == track_epoch && duration_ms > 0 {
+                                    seek_to_fraction(cur as f64, duration_ms, cx);
+                                }
+                                cx.notify();
+                                return;
+                            }
+                            if let Some(frac) = vinyl_layout::ring_fraction_from_point(
+                                disc_cx,
+                                disc_cy,
+                                ring_r,
+                                e.position.x.as_f32(),
+                                e.position.y.as_f32(),
+                                f32::INFINITY,
+                            ) {
+                                this.ring_drag = Some(frac);
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, e: &gpui::MouseUpEvent, _, cx| {
+                            if let Some(cur) = this.ring_drag.take() {
+                                let final_frac = vinyl_layout::ring_fraction_from_point(
+                                    disc_cx,
+                                    disc_cy,
+                                    ring_r,
+                                    e.position.x.as_f32(),
+                                    e.position.y.as_f32(),
+                                    f32::INFINITY,
+                                )
+                                .unwrap_or(cur);
+                                if this.track_epoch == track_epoch && duration_ms > 0 {
+                                    seek_to_fraction(final_frac as f64, duration_ms, cx);
+                                }
+                                cx.notify();
+                            }
+                        }),
+                    )
+                })
+                .child(ring_el)
+                .child(time_row);
+        }
+        let overflow = player_style == NowPlayingPlayerStyle::Overflow;
         if overflow {
             let geo=overflow_layout::layout(vp.width.as_f32(),vp.height.as_f32(),layout.control_scale);
             let shown=self.overflow_controls.read(cx).open();
@@ -528,13 +880,13 @@ impl Render for ClassicProgressView {
                         })
                         .child(slider().id(("overflow-np-progress",track_epoch)).w_full().h_full()
                             .rounded(px(2.)).original_progress(6.,true,true,dark,ms).commit_on_release()
-                            .bg(gpui::rgba(0xffffff57)).text_color(gpui::rgba(0xffffffea)).value(progress)
+                            .bg(gpui::rgba(0xffffff57)).text_color(progress_fill).value(progress)
                             .on_change(move|v,_,cx| {if progress_view.read_with(cx,|this,_|this.track_epoch==track_epoch).unwrap_or(false) {seek_to_fraction(v as f64,duration_ms,cx);}}))
                         .into_any_element()
                 } else {
                     let track_h=if shown{6.}else{2.};
                     div().absolute().left_0().bottom_0().w_full().h(px(track_h)).bg(gpui::rgba(0xffffff57))
-                        .child(div().h_full().w(relative(progress)).bg(gpui::rgba(0xffffffea))).into_any_element()
+                        .child(div().h_full().w(relative(progress)).bg(progress_fill)).into_any_element()
                 })
                 .when(alpha>0.001,|d|d.child(div().absolute().left(px(geo.times.x)).top(px(geo.times.y))
                     .w(px(geo.times.w)).h(px(geo.times.h)).opacity(alpha).flex().items_center().justify_between()
@@ -588,7 +940,7 @@ impl Render for ClassicProgressView {
                             .time_preview(duration_ms)
                             .commit_on_release()
                             .bg(gpui::rgba(0xffffff57))
-                            .text_color(gpui::rgba(0xffffffea))
+                            .text_color(progress_fill)
                             .value(progress)
                             .on_change(move |v, _, cx| {
                                 if progress_view
@@ -665,6 +1017,12 @@ impl ClassicLyricsView {
         cx.new(|cx| {
             let settings = cx.global::<SettingsGlobal>().model.clone();
             let mut shown_options = settings.read(cx).interface.lyric_display_options();
+            meliora_ui_core::canvas_background::observe_palette(cx, |this: &mut Self, cx| {
+                if *this.visible.read(cx) {
+                    cx.notify();
+                }
+            })
+            .detach();
             cx.observe(&settings, move |this: &mut Self, model, cx| {
                 let next = model.read(cx).interface.lyric_display_options();
                 if next != shown_options {
@@ -1166,10 +1524,20 @@ impl Render for ClassicLyricsView {
         let lyric_display = cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.lyric_display_options();
         let viewport_width = self.list_state.viewport_bounds().size.width.as_f32();
         let vp=window.viewport_size();let cl=compute_classic_layout(vp.width.as_f32(),vp.height.as_f32());
-        let overflow=cx.global::<SettingsGlobal>().model.read(cx).interface.now_playing_player_style==NowPlayingPlayerStyle::Overflow;
+        let player_style = cx.global::<SettingsGlobal>().model.read(cx).interface.now_playing_player_style;
+        let overflow = player_style == NowPlayingPlayerStyle::Overflow;
+        let vinyl = player_style == NowPlayingPlayerStyle::Vinyl;
         let lyric_bounds=overflow_layout::layout(vp.width.as_f32(),vp.height.as_f32(),cl.control_scale).lyrics;
-        let panel_width = if viewport_width > 0.0 {viewport_width}
-            else if overflow {lyric_bounds.w}else{cl.lyrics_width};
+        let vinyl_bounds = vinyl_layout::layout(vp.width.as_f32(), vp.height.as_f32(), cl.control_scale).lyrics;
+        let panel_width = if viewport_width > 0.0 {
+            viewport_width
+        } else if overflow {
+            lyric_bounds.w
+        } else if vinyl {
+            vinyl_bounds.w
+        } else {
+            cl.lyrics_width
+        };
         let blur_frame_time = Instant::now();
         let running = self.word_clock_running(cx);
         self.karaoke_clock.configure(running, blur_frame_time);
@@ -1185,12 +1553,24 @@ impl Render for ClassicLyricsView {
         let focused = self.blur_motion.focus(self.current_line);
         self.line_focus.retarget(focused, reduced_motion || !*self.visible.read(cx), blur_frame_time);
         let dpi_key = (window.scale_factor() * 100.0).round() as u32;
-        let viewport_signature = (window.viewport_size(), px(if overflow{1.}else{0.}), dpi_key);
+        let style_sig = match player_style {
+            NowPlayingPlayerStyle::Classic => 0.0,
+            NowPlayingPlayerStyle::Overflow => 1.0,
+            NowPlayingPlayerStyle::Vinyl => 2.0,
+        };
+        let viewport_signature = (window.viewport_size(), px(style_sig), dpi_key);
         let geometry_changed = self.lyric_viewport_signature != Some(viewport_signature);
         if geometry_changed {
             if self.lyric_edge <= px(0.0) {
                 let measured = self.list_state.viewport_bounds().size.height;
-                self.lyric_edge = lyric_edge_margin(if measured > px(0.0) { measured } else { px(if overflow{(lyric_bounds.h-28.).max(0.)}else{cl.lyrics_height}) });
+                let fallback_h = if overflow {
+                    (lyric_bounds.h - 28.0).max(0.0)
+                } else if vinyl {
+                    vinyl_bounds.h
+                } else {
+                    cl.lyrics_height
+                };
+                self.lyric_edge = lyric_edge_margin(if measured > px(0.0) { measured } else { px(fallback_h) });
             }
             self.lyric_viewport_signature = Some(viewport_signature);
             self.scroll_follow.cancel();
@@ -1327,13 +1707,25 @@ impl Render for ClassicLyricsView {
                             .flex_col()
                             .child(
                                 if draw_words {
+                                    let halo_color = (lyric_options.glow_style
+                                        == meliora_settings::interface::LyricGlowStyle::ThemeAccent)
+                                        .then(|| {
+                                            meliora_ui_core::canvas_background::cover_palette(cx)
+                                                .map(|p| p.lyric_glow)
+                                        })
+                                        .flatten();
                                     lyric_flow_align(div(), lyric_options.alignment)
                                         .w_full()
                                         .flex()
                                         .flex_wrap()
-                                        .children(crate::ui::lyrics::karaoke::word_elements(
-                                            &line.words, this.karaoke_clock.position(), text_color, emphasis,
-                                            !reduced_motion, lyric_options.karaoke,
+                                        .children(crate::ui::lyrics::karaoke::word_elements_with_halo(
+                                            &line.words,
+                                            this.karaoke_clock.position(),
+                                            text_color,
+                                            halo_color,
+                                            emphasis,
+                                            !reduced_motion,
+                                            lyric_options.karaoke,
                                         ))
                                         .into_any_element()
                                 } else {
@@ -1418,9 +1810,15 @@ impl Render for ClassicLyricsView {
         };
 
         let layout = compute_classic_layout(window.viewport_size().width.as_f32(), window.viewport_size().height.as_f32());
+        let (host_x, host_y, host_w, host_h) = if overflow {
+            (lyric_bounds.x, lyric_bounds.y + 14.0, lyric_bounds.w, (lyric_bounds.h - 28.0).max(0.0))
+        } else if vinyl {
+            (vinyl_bounds.x, vinyl_bounds.y, vinyl_bounds.w, vinyl_bounds.h)
+        } else {
+            (layout.lyrics_x, layout.lyrics_y, layout.lyrics_width, layout.lyrics_height)
+        };
         let menu = self.lyric_menu.and_then(|(x, y, started, open)| {
-            let (lw,lh)=if overflow{(lyric_bounds.w,(lyric_bounds.h-28.).max(0.))}else{(layout.lyrics_width,layout.lyrics_height)};
-            let (x, y, width, height) = lyric_context::placement(lw,lh,x,y);
+            let (x, y, width, height) = lyric_context::placement(host_w, host_h, x, y);
             let duration = |ms| crate::ui::util::motion_duration_ms(cx,ms).max(1) as f32;
             let age = started.elapsed().as_secs_f32() * 1000.;
             let alpha_t = if reduced_motion {1.} else {(age/duration(if open {170}else{120})).clamp(0.,1.)};
@@ -1454,7 +1852,7 @@ impl Render for ClassicLyricsView {
                 })
             } else {lyric_context::content(cx,false,|_,_,_|{})};
             let card=div().id("classic-lyric-context-menu").absolute()
-                .left(px(layout.lyrics_x+x)).top(px(layout.lyrics_y+y))
+                .left(px(host_x+x)).top(px(host_y+y))
                 .w(px(width*scale)).h(px(height*scale)).rounded(px(18.*scale))
                 .opacity(alpha).border_1().border_color(border)
                 .backdrop_filter(meliora_ui_core::glass::Material::Popover.filters())
@@ -1497,8 +1895,8 @@ impl Render for ClassicLyricsView {
                     if !this.lyric_menu.is_some_and(|(_,_,_,open)|open) {
                         this.lyric_menu_return_focus=window.focused(cx);
                     }
-                    this.lyric_menu=Some((pos.x.as_f32()-layout.lyrics_x,
-                        pos.y.as_f32()-layout.lyrics_y, Instant::now(), true));
+                    this.lyric_menu=Some((pos.x.as_f32()-host_x,
+                        pos.y.as_f32()-host_y, Instant::now(), true));
                     this.lyric_menu_focus.focus(window,cx);
                     cx.notify();
                 }
@@ -1591,8 +1989,10 @@ pub struct ImmersiveView {
     /// 漂移。
     backdrop_layers: [Option<BackdropLayer>; 2],
     ambient_palettes: [Option<[Rgba; 3]>; 2],
+    cover_palettes: [Option<CoverPalette>; 2],
     ambient_field: Entity<AmbientField>,
     background_style: NowPlayingBackgroundStyle,
+    disc_motion: crate::ui::controls::disc_motion::DiscMotion,
     /// 当前背景所在的槽位 index（0/1），每次晋升翻转。
     backdrop_active: usize,
     /// 背景元素 id 代数：仅在晋升时递增（新图进入槽位时取下一代号）。
@@ -1784,6 +2184,7 @@ impl ImmersiveView {
                 }
                 if next_style!=this.player_style {
                     this.player_style=next_style;
+                    this.disc_motion.reset();
                     this.overflow_hide_task=None;
                     this.overflow_controls.update(cx,|s,cx|{s.reset();cx.notify();});
                     if this.active {
@@ -1969,8 +2370,10 @@ impl ImmersiveView {
                 backdrop_key: None,
                 backdrop_layers: [None, None],
                 ambient_palettes: [None, None],
+                cover_palettes: [None, None],
                 ambient_field,
                 background_style,
+                disc_motion: crate::ui::controls::disc_motion::DiscMotion::default(),
                 backdrop_active: 0,
                 backdrop_gen: 0,
                 backdrop_target: None,
@@ -2130,6 +2533,10 @@ impl ImmersiveView {
     pub(super) fn uses_overflow(&self)->bool {
         self.stage_mode==ImmersiveStageMode::Classic && self.player_style==NowPlayingPlayerStyle::Overflow
     }
+    pub(super) fn uses_vinyl(&self) -> bool {
+        self.stage_mode == ImmersiveStageMode::Classic
+            && self.player_style == NowPlayingPlayerStyle::Vinyl
+    }
     fn clear_dynamic_poster_backdrop(&mut self) {
         if let Some((_, old)) = self.dynamic_poster_backdrop.take() {
             queue_orphan_tile_drop(old);
@@ -2152,6 +2559,7 @@ impl ImmersiveView {
         self.backdrop_key=None;self.backdrop_task=None;
         if let Some(task)=self.prefetch_task.take(){task.abort();}
         self.prefetched_art=None;self.backdrop_layers=[None,None];self.ambient_palettes=[None,None];
+        self.cover_palettes = [None, None];
         self.backdrop_fade_started=None;
         self.backdrop_artwork_revision=0;
         self.backdrop_dynamic_revision=0;
@@ -2284,6 +2692,7 @@ impl ImmersiveView {
         self.backdrop_task = None;
         self.backdrop_layers = [None, None];
         self.ambient_palettes = [None, None];
+        self.cover_palettes = [None, None];
         self.backdrop_fade_started = None;
         self.backdrop_artwork_revision = 0;
         self.backdrop_dynamic_revision = 0;
@@ -2310,6 +2719,7 @@ impl ImmersiveView {
         self.set_active(visible,cx);
         if !visible || hide_cover {
             self.dynamic_cover.suspend(cx);
+            self.disc_motion.reset();
         }
         if self.cover_in_transition != hide_cover {
             self.cover_in_transition=hide_cover;
@@ -2322,6 +2732,16 @@ impl ImmersiveView {
         let l=compute_classic_layout(w,h);
         if self.uses_overflow(){let r=overflow_layout::layout(w,h,l.control_scale).artwork;
             return Some(super::now_playing_morph::Frame::new(r.x,r.y,r.w,r.h,0.));}
+        if self.uses_vinyl() {
+            let v = vinyl_layout::layout(w, h, l.control_scale);
+            return Some(super::now_playing_morph::Frame::new(
+                v.disc_cx - v.cover_radius,
+                v.disc_cy - v.cover_radius,
+                v.cover_radius * 2.0,
+                v.cover_radius * 2.0,
+                v.cover_radius,
+            ));
+        }
         Some(super::now_playing_morph::Frame::new(
             l.panel_x+(l.controls_width-l.cover_size)*0.5,l.panel_y,
             l.cover_size,l.cover_size,l.cover_corner_radius))
@@ -2396,6 +2816,7 @@ impl ImmersiveView {
             self.backdrop_key = None;
             self.backdrop_layers = [None, None];
             self.ambient_palettes = [None, None];
+            self.cover_palettes = [None, None];
             self.backdrop_fade_started = None;
             self.backdrop_artwork_revision = 0;
             self.backdrop_dynamic_revision = 0;
@@ -2424,6 +2845,7 @@ impl ImmersiveView {
 
     fn deactivate(&mut self, cx: &mut Context<Self>) {
         self.dynamic_cover.reset(cx);
+        self.disc_motion.reset();
         if self.stage_mode==ImmersiveStageMode::Original {self.stage_mode=ImmersiveStageMode::Classic;self.original_stage.reset(cx);let pref=cx.global::<SettingsGlobal>().model.read(cx).interface.now_playing_background;self.set_background_style(if self.uses_overflow(){NowPlayingBackgroundStyle::BlurredArtwork}else{pref},cx);}
         self.reset_comments(cx);
         self.favorite_popup.update(cx,|popup,cx|popup.reset(cx));
@@ -2442,6 +2864,7 @@ impl ImmersiveView {
         }
         self.backdrop_layers[1 - self.backdrop_active] = None;
         self.ambient_palettes[1 - self.backdrop_active] = None;
+        self.cover_palettes[1 - self.backdrop_active] = None;
         self.backdrop_pending_arm = false;
         self.backdrop_fade_started = None;
         self.prefetched_art = None;
@@ -2812,38 +3235,42 @@ impl ImmersiveView {
         let incoming = 1 - outgoing;
         self.backdrop_layers[incoming] = None;
         self.ambient_palettes[incoming] = None;
+        self.cover_palettes[incoming] = None;
         self.backdrop_key = None;
         self.backdrop_artwork_revision = 0;
         self.backdrop_dynamic_revision = 0;
         self.clear_dynamic_poster_backdrop();
         self.backdrop_active = incoming;
-        if reduced_motion_enabled(cx) || (self.backdrop_layers[outgoing].is_none() && self.ambient_palettes[outgoing].is_none()) {
+        if reduced_motion_enabled(cx)
+            || (self.backdrop_layers[outgoing].is_none()
+                && self.ambient_palettes[outgoing].is_none()
+                && self.cover_palettes[outgoing].is_none())
+        {
             self.backdrop_layers[outgoing] = None;
             self.ambient_palettes[outgoing] = None;
+            self.cover_palettes[outgoing] = None;
             self.backdrop_fade_started = None;
         } else {
             self.backdrop_fade_started = Some(Instant::now());
         }
+        meliora_ui_core::canvas_background::set_cover_palette(cx, None);
         cx.notify();
     }
 
     fn arm_backdrop(&mut self, cx: &mut Context<Self>) {
-        if self.background_style == NowPlayingBackgroundStyle::SolidMaterial {
-            self.backdrop_task = None;
-            self.backdrop_key = None;
-            self.backdrop_layers = [None,None];
-            self.ambient_palettes = [None,None];
-            self.backdrop_fade_started = None;
-            self.backdrop_artwork_revision = 0;
-            self.backdrop_dynamic_revision = 0;
-            self.clear_dynamic_poster_backdrop();
-            return;
-        }
-        // 设备像素目标尺寸由沉浸页 render 提供（activate 早于首个
-        // render，先挂起，render 里补布防）。
-        let Some((target_w, target_h)) = self.backdrop_target else {
-            self.backdrop_pending_arm = true;
-            return;
+        let palette_only = matches!(
+            self.background_style,
+            NowPlayingBackgroundStyle::DynamicFlow | NowPlayingBackgroundStyle::SolidMaterial
+        );
+        // 设备像素目标尺寸由沉浸页 render 提供（activate 早于首个 render，
+        // 仅 BlurredArtwork 需要精确设备尺寸；DynamicFlow / SolidMaterial 只取 128px 调色板）。
+        let (target_w, target_h) = match self.backdrop_target {
+            Some(target) => target,
+            None if palette_only => (128, 128),
+            None => {
+                self.backdrop_pending_arm = true;
+                return;
+            }
         };
         self.backdrop_pending_arm = false;
         let key = self.image_key.clone();
@@ -2893,26 +3320,30 @@ impl ImmersiveView {
 
         // Synchronous Frame-0 promotion when DynamicCoverHub has a decoded poster frame.
         if let Some(ready) = dyn_ready {
-            let ambient = self.background_style == NowPlayingBackgroundStyle::DynamicFlow;
-            if ambient {
-                if let Some(palette) = ambient_cover_palette(&ready.poster_frame) {
+            let detail_palette = extract_detail_palette(&ready.poster_frame);
+            if palette_only {
+                if let Some(cover_pal) = detail_palette {
                     self.clear_dynamic_poster_backdrop();
-                    let had_visible = self.ambient_palettes[self.backdrop_active].is_some();
+                    let had_visible = self.cover_palettes[self.backdrop_active].is_some()
+                        || self.ambient_palettes[self.backdrop_active].is_some();
                     let incoming = 1 - self.backdrop_active;
                     self.backdrop_active = incoming;
                     if reduced || !had_visible {
                         self.backdrop_layers[1 - incoming] = None;
                         self.ambient_palettes[1 - incoming] = None;
+                        self.cover_palettes[1 - incoming] = None;
                         self.backdrop_fade_started = None;
                     } else {
                         self.backdrop_fade_started = Some(Instant::now());
                     }
                     self.backdrop_gen += 1;
                     self.backdrop_layers[incoming] = None;
-                    self.ambient_palettes[incoming] = Some(palette);
+                    self.ambient_palettes[incoming] = Some(cover_pal.flow_palette);
+                    self.cover_palettes[incoming] = Some(cover_pal);
                     self.backdrop_key = key;
                     self.backdrop_artwork_revision = art_rev;
                     self.backdrop_dynamic_revision = dyn_rev;
+                    meliora_ui_core::canvas_background::set_cover_palette(cx, Some(cover_pal));
                     cx.notify();
                     return;
                 }
@@ -2924,13 +3355,15 @@ impl ImmersiveView {
                 if reduced || !had_visible {
                     self.backdrop_layers[1 - incoming] = None;
                     self.ambient_palettes[1 - incoming] = None;
+                    self.cover_palettes[1 - incoming] = None;
                     self.backdrop_fade_started = None;
                 } else {
                     self.backdrop_fade_started = Some(Instant::now());
                 }
                 self.backdrop_gen += 1;
                 self.backdrop_layers[incoming] = None;
-                self.ambient_palettes[incoming] = None;
+                self.ambient_palettes[incoming] = detail_palette.map(|p| p.flow_palette);
+                self.cover_palettes[incoming] = detail_palette;
                 if let Some((_, old)) = self
                     .dynamic_poster_backdrop
                     .replace((dyn_rev, ready.poster_frame.clone()))
@@ -2941,6 +3374,7 @@ impl ImmersiveView {
                 self.backdrop_key = key;
                 self.backdrop_artwork_revision = art_rev;
                 self.backdrop_dynamic_revision = dyn_rev;
+                meliora_ui_core::canvas_background::set_cover_palette(cx, detail_palette);
                 cx.notify();
                 return;
             }
@@ -2949,70 +3383,86 @@ impl ImmersiveView {
         let Some(key) = key else {
             // A coverless song should transition to the neutral optical
             // palette rather than snap out of a still-visible colour field.
-            if self.background_style==NowPlayingBackgroundStyle::DynamicFlow
-                && self.ambient_palettes[self.backdrop_active].is_some(){
+            if palette_only
+                && (self.ambient_palettes[self.backdrop_active].is_some()
+                    || self.cover_palettes[self.backdrop_active].is_some())
+            {
                 self.fade_backdrop_to_empty(cx);
                 return;
             }
             self.backdrop_key = None;
             self.backdrop_layers = [None, None];
             self.ambient_palettes = [None, None];
+            self.cover_palettes = [None, None];
             self.backdrop_fade_started = None;
             self.backdrop_artwork_revision = 0;
             self.backdrop_dynamic_revision = 0;
             self.clear_dynamic_poster_backdrop();
+            meliora_ui_core::canvas_background::set_cover_palette(cx, None);
             return;
         };
         let pool = cx.global::<Pool>().0.clone();
         let armed_key = key.clone();
-        let ambient = self.background_style == NowPlayingBackgroundStyle::DynamicFlow;
 
         // Synchronous Frame-0 promotion when the exact backdrop is already in
-        // BACKDROP_CACHE (or when DynamicFlow can sample the live cover snapshot).
-        if !ambient && backdrop_cache_contains(&key, target_w, target_h) {
+        // BACKDROP_CACHE (or when DynamicFlow / SolidMaterial can sample the live cover snapshot).
+        if !palette_only && backdrop_cache_contains(&key, target_w, target_h) {
             self.clear_dynamic_poster_backdrop();
+            let detail_palette = self
+                .artwork_snapshot
+                .for_current_track(&key, current_track_path.as_deref())
+                .and_then(|frame| extract_detail_palette(&frame));
             let had_visible = self.backdrop_layers[self.backdrop_active].is_some();
             let incoming = 1 - self.backdrop_active;
             self.backdrop_active = incoming;
             if reduced || !had_visible {
                 self.backdrop_layers[1 - incoming] = None;
                 self.ambient_palettes[1 - incoming] = None;
+                self.cover_palettes[1 - incoming] = None;
                 self.backdrop_fade_started = None;
             } else {
                 self.backdrop_fade_started = Some(Instant::now());
             }
             self.backdrop_gen += 1;
             self.backdrop_layers[incoming] = Some((key.clone(), self.backdrop_gen, (target_w, target_h)));
-            self.ambient_palettes[incoming] = None;
+            self.ambient_palettes[incoming] = detail_palette.map(|p| p.flow_palette);
+            self.cover_palettes[incoming] = detail_palette;
             self.backdrop_key = Some(key);
             self.backdrop_artwork_revision = art_rev;
             self.backdrop_dynamic_revision = 0;
+            if detail_palette.is_some() {
+                meliora_ui_core::canvas_background::set_cover_palette(cx, detail_palette);
+            }
             cx.notify();
             return;
         }
-        if ambient {
+        if palette_only {
             if let Some(frame) = self
                 .artwork_snapshot
                 .for_current_track(&key, current_track_path.as_deref())
-                && let Some(palette) = ambient_cover_palette(&frame)
+                && let Some(cover_pal) = extract_detail_palette(&frame)
             {
                 self.clear_dynamic_poster_backdrop();
-                let had_visible = self.ambient_palettes[self.backdrop_active].is_some();
+                let had_visible = self.cover_palettes[self.backdrop_active].is_some()
+                    || self.ambient_palettes[self.backdrop_active].is_some();
                 let incoming = 1 - self.backdrop_active;
                 self.backdrop_active = incoming;
                 if reduced || !had_visible {
                     self.backdrop_layers[1 - incoming] = None;
                     self.ambient_palettes[1 - incoming] = None;
+                    self.cover_palettes[1 - incoming] = None;
                     self.backdrop_fade_started = None;
                 } else {
                     self.backdrop_fade_started = Some(Instant::now());
                 }
                 self.backdrop_gen += 1;
                 self.backdrop_layers[incoming] = None;
-                self.ambient_palettes[incoming] = Some(palette);
+                self.ambient_palettes[incoming] = Some(cover_pal.flow_palette);
+                self.cover_palettes[incoming] = Some(cover_pal);
                 self.backdrop_key = Some(key);
                 self.backdrop_artwork_revision = art_rev;
                 self.backdrop_dynamic_revision = 0;
+                meliora_ui_core::canvas_background::set_cover_palette(cx, Some(cover_pal));
                 cx.notify();
                 return;
             }
@@ -3028,7 +3478,7 @@ impl ImmersiveView {
                     // 缓存命中（预取/回跳）不产生新解码，直接绕过背压阀门：
                     // 连跳时阀门按 1s/套排水（2026-11-04 决议），不能把已经渲
                     // 染好的下一首也拖住（"换了歌还是之前的图"的主因）。
-                    let cached = ambient || backdrop_cache_contains(&key, target_w, target_h);
+                    let cached = palette_only || backdrop_cache_contains(&key, target_w, target_h);
                     if !cached && !backdrop_decode_allowed() {
                         cx.background_executor().timer(BACKDROP_RETRY).await;
                         let still = this
@@ -3051,8 +3501,8 @@ impl ImmersiveView {
                             // 之后只做一次 Lanczos 裁剪重采样。
                             let bound = (target_w.max(target_h) * 5 / 4).clamp(2048, 3200);
                             async move {
-                                if ambient {
-                                    // Palette only: no full-window artwork texture is allocated for dynamic flow.
+                                if palette_only {
+                                    // Palette only: no full-window artwork texture is allocated for dynamic flow or solid material.
                                     key.retrieve(pool, 128, ImageCacheMode::RenderCache).await
                                 } else {
                                     key.retrieve(pool, bound, ImageCacheMode::Backdrop(Some((target_w, target_h)))).await
@@ -3099,23 +3549,26 @@ impl ImmersiveView {
                     if !promote {
                         return;
                     }
-                    let palette = if ambient {
-                        match &decoded {
-                            Ok(Ok(Some(image))) => ambient_cover_palette(image),
-                            _ => None,
-                        }
-                    } else { None };
+                    let detail_palette = match &decoded {
+                        Ok(Ok(Some(image))) => extract_detail_palette(image),
+                        _ => None,
+                    };
                     this.update(cx, |this, cx| {
+                        let current_palette_only = matches!(
+                            this.background_style,
+                            NowPlayingBackgroundStyle::DynamicFlow
+                                | NowPlayingBackgroundStyle::SolidMaterial
+                        );
                         if !this.is_showing(&key, track_epoch)
                             || local_artwork_revision() != art_rev
-                            || (this.background_style == NowPlayingBackgroundStyle::DynamicFlow) != ambient
-                            || this.background_style == NowPlayingBackgroundStyle::SolidMaterial
+                            || current_palette_only != palette_only
                         {
                             return;
                         }
                         let reduced_motion = reduced_motion_enabled(cx);
-                        let had_visible_backdrop = if ambient {
-                            this.ambient_palettes[this.backdrop_active].is_some()
+                        let had_visible_backdrop = if palette_only {
+                            this.cover_palettes[this.backdrop_active].is_some()
+                                || this.ambient_palettes[this.backdrop_active].is_some()
                         } else {
                             this.dynamic_poster_backdrop.is_some()
                                 || this.backdrop_layers[this.backdrop_active].is_some()
@@ -3130,18 +3583,23 @@ impl ImmersiveView {
                         if reduced_motion || !had_visible_backdrop {
                             this.backdrop_layers[1 - incoming] = None;
                             this.ambient_palettes[1 - incoming] = None;
+                            this.cover_palettes[1 - incoming] = None;
                             this.backdrop_fade_started = None;
                         } else {
                             this.backdrop_fade_started = Some(Instant::now());
                         }
                         this.backdrop_gen += 1;
-                        this.backdrop_layers[incoming] = if ambient { None } else {
+                        this.backdrop_layers[incoming] = if palette_only {
+                            None
+                        } else {
                             Some((key.clone(), this.backdrop_gen, (target_w, target_h)))
                         };
-                        this.ambient_palettes[incoming] = palette;
+                        this.ambient_palettes[incoming] = detail_palette.map(|p| p.flow_palette);
+                        this.cover_palettes[incoming] = detail_palette;
                         this.backdrop_key = Some(key);
                         this.backdrop_artwork_revision = art_rev;
                         this.backdrop_dynamic_revision = 0;
+                        meliora_ui_core::canvas_background::set_cover_palette(cx, detail_palette);
                         cx.notify();
                     })
                     .ok();
@@ -3244,10 +3702,11 @@ impl ImmersiveView {
     }
 
     fn needs_animation_frame(&self) -> bool {
-        // The ambient field is independently animated and retains only
-        // three colours, not a retiring GPU texture. Never schedule the
-        // whole detail page solely for its colour transition.
-        (self.background_style!=NowPlayingBackgroundStyle::DynamicFlow && self.backdrop_fade_started.is_some())
+        // The ambient field (DynamicFlow / SolidMaterial) is independently animated
+        // and retains only palette colours, not a retiring GPU texture. Never schedule
+        // the whole detail page solely for its colour transition.
+        (self.background_style == NowPlayingBackgroundStyle::BlurredArtwork
+            && self.backdrop_fade_started.is_some())
             || self.has_active_lyric_animation()
     }
 
@@ -3270,6 +3729,7 @@ impl ImmersiveView {
             self.backdrop_fade_started = None;
             self.backdrop_layers[1 - self.backdrop_active] = None;
             self.ambient_palettes[1 - self.backdrop_active] = None;
+            self.cover_palettes[1 - self.backdrop_active] = None;
         }
         if self.needs_animation_frame() {
             self.schedule_frame(window, cx);
@@ -3749,7 +4209,7 @@ impl ImmersiveView {
 
     #[allow(clippy::too_many_arguments)]
     fn render_classic_stage(
-        &self,
+        &mut self,
         viewport_w: f32,
         viewport_h: f32,
         volume: f64,
@@ -3762,13 +4222,42 @@ impl ImmersiveView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut layout = compute_classic_layout(viewport_w, viewport_h);
-        let overflow=self.uses_overflow();
-        let geo=overflow_layout::layout(viewport_w,viewport_h,layout.control_scale);
-        let reduced=crate::ui::util::reduced_motion_enabled(cx);
-        let (controls_alpha,moving)=if overflow{self.overflow_controls.read(cx).alpha(Instant::now(),reduced)}else{(1.,false)};
-        if moving{window.request_animation_frame();}
-        let knob_ms=if reduced{0}else{crate::ui::util::motion_duration_ms(cx,120)};
-        let dark=cx.global::<Theme>().text.red>0.5;
+        let overflow = self.uses_overflow();
+        let vinyl = self.uses_vinyl();
+        let geo = overflow_layout::layout(viewport_w, viewport_h, layout.control_scale);
+        let v = vinyl_layout::layout(viewport_w, viewport_h, layout.control_scale);
+        let reduced = crate::ui::util::reduced_motion_enabled(cx);
+        let (controls_alpha, moving) = if overflow {
+            self.overflow_controls.read(cx).alpha(Instant::now(), reduced)
+        } else {
+            (1., false)
+        };
+        if moving {
+            window.request_animation_frame();
+        }
+        let knob_ms = if reduced {
+            0
+        } else {
+            crate::ui::util::motion_duration_ms(cx, 120)
+        };
+        let dark = cx.global::<Theme>().text.red > 0.5;
+        let active_palette = self.cover_palettes[self.backdrop_active]
+            .or_else(|| meliora_ui_core::canvas_background::cover_palette(cx));
+        let accent = active_palette
+            .map(|p| p.accent_dark)
+            .unwrap_or_else(|| meliora_ui_core::canvas_background::theme_accent(cx, true));
+        let accent_fill = lerp_color(accent, Rgba::new(1.0, 1.0, 1.0, 1.0), 0.14);
+        let accent_btn_bg = active_palette
+            .map(|p| lerp_color(p.accent_light, p.accent_dark, 0.40))
+            .unwrap_or(accent);
+        let accent_btn_lum = 0.2126 * accent_btn_bg.red
+            + 0.7152 * accent_btn_bg.green
+            + 0.0722 * accent_btn_bg.blue;
+        let accent_btn_icon = if accent_btn_lum > 0.58 {
+            Rgba::new(0.08, 0.10, 0.14, 0.96)
+        } else {
+            Rgba::new(1.0, 1.0, 1.0, 1.0)
+        };
         if overflow {
             // Existing Classic geometry remains unchanged. Overflow transport
             // has the whole viewport, so use the original uncompressed frameless scale.
@@ -3778,6 +4267,11 @@ impl ImmersiveView {
             layout.transport_gap = 10. * layout.control_scale;
             layout.title_action_size = 32.;
             layout.volume_height = geo.volume.h;
+        } else if vinyl {
+            layout.mode_button_size = v.arc_buttons[0].size;
+            layout.skip_button_size = v.arc_buttons[1].size;
+            layout.play_button_size = v.arc_buttons[2].size;
+            layout.title_action_size = v.action_button_size;
         }
         let state = *self.playback_state.read(cx);
         let has_current_track =
@@ -3819,7 +4313,313 @@ impl ImmersiveView {
             .as_ref()
             .map(|t| t.get_path().clone());
         let cover_placeholder_size = (layout.cover_size * 0.28).clamp(24.0, 84.0);
-        let artwork = if overflow {
+        let artwork = if vinyl {
+            let disc_state = self
+                .disc_motion
+                .sample(Instant::now(), !reduced && !self.cover_in_transition, playing);
+            let (disc_angle, disc_animating) = disc_state.unwrap_or((0.0, false));
+            if disc_animating {
+                window.request_animation_frame();
+            }
+            let disc_d = v.disc_radius * 2.0;
+            let cover_d = v.cover_radius * 2.0;
+            let cover_inset = v.disc_radius - v.cover_radius;
+            let xlarge_bound = ((cover_d * window.scale_factor()).ceil().max(512.0) as u32)
+                .next_power_of_two()
+                .clamp(512, 2048);
+            let halo_primary = active_palette.map_or(accent, |p| p.accent_dark);
+            let halo_secondary = active_palette.map_or(accent_fill, |p| {
+                lerp_color(p.flow_palette[2], p.accent_dark, 0.35)
+            });
+            // Two orbiting luminous theme lobes underneath the vinyl disc so the
+            // ambient aura visibly rotates and breathes with the spinning record.
+            let lobe_angle_a = disc_angle * 0.85;
+            let lobe_angle_b = lobe_angle_a + std::f32::consts::PI;
+            let orbit_r = v.disc_radius * 0.28;
+            let lobe_d = v.disc_radius * 1.18;
+            let lobe_ax = v.disc_cx + orbit_r * lobe_angle_a.cos() - lobe_d * 0.5;
+            let lobe_ay = v.disc_cy + orbit_r * lobe_angle_a.sin() - lobe_d * 0.5;
+            let lobe_bx = v.disc_cx + orbit_r * lobe_angle_b.cos() - lobe_d * 0.5;
+            let lobe_by = v.disc_cy + orbit_r * lobe_angle_b.sin() - lobe_d * 0.5;
+            let disc_r = v.disc_radius;
+            let cover_r = v.cover_radius;
+            let sheen_angle = disc_angle * 0.40;
+            let spindle_outer = (disc_r * 0.125).clamp(14.0, 22.0);
+            let spindle_inner = (spindle_outer * 0.40).clamp(5.0, 8.0);
+            let vinyl_canvas = canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let cx_px = bounds.origin.x.as_f32() + bounds.size.width.as_f32() * 0.5;
+                    let cy_px = bounds.origin.y.as_f32() + bounds.size.height.as_f32() * 0.5;
+                    // Matte black vinyl disc base + dark metallic rim
+                    window.paint_quad(gpui::quad(
+                        bounds,
+                        gpui::Corners::all(px(disc_r)),
+                        Rgba::new(0.055, 0.060, 0.075, 0.985),
+                        gpui::Edges::all(px(1.5)),
+                        Rgba::new(1.0, 1.0, 1.0, 0.16),
+                        gpui::BorderStyle::Solid,
+                    ));
+                    // Subtle recessed groove band ring
+                    let band_r = disc_r - 5.0;
+                    window.paint_quad(gpui::quad(
+                        gpui::Bounds {
+                            origin: point(px(cx_px - band_r), px(cy_px - band_r)),
+                            size: gpui::size(px(band_r * 2.0), px(band_r * 2.0)),
+                        },
+                        gpui::Corners::all(px(band_r)),
+                        Rgba::new(0.035, 0.038, 0.048, 0.95),
+                        gpui::Edges::all(px(1.0)),
+                        Rgba::new(1.0, 1.0, 1.0, 0.06),
+                        gpui::BorderStyle::Solid,
+                    ));
+                    // 10 concentric fine vinyl micro-grooves
+                    let groove_inner = cover_r + 7.0;
+                    let groove_outer = disc_r - 8.0;
+                    let groove_span = (groove_outer - groove_inner).max(6.0);
+                    for i in 0..10 {
+                        let t = i as f32 / 9.0;
+                        let r = groove_inner + groove_span * t;
+                        let alpha = if i % 2 == 0 { 0.055 } else { 0.032 };
+                        paint_circular_arc(
+                            window,
+                            cx_px,
+                            cy_px,
+                            r,
+                            0.0,
+                            std::f32::consts::TAU,
+                            72,
+                            0.9,
+                            Rgba::new(1.0, 1.0, 1.0, alpha),
+                        );
+                    }
+                    // Rotating anisotropic specular sheen across the black vinyl grooves
+                    let mid_r = (groove_inner + groove_outer) * 0.5;
+                    let band_w = (groove_outer - groove_inner).max(8.0);
+                    for base_offset in [0.0f32, std::f32::consts::PI] {
+                        let start_a = sheen_angle + base_offset - 0.55;
+                        paint_circular_arc(
+                            window,
+                            cx_px,
+                            cy_px,
+                            mid_r,
+                            start_a,
+                            1.10,
+                            24,
+                            band_w * 0.72,
+                            Rgba::new(1.0, 1.0, 1.0, 0.035),
+                        );
+                        paint_circular_arc(
+                            window,
+                            cx_px,
+                            cy_px,
+                            mid_r,
+                            start_a + 0.24,
+                            0.58,
+                            16,
+                            band_w * 0.55,
+                            Rgba::new(1.0, 1.0, 1.0, 0.060),
+                        );
+                        paint_circular_arc(
+                            window,
+                            cx_px,
+                            cy_px,
+                            mid_r,
+                            start_a + 0.42,
+                            0.24,
+                            10,
+                            band_w * 0.40,
+                            Rgba::new(
+                                halo_primary.red * 0.45 + 0.55,
+                                halo_primary.green * 0.45 + 0.55,
+                                halo_primary.blue * 0.45 + 0.55,
+                                0.075,
+                            ),
+                        );
+                    }
+                    // Crisp inner label border ring
+                    paint_circular_arc(
+                        window,
+                        cx_px,
+                        cy_px,
+                        cover_r + 2.0,
+                        0.0,
+                        std::f32::consts::TAU,
+                        64,
+                        1.6,
+                        Rgba::new(1.0, 1.0, 1.0, 0.14),
+                    );
+                },
+            )
+            .size_full();
+
+            div()
+                .absolute()
+                .inset_0()
+                // Orbiting theme-colored glow lobe A
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(lobe_ax))
+                        .top(px(lobe_ay))
+                        .size(px(lobe_d))
+                        .rounded_full()
+                        .bg(Rgba::new(halo_primary.red, halo_primary.green, halo_primary.blue, 0.01))
+                        .shadow(vec![
+                            gpui::BoxShadow::new(
+                                px(0.0),
+                                px(0.0),
+                                Rgba::new(halo_primary.red, halo_primary.green, halo_primary.blue, 0.46)
+                                    .into_color(),
+                            )
+                            .blur_radius(px((disc_r * 0.48).clamp(44.0, 96.0)))
+                            .spread_radius(px((disc_r * 0.08).clamp(6.0, 18.0))),
+                        ]),
+                )
+                // Orbiting theme-colored glow lobe B
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(lobe_bx))
+                        .top(px(lobe_by))
+                        .size(px(lobe_d))
+                        .rounded_full()
+                        .bg(Rgba::new(
+                            halo_secondary.red,
+                            halo_secondary.green,
+                            halo_secondary.blue,
+                            0.01,
+                        ))
+                        .shadow(vec![
+                            gpui::BoxShadow::new(
+                                px(0.0),
+                                px(0.0),
+                                Rgba::new(
+                                    halo_secondary.red,
+                                    halo_secondary.green,
+                                    halo_secondary.blue,
+                                    0.38,
+                                )
+                                .into_color(),
+                            )
+                            .blur_radius(px((disc_r * 0.44).clamp(40.0, 88.0)))
+                            .spread_radius(px((disc_r * 0.06).clamp(4.0, 14.0))),
+                        ]),
+                )
+                // Main matte black vinyl record with circular GPU-rotated cover & spindle
+                .child(
+                    div()
+                        .id("vinyl-np-disc-body")
+                        .absolute()
+                        .left(px(v.disc_cx - v.disc_radius))
+                        .top(px(v.disc_cy - v.disc_radius))
+                        .size(px(disc_d))
+                        .rounded_full()
+                        .shadow(vec![
+                            gpui::BoxShadow::new(
+                                px(0.0),
+                                px(12.0),
+                                Rgba::new(0.0, 0.0, 0.0, 0.56).into_color(),
+                            )
+                            .blur_radius(px(30.0))
+                            .spread_radius(px(-2.0)),
+                            gpui::BoxShadow::new(
+                                px(0.0),
+                                px(0.0),
+                                Rgba::new(halo_primary.red, halo_primary.green, halo_primary.blue, 0.28)
+                                    .into_color(),
+                            )
+                            .blur_radius(px(22.0))
+                            .spread_radius(px(2.0)),
+                        ])
+                        .child(vinyl_canvas)
+                        // Circular album cover nested inside the vinyl center
+                        .child(
+                            div()
+                                .id("vinyl-np-cover-slot")
+                                .absolute()
+                                .left(px(cover_inset))
+                                .top(px(cover_inset))
+                                .size(px(cover_d))
+                                .rounded_full()
+                                .overflow_hidden()
+                                .opacity(if self.cover_in_transition { 0.0 } else { 1.0 })
+                                .bg(gpui::rgb(0x28323e))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    icon(MUSIC)
+                                        .size(px((cover_d * 0.28).clamp(24.0, 64.0)))
+                                        .text_color(gpui::rgba(0xffffffd0)),
+                                )
+                                .when_some(image_key.clone(), |el, key| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .rounded_full()
+                                            .overflow_hidden()
+                                            .child(
+                                                managed_image(("vinyl-np-art", image_gen), key.clone())
+                                                    .fallback_frame(self.artwork_snapshot.for_current_track(
+                                                        &key,
+                                                        current_track_path.as_deref(),
+                                                    ))
+                                                    .capture_current(self.artwork_snapshot.clone())
+                                                    .thumb_max(xlarge_bound)
+                                                    .size_full()
+                                                    .rounded_full()
+                                                    .object_fit(ObjectFit::Cover)
+                                                    .disc_texture(disc_angle, disc_animating),
+                                            ),
+                                    )
+                                })
+                                .when_some(
+                                    dynamic_cover_frame.filter(|_| !self.cover_in_transition),
+                                    |el, frame| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .rounded_full()
+                                                .overflow_hidden()
+                                                .child(
+                                                    gpui::img(frame)
+                                                        .size_full()
+                                                        .rounded_full()
+                                                        .object_fit(ObjectFit::Cover),
+                                                ),
+                                        )
+                                    },
+                                )
+                                // Center metallic vinyl spindle pin
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px((cover_d - spindle_outer) * 0.5))
+                                        .top(px((cover_d - spindle_outer) * 0.5))
+                                        .size(px(spindle_outer))
+                                        .rounded_full()
+                                        .bg(Rgba::new(0.08, 0.09, 0.12, 0.90))
+                                        .border_1()
+                                        .border_color(Rgba::new(1.0, 1.0, 1.0, 0.28))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            div()
+                                                .size(px(spindle_inner))
+                                                .rounded_full()
+                                                .bg(Rgba::new(0.02, 0.02, 0.03, 0.98))
+                                                .border_1()
+                                                .border_color(Rgba::new(1.0, 1.0, 1.0, 0.20)),
+                                        ),
+                                ),
+                        ),
+                )
+                .into_any_element()
+        } else if overflow {
             let r = geo.artwork;
             let bound = ((r.w.max(r.h) * window.scale_factor()).ceil().max(1.0) as u32)
                 .next_power_of_two()
@@ -3955,6 +4755,11 @@ impl ImmersiveView {
 
         let favorite_anchor = if overflow {
             (geo.favorite.x, geo.favorite.y + geo.favorite.h)
+        } else if vinyl {
+            (
+                v.info.x + v.info.w - 2.0 * v.action_button_size - 8.0,
+                v.info.y + v.action_button_size + 6.0,
+            )
         } else {
             (layout.panel_x+layout.title_area_width-2.*layout.title_action_size-layout.title_action_gap,
              layout.panel_y+layout.cover_size+layout.title_top_gap+(layout.title_area_height+layout.title_action_size)/2.)
@@ -4073,8 +4878,29 @@ impl ImmersiveView {
             mode_base,"classic-np-mode-button",layout.mode_button_size,
             classic_round_glyph_size(layout.mode_button_size), Rgba::new(0.957,0.945,0.949,1.), true, false, window,cx);
 
-        // ListenFree Classic / Overflow 走带顺序：模式 → 上首 → 播放/暂停 → 下首 → 音效。
+        // ListenFree Classic / Overflow / Vinyl 走带顺序：模式 → 上首 → 播放/暂停 → 下首 → 音效。
         let play_button = Self::classic_round_button("classic-np-play-button", layout.play_button_size, true)
+            .bg(if vinyl {
+                accent_btn_bg
+            } else {
+                Rgba::new(accent_btn_bg.red, accent_btn_bg.green, accent_btn_bg.blue, 0.34)
+            })
+            .border_color(if vinyl {
+                Rgba::new(1.0, 1.0, 1.0, 0.30)
+            } else {
+                Rgba::new(accent.red, accent.green, accent.blue, 0.56)
+            })
+            .when(vinyl, |d| {
+                d.shadow(vec![
+                    gpui::BoxShadow::new(
+                        px(0.0),
+                        px(6.0),
+                        Rgba::new(accent.red, accent.green, accent.blue, 0.42).into_color(),
+                    )
+                    .blur_radius(px(18.0))
+                    .spread_radius(px(-1.0)),
+                ])
+            })
             .child(
                 icon(if playing {
                     LISTENFREE_PAUSE
@@ -4082,7 +4908,11 @@ impl ImmersiveView {
                     LISTENFREE_PLAY
                 })
                 .size(px(classic_round_glyph_size(layout.play_button_size)))
-                .text_color(Rgba::new(1.0, 1.0, 1.0, 1.0)),
+                .text_color(if vinyl {
+                    accent_btn_icon
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 1.0)
+                }),
             )
             .tooltip(build_tooltip({
                 let tip: SharedString = if playing {
@@ -4096,63 +4926,127 @@ impl ImmersiveView {
                 cx.global::<PlaybackInterface>().toggle_play_pause();
             });
 
-        let transport_row = div()
-            .id("classic-np-transport")
-            .when(overflow, |d| {
-                d.absolute()
-                    .left(px(geo.transport.x))
-                    .top(px(geo.transport.y))
-                    .opacity(controls_alpha)
+        let prev_button = Self::classic_round_button("classic-np-prev-button", layout.skip_button_size, true)
+            .when(vinyl, |d| {
+                d.bg(Rgba::new(1.0, 1.0, 1.0, 0.09))
+                    .border_color(Rgba::new(1.0, 1.0, 1.0, 0.16))
             })
-            .when(!overflow, |d| d.mt(px(layout.transport_top_gap)))
-            .w(px(if overflow {
-                geo.transport.w
-            } else {
-                layout.controls_width
-            }))
-            .h(px(layout.play_button_size))
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(layout.transport_gap))
-            .child(mode_button)
             .child(
-                Self::classic_round_button("classic-np-prev-button", layout.skip_button_size, true)
-                    .child(
-                        icon(LISTENFREE_PREVIOUS)
-                            .size(px(classic_round_glyph_size(layout.skip_button_size)))
-                            .text_color(icon_white),
-                    )
-                    .tooltip(build_tooltip(tr!("PREVIOUS_TRACK")))
-                    .on_click(|_, _, cx| {
-                        cx.global::<PlaybackInterface>().previous();
-                    }),
+                icon(LISTENFREE_PREVIOUS)
+                    .size(px(classic_round_glyph_size(layout.skip_button_size)))
+                    .text_color(icon_white),
             )
-            .child(play_button)
+            .tooltip(build_tooltip(tr!("PREVIOUS_TRACK")))
+            .on_click(|_, _, cx| {
+                cx.global::<PlaybackInterface>().previous();
+            });
+
+        let next_button = Self::classic_round_button("classic-np-next-button", layout.skip_button_size, true)
+            .when(vinyl, |d| {
+                d.bg(Rgba::new(1.0, 1.0, 1.0, 0.09))
+                    .border_color(Rgba::new(1.0, 1.0, 1.0, 0.16))
+            })
             .child(
-                Self::classic_round_button("classic-np-next-button", layout.skip_button_size, true)
-                    .child(
-                        icon(LISTENFREE_NEXT)
-                            .size(px(classic_round_glyph_size(layout.skip_button_size)))
-                            .text_color(icon_white),
-                    )
-                    .tooltip(build_tooltip(tr!("NEXT_TRACK")))
-                    .on_click(|_, _, cx| {
-                        cx.global::<PlaybackInterface>().next();
-                    }),
+                icon(LISTENFREE_NEXT)
+                    .size(px(classic_round_glyph_size(layout.skip_button_size)))
+                    .text_color(icon_white),
             )
+            .tooltip(build_tooltip(tr!("NEXT_TRACK")))
+            .on_click(|_, _, cx| {
+                cx.global::<PlaybackInterface>().next();
+            });
+
+        let eq_button = Self::classic_round_button("classic-np-eq-button", layout.mode_button_size, true)
+            .when(vinyl, |d| {
+                d.bg(Rgba::new(1.0, 1.0, 1.0, 0.08))
+                    .border_color(Rgba::new(1.0, 1.0, 1.0, 0.14))
+            })
             .child(
-                Self::classic_round_button("classic-np-eq-button", layout.mode_button_size, true)
-                    .child(
-                        icon(Self::LISTENFREE_SETTINGS)
-                            .size(px(classic_round_glyph_size(layout.mode_button_size)))
-                            .text_color(icon_soft),
-                    )
-                    .tooltip(build_tooltip(tr!("EQUALIZER")))
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(OpenEqualizer), cx);
-                    }),
-            );
+                icon(Self::LISTENFREE_SETTINGS)
+                    .size(px(classic_round_glyph_size(layout.mode_button_size)))
+                    .text_color(icon_soft),
+            )
+            .tooltip(build_tooltip(tr!("EQUALIZER")))
+            .on_click(|_, window, cx| {
+                window.dispatch_action(Box::new(OpenEqualizer), cx);
+            });
+
+        let transport_row = if vinyl {
+            let b = v.arc_buttons;
+            div()
+                .absolute()
+                .inset_0()
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(b[0].left()))
+                        .top(px(b[0].top()))
+                        .size(px(b[0].size))
+                        .rounded_full()
+                        .bg(Rgba::new(1.0, 1.0, 1.0, 0.08))
+                        .border_1()
+                        .border_color(Rgba::new(1.0, 1.0, 1.0, 0.14))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(mode_button),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(b[1].left()))
+                        .top(px(b[1].top()))
+                        .child(prev_button),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(b[2].left()))
+                        .top(px(b[2].top()))
+                        .child(play_button),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(b[3].left()))
+                        .top(px(b[3].top()))
+                        .child(next_button),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(b[4].left()))
+                        .top(px(b[4].top()))
+                        .child(eq_button),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id("classic-np-transport")
+                .when(overflow, |d| {
+                    d.absolute()
+                        .left(px(geo.transport.x))
+                        .top(px(geo.transport.y))
+                        .opacity(controls_alpha)
+                })
+                .when(!overflow, |d| d.mt(px(layout.transport_top_gap)))
+                .w(px(if overflow {
+                    geo.transport.w
+                } else {
+                    layout.controls_width
+                }))
+                .h(px(layout.play_button_size))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(layout.transport_gap))
+                .child(mode_button)
+                .child(prev_button)
+                .child(play_button)
+                .child(next_button)
+                .child(eq_button)
+                .into_any_element()
+        };
 
         let volume_row = div()
             .id("classic-np-volume-row")
@@ -4162,9 +5056,16 @@ impl ImmersiveView {
                     .top(px(geo.volume.y))
                     .opacity(controls_alpha)
             })
-            .when(!overflow, |d| d.mt(px(layout.volume_top_gap)))
+            .when(vinyl, |d| {
+                d.absolute()
+                    .left(px(0.0))
+                    .top(px(v.info_volume_top()))
+            })
+            .when(!overflow && !vinyl, |d| d.mt(px(layout.volume_top_gap)))
             .w(px(if overflow {
                 geo.volume.w
+            } else if vinyl {
+                v.info.w
             } else {
                 layout.controls_width
             }))
@@ -4256,7 +5157,7 @@ impl ImmersiveView {
                             .rounded(px(2.0))
                             .live_change()
                             .bg(Rgba::new(1.0, 1.0, 1.0, 0.29))
-                            .text_color(Rgba::new(1.0, 1.0, 1.0, 0.88))
+                            .text_color(accent_fill)
                             .value(volume as f32)
                             .on_change(move |v, _, cx| {
                                 cx.global::<PlaybackInterface>().set_volume(v as f64);
@@ -4336,7 +5237,116 @@ impl ImmersiveView {
             .tooltip(build_tooltip("沉浸式"))
             .on_click(cx.listener(|this,_,_,cx|this.set_stage_mode(ImmersiveStageMode::Original,cx)));
 
-        let (left_panel, overflow_artwork, classic_bottom_chrome) = if overflow {
+        let (left_panel, overflow_artwork, classic_bottom_chrome) = if vinyl {
+            let progress_view = gpui::AnyView::from(self.classic_progress.clone())
+                .cached(gpui::StyleRefinement::default().w_full().h_full());
+            let vinyl_center_click = div()
+                .id("vinyl-np-cover-click")
+                .absolute()
+                .left(px(v.disc_cx - v.cover_radius))
+                .top(px(v.disc_cy - v.cover_radius))
+                .size(px(v.cover_radius * 2.0))
+                .rounded_full()
+                .when(!self.cover_in_transition, |d| {
+                    d.cursor_pointer()
+                        .tooltip(build_tooltip({
+                            let tip: SharedString = if playing {
+                                tr!("PAUSE").into()
+                            } else {
+                                tr!("PLAY").into()
+                            };
+                            tip
+                        }))
+                        .on_click(|_, _, cx| {
+                            cx.global::<PlaybackInterface>().toggle_play_pause();
+                        })
+                });
+            let vinyl_info_card = div()
+                .id("vinyl-np-info-card")
+                .absolute()
+                .left(px(v.info.x))
+                .top(px(v.info.y))
+                .w(px(v.info.w))
+                .h(px(v.info.h))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_x_hidden()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0 * v.control_scale))
+                                .child(
+                                    div()
+                                        .id("vinyl-np-track-title")
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .overflow_x_hidden()
+                                        .text_ellipsis()
+                                        .text_size(px(v.title_font_size))
+                                        .line_height(relative(1.18))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(Rgba::new(1.0, 0.992, 0.992, 1.0))
+                                        .tooltip(build_tooltip(title_text.clone()))
+                                        .child(title_text),
+                                )
+                                .child(
+                                    div()
+                                        .id("vinyl-np-track-subtitle")
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .overflow_x_hidden()
+                                        .text_ellipsis()
+                                        .text_size(px(v.subtitle_font_size))
+                                        .line_height(relative(1.22))
+                                        .text_color(Rgba::new(0.878, 0.863, 0.867, 0.90))
+                                        .tooltip(build_tooltip(subtitle_text.clone()))
+                                        .child(subtitle_text),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .gap(px(8.0))
+                                .child(favorite_button)
+                                .child(media_info_button),
+                        ),
+                )
+                .child(volume_row);
+            let utility_column = div()
+                .id("classic-np-utility-row")
+                .absolute()
+                .right(px(12.))
+                .bottom(px(18.))
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .child(comment_button)
+                .child(immersive_button)
+                .into_any_element();
+            (
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(artwork)
+                    .child(div().absolute().inset_0().child(progress_view))
+                    .child(vinyl_center_click)
+                    .child(transport_row)
+                    .child(vinyl_info_card)
+                    .into_any_element(),
+                None,
+                Some((queue_button, utility_column)),
+            )
+        } else if overflow {
             let progress_view = gpui::AnyView::from(self.classic_progress.clone())
                 .cached(gpui::StyleRefinement::default().w_full().h_full());
             let utility_row = div()
@@ -4501,10 +5511,10 @@ impl ImmersiveView {
             #[cfg(not(feature="online_sources"))]{front()}
         }else{front()};
         let lyrics_region = div().id("classic-np-lyrics-region").absolute()
-            .left(px(if overflow{geo.lyrics.x}else{layout.lyrics_x}))
-            .top(px(if overflow{geo.lyrics.y}else{layout.lyrics_y}))
-            .w(px(if overflow{geo.lyrics.w}else{layout.lyrics_width}))
-            .h(px(if overflow{geo.lyrics.h}else{layout.lyrics_height}))
+            .left(px(if overflow { geo.lyrics.x } else if vinyl { v.lyrics.x } else { layout.lyrics_x }))
+            .top(px(if overflow { geo.lyrics.y } else if vinyl { v.lyrics.y } else { layout.lyrics_y }))
+            .w(px(if overflow { geo.lyrics.w } else if vinyl { v.lyrics.w } else { layout.lyrics_width }))
+            .h(px(if overflow { geo.lyrics.h } else if vinyl { v.lyrics.h } else { layout.lyrics_height }))
             .overflow_hidden().child(comment_flip::face(child,flip));
 
         // NowPlayingPage.qml windowControls: two 32px header glyphs and
@@ -4584,7 +5594,7 @@ impl ImmersiveView {
             .when(cfg!(not(target_os="windows")),|d|d.on_mouse_down(MouseButton::Left,|_,window,_|window.start_window_move()));
 
         let stage=div()
-            .id(if overflow{"overflow-np-stage"}else{"classic-np-stage"})
+            .id(if overflow { "overflow-np-stage" } else if vinyl { "vinyl-np-stage" } else { "classic-np-stage" })
             .absolute()
             .inset_0()
             .on_mouse_down(
@@ -4842,7 +5852,6 @@ impl Render for ImmersiveView {
             ));
             let art_rev_stale = self.active
                 && self.image_key.is_some()
-                && self.background_style != NowPlayingBackgroundStyle::SolidMaterial
                 && self.backdrop_artwork_revision != local_artwork_revision();
             if self.backdrop_pending_arm || art_rev_stale {
                 self.arm_backdrop(cx);
@@ -4923,14 +5932,50 @@ impl Render for ImmersiveView {
         #[cfg(feature="online_sources")]
         if !self.comments_open&&!flip.back&&!flip.moving&&self.comments_panel.read(cx).retained(){self.comments_panel.update(cx,|panel,cx|panel.clear(cx));}
         let dynamic = self.background_style == NowPlayingBackgroundStyle::DynamicFlow;
-        let overflow=self.uses_overflow();
-        let viewport=window.viewport_size();
-        let halo_frame=if dynamic&&!self.cover_in_transition
-            && self.ambient_palettes[self.backdrop_active].is_some() {
-            self.morph_cover_target(viewport.width.as_f32(),viewport.height.as_f32())
-        } else {None};
-        let surface = (dynamic && self.active).then_some(AmbientSurface {
-            palettes: self.ambient_palettes,
+        let solid = self.background_style == NowPlayingBackgroundStyle::SolidMaterial;
+        let use_ambient_surface = dynamic || solid;
+        let overflow = self.uses_overflow();
+        let vinyl = self.uses_vinyl();
+        let viewport = window.viewport_size();
+        let surface_palettes = if dynamic {
+            self.ambient_palettes
+        } else {
+            [
+                self.cover_palettes[0].map(solid_surface_palette),
+                self.cover_palettes[1].map(solid_surface_palette),
+            ]
+        };
+        let halo_frame = if use_ambient_surface
+            && !self.cover_in_transition
+            && surface_palettes[self.backdrop_active].is_some()
+        {
+            if vinyl {
+                let cl = compute_classic_layout(viewport.width.as_f32(), viewport.height.as_f32());
+                let vl = vinyl_layout::layout(
+                    viewport.width.as_f32(),
+                    viewport.height.as_f32(),
+                    cl.control_scale,
+                );
+                Some(super::now_playing_morph::Frame::new(
+                    vl.disc_cx - vl.disc_radius,
+                    vl.disc_cy - vl.disc_radius,
+                    vl.disc_radius * 2.0,
+                    vl.disc_radius * 2.0,
+                    vl.disc_radius,
+                ))
+            } else {
+                self.morph_cover_target(viewport.width.as_f32(), viewport.height.as_f32())
+            }
+        } else {
+            None
+        };
+        let surface = (use_ambient_surface && self.active).then_some(AmbientSurface {
+            mode: if dynamic {
+                AmbientSurfaceMode::DynamicFlow
+            } else {
+                AmbientSurfaceMode::SolidMaterial
+            },
+            palettes: surface_palettes,
             active_slot: self.backdrop_active,
             fade_started: self.backdrop_fade_started,
             halo_frame,
@@ -4958,8 +6003,10 @@ impl Render for ImmersiveView {
             .absolute()
             .inset_0()
             .overflow_hidden()
-            .when(dynamic, |surface| surface.child(self.ambient_field.clone()))
-            .when(!dynamic, |surface| {
+            .when(use_ambient_surface, |surface| {
+                surface.child(self.ambient_field.clone())
+            })
+            .when(!use_ambient_surface, |surface| {
                 // Keep one consistent isolated content-blur pass across morph and steady
                 // state so GPUI never captures/smears the bright Library UI behind
                 // opacity(detail_alpha) and never pops when cover_in_transition flips.
@@ -4980,22 +6027,23 @@ impl Render for ImmersiveView {
                         )),
                 )
             });
-        // 整体暗度：Classic 模式对齐 ArtworkBackground.qml 柔和氛围遮罩，保持清晰对比但不压黑右半区。
-        let (v_top, v_bottom, r_left, r_right) = if self.background_style == NowPlayingBackgroundStyle::DynamicFlow {
-            (0.14, 0.18, 0.08, 0.24)
-        } else if self.stage_mode == ImmersiveStageMode::Classic {
-            (0.38, 0.42, 0.12, 0.34)
-        } else {
-            (0.65, 0.35, 0.35, 0.82)
+        // 整体暗度：DynamicFlow / SolidMaterial 保留丰富封面层次，BlurredArtwork 维持柔和暗度确保文字清晰。
+        let (v_top, v_bottom, r_left, r_right) = match self.background_style {
+            NowPlayingBackgroundStyle::DynamicFlow => (0.08, 0.14, 0.04, 0.18),
+            NowPlayingBackgroundStyle::SolidMaterial => (0.05, 0.14, 0.02, 0.10),
+            NowPlayingBackgroundStyle::BlurredArtwork if self.stage_mode == ImmersiveStageMode::Classic => {
+                (0.36, 0.40, 0.12, 0.32)
+            }
+            NowPlayingBackgroundStyle::BlurredArtwork => (0.65, 0.35, 0.35, 0.82),
         };
         let vertical_shade = div().absolute().inset_0().bg(linear_gradient(
             0.0,
             linear_color_stop(Rgba::new(0.0, 0.0, 0.0, v_top), 0.0),
             linear_color_stop(Rgba::new(0.0, 0.0, 0.0, v_bottom), 1.0),
         ));
-        // 右侧歌词阅读区专用渐变暗角（Vignette Scrim）：彻底保障白色与高光文字对比度
+        // 歌词阅读区专用渐变暗角：经典模式歌词在右（90°）、唱片模式歌词在左（270°）。
         let right_shade = div().absolute().inset_0().bg(linear_gradient(
-            90.0,
+            if vinyl { 270.0 } else { 90.0 },
             linear_color_stop(Rgba::new(0.0, 0.0, 0.0, r_left), 0.0),
             linear_color_stop(Rgba::new(0.0, 0.0, 0.0, r_right), 1.0),
         ));
@@ -6008,10 +7056,10 @@ mod tests {
         for x in 12..20 { for y in 0..32 { image.put_pixel(x, y, image::Rgba([15, 235, 25, 255])); }}
         let render = gpui::RenderImage::new(smallvec::smallvec![image::Frame::new(image)]);
         let [base, a, b] = ambient_cover_palette(&render).unwrap();
-        assert!(a.red > a.green * 3.0);
-        assert!(b.green > b.red * 3.0);
-        assert!(base.blue < base.red && base.blue < base.green);
-        assert!(a.red < 0.65 && b.green < 0.65);
+        assert!(a.red > a.green * 2.0, "primary flow orb should stay red: {a:?}");
+        assert!(b.green > b.red * 2.0, "secondary flow orb should stay green: {b:?}");
+        assert!(base.blue < base.red && base.blue < base.green, "base should keep warm tint: {base:?}");
+        assert!(a.red < 0.90 && b.green < 0.90, "flow orbs should stay within atmospheric range: a={a:?} b={b:?}");
         let transparent = gpui::RenderImage::new(smallvec::smallvec![image::Frame::new(image::RgbaImage::new(2, 2))]);
         assert!(ambient_cover_palette(&transparent).is_none());
     }

@@ -2,6 +2,7 @@
 //! Theme of settings/dialog/Now Playing remains independent. Color and actual
 //! AutoCover share one projected canvas palette; absent art falls back to base.
 use crate::theme::Theme;
+use crate::util::{CoverPalette, cover_palette_from_rgb};
 use gpui::{App, Context, Global, Pixels, Point, Rgba, Subscription, rgb, rgba};
 use meliora_settings::{SettingsGlobal, interface::BackgroundMode};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,10 +38,136 @@ struct CanvasBackground {
     spec: Spec,
     projected: Option<Theme>,
     glass: Option<Theme>,
+    accented_base: Option<Theme>,
     // Representative RGB from the actual current, ready artwork frame only.
     artwork_rgb: Option<u32>,
+    // Perceptual Oklch theme palette extracted from global background (AutoCover/Image/Video/Wallpaper).
+    cover_palette: Option<CoverPalette>,
+    // Perceptual Oklch theme palette extracted from the currently playing track cover.
+    track_palette: Option<CoverPalette>,
 }
 impl Global for CanvasBackground {}
+
+fn mix_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    Rgba::new(
+        a.red + (b.red - a.red) * t,
+        a.green + (b.green - a.green) * t,
+        a.blue + (b.blue - a.blue) * t,
+        a.alpha + (b.alpha - a.alpha) * t,
+    )
+}
+
+fn apply_palette_accents(theme: &mut Theme, palette: CoverPalette, dark: bool) {
+    let accent = if dark {
+        palette.accent_dark
+    } else {
+        palette.accent_light
+    };
+    let btn_bg = if dark {
+        mix_rgba(palette.accent_light, palette.accent_dark, 0.42)
+    } else {
+        palette.accent_light
+    };
+    let lum = 0.2126 * btn_bg.red + 0.7152 * btn_bg.green + 0.0722 * btn_bg.blue;
+    let btn_text: Rgba = rgb(if lum > 0.56 { 0x11151c } else { 0xffffff }).into();
+
+    theme.button_primary = btn_bg;
+    theme.button_primary_hover = mix_rgba(btn_bg, Rgba::new(1.0, 1.0, 1.0, 1.0), 0.12);
+    theme.button_primary_active = mix_rgba(btn_bg, Rgba::new(0.0, 0.0, 0.0, 1.0), 0.14);
+    theme.button_primary_border = mix_rgba(btn_bg, Rgba::new(1.0, 1.0, 1.0, 1.0), 0.16);
+    theme.button_primary_border_hover = mix_rgba(btn_bg, Rgba::new(1.0, 1.0, 1.0, 1.0), 0.24);
+    theme.button_primary_border_active = mix_rgba(btn_bg, Rgba::new(0.0, 0.0, 0.0, 1.0), 0.08);
+    theme.button_primary_text = btn_text;
+    theme.slider_foreground = accent;
+    theme.playback_button_toggled = accent;
+    theme.text_link = accent;
+    theme.liked_song = accent;
+}
+
+fn resolved_canvas_palette(
+    spec: Spec,
+    cover_palette: Option<CoverPalette>,
+    track_palette: Option<CoverPalette>,
+) -> Option<CoverPalette> {
+    if spec.mode == BackgroundMode::Color {
+        let rgb24 = composite(spec.color, 0, spec.theme_dark);
+        return Some(cover_palette_from_rgb(rgb24));
+    }
+    cover_palette.or(track_palette)
+}
+
+fn resolved_track_palette(
+    spec: Spec,
+    cover_palette: Option<CoverPalette>,
+    track_palette: Option<CoverPalette>,
+) -> Option<CoverPalette> {
+    track_palette.or(cover_palette).or_else(|| {
+        (spec.mode == BackgroundMode::Color)
+            .then(|| cover_palette_from_rgb(composite(spec.color, 0, spec.theme_dark)))
+    })
+}
+
+/// Active theme accent color derived from the playing album cover (or custom
+/// solid color background), falling back cleanly to the base theme accent.
+pub fn theme_accent(cx: &App, dark: bool) -> Rgba {
+    if let Some(state) = cx.try_global::<CanvasBackground>()
+        && let Some(p) = resolved_track_palette(state.spec, state.cover_palette, state.track_palette)
+    {
+        return if dark { p.accent_dark } else { p.accent_light };
+    }
+    rgb(if dark { 0xc8caff } else { 0x4f46e5 }).into()
+}
+
+/// Current cover-derived Oklch palette (shared by Now Playing, lyrics glow,
+/// progress rings, and accent controls).
+pub fn cover_palette(cx: &App) -> Option<CoverPalette> {
+    let state = cx.try_global::<CanvasBackground>()?;
+    resolved_track_palette(state.spec, state.cover_palette, state.track_palette)
+}
+
+fn build_state(
+    base: &Theme,
+    spec: Spec,
+    artwork_rgb: Option<u32>,
+    cover_palette: Option<CoverPalette>,
+    track_palette: Option<CoverPalette>,
+) -> CanvasBackground {
+    let canvas_palette = resolved_canvas_palette(spec, cover_palette, track_palette);
+    let projected = projected_theme_with_palette(base, spec, artwork_rgb, canvas_palette);
+    let glass = match (&projected, canvas_palette) {
+        (Some(proj), _) => Some(glass_projection_with_palette(
+            base,
+            spec,
+            proj,
+            canvas_palette,
+        )),
+        (None, Some(pal)) => {
+            let mut t = base.clone();
+            apply_palette_accents(&mut t, pal, spec.theme_dark);
+            Some(t)
+        }
+        (None, None) => None,
+    };
+    let accented_base = if projected.is_none() {
+        canvas_palette.map(|pal| {
+            let mut t = base.clone();
+            apply_palette_accents(&mut t, pal, spec.theme_dark);
+            t
+        })
+    } else {
+        None
+    };
+    CanvasBackground {
+        spec,
+        projected,
+        glass,
+        accented_base,
+        artwork_rgb,
+        cover_palette,
+        track_palette,
+    }
+}
 
 /// Install after the actual settings and theme globals exist. Only the canvas
 /// view receives the projected palette; ordinary settings, menus and media
@@ -60,15 +187,25 @@ fn sync(cx: &mut App, force: bool) {
     {
         return;
     }
-    let artwork_rgb = cx.try_global::<CanvasBackground>().and_then(|state| state.artwork_rgb);
-    let projected = projected_theme(cx.global::<Theme>(), spec, artwork_rgb);
-    let glass = projected
-        .as_ref()
-        .map(|projected| glass_projection(cx.global::<Theme>(), spec, projected));
-    cx.set_global(CanvasBackground { spec, projected, glass, artwork_rgb });
+    let (artwork_rgb, cover_palette, track_palette) = cx
+        .try_global::<CanvasBackground>()
+        .map_or((None, None, None), |state| {
+            (state.artwork_rgb, state.cover_palette, state.track_palette)
+        });
+    let next = build_state(cx.global::<Theme>(), spec, artwork_rgb, cover_palette, track_palette);
+    cx.set_global(next);
     cx.refresh_windows();
 }
+#[cfg(test)]
 fn projected_theme(base: &Theme, spec: Spec, artwork_rgb: Option<u32>) -> Option<Theme> {
+    projected_theme_with_palette(base, spec, artwork_rgb, None)
+}
+fn projected_theme_with_palette(
+    base: &Theme,
+    spec: Spec,
+    artwork_rgb: Option<u32>,
+    palette: Option<CoverPalette>,
+) -> Option<Theme> {
     let pixel = match spec.mode {
         BackgroundMode::Color => composite(spec.color, spec.mask, spec.theme_dark),
         BackgroundMode::AutoCover | BackgroundMode::Image => {
@@ -78,24 +215,78 @@ fn projected_theme(base: &Theme, spec: Spec, artwork_rgb: Option<u32>) -> Option
         },
         BackgroundMode::Video|BackgroundMode::Wallpaper if cfg!(windows) => {
             if artwork_rgb.is_none()&&spec.mask==0{return None;}
-            let fallback=if spec.theme_dark{0x171d23}else{0xf5f6f8};
+            let fallback=if spec.theme_dark{0x171d23}else {0xf5f6f8};
             composite_media(artwork_rgb.unwrap_or(fallback), spec.mask, spec.theme_dark)
         },
         _ => return None,
     };
-    Some(project(base, spec, pixel))
+    Some(project(base, spec, pixel, palette))
 }
 /// Install/update only on the UI thread after the correct artwork generation
 /// has completed. No cover, stopped playback or unsupported mode uses base theme.
 pub fn set_artwork_rgb(cx: &mut App, artwork_rgb: Option<u32>) {
+    let existing_palette = artwork_rgb.and_then(|_| {
+        cx.try_global::<CanvasBackground>().and_then(|s| s.cover_palette)
+    });
+    set_artwork_palette(cx, artwork_rgb, existing_palette);
+}
+
+/// Update both representative artwork luminance RGB and extracted Oklch cover
+/// theme palette atomically on the UI thread.
+pub fn set_artwork_palette(
+    cx: &mut App,
+    artwork_rgb: Option<u32>,
+    cover_palette: Option<CoverPalette>,
+) {
     let artwork_rgb = artwork_rgb.map(|value| value & 0xffffff);
-    if cx.try_global::<CanvasBackground>().is_some_and(|state| state.artwork_rgb == artwork_rgb) { return; }
     let spec = Spec::from_app(cx);
-    let projected = projected_theme(cx.global::<Theme>(), spec, artwork_rgb);
-    let glass = projected
-        .as_ref()
-        .map(|projected| glass_projection(cx.global::<Theme>(), spec, projected));
-    cx.set_global(CanvasBackground { spec, projected, glass, artwork_rgb });
+    let existing_track = cx
+        .try_global::<CanvasBackground>()
+        .and_then(|state| state.track_palette);
+    let next_track = if spec.mode == BackgroundMode::AutoCover {
+        cover_palette
+    } else {
+        existing_track
+    };
+    if cx.try_global::<CanvasBackground>().is_some_and(|state| {
+        state.artwork_rgb == artwork_rgb
+            && state.cover_palette == cover_palette
+            && state.track_palette == next_track
+    }) {
+        return;
+    }
+    let next = build_state(
+        cx.global::<Theme>(),
+        spec,
+        artwork_rgb,
+        cover_palette,
+        next_track,
+    );
+    cx.set_global(next);
+    cx.refresh_windows();
+}
+
+/// Update only the extracted Oklch track-cover palette (e.g. from Now Playing),
+/// keeping global background `artwork_rgb` and wallpaper palette untouched.
+pub fn set_cover_palette(cx: &mut App, track_palette: Option<CoverPalette>) {
+    if cx
+        .try_global::<CanvasBackground>()
+        .is_some_and(|state| state.track_palette == track_palette)
+    {
+        return;
+    }
+    let spec = Spec::from_app(cx);
+    let (artwork_rgb, cover_palette) = cx
+        .try_global::<CanvasBackground>()
+        .map_or((None, None), |state| (state.artwork_rgb, state.cover_palette));
+    let next = build_state(
+        cx.global::<Theme>(),
+        spec,
+        artwork_rgb,
+        cover_palette,
+        track_palette,
+    );
+    cx.set_global(next);
     cx.refresh_windows();
 }
 static DETAIL_MORPH_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -134,7 +325,7 @@ pub fn active(cx: &App) -> bool {
 pub fn theme(cx: &App) -> &Theme {
     if !regular_canvas(cx) { return cx.global::<Theme>(); }
     cx.try_global::<CanvasBackground>()
-        .and_then(|v| v.projected.as_ref())
+        .and_then(|v| v.projected.as_ref().or(v.accented_base.as_ref()))
         .unwrap_or_else(|| cx.global::<Theme>())
 }
 /// Controls and their real glass shell share an opaque color reference;
@@ -145,8 +336,20 @@ pub fn glass_theme(cx: &App) -> &Theme {
         .and_then(|v| v.glass.as_ref())
         .unwrap_or_else(|| cx.global::<Theme>())
 }
-fn glass_projection(base: &Theme, spec: Spec, _projected: &Theme) -> Theme {
+#[cfg(test)]
+fn glass_projection(base: &Theme, spec: Spec, projected: &Theme) -> Theme {
+    glass_projection_with_palette(base, spec, projected, None)
+}
+fn glass_projection_with_palette(
+    base: &Theme,
+    spec: Spec,
+    _projected: &Theme,
+    palette: Option<CoverPalette>,
+) -> Theme {
     let dark = spec.theme_dark;
+    let accent = palette
+        .map(|p| if dark { p.accent_dark } else { p.accent_light })
+        .unwrap_or_else(|| rgb(if dark { 0xc8caff } else { 0x4f46e5 }).into());
     let mut glass = base.clone();
     glass.background_primary = rgb(if dark { 0x1e242c } else { 0xf8fafc }).into();
     glass.background_secondary = rgb(if dark { 0x141921 } else { 0xffffff }).into();
@@ -157,9 +360,13 @@ fn glass_projection(base: &Theme, spec: Spec, _projected: &Theme) -> Theme {
     glass.elevated_border_color = if dark { rgba(0xffffff38) } else { rgba(0xffffffc4) };
     glass.playback_button_hover = if dark { rgba(0xffffff22) } else { rgba(0x16222e18) };
     glass.playback_button_active = if dark { rgba(0xffffff36) } else { rgba(0x16222e2a) };
-    glass.playback_button_toggled = rgb(if dark { 0xc8caff } else { 0x4f46e5 }).into();
+    glass.playback_button_toggled = accent;
     glass.slider_background = if dark { rgba(0xffffff45) } else { rgba(0x16222e30) };
-    glass.slider_foreground = rgb(if dark { 0xc8caff } else { 0x4f46e5 }).into();
+    glass.slider_foreground = accent;
+    glass.text_link = accent;
+    if let Some(p) = palette {
+        apply_palette_accents(&mut glass, p, dark);
+    }
     glass.nav_button_hover = if dark { rgba(0xffffff16) } else { rgba(0x16222e12) };
     glass.nav_button_active = if dark { rgba(0xffffff2a) } else { rgba(0xffffffd8) };
     glass.nav_button_active_border = if dark { rgba(0xffffff34) } else { rgba(0x16222e1e) };
@@ -223,9 +430,12 @@ pub fn sidebar_tint(cx: &App) -> Option<Rgba> {
             }
         })
 }
-fn project(base: &Theme, spec: Spec, pixel: u32) -> Theme {
+fn project(base: &Theme, spec: Spec, pixel: u32, palette: Option<CoverPalette>) -> Theme {
     let mut t = base.clone();
     let dark = canvas_dark(pixel);
+    let accent = palette
+        .map(|p| if dark { p.accent_dark } else { p.accent_light })
+        .unwrap_or_else(|| rgb(if dark { 0xd1d2ff } else { 0x3730a3 }).into());
     // Original AppTheme bits. All canvas backgrounds stay transparent over the
     // real shared root layer, not duplicate opaque colored quads per page.
     t.background_primary = rgba(0x00000000);
@@ -241,8 +451,13 @@ fn project(base: &Theme, spec: Spec, pixel: u32) -> Theme {
     };
     t.text = rgb(if dark { 0xf9fbff } else { 0x182028 }).into();
     t.text_secondary = rgb(if dark { 0xd4dce5 } else { 0x465260 }).into();
-    t.text_link = rgb(if dark { 0xd1d2ff } else { 0x3730a3 }).into();
-    t.liked_song = t.text_link;
+    t.text_link = accent;
+    t.liked_song = accent;
+    t.slider_foreground = accent;
+    t.playback_button_toggled = accent;
+    if let Some(p) = palette {
+        apply_palette_accents(&mut t, p, dark);
+    }
     t.text_disabled = if dark {
         rgba(0xd4dce57a)
     } else {
@@ -576,5 +791,53 @@ mod tests {
         // Light mode preserves actual artwork luminance for unboxed canvas ink.
         assert!(canvas_dark(composite_media(0x242d55, 0, false)));
         assert!(!canvas_dark(composite_media(0xefdfcf, 0, false)));
+    }
+
+    #[test]
+    fn palette_replaces_fixed_purple_on_primary_buttons_and_sliders() {
+        let base_dark = Theme::default();
+        let warm_palette = cover_palette_from_rgb(0xe85d26); // vivid warm orange
+        let spec_cover = Spec {
+            mode: BackgroundMode::AutoCover,
+            color: 0,
+            mask: 0,
+            theme_dark: true,
+            reduced: false,
+        };
+        let state = build_state(&base_dark, spec_cover, Some(0xe85d26), Some(warm_palette), Some(warm_palette));
+        let glass = state.glass.expect("glass theme present");
+        let projected = state.projected.expect("projected theme present");
+        // Orange palette dominates red channel and replaces default purple.
+        assert!(glass.button_primary.red > glass.button_primary.blue * 1.6);
+        assert!(glass.slider_foreground.red > glass.slider_foreground.blue * 1.6);
+        assert!(projected.button_primary.red > projected.button_primary.blue * 1.6);
+        assert_ne!(glass.button_primary, base_dark.button_primary);
+
+        // Custom solid Color mode derives theme accent from the selected color.
+        let spec_color = Spec {
+            mode: BackgroundMode::Color,
+            color: 0x16a34aff, // emerald green
+            mask: 0,
+            theme_dark: false,
+            reduced: false,
+        };
+        let color_state = build_state(&Theme::light(), spec_color, None, None, None);
+        let color_glass = color_state.glass.expect("color glass theme present");
+        assert!(color_glass.button_primary.green > color_glass.button_primary.red * 1.3);
+        assert!(color_glass.slider_foreground.green > color_glass.slider_foreground.red * 1.3);
+
+        // AutoCover without a background frame stays opaque (projected = None)
+        // while still tinting buttons/sliders from the active track palette.
+        let spec_unframed = Spec {
+            mode: BackgroundMode::AutoCover,
+            color: 0,
+            mask: 0,
+            theme_dark: true,
+            reduced: false,
+        };
+        let unframed_state = build_state(&base_dark, spec_unframed, None, None, Some(warm_palette));
+        assert!(unframed_state.projected.is_none());
+        let unframed_glass = unframed_state.glass.expect("accented glass when unframed");
+        assert!(unframed_glass.button_primary.red > unframed_glass.button_primary.blue * 1.6);
     }
 }

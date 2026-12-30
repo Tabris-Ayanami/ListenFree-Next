@@ -14,7 +14,7 @@ pub(crate) mod presentation_motion;
 pub(crate) mod karaoke;
 pub(crate) mod row_stagger;
 use row_stagger::{ROW_MIN_HEIGHT, ROW_VERTICAL_PAD, ROW_RADIUS, row_spacing, wrap_lyric_row};
-use karaoke::{LyricPlayhead, word_elements};
+use karaoke::{LyricPlayhead, word_elements_with_halo};
 use presentation_motion::{LyricBlurMotion, LyricSpringFollow, scroll_params_for_style, virtual_lyric_count, virtual_lyric_index, lyric_index_from_virtual, lyric_edge_margin};
 use original_presentation::{LyricAlignment, LyricLineAnchor};
 
@@ -1480,12 +1480,17 @@ impl Render for Lyrics {
                                 .child(if is_active && lyric_options.word_timing && !line.words.is_empty() {
                                     // Use the same real shaped word and atlas coverage; the GPUI
                                     // glyph shaders evaluate the original spatial soft edge.
+                                    let halo_color = if lyric_options.glow_style == meliora_settings::interface::LyricGlowStyle::ThemeAccent {
+                                        this.accent.or_else(|| meliora_ui_core::canvas_background::cover_palette(cx).map(|p| p.lyric_glow))
+                                    } else {
+                                        None
+                                    };
                                     lyric_flow_align(div(), lyric_options.alignment)
                                         .w_full()
                                         .flex()
                                         .flex_wrap()
-                                        .children(word_elements(
-                                            &line.words, this.karaoke_clock.position(), highlight, emphasis,
+                                        .children(word_elements_with_halo(
+                                            &line.words, this.karaoke_clock.position(), highlight, halo_color, emphasis,
                                             !reduced_motion, lyric_options.karaoke,
                                         ))
                                         .into_any_element()

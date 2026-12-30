@@ -283,8 +283,332 @@ impl<T: Clone> CachedTimeText<T> {
     }
 }
 
-/// 饱和度加权的封面主色提取（BGRA `RenderImage`）：沉浸页与歌词面板共用的
-/// 每首歌主题色来源。极暗的胜出色会被提亮，保证在暗色底上仍然可读。
+/// 封面主题色板（在 Oklab / Oklch 感知色彩空间内按色度 × 面积打分提取）：
+/// 供主界面进度条/高亮按钮、播放详情页纯色/动态流转背景、黑胶光环与歌词主题色泛光共用。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CoverPalette {
+    /// 浅色界面下的强调色（进度条、开关、激活图标；对白底具备良好对比度）。
+    pub accent_light: Rgba,
+    /// 深色界面与详情页下的强调色（进度条、光环、高亮图标；对深底明亮通透）。
+    pub accent_dark: Rgba,
+    /// 播放详情「纯色」背景底色（深邃克制的专辑同色系质感）。
+    pub solid_bg: Rgba,
+    /// 播放详情「纯色」背景柔和次级渐变色。
+    pub solid_glow: Rgba,
+    /// 播放详情「动态流转」三色氛围场 `[base, primary_orb, secondary_orb]`。
+    pub flow_palette: [Rgba; 3],
+    /// 歌词「主题色」泛光颜色（高明度、高纯净度光晕）。
+    pub lyric_glow: Rgba,
+}
+
+#[inline]
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+#[inline]
+fn srgb_to_oklab(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let lr = srgb_to_linear(r);
+    let lg = srgb_to_linear(g);
+    let lb = srgb_to_linear(b);
+    let l = (0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb).max(0.0).cbrt();
+    let m = (0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb).max(0.0).cbrt();
+    let s = (0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb).max(0.0).cbrt();
+    (
+        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+    )
+}
+
+#[inline]
+fn oklab_to_linear_srgb(l_in: f32, a: f32, b: f32) -> (f32, f32, f32) {
+    let l_ = l_in + 0.3963377774 * a + 0.2158037573 * b;
+    let m_ = l_in - 0.1055613458 * a - 0.0638541728 * b;
+    let s_ = l_in - 0.0894841775 * a - 1.2914855480 * b;
+    let l = l_ * l_ * l_;
+    let m = m_ * m_ * m_;
+    let s = s_ * s_ * s_;
+    (
+        4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+        -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+        -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s,
+    )
+}
+
+/// 将 Oklch `(l, c, h_rad)` 安全裁剪回 sRGB 色域内（保持色相与明度，二分收敛最大可用色度），
+/// 防止高饱和度直接截断单通道造成的偏色（如紫偏蓝、橙偏黄）。
+fn oklch_to_rgba_gamut(l: f32, c: f32, h: f32) -> Rgba {
+    let l = l.clamp(0.0, 1.0);
+    let c = c.max(0.0);
+    let (sin_h, cos_h) = h.sin_cos();
+    let in_gamut = |chroma: f32| {
+        let (r, g, b) = oklab_to_linear_srgb(l, chroma * cos_h, chroma * sin_h);
+        r >= -1e-4 && r <= 1.0001 && g >= -1e-4 && g <= 1.0001 && b >= -1e-4 && b <= 1.0001
+    };
+    let final_c = if in_gamut(c) {
+        c
+    } else {
+        let (mut lo, mut hi) = (0.0f32, c);
+        for _ in 0..12 {
+            let mid = (lo + hi) * 0.5;
+            if in_gamut(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    };
+    let (lr, lg, lb) = oklab_to_linear_srgb(l, final_c * cos_h, final_c * sin_h);
+    Rgba::new(linear_to_srgb(lr), linear_to_srgb(lg), linear_to_srgb(lb), 1.0)
+}
+
+fn palette_from_oklch_pair(
+    primary: (f32, f32, f32),
+    secondary: (f32, f32, f32),
+    mean: (f32, f32, f32),
+    achromatic: bool,
+) -> CoverPalette {
+    if achromatic {
+        // 黑白/灰阶封面：保留优雅克制的冷银灰与深石墨基调，避免强行造出虚假彩色。
+        let neutral_h = 4.35; // 极淡冷蓝灰
+        return CoverPalette {
+            accent_light: oklch_to_rgba_gamut(0.42, 0.025, neutral_h),
+            accent_dark: oklch_to_rgba_gamut(0.84, 0.022, neutral_h),
+            solid_bg: oklch_to_rgba_gamut(0.22, 0.014, neutral_h),
+            solid_glow: oklch_to_rgba_gamut(0.30, 0.018, neutral_h),
+            flow_palette: [
+                oklch_to_rgba_gamut(0.18, 0.012, neutral_h),
+                oklch_to_rgba_gamut(0.34, 0.020, neutral_h),
+                oklch_to_rgba_gamut(0.28, 0.018, neutral_h + 0.5),
+            ],
+            lyric_glow: oklch_to_rgba_gamut(0.88, 0.018, neutral_h),
+        };
+    }
+
+    let (pl, pc, ph) = primary;
+    let (sl, sc, sh) = secondary;
+    let (ml, mc, mh) = mean;
+
+    // 浅色强调色（Material Light Primary Tone ~45-52）：色彩纯净、白底清晰可读。
+    let accent_light = oklch_to_rgba_gamut(
+        (0.46 + (pl - 0.5) * 0.14).clamp(0.42, 0.55),
+        (pc * 1.15).clamp(0.11, 0.21),
+        ph,
+    );
+    // 深色/详情页强调色（Material Dark Primary Tone ~72-80）：通透耐看、不刺眼。
+    let accent_dark = oklch_to_rgba_gamut(
+        (0.74 + (pl - 0.5) * 0.10).clamp(0.69, 0.80),
+        (pc * 1.10).clamp(0.11, 0.19),
+        ph,
+    );
+    // 歌词主题色泛光：高明度、高色度柔光。
+    let lyric_glow = oklch_to_rgba_gamut(
+        (0.78 + (pl - 0.5) * 0.08).clamp(0.73, 0.84),
+        (pc * 1.25).clamp(0.14, 0.23),
+        ph,
+    );
+    // 详情页「纯色」背景：保留专辑真实色相的深邃哑光色，兼顾白色歌词超高对比度。
+    let solid_l = (0.24 + (ml - 0.45) * 0.08).clamp(0.21, 0.29);
+    let solid_c = (pc * 0.58).clamp(0.042, 0.095);
+    let solid_bg = oklch_to_rgba_gamut(solid_l, solid_c, ph);
+    let solid_glow = oklch_to_rgba_gamut(
+        (solid_l + 0.09).clamp(0.29, 0.38),
+        (sc.max(pc * 0.8) * 0.62).clamp(0.05, 0.11),
+        sh,
+    );
+    // 详情页「动态流转」三色氛围场：深底 + 主色流光云 + 伴随对比色云。
+    let flow_base = oklch_to_rgba_gamut(
+        (0.20 + (ml - 0.45) * 0.06).clamp(0.17, 0.25),
+        (mc.max(pc * 0.45) * 0.60).clamp(0.038, 0.088),
+        if mc > 0.03 { mh } else { ph },
+    );
+    let flow_a = oklch_to_rgba_gamut(
+        (0.47 + (pl - 0.5) * 0.12).clamp(0.42, 0.55),
+        (pc * 0.96).clamp(0.11, 0.185),
+        ph,
+    );
+    let flow_b = oklch_to_rgba_gamut(
+        (0.42 + (sl - 0.5) * 0.12).clamp(0.36, 0.50),
+        (sc.max(pc * 0.78) * 0.92).clamp(0.095, 0.17),
+        sh,
+    );
+
+    CoverPalette {
+        accent_light,
+        accent_dark,
+        solid_bg,
+        solid_glow,
+        flow_palette: [flow_base, flow_a, flow_b],
+        lyric_glow,
+    }
+}
+
+/// 从用户自选纯色（`RRGGBB` 或 `RRGGBBAA` 高 24 位）派生协调的 UI 主题色板。
+pub fn cover_palette_from_rgb(rgb24: u32) -> CoverPalette {
+    let r = ((rgb24 >> 16) & 0xff) as f32 / 255.0;
+    let g = ((rgb24 >> 8) & 0xff) as f32 / 255.0;
+    let b = (rgb24 & 0xff) as f32 / 255.0;
+    let (l, a, bb) = srgb_to_oklab(r, g, b);
+    let c = (a * a + bb * bb).sqrt();
+    let h = bb.atan2(a);
+    let achromatic = c < 0.025;
+    let secondary = ((l + 0.06).clamp(0.25, 0.75), (c * 0.85).max(0.04), h + 0.55);
+    palette_from_oklch_pair((l, c, h), secondary, (l, c, h), achromatic)
+}
+
+/// Oklch 感知色彩空间封面主题色板提取（BGRA `RenderImage`）。
+/// 参考 Material Color Utilities 的色相占比加权 + 色度评分，避开灰黑噪点，
+/// 输出既忠实于封面色调又柔和耐看的完整 UI/背景色板。
+pub fn extract_cover_palette(image: &RenderImage) -> Option<CoverPalette> {
+    let bytes = image.as_bytes(0)?;
+    if bytes.is_empty() {
+        return None;
+    }
+    extract_cover_palette_bgra(bytes)
+}
+
+fn extract_cover_palette_bgra(bytes: &[u8]) -> Option<CoverPalette> {
+    let pixel_count = bytes.len() / 4;
+    if pixel_count == 0 {
+        return None;
+    }
+    const HUE_BINS: usize = 24;
+    const LIGHT_BINS: usize = 4;
+    const TOTAL_BINS: usize = HUE_BINS * LIGHT_BINS;
+    #[derive(Clone, Copy, Default)]
+    struct Bin {
+        sum_l: f64,
+        sum_a: f64,
+        sum_b: f64,
+        weight: f64,
+        count: u32,
+    }
+    let mut bins = [Bin::default(); TOTAL_BINS];
+    let mut hue_pop = [0u32; HUE_BINS];
+    let mut mean_l = 0.0f64;
+    let mut mean_a = 0.0f64;
+    let mut mean_b = 0.0f64;
+    let mut total_pixels = 0u32;
+    let mut chromatic_pixels = 0u32;
+
+    let stride = pixel_count.div_ceil(3000).max(1);
+    for pixel in bytes.as_chunks::<4>().0.iter().step_by(stride) {
+        if pixel[3] < 128 {
+            continue;
+        }
+        let r = pixel[2] as f32 / 255.0;
+        let g = pixel[1] as f32 / 255.0;
+        let b = pixel[0] as f32 / 255.0;
+        let (l, a, bb) = srgb_to_oklab(r, g, b);
+        mean_l += l as f64;
+        mean_a += a as f64;
+        mean_b += bb as f64;
+        total_pixels += 1;
+
+        let c = (a * a + bb * bb).sqrt();
+        if c < 0.030 || l < 0.12 || l > 0.94 {
+            continue;
+        }
+        chromatic_pixels += 1;
+        let h_norm = bb.atan2(a).rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
+        let h_bin = ((h_norm * HUE_BINS as f32).floor() as usize).min(HUE_BINS - 1);
+        let l_bin = (((l - 0.12) / 0.82 * LIGHT_BINS as f32).floor() as usize).min(LIGHT_BINS - 1);
+        hue_pop[h_bin] += 1;
+
+        let w = (0.35 + (c as f64) * 5.0) * (1.0 - ((l as f64) - 0.54).abs().min(0.45));
+        let slot = &mut bins[h_bin * LIGHT_BINS + l_bin];
+        slot.sum_l += (l as f64) * w;
+        slot.sum_a += (a as f64) * w;
+        slot.sum_b += (bb as f64) * w;
+        slot.weight += w;
+        slot.count += 1;
+    }
+
+    if total_pixels == 0 {
+        return None;
+    }
+    let ml = (mean_l / total_pixels as f64) as f32;
+    let ma = (mean_a / total_pixels as f64) as f32;
+    let mb = (mean_b / total_pixels as f64) as f32;
+    let mc = (ma * ma + mb * mb).sqrt();
+    let mh = mb.atan2(ma);
+
+    if chromatic_pixels == 0 || (chromatic_pixels as f32 / total_pixels as f32) < 0.015 {
+        return Some(palette_from_oklch_pair((ml, mc, mh), (ml, mc, mh), (ml, mc, mh), true));
+    }
+
+    // 30° 平滑色相窗口占比（类似 Material Color Utilities 的 excited hue proportion）。
+    let mut excited = [0.0f32; HUE_BINS];
+    for i in 0..HUE_BINS {
+        let prev = (i + HUE_BINS - 1) % HUE_BINS;
+        let next = (i + 1) % HUE_BINS;
+        excited[i] =
+            (hue_pop[prev] + hue_pop[i] + hue_pop[next]) as f32 / chromatic_pixels as f32;
+    }
+
+    let mut candidates: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(32);
+    for (idx, bin) in bins.iter().enumerate() {
+        if bin.count == 0 || bin.weight <= 0.0 {
+            continue;
+        }
+        let h_bin = idx / LIGHT_BINS;
+        let l = (bin.sum_l / bin.weight) as f32;
+        let a = (bin.sum_a / bin.weight) as f32;
+        let b = (bin.sum_b / bin.weight) as f32;
+        let c = (a * a + b * b).sqrt();
+        let h = b.atan2(a);
+        let pop = (bin.count as f32 / chromatic_pixels as f32).max(0.001);
+        let hue_share = excited[h_bin].max(pop);
+        // Material 风格：高色度优先，同时对真实大面积色相给予稳定加权，抑制孤立噪点。
+        let chroma_term = (c / 0.16).min(1.55).powf(0.85);
+        let lightness_term = 1.0 - ((l - 0.54).abs() * 0.65).min(0.42);
+        let score = hue_share.powf(0.55) * (0.28 + chroma_term) * lightness_term;
+        candidates.push((score, l, c, h));
+    }
+    candidates.sort_by(|x, y| y.0.total_cmp(&x.0));
+
+    let Some(&(_, pl, pc, ph)) = candidates.first() else {
+        return Some(palette_from_oklch_pair((ml, mc, mh), (ml, mc, mh), (ml, mc, mh), true));
+    };
+
+    // 挑选与主色色相拉开 ≥38° 的高分伴随色；单色封面则合成邻近和谐色。
+    let hue_diff = |h1: f32, h2: f32| {
+        let d = (h1 - h2).rem_euclid(std::f32::consts::TAU);
+        d.min(std::f32::consts::TAU - d)
+    };
+    let secondary = candidates
+        .iter()
+        .skip(1)
+        .find(|&&(_, _, c, h)| c >= 0.045 && hue_diff(ph, h) >= 0.66)
+        .map(|&(_, l, c, h)| (l, c, h))
+        .unwrap_or_else(|| {
+            (
+                (pl + if pl > 0.55 { -0.10 } else { 0.10 }).clamp(0.25, 0.80),
+                (pc * 0.88).clamp(0.06, 0.18),
+                ph + 0.56,
+            )
+        });
+
+    Some(palette_from_oklch_pair((pl, pc, ph), secondary, (ml, mc, mh), false))
+}
+
+/// 封面主题色提取（BGRA `RenderImage`）：返回适合暗底/高亮展示的封面主强调色。
 pub fn extract_accent(image: &RenderImage) -> Option<Rgba> {
     let bytes = image.as_bytes(0)?;
     if bytes.is_empty() {
@@ -293,63 +617,8 @@ pub fn extract_accent(image: &RenderImage) -> Option<Rgba> {
     dominant_accent_bgra(bytes)
 }
 
-/// 分桶主色核心，作用于原始 BGRA 字节（每像素 4 字节）。12 位直方图
-/// （每通道 4 位）；权重 = 饱和度 + 一个小底数，灰白封面也能产出可用色调。
-/// 每隔 3 个像素采样一次 —— 512² 解码约 8.7 万次、256² 约 2.2 万次采样，
-/// 在 UI 线程之外执行。
 fn dominant_accent_bgra(bytes: &[u8]) -> Option<Rgba> {
-    const PIXEL_STRIDE: usize = 3;
-    let mut buckets: FxHashMap<u16, (u64, u64, u64, u64)> = FxHashMap::default();
-    let mut sampled = 0usize;
-    for pixel in bytes.as_chunks::<4>().0.iter().step_by(PIXEL_STRIDE) {
-        let (b, g, r, a) = (
-            pixel[0] as u32,
-            pixel[1] as u32,
-            pixel[2] as u32,
-            pixel[3] as u32,
-        );
-        if a < 128 {
-            continue;
-        }
-        sampled += 1;
-        let max = r.max(g).max(b);
-        let min = r.min(g).min(b);
-        let saturation = (max - min)
-            .checked_mul(255)
-            .and_then(|v| v.checked_div(max))
-            .unwrap_or(0);
-        let weight = (saturation + 16) as u64;
-        let key = (((r >> 4) as u16) << 8) | (((g >> 4) as u16) << 4) | ((b >> 4) as u16);
-        let entry = buckets.entry(key).or_insert((0, 0, 0, 0));
-        entry.0 += r as u64 * weight;
-        entry.1 += g as u64 * weight;
-        entry.2 += b as u64 * weight;
-        entry.3 += weight;
-    }
-    if sampled == 0 {
-        return None;
-    }
-
-    let (_, (sum_r, sum_g, sum_b, total)) = buckets
-        .iter()
-        .max_by_key(|(_, (_, _, _, weight))| *weight)?;
-    if *total == 0 {
-        return None;
-    }
-    let mut red = (*sum_r as f64 / *total as f64 / 255.0) as f32;
-    let mut green = (*sum_g as f64 / *total as f64 / 255.0) as f32;
-    let mut blue = (*sum_b as f64 / *total as f64 / 255.0) as f32;
-
-    // 相对亮度低于下限的极暗主色向上提亮。
-    let luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
-    const MIN_LUMINANCE: f32 = 0.35;
-    if luminance < MIN_LUMINANCE {
-        let lift = MIN_LUMINANCE / luminance.max(0.02);
-        red = (red * lift).min(1.0);
-        green = (green * lift).min(1.0);
-        blue = (blue * lift).min(1.0);
-    }
-    Some(Rgba::new(red, green, blue, 1.0))
+    extract_cover_palette_bgra(bytes).map(|p| p.accent_dark)
 }
 
 #[cfg(test)]
@@ -383,14 +652,14 @@ mod tests {
 
     #[test]
     fn dominant_accent_prefers_saturated_pixels() {
-        // BGRA：大多是灰像素，夹着几个鲜艳的红——红色必须胜出。
+        // BGRA：大多是灰像素，夹着鲜艳的红——红色必须胜出。
         let grey = [128u8, 128, 128, 255];
         let red = [40u8, 30, 220, 255];
         let mut bytes = repeated_pixel(grey, 100);
         bytes.extend(repeated_pixel(red, 20));
         let accent = dominant_accent_bgra(&bytes).unwrap();
-        assert!(accent.red > 0.6, "red channel should dominate: {accent:?}");
-        assert!(accent.blue < 0.3 && accent.green < 0.3);
+        assert!(accent.red > 0.65, "red channel should dominate: {accent:?}");
+        assert!(accent.red > accent.green * 1.4 && accent.red > accent.blue * 1.4);
     }
 
     #[test]
@@ -410,5 +679,25 @@ mod tests {
             luminance >= 0.34,
             "dark accent should be lifted: {accent:?}"
         );
+    }
+
+    #[test]
+    fn cover_palette_extracts_distinct_two_tone_flow_and_readable_solid_bg() {
+        // BGRA: blue + warm orange cover
+        let mut bytes = repeated_pixel([230, 110, 30, 255], 120);
+        bytes.extend(repeated_pixel([40, 130, 235, 255], 80));
+        let p = extract_cover_palette_bgra(&bytes).unwrap();
+        // Solid background stays deep for white lyric legibility
+        let solid_lum = 0.2126 * p.solid_bg.red + 0.7152 * p.solid_bg.green + 0.0722 * p.solid_bg.blue;
+        assert!(solid_lum > 0.02 && solid_lum < 0.22, "solid_bg should be rich & dark: {:?}", p.solid_bg);
+        // Light accent is darker than dark accent for opposite surface polarity
+        let light_lum = 0.2126 * p.accent_light.red + 0.7152 * p.accent_light.green + 0.0722 * p.accent_light.blue;
+        let dark_lum = 0.2126 * p.accent_dark.red + 0.7152 * p.accent_dark.green + 0.0722 * p.accent_dark.blue;
+        assert!(dark_lum > light_lum, "dark accent should be lighter than light accent");
+        // Flow palette produces distinct orbs
+        let [base, a, b] = p.flow_palette;
+        let dist = (a.red - b.red).abs() + (a.green - b.green).abs() + (a.blue - b.blue).abs();
+        assert!(dist > 0.30, "flow orbs should separate hues: a={a:?} b={b:?}");
+        assert!(base.red + base.green + base.blue < a.red + a.green + a.blue);
     }
 }

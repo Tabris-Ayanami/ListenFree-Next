@@ -6,7 +6,10 @@
 //! same colour crossfade without drawing two full-window optical surfaces.
 use std::time::{Duration, Instant};
 
-use gpui::{BoxShadow, Context, IntoElement, ParentElement, Render, Rgba, Styled, Window, div, px};
+use gpui::{
+    BoxShadow, Context, IntoElement, ParentElement, Render, Rgba, Styled, Window, div,
+    linear_color_stop, linear_gradient, px,
+};
 use palette::IntoColor;
 use super::super::now_playing_morph::Frame;
 use meliora_playback::thread::PlaybackState;
@@ -20,20 +23,30 @@ const MAX_PREDICTION: Duration = Duration::from_millis(350);
 
 type Palette = [Rgba; 3];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SurfaceMode {
+    DynamicFlow,
+    SolidMaterial,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Surface {
+    pub mode: SurfaceMode,
     pub palettes: [Option<Palette>; 2],
     pub active_slot: usize,
     pub fade_started: Option<Instant>,
-    /// Actual sharp cover frame in Now Playing, never a second artwork image.
+    /// Actual sharp cover/vinyl frame in Now Playing, never a second artwork image.
     pub halo_frame: Option<Frame>,
 }
-fn neutral()->Palette {
-    [gpui::rgb(0x151820),gpui::rgb(0x2b3647),gpui::rgb(0x34303d)]
+fn neutral(mode: SurfaceMode) -> Palette {
+    match mode {
+        SurfaceMode::DynamicFlow => [gpui::rgb(0x141924), gpui::rgb(0x2d3f5e), gpui::rgb(0x3f3352)],
+        SurfaceMode::SolidMaterial => [gpui::rgb(0x171c25), gpui::rgb(0x252e3d), gpui::rgb(0x344257)],
+    }
 }
 impl Surface {
-    fn target(self)->Palette {self.palettes[self.active_slot].unwrap_or_else(neutral)}
-    fn previous(self)->Palette {self.palettes[1-self.active_slot].unwrap_or_else(neutral)}
+    fn target(self)->Palette {self.palettes[self.active_slot].unwrap_or_else(|| neutral(self.mode))}
+    fn previous(self)->Palette {self.palettes[1-self.active_slot].unwrap_or_else(|| neutral(self.mode))}
 }
 fn mix_palette(a:Palette,b:Palette,t:f32)->Palette{
     std::array::from_fn(|i|crate::ui::lyrics::lerp_color(a[i],b[i],t))
@@ -159,7 +172,8 @@ impl VisualClock {
         self.motion_enabled=enabled;
     }
     fn phase(&self,now:Instant)->f32{
-        (self.sample(now)*0.000085).rem_euclid(std::f64::consts::TAU) as f32
+        // Smooth, visibly alive flowing drift (~19.6s per full 2π cycle).
+        (self.sample(now)*0.00032).rem_euclid(std::f64::consts::TAU) as f32
     }
 }
 
@@ -246,17 +260,36 @@ impl Render for AmbientField {
     fn render(&mut self,window:&mut Window,_cx:&mut Context<Self>)->impl IntoElement{
         let _render=crate::tally_render(crate::RenderedView::AmbientField);
         let mut field=div().absolute().inset_0().overflow_hidden();
+        let mode = self.surface.map_or(SurfaceMode::DynamicFlow, |s| s.mode);
         if let Some(palette)=&self.transition{
             let now=Instant::now();
             let colors=palette.sample(now);
             let [base,a,b]=colors;
-            if !self.reduced&&(self.clock.advancing(now)||palette.moving(now)
+            let flow_moving = mode == SurfaceMode::DynamicFlow && self.clock.advancing(now);
+            if !self.reduced&&(flow_moving||palette.moving(now)
                 ||self.halo.as_ref().is_some_and(|halo|halo.moving(now))){
                 window.request_animation_frame();
             }
-            // One opaque GPUI ambient quad at every point of the fade.
-            // Foreground sharpness and field shader are unchanged.
-            field=field.child(div().absolute().inset_0().bg(gpui::ambient_flow(self.clock.phase(now),base,a,b)));
+            match mode {
+                SurfaceMode::DynamicFlow => {
+                    // One opaque GPUI ambient quad at every point of the fade.
+                    // Foreground sharpness and field shader are unchanged.
+                    field=field.child(div().absolute().inset_0().bg(gpui::ambient_flow(self.clock.phase(now),base,a,b)));
+                }
+                SurfaceMode::SolidMaterial => {
+                    // Deep cover-derived solid material with a delicate atmospheric sheen
+                    // so the page carries unmistakable album color without busy motion.
+                    let sheen = Rgba::new(a.red, a.green, a.blue, 0.42);
+                    let tail = Rgba::new(base.red, base.green, base.blue, 0.0);
+                    field = field
+                        .child(div().absolute().inset_0().bg(base))
+                        .child(div().absolute().inset_0().bg(linear_gradient(
+                            135.0,
+                            linear_color_stop(sheen, 0.0),
+                            linear_color_stop(tail, 1.0),
+                        )));
+                }
+            }
             if let Some(halo)=&self.halo && let Some(spill)=cover_halo(halo.frame,colors,halo.sample(now)){
                 field=field.child(spill);
             }
@@ -305,7 +338,7 @@ mod tests{
     #[test]
     fn interrupted_fade_uses_displayed_palette_and_settles_exactly(){
         let t=Instant::now();
-        let a=neutral();
+        let a=neutral(SurfaceMode::DynamicFlow);
         let b=[gpui::rgb(0xff0000),gpui::rgb(0x55ff22),gpui::rgb(0x3344ff)];
         let c=[gpui::rgb(0x111111),gpui::rgb(0x888888),gpui::rgb(0xffffff)];
         let mut transition=PaletteTransition::new(a);
@@ -347,7 +380,7 @@ mod tests{
     fn opaque_palette_interpolation_is_equivalent_to_two_field_passes(){
         // All three real GPUI shaders use this normalized weighted sum.
         // The weights depend only on geometry and phase, never the palette.
-        let a=neutral();
+        let a=neutral(SurfaceMode::DynamicFlow);
         let b=[gpui::rgb(0xff2266),gpui::rgb(0x33ee55),gpui::rgb(0x4455ff)];
         for phase in [0.0f32,1.0,3.0,6.0]{
             for (x,y) in [(0.0f32,0.0f32),(0.5,0.5),(0.2,0.8),(1.,1.)]{

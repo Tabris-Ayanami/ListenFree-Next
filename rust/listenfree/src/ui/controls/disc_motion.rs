@@ -7,19 +7,19 @@ const REVOLUTION: Duration = Duration::from_secs(30);
 const NO_FRAME_GAP: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
-pub(super) struct DiscMotion {
+pub(crate) struct DiscMotion {
     phase: f64,
     last_playing: Option<Instant>,
 }
 
 impl DiscMotion {
-    pub(super) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         *self = Self::default();
     }
 
     /// Advances from the rendered monotonic clock. When the OS stops delivering
     /// frames (hidden/minimized window), re-enter without simulating missed work.
-    pub(super) fn sample(
+    pub(crate) fn sample(
         &mut self,
         now: Instant,
         enabled: bool,

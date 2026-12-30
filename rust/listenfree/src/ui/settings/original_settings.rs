@@ -545,13 +545,14 @@ fn select_value(key: &str, s: &Settings) -> Option<&'static str> {
         "ui.language" => Some(if zh(s) { "ZhCn" } else { "EnUs" }),
         "source.nameStyle" => Some(if s.interface.source_original_names { "Original" } else { "Alias" }),
         "lyrics.chineseConversion" => Some(s.interface.lyrics_chinese_conversion.setting_value()),
+        "lyrics.glowColor" => Some(s.interface.lyrics_glow_style.setting_value()),
         "lyrics.alignment" => Some(s.interface.lyric_display_options().alignment),
         "lyrics.currentLineAnchor" => Some(s.interface.lyric_display_options().anchor),
         "lyrics.secondaryLineOrder" if s.interface.lyrics_show_translation && s.interface.lyrics_show_romanization =>
             Some(if s.interface.lyrics_romanization_first { "RomanizationFirst" } else { "TranslationFirst" }),
         "appearance.albumLayout" => Some(s.interface.album_layout.setting_value()),
         "nowPlaying.playerStyle" => Some(s.interface.now_playing_player_style.setting_value()),
-        "nowPlaying.backgroundStyle" if s.interface.now_playing_player_style==meliora_settings::interface::NowPlayingPlayerStyle::Classic => Some(s.interface.now_playing_background.setting_value()),
+        "nowPlaying.backgroundStyle" if s.interface.now_playing_player_style!=meliora_settings::interface::NowPlayingPlayerStyle::Overflow => Some(s.interface.now_playing_background.setting_value()),
         "background.type" => Some(s.interface.background_mode.setting_value()),
         "appearance.mode" => Some(match s.interface.theme.as_deref() {
             None | Some("system") => "System",
@@ -628,6 +629,11 @@ fn select(key: &str, value: &str, cx: &mut App) {
                 save(cx, |s| s.interface.lyrics_chinese_conversion = mode);
             }
         }
+        ("lyrics.glowColor", value) => {
+            if let Some(mode) = meliora_settings::interface::LyricGlowStyle::from_setting(value) {
+                save(cx, |s| s.interface.lyrics_glow_style = mode);
+            }
+        }
         ("lyrics.alignment", "Left" | "Center" | "Right") => {
             save(cx, |s| s.interface.lyrics_alignment = value.to_owned());
         }
@@ -646,14 +652,14 @@ fn select(key: &str, value: &str, cx: &mut App) {
             save(cx, |s| s.interface.album_layout = match value {"Mosaic"=>AlbumLayout::Mosaic,"Flow"=>AlbumLayout::Flow,_=>AlbumLayout::Grid});
             cx.refresh_windows();
         }
-        ("nowPlaying.playerStyle", "Classic" | "Overflow") => {
+        ("nowPlaying.playerStyle", "Classic" | "Overflow" | "Vinyl") => {
             use meliora_settings::interface::NowPlayingPlayerStyle;
             save(cx, |s| s.interface.now_playing_player_style = NowPlayingPlayerStyle::parse(value));
             cx.refresh_windows();
         }
         ("nowPlaying.backgroundStyle", "SolidMaterial" | "BlurredArtwork" | "DynamicFlow") => {
             use meliora_settings::interface::{NowPlayingBackgroundStyle,NowPlayingPlayerStyle};
-            save(cx, |s| if s.interface.now_playing_player_style==NowPlayingPlayerStyle::Classic {
+            save(cx, |s| if s.interface.now_playing_player_style!=NowPlayingPlayerStyle::Overflow {
                 s.interface.now_playing_background = NowPlayingBackgroundStyle::parse(value);
             });
             cx.refresh_windows();
