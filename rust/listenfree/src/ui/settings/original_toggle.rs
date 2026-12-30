@@ -290,7 +290,7 @@ pub(super) fn toggle_control(
 ) -> AnyElement {
     let element_id: gpui::ElementId = key.into();
     let handle = window.use_keyed_state((element_id.clone(), "original-toggle-focus"), cx, |_, cx| cx.focus_handle()).read(cx).clone();
-    let focused = handle.is_focused(window);
+    let focused = handle.is_focused(window) && window.last_input_was_keyboard();
     let track = window.use_keyed_state((element_id.clone(), "original-toggle-motion"), cx, |_, _| Motion::new(kind, checked, dark));
     let pointer = window.use_keyed_state((element_id, "original-toggle-pointer"), cx, |_, _| SwitchPointerState::new());
     let reduced = meliora_ui_core::util::reduced_motion_enabled(cx);
@@ -447,7 +447,7 @@ pub(super) fn liquid_switch_view(
         })
         .read(cx)
         .clone();
-    let focused = enabled && handle.is_focused(window);
+    let focused = enabled && handle.is_focused(window) && window.last_input_was_keyboard();
     let track = window.use_keyed_state(
         (element_id.clone(), "custom-switch-motion"),
         cx,

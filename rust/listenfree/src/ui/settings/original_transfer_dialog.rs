@@ -417,7 +417,7 @@ impl OriginalTransferDialog {
             let (bg_rgba, bg_anim) = visual.bg_track.advance(now_ms, checkbox_color_dur_ms);
             animating |= bg_anim;
 
-            let focused = enabled && visual.focus.is_focused(window);
+            let focused = enabled && visual.focus.is_focused(window) && window.last_input_was_keyboard();
             let border_rgb = palette.checkbox_border_rgb(checked, focused);
             let border_w = if focused {
                 layout::CHECKBOX_FOCUS_BORDER_WIDTH
@@ -759,8 +759,9 @@ impl Render for OriginalTransferDialog {
             window.request_animation_frame();
         }
 
-        let cancel_focused = cancel_enabled && self.cancel_btn.focus.is_focused(window);
-        let confirm_focused = confirm_enabled && self.confirm_btn.focus.is_focused(window);
+        let kbd = window.last_input_was_keyboard();
+        let cancel_focused = cancel_enabled && self.cancel_btn.focus.is_focused(window) && kbd;
+        let confirm_focused = confirm_enabled && self.confirm_btn.focus.is_focused(window) && kbd;
         let cancel_focus = self.cancel_btn.focus.clone();
         let confirm_focus = self.confirm_btn.focus.clone();
         let cancel_label = SharedString::from(self.state.secondary_label());

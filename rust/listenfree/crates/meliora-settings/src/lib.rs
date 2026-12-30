@@ -271,6 +271,16 @@ fn write_settings_file(
         })
 }
 
+fn disk_matches_last_self_write(path: &Path) -> bool {
+    let Ok(current) = fs::read(path) else {
+        return false;
+    };
+    SETTINGS_LAST_SELF_WRITE
+        .lock()
+        .map(|last| last.as_deref() == Some(current.as_slice()))
+        .unwrap_or(false)
+}
+
 /// 写盘前校验：登记以来 settings.json 的字节没被动过。磁盘字节与登记基线
 /// 一致算未动过；None（不存在/读不了）与登记时一致同样算"未动过"。比对
 /// 字节而不是看 watcher 是否装载过：watcher 轮询最长 1s，还没轮到装载的
@@ -665,6 +675,7 @@ pub fn setup_settings_with_outcome(cx: &mut App, path: PathBuf, outcome: Setting
 
     cx.spawn(async move |app: &mut AsyncApp| {
         loop {
+            let mut should_reload = false;
             while let Ok(event) = rx.try_recv() {
                 match event {
                     Ok(v) => {
@@ -683,13 +694,16 @@ pub fn setup_settings_with_outcome(cx: &mut App, path: PathBuf, outcome: Setting
                             notify::EventKind::Create(_) | notify::EventKind::Modify(_) => {}
                             _ => continue,
                         }
-                        let outcome = create_settings(&path_for_watcher);
-                        settings_model.update(app, |v, cx| {
-                            apply_settings_outcome(cx, v, outcome);
-                        });
+                        should_reload = true;
                     }
                     Err(e) => warn!("watch error: {:?}", e),
                 }
+            }
+            if should_reload && !disk_matches_last_self_write(&path_for_watcher) {
+                let outcome = create_settings(&path_for_watcher);
+                settings_model.update(app, |v, cx| {
+                    apply_settings_outcome(cx, v, outcome);
+                });
             }
 
             // settings.json 是被手工改的；1 s 轮询能在可感知时间内反应，
@@ -1285,6 +1299,27 @@ mod tests {
             fs::read(&path).unwrap(),
             before,
             "tmp 阶段失败目标文件必须原样"
+        );
+    }
+
+    #[test]
+    fn disk_matches_last_self_write_ignores_self_echo_but_detects_hand_edit() {
+        let _guard = SETTINGS_STATICS_LOCK.lock().unwrap();
+        let dir = create_test_dir();
+        let path = settings_path(&dir);
+
+        let mut s = Settings::default();
+        s.interface.theme = Some("dark".to_string());
+        super::write_settings_file(&s, &path, 51, "").unwrap();
+        assert!(
+            super::disk_matches_last_self_write(&path),
+            "本进程刚落盘的 settings.json 必须被识别为自写回声，避免覆盖防抖窗口内的新切状态"
+        );
+
+        fs::write(&path, r#"{"interface": {"theme": "light"}}"#).unwrap();
+        assert!(
+            !super::disk_matches_last_self_write(&path),
+            "外部手编后的内容必须通过检查以便 watcher 正常重载"
         );
     }
 }

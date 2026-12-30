@@ -200,7 +200,10 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Dropdown<T> {
             Some(window.use_keyed_state((self.id.clone(), "trigger-focus"), cx, |_, cx| cx.focus_handle()).read(cx).clone())
         } else { None };
         let trigger_hover = if original { Some(window.use_keyed_state((self.id.clone(), "trigger-hover"), cx, |_, _| false)) } else { None };
-        let focused = trigger_focus.as_ref().is_some_and(|focus| focus.is_focused(window));
+        let focused = trigger_focus
+            .as_ref()
+            .is_some_and(|focus| focus.is_focused(window))
+            && window.last_input_was_keyboard();
         let selected_highlight = highlighted_index.read(cx).filter(|&idx| idx < self.options.len() && self.options[idx].2);
         let menu_frame = if original {
             let reduced = crate::util::reduced_motion_enabled(cx);
@@ -287,7 +290,11 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Dropdown<T> {
                         });
                     } else { scroll_handle.set_offset(gpui::point(px(0.),px(0.))); }
                     focus_handle.focus(window,cx);
-                } else if let Some(focus) = &trigger_focus { focus.focus(window,cx); }
+                } else if window.last_input_was_keyboard()
+                    && let Some(focus) = &trigger_focus
+                {
+                    focus.focus(window, cx);
+                }
             }
         });
         let arrow = if original {

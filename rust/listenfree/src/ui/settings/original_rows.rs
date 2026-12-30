@@ -484,6 +484,31 @@ pub(super) const GROUPS: &[Group] = &[
         title: L("播放详情与应用背景", "Now Playing and app background"),
         rows: &[
             RowSpec {
+                key: "appearance.mode",
+                title: L("主题模式", "Theme mode"),
+                detail: L(
+                    "跟随系统、浅色或深色。",
+                    "Use system, light or dark appearance.",
+                ),
+                kind: Kind::Select,
+                options: &[
+                    OptionSpec {
+                        value: "System",
+                        label: L("跟随系统", "System"),
+                    },
+                    OptionSpec {
+                        value: "Light",
+                        label: L("浅色", "Light"),
+                    },
+                    OptionSpec {
+                        value: "Dark",
+                        label: L("深色", "Dark"),
+                    },
+                ],
+                initial: L("跟随系统", "System"),
+                conditional: "",
+            },
+            RowSpec {
                 key: "nowPlaying.playerStyle",
                 title: L("播放器样式", "Player style"),
                 detail: L(
@@ -1491,33 +1516,8 @@ pub(super) const GROUPS: &[Group] = &[
     },
     Group {
         category: SettingsCategory::Other,
-        title: L("外观模式与窗口", "Appearance and window"),
+        title: L("窗口与托盘", "Window and tray"),
         rows: &[
-            RowSpec {
-                key: "appearance.mode",
-                title: L("外观模式", "Color scheme"),
-                detail: L(
-                    "跟随系统、浅色或深色。",
-                    "Use system, light or dark appearance.",
-                ),
-                kind: Kind::Select,
-                options: &[
-                    OptionSpec {
-                        value: "System",
-                        label: L("跟随系统", "System"),
-                    },
-                    OptionSpec {
-                        value: "Light",
-                        label: L("浅色", "Light"),
-                    },
-                    OptionSpec {
-                        value: "Dark",
-                        label: L("深色", "Dark"),
-                    },
-                ],
-                initial: L("跟随系统", "System"),
-                conditional: "",
-            },
             RowSpec {
                 key: "window.transparencyEnabled",
                 title: L("窗口透明效果", "Window transparency"),

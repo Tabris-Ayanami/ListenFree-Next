@@ -1114,24 +1114,46 @@ impl Render for Header {
                 true,
                 &theme,
             )
-            .on_click(move |_, _, cx| {
+            .on_click(move |ev, _, cx| {
+                let appearance = cx.window_appearance();
+                let mut transition: Option<(bool, bool)> = None;
                 settings.update(cx, |s, cx| {
+                    let currently_dark = meliora_ui_core::canvas_background::theme_setting_is_dark(
+                        s.interface.theme.as_deref(),
+                        appearance,
+                    );
+                    let next_dark = !currently_dark;
+                    transition = Some((currently_dark, next_dark));
                     s.interface.theme =
-                        Some(if is_light { "dark" } else { LIGHT_THEME_ID }.to_string());
+                        Some(if next_dark { "dark" } else { LIGHT_THEME_ID }.to_string());
                     save_settings(cx, s);
                     cx.notify();
                 });
+                if let Some((from_dark, to_dark)) = transition {
+                    meliora_ui_core::canvas_background::trigger_theme_transition(
+                        cx,
+                        ev.position(),
+                        from_dark,
+                        to_dark,
+                    );
+                }
             })
         };
 
         let artist_bg = crate::ui::library::artist_detail_view::artist_backdrop_active(cx);
+        let sidebar_transparency = cfg!(windows)
+            && self.settings.read(cx).interface.window_transparency_enabled
+            && !mosaic
+            && !artist_bg;
         let transparent_top = mosaic || artist_bg || meliora_ui_core::canvas_background::active(cx);
         let mut bar = div()
             .id("titlebar")
             .w_full()
             .min_h(px(TOOLBAR_HEIGHT))
             .max_h(px(TOOLBAR_HEIGHT))
-            .when(!transparent_top, |el| el.bg(theme.background_primary))
+            .when(!transparent_top && !sidebar_transparency, |el| {
+                el.bg(theme.background_primary)
+            })
             .when(mosaic, |el| el.occlude())
             .flex()
             .items_center()
@@ -1171,6 +1193,17 @@ impl Render for Header {
                 collapse_sidebar_label()
             };
 
+            let brand_strip_bg = if sidebar_transparency {
+                Some(if !is_light {
+                    rgba(0x14_1b_24_7a)
+                } else {
+                    rgba(0xf4_f7_fb_86)
+                })
+            } else if !transparent_top {
+                Some(theme.background_primary)
+            } else {
+                None
+            };
             bar = bar.child(
                 div()
                     .w(sidebar_width)
@@ -1178,7 +1211,14 @@ impl Render for Header {
                     .px(px(SIDEBAR_CONTENT_MARGIN))
                     .flex_shrink_0()
                     .overflow_x_hidden()
-                    .when(!transparent_top, |el| el.bg(theme.background_primary))
+                    .when_some(brand_strip_bg, |el, color| el.bg(color))
+                    .when(sidebar_transparency, |el| {
+                        el.border_r_1().border_color(if !is_light {
+                            rgba(0xff_ff_ff_1c)
+                        } else {
+                            rgba(0x1c_26_30_18)
+                        })
+                    })
                     .flex()
                     .items_center()
                     .child(

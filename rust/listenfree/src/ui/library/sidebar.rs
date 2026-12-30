@@ -541,7 +541,28 @@ impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render = crate::tally_render(crate::RenderedView::Sidebar);
         let theme = crate::ui::library::album_view::mosaic_host::chrome_theme(cx);
-        let sidebar_color = theme.background_primary; // projected canvas is transparent over its optical underlay
+        let sidebar_transparency = cfg!(windows)
+            && cx
+                .global::<meliora_settings::SettingsGlobal>()
+                .model
+                .read(cx)
+                .interface
+                .window_transparency_enabled
+            && !crate::ui::library::album_view::mosaic_host::mosaic_active(cx)
+            && !crate::ui::library::artist_detail_view::artist_backdrop_active(cx);
+        let base_dark = {
+            let bg = cx.global::<Theme>().background_primary;
+            0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
+        };
+        let sidebar_color = if sidebar_transparency {
+            if base_dark {
+                gpui::rgba(0x14_1b_24_7a)
+            } else {
+                gpui::rgba(0xf4_f7_fb_86)
+            }
+        } else {
+            theme.background_primary // projected canvas is transparent over its optical underlay
+        };
         let current_view = self.nav_model.read(cx).current();
         let two_column = two_column_enabled(cx);
 
@@ -628,6 +649,13 @@ impl Render for Sidebar {
             .h_full()
             .max_h_full()
             .bg(sidebar_color)
+            .when(sidebar_transparency, |el| {
+                el.border_r_1().border_color(if base_dark {
+                    gpui::rgba(0xff_ff_ff_1c)
+                } else {
+                    gpui::rgba(0x1c_26_30_18)
+                })
+            })
             .pt(px(if cfg!(target_os = "macos") { 8.0 } else { listenfree_navigation::SIDEBAR_BODY_TOP_INSET }))
             .pb(px(0.0))
             .px(px(SIDEBAR_CONTENT_MARGIN))

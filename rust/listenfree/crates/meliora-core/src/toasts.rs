@@ -5,7 +5,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 static TOAST_SENDER: OnceLock<UnboundedSender<Toast>> = OnceLock::new();
 
-const DEFAULT_DURATION: Duration = Duration::from_secs(5);
+const DEFAULT_DURATION: Duration = Duration::from_millis(2400);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {

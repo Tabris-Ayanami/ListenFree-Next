@@ -875,7 +875,7 @@ impl Element for MaskedTextElement {
             )
         };
 
-        let focused = is_active && focus_handle.is_focused(window);
+        let focused = is_active && focus_handle.is_focused(window) && window.last_input_was_keyboard();
         if was_focused && !focused {
             self.input.update(cx, |input, _| {
                 input.state.buffer.unmark();
@@ -1800,10 +1800,11 @@ impl ListenFreeAccountCookieDialog {
         };
         let input_enabled = active_input.is_some();
 
+        let kbd = window.last_input_was_keyboard();
         let input_focused = input_enabled && self.input_focus.is_focused(window);
-        let paste_focused = paste_enabled && self.paste_focus.is_focused(window);
-        let cancel_focused = cancel_enabled && self.cancel_focus.is_focused(window);
-        let save_focused = save_enabled && self.save_focus.is_focused(window);
+        let paste_focused = paste_enabled && self.paste_focus.is_focused(window) && kbd;
+        let cancel_focused = cancel_enabled && self.cancel_focus.is_focused(window) && kbd;
+        let save_focused = save_enabled && self.save_focus.is_focused(window) && kbd;
 
         let notice_text = self.model.active_notice().map(|n| n.text(locale));
 

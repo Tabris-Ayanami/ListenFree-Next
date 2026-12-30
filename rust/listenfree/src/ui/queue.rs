@@ -876,13 +876,25 @@ impl Render for QueueItem {
                                     .justify_center()
                                     .gap(px(2.0))
                                     .child(
-                                        div().w(px(2.5)).h(px(h1)).rounded_full().bg(accent_text),
+                                        div()
+                                            .w(px(2.5))
+                                            .h(px(h1))
+                                            .rounded_full()
+                                            .bg(rgb(0xffffff)),
                                     )
                                     .child(
-                                        div().w(px(2.5)).h(px(h2)).rounded_full().bg(accent_text),
+                                        div()
+                                            .w(px(2.5))
+                                            .h(px(h2))
+                                            .rounded_full()
+                                            .bg(rgb(0xffffff)),
                                     )
                                     .child(
-                                        div().w(px(2.5)).h(px(h3)).rounded_full().bg(accent_text),
+                                        div()
+                                            .w(px(2.5))
+                                            .h(px(h3))
+                                            .rounded_full()
+                                            .bg(rgb(0xffffff)),
                                     ),
                             )
                         }),

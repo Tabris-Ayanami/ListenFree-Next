@@ -1012,9 +1012,11 @@ pub fn setup_theme_with_options(cx: &mut App, data_dir: PathBuf, theme_options: 
 
         if should_update {
             let theme = effective_theme(cx, &data_dir_for_settings, selected_theme.as_deref());
-            theme_transmitter_for_settings.update(cx, move |_, m| {
-                m.emit(theme);
-            });
+            // Apply synchronously so rapid Day/Night toggles never observe a stale
+            // Theme global between clicks.
+            cx.set_global(theme.clone());
+            cx.refresh_windows();
+            let _ = &theme_transmitter_for_settings;
         }
     })
     .detach();

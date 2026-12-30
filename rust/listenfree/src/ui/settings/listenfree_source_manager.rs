@@ -643,10 +643,11 @@ impl ListenFreeSourceManager {
         let Some((select_focus, cb_focus, auth_focus, remove_focus)) = handles else {
             return div().into_any_element();
         };
-        let cb_focused = update_enabled && cb_focus.is_focused(window);
-        let select_focused = selectable && select_focus.is_focused(window);
-        let remove_focused = remove_enabled && remove_focus.is_focused(window);
-        let auth_focused = show_auth && auth_enabled && auth_focus.is_focused(window);
+        let kbd = window.last_input_was_keyboard();
+        let cb_focused = update_enabled && cb_focus.is_focused(window) && kbd;
+        let select_focused = selectable && select_focus.is_focused(window) && kbd;
+        let remove_focused = remove_enabled && remove_focus.is_focused(window) && kbd;
+        let auth_focused = show_auth && auth_enabled && auth_focus.is_focused(window) && kbd;
 
         let cb_border_w = if cb_focused {
             layout::CHECKBOX_FOCUS_BORDER_WIDTH
@@ -928,14 +929,15 @@ impl ListenFreeSourceManager {
 
         let reconnect_visible = self.model.is_reconnect_visible();
         let reconnect_enabled = self.model.is_reconnect_enabled();
-        let reconnect_focused = reconnect_enabled && self.reconnect_focus.is_focused(window);
-        let close_focused = self.close_focus.is_focused(window);
+        let kbd = window.last_input_was_keyboard();
+        let reconnect_focused = reconnect_enabled && self.reconnect_focus.is_focused(window) && kbd;
+        let close_focused = self.close_focus.is_focused(window) && kbd;
         let url_enabled = self.model.is_url_input_enabled();
         let url_focused = url_enabled && self.url_input_focus.is_focused(window);
         let online_enabled = self.model.is_online_import_enabled();
-        let online_focused = online_enabled && self.online_import_focus.is_focused(window);
+        let online_focused = online_enabled && self.online_import_focus.is_focused(window) && kbd;
         let local_enabled = self.model.is_local_import_enabled();
-        let local_focused = local_enabled && self.local_import_focus.is_focused(window);
+        let local_focused = local_enabled && self.local_import_focus.is_focused(window) && kbd;
 
         let online_text_rgb = palette.pill_text_rgb(online_enabled, frame.online_hovered);
         let local_text_rgb = palette.pill_text_rgb(local_enabled, frame.local_hovered);

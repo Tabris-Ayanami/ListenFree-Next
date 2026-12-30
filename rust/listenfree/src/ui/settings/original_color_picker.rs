@@ -890,7 +890,7 @@ impl OriginalColorPicker {
         for swatch in swatches {
             let idx = swatch.index;
             let rect = layout::swatch_rect(idx).expect("idx < 120");
-            let focused = self.swatch_focus[idx].is_focused(window);
+            let focused = self.swatch_focus[idx].is_focused(window) && window.last_input_was_keyboard();
             let show_ring = focused || is_swatch_selected(&swatch, selected_color);
             let is_tl = idx == 0;
             let is_tr = idx == 11;
@@ -1043,7 +1043,8 @@ impl OriginalColorPicker {
             let norm = f32::from(value) / 255.0;
             let handle_x =
                 layout::slider_handle_x(norm, layout::RGB_SLIDER_WIDTH, layout::RGB_HANDLE_SIZE);
-            let slider_focused = self.rgb_slider_focus[idx].is_focused(window);
+            let slider_focused =
+            self.rgb_slider_focus[idx].is_focused(window) && window.last_input_was_keyboard();
             let num_focused = self.rgb_focus[idx].is_focused(window);
             let num_border = if num_focused {
                 rgb(palette.accent_rgb)
@@ -1164,7 +1165,7 @@ impl OriginalColorPicker {
         let norm = f32::from(percent) / 100.0;
         let handle_x =
             layout::slider_handle_x(norm, layout::ALPHA_SLIDER_WIDTH, layout::ALPHA_HANDLE_SIZE);
-        let focused = self.alpha_slider_focus.is_focused(window);
+        let focused = self.alpha_slider_focus.is_focused(window) && window.last_input_was_keyboard();
         let label = if chinese {
             TEXT_OPACITY_ZH
         } else {
@@ -1277,7 +1278,8 @@ impl OriginalColorPicker {
             .role(Role::Group);
 
         for (idx, fav) in favorites.into_iter().enumerate() {
-            let focused = self.favorite_focus[idx].is_focused(window);
+            let focused =
+            self.favorite_focus[idx].is_focused(window) && window.last_input_was_keyboard();
             fav_row = fav_row.child(
                 div()
                     .id(("color-picker-favorite", idx))

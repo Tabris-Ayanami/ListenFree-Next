@@ -712,7 +712,11 @@ impl Render for GlobalBackground {
             let bg = cx.global::<Theme>().background_primary;
             0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
         };
-        let theme_veil = canvas_background::media_theme_veil(dark_theme);
+        let (theme_veil, veil_animating) =
+            canvas_background::animated_media_theme_veil(cx, dark_theme, Instant::now());
+        if veil_animating {
+            window.request_animation_frame();
+        }
         let video_mode=cfg!(windows)&&(s.background_mode==BackgroundMode::Video||(s.background_mode==BackgroundMode::Wallpaper&&!wallpaper_static));
         let video_blur=s.background_blur_px.min(192);
         #[cfg(windows)]let (video_frame,video_error)={

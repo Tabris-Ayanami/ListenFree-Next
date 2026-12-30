@@ -141,6 +141,232 @@ pub(super) fn action_pill(
         .when(!enabled, |d| d.opacity(0.45))
         .child(label.into())
 }
+
+#[derive(Clone, Copy)]
+struct ThemePillMotion {
+    from: f32,
+    to: f32,
+    current: f32,
+    started: Option<std::time::Instant>,
+}
+
+impl ThemePillMotion {
+    fn new(initial: usize) -> Self {
+        let v = initial as f32;
+        Self {
+            from: v,
+            to: v,
+            current: v,
+            started: None,
+        }
+    }
+
+    fn sample(&mut self, target: usize, now: std::time::Instant, duration_ms: u64) -> (f32, bool) {
+        let goal = target as f32;
+        if duration_ms == 0 {
+            self.from = goal;
+            self.to = goal;
+            self.current = goal;
+            self.started = None;
+            return (goal, false);
+        }
+        if (self.to - goal).abs() > 0.001 {
+            self.from = self.current;
+            self.to = goal;
+            self.started = Some(now);
+        }
+        let Some(started) = self.started else {
+            self.current = goal;
+            return (goal, false);
+        };
+        let elapsed_ms = now.saturating_duration_since(started).as_secs_f32() * 1000.0;
+        let t = (elapsed_ms / duration_ms as f32).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        self.current = self.from + (self.to - self.from) * eased;
+        if t >= 1.0 {
+            self.current = goal;
+            self.from = goal;
+            self.started = None;
+            (goal, false)
+        } else {
+            (self.current, true)
+        }
+    }
+}
+
+/// Antigravity-inspired 3-icon capsule theme switcher (`System` / `Light` / `Dark`)
+/// with a smoothly gliding elevated circular thumb and radial Day/Night transition trigger.
+fn render_theme_mode_switcher(
+    current: &str,
+    chinese: bool,
+    is_dark: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    const SLOT_W: f32 = 40.0;
+    const SLOT_H: f32 = 30.0;
+    const PAD: f32 = 3.0;
+    const TRACK_W: f32 = SLOT_W * 3.0 + PAD * 2.0 + 2.0; // +2 for 1px border on left/right
+    const TRACK_H: f32 = SLOT_H + PAD * 2.0 + 2.0;
+
+    let selected_idx: usize = match current {
+        "Light" => 1,
+        "Dark" => 2,
+        _ => 0,
+    };
+    let reduced = meliora_ui_core::util::reduced_motion_enabled(cx);
+    let dur_ms = if reduced {
+        0
+    } else {
+        meliora_ui_core::util::motion_duration_ms(cx, 180)
+    };
+    let motion = window.use_keyed_state("appearance-mode-pill-motion", cx, |_, _| {
+        ThemePillMotion::new(selected_idx)
+    });
+    let (thumb_pos, animating) =
+        motion.update(cx, |m, _| m.sample(selected_idx, std::time::Instant::now(), dur_ms));
+    if animating {
+        window.request_animation_frame();
+    }
+
+    let track_bg = if is_dark {
+        rgba(0x10_15_1c_8c)
+    } else {
+        rgba(0xdc_e2_ea_9c)
+    };
+    let track_border = if is_dark {
+        rgba(0xff_ff_ff_24)
+    } else {
+        rgba(0x1c_26_30_1f)
+    };
+    let thumb_bg = if is_dark {
+        rgba(0x2d_36_42_e6)
+    } else {
+        rgba(0xff_ff_ff_f2)
+    };
+    let thumb_border = if is_dark {
+        rgba(0xff_ff_ff_38)
+    } else {
+        rgba(0x1c_26_30_16)
+    };
+    let icon_active = rgb(if is_dark { 0xf5f7fa } else { 0x1a222b });
+    let icon_idle = if is_dark {
+        rgba(0xc8_d2_de_b0)
+    } else {
+        rgba(0x4a_56_64_c0)
+    };
+    let icon_hover = rgb(if is_dark { 0xf0f4f8 } else { 0x1e262f });
+
+    let items: [(&'static str, &'static str, &'static str, &'static str, &'static str); 3] = [
+        (
+            "appearance-mode-system",
+            "System",
+            "!bundled:icons/listenfree-monitor.svg",
+            "跟随系统",
+            "Follow System",
+        ),
+        (
+            "appearance-mode-light",
+            "Light",
+            "!bundled:icons/listenfree-sun.svg",
+            "浅色模式",
+            "Light Mode",
+        ),
+        (
+            "appearance-mode-dark",
+            "Dark",
+            "!bundled:icons/listenfree-moon.svg",
+            "深色模式",
+            "Dark Mode",
+        ),
+    ];
+
+    let mut row = div()
+        .relative()
+        .w(px(SLOT_W * 3.0))
+        .h(px(SLOT_H))
+        .flex()
+        .items_center();
+
+    for (idx, (id, value, icon_path, zh_tip, en_tip)) in items.into_iter().enumerate() {
+        let active = idx == selected_idx;
+        let tip = if chinese { zh_tip } else { en_tip };
+        row = row.child(
+            div()
+                .id(id)
+                .w(px(SLOT_W))
+                .h(px(SLOT_H))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_color(if active { icon_active } else { icon_idle })
+                .when(!active, |el| el.hover(move |s| s.text_color(icon_hover)))
+                .tooltip(crate::ui::components::tooltip::build_tooltip(tip))
+                .on_click(move |ev, _, cx| {
+                    let appearance = cx.window_appearance();
+                    let from_dark = meliora_ui_core::canvas_background::theme_setting_is_dark(
+                        cx.global::<SettingsGlobal>()
+                            .model
+                            .read(cx)
+                            .interface
+                            .theme
+                            .as_deref(),
+                        appearance,
+                    );
+                    let next_setting = match value {
+                        "System" => "system",
+                        "Light" => "light",
+                        _ => "dark",
+                    };
+                    let to_dark = meliora_ui_core::canvas_background::theme_setting_is_dark(
+                        Some(next_setting),
+                        appearance,
+                    );
+                    select("appearance.mode", value, cx);
+                    meliora_ui_core::canvas_background::trigger_theme_transition(
+                        cx,
+                        ev.position(),
+                        from_dark,
+                        to_dark,
+                    );
+                })
+                .child(crate::ui::components::icons::icon(icon_path).size(px(16.0))),
+        );
+    }
+
+    div()
+        .id("appearance-mode-switcher")
+        .relative()
+        .flex_shrink_0()
+        .w(px(TRACK_W))
+        .h(px(TRACK_H))
+        .p(px(PAD))
+        .rounded_full()
+        .backdrop_filter(Material::GlassControl.filters())
+        .bg(track_bg)
+        .border_1()
+        .border_color(track_border)
+        .shadow(vec![glass::pill_shadow(is_dark)])
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .absolute()
+                .left(px(PAD + thumb_pos * SLOT_W))
+                .top(px(PAD))
+                .w(px(SLOT_W))
+                .h(px(SLOT_H))
+                .rounded_full()
+                .bg(thumb_bg)
+                .border_1()
+                .border_color(thumb_border)
+                .shadow(vec![glass::pill_shadow(is_dark)]),
+        )
+        .child(row)
+        .into_any_element()
+}
 fn scanning(event: &ScanEvent) -> bool {
     matches!(
         event,
@@ -205,6 +431,8 @@ fn bool_setting(key: &str, s: &Settings) -> Option<bool> {
         "playback.transition.smart" => Some(s.playback.smart_transition),
         "playback.clearShuffleHistory" => Some(s.playback.clear_shuffle_history),
         "window.startInFullScreen" => Some(s.interface.start_in_full_screen),
+        #[cfg(windows)]
+        "window.transparencyEnabled" => Some(s.interface.window_transparency_enabled),
         #[cfg(windows)]
         "tray.enabled" => Some(s.interface.tray_enabled),
         #[cfg(windows)]
@@ -278,6 +506,8 @@ fn toggle(key: &str, cx: &mut App) {
         "playback.transition.smart" => s.playback.smart_transition = !old,
         "playback.clearShuffleHistory" => s.playback.clear_shuffle_history = !old,
         "window.startInFullScreen" => s.interface.start_in_full_screen = !old,
+        #[cfg(windows)]
+        "window.transparencyEnabled" => s.interface.window_transparency_enabled = !old,
         #[cfg(windows)]
         "tray.enabled" => s.interface.tray_enabled = !old,
         #[cfg(windows)]
@@ -2262,6 +2492,11 @@ impl OriginalSettings {
             use super::original_toggle::{ToggleKind, toggle_control};
             let kind = if r.kind == Kind::Check { ToggleKind::Check } else { ToggleKind::Switch };
             return toggle_control(r.key, r.title.get(chinese), kind, value, p.is_dark, toggle, window, cx);
+        }
+        if r.key == "appearance.mode"
+            && let Some(value) = select_value
+        {
+            return render_theme_mode_switcher(value, chinese, p.is_dark, window, cx);
         }
         if let Some(value) = select_value {
             let key = r.key;

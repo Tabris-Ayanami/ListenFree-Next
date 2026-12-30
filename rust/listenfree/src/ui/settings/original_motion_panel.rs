@@ -192,7 +192,8 @@ impl OriginalMotionPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let enabled = vis.animation_switch_enabled;
-        let focused = enabled && self.switch_focus.is_focused(window);
+        let focused =
+            enabled && self.switch_focus.is_focused(window) && window.last_input_was_keyboard();
         let dark = palette.is_dark;
         let opacity = if !enabled {
             layout::SWITCH_DISABLED_OPACITY

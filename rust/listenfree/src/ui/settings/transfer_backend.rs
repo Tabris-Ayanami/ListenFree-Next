@@ -311,6 +311,7 @@ macro_rules! booleans {
             "backup", "settingsBackup.includeDevicePaths", interface.backup_include_device_paths;
             "other", "search.focusOnLaunch", interface.focus_search_on_launch;
             "other", "list.rememberScrollPosition", interface.remember_scroll_position;
+            "other", "window.transparencyEnabled", interface.window_transparency_enabled;
             "other", "tray.enabled", interface.tray_enabled;
             "shortcuts", "shortcuts.application.enabled", interface.application_shortcuts_enabled;
             "shortcuts", "shortcuts.global.enabled", interface.global_shortcuts_enabled;

@@ -328,9 +328,9 @@ impl Render for SourceUpdateDialog {
             .child(div().h(px(layout::BUTTON_TOP_SPACER)))
             .child(div().w_full().flex().items_center().justify_center().gap(px(layout::BUTTON_SPACING))
                 .child(button("source-update-later", secondary, false, &self.secondary_button.focus,
-                    secondary_bg, secondary_scale, self.secondary_button.focus.is_focused(window), cx))
+                    secondary_bg, secondary_scale, self.secondary_button.focus.is_focused(window) && window.last_input_was_keyboard(), cx))
                 .child(button("source-update-view", primary, true, &self.primary_button.focus,
-                    primary_bg, primary_scale, self.primary_button.focus.is_focused(window), cx)));
+                    primary_bg, primary_scale, self.primary_button.focus.is_focused(window) && window.last_input_was_keyboard(), cx)));
         anchored().position(point(px(0.0),px(0.0))).child(deferred(
             div().id("source-update-dialog-overlay").w(vp.width).h(vp.height)
                 .flex().bg(rgba(palette.scrim_rgba)).opacity(frame.opacity)

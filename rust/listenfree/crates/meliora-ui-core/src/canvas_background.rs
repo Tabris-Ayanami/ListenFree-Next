@@ -2,7 +2,7 @@
 //! Theme of settings/dialog/Now Playing remains independent. Color and actual
 //! AutoCover share one projected canvas palette; absent art falls back to base.
 use crate::theme::Theme;
-use gpui::{App, Context, Global, Rgba, Subscription, rgb, rgba};
+use gpui::{App, Context, Global, Pixels, Point, Rgba, Subscription, rgb, rgba};
 use meliora_settings::{SettingsGlobal, interface::BackgroundMode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -284,6 +284,111 @@ pub fn media_theme_veil(dark_theme: bool) -> Rgba {
         // bright Day mode while keeping deep-black covers atmospheric.
         rgba(0xf5_f6_f8_47)
     }
+}
+
+/// Active radial Day/Night sweep state anchored at the clicked toggle button.
+#[derive(Clone, Copy, Debug)]
+struct ThemeTransitionState {
+    origin: Point<Pixels>,
+    started_at: Instant,
+    from_dark: bool,
+    to_dark: bool,
+}
+
+#[derive(Default)]
+struct ThemeTransitionGlobal(Option<ThemeTransitionState>);
+impl Global for ThemeTransitionGlobal {}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ThemeTransitionFrame {
+    pub origin: Point<Pixels>,
+    pub progress: f32,
+    pub raw_t: f32,
+    pub from_dark: bool,
+    pub to_dark: bool,
+    pub running: bool,
+}
+
+const THEME_TRANSITION_BASE_MS: u64 = 420;
+
+/// Resolve whether a stored `interface.theme` option renders as dark under `appearance`.
+pub fn theme_setting_is_dark(selected: Option<&str>, appearance: gpui::WindowAppearance) -> bool {
+    match selected {
+        None | Some("system") => !matches!(
+            appearance,
+            gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight
+        ),
+        Some("light") => false,
+        _ => true,
+    }
+}
+
+/// Start a smooth radial sweep transition originating at `origin` when switching
+/// between Day and Night polarities.
+pub fn trigger_theme_transition(
+    cx: &mut App,
+    origin: Point<Pixels>,
+    from_dark: bool,
+    to_dark: bool,
+) {
+    if from_dark == to_dark || crate::util::reduced_motion_enabled(cx) {
+        cx.set_global(ThemeTransitionGlobal(None));
+        return;
+    }
+    cx.set_global(ThemeTransitionGlobal(Some(ThemeTransitionState {
+        origin,
+        started_at: Instant::now(),
+        from_dark,
+        to_dark,
+    })));
+    cx.refresh_windows();
+}
+
+pub fn active_theme_transition(cx: &App, now: Instant) -> Option<ThemeTransitionFrame> {
+    if crate::util::reduced_motion_enabled(cx) {
+        return None;
+    }
+    let state = cx.try_global::<ThemeTransitionGlobal>()?.0?;
+    let duration_ms = crate::util::motion_duration_ms(cx, THEME_TRANSITION_BASE_MS) as f32;
+    if duration_ms <= 0.0 {
+        return None;
+    }
+    let elapsed_ms = now.saturating_duration_since(state.started_at).as_secs_f32() * 1000.0;
+    let raw_t = (elapsed_ms / duration_ms).clamp(0.0, 1.0);
+    if raw_t >= 1.0 {
+        return None;
+    }
+    let progress = 1.0 - (1.0 - raw_t).powi(3);
+    Some(ThemeTransitionFrame {
+        origin: state.origin,
+        progress,
+        raw_t,
+        from_dark: state.from_dark,
+        to_dark: state.to_dark,
+        running: true,
+    })
+}
+
+/// Returns `(veil_color, animating)` so media backgrounds smoothly glide between
+/// Day and Night veils during an active theme switch.
+pub fn animated_media_theme_veil(cx: &App, dark_theme: bool, now: Instant) -> (Rgba, bool) {
+    let target = media_theme_veil(dark_theme);
+    let Some(frame) = active_theme_transition(cx, now) else {
+        return (target, false);
+    };
+    let from = media_theme_veil(frame.from_dark);
+    let to = media_theme_veil(frame.to_dark);
+    let p = frame.progress;
+    let lerp = |a: f32, b: f32| a + (b - a) * p;
+    (
+        Rgba::new(
+            lerp(from.red, to.red),
+            lerp(from.green, to.green),
+            lerp(from.blue, to.blue),
+            lerp(from.alpha, to.alpha),
+        ),
+        frame.running,
+    )
 }
 
 fn composite_media(rgb_24: u32, mask: u8, dark_theme: bool) -> u32 {
