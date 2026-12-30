@@ -779,7 +779,7 @@ impl Element for EqGraph {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let theme = cx.global::<Theme>();
+        let theme = meliora_ui_core::canvas_background::accent_theme(cx);
         let bg = theme.background_primary;
         let dark = 0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5;
         let canvas_bg = if dark {

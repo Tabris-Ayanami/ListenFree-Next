@@ -250,7 +250,9 @@ impl MediaController {
     }
     #[cfg(feature="online_sources")]
     pub fn smart_authorized_online(&self)->bool{
-        self.current_path.as_ref().is_some_and(|p|meliora_core::online_sources::is_reserved_queue_path(p))&&self.access.can_resolve_queue_marker()
+        self.current_path.as_ref().is_some_and(|p|meliora_core::online_sources::is_reserved_queue_path(p))
+            && self.access.can_resolve_queue_marker()
+            && !matches!(self.access, MediaAccess::Radio { .. })
     }
     pub fn current_path(&self) -> Option<&Path> {
         self.current_path.as_deref()

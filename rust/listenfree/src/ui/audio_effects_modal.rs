@@ -379,7 +379,7 @@ fn liquid_toggle_switch(
     theme: &Theme,
 ) -> gpui::Stateful<gpui::Div> {
     let track_bg = if checked {
-        rgba(0x34c759_f2)
+        theme.button_primary
     } else if dark {
         rgba(0x59636c_8a)
     } else {
@@ -971,6 +971,7 @@ impl AudioEffectsModal {
         cx.new(|cx| {
             cx.observe(&settings, |_, _, cx| cx.notify()).detach();
             cx.observe(&eq, |_, _, cx| cx.notify()).detach();
+            meliora_ui_core::canvas_background::observe_palette(cx, |_, cx| cx.notify()).detach();
             cx.on_release(|this: &mut Self, cx| {
                 if this.save_task.take().is_some() {
                     this.settings
@@ -1537,7 +1538,7 @@ impl Render for AudioEffectsModal {
             self.focus_handle.focus(window, cx);
         }
 
-        let theme = cx.global::<Theme>().clone();
+        let theme = meliora_ui_core::canvas_background::accent_theme(cx).clone();
         let bg = theme.background_primary;
         let dark = 0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5;
         let zh = {
@@ -1632,6 +1633,7 @@ impl Render for AudioEffectsModal {
         let footer = div()
             .w_full()
             .flex_shrink_0()
+            .rounded_b(px(23.0))
             .px(px(18.0))
             .py(px(10.0))
             .border_t_1()
@@ -1787,6 +1789,7 @@ impl Render for AudioEffectsModal {
                 div()
                     .w_full()
                     .flex_shrink_0()
+                    .rounded_t(px(23.0))
                     .px(px(20.0))
                     .py(px(13.0))
                     .flex()

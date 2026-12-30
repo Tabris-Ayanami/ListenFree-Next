@@ -453,7 +453,7 @@ impl Element for Knob {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let theme = cx.global::<Theme>();
+        let theme = crate::canvas_background::accent_theme(cx);
         let track_color = theme.slider_background;
         let status_error = theme.status_error;
         let (value_color, tick_color) = if self.disabled {

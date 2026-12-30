@@ -1017,8 +1017,13 @@ impl PlaybackThread {
             let path = self.queue.current_path()?;
             meliora_core::online_sources::identify_path(&path).map(|m| m.identity)
         })?;
-        // Authorized LX queue entries never persist or return a signed path.
-        if matches!(identity, meliora_core::online_sources::OnlineIdentity::AuthorizedLx(_) | meliora_core::online_sources::OnlineIdentity::AuthorizedBili(_)) {
+        // Authorized queue entries never persist or return a signed transport path.
+        if matches!(
+            identity,
+            meliora_core::online_sources::OnlineIdentity::AuthorizedLx(_)
+                | meliora_core::online_sources::OnlineIdentity::AuthorizedBili(_)
+                | meliora_core::online_sources::OnlineIdentity::AuthorizedRadio(_)
+        ) {
             return None;
         }
         let display = self
@@ -1093,6 +1098,54 @@ impl PlaybackThread {
         let attempted = std::sync::atomic::AtomicBool::new(false);
         Arc::new(move || {
             let is_retry = attempted.swap(true, std::sync::atomic::Ordering::AcqRel);
+            if let meliora_core::online_sources::OnlineIdentity::AuthorizedRadio(track) = &identity {
+                let resolved = meliora_core::RUNTIME.block_on(async {
+                    tokio::time::timeout(
+                        STREAM_REFRESH_TIMEOUT,
+                        track.resolve_stream_url(is_retry),
+                    )
+                    .await
+                });
+                let timed_out = resolved.is_err();
+                let mut err_msg = None;
+                let fresh = match resolved {
+                    Ok(Ok(url)) => {
+                        let path = PathBuf::from(url.as_str());
+                        access.validate_path(&path).then_some(path)
+                    }
+                    Ok(Err(err)) => {
+                        err_msg = Some(err);
+                        None
+                    }
+                    Err(_) => None,
+                };
+                if fresh.is_none() {
+                    warn!(
+                        reason = if timed_out { "timeout" } else { err_msg.as_deref().unwrap_or("no-radio-url") },
+                        "failed to resolve radio playback stream"
+                    );
+                    if notify_on_failure {
+                        let reason = if timed_out {
+                            "电台连接超时，请稍后重试"
+                        } else {
+                            "当前电台流不可用或暂时离线"
+                        };
+                        let label = display
+                            .0
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let message = match label {
+                            Some(title) => format!("《{title}》：{reason}"),
+                            None => reason.to_owned(),
+                        };
+                        meliora_core::toasts::emit_toast(
+                            meliora_core::toasts::Toast::warning(message.into()),
+                        );
+                    }
+                }
+                return fresh;
+            }
             if let meliora_core::online_sources::OnlineIdentity::AuthorizedBili(_) = &identity {
                 let meliora_core::media::http_source::MediaAccess::Bilibili { broker } = &access
                 else {
@@ -1347,12 +1400,28 @@ impl PlaybackThread {
         self.send_event(PlaybackEvent::SongChanged(open_path));
 
         #[cfg(feature = "online_sources")]
-        let duration=if duration.is_none_or(|v|v==0) && matches!(self.queue.current_online_identity(),Some(meliora_core::online_sources::OnlineIdentity::AuthorizedBili(_))) {
-            // Fragmented MP4 init atoms may not contain a complete duration.
-            // Use the original provider catalog's verified duration for the
-            // timeline and prefetch lead; actual decoder EOF remains decisive.
-            self.queue.current_display().and_then(|d|d.2).and_then(|s|u64::try_from(s).ok()).filter(|s|*s>0).and_then(|s|s.checked_mul(1000)).or(duration)
-        }else{duration};
+        let duration = {
+            let allow_catalog_duration = match self.queue.current_online_identity() {
+                Some(meliora_core::online_sources::OnlineIdentity::AuthorizedBili(_)) => true,
+                Some(meliora_core::online_sources::OnlineIdentity::AuthorizedRadio(t)) => {
+                    !t.is_live()
+                }
+                _ => false,
+            };
+            if duration.is_none_or(|v| v == 0) && allow_catalog_duration {
+                // Fragmented MP4 init atoms or streaming podcasts may not report a
+                // complete duration at probe time. Fall back to catalog duration.
+                self.queue
+                    .current_display()
+                    .and_then(|d| d.2)
+                    .and_then(|s| u64::try_from(s).ok())
+                    .filter(|s| *s > 0)
+                    .and_then(|s| s.checked_mul(1000))
+                    .or(duration)
+            } else {
+                duration
+            }
+        };
         self.duration_ms = duration;
         self.send_event(PlaybackEvent::DurationChanged(duration.unwrap_or(0)));
 
@@ -1455,8 +1524,14 @@ impl PlaybackThread {
                 let display = self.queue.current_display();
                 if let Some(OnlineIdentity::AuthorizedLx(track)) = self.queue.current_online_identity() {
                     prefer_lx_stream_display(&mut metadata.metadata, display, Some(track.album().to_owned()));
-                } else if matches!(self.queue.current_online_identity(),Some(OnlineIdentity::AuthorizedBili(_))) {
-                    prefer_lx_stream_display(&mut metadata.metadata,display,None);
+                } else if matches!(
+                    self.queue.current_online_identity(),
+                    Some(
+                        OnlineIdentity::AuthorizedBili(_)
+                            | OnlineIdentity::AuthorizedRadio(_)
+                    )
+                ) {
+                    prefer_lx_stream_display(&mut metadata.metadata, display, None);
                 } else if let Some(identity @ OnlineIdentity::ListenFreeSource { .. }) =
                     self.queue.current_online_identity()
                 {

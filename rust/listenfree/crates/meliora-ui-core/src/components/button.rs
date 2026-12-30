@@ -111,7 +111,7 @@ impl ButtonIntent {
     where
         T: Styled,
     {
-        let theme = cx.global::<Theme>();
+        let theme = crate::canvas_background::accent_theme(cx);
 
         match self {
             ButtonIntent::Primary => dest
@@ -136,7 +136,7 @@ impl ButtonIntent {
     where
         T: Styled,
     {
-        let theme = cx.global::<Theme>();
+        let theme = crate::canvas_background::accent_theme(cx);
 
         match self {
             ButtonIntent::Primary => dest
@@ -157,7 +157,7 @@ impl ButtonIntent {
     where
         T: Styled,
     {
-        let theme = cx.global::<Theme>();
+        let theme = crate::canvas_background::accent_theme(cx);
 
         match self {
             ButtonIntent::Primary => dest

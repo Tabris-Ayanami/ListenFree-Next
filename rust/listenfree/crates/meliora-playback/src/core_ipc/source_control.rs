@@ -5,7 +5,13 @@
 //! exact selection generation and approved HTTPS broker on every resolve.
 use crate::queue::{OnlineIdentity, QueueItemData};
 use anyhow::{Result, ensure};
-use meliora_core::{online_sources::{lx_resolver::AuthorizedLxTrack,bilibili_playback::AuthorizedBiliTrack}, source_store::SourceSelection};
+use meliora_core::{
+    online_sources::{
+        bilibili_playback::AuthorizedBiliTrack, lx_resolver::AuthorizedLxTrack,
+        radio_playback::AuthorizedRadioTrack,
+    },
+    source_store::SourceSelection,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -13,10 +19,15 @@ use serde::{Deserialize, Serialize};
 pub enum AuthorizedCoreTrack {
     Lx(AuthorizedLxTrack),
     Bili(AuthorizedBiliTrack),
+    Radio(AuthorizedRadioTrack),
 }
 impl AuthorizedCoreTrack {
     pub fn queue_marker(&self)->std::path::PathBuf {
-        match self {Self::Lx(track)=>track.queue_marker(),Self::Bili(track)=>track.queue_marker()}
+        match self {
+            Self::Lx(track)=>track.queue_marker(),
+            Self::Bili(track)=>track.queue_marker(),
+            Self::Radio(track)=>track.queue_marker(),
+        }
     }
 }
 
@@ -44,6 +55,7 @@ impl AuthorizedCoreQueue {
         let track=match identity{
             OnlineIdentity::AuthorizedLx(track)=>AuthorizedCoreTrack::Lx(track.clone()),
             OnlineIdentity::AuthorizedBili(track)=>AuthorizedCoreTrack::Bili(track.clone()),
+            OnlineIdentity::AuthorizedRadio(track)=>AuthorizedCoreTrack::Radio(track.clone()),
             _=>anyhow::bail!("online identity is not an authorized catalog track"),
         };
         ensure!(
@@ -71,6 +83,7 @@ impl AuthorizedCoreQueue {
                     && digest.bytes().all(|v|v.is_ascii_hexdigit()),"invalid LX catalog identity");
             }
             AuthorizedCoreTrack::Bili(track)=>ensure!(track.valid(),"invalid Bilibili catalog identity"),
+            AuthorizedCoreTrack::Radio(track)=>ensure!(track.valid(),"invalid radio identity"),
         }
         ensure!(
             bounded(self.name.as_deref()) && bounded(self.artist.as_deref()),
@@ -95,6 +108,7 @@ impl AuthorizedCoreQueue {
         match &self.track {
             AuthorizedCoreTrack::Lx(track)=>ensure!(selection==Some(track.selection()),"source approval/selection changed"),
             AuthorizedCoreTrack::Bili(track)=>ensure!(track.current(),"Bilibili account grant revoked"),
+            AuthorizedCoreTrack::Radio(track)=>ensure!(track.valid(),"invalid radio identity"),
         }
         self.restore_display()
     }
@@ -113,6 +127,13 @@ impl AuthorizedCoreQueue {
             AuthorizedCoreTrack::Bili(track)=>{
                 let mut catalog=track.catalog_from_display(&display);catalog.artwork=self.catalog_cover;
                 QueueItemData::from_authorized_bili(track,&catalog).ok_or_else(||anyhow::anyhow!("invalid authorized Bilibili catalog track"))?
+            }
+            AuthorizedCoreTrack::Radio(track)=>{
+                let title = display.0.unwrap_or_default();
+                let artist = display.1.unwrap_or_default();
+                let duration_ms = display.2.and_then(|s| u64::try_from(s).ok()).and_then(|s| s.checked_mul(1000));
+                QueueItemData::from_authorized_radio(track, title, artist, duration_ms, self.catalog_cover.as_deref())
+                    .ok_or_else(|| anyhow::anyhow!("invalid authorized radio track"))?
             }
         };
         ensure!(item.get_path().to_str().is_some(), "invalid source marker");
@@ -304,5 +325,50 @@ mod tests {
             preserved.online_identity(),
             Some(OnlineIdentity::AuthorizedLx(_))
         ));
+    }
+
+    #[test]
+    fn radio_queue_wire_roundtrip_and_validation() {
+        use meliora_core::online_sources::radio_catalog::{Identity, Kind, Provider};
+        let track = AuthorizedRadioTrack::new(
+            Identity {
+                provider: Provider::Netease,
+                kind: Kind::Program,
+                id: "123456".into(),
+                podcast: Some("789".into()),
+            },
+            None,
+        )
+        .unwrap();
+        let item = QueueItemData::from_authorized_radio(
+            track.clone(),
+            "Evening Talk".into(),
+            "Host".into(),
+            Some(125_000),
+            Some("https://p2.music.126.net/abc/123.jpg"),
+        )
+        .unwrap();
+        let payload = AuthorizedCoreQueue::from_item(&item).unwrap().unwrap();
+        assert_eq!(payload.track.queue_marker(), track.queue_marker());
+        let wire = serde_json::to_string(&payload).unwrap();
+        let decoded: AuthorizedCoreQueue = serde_json::from_str(&wire).unwrap();
+        let resolved = decoded.resolve(None).unwrap();
+        assert_eq!(resolved.get_path(), &track.queue_marker());
+        assert_eq!(resolved.known_duration(), Some(125));
+        assert_eq!(
+            resolved.catalog_cover(),
+            Some("https://p2.music.126.net/abc/123.jpg")
+        );
+        // Live station keeps unknown duration and rejects private stream hints.
+        let bad_hint = AuthorizedRadioTrack {
+            identity: Identity {
+                provider: Provider::Browser,
+                kind: Kind::Station,
+                id: "abc-123".into(),
+                podcast: None,
+            },
+            stream_hint: Some("http://127.0.0.1:8080/live.mp3".into()),
+        };
+        assert!(!bad_hint.valid());
     }
 }

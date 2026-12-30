@@ -17,6 +17,7 @@ use std::path::Path;
 pub enum OnlineIdentity {
     AuthorizedLx(lx_resolver::AuthorizedLxTrack),
     AuthorizedBili(bilibili_playback::AuthorizedBiliTrack),
+    AuthorizedRadio(radio_playback::AuthorizedRadioTrack),
     /// Stable identity, independent of transient signed media URLs.
     ListenFreeSource {
         script_id: String,
@@ -96,6 +97,11 @@ pub fn media_access(identity: &OnlineIdentity) -> crate::media::http_source::Med
     match identity {
         OnlineIdentity::AuthorizedLx(track) => track.capture_access(&crate::source_store::profile_store()),
         OnlineIdentity::AuthorizedBili(track) => bilibili_playback::BiliMediaBroker::capture(track).map(|broker|MediaAccess::Bilibili{broker:std::sync::Arc::new(broker)}).unwrap_or(MediaAccess::Denied),
+        OnlineIdentity::AuthorizedRadio(track) => if track.valid() {
+            MediaAccess::Radio { track: std::sync::Arc::new(track.clone()) }
+        } else {
+            MediaAccess::Denied
+        },
         OnlineIdentity::ListenFreeSource { .. } => {
             #[cfg(feature = "listenfree_source_smoke")]
             if let Some(access) = lx_fixture::media_access(identity) {
@@ -133,6 +139,7 @@ pub mod account;
 mod bilibili_catalog;
 pub mod bilibili_playback;
 pub mod radio_catalog;
+pub mod radio_playback;
 pub mod playlist_catalog;
 
 pub mod lx_https;

@@ -117,16 +117,16 @@ pub(super) fn compute_classic_layout(width: f32, height: f32) -> ClassicNowPlayi
     let column_gap = (w * 0.06).clamp(44.0, 108.0);
     let left_column_width = ((content_width - column_gap) * 0.36).max(0.0);
 
-    let top_inset = (h * 0.072).clamp(38.0, 82.0);
-    let bottom_inset = (h * 0.076).clamp(44.0, 84.0);
+    let top_inset = (h * 0.064).clamp(34.0, 76.0);
+    let bottom_inset = (h * 0.068).clamp(38.0, 78.0);
     let available_height = (h - top_inset - bottom_inset).max(0.0);
 
     let title_font_size = 18.5 * control_scale;
     let subtitle_font_size = (11.5 * control_scale).max(10.0);
     let min_title_h = title_font_size * 1.2 + subtitle_font_size * 1.25 + 2.0;
     let title_area_height = (38.0 * control_scale).max(min_title_h);
-    let title_top_gap = 28.0 * control_scale;
-    let progress_top_gap = 9.0 * control_scale;
+    let title_top_gap = 42.0 * control_scale;
+    let progress_top_gap = 10.0 * control_scale;
     let progress_height = 14.0 * control_scale;
     let time_top_gap = 2.0 * control_scale;
     let time_height = 14.0 * control_scale;
@@ -134,7 +134,7 @@ pub(super) fn compute_classic_layout(width: f32, height: f32) -> ClassicNowPlayi
     let volume_top_gap = 17.0 * control_scale;
     let volume_height = 24.0 * control_scale;
 
-    let raw_controls_height = 208.0 * control_scale;
+    let raw_controls_height = 224.0 * control_scale;
     let summed_controls_height = title_top_gap
         + title_area_height
         + progress_top_gap
@@ -197,9 +197,9 @@ pub(super) fn compute_classic_layout(width: f32, height: f32) -> ClassicNowPlayi
         + volume_height;
     let panel_height = cover_size + actual_controls_height;
     let panel_y = if available_height >= panel_height {
-        // Bias cover slightly upward while the increased `title_top_gap` shifts
-        // info, progress, and volume slightly downward.
-        top_inset + (available_height - panel_height) * 0.38
+        // Keep cover lifted slightly higher while the wider `title_top_gap`
+        // shifts track info, progress, transport, and volume comfortably lower.
+        top_inset + (available_height - panel_height) * 0.34
     } else {
         // Ultra-short viewport fallback: keep controls vertically anchored inside the window.
         ((h - panel_height) / 2.0).max(8.0)
@@ -481,8 +481,8 @@ mod tests {
         approx_eq(hi_res.content_left, 480.0);
         approx_eq(hi_res.column_gap, 108.0);
         approx_eq(hi_res.left_column_width, (1600.0 - 108.0) * 0.36);
-        approx_eq(hi_res.top_inset, 82.0);
-        approx_eq(hi_res.bottom_inset, 84.0);
+        approx_eq(hi_res.top_inset, 76.0);
+        approx_eq(hi_res.bottom_inset, 78.0);
         approx_eq(hi_res.cover_size, 312.0);
         approx_eq(
             hi_res.lyrics_x,

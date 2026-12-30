@@ -69,7 +69,7 @@ impl Motion{
 #[derive(Clone,Copy)]
 pub(super) struct RoundStyle{
     surface:Rgba,edge:Rgba,overlay:Rgba,hover_alpha:f32,press_alpha:f32,
-    shadow_alpha:f32,raised:bool,
+    shadow_alpha:f32,raised:bool,prominent:bool,
 }
 impl RoundStyle{
     pub(super) fn raised(theme:&Theme,prominent:bool)->Self{
@@ -79,16 +79,19 @@ impl RoundStyle{
         let surface=if prominent{theme.button_primary}else if dark{rgba(0x444e58e0)}else{rgba(0xf4f8faed)};
         let mut style=Self::flat(dark);
         style.surface=surface;
-        style.edge=rgba(if dark{0xffffff36}else{0xffffffd9});
+        // Opaque prominent circles avoid contrasting 1px borders whose curved
+        // SDF boundary creates serrated AA jaggies on small diameters.
+        style.edge=if prominent{rgba(0)}else{rgba(if dark{0xffffff36}else{0xffffffd9})};
         style.shadow_alpha=if dark{0.30}else{0.22};
         style.raised=true;
+        style.prominent=prominent;
         style
     }
     pub(super) fn flat(dark:bool)->Self{
         Self{surface:rgba(0),edge:rgba(0),overlay:rgb(if dark{0xffffff}else{0x606a74}),
             hover_alpha:if dark{0x38 as f32/255.}else{0x29 as f32/255.},
             press_alpha:if dark{0x50 as f32/255.}else{0x40 as f32/255.},
-            shadow_alpha:0.,raised:false}
+            shadow_alpha:0.,raised:false,prominent:false}
     }
 }
 
@@ -127,7 +130,7 @@ impl RenderOnce for RoundButton{
         let lift_shadow = if dark { 0.28 } else { 0.16 } * lift;
         let shadow_alpha=(base_shadow + lift_shadow * 0.45)+(0.10-base_shadow)*frame.press;
         let shadow_offset=(if self.style.raised { 4.0 } else { 0.0 } + 1.8 * lift) - 3.0 * frame.press;
-        let show_droplet_lens = frame.hover > 0.02 || frame.press > 0.02;
+        let show_droplet_lens = !self.style.prominent && (frame.hover > 0.02 || frame.press > 0.02);
         let rim_color = if show_droplet_lens {
             if dark {
                 Rgba::new(1.0, 1.0, 1.0, (0.22 + 0.34 * lift + 0.14 * frame.press).min(0.68))
@@ -138,7 +141,7 @@ impl RenderOnce for RoundButton{
             self.style.edge
         };
         let circle=div().absolute().left(px(inset)).top(px(inset)).size(px(diameter))
-            .rounded_full().bg(self.style.surface).flex().items_center().justify_center()
+            .rounded(px(diameter * 0.5)).bg(self.style.surface).flex().items_center().justify_center()
             .when(show_droplet_lens, |d| {
                 d.backdrop_filter(vec![Filter::LiquidGlass {
                     blur: px(2.0 + 0.6 * lift),
@@ -148,11 +151,14 @@ impl RenderOnce for RoundButton{
                     light_x: Filter::DEFAULT_GLASS_LIGHT_X,
                 }])
             })
-            .when(self.style.raised || show_droplet_lens,|d|d.border_1().border_color(rim_color).shadow(vec![
+            .when((self.style.raised && !self.style.prominent) || show_droplet_lens, |d| {
+                d.border_1().border_color(rim_color)
+            })
+            .when(self.style.raised || show_droplet_lens,|d|d.shadow(vec![
                 BoxShadow::new(px(0.),px(shadow_offset.max(0.5)*frame.scale),hsla(0.,0.,0.,shadow_alpha.clamp(0.0, 0.45)))
-                    .blur_radius(px((8.5 + 2.5 * lift)*frame.scale)).spread_radius(px(-1.)),
+                    .blur_radius(px((9.5 + 2.5 * lift)*frame.scale)).spread_radius(px(-1.)),
             ]))
-            .when(alpha>0.001,|d|d.child(div().absolute().inset_0().rounded_full().bg(overlay)))
+            .when(alpha>0.001,|d|d.child(div().absolute().inset_0().rounded(px(diameter * 0.5)).bg(overlay)))
             .child(icon(self.path).size(px(self.glyph_size*frame.scale)).text_color(self.color));
         let down=state.clone();let up=state.clone();let outside=state.clone();
         self.div.when(!self.enabled,|d|d.opacity(0.38))

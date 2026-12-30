@@ -1726,15 +1726,9 @@ impl Render for ClassicLyricsView {
                 let base_translation = Rgba::new(
                     240.0 / 255.0, 235.0 / 255.0, 237.0 / 255.0, focus.secondary_opacity(karaoke),
                 );
-                let translation_color = if let Some(tc) = theme_lyric {
-                    lerp_color(
-                        base_translation,
-                        Rgba::new(tc.red, tc.green, tc.blue, base_translation.alpha),
-                        0.32 * emphasis,
-                    )
-                } else {
-                    base_translation
-                };
+                // Translation and romanization always stay neutral monochrome;
+                // only the main lyric line/words receive the album theme accent.
+                let translation_color = base_translation;
 
                 // Apple Music / AMLL duet alignment: when any line in the song belongs
                 // to a secondary duet agent (`v2` / 2nd speaker), primary lines align left

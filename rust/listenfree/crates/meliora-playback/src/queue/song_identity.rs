@@ -53,6 +53,7 @@ pub(crate) fn key(item: &QueueItemData) -> Option<SongIdentity> {
             super::OnlineIdentity::AuthorizedLx(track) =>
                 SongIdentity::AuthorizedSource(track.queue_marker()),
             super::OnlineIdentity::AuthorizedBili(track) => SongIdentity::AuthorizedSource(track.queue_marker()),
+            super::OnlineIdentity::AuthorizedRadio(track) => SongIdentity::AuthorizedSource(track.queue_marker()),
             super::OnlineIdentity::ListenFreeSource { script_id, source, track_id, .. } =>
                 SongIdentity::Source { script_id: script_id.clone(), source: source.to_ascii_lowercase(), track_id: track_id.clone() },
             other => SongIdentity::OtherOnline(other.clone()),

@@ -99,6 +99,9 @@ pub enum MediaAccess {
         broker: Arc<crate::online_sources::lx_https::ApprovedHttpsBroker>,
     },
     Bilibili { broker: Arc<crate::online_sources::bilibili_playback::BiliMediaBroker> },
+    Radio {
+        track: Arc<crate::online_sources::radio_playback::AuthorizedRadioTrack>,
+    },
     #[cfg(feature = "listenfree_source_smoke")]
     Fixture {
         origin: String,
@@ -114,7 +117,9 @@ impl MediaAccess {
     /// fixture) may resolve a reserved queue key; never legacy ambient HTTP.
     pub fn can_resolve_queue_marker(&self) -> bool {
         match self {
-            Self::Approved { .. } | Self::Bilibili { .. } => self.is_authorized(),
+            Self::Approved { .. } | Self::Bilibili { .. } | Self::Radio { .. } => {
+                self.is_authorized()
+            }
             #[cfg(feature = "listenfree_source_smoke")]
             Self::Fixture { .. } => true,
             _ => false,
@@ -126,6 +131,7 @@ impl MediaAccess {
             Self::Denied => false,
             Self::Approved { broker, .. } => broker.is_current(),
             Self::Bilibili { broker } => broker.is_current(),
+            Self::Radio { track } => track.valid(),
             _ => true,
         }
     }
@@ -139,6 +145,9 @@ impl MediaAccess {
             Self::Legacy => true,
             Self::Denied => false,
             Self::Bilibili { broker } => broker.validates(raw),
+            Self::Radio { track } => {
+                track.valid() && crate::online_sources::radio_playback::valid_public_radio_url(raw)
+            }
             Self::Approved { script_id, broker } => {
                 broker.bound_to(script_id) && broker.validate_media_url(raw).is_ok()
             }
@@ -163,6 +172,12 @@ impl MediaAccess {
                 "media access denied",
             )),
             Self::Bilibili { broker } => broker.client(url).await.ok_or_else(||io::Error::new(io::ErrorKind::PermissionDenied,"Bilibili media grant denied")),
+            Self::Radio { .. } => zed_reqwest::Client::builder()
+                .redirect_policy(zed_reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .user_agent("ListenFree Next")
+                .build()
+                .map_err(|_| io::Error::other("radio media client unavailable")),
             Self::Approved { broker, .. } => {
                 broker.media_client(url.as_str()).await.map_err(|_| {
                     io::Error::new(
@@ -186,7 +201,7 @@ impl MediaAccess {
     pub(crate) async fn get_download_response(
         &self, url: &Url, resume: Option<(u64, &str)>,
     ) -> io::Result<zed_reqwest::Response> {
-        if !self.can_resolve_queue_marker() {
+        if !self.can_resolve_queue_marker() || matches!(self, Self::Radio { .. }) {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "download grant unavailable"));
         }
         let range=resume.map(|(offset,_)|format!("bytes={offset}-"));
@@ -220,7 +235,7 @@ impl MediaAccess {
         let mut current = url.clone();
         let allow_public_redirects =
             matches!(self, Self::Approved { broker, .. } if !broker.is_origin_restricted())
-                || matches!(self, Self::Bilibili { .. });
+                || matches!(self, Self::Bilibili { .. } | Self::Radio { .. });
         for hop in 0..=5usize {
             let client = self.client_for_hop(&current, hop).await?;
             let mut req = client.get(current.clone());
@@ -298,7 +313,7 @@ impl MediaAccess {
             // commonly return 403 Forbidden (and occasionally 401/404/410) when signed
             // media URLs expire. Local grant/SSRF/origin/redirect denials fail before
             // reaching check_status and never produce ExpiredMediaLink.
-            Self::Approved { .. } | Self::Bilibili { .. } => matches!(
+            Self::Approved { .. } | Self::Bilibili { .. } | Self::Radio { .. } => matches!(
                 status,
                 StatusCode::UNAUTHORIZED
                     | StatusCode::FORBIDDEN
@@ -358,6 +373,11 @@ pub fn open_http_media_with_access(
             .ok_or_else(|| anyhow::anyhow!("invalid media path"))?,
     )
     .map_err(|_| anyhow::anyhow!("invalid media URL"))?;
+    if let MediaAccess::Radio { track } = &access
+        && track.is_live()
+    {
+        return crate::media::radio_stream::open_live_radio_media(&url);
+    }
     // Bilibili DASH uses fragmented audio MP4 even when the provider labels
     // the URL .m4a/.mp4. Select its EOF/seek compatibility path by authority.
     let ext=if matches!(&access,MediaAccess::Bilibili{..}){Some("m4s".to_owned())}else{url_extension(&url)};

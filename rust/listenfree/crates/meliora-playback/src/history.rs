@@ -29,6 +29,20 @@ pub fn song_info(path: &Path, item: Option<&QueueItemData>) -> (String, Option<T
             Some(OnlineIdentity::AuthorizedBili(track)) => {
                 Some(format!("bili:{}", track.key().catalog_id()))
             }
+            Some(OnlineIdentity::AuthorizedRadio(track)) => {
+                use meliora_core::online_sources::radio_catalog::{Kind, Provider};
+                let p = match track.identity.provider {
+                    Provider::Icecast => "icecast",
+                    Provider::Browser => "browser",
+                    Provider::Netease => "netease",
+                };
+                let k = match track.identity.kind {
+                    Kind::Station => "station",
+                    Kind::Podcast => "podcast",
+                    Kind::Program => "program",
+                };
+                Some(format!("radio:{p}:{k}:{}", track.identity.id))
+            }
             Some(OnlineIdentity::AuthorizedLx(track)) => Some(format!(
                 "lx:{}:{}:{}",
                 track.selection().digest().len(),

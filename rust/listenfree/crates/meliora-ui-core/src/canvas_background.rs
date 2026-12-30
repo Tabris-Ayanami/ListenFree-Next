@@ -88,6 +88,12 @@ fn apply_palette_accents(theme: &mut Theme, palette: CoverPalette, dark: bool) {
     theme.playback_button_toggled = accent;
     theme.text_link = accent;
     theme.liked_song = accent;
+    theme.eq_curve = accent;
+    theme.eq_curve_fill = Rgba::new(accent.red, accent.green, accent.blue, if dark { 0.20 } else { 0.16 });
+    theme.eq_band_curve = mix_rgba(accent, Rgba::new(1.0, 1.0, 1.0, 1.0), if dark { 0.22 } else { 0.10 });
+    theme.eq_dot_selected = accent;
+    theme.eq_spectrum_post = Rgba::new(accent.red, accent.green, accent.blue, if dark { 0.16 } else { 0.17 });
+    theme.eq_spectrum_edge = Rgba::new(accent.red, accent.green, accent.blue, 0.62);
 }
 
 fn resolved_canvas_palette(
@@ -151,6 +157,12 @@ fn apply_monochrome_accents(theme: &mut Theme, dark: bool) {
     theme.playback_button_toggled = accent;
     theme.text_link = accent;
     theme.liked_song = accent;
+    theme.eq_curve = accent;
+    theme.eq_curve_fill = Rgba::new(accent.red, accent.green, accent.blue, if dark { 0.16 } else { 0.12 });
+    theme.eq_band_curve = accent;
+    theme.eq_dot_selected = accent;
+    theme.eq_spectrum_post = Rgba::new(accent.red, accent.green, accent.blue, if dark { 0.14 } else { 0.12 });
+    theme.eq_spectrum_edge = Rgba::new(accent.red, accent.green, accent.blue, if dark { 0.56 } else { 0.48 });
 }
 
 /// Returns true when the user chose monochrome (black/white) control accents.
@@ -184,6 +196,14 @@ pub fn cover_palette(cx: &App) -> Option<CoverPalette> {
     resolved_track_palette(state.spec, state.cover_palette, state.track_palette)
 }
 
+/// Active base Light/Dark theme with cover or monochrome control/EQ accents
+/// applied, regardless of whether the main canvas or Now Playing is active.
+pub fn accent_theme(cx: &App) -> &Theme {
+    cx.try_global::<CanvasBackground>()
+        .and_then(|s| s.accented_base.as_ref())
+        .unwrap_or_else(|| cx.global::<Theme>())
+}
+
 fn build_state(
     base: &Theme,
     spec: Spec,
@@ -192,6 +212,7 @@ fn build_state(
     track_palette: Option<CoverPalette>,
 ) -> CanvasBackground {
     let canvas_palette = resolved_canvas_palette(spec, cover_palette, track_palette);
+    let track_or_canvas = resolved_track_palette(spec, cover_palette, track_palette);
     let projected = projected_theme_with_palette(base, spec, artwork_rgb, canvas_palette);
     let monochrome = spec.control_accent == ControlAccentStyle::Monochrome;
     let glass = match (&projected, canvas_palette, monochrome) {
@@ -213,20 +234,16 @@ fn build_state(
         }
         (None, None, false) => None,
     };
-    let accented_base = if projected.is_none() {
-        if monochrome {
-            let mut t = base.clone();
-            apply_monochrome_accents(&mut t, spec.theme_dark);
-            Some(t)
-        } else {
-            canvas_palette.map(|pal| {
-                let mut t = base.clone();
-                apply_palette_accents(&mut t, pal, spec.theme_dark);
-                t
-            })
-        }
+    let accented_base = if monochrome {
+        let mut t = base.clone();
+        apply_monochrome_accents(&mut t, spec.theme_dark);
+        Some(t)
     } else {
-        None
+        track_or_canvas.map(|pal| {
+            let mut t = base.clone();
+            apply_palette_accents(&mut t, pal, spec.theme_dark);
+            t
+        })
     };
     CanvasBackground {
         spec,

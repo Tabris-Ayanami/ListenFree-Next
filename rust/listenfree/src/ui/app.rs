@@ -130,6 +130,8 @@ pub(crate) struct MainWindow {
     detail_source: Option<super::controls::DetailAnchor>,
     detail_queue_motion: QueueMotion,
     main_queue_motion: QueueMotion,
+    #[cfg(windows)]
+    last_dwm_state: Option<(bool, bool)>,
 }
 
 fn route_draws_under_island(route: super::library::ViewSwitchMessage) -> bool {
@@ -184,6 +186,17 @@ impl MainWindow{
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render = crate::tally_render(crate::RenderedView::MainWindow);
+        #[cfg(windows)]
+        {
+            let dwm_state = (
+                meliora_ui_core::canvas_background::is_dark_theme(cx),
+                window.is_maximized() || window.is_fullscreen(),
+            );
+            if self.last_dwm_state != Some(dwm_state) {
+                self.last_dwm_state = Some(dwm_state);
+                sync_windows_window_corners(window, dwm_state.0);
+            }
+        }
         self.schedule_initial_search_focus(window,cx);
         // 启动可观测性：首帧落地的时刻直接读日志行的前缀（logging.rs 用的是
         // `fmt::time::uptime()`，即进程年龄），所以这里不需要自带耗时字段。
@@ -984,6 +997,45 @@ fn timed_build<T>(
     value
 }
 
+#[cfg(windows)]
+fn sync_windows_window_corners(window: &Window, dark: bool) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+        DwmSetWindowAttribute,
+    };
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(win32.hwnd.get() as *mut _);
+    let corner_pref = if window.is_maximized() || window.is_fullscreen() {
+        DWMWCP_DONOTROUND
+    } else {
+        DWMWCP_ROUND
+    };
+    // Subtle theme-matched 1px DWM frame border (Win32 COLORREF is 0x00BBGGRR).
+    let border_color: u32 = if dark { 0x0036_2f2a } else { 0x00da_d5d0 };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner_pref as *const _ as *const _,
+            std::mem::size_of_val(&corner_pref) as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border_color as *const _ as *const _,
+            std::mem::size_of_val(&border_color) as u32,
+        );
+    }
+}
+
 fn build_main_window(
     window: &mut Window,
     cx: &mut App,
@@ -991,6 +1043,11 @@ fn build_main_window(
 ) -> Entity<MainWindow> {
     let window_title = tr!("APP_NAME").to_string();
     window.set_window_title(&window_title);
+    #[cfg(windows)]
+    sync_windows_window_corners(
+        window,
+        meliora_ui_core::canvas_background::is_dark_theme(cx),
+    );
 
     // 视图树构造分解打点（2026-10-20）：`[startup] main window created` 实测
     // ~303ms，惰性化改造之前先知道时间花在哪个子视图上（教义 §1/§39：先量
@@ -1031,6 +1088,11 @@ fn build_main_window(
         .detach();
 
         cx.observe_window_bounds(window, |_, window, cx| {
+            #[cfg(windows)]
+            sync_windows_window_corners(
+                window,
+                meliora_ui_core::canvas_background::is_dark_theme(cx),
+            );
             let window_information = cx.global::<Models>().window_information.clone();
 
             let maximized = window.is_maximized();
@@ -1055,6 +1117,11 @@ fn build_main_window(
 
         cx.observe_window_appearance(window, |_, window, cx| {
             crate::ui::theme::sync_system_theme(cx, window.appearance());
+            #[cfg(windows)]
+            sync_windows_window_corners(
+                window,
+                meliora_ui_core::canvas_background::is_dark_theme(cx),
+            );
             cx.refresh_windows();
         })
         .detach();
@@ -1175,6 +1242,8 @@ fn build_main_window(
             detail_source: None,
             detail_queue_motion: QueueMotion::new(),
             main_queue_motion: QueueMotion::new(),
+            #[cfg(windows)]
+            last_dwm_state: None,
             album_mosaic,
             controls,
             sidebar: timed_build("sidebar", &mut view_build_us, || {
@@ -1866,7 +1935,14 @@ fn refresh_restored_online_urls(
             meliora_core::media::is_http_path(item.get_path())
                 .then(|| item.online_identity().cloned())
                 .flatten()
-                .filter(|identity| !matches!(identity, meliora_core::online_sources::OnlineIdentity::AuthorizedLx(_) | meliora_core::online_sources::OnlineIdentity::AuthorizedBili(_)))
+                .filter(|identity| {
+                    !matches!(
+                        identity,
+                        meliora_core::online_sources::OnlineIdentity::AuthorizedLx(_)
+                            | meliora_core::online_sources::OnlineIdentity::AuthorizedBili(_)
+                            | meliora_core::online_sources::OnlineIdentity::AuthorizedRadio(_)
+                    )
+                })
                 .map(|identity| (idx, identity))
         })
         .collect();

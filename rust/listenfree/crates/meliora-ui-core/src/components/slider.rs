@@ -7,8 +7,6 @@ use std::{
 use gpui::*;
 use palette::IntoColor;
 
-use crate::theme::Theme;
-
 type ClickHandler = dyn FnMut(f32, &mut Window, &mut App);
 type DoubleClickHandler = dyn FnMut(&mut Window, &mut App);
 type PreviewFormatter = dyn Fn(f32) -> SharedString;
@@ -316,7 +314,7 @@ impl Element for Slider {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let theme = cx.global::<Theme>();
+        let theme = crate::canvas_background::accent_theme(cx);
         let default_background = theme.slider_background;
         let default_foreground = theme.slider_foreground;
         let theme_dark = {

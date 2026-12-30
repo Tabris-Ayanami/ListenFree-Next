@@ -1,9 +1,20 @@
 //! Original RadioPage host: real public radio/podcast directory metadata,
-//! navigation, filters and private profile favorites. No stream playback.
+//! navigation, filters, private profile favorites, and live/podcast playback.
 use super::listenfree_radio::*;
-use crate::ui::{library::ViewSwitchMessage, models::Models, theme::Theme};
+use crate::ui::{
+    library::{ViewSwitchMessage, context_menus},
+    models::{Models, PlaybackInfo},
+    theme::Theme,
+};
 use gpui::{prelude::FluentBuilder, *};
-use meliora_core::online_sources::{catalog_search, radio_catalog as core};
+use meliora_core::{
+    online_sources::{
+        OnlineIdentity, catalog_search, radio_catalog as core,
+        radio_playback::AuthorizedRadioTrack,
+    },
+    sync::RecoveredRwLock,
+};
+use meliora_playback::queue::QueueItemData;
 use meliora_settings::SettingsGlobal;
 use std::{
     cell::RefCell,
@@ -69,13 +80,31 @@ fn view_provider(p: core::Provider) -> RadioProvider {
     }
 }
 fn view_id(row: &core::Row) -> RadioItemId {
-    let i = &row.identity;
+    view_id_from_identity(&row.identity)
+}
+fn view_id_from_identity(i: &core::Identity) -> RadioItemId {
     match i.kind {
         core::Kind::Station => RadioItemId::station(view_provider(i.provider), i.id.clone()),
         core::Kind::Podcast => RadioItemId::podcast(i.id.clone()),
         core::Kind::Program => {
             RadioItemId::program(i.podcast.clone().unwrap_or_default(), i.id.clone())
         }
+    }
+}
+fn current_playing_radio_id(cx: &App) -> Option<RadioItemId> {
+    if !cx.has_global::<PlaybackInfo>() {
+        return None;
+    }
+    let current = cx.global::<PlaybackInfo>().current_track.read(cx);
+    let current = current.as_ref()?;
+    let queue = cx.global::<Models>().queue.read(cx);
+    let data = queue.data.read_recovered();
+    let item = data
+        .get(queue.position)
+        .filter(|i| i.get_path() == current.get_path())?;
+    match item.online_identity()? {
+        OnlineIdentity::AuthorizedRadio(track) => Some(view_id_from_identity(&track.identity)),
+        _ => None,
     }
 }
 fn view_row(row: &core::Row) -> RadioRow {
@@ -139,9 +168,9 @@ pub struct RadioHost {
 impl RadioHost {
     fn new(cx: &mut Context<Self>) -> Self {
         let mut state = RadioSnapshot::default();
-        state.capabilities.allow_station_activate = false;
-        state.capabilities.allow_program_activate = false;
-        state.capabilities.allow_play_next = false;
+        state.capabilities.allow_station_activate = true;
+        state.capabilities.allow_program_activate = true;
+        state.capabilities.allow_play_next = true;
         let view = cx.new(|cx| ListenFreeRadio::new(Arc::new(state.clone()), cx));
         let favorite_result = core::load_favorites(&meliora_core::paths::data_dir());
         let favorite_store_ok = favorite_result.is_ok();
@@ -184,6 +213,22 @@ impl RadioHost {
         cx.observe(&nav, |this, _, cx| this.on_route(cx)).detach();
         let settings = cx.global::<SettingsGlobal>().model.clone();
         cx.observe(&settings, |this, _, cx| this.sync(cx)).detach();
+        if cx.has_global::<PlaybackInfo>() {
+            let current_track = cx.global::<PlaybackInfo>().current_track.clone();
+            cx.observe(&current_track, |this, _, cx| {
+                if is_scope(cx) {
+                    this.sync(cx);
+                }
+            })
+            .detach();
+        }
+        let queue_model = cx.global::<Models>().queue.clone();
+        cx.observe(&queue_model, |this, _, cx| {
+            if is_scope(cx) && this.state.current_item_id != current_playing_radio_id(cx) {
+                this.sync(cx);
+            }
+        })
+        .detach();
         cx.observe_global::<Theme>(|this, cx| this.sync(cx))
             .detach();
         meliora_ui_core::canvas_background::observe_palette(cx,|this,cx| {
@@ -240,15 +285,49 @@ impl RadioHost {
         }
     }
 
-    /// MyListsPage.qml activates a podcast by navigating to its actual
-    /// RadioPage directory; stations/programs currently have no authorized
-    /// playback backend and must not silently play or resolve media.
+    fn queue_item_for_row(&self, row: &core::Row, cx: &App) -> Option<QueueItemData> {
+        let hint = self.directory.stream_url(&row.identity);
+        let track = AuthorizedRadioTrack::new(row.identity.clone(), hint)?;
+        let artist = if !row.artist.trim().is_empty() {
+            row.artist.clone()
+        } else if !row.tags.trim().is_empty() {
+            row.tags.clone()
+        } else {
+            loc(cx, "网络广播", "Internet radio")
+        };
+        QueueItemData::from_authorized_radio(
+            track,
+            row.title.clone(),
+            artist,
+            row.duration,
+            row.artwork.as_deref(),
+        )
+    }
+
+    fn play_row_now(&self, row: &core::Row, cx: &mut Context<Self>) {
+        let Some(item) = self.queue_item_for_row(row, cx) else {
+            let msg = loc(cx, "无法解析该电台条目", "Unable to play this radio entry");
+            meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::warning(msg.into()));
+            return;
+        };
+        context_menus::play_now(cx, item);
+    }
+
+    fn play_row_next(&self, row: &core::Row, cx: &mut Context<Self>) {
+        let Some(item) = self.queue_item_for_row(row, cx) else {
+            return;
+        };
+        context_menus::play_next(cx, item);
+        let msg = loc(cx, "已添加到下一首播放", "Added to play next");
+        meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(msg.into()));
+    }
+
+    /// MyListsPage.qml activates a podcast by navigating to its RadioPage
+    /// episode list; saved stations and podcast programs start playback directly.
     fn open_saved(&mut self, identity: &core::Identity, cx: &mut Context<Self>) {
         let Some(row) = self.favorites.iter().find(|r| &r.identity == identity).cloned() else { return; };
         if identity.kind != core::Kind::Podcast {
-            let text = loc(cx, "已收藏此电台或节目；授权音频播放尚未接通。",
-                "This station or program is saved; authorized audio playback is not connected.");
-            meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(text.into()));
+            self.play_row_now(&row, cx);
             return;
         }
         if let Some(p) = self.pending.take() { p.abort(); }
@@ -574,6 +653,50 @@ impl RadioHost {
                 }
                 self.load(false, cx);
             }
+            RadioEvent::StationActivated {
+                station_id,
+                generation,
+            } if generation == self.state.generation => {
+                let Some(row) = self
+                    .rows
+                    .iter()
+                    .find(|r| r.identity.kind == core::Kind::Station && view_id(r) == station_id)
+                    .cloned()
+                else {
+                    return;
+                };
+                self.play_row_now(&row, cx);
+            }
+            RadioEvent::ProgramActivated {
+                program_id,
+                generation,
+                ..
+            } if generation == self.state.generation => {
+                let Some(row) = self
+                    .rows
+                    .iter()
+                    .find(|r| r.identity.kind == core::Kind::Program && view_id(r) == program_id)
+                    .cloned()
+                else {
+                    return;
+                };
+                self.play_row_now(&row, cx);
+            }
+            RadioEvent::PlayNext {
+                item_id,
+                generation,
+                ..
+            } if generation == self.state.generation => {
+                let Some(row) = self
+                    .rows
+                    .iter()
+                    .find(|r| r.identity.kind != core::Kind::Podcast && view_id(r) == item_id)
+                    .cloned()
+                else {
+                    return;
+                };
+                self.play_row_next(&row, cx);
+            }
             RadioEvent::TrackFavorite {
                 item_id,
                 next_favorite,
@@ -616,6 +739,7 @@ impl RadioHost {
             .iter()
             .map(|r| view_id(r).canonical_key())
             .collect::<HashSet<_>>();
+        self.state.current_item_id = current_playing_radio_id(cx);
         let rows: Vec<_> = self.rows.iter().map(view_row).collect();
         {
             let mut map = self.covers.borrow_mut();

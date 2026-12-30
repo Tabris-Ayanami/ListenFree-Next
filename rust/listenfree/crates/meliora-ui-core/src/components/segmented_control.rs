@@ -7,10 +7,7 @@ use gpui::{
 };
 use smallvec::SmallVec;
 
-use crate::{
-    components::{icons::icon_shared, tooltip::build_tooltip},
-    theme::Theme,
-};
+use crate::components::{icons::icon_shared, tooltip::build_tooltip};
 
 pub type ChangeHandler<T> = dyn Fn(&T, &mut Window, &mut App);
 
@@ -80,7 +77,7 @@ impl<T: Clone + PartialEq + 'static> Styled for SegmentedControl<T> {
 
 impl<T: Clone + PartialEq + 'static> RenderOnce for SegmentedControl<T> {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let theme = cx.global::<Theme>();
+        let theme = crate::canvas_background::accent_theme(cx);
         let bg = theme.background_primary;
         let dark = 0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5;
 

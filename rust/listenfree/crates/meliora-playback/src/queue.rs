@@ -123,6 +123,25 @@ fn validated_bili_cover(raw:&str)->Option<String> {
     matches!(url.host_str(),Some("i0.hdslb.com"|"i1.hdslb.com"|"i2.hdslb.com"|"i3.hdslb.com")).then(||url.to_string())
 }
 
+#[cfg(feature = "online_sources")]
+fn validated_radio_cover(raw: &str) -> Option<String> {
+    let url = meliora_core::online_sources::catalog_search::catalog_cover_url(raw)?;
+    matches!(
+        url.host_str(),
+        Some(
+            "p1.music.126.net"
+                | "p2.music.126.net"
+                | "p3.music.126.net"
+                | "p4.music.126.net"
+                | "p5.music.126.net"
+                | "p6.music.126.net"
+                | "p7.music.126.net"
+                | "p8.music.126.net"
+        )
+    )
+    .then(|| url.to_string())
+}
+
 /// Exact retired local ID plus matching stored path, or independently
 /// revalidated unindexed source path. Never rewrite an authorized stream or
 /// a newly indexed track which reused the old filename (not its old ID).
@@ -240,6 +259,8 @@ impl<'de> serde::Deserialize<'de> for QueueItemData {
             Some(OnlineIdentity::AuthorizedLx(_)) => return Err(serde::de::Error::custom("invalid LX identity")),
             Some(OnlineIdentity::AuthorizedBili(track)) if track.valid() => track.queue_marker(),
             Some(OnlineIdentity::AuthorizedBili(_)) => return Err(serde::de::Error::custom("invalid Bili identity")),
+            Some(OnlineIdentity::AuthorizedRadio(track)) if track.valid() => track.queue_marker(),
+            Some(OnlineIdentity::AuthorizedRadio(_)) => return Err(serde::de::Error::custom("invalid radio identity")),
             _ if meliora_core::online_sources::is_reserved_queue_path(&raw.path) =>
                 return Err(serde::de::Error::custom("reserved queue path without authorized identity")),
             _ => raw.path,
@@ -247,7 +268,14 @@ impl<'de> serde::Deserialize<'de> for QueueItemData {
         #[cfg(not(feature = "online_sources"))]
         let path = raw.path;
         #[cfg(feature = "online_sources")]
-        let authorized_lx = matches!(raw.online_identity, Some(OnlineIdentity::AuthorizedLx(_) | OnlineIdentity::AuthorizedBili(_)));
+        let authorized_lx = matches!(
+            raw.online_identity,
+            Some(
+                OnlineIdentity::AuthorizedLx(_)
+                    | OnlineIdentity::AuthorizedBili(_)
+                    | OnlineIdentity::AuthorizedRadio(_)
+            )
+        );
         #[cfg(not(feature = "online_sources"))]
         let authorized_lx = false;
         #[cfg(feature = "online_sources")]
@@ -257,6 +285,8 @@ impl<'de> serde::Deserialize<'de> for QueueItemData {
                 .and_then(|url| validated_catalog_cover(track, url)),
             Some(OnlineIdentity::AuthorizedBili(_)) => raw.persisted_ui.as_ref()
                 .and_then(|ui| ui.catalog_cover.as_deref()).and_then(validated_bili_cover),
+            Some(OnlineIdentity::AuthorizedRadio(_)) => raw.persisted_ui.as_ref()
+                .and_then(|ui| ui.catalog_cover.as_deref()).and_then(validated_radio_cover),
             _ => None,
         };
         #[cfg(not(feature = "online_sources"))]
@@ -416,12 +446,49 @@ impl QueueItemData {
         Some(queued)
     }
 
+    #[cfg(feature = "online_sources")]
+    pub fn from_authorized_radio(
+        track: meliora_core::online_sources::radio_playback::AuthorizedRadioTrack,
+        title: String,
+        artist: String,
+        duration_ms: Option<u64>,
+        artwork: Option<&str>,
+    ) -> Option<Self> {
+        if !track.valid() {
+            return None;
+        }
+        let validated_art = artwork.and_then(validated_radio_cover);
+        let duration = if track.is_live() {
+            None
+        } else {
+            duration_ms.and_then(|ms| i64::try_from(ms / 1000).ok()).filter(|&s| s > 0)
+        };
+        let mut queued = Self::with_ui_data(
+            track.queue_marker(),
+            QueueItemUIData {
+                album_id: None,
+                name: (!title.trim().is_empty()).then(|| title.into()),
+                artist_name: (!artist.trim().is_empty()).then(|| artist.into()),
+                source: DataSource::Metadata,
+                duration,
+                cover_url: None,
+                catalog_cover: None,
+            },
+        )
+        .with_online_identity(OnlineIdentity::AuthorizedRadio(track));
+        if let Some(ui) = &mut queued.persisted_ui {
+            ui.catalog_cover = validated_art;
+        }
+        Some(queued)
+    }
+
     /// 挂上在线音源身份，使过期的流 URL 之后（例如会话恢复时）能够重新取回。
     #[cfg(feature = "online_sources")]
     pub fn with_online_identity(mut self, identity: OnlineIdentity) -> Self {
         let marker=match &identity{
             OnlineIdentity::AuthorizedLx(track)=>Some(track.queue_marker()),
             OnlineIdentity::AuthorizedBili(track)=>Some(track.queue_marker()),
+            OnlineIdentity::AuthorizedRadio(track)=>Some(track.queue_marker()),
             _=>None,
         };
         if let Some(marker)=marker {
@@ -515,7 +582,16 @@ impl QueueItemData {
     /// 而不是再排入一个重复条目。
     pub fn replace_path(&mut self, path: PathBuf) {
         #[cfg(feature = "online_sources")]
-        if matches!(self.online_identity, Some(OnlineIdentity::AuthorizedLx(_) | OnlineIdentity::AuthorizedBili(_))) { return; }
+        if matches!(
+            self.online_identity,
+            Some(
+                OnlineIdentity::AuthorizedLx(_)
+                    | OnlineIdentity::AuthorizedBili(_)
+                    | OnlineIdentity::AuthorizedRadio(_)
+            )
+        ) {
+            return;
+        }
         self.path = path;
     }
 
