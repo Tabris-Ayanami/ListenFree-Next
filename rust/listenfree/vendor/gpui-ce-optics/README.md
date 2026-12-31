@@ -9,9 +9,20 @@ views and clear the relevant context bindings before `ResizeBuffers`.
 Path targets and nested filter groups follow actual use, with a two-second
 grace period evaluated on subsequent draws. Large BGRA images (both sides
 at least 768 pixels) can occupy an exact-size immutable texture. Glyphs and
-smaller images use the existing suballocator. The frame profiler retains at
+smaller images start with a 512px page when they fit and grow onto ordinary
+1024px or larger pages. The frame profiler retains at
 most 32,768 entries across windows. See the [Windows evaluation](../../../../docs/windows-render-performance.md)
 for the workload, measurements, fallback checks and remaining limitations.
+
+Static artwork can opt into `RenderImage::new_recoverable`. The first atlas
+upload consumes the worker's pixels. Re-upload after eviction or device loss
+uses the same in-memory source. Explicit CPU reads pin a buffer, so account
+cache entries by size and avoid calling `as_bytes` for bookkeeping.
+
+On Windows, isolated projections can borrow a blur target between passes.
+The staging viewport uses the original pixel scale. Nested filters, unsupported
+primitives and out-of-bounds groups use the ordinary full-size path. See
+[residency and validation](../../../../docs/windows-residency.md).
 
 Single upstream revision: https://github.com/gpui-ce/gpui-ce/tree/ae7c41157feb180ce096cd1afdb2d6b48850b539 (upstream license retained verbatim from its checkout). The checked-in dependency diff adds typed backdrop-only optical parameters, HLSL/WGSL compositing, and virtual-list trailing clearance. It is a narrowly scoped dependency companion, not a product-page patch replay system. The product UI is directly maintained Rust code.
 
